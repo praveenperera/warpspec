@@ -15,6 +15,7 @@
 //! backend, which the generator and the CLI extend and report
 
 pub mod analysis;
+pub mod build;
 pub mod c;
 pub mod cpu;
 pub mod gpu;
@@ -24,6 +25,7 @@ pub mod meta;
 pub mod opt;
 pub mod pruned;
 pub mod rust;
+pub mod rust_emit;
 mod traced;
 pub mod wire;
 
@@ -32,6 +34,7 @@ pub use cpu::{CpuLowered, lower_cpu};
 pub use gpu::Blocker;
 pub use meta::ModelMeta;
 pub use rust::lower;
+pub use rust_emit::{EmittedFeatures, EmittedRust, RustOptions, emit_rust, emit_rust_with};
 
 /// A model lowered to a dialect, with the facts its host needs
 #[derive(Clone, Debug)]

@@ -23,7 +23,7 @@ use std::path::{Path, PathBuf};
 use warpspec_lir::interp::{Interp, Sink, Value};
 use warpspec_lir::{Dialect, emit, lower};
 
-use backends::{c_family, c_head, device_source, interp, rustc, sanitized, scratch};
+use backends::{c_family, c_head, device_source, interp, rust_emit, rustc, sanitized, scratch};
 use case::Case;
 
 const DEFAULT_SEED: u64 = 0x5eed_1a5e_d1ff_f022;
@@ -63,8 +63,9 @@ fn differ_on(cases: &[Case], tag: &str, dialects: Dialects) -> Vec<String> {
     std::fs::write(dir.join("device.rs"), &src).unwrap();
     let m = lower(&src).unwrap_or_else(|e| panic!("{tag}: the cases do not lower: {e}"));
     let cxx = dialects == Dialects::All;
-    let (want, cuda, msl, it) = std::thread::scope(|s| {
+    let (want, emitted_rs, cuda, msl, it) = std::thread::scope(|s| {
         let want = s.spawn(|| rustc(cases, &dir));
+        let emitted_rs = s.spawn(|| rust_emit(&m, cases, &dir));
         let cuda = s.spawn(|| {
             cxx.then(|| c_family(Dialect::Cuda, &m, cases, &dir))
                 .transpose()
@@ -77,6 +78,7 @@ fn differ_on(cases: &[Case], tag: &str, dialects: Dialects) -> Vec<String> {
         let opt = interp(&warpspec_lir::opt::optimize(&m), cases);
         (
             want.join().unwrap(),
+            emitted_rs.join().unwrap(),
             cuda.join().unwrap(),
             msl.join().unwrap(),
             (it, opt),
@@ -84,6 +86,7 @@ fn differ_on(cases: &[Case], tag: &str, dialects: Dialects) -> Vec<String> {
     });
     let (it, opt) = it;
     let want = want.unwrap_or_else(|e| panic!("{tag}: {e}"));
+    let emitted_rs = emitted_rs.unwrap_or_else(|e| panic!("{tag}: rust_emit: {e}"));
     let cuda = cuda.unwrap_or_else(|e| panic!("{tag}: CUDA: {e}"));
     let msl = msl.unwrap_or_else(|e| panic!("{tag}: MSL: {e}"));
     let mut bad = Vec::new();
@@ -94,6 +97,7 @@ fn differ_on(cases: &[Case], tag: &str, dialects: Dialects) -> Vec<String> {
             let got = [
                 ("interp", it.get(&(ci, k)).cloned()),
                 ("interp of the optimized IR", opt.get(&(ci, k)).cloned()),
+                ("rust_emit", emitted_rs.get(&(ci, k)).cloned()),
                 (
                     "cuda",
                     match &cuda {

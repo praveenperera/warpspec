@@ -1,0 +1,1095 @@
+//! Direct `warpspec_lir::build` tests (zero `lir::rust` / `syn` involvement):
+//!
+//! 1. Builds a complete TLA+-style model (constants, static tables, ABI constants, `enabled`,
+//!    `build`, `successors`, `invariants_hold`, `fingerprint`, `live_state`, `live_step`, and
+//!    `ModelMeta`) directly via `ModuleBuilder` and verifies identical execution across
+//!    `lir::interp`, `opt::optimize` + `lir::interp`, `lir::c` (MSL & CUDA), and compiled
+//!    `lir::rust_emit` (`rustc --edition 2024 -D warnings -C overflow-checks=on`).
+//! 2. Exercises every typed operator, intrinsic, control-flow construct (`for_range`,
+//!    `while_loop`, `infinite_loop`, `labeled`, `expr_block`, `switch` with reordered default
+//!    and without default, `let_ref`, `Pass::Ref`/`RefMut`), and `warpspec_abi` packing helper
+//!    across `interp`, `c`, and `rust_emit`.
+//! 3. Verifies every `BuildError` validation guard rejects ill-typed or malformed IR at
+//!    construction time.
+
+use std::collections::{BTreeMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use warpspec_lir::build::{BuildError, ModuleBuilder, StagedArg, StagedVal, TypedVal, abi};
+use warpspec_lir::interp::{self, Interp, Value};
+use warpspec_lir::ir::{ConstVal, Int, Intrinsic, Pass, Table, Ty};
+use warpspec_lir::opt::optimize;
+use warpspec_lir::{Dialect, RustOptions, emit, emit_rust_with};
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("build-api-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    dir
+}
+
+fn rustc_bin() -> String {
+    std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into())
+}
+
+fn compile_and_run_rust(src_path: &Path, exe_path: &Path) -> String {
+    let out = Command::new(rustc_bin())
+        .args([
+            "--edition",
+            "2024",
+            "-C",
+            "opt-level=1",
+            "-C",
+            "overflow-checks=on",
+            "-D",
+            "warnings",
+            "-o",
+        ])
+        .arg(exe_path)
+        .arg(src_path)
+        .output()
+        .expect("spawn rustc");
+    assert!(
+        out.status.success(),
+        "rustc failed on {}:\n{}",
+        src_path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = Command::new(exe_path).output().expect("run binary");
+    assert!(
+        run.status.success(),
+        "binary {} failed ({}):\n{}",
+        exe_path.display(),
+        run.status,
+        String::from_utf8_lossy(&run.stderr)
+    );
+    String::from_utf8(run.stdout).expect("utf-8 stdout")
+}
+
+#[cfg(unix)]
+fn run_c_host_bfs(m: &warpspec_lir::ir::Module, d: Dialect, dir: &Path, tag: &str) -> String {
+    let code = emit(m, d).expect("emit C-family");
+    let lir_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let host_dir = lir_dir.join("tests/host");
+    let head = match d {
+        Dialect::Msl => {
+            let prelude: String =
+                std::fs::read_to_string(lir_dir.join("../metal/msl/prelude.metal"))
+                    .expect("MSL prelude")
+                    .lines()
+                    .filter(|l| {
+                        !l.starts_with("#include <metal_stdlib>")
+                            && !l.starts_with("using namespace")
+                    })
+                    .map(|l| format!("{l}\n"))
+                    .collect();
+            format!(
+                "#include <cstdio>\n#include \"{}\"\n#define WS_W {}\n{prelude}\n",
+                host_dir.join("msl_shim.h").display(),
+                m.meta.words
+            )
+        }
+        Dialect::Cuda => format!(
+            "#include <cstdio>\n#define WS_W {}\n#include \"{}\"\n",
+            m.meta.words,
+            host_dir.join("cuda_prelude.h").display()
+        ),
+    };
+    let init: Vec<String> = m.meta.init.iter().map(|w| format!("{w}ull")).collect();
+    let tu = format!(
+        "{head}{code}\n#define WS_NINIT {}ull\n#define WS_INIT_GENERATED {}ull\nstatic const unsigned long long ws_init_words[] = {{{}}};\n#include \"{}\"\n",
+        m.meta.init.len() as u64 / m.meta.words,
+        m.meta.init_generated,
+        init.join(", "),
+        host_dir.join("bfs.h").display()
+    );
+    let src = dir.join(format!("{tag}.cpp"));
+    let exe = dir.join(tag);
+    std::fs::write(&src, tu).unwrap();
+    let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
+    let out = Command::new(&cxx)
+        .args(["-std=c++17", "-O1", "-w", "-fsigned-char", "-o"])
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .expect("run C++ compiler");
+    assert!(
+        out.status.success(),
+        "{tag}: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = Command::new(&exe).output().expect("run host C++");
+    assert!(run.status.success(), "{tag}: execution failed");
+    String::from_utf8(run.stdout).unwrap().trim().to_string()
+}
+
+/// Builds a 1-word counter/ring state machine directly via `ModuleBuilder`:
+/// - State `x` in `0..8`, initial state `x = 0`
+/// - Slot 0: enabled when `x < 7`, sets `t[0] = (x + 1) % 8` (via `NEXT_TABLE`)
+/// - Slot 1: enabled when `x >= 4`, resets `t[0] = 0` (when `x == 7` emits 2 copies via `pack_build`)
+/// - Invariant `InBounds`: `x < 8` (always holds)
+/// - Liveness: state atom 0 (`x == 7`), step atom 0 (`t[0] < s[0]`, wrap-around step)
+fn build_counter_model() -> (warpspec_lir::ir::Module, warpspec_lir::ModelMeta) {
+    let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    let mask_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+
+    let mut mb = ModuleBuilder::new();
+    mb.set_init(1, vec![0], 1)
+        .set_check_deadlock(true)
+        .set_invariants(vec!["InBounds".into()], true);
+    mb.add_u64_const("W", 1).unwrap();
+    mb.add_u64_const("SLOTS", 2).unwrap();
+    mb.add_u64_const("MASK_WORDS", 1).unwrap();
+    mb.add_bool_const("CHECK_DEADLOCK", true).unwrap();
+    mb.add_u64_table("NEXT_TABLE", &[1, 2, 3, 4, 5, 6, 7, 0])
+        .unwrap();
+    mb.add_abi_model_consts().unwrap();
+
+    // Forward-declare `fmix` so `fingerprint` can call it before definition.
+    mb.declare_func(
+        "fmix",
+        vec![(Pass::Value, Ty::Int(Int::U64))],
+        Ty::Int(Int::U64),
+        false,
+    )
+    .unwrap();
+
+    // enabled(s: &State) -> [u64; 1]
+    mb.func("enabled", mask_ty.clone(), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let mut b = fb.body();
+        let x = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+        let s0 = x.clone().lt(TypedVal::lit(7u64)).cast::<u64>();
+        let s1 = x.ge(TypedVal::lit(4u64)).cast::<u64>() << TypedVal::lit(1u32);
+        let mask = StagedVal::array(Ty::Int(Int::U64), vec![(s0 | s1).into_val()])?;
+        b.ret(mask)
+    })
+    .unwrap();
+
+    // build(s: &State, t: &mut State, k: u32) -> u32
+    mb.func("build", Ty::Int(Int::U32), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let t = fb.param("t", state_ty.clone(), Pass::RefMut)?;
+        let k = fb.param_typed::<u32>("k", Pass::Value)?;
+        let mut b = fb.body();
+        let x = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+        let res = b.expr_block(Ty::Int(Int::U32), |eb, lbl| {
+            eb.switch(k.get(), |sw| {
+                sw.arm(&[0], |a| {
+                    let lut = a.const_val("NEXT_TABLE")?;
+                    let next_x = lut.index(x.clone().into_val())?;
+                    a.assign(t.place().index(StagedVal::u64(0))?, next_x)?;
+                    let packed =
+                        abi::pack_build(TypedVal::lit(warpspec_abi::BUILT), TypedVal::lit(1u32));
+                    a.exit_val(lbl, packed)
+                })?;
+                sw.arm(&[1], |a| {
+                    a.assign(t.place().index(StagedVal::u64(0))?, StagedVal::u64(0))?;
+                    let copies = x
+                        .clone()
+                        .eq(TypedVal::lit(7u64))
+                        .select(TypedVal::lit(2u32), TypedVal::lit(1u32));
+                    let packed = abi::pack_build(TypedVal::lit(warpspec_abi::BUILT), copies);
+                    a.exit_val(lbl, packed)
+                })?;
+                sw.default(|a| a.exit_val(lbl, TypedVal::lit(warpspec_abi::OVERFLOW)))
+            })
+        })?;
+        b.ret(res)
+    })
+    .unwrap();
+
+    // successors<S: Sink>(s: &State, sink: &mut S) -> u32
+    mb.func("successors", Ty::Int(Int::U32), true, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let mut b = fb.body();
+        let m = b.let_val("m", b.call("enabled", vec![StagedArg::local_ref(&s)])?)?;
+        let n = b.let_typed::<u32>("n", TypedVal::lit(0u32))?;
+        let bits = b.let_typed::<u64>(
+            "bits",
+            TypedVal::<u64>::from_val(m.get().index(StagedVal::u64(0))?)?,
+        )?;
+        b.while_loop(bits.get().ne(TypedVal::lit(0u64)), |wb| {
+            let k = wb.let_typed::<u32>("k", bits.get().trailing_zeros())?;
+            wb.assign_typed(&bits, bits.get() & (bits.get() - TypedVal::lit(1u64)))?;
+            let t = wb.let_val("t", s.get())?;
+            let r_val = wb.call(
+                "build",
+                vec![
+                    StagedArg::local_ref(&s),
+                    StagedArg::local_ref(&t),
+                    StagedArg::value(k.get()),
+                ],
+            )?;
+            let r = wb.let_typed::<u32>("r", TypedVal::from_val(r_val)?)?;
+            let out = abi::build_outcome(r.get());
+            let raw_c = abi::build_raw_count(r.get());
+            let fork_ovf = abi::is_fork_overflow(r.get());
+            let copies = fork_ovf.clone().select(TypedVal::lit(1u32), raw_c);
+            wb.if_then(
+                out.clone().ne(TypedVal::lit(warpspec_abi::DISABLED)),
+                |ib| {
+                    ib.assign_typed(&n, abi::saturating_add_u32(n.get(), copies.clone()))?;
+                    ib.for_range("c", TypedVal::lit(0u32), copies.clone(), |fb_c, _| {
+                        fb_c.sink_generated()?;
+                        fb_c.if_then(out.clone().eq(TypedVal::lit(warpspec_abi::BUILT)), |eb| {
+                            eb.sink_emit(t.get())
+                        })
+                    })
+                },
+            )?;
+            wb.if_then(
+                out.eq(TypedVal::lit(warpspec_abi::OVERFLOW)).or(fork_ovf),
+                |ob| ob.sink_overflow(),
+            )
+        })?;
+        b.ret(n.get())
+    })
+    .unwrap();
+
+    // invariants_hold(s: &State) -> u32
+    mb.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let mut b = fb.body();
+        let x = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+        b.if_then(x.ge(TypedVal::lit(8u64)), |ib| ib.ret(TypedVal::lit(1u32)))?;
+        b.ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+
+    // fingerprint(s: &State) -> u64
+    mb.func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let mut b = fb.body();
+        let x = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+        let mixed = b.call(
+            "fmix",
+            vec![StagedArg::value(
+                x ^ TypedVal::lit(0x9e37_79b9_7f4a_7c15u64),
+            )],
+        )?;
+        b.ret(mixed)
+    })
+    .unwrap();
+
+    // Define the forward-declared `fmix` helper.
+    mb.func("fmix", Ty::Int(Int::U64), false, |fb| {
+        let x = fb.param_typed::<u64>("x", Pass::Value)?;
+        let mut b = fb.body();
+        b.assign_typed(&x, x.get() ^ (x.get() >> TypedVal::lit(30u32)))?;
+        b.assign_typed(&x, x.get() * TypedVal::lit(0xbf58_476d_1ce4_e5b9u64))?;
+        b.assign_typed(&x, x.get() ^ (x.get() >> TypedVal::lit(27u32)))?;
+        b.assign_typed(&x, x.get() * TypedVal::lit(0x94d0_49bb_1331_11ebu64))?;
+        b.ret(x.get() ^ (x.get() >> TypedVal::lit(31u32)))
+    })
+    .unwrap();
+
+    // Liveness module with 1 state atom and 1 step atom.
+    let mut tables = BTreeMap::new();
+    tables.insert(
+        "atom_names".into(),
+        Table::List(vec![Table::Str("x = 7".into()), Table::Str("wrap".into())]),
+    );
+    tables.insert("fair".into(), Table::List(vec![]));
+    tables.insert("init".into(), Table::List(vec![]));
+    tables.insert("action".into(), Table::List(vec![]));
+    tables.insert("checks".into(), Table::List(vec![]));
+    tables.insert("solutions".into(), Table::List(vec![]));
+    mb.build_live(1, 1, tables, |lb| {
+        let bits_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+        lb.func("live_state", Ty::Int(Int::U32), |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let _init = fb.param_typed::<bool>("init", Pass::Value)?;
+            let out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+            let mut b = fb.body();
+            let x = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+            b.if_then(x.eq(TypedVal::lit(7u64)), |ib| {
+                let cur = TypedVal::<u64>::from_val(out.get().index(StagedVal::u64(0))?)?;
+                ib.assign(
+                    out.place().index(StagedVal::u64(0))?,
+                    cur | TypedVal::lit(1u64),
+                )
+            })?;
+            b.ret(TypedVal::lit(0u32))
+        })?;
+        lb.func("live_step", Ty::Int(Int::U32), |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let t = fb.param("t", state_ty.clone(), Pass::Ref)?;
+            let _real = fb.param_typed::<bool>("real", Pass::Value)?;
+            let out = fb.param("out", bits_ty, Pass::RefMut)?;
+            let mut b = fb.body();
+            let sx = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+            let tx = TypedVal::<u64>::from_val(t.get().index(StagedVal::u64(0))?)?;
+            b.if_then(tx.lt(sx), |ib| {
+                let cur = TypedVal::<u64>::from_val(out.get().index(StagedVal::u64(0))?)?;
+                ib.assign(
+                    out.place().index(StagedVal::u64(0))?,
+                    cur | TypedVal::lit(1u64),
+                )
+            })?;
+            b.ret(TypedVal::lit(0u32))
+        })
+    })
+    .unwrap();
+
+    mb.finish_with_meta("direct_counter").unwrap()
+}
+
+#[test]
+fn direct_built_model_matches_across_interp_c_and_rust_emit() {
+    let (m, meta) = build_counter_model();
+    assert_eq!(meta.name, "direct_counter");
+    assert_eq!(meta.words, 1);
+    assert_eq!(meta.init, vec![0]);
+    assert_eq!(meta.init_generated, 1);
+    assert!(meta.check_deadlock);
+    assert!(meta.inv_one_code);
+    assert!(meta.live());
+
+    // Expected counts for this ring:
+    // States: 0..=7 (8 distinct states)
+    // Generated: 1 (init)
+    //   x=0..3: 1 succ each = 4
+    //   x=4..6: 2 succ each (x+1 and 0) = 6
+    //   x=7: 2 copies of 0 = 2
+    //   Total generated = 1 + 4 + 6 + 2 = 13, depth = 8.
+    let expected_counts = (8u64, 13u64, 8u64);
+
+    // 1. Run BFS via `lir::interp` on raw IR and optimized IR.
+    for (label, module) in [("raw", m.clone()), ("opt", optimize(&m))] {
+        let it = Interp::new(&module).expect("interp");
+        let state = |x: u64| Value::Array(vec![Value::Int(Int::U64, i128::from(x))]);
+
+        #[derive(Default)]
+        struct Col {
+            out: Vec<u64>,
+            generated: u64,
+            overflow: bool,
+        }
+        impl interp::Sink for Col {
+            fn generated(&mut self) {
+                self.generated += 1;
+            }
+            fn overflow(&mut self) {
+                self.overflow = true;
+            }
+            fn emit(&mut self, v: Value) {
+                if let Value::Array(ws) = v {
+                    self.out.push(ws[0].bits().unwrap() as u64);
+                }
+            }
+            fn pruned(&mut self, _: u32) {}
+        }
+
+        let mut seen = HashSet::new();
+        let mut cur = vec![0u64];
+        seen.insert(
+            it.call("fingerprint", &mut [state(0)], None)
+                .unwrap()
+                .bits()
+                .unwrap() as u64,
+        );
+        let (mut generated, mut depth) = (1u64, 1u64);
+        while !cur.is_empty() {
+            let mut next = Vec::new();
+            for s in cur {
+                assert_eq!(
+                    it.call("invariants_hold", &mut [state(s)], None)
+                        .unwrap()
+                        .bits(),
+                    Some(0)
+                );
+                let mut col = Col::default();
+                it.call("successors", &mut [state(s)], Some(&mut col))
+                    .unwrap();
+                assert!(!col.overflow);
+                generated += col.generated;
+                for t in col.out {
+                    let fp = it
+                        .call("fingerprint", &mut [state(t)], None)
+                        .unwrap()
+                        .bits()
+                        .unwrap() as u64;
+                    if seen.insert(fp) {
+                        next.push(t);
+                    }
+                }
+            }
+            if !next.is_empty() {
+                depth += 1;
+            }
+            cur = next;
+        }
+        assert_eq!(
+            (seen.len() as u64, generated, depth),
+            expected_counts,
+            "{label}"
+        );
+
+        // Check liveness atoms directly through Interp.
+        let mut sb = [state(7), Value::Bool(false), state(0)];
+        assert_eq!(
+            it.call("live_state", &mut sb, None).unwrap().bits(),
+            Some(0)
+        );
+        assert_eq!(sb[2], state(1), "{label}: x=7 sets state atom 0");
+
+        let mut eb = [state(7), state(0), Value::Bool(true), state(0)];
+        assert_eq!(it.call("live_step", &mut eb, None).unwrap().bits(), Some(0));
+        assert_eq!(eb[3], state(1), "{label}: 7->0 sets step atom 0");
+
+        // Check invariant failure on out-of-bounds state 8.
+        assert_eq!(
+            it.call("invariants_hold", &mut [state(8)], None)
+                .unwrap()
+                .bits(),
+            Some(1),
+            "{label}"
+        );
+    }
+
+    // 2. Emit & run MSL + CUDA C++ via host C++ BFS driver (Unix).
+    let dir = scratch("counter-model");
+    #[cfg(unix)]
+    {
+        let want_json = format!(
+            "{{\"distinct\":{},\"generated\":{},\"depth\":{},\"stop\":\"none\",\"code\":0}}",
+            expected_counts.0, expected_counts.1, expected_counts.2
+        );
+        for d in [Dialect::Msl, Dialect::Cuda] {
+            let line = run_c_host_bfs(&m, d, &dir, &format!("bfs-{d:?}"));
+            assert_eq!(line, want_json, "{d:?}");
+        }
+    }
+
+    // 3. Emit & compile Rust via `rust_emit` (`-D warnings -C overflow-checks=on`) and verify BFS + liveness.
+    let emitted = emit_rust_with(
+        &m,
+        &RustOptions {
+            crate_attrs: false,
+            emit_abi_helpers: true,
+            ..RustOptions::default()
+        },
+    )
+    .expect("emit_rust");
+    assert!(emitted.features.uses_sink);
+    assert!(emitted.features.uses_live);
+
+    let harness = format!(
+        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod m {{
+{code}
+}}
+use std::collections::HashSet;
+struct Col {{ out: Vec<m::State>, generated: u64, overflow: bool }}
+impl m::Sink for Col {{
+    fn generated(&mut self) {{ self.generated += 1; }}
+    fn emit(&mut self, s: &m::State) {{ self.out.push(*s); }}
+    fn overflow(&mut self) {{ self.overflow = true; }}
+    fn pruned(&mut self, _: u32) {{}}
+}}
+fn main() {{
+    let mut seen = HashSet::new();
+    let mut cur = vec![m::INIT[0]];
+    seen.insert(m::fingerprint(&m::INIT[0]));
+    let (mut generated, mut depth) = (m::INIT_GENERATED, 1u64);
+    while !cur.is_empty() {{
+        let mut next = Vec::new();
+        for s in &cur {{
+            assert_eq!(m::invariants_hold(s), 0);
+            let mut col = Col {{ out: Vec::new(), generated: 0, overflow: false }};
+            let _ = m::successors(s, &mut col);
+            assert!(!col.overflow);
+            generated += col.generated;
+            for t in col.out {{
+                if seen.insert(m::fingerprint(&t)) {{
+                    next.push(t);
+                }}
+            }}
+        }}
+        if !next.is_empty() {{ depth += 1; }}
+        cur = next;
+    }}
+    let mut sb = [0u64; 1];
+    assert_eq!(m::live::state(&[7], false, &mut sb), 0);
+    let mut eb = [0u64; 1];
+    assert_eq!(m::live::step(&[7], &[0], true, &mut eb), 0);
+    let bad_inv = m::invariants_hold(&[8]);
+    let mut buf = [0u64; 1];
+    unsafe {{ m::store(buf.as_mut_ptr(), &[42]); }}
+    let loaded = unsafe {{ m::load(buf.as_ptr()) }};
+    println!("{{}} {{}} {{}} {{}} {{}} {{}} {{}}", seen.len(), generated, depth, sb[0], eb[0], bad_inv, loaded[0]);
+}}
+"#,
+        code = emitted.code
+    );
+    let rs_path = dir.join("counter.rs");
+    let exe_path = dir.join("counter");
+    std::fs::write(&rs_path, harness).unwrap();
+    let stdout = compile_and_run_rust(&rs_path, &exe_path);
+    assert_eq!(stdout.trim(), "8 13 8 1 1 1 42");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_built_typed_ops_control_flow_and_abi_match_across_backends() {
+    let mut mb = ModuleBuilder::new();
+    mb.set_init(1, vec![0], 1).set_check_deadlock(false);
+    mb.add_u64_const("W", 1).unwrap();
+    mb.add_bool_const("CHECK_DEADLOCK", false).unwrap();
+    mb.add_u32_table("MIX_TAB", &[11, 22, 33, 44]).unwrap();
+
+    // Helper taking &mut u32 to exercise Pass::RefMut + let_ref.
+    mb.func("bump_ref", Ty::Unit, false, |fb| {
+        let x = fb.param_typed::<u32>("x", Pass::RefMut)?;
+        let delta = fb.param_typed::<u32>("delta", Pass::Value)?;
+        let mut b = fb.body();
+        let r = b.let_ref("r", x.place().into_staged(), true)?;
+        let sum = r.get().wrapping_add(delta.get().into_val())?;
+        b.assign_local(&r, sum)?;
+        b.ret_unit()
+    })
+    .unwrap();
+
+    // Rich arithmetic, bit ops, intrinsics, shifts, euclid, narrow wrapping, 128-bit.
+    mb.func("arith_all", Ty::Int(Int::U64), false, |fb| {
+        let a = fb.param_typed::<i64>("a", Pass::Value)?;
+        let b_arg = fb.param_typed::<i64>("b", Pass::Value)?;
+        let mut b = fb.body();
+        // Safe nonzero divisor avoiding MIN / -1.
+        let safe_d = b_arg
+            .get()
+            .eq(TypedVal::lit(0i64))
+            .or(b_arg.get().eq(TypedVal::lit(-1i64)))
+            .select(TypedVal::lit(3i64), b_arg.get());
+        let d = b.let_typed("d", safe_d)?;
+
+        let sum = a.get() + d.get();
+        let diff = a.get() - d.get();
+        let prod = a.get() * d.get();
+        let q = a.get() / d.get();
+        let r = a.get() % d.get();
+        let eq = a.get().div_euclid(d.get());
+        let er = a.get().rem_euclid(d.get());
+        let mn = a.get().min(d.get());
+        let mx = a.get().max(d.get());
+        let ab = a.get().abs();
+        let neg = -a.get();
+        let sh = (a.get() << d.get()) ^ (a.get() >> d.get());
+        let wsh = a.get().wrapping_shl(d.get().cast::<u32>())
+            ^ a.get().wrapping_shr(d.get().cast::<u32>());
+        let bits = (a.get().count_ones() + d.get().trailing_zeros() + a.get().leading_zeros())
+            .cast::<i64>();
+        let rev = a.get().reverse_bits();
+
+        // Narrow i8 wrapping negation & 128-bit cast round-trip.
+        let n8 = (-a.get().cast::<i8>()).cast::<i64>();
+        let wide =
+            ((a.get().cast::<u128>() * d.get().cast::<u128>()) >> TypedVal::lit(3u8)).cast::<u64>();
+
+        let acc =
+            (sum ^ diff ^ prod ^ q ^ r ^ eq ^ er ^ mn ^ mx ^ ab ^ neg ^ sh ^ wsh ^ bits ^ rev ^ n8)
+                .cast::<u64>()
+                ^ wide;
+        b.ret(acc)
+    })
+    .unwrap();
+
+    // Control flow: for_range with continue + break + u8::MAX boundary, labeled exit,
+    // expr_block, switch with default BEFORE cases, let_ref, Pass::RefMut call.
+    mb.func("control_all", Ty::Int(Int::U32), false, |fb| {
+        let seed = fb.param_typed::<u32>("seed", Pass::Value)?;
+        let mut b = fb.body();
+        let acc = b.let_typed("acc", seed.get())?;
+
+        // for_range over u8 up to u8::MAX (tests no wrap on last step + continue + break).
+        b.for_range(
+            "i",
+            TypedVal::lit(250u8),
+            TypedVal::lit(u8::MAX),
+            |fb_i, i| {
+                fb_i.if_then(i.clone().eq(TypedVal::lit(252u8)), |cb| cb.continue_loop())?;
+                fb_i.call_stmt(
+                    "bump_ref",
+                    vec![
+                        StagedArg::place(acc.place().into_staged()),
+                        StagedArg::value(i.clone().cast::<u32>()),
+                    ],
+                )?;
+                fb_i.if_then(i.eq(TypedVal::lit(254u8)), |bb| bb.break_loop())
+            },
+        )?;
+
+        // Labeled statement block with early exit.
+        b.labeled(|lb, lbl| {
+            lb.if_then(
+                acc.get()
+                    .bit_and(TypedVal::lit(1u32))
+                    .eq(TypedVal::lit(0u32)),
+                |ib| {
+                    ib.assign_typed(&acc, acc.get() + TypedVal::lit(100u32))?;
+                    ib.exit_unit(lbl)
+                },
+            )?;
+            lb.assign_typed(&acc, acc.get() + TypedVal::lit(7u32))
+        })?;
+
+        // Switch with default arm placed BEFORE specific case arms (must still match cases first!).
+        let sw_val = b.expr_block(Ty::Int(Int::U32), |eb, lbl| {
+            let rem = acc.get() % TypedVal::lit(4u32);
+            eb.switch(rem, |sw| {
+                sw.default(|a| a.exit_val(lbl, TypedVal::lit(99u32)))?;
+                sw.arm(&[0, 2], |a| {
+                    let tab = a.const_val("MIX_TAB")?;
+                    let v = tab.index(StagedVal::u64(1))?;
+                    a.exit_val(lbl, v)
+                })?;
+                sw.arm(&[1], |a| a.exit_val(lbl, TypedVal::lit(55u32)))
+            })
+        })?;
+
+        // Fill + index + tuple place mutation.
+        let arr = b.let_val("arr", StagedVal::fill(StagedVal::u32(5), 4))?;
+        b.assign(arr.place().index(StagedVal::u64(2))?, sw_val)?;
+        let tup = b.let_val(
+            "tup",
+            StagedVal::tuple(vec![
+                acc.get().into_val(),
+                arr.get().index(StagedVal::u64(2))?,
+            ]),
+        )?;
+        b.assign(
+            tup.place().field(0)?,
+            acc.get().wrapping_add(TypedVal::lit(1u32)),
+        )?;
+        let out = tup.get().field(0)?.wrapping_add(tup.get().field(1)?)?;
+        b.ret(out)
+    })
+    .unwrap();
+
+    // ABI packing parity function.
+    mb.func("abi_check", Ty::Int(Int::U64), false, |fb| {
+        let outcome = fb.param_typed::<u32>("outcome", Pass::Value)?;
+        let count = fb.param_typed::<u32>("count", Pass::Value)?;
+        let a = fb.param_typed::<u32>("a", Pass::Value)?;
+        let b_in = fb.param_typed::<u32>("b", Pass::Value)?;
+        let mut b = fb.body();
+        let packed = abi::pack_build(outcome.get(), count.get());
+        let sat = abi::saturating_add_u32(a.get(), b_in.get());
+        let fork = abi::is_fork_overflow(packed.clone()).cast::<u64>();
+        let res = (packed.cast::<u64>() << TypedVal::lit(32u32))
+            | sat.cast::<u64>() ^ (fork << TypedVal::lit(63u32));
+        b.ret(res)
+    })
+    .unwrap();
+
+    // Dummy entry points so `c::emit` accepts the module too.
+    let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    mb.func("successors", Ty::Int(Int::U32), true, |fb| {
+        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        fb.body().ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        fb.body().ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb.func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+        let s = fb.param("s", state_ty, Pass::Ref)?;
+        let mut b = fb.body();
+        let w0 = s.get().index(StagedVal::u64(0))?;
+        b.ret(w0)
+    })
+    .unwrap();
+
+    let m = mb.finish().unwrap();
+    let m_opt = optimize(&m);
+    let it_raw = Interp::new(&m).unwrap();
+    let it_opt = Interp::new(&m_opt).unwrap();
+
+    let arith_inputs = [
+        (0i64, 0i64),
+        (i64::MIN, -1),
+        (i64::MIN, 2),
+        (i64::MAX, -7),
+        (-123456789, 17),
+        (42, -99),
+    ];
+    let control_inputs = [0u32, 1, 2, 3, 4, u32::MAX - 5];
+    let abi_inputs = [
+        (warpspec_abi::DISABLED, 0u32, 10u32, 20u32),
+        (
+            warpspec_abi::DISABLED,
+            warpspec_abi::MULT_MAX + 5,
+            u32::MAX - 1,
+            5,
+        ),
+        (warpspec_abi::BUILT, 1, 100, 200),
+        (warpspec_abi::BUILT, warpspec_abi::MULT_MAX, u32::MAX, 1),
+        (
+            warpspec_abi::BUILT,
+            warpspec_abi::MULT_MAX + 1,
+            u32::MAX - 10,
+            10,
+        ),
+        (warpspec_abi::CONSTRAINED, 0, 0, 0),
+        (warpspec_abi::OVERFLOW, 7, 5, u32::MAX),
+    ];
+
+    // Verify ABI helper outputs directly against `warpspec_abi` functions!
+    let mut want_lines = Vec::new();
+    for &(a, b) in &arith_inputs {
+        let v1 = it_raw
+            .call(
+                "arith_all",
+                &mut [
+                    Value::Int(Int::I64, a.into()),
+                    Value::Int(Int::I64, b.into()),
+                ],
+                None,
+            )
+            .unwrap()
+            .bits()
+            .unwrap() as u64;
+        let v2 = it_opt
+            .call(
+                "arith_all",
+                &mut [
+                    Value::Int(Int::I64, a.into()),
+                    Value::Int(Int::I64, b.into()),
+                ],
+                None,
+            )
+            .unwrap()
+            .bits()
+            .unwrap() as u64;
+        assert_eq!(v1, v2, "arith_all opt mismatch for ({a}, {b})");
+        want_lines.push(format!("arith {v1:016x}"));
+    }
+    for &seed in &control_inputs {
+        let v1 = it_raw
+            .call(
+                "control_all",
+                &mut [Value::Int(Int::U32, seed.into())],
+                None,
+            )
+            .unwrap()
+            .bits()
+            .unwrap() as u32;
+        let v2 = it_opt
+            .call(
+                "control_all",
+                &mut [Value::Int(Int::U32, seed.into())],
+                None,
+            )
+            .unwrap()
+            .bits()
+            .unwrap() as u32;
+        assert_eq!(v1, v2, "control_all opt mismatch for {seed}");
+        want_lines.push(format!("ctrl {v1:08x}"));
+    }
+    for &(out, cnt, a, b) in &abi_inputs {
+        let v1 = it_raw
+            .call(
+                "abi_check",
+                &mut [
+                    Value::Int(Int::U32, out.into()),
+                    Value::Int(Int::U32, cnt.into()),
+                    Value::Int(Int::U32, a.into()),
+                    Value::Int(Int::U32, b.into()),
+                ],
+                None,
+            )
+            .unwrap()
+            .bits()
+            .unwrap() as u64;
+        let bo = warpspec_abi::build_outcome(out);
+        let expected_packed = warpspec_abi::pack_build(bo, cnt);
+        let expected_sat = warpspec_abi::saturating_copies_add(a, b);
+        let expected_fork = u64::from(warpspec_abi::build_is_fork_overflow(expected_packed));
+        let expected =
+            ((u64::from(expected_packed)) << 32) | u64::from(expected_sat) ^ (expected_fork << 63);
+        assert_eq!(
+            v1, expected,
+            "abi_check vs warpspec_abi for ({out}, {cnt}, {a}, {b})"
+        );
+        want_lines.push(format!("abi {v1:016x}"));
+    }
+
+    // Verify `lir::rust_emit` matches every single line under `-D warnings -C overflow-checks=on`.
+    let dir = scratch("ops-abi");
+    let emitted = emit_rust_with(
+        &m,
+        &RustOptions {
+            crate_attrs: false,
+            ..RustOptions::default()
+        },
+    )
+    .expect("emit_rust");
+    let harness = format!(
+        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod m {{
+{code}
+}}
+fn main() {{
+    for &(a, b) in &{arith:?} {{
+        println!("arith {{:016x}}", m::arith_all(a, b));
+    }}
+    for &s in &{ctrl:?} {{
+        println!("ctrl {{:08x}}", m::control_all(s));
+    }}
+    for &(o, c, a, b) in &{abi:?} {{
+        println!("abi {{:016x}}", m::abi_check(o, c, a, b));
+    }}
+}}
+"#,
+        code = emitted.code,
+        arith = arith_inputs,
+        ctrl = control_inputs,
+        abi = abi_inputs,
+    );
+    let rs_path = dir.join("ops.rs");
+    let exe_path = dir.join("ops");
+    std::fs::write(&rs_path, harness).unwrap();
+    let rs_stdout = compile_and_run_rust(&rs_path, &exe_path);
+    let rs_lines: Vec<String> = rs_stdout.lines().map(|l| l.trim().to_string()).collect();
+    assert_eq!(rs_lines, want_lines, "rust_emit disagreed with interp");
+
+    // Verify `lir::c` (CUDA C++ host build) also emits and matches every single line!
+    #[cfg(unix)]
+    {
+        let c_code = emit(&m, Dialect::Cuda).expect("emit CUDA C++");
+        let host_dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
+        let mut cpp = format!(
+            "#include <cstdio>\n#include <cstdint>\n#define WS_W 1\n#include \"{}\"\n{c_code}\nint main() {{\n",
+            host_dir.join("cuda_prelude.h").display()
+        );
+        for &(a, b) in &arith_inputs {
+            let a_lit = if a == i64::MIN {
+                "(-9223372036854775807ll - 1ll)".to_string()
+            } else {
+                format!("{a}ll")
+            };
+            let b_lit = if b == i64::MIN {
+                "(-9223372036854775807ll - 1ll)".to_string()
+            } else {
+                format!("{b}ll")
+            };
+            cpp.push_str(&format!(
+                "    printf(\"arith %016llx\\n\", (unsigned long long)m_arith_all({a_lit}, {b_lit}));\n"
+            ));
+        }
+        for &s in &control_inputs {
+            cpp.push_str(&format!(
+                "    printf(\"ctrl %08x\\n\", (unsigned)m_control_all({s}u));\n"
+            ));
+        }
+        for &(o, c, a, b) in &abi_inputs {
+            cpp.push_str(&format!(
+                "    printf(\"abi %016llx\\n\", (unsigned long long)m_abi_check({o}u, {c}u, {a}u, {b}u));\n"
+            ));
+        }
+        cpp.push_str("    return 0;\n}\n");
+        let cpp_path = dir.join("ops.cpp");
+        let cpp_exe = dir.join("ops-cpp");
+        std::fs::write(&cpp_path, cpp).unwrap();
+        let cxx = std::env::var("CXX").unwrap_or_else(|_| "c++".into());
+        let out = Command::new(&cxx)
+            .args(["-std=c++17", "-O1", "-w", "-fsigned-char", "-o"])
+            .arg(&cpp_exe)
+            .arg(&cpp_path)
+            .output()
+            .expect("run c++");
+        assert!(
+            out.status.success(),
+            "c++ failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let run = Command::new(&cpp_exe).output().expect("run ops-cpp");
+        assert!(run.status.success());
+        let cpp_lines: Vec<String> = String::from_utf8(run.stdout)
+            .unwrap()
+            .lines()
+            .map(|l| l.trim().to_string())
+            .collect();
+        assert_eq!(cpp_lines, want_lines, "CUDA C++ disagreed with interp");
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn builder_rejects_all_malformed_constructs() {
+    let mut mb = ModuleBuilder::new();
+
+    // Invalid identifiers (empty, digit prefix, Rust 2024 keyword `gen`, `match`).
+    for bad in ["", "123abc", "gen", "match", "a-b"] {
+        assert!(matches!(
+            mb.add_bool_const(bad, true),
+            Err(BuildError::InvalidIdent(_))
+        ));
+    }
+
+    // Duplicate constant & invalid constant value.
+    mb.add_u32_const("C1", 5).unwrap();
+    assert!(matches!(
+        mb.add_u32_const("C1", 6),
+        Err(BuildError::DuplicateConst(_))
+    ));
+    assert!(matches!(
+        mb.add_const("BAD_VAL", Ty::Bool, ConstVal::Int(1)),
+        Err(BuildError::InvalidConstVal { .. })
+    ));
+    assert!(matches!(
+        mb.add_int_const("OOB", Int::U8, 256),
+        Err(BuildError::IntOutOfRange { .. })
+    ));
+    assert!(matches!(
+        mb.get_const("NOPE"),
+        Err(BuildError::UnknownConst(_))
+    ));
+
+    // Undefined forward declaration caught on `finish()`.
+    let mut mb_undef = ModuleBuilder::new();
+    mb_undef
+        .declare_func("missing", vec![], Ty::Unit, false)
+        .unwrap();
+    assert!(matches!(
+        mb_undef.finish(),
+        Err(BuildError::UndefinedFunc(_))
+    ));
+
+    // Signature mismatch between declaration and definition.
+    mb.declare_func("f_sig", vec![(Pass::Value, Ty::Bool)], Ty::Unit, false)
+        .unwrap();
+    assert!(matches!(
+        mb.func("f_sig", Ty::Int(Int::U32), false, |fb| {
+            fb.body().ret(TypedVal::lit(0u32))
+        }),
+        Err(BuildError::SignatureMismatch { .. })
+    ));
+
+    // Duplicate function.
+    mb.func("f_dup", Ty::Unit, false, |fb| fb.body().ret_unit())
+        .unwrap();
+    assert!(matches!(
+        mb.func("f_dup", Ty::Unit, false, |fb| fb.body().ret_unit()),
+        Err(BuildError::DuplicateFunc(_))
+    ));
+
+    // Type mismatches, arity mismatches, field OOB, shared ref write, missing sink,
+    // invalid pass, invalid switch, invalid labels.
+    mb.declare_func(
+        "takes_mut",
+        vec![(Pass::RefMut, Ty::Int(Int::U32))],
+        Ty::Unit,
+        false,
+    )
+    .unwrap();
+    mb.func("checks", Ty::Unit, false, |fb| {
+        let shared = fb.param("shared", Ty::Int(Int::U32), Pass::Ref)?;
+        let mut b = fb.body();
+
+        assert!(matches!(
+            b.assign_local(&shared, StagedVal::u32(1)),
+            Err(BuildError::WriteThroughSharedRef { .. })
+        ));
+        assert!(matches!(
+            b.let_ref("mref", shared.place(), true),
+            Err(BuildError::WriteThroughSharedRef { .. })
+        ));
+        assert!(matches!(
+            b.call("takes_mut", vec![StagedArg::local_ref(&shared)]),
+            Err(BuildError::WriteThroughSharedRef { .. })
+        ));
+        assert!(matches!(
+            b.call("takes_mut", vec![StagedArg::value(StagedVal::u32(1))]),
+            Err(BuildError::InvalidPass { .. })
+        ));
+        assert!(matches!(
+            b.call("takes_mut", vec![]),
+            Err(BuildError::ArityMismatch { .. })
+        ));
+        assert!(matches!(
+            b.call("no_such_fn", vec![]),
+            Err(BuildError::UnknownFunc(_))
+        ));
+        assert!(matches!(
+            b.sink_generated(),
+            Err(BuildError::MissingSink { .. })
+        ));
+        assert!(matches!(
+            StagedVal::tuple(vec![StagedVal::u32(1)]).field(2),
+            Err(BuildError::FieldOutOfBounds { index: 2, len: 1 })
+        ));
+        assert!(matches!(
+            StagedVal::u32(1).wrapping_add(StagedVal::u64(1)),
+            Err(BuildError::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            StagedVal::intrinsic(Intrinsic::Abs, vec![StagedVal::u32(1)]),
+            Err(BuildError::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            StagedVal::try_int(Int::I8, 200),
+            Err(BuildError::IntOutOfRange { .. })
+        ));
+        assert!(matches!(
+            b.switch(StagedVal::u32(1), |sw| { sw.arm(&[1, 1], |_| Ok(())) }),
+            Err(BuildError::InvalidSwitch(_))
+        ));
+        assert!(matches!(
+            b.switch(StagedVal::u32(1), |sw| {
+                sw.default(|_| Ok(()))?;
+                sw.default(|_| Ok(()))
+            }),
+            Err(BuildError::InvalidSwitch(_))
+        ));
+        assert!(matches!(
+            b.switch(StagedVal::u32(1), |sw| sw.arm(&[], |_| Ok(()))),
+            Err(BuildError::InvalidSwitch(_))
+        ));
+
+        // Exit type mismatch and non-innermost label exit are rejected.
+        assert!(matches!(
+            b.labeled(|lb, outer| { lb.labeled(|inner_b, _| inner_b.exit_unit(outer)) }),
+            Err(BuildError::InvalidLabel(_))
+        ));
+        assert!(matches!(
+            b.expr_block(Ty::Int(Int::U32), |eb, lbl| {
+                eb.exit_val(lbl, StagedVal::bool(true))
+            }),
+            Err(BuildError::TypeMismatch { .. })
+        ));
+        assert!(matches!(
+            b.break_loop(),
+            Err(BuildError::ControlFlowCrossing(_))
+        ));
+        assert!(matches!(
+            b.labeled(|lb, _| lb.ret_unit()),
+            Err(BuildError::ControlFlowCrossing(_))
+        ));
+        assert!(matches!(
+            b.infinite_loop(|lp| lp.labeled(|lb, _| lb.break_loop())),
+            Err(BuildError::ControlFlowCrossing(_))
+        ));
+
+        b.ret_unit()
+    })
+    .unwrap();
+
+    // Invalid liveness tables (atom_names count mismatch) rejected cleanly.
+    let mut bad_tables = BTreeMap::new();
+    bad_tables.insert("atom_names".into(), Table::List(vec![]));
+    bad_tables.insert("fair".into(), Table::List(vec![]));
+    bad_tables.insert("init".into(), Table::List(vec![]));
+    bad_tables.insert("action".into(), Table::List(vec![]));
+    bad_tables.insert("checks".into(), Table::List(vec![]));
+    bad_tables.insert("solutions".into(), Table::List(vec![]));
+    assert!(matches!(
+        mb.build_live(2, 0, bad_tables, |_| Ok(())),
+        Err(BuildError::InvalidLiveness(_))
+    ));
+}

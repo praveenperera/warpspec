@@ -1,0 +1,1922 @@
+//! Rust source emitter from [`crate::ir::Module`], mirroring [`crate::c`].
+//!
+//! Emits clean, warning-free Rust (`rustc --edition 2024 -D warnings`) whose integer
+//! operations always use explicit wrapping methods (`wrapping_add`, `wrapping_sub`,
+//! `wrapping_mul`, `wrapping_neg`, `wrapping_shl`, `wrapping_shr`, `wrapping_abs`), so the
+//! emitted code matches [`crate::interp`] and [`crate::c`] identically under both debug and
+//! release compiler flags.
+//!
+//! All emitted features (sink usage, liveness, runtime host calls, interned-arena calls,
+//! visitor calls, widest integer width) are recorded in typed sets ([`EmittedFeatures`]) as
+//! nodes are emitted rather than by scanning emitted text.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::fmt::Write as _;
+
+use crate::build::{const_val_matches_ty, is_rust_keyword, is_valid_ident};
+use crate::gpu::Blocker;
+use crate::ir::{
+    ArenaFn, Arg, Arm, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Label,
+    Live, Liveness, Local, Module, Pass, Place, SinkCall, Stmt, Ty, UnOp,
+};
+
+type R<T> = Result<T, String>;
+
+/// Name of the sink parameter in emitted functions that take a sink.
+const SINK_PARAM: &str = "ws_sink";
+
+/// Configuration controlling what surrounding module items [`emit_rust_with`] emits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RustOptions {
+    /// Emit crate-level `#![allow(...)]` attributes for generated code.
+    pub crate_attrs: bool,
+    /// Emit `State` alias and metadata constants (`W`, `INIT`, `INIT_GENERATED`,
+    /// `CHECK_DEADLOCK`, `INVARIANT_NAMES`, etc.) when not already present in `Module::consts`.
+    pub emit_meta_consts: bool,
+    /// Emit `pub trait Sink` when any emitted function takes a sink.
+    pub emit_sink_trait: bool,
+    /// Emit `pub mod live { ... }` when `Module::live` is [`Liveness::Lowered`].
+    pub emit_live_module: bool,
+    /// Emit raw-pointer `load` / `store` and `slot_of` runner helpers when `meta.words > 0`.
+    pub emit_abi_helpers: bool,
+    /// Module path prefix for runtime [`HostFn`] calls (default `"rt"`).
+    pub host_module: String,
+    /// Module path prefix for [`ArenaFn`] calls (default `"gm"`).
+    pub arena_module: String,
+    /// Optional module path prefix for trace-decoder visitor [`HostFn`] calls (`HostFn::is_visit`).
+    /// When `None`, visitor calls are rejected with an error.
+    pub visit_module: Option<String>,
+}
+
+impl Default for RustOptions {
+    fn default() -> Self {
+        Self {
+            crate_attrs: true,
+            emit_meta_consts: true,
+            emit_sink_trait: true,
+            emit_live_module: true,
+            emit_abi_helpers: false,
+            host_module: "rt".into(),
+            arena_module: "gm".into(),
+            visit_module: None,
+        }
+    }
+}
+
+/// Typed summary of every feature used by an emitted module (recorded during AST emission).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmittedFeatures {
+    pub uses_sink: bool,
+    pub uses_live: bool,
+    pub host_fns: BTreeSet<HostFn>,
+    pub arena_fns: BTreeSet<ArenaFn>,
+    pub visit_fns: BTreeSet<HostFn>,
+    pub widest_int: u32,
+}
+
+/// Result of [`emit_rust_with`]: emitted Rust text and its typed feature summary.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EmittedRust {
+    pub code: String,
+    pub features: EmittedFeatures,
+}
+
+/// Emits `m` as standalone Rust source with default [`RustOptions`].
+pub fn emit_rust(m: &Module) -> Result<String, Blocker> {
+    emit_rust_with(m, &RustOptions::default()).map(|emitted| emitted.code)
+}
+
+/// Emits `m` as Rust source under `opts`, returning both the source and typed [`EmittedFeatures`].
+pub fn emit_rust_with(m: &Module, opts: &RustOptions) -> Result<EmittedRust, Blocker> {
+    emit_module(m, opts).map_err(|why| Blocker::construct("Rust", why))
+}
+
+/// Formats a Rust string literal safely (escaping quotes, backslashes, and control characters).
+fn rust_str_lit(s: &str) -> String {
+    format!("{s:?}")
+}
+
+/// Maps a liveness IR function name (`live_state`, etc.) to its name inside `pub mod live`.
+fn live_fn_name(name: &str) -> &str {
+    match name {
+        "live_state" => "state",
+        "live_step" => "step",
+        "live_init" => "init",
+        "live_step_fault" => "step_fault",
+        "live_atom_fault" => "atom_fault",
+        "live_tableau" => "tableau",
+        other => other,
+    }
+}
+
+fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
+    if !is_valid_module_path(&opts.host_module) {
+        return Err(format!("invalid host_module path `{}`", opts.host_module));
+    }
+    if !is_valid_module_path(&opts.arena_module) {
+        return Err(format!("invalid arena_module path `{}`", opts.arena_module));
+    }
+    if let Some(vm) = &opts.visit_module
+        && !is_valid_module_path(vm)
+    {
+        return Err(format!("invalid visit_module path `{vm}`"));
+    }
+
+    let mut features = EmittedFeatures {
+        widest_int: m.widest_int(),
+        ..EmittedFeatures::default()
+    };
+
+    // Index function signatures (params' Pass modes) so call sites know & / &mut / value.
+    let mut fn_passes: HashMap<&str, Vec<Pass>> = HashMap::new();
+    let mut reserved_globals: HashSet<String> = HashSet::new();
+    for meta_name in [
+        "W",
+        "State",
+        "Sink",
+        "INIT",
+        "INIT_GENERATED",
+        "CHECK_DEADLOCK",
+        "INVARIANT_NAMES",
+        "INV_EVAL_ERROR",
+        "INV_OVERFLOW",
+        "VIEW",
+        "INIT_ERROR",
+        "INV_ONE_CODE",
+        "INIT_EVAL_ERROR",
+        "INIT_CONSTRAINT_ERROR",
+        "INIT_PRUNED",
+        "INIT_AT",
+        "PRUNED_PROPERTY",
+        "PRUNED_TRUNCATED",
+        "RT_ONE_WORKER",
+        "RT_PRINTS",
+    ] {
+        reserved_globals.insert(meta_name.to_string());
+    }
+    for f in m.all_funcs() {
+        if !is_valid_ident(&f.name) {
+            return Err(format!("invalid function identifier `{}`", f.name));
+        }
+        fn_passes.insert(f.name.as_str(), f.params.iter().map(|p| p.pass).collect());
+        reserved_globals.insert(f.name.clone());
+    }
+    if let Liveness::Lowered(live) = &m.live {
+        for f in &live.funcs {
+            reserved_globals.insert(live_fn_name(&f.name).to_string());
+        }
+    }
+
+    // Emit constants first, validating names and values.
+    let mut const_names: HashSet<&str> = HashSet::new();
+    let mut consts_out = String::new();
+    for c in &m.consts {
+        if !is_valid_ident(&c.name) {
+            return Err(format!("invalid constant identifier `{}`", c.name));
+        }
+        if !const_names.insert(c.name.as_str()) {
+            return Err(format!("duplicate constant `{}`", c.name));
+        }
+        reserved_globals.insert(c.name.clone());
+        if !const_val_matches_ty(&c.value, &c.ty) {
+            return Err(format!(
+                "constant {}: value does not match type {:?}",
+                c.name, c.ty
+            ));
+        }
+        let ty = fmt_ty(&c.ty);
+        let val = fmt_const_val(&c.value, &c.ty)?;
+        writeln!(consts_out, "pub const {}: {ty} = {val};", c.name).unwrap();
+    }
+
+    // Emit top-level functions.
+    let mut fns_out = String::new();
+    let mut sink_state_words: Option<u64> = None;
+    for f in &m.funcs {
+        if f.sink {
+            features.uses_sink = true;
+        }
+        if sink_state_words.is_none() {
+            sink_state_words = find_sink_emit_words(&f.body);
+        }
+        let mut fe = FnEmitter::new(
+            f,
+            &f.name,
+            Scope::TopLevel,
+            &fn_passes,
+            &const_names,
+            &reserved_globals,
+            opts,
+            &mut features,
+        )?;
+        fe.emit(&mut fns_out)
+            .map_err(|e| format!("{}: {e}", f.name))?;
+        fns_out.push('\n');
+    }
+
+    // Emit liveness module if present and enabled.
+    let mut live_out = String::new();
+    if opts.emit_live_module
+        && let Liveness::Lowered(live) = &m.live
+    {
+        features.uses_live = true;
+        emit_live_module(
+            live,
+            &fn_passes,
+            &const_names,
+            &reserved_globals,
+            opts,
+            &mut features,
+            &mut live_out,
+        )?;
+    }
+
+    // Assemble final output.
+    let mut out = String::from("// emitted from warpspec-lir\n");
+    if opts.crate_attrs {
+        out.push_str(
+            "#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]\n",
+        );
+    }
+    out.push('\n');
+
+    let state_words = if m.meta.words > 0 {
+        Some(m.meta.words)
+    } else {
+        sink_state_words
+    };
+
+    if let Some(w) = state_words
+        && (opts.emit_meta_consts || (opts.emit_sink_trait && features.uses_sink))
+    {
+        writeln!(out, "pub type State = [u64; {w}];").unwrap();
+    }
+
+    if opts.emit_sink_trait && features.uses_sink {
+        if state_words.is_none() {
+            return Err("a function takes a sink, but no State width is defined".into());
+        }
+        out.push_str(
+            "\npub trait Sink {\n    fn generated(&mut self);\n    fn emit(&mut self, s: &State);\n    fn overflow(&mut self);\n    fn pruned(&mut self, code: u32);\n}\n\n",
+        );
+    }
+
+    if opts.emit_meta_consts && m.meta.words > 0 {
+        emit_meta_consts(m, &const_names, &mut out)?;
+        out.push('\n');
+    }
+
+    if opts.emit_abi_helpers && m.meta.words > 0 {
+        emit_abi_helpers(m.meta.words, &mut out);
+        out.push('\n');
+    }
+
+    if !consts_out.is_empty() {
+        out.push_str(&consts_out);
+        out.push('\n');
+    }
+
+    out.push_str(&fns_out);
+
+    if !live_out.is_empty() {
+        out.push_str(&live_out);
+    }
+
+    Ok(EmittedRust {
+        code: out,
+        features,
+    })
+}
+
+fn is_valid_module_path(path: &str) -> bool {
+    !path.is_empty()
+        && path
+            .split("::")
+            .all(|seg| matches!(seg, "crate" | "super" | "self") || is_valid_ident(seg))
+}
+
+fn find_sink_emit_words(b: &Block) -> Option<u64> {
+    for s in &b.stmts {
+        if let Some(w) = find_sink_emit_words_stmt(s) {
+            return Some(w);
+        }
+    }
+    None
+}
+
+fn find_sink_emit_words_stmt(s: &Stmt) -> Option<u64> {
+    match s {
+        Stmt::Let { init: e, .. }
+        | Stmt::Assign { value: e, .. }
+        | Stmt::Expr(e)
+        | Stmt::Return(Some(e))
+        | Stmt::Exit { value: Some(e), .. } => find_sink_emit_words_expr(e),
+        Stmt::If { cond, then, els } => find_sink_emit_words_expr(cond)
+            .or_else(|| find_sink_emit_words(then))
+            .or_else(|| els.as_ref().and_then(find_sink_emit_words)),
+        Stmt::While { cond, body } => {
+            find_sink_emit_words_expr(cond).or_else(|| find_sink_emit_words(body))
+        }
+        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+            find_sink_emit_words(body)
+        }
+        Stmt::Switch { scrutinee, arms } => find_sink_emit_words_expr(scrutinee)
+            .or_else(|| arms.iter().find_map(|a| find_sink_emit_words(&a.body))),
+        Stmt::LetRef { .. }
+        | Stmt::Break
+        | Stmt::Continue
+        | Stmt::Return(None)
+        | Stmt::Exit { value: None, .. } => None,
+    }
+}
+
+fn find_sink_emit_words_expr(e: &Expr) -> Option<u64> {
+    match &e.kind {
+        ExprKind::Sink(SinkCall::Emit(x)) => x.ty.array().map(|(_, n)| n),
+        ExprKind::Block { body, .. } => find_sink_emit_words(body),
+        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
+            find_sink_emit_words_expr(x)
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            find_sink_emit_words_expr(a).or_else(|| find_sink_emit_words_expr(b))
+        }
+        ExprKind::Select(c, a, b) => find_sink_emit_words_expr(c)
+            .or_else(|| find_sink_emit_words_expr(a))
+            .or_else(|| find_sink_emit_words_expr(b)),
+        ExprKind::Intrinsic(_, xs)
+        | ExprKind::Array(xs)
+        | ExprKind::Tuple(xs)
+        | ExprKind::Host(_, xs)
+        | ExprKind::Arena(_, xs) => xs.iter().find_map(find_sink_emit_words_expr),
+        ExprKind::Call { args, .. } => args.iter().find_map(|a| match a {
+            Arg::Value(x) => find_sink_emit_words_expr(x),
+            Arg::Place(_) => None,
+        }),
+        _ => None,
+    }
+}
+
+fn emit_meta_consts(m: &Module, existing: &HashSet<&str>, out: &mut String) -> R<()> {
+    let meta = &m.meta;
+    let w = usize::try_from(meta.words).map_err(|_| "meta.words does not fit usize")?;
+    if !existing.contains("W") {
+        writeln!(out, "pub const W: u64 = {}u64;", meta.words).unwrap();
+    }
+    if !existing.contains("INIT") {
+        if w == 0 || !meta.init.len().is_multiple_of(w) {
+            return Err(format!(
+                "meta.init length {} is not a multiple of meta.words {}",
+                meta.init.len(),
+                meta.words
+            ));
+        }
+        let n_states = meta.init.len() / w;
+        writeln!(out, "pub const INIT: [State; {n_states}] = [").unwrap();
+        for chunk in meta.init.chunks(w) {
+            let words: Vec<String> = chunk.iter().map(|x| format!("{x:#x}u64")).collect();
+            writeln!(out, "    [{}],", words.join(", ")).unwrap();
+        }
+        writeln!(out, "];").unwrap();
+    }
+    if !existing.contains("INIT_GENERATED") {
+        writeln!(
+            out,
+            "pub const INIT_GENERATED: u64 = {}u64;",
+            meta.init_generated
+        )
+        .unwrap();
+    }
+    if !existing.contains("CHECK_DEADLOCK") {
+        writeln!(
+            out,
+            "pub const CHECK_DEADLOCK: bool = {};",
+            meta.check_deadlock
+        )
+        .unwrap();
+    }
+    if !existing.contains("INVARIANT_NAMES") {
+        let names: Vec<String> = meta
+            .invariant_names
+            .iter()
+            .map(|n| rust_str_lit(n))
+            .collect();
+        writeln!(
+            out,
+            "pub const INVARIANT_NAMES: &[&str] = &[{}];",
+            names.join(", ")
+        )
+        .unwrap();
+    }
+    if !existing.contains("INV_EVAL_ERROR") {
+        writeln!(
+            out,
+            "pub const INV_EVAL_ERROR: u32 = {}u32;",
+            meta.inv_eval_error
+        )
+        .unwrap();
+    }
+    if !existing.contains("INV_OVERFLOW") {
+        writeln!(
+            out,
+            "pub const INV_OVERFLOW: u32 = {}u32;",
+            meta.inv_overflow
+        )
+        .unwrap();
+    }
+    if meta.view && !existing.contains("VIEW") {
+        writeln!(out, "pub const VIEW: bool = true;").unwrap();
+    }
+    if meta.view_init_error && !existing.contains("INIT_ERROR") {
+        writeln!(out, "pub const INIT_ERROR: bool = true;").unwrap();
+    }
+    if meta.inv_one_code && !existing.contains("INV_ONE_CODE") {
+        writeln!(out, "pub const INV_ONE_CODE: bool = true;").unwrap();
+    }
+    if !meta.init_error.is_empty() && !existing.contains("INIT_EVAL_ERROR") {
+        writeln!(
+            out,
+            "pub const INIT_EVAL_ERROR: &str = {};",
+            rust_str_lit(&meta.init_error)
+        )
+        .unwrap();
+    }
+    if !meta.init_constraint_error.is_empty() && !existing.contains("INIT_CONSTRAINT_ERROR") {
+        writeln!(
+            out,
+            "pub const INIT_CONSTRAINT_ERROR: &str = {};",
+            rust_str_lit(&meta.init_constraint_error)
+        )
+        .unwrap();
+    }
+    if !meta.init_pruned.is_empty() && !existing.contains("INIT_PRUNED") {
+        let codes: Vec<String> = meta.init_pruned.iter().map(|c| format!("{c}u32")).collect();
+        writeln!(
+            out,
+            "pub const INIT_PRUNED: &[u32] = &[{}];",
+            codes.join(", ")
+        )
+        .unwrap();
+    }
+    if !meta.init_at.is_empty() && !existing.contains("INIT_AT") {
+        let ats: Vec<String> = meta.init_at.iter().map(|c| format!("{c}u32")).collect();
+        writeln!(out, "pub const INIT_AT: &[u32] = &[{}];", ats.join(", ")).unwrap();
+    }
+    if meta.pruned_property != 0 && !existing.contains("PRUNED_PROPERTY") {
+        writeln!(
+            out,
+            "pub const PRUNED_PROPERTY: u32 = {}u32;",
+            meta.pruned_property
+        )
+        .unwrap();
+    }
+    if meta.pruned_truncated != 0 && !existing.contains("PRUNED_TRUNCATED") {
+        writeln!(
+            out,
+            "pub const PRUNED_TRUNCATED: u32 = {}u32;",
+            meta.pruned_truncated
+        )
+        .unwrap();
+    }
+    if meta.one_worker && !existing.contains("RT_ONE_WORKER") {
+        writeln!(out, "pub const RT_ONE_WORKER: bool = true;").unwrap();
+    }
+    if meta.prints && !existing.contains("RT_PRINTS") {
+        writeln!(out, "pub const RT_PRINTS: bool = true;").unwrap();
+    }
+    Ok(())
+}
+
+fn emit_abi_helpers(words: u64, out: &mut String) {
+    let loads: Vec<String> = (0..words).map(|i| format!("*p.add({i})")).collect();
+    writeln!(
+        out,
+        "/// # Safety\n/// `p` must point to {words} readable `u64` words.\n#[inline(always)]\npub unsafe fn load(p: *const u64) -> State {{\n    unsafe {{ [{}] }}\n}}\n",
+        loads.join(", ")
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "/// # Safety\n/// `p` must point to {words} writable `u64` words.\n#[inline(always)]\npub unsafe fn store(p: *mut u64, s: &State) {{\n    unsafe {{"
+    )
+    .unwrap();
+    for i in 0..words {
+        writeln!(out, "        *p.add({i}) = s[{i}];").unwrap();
+    }
+    writeln!(out, "    }}\n}}\n").unwrap();
+    writeln!(
+        out,
+        "#[inline(always)]\npub fn slot_of(fp: u64, cap: u64) -> u64 {{\n    ((fp >> 32) * cap) >> 32\n}}"
+    )
+    .unwrap();
+}
+
+fn emit_live_module(
+    live: &Live,
+    fn_passes: &HashMap<&str, Vec<Pass>>,
+    const_names: &HashSet<&str>,
+    reserved_globals: &HashSet<String>,
+    opts: &RustOptions,
+    features: &mut EmittedFeatures,
+    out: &mut String,
+) -> R<()> {
+    let lm = live.meta()?;
+    let live_names: HashSet<&str> = live.funcs.iter().map(|f| f.name.as_str()).collect();
+
+    writeln!(out, "pub mod live {{").unwrap();
+    writeln!(out, "    #[allow(unused_imports)]").unwrap();
+    writeln!(out, "    use super::*;").unwrap();
+    writeln!(out, "    pub const ON: bool = true;").unwrap();
+    writeln!(
+        out,
+        "    pub const STATE_ATOMS: usize = {};",
+        lm.state_atoms
+    )
+    .unwrap();
+    writeln!(out, "    pub const STEP_ATOMS: usize = {};", lm.step_atoms).unwrap();
+
+    let atom_names: Vec<String> = lm.atom_names.iter().map(|s| rust_str_lit(s)).collect();
+    writeln!(
+        out,
+        "    pub const ATOM_NAMES: &[&str] = &[{}];",
+        atom_names.join(", ")
+    )
+    .unwrap();
+
+    let fair: Vec<String> = lm
+        .fair
+        .iter()
+        .map(|f| format!("({}, {}u32, {}u32)", f.strong, f.enabled, f.step))
+        .collect();
+    writeln!(
+        out,
+        "    pub const FAIR: &[(bool, u32, u32)] = &[{}];",
+        fair.join(", ")
+    )
+    .unwrap();
+
+    let init: Vec<String> = lm
+        .init
+        .iter()
+        .map(|(p, a)| format!("({}, {a}u32)", rust_str_lit(p)))
+        .collect();
+    writeln!(
+        out,
+        "    pub const INIT: &[(&str, u32)] = &[{}];",
+        init.join(", ")
+    )
+    .unwrap();
+
+    let action: Vec<String> = lm
+        .action
+        .iter()
+        .map(|(p, a)| format!("({}, {a}u32)", rust_str_lit(p)))
+        .collect();
+    writeln!(
+        out,
+        "    pub const ACTION: &[(&str, u32)] = &[{}];",
+        action.join(", ")
+    )
+    .unwrap();
+
+    let fmt_u32_slice = |xs: &[u32]| -> String {
+        let items: Vec<String> = xs.iter().map(|x| format!("{x}u32")).collect();
+        format!("&[{}]", items.join(", "))
+    };
+
+    writeln!(
+        out,
+        "    pub const CHECKS: &[(&str, &[(bool, &[u32], &[u32])], &[&[u32]])] = &["
+    )
+    .unwrap();
+    for ch in &lm.checks {
+        let nodes: Vec<String> = ch
+            .nodes
+            .iter()
+            .map(|nd| {
+                format!(
+                    "({}, {}, {})",
+                    nd.init,
+                    fmt_u32_slice(&nd.lits),
+                    fmt_u32_slice(&nd.succ)
+                )
+            })
+            .collect();
+        let accepts: Vec<String> = ch.accept.iter().map(|a| fmt_u32_slice(a)).collect();
+        writeln!(
+            out,
+            "        ({}, &[{}], &[{}]),",
+            rust_str_lit(&ch.property),
+            nodes.join(", "),
+            accepts.join(", ")
+        )
+        .unwrap();
+    }
+    writeln!(out, "    ];").unwrap();
+
+    writeln!(
+        out,
+        "    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &["
+    )
+    .unwrap();
+    for sol in &lm.solutions {
+        let nodes: Vec<String> = sol.nodes.iter().map(|nd| fmt_u32_slice(nd)).collect();
+        writeln!(
+            out,
+            "        ({}, {}, {}, &[{}]),",
+            fmt_u32_slice(&sol.action),
+            fmt_u32_slice(&sol.state),
+            sol.init_nodes,
+            nodes.join(", ")
+        )
+        .unwrap();
+    }
+    writeln!(out, "    ];").unwrap();
+
+    if !lm.tableau_atoms.is_empty() || live.tables.contains_key("tableau_atoms") {
+        writeln!(
+            out,
+            "    pub const TABLEAU_ATOMS: &[u32] = {};",
+            fmt_u32_slice(&lm.tableau_atoms)
+        )
+        .unwrap();
+    }
+    out.push('\n');
+
+    for f in &live.funcs {
+        let emitted_name = live_fn_name(&f.name);
+        let mut fe = FnEmitter::new(
+            f,
+            emitted_name,
+            Scope::LiveSubmod(&live_names),
+            fn_passes,
+            const_names,
+            reserved_globals,
+            opts,
+            features,
+        )?;
+        let mut buf = String::new();
+        fe.emit(&mut buf).map_err(|e| format!("{}: {e}", f.name))?;
+        for line in buf.lines() {
+            if line.is_empty() {
+                out.push('\n');
+            } else {
+                writeln!(out, "    {line}").unwrap();
+            }
+        }
+        out.push('\n');
+    }
+
+    writeln!(out, "}}").unwrap();
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// Type, constant, and literal formatters
+// ---------------------------------------------------------------------------
+
+fn fmt_ty(t: &Ty) -> String {
+    match t {
+        Ty::Bool => "bool".into(),
+        Ty::Int(i) => i.rust_name().into(),
+        Ty::Array(elem, n) => format!("[{}; {n}]", fmt_ty(elem)),
+        Ty::Tuple(ts) => match ts.as_slice() {
+            [] => "()".into(),
+            [only] => format!("({},)", fmt_ty(only)),
+            many => {
+                let parts: Vec<String> = many.iter().map(fmt_ty).collect();
+                format!("({})", parts.join(", "))
+            }
+        },
+        Ty::Unit => "()".into(),
+    }
+}
+
+/// Formats an integer constant for use inside a `match` arm pattern (never parenthesized).
+fn fmt_int_pat(i: Int, v: i128) -> R<String> {
+    if i.wrap(v) != v {
+        return Err(format!("literal {v} is out of range for {i:?}"));
+    }
+    let suffix = i.rust_name();
+    Ok(if i == Int::U128 {
+        format!("{}u128", v as u128)
+    } else if i.signed() && v == i.min() {
+        format!("{suffix}::MIN")
+    } else {
+        format!("{v}{suffix}")
+    })
+}
+
+/// Formats an integer literal as an expression (`is_tight` indicates whether it needs no parens
+/// as a method receiver or operand; negative literals are not tight because `.` binds tighter
+/// than unary `-`).
+fn fmt_int_expr(i: Int, v: i128) -> R<(String, bool)> {
+    let pat = fmt_int_pat(i, v)?;
+    let tight = !pat.starts_with('-');
+    Ok((pat, tight))
+}
+
+fn fmt_const_val(v: &ConstVal, t: &Ty) -> R<String> {
+    Ok(match (v, t) {
+        (ConstVal::Int(x), Ty::Int(i)) => fmt_int_pat(*i, *x)?,
+        (ConstVal::Bool(b), Ty::Bool) => b.to_string(),
+        (ConstVal::Array(vs), Ty::Array(elem, _)) => {
+            let parts = vs
+                .iter()
+                .map(|x| fmt_const_val(x, elem))
+                .collect::<R<Vec<_>>>()?;
+            format!("[{}]", parts.join(", "))
+        }
+        (ConstVal::Tuple(vs), Ty::Tuple(ts)) => {
+            let parts = vs
+                .iter()
+                .zip(ts)
+                .map(|(x, ty)| fmt_const_val(x, ty))
+                .collect::<R<Vec<_>>>()?;
+            match parts.as_slice() {
+                [] => "()".into(),
+                [only] => format!("({only},)"),
+                many => format!("({})", many.join(", ")),
+            }
+        }
+        _ => return Err(format!("constant value {v:?} does not match {t:?}")),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Per-function analysis & emission
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BindingKind {
+    Owned,
+    Ref,
+    RefMut,
+}
+
+#[derive(Clone, Copy)]
+enum Scope<'a> {
+    TopLevel,
+    LiveSubmod(&'a HashSet<&'a str>),
+}
+
+impl Scope<'_> {
+    fn const_path(self, name: &str) -> String {
+        name.to_string()
+    }
+
+    fn func_path(self, name: &str) -> String {
+        match self {
+            Scope::TopLevel => name.to_string(),
+            Scope::LiveSubmod(live_names) => {
+                if live_names.contains(name) {
+                    live_fn_name(name).to_string()
+                } else {
+                    name.to_string()
+                }
+            }
+        }
+    }
+
+    fn sink_trait(self) -> &'static str {
+        "Sink"
+    }
+
+    fn external_mod(self, path: &str) -> String {
+        path.to_string()
+    }
+}
+
+struct FnEmitter<'a> {
+    f: &'a Func,
+    emitted_name: &'a str,
+    scope: Scope<'a>,
+    fn_passes: &'a HashMap<&'a str, Vec<Pass>>,
+    const_names: &'a HashSet<&'a str>,
+    opts: &'a RustOptions,
+    features: &'a mut EmittedFeatures,
+    /// Valid, unique Rust identifier per local slot.
+    names: Vec<String>,
+    /// Whether each local is owned, `&T`, or `&mut T`.
+    kinds: Vec<BindingKind>,
+    /// Whether each `Owned` local requires `mut`.
+    needs_mut: Vec<bool>,
+    out: String,
+    ind: usize,
+    temp_counter: u32,
+}
+
+impl<'a> FnEmitter<'a> {
+    #[allow(clippy::too_many_arguments)]
+    fn new(
+        f: &'a Func,
+        emitted_name: &'a str,
+        scope: Scope<'a>,
+        fn_passes: &'a HashMap<&'a str, Vec<Pass>>,
+        const_names: &'a HashSet<&'a str>,
+        reserved_globals: &HashSet<String>,
+        opts: &'a RustOptions,
+        features: &'a mut EmittedFeatures,
+    ) -> R<Self> {
+        let n = f.locals.len();
+        let mut names = Vec::with_capacity(n);
+        let mut used: HashSet<String> = HashSet::new();
+        used.insert(SINK_PARAM.to_string());
+        for g in reserved_globals {
+            used.insert(g.clone());
+        }
+        for decl in &f.locals {
+            let base = sanitize_ident(&decl.name);
+            let unique = if used.insert(base.clone()) {
+                base
+            } else {
+                let sep = if base.ends_with('_') { "" } else { "_" };
+                let mut k: u64 = 1;
+                loop {
+                    let cand = format!("{base}{sep}{k}");
+                    if used.insert(cand.clone()) {
+                        break cand;
+                    }
+                    k += 1;
+                }
+            };
+            names.push(unique);
+        }
+
+        let mut kinds = vec![BindingKind::Owned; n];
+        for p in &f.params {
+            let idx = p.local.0 as usize;
+            if idx >= n {
+                return Err(format!("parameter local {} out of range", p.local.0));
+            }
+            kinds[idx] = match p.pass {
+                Pass::Value => BindingKind::Owned,
+                Pass::Ref => BindingKind::Ref,
+                Pass::RefMut => BindingKind::RefMut,
+            };
+        }
+        collect_let_ref_kinds(&f.body, &mut kinds)?;
+
+        let mut needs_mut = vec![false; n];
+        collect_mutability(&f.body, fn_passes, &mut needs_mut);
+        for (idx, kind) in kinds.iter().enumerate() {
+            if *kind != BindingKind::Owned {
+                needs_mut[idx] = false;
+            }
+        }
+
+        Ok(Self {
+            f,
+            emitted_name,
+            scope,
+            fn_passes,
+            const_names,
+            opts,
+            features,
+            names,
+            kinds,
+            needs_mut,
+            out: String::new(),
+            ind: 1,
+            temp_counter: 0,
+        })
+    }
+
+    fn emit(&mut self, dst: &mut String) -> R<()> {
+        let mut params = Vec::new();
+        for p in &self.f.params {
+            let idx = p.local.0 as usize;
+            let name = &self.names[idx];
+            let ty = fmt_ty(&self.f.locals[idx].ty);
+            let decl = match p.pass {
+                Pass::Value => {
+                    let m = if self.needs_mut[idx] { "mut " } else { "" };
+                    format!("{m}{name}: {ty}")
+                }
+                Pass::Ref => format!("{name}: &{ty}"),
+                Pass::RefMut => format!("{name}: &mut {ty}"),
+            };
+            params.push(decl);
+        }
+        let generics = if self.f.sink {
+            params.push(format!("{SINK_PARAM}: &mut S"));
+            format!("<S: {}>", self.scope.sink_trait())
+        } else {
+            String::new()
+        };
+        let ret = if self.f.ret.is_unit() {
+            String::new()
+        } else {
+            format!(" -> {}", fmt_ty(&self.f.ret))
+        };
+        self.block(&self.f.body)?;
+        writeln!(
+            dst,
+            "pub fn {}{generics}({}){ret} {{\n{}}}",
+            self.emitted_name,
+            params.join(", "),
+            self.out
+        )
+        .unwrap();
+        Ok(())
+    }
+
+    fn local_name(&self, l: Local) -> R<&str> {
+        self.names
+            .get(l.0 as usize)
+            .map(String::as_str)
+            .ok_or_else(|| format!("unknown local {}", l.0))
+    }
+
+    fn local_kind(&self, l: Local) -> R<BindingKind> {
+        self.kinds
+            .get(l.0 as usize)
+            .copied()
+            .ok_or_else(|| format!("unknown local {}", l.0))
+    }
+
+    fn local_ty(&self, l: Local) -> R<&'a Ty> {
+        self.f
+            .locals
+            .get(l.0 as usize)
+            .map(|d| &d.ty)
+            .ok_or_else(|| format!("unknown local {}", l.0))
+    }
+
+    fn line(&mut self, s: &str) {
+        for _ in 0..self.ind {
+            self.out.push_str("    ");
+        }
+        self.out.push_str(s);
+        self.out.push('\n');
+    }
+
+    fn nested(&mut self, open: &str, b: &Block, close: &str) -> R<()> {
+        self.line(open);
+        self.ind += 1;
+        self.block(b)?;
+        self.ind -= 1;
+        self.line(close);
+        Ok(())
+    }
+
+    fn block(&mut self, b: &Block) -> R<()> {
+        for s in &b.stmts {
+            self.stmt(s)?;
+        }
+        Ok(())
+    }
+
+    fn stmt(&mut self, s: &Stmt) -> R<()> {
+        match s {
+            Stmt::Let { local, init } => {
+                let idx = local.0 as usize;
+                let name = self.local_name(*local)?.to_string();
+                let ty = fmt_ty(self.local_ty(*local)?);
+                let m = if self.needs_mut[idx] { "mut " } else { "" };
+                let val = self.expr(init)?;
+                self.line(&format!("let {m}{name}: {ty} = {val};"));
+            }
+            Stmt::LetRef {
+                local,
+                place,
+                mutable,
+            } => {
+                let name = self.local_name(*local)?.to_string();
+                let ty = fmt_ty(self.local_ty(*local)?);
+                let rhs = self.place_ref(place, *mutable)?;
+                let q = if *mutable { "&mut " } else { "&" };
+                self.line(&format!("let {name}: {q}{ty} = {rhs};"));
+            }
+            Stmt::Assign { place, value } => {
+                let lhs = self.place_lhs(place)?;
+                let rhs = self.expr(value)?;
+                self.line(&format!("{lhs} = {rhs};"));
+            }
+            Stmt::Expr(e) => {
+                let code = self.expr(e)?;
+                if e.ty.is_unit() {
+                    self.line(&format!("{code};"));
+                } else {
+                    // `let _ = ...;` avoids `unused_must_use` on wrapping/bit-counting methods
+                    // while still evaluating side effects and panics.
+                    self.line(&format!("let _ = {code};"));
+                }
+            }
+            Stmt::If { cond, then, els } => {
+                let c = self.expr(cond)?;
+                match els {
+                    None => self.nested(&format!("if {c} {{"), then, "}")?,
+                    Some(els) => {
+                        self.nested(&format!("if {c} {{"), then, "} else {")?;
+                        self.ind += 1;
+                        self.block(els)?;
+                        self.ind -= 1;
+                        self.line("}");
+                    }
+                }
+            }
+            Stmt::While { cond, body } => {
+                let c = self.expr(cond)?;
+                self.nested(&format!("while {c} {{"), body, "}")?;
+            }
+            Stmt::Loop { body } => self.nested("loop {", body, "}")?,
+            Stmt::Break => self.line("break;"),
+            Stmt::Continue => self.line("continue;"),
+            Stmt::Return(v) => match v {
+                Some(e) if !self.f.ret.is_unit() => {
+                    let val = self.expr(e)?;
+                    self.line(&format!("return {val};"));
+                }
+                Some(e) => {
+                    let val = self.expr(e)?;
+                    self.line(&format!("let _ = {val};"));
+                    self.line("return;");
+                }
+                None => self.line("return;"),
+            },
+            Stmt::Labeled { label, body } => {
+                let open = if label_used_in_block(*label, body) {
+                    format!("'l{}: {{", label.0)
+                } else {
+                    "{".into()
+                };
+                self.nested(&open, body, "}")?;
+            }
+            Stmt::Exit { label, value } => match value {
+                Some(e) => {
+                    let val = self.expr(e)?;
+                    self.line(&format!("break 'l{} {val};", label.0));
+                }
+                None => self.line(&format!("break 'l{};", label.0)),
+            },
+            Stmt::Block(b) => self.nested("{", b, "}")?,
+            Stmt::Switch { scrutinee, arms } => self.switch(scrutinee, arms)?,
+        }
+        Ok(())
+    }
+
+    fn switch(&mut self, scrutinee: &Expr, arms: &[Arm]) -> R<()> {
+        let it = scrutinee.ty.int().ok_or("switch on a non-integer")?;
+        if arms.iter().filter(|a| a.default).count() > 1 {
+            return Err("switch has more than one default arm".into());
+        }
+        let mut seen = HashSet::new();
+        for c in arms.iter().flat_map(|a| &a.cases) {
+            if !seen.insert(*c) {
+                return Err(format!("duplicate switch case {c}"));
+            }
+        }
+        let sc = self.expr(scrutinee)?;
+        self.line(&format!("match {sc} {{"));
+        self.ind += 1;
+        // Specific case arms always precede the default arm, matching `interp` and `c`.
+        for arm in arms.iter().filter(|a| !a.default) {
+            if arm.cases.is_empty() {
+                continue;
+            }
+            let pats = arm
+                .cases
+                .iter()
+                .map(|&v| fmt_int_pat(it, v))
+                .collect::<R<Vec<_>>>()?;
+            self.nested(&format!("{} => {{", pats.join(" | ")), &arm.body, "}")?;
+        }
+        if let Some(def) = arms.iter().find(|a| a.default) {
+            self.nested("_ => {", &def.body, "}")?;
+        } else {
+            self.line("_ => unreachable!(),");
+        }
+        self.ind -= 1;
+        self.line("}");
+        Ok(())
+    }
+
+    /// Formats `p` as a value/place target for LHS assignment (`*r = v;` or `r[i] = v;`).
+    fn place_lhs(&mut self, p: &Place) -> R<String> {
+        match p {
+            Place::Local(l) => {
+                let name = self.local_name(*l)?;
+                Ok(match self.local_kind(*l)? {
+                    BindingKind::Owned => name.to_string(),
+                    BindingKind::Ref | BindingKind::RefMut => format!("*{name}"),
+                })
+            }
+            Place::Index(base, idx) => {
+                let b = self.place_base(base)?;
+                let i = self.expr_atom(idx)?;
+                Ok(format!("{b}[{i} as usize]"))
+            }
+            Place::Field(base, j) => {
+                let b = self.place_field_base(base)?;
+                Ok(format!("{b}.{j}"))
+            }
+        }
+    }
+
+    /// Formats `p` as the base of an index projection (Rust auto-derefs `&`/`&mut` locals).
+    fn place_base(&mut self, p: &Place) -> R<String> {
+        match p {
+            Place::Local(l) => Ok(self.local_name(*l)?.to_string()),
+            Place::Index(base, idx) => {
+                let b = self.place_base(base)?;
+                let i = self.expr_atom(idx)?;
+                Ok(format!("{b}[{i} as usize]"))
+            }
+            Place::Field(base, j) => {
+                let b = self.place_field_base(base)?;
+                Ok(format!("{b}.{j}"))
+            }
+        }
+    }
+
+    /// Formats `p` as the base of a `.j` tuple field projection, parenthesizing a nested field
+    /// projection so Rust never lexes `.0.1` as a float literal.
+    fn place_field_base(&mut self, p: &Place) -> R<String> {
+        match p {
+            Place::Field(..) => Ok(format!("({})", self.place_base(p)?)),
+            _ => self.place_base(p),
+        }
+    }
+
+    /// Formats `&p` or `&mut p` cleanly, reborrowing `&mut *r` / `&*r` for reference locals.
+    fn place_ref(&mut self, p: &Place, mutable: bool) -> R<String> {
+        let prefix = if mutable { "&mut " } else { "&" };
+        match p {
+            Place::Local(l) => {
+                let name = self.local_name(*l)?;
+                Ok(match (self.local_kind(*l)?, mutable) {
+                    (BindingKind::Owned, _) => format!("{prefix}{name}"),
+                    (BindingKind::Ref, false) => name.to_string(),
+                    (BindingKind::RefMut, false) => format!("&*{name}"),
+                    (BindingKind::RefMut, true) => format!("&mut *{name}"),
+                    (BindingKind::Ref, true) => {
+                        return Err(format!("cannot mutably borrow shared reference `{name}`"));
+                    }
+                })
+            }
+            Place::Index(..) | Place::Field(..) => {
+                let target = self.place_lhs(p)?;
+                Ok(format!("{prefix}{target}"))
+            }
+        }
+    }
+
+    /// Formats `e` as an expression, adding parentheses only when `e` is not postfix-tight.
+    fn expr_atom(&mut self, e: &Expr) -> R<String> {
+        let (code, tight) = self.expr_inner(e)?;
+        if tight {
+            Ok(code)
+        } else {
+            Ok(format!("({code})"))
+        }
+    }
+
+    /// Formats `e` at top level (no redundant outer parentheses).
+    fn expr(&mut self, e: &Expr) -> R<String> {
+        Ok(self.expr_inner(e)?.0)
+    }
+
+    /// Formats `e` returning `(code, is_tight)` where `is_tight` is true iff `code` can be used
+    /// directly as a method receiver, cast operand, or index base without outer parentheses.
+    fn expr_inner(&mut self, e: &Expr) -> R<(String, bool)> {
+        Ok(match &e.kind {
+            ExprKind::Int(v) => {
+                let i = e.ty.int().ok_or("integer literal without integer type")?;
+                fmt_int_expr(i, *v)?
+            }
+            ExprKind::Bool(b) => (b.to_string(), true),
+            ExprKind::Local(l) => {
+                let name = self.local_name(*l)?;
+                match self.local_kind(*l)? {
+                    BindingKind::Owned => (name.to_string(), true),
+                    BindingKind::Ref | BindingKind::RefMut => (format!("*{name}"), false),
+                }
+            }
+            ExprKind::Const(n) => {
+                if !self.const_names.contains(n.as_str()) {
+                    return Err(format!("unknown constant `{n}`"));
+                }
+                (self.scope.const_path(n), true)
+            }
+            ExprKind::Unary(op, x) => {
+                let code = match op {
+                    UnOp::Not => {
+                        if e.ty != Ty::Bool {
+                            return Err(format!("UnOp::Not on non-bool {:?}", e.ty));
+                        }
+                        let c = self.expr_atom(x)?;
+                        format!("!{c}")
+                    }
+                    UnOp::BitNot => {
+                        if e.ty.int().is_none() {
+                            return Err(format!("UnOp::BitNot on non-integer {:?}", e.ty));
+                        }
+                        let c = self.expr_atom(x)?;
+                        format!("!{c}")
+                    }
+                    UnOp::Neg => {
+                        if e.ty.int().is_none() {
+                            return Err(format!("UnOp::Neg on non-integer {:?}", e.ty));
+                        }
+                        let c = self.expr_atom(x)?;
+                        return Ok((format!("{c}.wrapping_neg()"), true));
+                    }
+                };
+                (code, false)
+            }
+            ExprKind::Binary(op, l, r) => self.binary(*op, l, r, e)?,
+            ExprKind::Intrinsic(k, args) => (self.intrinsic(*k, args)?, true),
+            ExprKind::Cast(x) => {
+                if x.ty == e.ty {
+                    self.expr_inner(x)?
+                } else {
+                    let to = e.ty.int().ok_or("cast to non-integer type")?;
+                    let c = self.expr_atom(x)?;
+                    (format!("{c} as {}", to.rust_name()), false)
+                }
+            }
+            ExprKind::Index(a, i) => {
+                let base = match &a.kind {
+                    // Rust auto-derefs `&[T; N]` / `&mut [T; N]` on indexing without copying.
+                    ExprKind::Local(l) => self.local_name(*l)?.to_string(),
+                    _ => self.expr_atom(a)?,
+                };
+                let idx = self.expr_atom(i)?;
+                (format!("{base}[{idx} as usize]"), true)
+            }
+            ExprKind::Field(base, j) => {
+                let b = match &base.kind {
+                    ExprKind::Local(l) => self.local_name(*l)?.to_string(),
+                    // Nested tuple field access `(t.0).1` must be parenthesized so Rust does
+                    // not lex `.0.1` as a floating-point literal.
+                    ExprKind::Field(..) => format!("({})", self.expr(base)?),
+                    _ => self.expr_atom(base)?,
+                };
+                (format!("{b}.{j}"), true)
+            }
+            ExprKind::Call { func, args, sink } => {
+                let Some(passes) = self.fn_passes.get(func.as_str()) else {
+                    return Err(format!("call of unknown function `{func}`"));
+                };
+                if args.len() != passes.len() {
+                    return Err(format!(
+                        "{func}: expected {} argument(s), found {}",
+                        passes.len(),
+                        args.len()
+                    ));
+                }
+                let mut rendered = Vec::with_capacity(args.len() + usize::from(*sink));
+                for (k, (arg, &pass)) in args.iter().zip(passes).enumerate() {
+                    rendered.push(match (arg, pass) {
+                        (Arg::Value(x), Pass::Value) => self.expr(x)?,
+                        (Arg::Value(x), Pass::Ref) => {
+                            let c = self.expr_atom(x)?;
+                            format!("&{c}")
+                        }
+                        (Arg::Value(_), Pass::RefMut) => {
+                            return Err(format!("{func}: value passed to &mut parameter {k}"));
+                        }
+                        (Arg::Place(p), Pass::Value) => self.place_lhs(p)?,
+                        (Arg::Place(p), Pass::Ref) => self.place_ref(p, false)?,
+                        (Arg::Place(p), Pass::RefMut) => self.place_ref(p, true)?,
+                    });
+                }
+                if *sink {
+                    if !self.f.sink {
+                        return Err(format!("{func}: sink call from function without sink"));
+                    }
+                    rendered.push(SINK_PARAM.into());
+                }
+                let path = self.scope.func_path(func);
+                (format!("{path}({})", rendered.join(", ")), true)
+            }
+            ExprKind::Sink(call) => {
+                if !self.f.sink {
+                    return Err("sink call from function without sink".into());
+                }
+                let code = match call {
+                    SinkCall::Generated => format!("{SINK_PARAM}.generated()"),
+                    SinkCall::Overflow => format!("{SINK_PARAM}.overflow()"),
+                    SinkCall::Emit(x) => {
+                        let c = self.expr_atom(x)?;
+                        format!("{SINK_PARAM}.emit(&{c})")
+                    }
+                    SinkCall::Pruned(x) => {
+                        let c = self.expr(x)?;
+                        format!("{SINK_PARAM}.pruned({c})")
+                    }
+                };
+                (code, true)
+            }
+            ExprKind::Host(f, args) => {
+                let rendered = args.iter().map(|x| self.expr(x)).collect::<R<Vec<_>>>()?;
+                if f.is_visit() {
+                    let Some(vm) = &self.opts.visit_module else {
+                        return Err(format!(
+                            "visitor call {} has no visit_module configured",
+                            f.name()
+                        ));
+                    };
+                    self.features.visit_fns.insert(*f);
+                    let path = self.scope.external_mod(vm);
+                    (
+                        format!("{path}::{}({})", f.name(), rendered.join(", ")),
+                        true,
+                    )
+                } else {
+                    self.features.host_fns.insert(*f);
+                    let path = self.scope.external_mod(&self.opts.host_module);
+                    (
+                        format!("{path}::{}({})", f.name(), rendered.join(", ")),
+                        true,
+                    )
+                }
+            }
+            ExprKind::Arena(f, args) => {
+                self.features.arena_fns.insert(*f);
+                let rendered = args.iter().map(|x| self.expr(x)).collect::<R<Vec<_>>>()?;
+                let path = self.scope.external_mod(&self.opts.arena_module);
+                (
+                    format!("{path}::{}({})", f.name(), rendered.join(", ")),
+                    true,
+                )
+            }
+            ExprKind::Select(c, a, b) => {
+                let cc = self.expr(c)?;
+                let ac = self.expr(a)?;
+                let bc = self.expr(b)?;
+                (format!("if {cc} {{ {ac} }} else {{ {bc} }}"), false)
+            }
+            ExprKind::Array(parts) => {
+                if parts.is_empty() {
+                    let ty = fmt_ty(&e.ty);
+                    // Bind with explicit type so empty array literals never fail type inference.
+                    (format!("{{ let ws_empty: {ty} = []; ws_empty }}"), true)
+                } else {
+                    let cs = parts.iter().map(|x| self.expr(x)).collect::<R<Vec<_>>>()?;
+                    (format!("[{}]", cs.join(", ")), true)
+                }
+            }
+            ExprKind::Fill(v) => {
+                let (_, n) = e.ty.array().ok_or("array fill of non-array type")?;
+                let vc = self.expr(v)?;
+                (format!("[{vc}; {n}]"), true)
+            }
+            ExprKind::Tuple(parts) => {
+                let cs = parts.iter().map(|x| self.expr(x)).collect::<R<Vec<_>>>()?;
+                let code = match cs.as_slice() {
+                    [] => "()".into(),
+                    [only] => format!("({only},)"),
+                    many => format!("({})", many.join(", ")),
+                };
+                (code, true)
+            }
+            ExprKind::Block { label, body } => {
+                let saved = std::mem::take(&mut self.out);
+                let saved_ind = self.ind;
+                self.ind = saved_ind + 1;
+                let res = self.block(body);
+                self.ind = saved_ind;
+                let inner = std::mem::replace(&mut self.out, saved);
+                res?;
+                let pad = "    ".repeat(saved_ind);
+                let prefix = if label_used_in_block(*label, body) {
+                    format!("'l{}: ", label.0)
+                } else {
+                    String::new()
+                };
+                (format!("{prefix}{{\n{inner}{pad}}}"), false)
+            }
+        })
+    }
+
+    fn binary(&mut self, op: BinOp, l: &Expr, r: &Expr, _e: &Expr) -> R<(String, bool)> {
+        // Rust std implements PartialEq/PartialOrd for tuples only up to arity 12.
+        if op.is_cmp() && has_wide_tuple(&l.ty) {
+            return self.wide_tuple_cmp(op, l, r);
+        }
+        match op {
+            BinOp::Add => {
+                let lc = self.expr_atom(l)?;
+                let rc = self.expr(r)?;
+                Ok((format!("{lc}.wrapping_add({rc})"), true))
+            }
+            BinOp::Sub => {
+                let lc = self.expr_atom(l)?;
+                let rc = self.expr(r)?;
+                Ok((format!("{lc}.wrapping_sub({rc})"), true))
+            }
+            BinOp::Mul => {
+                let lc = self.expr_atom(l)?;
+                let rc = self.expr(r)?;
+                Ok((format!("{lc}.wrapping_mul({rc})"), true))
+            }
+            BinOp::Shl => {
+                let lc = self.expr_atom(l)?;
+                let rc = self.shift_amount_u32(r)?;
+                Ok((format!("{lc}.wrapping_shl({rc})"), true))
+            }
+            BinOp::Shr => {
+                let lc = self.expr_atom(l)?;
+                let rc = self.shift_amount_u32(r)?;
+                Ok((format!("{lc}.wrapping_shr({rc})"), true))
+            }
+            BinOp::Div
+            | BinOp::Rem
+            | BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::Eq
+            | BinOp::Ne
+            | BinOp::Lt
+            | BinOp::Le
+            | BinOp::Gt
+            | BinOp::Ge
+            | BinOp::And
+            | BinOp::Or => {
+                let sym = match op {
+                    BinOp::Div => "/",
+                    BinOp::Rem => "%",
+                    BinOp::BitAnd => "&",
+                    BinOp::BitOr => "|",
+                    BinOp::BitXor => "^",
+                    BinOp::Eq => "==",
+                    BinOp::Ne => "!=",
+                    BinOp::Lt => "<",
+                    BinOp::Le => "<=",
+                    BinOp::Gt => ">",
+                    BinOp::Ge => ">=",
+                    BinOp::And => "&&",
+                    BinOp::Or => "||",
+                    _ => unreachable!("handled above"),
+                };
+                let lc = self.expr_atom(l)?;
+                let rc = self.expr_atom(r)?;
+                Ok((format!("{lc} {sym} {rc}"), false))
+            }
+        }
+    }
+
+    fn shift_amount_u32(&mut self, r: &Expr) -> R<String> {
+        if r.ty == Ty::Int(Int::U32) {
+            self.expr(r)
+        } else {
+            let rc = self.expr_atom(r)?;
+            Ok(format!("{rc} as u32"))
+        }
+    }
+
+    fn wide_tuple_cmp(&mut self, op: BinOp, l: &Expr, r: &Expr) -> R<(String, bool)> {
+        let id = self.temp_counter;
+        self.temp_counter = self
+            .temp_counter
+            .checked_add(1)
+            .ok_or("temporary counter overflow")?;
+        let lc = self.expr(l)?;
+        let rc = self.expr(r)?;
+        let la = format!("ws_ca{id}");
+        let lb = format!("ws_cb{id}");
+        let cmp = emit_lex_cmp(&l.ty, &la, &lb, op);
+        Ok((
+            format!("{{ let {la} = {lc}; let {lb} = {rc}; {cmp} }}"),
+            true,
+        ))
+    }
+
+    fn intrinsic(&mut self, k: Intrinsic, args: &[Expr]) -> R<String> {
+        let arity = match k {
+            Intrinsic::Abs
+            | Intrinsic::CountOnes
+            | Intrinsic::TrailingZeros
+            | Intrinsic::LeadingZeros
+            | Intrinsic::ReverseBits => 1,
+            _ => 2,
+        };
+        if args.len() != arity {
+            return Err(format!("{k:?} with {} arguments", args.len()));
+        }
+        let recv = self.expr_atom(&args[0])?;
+        Ok(match k {
+            Intrinsic::WrappingShl => format!("{recv}.wrapping_shl({})", self.expr(&args[1])?),
+            Intrinsic::WrappingShr => format!("{recv}.wrapping_shr({})", self.expr(&args[1])?),
+            Intrinsic::DivEuclid => format!("{recv}.div_euclid({})", self.expr(&args[1])?),
+            Intrinsic::RemEuclid => format!("{recv}.rem_euclid({})", self.expr(&args[1])?),
+            Intrinsic::Min => format!("{recv}.min({})", self.expr(&args[1])?),
+            Intrinsic::Max => format!("{recv}.max({})", self.expr(&args[1])?),
+            Intrinsic::Abs => format!("{recv}.wrapping_abs()"),
+            Intrinsic::CountOnes => format!("{recv}.count_ones()"),
+            Intrinsic::TrailingZeros => format!("{recv}.trailing_zeros()"),
+            Intrinsic::LeadingZeros => format!("{recv}.leading_zeros()"),
+            Intrinsic::ReverseBits => format!("{recv}.reverse_bits()"),
+        })
+    }
+}
+
+fn has_wide_tuple(ty: &Ty) -> bool {
+    match ty {
+        Ty::Tuple(ts) => ts.len() > 12 || ts.iter().any(has_wide_tuple),
+        Ty::Array(e, _) => has_wide_tuple(e),
+        Ty::Bool | Ty::Int(_) | Ty::Unit => false,
+    }
+}
+
+/// Generates a lexicographic comparison expression over two bound identifiers `a` and `b`
+/// whose type contains a tuple wider than Rust std's 12-tuple trait limit.
+fn emit_lex_cmp(ty: &Ty, a: &str, b: &str, op: BinOp) -> String {
+    if !has_wide_tuple(ty) {
+        let sym = match op {
+            BinOp::Eq => "==",
+            BinOp::Ne => "!=",
+            BinOp::Lt => "<",
+            BinOp::Le => "<=",
+            BinOp::Gt => ">",
+            BinOp::Ge => ">=",
+            _ => unreachable!("not a comparison"),
+        };
+        return format!("{a} {sym} {b}");
+    }
+    match ty {
+        Ty::Tuple(ts) => match op {
+            BinOp::Eq => {
+                let checks: Vec<String> = ts
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| {
+                        let c = emit_lex_cmp(t, &field_proj(a, i), &field_proj(b, i), BinOp::Eq);
+                        format!("({c})")
+                    })
+                    .collect();
+                if checks.is_empty() {
+                    "true".into()
+                } else {
+                    checks.join(" && ")
+                }
+            }
+            BinOp::Ne => format!("!({})", emit_lex_cmp(ty, a, b, BinOp::Eq)),
+            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                let strict = if matches!(op, BinOp::Lt | BinOp::Le) {
+                    BinOp::Lt
+                } else {
+                    BinOp::Gt
+                };
+                let mut acc = matches!(op, BinOp::Le | BinOp::Ge).to_string();
+                for (i, t) in ts.iter().enumerate().rev() {
+                    let ai = field_proj(a, i);
+                    let bi = field_proj(b, i);
+                    let eq = emit_lex_cmp(t, &ai, &bi, BinOp::Eq);
+                    let st = emit_lex_cmp(t, &ai, &bi, strict);
+                    acc = format!("if {eq} {{ {acc} }} else {{ {st} }}");
+                }
+                acc
+            }
+            _ => unreachable!("not a comparison"),
+        },
+        Ty::Array(elem, n) => {
+            let mut body = String::from("{ let mut ws_i: usize = 0; ");
+            let end_val = match op {
+                BinOp::Eq | BinOp::Le | BinOp::Ge => "true",
+                BinOp::Ne | BinOp::Lt | BinOp::Gt => "false",
+                _ => unreachable!("not a comparison"),
+            };
+            let ne_val = match op {
+                BinOp::Eq => "false".into(),
+                BinOp::Ne => "true".into(),
+                BinOp::Lt | BinOp::Le => emit_lex_cmp(
+                    elem,
+                    &format!("{a}[ws_i]"),
+                    &format!("{b}[ws_i]"),
+                    BinOp::Lt,
+                ),
+                BinOp::Gt | BinOp::Ge => emit_lex_cmp(
+                    elem,
+                    &format!("{a}[ws_i]"),
+                    &format!("{b}[ws_i]"),
+                    BinOp::Gt,
+                ),
+                _ => unreachable!("not a comparison"),
+            };
+            let eq = emit_lex_cmp(
+                elem,
+                &format!("{a}[ws_i]"),
+                &format!("{b}[ws_i]"),
+                BinOp::Eq,
+            );
+            write!(
+                body,
+                "'ws_arr: {{ while ws_i < {n} {{ if !({eq}) {{ break 'ws_arr {ne_val}; }} ws_i += 1; }} {end_val} }} }}"
+            )
+            .unwrap();
+            body
+        }
+        _ => unreachable!("has_wide_tuple was true"),
+    }
+}
+
+fn field_proj(base: &str, idx: usize) -> String {
+    if base.contains('.') {
+        format!("({base}).{idx}")
+    } else {
+        format!("{base}.{idx}")
+    }
+}
+
+fn sanitize_ident(name: &str) -> String {
+    let mut cleaned = String::with_capacity(name.len());
+    let mut prev_underscore = false;
+    for c in name.chars() {
+        let ch = if c.is_ascii_alphanumeric() {
+            prev_underscore = false;
+            c.to_ascii_lowercase()
+        } else {
+            // Collapse consecutive underscores so rustc's `non_snake_case` lint stays clean.
+            if prev_underscore {
+                continue;
+            }
+            prev_underscore = true;
+            '_'
+        };
+        cleaned.push(ch);
+    }
+    if cleaned.is_empty()
+        || !cleaned
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        || is_rust_keyword(&cleaned)
+    {
+        format!("ws_{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+fn collect_let_ref_kinds(b: &Block, kinds: &mut [BindingKind]) -> R<()> {
+    for s in &b.stmts {
+        match s {
+            Stmt::LetRef {
+                local,
+                mutable,
+                place,
+            } => {
+                let idx = local.0 as usize;
+                let slot = kinds
+                    .get_mut(idx)
+                    .ok_or_else(|| format!("unknown local {}", local.0))?;
+                *slot = if *mutable {
+                    BindingKind::RefMut
+                } else {
+                    BindingKind::Ref
+                };
+                collect_let_ref_place(place, kinds)?;
+            }
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::Exit { value: Some(e), .. } => collect_let_ref_expr(e, kinds)?,
+            Stmt::Assign { place, value } => {
+                collect_let_ref_place(place, kinds)?;
+                collect_let_ref_expr(value, kinds)?;
+            }
+            Stmt::If { cond, then, els } => {
+                collect_let_ref_expr(cond, kinds)?;
+                collect_let_ref_kinds(then, kinds)?;
+                if let Some(e) = els {
+                    collect_let_ref_kinds(e, kinds)?;
+                }
+            }
+            Stmt::While { cond, body } => {
+                collect_let_ref_expr(cond, kinds)?;
+                collect_let_ref_kinds(body, kinds)?;
+            }
+            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+                collect_let_ref_kinds(body, kinds)?;
+            }
+            Stmt::Switch { scrutinee, arms } => {
+                collect_let_ref_expr(scrutinee, kinds)?;
+                for a in arms {
+                    collect_let_ref_kinds(&a.body, kinds)?;
+                }
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
+        }
+    }
+    Ok(())
+}
+
+fn collect_let_ref_place(p: &Place, kinds: &mut [BindingKind]) -> R<()> {
+    match p {
+        Place::Local(_) => Ok(()),
+        Place::Index(b, i) => {
+            collect_let_ref_place(b, kinds)?;
+            collect_let_ref_expr(i, kinds)
+        }
+        Place::Field(b, _) => collect_let_ref_place(b, kinds),
+    }
+}
+
+fn collect_let_ref_expr(e: &Expr, kinds: &mut [BindingKind]) -> R<()> {
+    match &e.kind {
+        ExprKind::Block { body, .. } => collect_let_ref_kinds(body, kinds),
+        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
+            collect_let_ref_expr(x, kinds)
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            collect_let_ref_expr(a, kinds)?;
+            collect_let_ref_expr(b, kinds)
+        }
+        ExprKind::Select(c, a, b) => {
+            collect_let_ref_expr(c, kinds)?;
+            collect_let_ref_expr(a, kinds)?;
+            collect_let_ref_expr(b, kinds)
+        }
+        ExprKind::Intrinsic(_, xs)
+        | ExprKind::Array(xs)
+        | ExprKind::Tuple(xs)
+        | ExprKind::Host(_, xs)
+        | ExprKind::Arena(_, xs) => xs.iter().try_for_each(|x| collect_let_ref_expr(x, kinds)),
+        ExprKind::Call { args, .. } => args.iter().try_for_each(|a| match a {
+            Arg::Value(x) => collect_let_ref_expr(x, kinds),
+            Arg::Place(p) => collect_let_ref_place(p, kinds),
+        }),
+        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => collect_let_ref_expr(x, kinds),
+        _ => Ok(()),
+    }
+}
+
+fn collect_mutability(b: &Block, fn_passes: &HashMap<&str, Vec<Pass>>, needs_mut: &mut [bool]) {
+    for s in &b.stmts {
+        match s {
+            Stmt::Assign { place, value } => {
+                if let Some(m) = needs_mut.get_mut(place.root().0 as usize) {
+                    *m = true;
+                }
+                collect_mut_place(place, fn_passes, needs_mut);
+                collect_mut_expr(value, fn_passes, needs_mut);
+            }
+            Stmt::LetRef { place, mutable, .. } => {
+                if *mutable && let Some(m) = needs_mut.get_mut(place.root().0 as usize) {
+                    *m = true;
+                }
+                collect_mut_place(place, fn_passes, needs_mut);
+            }
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::Exit { value: Some(e), .. } => collect_mut_expr(e, fn_passes, needs_mut),
+            Stmt::If { cond, then, els } => {
+                collect_mut_expr(cond, fn_passes, needs_mut);
+                collect_mutability(then, fn_passes, needs_mut);
+                if let Some(e) = els {
+                    collect_mutability(e, fn_passes, needs_mut);
+                }
+            }
+            Stmt::While { cond, body } => {
+                collect_mut_expr(cond, fn_passes, needs_mut);
+                collect_mutability(body, fn_passes, needs_mut);
+            }
+            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+                collect_mutability(body, fn_passes, needs_mut);
+            }
+            Stmt::Switch { scrutinee, arms } => {
+                collect_mut_expr(scrutinee, fn_passes, needs_mut);
+                for a in arms {
+                    collect_mutability(&a.body, fn_passes, needs_mut);
+                }
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
+        }
+    }
+}
+
+fn collect_mut_place(p: &Place, fn_passes: &HashMap<&str, Vec<Pass>>, needs_mut: &mut [bool]) {
+    match p {
+        Place::Local(_) => {}
+        Place::Index(b, i) => {
+            collect_mut_place(b, fn_passes, needs_mut);
+            collect_mut_expr(i, fn_passes, needs_mut);
+        }
+        Place::Field(b, _) => collect_mut_place(b, fn_passes, needs_mut),
+    }
+}
+
+fn collect_mut_expr(e: &Expr, fn_passes: &HashMap<&str, Vec<Pass>>, needs_mut: &mut [bool]) {
+    match &e.kind {
+        ExprKind::Block { body, .. } => collect_mutability(body, fn_passes, needs_mut),
+        ExprKind::Call { func, args, .. } => {
+            let passes = fn_passes.get(func.as_str());
+            for (k, arg) in args.iter().enumerate() {
+                match arg {
+                    Arg::Value(x) => collect_mut_expr(x, fn_passes, needs_mut),
+                    Arg::Place(p) => {
+                        let pass = passes
+                            .and_then(|ps| ps.get(k))
+                            .copied()
+                            .unwrap_or(Pass::RefMut);
+                        if pass == Pass::RefMut
+                            && let Some(m) = needs_mut.get_mut(p.root().0 as usize)
+                        {
+                            *m = true;
+                        }
+                        collect_mut_place(p, fn_passes, needs_mut);
+                    }
+                }
+            }
+        }
+        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
+            collect_mut_expr(x, fn_passes, needs_mut);
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            collect_mut_expr(a, fn_passes, needs_mut);
+            collect_mut_expr(b, fn_passes, needs_mut);
+        }
+        ExprKind::Select(c, a, b) => {
+            collect_mut_expr(c, fn_passes, needs_mut);
+            collect_mut_expr(a, fn_passes, needs_mut);
+            collect_mut_expr(b, fn_passes, needs_mut);
+        }
+        ExprKind::Intrinsic(_, xs)
+        | ExprKind::Array(xs)
+        | ExprKind::Tuple(xs)
+        | ExprKind::Host(_, xs)
+        | ExprKind::Arena(_, xs) => {
+            for x in xs {
+                collect_mut_expr(x, fn_passes, needs_mut);
+            }
+        }
+        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
+            collect_mut_expr(x, fn_passes, needs_mut);
+        }
+        _ => {}
+    }
+}
+
+fn label_used_in_block(label: Label, b: &Block) -> bool {
+    b.stmts.iter().any(|s| label_used_in_stmt(label, s))
+}
+
+fn label_used_in_stmt(label: Label, s: &Stmt) -> bool {
+    match s {
+        Stmt::Exit { label: l, value } => {
+            *l == label || value.as_ref().is_some_and(|e| label_used_in_expr(label, e))
+        }
+        Stmt::Let { init: e, .. } | Stmt::Expr(e) | Stmt::Return(Some(e)) => {
+            label_used_in_expr(label, e)
+        }
+        Stmt::Assign { place, value } => {
+            label_used_in_place(label, place) || label_used_in_expr(label, value)
+        }
+        Stmt::LetRef { place, .. } => label_used_in_place(label, place),
+        Stmt::If { cond, then, els } => {
+            label_used_in_expr(label, cond)
+                || label_used_in_block(label, then)
+                || els.as_ref().is_some_and(|e| label_used_in_block(label, e))
+        }
+        Stmt::While { cond, body } => {
+            label_used_in_expr(label, cond) || label_used_in_block(label, body)
+        }
+        Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+            label_used_in_block(label, body)
+        }
+        Stmt::Switch { scrutinee, arms } => {
+            label_used_in_expr(label, scrutinee)
+                || arms.iter().any(|a| label_used_in_block(label, &a.body))
+        }
+        Stmt::Break | Stmt::Continue | Stmt::Return(None) => false,
+    }
+}
+
+fn label_used_in_place(label: Label, p: &Place) -> bool {
+    match p {
+        Place::Local(_) => false,
+        Place::Index(b, i) => label_used_in_place(label, b) || label_used_in_expr(label, i),
+        Place::Field(b, _) => label_used_in_place(label, b),
+    }
+}
+
+fn label_used_in_expr(label: Label, e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Block { body, .. } => label_used_in_block(label, body),
+        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
+            label_used_in_expr(label, x)
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            label_used_in_expr(label, a) || label_used_in_expr(label, b)
+        }
+        ExprKind::Select(c, a, b) => {
+            label_used_in_expr(label, c)
+                || label_used_in_expr(label, a)
+                || label_used_in_expr(label, b)
+        }
+        ExprKind::Intrinsic(_, xs)
+        | ExprKind::Array(xs)
+        | ExprKind::Tuple(xs)
+        | ExprKind::Host(_, xs)
+        | ExprKind::Arena(_, xs) => xs.iter().any(|x| label_used_in_expr(label, x)),
+        ExprKind::Call { args, .. } => args.iter().any(|a| match a {
+            Arg::Value(x) => label_used_in_expr(label, x),
+            Arg::Place(p) => label_used_in_place(label, p),
+        }),
+        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => label_used_in_expr(label, x),
+        _ => false,
+    }
+}

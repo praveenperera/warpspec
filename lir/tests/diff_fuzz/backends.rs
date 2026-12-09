@@ -10,7 +10,7 @@ use std::process::Command;
 
 use warpspec_lir::interp::{Interp, Value};
 use warpspec_lir::ir::{Int, Module};
-use warpspec_lir::{Dialect, emit};
+use warpspec_lir::{Dialect, RustOptions, emit, emit_rust_with};
 
 use crate::case::{Case, PRELUDE, Ret, rust_name};
 
@@ -147,6 +147,102 @@ pub fn rustc(cases: &[Case], dir: &Path) -> Result<Results, String> {
         ));
     }
     parse(&run(&exe, "rustc")?)
+}
+
+/// Emitted Rust results: `emit_rust_with` compiled under `-D warnings` with overflow checks ON
+/// so any accidental non-wrapping arithmetic or compiler warning fails the run immediately
+pub fn rust_emit(m: &Module, cases: &[Case], dir: &Path) -> Result<Results, String> {
+    let emitted = emit_rust_with(
+        m,
+        &RustOptions {
+            crate_attrs: false,
+            ..RustOptions::default()
+        },
+    )
+    .map_err(|e| format!("rust_emit: emit: {e}"))?;
+    let mut d = String::from(
+        "#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]\n\nmod emitted {\n",
+    );
+    for line in emitted.code.lines() {
+        if line.is_empty() {
+            d.push('\n');
+        } else {
+            d.push_str("    ");
+            d.push_str(line);
+            d.push('\n');
+        }
+    }
+    d.push_str(
+        "}\n\nfn main() {\n    use std::hint::black_box;\n    use std::io::Write;\n    let arg = |hi: u64, lo: u64| -> u128 { black_box(((hi as u128) << 64) | lo as u128) };\n    let mut out = std::io::BufWriter::new(std::io::stdout().lock());\n",
+    );
+    for (ci, c) in cases.iter().enumerate() {
+        let n = c.params.len();
+        let rows: Vec<String> = c
+            .rows
+            .iter()
+            .map(|r| {
+                let words: Vec<String> = r
+                    .iter()
+                    .flat_map(|&v| {
+                        let (h, l) = hi_lo(v);
+                        [format!("{h:#x}"), format!("{l:#x}")]
+                    })
+                    .collect();
+                format!("[{}]", words.join(", "))
+            })
+            .collect();
+        let args: Vec<String> = c
+            .params
+            .iter()
+            .enumerate()
+            .map(|(j, p)| format!("arg(r[{}], r[{}]) as {}", 2 * j, 2 * j + 1, rust_name(*p)))
+            .collect();
+        let bits = match c.ret {
+            Ret::Int(i) if i.signed() => "v as i128 as u128",
+            _ => "v as u128",
+        };
+        writeln!(
+            d,
+            "    {{\n        let rows: &[[u64; {w}]] = &[{rows}];\n        for (k, r) in rows.iter().enumerate() {{\n            let v = emitted::{name}({args});\n            writeln!(out, \"{ci} {{k}} {{:032x}}\", {bits}).unwrap();\n        }}\n    }}",
+            w = 2 * n,
+            rows = rows.join(", "),
+            name = c.name,
+            args = args.join(", "),
+        )
+        .unwrap();
+    }
+    d.push_str("}\n");
+    let src = dir.join("cases-rust-emit.rs");
+    std::fs::write(&src, &d).unwrap();
+    let exe = dir.join("cases-rust-emit");
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let out = Command::new(&rustc)
+        .args([
+            "--edition",
+            "2024",
+            "-C",
+            "opt-level=1",
+            "-C",
+            "overflow-checks=on",
+            "-C",
+            "codegen-units=16",
+            "-D",
+            "warnings",
+            "-o",
+        ])
+        .arg(&exe)
+        .arg(&src)
+        .output()
+        .map_err(|e| format!("run {rustc}: {e}"))?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr);
+        let head: String = err.lines().take(60).collect::<Vec<_>>().join("\n");
+        return Err(format!(
+            "rustc refused emitted Rust {}:\n{head}",
+            src.display()
+        ));
+    }
+    parse(&run(&exe, "rust_emit")?)
 }
 
 /// The interpreter's results

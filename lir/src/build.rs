@@ -1,0 +1,2977 @@
+//! Typed IR construction API for building [`crate::ir::Module`] directly without formatting
+//! or re-parsing Rust source text.
+//!
+//! Callers construct constants, static tables, functions, typed expressions, structured
+//! control flow, liveness modules, and [`crate::meta::ModelMeta`] through two complementary
+//! layers:
+//!
+//! - **Compile-time typed handles** ([`TypedVal<T>`], [`TypedLocal<T>`], [`TypedPlace<T>`])
+//!   for scalar primitives (`bool`, `i8`..`i128`, `u8`..`u128`, `()`), where Rust's type
+//!   checker rejects mismatched widths, signedness, or non-boolean conditions at compile time.
+//! - **Dynamic-shape typed handles** ([`StagedVal`], [`StagedLocal`], [`StagedPlace`],
+//!   [`StagedArg`]) for values whose array length, tuple arity, or integer width is chosen at
+//!   generation time (such as `[u64; W]` states, sparse sets, and packed records), validated
+//!   against [`Ty`] on every construction step.
+//!
+//! Every packed ABI constant and bit-field helper reads its layout from `warpspec_abi`, and
+//! every builder index check saturates or returns [`BuildError`] instead of silently wrapping.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::fmt;
+use std::marker::PhantomData;
+
+use crate::ir::{
+    ArenaFn, Arg, Arm, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intern,
+    Intrinsic, Label, Live, Liveness, Local, LocalDecl, Meta, Module, Param, Pass, Place,
+    PrunedTrace, SinkCall, Stmt, Table, Ty, UnOp,
+};
+use crate::meta::{self, ModelMeta};
+
+/// Error returned when constructing malformed or ill-typed IR through the builder API.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BuildError {
+    InvalidIdent(String),
+    DuplicateConst(String),
+    DuplicateFunc(String),
+    UnknownConst(String),
+    UnknownFunc(String),
+    UndefinedFunc(String),
+    SignatureMismatch {
+        func: String,
+        detail: String,
+    },
+    TypeMismatch {
+        context: &'static str,
+        expected: String,
+        found: Ty,
+    },
+    ArityMismatch {
+        context: String,
+        expected: usize,
+        found: usize,
+    },
+    IntOutOfRange {
+        ty: Int,
+        value: i128,
+    },
+    InvalidConstVal {
+        name: String,
+        ty: Ty,
+    },
+    FieldOutOfBounds {
+        index: u32,
+        len: usize,
+    },
+    WriteThroughSharedRef {
+        local: String,
+    },
+    MissingSink {
+        context: String,
+    },
+    InvalidPass {
+        func: String,
+        param: usize,
+        detail: &'static str,
+    },
+    InvalidSwitch(String),
+    InvalidLabel(Label),
+    ControlFlowCrossing(&'static str),
+    CapacityOverflow(&'static str),
+    InvalidLiveness(String),
+}
+
+impl fmt::Display for BuildError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidIdent(name) => write!(f, "invalid IR identifier `{name}`"),
+            Self::DuplicateConst(name) => write!(f, "duplicate constant `{name}`"),
+            Self::DuplicateFunc(name) => write!(f, "duplicate function `{name}`"),
+            Self::UnknownConst(name) => write!(f, "unknown constant `{name}`"),
+            Self::UnknownFunc(name) => write!(f, "unknown function `{name}`"),
+            Self::UndefinedFunc(name) => {
+                write!(f, "declared function `{name}` was never defined")
+            }
+            Self::SignatureMismatch { func, detail } => {
+                write!(f, "signature mismatch for `{func}`: {detail}")
+            }
+            Self::TypeMismatch {
+                context,
+                expected,
+                found,
+            } => write!(f, "{context}: expected {expected}, found {found:?}"),
+            Self::ArityMismatch {
+                context,
+                expected,
+                found,
+            } => write!(
+                f,
+                "{context}: expected {expected} argument(s), found {found}"
+            ),
+            Self::IntOutOfRange { ty, value } => {
+                write!(f, "integer literal {value} is out of range for {ty:?}")
+            }
+            Self::InvalidConstVal { name, ty } => {
+                write!(f, "constant `{name}` value does not match type {ty:?}")
+            }
+            Self::FieldOutOfBounds { index, len } => {
+                write!(f, "tuple field {index} out of bounds for arity {len}")
+            }
+            Self::WriteThroughSharedRef { local } => {
+                write!(f, "cannot mutate through shared reference `{local}`")
+            }
+            Self::MissingSink { context } => {
+                write!(f, "{context}: enclosing function has no sink")
+            }
+            Self::InvalidPass {
+                func,
+                param,
+                detail,
+            } => write!(f, "call to `{func}` parameter {param}: {detail}"),
+            Self::InvalidSwitch(msg) => write!(f, "invalid switch: {msg}"),
+            Self::InvalidLabel(l) => write!(f, "invalid label {}", l.0),
+            Self::ControlFlowCrossing(msg) => write!(f, "invalid control flow: {msg}"),
+            Self::CapacityOverflow(what) => write!(f, "IR builder capacity overflow: {what}"),
+            Self::InvalidLiveness(msg) => write!(f, "invalid liveness tables: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for BuildError {}
+
+/// Result type returned by checked IR builder operations.
+pub type BuildResult<T> = Result<T, BuildError>;
+
+/// Whether `name` is a Rust strict or reserved keyword (through Edition 2024).
+pub(crate) fn is_rust_keyword(name: &str) -> bool {
+    matches!(
+        name,
+        "as" | "async"
+            | "await"
+            | "break"
+            | "const"
+            | "continue"
+            | "crate"
+            | "dyn"
+            | "else"
+            | "enum"
+            | "extern"
+            | "false"
+            | "fn"
+            | "for"
+            | "gen"
+            | "if"
+            | "impl"
+            | "in"
+            | "let"
+            | "loop"
+            | "match"
+            | "mod"
+            | "move"
+            | "mut"
+            | "pub"
+            | "ref"
+            | "return"
+            | "self"
+            | "Self"
+            | "static"
+            | "struct"
+            | "super"
+            | "trait"
+            | "true"
+            | "type"
+            | "unsafe"
+            | "use"
+            | "where"
+            | "while"
+            | "abstract"
+            | "become"
+            | "box"
+            | "do"
+            | "final"
+            | "macro"
+            | "override"
+            | "priv"
+            | "try"
+            | "typeof"
+            | "unsized"
+            | "virtual"
+            | "yield"
+            | "_"
+    )
+}
+
+/// Whether `name` is a valid ASCII Rust identifier and not a Rust keyword.
+pub(crate) fn is_valid_ident(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+        return false;
+    }
+    !is_rust_keyword(name)
+}
+
+/// Validates that `val` matches `ty` recursively, including integer ranges and aggregate shapes.
+pub fn const_val_matches_ty(val: &ConstVal, ty: &Ty) -> bool {
+    match (val, ty) {
+        (ConstVal::Int(v), Ty::Int(i)) => i.wrap(*v) == *v,
+        (ConstVal::Bool(_), Ty::Bool) => true,
+        (ConstVal::Array(vs), Ty::Array(elem, n)) => {
+            vs.len() as u64 == *n && vs.iter().all(|v| const_val_matches_ty(v, elem))
+        }
+        (ConstVal::Tuple(vs), Ty::Tuple(ts)) => {
+            vs.len() == ts.len() && vs.iter().zip(ts).all(|(v, t)| const_val_matches_ty(v, t))
+        }
+        _ => false,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Compile-time scalar type markers
+// ---------------------------------------------------------------------------
+
+mod sealed {
+    pub trait Sealed {}
+    impl Sealed for bool {}
+    impl Sealed for i8 {}
+    impl Sealed for i16 {}
+    impl Sealed for i32 {}
+    impl Sealed for i64 {}
+    impl Sealed for i128 {}
+    impl Sealed for u8 {}
+    impl Sealed for u16 {}
+    impl Sealed for u32 {}
+    impl Sealed for u64 {}
+    impl Sealed for u128 {}
+    impl Sealed for () {}
+}
+
+/// Rust primitive type with a static [`Ty`] mapping for compile-time typed IR handles.
+pub trait IrType: sealed::Sealed + Copy + 'static {
+    fn ir_ty() -> Ty;
+    fn into_lit_kind(self) -> ExprKind;
+}
+
+/// Rust integer primitive type with a static [`Int`] mapping.
+pub trait IntType: IrType {
+    const INT: Int;
+    fn into_ir_bits(self) -> i128;
+}
+
+/// Signed Rust integer primitive type (supports [`TypedVal::abs`]).
+pub trait SignedInt: IntType {}
+
+impl IrType for bool {
+    fn ir_ty() -> Ty {
+        Ty::Bool
+    }
+    fn into_lit_kind(self) -> ExprKind {
+        ExprKind::Bool(self)
+    }
+}
+
+impl IrType for () {
+    fn ir_ty() -> Ty {
+        Ty::Unit
+    }
+    fn into_lit_kind(self) -> ExprKind {
+        ExprKind::Tuple(Vec::new())
+    }
+}
+
+macro_rules! impl_int_type {
+    ($rust_ty:ty, $ir_int:expr) => {
+        impl IrType for $rust_ty {
+            fn ir_ty() -> Ty {
+                Ty::Int($ir_int)
+            }
+            fn into_lit_kind(self) -> ExprKind {
+                ExprKind::Int($ir_int.wrap(self as i128))
+            }
+        }
+        impl IntType for $rust_ty {
+            const INT: Int = $ir_int;
+            fn into_ir_bits(self) -> i128 {
+                self as i128
+            }
+        }
+    };
+}
+
+impl_int_type!(i8, Int::I8);
+impl_int_type!(i16, Int::I16);
+impl_int_type!(i32, Int::I32);
+impl_int_type!(i64, Int::I64);
+impl_int_type!(i128, Int::I128);
+impl_int_type!(u8, Int::U8);
+impl_int_type!(u16, Int::U16);
+impl_int_type!(u32, Int::U32);
+impl_int_type!(u64, Int::U64);
+impl_int_type!(u128, Int::U128);
+
+impl SignedInt for i8 {}
+impl SignedInt for i16 {}
+impl SignedInt for i32 {}
+impl SignedInt for i64 {}
+impl SignedInt for i128 {}
+
+/// A compile-time typed expression handle wrapping an [`Expr`] guaranteed to have type `T`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypedVal<T: IrType> {
+    expr: Expr,
+    _marker: PhantomData<T>,
+}
+
+impl<T: IrType> TypedVal<T> {
+    /// Constructs a compile-time typed literal (`bool`, integer, or `()`).
+    pub fn lit(v: T) -> Self {
+        Self::new_unchecked(v.into_lit_kind())
+    }
+
+    fn new_unchecked(kind: ExprKind) -> Self {
+        Self {
+            expr: Expr {
+                kind,
+                ty: T::ir_ty(),
+            },
+            _marker: PhantomData,
+        }
+    }
+
+    /// Narrows a dynamically typed [`StagedVal`] to `TypedVal<T>`, checking its [`Ty`].
+    pub fn from_val(val: StagedVal) -> BuildResult<Self> {
+        let expected = T::ir_ty();
+        if val.expr.ty != expected {
+            return Err(BuildError::TypeMismatch {
+                context: "TypedVal::from_val",
+                expected: format!("{expected:?}"),
+                found: val.expr.ty,
+            });
+        }
+        Ok(Self {
+            expr: val.expr,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Converts into a dynamically typed [`StagedVal`].
+    pub fn into_val(self) -> StagedVal {
+        StagedVal { expr: self.expr }
+    }
+
+    /// Extracts the underlying [`Expr`].
+    pub fn into_expr(self) -> Expr {
+        self.expr
+    }
+
+    /// Borrows the underlying [`Expr`].
+    pub fn as_expr(&self) -> &Expr {
+        &self.expr
+    }
+
+    pub fn eq(self, rhs: Self) -> TypedVal<bool> {
+        TypedVal::new_unchecked(ExprKind::Binary(
+            BinOp::Eq,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn ne(self, rhs: Self) -> TypedVal<bool> {
+        TypedVal::new_unchecked(ExprKind::Binary(
+            BinOp::Ne,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn lt(self, rhs: Self) -> TypedVal<bool> {
+        TypedVal::new_unchecked(ExprKind::Binary(
+            BinOp::Lt,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn le(self, rhs: Self) -> TypedVal<bool> {
+        TypedVal::new_unchecked(ExprKind::Binary(
+            BinOp::Le,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn gt(self, rhs: Self) -> TypedVal<bool> {
+        TypedVal::new_unchecked(ExprKind::Binary(
+            BinOp::Gt,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn ge(self, rhs: Self) -> TypedVal<bool> {
+        TypedVal::new_unchecked(ExprKind::Binary(
+            BinOp::Ge,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+}
+
+impl TypedVal<()> {
+    pub fn unit() -> Self {
+        Self::new_unchecked(ExprKind::Tuple(Vec::new()))
+    }
+}
+
+impl TypedVal<bool> {
+    pub fn logical_not(self) -> Self {
+        Self::new_unchecked(ExprKind::Unary(UnOp::Not, Box::new(self.expr)))
+    }
+
+    pub fn and(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::And,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn or(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::Or,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn bit_and(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::BitAnd,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn bit_or(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::BitOr,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn bit_xor(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::BitXor,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    /// Casts `bool` to an integer (`0` or `1`).
+    pub fn cast<U: IntType>(self) -> TypedVal<U> {
+        TypedVal::new_unchecked(ExprKind::Cast(Box::new(self.expr)))
+    }
+
+    /// Conditional selection (`if self { then_val } else { else_val }`), short-circuiting.
+    pub fn select<U: IrType>(self, then_val: TypedVal<U>, else_val: TypedVal<U>) -> TypedVal<U> {
+        TypedVal::new_unchecked(ExprKind::Select(
+            Box::new(self.expr),
+            Box::new(then_val.expr),
+            Box::new(else_val.expr),
+        ))
+    }
+
+    /// Conditional selection over dynamically typed [`StagedVal`]s of identical type.
+    pub fn select_val(self, then_val: StagedVal, else_val: StagedVal) -> BuildResult<StagedVal> {
+        StagedVal::select(self.into_val(), then_val, else_val)
+    }
+}
+
+impl std::ops::Not for TypedVal<bool> {
+    type Output = Self;
+    fn not(self) -> Self {
+        self.logical_not()
+    }
+}
+
+impl std::ops::BitAnd for TypedVal<bool> {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        self.bit_and(rhs)
+    }
+}
+
+impl std::ops::BitOr for TypedVal<bool> {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        self.bit_or(rhs)
+    }
+}
+
+impl std::ops::BitXor for TypedVal<bool> {
+    type Output = Self;
+    fn bitxor(self, rhs: Self) -> Self {
+        self.bit_xor(rhs)
+    }
+}
+
+impl<T: IntType> TypedVal<T> {
+    pub fn wrapping_add(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::Add,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn wrapping_sub(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::Sub,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn wrapping_mul(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::Mul,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn div_trunc(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::Div,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn rem_trunc(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::Rem,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn bit_and(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::BitAnd,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn bit_or(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::BitOr,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn bit_xor(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::BitXor,
+            Box::new(self.expr),
+            Box::new(rhs.expr),
+        ))
+    }
+
+    pub fn bit_not(self) -> Self {
+        Self::new_unchecked(ExprKind::Unary(UnOp::BitNot, Box::new(self.expr)))
+    }
+
+    pub fn wrapping_neg(self) -> Self {
+        Self::new_unchecked(ExprKind::Unary(UnOp::Neg, Box::new(self.expr)))
+    }
+
+    pub fn shift_left<U: IntType>(self, amount: TypedVal<U>) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::Shl,
+            Box::new(self.expr),
+            Box::new(amount.expr),
+        ))
+    }
+
+    pub fn shift_right<U: IntType>(self, amount: TypedVal<U>) -> Self {
+        Self::new_unchecked(ExprKind::Binary(
+            BinOp::Shr,
+            Box::new(self.expr),
+            Box::new(amount.expr),
+        ))
+    }
+
+    pub fn wrapping_shl(self, amount: TypedVal<u32>) -> Self {
+        Self::new_unchecked(ExprKind::Intrinsic(
+            Intrinsic::WrappingShl,
+            vec![self.expr, amount.expr],
+        ))
+    }
+
+    pub fn wrapping_shr(self, amount: TypedVal<u32>) -> Self {
+        Self::new_unchecked(ExprKind::Intrinsic(
+            Intrinsic::WrappingShr,
+            vec![self.expr, amount.expr],
+        ))
+    }
+
+    pub fn div_euclid(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Intrinsic(
+            Intrinsic::DivEuclid,
+            vec![self.expr, rhs.expr],
+        ))
+    }
+
+    pub fn rem_euclid(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Intrinsic(
+            Intrinsic::RemEuclid,
+            vec![self.expr, rhs.expr],
+        ))
+    }
+
+    pub fn min(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Intrinsic(
+            Intrinsic::Min,
+            vec![self.expr, rhs.expr],
+        ))
+    }
+
+    pub fn max(self, rhs: Self) -> Self {
+        Self::new_unchecked(ExprKind::Intrinsic(
+            Intrinsic::Max,
+            vec![self.expr, rhs.expr],
+        ))
+    }
+
+    pub fn count_ones(self) -> TypedVal<u32> {
+        TypedVal::new_unchecked(ExprKind::Intrinsic(Intrinsic::CountOnes, vec![self.expr]))
+    }
+
+    pub fn trailing_zeros(self) -> TypedVal<u32> {
+        TypedVal::new_unchecked(ExprKind::Intrinsic(
+            Intrinsic::TrailingZeros,
+            vec![self.expr],
+        ))
+    }
+
+    pub fn leading_zeros(self) -> TypedVal<u32> {
+        TypedVal::new_unchecked(ExprKind::Intrinsic(
+            Intrinsic::LeadingZeros,
+            vec![self.expr],
+        ))
+    }
+
+    pub fn reverse_bits(self) -> Self {
+        Self::new_unchecked(ExprKind::Intrinsic(Intrinsic::ReverseBits, vec![self.expr]))
+    }
+
+    pub fn cast<U: IntType>(self) -> TypedVal<U> {
+        if T::INT == U::INT {
+            TypedVal {
+                expr: self.expr,
+                _marker: PhantomData,
+            }
+        } else {
+            TypedVal::new_unchecked(ExprKind::Cast(Box::new(self.expr)))
+        }
+    }
+}
+
+impl<T: IntType> std::ops::Add for TypedVal<T> {
+    type Output = Self;
+    fn add(self, rhs: Self) -> Self {
+        self.wrapping_add(rhs)
+    }
+}
+
+impl<T: IntType> std::ops::Sub for TypedVal<T> {
+    type Output = Self;
+    fn sub(self, rhs: Self) -> Self {
+        self.wrapping_sub(rhs)
+    }
+}
+
+impl<T: IntType> std::ops::Mul for TypedVal<T> {
+    type Output = Self;
+    fn mul(self, rhs: Self) -> Self {
+        self.wrapping_mul(rhs)
+    }
+}
+
+impl<T: IntType> std::ops::Div for TypedVal<T> {
+    type Output = Self;
+    fn div(self, rhs: Self) -> Self {
+        self.div_trunc(rhs)
+    }
+}
+
+impl<T: IntType> std::ops::Rem for TypedVal<T> {
+    type Output = Self;
+    fn rem(self, rhs: Self) -> Self {
+        self.rem_trunc(rhs)
+    }
+}
+
+impl<T: IntType> std::ops::BitAnd for TypedVal<T> {
+    type Output = Self;
+    fn bitand(self, rhs: Self) -> Self {
+        self.bit_and(rhs)
+    }
+}
+
+impl<T: IntType> std::ops::BitOr for TypedVal<T> {
+    type Output = Self;
+    fn bitor(self, rhs: Self) -> Self {
+        self.bit_or(rhs)
+    }
+}
+
+impl<T: IntType> std::ops::BitXor for TypedVal<T> {
+    type Output = Self;
+    fn bitxor(self, rhs: Self) -> Self {
+        self.bit_xor(rhs)
+    }
+}
+
+impl<T: IntType> std::ops::Not for TypedVal<T> {
+    type Output = Self;
+    fn not(self) -> Self {
+        self.bit_not()
+    }
+}
+
+impl<T: IntType> std::ops::Neg for TypedVal<T> {
+    type Output = Self;
+    fn neg(self) -> Self {
+        self.wrapping_neg()
+    }
+}
+
+impl<T: IntType, U: IntType> std::ops::Shl<TypedVal<U>> for TypedVal<T> {
+    type Output = Self;
+    fn shl(self, rhs: TypedVal<U>) -> Self {
+        self.shift_left(rhs)
+    }
+}
+
+impl<T: IntType, U: IntType> std::ops::Shr<TypedVal<U>> for TypedVal<T> {
+    type Output = Self;
+    fn shr(self, rhs: TypedVal<U>) -> Self {
+        self.shift_right(rhs)
+    }
+}
+
+impl<T: SignedInt> TypedVal<T> {
+    pub fn abs(self) -> Self {
+        Self::new_unchecked(ExprKind::Intrinsic(Intrinsic::Abs, vec![self.expr]))
+    }
+}
+
+impl<T: IrType> From<TypedVal<T>> for StagedVal {
+    fn from(v: TypedVal<T>) -> Self {
+        v.into_val()
+    }
+}
+
+/// Compile-time typed local variable handle.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypedLocal<T: IrType> {
+    local: Local,
+    name: String,
+    shared: bool,
+    _marker: PhantomData<T>,
+}
+
+impl<T: IrType> TypedLocal<T> {
+    pub fn local(&self) -> Local {
+        self.local
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    pub fn get(&self) -> TypedVal<T> {
+        TypedVal::new_unchecked(ExprKind::Local(self.local))
+    }
+
+    pub fn place(&self) -> TypedPlace<T> {
+        TypedPlace {
+            place: Place::Local(self.local),
+            root_name: self.name.clone(),
+            shared: self.shared,
+            _marker: PhantomData,
+        }
+    }
+
+    pub fn to_staged(&self) -> StagedLocal {
+        StagedLocal {
+            local: self.local,
+            name: self.name.clone(),
+            ty: T::ir_ty(),
+            shared: self.shared,
+        }
+    }
+}
+
+/// Compile-time typed assignable place handle.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypedPlace<T: IrType> {
+    place: Place,
+    root_name: String,
+    shared: bool,
+    _marker: PhantomData<T>,
+}
+
+impl<T: IrType> TypedPlace<T> {
+    pub fn into_staged(self) -> StagedPlace {
+        StagedPlace {
+            place: self.place,
+            ty: T::ir_ty(),
+            root_name: self.root_name,
+            shared: self.shared,
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic-shape typed handles (`StagedVal`, `StagedLocal`, `StagedPlace`)
+// ---------------------------------------------------------------------------
+
+/// A typed IR expression carrying its [`Ty`], validated on every construction operation.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StagedVal {
+    expr: Expr,
+}
+
+impl StagedVal {
+    /// Wraps an already-constructed [`Expr`].
+    pub fn from_expr(expr: Expr) -> Self {
+        Self { expr }
+    }
+
+    pub fn ty(&self) -> &Ty {
+        &self.expr.ty
+    }
+
+    pub fn into_expr(self) -> Expr {
+        self.expr
+    }
+
+    pub fn as_expr(&self) -> &Expr {
+        &self.expr
+    }
+
+    pub fn bool(v: bool) -> Self {
+        Self {
+            expr: Expr {
+                kind: ExprKind::Bool(v),
+                ty: Ty::Bool,
+            },
+        }
+    }
+
+    pub fn unit() -> Self {
+        Self {
+            expr: Expr {
+                kind: ExprKind::Tuple(Vec::new()),
+                ty: Ty::Unit,
+            },
+        }
+    }
+
+    /// Integer literal wrapped to `ty` (matching [`Int::wrap`]).
+    pub fn int_wrapping(ty: Int, value: i128) -> Self {
+        Self {
+            expr: Expr {
+                kind: ExprKind::Int(ty.wrap(value)),
+                ty: Ty::Int(ty),
+            },
+        }
+    }
+
+    /// Integer literal verified to be in range for `ty` (for `u128`, negative two's-complement
+    /// twins representing values above `i128::MAX` are accepted by [`Int::wrap`]).
+    pub fn try_int(ty: Int, value: i128) -> BuildResult<Self> {
+        if ty.wrap(value) != value {
+            return Err(BuildError::IntOutOfRange { ty, value });
+        }
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Int(value),
+                ty: Ty::Int(ty),
+            },
+        })
+    }
+
+    pub fn i8(v: i8) -> Self {
+        TypedVal::lit(v).into_val()
+    }
+    pub fn i16(v: i16) -> Self {
+        TypedVal::lit(v).into_val()
+    }
+    pub fn i32(v: i32) -> Self {
+        TypedVal::lit(v).into_val()
+    }
+    pub fn i64(v: i64) -> Self {
+        TypedVal::lit(v).into_val()
+    }
+    pub fn i128(v: i128) -> Self {
+        TypedVal::lit(v).into_val()
+    }
+    pub fn u8(v: u8) -> Self {
+        TypedVal::lit(v).into_val()
+    }
+    pub fn u16(v: u16) -> Self {
+        TypedVal::lit(v).into_val()
+    }
+    pub fn u32(v: u32) -> Self {
+        TypedVal::lit(v).into_val()
+    }
+    pub fn u64(v: u64) -> Self {
+        TypedVal::lit(v).into_val()
+    }
+    pub fn u128(v: u128) -> Self {
+        TypedVal::lit(v).into_val()
+    }
+
+    /// Array literal `[e0, e1, ...]`, validating every element has type `elem_ty`.
+    pub fn array(elem_ty: Ty, elems: Vec<StagedVal>) -> BuildResult<Self> {
+        let len = elems.len() as u64;
+        let mut exprs = Vec::with_capacity(elems.len());
+        for e in elems {
+            if e.expr.ty != elem_ty {
+                return Err(BuildError::TypeMismatch {
+                    context: "array element",
+                    expected: format!("{elem_ty:?}"),
+                    found: e.expr.ty,
+                });
+            }
+            exprs.push(e.expr);
+        }
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Array(exprs),
+                ty: Ty::Array(Box::new(elem_ty), len),
+            },
+        })
+    }
+
+    /// Repeated array literal `[elem; len]`.
+    pub fn fill(elem: StagedVal, len: u64) -> Self {
+        let elem_ty = elem.expr.ty.clone();
+        Self {
+            expr: Expr {
+                kind: ExprKind::Fill(Box::new(elem.expr)),
+                ty: Ty::Array(Box::new(elem_ty), len),
+            },
+        }
+    }
+
+    /// Tuple literal `(e0, e1, ...)`; empty list produces `Ty::Unit`.
+    pub fn tuple(elems: Vec<StagedVal>) -> Self {
+        if elems.is_empty() {
+            return Self::unit();
+        }
+        let tys = elems.iter().map(|e| e.expr.ty.clone()).collect();
+        let exprs = elems.into_iter().map(|e| e.expr).collect();
+        Self {
+            expr: Expr {
+                kind: ExprKind::Tuple(exprs),
+                ty: Ty::Tuple(tys),
+            },
+        }
+    }
+
+    /// Conditional selection `if cond { then_val } else { else_val }`.
+    pub fn select(cond: StagedVal, then_val: StagedVal, else_val: StagedVal) -> BuildResult<Self> {
+        if cond.expr.ty != Ty::Bool {
+            return Err(BuildError::TypeMismatch {
+                context: "select condition",
+                expected: "Bool".into(),
+                found: cond.expr.ty,
+            });
+        }
+        if then_val.expr.ty != else_val.expr.ty {
+            return Err(BuildError::TypeMismatch {
+                context: "select else branch",
+                expected: format!("{:?}", then_val.expr.ty),
+                found: else_val.expr.ty,
+            });
+        }
+        let ty = then_val.expr.ty.clone();
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Select(
+                    Box::new(cond.expr),
+                    Box::new(then_val.expr),
+                    Box::new(else_val.expr),
+                ),
+                ty,
+            },
+        })
+    }
+
+    pub fn logical_not(self) -> BuildResult<Self> {
+        if self.expr.ty != Ty::Bool {
+            return Err(BuildError::TypeMismatch {
+                context: "UnOp::Not",
+                expected: "Bool".into(),
+                found: self.expr.ty,
+            });
+        }
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Unary(UnOp::Not, Box::new(self.expr)),
+                ty: Ty::Bool,
+            },
+        })
+    }
+
+    pub fn bit_not(self) -> BuildResult<Self> {
+        let Some(i) = self.expr.ty.int() else {
+            return Err(BuildError::TypeMismatch {
+                context: "UnOp::BitNot",
+                expected: "integer".into(),
+                found: self.expr.ty,
+            });
+        };
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Unary(UnOp::BitNot, Box::new(self.expr)),
+                ty: Ty::Int(i),
+            },
+        })
+    }
+
+    pub fn wrapping_neg(self) -> BuildResult<Self> {
+        let Some(i) = self.expr.ty.int() else {
+            return Err(BuildError::TypeMismatch {
+                context: "UnOp::Neg",
+                expected: "integer".into(),
+                found: self.expr.ty,
+            });
+        };
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Unary(UnOp::Neg, Box::new(self.expr)),
+                ty: Ty::Int(i),
+            },
+        })
+    }
+
+    pub fn binary(self, op: BinOp, rhs: StagedVal) -> BuildResult<Self> {
+        let res_ty = match op {
+            BinOp::And | BinOp::Or => {
+                if self.expr.ty != Ty::Bool {
+                    return Err(BuildError::TypeMismatch {
+                        context: "logical op lhs",
+                        expected: "Bool".into(),
+                        found: self.expr.ty,
+                    });
+                }
+                if rhs.expr.ty != Ty::Bool {
+                    return Err(BuildError::TypeMismatch {
+                        context: "logical op rhs",
+                        expected: "Bool".into(),
+                        found: rhs.expr.ty,
+                    });
+                }
+                Ty::Bool
+            }
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                if self.expr.ty != rhs.expr.ty {
+                    return Err(BuildError::TypeMismatch {
+                        context: "comparison rhs",
+                        expected: format!("{:?}", self.expr.ty),
+                        found: rhs.expr.ty,
+                    });
+                }
+                Ty::Bool
+            }
+            BinOp::Shl | BinOp::Shr => {
+                let Some(lhs_int) = self.expr.ty.int() else {
+                    return Err(BuildError::TypeMismatch {
+                        context: "shift lhs",
+                        expected: "integer".into(),
+                        found: self.expr.ty,
+                    });
+                };
+                if rhs.expr.ty.int().is_none() {
+                    return Err(BuildError::TypeMismatch {
+                        context: "shift rhs",
+                        expected: "integer".into(),
+                        found: rhs.expr.ty,
+                    });
+                }
+                Ty::Int(lhs_int)
+            }
+            BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
+                if self.expr.ty != rhs.expr.ty {
+                    return Err(BuildError::TypeMismatch {
+                        context: "bitwise op rhs",
+                        expected: format!("{:?}", self.expr.ty),
+                        found: rhs.expr.ty,
+                    });
+                }
+                if !self.expr.ty.is_scalar() {
+                    return Err(BuildError::TypeMismatch {
+                        context: "bitwise op lhs",
+                        expected: "Bool or integer".into(),
+                        found: self.expr.ty,
+                    });
+                }
+                self.expr.ty.clone()
+            }
+            BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Div | BinOp::Rem => {
+                let Some(lhs_int) = self.expr.ty.int() else {
+                    return Err(BuildError::TypeMismatch {
+                        context: "arithmetic op lhs",
+                        expected: "integer".into(),
+                        found: self.expr.ty,
+                    });
+                };
+                if rhs.expr.ty != Ty::Int(lhs_int) {
+                    return Err(BuildError::TypeMismatch {
+                        context: "arithmetic op rhs",
+                        expected: format!("{:?}", Ty::Int(lhs_int)),
+                        found: rhs.expr.ty,
+                    });
+                }
+                Ty::Int(lhs_int)
+            }
+        };
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Binary(op, Box::new(self.expr), Box::new(rhs.expr)),
+                ty: res_ty,
+            },
+        })
+    }
+
+    pub fn wrapping_add(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Add, rhs)
+    }
+    pub fn wrapping_sub(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Sub, rhs)
+    }
+    pub fn wrapping_mul(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Mul, rhs)
+    }
+    pub fn div_trunc(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Div, rhs)
+    }
+    pub fn rem_trunc(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Rem, rhs)
+    }
+    pub fn bit_and(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::BitAnd, rhs)
+    }
+    pub fn bit_or(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::BitOr, rhs)
+    }
+    pub fn bit_xor(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::BitXor, rhs)
+    }
+    pub fn shift_left(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Shl, rhs)
+    }
+    pub fn shift_right(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Shr, rhs)
+    }
+    pub fn eq(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Eq, rhs)
+    }
+    pub fn ne(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Ne, rhs)
+    }
+    pub fn lt(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Lt, rhs)
+    }
+    pub fn le(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Le, rhs)
+    }
+    pub fn gt(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Gt, rhs)
+    }
+    pub fn ge(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Ge, rhs)
+    }
+    pub fn and(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::And, rhs)
+    }
+    pub fn or(self, rhs: Self) -> BuildResult<Self> {
+        self.binary(BinOp::Or, rhs)
+    }
+
+    pub fn intrinsic(k: Intrinsic, args: Vec<StagedVal>) -> BuildResult<Self> {
+        let arity = match k {
+            Intrinsic::Abs
+            | Intrinsic::CountOnes
+            | Intrinsic::TrailingZeros
+            | Intrinsic::LeadingZeros
+            | Intrinsic::ReverseBits => 1,
+            Intrinsic::WrappingShl
+            | Intrinsic::WrappingShr
+            | Intrinsic::DivEuclid
+            | Intrinsic::RemEuclid
+            | Intrinsic::Min
+            | Intrinsic::Max => 2,
+        };
+        if args.len() != arity {
+            return Err(BuildError::ArityMismatch {
+                context: format!("intrinsic {k:?}"),
+                expected: arity,
+                found: args.len(),
+            });
+        }
+        let Some(lhs_int) = args[0].expr.ty.int() else {
+            return Err(BuildError::TypeMismatch {
+                context: "intrinsic receiver",
+                expected: "integer".into(),
+                found: args[0].expr.ty.clone(),
+            });
+        };
+        let res_ty = match k {
+            Intrinsic::WrappingShl | Intrinsic::WrappingShr => {
+                if args[1].expr.ty != Ty::Int(Int::U32) {
+                    return Err(BuildError::TypeMismatch {
+                        context: "wrapping shift amount",
+                        expected: "Int(U32)".into(),
+                        found: args[1].expr.ty.clone(),
+                    });
+                }
+                Ty::Int(lhs_int)
+            }
+            Intrinsic::DivEuclid | Intrinsic::RemEuclid | Intrinsic::Min | Intrinsic::Max => {
+                if args[1].expr.ty != Ty::Int(lhs_int) {
+                    return Err(BuildError::TypeMismatch {
+                        context: "intrinsic rhs",
+                        expected: format!("{:?}", Ty::Int(lhs_int)),
+                        found: args[1].expr.ty.clone(),
+                    });
+                }
+                Ty::Int(lhs_int)
+            }
+            Intrinsic::Abs => {
+                if !lhs_int.signed() {
+                    return Err(BuildError::TypeMismatch {
+                        context: "Intrinsic::Abs",
+                        expected: "signed integer".into(),
+                        found: args[0].expr.ty.clone(),
+                    });
+                }
+                Ty::Int(lhs_int)
+            }
+            Intrinsic::CountOnes | Intrinsic::TrailingZeros | Intrinsic::LeadingZeros => {
+                Ty::Int(Int::U32)
+            }
+            Intrinsic::ReverseBits => Ty::Int(lhs_int),
+        };
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Intrinsic(k, args.into_iter().map(|a| a.expr).collect()),
+                ty: res_ty,
+            },
+        })
+    }
+
+    pub fn cast(self, to: Int) -> BuildResult<Self> {
+        if !self.expr.ty.is_scalar() {
+            return Err(BuildError::TypeMismatch {
+                context: "cast operand",
+                expected: "Bool or integer".into(),
+                found: self.expr.ty,
+            });
+        }
+        if self.expr.ty == Ty::Int(to) {
+            return Ok(self);
+        }
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Cast(Box::new(self.expr)),
+                ty: Ty::Int(to),
+            },
+        })
+    }
+
+    /// Indexes an array expression by a `u64` index.
+    pub fn index(self, idx: StagedVal) -> BuildResult<Self> {
+        let Some((elem_ty, _)) = self.expr.ty.array() else {
+            return Err(BuildError::TypeMismatch {
+                context: "array index base",
+                expected: "Array".into(),
+                found: self.expr.ty,
+            });
+        };
+        if idx.expr.ty != Ty::Int(Int::U64) {
+            return Err(BuildError::TypeMismatch {
+                context: "array index",
+                expected: "Int(U64)".into(),
+                found: idx.expr.ty,
+            });
+        }
+        let elem_ty = elem_ty.clone();
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Index(Box::new(self.expr), Box::new(idx.expr)),
+                ty: elem_ty,
+            },
+        })
+    }
+
+    /// Projects field `index` of a tuple expression.
+    pub fn field(self, index: u32) -> BuildResult<Self> {
+        let Some(fields) = self.expr.ty.tuple() else {
+            return Err(BuildError::TypeMismatch {
+                context: "tuple field base",
+                expected: "Tuple".into(),
+                found: self.expr.ty,
+            });
+        };
+        let Some(field_ty) = fields.get(index as usize) else {
+            return Err(BuildError::FieldOutOfBounds {
+                index,
+                len: fields.len(),
+            });
+        };
+        let field_ty = field_ty.clone();
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Field(Box::new(self.expr), index),
+                ty: field_ty,
+            },
+        })
+    }
+
+    /// Constructs a checked call to a runtime/visitor [`HostFn`].
+    pub fn host(f: HostFn, args: Vec<StagedVal>) -> BuildResult<Self> {
+        let (param_tys, ret_ty) = f.sig();
+        if args.len() != param_tys.len() {
+            return Err(BuildError::ArityMismatch {
+                context: format!("HostFn::{}", f.name()),
+                expected: param_tys.len(),
+                found: args.len(),
+            });
+        }
+        for (a, expected) in args.iter().zip(&param_tys) {
+            if &a.expr.ty != expected {
+                return Err(BuildError::TypeMismatch {
+                    context: "host call argument",
+                    expected: format!("{expected:?}"),
+                    found: a.expr.ty.clone(),
+                });
+            }
+        }
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Host(f, args.into_iter().map(|a| a.expr).collect()),
+                ty: ret_ty,
+            },
+        })
+    }
+
+    /// Constructs a checked call into the interned-value arena ([`ArenaFn`]).
+    pub fn arena(f: ArenaFn, args: Vec<StagedVal>) -> BuildResult<Self> {
+        let (param_tys, ret_ty) = f.sig();
+        if args.len() != param_tys.len() {
+            return Err(BuildError::ArityMismatch {
+                context: format!("ArenaFn::{}", f.name()),
+                expected: param_tys.len(),
+                found: args.len(),
+            });
+        }
+        for (a, expected) in args.iter().zip(&param_tys) {
+            if &a.expr.ty != expected {
+                return Err(BuildError::TypeMismatch {
+                    context: "arena call argument",
+                    expected: format!("{expected:?}"),
+                    found: a.expr.ty.clone(),
+                });
+            }
+        }
+        Ok(Self {
+            expr: Expr {
+                kind: ExprKind::Arena(f, args.into_iter().map(|a| a.expr).collect()),
+                ty: ret_ty,
+            },
+        })
+    }
+}
+
+/// Handle to a declared local variable inside a function.
+#[derive(Clone, Debug, PartialEq)]
+pub struct StagedLocal {
+    local: Local,
+    name: String,
+    ty: Ty,
+    shared: bool,
+}
+
+impl StagedLocal {
+    pub fn local(&self) -> Local {
+        self.local
+    }
+
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn ty(&self) -> &Ty {
+        &self.ty
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    pub fn get(&self) -> StagedVal {
+        StagedVal {
+            expr: Expr {
+                kind: ExprKind::Local(self.local),
+                ty: self.ty.clone(),
+            },
+        }
+    }
+
+    pub fn place(&self) -> StagedPlace {
+        StagedPlace {
+            place: Place::Local(self.local),
+            ty: self.ty.clone(),
+            root_name: self.name.clone(),
+            shared: self.shared,
+        }
+    }
+}
+
+/// Handle to a typed place (root local + index/field projections).
+#[derive(Clone, Debug, PartialEq)]
+pub struct StagedPlace {
+    place: Place,
+    ty: Ty,
+    root_name: String,
+    shared: bool,
+}
+
+impl StagedPlace {
+    pub fn ty(&self) -> &Ty {
+        &self.ty
+    }
+
+    pub fn is_shared(&self) -> bool {
+        self.shared
+    }
+
+    pub fn into_place(self) -> Place {
+        self.place
+    }
+
+    /// Projects an array element place `self[idx]`.
+    pub fn index(self, idx: StagedVal) -> BuildResult<Self> {
+        let Some((elem_ty, _)) = self.ty.array() else {
+            return Err(BuildError::TypeMismatch {
+                context: "place index base",
+                expected: "Array".into(),
+                found: self.ty,
+            });
+        };
+        if idx.expr.ty != Ty::Int(Int::U64) {
+            return Err(BuildError::TypeMismatch {
+                context: "place index",
+                expected: "Int(U64)".into(),
+                found: idx.expr.ty,
+            });
+        }
+        let elem_ty = elem_ty.clone();
+        Ok(Self {
+            place: Place::Index(Box::new(self.place), Box::new(idx.expr)),
+            ty: elem_ty,
+            root_name: self.root_name,
+            shared: self.shared,
+        })
+    }
+
+    /// Projects a tuple field place `self.index`.
+    pub fn field(self, index: u32) -> BuildResult<Self> {
+        let Some(fields) = self.ty.tuple() else {
+            return Err(BuildError::TypeMismatch {
+                context: "place field base",
+                expected: "Tuple".into(),
+                found: self.ty,
+            });
+        };
+        let Some(field_ty) = fields.get(index as usize) else {
+            return Err(BuildError::FieldOutOfBounds {
+                index,
+                len: fields.len(),
+            });
+        };
+        let field_ty = field_ty.clone();
+        Ok(Self {
+            place: Place::Field(Box::new(self.place), index),
+            ty: field_ty,
+            root_name: self.root_name,
+            shared: self.shared,
+        })
+    }
+}
+
+/// A typed function call argument.
+#[derive(Clone, Debug, PartialEq)]
+pub enum StagedArg {
+    Value(StagedVal),
+    Place(StagedPlace),
+}
+
+impl StagedArg {
+    pub fn value(v: impl Into<StagedVal>) -> Self {
+        Self::Value(v.into())
+    }
+
+    pub fn place(p: StagedPlace) -> Self {
+        Self::Place(p)
+    }
+
+    pub fn local_ref(l: &StagedLocal) -> Self {
+        Self::Place(l.place())
+    }
+
+    fn ty(&self) -> &Ty {
+        match self {
+            Self::Value(v) => v.ty(),
+            Self::Place(p) => p.ty(),
+        }
+    }
+}
+
+/// Handle to a declared module constant.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ConstRef {
+    name: String,
+    ty: Ty,
+}
+
+impl ConstRef {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn ty(&self) -> &Ty {
+        &self.ty
+    }
+
+    pub fn val(&self) -> StagedVal {
+        StagedVal {
+            expr: Expr {
+                kind: ExprKind::Const(self.name.clone()),
+                ty: self.ty.clone(),
+            },
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ABI packing helpers using `warpspec_abi` constants directly
+// ---------------------------------------------------------------------------
+
+/// Typed IR helpers for `warpspec_abi`'s packed `build` return values and counters.
+pub mod abi {
+    use super::TypedVal;
+
+    /// Packs `(count << COUNT_SHIFT) | (outcome & OUTCOME_MASK)`.
+    ///
+    /// Counts `0` or above `MULT_MAX` pack with raw count `0` (fork overflow sentinel) unless
+    /// `outcome == DISABLED`, matching `warpspec_abi::pack_build`.
+    pub fn pack_build(outcome: TypedVal<u32>, count: TypedVal<u32>) -> TypedVal<u32> {
+        let masked_outcome = outcome.bit_and(TypedVal::lit(warpspec_abi::OUTCOME_MASK));
+        let is_disabled = masked_outcome
+            .clone()
+            .eq(TypedVal::lit(warpspec_abi::DISABLED));
+        let in_range = count
+            .clone()
+            .gt(TypedVal::lit(0u32))
+            .and(count.clone().le(TypedVal::lit(warpspec_abi::MULT_MAX)));
+        let raw_count = in_range.select(count, TypedVal::lit(0u32));
+        let packed = raw_count
+            .wrapping_shl(TypedVal::lit(warpspec_abi::COUNT_SHIFT))
+            .bit_or(masked_outcome);
+        is_disabled.select(TypedVal::lit(warpspec_abi::DISABLED), packed)
+    }
+
+    /// Extracts the 2-bit outcome code (`raw & OUTCOME_MASK`).
+    pub fn build_outcome(raw: TypedVal<u32>) -> TypedVal<u32> {
+        raw.bit_and(TypedVal::lit(warpspec_abi::OUTCOME_MASK))
+    }
+
+    /// Extracts the packed raw count (`raw >> COUNT_SHIFT`).
+    pub fn build_raw_count(raw: TypedVal<u32>) -> TypedVal<u32> {
+        raw.wrapping_shr(TypedVal::lit(warpspec_abi::COUNT_SHIFT))
+    }
+
+    /// Whether a packed `build` return encodes fork overflow (`outcome != DISABLED && count == 0`).
+    pub fn is_fork_overflow(raw: TypedVal<u32>) -> TypedVal<bool> {
+        build_outcome(raw.clone())
+            .ne(TypedVal::lit(warpspec_abi::DISABLED))
+            .and(build_raw_count(raw).eq(TypedVal::lit(0u32)))
+    }
+
+    /// Saturating `u32` addition so generated-successor counters never silently wrap to 0.
+    pub fn saturating_add_u32(a: TypedVal<u32>, b: TypedVal<u32>) -> TypedVal<u32> {
+        let room = TypedVal::lit(u32::MAX).wrapping_sub(a.clone());
+        b.clone()
+            .gt(room)
+            .select(TypedVal::lit(u32::MAX), a.wrapping_add(b))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Module, Function, Block, and Switch Builders
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug, PartialEq)]
+struct FuncSig {
+    params: Vec<(Pass, Ty)>,
+    ret: Ty,
+    sink: bool,
+}
+
+/// Typed builder for constructing a complete [`Module`] and its [`ModelMeta`].
+#[derive(Clone, Debug)]
+pub struct ModuleBuilder {
+    consts: Vec<Const>,
+    const_tys: HashMap<String, Ty>,
+    funcs: Vec<Func>,
+    func_sigs: HashMap<String, FuncSig>,
+    defined_funcs: HashSet<String>,
+    meta: Meta,
+    live: Liveness,
+    pruned_trace: Option<Result<PrunedTrace, String>>,
+    intern: Option<Intern>,
+}
+
+impl Default for ModuleBuilder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ModuleBuilder {
+    /// Creates an empty module builder with default [`Meta`] (using `warpspec_abi`'s standard
+    /// invariant code flags).
+    pub fn new() -> Self {
+        let meta = Meta {
+            inv_eval_error: warpspec_abi::INV_EVAL_ERROR,
+            inv_overflow: warpspec_abi::INV_OVERFLOW,
+            ..Meta::default()
+        };
+        Self {
+            consts: Vec::new(),
+            const_tys: HashMap::new(),
+            funcs: Vec::new(),
+            func_sigs: HashMap::new(),
+            defined_funcs: HashSet::new(),
+            meta,
+            live: Liveness::Off,
+            pruned_trace: None,
+            intern: None,
+        }
+    }
+
+    /// Returns a mutable reference to the module's [`Meta`].
+    pub fn meta_mut(&mut self) -> &mut Meta {
+        &mut self.meta
+    }
+
+    /// Returns a shared reference to the module's [`Meta`].
+    pub fn meta(&self) -> &Meta {
+        &self.meta
+    }
+
+    /// Configures state width in 64-bit words and initial states.
+    pub fn set_init(&mut self, words: u64, init: Vec<u64>, init_generated: u64) -> &mut Self {
+        self.meta.words = words;
+        self.meta.init = init;
+        self.meta.init_generated = init_generated;
+        self
+    }
+
+    /// Sets `check_deadlock` on metadata.
+    pub fn set_check_deadlock(&mut self, check: bool) -> &mut Self {
+        self.meta.check_deadlock = check;
+        self
+    }
+
+    /// Sets invariant names and `inv_one_code` on metadata.
+    pub fn set_invariants(&mut self, names: Vec<String>, one_code: bool) -> &mut Self {
+        self.meta.invariant_names = names;
+        self.meta.inv_one_code = one_code;
+        self
+    }
+
+    /// Sets liveness state ([`Liveness::Off`], [`Liveness::Lowered`], or [`Liveness::Unsupported`]).
+    pub fn set_liveness(&mut self, live: Liveness) -> &mut Self {
+        self.live = live;
+        self
+    }
+
+    /// Sets the interned-value arena seed metadata.
+    pub fn set_intern(&mut self, intern: Intern) -> &mut Self {
+        self.intern = Some(intern);
+        self
+    }
+
+    /// Sets the pruned-state trace decoders.
+    pub fn set_pruned_trace(&mut self, trace: Result<PrunedTrace, String>) -> &mut Self {
+        self.pruned_trace = Some(trace);
+        self
+    }
+
+    /// Adds a typed module constant or static lookup table, validating its value against `ty`.
+    pub fn add_const(
+        &mut self,
+        name: impl Into<String>,
+        ty: Ty,
+        value: ConstVal,
+    ) -> BuildResult<ConstRef> {
+        let name = name.into();
+        if !is_valid_ident(&name) {
+            return Err(BuildError::InvalidIdent(name));
+        }
+        if self.const_tys.contains_key(&name) {
+            return Err(BuildError::DuplicateConst(name));
+        }
+        if !const_val_matches_ty(&value, &ty) {
+            return Err(BuildError::InvalidConstVal { name, ty });
+        }
+        self.const_tys.insert(name.clone(), ty.clone());
+        self.consts.push(Const {
+            name: name.clone(),
+            ty: ty.clone(),
+            value,
+        });
+        Ok(ConstRef { name, ty })
+    }
+
+    pub fn add_bool_const(&mut self, name: impl Into<String>, v: bool) -> BuildResult<ConstRef> {
+        self.add_const(name, Ty::Bool, ConstVal::Bool(v))
+    }
+
+    pub fn add_int_const(
+        &mut self,
+        name: impl Into<String>,
+        ty: Int,
+        v: i128,
+    ) -> BuildResult<ConstRef> {
+        if ty.wrap(v) != v {
+            return Err(BuildError::IntOutOfRange { ty, value: v });
+        }
+        self.add_const(name, Ty::Int(ty), ConstVal::Int(v))
+    }
+
+    pub fn add_u32_const(&mut self, name: impl Into<String>, v: u32) -> BuildResult<ConstRef> {
+        self.add_int_const(name, Int::U32, i128::from(v))
+    }
+
+    pub fn add_u64_const(&mut self, name: impl Into<String>, v: u64) -> BuildResult<ConstRef> {
+        self.add_int_const(name, Int::U64, i128::from(v))
+    }
+
+    pub fn add_i64_const(&mut self, name: impl Into<String>, v: i64) -> BuildResult<ConstRef> {
+        self.add_int_const(name, Int::I64, i128::from(v))
+    }
+
+    /// Adds a static `[u64; N]` lookup table constant.
+    pub fn add_u64_table(
+        &mut self,
+        name: impl Into<String>,
+        values: &[u64],
+    ) -> BuildResult<ConstRef> {
+        let ty = Ty::Array(Box::new(Ty::Int(Int::U64)), values.len() as u64);
+        let val = ConstVal::Array(
+            values
+                .iter()
+                .map(|&v| ConstVal::Int(i128::from(v)))
+                .collect(),
+        );
+        self.add_const(name, ty, val)
+    }
+
+    /// Adds a static `[u32; N]` lookup table constant.
+    pub fn add_u32_table(
+        &mut self,
+        name: impl Into<String>,
+        values: &[u32],
+    ) -> BuildResult<ConstRef> {
+        let ty = Ty::Array(Box::new(Ty::Int(Int::U32)), values.len() as u64);
+        let val = ConstVal::Array(
+            values
+                .iter()
+                .map(|&v| ConstVal::Int(i128::from(v)))
+                .collect(),
+        );
+        self.add_const(name, ty, val)
+    }
+
+    /// Adds a static `[i64; N]` lookup table constant.
+    pub fn add_i64_table(
+        &mut self,
+        name: impl Into<String>,
+        values: &[i64],
+    ) -> BuildResult<ConstRef> {
+        let ty = Ty::Array(Box::new(Ty::Int(Int::I64)), values.len() as u64);
+        let val = ConstVal::Array(
+            values
+                .iter()
+                .map(|&v| ConstVal::Int(i128::from(v)))
+                .collect(),
+        );
+        self.add_const(name, ty, val)
+    }
+
+    /// Adds the standard `warpspec_abi` model outcome, fault, invariant, pruned, and site
+    /// constants directly from `warpspec_abi`.
+    pub fn add_abi_model_consts(&mut self) -> BuildResult<()> {
+        for (name, val) in [
+            ("BUILT", warpspec_abi::BUILT),
+            ("CONSTRAINED", warpspec_abi::CONSTRAINED),
+            ("DISABLED", warpspec_abi::DISABLED),
+            ("OVERFLOW", warpspec_abi::OVERFLOW),
+            ("FAULT_OVERFLOW", warpspec_abi::FAULT_OVERFLOW),
+            ("FAULT_EVAL", warpspec_abi::FAULT_EVAL),
+            ("FAULT_ASSERT", warpspec_abi::FAULT_ASSERT),
+            ("FAULT_CONSTRAINT", warpspec_abi::FAULT_CONSTRAINT),
+            (
+                "FAULT_ACTION_CONSTRAINT",
+                warpspec_abi::FAULT_ACTION_CONSTRAINT,
+            ),
+            ("FAULT_PRUNING", warpspec_abi::FAULT_PRUNING),
+            ("FAULT_MODULE", warpspec_abi::FAULT_MODULE),
+            ("INV_EVAL_ERROR", warpspec_abi::INV_EVAL_ERROR),
+            ("INV_OVERFLOW", warpspec_abi::INV_OVERFLOW),
+            ("PRUNED_PROPERTY", warpspec_abi::PRUNED_PROPERTY),
+            ("PRUNED_TRUNCATED", warpspec_abi::PRUNED_TRUNCATED),
+        ] {
+            self.add_u32_const(name, val)?;
+        }
+        for (name, val) in [
+            ("NO_SITE", warpspec_abi::NO_SITE),
+            ("GENERATED_SITE", warpspec_abi::GENERATED_SITE),
+            ("COMPOSED_SITE", warpspec_abi::COMPOSED_SITE),
+            ("INCOMPLETE_SITE", warpspec_abi::INCOMPLETE_SITE),
+            ("FORK_SITE", warpspec_abi::FORK_SITE),
+            ("TRUNCATED_SITE", warpspec_abi::TRUNCATED_SITE),
+        ] {
+            self.add_u64_const(name, val)?;
+        }
+        Ok(())
+    }
+
+    /// Looks up a previously declared module constant.
+    pub fn get_const(&self, name: &str) -> BuildResult<ConstRef> {
+        let Some(ty) = self.const_tys.get(name) else {
+            return Err(BuildError::UnknownConst(name.into()));
+        };
+        Ok(ConstRef {
+            name: name.into(),
+            ty: ty.clone(),
+        })
+    }
+
+    /// Forward-declares a function signature so other functions can call it before its body is
+    /// defined.
+    pub fn declare_func(
+        &mut self,
+        name: impl Into<String>,
+        params: Vec<(Pass, Ty)>,
+        ret: Ty,
+        sink: bool,
+    ) -> BuildResult<()> {
+        let name = name.into();
+        if !is_valid_ident(&name) {
+            return Err(BuildError::InvalidIdent(name));
+        }
+        let sig = FuncSig { params, ret, sink };
+        if let Some(existing) = self.func_sigs.get(&name) {
+            if existing != &sig {
+                return Err(BuildError::SignatureMismatch {
+                    func: name,
+                    detail: "re-declared with a different signature".into(),
+                });
+            }
+            return Ok(());
+        }
+        self.func_sigs.insert(name, sig);
+        Ok(())
+    }
+
+    /// Defines a function using a closure that receives a [`FnBuilder`].
+    pub fn func<F>(
+        &mut self,
+        name: impl Into<String>,
+        ret: Ty,
+        sink: bool,
+        build: F,
+    ) -> BuildResult<()>
+    where
+        F: FnOnce(&mut FnBuilder<'_>) -> BuildResult<()>,
+    {
+        let name = name.into();
+        if !is_valid_ident(&name) {
+            return Err(BuildError::InvalidIdent(name));
+        }
+        if self.defined_funcs.contains(&name) {
+            return Err(BuildError::DuplicateFunc(name));
+        }
+        let mut fb = FnBuilder::new(name.clone(), ret, sink, &self.const_tys, &self.func_sigs);
+        build(&mut fb)?;
+        let func = fb.finish()?;
+        let sig = FuncSig {
+            params: func
+                .params
+                .iter()
+                .map(|p| (p.pass, func.locals[p.local.0 as usize].ty.clone()))
+                .collect(),
+            ret: func.ret.clone(),
+            sink: func.sink,
+        };
+        if let Some(declared) = self.func_sigs.get(&name)
+            && declared != &sig
+        {
+            return Err(BuildError::SignatureMismatch {
+                func: name,
+                detail: "definition does not match prior forward declaration".into(),
+            });
+        }
+        self.func_sigs.insert(name.clone(), sig);
+        self.defined_funcs.insert(name);
+        self.funcs.push(func);
+        Ok(())
+    }
+
+    /// Builds a [`Live`] liveness sub-module using [`FnBuilder`]s that can reference all
+    /// constants and helper functions already declared on this [`ModuleBuilder`].
+    pub fn build_live<F>(
+        &mut self,
+        state_atoms: u64,
+        step_atoms: u64,
+        tables: BTreeMap<String, Table>,
+        build: F,
+    ) -> BuildResult<()>
+    where
+        F: FnOnce(&mut LiveBuilder<'_>) -> BuildResult<()>,
+    {
+        let mut lb = LiveBuilder {
+            const_tys: &self.const_tys,
+            func_sigs: self.func_sigs.clone(),
+            defined_live: HashSet::new(),
+            funcs: Vec::new(),
+        };
+        build(&mut lb)?;
+        let live = Live {
+            state_atoms,
+            step_atoms,
+            funcs: lb.funcs,
+            tables,
+        };
+        live.meta().map_err(BuildError::InvalidLiveness)?;
+        self.live = Liveness::Lowered(live);
+        Ok(())
+    }
+
+    /// Validates that every forward-declared function was defined and returns the built
+    /// [`Module`].
+    pub fn finish(self) -> BuildResult<Module> {
+        for name in self.func_sigs.keys() {
+            if !self.defined_funcs.contains(name) {
+                return Err(BuildError::UndefinedFunc(name.clone()));
+            }
+        }
+        Ok(Module {
+            consts: self.consts,
+            funcs: self.funcs,
+            meta: self.meta,
+            live: self.live,
+            pruned_trace: self.pruned_trace,
+            intern: self.intern,
+        })
+    }
+
+    /// Finishes the [`Module`] and builds its validated [`ModelMeta`] for `name`.
+    pub fn finish_with_meta(self, name: &str) -> BuildResult<(Module, ModelMeta)> {
+        let module = self.finish()?;
+        let liveness = match &module.live {
+            Liveness::Off => None,
+            Liveness::Unsupported(why) => Some(meta::Liveness::Unsupported(why.clone())),
+            Liveness::Lowered(l) => Some(meta::Liveness::Lowered(
+                l.meta().map_err(BuildError::InvalidLiveness)?,
+            )),
+        };
+        let model_meta = ModelMeta::new(name, &module, liveness);
+        Ok((module, model_meta))
+    }
+}
+
+/// Builder for a module's liveness atom functions (`live_state`, `live_step`, etc.).
+pub struct LiveBuilder<'m> {
+    const_tys: &'m HashMap<String, Ty>,
+    func_sigs: HashMap<String, FuncSig>,
+    defined_live: HashSet<String>,
+    funcs: Vec<Func>,
+}
+
+impl LiveBuilder<'_> {
+    pub fn func<F>(&mut self, name: impl Into<String>, ret: Ty, build: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut FnBuilder<'_>) -> BuildResult<()>,
+    {
+        let name = name.into();
+        if !is_valid_ident(&name) {
+            return Err(BuildError::InvalidIdent(name));
+        }
+        if self.defined_live.contains(&name) || self.func_sigs.contains_key(&name) {
+            return Err(BuildError::DuplicateFunc(name));
+        }
+        let mut fb = FnBuilder::new(name.clone(), ret, false, self.const_tys, &self.func_sigs);
+        build(&mut fb)?;
+        let func = fb.finish()?;
+        let sig = FuncSig {
+            params: func
+                .params
+                .iter()
+                .map(|p| (p.pass, func.locals[p.local.0 as usize].ty.clone()))
+                .collect(),
+            ret: func.ret.clone(),
+            sink: false,
+        };
+        self.func_sigs.insert(name.clone(), sig);
+        self.defined_live.insert(name);
+        self.funcs.push(func);
+        Ok(())
+    }
+}
+
+/// Shared function state (locals, labels, signatures) borrowed by nested [`BlockBuilder`]s.
+struct FnState<'m> {
+    name: String,
+    params: Vec<Param>,
+    sink: bool,
+    ret: Ty,
+    locals: Vec<LocalDecl>,
+    used_names: HashSet<String>,
+    labels: u32,
+    /// Expected exit value type for each label (`None` for statement blocks, `Some(ty)` for
+    /// expression blocks).
+    label_tys: Vec<Option<Ty>>,
+    /// Stack of enclosing labeled blocks (`(label, loop_depth_at_entry)`), innermost last.
+    active_labels: Vec<(Label, u32)>,
+    /// Nesting depth of enclosing loops (`while` / `loop`).
+    loop_depth: u32,
+    const_tys: &'m HashMap<String, Ty>,
+    func_sigs: &'m HashMap<String, FuncSig>,
+}
+
+impl<'m> FnState<'m> {
+    fn alloc_local(&mut self, hint: &str, ty: Ty) -> BuildResult<(Local, String)> {
+        let id = u32::try_from(self.locals.len())
+            .map_err(|_| BuildError::CapacityOverflow("more than u32::MAX locals"))?;
+        let base = sanitize_local_hint(hint);
+        let name = if self.used_names.insert(base.clone()) {
+            base
+        } else {
+            let sep = if base.ends_with('_') { "" } else { "_" };
+            let mut k: u64 = 1;
+            loop {
+                let cand = format!("{base}{sep}{k}");
+                if self.used_names.insert(cand.clone()) {
+                    break cand;
+                }
+                k = k
+                    .checked_add(1)
+                    .ok_or(BuildError::CapacityOverflow("local name disambiguation"))?;
+            }
+        };
+        self.locals.push(LocalDecl {
+            name: name.clone(),
+            ty,
+        });
+        Ok((Local(id), name))
+    }
+
+    fn alloc_label(&mut self, value_ty: Option<Ty>) -> BuildResult<Label> {
+        let id = self.labels;
+        self.labels = self
+            .labels
+            .checked_add(1)
+            .ok_or(BuildError::CapacityOverflow("more than u32::MAX labels"))?;
+        self.label_tys.push(value_ty);
+        Ok(Label(id))
+    }
+
+    fn const_val(&self, name: &str) -> BuildResult<StagedVal> {
+        let Some(ty) = self.const_tys.get(name) else {
+            return Err(BuildError::UnknownConst(name.into()));
+        };
+        Ok(StagedVal {
+            expr: Expr {
+                kind: ExprKind::Const(name.into()),
+                ty: ty.clone(),
+            },
+        })
+    }
+
+    fn call(&self, func: &str, args: Vec<StagedArg>) -> BuildResult<StagedVal> {
+        let sig = if func == self.name {
+            FuncSig {
+                params: self
+                    .params
+                    .iter()
+                    .map(|p| (p.pass, self.locals[p.local.0 as usize].ty.clone()))
+                    .collect(),
+                ret: self.ret.clone(),
+                sink: self.sink,
+            }
+        } else {
+            self.func_sigs
+                .get(func)
+                .cloned()
+                .ok_or_else(|| BuildError::UnknownFunc(func.into()))?
+        };
+        if sig.sink && !self.sink {
+            return Err(BuildError::MissingSink {
+                context: format!("call to `{func}`"),
+            });
+        }
+        if args.len() != sig.params.len() {
+            return Err(BuildError::ArityMismatch {
+                context: format!("call to `{func}`"),
+                expected: sig.params.len(),
+                found: args.len(),
+            });
+        }
+        let mut ir_args = Vec::with_capacity(args.len());
+        for (idx, (arg, (pass, expected_ty))) in args.into_iter().zip(&sig.params).enumerate() {
+            if arg.ty() != expected_ty {
+                return Err(BuildError::TypeMismatch {
+                    context: "call argument",
+                    expected: format!("{expected_ty:?}"),
+                    found: arg.ty().clone(),
+                });
+            }
+            match (arg, *pass) {
+                (StagedArg::Value(v), Pass::Value | Pass::Ref) => {
+                    ir_args.push(Arg::Value(v.expr));
+                }
+                (StagedArg::Place(p), Pass::RefMut) => {
+                    if p.shared {
+                        return Err(BuildError::WriteThroughSharedRef { local: p.root_name });
+                    }
+                    ir_args.push(Arg::Place(p.place));
+                }
+                (StagedArg::Place(p), Pass::Ref | Pass::Value) => {
+                    ir_args.push(Arg::Place(p.place));
+                }
+                (StagedArg::Value(_), Pass::RefMut) => {
+                    return Err(BuildError::InvalidPass {
+                        func: func.into(),
+                        param: idx,
+                        detail: "cannot pass a value by &mut; pass a StagedArg::Place",
+                    });
+                }
+            }
+        }
+        Ok(StagedVal {
+            expr: Expr {
+                kind: ExprKind::Call {
+                    func: func.into(),
+                    args: ir_args,
+                    sink: sig.sink,
+                },
+                ty: sig.ret,
+            },
+        })
+    }
+}
+
+fn sanitize_local_hint(hint: &str) -> String {
+    let cleaned: String = hint
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if cleaned.is_empty()
+        || !cleaned
+            .bytes()
+            .next()
+            .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        || is_rust_keyword(&cleaned)
+    {
+        format!("v_{cleaned}")
+    } else {
+        cleaned
+    }
+}
+
+/// Builder for one IR [`Func`]: declares parameters, then constructs statements in its body.
+pub struct FnBuilder<'m> {
+    state: FnState<'m>,
+    stmts: Vec<Stmt>,
+}
+
+impl<'m> FnBuilder<'m> {
+    fn new(
+        name: String,
+        ret: Ty,
+        sink: bool,
+        const_tys: &'m HashMap<String, Ty>,
+        func_sigs: &'m HashMap<String, FuncSig>,
+    ) -> Self {
+        Self {
+            state: FnState {
+                name,
+                params: Vec::new(),
+                sink,
+                ret,
+                locals: Vec::new(),
+                used_names: HashSet::new(),
+                labels: 0,
+                label_tys: Vec::new(),
+                active_labels: Vec::new(),
+                loop_depth: 0,
+                const_tys,
+                func_sigs,
+            },
+            stmts: Vec::new(),
+        }
+    }
+
+    /// Adds a parameter to the function.
+    pub fn param(&mut self, name: &str, ty: Ty, pass: Pass) -> BuildResult<StagedLocal> {
+        let (local, actual_name) = self.state.alloc_local(name, ty.clone())?;
+        self.state.params.push(Param { local, pass });
+        Ok(StagedLocal {
+            local,
+            name: actual_name,
+            ty,
+            shared: pass == Pass::Ref,
+        })
+    }
+
+    /// Adds a compile-time typed scalar parameter to the function.
+    pub fn param_typed<T: IrType>(&mut self, name: &str, pass: Pass) -> BuildResult<TypedLocal<T>> {
+        let (local, actual_name) = self.state.alloc_local(name, T::ir_ty())?;
+        self.state.params.push(Param { local, pass });
+        Ok(TypedLocal {
+            local,
+            name: actual_name,
+            shared: pass == Pass::Ref,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Returns a [`BlockBuilder`] over the function's top-level body.
+    pub fn body(&mut self) -> BlockBuilder<'_, 'm> {
+        BlockBuilder {
+            state: &mut self.state,
+            stmts: &mut self.stmts,
+        }
+    }
+
+    fn finish(self) -> BuildResult<Func> {
+        Ok(Func {
+            name: self.state.name,
+            params: self.state.params,
+            sink: self.state.sink,
+            ret: self.state.ret,
+            locals: self.state.locals,
+            labels: self.state.labels,
+            body: Block { stmts: self.stmts },
+        })
+    }
+}
+
+/// Builder for a structured [`Block`] of IR statements.
+pub struct BlockBuilder<'a, 'm> {
+    state: &'a mut FnState<'m>,
+    stmts: &'a mut Vec<Stmt>,
+}
+
+impl<'a, 'm> BlockBuilder<'a, 'm> {
+    /// Looks up a declared module constant as a typed [`StagedVal`].
+    pub fn const_val(&self, name: &str) -> BuildResult<StagedVal> {
+        self.state.const_val(name)
+    }
+
+    /// Looks up a declared module constant as a compile-time typed [`TypedVal<T>`].
+    pub fn const_typed<T: IrType>(&self, name: &str) -> BuildResult<TypedVal<T>> {
+        TypedVal::from_val(self.state.const_val(name)?)
+    }
+
+    /// Builds a checked call expression to another function in the module.
+    pub fn call(&self, func: &str, args: Vec<StagedArg>) -> BuildResult<StagedVal> {
+        self.state.call(func, args)
+    }
+
+    /// Emits a checked call statement to another function in the module.
+    pub fn call_stmt(&mut self, func: &str, args: Vec<StagedArg>) -> BuildResult<()> {
+        let expr = self.state.call(func, args)?;
+        self.stmts.push(Stmt::Expr(expr.expr));
+        Ok(())
+    }
+
+    /// Declares a new local initialized to `init`.
+    pub fn let_val(&mut self, name: &str, init: impl Into<StagedVal>) -> BuildResult<StagedLocal> {
+        let init = init.into();
+        let ty = init.expr.ty.clone();
+        let (local, actual_name) = self.state.alloc_local(name, ty.clone())?;
+        self.stmts.push(Stmt::Let {
+            local,
+            init: init.expr,
+        });
+        Ok(StagedLocal {
+            local,
+            name: actual_name,
+            ty,
+            shared: false,
+        })
+    }
+
+    /// Declares a compile-time typed local initialized to `init`.
+    pub fn let_typed<T: IrType>(
+        &mut self,
+        name: &str,
+        init: TypedVal<T>,
+    ) -> BuildResult<TypedLocal<T>> {
+        let (local, actual_name) = self.state.alloc_local(name, T::ir_ty())?;
+        self.stmts.push(Stmt::Let {
+            local,
+            init: init.expr,
+        });
+        Ok(TypedLocal {
+            local,
+            name: actual_name,
+            shared: false,
+            _marker: PhantomData,
+        })
+    }
+
+    /// Declares a reference local aliasing `place`.
+    pub fn let_ref(
+        &mut self,
+        name: &str,
+        place: StagedPlace,
+        mutable: bool,
+    ) -> BuildResult<StagedLocal> {
+        if mutable && place.shared {
+            return Err(BuildError::WriteThroughSharedRef {
+                local: place.root_name,
+            });
+        }
+        let ty = place.ty.clone();
+        let (local, actual_name) = self.state.alloc_local(name, ty.clone())?;
+        self.stmts.push(Stmt::LetRef {
+            local,
+            place: place.place,
+            mutable,
+        });
+        Ok(StagedLocal {
+            local,
+            name: actual_name,
+            ty,
+            shared: !mutable || place.shared,
+        })
+    }
+
+    /// Assigns `value` to `place`, checking mutability and type equality.
+    pub fn assign(&mut self, place: StagedPlace, value: impl Into<StagedVal>) -> BuildResult<()> {
+        if place.shared {
+            return Err(BuildError::WriteThroughSharedRef {
+                local: place.root_name,
+            });
+        }
+        let value = value.into();
+        if value.expr.ty != place.ty {
+            return Err(BuildError::TypeMismatch {
+                context: "assignment",
+                expected: format!("{:?}", place.ty),
+                found: value.expr.ty,
+            });
+        }
+        self.stmts.push(Stmt::Assign {
+            place: place.place,
+            value: value.expr,
+        });
+        Ok(())
+    }
+
+    /// Assigns `value` to a local variable.
+    pub fn assign_local(
+        &mut self,
+        local: &StagedLocal,
+        value: impl Into<StagedVal>,
+    ) -> BuildResult<()> {
+        self.assign(local.place(), value)
+    }
+
+    /// Assigns a compile-time typed `value` to a compile-time typed local.
+    pub fn assign_typed<T: IrType>(
+        &mut self,
+        local: &TypedLocal<T>,
+        value: TypedVal<T>,
+    ) -> BuildResult<()> {
+        if local.shared {
+            return Err(BuildError::WriteThroughSharedRef {
+                local: local.name.clone(),
+            });
+        }
+        self.stmts.push(Stmt::Assign {
+            place: Place::Local(local.local),
+            value: value.expr,
+        });
+        Ok(())
+    }
+
+    /// Emits an expression evaluated for its effect.
+    pub fn expr_stmt(&mut self, expr: impl Into<StagedVal>) {
+        self.stmts.push(Stmt::Expr(expr.into().expr));
+    }
+
+    /// Emits `sink.generated()`.
+    pub fn sink_generated(&mut self) -> BuildResult<()> {
+        if !self.state.sink {
+            return Err(BuildError::MissingSink {
+                context: "sink.generated()".into(),
+            });
+        }
+        self.stmts.push(Stmt::Expr(Expr {
+            kind: ExprKind::Sink(SinkCall::Generated),
+            ty: Ty::Unit,
+        }));
+        Ok(())
+    }
+
+    /// Emits `sink.overflow()`.
+    pub fn sink_overflow(&mut self) -> BuildResult<()> {
+        if !self.state.sink {
+            return Err(BuildError::MissingSink {
+                context: "sink.overflow()".into(),
+            });
+        }
+        self.stmts.push(Stmt::Expr(Expr {
+            kind: ExprKind::Sink(SinkCall::Overflow),
+            ty: Ty::Unit,
+        }));
+        Ok(())
+    }
+
+    /// Emits `sink.emit(state)`.
+    pub fn sink_emit(&mut self, state: StagedVal) -> BuildResult<()> {
+        if !self.state.sink {
+            return Err(BuildError::MissingSink {
+                context: "sink.emit()".into(),
+            });
+        }
+        let is_word_array = matches!(state.expr.ty.array(), Some((Ty::Int(Int::U64), _)));
+        if !is_word_array {
+            return Err(BuildError::TypeMismatch {
+                context: "sink.emit",
+                expected: "[u64; W]".into(),
+                found: state.expr.ty,
+            });
+        }
+        self.stmts.push(Stmt::Expr(Expr {
+            kind: ExprKind::Sink(SinkCall::Emit(Box::new(state.expr))),
+            ty: Ty::Unit,
+        }));
+        Ok(())
+    }
+
+    /// Emits `sink.pruned(code)`.
+    pub fn sink_pruned(&mut self, code: impl Into<StagedVal>) -> BuildResult<()> {
+        if !self.state.sink {
+            return Err(BuildError::MissingSink {
+                context: "sink.pruned()".into(),
+            });
+        }
+        let code = code.into();
+        if code.expr.ty != Ty::Int(Int::U32) {
+            return Err(BuildError::TypeMismatch {
+                context: "sink.pruned",
+                expected: "Int(U32)".into(),
+                found: code.expr.ty,
+            });
+        }
+        self.stmts.push(Stmt::Expr(Expr {
+            kind: ExprKind::Sink(SinkCall::Pruned(Box::new(code.expr))),
+            ty: Ty::Unit,
+        }));
+        Ok(())
+    }
+
+    /// Emits a checked runtime/visitor host call statement.
+    pub fn host_stmt(&mut self, f: HostFn, args: Vec<StagedVal>) -> BuildResult<()> {
+        let e = StagedVal::host(f, args)?;
+        self.stmts.push(Stmt::Expr(e.expr));
+        Ok(())
+    }
+
+    /// Emits a checked arena call statement.
+    pub fn arena_stmt(&mut self, f: ArenaFn, args: Vec<StagedVal>) -> BuildResult<()> {
+        let e = StagedVal::arena(f, args)?;
+        self.stmts.push(Stmt::Expr(e.expr));
+        Ok(())
+    }
+
+    /// Emits `if cond { then }`.
+    pub fn if_then<F>(&mut self, cond: impl Into<StagedVal>, then_fn: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    {
+        let cond = cond.into();
+        if cond.expr.ty != Ty::Bool {
+            return Err(BuildError::TypeMismatch {
+                context: "if condition",
+                expected: "Bool".into(),
+                found: cond.expr.ty,
+            });
+        }
+        let mut then_stmts = Vec::new();
+        {
+            let mut tb = BlockBuilder {
+                state: self.state,
+                stmts: &mut then_stmts,
+            };
+            then_fn(&mut tb)?;
+        }
+        self.stmts.push(Stmt::If {
+            cond: cond.expr,
+            then: Block { stmts: then_stmts },
+            els: None,
+        });
+        Ok(())
+    }
+
+    /// Emits `if cond { then } else { els }`.
+    pub fn if_else<FT, FE>(
+        &mut self,
+        cond: impl Into<StagedVal>,
+        then_fn: FT,
+        else_fn: FE,
+    ) -> BuildResult<()>
+    where
+        FT: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+        FE: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    {
+        let cond = cond.into();
+        if cond.expr.ty != Ty::Bool {
+            return Err(BuildError::TypeMismatch {
+                context: "if condition",
+                expected: "Bool".into(),
+                found: cond.expr.ty,
+            });
+        }
+        let mut then_stmts = Vec::new();
+        {
+            let mut tb = BlockBuilder {
+                state: self.state,
+                stmts: &mut then_stmts,
+            };
+            then_fn(&mut tb)?;
+        }
+        let mut else_stmts = Vec::new();
+        {
+            let mut eb = BlockBuilder {
+                state: self.state,
+                stmts: &mut else_stmts,
+            };
+            else_fn(&mut eb)?;
+        }
+        self.stmts.push(Stmt::If {
+            cond: cond.expr,
+            then: Block { stmts: then_stmts },
+            els: Some(Block { stmts: else_stmts }),
+        });
+        Ok(())
+    }
+
+    /// Emits `while cond { body }`.
+    pub fn while_loop<F>(&mut self, cond: impl Into<StagedVal>, body_fn: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    {
+        let cond = cond.into();
+        if cond.expr.ty != Ty::Bool {
+            return Err(BuildError::TypeMismatch {
+                context: "while condition",
+                expected: "Bool".into(),
+                found: cond.expr.ty,
+            });
+        }
+        let mut body_stmts = Vec::new();
+        self.state.loop_depth += 1;
+        let res = {
+            let mut bb = BlockBuilder {
+                state: self.state,
+                stmts: &mut body_stmts,
+            };
+            body_fn(&mut bb)
+        };
+        self.state.loop_depth -= 1;
+        res?;
+        self.stmts.push(Stmt::While {
+            cond: cond.expr,
+            body: Block { stmts: body_stmts },
+        });
+        Ok(())
+    }
+
+    /// Emits `loop { body }`.
+    pub fn infinite_loop<F>(&mut self, body_fn: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    {
+        let mut body_stmts = Vec::new();
+        self.state.loop_depth += 1;
+        let res = {
+            let mut bb = BlockBuilder {
+                state: self.state,
+                stmts: &mut body_stmts,
+            };
+            body_fn(&mut bb)
+        };
+        self.state.loop_depth -= 1;
+        res?;
+        self.stmts.push(Stmt::Loop {
+            body: Block { stmts: body_stmts },
+        });
+        Ok(())
+    }
+
+    /// Structured half-open range loop `for var in start..end` over any integer type `T`.
+    ///
+    /// Advances the internal cursor before running `body_fn`, so `continue_loop()` always
+    /// advances to the next iteration without skipping the increment and `start..T::MAX` never
+    /// overflows the cursor.
+    pub fn for_range<T: IntType, F>(
+        &mut self,
+        var_name: &str,
+        start: TypedVal<T>,
+        end: TypedVal<T>,
+        body_fn: F,
+    ) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>, TypedVal<T>) -> BuildResult<()>,
+    {
+        let cursor = self.let_typed(&format!("{var_name}_cur"), start)?;
+        let end_local = self.let_typed(&format!("{var_name}_end"), end)?;
+        let cond = cursor.get().lt(end_local.get());
+        self.while_loop(cond, |b| {
+            let item = b.let_typed(var_name, cursor.get())?;
+            let one = TypedVal::<T>::new_unchecked(ExprKind::Int(1));
+            b.assign_typed(&cursor, cursor.get().wrapping_add(one))?;
+            body_fn(b, item.get())
+        })
+    }
+
+    /// Emits `break;` (leaves the innermost loop without crossing a labeled block).
+    pub fn break_loop(&mut self) -> BuildResult<()> {
+        let min_depth = self.state.active_labels.last().map_or(0, |&(_, d)| d);
+        if self.state.loop_depth <= min_depth {
+            return Err(BuildError::ControlFlowCrossing(
+                "break outside a loop or crossing a labeled block",
+            ));
+        }
+        self.stmts.push(Stmt::Break);
+        Ok(())
+    }
+
+    /// Emits `continue;` (continues the innermost loop without crossing a labeled block).
+    pub fn continue_loop(&mut self) -> BuildResult<()> {
+        let min_depth = self.state.active_labels.last().map_or(0, |&(_, d)| d);
+        if self.state.loop_depth <= min_depth {
+            return Err(BuildError::ControlFlowCrossing(
+                "continue outside a loop or crossing a labeled block",
+            ));
+        }
+        self.stmts.push(Stmt::Continue);
+        Ok(())
+    }
+
+    /// Emits `return;` for a `Ty::Unit` function.
+    pub fn ret_unit(&mut self) -> BuildResult<()> {
+        if !self.state.active_labels.is_empty() {
+            return Err(BuildError::ControlFlowCrossing(
+                "return cannot cross a labeled block",
+            ));
+        }
+        if !self.state.ret.is_unit() {
+            return Err(BuildError::TypeMismatch {
+                context: "return",
+                expected: format!("{:?}", self.state.ret),
+                found: Ty::Unit,
+            });
+        }
+        self.stmts.push(Stmt::Return(None));
+        Ok(())
+    }
+
+    /// Emits `return val;`, checking `val.ty()` against the function's return type.
+    pub fn ret(&mut self, val: impl Into<StagedVal>) -> BuildResult<()> {
+        if !self.state.active_labels.is_empty() {
+            return Err(BuildError::ControlFlowCrossing(
+                "return cannot cross a labeled block",
+            ));
+        }
+        let val = val.into();
+        if val.expr.ty != self.state.ret {
+            return Err(BuildError::TypeMismatch {
+                context: "return",
+                expected: format!("{:?}", self.state.ret),
+                found: val.expr.ty,
+            });
+        }
+        self.stmts.push(Stmt::Return(Some(val.expr)));
+        Ok(())
+    }
+
+    /// Emits a lexical statement block `{ ... }`.
+    pub fn block<F>(&mut self, body_fn: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    {
+        let mut stmts = Vec::new();
+        {
+            let mut bb = BlockBuilder {
+                state: self.state,
+                stmts: &mut stmts,
+            };
+            body_fn(&mut bb)?;
+        }
+        self.stmts.push(Stmt::Block(Block { stmts }));
+        Ok(())
+    }
+
+    /// Emits a labeled statement block `'l: { ... }` exited via [`Self::exit_unit`].
+    pub fn labeled<F>(&mut self, body_fn: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>, Label) -> BuildResult<()>,
+    {
+        let label = self.state.alloc_label(None)?;
+        let mut stmts = Vec::new();
+        let depth = self.state.loop_depth;
+        self.state.active_labels.push((label, depth));
+        let res = {
+            let mut bb = BlockBuilder {
+                state: self.state,
+                stmts: &mut stmts,
+            };
+            body_fn(&mut bb, label)
+        };
+        self.state.active_labels.pop();
+        res?;
+        self.stmts.push(Stmt::Labeled {
+            label,
+            body: Block { stmts },
+        });
+        Ok(())
+    }
+
+    /// Emits `break 'label;` to exit the innermost labeled statement block.
+    pub fn exit_unit(&mut self, label: Label) -> BuildResult<()> {
+        if self.state.active_labels.last().map(|&(l, _)| l) != Some(label) {
+            return Err(BuildError::InvalidLabel(label));
+        }
+        if let Some(Some(expected)) = self.state.label_tys.get(label.0 as usize) {
+            return Err(BuildError::TypeMismatch {
+                context: "exit from value block",
+                expected: format!("{expected:?}"),
+                found: Ty::Unit,
+            });
+        }
+        self.stmts.push(Stmt::Exit { label, value: None });
+        Ok(())
+    }
+
+    /// Emits `break 'label value;` to exit the innermost value-producing expression block.
+    pub fn exit_val(&mut self, label: Label, value: impl Into<StagedVal>) -> BuildResult<()> {
+        if self.state.active_labels.last().map(|&(l, _)| l) != Some(label) {
+            return Err(BuildError::InvalidLabel(label));
+        }
+        let value = value.into();
+        match self.state.label_tys.get(label.0 as usize) {
+            Some(Some(expected)) => {
+                if &value.expr.ty != expected {
+                    return Err(BuildError::TypeMismatch {
+                        context: "exit value",
+                        expected: format!("{expected:?}"),
+                        found: value.expr.ty,
+                    });
+                }
+            }
+            Some(None) => {
+                return Err(BuildError::TypeMismatch {
+                    context: "exit from statement block",
+                    expected: "no value (use exit_unit)".into(),
+                    found: value.expr.ty,
+                });
+            }
+            None => return Err(BuildError::InvalidLabel(label)),
+        }
+        self.stmts.push(Stmt::Exit {
+            label,
+            value: Some(value.expr),
+        });
+        Ok(())
+    }
+
+    /// Builds a value-producing expression block (`ExprKind::Block`) of type `ty`.
+    pub fn expr_block<F>(&mut self, ty: Ty, body_fn: F) -> BuildResult<StagedVal>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>, Label) -> BuildResult<()>,
+    {
+        let label = self.state.alloc_label(Some(ty.clone()))?;
+        let mut stmts = Vec::new();
+        let depth = self.state.loop_depth;
+        self.state.active_labels.push((label, depth));
+        let res = {
+            let mut bb = BlockBuilder {
+                state: self.state,
+                stmts: &mut stmts,
+            };
+            body_fn(&mut bb, label)
+        };
+        self.state.active_labels.pop();
+        res?;
+        Ok(StagedVal {
+            expr: Expr {
+                kind: ExprKind::Block {
+                    label,
+                    body: Block { stmts },
+                },
+                ty,
+            },
+        })
+    }
+
+    /// Emits a structured integer `switch` (`match`) whose arms each diverge (`return`/`exit`).
+    pub fn switch<F>(&mut self, scrutinee: impl Into<StagedVal>, build: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut SwitchBuilder<'_, 'm>) -> BuildResult<()>,
+    {
+        let scrutinee = scrutinee.into();
+        let Some(int_ty) = scrutinee.expr.ty.int() else {
+            return Err(BuildError::TypeMismatch {
+                context: "switch scrutinee",
+                expected: "integer".into(),
+                found: scrutinee.expr.ty,
+            });
+        };
+        let mut sw = SwitchBuilder {
+            state: self.state,
+            int_ty,
+            seen: HashSet::new(),
+            has_default: false,
+            arms: Vec::new(),
+        };
+        build(&mut sw)?;
+        self.stmts.push(Stmt::Switch {
+            scrutinee: scrutinee.expr,
+            arms: sw.arms,
+        });
+        Ok(())
+    }
+}
+
+/// Builder for the arms of a [`Stmt::Switch`].
+pub struct SwitchBuilder<'a, 'm> {
+    state: &'a mut FnState<'m>,
+    int_ty: Int,
+    seen: HashSet<i128>,
+    has_default: bool,
+    arms: Vec<Arm>,
+}
+
+impl<'a, 'm> SwitchBuilder<'a, 'm> {
+    /// Adds a case arm matching any of `cases` (validating range and uniqueness).
+    pub fn arm<F>(&mut self, cases: &[i128], body_fn: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    {
+        if cases.is_empty() {
+            return Err(BuildError::InvalidSwitch("arm has no case values".into()));
+        }
+        let mut checked = Vec::with_capacity(cases.len());
+        for &c in cases {
+            if self.int_ty.wrap(c) != c {
+                return Err(BuildError::IntOutOfRange {
+                    ty: self.int_ty,
+                    value: c,
+                });
+            }
+            if !self.seen.insert(c) {
+                return Err(BuildError::InvalidSwitch(format!(
+                    "duplicate switch case {c}"
+                )));
+            }
+            checked.push(c);
+        }
+        let mut stmts = Vec::new();
+        {
+            let mut bb = BlockBuilder {
+                state: self.state,
+                stmts: &mut stmts,
+            };
+            body_fn(&mut bb)?;
+        }
+        self.arms.push(Arm {
+            cases: checked,
+            default: false,
+            body: Block { stmts },
+        });
+        Ok(())
+    }
+
+    /// Adds the single `default` arm (`_ => { ... }`).
+    pub fn default<F>(&mut self, body_fn: F) -> BuildResult<()>
+    where
+        F: FnOnce(&mut BlockBuilder<'_, 'm>) -> BuildResult<()>,
+    {
+        if self.has_default {
+            return Err(BuildError::InvalidSwitch(
+                "switch has more than one default arm".into(),
+            ));
+        }
+        self.has_default = true;
+        let mut stmts = Vec::new();
+        {
+            let mut bb = BlockBuilder {
+                state: self.state,
+                stmts: &mut stmts,
+            };
+            body_fn(&mut bb)?;
+        }
+        self.arms.push(Arm {
+            cases: Vec::new(),
+            default: true,
+            body: Block { stmts },
+        });
+        Ok(())
+    }
+}

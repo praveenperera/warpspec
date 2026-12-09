@@ -11,7 +11,7 @@ use std::collections::BTreeMap;
 use serde::{Deserialize, Serialize};
 
 /// An integer type
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum Int {
     I8,
     I16,
@@ -42,6 +42,22 @@ impl Int {
             "u128" => Self::U128,
             _ => return None,
         })
+    }
+
+    /// The Rust primitive type name for this integer width and signedness
+    pub fn rust_name(self) -> &'static str {
+        match self {
+            Self::I8 => "i8",
+            Self::I16 => "i16",
+            Self::I32 => "i32",
+            Self::I64 => "i64",
+            Self::I128 => "i128",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::U64 => "u64",
+            Self::U128 => "u128",
+        }
     }
 
     pub fn signed(self) -> bool {
@@ -131,6 +147,24 @@ impl Ty {
             Ty::Array(e, n) => Some((e, *n)),
             _ => None,
         }
+    }
+
+    /// The field types of a tuple
+    pub fn tuple(&self) -> Option<&[Ty]> {
+        match self {
+            Ty::Tuple(ts) => Some(ts),
+            _ => None,
+        }
+    }
+
+    /// Whether this is the unit type (`Unit` or an empty tuple)
+    pub fn is_unit(&self) -> bool {
+        matches!(self, Ty::Unit) || matches!(self, Ty::Tuple(ts) if ts.is_empty())
+    }
+
+    /// Whether this is a scalar type (`bool` or an integer)
+    pub fn is_scalar(&self) -> bool {
+        matches!(self, Ty::Bool | Ty::Int(_))
     }
 }
 
@@ -328,7 +362,7 @@ pub enum Intrinsic {
 /// A call of the checker's runtime, which a model running TLC's `TLCGet`, `TLCSet`, `Print`
 /// or `PrintT` makes as the search runs (`rt::name(..)` in the generated model,
 /// host/src/rt.rs); only the CPU backends provide it
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum HostFn {
     /// `level() -> i64`: the TLC level of the state being expanded
     Level,
@@ -462,7 +496,7 @@ impl HostFn {
 /// unused ones 0. A function that can fail packs its value's low 32 bits (a handle, a count,
 /// a bool as 0 or 1, a 32-bit integer's two's complement, which the caller sign-extends) with
 /// the success flag at bit 32 ([`ArenaFn::OK_BIT`]); any other returns its value as is
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub enum ArenaFn {
     /// `boolean(b: bool) -> u32`
     Boolean,

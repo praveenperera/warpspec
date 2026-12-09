@@ -185,7 +185,7 @@ impl<'m> Interp<'m> {
             consts.insert(c.name.as_str(), v);
         }
         Ok(Interp {
-            funcs: m.funcs.iter().map(|f| (f.name.as_str(), f)).collect(),
+            funcs: m.all_funcs().map(|f| (f.name.as_str(), f)).collect(),
             consts,
             fuel: DEFAULT_FUEL,
             stack_budget: STACK_BUDGET,

@@ -1,0 +1,681 @@
+//! Round-trip and differential parity tests for `warpspec_lir::rust_emit`:
+//!
+//! 1. Every checked-in model in `model/gen/` lowers -> emits Rust -> compiles warning-free
+//!    under `rustc --edition 2024 -D warnings -C overflow-checks=on`, and round-trips back
+//!    through `warpspec_lir::lower`.
+//! 2. Full BFS execution of emitted Rust matches TLC's exact distinct/generated/depth counts.
+//! 3. Liveness (`pub mod live`) and pruned-state checks (`lower_checking_pruned`) match
+//!    `warpspec_lir::interp` bit-for-bit.
+//! 4. Host (`rt::*`), arena (`gm::*`), and visitor (`HostFn::is_visit`) calls record typed
+//!    `EmittedFeatures` and compile cleanly under `-D warnings`.
+//! 5. Hostile text, Rust 2024 keyword locals, 1-tuples, nested tuple projections, and wide
+//!    (>12-arity) tuple comparisons compile under `-D warnings` and match `interp`.
+
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use warpspec_lir::build::{ModuleBuilder, StagedVal};
+use warpspec_lir::interp::{self, Interp, Value};
+use warpspec_lir::ir::{ArenaFn, BinOp, HostFn, Int, Liveness, Pass, Ty};
+use warpspec_lir::rust::lower_checking_pruned;
+use warpspec_lir::{RustOptions, emit_rust, emit_rust_with, lower};
+
+fn root() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+fn model_src(name: &str) -> String {
+    std::fs::read_to_string(root().join(format!("model/gen/{name}.rs"))).expect("read model")
+}
+
+fn scratch(name: &str) -> PathBuf {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("rust-emit-{name}"));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create scratch dir");
+    dir
+}
+
+fn rustc_bin() -> String {
+    std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into())
+}
+
+fn compile_lib(src_path: &Path, out_path: &Path, extra_args: &[&str]) -> Result<(), String> {
+    let out = Command::new(rustc_bin())
+        .args(["--edition", "2024", "--crate-type", "lib", "-D", "warnings"])
+        .args(extra_args)
+        .arg("-o")
+        .arg(out_path)
+        .arg(src_path)
+        .output()
+        .map_err(|e| format!("spawn rustc: {e}"))?;
+    if !out.status.success() {
+        return Err(String::from_utf8_lossy(&out.stderr).into_owned());
+    }
+    Ok(())
+}
+
+fn compile_and_run_bin(src_path: &Path, exe_path: &Path, extra_args: &[&str]) -> String {
+    let out = Command::new(rustc_bin())
+        .args(["--edition", "2024", "-D", "warnings"])
+        .args(extra_args)
+        .arg("-o")
+        .arg(exe_path)
+        .arg(src_path)
+        .output()
+        .expect("spawn rustc");
+    assert!(
+        out.status.success(),
+        "rustc failed on {}:\n{}",
+        src_path.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let run = Command::new(exe_path)
+        .output()
+        .expect("run compiled binary");
+    assert!(
+        run.status.success(),
+        "binary {} failed ({}):\n{}",
+        exe_path.display(),
+        run.status,
+        String::from_utf8_lossy(&run.stderr)
+    );
+    String::from_utf8(run.stdout).expect("utf-8 stdout")
+}
+
+#[test]
+fn every_checked_in_model_emits_warning_free_rust_and_round_trips() {
+    let mut names: Vec<String> = std::fs::read_dir(root().join("model/gen"))
+        .expect("model/gen")
+        .filter_map(|e| Some(e.ok()?.path().file_stem()?.to_string_lossy().into_owned()))
+        .collect();
+    names.sort();
+    assert!(names.len() >= 30, "{names:?}");
+
+    let dir = scratch("all-models");
+    let failures: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = names
+            .iter()
+            .map(|name| {
+                let dir = &dir;
+                s.spawn(move || -> Option<String> {
+                    let src = model_src(name);
+                    let m = match lower(&src) {
+                        Ok(m) => m,
+                        Err(e) => return Some(format!("{name}: initial lower failed: {e}")),
+                    };
+                    let emitted = match emit_rust_with(&m, &RustOptions::default()) {
+                        Ok(e) => e,
+                        Err(e) => return Some(format!("{name}: emit_rust failed: {e}")),
+                    };
+                    if !emitted.features.uses_sink {
+                        return Some(format!("{name}: expected uses_sink=true"));
+                    }
+                    if emitted.features.widest_int != m.widest_int() {
+                        return Some(format!(
+                            "{name}: widest_int mismatch: {} vs {}",
+                            emitted.features.widest_int,
+                            m.widest_int()
+                        ));
+                    }
+                    let expected_live = matches!(m.live, Liveness::Lowered(_));
+                    if emitted.features.uses_live != expected_live {
+                        return Some(format!(
+                            "{name}: uses_live mismatch: {} vs {expected_live}",
+                            emitted.features.uses_live
+                        ));
+                    }
+
+                    // Compile under `-D warnings` with overflow checks ON to verify zero
+                    // warnings and valid Rust 2024 syntax/types.
+                    let rs_path = dir.join(format!("{name}.rs"));
+                    let rlib_path = dir.join(format!("lib{name}.rlib"));
+                    std::fs::write(&rs_path, &emitted.code).unwrap();
+                    if let Err(err) =
+                        compile_lib(&rs_path, &rlib_path, &["-C", "overflow-checks=on"])
+                    {
+                        return Some(format!("{name}: rustc -D warnings failed:\n{err}"));
+                    }
+
+                    // Round-trip back through `warpspec_lir::lower` and confirm metadata parity.
+                    let rt = match lower(&emitted.code) {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            return Some(format!("{name}: round-trip lower failed: {e}"));
+                        }
+                    };
+                    if rt.meta.words != m.meta.words
+                        || rt.meta.init != m.meta.init
+                        || rt.meta.init_generated != m.meta.init_generated
+                        || rt.meta.check_deadlock != m.meta.check_deadlock
+                        || rt.meta.invariant_names != m.meta.invariant_names
+                        || rt.meta.inv_eval_error != m.meta.inv_eval_error
+                        || rt.meta.inv_overflow != m.meta.inv_overflow
+                    {
+                        return Some(format!("{name}: round-trip metadata mismatch"));
+                    }
+                    None
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .filter_map(|h| h.join().unwrap())
+            .collect()
+    });
+    assert!(failures.is_empty(), "{}", failures.join("\n\n"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn emitted_rust_bfs_searches_to_tlc_counts() {
+    let dir = scratch("bfs");
+    let driver = r#"
+mod model {
+@MODEL@
+}
+
+use std::collections::{HashSet, VecDeque};
+
+struct Collect {
+    out: Vec<model::State>,
+    generated: u64,
+    overflow: bool,
+}
+
+impl model::Sink for Collect {
+    fn generated(&mut self) {
+        self.generated += 1;
+    }
+    fn emit(&mut self, s: &model::State) {
+        self.out.push(*s);
+    }
+    fn overflow(&mut self) {
+        self.overflow = true;
+    }
+    fn pruned(&mut self, _code: u32) {}
+}
+
+fn main() {
+    let mut seen: HashSet<u64> = HashSet::new();
+    let mut cur: Vec<model::State> = Vec::new();
+    for s in &model::INIT {
+        let fp = model::fingerprint(s);
+        if seen.insert(fp) {
+            assert_eq!(model::invariants_hold(s), 0, "init invariant failed");
+            cur.push(*s);
+        }
+    }
+    let mut generated = model::INIT_GENERATED;
+    let mut depth: u64 = u64::from(!cur.is_empty());
+    let mut queue: VecDeque<Vec<model::State>> = VecDeque::new();
+    queue.push_back(cur);
+    while let Some(level) = queue.pop_front() {
+        let mut next = Vec::new();
+        for s in &level {
+            let mut k = Collect {
+                out: Vec::new(),
+                generated: 0,
+                overflow: false,
+            };
+            let _ = model::successors(s, &mut k);
+            assert!(!k.overflow, "unexpected overflow");
+            generated += k.generated;
+            for t in k.out {
+                let fp = model::fingerprint(&t);
+                if seen.insert(fp) {
+                    assert_eq!(model::invariants_hold(&t), 0, "invariant failed");
+                    next.push(t);
+                }
+            }
+        }
+        if !next.is_empty() {
+            depth += 1;
+            queue.push_back(next);
+        }
+    }
+    println!("{} {} {}", seen.len(), generated, depth);
+}
+"#;
+
+    for (name, want, flags) in [
+        (
+            "ewd998big_n2",
+            "16354 83308 35",
+            &["-C", "opt-level=1", "-C", "overflow-checks=on"][..],
+        ),
+        (
+            "lm_c6",
+            "724274 2729079 61",
+            &["-C", "opt-level=2", "-C", "overflow-checks=off"][..],
+        ),
+    ] {
+        let m = lower(&model_src(name)).expect("lower");
+        let emitted = emit_rust_with(
+            &m,
+            &RustOptions {
+                crate_attrs: false,
+                ..RustOptions::default()
+            },
+        )
+        .expect("emit_rust");
+        let indented: String = emitted
+            .code
+            .lines()
+            .map(|l| {
+                if l.is_empty() {
+                    "\n".to_string()
+                } else {
+                    format!("    {l}\n")
+                }
+            })
+            .collect();
+        let src = format!(
+            "#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]\n{}",
+            driver.replace("@MODEL@", &indented)
+        );
+        let rs_path = dir.join(format!("{name}.rs"));
+        let exe_path = dir.join(name);
+        std::fs::write(&rs_path, src).unwrap();
+        let stdout = compile_and_run_bin(&rs_path, &exe_path, flags);
+        assert_eq!(stdout.trim(), want, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn emitted_rust_liveness_matches_interp() {
+    let m = lower(&model_src("live_counter")).expect("lower live_counter");
+    let Liveness::Lowered(live) = &m.live else {
+        panic!("expected live_counter to have lowered liveness");
+    };
+    let sw = live.state_words();
+    let ew = live.step_words();
+    let it = Interp::new(&m).expect("interp");
+
+    let w = m.meta.words as usize;
+    let init_state: Vec<u64> = m.meta.init[..w].to_vec();
+    let mk_state = |ws: &[u64]| {
+        Value::Array(
+            ws.iter()
+                .map(|&x| Value::Int(Int::U64, i128::from(x)))
+                .collect(),
+        )
+    };
+    let zeros = |n: u64| Value::Array((0..n).map(|_| Value::Int(Int::U64, 0)).collect());
+
+    // Collect first successor via interp.
+    #[derive(Default)]
+    struct First(Option<Vec<u64>>);
+    impl interp::Sink for First {
+        fn generated(&mut self) {}
+        fn overflow(&mut self) {}
+        fn emit(&mut self, state: Value) {
+            if self.0.is_none()
+                && let Value::Array(ws) = state
+            {
+                self.0 = Some(ws.iter().map(|v| v.bits().unwrap() as u64).collect());
+            }
+        }
+        fn pruned(&mut self, _: u32) {}
+    }
+    let mut sink = First::default();
+    it.call("successors", &mut [mk_state(&init_state)], Some(&mut sink))
+        .unwrap();
+    let next_state = sink.0.expect("live_counter has a successor");
+
+    // Expected from interp.
+    let mut st_args = [mk_state(&init_state), Value::Bool(true), zeros(sw)];
+    let want_st_rc = it
+        .call("live_state", &mut st_args, None)
+        .unwrap()
+        .bits()
+        .unwrap() as u32;
+    let Value::Array(want_st_bits) = &st_args[2] else {
+        unreachable!()
+    };
+    let want_st_word = want_st_bits[0].bits().unwrap() as u64;
+
+    let mut step_args = [
+        mk_state(&init_state),
+        mk_state(&next_state),
+        Value::Bool(true),
+        zeros(ew),
+    ];
+    let want_step_rc = it
+        .call("live_step", &mut step_args, None)
+        .unwrap()
+        .bits()
+        .unwrap() as u32;
+    let Value::Array(want_step_bits) = &step_args[3] else {
+        unreachable!()
+    };
+    let want_step_word = want_step_bits[0].bits().unwrap() as u64;
+
+    // Emit and compile Rust, then compare.
+    let emitted = emit_rust_with(
+        &m,
+        &RustOptions {
+            crate_attrs: false,
+            ..RustOptions::default()
+        },
+    )
+    .expect("emit_rust");
+    assert!(emitted.features.uses_live);
+
+    let dir = scratch("liveness");
+    let rs = format!(
+        "#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]\nmod m {{\n{}\n}}\nfn main() {{\n    let s: m::State = {:?};\n    let t: m::State = {:?};\n    let mut sb = [0u64; {sw}];\n    let src = m::live::state(&s, true, &mut sb);\n    let mut eb = [0u64; {ew}];\n    let erc = m::live::step(&s, &t, true, &mut eb);\n    println!(\"{{src}} {{}} {{erc}} {{}}\", sb[0], eb[0]);\n}}\n",
+        emitted.code, init_state, next_state
+    );
+    let rs_path = dir.join("live.rs");
+    let exe_path = dir.join("live");
+    std::fs::write(&rs_path, rs).unwrap();
+    let stdout = compile_and_run_bin(&rs_path, &exe_path, &["-C", "overflow-checks=on"]);
+    assert_eq!(
+        stdout.trim(),
+        format!("{want_st_rc} {want_st_word} {want_step_rc} {want_step_word}")
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn emitted_rust_pruned_checks_match_interp() {
+    let dir = scratch("pruned");
+    for name in ["trace_pruned", "trace_pruned_init", "lm_c6"] {
+        let m = lower_checking_pruned(&model_src(name)).expect("lower_checking_pruned");
+        let it = Interp::new(&m).expect("interp");
+        let w = m.meta.words as usize;
+
+        #[derive(Default)]
+        struct Rec {
+            generated: u64,
+            emitted: usize,
+            pruned: Vec<u32>,
+        }
+        impl interp::Sink for Rec {
+            fn generated(&mut self) {
+                self.generated += 1;
+            }
+            fn overflow(&mut self) {}
+            fn emit(&mut self, _: Value) {
+                self.emitted += 1;
+            }
+            fn pruned(&mut self, code: u32) {
+                self.pruned.push(code);
+            }
+        }
+        let mut rec = Rec::default();
+        if let Some(first) = m.meta.init.chunks(w).next() {
+            let s = Value::Array(
+                first
+                    .iter()
+                    .map(|&x| Value::Int(Int::U64, i128::from(x)))
+                    .collect(),
+            );
+            it.call("successors", &mut [s], Some(&mut rec)).unwrap();
+        }
+
+        let emitted = emit_rust_with(
+            &m,
+            &RustOptions {
+                crate_attrs: false,
+                ..RustOptions::default()
+            },
+        )
+        .expect("emit_rust");
+
+        let rs = format!(
+            r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod m {{
+{code}
+}}
+struct Rec {{ generated: u64, emitted: usize, pruned: Vec<u32> }}
+impl m::Sink for Rec {{
+    fn generated(&mut self) {{ self.generated += 1; }}
+    fn emit(&mut self, _: &m::State) {{ self.emitted += 1; }}
+    fn overflow(&mut self) {{}}
+    fn pruned(&mut self, code: u32) {{ self.pruned.push(code); }}
+}}
+fn main() {{
+    let mut rec = Rec {{ generated: 0, emitted: 0, pruned: Vec::new() }};
+    if let Some(first) = m::INIT.first() {{
+        let _ = m::successors(first, &mut rec);
+    }}
+    println!("{{}} {{}} {{:?}}", rec.generated, rec.emitted, rec.pruned);
+}}
+"#,
+            code = emitted.code
+        );
+        let rs_path = dir.join(format!("{name}.rs"));
+        let exe_path = dir.join(name);
+        std::fs::write(&rs_path, rs).unwrap();
+        let stdout = compile_and_run_bin(&rs_path, &exe_path, &["-C", "overflow-checks=on"]);
+        assert_eq!(
+            stdout.trim(),
+            format!("{} {} {:?}", rec.generated, rec.emitted, rec.pruned),
+            "{name}"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn emitted_rust_host_arena_visitor_and_features() {
+    let mut mb = ModuleBuilder::new();
+    mb.func("exercise_ext", Ty::Int(Int::I64), false, |fb| {
+        let x = fb.param_typed::<i64>("x", Pass::Value)?;
+        let mut b = fb.body();
+        let lvl = b.let_val("lvl", StagedVal::host(HostFn::Level, vec![])?)?;
+        let tok = b.let_val(
+            "tok",
+            StagedVal::host(
+                HostFn::PrBegin,
+                vec![StagedVal::bool(true), StagedVal::u64(1)],
+            )?,
+        )?;
+        let tok2 = b.let_val(
+            "tok2",
+            StagedVal::host(
+                HostFn::PrInt,
+                vec![tok.get(), StagedVal::bool(true), x.get().into_val()],
+            )?,
+        )?;
+        let _ = b.let_val(
+            "end",
+            StagedVal::host(HostFn::PrEnd, vec![tok2.get(), StagedVal::bool(true)])?,
+        )?;
+        let h_bool = b.let_val(
+            "hb",
+            StagedVal::arena(ArenaFn::Boolean, vec![StagedVal::bool(true)])?,
+        )?;
+        let h_int = b.let_val(
+            "hi",
+            StagedVal::arena(ArenaFn::Int, vec![x.get().into_val()])?,
+        )?;
+        let eq_res = b.let_val(
+            "eqr",
+            StagedVal::arena(ArenaFn::Eq, vec![h_bool.get(), h_int.get().field(0)?])?,
+        )?;
+        b.host_stmt(HostFn::VisitInt, vec![x.get().into_val()])?;
+        b.host_stmt(HostFn::VisitBool, vec![eq_res.get().field(0)?])?;
+        let sum = lvl.get().wrapping_add(x.get().into_val())?;
+        b.ret(sum)
+    })
+    .unwrap();
+    let m = mb.finish().unwrap();
+
+    // Without visit_module, visitor calls are cleanly rejected.
+    assert!(emit_rust(&m).is_err());
+
+    let opts = RustOptions {
+        crate_attrs: false,
+        visit_module: Some("visit".into()),
+        ..RustOptions::default()
+    };
+    let emitted = emit_rust_with(&m, &opts).expect("emit with visit_module");
+    assert!(!emitted.features.uses_sink);
+    assert!(!emitted.features.uses_live);
+    assert_eq!(emitted.features.widest_int, 64);
+    assert_eq!(
+        emitted.features.host_fns,
+        BTreeSet::from([HostFn::Level, HostFn::PrBegin, HostFn::PrInt, HostFn::PrEnd])
+    );
+    assert_eq!(
+        emitted.features.arena_fns,
+        BTreeSet::from([ArenaFn::Boolean, ArenaFn::Int, ArenaFn::Eq])
+    );
+    assert_eq!(
+        emitted.features.visit_fns,
+        BTreeSet::from([HostFn::VisitInt, HostFn::VisitBool])
+    );
+
+    // Compile and run against mock runtime/arena/visitor modules under `-D warnings`.
+    let dir = scratch("ext");
+    let harness = format!(
+        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod rt {{
+    pub fn level() -> i64 {{ 7 }}
+    pub fn pr_begin(_on: bool, fx: u64) -> u64 {{ fx + 10 }}
+    pub fn pr_int(tok: u64, _on: bool, v: i64) -> u64 {{ tok.wrapping_add(v as u64) }}
+    pub fn pr_end(tok: u64, _on: bool) -> u64 {{ tok }}
+}}
+mod gm {{
+    pub fn boolean(b: bool) -> u32 {{ u32::from(b) }}
+    pub fn int(i: i64) -> (u32, bool) {{ (i as u32, true) }}
+    pub fn eq(a: u32, b: u32) -> (bool, bool) {{ (a == b, true) }}
+}}
+mod visit {{
+    pub fn visit_int(_v: i64) {{}}
+    pub fn visit_bool(_v: bool) {{}}
+}}
+{code}
+fn main() {{
+    println!("{{}}", self::exercise_ext(35));
+}}
+"#,
+        code = emitted.code
+    );
+    let rs_path = dir.join("ext.rs");
+    let exe_path = dir.join("ext");
+    std::fs::write(&rs_path, harness).unwrap();
+    let stdout = compile_and_run_bin(&rs_path, &exe_path, &["-C", "overflow-checks=on"]);
+    assert_eq!(stdout.trim(), "42");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn emitted_rust_handles_hostile_strings_keywords_and_wide_tuples() {
+    let mut mb = ModuleBuilder::new();
+    mb.set_init(1, vec![0], 1)
+        .set_check_deadlock(false)
+        .set_invariants(
+            vec![
+                "Inv\"quote\\slash\nline\t\r\0*/unicode_λ".into(),
+                "Plain".into(),
+            ],
+            false,
+        );
+    mb.meta_mut().init_error = "bad \"init\" \\ \n text".into();
+    mb.meta_mut().init_constraint_error = "bad 'constraint' \t \0".into();
+
+    // 1-tuple, nested tuple `.0.1`, Rust 2024 keyword locals (`gen`, `match`, `ws_sink`),
+    // and 14-field wide tuple comparison (>12 std trait limit).
+    let wide_ty = Ty::Tuple(vec![Ty::Int(Int::U32); 14]);
+    mb.func("tricky", Ty::Int(Int::U32), false, |fb| {
+        let k_gen = fb.param_typed::<u32>("gen", Pass::Value)?;
+        let k_match = fb.param_typed::<u32>("match", Pass::Value)?;
+        let k_sink = fb.param_typed::<u32>("ws_sink", Pass::Value)?;
+        let mut b = fb.body();
+        let single = b.let_val("one", StagedVal::tuple(vec![k_gen.get().into_val()]))?;
+        let nested = b.let_val(
+            "nested",
+            StagedVal::tuple(vec![
+                StagedVal::tuple(vec![k_gen.get().into_val(), k_match.get().into_val()]),
+                k_sink.get().into_val(),
+            ]),
+        )?;
+        let n01 = nested.get().field(0)?.field(1)?;
+        let s0 = single.get().field(0)?;
+
+        let mut fields_a = Vec::new();
+        let mut fields_b = Vec::new();
+        for i in 0..14u32 {
+            fields_a.push(StagedVal::u32(i));
+            fields_b.push(if i == 13 {
+                k_sink.get().into_val()
+            } else {
+                StagedVal::u32(i)
+            });
+        }
+        let wa = b.let_val("wa", StagedVal::tuple(fields_a))?;
+        let wb = b.let_val("wb", StagedVal::tuple(fields_b))?;
+        assert_eq!(wa.ty(), &wide_ty);
+        let eq = wa.get().binary(BinOp::Eq, wb.get())?.cast(Int::U32)?;
+        let lt = wa.get().binary(BinOp::Lt, wb.get())?.cast(Int::U32)?;
+        let ge = wa.get().binary(BinOp::Ge, wb.get())?.cast(Int::U32)?;
+        let out = s0
+            .wrapping_add(n01)?
+            .wrapping_add(eq)?
+            .wrapping_add(lt.shift_left(StagedVal::u32(1))?)?
+            .wrapping_add(ge.shift_left(StagedVal::u32(2))?)?;
+        b.ret(out)
+    })
+    .unwrap();
+
+    let m = mb.finish().unwrap();
+    let it = Interp::new(&m).unwrap();
+    let emitted = emit_rust_with(
+        &m,
+        &RustOptions {
+            crate_attrs: false,
+            ..RustOptions::default()
+        },
+    )
+    .expect("emit");
+
+    let dir = scratch("hostile");
+    let harness = format!(
+        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod m {{
+{code}
+}}
+fn main() {{
+    for &(a, b, c) in &[(1u32, 2u32, 12u32), (1, 2, 13), (1, 2, 14), (u32::MAX, 5, 0)] {{
+        println!("{{}}", m::tricky(a, b, c));
+    }}
+}}
+"#,
+        code = emitted.code
+    );
+    let rs_path = dir.join("hostile.rs");
+    let exe_path = dir.join("hostile");
+    std::fs::write(&rs_path, harness).unwrap();
+    let stdout = compile_and_run_bin(&rs_path, &exe_path, &["-C", "overflow-checks=on"]);
+    let got: Vec<u32> = stdout.lines().map(|l| l.trim().parse().unwrap()).collect();
+
+    let mut want = Vec::new();
+    for (a, b, c) in [
+        (1u32, 2u32, 12u32),
+        (1, 2, 13),
+        (1, 2, 14),
+        (u32::MAX, 5, 0),
+    ] {
+        let v = it
+            .call(
+                "tricky",
+                &mut [
+                    Value::Int(Int::U32, i128::from(a)),
+                    Value::Int(Int::U32, i128::from(b)),
+                    Value::Int(Int::U32, i128::from(c)),
+                ],
+                None,
+            )
+            .unwrap()
+            .bits()
+            .unwrap() as u32;
+        want.push(v);
+    }
+    assert_eq!(got, want);
+    let _ = std::fs::remove_dir_all(&dir);
+}
