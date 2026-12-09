@@ -596,9 +596,14 @@ fn nvrtc(root: &Path, arch: &str, hints: &mut Vec<String>) -> Nvrtc {
             }
         }
         Err(b) => {
-            hints.push(
-                "no NVRTC for this GPU, which only models the PTX emitter refuses and GPUs older than sm_70 need: pass --install-nvrtc to `warpspec check`, or install the CUDA toolkit".to_string(),
-            );
+            // a WARPSPEC_NVRTC that does not load is never replaced by a download, so only
+            // discovery's own hint, to fix or unset it, helps there
+            let overridden = std::env::var_os("WARPSPEC_NVRTC").is_some_and(|v| !v.is_empty());
+            hints.push(if overridden {
+                b.hint.clone()
+            } else {
+                "no NVRTC for this GPU, which only models the PTX emitter refuses and GPUs older than sm_70 need: pass --install-nvrtc to `warpspec check`, or install the CUDA toolkit".to_string()
+            });
             Nvrtc {
                 ok: false,
                 version: None,

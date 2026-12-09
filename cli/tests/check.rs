@@ -3506,9 +3506,13 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
 #[ignore = "downloads about 75-115 MB from NVIDIA"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn installs_nvidia_s_nvrtc_and_compiles_with_it() {
-    if let Ok(n) = warpspec_cuda::nvrtc::Nvrtc::load() {
+    // an NVRTC found first that compiles for sm_120 leaves nothing to download; one that
+    // does not, such as CUDA 11's, gives way to the download
+    if let Ok(n) = warpspec_cuda::nvrtc::Nvrtc::load()
+        && n.supported_archs().is_ok_and(|a| a.contains(&120))
+    {
         eprintln!(
-            "skipped: NVRTC at {} is found first, so nothing downloads",
+            "skipped: NVRTC at {} compiles for sm_120, so nothing downloads",
             n.path
         );
         return;
