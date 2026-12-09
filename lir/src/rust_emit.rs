@@ -1963,6 +1963,23 @@ impl<'a> FnEmitter<'a> {
                     BinOp::Or => "||",
                     _ => unreachable!("handled above"),
                 };
+                // Rust lowers aggregate `==`/`!=`/`<`/etc. to `PartialEq`/`PartialOrd` taking
+                // `&lhs`, which holds a shared borrow of `lhs` while evaluating `rhs`. When `rhs`
+                // can mutate locals (via a block or call), bind `lhs` by value first so we match
+                // LIR's value-snapshot semantics without triggering E0506.
+                if op.is_cmp() && !l.ty.is_scalar() && expr_may_have_effects(r) {
+                    let tl = self.fresh_temp("cmp_l")?;
+                    let tr = self.fresh_temp("cmp_r")?;
+                    let ty = fmt_ty(&l.ty);
+                    let l_raw = self.expr(l)?;
+                    let r_raw = self.expr(r)?;
+                    return Ok((
+                        format!(
+                            "{{ let {tl}: {ty} = {l_raw}; let {tr}: {ty} = {r_raw}; {tl} {sym} {tr} }}"
+                        ),
+                        true,
+                    ));
+                }
                 let lc = self.expr_atom(l)?;
                 let rc = self.expr_atom(r)?;
                 Ok((format!("{lc} {sym} {rc}"), false))
@@ -2905,4 +2922,29 @@ fn func_uses_visit_handle(f: &Func) -> bool {
         }
     }
     in_block(&f.body)
+}
+
+/// Whether evaluating `e` can mutate locals or invoke side effects (via an expression block,
+/// function call, host/arena call, or sink call).
+fn expr_may_have_effects(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Block { .. }
+        | ExprKind::Call { .. }
+        | ExprKind::Host(_, _)
+        | ExprKind::Arena(_, _)
+        | ExprKind::Sink(_) => true,
+        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
+            expr_may_have_effects(x)
+        }
+        ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+            expr_may_have_effects(a) || expr_may_have_effects(b)
+        }
+        ExprKind::Select(c, a, b) => {
+            expr_may_have_effects(c) || expr_may_have_effects(a) || expr_may_have_effects(b)
+        }
+        ExprKind::Intrinsic(_, xs) | ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
+            xs.iter().any(expr_may_have_effects)
+        }
+        ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Local(_) | ExprKind::Const(_) => false,
+    }
 }

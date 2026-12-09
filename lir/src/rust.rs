@@ -1076,6 +1076,12 @@ fn item_shadows_int(item: &Item) -> Option<String> {
         Item::Union(u) => check(&u.ident),
         Item::Type(t) => check(&t.ident),
         Item::Trait(t) => check(&t.ident),
+        Item::TraitAlias(ta) => check(&ta.ident),
+        Item::ExternCrate(ec) => ec
+            .rename
+            .as_ref()
+            .map(|(_, id)| check(id))
+            .unwrap_or_else(|| check(&ec.ident)),
         Item::Const(c) => check(&c.ident),
         Item::Static(s) => check(&s.ident),
         Item::Use(u) => use_tree_shadows_int(&u.tree, None),

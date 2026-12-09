@@ -1884,11 +1884,13 @@ pub fn fingerprint(s: &State) -> u64 { s[0] }
         "#[cfg(any())] inside INIT array must be rejected"
     );
 
-    // Shadowing a primitive integer type (`mod i32`, `union i32`, `use aliases::i32::{self};`,
-    // `use aliases::*;`) must be rejected so `i32::MIN` patterns can never disagree with Rust.
+    // Shadowing a primitive integer type (`mod i32`, `union i32`, `extern crate self as i32`,
+    // `use aliases::i32::{self};`, `use aliases::*;`) must be rejected so `i32::MIN` patterns
+    // can never disagree with Rust.
     for shadow_prefix in [
         "mod i32 { pub const MIN: core::primitive::i32 = 0; }\n",
         "union i32 { a: u8 }\n",
+        "extern crate self as i32;\npub const MIN: core::primitive::i32 = 0;\n",
         "mod aliases { pub mod i32 { pub const MIN: core::primitive::i32 = 0; } }\nuse aliases::i32::{self};\n",
         "mod aliases { pub mod i32 { pub const MIN: core::primitive::i32 = 0; } }\nuse aliases::*;\n",
     ] {
@@ -1954,6 +1956,72 @@ pub fn fingerprint(s: &State) -> u64 { s[0] }
     assert!(
         emit_rust(&rt_mismatch).is_err(),
         "emit_rust must refuse rt_start when meta.runtime=false"
+    );
+
+    // Aggregate comparison where RHS mutates LHS via an expression block (`x == ('l0: { x = [2]; ... })`)
+    // snapshots LHS by value first so rustc accepts it without E0506 and agrees with `Interp` (`false`).
+    let mut mb_agg_cmp = ModuleBuilder::new();
+    mb_agg_cmp.set_init(1, vec![0], 1).set_check_deadlock(false);
+    mb_agg_cmp.add_u64_const("W", 1).unwrap();
+    mb_agg_cmp.add_bool_const("CHECK_DEADLOCK", false).unwrap();
+    mb_agg_cmp
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_agg_cmp
+        .func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_agg_cmp
+        .func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let w = s.get().index(StagedVal::u64(0))?;
+            fb.body().ret(w)
+        })
+        .unwrap();
+    mb_agg_cmp
+        .func("cmp_mut_rhs", Ty::Bool, false, |fb| {
+            let mut b = fb.body();
+            let arr_ty = Ty::Array(Box::new(Ty::Int(Int::U32)), 1);
+            let x = b.let_val(
+                "x",
+                StagedVal::array(Ty::Int(Int::U32), vec![StagedVal::u32(1)])?,
+            )?;
+            let rhs = b.expr_block(arr_ty, |bb, lbl| {
+                bb.assign(
+                    x.place(),
+                    StagedVal::array(Ty::Int(Int::U32), vec![StagedVal::u32(2)])?,
+                )?;
+                bb.exit_val(
+                    lbl,
+                    StagedVal::array(Ty::Int(Int::U32), vec![StagedVal::u32(2)])?,
+                )
+            })?;
+            let eq = x.get().eq(rhs)?;
+            b.ret(eq)
+        })
+        .unwrap();
+    let agg_mod = mb_agg_cmp.finish().unwrap();
+    let agg_it = Interp::new(&agg_mod).unwrap();
+    assert_eq!(
+        agg_it.call("cmp_mut_rhs", &mut [], None).unwrap(),
+        Value::Bool(false)
+    );
+    let agg_emitted = emit_rust_with(&agg_mod, &RustOptions::default()).unwrap();
+    let agg_rs = dir.join("agg_cmp_mut.rs");
+    let agg_rlib = dir.join("libagg_cmp_mut.rlib");
+    std::fs::write(&agg_rs, &agg_emitted.code).unwrap();
+    compile_lib(&agg_rs, &agg_rlib, &["-C", "overflow-checks=on"])
+        .expect("aggregate comparison with mutating RHS compiles cleanly without E0506");
+    let agg_rt = lower(&agg_emitted.code).expect("aggregate comparison round-trips through lower");
+    let agg_rt_it = Interp::new(&agg_rt).unwrap();
+    assert_eq!(
+        agg_rt_it.call("cmp_mut_rhs", &mut [], None).unwrap(),
+        Value::Bool(false)
     );
 
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.
