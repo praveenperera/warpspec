@@ -3949,6 +3949,42 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     }
     let r_nested = V::C(CV::rec(vec![("s".into(), nested)]));
     assert!(g.vals_compare(&r_nested, &r_nested));
+
+    // vals_compare: functions keyed by large symbolic intervals must not set UNDECIDED_ORDER
+    // (both across two singleton functions and within one multi-key function)
+    crate::cv::UNDECIDED_ORDER.with(|u| u.take());
+    let f_iv1 = CV::Fun(vec![(
+        CV::Sym(Box::new(Sym::Interval(0, 1_000_000))),
+        CV::Int(0),
+    )]);
+    let f_iv2 = CV::Fun(vec![(
+        CV::Sym(Box::new(Sym::Interval(1, 1_000_001))),
+        CV::Int(0),
+    )]);
+    let f_multi = CV::Fun(vec![
+        (CV::Sym(Box::new(Sym::Interval(0, 1_000_000))), CV::Int(0)),
+        (CV::Sym(Box::new(Sym::Interval(1, 1_000_001))), CV::Int(1)),
+    ]);
+    assert!(!g.vals_compare(
+        &V::C(CV::rec(vec![("f".into(), f_iv1)])),
+        &V::C(CV::rec(vec![("f".into(), f_iv2)])),
+    ));
+    assert!(!g.vals_compare(
+        &V::C(CV::rec(vec![("f".into(), f_multi.clone())])),
+        &V::C(CV::rec(vec![("f".into(), f_multi)])),
+    ));
+    assert!(
+        crate::cv::UNDECIDED_ORDER.with(|u| u.borrow().is_none()),
+        "vals_compare must not trigger UNDECIDED_ORDER on symbolic function keys"
+    );
+
+    // vals_compare: tuples of different lengths compare without inspecting symbolic elements
+    let t_sym = CV::Tup(vec![CV::Sym(Box::new(Sym::Interval(0, 1_000_000)))]);
+    let t_pair = CV::Tup(vec![CV::Int(0), CV::Int(0)]);
+    assert!(g.vals_compare(
+        &V::C(CV::rec(vec![("t".into(), t_sym)])),
+        &V::C(CV::rec(vec![("t".into(), t_pair)])),
+    ));
 }
 
 #[test]

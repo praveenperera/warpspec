@@ -8994,6 +8994,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             };
                             a.unify(ks)
                         });
+                        // bail out before inserting keys into a BTreeMap<CV, _>, so a
+                        // symbolic key like `0..1000000` never invokes CV::cmp and sets
+                        // UNDECIDED_ORDER
+                        if dom.bad() {
+                            return Self::Bad;
+                        }
                         let vals = kv.iter().map(|(k, v)| (k.clone(), Self::of(v))).collect();
                         let mut m = BTreeMap::new();
                         m.insert(kv.len(), (dom, vals));
@@ -9049,6 +9055,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         for (len, (d2, v2)) in m2 {
                             match m1.remove(&len) {
                                 Some((d1, mut v1)) => {
+                                    let d = d1.unify(d2);
+                                    if d.bad() {
+                                        m1.insert(len, (Self::Bad, BTreeMap::new()));
+                                        continue;
+                                    }
                                     for (k, x) in v2 {
                                         let y = match v1.remove(&k) {
                                             Some(y) => y.unify(x),
@@ -9056,7 +9067,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                         };
                                         v1.insert(k, y);
                                     }
-                                    m1.insert(len, (d1.unify(d2), v1));
+                                    m1.insert(len, (d, v1));
                                 }
                                 None => {
                                     m1.insert(len, (d2, v2));
@@ -9087,7 +9098,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// Whether TLC compares constants `a` and `b` without error regardless of field order
     fn cv_compares_cv(a: &CV, b: &CV) -> bool {
-        Self::cvs_compare([a, b].into_iter())
+        match (a, b) {
+            (CV::Tup(xs), CV::Tup(ys)) => {
+                xs.len() != ys.len() || xs.iter().zip(ys).all(|(x, y)| Self::cv_compares_cv(x, y))
+            }
+            (CV::Rec(fs), CV::Rec(gs)) => {
+                !Self::same_field_names(fs, gs)
+                    || fs.iter().all(|(n, x)| {
+                        gs.iter()
+                            .filter(|(m, _)| m == n)
+                            .all(|(_, y)| Self::cv_compares_cv(x, y))
+                    })
+            }
+            _ => Self::cvs_compare([a, b].into_iter()),
+        }
     }
 
     /// Whether TLC compares any two values of packed type `t` without an error
