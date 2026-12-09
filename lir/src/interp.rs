@@ -192,12 +192,9 @@ impl<'m> Interp<'m> {
         }
         if let crate::ir::Liveness::Lowered(live) = &m.live {
             for f in &live.funcs {
-                if matches!(
-                    f.name.as_str(),
-                    "successors" | "invariants_hold" | "fingerprint"
-                ) {
+                if crate::build::is_non_live_model_hook(&f.name) {
                     return malformed(format!(
-                        "liveness function {} may not use a safety entry-point name",
+                        "liveness function {} may not use a safety/model hook name",
                         f.name
                     ));
                 }

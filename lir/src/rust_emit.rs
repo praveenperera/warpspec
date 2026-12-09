@@ -254,6 +254,12 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     }
     if let Liveness::Lowered(live) = &m.live {
         for f in &live.funcs {
+            if crate::build::is_non_live_model_hook(&f.name) {
+                return Err(format!(
+                    "liveness function `{}` may not use a safety/model hook name",
+                    f.name
+                ));
+            }
             reserved_globals.insert(live_fn_name(&f.name).to_string());
         }
     }
@@ -1104,6 +1110,11 @@ impl Scope<'_> {
                 live_mapped_names,
                 ..
             } if live_const_names.contains(name) || live_mapped_names.contains(name) => {
+                format!("super::{name}")
+            }
+            Scope::TraceSubmod { trace_names, .. }
+                if trace_names.contains(name) || name == "init_pruned_var" =>
+            {
                 format!("super::{name}")
             }
             _ => name.to_string(),

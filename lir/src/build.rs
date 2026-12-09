@@ -261,6 +261,30 @@ pub(crate) fn is_reserved_meta_item(name: &str) -> bool {
     )
 }
 
+/// Whether `name` is a safety, traced, runtime, or symmetry model hook that must never be
+/// defined inside `mod live` / `Live::funcs` (since backends like Cranelift look up optional
+/// model hooks across `Module::func`).
+pub(crate) fn is_non_live_model_hook(name: &str) -> bool {
+    matches!(
+        name,
+        "successors"
+            | "invariants_hold"
+            | "invariant_failed"
+            | "fingerprint"
+            | "enabled"
+            | "build"
+            | "cursor_done"
+            | "fault"
+            | "pruned"
+            | "pruned_var"
+            | "init_pruned_var"
+            | "rt_start"
+            | "canon"
+    ) || name
+        .strip_prefix("pruned_")
+        .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+}
+
 /// Validates that `live_state` and `live_step` exist inside `live.funcs` with the expected
 /// liveness runner signatures.
 fn validate_live_hooks(live: &Live, words: u64) -> BuildResult<()> {
@@ -307,12 +331,9 @@ fn validate_live_hooks(live: &Live, words: u64) -> BuildResult<()> {
         Ok(())
     };
     for f in &live.funcs {
-        if matches!(
-            f.name.as_str(),
-            "successors" | "invariants_hold" | "fingerprint"
-        ) {
+        if is_non_live_model_hook(&f.name) {
             return Err(BuildError::InvalidLiveness(format!(
-                "liveness function `{}` may not use a safety entry-point name",
+                "liveness function `{}` may not use a safety/model hook name",
                 f.name
             )));
         }
@@ -2412,16 +2433,9 @@ impl LiveBuilder<'_> {
         }
         if matches!(
             name.as_str(),
-            "state"
-                | "step"
-                | "init"
-                | "step_fault"
-                | "atom_fault"
-                | "tableau"
-                | "successors"
-                | "invariants_hold"
-                | "fingerprint"
-        ) {
+            "state" | "step" | "init" | "step_fault" | "atom_fault" | "tableau"
+        ) || is_non_live_model_hook(&name)
+        {
             return Err(BuildError::InvalidIdent(name));
         }
         let mapped = match name.as_str() {

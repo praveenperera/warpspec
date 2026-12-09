@@ -567,9 +567,6 @@ impl LiveCode {
                     | "live_step_fault"
                     | "live_tableau"
                     | "live_atom_fault"
-                    | "successors"
-                    | "invariants_hold"
-                    | "fingerprint"
                     | "ON"
                     | "STATE_ATOMS"
                     | "STEP_ATOMS"
@@ -580,7 +577,8 @@ impl LiveCode {
                     | "CHECKS"
                     | "SOLUTIONS"
                     | "TABLEAU_ATOMS"
-            ) {
+            ) || crate::build::is_non_live_model_hook(&name)
+            {
                 return Err(format!("live::{name} uses a reserved liveness identifier"));
             }
             if m.fns.contains_key(&name)
@@ -1483,6 +1481,7 @@ impl ModuleCx {
                 }
                 Item::Const(c) if ident_str(&c.ident) == "HAS_PRUNED_CHECKS" => {
                     self.pruned_checks |= self.eval(&c.expr, &T::Bool)? != 0;
+                    self.collect_const(c)?;
                 }
                 Item::Fn(f) if pruned_slot(&ident_str(&f.sig.ident)) => {
                     self.pruned_checks = true;
