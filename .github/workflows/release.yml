@@ -91,7 +91,9 @@ on:
       - cachefile/**
       - interp/**
       - pcal/**
+      - sema/**
       - tableau/**
+      - value/**
       - xtask/src/package_smoke.rs
       - xtask/src/publish.rs
       - Cargo.toml
