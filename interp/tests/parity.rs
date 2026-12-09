@@ -857,6 +857,29 @@ Next == x' = x
     );
     assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
 
+    // Zero-arg constant definitions using Randomization are evaluated once at startup and kept
+    // (matching TLC's SpecProcessor.processConstantDefns), so Pick = Pick holds and definitions
+    // referenced only in Init still succeed without re-drawing during BFS.
+    let r = check_temp(
+        "KeptRandDef",
+        r#"---- MODULE KeptRandDef ----
+EXTENDS Naturals, FiniteSets, Randomization
+VARIABLE x
+Pick == RandomSubset(2, 1..5)
+InitOnly == RandomSubset(2, 1..5)
+ASSUME Cardinality(Pick) = 2 /\ Pick \subseteq 1..5 /\ Pick = Pick
+Init == x \in InitOnly /\ Cardinality(Pick) = 2
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("KeptRandDef must succeed");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(r.stats.distinct, 2);
+
     // Non-commutative FoldBag on a multi-key function bag is refused rather than guessing order
     let r = check_temp(
         "FoldBagOrder",

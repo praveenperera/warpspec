@@ -2466,7 +2466,7 @@ impl<'p> Machine<'p> {
                 xs.len()
             )));
         }
-        let mut out = Vec::with_capacity(*k as usize);
+        let mut out = Vec::with_capacity((*k as usize).min(1024));
         let len = xs.len() as u64;
         for _ in 0..*k {
             budget.tick()?;
@@ -2511,7 +2511,7 @@ impl<'p> Machine<'p> {
         }
         let budget = self.budget();
         let xs = s.members(budget)?;
-        let mut out = Vec::with_capacity(*k as usize);
+        let mut out = Vec::with_capacity((*k as usize).min(1024));
         for _ in 0..*k {
             budget.tick()?;
             let mut sub = Vec::new();

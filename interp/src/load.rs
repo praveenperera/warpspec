@@ -1578,7 +1578,19 @@ impl<'a> Loader<'a> {
         let makes_strings = op_makes_strings(ops);
         let shows = |id: OpId| effects[id as usize] || makes_strings[id as usize];
         // a definition that draws is computed in its place too, as the search refuses a draw
-        let draws = ops_reaching(ops, |bi| matches!(bi, Bi::RandomElement));
+        let draws = ops_reaching(ops, |bi| {
+            matches!(
+                bi,
+                Bi::RandomElement
+                    | Bi::Java(
+                        Java::RandomSubset
+                            | Java::RandomSetOfSubsets
+                            | Java::TestRandomSetOfSubsets
+                            | Java::RandomSubsetSet
+                            | Java::RandomSetOfSubsetsSet
+                    )
+            )
+        });
         // TLC computes every step at startup, used or not, so one that reaches what the
         // interpreter does not evaluate, such as `W == CSVWrite(..)`, may write, read or raise
         // there what the interpreter cannot follow
@@ -3504,16 +3516,7 @@ fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
             Bi::TlcGet
                 | Bi::TlcSet
                 | Bi::TlcGetAndSet
-                | Bi::Java(
-                    Java::TlcTrace
-                        | Java::TlcCache
-                        | Java::PickSuccessor
-                        | Java::RandomSubset
-                        | Java::RandomSetOfSubsets
-                        | Java::TestRandomSetOfSubsets
-                        | Java::RandomSubsetSet
-                        | Java::RandomSetOfSubsetsSet
-                )
+                | Bi::Java(Java::TlcTrace | Java::TlcCache | Java::PickSuccessor)
         )
     })
 }

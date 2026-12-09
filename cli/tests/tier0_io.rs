@@ -172,13 +172,8 @@ enum Interp {
 /// The fixtures of the generator's Java operators, each with TLC's exit code and what the
 /// interpreter gives
 const FIXTURES: &[(&str, &str, i32, Interp)] = &[
-    // Randomization draws
-    (
-        "cli/tests/specs",
-        "CommunityIO",
-        0,
-        Interp::Refuses("Randomization!RandomSubset"),
-    ),
+    // Randomization draws at startup (cached as constant definitions, matching TLC)
+    ("cli/tests/specs", "CommunityIO", 0, Interp::Exits(0)),
     ("cli/tests/specs", "CommunityViz", 0, Interp::Exits(0)),
     ("cli/tests/specs", "CommunityCBOR", 0, Interp::Exits(0)),
     // attributes from @@, which TLC lists with the left side's first
