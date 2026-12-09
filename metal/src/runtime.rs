@@ -577,6 +577,84 @@ impl Gpu {
     }
 }
 
+impl warpspec_gpu::GpuDevice for Gpu {
+    type Buffer = Buffer;
+    type Error = eyre::Report;
+
+    fn name(&self) -> String {
+        Gpu::name(self)
+    }
+
+    fn memory_bytes(&self) -> u64 {
+        self.working_set()
+    }
+
+    fn alloc(&self, words: u64) -> Result<Buffer> {
+        let bytes = words
+            .checked_mul(8)
+            .and_then(|b| usize::try_from(b).ok())
+            .ok_or_else(|| eyre!("buffer of {words} words overflows usize"))?;
+        self.buffer(bytes, "GPU buffer")
+    }
+
+    fn try_alloc(&self, words: u64) -> Result<Option<Buffer>> {
+        match <Self as warpspec_gpu::GpuDevice>::alloc(self, words) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.downcast_ref::<AllocError>().is_some() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn zero(&self, buf: &mut Buffer) -> Result<()> {
+        // SAFETY: caller ensures no command buffer touches `buf`
+        unsafe { buf.slice_mut::<u8>(buf.bytes).fill(0) };
+        Ok(())
+    }
+
+    fn upload(&self, buf: &mut Buffer, offset_words: u64, data: &[u64]) -> Result<()> {
+        let off = usize::try_from(offset_words)?;
+        let end = off
+            .checked_add(data.len())
+            .ok_or_else(|| eyre!("upload offset overflow"))?;
+        if end.checked_mul(8).is_none_or(|b| b > buf.bytes) {
+            bail!("upload of {} words at {off} exceeds buffer", data.len());
+        }
+        // SAFETY: range verified against buf.bytes and no command buffer touches `buf`
+        unsafe { buf.slice_mut::<u64>(end)[off..end].copy_from_slice(data) };
+        Ok(())
+    }
+
+    fn download(&self, buf: &Buffer, offset_words: u64, out: &mut [u64]) -> Result<()> {
+        let off = usize::try_from(offset_words)?;
+        let end = off
+            .checked_add(out.len())
+            .ok_or_else(|| eyre!("download offset overflow"))?;
+        if end.checked_mul(8).is_none_or(|b| b > buf.bytes) {
+            bail!("download of {} words at {off} exceeds buffer", out.len());
+        }
+        // SAFETY: range verified against buf.bytes and no command buffer writes `buf`
+        out.copy_from_slice(unsafe { &buf.slice::<u64>(end)[off..end] });
+        Ok(())
+    }
+
+    fn copy(&self, dst: &mut Buffer, src: &Buffer, words: u64) -> Result<()> {
+        let n = usize::try_from(words)?;
+        let bytes = n.checked_mul(8).ok_or_else(|| eyre!("copy overflow"))?;
+        if bytes > dst.bytes || bytes > src.bytes {
+            bail!("copy of {words} words exceeds buffer");
+        }
+        // SAFETY: range verified against both buffers and no command buffer touches them
+        unsafe {
+            dst.slice_mut::<u64>(n).copy_from_slice(src.slice::<u64>(n));
+        }
+        Ok(())
+    }
+
+    fn synchronize(&self) -> Result<()> {
+        Ok(())
+    }
+}
+
 /// An open command buffer with one serial compute encoder: each dispatch sees the writes of
 /// the ones encoded before it
 pub struct Batch {

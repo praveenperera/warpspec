@@ -1,0 +1,156 @@
+//! Shared GPU counterexample trace reconstruction orchestration (`warpspec_trace::Expand`).
+//!
+//! Both CUDA (`ws_tr_*`) and Metal (`msl/trace.metal`) expand a run of states in two passes
+//! (`warpspec_trace::twopass`): count successors/pruned records/overflows, turn counts into
+//! prefix offsets on the host, then emit successors and pruned records at those offsets.
+
+use warpspec_lir::meta::{ModelMeta, PrunedFail};
+use warpspec_trace::twopass::{Counted, Emitted, Offsets};
+use warpspec_trace::{Expand, Expansion, States};
+
+/// Maximum states one trace expansion takes.
+pub const MAX_RUN: usize = 1 << 18;
+/// Maximum bytes of successors and pruned records one expansion holds; a run needing more is
+/// expanded in parts.
+pub const KIDS_BYTES: u64 = 256 << 20;
+
+/// Per-parent counts returned by the `ws_tr_count` pass.
+#[derive(Clone, Debug)]
+pub struct TraceCounts {
+    pub kids: Vec<u32>,
+    pub generated: Vec<u32>,
+    pub over: Vec<u32>,
+    pub site: Vec<u64>,
+    pub npruned: Vec<u32>,
+}
+
+/// Backend adapter for the shared two-pass GPU tracer ([`Tracer`]).
+pub trait TraceDevice {
+    /// Holds the uploaded parent states buffer from [`Self::count`] so [`Self::emit`] reuses
+    /// it without a second upload.
+    type Uploaded;
+    type Error: std::fmt::Display;
+
+    fn stopped_error(msg: String) -> Self::Error;
+
+    /// Evaluates fingerprints and invariant codes on `n` states via `ws_tr_eval`.
+    fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), Self::Error>;
+
+    /// Uploads `states` (`n` states) and runs `ws_tr_count`.
+    fn count(
+        &mut self,
+        states: &[u64],
+        n: usize,
+    ) -> Result<(Self::Uploaded, TraceCounts), Self::Error>;
+
+    /// Runs `ws_tr_emit` over the first `o.done` states of `uploaded` into freshly sized
+    /// output buffers and reads back the emitted successors and pruned records.
+    fn emit(
+        &mut self,
+        uploaded: &Self::Uploaded,
+        o: &Offsets,
+        words: usize,
+        cursor_words: usize,
+    ) -> Result<Emitted, Self::Error>;
+}
+
+/// Platform-independent two-pass GPU tracer implementing [`warpspec_trace::Expand`].
+pub struct Tracer<D> {
+    dev: D,
+    words: usize,
+    init: Vec<u64>,
+    init_pruned: Vec<u32>,
+    init_at: Vec<u32>,
+    cursor_words: usize,
+    check_deadlock: bool,
+    max_run: usize,
+}
+
+impl<D: TraceDevice> Tracer<D> {
+    pub fn new(dev: D, meta: &ModelMeta, max_run: usize) -> Self {
+        let codes = meta.pruned.codes();
+        Self {
+            dev,
+            words: meta.words,
+            init: meta.init.clone(),
+            init_pruned: codes.map_or_else(Vec::new, |c| {
+                c.init
+                    .iter()
+                    .map(|&x| match c.parse(x) {
+                        PrunedFail::Invariant(x) => x,
+                        PrunedFail::Property | PrunedFail::Truncated => 0,
+                    })
+                    .collect()
+            }),
+            init_at: meta.init_at.clone(),
+            cursor_words: codes.map_or(1, |c| c.cursor_words.max(1)),
+            check_deadlock: meta.check_deadlock,
+            max_run: max_run.clamp(1, MAX_RUN),
+        }
+    }
+
+    pub fn dev(&self) -> &D {
+        &self.dev
+    }
+
+    pub fn dev_mut(&mut self) -> &mut D {
+        &mut self.dev
+    }
+}
+
+impl<D: TraceDevice> Expand for Tracer<D> {
+    type Error = D::Error;
+
+    fn words(&self) -> usize {
+        self.words
+    }
+
+    fn max_run(&self) -> usize {
+        self.max_run
+    }
+
+    fn init_pruned(&self) -> &[u32] {
+        &self.init_pruned
+    }
+
+    fn init_at(&self) -> &[u32] {
+        &self.init_at
+    }
+
+    fn init(&mut self) -> Result<States, Self::Error> {
+        let n = self.init.len() / self.words.max(1);
+        let (fingerprints, codes) = self.dev.eval(&self.init, n)?;
+        Ok(States {
+            words: self.init.clone(),
+            fingerprints,
+            codes,
+        })
+    }
+
+    fn expand(&mut self, states: &[u64]) -> Result<Expansion, Self::Error> {
+        let w = self.words.max(1);
+        let n = states.len() / w;
+        if n == 0 || n > self.max_run {
+            return Err(D::stopped_error(format!("a trace expansion of {n} states")));
+        }
+        let (uploaded, counts) = self.dev.count(states, n)?;
+        // A saturated count stops here, before the emit pass's buffers are sized from it.
+        let counted = Counted::new(
+            counts.kids,
+            counts.generated,
+            counts.over,
+            counts.site,
+            counts.npruned,
+        )
+        .map_err(|e| D::stopped_error(e.to_string()))?;
+        let cw = self.cursor_words;
+        // A successor's words, fingerprint, code and slot; a pruned record's code, slot,
+        // kept-before count and cursor.
+        let o = counted.offsets((w as u64) * 8 + 16, (cw as u64) * 8 + 12, KIDS_BYTES);
+        let mut e = Emitted::default();
+        if o.total_kids + o.total_pruned > 0 {
+            e = self.dev.emit(&uploaded, &o, w, cw)?;
+        }
+        Ok(counted.expansion(&o, self.check_deadlock, cw, e))
+    }
+}

@@ -26,8 +26,6 @@ pub mod runtime;
 #[cfg(target_os = "macos")]
 pub mod sim;
 #[cfg(target_os = "macos")]
-mod spill;
-#[cfg(target_os = "macos")]
 pub mod trace;
 
 /// The compact set's geometry, shared with the CPU and CUDA drivers; the host decodes a

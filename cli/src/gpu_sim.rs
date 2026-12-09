@@ -13,10 +13,8 @@ use warpspec_lir::meta::{
 use crate::check::CheckOptions;
 use crate::runner::{SimSeed, Simulate};
 
-/// The kernels' error bits, as host/src/generated.rs numbers them
-const ERR_INVARIANT: u64 = 1;
-const ERR_ENCODING: u64 = 4;
-const ERR_DEADLOCK: u64 = 16;
+/// The kernels' error bits, shared with the GPU orchestration crate
+use warpspec_gpu::abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 
 /// The totals of the behaviors a GPU run counts: every one before the first that failed, and
 /// that one's own steps

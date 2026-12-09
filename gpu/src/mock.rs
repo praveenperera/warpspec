@@ -1,0 +1,2308 @@
+//! Platform-independent mock GPU devices and unit tests covering every shared orchestration
+//! path in `warpspec-gpu`: plain BFS (exact, pipelined, table/frontier growth, refill on
+//! `ERR_TABLE_FULL`, restart on `ERR_FRONTIER_FULL`, `SYMMETRY` seed/orbit handling,
+//! `view_init_error`), device-resident `--compact`, host-chunked `--compact`, `--spill`,
+//! liveness graph recording + SCC fixpoint + lasso validation, random-walk simulation, and
+//! two-pass counterexample trace reconstruction.
+
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::ops::Range;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use eyre::{Result, bail};
+use warpspec_lir::meta::{
+    Check, Fair, InitCutoff, InitItem, LiveMeta, ModelMeta, Node, Pruned, Stop,
+};
+use warpspec_store::cset;
+use warpspec_store::spill::{Config as SpillConfig, Faults, Misses};
+use warpspec_trace::twopass::{Emitted, Offsets};
+use warpspec_trace::{States, Target};
+
+use crate::abi::{
+    ERR_DEADLOCK, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL, F_CYCLIC, HERE,
+    NEED_ACCEPT, NEED_ANY_EDGE, NEED_CELL, NEED_DISABLED, NEED_TAKEN, NONE, P_ACTIVE, P_AGAIN,
+    P_CHANGED, P_CUR, P_FOUND, P_HIT, P_HIT_U, P_HIT_V, P_NODES, P_ROOT, P_START, P_WORDS,
+    STOP_DONE, STOP_PAUSE, WALK_DONE, WALK_FAILED, fair_bit, flag_words, inv_key,
+};
+use crate::bfs::{
+    BfsControl, BfsDevice, BfsStats, MAX_SLOTS, Next, PlainConfig, first_fit, front_at, grow_at,
+    grown_frontier, grown_slots, growth_sizes, next, run_plain,
+};
+use crate::compact::{CompactDevice, DeviceCompactConfig, run_device_compact, run_host_compact};
+use crate::error::{Full, Limit, LiveError, SearchError};
+use crate::live::{LiveDevice, RecCtl, RunParams, Sweep, SweepArgs, Verdict, run as run_live};
+use crate::sim::{SimDevice, SimOptions, StepResult, Walk, run as run_sim, walkable};
+use crate::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
+use crate::trace::{TraceCounts, TraceDevice, Tracer};
+use crate::{GpuDevice, distinct_init, init_pruned_stop};
+
+// ---------------------------------------------------------------------------
+// Core in-memory GpuDevice implementation
+// ---------------------------------------------------------------------------
+
+struct MockBuf {
+    words: Vec<u64>,
+}
+
+struct MockGpu {
+    name: String,
+    limit_words: u64,
+    used_words: RefCell<u64>,
+}
+
+impl MockGpu {
+    fn new(limit_words: u64) -> Self {
+        Self {
+            name: "mock-gpu".into(),
+            limit_words,
+            used_words: RefCell::new(0),
+        }
+    }
+}
+
+impl GpuDevice for MockGpu {
+    type Buffer = MockBuf;
+    type Error = SearchError;
+
+    fn name(&self) -> String {
+        self.name.clone()
+    }
+
+    fn memory_bytes(&self) -> u64 {
+        self.limit_words.saturating_mul(8)
+    }
+
+    fn alloc(&self, words: u64) -> Result<MockBuf, SearchError> {
+        let mut used = self.used_words.borrow_mut();
+        if used.saturating_add(words) > self.limit_words {
+            return Err(SearchError::Capacity(format!(
+                "mock GPU out of memory allocating {words} words"
+            )));
+        }
+        *used += words;
+        Ok(MockBuf {
+            words: vec![0xa5a5_a5a5_a5a5_a5a5; words as usize],
+        })
+    }
+
+    fn try_alloc(&self, words: u64) -> Result<Option<MockBuf>, SearchError> {
+        match self.alloc(words) {
+            Ok(b) => Ok(Some(b)),
+            Err(SearchError::Capacity(_)) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn zero(&self, buf: &mut MockBuf) -> Result<(), SearchError> {
+        buf.words.fill(0);
+        Ok(())
+    }
+
+    fn upload(&self, buf: &mut MockBuf, offset: u64, data: &[u64]) -> Result<(), SearchError> {
+        let start = offset as usize;
+        buf.words[start..start + data.len()].copy_from_slice(data);
+        Ok(())
+    }
+
+    fn download(&self, buf: &MockBuf, offset: u64, out: &mut [u64]) -> Result<(), SearchError> {
+        let start = offset as usize;
+        out.copy_from_slice(&buf.words[start..start + out.len()]);
+        Ok(())
+    }
+
+    fn copy(&self, dst: &mut MockBuf, src: &MockBuf, words: u64) -> Result<(), SearchError> {
+        let n = words as usize;
+        dst.words[..n].copy_from_slice(&src.words[..n]);
+        Ok(())
+    }
+
+    fn synchronize(&self) -> Result<(), SearchError> {
+        Ok(())
+    }
+}
+
+fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
+    ModelMeta {
+        name: "MockModel".into(),
+        words: 1,
+        init_generated: init.len() as u64,
+        init,
+        check_deadlock: true,
+        invariant_names: inv_names.into_iter().map(String::from).collect(),
+        inv_eval_error: 1 << 30,
+        inv_overflow: 1 << 29,
+        liveness: None,
+        runtime: None,
+        pruned: Pruned::None,
+        init_at: Vec::new(),
+        symmetry: false,
+        view: false,
+        view_init_error: false,
+        inv_one_code: false,
+        int_bits: 64,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 1. Plain BFS mock + tests
+// ---------------------------------------------------------------------------
+
+type SuccFn = fn(u64) -> Vec<u64>;
+type FpFn = fn(u64) -> u64;
+type InvFn = fn(u64) -> u32;
+
+struct MockBfsModel {
+    succ: SuccFn,
+    fp: FpFn,
+    inv: InvFn,
+    deadlock: bool,
+    /// Simulated memory budget in words (0 = unlimited)
+    mem_words: u64,
+}
+
+struct MockBfsState {
+    front: [Vec<u64>; 2],
+    frontier_cap: u64,
+    /// Open-addressed hash table of `slots` entries (None = empty)
+    table: HashSet<u64>,
+    slots: u64,
+    ctl: BfsControl,
+    stats: BfsStats,
+    /// True after `resume(refill=true)` so the retried level appends to its partial `next`
+    refilling: bool,
+    /// Counts how many `grow_table` calls occurred
+    used_words: u64,
+}
+
+impl MockBfsState {
+    fn words_needed(slots: u64, frontier: u64) -> u64 {
+        slots + 2 * frontier
+    }
+}
+
+impl BfsDevice for MockBfsModel {
+    type State = RefCell<MockBfsState>;
+    type InFlight = ();
+    type Error = SearchError;
+
+    fn device_name(&self) -> String {
+        "mock-bfs".into()
+    }
+
+    fn is_capacity_error(err: &SearchError) -> bool {
+        matches!(err, SearchError::Capacity(_))
+    }
+
+    fn stopped_error(msg: String) -> SearchError {
+        SearchError::Stopped(msg)
+    }
+
+    fn init_state(
+        &self,
+        slots: u64,
+        frontier: u64,
+        meta: &ModelMeta,
+    ) -> Result<Self::State, SearchError> {
+        let need = MockBfsState::words_needed(slots, frontier);
+        if self.mem_words > 0 && need > self.mem_words {
+            return Err(SearchError::Capacity("out of mock VRAM".into()));
+        }
+        let pruned = init_pruned_stop(meta);
+        Ok(RefCell::new(MockBfsState {
+            front: [meta.init.clone(), Vec::new()],
+            frontier_cap: frontier,
+            table: HashSet::new(),
+            slots,
+            ctl: BfsControl::default(),
+            stats: BfsStats {
+                err: pruned.err,
+                inv: pruned.inv,
+                ..BfsStats::default()
+            },
+            refilling: false,
+            used_words: need,
+        }))
+    }
+
+    fn submit_batch(
+        &self,
+        state: &Self::State,
+        first_level: u64,
+        count: u64,
+        n_init: u64,
+        _symmetry: bool,
+        grow_at: u64,
+        front_at: u64,
+    ) -> Result<(), SearchError> {
+        let mut st = state.borrow_mut();
+        for level in first_level..first_level + count {
+            if st.ctl.stopped != 0 {
+                break;
+            }
+            let cur_idx = (level % 2) as usize;
+            let next_idx = ((level + 1) % 2) as usize;
+            let cur_states: Vec<u64> = if level == 0 {
+                st.front[0][..n_init as usize].to_vec()
+            } else {
+                st.front[cur_idx][..st.ctl.n as usize].to_vec()
+            };
+            st.ctl.snap_gen_all = st.stats.gen_all;
+            st.ctl.snap_gen_in = st.stats.gen_in;
+            if level > 0 && st.ctl.n == 0 {
+                st.ctl.stopped = STOP_DONE;
+                break;
+            }
+            // On refill of a level, `next` keeps states already added before the table filled.
+            let mut next_buf = if st.refilling {
+                st.refilling = false;
+                std::mem::take(&mut st.front[next_idx])
+            } else {
+                Vec::new()
+            };
+
+            let add_state = |s: u64, st: &mut MockBfsState, next_buf: &mut Vec<u64>| {
+                if st.stats.err & ERR_TABLE_FULL != 0 {
+                    return;
+                }
+                let fp = (self.fp)(s);
+                if st.table.contains(&fp) {
+                    return;
+                }
+                if (st.table.len() as u64) >= st.slots {
+                    st.stats.err |= ERR_TABLE_FULL;
+                    return;
+                }
+                st.table.insert(fp);
+                st.stats.added += 1;
+                let code = (self.inv)(s);
+                if code != 0 {
+                    st.stats.err |= ERR_INVARIANT;
+                    st.stats.inv = if st.stats.inv == 0 {
+                        code
+                    } else {
+                        st.stats.inv.min(code)
+                    };
+                }
+                if (next_buf.len() as u64) >= st.frontier_cap {
+                    st.stats.err |= ERR_FRONTIER_FULL;
+                } else {
+                    next_buf.push(s);
+                }
+            };
+
+            if level == 0 {
+                for s in cur_states {
+                    add_state(s, &mut st, &mut next_buf);
+                }
+            } else {
+                for s in cur_states {
+                    let succs = (self.succ)(s);
+                    if succs.is_empty() && self.deadlock {
+                        st.stats.err |= ERR_DEADLOCK;
+                    }
+                    st.stats.gen_all += succs.len() as u64;
+                    st.stats.gen_in += succs.len() as u64;
+                    for t in succs {
+                        add_state(t, &mut st, &mut next_buf);
+                    }
+                }
+            }
+
+            let next_len = next_buf.len() as u64;
+            st.front[next_idx] = next_buf;
+            if st.stats.err != 0 {
+                st.ctl.stopped = STOP_DONE;
+                break;
+            }
+            if next_len == 0 {
+                st.ctl.n = 0;
+                st.ctl.stopped = STOP_DONE;
+                break;
+            }
+            st.ctl.depth = level + 1;
+            st.ctl.widest = st.ctl.widest.max(next_len);
+            st.ctl.n = next_len;
+            if st.stats.added >= grow_at || next_len >= front_at {
+                st.ctl.stopped = STOP_PAUSE;
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn wait_batch(&self, _inflight: ()) -> Result<f64, SearchError> {
+        Ok(0.001)
+    }
+
+    fn poll_stopped(&self, state: &Self::State) -> Result<bool, SearchError> {
+        Ok(state.borrow().ctl.stopped != 0)
+    }
+
+    fn read_control(&self, state: &Self::State) -> Result<BfsControl, SearchError> {
+        Ok(state.borrow().ctl)
+    }
+
+    fn read_stats(&self, state: &Self::State) -> Result<BfsStats, SearchError> {
+        Ok(state.borrow().stats)
+    }
+
+    fn grow_table(
+        &self,
+        state: &mut Self::State,
+        to: u64,
+        added: u64,
+    ) -> Result<Option<(u64, f64)>, SearchError> {
+        let mut st = state.borrow_mut();
+        let cur_slots = st.slots;
+        let fit = first_fit(growth_sizes(cur_slots, to), |s| {
+            let peak = st.used_words + s;
+            if self.mem_words > 0 && peak > self.mem_words {
+                Ok(None)
+            } else {
+                Ok(Some(s))
+            }
+        })?;
+        let Some((new_slots, _)) = fit else {
+            return Ok(None);
+        };
+        assert_eq!(st.table.len() as u64, added);
+        st.used_words = st.used_words - st.slots + new_slots;
+        st.slots = new_slots;
+        Ok(Some((new_slots, 0.001)))
+    }
+
+    fn grow_frontier(
+        &self,
+        state: &mut Self::State,
+        to: u64,
+        _cur: usize,
+        _n: u64,
+    ) -> Result<Option<u64>, SearchError> {
+        let mut st = state.borrow_mut();
+        let cur_f = st.frontier_cap;
+        let fit = first_fit(growth_sizes(cur_f, to), |f| {
+            let peak = st.used_words - cur_f + 2 * f;
+            if self.mem_words > 0 && peak > self.mem_words {
+                Ok(None)
+            } else {
+                Ok(Some(f))
+            }
+        })?;
+        let Some((new_f, _)) = fit else {
+            return Ok(None);
+        };
+        st.used_words = st.used_words - 2 * cur_f + 2 * new_f;
+        st.frontier_cap = new_f;
+        Ok(Some(new_f))
+    }
+
+    fn resume(
+        &self,
+        state: &mut Self::State,
+        ctl: &BfsControl,
+        refill: bool,
+    ) -> Result<(), SearchError> {
+        let mut st = state.borrow_mut();
+        if refill {
+            st.stats.gen_all = ctl.snap_gen_all;
+            st.stats.gen_in = ctl.snap_gen_in;
+            st.stats.err &= !ERR_TABLE_FULL;
+            st.refilling = true;
+        }
+        st.ctl.stopped = 0;
+        Ok(())
+    }
+
+    fn eval_init(&self, init: &[u64]) -> Result<(Vec<u64>, Vec<u32>), SearchError> {
+        Ok((
+            init.iter().map(|&s| (self.fp)(s)).collect(),
+            init.iter().map(|&s| (self.inv)(s)).collect(),
+        ))
+    }
+}
+
+#[test]
+fn core_mock_gpu_device_alloc_upload_download_copy_and_oom() {
+    let gpu = MockGpu::new(16);
+    let mut a = gpu.alloc(8).unwrap();
+    let mut b = gpu.alloc(8).unwrap();
+    assert!(gpu.try_alloc(1).unwrap().is_none());
+    assert!(matches!(gpu.alloc(1), Err(SearchError::Capacity(_))));
+    gpu.zero(&mut a).unwrap();
+    gpu.upload(&mut a, 2, &[10, 20, 30]).unwrap();
+    gpu.copy(&mut b, &a, 8).unwrap();
+    let mut out = [0u64; 5];
+    gpu.download(&b, 1, &mut out).unwrap();
+    assert_eq!(out, [0, 10, 20, 30, 0]);
+    gpu.synchronize().unwrap();
+}
+
+#[test]
+fn plain_bfs_exact_and_pipelined_match_counts() {
+    // Chain 0 -> 1 -> ... -> 20 with branching to 100+x
+    let dev = MockBfsModel {
+        succ: |s| {
+            if s < 20 {
+                vec![s + 1, 100 + s]
+            } else {
+                vec![s]
+            }
+        },
+        fp: |s| s.wrapping_mul(0x9e37_79b9_7f4a_7c15),
+        inv: |_| 0,
+        deadlock: true,
+        mem_words: 0,
+    };
+    let meta = base_meta(vec![0], vec![]);
+    for (max_in_flight, log2_grows) in [(1, false), (2, true)] {
+        let cfg = PlainConfig {
+            slots: 16,
+            max_slots: 256,
+            frontier: 8,
+            max_frontier: 64,
+            batch: 4,
+            grow_load: 0.5,
+            fourfold_below: 1 << 26,
+            max_in_flight,
+            progress_every: Duration::ZERO,
+            levels: false,
+            progress: None,
+            log2_grows,
+            log_post_level: max_in_flight > 1,
+        };
+        let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+        assert_eq!(out.stop, None);
+        // 0..=20 (21 states) + 100..=119 (20 states) = 41 distinct states
+        assert_eq!(out.totals.distinct, 41);
+        assert_eq!(out.totals.init, 1);
+        assert_eq!(out.totals.depth, 21);
+        assert!(!out.table_grows.is_empty());
+    }
+}
+
+#[test]
+fn plain_bfs_table_full_refill_and_fixed_stop() {
+    let dev = MockBfsModel {
+        succ: |s| if s < 30 { vec![s + 1] } else { vec![s] },
+        fp: |s| s + 1,
+        inv: |_| 0,
+        deadlock: true,
+        mem_words: 0,
+    };
+    let meta = base_meta(vec![0], vec![]);
+
+    // Fixed tiny table stops with ERR_TABLE_FULL
+    let fixed = PlainConfig {
+        slots: 8,
+        max_slots: 8,
+        frontier: 16,
+        max_frontier: 16,
+        batch: 4,
+        grow_load: 2.0,
+        fourfold_below: 1 << 26,
+        max_in_flight: 1,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    };
+    let out = run_plain(&dev, &meta, &fixed, Instant::now()).unwrap();
+    let stop = out.stop.expect("fixed table stops on ERR_TABLE_FULL");
+    assert_ne!(stop.err & ERR_TABLE_FULL, 0);
+
+    // Growable table with proactive growth disabled (grow_load=2.0) refills on ERR_TABLE_FULL
+    let refill = PlainConfig {
+        max_slots: 128,
+        ..fixed
+    };
+    let out = run_plain(&dev, &meta, &refill, Instant::now()).unwrap();
+    assert_eq!(out.stop, None);
+    assert_eq!(out.totals.distinct, 31);
+    assert!(
+        out.table_grows.iter().all(|g| g[3] == true),
+        "every growth should be a forced refill: {:?}",
+        out.table_grows
+    );
+}
+
+#[test]
+fn plain_bfs_frontier_overflow_restarts_with_larger_frontier() {
+    // State 0 fans out to 20 states in level 1. With frontier=8, front_at(8, 64)=2,
+    // so level 0 (n=1 < 2) does not pause, and level 1 overflows 8 -> restarts at 32!
+    let dev = MockBfsModel {
+        succ: |s| if s == 0 { (1..=20).collect() } else { vec![s] },
+        fp: |s| s + 1,
+        inv: |_| 0,
+        deadlock: true,
+        mem_words: 0,
+    };
+    let meta = base_meta(vec![0], vec![]);
+    let cfg = PlainConfig {
+        slots: 64,
+        max_slots: 64,
+        frontier: 8,
+        max_frontier: 64,
+        batch: 4,
+        grow_load: 0.5,
+        fourfold_below: 1 << 26,
+        max_in_flight: 1,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    };
+    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    assert_eq!(out.stop, None);
+    assert_eq!(out.totals.distinct, 21);
+    assert_eq!(out.frontier_restarts.len(), 1);
+    assert_eq!(out.frontier_restarts[0][1], 32);
+    assert_eq!(out.frontier, 64);
+
+    // With frontier=4, front_at(4, 64)=1, so level 0 proactively grows the frontier in place.
+    let proactive = PlainConfig { frontier: 4, ..cfg };
+    let out2 = run_plain(&dev, &meta, &proactive, Instant::now()).unwrap();
+    assert_eq!(out2.stop, None);
+    assert_eq!(out2.totals.distinct, 21);
+    assert!(!out2.frontier_grows.is_empty());
+}
+
+#[test]
+fn plain_bfs_symmetry_dedups_init_and_respects_first_representative() {
+    // Under SYMMETRY, states 0 and 1 share orbit fingerprint (s >> 1 == 0).
+    // State 0 passes Inv, state 1 would fail Inv (code 1), so ordered seeding keeps state 0
+    // and never checks state 1, yielding init_distinct == 1 and no violation!
+    let dev = MockBfsModel {
+        succ: |s| vec![s],
+        fp: |s| (s >> 1) + 1,
+        inv: |s| if s & 1 == 1 { 1 } else { 0 },
+        deadlock: true,
+        mem_words: 0,
+    };
+    let mut meta = base_meta(vec![0, 1, 2, 3], vec!["Inv"]);
+    meta.symmetry = true;
+    let cfg = PlainConfig {
+        slots: 16,
+        max_slots: 64,
+        frontier: 8,
+        max_frontier: 64,
+        batch: 4,
+        grow_load: 0.5,
+        fourfold_below: 1 << 26,
+        max_in_flight: 1,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    };
+    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    assert_eq!(out.stop, None);
+    assert_eq!(out.totals.init, 2);
+    assert_eq!(out.totals.distinct, 2);
+}
+
+#[test]
+fn plain_bfs_view_init_error_stops_after_init_even_with_growth_trigger() {
+    // Next would fail Inv at depth 1, which view_init_error must never reach.
+    let dev = MockBfsModel {
+        succ: |_| vec![99],
+        fp: |s| s + 1,
+        inv: |s| if s == 99 { 1 } else { 0 },
+        deadlock: true,
+        mem_words: 0,
+    };
+    let mut meta = base_meta(vec![0, 1, 2, 3], vec!["Inv"]);
+    meta.view = true;
+    meta.view_init_error = true;
+    let cfg = PlainConfig {
+        slots: 8,
+        max_slots: 32,
+        frontier: 8,
+        max_frontier: 32,
+        batch: 4,
+        grow_load: 0.25, // triggers pause after 2 states (Init has 4)
+        fourfold_below: 1 << 26,
+        max_in_flight: 2,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: true,
+        log_post_level: true,
+    };
+    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    let cut = InitCutoff {
+        generated: 4,
+        distinct: 4,
+    };
+    assert_eq!(out.stop, Some(Stop::init_view(cut)));
+    assert_eq!(out.totals.distinct, 4);
+}
+
+#[test]
+fn bfs_growth_helpers_and_decision_table() {
+    assert_eq!(grown_slots(1 << 22, MAX_SLOTS), 1 << 24);
+    assert_eq!(grown_slots(1 << 26, MAX_SLOTS), 1 << 27);
+    assert_eq!(grow_at(1 << 22, 1 << 22), u64::MAX);
+    assert_eq!(front_at(1 << 20, 1 << 30), 1 << 18);
+    assert_eq!(grown_frontier(1 << 20, 1 << 30), 1 << 22);
+    assert_eq!(
+        growth_sizes(1 << 22, 1 << 24).collect::<Vec<_>>(),
+        [1 << 24, 1 << 23]
+    );
+    let c = BfsControl {
+        n: 1 << 18,
+        stopped: STOP_PAUSE,
+        ..Default::default()
+    };
+    let st = BfsStats {
+        added: 1 << 21,
+        ..Default::default()
+    };
+    assert_eq!(
+        next(&c, &st, (1 << 22, MAX_SLOTS), (1 << 20, 1 << 30), 1 << 21),
+        Next::Grow {
+            table: true,
+            frontier: true,
+        }
+    );
+    let full = BfsStats {
+        err: ERR_TABLE_FULL,
+        ..Default::default()
+    };
+    assert_eq!(
+        next(
+            &BfsControl {
+                stopped: STOP_DONE,
+                ..Default::default()
+            },
+            &full,
+            (1 << 22, MAX_SLOTS),
+            (1 << 20, 1 << 30),
+            1 << 21,
+        ),
+        Next::Refill
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 2. Device-resident --compact mock + tests
+// ---------------------------------------------------------------------------
+
+struct MockDeviceCompact {
+    succ: SuccFn,
+    fp: FpFn,
+    inv: InvFn,
+    set_cap: usize,
+    table_cap: usize,
+    cands_cap: usize,
+    set: HashSet<u64>,
+    table: HashSet<u64>,
+    cur: Vec<u64>,
+    cand: Vec<u64>,
+    next: Vec<u64>,
+    n_cand: u64,
+    stats: [u64; 5],
+    fstats: [u64; 4],
+    checked_calls: usize,
+}
+
+impl MockDeviceCompact {
+    fn new(
+        succ: SuccFn,
+        fp: FpFn,
+        inv: InvFn,
+        set_cap: usize,
+        table_cap: usize,
+        cands_cap: usize,
+    ) -> Self {
+        Self {
+            succ,
+            fp,
+            inv,
+            set_cap,
+            table_cap,
+            cands_cap,
+            set: HashSet::new(),
+            table: HashSet::new(),
+            cur: Vec::new(),
+            cand: Vec::new(),
+            next: Vec::new(),
+            n_cand: 0,
+            stats: [0; 5],
+            fstats: [0; 4],
+            checked_calls: 0,
+        }
+    }
+}
+
+impl CompactDevice for MockDeviceCompact {
+    type Error = SearchError;
+
+    fn device_name(&self) -> String {
+        "mock-compact".into()
+    }
+
+    fn stopped_error(msg: String) -> SearchError {
+        SearchError::Stopped(msg)
+    }
+
+    fn seed_init(&mut self, meta: &ModelMeta) -> Result<(), SearchError> {
+        self.cur = meta.init.clone();
+        let p = crate::init_pruned_stats(meta);
+        self.stats[3] = p[0];
+        self.stats[4] = p[1];
+        Ok(())
+    }
+
+    fn expand(&mut self, seed: bool, n: u64) -> Result<(), SearchError> {
+        self.cand.clear();
+        self.n_cand = 0;
+        let inputs: Vec<u64> = self.cur[..n as usize].to_vec();
+        let emit = |s: u64, me: &mut Self| {
+            let fp = (me.fp)(s);
+            if me.table.contains(&fp) {
+                return;
+            }
+            if me.table.len() >= me.table_cap {
+                me.stats[3] |= ERR_TABLE_FULL;
+                return;
+            }
+            me.table.insert(fp);
+            me.n_cand += 1;
+            if me.cand.len() < me.cands_cap {
+                me.cand.push(s);
+            } else {
+                me.stats[3] |= ERR_FRONTIER_FULL;
+            }
+        };
+        if seed {
+            for s in inputs {
+                emit(s, self);
+            }
+        } else {
+            for s in inputs {
+                let succs = (self.succ)(s);
+                self.stats[0] += succs.len() as u64;
+                self.stats[1] += succs.len() as u64;
+                for t in succs {
+                    emit(t, self);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_expand_header(&self) -> Result<(u64, u64), SearchError> {
+        Ok((self.n_cand, self.stats[3]))
+    }
+
+    fn zero_next_len(&mut self) -> Result<(), SearchError> {
+        self.next.clear();
+        Ok(())
+    }
+
+    fn filter(&mut self, n_cand: u64) -> Result<u64, SearchError> {
+        for &s in &self.cand[..n_cand as usize] {
+            if !self.set.contains(&(self.fp)(s)) {
+                self.next.push(s);
+                self.fstats[2] += 1;
+            }
+        }
+        Ok(self.next.len() as u64)
+    }
+
+    fn check(&mut self, n_next: u64) -> Result<(), SearchError> {
+        if n_next == 0 {
+            return Ok(());
+        }
+        self.checked_calls += 1;
+        for &s in &self.next[..n_next as usize] {
+            let c = (self.inv)(s);
+            if c != 0 {
+                self.stats[3] |= ERR_INVARIANT;
+                let k = u64::from(inv_key(c));
+                self.stats[4] = self.stats[4].max(k);
+            }
+        }
+        Ok(())
+    }
+
+    fn read_stats_pair(&self) -> Result<([u64; 5], [u64; 4]), SearchError> {
+        Ok((self.stats, self.fstats))
+    }
+
+    fn vinsert(&mut self, n_next: u64) -> Result<[u64; 4], SearchError> {
+        let mut lost = 0u64;
+        for &s in &self.next[..n_next as usize] {
+            let fp = (self.fp)(s);
+            if self.set.len() < self.set_cap {
+                self.set.insert(fp);
+            } else {
+                lost += 1;
+            }
+        }
+        if lost > 0 {
+            self.fstats[0] += lost;
+            self.fstats[3] |= ERR_SET_FULL;
+        }
+        Ok(self.fstats)
+    }
+
+    fn zero_table(&mut self) -> Result<(), SearchError> {
+        self.table.clear();
+        Ok(())
+    }
+
+    fn synchronize(&self) -> Result<(), SearchError> {
+        Ok(())
+    }
+
+    fn swap_frontiers(&mut self) -> Result<(), SearchError> {
+        std::mem::swap(&mut self.cur, &mut self.next);
+        self.n_cand = 0;
+        Ok(())
+    }
+
+    fn eval_init(&self, init: &[u64]) -> Result<(Vec<u64>, Vec<u32>), SearchError> {
+        Ok((
+            init.iter().map(|&s| (self.fp)(s)).collect(),
+            init.iter().map(|&s| (self.inv)(s)).collect(),
+        ))
+    }
+}
+
+#[test]
+fn device_compact_counts_and_set_full_and_symmetry_skip() {
+    let mut dev = MockDeviceCompact::new(
+        |s| if s < 15 { vec![s + 1] } else { vec![s] },
+        |s| s + 1,
+        |_| 0,
+        100,
+        100,
+        100,
+    );
+    let meta = base_meta(vec![0], vec![]);
+    let cfg = DeviceCompactConfig {
+        slots: 100,
+        frontier: 100,
+        cands: 100,
+        buckets: cset::MIN_NB,
+        levels: false,
+        progress: None,
+    };
+    let out = run_device_compact(&mut dev, &meta, &cfg, Instant::now()).unwrap();
+    assert_eq!(out.stop, None);
+    assert_eq!(out.totals.distinct, 16);
+    assert_eq!(out.totals.depth, 16);
+
+    // Compact set full stops with "compact set full at depth"
+    let mut full_dev = MockDeviceCompact::new(
+        |s| if s < 15 { vec![s + 1] } else { vec![s] },
+        |s| s + 1,
+        |_| 0,
+        5,
+        100,
+        100,
+    );
+    let err = run_device_compact(&mut full_dev, &meta, &cfg, Instant::now()).unwrap_err();
+    assert!(
+        err.to_string().contains("compact set full at depth"),
+        "{err}"
+    );
+
+    // Under SYMMETRY, an overflow skips filter+check so dropped-orbit copies are never checked
+    let mut sym_dev = MockDeviceCompact::new(
+        |s| if s == 0 { vec![1, 2, 3, 4] } else { vec![s] },
+        |s| s + 1,
+        |_| 1,
+        100,
+        2, // forces ERR_TABLE_FULL at level 1
+        100,
+    );
+    let mut sym_meta = base_meta(vec![0], vec!["Inv"]);
+    sym_meta.symmetry = true;
+    // Level 0 passes (state 0 has inv 1 -> make state 0 pass, successors fail)
+    sym_dev.inv = |s| if s == 0 { 0 } else { 1 };
+    let out = run_device_compact(&mut sym_dev, &sym_meta, &cfg, Instant::now()).unwrap();
+    let stop = out.stop.expect("stops on ERR_TABLE_FULL");
+    assert_eq!(stop.err, ERR_TABLE_FULL);
+    // Only checked level 0 (init), NOT level 1 where table overflowed!
+    assert_eq!(sym_dev.checked_calls, 1);
+}
+
+// ---------------------------------------------------------------------------
+// 3. Shared SpillDevice mock + host-compact & --spill tests
+// ---------------------------------------------------------------------------
+
+struct MockSpill {
+    succ: fn(u64) -> Range<u64>,
+    cap: u64,
+    level_slots: u64,
+    failing_writes: bool,
+    room: usize,
+    lose_on_overflow: Option<PathBuf>,
+    nb: u64,
+    hot: BTreeSet<u64>,
+    level_table: HashSet<u64>,
+    kept_cands: Vec<(u64, u64)>,
+    checked: Vec<usize>,
+    failed: bool,
+    inserts: usize,
+    flushes: usize,
+    stale_retries_seen: usize,
+}
+
+fn spill_miss(s: u64, i: u64) -> (u64, u64) {
+    (s << 32 | i, (s & !0xff) << 32 | i)
+}
+
+impl MockSpill {
+    fn new(succ: fn(u64) -> Range<u64>, cap: u64) -> Self {
+        Self {
+            succ,
+            cap,
+            level_slots: u64::MAX / 2,
+            failing_writes: false,
+            room: usize::MAX,
+            lose_on_overflow: None,
+            nb: 1 << 24,
+            hot: BTreeSet::new(),
+            level_table: HashSet::new(),
+            kept_cands: Vec::new(),
+            checked: Vec::new(),
+            failed: false,
+            inserts: 0,
+            flushes: 0,
+            stale_retries_seen: 0,
+        }
+    }
+}
+
+impl SpillDevice for MockSpill {
+    type Error = eyre::Report;
+
+    fn words(&self) -> usize {
+        1
+    }
+
+    fn chunk(&self) -> usize {
+        256
+    }
+
+    fn cands(&self) -> u64 {
+        self.cap
+    }
+
+    fn level_slots(&self) -> u64 {
+        self.level_slots
+    }
+
+    fn geo(&self) -> cset::Geo {
+        cset::Geo::new(self.nb)
+    }
+
+    fn insert_batch_limit(&self) -> usize {
+        self.cap.max(1) as usize
+    }
+
+    fn clear_level_table(&mut self) -> Result<()> {
+        if !self.level_table.is_empty() {
+            self.stale_retries_seen += 1;
+        }
+        self.level_table.clear();
+        Ok(())
+    }
+
+    fn expand_span(&mut self, words: &[u64], _seed: bool, out: &mut Misses) -> Result<SpanExpand> {
+        self.kept_cands.clear();
+        let mut generated = 0u64;
+        let mut added = 0u64;
+        let mut err = 0u64;
+        for &s in words {
+            let r = (self.succ)(s);
+            if r.is_empty() {
+                err |= ERR_DEADLOCK;
+            }
+            for i in r {
+                generated += 1;
+                let (w, f) = spill_miss(s, i);
+                if self.level_table.contains(&f) {
+                    continue;
+                }
+                if (self.level_table.len() as u64) >= self.level_slots {
+                    err |= ERR_TABLE_FULL;
+                    continue;
+                }
+                self.level_table.insert(f);
+                added += 1;
+                if (self.kept_cands.len() as u64) < self.cap {
+                    self.kept_cands.push((w, f));
+                }
+            }
+        }
+        if added > self.cap || err & ERR_TABLE_FULL != 0 {
+            if let Some(d) = self.lose_on_overflow.take() {
+                let _ = std::fs::remove_dir_all(d);
+            }
+            return Ok(SpanExpand {
+                n_cand: added,
+                gen_all: generated,
+                gen_in: generated,
+                added,
+                err,
+                inv: 0,
+                misses_collected: false,
+            });
+        }
+        for &(w, f) in &self.kept_cands {
+            if !self.hot.contains(&f) {
+                out.words.push(w);
+                out.fps.push(f);
+            }
+        }
+        Ok(SpanExpand {
+            n_cand: added,
+            gen_all: generated,
+            gen_in: generated,
+            added,
+            err,
+            inv: 0,
+            misses_collected: true,
+        })
+    }
+
+    fn filter_misses(&mut self, n_cand: u64, out: &mut Misses) -> Result<()> {
+        for &(w, f) in self.kept_cands.iter().take(n_cand as usize) {
+            if !self.hot.contains(&f) {
+                out.words.push(w);
+                out.fps.push(f);
+            }
+        }
+        Ok(())
+    }
+
+    fn check_chunk(&mut self, words: &[u64]) -> Result<Faults> {
+        self.checked.push(words.len());
+        let mut f = Faults::default();
+        for &w in words {
+            let code = ((w >> 32) & 0xff) as u32;
+            if code != 0 {
+                f.add(Faults {
+                    err: ERR_INVARIANT,
+                    inv: code,
+                });
+            }
+        }
+        self.failed |= f.err != 0;
+        Ok(f)
+    }
+
+    fn insert_batch(&mut self, _words: &[u64], fps: &[u64]) -> Result<u64> {
+        self.inserts += 1;
+        if self.failing_writes && self.failed {
+            bail!("disk full");
+        }
+        let fit = fps.len().min(self.room.saturating_sub(self.hot.len()));
+        self.hot.extend(&fps[..fit]);
+        Ok((fps.len() - fit) as u64)
+    }
+
+    fn flush_hot_buckets(
+        &mut self,
+        _piece: u64,
+        f: &mut dyn FnMut(Vec<u64>) -> Result<()>,
+    ) -> Result<()> {
+        self.flushes += 1;
+        f(std::mem::take(&mut self.hot).into_iter().collect())
+    }
+
+    fn eval_init(&self, init: &[u64]) -> Result<(Vec<u64>, Vec<u32>)> {
+        Ok((init.to_vec(), vec![0; init.len()]))
+    }
+}
+
+#[test]
+fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
+    const MIN_BATCH: usize = 1 << 16;
+
+    // 1. Repeated single-state overflows drain in bounded batches under --spill
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let init: Vec<u64> = (1..=129).map(|i| i << 8).collect();
+        let meta = base_meta(init, vec!["Inv"]);
+        let mut adapter = SpillAdapter::new(MockSpill::new(|_| 0..4096, 1024));
+        let cfg = SpillConfig {
+            dir: dir.path().to_path_buf(),
+            ram: 0,
+        };
+        let res = run_spill(&mut adapter, &meta, &cfg, 2, false).unwrap();
+        assert!(matches!(
+            res,
+            SpillOutcome::SpanLimit(Limit::Span(Full::Candidates))
+        ));
+        assert_eq!(adapter.dev().checked.iter().sum::<usize>(), 129 * 1024);
+    }
+
+    // 2. Failed write after a level failure keeps the failure found first (blinded)
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = base_meta(
+            vec![1 << 8 | 5, 1 << 8 | 2],
+            vec!["I1", "I2", "I3", "I4", "I5"],
+        );
+        meta.symmetry = true;
+        let mut mock = MockSpill::new(|_| 0..MIN_BATCH as u64, MIN_BATCH as u64);
+        mock.failing_writes = true;
+        let mut adapter = SpillAdapter::new(mock);
+        let cfg = SpillConfig {
+            dir: dir.path().to_path_buf(),
+            ram: 0,
+        };
+        let res = run_spill(&mut adapter, &meta, &cfg, 2, false).unwrap();
+        let SpillOutcome::Stopped(stop) = res else {
+            panic!("expected invariant stop");
+        };
+        assert_eq!((stop.err, stop.inv), (ERR_INVARIANT, 5));
+    }
+
+    // 3. Without --spill, a full compact set under SYMMETRY never checks a copy of a lost state
+    {
+        const BATCH: usize = 4 * MIN_BATCH;
+        let mut meta = base_meta(vec![1 << 8, 1 << 8 | 2], vec!["I1", "I2"]);
+        meta.symmetry = true;
+        let mut mock = MockSpill::new(|_| 0..BATCH as u64, BATCH as u64);
+        mock.room = BATCH - 1;
+        let mut adapter = SpillAdapter::new(mock);
+        let err = run_host_compact(&mut adapter, &meta, 2, false)
+            .err()
+            .expect("full set stops search");
+        let Some(&Limit::SetFull { lost, .. }) = err.downcast_ref::<Limit>() else {
+            panic!("expected Limit::SetFull, got {err:#}");
+        };
+        assert_eq!(lost, 1);
+    }
+
+    // 4. Overflow under SYMMETRY never checks a copy of a dropped successor
+    {
+        fn succ(s: u64) -> Range<u64> {
+            if s & 0xff == 0 { 0..4 } else { 3..4 }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = SpillConfig {
+            dir: dir.path().to_path_buf(),
+            ram: 0,
+        };
+        for init in [vec![1 << 8, 1 << 8 | 2], vec![1 << 8 | 2, 1 << 8]] {
+            let mut meta = base_meta(init, vec!["I1", "I2"]);
+            meta.symmetry = true;
+            let mut a1 = SpillAdapter::new(MockSpill::new(succ, 2));
+            let err = run_host_compact(&mut a1, &meta, 2, false).err().unwrap();
+            assert_eq!(
+                err.downcast_ref::<Limit>(),
+                Some(&Limit::Span(Full::Candidates))
+            );
+            assert!(a1.dev().checked.is_empty());
+
+            let mut a2 = SpillAdapter::new(MockSpill::new(succ, 2));
+            let out = run_spill(&mut a2, &meta, &cfg, 2, false).unwrap();
+            assert!(matches!(
+                out,
+                SpillOutcome::SpanLimit(Limit::Span(Full::Candidates))
+            ));
+            assert!(a2.dev().checked.is_empty());
+        }
+    }
+
+    // 5. Stale level table hitting ERR_TABLE_FULL clears and retries successfully
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = base_meta(vec![1 << 8, 2 << 8], vec![]);
+        let mut mock = MockSpill::new(|_| 0..3, 16);
+        mock.level_slots = 4; // 1st state adds 3 keys, 2nd state needs 3 -> hits stale ERR_TABLE_FULL!
+        let mut adapter = SpillAdapter::new(mock);
+        let cfg = SpillConfig {
+            dir: dir.path().to_path_buf(),
+            ram: 0,
+        };
+        // Stop after seed level by making depth 1 states have no successors (deadlock off)
+        let mut meta2 = meta;
+        meta2.check_deadlock = false;
+        let _ = run_spill(&mut adapter, &meta2, &cfg, 1, false);
+        assert!(adapter.dev().stale_retries_seen > 0);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 4. Liveness mock + tests (graph recording, SCC fixpoint, fairness, lasso)
+// ---------------------------------------------------------------------------
+
+struct MockLiveModel {
+    /// Graph transitions: state -> Vec<(target, step_atom_bits)>
+    edges_fn: fn(u64) -> Vec<(u64, u64)>,
+    /// State atom bits per state value
+    sbits_fn: fn(u64) -> u64,
+    /// Optional injected recording control error or act_minmax at depth 1
+    inject_table_full: bool,
+    inject_unordered_depth1: bool,
+    // Recorded graph & product state
+    live: LiveMeta,
+    states: Vec<u64>,
+    state_to_id: HashMap<u64, u32>,
+    sbits: Vec<u64>,
+    src: Vec<u32>,
+    dst: Vec<u32>,
+    ebits: Vec<u64>,
+    ctl: RecCtl,
+    init_err: Vec<u32>,
+    // Product state for active check
+    k: u32,
+    n_acc: u32,
+    fw: u32,
+    chk: Option<Check>,
+    reach: Vec<u32>,
+    par: Vec<u32>,
+    lab: Vec<u32>,
+    col: Vec<u32>,
+    mark: Vec<u32>,
+    comp: Vec<u32>,
+    flags: Vec<u32>,
+    pctl: [u32; P_WORDS],
+}
+
+impl MockLiveModel {
+    fn new(
+        live: LiveMeta,
+        init_distinct: &[&[u64]],
+        edges_fn: fn(u64) -> Vec<(u64, u64)>,
+        sbits_fn: fn(u64) -> u64,
+    ) -> Self {
+        let states: Vec<u64> = init_distinct.iter().map(|s| s[0]).collect();
+        Self {
+            edges_fn,
+            sbits_fn,
+            inject_table_full: false,
+            inject_unordered_depth1: false,
+            live,
+            states,
+            state_to_id: HashMap::new(),
+            sbits: Vec::new(),
+            src: Vec::new(),
+            dst: Vec::new(),
+            ebits: Vec::new(),
+            ctl: RecCtl::default(),
+            init_err: Vec::new(),
+            k: 0,
+            n_acc: 0,
+            fw: 1,
+            chk: None,
+            reach: Vec::new(),
+            par: Vec::new(),
+            lab: Vec::new(),
+            col: Vec::new(),
+            mark: Vec::new(),
+            comp: Vec::new(),
+            flags: Vec::new(),
+            pctl: [0; P_WORDS],
+        }
+    }
+
+    fn state_ok(&self, q: usize, s: u32) -> bool {
+        let bits = self.sbits[s as usize];
+        self.chk.as_ref().unwrap().nodes[q]
+            .lits
+            .iter()
+            .all(|&l| l & 2 != 0 || ((bits >> (l >> 2)) & 1 != 0) == (l & 1 != 0))
+    }
+
+    fn step_ok(&self, q: usize, e: usize) -> bool {
+        let bits = self.ebits[e];
+        self.chk.as_ref().unwrap().nodes[q]
+            .lits
+            .iter()
+            .all(|&l| l & 2 == 0 || ((bits >> (l >> 2)) & 1 != 0) == (l & 1 != 0))
+    }
+}
+
+impl LiveDevice for MockLiveModel {
+    fn device_name(&self) -> String {
+        "mock-live".into()
+    }
+
+    fn backend_label(&self) -> &'static str {
+        "Mock"
+    }
+
+    fn slots(&self) -> u64 {
+        1024
+    }
+
+    fn reset_act_mins(&mut self) -> Result<(), LiveError> {
+        self.ctl.act_minmax = [(u64::MAX, 0); 3];
+        Ok(())
+    }
+
+    fn seed(&mut self, n_init: u64) -> Result<(), LiveError> {
+        if self.inject_table_full {
+            self.ctl.err = ERR_TABLE_FULL;
+            return Ok(());
+        }
+        self.sbits.clear();
+        self.src.clear();
+        self.dst.clear();
+        self.ebits.clear();
+        self.init_err = vec![0; (n_init as usize) * 3];
+        for id in 0..n_init as usize {
+            let s = self.states[id];
+            self.state_to_id.insert(s, id as u32);
+            self.sbits.push((self.sbits_fn)(s));
+        }
+        self.ctl.states = n_init;
+        self.ctl.edges = 0;
+        Ok(())
+    }
+
+    fn expand(&mut self, lo: u64, n: u64, _deadlock: bool) -> Result<(), LiveError> {
+        if self.inject_unordered_depth1 {
+            self.ctl.act_minmax[0] = (1, 3);
+            return Ok(());
+        }
+        for sid in lo..lo + n {
+            let s = self.states[sid as usize];
+            for (t, ebits) in (self.edges_fn)(s) {
+                self.ctl.gen_all += 1;
+                self.ctl.gen_in += 1;
+                let tid = match self.state_to_id.get(&t) {
+                    Some(&id) => id,
+                    None => {
+                        let id = self.states.len() as u32;
+                        self.states.push(t);
+                        self.state_to_id.insert(t, id);
+                        self.sbits.push((self.sbits_fn)(t));
+                        id
+                    }
+                };
+                self.src.push(sid as u32);
+                self.dst.push(tid);
+                self.ebits.push(ebits);
+                self.ctl.edges += 1;
+            }
+        }
+        self.ctl.states = self.states.len() as u64;
+        Ok(())
+    }
+
+    fn resolve(&mut self, n: u32, _m: u32) -> Result<(), LiveError> {
+        // Prepend n stuttering edges (s -> s with step bits 0) before the real edges.
+        let mut src = Vec::with_capacity(n as usize + self.src.len());
+        let mut dst = Vec::with_capacity(n as usize + self.dst.len());
+        let mut ebits = Vec::with_capacity(n as usize + self.ebits.len());
+        for s in 0..n {
+            src.push(s);
+            dst.push(s);
+            ebits.push(0);
+        }
+        src.extend_from_slice(&self.src);
+        dst.extend_from_slice(&self.dst);
+        ebits.extend_from_slice(&self.ebits);
+        self.src = src;
+        self.dst = dst;
+        self.ebits = ebits;
+        Ok(())
+    }
+
+    fn read_rec_ctl(&self) -> Result<RecCtl, LiveError> {
+        Ok(self.ctl)
+    }
+
+    fn read_init_err(&self, n_init: u64) -> Result<Vec<u32>, LiveError> {
+        Ok(self.init_err[..(n_init as usize) * 3].to_vec())
+    }
+
+    fn read_init_sbits(&self, n_init: u64, _sw: usize) -> Result<Vec<u64>, LiveError> {
+        Ok(self.sbits[..n_init as usize].to_vec())
+    }
+
+    fn prepare_check(&mut self, _c: usize, chk: &Check) -> Result<(), LiveError> {
+        let cells = self.states.len() * chk.nodes.len();
+        self.k = chk.nodes.len() as u32;
+        self.n_acc = chk.accept.len() as u32;
+        self.fw = flag_words(self.n_acc, self.live.fair.len() as u32);
+        self.chk = Some(chk.clone());
+        self.reach = vec![0; cells];
+        self.par = vec![0; cells];
+        self.lab = vec![0; cells];
+        self.col = vec![0; cells];
+        self.mark = vec![0; cells];
+        self.comp = vec![0; cells];
+        self.flags = vec![0; cells * self.fw as usize];
+        self.pctl = [0; P_WORDS];
+        self.pctl[P_FOUND] = NONE;
+        Ok(())
+    }
+
+    fn clear_flags(&mut self) -> Result<(), LiveError> {
+        self.flags.fill(0);
+        Ok(())
+    }
+
+    fn read_pctl(&self, idx: usize) -> Result<u32, LiveError> {
+        Ok(self.pctl[idx])
+    }
+
+    fn write_pctl(&mut self, idx: usize, val: u32) -> Result<(), LiveError> {
+        self.pctl[idx] = val;
+        Ok(())
+    }
+
+    fn run_sweeps(&mut self, _c: usize, sweeps: &[(Sweep, SweepArgs)]) -> Result<(), LiveError> {
+        let chk = self.chk.clone().unwrap();
+        let k = self.k;
+        let fw = self.fw;
+        let n_acc = self.n_acc;
+        let fair = self.live.fair.clone();
+
+        for &(sweep, a) in sweeps {
+            match sweep {
+                Sweep::ReachInit => {
+                    for s in a.lo..a.lo + a.n {
+                        for q in 0..k {
+                            if chk.nodes[q as usize].init && self.state_ok(q as usize, s as u32) {
+                                let cell = (s as u32 * k + q) as usize;
+                                self.reach[cell] = 1;
+                            }
+                        }
+                    }
+                }
+                Sweep::ReachStep => {
+                    for e in a.lo as usize..(a.lo + a.n) as usize {
+                        let (s, t) = (self.src[e], self.dst[e]);
+                        for q in 0..k {
+                            let u = (s * k + q) as usize;
+                            if self.reach[u] == 0 || !self.step_ok(q as usize, e) {
+                                continue;
+                            }
+                            for &q2 in &chk.nodes[q as usize].succ {
+                                if !self.state_ok(q2 as usize, t) {
+                                    continue;
+                                }
+                                let v = (t * k + q2) as usize;
+                                if self.reach[v] == 0 {
+                                    self.reach[v] = 2;
+                                    self.par[v] = u as u32;
+                                    self.pctl[P_CHANGED] = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                Sweep::LabInit => {
+                    for s in a.lo..a.lo + a.n {
+                        for q in 0..k {
+                            let u = (s as u32 * k + q) as usize;
+                            if self.reach[u] != 0 {
+                                self.lab[u] = 1;
+                                self.comp[u] = NONE;
+                                self.pctl[P_NODES] += 1;
+                            }
+                        }
+                    }
+                }
+                Sweep::TrimInit => {
+                    for s in a.lo..a.lo + a.n {
+                        for q in 0..k {
+                            let u = (s as u32 * k + q) as usize;
+                            if self.lab[u] != 0 {
+                                self.mark[u] = 0;
+                            }
+                        }
+                    }
+                }
+                Sweep::TrimEdge => {
+                    for e in a.lo as usize..(a.lo + a.n) as usize {
+                        let (s, t) = (self.src[e], self.dst[e]);
+                        for q in 0..k {
+                            let u = (s * k + q) as usize;
+                            if self.lab[u] == 0 || !self.step_ok(q as usize, e) {
+                                continue;
+                            }
+                            for &q2 in &chk.nodes[q as usize].succ {
+                                let v = (t * k + q2) as usize;
+                                if self.lab[v] == self.lab[u] && self.state_ok(q2 as usize, t) {
+                                    self.mark[u] |= 1;
+                                    self.mark[v] |= 2;
+                                }
+                            }
+                        }
+                    }
+                }
+                Sweep::TrimCell => {
+                    for s in a.lo..a.lo + a.n {
+                        for q in 0..k {
+                            let u = (s as u32 * k + q) as usize;
+                            if self.lab[u] != 0 {
+                                if self.mark[u] != 3 {
+                                    self.comp[u] = u as u32;
+                                    self.lab[u] = 0;
+                                    self.pctl[P_CHANGED] = 1;
+                                } else {
+                                    self.pctl[P_ACTIVE] = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                Sweep::ColInit => {
+                    for s in a.lo..a.lo + a.n {
+                        for q in 0..k {
+                            let u = (s as u32 * k + q) as usize;
+                            if self.lab[u] != 0 {
+                                self.col[u] = u as u32;
+                            }
+                        }
+                    }
+                }
+                Sweep::ColStep => {
+                    for e in a.lo as usize..(a.lo + a.n) as usize {
+                        let (s, t) = (self.src[e], self.dst[e]);
+                        for q in 0..k {
+                            let u = (s * k + q) as usize;
+                            if self.lab[u] == 0 || !self.step_ok(q as usize, e) {
+                                continue;
+                            }
+                            for &q2 in &chk.nodes[q as usize].succ {
+                                let v = (t * k + q2) as usize;
+                                if self.lab[v] == self.lab[u]
+                                    && self.state_ok(q2 as usize, t)
+                                    && self.col[u] > self.col[v]
+                                {
+                                    self.col[v] = self.col[u];
+                                    self.pctl[P_CHANGED] = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                Sweep::MarkInit => {
+                    for s in a.lo..a.lo + a.n {
+                        for q in 0..k {
+                            let u = (s as u32 * k + q) as usize;
+                            self.mark[u] = u32::from(self.lab[u] != 0 && self.col[u] == u as u32);
+                        }
+                    }
+                }
+                Sweep::MarkStep => {
+                    for e in a.lo as usize..(a.lo + a.n) as usize {
+                        let (s, t) = (self.src[e], self.dst[e]);
+                        for q in 0..k {
+                            let u = (s * k + q) as usize;
+                            if self.lab[u] == 0 || self.mark[u] != 0 || !self.step_ok(q as usize, e)
+                            {
+                                continue;
+                            }
+                            for &q2 in &chk.nodes[q as usize].succ {
+                                let v = (t * k + q2) as usize;
+                                if self.lab[v] == self.lab[u]
+                                    && self.col[v] == self.col[u]
+                                    && self.mark[v] != 0
+                                    && self.state_ok(q2 as usize, t)
+                                {
+                                    self.mark[u] = 1;
+                                    self.pctl[P_CHANGED] = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                Sweep::Settle => {
+                    for s in a.lo..a.lo + a.n {
+                        for q in 0..k {
+                            let u = (s as u32 * k + q) as usize;
+                            if self.lab[u] != 0 {
+                                if self.mark[u] != 0 {
+                                    self.comp[u] = self.col[u];
+                                    self.lab[u] = 0;
+                                } else {
+                                    self.lab[u] = self.col[u] + 1;
+                                    self.pctl[P_ACTIVE] = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+                Sweep::FlagsCell => {
+                    for s in a.lo..a.lo + a.n {
+                        for q in 0..k {
+                            let u = (s as u32 * k + q) as usize;
+                            let r = self.comp[u];
+                            if r == NONE {
+                                continue;
+                            }
+                            let base = (r * fw) as usize;
+                            for (i, set) in chk.accept.iter().enumerate() {
+                                if set.contains(&q) {
+                                    let b = crate::abi::F_ACCEPT + i as u32;
+                                    self.flags[base + (b / 32) as usize] |= 1 << (b % 32);
+                                }
+                            }
+                            let sb = self.sbits[s as usize];
+                            for (j, f) in fair.iter().enumerate() {
+                                let en = (sb >> f.enabled) & 1 != 0;
+                                let off = if en { 0 } else { 1 };
+                                let b = fair_bit(n_acc, j as u32, off);
+                                self.flags[base + (b / 32) as usize] |= 1 << (b % 32);
+                            }
+                        }
+                    }
+                }
+                Sweep::FlagsEdge => {
+                    for e in a.lo as usize..(a.lo + a.n) as usize {
+                        let (s, t) = (self.src[e], self.dst[e]);
+                        let eb = self.ebits[e];
+                        for q in 0..k {
+                            let u = (s * k + q) as usize;
+                            let r = self.comp[u];
+                            if r == NONE || !self.step_ok(q as usize, e) {
+                                continue;
+                            }
+                            for &q2 in &chk.nodes[q as usize].succ {
+                                let v = (t * k + q2) as usize;
+                                if self.comp[v] == r && self.state_ok(q2 as usize, t) {
+                                    let base = (r * fw) as usize;
+                                    self.flags[base] |= 1 << F_CYCLIC;
+                                    for (j, f) in fair.iter().enumerate() {
+                                        if (eb >> f.step) & 1 != 0 {
+                                            let b = fair_bit(n_acc, j as u32, 2);
+                                            self.flags[base + (b / 32) as usize] |= 1 << (b % 32);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                Sweep::Verdict => {
+                    for s in a.lo..a.lo + a.n {
+                        for q in 0..k {
+                            let u = (s as u32 * k + q) as usize;
+                            if self.comp[u] != u as u32 {
+                                continue;
+                            }
+                            let base = (u as u32 * fw) as usize;
+                            let snap: Vec<u32> = self.flags[base..base + fw as usize].to_vec();
+                            let flag = |b: u32| (snap[(b / 32) as usize] >> (b % 32)) & 1 != 0;
+                            if !flag(F_CYCLIC) {
+                                continue;
+                            }
+                            let all_acc = (0..n_acc).all(|i| flag(crate::abi::F_ACCEPT + i));
+                            if !all_acc {
+                                continue;
+                            }
+                            let mut bad_sf = false;
+                            let mut bad_wf = false;
+                            for (j, f) in fair.iter().enumerate() {
+                                let taken = flag(fair_bit(n_acc, j as u32, 2));
+                                let en = flag(fair_bit(n_acc, j as u32, 0));
+                                let dis = flag(fair_bit(n_acc, j as u32, 1));
+                                if !taken {
+                                    if f.strong && en {
+                                        bad_sf = true;
+                                        let b = fair_bit(n_acc, j as u32, 3);
+                                        self.flags[base + (b / 32) as usize] |= 1 << (b % 32);
+                                    } else if !f.strong && !dis {
+                                        bad_wf = true;
+                                    }
+                                }
+                            }
+                            if !bad_sf && !bad_wf {
+                                self.pctl[P_FOUND] = self.pctl[P_FOUND].min(u as u32);
+                            } else if bad_sf {
+                                self.pctl[P_AGAIN] = 1;
+                            }
+                        }
+                    }
+                }
+                Sweep::Prune => {
+                    for s in a.lo..a.lo + a.n {
+                        for q in 0..k {
+                            let u = (s as u32 * k + q) as usize;
+                            let r = self.comp[u];
+                            if r == NONE {
+                                continue;
+                            }
+                            let base = (r * fw) as usize;
+                            let snap: Vec<u32> = self.flags[base..base + fw as usize].to_vec();
+                            let flag = |b: u32| (snap[(b / 32) as usize] >> (b % 32)) & 1 != 0;
+                            let has_prune =
+                                (0..fair.len() as u32).any(|j| flag(fair_bit(n_acc, j, 3)));
+                            if !has_prune {
+                                continue;
+                            }
+                            let sb = self.sbits[s as usize];
+                            let drop_cell = fair.iter().enumerate().any(|(j, f)| {
+                                flag(fair_bit(n_acc, j as u32, 3)) && ((sb >> f.enabled) & 1 != 0)
+                            });
+                            if drop_cell {
+                                self.comp[u] = NONE;
+                                self.lab[u] = 0;
+                            } else {
+                                self.lab[u] = r + 1;
+                                self.comp[u] = NONE;
+                                self.pctl[P_ACTIVE] = 1;
+                            }
+                        }
+                    }
+                }
+                Sweep::Start => {
+                    let root = self.pctl[P_ROOT];
+                    for s in a.lo..a.lo + a.n {
+                        for q in 0..k {
+                            let u = (s as u32 * k + q) as usize;
+                            if self.comp[u] == root {
+                                self.pctl[P_START] = self.pctl[P_START].min(u as u32);
+                            }
+                        }
+                    }
+                }
+                Sweep::SeekInit => {
+                    let cur = self.pctl[P_CUR];
+                    let root = self.pctl[P_ROOT];
+                    for s in a.lo..a.lo + a.n {
+                        for q in 0..k {
+                            let u = (s as u32 * k + q) as usize;
+                            self.mark[u] = if u as u32 == cur { 1 } else { 0 };
+                            if u as u32 == cur && self.comp[u] == root {
+                                let ok = match a.need {
+                                    NEED_ACCEPT => chk.accept[a.need_x as usize].contains(&q),
+                                    NEED_DISABLED => {
+                                        let f = &fair[a.need_x as usize];
+                                        (self.sbits[s as usize] >> f.enabled) & 1 == 0
+                                    }
+                                    _ => false,
+                                };
+                                if ok {
+                                    self.pctl[P_HIT] = 1;
+                                    self.pctl[P_HIT_V] = cur;
+                                    self.pctl[P_HIT_U] = HERE;
+                                }
+                            }
+                        }
+                    }
+                }
+                Sweep::SeekStep => {
+                    let root = self.pctl[P_ROOT];
+                    let round = a.round as u32;
+                    for e in a.lo as usize..(a.lo + a.n) as usize {
+                        let (s, t) = (self.src[e], self.dst[e]);
+                        let eb = self.ebits[e];
+                        for q in 0..k {
+                            let u = (s * k + q) as usize;
+                            if self.comp[u] != root
+                                || self.mark[u] != round
+                                || !self.step_ok(q as usize, e)
+                            {
+                                continue;
+                            }
+                            for &q2 in &chk.nodes[q as usize].succ {
+                                let v = (t * k + q2) as usize;
+                                if self.comp[v] != root || !self.state_ok(q2 as usize, t) {
+                                    continue;
+                                }
+                                let hit = match a.need {
+                                    NEED_ACCEPT => chk.accept[a.need_x as usize].contains(&q2),
+                                    NEED_DISABLED => {
+                                        let f = &fair[a.need_x as usize];
+                                        (self.sbits[t as usize] >> f.enabled) & 1 == 0
+                                    }
+                                    NEED_TAKEN => {
+                                        let f = &fair[a.need_x as usize];
+                                        (eb >> f.step) & 1 != 0
+                                    }
+                                    NEED_ANY_EDGE => true,
+                                    NEED_CELL => v as u32 == a.need_x,
+                                    _ => false,
+                                };
+                                if hit && self.pctl[P_HIT] == 0 {
+                                    self.pctl[P_HIT] = 1;
+                                    self.pctl[P_HIT_V] = v as u32;
+                                    self.pctl[P_HIT_U] = u as u32;
+                                }
+                                if self.mark[v] == 0 {
+                                    self.mark[v] = round + 1;
+                                    self.col[v] = u as u32;
+                                    self.pctl[P_CHANGED] = 1;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn read_reach(&self, cell: u32) -> Result<u32, LiveError> {
+        Ok(self.reach[cell as usize])
+    }
+
+    fn read_par(&self, cell: u32) -> Result<u32, LiveError> {
+        Ok(self.par[cell as usize])
+    }
+
+    fn read_col(&self, cell: u32) -> Result<u32, LiveError> {
+        Ok(self.col[cell as usize])
+    }
+
+    fn read_flags(&self, root: u32, fw: u32) -> Result<Vec<u32>, LiveError> {
+        let base = (root * fw) as usize;
+        Ok(self.flags[base..base + fw as usize].to_vec())
+    }
+
+    fn read_state_words(&self, s: u32, _w: usize) -> Result<Vec<u64>, LiveError> {
+        Ok(vec![self.states[s as usize]])
+    }
+
+    fn read_state_bits(&self, s: u32, _sw: usize) -> Result<Vec<u64>, LiveError> {
+        Ok(vec![self.sbits[s as usize]])
+    }
+
+    fn read_step_bits(&self, e: u64, _ew: usize) -> Result<Vec<u64>, LiveError> {
+        Ok(vec![self.ebits[e as usize]])
+    }
+
+    fn read_edges(&self, lo: u64, hi: u64) -> Result<(Vec<u32>, Vec<u32>), LiveError> {
+        Ok((
+            self.src[lo as usize..hi as usize].to_vec(),
+            self.dst[lo as usize..hi as usize].to_vec(),
+        ))
+    }
+}
+
+#[test]
+fn liveness_fixpoint_weak_vs_strong_fairness_and_lasso_validation() {
+    // 2-state toggle 0 <-> 1, plus target state 2 (reached from 0 via Hit action).
+    // State atom 0 = "hit" (true on state 2), state atom 1 = "enabled(Hit)" (true on state 0),
+    // state atom 2 = "enabled(Toggle)" (true on states 0 and 1).
+    // Step atom 0 = "taken(Hit)" (true on 0 -> 2), step atom 1 = "taken(Toggle)" (true on 0 <-> 1).
+    // Tableau checks ~<>(hit) == [](~hit): single initial accepting node requiring ~atom0.
+    // WF(Toggle) rules out stuttering forever at 0 or 1; only the 2-state cycle 0 <-> 1 remains.
+    let make_live = |strong: bool| LiveMeta {
+        state_atoms: 3,
+        step_atoms: 2,
+        atom_names: vec![
+            "hit".into(),
+            "en_hit".into(),
+            "en_toggle".into(),
+            "step_hit".into(),
+            "step_toggle".into(),
+        ],
+        init: vec![],
+        action: vec![("ActA".into(), 0), ("ActB".into(), 0)],
+        fair: vec![
+            Fair {
+                strong,
+                enabled: 1,
+                step: 0,
+            },
+            Fair {
+                strong: false,
+                enabled: 2,
+                step: 1,
+            },
+        ],
+        checks: vec![Check {
+            property: "EventuallyHit".into(),
+            nodes: vec![Node {
+                init: true,
+                // state atom 0 must be false: (0 << 2) | 0 = 0
+                lits: vec![0],
+                succ: vec![0],
+            }],
+            accept: vec![vec![0]],
+        }],
+        solutions: vec![],
+        tableau_atoms: vec![],
+    };
+    let edges = |s: u64| match s {
+        0 => vec![(1, 0b10), (2, 0b01)],
+        1 => vec![(0, 0b10)],
+        _ => vec![(2, 0)],
+    };
+    let sbits = |s: u64| match s {
+        0 => 0b110, // enabled(Toggle) | enabled(Hit)
+        1 => 0b100, // enabled(Toggle)
+        _ => 0b001, // hit
+    };
+
+    let meta = base_meta(vec![0], vec![]);
+    let (init_d, kept_id) = distinct_init(&meta);
+
+    // Weak fairness: 0 <-> 1 disables Hit at state 1, so it is a valid WF counterexample lasso!
+    let live_wf = make_live(false);
+    let mut dev = MockLiveModel::new(live_wf.clone(), &init_d, edges, sbits);
+    let out = run_live(
+        &mut dev,
+        &meta,
+        &live_wf,
+        RunParams {
+            cap_states: 3,
+            cap_edges: 4,
+            n_init: 1,
+            kept_id: kept_id.clone(),
+            deadlock: true,
+            setup_s: 0.0,
+        },
+    )
+    .unwrap();
+    match out.verdict {
+        Verdict::Temporal {
+            property,
+            check,
+            lasso,
+        } => {
+            assert_eq!(property, "EventuallyHit");
+            assert_eq!(check, 0);
+            assert_eq!(lasso.cycle_steps(), 2);
+        }
+        other => panic!("expected Temporal violation under WF, got {other:?}"),
+    }
+
+    // Strong fairness: Hit is infinitely often enabled on 0 <-> 1, so SF prunes state 0 and Holds!
+    let live_sf = make_live(true);
+    let mut dev = MockLiveModel::new(live_sf.clone(), &init_d, edges, sbits);
+    let out = run_live(
+        &mut dev,
+        &meta,
+        &live_sf,
+        RunParams {
+            cap_states: 3,
+            cap_edges: 4,
+            n_init: 1,
+            kept_id: kept_id.clone(),
+            deadlock: true,
+            setup_s: 0.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(out.verdict, Verdict::Holds);
+
+    // ERR_TABLE_FULL in recording returns LiveError::TableFull
+    let mut dev = MockLiveModel::new(live_sf.clone(), &init_d, edges, sbits);
+    dev.inject_table_full = true;
+    let err = run_live(
+        &mut dev,
+        &meta,
+        &live_sf,
+        RunParams {
+            cap_states: 3,
+            cap_edges: 4,
+            n_init: 1,
+            kept_id: kept_id.clone(),
+            deadlock: true,
+            setup_s: 0.0,
+        },
+    )
+    .unwrap_err();
+    assert!(matches!(err, LiveError::TableFull { slots: 1024 }));
+
+    // Unordered depth-1 action failures return Verdict::Unordered
+    let mut dev = MockLiveModel::new(live_sf.clone(), &init_d, edges, sbits);
+    dev.inject_unordered_depth1 = true;
+    let out = run_live(
+        &mut dev,
+        &meta,
+        &live_sf,
+        RunParams {
+            cap_states: 3,
+            cap_edges: 4,
+            n_init: 1,
+            kept_id,
+            deadlock: true,
+            setup_s: 0.0,
+        },
+    )
+    .unwrap();
+    assert!(matches!(out.verdict, Verdict::Unordered(_)));
+}
+
+#[test]
+fn liveness_initial_property_violation_respects_init_order() {
+    let live = LiveMeta {
+        state_atoms: 1,
+        step_atoms: 0,
+        atom_names: vec!["InitOk".into()],
+        init: vec![("InitProp".into(), 0)],
+        action: vec![],
+        fair: vec![],
+        checks: vec![],
+        solutions: vec![],
+        tableau_atoms: vec![],
+    };
+    let meta = base_meta(vec![0, 1], vec!["Inv"]);
+    let (init_d, kept_id) = distinct_init(&meta);
+    let mut dev = MockLiveModel::new(
+        live.clone(),
+        &init_d,
+        |s| vec![(s, 0)],
+        |s| {
+            if s == 0 { 0 } else { 1 } // state 0 violates InitProp (bit 0 == 0)
+        },
+    );
+    let out = run_live(
+        &mut dev,
+        &meta,
+        &live,
+        RunParams {
+            cap_states: 2,
+            cap_edges: 2,
+            n_init: 2,
+            kept_id,
+            deadlock: true,
+            setup_s: 0.0,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        out.verdict,
+        Verdict::InitialViolated {
+            property: "InitProp".into(),
+            at: InitItem::Kept(0),
+        }
+    );
+    assert_eq!(
+        (out.totals.gen_all, out.totals.distinct, out.totals.depth),
+        (1, 1, 1)
+    );
+}
+
+// ---------------------------------------------------------------------------
+// 5. Simulation mock + tests
+// ---------------------------------------------------------------------------
+
+struct MockSim {
+    n_init: u64,
+    fail_id: Option<u64>,
+}
+
+struct MockSimState {
+    walks: Vec<Walk>,
+    low: Option<u64>,
+}
+
+impl SimDevice for MockSim {
+    type RunState = MockSimState;
+    type Error = SearchError;
+
+    fn device_name(&self) -> String {
+        "mock-sim".into()
+    }
+
+    fn n_init(&self) -> u64 {
+        self.n_init
+    }
+
+    fn max_chunk(&self) -> u64 {
+        1 << 20
+    }
+
+    fn stopped_error(msg: String) -> SearchError {
+        SearchError::Stopped(msg)
+    }
+
+    fn alloc_run(&self, _chunk: u64, _max_per_sync: u32) -> Result<MockSimState, SearchError> {
+        Ok(MockSimState {
+            walks: Vec::new(),
+            low: None,
+        })
+    }
+
+    fn start_chunk(
+        &self,
+        state: &mut MockSimState,
+        _seed_mix: u64,
+        base: u64,
+        n: u64,
+        depth: u64,
+        _seg: u32,
+        _deadlock: bool,
+    ) -> Result<(), SearchError> {
+        state.walks.clear();
+        state.low = None;
+        for i in 0..n {
+            let id = base + i;
+            if self.fail_id == Some(id) {
+                state.low = Some(state.low.map_or(i, |l| l.min(i)));
+                state.walks.push(Walk {
+                    rng: id,
+                    generated: 5,
+                    steps: 3,
+                    status: WALK_FAILED,
+                    err: ERR_INVARIANT as u32,
+                    code: 2,
+                });
+            } else {
+                state.walks.push(Walk {
+                    rng: id,
+                    generated: depth,
+                    steps: depth,
+                    status: WALK_DONE,
+                    err: 0,
+                    code: 0,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    fn step_chunk(
+        &self,
+        _state: &mut MockSimState,
+        _n: u64,
+        _depth: u64,
+        _seg: u32,
+        _deadlock: bool,
+        _count: u32,
+    ) -> Result<StepResult, SearchError> {
+        Ok(StepResult {
+            alive: 0,
+            timing_s: 0.001,
+            gpu_s: 0.001,
+        })
+    }
+
+    fn finish_chunk(
+        &self,
+        state: &MockSimState,
+        _n: u64,
+    ) -> Result<(Vec<Walk>, Option<u64>), SearchError> {
+        Ok((state.walks.clone(), state.low))
+    }
+}
+
+#[test]
+fn simulation_counts_behaviors_below_lowest_failure_across_chunks() {
+    assert!(walkable(0, SearchError::Stopped).is_err());
+    let sim = MockSim {
+        n_init: 1,
+        fail_id: Some(13),
+    };
+    let out = run_sim(
+        &sim,
+        &SimOptions {
+            traces: 50,
+            depth: 10,
+            seed: 7,
+            deadlock: true,
+            chunk: 5,
+        },
+        0.0,
+    )
+    .unwrap();
+    let f = out.failed.expect("behavior 13 fails");
+    assert_eq!((f.id, f.steps, f.err, f.code), (13, 3, ERR_INVARIANT, 2));
+    assert_eq!(out.totals.completed, 13);
+    assert_eq!(out.totals.steps, 130);
+    assert_eq!(out.totals.generated, 135);
+    assert_eq!(out.chunks, 3);
+}
+
+// ---------------------------------------------------------------------------
+// 6. Trace mock + tests
+// ---------------------------------------------------------------------------
+
+struct MockTrace {
+    succ: fn(u64) -> Vec<(u64, u32)>,
+    inv: InvFn,
+}
+
+impl TraceDevice for MockTrace {
+    type Uploaded = Vec<u64>;
+    type Error = SearchError;
+
+    fn stopped_error(msg: String) -> SearchError {
+        SearchError::Stopped(msg)
+    }
+
+    fn eval(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, Vec<u32>), SearchError> {
+        let fps = states[..n].iter().map(|&s| s + 1).collect();
+        let codes = states[..n].iter().map(|&s| (self.inv)(s)).collect();
+        Ok((fps, codes))
+    }
+
+    fn count(&mut self, states: &[u64], n: usize) -> Result<(Vec<u64>, TraceCounts), SearchError> {
+        let mut kids = Vec::with_capacity(n);
+        let mut generated = Vec::with_capacity(n);
+        for &s in &states[..n] {
+            let k = (self.succ)(s).len() as u32;
+            kids.push(k);
+            generated.push(k);
+        }
+        Ok((
+            states[..n].to_vec(),
+            TraceCounts {
+                kids,
+                generated,
+                over: vec![0; n],
+                site: vec![0; n],
+                npruned: vec![0; n],
+            },
+        ))
+    }
+
+    fn emit(
+        &mut self,
+        uploaded: &Vec<u64>,
+        o: &Offsets,
+        _words: usize,
+        _cursor_words: usize,
+    ) -> Result<Emitted, SearchError> {
+        let mut words = Vec::with_capacity(o.total_kids);
+        let mut fps = Vec::with_capacity(o.total_kids);
+        let mut codes = Vec::with_capacity(o.total_kids);
+        let mut slots = Vec::with_capacity(o.total_kids);
+        for &s in &uploaded[..o.done] {
+            for (t, slot) in (self.succ)(s) {
+                words.push(t);
+                fps.push(t + 1);
+                codes.push((self.inv)(t));
+                slots.push(slot);
+            }
+        }
+        Ok(Emitted {
+            kids: States {
+                words,
+                fingerprints: fps,
+                codes,
+            },
+            slots,
+            pruned_codes: Vec::new(),
+            pruned_slots: Vec::new(),
+            pruned_after: Vec::new(),
+            pruned_its: Vec::new(),
+        })
+    }
+}
+
+#[test]
+fn two_pass_tracer_reconstructs_shortest_counterexample() {
+    // 0 -> 1 (slot 1), 0 -> 2 (slot 2); 1 -> 3 (slot 3); 2 -> 4 (slot 4); state 3 fails inv 1
+    let meta = base_meta(vec![0], vec!["Bad"]);
+    for max_run in [1, 64] {
+        let dev = MockTrace {
+            succ: |s| match s {
+                0 => vec![(1, 1), (2, 2)],
+                1 => vec![(3, 3)],
+                2 => vec![(4, 4)],
+                _ => vec![],
+            },
+            inv: |s| if s == 3 { 1 } else { 0 },
+        };
+        let mut tracer = Tracer::new(dev, &meta, max_run);
+        let path = warpspec_trace::reconstruct(&mut tracer, Target::Invariant(1), 1000).unwrap();
+        assert_eq!(path.states, vec![vec![0], vec![1], vec![3]]);
+        assert_eq!(path.slots, vec![1, 3]);
+    }
+}

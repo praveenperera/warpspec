@@ -1,32 +1,25 @@
-//! The compact search on Metal (`--compact`, and `--spill` on top of it): the visited set is
-//! the compact set of store/src/cset.rs in a GPU buffer, and the level loop of `spill.rs` drives
-//! the kernels chunk by chunk. A span of a chunk runs in one command buffer: the plain
-//! search's `ws_seed` or `ws_expand` put its successors through a level table into the
-//! candidate buffer, and msl/compact.metal's `ws_cfilter` keeps those the compact set lacks.
-//! The host sorts out duplicates (and with `--spill` the states the runs hold), and
-//! `ws_cinsert` adds the rest. Memory is unified, so the host reads the misses and, to flush
-//! the set, its buckets in place
-//!
-//! Device memory is fixed by the options whatever the level width; without `--spill` the
-//! frontier chunks live in host memory, unbounded, and a full compact set stops the search
+//! The compact search on Apple silicon (`--compact`, and `--spill` on top of it): thin Metal
+//! `SpillDevice` adapter delegating the level loop and spill engine to `warpspec-gpu::spill`
+//! and `warpspec-gpu::compact`.
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use eyre::{Result, bail, eyre};
 use serde_json::Value;
+use warpspec_gpu::compact::{HostCompactOutcome, run_host_compact};
+use warpspec_gpu::spill::{SpanExpand, SpillAdapter, SpillDevice, SpillOutcome, run_spill};
+use warpspec_lir::meta::ViewMode;
+use warpspec_store::spill::{Config as SpillConfig, Faults, Misses, decode};
+
+pub use warpspec_gpu::{Full, Limit};
 
 use crate::bfs::{
     Args, CTL_N, CTL_WORDS, ERR_FRONTIER_FULL, ERR_TABLE_FULL, MAX_SLOTS_LOG2, MIN_SLOTS_LOG2,
-    STATS_WORDS, Totals, bytes_of, checks_pruned, init_pruned_stop, read_stats, state_bytes,
+    STATS_WORDS, Totals, bytes_of, checks_pruned, eval_init_states, read_stats, state_bytes,
 };
 use crate::runtime::{Arg, Buffer, Gpu, Kernel, Library};
-use crate::spill::{
-    self, Counts, Engine, Expanded, Faults, Misses, SPEC_ERRS, Searched, Shape, decode,
-};
-pub use crate::spill::{Full, Limit};
 use crate::{Model, Stop, cset};
-use warpspec_lir::meta::ViewMode;
 
 /// Where `--spill` keeps what the GPU cannot, and the host memory it may fill first
 #[derive(Clone, Debug)]
@@ -100,9 +93,10 @@ struct CGeo {
     pad: u32,
 }
 
-/// The kernels and buffers of one compact search, the engine `spill::search` drives
+/// Metal buffers and kernels implementing `warpspec_gpu::spill::SpillDevice`.
 struct Metal<'g> {
     gpu: &'g Gpu,
+    lib: &'g Library,
     seed: Kernel,
     seed_ordered: Kernel,
     expand: Kernel,
@@ -115,13 +109,10 @@ struct Metal<'g> {
     cgeo: CGeo,
     set: Buffer,
     level: Buffer,
-    /// A span going in
     cur: Buffer,
     cand: Buffer,
-    /// The candidates the filter found missing from the set, and their fingerprints
     miss: Buffer,
     miss_fp: Buffer,
-    /// Fingerprints going into the set
     ins: Buffer,
     cand_len: Buffer,
     miss_len: Buffer,
@@ -134,12 +125,8 @@ struct Metal<'g> {
     chunk: u64,
     cands: u64,
     group: usize,
-    /// Seed Init's states on one thread, in order, as under SYMMETRY
     ordered: bool,
-    /// A state with no successor is a deadlock: the model's `check_deadlock`
     deadlock: bool,
-    /// Level-table keys added since it was last cleared
-    fill: u64,
     threads: usize,
     gpu_s: f64,
 }
@@ -161,11 +148,9 @@ fn pieces(blocks: u64, piece: u64) -> impl Iterator<Item = (u64, u64)> {
 }
 
 impl<'g> Metal<'g> {
-    /// The kernels of `lib`, compiled from `model.compact_source()`, and the buffers `opts`
-    /// sizes, cleared
     fn new(
         gpu: &'g Gpu,
-        lib: &Library,
+        lib: &'g Library,
         model: &Model,
         opts: &Options,
         threads: usize,
@@ -212,6 +197,7 @@ impl<'g> Metal<'g> {
             ctl: gpu.buffer(CTL_WORDS * 4, "level control")?,
             grid: gpu.buffer(12, "filter grid")?,
             gpu,
+            lib,
             seed,
             seed_ordered,
             expand,
@@ -227,12 +213,9 @@ impl<'g> Metal<'g> {
             group,
             ordered: model.meta.symmetry,
             deadlock: model.meta.check_deadlock,
-            fill: 0,
             threads,
             gpu_s: 0.0,
         };
-        // cleared on the GPU, which maps their pages before the search; a new buffer's
-        // contents are not relied on
         eng.zero(|m| &m.set)?;
         eng.zero(|m| &m.level)?;
         // SAFETY: nothing is queued
@@ -240,12 +223,10 @@ impl<'g> Metal<'g> {
         Ok(eng)
     }
 
-    /// Zeroes `b` on the GPU
     fn zero(&mut self, which: fn(&Self) -> &Buffer) -> Result<()> {
         self.zero_in(which, ZERO_PIECE)
     }
 
-    /// Zeroes `b` on the GPU in dispatches of at most `piece` 16-byte blocks
     fn zero_in(&mut self, which: fn(&Self) -> &Buffer, piece: u64) -> Result<()> {
         let b = which(self);
         let mut batch = self.gpu.batch()?;
@@ -260,15 +241,11 @@ impl<'g> Metal<'g> {
         self.gpu_s += batch.finish()?.gpu_s;
         Ok(())
     }
-
-    fn clear_level(&mut self) -> Result<()> {
-        self.zero(|m| &m.level)?;
-        self.fill = 0;
-        Ok(())
-    }
 }
 
-impl Engine for Metal<'_> {
+impl SpillDevice for Metal<'_> {
+    type Error = eyre::Report;
+
     fn words(&self) -> usize {
         self.words
     }
@@ -277,18 +254,30 @@ impl Engine for Metal<'_> {
         self.chunk as usize
     }
 
+    fn cands(&self) -> u64 {
+        self.cands
+    }
+
+    fn level_slots(&self) -> u64 {
+        1u64 << self.k
+    }
+
     fn geo(&self) -> cset::Geo {
         self.g
     }
 
-    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
+    fn insert_batch_limit(&self) -> usize {
+        self.cands as usize
+    }
+
+    fn clear_level_table(&mut self) -> Result<()> {
+        self.zero(|m| &m.level)
+    }
+
+    fn expand_span(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<SpanExpand> {
         let w = self.words;
         let n = (words.len() / w) as u64;
-        if n > self.chunk {
-            bail!("a span of {n} states is over the chunk of {}", self.chunk);
-        }
-        // SAFETY: no command buffer is queued, and each buffer holds what is written: cur a
-        // chunk of states, ctl CTL_WORDS uints, stats STATS_WORDS, the lengths one uint each
+        // SAFETY: no command buffer is queued and each buffer fits what is written
         unsafe {
             self.cur
                 .slice_mut::<u64>(words.len())
@@ -353,165 +342,129 @@ impl Engine for Metal<'_> {
         let st = read_stats(&self.stats);
         // SAFETY: the command buffer finished
         let n_cand = u64::from(unsafe { self.cand_len.slice::<u32>(1)[0] });
-        if n_cand > self.cands || st.err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0 {
-            // the expansion added keys to the level table for candidates it could not keep
-            let stale = self.fill > 0;
-            self.clear_level()?;
-            if stale && st.err & ERR_TABLE_FULL != 0 {
-                // earlier spans' keys took the room, so the span may fit the empty table
-                return self.expand(words, seed, out);
+        let overflowed = n_cand > self.cands || st.err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0;
+        if !overflowed {
+            // SAFETY: the command buffer finished and wrote at most `cands` misses
+            unsafe {
+                let n_miss = self.miss_len.slice::<u32>(1)[0] as usize;
+                out.words
+                    .extend_from_slice(self.miss.slice::<u64>(n_miss * w));
+                out.fps.extend_from_slice(self.miss_fp.slice::<u64>(n_miss));
             }
-            // a state that cannot run in parts ends the run, and the successors the buffer kept
-            // that the hot tier lacks go to the tier as misses, whose failed invariants outrank
-            // the overflow
-            if n == 1 {
-                let keep = n_cand.min(self.cands) as u32;
-                if keep > 0 {
-                    // SAFETY: no command buffer is queued
-                    unsafe {
-                        self.cand_len.slice_mut::<u32>(1)[0] = keep;
-                        self.miss_len.slice_mut::<u32>(1)[0] = 0;
-                    }
-                    let mut fb = self.gpu.batch()?;
-                    fb.dispatch(
-                        &self.filter,
-                        &[
-                            Arg::Buf(&self.cand),
-                            Arg::Buf(&self.cand_len),
-                            Arg::Buf(&self.miss),
-                            Arg::Buf(&self.miss_fp),
-                            Arg::Buf(&self.miss_len),
-                            Arg::Buf(&self.set),
-                            Arg::Bytes(bytes_of(&self.cgeo)),
-                        ],
-                        u64::from(keep),
-                        self.group,
-                    );
-                    self.gpu_s += fb.finish()?.gpu_s;
-                    // SAFETY: the filter batch finished and wrote at most `keep <= cands` misses
-                    unsafe {
-                        let n_miss = self.miss_len.slice::<u32>(1)[0] as usize;
-                        out.words
-                            .extend_from_slice(self.miss.slice::<u64>(n_miss * w));
-                        out.fps.extend_from_slice(self.miss_fp.slice::<u64>(n_miss));
-                    }
-                }
-            }
-            // the candidate counter runs past the buffer when it fills, so a span whose
-            // candidates fit filled the level table
-            let full = if n_cand > self.cands {
-                Full::Candidates
-            } else {
-                Full::LevelTable
-            };
-            return Ok(Expanded::Overflow(
-                Faults {
-                    err: st.err & SPEC_ERRS,
-                    inv: st.inv,
-                },
-                full,
-            ));
         }
-
-        self.fill += st.added;
-        let c = Counts {
+        Ok(SpanExpand {
+            n_cand,
             gen_all: st.gen_all,
             gen_in: st.gen_in,
-            expand: Faults {
-                err: st.err,
-                inv: st.inv,
-            },
-        };
-        // SAFETY: the command buffer finished, and the filter wrote at most one miss a
-        // candidate into buffers that hold `cands`
+            added: st.added,
+            err: st.err,
+            inv: st.inv,
+            misses_collected: !overflowed,
+        })
+    }
+
+    fn filter_misses(&mut self, n_cand: u64, out: &mut Misses) -> Result<()> {
+        let keep = n_cand as u32;
+        if keep == 0 {
+            return Ok(());
+        }
+        let w = self.words;
+        // SAFETY: no command buffer is queued
+        unsafe {
+            self.cand_len.slice_mut::<u32>(1)[0] = keep;
+            self.miss_len.slice_mut::<u32>(1)[0] = 0;
+        }
+        let mut fb = self.gpu.batch()?;
+        fb.dispatch(
+            &self.filter,
+            &[
+                Arg::Buf(&self.cand),
+                Arg::Buf(&self.cand_len),
+                Arg::Buf(&self.miss),
+                Arg::Buf(&self.miss_fp),
+                Arg::Buf(&self.miss_len),
+                Arg::Buf(&self.set),
+                Arg::Bytes(bytes_of(&self.cgeo)),
+            ],
+            u64::from(keep),
+            self.group,
+        );
+        self.gpu_s += fb.finish()?.gpu_s;
+        // SAFETY: the filter batch finished and wrote at most `keep <= cands` misses
         unsafe {
             let n_miss = self.miss_len.slice::<u32>(1)[0] as usize;
             out.words
                 .extend_from_slice(self.miss.slice::<u64>(n_miss * w));
             out.fps.extend_from_slice(self.miss_fp.slice::<u64>(n_miss));
         }
-        if self.fill > (1u64 << self.k) / 2 {
-            self.clear_level()?;
-        }
-
-        Ok(Expanded::Done(c))
-    }
-
-    fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
-        let w = self.words;
-        let mut faults = Faults::default();
-        for piece in words.chunks(self.chunk as usize * w) {
-            let n = (piece.len() / w) as u32;
-            if n == 0 {
-                continue;
-            }
-            // SAFETY: no command buffer is queued; `cur` holds `chunk` states
-            unsafe {
-                self.cur
-                    .slice_mut::<u64>(piece.len())
-                    .copy_from_slice(piece);
-                self.stats.slice_mut::<u32>(STATS_WORDS).fill(0);
-            }
-            let mut b = self.gpu.batch()?;
-            b.dispatch(
-                &self.check,
-                &[
-                    Arg::Buf(&self.cur),
-                    Arg::Bytes(bytes_of(&n)),
-                    Arg::Buf(&self.stats),
-                ],
-                u64::from(n),
-                self.group,
-            );
-            self.gpu_s += b.finish()?.gpu_s;
-            let st = read_stats(&self.stats);
-            faults.add(Faults {
-                err: st.err,
-                inv: st.inv,
-            });
-        }
-        Ok(faults)
-    }
-
-    fn end_level(&mut self) -> Result<()> {
-        if self.fill > 0 {
-            self.clear_level()?;
-        }
         Ok(())
     }
 
-    fn insert(&mut self, fps: &[u64]) -> Result<u64> {
-        let mut lost = 0;
-        for piece in fps.chunks(self.cands as usize) {
-            let n = piece.len() as u32;
-            // SAFETY: no command buffer is queued; `ins` holds `cands` fingerprints
-            unsafe {
-                self.ins
-                    .slice_mut::<u64>(piece.len())
-                    .copy_from_slice(piece);
-                self.lost.slice_mut::<u32>(1)[0] = 0;
-            }
-            let mut b = self.gpu.batch()?;
-            b.dispatch(
-                &self.insert,
-                &[
-                    Arg::Buf(&self.ins),
-                    Arg::Bytes(bytes_of(&n)),
-                    Arg::Buf(&self.set),
-                    Arg::Bytes(bytes_of(&self.cgeo)),
-                    Arg::Buf(&self.lost),
-                ],
-                u64::from(n),
-                self.group,
-            );
-            self.gpu_s += b.finish()?.gpu_s;
-            // SAFETY: the command buffer finished
-            lost += u64::from(unsafe { self.lost.slice::<u32>(1)[0] });
+    fn check_chunk(&mut self, words: &[u64]) -> Result<Faults> {
+        let w = self.words;
+        let n = (words.len() / w) as u32;
+        if n == 0 {
+            return Ok(Faults::default());
         }
-        Ok(lost)
+        // SAFETY: no command buffer is queued; `cur` holds `chunk` states
+        unsafe {
+            self.cur
+                .slice_mut::<u64>(words.len())
+                .copy_from_slice(words);
+            self.stats.slice_mut::<u32>(STATS_WORDS).fill(0);
+        }
+        let mut b = self.gpu.batch()?;
+        b.dispatch(
+            &self.check,
+            &[
+                Arg::Buf(&self.cur),
+                Arg::Bytes(bytes_of(&n)),
+                Arg::Buf(&self.stats),
+            ],
+            u64::from(n),
+            self.group,
+        );
+        self.gpu_s += b.finish()?.gpu_s;
+        let st = read_stats(&self.stats);
+        Ok(Faults {
+            err: st.err,
+            inv: st.inv,
+        })
     }
 
-    fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
+    fn insert_batch(&mut self, _words: &[u64], fps: &[u64]) -> Result<u64> {
+        let n = fps.len() as u32;
+        if n == 0 {
+            return Ok(0);
+        }
+        // SAFETY: no command buffer is queued; `ins` holds `cands` fingerprints
+        unsafe {
+            self.ins.slice_mut::<u64>(fps.len()).copy_from_slice(fps);
+            self.lost.slice_mut::<u32>(1)[0] = 0;
+        }
+        let mut b = self.gpu.batch()?;
+        b.dispatch(
+            &self.insert,
+            &[
+                Arg::Buf(&self.ins),
+                Arg::Bytes(bytes_of(&n)),
+                Arg::Buf(&self.set),
+                Arg::Bytes(bytes_of(&self.cgeo)),
+                Arg::Buf(&self.lost),
+            ],
+            u64::from(n),
+            self.group,
+        );
+        self.gpu_s += b.finish()?.gpu_s;
+        // SAFETY: the command buffer finished
+        Ok(u64::from(unsafe { self.lost.slice::<u32>(1)[0] }))
+    }
+
+    fn flush_hot_buckets(
+        &mut self,
+        piece: u64,
+        f: &mut dyn FnMut(Vec<u64>) -> Result<()>,
+    ) -> Result<()> {
         let g = self.g;
         let step = (piece / g.per as u64).max(1);
         {
@@ -529,6 +482,10 @@ impl Engine for Metal<'_> {
             }
         }
         self.zero(|m| &m.set)
+    }
+
+    fn eval_init(&self, init: &[u64]) -> Result<(Vec<u64>, Vec<u32>)> {
+        eval_init_states(self.gpu, self.lib, self.words, init)
     }
 }
 
@@ -548,7 +505,6 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
             opts.level_slots_log2
         );
     }
-    // the kernels count states in uints, and a candidate counter past 2^32 would wrap
     if opts.chunk == 0 || opts.chunk > u64::from(u32::MAX) {
         bail!(
             "a Metal frontier chunk holds 1 to 2^32 - 1 states, not {}",
@@ -563,7 +519,6 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     }
     let words = model.meta.words;
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
-    // the budget is read before the buffers take their share of the unified memory
     let avail = crate::memory::available();
     let spill = match &opts.spill {
         None => None,
@@ -576,7 +531,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
                         eyre!("cannot read the memory available on this system; pass --spill-ram")
                     })?,
             };
-            Some(spill::Config {
+            Some(SpillConfig {
                 dir: s.dir.clone(),
                 ram,
             })
@@ -588,48 +543,40 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let lib = gpu.compile_cached(&model.compact_source(), model.pipeline_cache.as_ref())?;
     let compile_s = t_compile.elapsed().as_secs_f64();
     let t_setup = Instant::now();
-    let mut eng = Metal::new(&gpu, &lib, model, opts, threads)?;
+    let eng = Metal::new(&gpu, &lib, model, opts, threads)?;
     let group = eng.group;
     let g = eng.g;
     let setup_s = t_setup.elapsed().as_secs_f64();
 
+    let mut adapter = SpillAdapter::new(eng);
     let start = Instant::now();
-    let init_pruned = init_pruned_stop(&model.meta);
-    let shape = Shape {
-        init: &model.meta.init,
-        init_generated: model.meta.init_generated,
-        init_faults: Faults {
-            err: init_pruned.err,
-            inv: init_pruned.inv,
+    let (totals, spill_report, per_level, stop) = match &spill {
+        Some(cfg) => match run_spill(&mut adapter, &model.meta, cfg, threads, opts.levels)? {
+            SpillOutcome::Done {
+                totals,
+                spill,
+                levels,
+            } => (totals, Some(spill), levels, None),
+            SpillOutcome::Stopped(stop) => (Totals::default(), None, Vec::new(), Some(stop)),
+            SpillOutcome::SpanLimit(limit) => return Err(limit.into()),
         },
-        orbits: model.meta.symmetry,
+        None => match run_host_compact(&mut adapter, &model.meta, threads, opts.levels)? {
+            HostCompactOutcome::Done { totals, levels } => (totals, None, levels, None),
+            HostCompactOutcome::Stopped { stop } => {
+                (Totals::default(), None, Vec::new(), Some(stop))
+            }
+        },
     };
-    let searched = spill::search(&mut eng, &shape, spill.as_ref(), threads, opts.levels)?;
     let seconds = start.elapsed().as_secs_f64();
-    let (totals, spill, per_level, stop) = match searched {
-        Searched::Done {
-            totals,
-            spill,
-            levels,
-        } => (totals, spill, levels, None),
-        Searched::Stopped { stop, initial } => {
-            let stop = if initial {
-                crate::bfs::resolve_init_stop(&gpu, &lib, &model.meta, stop)?
-            } else {
-                stop
-            };
-            (Totals::default(), None, Vec::new(), Some(stop))
-        }
-    };
     Ok(Outcome {
         totals,
         device: gpu.name(),
         seconds,
         compile_s,
         setup_s,
-        gpu_s: eng.gpu_s,
+        gpu_s: adapter.dev().gpu_s,
         geo: g,
-        spill,
+        spill: spill_report,
         per_level,
         stop,
         opts: Options {
@@ -646,7 +593,6 @@ mod tests {
     use super::*;
     use crate::{GOLDEN_EWD998, ModelMeta};
 
-    /// Any model compiles the compact kernels; the set's kernels read only fingerprints
     fn model() -> Model {
         Model {
             meta: ModelMeta {
@@ -674,21 +620,17 @@ mod tests {
         }
     }
 
-    /// Pieces cover every block once, in order, with none past the end
     #[test]
     fn zero_pieces_cover_each_block_once() {
         assert_eq!(pieces(0, 4).count(), 0);
         assert_eq!(pieces(4, 4).collect::<Vec<_>>(), [(0, 4)]);
         assert_eq!(pieces(10, 4).collect::<Vec<_>>(), [(0, 4), (4, 4), (8, 2)]);
-        // a 256 GiB set, the largest --compact takes, in 16 GiB dispatches
         let big: Vec<_> = pieces(1 << 34, ZERO_PIECE).collect();
         assert_eq!(big.len(), 16);
         assert_eq!(big[15], (15 << 30, 1 << 30));
         assert!(big.iter().all(|&(_, n)| n <= u64::from(u32::MAX)));
     }
 
-    /// A clear in pieces offsets each dispatch by its first block, so it zeroes the whole
-    /// buffer, as a set past 64 GiB needs
     #[test]
     fn metal_clears_every_piece() {
         let gpu = Gpu::new().expect("a Metal device");
@@ -707,15 +649,12 @@ mod tests {
         let words = eng.set.bytes / 8;
         // SAFETY: nothing is queued
         unsafe { eng.set.slice_mut::<u64>(words).fill(u64::MAX) };
-        // 4,000 blocks in pieces of 7, the last one short
         eng.zero_in(|m| &m.set, 7).expect("clear");
         // SAFETY: the clear finished
         let set = unsafe { eng.set.slice::<u64>(words) };
         assert!(set.iter().all(|&w| w == 0));
     }
 
-    /// The GPU's inserts decode on the host to exactly the keys that went in, in exact and
-    /// non-power-of-two layouts, and a full set reports the keys it lost
     #[test]
     fn metal_inserts_decode_to_the_keys_inserted() {
         let gpu = Gpu::new().expect("a Metal device");
@@ -742,18 +681,17 @@ mod tests {
             let mut eng = Metal::new(&gpu, &lib, &m, &opts, 4).expect("engine");
             let g = eng.g;
             let cap = g.nb * g.per as u64;
-            // to 0.8 load, in batches the size of the insert buffer and smaller
             let keys: Vec<u64> = (0..cap * 4 / 5)
                 .map(|_| next())
                 .chain([0, 1, u64::MAX])
                 .collect();
             let lost: u64 = keys
                 .chunks(1000)
-                .map(|c| eng.insert(c).expect("insert"))
+                .map(|c| eng.insert_batch(&[], c).expect("insert"))
                 .sum();
             assert_eq!(lost, 0, "nb {nb}");
             let mut back = Vec::new();
-            eng.flush_hot(cap / 3 + 1, &mut |k| {
+            eng.flush_hot_buckets(cap / 3 + 1, &mut |k| {
                 back.extend(k);
                 Ok(())
             })
@@ -763,12 +701,11 @@ mod tests {
             assert_eq!(back.len(), want.len(), "nb {nb}: a key decoded twice");
             assert!(back.iter().copied().eq(want.iter().copied()), "nb {nb}");
 
-            // the flush emptied the set, which then fills past its capacity
             let more: Vec<u64> = (0..cap + 50).map(|_| next()).collect();
-            let lost = eng.insert(&more).expect("insert");
+            let lost = eng.insert_batch(&[], &more).expect("insert");
             assert!(lost >= 50, "nb {nb}: lost {lost}");
             let mut held = 0;
-            eng.flush_hot(cap, &mut |k| {
+            eng.flush_hot_buckets(cap, &mut |k| {
                 held += k.len() as u64;
                 Ok(())
             })

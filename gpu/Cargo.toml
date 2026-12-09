@@ -1,0 +1,17 @@
+[package]
+name = "warpspec-gpu"
+description = "Shared platform-independent GPU host orchestration for warpspec's CUDA and Metal backends"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+eyre = "0.6"
+serde_json = { version = "1", features = ["preserve_order"] }
+warpspec-lir = { workspace = true }
+warpspec-store = { workspace = true }
+warpspec-trace = { workspace = true }
+
+[dev-dependencies]
+tempfile = "3"

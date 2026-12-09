@@ -1438,6 +1438,7 @@ dependencies = [
  "warpspec-cranelift",
  "warpspec-cuda",
  "warpspec-gen",
+ "warpspec-gpu",
  "warpspec-host",
  "warpspec-intern",
  "warpspec-interp",
@@ -1483,6 +1484,7 @@ dependencies = [
  "sha2",
  "tempfile",
  "warpspec-cachefile",
+ "warpspec-gpu",
  "warpspec-lir",
  "warpspec-ptx",
  "warpspec-store",
@@ -1502,6 +1504,18 @@ dependencies = [
  "warpspec-lir",
  "warpspec-modules",
  "warpspec-syntax",
+ "warpspec-trace",
+]
+
+[[package]]
+name = "warpspec-gpu"
+version = "0.3.1"
+dependencies = [
+ "eyre",
+ "serde_json",
+ "tempfile",
+ "warpspec-lir",
+ "warpspec-store",
  "warpspec-trace",
 ]
 
@@ -1557,6 +1571,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "warpspec-cachefile",
+ "warpspec-gpu",
  "warpspec-lir",
  "warpspec-store",
  "warpspec-trace",

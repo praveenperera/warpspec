@@ -1,0 +1,363 @@
+//! Shared GPU spill engine (`--spill`) built directly on `warpspec_store::spill`.
+//!
+//! Both `warpspec-cuda` and `warpspec-metal` implement [`SpillDevice`] for their GPU compact
+//! buffers and kernels; [`SpillAdapter`] implements [`warpspec_store::spill::Engine`] once
+//! for both, including level-table clearing/retry on `ERR_TABLE_FULL`, single-state overflow
+//! miss extraction, deferred invariant checking, batched hot-tier insertion, and parallel
+//! bucket decoding during flushes.
+
+use std::cell::Cell;
+
+use eyre::{Result, bail};
+use serde_json::Value;
+use warpspec_lir::meta::{ModelMeta, Stop, ViewMode};
+use warpspec_store::cset;
+use warpspec_store::spill::{
+    self as tier, Config, Counts, Engine, Expanded, Faults, Misses, Overflowed, SeedChecks, Shape,
+};
+
+use crate::abi::{ERR_FRONTIER_FULL, ERR_TABLE_FULL, SPEC_ERRS};
+use crate::error::{Full, Limit};
+use crate::{Totals, init_pruned_stop, resolve_init_stop};
+
+/// Result of expanding one span of states through the GPU level table.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SpanExpand {
+    pub n_cand: u64,
+    pub gen_all: u64,
+    pub gen_in: u64,
+    pub added: u64,
+    pub err: u64,
+    pub inv: u32,
+    /// True when the backend fused the compact-set filter into the expand batch and already
+    /// appended the span's misses to `out` (Metal); false when the shared adapter must call
+    /// [`SpillDevice::filter_misses`] (CUDA).
+    pub misses_collected: bool,
+}
+
+/// Backend operations for a GPU compact-set + level-table engine used by [`run_spill`] and
+/// [`crate::compact::run_host_compact`].
+pub trait SpillDevice {
+    type Error: Into<eyre::Report>;
+
+    /// Words per packed state.
+    fn words(&self) -> usize;
+    /// Maximum states in one frontier chunk.
+    fn chunk(&self) -> usize;
+    /// Maximum states in the candidate buffer.
+    fn cands(&self) -> u64;
+    /// Total slots in the per-level deduplication table.
+    fn level_slots(&self) -> u64;
+    /// Compact-set geometry (hot tier).
+    fn geo(&self) -> cset::Geo;
+    /// Maximum states/fingerprints per [`Self::insert_batch`] call.
+    fn insert_batch_limit(&self) -> usize;
+
+    /// Zeroes the per-level deduplication table.
+    fn clear_level_table(&mut self) -> Result<(), Self::Error>;
+
+    /// Expands `words` (`n = words.len() / words()`) through the level table.
+    ///
+    /// If the backend fuses the compact-set filter into the expand command buffer (Metal), it
+    /// appends misses to `out` when the span did not overflow and sets
+    /// `SpanExpand::misses_collected = true`.
+    fn expand_span(
+        &mut self,
+        words: &[u64],
+        seed: bool,
+        out: &mut Misses,
+    ) -> Result<SpanExpand, Self::Error>;
+
+    /// Filters the first `n_cand` candidates against the hot tier, appending missing states
+    /// and their fingerprints to `out`.
+    fn filter_misses(&mut self, n_cand: u64, out: &mut Misses) -> Result<(), Self::Error>;
+
+    /// Checks deferred invariants on one chunk of new states (`words.len() / words() <= chunk()`).
+    fn check_chunk(&mut self, words: &[u64]) -> Result<Faults, Self::Error>;
+
+    /// Inserts one batch of distinct new states/fingerprints into the hot tier; returns the
+    /// number of keys that found no entry.
+    fn insert_batch(&mut self, words: &[u64], fps: &[u64]) -> Result<u64, Self::Error>;
+
+    /// Decodes every key in the hot tier in pieces of at most `piece` keys, passes each piece
+    /// to `f`, and empties the hot tier.
+    fn flush_hot_buckets(
+        &mut self,
+        piece: u64,
+        f: &mut dyn FnMut(Vec<u64>) -> Result<()>,
+    ) -> Result<()>;
+
+    /// Optional live progress callback.
+    fn progress(&self, _depth: u64, _generated: u64, _distinct: u64, _queue: u64) {}
+
+    /// Evaluates fingerprints and invariant codes on `init` states (for `resolve_init_stop`).
+    fn eval_init(&self, init: &[u64]) -> Result<(Vec<u64>, Vec<u32>), Self::Error>;
+}
+
+/// Shared [`warpspec_store::spill::Engine`] adapter over any [`SpillDevice`].
+pub struct SpillAdapter<D> {
+    dev: D,
+    fill: u64,
+    depth: u64,
+    last_overflow: Option<Full>,
+}
+
+impl<D: SpillDevice> SpillAdapter<D> {
+    pub fn new(dev: D) -> Self {
+        Self {
+            dev,
+            fill: 0,
+            depth: 0,
+            last_overflow: None,
+        }
+    }
+
+    pub fn dev(&self) -> &D {
+        &self.dev
+    }
+
+    pub fn dev_mut(&mut self) -> &mut D {
+        &mut self.dev
+    }
+
+    pub fn into_inner(self) -> D {
+        self.dev
+    }
+
+    pub fn depth(&self) -> u64 {
+        self.depth
+    }
+
+    pub fn last_overflow(&self) -> Option<Full> {
+        self.last_overflow
+    }
+
+    fn clear_level(&mut self) -> Result<()> {
+        self.dev.clear_level_table().map_err(Into::into)?;
+        self.fill = 0;
+        Ok(())
+    }
+}
+
+impl<D: SpillDevice> Engine for SpillAdapter<D> {
+    fn chunk(&self) -> usize {
+        self.dev.chunk()
+    }
+
+    fn geo(&self) -> cset::Geo {
+        self.dev.geo()
+    }
+
+    fn progress(&self, depth: u64, generated: u64, distinct: u64, queue: u64) {
+        self.dev.progress(depth, generated, distinct, queue);
+    }
+
+    fn begin_level(&mut self, depth: u64) {
+        self.depth = depth;
+    }
+
+    fn end_level(&mut self) -> Result<()> {
+        if self.fill > 0 {
+            self.clear_level()?;
+        }
+        Ok(())
+    }
+
+    fn checks_new(&self) -> bool {
+        true
+    }
+
+    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
+        let w = self.dev.words();
+        let n = (words.len() / w) as u64;
+        if n > self.dev.chunk() as u64 {
+            bail!(
+                "a chunk of {n} states is over --frontier {}",
+                self.dev.chunk()
+            );
+        }
+        let cands = self.dev.cands();
+        let res = self.dev.expand_span(words, seed, out).map_err(Into::into)?;
+
+        if res.n_cand > cands || res.err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0 {
+            // The kernels may have added keys to the level table for candidates they could
+            // not keep.
+            let stale = self.fill > 0;
+            self.clear_level()?;
+            if stale && res.err & ERR_TABLE_FULL != 0 {
+                // Earlier spans' keys took the room, so this span may fit the empty table.
+                return self.expand(words, seed, out);
+            }
+            if n == 1 {
+                // A single state that cannot run in parts ends the run, and the successors
+                // the buffer kept go to the tier as misses whose failed invariants outrank
+                // the overflow.
+                let keep = res.n_cand.min(cands);
+                if keep > 0 {
+                    self.dev.filter_misses(keep, out).map_err(Into::into)?;
+                }
+            }
+            let which = if res.n_cand > cands {
+                Full::Candidates
+            } else {
+                Full::LevelTable
+            };
+            self.last_overflow = Some(which);
+            return Ok(Expanded::Overflow(Overflowed {
+                before: Faults {
+                    err: res.err & SPEC_ERRS,
+                    inv: res.inv,
+                },
+                after: Faults::default(),
+            }));
+        }
+
+        self.fill += res.added;
+        let c = Counts {
+            gen_all: res.gen_all,
+            gen_in: res.gen_in,
+            expand: Faults {
+                err: res.err,
+                inv: res.inv,
+            },
+            reached: Faults::default(),
+            late: Faults::default(),
+        };
+        if !res.misses_collected {
+            self.dev
+                .filter_misses(res.n_cand, out)
+                .map_err(Into::into)?;
+        }
+        if self.fill > self.dev.level_slots() / 2 {
+            self.clear_level()?;
+        }
+        Ok(Expanded::Done(c))
+    }
+
+    fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+        let w = self.dev.words();
+        let chunk_words = self.dev.chunk().max(1) * w;
+        let mut faults = Faults::default();
+        for piece in words.chunks(chunk_words) {
+            if piece.is_empty() {
+                continue;
+            }
+            faults.add(self.dev.check_chunk(piece).map_err(Into::into)?);
+        }
+        Ok(faults)
+    }
+
+    fn insert(&mut self, words: &[u64], fps: &[u64]) -> Result<u64> {
+        let w = self.dev.words();
+        let limit = self.dev.insert_batch_limit().max(1);
+        let mut lost = 0u64;
+        let mut i = 0;
+        while i < fps.len() {
+            let take = (fps.len() - i).min(limit);
+            let w_slice = if words.is_empty() {
+                &[]
+            } else {
+                &words[i * w..(i + take) * w]
+            };
+            lost += self
+                .dev
+                .insert_batch(w_slice, &fps[i..i + take])
+                .map_err(Into::into)?;
+            i += take;
+        }
+        Ok(lost)
+    }
+
+    fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
+        self.dev.flush_hot_buckets(piece, f)
+    }
+}
+
+/// How [`run_spill`] ended.
+pub enum SpillOutcome {
+    Done {
+        totals: Totals,
+        spill: Value,
+        levels: Vec<Value>,
+    },
+    /// A spec fault (invariant, deadlock, encoding overflow), with Init resolved if at depth 0.
+    Stopped(Stop),
+    /// A single state overflowed the candidate buffer or level table with no spec fault.
+    SpanLimit(Limit),
+}
+
+/// Runs the spilling compact search (`--spill`) on `adapter` via `warpspec_store::spill::search`.
+pub fn run_spill<D: SpillDevice>(
+    adapter: &mut SpillAdapter<D>,
+    meta: &ModelMeta,
+    cfg: &Config,
+    threads: usize,
+    levels: bool,
+) -> Result<SpillOutcome> {
+    meta.refuse_under_view(ViewMode::Compact)
+        .map_err(|why| eyre::eyre!(why))?;
+    let threads = threads.max(1);
+    let stop = Cell::new(None);
+    let check = |err: u64, inv: u32| -> Result<()> {
+        if err == 0 {
+            return Ok(());
+        }
+        let s = Stop::new(err, inv);
+        let msg = meta.stop_message(&s);
+        stop.set(Some(s));
+        bail!("{msg}")
+    };
+    let init_pruned = init_pruned_stop(meta);
+    let shape = Shape {
+        w: meta.words,
+        init: &meta.init,
+        init_generated: meta.init_generated,
+        check: &check,
+        table_full: ERR_TABLE_FULL,
+        orbits: meta.symmetry,
+        seed_checks: SeedChecks::Check,
+        init_faults: Faults {
+            err: init_pruned.err,
+            inv: init_pruned.inv,
+        },
+    };
+    match tier::search(adapter, &shape, cfg, threads, levels, None) {
+        Ok((t, mut spill, _)) => {
+            let level_entries = spill
+                .as_object_mut()
+                .and_then(|o| o.remove("levels"))
+                .and_then(|v| v.as_array().cloned())
+                .unwrap_or_default();
+            let totals = Totals {
+                init: t.init,
+                gen_all: t.gen_all,
+                gen_in: t.gen_in,
+                distinct: t.distinct,
+                depth: t.depth,
+                widest: t.widest,
+            };
+            Ok(SpillOutcome::Done {
+                totals,
+                spill,
+                levels: level_entries,
+            })
+        }
+        Err(e) => match stop.take() {
+            Some(s) if s.err == ERR_TABLE_FULL => {
+                let which = adapter.last_overflow().unwrap_or(Full::LevelTable);
+                Ok(SpillOutcome::SpanLimit(Limit::Span(which)))
+            }
+            Some(s) => {
+                let s = if adapter.depth() == 0 {
+                    resolve_init_stop(meta, s, |init| {
+                        adapter.dev().eval_init(init).map_err(Into::into)
+                    })?
+                } else {
+                    s
+                };
+                Ok(SpillOutcome::Stopped(s))
+            }
+            None => Err(e),
+        },
+    }
+}

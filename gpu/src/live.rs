@@ -1,0 +1,1203 @@
+//! Shared GPU liveness pass orchestration: graph recording, Init-order checking, product
+//! reachability, coloring SCC decomposition with trimming, fairness verdicts, and lasso
+//! reconstruction + validation.
+//!
+//! Both `warpspec-cuda` (direct PTX kernels and the host PTX simulator) and `warpspec-metal`
+//! (MSL kernels) implement [`LiveDevice`] and delegate the entire host algorithm to [`run`].
+
+use std::collections::{HashMap, HashSet};
+use std::fmt;
+use std::time::Instant;
+
+use warpspec_lir::meta::{
+    AtomError, AtomPhase, Check, Fair, InitCutoff, InitItem, InitPropCheck, LiveMeta, ModelMeta,
+    PrunedFail, Stop,
+};
+use warpspec_trace::Lasso;
+
+use crate::Totals;
+use crate::abi::{
+    ERR_DEADLOCK, ERR_ENCODING, ERR_INIT, ERR_INVARIANT, ERR_TABLE_FULL, F_CYCLIC, HERE, LIVE_FULL,
+    NEED_ACCEPT, NEED_ANY_EDGE, NEED_CELL, NEED_DISABLED, NEED_TAKEN, NONE, P_ACTIVE, P_AGAIN,
+    P_CHANGED, P_CUR, P_FOUND, P_HIT, P_HIT_U, P_HIT_V, P_NODES, P_ROOT, P_START, fair_bit,
+    flag_words, inv_code,
+};
+use crate::error::LiveError;
+
+/// Edges a band of BFS levels holds at least before the fixed points launch it on its own.
+pub const BAND_EDGES: u64 = 1 << 15;
+
+/// How the liveness pass ended.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Verdict {
+    /// Every check holds.
+    Holds,
+    /// The search stopped on an invariant, a deadlock, or an encoding overflow.
+    Stopped(Stop),
+    /// Evaluating a liveness atom raised an error.
+    AtomError(AtomError),
+    /// PROPERTY `property`'s initial predicate is false on this initial state in Init's order.
+    InitialViolated { property: String, at: InitItem },
+    /// Check `check` of `property` failed, with a lasso the host checked against the graph.
+    Temporal {
+        property: String,
+        check: usize,
+        lasso: Lasso,
+    },
+    /// At this depth several steps or states fail differently, and which one TLC names
+    /// depends on the order a one-worker search meets them, which the GPU does not keep.
+    Unordered(String),
+}
+
+/// A finished liveness pass.
+#[derive(Debug)]
+pub struct Outcome {
+    pub totals: Totals,
+    pub verdict: Verdict,
+    pub device: String,
+    /// The recording's visited-set slots.
+    pub slots: u64,
+    /// Buffer allocation and clearing.
+    pub setup_s: f64,
+    /// The recording search.
+    pub search_s: f64,
+    /// The product checks after recording.
+    pub check_s: f64,
+    /// Steps Next generated that the recording kept, stuttering steps aside; a run that
+    /// stopped counts the steps up to its stop.
+    pub steps: u64,
+    /// The most reachable product cells of any check.
+    pub product_nodes: u64,
+    /// Kernel launches/dispatches each check took.
+    pub launches: Vec<u64>,
+}
+
+/// The 18 product sweeps executed during each liveness check.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Sweep {
+    ReachInit,
+    ReachStep,
+    LabInit,
+    ColInit,
+    ColStep,
+    MarkInit,
+    MarkStep,
+    Settle,
+    FlagsCell,
+    FlagsEdge,
+    Verdict,
+    Prune,
+    Start,
+    SeekInit,
+    SeekStep,
+    TrimInit,
+    TrimEdge,
+    TrimCell,
+}
+
+impl Sweep {
+    pub const ALL: [Sweep; 18] = [
+        Sweep::ReachInit,
+        Sweep::ReachStep,
+        Sweep::LabInit,
+        Sweep::ColInit,
+        Sweep::ColStep,
+        Sweep::MarkInit,
+        Sweep::MarkStep,
+        Sweep::Settle,
+        Sweep::FlagsCell,
+        Sweep::FlagsEdge,
+        Sweep::Verdict,
+        Sweep::Prune,
+        Sweep::Start,
+        Sweep::SeekInit,
+        Sweep::SeekStep,
+        Sweep::TrimInit,
+        Sweep::TrimEdge,
+        Sweep::TrimCell,
+    ];
+}
+
+/// Scalar parameters for one product sweep dispatch.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SweepArgs {
+    pub lo: u64,
+    pub n: u64,
+    pub round: u64,
+    pub need: u32,
+    pub need_x: u32,
+}
+
+/// Recording control words read back after `seed` or `expand`.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RecCtl {
+    pub states: u64,
+    pub edges: u64,
+    pub gen_all: u64,
+    pub gen_in: u64,
+    pub err: u64,
+    pub inv_key: u32,
+    /// Three `(min, max)` pairs: `[action_violation, step_atom_err, state_atom_err]`.
+    pub act_minmax: [(u64, u64); 3],
+}
+
+/// Flattened tableau arrays as consumed by MSL/generic product kernels.
+#[derive(Clone, Debug)]
+pub struct Tableau {
+    pub k: u32,
+    pub init: Vec<u32>,
+    pub lo: Vec<u32>,
+    pub lits: Vec<u32>,
+    pub so: Vec<u32>,
+    pub succ: Vec<u32>,
+    pub acc: Vec<u32>,
+    pub accw: u32,
+    pub n_acc: u32,
+}
+
+impl Tableau {
+    pub fn of(c: &Check) -> Self {
+        let k = c.nodes.len() as u32;
+        let n_acc = c.accept.len() as u32;
+        let accw = n_acc.div_ceil(32).max(1);
+        let mut t = Tableau {
+            k,
+            init: c.nodes.iter().map(|n| u32::from(n.init)).collect(),
+            lo: vec![0],
+            lits: Vec::new(),
+            so: vec![0],
+            succ: Vec::new(),
+            acc: vec![0; (k * accw) as usize],
+            accw,
+            n_acc,
+        };
+        for n in &c.nodes {
+            t.lits.extend_from_slice(&n.lits);
+            t.lo.push(t.lits.len() as u32);
+            t.succ.extend_from_slice(&n.succ);
+            t.so.push(t.succ.len() as u32);
+        }
+        for (i, set) in c.accept.iter().enumerate() {
+            for &q in set {
+                t.acc[(q * accw) as usize + i / 32] |= 1 << (i % 32);
+            }
+        }
+        t
+    }
+}
+
+/// Graph dimensions validated before allocating recording and product buffers.
+#[derive(Clone, Copy, Debug)]
+pub struct GraphSizes {
+    pub cap_states: u64,
+    pub cap_edges: u64,
+    pub total_edges: u64,
+    pub k_max: u64,
+    pub fw_max: u64,
+    pub cells: u64,
+}
+
+/// Computes and validates 32-bit id bounds for the liveness graph and products.
+pub fn graph_sizes(
+    live: &LiveMeta,
+    n_init: u64,
+    states: u64,
+    edges: u64,
+    backend_label: &str,
+) -> Result<GraphSizes, LiveError> {
+    let cap_states = states.max(n_init);
+    let k_max = live
+        .checks
+        .iter()
+        .map(|c| c.nodes.len() as u64)
+        .max()
+        .unwrap_or(0);
+    let fw_max = live
+        .checks
+        .iter()
+        .map(|c| u64::from(flag_words(c.accept.len() as u32, live.fair.len() as u32)))
+        .max()
+        .unwrap_or(1);
+    let total_edges = cap_states.checked_add(edges);
+    let cells = cap_states.checked_mul(k_max);
+    let (Some(total_edges), Some(cells)) = (total_edges, cells) else {
+        return Err(LiveError::TooLarge(
+            "the liveness graph overflows its counters".into(),
+        ));
+    };
+    // Ids of states, edges and cells are 32 bits; NONE marks no cell.
+    if total_edges >= u64::from(u32::MAX) || cells >= u64::from(u32::MAX) {
+        return Err(LiveError::TooLarge(format!(
+            "{cap_states} states, {total_edges} edges and {cells} product cells exceed the {backend_label} liveness pass's 32-bit ids"
+        )));
+    }
+    Ok(GraphSizes {
+        cap_states,
+        cap_edges: edges,
+        total_edges,
+        k_max,
+        fw_max,
+        cells,
+    })
+}
+
+/// Backend adapter for the shared GPU liveness pass ([`run`]).
+pub trait LiveDevice {
+    fn device_name(&self) -> String;
+    fn backend_label(&self) -> &'static str;
+    fn slots(&self) -> u64;
+
+    /// Resets the three `(min, max)` failure pairs in recording control words to `(MAX, 0)`.
+    fn reset_act_mins(&mut self) -> Result<(), LiveError>;
+
+    /// Launches `lv_seed` over `0..n_init`.
+    fn seed(&mut self, n_init: u64) -> Result<(), LiveError>;
+
+    /// Launches `lv_expand` over `lo..lo + n` with `deadlock` flag.
+    fn expand(&mut self, lo: u64, n: u64, deadlock: bool) -> Result<(), LiveError>;
+
+    /// Launches `lv_resolve` over `m` real edges starting at edge offset `n`.
+    fn resolve(&mut self, n: u32, m: u32) -> Result<(), LiveError>;
+
+    /// Reads the recording control words.
+    fn read_rec_ctl(&self) -> Result<RecCtl, LiveError>;
+
+    /// Reads `init_err` (`3 * n_init` u32s: `[temp_err, state_err, inv]` per initial state).
+    fn read_init_err(&self, n_init: u64) -> Result<Vec<u32>, LiveError>;
+
+    /// Reads initial states' state-atom bits (`n_init * sw` u64 words).
+    fn read_init_sbits(&self, n_init: u64, sw: usize) -> Result<Vec<u64>, LiveError>;
+
+    /// Prepares product buffers and tableau for check `c`: zeroes product arrays & `pctl`,
+    /// sets `P_FOUND = NONE`, and uploads any per-check tableau buffers.
+    fn prepare_check(&mut self, c: usize, chk: &Check) -> Result<(), LiveError>;
+
+    /// Zeroes the component flags buffer (`flags`).
+    fn clear_flags(&mut self) -> Result<(), LiveError>;
+
+    /// Reads product control word `idx` (`P_*`).
+    fn read_pctl(&self, idx: usize) -> Result<u32, LiveError>;
+
+    /// Writes product control word `idx` (`P_*`).
+    fn write_pctl(&mut self, idx: usize, val: u32) -> Result<(), LiveError>;
+
+    /// Runs a batch of product sweeps for check `c`.
+    ///
+    /// On Metal, all sweeps in `sweeps` are encoded into a single command buffer.
+    /// On CUDA, each sweep is launched directly onto the default stream.
+    fn run_sweeps(&mut self, c: usize, sweeps: &[(Sweep, SweepArgs)]) -> Result<(), LiveError>;
+
+    /// Reads `reach[cell]` during lasso stem reconstruction.
+    fn read_reach(&self, cell: u32) -> Result<u32, LiveError>;
+    /// Reads `par[cell]` during lasso stem reconstruction.
+    fn read_par(&self, cell: u32) -> Result<u32, LiveError>;
+    /// Reads `col[cell]` during lasso seek parent reconstruction.
+    fn read_col(&self, cell: u32) -> Result<u32, LiveError>;
+    /// Reads `fw` 32-bit flag words for component `root`.
+    fn read_flags(&self, root: u32, fw: u32) -> Result<Vec<u32>, LiveError>;
+    /// Reads `w` state words for recorded state `s`.
+    fn read_state_words(&self, s: u32, w: usize) -> Result<Vec<u64>, LiveError>;
+    /// Reads `sw` state-atom words for recorded state `s`.
+    fn read_state_bits(&self, s: u32, sw: usize) -> Result<Vec<u64>, LiveError>;
+    /// Reads `ew` step-atom words for recorded edge `e`.
+    fn read_step_bits(&self, e: u64, ew: usize) -> Result<Vec<u64>, LiveError>;
+    /// Reads `(src, dst)` arrays for edges in `lo..hi`.
+    fn read_edges(&self, lo: u64, hi: u64) -> Result<(Vec<u32>, Vec<u32>), LiveError>;
+}
+
+/// Parameters for [`run`].
+#[derive(Clone, Debug)]
+pub struct RunParams {
+    pub cap_states: u64,
+    pub cap_edges: u64,
+    pub n_init: u32,
+    pub kept_id: Vec<usize>,
+    pub deadlock: bool,
+    pub setup_s: f64,
+}
+
+fn checker(why: impl fmt::Display) -> LiveError {
+    LiveError::Failed(format!("checker error: {why}"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Order {
+    Up,
+    Down,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct Band {
+    states: (u32, u32),
+    edges: (u32, u32),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Need {
+    Accept(u32),
+    Disabled(u32),
+    Taken(u32),
+    AnyEdge,
+    Cell(u32),
+}
+
+impl Need {
+    fn code(self) -> (u32, u32) {
+        match self {
+            Need::Accept(i) => (NEED_ACCEPT, i),
+            Need::Disabled(j) => (NEED_DISABLED, j),
+            Need::Taken(j) => (NEED_TAKEN, j),
+            Need::AnyEdge => (NEED_ANY_EDGE, 0),
+            Need::Cell(v) => (NEED_CELL, v),
+        }
+    }
+}
+
+fn bit(words: &[u64], atom: u32) -> bool {
+    words[atom as usize / 64] >> (atom % 64) & 1 != 0
+}
+
+struct State<'a, D: LiveDevice> {
+    dev: &'a mut D,
+    meta: &'a ModelMeta,
+    live: &'a LiveMeta,
+    n: u32,
+    m: u32,
+    n_init: u32,
+    kept_id: Vec<usize>,
+    levels: Vec<Band>,
+    bands: Vec<Band>,
+    launches: u64,
+}
+
+impl<D: LiveDevice> State<'_, D> {
+    fn sweep_batch(&mut self, c: usize, sweeps: &[(Sweep, SweepArgs)]) -> Result<(), LiveError> {
+        let non_empty: Vec<(Sweep, SweepArgs)> =
+            sweeps.iter().copied().filter(|(_, a)| a.n > 0).collect();
+        if non_empty.is_empty() {
+            return Ok(());
+        }
+        self.dev.run_sweeps(c, &non_empty)?;
+        self.launches += non_empty.len() as u64;
+        Ok(())
+    }
+
+    fn over_states(&mut self, c: usize, sweep: Sweep, base: SweepArgs) -> Result<(), LiveError> {
+        let n = if sweep == Sweep::ReachInit {
+            self.n_init
+        } else {
+            self.n
+        };
+        self.sweep_batch(
+            c,
+            &[(
+                sweep,
+                SweepArgs {
+                    lo: 0,
+                    n: u64::from(n),
+                    ..base
+                },
+            )],
+        )
+    }
+
+    fn over_edges(&mut self, c: usize, sweep: Sweep, base: SweepArgs) -> Result<(), LiveError> {
+        let n = u64::from(self.n) + u64::from(self.m);
+        self.sweep_batch(c, &[(sweep, SweepArgs { lo: 0, n, ..base })])
+    }
+
+    fn fixpoint(&mut self, c: usize, sweep: Sweep, order: Order) -> Result<(), LiveError> {
+        loop {
+            self.dev.write_pctl(P_CHANGED, 0)?;
+            let mut batch = Vec::with_capacity(self.bands.len() * 2);
+            let push_band = |batch: &mut Vec<(Sweep, SweepArgs)>, band: Band, n_states: u32| {
+                let stutter = SweepArgs {
+                    lo: u64::from(band.states.0),
+                    n: u64::from(band.states.1 - band.states.0),
+                    ..SweepArgs::default()
+                };
+                // Real edges follow the n stuttering ones.
+                let real = SweepArgs {
+                    lo: u64::from(n_states) + u64::from(band.edges.0),
+                    n: u64::from(band.edges.1 - band.edges.0),
+                    ..SweepArgs::default()
+                };
+                match order {
+                    Order::Up => {
+                        batch.push((sweep, stutter));
+                        batch.push((sweep, real));
+                    }
+                    Order::Down => {
+                        batch.push((sweep, real));
+                        batch.push((sweep, stutter));
+                    }
+                }
+            };
+            match order {
+                Order::Up => {
+                    for &band in &self.bands {
+                        push_band(&mut batch, band, self.n);
+                    }
+                }
+                Order::Down => {
+                    for &band in self.bands.iter().rev() {
+                        push_band(&mut batch, band, self.n);
+                    }
+                }
+            }
+            self.sweep_batch(c, &batch)?;
+            if self.dev.read_pctl(P_CHANGED)? == 0 {
+                return Ok(());
+            }
+        }
+    }
+
+    fn bands_push(&mut self, level: Band) {
+        self.levels.push(level);
+        match self.bands.last_mut() {
+            Some(b)
+                if u64::from(b.edges.1 - b.edges.0) + u64::from(b.states.1 - b.states.0)
+                    < BAND_EDGES =>
+            {
+                b.states.1 = level.states.1;
+                b.edges.1 = level.edges.1;
+            }
+            _ => self.bands.push(level),
+        }
+    }
+}
+
+/// Runs the liveness recording search and temporal property checks on `dev`.
+pub fn run<D: LiveDevice>(
+    dev: &mut D,
+    meta: &ModelMeta,
+    live: &LiveMeta,
+    params: RunParams,
+) -> Result<Outcome, LiveError> {
+    let slots = dev.slots();
+    let device = dev.device_name();
+    let mut state = State {
+        dev,
+        meta,
+        live,
+        n: 0,
+        m: 0,
+        n_init: params.n_init,
+        kept_id: params.kept_id,
+        levels: Vec::new(),
+        bands: Vec::new(),
+        launches: 0,
+    };
+
+    let start = Instant::now();
+    let mut tot = Totals {
+        gen_in: meta.init_states() as u64,
+        gen_all: meta.init_generated,
+        ..Totals::default()
+    };
+    let verdict = record(&mut state, &mut tot, params.deadlock)?;
+    let steps = state.dev.read_rec_ctl()?.edges;
+    let search_s = start.elapsed().as_secs_f64();
+    let t_check = Instant::now();
+    let mut product_nodes = 0;
+    let mut launches = Vec::new();
+    let verdict = match verdict {
+        Some(v) => v,
+        None => {
+            if u64::from(state.n) != params.cap_states || u64::from(state.m) != params.cap_edges {
+                return Err(checker(format!(
+                    "the liveness search recorded {} states and {} steps, the safety search {} and {}",
+                    state.n, state.m, params.cap_states, params.cap_edges
+                )));
+            }
+            state.dev.resolve(state.n, state.m)?;
+            let mut found = Verdict::Holds;
+            for (c, chk) in live.checks.iter().enumerate() {
+                let before = state.launches;
+                let (lasso, nodes) = check(&mut state, c, chk)?;
+                launches.push(state.launches - before);
+                product_nodes = product_nodes.max(nodes);
+                if let Some(lasso) = lasso {
+                    found = Verdict::Temporal {
+                        property: chk.property.clone(),
+                        check: c,
+                        lasso,
+                    };
+                    break;
+                }
+            }
+            found
+        }
+    };
+    Ok(Outcome {
+        totals: tot,
+        verdict,
+        device,
+        slots,
+        setup_s: params.setup_s,
+        search_s,
+        check_s: t_check.elapsed().as_secs_f64(),
+        steps,
+        product_nodes,
+        launches,
+    })
+}
+
+fn failures(c: &RecCtl, kind: usize) -> Option<(u64, u64)> {
+    let (lo, hi) = c.act_minmax[kind];
+    (hi != 0).then_some((lo, hi))
+}
+
+fn record<D: LiveDevice>(
+    run: &mut State<D>,
+    tot: &mut Totals,
+    deadlock: bool,
+) -> Result<Option<Verdict>, LiveError> {
+    let live = run.live;
+    let meta = run.meta;
+    let slots = run.dev.slots();
+    let check_capacity = |err: u64| -> Result<(), LiveError> {
+        if err & LIVE_FULL == ERR_TABLE_FULL {
+            return Err(LiveError::TableFull { slots });
+        }
+        if err & LIVE_FULL != 0 {
+            return Err(checker(format!(
+                "the liveness recording outgrew the safety search's sizes (error bits {err:#x})"
+            )));
+        }
+        if err & ERR_INIT != 0 {
+            return Err(checker("two initial states share a fingerprint"));
+        }
+        Ok(())
+    };
+    let stop = |c: &RecCtl| -> Result<Option<Verdict>, LiveError> {
+        check_capacity(c.err)?;
+        Ok((c.err & (ERR_INVARIANT | ERR_DEADLOCK | ERR_ENCODING) != 0)
+            .then(|| Verdict::Stopped(Stop::new(c.err, inv_code(u64::from(c.inv_key))))))
+    };
+    let atom = |base: u32, code: u64, phase: AtomPhase| {
+        Verdict::AtomError(live.atom_error(base, code as u32, phase))
+    };
+
+    // Init, in Init's order, at ids 0..n_init.
+    run.dev.reset_act_mins()?;
+    let n_init = u64::from(run.n_init);
+    run.dev.seed(n_init)?;
+    let c = run.dev.read_rec_ctl()?;
+    // Capacity or duplicate-fingerprint errors abort before reading per-state Init arrays.
+    check_capacity(c.err)?;
+    tot.init = c.states;
+    tot.distinct = tot.init;
+    let init_err = run.dev.read_init_err(n_init)?;
+    let sw = live.state_words();
+    let init_bits = if !live.init.is_empty() && n_init > 0 {
+        run.dev.read_init_sbits(n_init, sw)?
+    } else {
+        Vec::new()
+    };
+
+    // Walk kept and pruned initial states in Init's generation order (`init_at`), checking
+    // temporal state atoms first, then invariants and initial-state PROPERTY predicates as
+    // TLC does. A temporal atom's error (`AtomPhase::Initial`) goes to the CPU, which replays
+    // TLC's second pass over Init.
+    let mut seen_ids = HashSet::with_capacity(n_init as usize);
+    let mut kept_seen: u64 = 0;
+    let pruned = meta.pruned.codes();
+    let cutoff = |at: u32, distinct: usize| InitCutoff {
+        generated: (u64::from(at) + 1).min(meta.init_generated),
+        distinct: distinct as u64,
+    };
+    let apply_cutoff = |tot: &mut Totals, cut: InitCutoff, kept: u64| {
+        tot.gen_all = cut.generated;
+        tot.gen_in = kept;
+        tot.distinct = cut.distinct;
+        tot.depth = 1;
+    };
+    for (at, item) in meta.init_items() {
+        match item {
+            InitItem::Kept(i) => {
+                let Some(&id) = run.kept_id.get(i) else {
+                    continue;
+                };
+                if !seen_ids.insert(id) {
+                    continue;
+                }
+                kept_seen += 1;
+                let cut = cutoff(at, seen_ids.len());
+                let temp_err = init_err[3 * id];
+                let state_err = init_err[3 * id + 1];
+                let inv = init_err[3 * id + 2];
+                if temp_err != 0 {
+                    return Ok(Some(atom(0, u64::from(temp_err), AtomPhase::Initial)));
+                }
+                if inv != 0 {
+                    apply_cutoff(tot, cut, kept_seen);
+                    return Ok(Some(Verdict::Stopped(Stop::in_init(
+                        ERR_INVARIANT,
+                        inv,
+                        cut,
+                    ))));
+                }
+                if !live.init.is_empty() {
+                    let bits = &init_bits[id * sw..(id + 1) * sw];
+                    match live.check_init_props(bits, state_err) {
+                        InitPropCheck::Holds => {}
+                        InitPropCheck::Violated(k) => {
+                            apply_cutoff(tot, cut, kept_seen);
+                            return Ok(Some(Verdict::InitialViolated {
+                                property: live.init[k].0.clone(),
+                                at: item,
+                            }));
+                        }
+                        // `temp_err == 0` guarantees every ordinary temporal atom succeeded,
+                        // so any error here is in a PROPERTY's initial predicate.
+                        InitPropCheck::Error(e) => {
+                            apply_cutoff(tot, cut, kept_seen);
+                            return Ok(Some(atom(0, u64::from(e), AtomPhase::Init(cut))));
+                        }
+                    }
+                }
+                if state_err != 0 {
+                    return Ok(Some(atom(0, u64::from(state_err), AtomPhase::Initial)));
+                }
+            }
+            InitItem::Pruned(j) => {
+                let Some(p) = pruned else { continue };
+                let code = p.init.get(j).copied().unwrap_or(0);
+                if code == 0 {
+                    continue;
+                }
+                let cut = cutoff(at, seen_ids.len());
+                match p.parse(code) {
+                    PrunedFail::Invariant(inv) => {
+                        apply_cutoff(tot, cut, kept_seen);
+                        return Ok(Some(Verdict::Stopped(Stop::in_init(
+                            ERR_INVARIANT,
+                            inv,
+                            cut,
+                        ))));
+                    }
+                    PrunedFail::Truncated => {
+                        apply_cutoff(tot, cut, kept_seen);
+                        return Ok(Some(Verdict::Stopped(Stop::in_init(ERR_ENCODING, 0, cut))));
+                    }
+                    PrunedFail::Property => {
+                        if let Some((k, is_err)) =
+                            p.parse_property(code, meta.inv_eval_error, meta.inv_overflow)
+                        {
+                            if is_err {
+                                let a = live.init.get(k).map_or(0, |&(_, a)| a + 1);
+                                apply_cutoff(tot, cut, kept_seen);
+                                return Ok(Some(atom(0, u64::from(a), AtomPhase::Init(cut))));
+                            }
+                            if let Some((name, _)) = live.init.get(k) {
+                                apply_cutoff(tot, cut, kept_seen);
+                                return Ok(Some(Verdict::InitialViolated {
+                                    property: name.clone(),
+                                    at: item,
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(v) = stop(&c)? {
+        return Ok(Some(v));
+    }
+    if let Some(e) = (0..n_init as usize)
+        .map(|id| init_err[3 * id])
+        .find(|&e| e != 0)
+    {
+        return Ok(Some(atom(0, u64::from(e), AtomPhase::Initial)));
+    }
+
+    let (mut lo, mut hi) = (0u64, c.states);
+    let mut edges = 0u64;
+    while lo < hi {
+        tot.depth += 1;
+        tot.widest = tot.widest.max(hi - lo);
+        run.dev.reset_act_mins()?;
+        run.dev.expand(lo, hi - lo, deadlock)?;
+        let c = run.dev.read_rec_ctl()?;
+        tot.gen_all = meta.init_generated + c.gen_all;
+        tot.gen_in = meta.init_states() as u64 + c.gen_in;
+        tot.distinct = c.states;
+        let stopped = stop(&c)?;
+        let depth = tot.depth;
+        let unordered = |a: String, b: String| {
+            Verdict::Unordered(format!("at depth {depth} one step {a} and another {b}"))
+        };
+        // Step failure key: 2k + 1 violates `[][A]_v` conjunct k, 2k + 2 errs in it.
+        let step = |key: u64| {
+            let (name, at) = &live.action[((key - 1) / 2) as usize];
+            if (key - 1).is_multiple_of(2) {
+                format!("violates {name}")
+            } else {
+                format!(
+                    "fails evaluating liveness atom {}",
+                    live.atom_name(live.state_atoms, at + 1)
+                )
+            }
+        };
+        let atom_err_msg = |base: u32, x: u64| {
+            format!(
+                "fails evaluating liveness atom {}",
+                live.atom_name(base, x as u32)
+            )
+        };
+        let step_err = failures(&c, 1);
+        let state_err = failures(&c, 2);
+        // TLC evaluates an atom no tableau reads on a state only as it expands the state, an
+        // order the recording keeps no record of.
+        if let Some((a, b)) = state_err
+            && !(live.only_found_on_admission(a as u32) && live.only_found_on_admission(b as u32))
+        {
+            return Ok(Some(Verdict::Unordered(format!(
+                "at depth {depth} a new state {}, which TLC evaluates only as it expands the state",
+                atom_err_msg(0, a)
+            ))));
+        }
+        if let Some(v) = stopped {
+            if let Some((a, _)) = failures(&c, 0) {
+                return Ok(Some(unordered(step(a), "stops the search".into())));
+            }
+            if let Some((a, _)) = step_err {
+                return Ok(Some(unordered(
+                    atom_err_msg(live.state_atoms, a),
+                    "stops the search".into(),
+                )));
+            }
+            if let Some((a, _)) = state_err {
+                return Ok(Some(unordered(
+                    atom_err_msg(0, a),
+                    "stops the search".into(),
+                )));
+            }
+            return Ok(Some(v));
+        }
+        if let Some((a, b)) = failures(&c, 0) {
+            return Ok(Some(if a != b {
+                unordered(step(a), step(b))
+            } else {
+                Verdict::Unordered(format!(
+                    "at depth {depth} a step {}, and TLC counts the states only up to the first that does",
+                    step(a)
+                ))
+            }));
+        }
+        if let (Some((a, _)), Some((b, _))) = (step_err, state_err) {
+            return Ok(Some(unordered(
+                atom_err_msg(live.state_atoms, a),
+                atom_err_msg(0, b),
+            )));
+        }
+        for (found, base) in [(step_err, live.state_atoms), (state_err, 0)] {
+            if let Some((a, b)) = found {
+                return Ok(Some(if a == b {
+                    atom(base, a, AtomPhase::Search)
+                } else {
+                    unordered(atom_err_msg(base, a), atom_err_msg(base, b))
+                }));
+            }
+        }
+        let e_hi = c.edges;
+        run.bands_push(Band {
+            states: (lo as u32, hi as u32),
+            edges: (edges as u32, e_hi as u32),
+        });
+        edges = e_hi;
+        (lo, hi) = (hi, c.states);
+    }
+    run.n = hi as u32;
+    run.m = edges as u32;
+    Ok(None)
+}
+
+fn check<D: LiveDevice>(
+    run: &mut State<D>,
+    c: usize,
+    chk: &Check,
+) -> Result<(Option<Lasso>, u64), LiveError> {
+    run.dev.prepare_check(c, chk)?;
+    let base = SweepArgs::default();
+
+    run.over_states(c, Sweep::ReachInit, base)?;
+    run.fixpoint(c, Sweep::ReachStep, Order::Up)?;
+    run.over_states(c, Sweep::LabInit, base)?;
+    let nodes = u64::from(run.dev.read_pctl(P_NODES)?);
+    if nodes == 0 {
+        return Ok((None, 0));
+    }
+
+    loop {
+        // Decompose every active work set into strongly connected components.
+        loop {
+            if !trim(run, c)? {
+                break;
+            }
+            run.over_states(c, Sweep::ColInit, base)?;
+            run.fixpoint(c, Sweep::ColStep, Order::Up)?;
+            run.over_states(c, Sweep::MarkInit, base)?;
+            run.fixpoint(c, Sweep::MarkStep, Order::Down)?;
+            run.dev.write_pctl(P_ACTIVE, 0)?;
+            run.over_states(c, Sweep::Settle, base)?;
+            if run.dev.read_pctl(P_ACTIVE)? == 0 {
+                break;
+            }
+        }
+
+        run.dev.clear_flags()?;
+        run.over_states(c, Sweep::FlagsCell, base)?;
+        run.over_edges(c, Sweep::FlagsEdge, base)?;
+        run.dev.write_pctl(P_FOUND, NONE)?;
+        run.dev.write_pctl(P_AGAIN, 0)?;
+        run.over_states(c, Sweep::Verdict, base)?;
+        let found = run.dev.read_pctl(P_FOUND)?;
+        if found != NONE {
+            return Ok((Some(lasso(run, c, chk, found)?), nodes));
+        }
+        if run.dev.read_pctl(P_AGAIN)? == 0 {
+            return Ok((None, nodes));
+        }
+        run.dev.write_pctl(P_ACTIVE, 0)?;
+        run.over_states(c, Sweep::Prune, base)?;
+        if run.dev.read_pctl(P_ACTIVE)? == 0 {
+            return Ok((None, nodes));
+        }
+    }
+}
+
+fn trim<D: LiveDevice>(run: &mut State<D>, c: usize) -> Result<bool, LiveError> {
+    let states = SweepArgs {
+        lo: 0,
+        n: u64::from(run.n),
+        ..SweepArgs::default()
+    };
+    let edges = SweepArgs {
+        lo: 0,
+        n: u64::from(run.n) + u64::from(run.m),
+        ..SweepArgs::default()
+    };
+    loop {
+        run.dev.write_pctl(P_CHANGED, 0)?;
+        run.dev.write_pctl(P_ACTIVE, 0)?;
+        run.sweep_batch(
+            c,
+            &[
+                (Sweep::TrimInit, states),
+                (Sweep::TrimEdge, edges),
+                (Sweep::TrimCell, states),
+            ],
+        )?;
+        if run.dev.read_pctl(P_ACTIVE)? == 0 {
+            return Ok(false);
+        }
+        if run.dev.read_pctl(P_CHANGED)? == 0 {
+            return Ok(true);
+        }
+    }
+}
+
+fn lasso<D: LiveDevice>(
+    run: &mut State<D>,
+    c: usize,
+    chk: &Check,
+    root: u32,
+) -> Result<Lasso, LiveError> {
+    let k = chk.nodes.len() as u32;
+    let n_acc = chk.accept.len() as u32;
+    let base = SweepArgs::default();
+    run.dev.write_pctl(P_ROOT, root)?;
+    run.dev.write_pctl(P_START, NONE)?;
+    run.over_states(c, Sweep::Start, base)?;
+    let start = run.dev.read_pctl(P_START)?;
+    let cells = u64::from(run.n) * u64::from(k);
+
+    let mut stem = vec![start];
+    let mut v = start;
+    while run.dev.read_reach(v)? != 1 {
+        if stem.len() as u64 > cells {
+            return Err(checker(
+                "the liveness pass's reachability parents form a cycle",
+            ));
+        }
+        v = run.dev.read_par(v)?;
+        stem.push(v);
+    }
+    stem.reverse();
+
+    let fw = flag_words(n_acc, run.live.fair.len() as u32);
+    let flags = run.dev.read_flags(root, fw)?;
+    let flag = |b: u32| flags[(b / 32) as usize] >> (b % 32) & 1 != 0;
+    let mut needs: Vec<Need> = (0..n_acc).map(Need::Accept).collect();
+    for (j, f) in run.live.fair.iter().enumerate() {
+        let j = j as u32;
+        if flag(fair_bit(n_acc, j, 2)) {
+            needs.push(Need::Taken(j));
+        } else if !f.strong {
+            needs.push(Need::Disabled(j));
+        }
+    }
+    if !flag(F_CYCLIC) {
+        return Err(checker(
+            "the liveness pass reported a component with no internal edge",
+        ));
+    }
+
+    let mut cycle = vec![start];
+    for need in needs {
+        let cur = *cycle.last().expect("nonempty");
+        cycle.extend(seek(run, c, k, cur, need)?);
+    }
+    if cycle.len() == 1 {
+        cycle.extend(seek(run, c, k, start, Need::AnyEdge)?);
+    }
+    let cur = *cycle.last().expect("nonempty");
+    cycle.extend(seek(run, c, k, cur, Need::Cell(start))?);
+
+    let g = Sub::of(run, k, stem.iter().chain(&cycle))?;
+    let label = run.dev.backend_label();
+    validate(&g, chk, &run.live.fair, &stem, &cycle).map_err(|e| {
+        checker(format!(
+            "the {label} liveness pass found an invalid lasso: {e}"
+        ))
+    })?;
+    let state = |v: &u32| v / k;
+    let (stem, cycle): (Vec<u32>, Vec<u32>) = (
+        stem.iter().map(state).collect(),
+        cycle.iter().map(state).collect(),
+    );
+    states(run, &stem, &cycle)
+}
+
+fn states<D: LiveDevice>(run: &State<D>, stem: &[u32], cycle: &[u32]) -> Result<Lasso, LiveError> {
+    let w = run.meta.words;
+    let words = |ids: &[u32]| -> Result<Vec<Vec<u64>>, LiveError> {
+        let mut v = ids
+            .iter()
+            .map(|&s| run.dev.read_state_words(s, w))
+            .collect::<Result<Vec<_>, _>>()?;
+        v.dedup();
+        Ok(v)
+    };
+    let mut cycle = words(cycle)?;
+    while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
+        cycle.pop();
+    }
+    let mut stem = words(stem)?;
+    if stem.last().is_some_and(|s| Some(s) == cycle.first()) {
+        stem.pop();
+    }
+    Ok(Lasso { stem, cycle })
+}
+
+fn seek<D: LiveDevice>(
+    run: &mut State<D>,
+    c: usize,
+    k: u32,
+    cur: u32,
+    need: Need,
+) -> Result<Vec<u32>, LiveError> {
+    let (kind, x) = need.code();
+    let base = SweepArgs {
+        need: kind,
+        need_x: x,
+        ..SweepArgs::default()
+    };
+    run.dev.write_pctl(P_CUR, cur)?;
+    run.dev.write_pctl(P_HIT, 0)?;
+    run.over_states(c, Sweep::SeekInit, base)?;
+    let mut round = 1u64;
+    while run.dev.read_pctl(P_HIT)? == 0 {
+        run.dev.write_pctl(P_CHANGED, 0)?;
+        run.over_edges(c, Sweep::SeekStep, SweepArgs { round, ..base })?;
+        if run.dev.read_pctl(P_HIT)? == 0 && run.dev.read_pctl(P_CHANGED)? == 0 {
+            let label = run.dev.backend_label();
+            return Err(checker(format!(
+                "the {label} liveness pass's lasso search found no {need:?} in its component"
+            )));
+        }
+        round += 1;
+    }
+    let (v, u) = (run.dev.read_pctl(P_HIT_V)?, run.dev.read_pctl(P_HIT_U)?);
+    if u == HERE {
+        return Ok(Vec::new());
+    }
+    let cells = u64::from(run.n) * u64::from(k);
+    let mut path = vec![v];
+    let mut x = u;
+    while x != cur {
+        if path.len() as u64 > cells {
+            let label = run.dev.backend_label();
+            return Err(checker(format!(
+                "the {label} liveness pass's seek parents form a cycle"
+            )));
+        }
+        path.push(x);
+        x = run.dev.read_col(x)?;
+    }
+    path.reverse();
+    Ok(path)
+}
+
+/// The part of the recorded graph a lasso walks, read back from the GPU.
+struct Sub {
+    k: u32,
+    n_init: u32,
+    sbits: HashMap<u32, Vec<u64>>,
+    out: HashMap<u32, Vec<(u32, Vec<u64>)>>,
+}
+
+impl Sub {
+    fn of<'c, D: LiveDevice>(
+        run: &State<D>,
+        k: u32,
+        cells: impl Iterator<Item = &'c u32>,
+    ) -> Result<Self, LiveError> {
+        let sw = run.live.state_words();
+        let ew = run.live.step_words();
+        let states: HashSet<u32> = cells.map(|v| v / k).collect();
+        let mut sub = Sub {
+            k,
+            n_init: run.n_init,
+            sbits: HashMap::new(),
+            out: HashMap::new(),
+        };
+        let n = u64::from(run.n);
+        let mut levels: Vec<usize> = states
+            .iter()
+            .filter_map(|&s| {
+                run.levels
+                    .iter()
+                    .position(|l| (l.states.0..l.states.1).contains(&s))
+            })
+            .collect();
+        levels.sort_unstable();
+        levels.dedup();
+        for &s in &states {
+            sub.sbits.insert(s, run.dev.read_state_bits(s, sw)?);
+            sub.out
+                .entry(s)
+                .or_default()
+                .push((s, run.dev.read_step_bits(u64::from(s), ew)?));
+        }
+        for l in levels {
+            let band = run.levels[l];
+            let (lo, hi) = (n + u64::from(band.edges.0), n + u64::from(band.edges.1));
+            let (src, dst) = run.dev.read_edges(lo, hi)?;
+            for (i, (&s, &t)) in src.iter().zip(&dst).enumerate() {
+                if states.contains(&s) {
+                    let e = lo + i as u64;
+                    sub.out
+                        .entry(s)
+                        .or_default()
+                        .push((t, run.dev.read_step_bits(e, ew)?));
+                }
+            }
+        }
+        let targets: HashSet<u32> = sub.out.values().flatten().map(|(t, _)| *t).collect();
+        for t in targets {
+            if let std::collections::hash_map::Entry::Vacant(e) = sub.sbits.entry(t) {
+                e.insert(run.dev.read_state_bits(t, sw)?);
+            }
+        }
+        Ok(sub)
+    }
+
+    fn split(&self, v: u32) -> (u32, usize) {
+        (v / self.k, (v % self.k) as usize)
+    }
+
+    fn state_ok(&self, chk: &Check, q: usize, s: u32) -> bool {
+        let Some(bits) = self.sbits.get(&s) else {
+            return false;
+        };
+        chk.nodes[q]
+            .lits
+            .iter()
+            .all(|&l| l & 2 != 0 || bit(bits, l >> 2) == (l & 1 != 0))
+    }
+
+    fn step_ok(chk: &Check, q: usize, ebits: &[u64]) -> bool {
+        chk.nodes[q]
+            .lits
+            .iter()
+            .all(|&l| l & 2 == 0 || bit(ebits, l >> 2) == (l & 1 != 0))
+    }
+
+    fn edges(&self, chk: &Check, a: u32, b: u32) -> Vec<&[u64]> {
+        let ((s, q), (t, q2)) = (self.split(a), self.split(b));
+        if !chk.nodes[q].succ.contains(&(q2 as u32)) || !self.state_ok(chk, q2, t) {
+            return Vec::new();
+        }
+        self.out
+            .get(&s)
+            .into_iter()
+            .flatten()
+            .filter(|(d, eb)| *d == t && Self::step_ok(chk, q, eb))
+            .map(|(_, eb)| eb.as_slice())
+            .collect()
+    }
+}
+
+fn validate(
+    g: &Sub,
+    chk: &Check,
+    fair: &[Fair],
+    stem: &[u32],
+    cycle: &[u32],
+) -> Result<(), String> {
+    let Some(&first) = stem.first() else {
+        return Err("the stem is empty".into());
+    };
+    let (s0, q0) = g.split(first);
+    if s0 >= g.n_init || !chk.nodes[q0].init || !g.state_ok(chk, q0, s0) {
+        return Err(format!(
+            "the stem starts at cell {first} (state {s0}, node {q0}), not an initial one"
+        ));
+    }
+    if stem.last() != cycle.first() || cycle.first() != cycle.last() || cycle.len() < 2 {
+        return Err(format!(
+            "the cycle does not close at the stem's end: stem {stem:?}, cycle {cycle:?}"
+        ));
+    }
+    for w in stem.windows(2).chain(cycle.windows(2)) {
+        if g.edges(chk, w[0], w[1]).is_empty() {
+            return Err(format!(
+                "no product edge from cell {} to cell {}",
+                w[0], w[1]
+            ));
+        }
+    }
+    let ring = &cycle[..cycle.len() - 1];
+    for (i, set) in chk.accept.iter().enumerate() {
+        if !ring.iter().any(|&v| set.contains(&(g.split(v).1 as u32))) {
+            return Err(format!("the cycle misses acceptance set {i}"));
+        }
+    }
+    for (j, f) in fair.iter().enumerate() {
+        let taken = cycle
+            .windows(2)
+            .any(|w| g.edges(chk, w[0], w[1]).iter().any(|eb| bit(eb, f.step)));
+        let mut enabled = ring.iter().map(|&v| {
+            g.sbits
+                .get(&g.split(v).0)
+                .is_some_and(|b| bit(b, f.enabled))
+        });
+        let ok = taken
+            || if f.strong {
+                !enabled.any(|x| x)
+            } else {
+                enabled.any(|x| !x)
+            };
+        if !ok {
+            return Err(format!(
+                "the cycle is unfair to constraint {j} ({})",
+                if f.strong { "SF" } else { "WF" }
+            ));
+        }
+    }
+    Ok(())
+}

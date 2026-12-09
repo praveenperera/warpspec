@@ -1018,6 +1018,72 @@ impl Device {
     }
 }
 
+impl warpspec_gpu::GpuDevice for Device {
+    type Buffer = Buffer;
+    type Error = DriverError;
+
+    fn name(&self) -> String {
+        self.info.name.clone()
+    }
+
+    fn memory_bytes(&self) -> u64 {
+        self.info.total_mem as u64
+    }
+
+    fn alloc(&self, words: u64) -> Result<Buffer, DriverError> {
+        let len = usize::try_from(words).map_err(|_| DriverError::Invalid {
+            call: "cuMemAlloc_v2",
+            why: format!("{words} words do not fit in usize"),
+        })?;
+        Device::alloc(self, len)
+    }
+
+    fn try_alloc(&self, words: u64) -> Result<Option<Buffer>, DriverError> {
+        match <Self as warpspec_gpu::GpuDevice>::alloc(self, words) {
+            Ok(b) => Ok(Some(b)),
+            Err(e) if e.is_out_of_memory() => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+
+    fn zero(&self, buf: &mut Buffer) -> Result<(), DriverError> {
+        buf.zero()
+    }
+
+    fn upload(&self, buf: &mut Buffer, offset_words: u64, data: &[u64]) -> Result<(), DriverError> {
+        let off = usize::try_from(offset_words).map_err(|_| DriverError::Invalid {
+            call: "Buffer::upload_at",
+            why: format!("offset {offset_words} overflows usize"),
+        })?;
+        buf.upload_at(off, data)
+    }
+
+    fn download(
+        &self,
+        buf: &Buffer,
+        offset_words: u64,
+        out: &mut [u64],
+    ) -> Result<(), DriverError> {
+        let off = usize::try_from(offset_words).map_err(|_| DriverError::Invalid {
+            call: "Buffer::download_at",
+            why: format!("offset {offset_words} overflows usize"),
+        })?;
+        buf.download_at(off, out)
+    }
+
+    fn copy(&self, dst: &mut Buffer, src: &Buffer, words: u64) -> Result<(), DriverError> {
+        let len = usize::try_from(words).map_err(|_| DriverError::Invalid {
+            call: "Buffer::copy_from",
+            why: format!("{words} words overflow usize"),
+        })?;
+        dst.copy_from(src, len)
+    }
+
+    fn synchronize(&self) -> Result<(), DriverError> {
+        Device::synchronize(self)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

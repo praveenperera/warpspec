@@ -41,6 +41,7 @@ warpspec-host = { workspace = true, features = ["dynamic", "sweep", "lean"] }
 warpspec-cranelift = { workspace = true }
 warpspec-cachefile = { workspace = true }
 warpspec-gen = { workspace = true }
+warpspec-gpu = { workspace = true }
 warpspec-cuda = { workspace = true }
 warpspec-lir = { workspace = true }
 # reads the cfg's ALIAS, which the traces are printed through, and the cfg's syntax before
