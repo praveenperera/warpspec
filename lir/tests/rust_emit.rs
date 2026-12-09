@@ -1411,6 +1411,7 @@ pub mod live {
     }
 
     // Parameter named `ON` in `live_state`, outer `const state: u64` shadowed by `live::state`,
+    // top-level fn `ON()` shadowed by `live::ON`, `live::slot_of` alongside `emit_abi_helpers`,
     // and `camelCase` function name all emit warning-free Rust under `-D warnings`.
     let mut mb_live_param = ModuleBuilder::new();
     mb_live_param
@@ -1420,6 +1421,11 @@ pub mod live {
     mb_live_param
         .func("camelCaseFn", Ty::Int(Int::U64), false, |fb| {
             fb.body().ret(TypedVal::lit(1u64))
+        })
+        .unwrap();
+    mb_live_param
+        .func("ON", Ty::Int(Int::U64), false, |fb| {
+            fb.body().ret(TypedVal::lit(2u64))
         })
         .unwrap();
     let mut lp_tables = BTreeMap::new();
@@ -1434,24 +1440,45 @@ pub mod live {
     lp_tables.insert("solutions".into(), Table::List(vec![]));
     mb_live_param
         .build_live(1, 0, lp_tables, |lb| {
+            lb.func("slot_of", Ty::Int(Int::U64), |fb| {
+                fb.body().ret(TypedVal::lit(9u64))
+            })?;
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
                 let on_param = fb.param_typed::<bool>("ON", Pass::Value)?;
                 let out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
                 let mut b = fb.body();
                 let c_state = b.const_val("state")?;
-                b.assign(out.place().index(StagedVal::u64(0))?, c_state)?;
+                let from_on = b.call("ON", vec![])?;
+                let from_slot = b.call("slot_of", vec![])?;
+                let combined = c_state.wrapping_add(from_on)?.wrapping_add(from_slot)?;
+                b.assign(out.place().index(StagedVal::u64(0))?, combined)?;
                 b.ret(on_param.get().cast::<u32>())
+            })?;
+            lb.func("live_step", Ty::Int(Int::U32), |fb| {
+                let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+                let _t = fb.param("t", state_ty.clone(), Pass::Ref)?;
+                let _real = fb.param_typed::<bool>("real", Pass::Value)?;
+                let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+                fb.body().ret(TypedVal::lit(0u32))
             })
         })
         .unwrap();
     let lp_mod = mb_live_param.finish().unwrap();
-    let lp_code = emit_rust(&lp_mod).expect("emit live param ON + const state + camelCaseFn");
+    let lp_code = emit_rust_with(
+        &lp_mod,
+        &RustOptions {
+            emit_abi_helpers: true,
+            ..RustOptions::default()
+        },
+    )
+    .expect("emit live param ON + const state + fn ON + live::slot_of + camelCaseFn")
+    .code;
     let lp_rs = dir.join("live_param_on.rs");
     let lp_rlib = dir.join("liblive_param_on.rlib");
     std::fs::write(&lp_rs, &lp_code).unwrap();
     compile_lib(&lp_rs, &lp_rlib, &["-C", "overflow-checks=on"])
-        .expect("live param ON, outer const state, and camelCaseFn compile warning-free");
+        .expect("live param ON, outer const state, super::ON(), live::slot_of, and camelCaseFn compile warning-free");
 
     // Raw liveness IR using bare hook name `step_fault` is rejected by `emit_rust`.
     let mut raw_bare_live = lp_mod.clone();
@@ -1514,21 +1541,67 @@ pub mod live {
         .unwrap();
     assert!(emit_rust(&mb_parent_alias.finish().unwrap()).is_err());
 
-    // `live::ON = ENABLED` with local `ENABLED = true` vs outer `ENABLED = false` must NOT
-    // silently evaluate `ON = false` (`Liveness::Off`).
-    let on_shadow_src = live_const_src
-        .replace(
-            "pub const ON: bool = false;",
-            "pub const ENABLED: bool = false;",
-        )
-        .replace(
-            "pub const ON: bool = true;",
-            "pub const ENABLED: bool = true;\n    pub const ON: bool = ENABLED;",
+    // Nested disjoint reborrow: `let r = &mut x; let a = &mut r.0; swap2(&mut *a, &mut r.1)`
+    // IS valid Rust and must be accepted and compile cleanly.
+    let mut mb_nested_reborrow = ModuleBuilder::new();
+    mb_nested_reborrow
+        .func("swap2", Ty::Unit, false, |fb| {
+            let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
+            let b = fb.param_typed::<u32>("b", Pass::RefMut)?;
+            let mut body = fb.body();
+            let tmp = body.let_typed("tmp", a.get())?;
+            body.assign_typed(&a, b.get())?;
+            body.assign_typed(&b, tmp.get())?;
+            body.ret_unit()
+        })
+        .unwrap();
+    mb_nested_reborrow
+        .func("ok_nested_reborrow", Ty::Int(Int::U32), false, |fb| {
+            let mut b = fb.body();
+            let x = b.let_val(
+                "x",
+                StagedVal::tuple(vec![StagedVal::u32(1), StagedVal::u32(2)]),
+            )?;
+            let r = b.let_ref("r", x.place(), true)?;
+            let a = b.let_ref("a", r.place().field(0)?, true)?;
+            b.call_stmt(
+                "swap2",
+                vec![
+                    StagedArg::place(a.place()),
+                    StagedArg::place(r.place().field(1)?),
+                ],
+            )?;
+            b.ret(x.get().field(0)?)
+        })
+        .unwrap();
+    let nr_code = emit_rust(&mb_nested_reborrow.finish().unwrap())
+        .expect("nested disjoint reborrow emits cleanly");
+    let nr_rs = dir.join("nested_reborrow.rs");
+    let nr_rlib = dir.join("libnested_reborrow.rlib");
+    std::fs::write(&nr_rs, &nr_code).unwrap();
+    compile_lib(&nr_rs, &nr_rlib, &["-C", "overflow-checks=on"])
+        .expect("nested disjoint reborrow compiles cleanly");
+
+    // `live::ON = ENABLED` with local `const`/`static` `ENABLED = true` vs outer `ENABLED = false`
+    // must NOT silently evaluate `ON = false` (`Liveness::Off`).
+    for local_decl in [
+        "pub const ENABLED: bool = true;",
+        "pub static ENABLED: bool = true;",
+    ] {
+        let on_shadow_src = live_const_src
+            .replace(
+                "pub const ON: bool = false;",
+                "pub const ENABLED: bool = false;",
+            )
+            .replace(
+                "pub const ON: bool = true;",
+                &format!("{local_decl}\n    pub const ON: bool = ENABLED;"),
+            );
+        assert!(
+            lower(&on_shadow_src).is_err(),
+            "live::ON referencing `{local_decl}` must error instead of reading outer false"
         );
-    assert!(
-        lower(&on_shadow_src).is_err(),
-        "live::ON referencing shadowed local const ENABLED must error instead of reading outer false"
-    );
+    }
 
     // Top-level `fn live_step_fault` colliding with `mod live { fn step_fault }` must be refused.
     let hook_col_src = live_const_src

@@ -328,8 +328,10 @@ pub(crate) fn entry_points(m: &Module) -> R<()> {
                 ],
             ),
         ] {
-            let f = m
-                .func(name)
+            let f = l
+                .funcs
+                .iter()
+                .find(|f| f.name == name)
                 .ok_or_else(|| format!("the model has no {name}"))?;
             let params: Vec<(Pass, Ty)> = f
                 .params

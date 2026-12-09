@@ -2232,6 +2232,13 @@ impl ModuleBuilder {
             tables,
         };
         live.meta().map_err(BuildError::InvalidLiveness)?;
+        for required in ["live_state", "live_step"] {
+            if !live.funcs.iter().any(|f| f.name == required) {
+                return Err(BuildError::InvalidLiveness(format!(
+                    "lowered liveness module is missing `{required}`"
+                )));
+            }
+        }
         self.live_funcs = lb.defined_live;
         self.live = Liveness::Lowered(live);
         Ok(())
@@ -2251,6 +2258,13 @@ impl ModuleBuilder {
             for f in &live.funcs {
                 if !seen.insert(f.name.clone()) {
                     return Err(BuildError::DuplicateFunc(f.name.clone()));
+                }
+            }
+            for required in ["live_state", "live_step"] {
+                if !live.funcs.iter().any(|f| f.name == required) {
+                    return Err(BuildError::InvalidLiveness(format!(
+                        "lowered liveness module is missing `{required}`"
+                    )));
                 }
             }
         }

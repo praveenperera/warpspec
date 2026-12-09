@@ -1294,12 +1294,28 @@ fn builder_rejects_all_malformed_constructs() {
     ok_tables.insert("checks".into(), Table::List(vec![]));
     ok_tables.insert("solutions".into(), Table::List(vec![]));
     mb_dup_live
-        .build_live(0, 0, ok_tables, |lb| {
+        .build_live(0, 0, ok_tables.clone(), |lb| {
+            lb.func("live_state", Ty::Int(Int::U32), |fb| {
+                fb.body().ret(TypedVal::lit(0u32))
+            })?;
+            lb.func("live_step", Ty::Int(Int::U32), |fb| {
+                fb.body().ret(TypedVal::lit(0u32))
+            })?;
             lb.func("invariants_hold", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })
         })
         .unwrap();
+    // Missing `live_step` in `build_live` is rejected.
+    let mut mb_missing_step = ModuleBuilder::new();
+    assert!(matches!(
+        mb_missing_step.build_live(0, 0, ok_tables, |lb| {
+            lb.func("live_state", Ty::Int(Int::U32), |fb| {
+                fb.body().ret(TypedVal::lit(0u32))
+            })
+        }),
+        Err(BuildError::InvalidLiveness(_))
+    ));
     assert!(matches!(
         mb_dup_live.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
             fb.body().ret(TypedVal::lit(1u32))

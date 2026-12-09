@@ -889,6 +889,14 @@ fn host_fn(p: &syn::Path) -> Option<HostFn> {
     }
 }
 
+/// Whether `u` is `use super::*;` (the only import allowed inside `mod live`).
+fn is_use_super_glob(u: &syn::ItemUse) -> bool {
+    matches!(
+        &u.tree,
+        syn::UseTree::Path(p) if p.ident == "super" && matches!(&*p.tree, syn::UseTree::Glob(_))
+    )
+}
+
 fn host_only(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| a.path().is_ident("cfg"))
 }
@@ -1146,12 +1154,24 @@ impl ModuleCx {
                 Item::Mod(md) if md.ident == "live" => {
                     let items: Vec<&Item> =
                         md.content.iter().flat_map(|(_, items)| items).collect();
-                    // Block silent fallback to outer constants for any local `const` inside
-                    // `mod live` while evaluating `live::ON`.
+                    // Reject unsupported bindings inside `mod live` (`static`, non-`use super::*`
+                    // imports, nested modules, etc.) so they can never shadow `live::ON` or other
+                    // liveness constants and silently disable liveness.
                     self.live_consts.clear();
                     for it in &items {
-                        if let Item::Const(c) = it {
-                            self.live_consts.insert(c.ident.to_string(), None);
+                        match it {
+                            Item::Const(c) => {
+                                self.live_consts.insert(c.ident.to_string(), None);
+                            }
+                            Item::Fn(_) => {}
+                            Item::Use(u) if is_use_super_glob(u) => {}
+                            _ => {
+                                self.live_consts.clear();
+                                return Err(
+                                    "unsupported item inside mod live (only `use super::*;`, consts, and fns are supported)"
+                                        .into(),
+                                );
+                            }
                         }
                     }
                     let on_res = (|| -> R<bool> {

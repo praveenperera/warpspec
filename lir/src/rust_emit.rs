@@ -251,9 +251,9 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
 
     if opts.emit_abi_helpers && m.meta.words > 0 {
         for helper in ["load", "store", "slot_of"] {
-            if fn_passes.contains_key(helper) || const_names.contains(helper) {
+            if m.funcs.iter().any(|f| f.name == helper) || const_names.contains(helper) {
                 return Err(format!(
-                    "emit_abi_helpers collides with existing item `{helper}`"
+                    "emit_abi_helpers collides with existing top-level item `{helper}`"
                 ));
             }
             reserved_globals.insert(helper.to_string());
@@ -1064,11 +1064,11 @@ impl Scope<'_> {
             Scope::LiveSubmod {
                 live_names,
                 live_mapped_names,
-                ..
+                live_const_names,
             } => {
                 if live_names.contains(name) {
                     live_fn_name(name).to_string()
-                } else if live_mapped_names.contains(name) {
+                } else if live_mapped_names.contains(name) || live_const_names.contains(name) {
                     format!("super::{name}")
                 } else {
                     name.to_string()
@@ -2157,12 +2157,11 @@ fn field_proj(base: &str, idx: usize) -> String {
 
 /// Whether two borrowed places may conflict under Rust's MIR borrow checker.
 ///
-/// - When `a` and `b` share the exact same root binding (e.g. `r.0` and `r.1`, or `a[i].0` and
-///   `a[j].1`), Rust allows disjoint tuple field projections along their shared path.
-/// - When either place passes through a `LetRef` alias (e.g. `let r = &mut x;`), that alias
-///   already holds a live borrow over its target place (`x`), so accessing `r.1` alongside
-///   `x.0` conflicts on `x` unless the alias's own target place is disjoint from the other place
-///   (e.g. `let r = &mut x.0; take(r, &mut x.1)`).
+/// Walks each place's `LetRef` alias chain to find the lowest common ancestor local:
+/// - `let r = &mut x; let a = &mut r.0; take(&mut *a, &mut r.1)` has common ancestor `r` with
+///   paths `[Field(0)]` vs `[Field(1)]` -> disjoint (valid Rust).
+/// - `let r = &mut x; take(&mut x.0, &mut r.1)` has common ancestor `x` with paths `[Field(0)]`
+///   vs `[]` (`r` borrows all of `x`) -> conflict (rejected).
 fn places_conflict_in_rust(a: &Place, b: &Place, aliases: &HashMap<u32, Place>) -> bool {
     #[derive(PartialEq, Eq)]
     enum Step {
@@ -2184,69 +2183,39 @@ fn places_conflict_in_rust(a: &Place, b: &Place, aliases: &HashMap<u32, Place>) 
             }
         }
     }
-    fn resolve_target(
-        p: &Place,
-        aliases: &HashMap<u32, Place>,
-        seen: &mut HashSet<u32>,
-        out: &mut Vec<Step>,
-    ) -> Local {
-        match p {
-            Place::Local(l) => {
-                if let Some(target) = aliases.get(&l.0)
-                    && seen.insert(l.0)
-                {
-                    resolve_target(target, aliases, seen, out)
-                } else {
-                    *l
-                }
-            }
-            Place::Field(base, j) => {
-                // If `base` is rooted at an alias, the alias already borrows its whole target
-                // place, so projecting `.j` off the alias does NOT narrow the parent borrow.
-                let base_root = base.root();
-                if aliases.contains_key(&base_root.0) {
-                    resolve_target(&Place::Local(base_root), aliases, seen, out)
-                } else {
-                    let root = resolve_target(base, aliases, seen, out);
-                    out.push(Step::Field(*j));
-                    root
-                }
-            }
-            Place::Index(base, _) => {
-                let base_root = base.root();
-                if aliases.contains_key(&base_root.0) {
-                    resolve_target(&Place::Local(base_root), aliases, seen, out)
-                } else {
-                    let root = resolve_target(base, aliases, seen, out);
-                    out.push(Step::Index);
-                    root
-                }
+    fn alias_chain(p: &Place, aliases: &HashMap<u32, Place>) -> Vec<(Local, Vec<Step>)> {
+        let mut chain = Vec::new();
+        let mut seen = HashSet::new();
+        let mut cur = p;
+        loop {
+            let mut steps = Vec::new();
+            let root = own_path(cur, &mut steps);
+            chain.push((root, steps));
+            if let Some(target) = aliases.get(&root.0)
+                && seen.insert(root.0)
+            {
+                cur = target;
+            } else {
+                break;
             }
         }
+        chain
     }
-    fn steps_conflict(pa: &[Step], pb: &[Step]) -> bool {
-        for (sa, sb) in pa.iter().zip(pb) {
-            match (sa, sb) {
-                (Step::Field(x), Step::Field(y)) if x != y => return false,
-                (Step::Field(_), Step::Field(_)) | (Step::Index, Step::Index) => continue,
-                _ => return true,
+    let ca = alias_chain(a, aliases);
+    let cb = alias_chain(b, aliases);
+    for (la, pa) in &ca {
+        if let Some((_, pb)) = cb.iter().find(|(lb, _)| lb == la) {
+            for (sa, sb) in pa.iter().zip(pb) {
+                match (sa, sb) {
+                    (Step::Field(x), Step::Field(y)) if x != y => return false,
+                    (Step::Field(_), Step::Field(_)) | (Step::Index, Step::Index) => continue,
+                    _ => return true,
+                }
             }
+            return true;
         }
-        true
     }
-    let (mut pa, mut pb) = (Vec::new(), Vec::new());
-    let ra = own_path(a, &mut pa);
-    let rb = own_path(b, &mut pb);
-    if ra == rb {
-        return steps_conflict(&pa, &pb);
-    }
-    let (mut ta, mut tb) = (Vec::new(), Vec::new());
-    let tra = resolve_target(a, aliases, &mut HashSet::new(), &mut ta);
-    let trb = resolve_target(b, aliases, &mut HashSet::new(), &mut tb);
-    if tra != trb {
-        return false;
-    }
-    steps_conflict(&ta, &tb)
+    false
 }
 
 fn place_indices_conflict(p: &Place, borrowed: &Place, aliases: &HashMap<u32, Place>) -> bool {
