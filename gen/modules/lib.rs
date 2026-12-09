@@ -28,12 +28,28 @@ macro_rules! bundle {
 const SOURCES: &[(&str, &str)] = bundle![
     "" / "Bags",
     "tlapm/" / "TLAPS",
+    "tlapm/" / "BagsTheorems",
+    "tlapm/" / "BagsTheorems_proofs",
     "tlapm/" / "NaturalsInduction",
+    "tlapm/" / "NaturalsInduction_proofs",
     "tlapm/" / "WellFoundedInduction",
+    "tlapm/" / "WellFoundedInduction_proofs",
     "tlapm/" / "FiniteSetTheorems",
+    "tlapm/" / "FiniteSetTheorems_proofs",
     "tlapm/" / "SequenceTheorems",
-    "CommunityModules/" / "SequencesExtTheorems",
+    "tlapm/" / "SequenceTheorems_proofs",
+    "CommunityModules/" / "FiniteSetsExtTheorems",
+    "CommunityModules/" / "FiniteSetsExtTheorems_proofs",
+    "CommunityModules/" / "FoldsTheorems",
+    "CommunityModules/" / "FoldsTheorems_proofs",
     "CommunityModules/" / "FunctionTheorems",
+    "CommunityModules/" / "FunctionTheorems_proofs",
+    "CommunityModules/" / "GraphTheorems",
+    "CommunityModules/" / "GraphTheorems_proofs",
+    "CommunityModules/" / "QuorumTheorems",
+    "CommunityModules/" / "QuorumTheorems_proofs",
+    "CommunityModules/" / "SequencesExtTheorems",
+    "CommunityModules/" / "SequencesExtTheorems_proofs",
     "tla2tools/" / "TLCExt",
     "tla2tools/" / "Randomization",
     "CommunityModules/" / "BagsExt",
@@ -143,5 +159,85 @@ mod tests {
                 .modules()
                 .any(|(name, _)| name == "SequencesExt")
         );
+    }
+
+    #[test]
+    fn bundled_theorem_and_proof_modules_are_present_and_check() {
+        let theorem_and_proofs = [
+            "BagsTheorems",
+            "BagsTheorems_proofs",
+            "FiniteSetTheorems_proofs",
+            "NaturalsInduction_proofs",
+            "SequenceTheorems_proofs",
+            "WellFoundedInduction_proofs",
+            "FiniteSetsExtTheorems",
+            "FiniteSetsExtTheorems_proofs",
+            "FoldsTheorems",
+            "FoldsTheorems_proofs",
+            "FunctionTheorems_proofs",
+            "GraphTheorems",
+            "GraphTheorems_proofs",
+            "QuorumTheorems",
+            "QuorumTheorems_proofs",
+            "SequencesExtTheorems_proofs",
+        ];
+        // No duplicate names across SOURCES
+        let unique: std::collections::BTreeSet<&str> = all().map(|(n, _)| n).collect();
+        assert_eq!(
+            unique.len(),
+            SOURCES.len(),
+            "duplicate module name in SOURCES"
+        );
+
+        let dir =
+            std::env::temp_dir().join(format!("warpspec-modules-theorems-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        let lib = add_to(Library::default(), Standard::Sany);
+
+        for name in theorem_and_proofs {
+            let src = source(name).unwrap_or_else(|| panic!("{name} is not bundled"));
+            assert!(
+                lib.modules().any(|(n, _)| n == name),
+                "{name} missing from Sany library"
+            );
+            assert!(
+                add_to(Library::default(), Standard::Generator)
+                    .modules()
+                    .any(|(n, _)| n == name),
+                "{name} missing from Generator library"
+            );
+            // `same_module_text` ignores comments and CRLF, but rejects token changes
+            let crlf_comment = format!("\\* local comment\r\n{}", src.replace('\n', "\r\n"));
+            assert!(
+                warpspec_syntax::same_module_text(src, &crlf_comment),
+                "{name} failed same_module_text on CRLF/comment diff"
+            );
+            assert!(
+                !warpspec_syntax::same_module_text(
+                    src,
+                    &format!("---- MODULE {name} ----\nExtra == TRUE\n====\n")
+                ),
+                "{name} accepted modified module text"
+            );
+
+            // Upstream tlapm's BagsTheorems(_proofs) reference `Range`/`Seq` without
+            // EXTENDS Functions/Sequences, so SANY itself rejects them standalone.
+            if matches!(name, "BagsTheorems" | "BagsTheorems_proofs") {
+                continue;
+            }
+            let spec = dir.join(format!("Uses_{name}.tla"));
+            std::fs::write(
+                &spec,
+                format!("---- MODULE Uses_{name} ----\nEXTENDS {name}\n====\n"),
+            )
+            .expect("write spec");
+            let checked = warpspec_syntax::check_file(&spec, &lib);
+            assert!(
+                checked.accepted(),
+                "EXTENDS {name} failed SANY check: {:?}",
+                checked.errors()
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

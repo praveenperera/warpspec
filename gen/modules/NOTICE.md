@@ -36,15 +36,17 @@ SOFTWARE.
 
 ```
 
-`CommunityModules/*.tla` are unmodified copies of the non-theorem modules of
-CommunityModules (https://github.com/tlaplus/CommunityModules), and of its
-theorem modules `SequencesExtTheorems` and `FunctionTheorems`, at commit
-`cbf7a66`, distributed under the MIT license in `CommunityModules/LICENSE`
-(Copyright (c) 2019 TLA+).
+`CommunityModules/*.tla` are unmodified copies of the modules of
+CommunityModules (https://github.com/tlaplus/CommunityModules), including its
+theorem modules (`FiniteSetsExtTheorems`, `FoldsTheorems`, `FunctionTheorems`,
+`GraphTheorems`, `QuorumTheorems`, `SequencesExtTheorems`) and their companion
+`*_proofs` modules, at commit `cbf7a66`, distributed under the MIT license in
+`CommunityModules/LICENSE` (Copyright (c) 2019 TLA+).
 
 `tlapm/*.tla` are unmodified copies of the TLAPS proof modules `TLAPS`,
-`NaturalsInduction`, `WellFoundedInduction`, `FiniteSetTheorems` and
-`SequenceTheorems` from the `library/` directory of tlapm
+`BagsTheorems`, `NaturalsInduction`, `WellFoundedInduction`,
+`FiniteSetTheorems`, `SequenceTheorems`, and their companion `*_proofs`
+modules from the `library/` directory of tlapm
 (https://github.com/tlaplus/tlapm) at commit `8759f9c`, distributed under the
 BSD 2-clause license in `tlapm/LICENSE` (Copyright (c) 2008 INRIA and Microsoft
 Corporation, Copyright (c) 2023 Linux Foundation).
