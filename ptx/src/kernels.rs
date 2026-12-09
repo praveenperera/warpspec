@@ -71,6 +71,8 @@ pub mod abi {
     /// whose orbit was visited may break an invariant the visited member holds, and TLC never
     /// checks it
     pub const FLAG_DEFER_INV: u64 = 2;
+    /// Visited pointer in `ws_expand_sym` is a compact set (`nb` buckets) rather than an FpTable
+    pub const FLAG_CSET: u64 = 4;
 }
 
 pub(crate) const FINGERPRINT_FN: &str = "ws_fingerprint";
@@ -104,7 +106,7 @@ pub(crate) fn module(m: &Module, target: Target, ordered_seed: bool) -> R<Ptx> {
         w,
         pruned: PrunedCodes::of(&m.meta),
     };
-    let funcs = vec![
+    let mut funcs = vec![
         k.state_fn(&mut data, FINGERPRINT_FN, "fingerprint", Class::B64)?,
         k.state_fn(&mut data, INVARIANTS_FN, "invariants_hold", Class::B32)?,
         k.cset_has_fn(),
@@ -125,6 +127,10 @@ pub(crate) fn module(m: &Module, target: Target, ordered_seed: bool) -> R<Ptx> {
         k.filter(),
         k.vinsert(),
     ];
+    if ordered_seed {
+        funcs.push(k.expand_sym(&mut data)?);
+        funcs.push(k.sym_commit());
+    }
     // a function is declared before the first call to it: callees come first already, and
     // the 128-bit helpers, which call no model code, before them all
     let mut all = wide::helper_funcs(&data.helpers);
@@ -327,6 +333,36 @@ fn insert(
     let same = b.setp(Cmp::Eq, It::U64, seen, fp);
     b.branch(same, true, present);
     b.place(next_slot);
+    update(b, Op2::Add, It::U64, i, 1);
+    let wrap = b.setp(Cmp::Eq, It::U64, i, cap);
+    b.push(Inst::Selp {
+        t: It::U64,
+        d: i,
+        a: Src::Imm(0),
+        b: Src::Reg(i),
+        p: wrap,
+    });
+    update(b, Op2::Add, It::U64, probes, 1);
+    b.goto(top);
+}
+
+/// Read-only probe of `table` (`cap` slots) for `fp`, branching to `present` if found or
+/// `absent` if an empty slot is reached or the probe window expires. Must only run while no
+/// thread writes to `table`.
+fn contains(b: &mut Body, table: Reg, cap: Reg, fp: Reg, present: u32, absent: u32) {
+    let i = slot_of(b, fp, cap);
+    let window = b.op2(Op2::Min, It::U64, cap, MAX_PROBE);
+    let probes = b.imm(Class::B64, 0);
+    let top = b.label();
+    b.place(top);
+    let out = b.setp(Cmp::Ge, It::U64, probes, window);
+    b.branch(out, true, absent);
+    let at = entry_addr(b, table, i, 1);
+    let cur = b.ld(Space::GlobalNc, Mt::U64, at, 0);
+    let same = b.setp(Cmp::Eq, It::U64, cur, fp);
+    b.branch(same, true, present);
+    let empty = b.setp(Cmp::Eq, It::U64, cur, 0);
+    b.branch(empty, true, absent);
     update(b, Op2::Add, It::U64, i, 1);
     let wrap = b.setp(Cmp::Eq, It::U64, i, cap);
     b.push(Inst::Selp {
@@ -659,6 +695,121 @@ impl Sink for BfsSink {
     }
 }
 
+/// Sink for deterministic SYMMETRY span expansion (`ws_expand_sym`): probes the read-only
+/// visited set (FpTable or CSet) and writes non-visited candidates with `(parent << 32) | ord`.
+struct SymSink {
+    visited: Reg,
+    cap_or_nb: Reg,
+    use_cset: Reg,
+    cand: Reg,
+    cand_fp: Reg,
+    cand_key: Reg,
+    cand_len: Reg,
+    cand_cap: Reg,
+    parent: Reg,
+    ord: Reg,
+    gen_all: Reg,
+    gen_in: Reg,
+    err: Reg,
+    inv: Reg,
+    pruned: PrunedCodes,
+}
+
+impl Sink for SymSink {
+    fn generated(&self, b: &mut Body) {
+        update(b, Op2::Add, It::U64, self.gen_all, 1);
+    }
+
+    fn overflow(&self, b: &mut Body) {
+        update(b, Op2::Or, It::U64, self.err, ERR_ENCODING);
+    }
+
+    fn emit(&self, b: &mut Body, state: Vec<Reg>) {
+        let w = state.len() as u64;
+        update(b, Op2::Add, It::U64, self.gen_in, 1);
+        let fp = b
+            .call(FINGERPRINT_FN, Some(Class::B64), state.clone())
+            .expect("a return register");
+        let done = b.label();
+        let emit_cand = b.label();
+        let no_probe = b.setp(Cmp::Eq, It::U64, self.cap_or_nb, 0);
+        b.branch(no_probe, true, emit_cand);
+        let probe_cset = b.label();
+        b.branch(self.use_cset, true, probe_cset);
+        contains(b, self.visited, self.cap_or_nb, fp, done, emit_cand);
+
+        b.place(probe_cset);
+        let hit = b
+            .call(
+                CSET_HAS_FN,
+                Some(Class::B32),
+                vec![self.visited, self.cap_or_nb, fp],
+            )
+            .expect("a return register");
+        let seen = b.setp(Cmp::Ne, It::U32, hit, 0);
+        b.branch(seen, true, done);
+
+        b.place(emit_cand);
+        let my_ord = b.copy(self.ord);
+        let inc = b.op2(Op2::Add, It::U32, self.ord, 1);
+        let sat = b.setp(Cmp::Lt, It::U32, self.ord, 0xffff_ffffu64);
+        b.push(Inst::Selp {
+            t: It::U32,
+            d: self.ord,
+            a: Src::Reg(inc),
+            b: Src::Reg(self.ord),
+            p: sat,
+        });
+        let k = b.reg(Class::B64);
+        b.push(Inst::Atom {
+            op: Atom::Add,
+            d: k,
+            a: self.cand_len,
+            off: 0,
+            b: Src::Imm(1),
+            c: None,
+        });
+        let over = b.label();
+        let fits = b.setp(Cmp::Lt, It::U64, k, self.cand_cap);
+        b.branch(fits, false, over);
+        let at = entry_addr(b, self.cand, k, w);
+        store_state(b, at, &state);
+        let fp_at = entry_addr(b, self.cand_fp, k, 1);
+        b.push(Inst::St {
+            sp: Space::Global,
+            mt: Mt::U64,
+            a: fp_at,
+            off: 0,
+            v: Src::Reg(fp),
+        });
+        let hi = b.op2(Op2::Shl, It::U64, self.parent, 32);
+        let lo = b.cvt(It::U64, It::U32, my_ord);
+        let key = b.op2(Op2::Or, It::U64, hi, lo);
+        let key_at = entry_addr(b, self.cand_key, k, 1);
+        b.push(Inst::St {
+            sp: Space::Global,
+            mt: Mt::U64,
+            a: key_at,
+            off: 0,
+            v: Src::Reg(key),
+        });
+        b.goto(done);
+        b.place(over);
+        update(b, Op2::Or, It::U64, self.err, ERR_FRONTIER_FULL);
+        b.place(done);
+    }
+
+    fn pruned(&self, b: &mut Body, code: Reg) {
+        let (truncated, inv) = self.pruned.classify(b, code);
+        let e = b.selp(It::U64, ERR_ENCODING, 0, truncated);
+        update(b, Op2::Or, It::U64, self.err, e);
+        let e = b.selp(It::U64, ERR_INVARIANT, 0, inv);
+        update(b, Op2::Or, It::U64, self.err, e);
+        let c = b.selp(It::U32, code, 0, inv);
+        fold_first_failure(b, self.inv, c);
+    }
+}
+
 /// `bits` low bits set, all 64 for 64 or more
 fn mask(b: &mut Body, bits: Reg) -> Reg {
     let one = b.imm(Class::B64, 1);
@@ -938,6 +1089,226 @@ impl Kernels<'_, '_> {
         b.place(done);
         Self::level_epilogue(&mut b, &sink, stats, skip);
         Ok(entry("ws_expand", &Self::LEVEL, b))
+    }
+
+    /// `ws_expand_sym`: expands `cur[base_in..base_in + n]` in parallel under SYMMETRY against
+    /// the read-only visited set, tagging non-visited candidates with `(local_parent << 32) | ord`
+    fn expand_sym(&self, data: &mut DataSet) -> R<Function> {
+        const P: [&str; 12] = [
+            "p_cur",
+            "p_base_in",
+            "p_n",
+            "p_cand",
+            "p_cand_fp",
+            "p_cand_key",
+            "p_cand_len",
+            "p_cand_cap",
+            "p_visited",
+            "p_cap_or_nb",
+            "p_stats",
+            "p_flags",
+        ];
+        const PTRS: [bool; 12] = [
+            true, false, false, true, true, true, true, false, false, false, true, false,
+        ];
+        let mut b = Body::default();
+        let p = params(&mut b, &P, &PTRS);
+        let [
+            cur,
+            base_in,
+            n,
+            cand,
+            cand_fp,
+            cand_key,
+            cand_len,
+            cand_cap,
+            visited_raw,
+            cap_or_nb,
+            stats,
+            flags,
+        ] = [
+            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10], p[11],
+        ];
+        let skip = b.label();
+        skip_idle_warp(&mut b, n, skip);
+        let visited = b.imm(Class::B64, 0);
+        let got_vis = b.label();
+        let no_vis = b.setp(Cmp::Eq, It::U64, cap_or_nb, 0);
+        b.branch(no_vis, true, got_vis);
+        let vg = b.reg(Class::B64);
+        b.push(Inst::CvtaGlobal {
+            d: vg,
+            a: visited_raw,
+        });
+        mov(&mut b, visited, vg);
+        b.place(got_vis);
+
+        let dl = b.op2(Op2::And, It::U64, flags, abi::FLAG_DEADLOCK);
+        let check = b.setp(Cmp::Ne, It::U64, dl, 0);
+        let cs = b.op2(Op2::And, It::U64, flags, abi::FLAG_CSET);
+        let use_cset = b.setp(Cmp::Ne, It::U64, cs, 0);
+        let sink = SymSink {
+            visited,
+            cap_or_nb,
+            use_cset,
+            cand,
+            cand_fp,
+            cand_key,
+            cand_len,
+            cand_cap,
+            parent: b.imm(Class::B64, 0),
+            ord: b.imm(Class::B32, 0),
+            gen_all: b.imm(Class::B64, 0),
+            gen_in: b.imm(Class::B64, 0),
+            err: b.imm(Class::B64, 0),
+            inv: b.imm(Class::B32, 0),
+            pruned: self.pruned,
+        };
+        let (i, top, done) = stride_loop(&mut b, n);
+        mov(&mut b, sink.parent, i);
+        mov(&mut b, sink.ord, 0u64);
+        let src_idx = b.op2(Op2::Add, It::U64, base_in, i);
+        let a = entry_addr(&mut b, cur, src_idx, self.w);
+        let s = load_state(&mut b, a, self.w);
+        let state = Val::Agg(s.iter().map(|&r| Val::S(r)).collect());
+        let f = self.cx.func("successors")?;
+        let count = translate(
+            self.cx,
+            data,
+            &mut b,
+            f,
+            vec![state],
+            Some(&sink as &dyn Sink),
+        )?;
+        let Val::S(count) = count else {
+            return Err("successors returns no count".into());
+        };
+        let none = b.setp(Cmp::Eq, It::U32, count, 0);
+        let dead = b.plogic(PLogic::And, none, check);
+        let flag = b.selp(It::U64, ERR_DEADLOCK, 0, dead);
+        update(&mut b, Op2::Or, It::U64, sink.err, flag);
+        next_index(&mut b, i, top);
+        b.place(done);
+        let zero = b.imm(Class::B64, 0);
+        flush(&mut b, stats, [sink.gen_all, sink.gen_in, zero, sink.err]);
+        flush_inv(&mut b, stats, sink.inv);
+        b.place(skip);
+        b.push(Inst::Ret);
+        Ok(entry("ws_expand_sym", &P, b))
+    }
+
+    /// `ws_sym_commit`: commits deduplicated, parent-ordered SYMMETRY winners `winners[0..n_win]`
+    /// into `table` (when `cap != 0`), checks invariants unless `FLAG_DEFER_INV`, and stores them
+    /// directly at `next[base_out + tid]`
+    fn sym_commit(&self) -> Function {
+        const P: [&str; 11] = [
+            "p_cand",
+            "p_cand_fp",
+            "p_winners",
+            "p_n_win",
+            "p_next",
+            "p_base_out",
+            "p_next_cap",
+            "p_table",
+            "p_cap",
+            "p_stats",
+            "p_flags",
+        ];
+        const PTRS: [bool; 11] = [
+            true, true, true, false, true, false, false, false, false, true, false,
+        ];
+        let mut b = Body::default();
+        let p = params(&mut b, &P, &PTRS);
+        let [
+            cand,
+            cand_fp,
+            winners,
+            n_win,
+            next,
+            base_out,
+            next_cap,
+            table_raw,
+            cap,
+            stats,
+            flags,
+        ] = [
+            p[0], p[1], p[2], p[3], p[4], p[5], p[6], p[7], p[8], p[9], p[10],
+        ];
+        let skip = b.label();
+        skip_idle_warp(&mut b, n_win, skip);
+        let table = b.imm(Class::B64, 0);
+        let got_tab = b.label();
+        let no_tab = b.setp(Cmp::Eq, It::U64, cap, 0);
+        b.branch(no_tab, true, got_tab);
+        let tg = b.reg(Class::B64);
+        b.push(Inst::CvtaGlobal {
+            d: tg,
+            a: table_raw,
+        });
+        mov(&mut b, table, tg);
+        b.place(got_tab);
+
+        let err_word = b.op2(Op2::Add, It::U64, stats, 24);
+        let d = b.op2(Op2::And, It::U64, flags, abi::FLAG_DEFER_INV);
+        let defer = b.setp(Cmp::Ne, It::U64, d, 0);
+        let added = b.imm(Class::B64, 0);
+        let err = b.imm(Class::B64, 0);
+        let inv = b.imm(Class::B32, 0);
+
+        let (i, top, done) = stride_loop(&mut b, n_win);
+        let w_off = b.op2(Op2::Mul, It::U64, i, 4);
+        let w_at = b.op2(Op2::Add, It::U64, winners, w_off);
+        let src32 = b.ld(Space::GlobalNc, Mt::U32, w_at, 0);
+        let src = b.cvt(It::U64, It::U32, src32);
+        let s_at = entry_addr(&mut b, cand, src, self.w);
+        let s = load_state(&mut b, s_at, self.w);
+
+        let after_ins = b.label();
+        let cont = b.label();
+        let skip_ins = b.setp(Cmp::Eq, It::U64, cap, 0);
+        b.branch(skip_ins, true, after_ins);
+        let fp_at = entry_addr(&mut b, cand_fp, src, 1);
+        let fp = b.ld(Space::GlobalNc, Mt::U64, fp_at, 0);
+        let (full, won) = (b.label(), b.label());
+        insert(&mut b, table, cap, fp, Some(err_word), cont, won, full);
+        b.place(full);
+        publish_full(&mut b, err_word);
+        update(&mut b, Op2::Or, It::U64, err, ERR_TABLE_FULL);
+        b.goto(cont);
+        b.place(won);
+        update(&mut b, Op2::Add, It::U64, added, 1);
+
+        b.place(after_ins);
+        let checked = b.label();
+        b.branch(defer, true, checked);
+        let c = b
+            .call(INVARIANTS_FN, Some(Class::B32), s.clone())
+            .expect("a return register");
+        let failed = b.setp(Cmp::Ne, It::U32, c, 0);
+        let e = b.selp(It::U64, ERR_INVARIANT, 0, failed);
+        update(&mut b, Op2::Or, It::U64, err, e);
+        fold_first_failure(&mut b, inv, c);
+        b.place(checked);
+
+        let dst = b.op2(Op2::Add, It::U64, base_out, i);
+        let over = b.label();
+        let fits = b.setp(Cmp::Lt, It::U64, dst, next_cap);
+        b.branch(fits, false, over);
+        let out_at = entry_addr(&mut b, next, dst, self.w);
+        store_state(&mut b, out_at, &s);
+        b.goto(cont);
+        b.place(over);
+        update(&mut b, Op2::Or, It::U64, err, ERR_FRONTIER_FULL);
+        b.place(cont);
+        next_index(&mut b, i, top);
+        b.place(done);
+        let z0 = b.imm(Class::B64, 0);
+        let z1 = b.imm(Class::B64, 0);
+        flush(&mut b, stats, [z0, z1, added, err]);
+        flush_inv(&mut b, stats, inv);
+        b.place(skip);
+        b.push(Inst::Ret);
+        entry("ws_sym_commit", &P, b)
     }
 
     /// `ws_step(next_len, stats, ctl, grow_at, front_at)`, on one thread between two levels:

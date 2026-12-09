@@ -15,6 +15,7 @@ pub mod error;
 pub mod live;
 pub mod sim;
 pub mod spill;
+pub mod symmetry;
 pub mod trace;
 
 #[cfg(test)]

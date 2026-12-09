@@ -1636,3 +1636,123 @@ fn normalized_fn_matches_tlc_on_interp_and_ptx() {
         "Inv evaluation error code: {step_st:?}"
     );
 }
+
+/// Direct PTX `ws_expand_sym` + `ws_sym_commit` on a SYMMETRY model (`voting.rs`): verifies
+/// read-only `ws_contains` filtering, `(parent << 32) | ord` key generation, deterministic
+/// winner selection, ordered frontier writes, and idempotent commit retry.
+#[test]
+fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/gen/voting.rs");
+    let src = std::fs::read_to_string(&path).expect("read voting.rs");
+    let m = warpspec_lir::lower(&src).expect("voting lowers");
+    assert!(m.meta.symmetry, "voting.rs is a SYMMETRY model");
+    let target = Target::parse("sm_89").expect("target");
+    let p = crate::kernels::module(&warpspec_lir::opt::optimize(&m), target, true)
+        .expect("emit symmetry PTX module");
+    let w = m.meta.words;
+    let init = &m.meta.init;
+    assert!(!init.is_empty());
+
+    let mut mc = Machine::new(&p);
+    let slots = 64u64;
+    let cap = 128u64;
+    let n_init = (init.len() as u64) / w;
+    let cur = mc.mem.buffer(cap * w);
+    let next = mc.mem.buffer(cap * w);
+    let next_len = mc.mem.buffer(1);
+    let table = mc.mem.buffer(slots);
+    let stats = mc.mem.buffer(5);
+    mc.mem.write_words(cur, init);
+
+    // Seed level 0 via ordered ws_seed
+    sim(mc.launch(
+        "ws_seed",
+        &[cur, n_init, next, next_len, cap, table, slots, stats, 0, 0],
+        1,
+    ))
+    .expect("ws_seed runs");
+    let n1 = mc.mem.words(next_len, 1)[0];
+    assert!(n1 >= 1);
+    let seeded = mc.mem.words(stats, 5)[2];
+    assert_eq!(seeded, n1);
+
+    // Expand level 1 via ws_expand_sym against read-only `table`
+    let cand = mc.mem.buffer(cap * w);
+    let cand_fp = mc.mem.buffer(cap);
+    let cand_key = mc.mem.buffer(cap);
+    let cand_len = mc.mem.buffer(1);
+    let exp_stats = mc.mem.buffer(5);
+    sim(mc.launch(
+        "ws_expand_sym",
+        &[
+            next, 0, n1, cand, cand_fp, cand_key, cand_len, cap, table, slots, exp_stats, 0,
+        ],
+        n1,
+    ))
+    .expect("ws_expand_sym runs");
+    let n_cand = mc.mem.words(cand_len, 1)[0];
+    let est = mc.mem.words(exp_stats, 5);
+    assert_eq!(est[3], 0, "no expand error: {est:?}");
+    assert!(
+        n_cand > 0,
+        "voting level 1 must emit non-visited candidates"
+    );
+
+    let fps = mc.mem.words(cand_fp, n_cand);
+    let keys = mc.mem.words(cand_key, n_cand);
+    // Select winners by (fp, key) keeping minimum key per fp, ordered by key
+    let mut entries: Vec<(u64, u64, u32)> = fps
+        .iter()
+        .zip(keys.iter())
+        .enumerate()
+        .map(|(i, (&fp, &key))| (fp, key, i as u32))
+        .collect();
+    entries.sort_unstable();
+    entries.dedup_by_key(|e| e.0);
+    entries.sort_unstable_by_key(|e| e.1);
+    let winners: Vec<u32> = entries.into_iter().map(|e| e.2).collect();
+    let n_win = winners.len() as u64;
+    assert!(n_win > 0);
+
+    // Pack winners (u32[]) into u64 words and commit via ws_sym_commit
+    let packed: Vec<u64> = winners
+        .chunks(2)
+        .map(|c| u64::from(c[0]) | (c.get(1).map_or(0, |&x| u64::from(x)) << 32))
+        .collect();
+    let win_buf = mc.mem.buffer(packed.len() as u64);
+    mc.mem.write_words(win_buf, &packed);
+    let out_front = mc.mem.buffer(cap * w);
+    let cm_stats = mc.mem.buffer(5);
+    sim(mc.launch(
+        "ws_sym_commit",
+        &[
+            cand, cand_fp, win_buf, n_win, out_front, 0, cap, table, slots, cm_stats, 0,
+        ],
+        n_win,
+    ))
+    .expect("ws_sym_commit runs");
+    let cst = mc.mem.words(cm_stats, 5);
+    assert_eq!(cst[2], n_win, "all distinct winners inserted: {cst:?}");
+    assert_eq!(cst[3], 0, "no commit error: {cst:?}");
+
+    // Verify exact order of states written to out_front matches winners
+    for (tid, &src) in winners.iter().enumerate() {
+        let want = mc.mem.words(cand + u64::from(src) * w * 8, w);
+        let got = mc.mem.words(out_front + (tid as u64) * w * 8, w);
+        assert_eq!(got, want, "winner {tid} state mismatch");
+    }
+
+    // Re-running ws_sym_commit on the same winners is idempotent (adds 0 new keys)
+    let cm_stats2 = mc.mem.buffer(5);
+    sim(mc.launch(
+        "ws_sym_commit",
+        &[
+            cand, cand_fp, win_buf, n_win, out_front, 0, cap, table, slots, cm_stats2, 0,
+        ],
+        n_win,
+    ))
+    .expect("idempotent ws_sym_commit runs");
+    let cst2 = mc.mem.words(cm_stats2, 5);
+    assert_eq!(cst2[2], 0, "retry adds 0 duplicate keys: {cst2:?}");
+    assert_eq!(cst2[3], 0, "no retry error: {cst2:?}");
+}

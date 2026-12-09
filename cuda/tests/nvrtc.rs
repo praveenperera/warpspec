@@ -171,6 +171,29 @@ fn compiles_the_bfs_program_around_a_model() {
                 .any(|w| w[..k.len()] == *k.as_bytes() && w[k.len()] == 0)
         );
     }
+
+    // With SYMMETRY enabled, NVRTC also compiles and inlines ws_expand_sym and ws_sym_commit.
+    let mut sym_model = toy();
+    sym_model.meta.symmetry = true;
+    let sym_src = sym_model.source();
+    let sym_ptx = nvrtc
+        .compile(&sym_src, "toy_sym.cu", &options(&virt))
+        .unwrap_or_else(|e| panic!("NVRTC symmetry compile failed: {e}"))
+        .ptx
+        .expect("PTX");
+    for k in ["ws_expand_sym", "ws_sym_commit"] {
+        assert!(
+            sym_ptx.contains(&format!(".entry {k}(")),
+            "no kernel {k} in symmetry PTX"
+        );
+    }
+    assert_no_calls(&sym_ptx);
+    let sym_cubin = nvrtc
+        .compile(&sym_src, "toy_sym.cu", &options(&real))
+        .unwrap()
+        .cubin
+        .expect("CUBIN");
+    Image::cubin(&sym_cubin).unwrap();
 }
 
 /// The generator's CUDA C++ for specs/regress/ViewRecord.tla, a model with a VIEW, whose

@@ -2157,6 +2157,27 @@ impl FpTable {
         idx.into_iter().map(|i| &states[i]).collect()
     }
 
+    /// Read-only lookup: `true` if `fp` is already present within `probes` slots.
+    /// Must only be called while no thread is inserting into `self`.
+    pub(crate) fn contains_within<P: Spec>(&self, fp: u64, probes: u64) -> bool {
+        let cap = self.0.len() as u64;
+        let mut i = P::slot_of(fp, cap);
+        for _ in 0..probes {
+            let cur = self.0[i as usize].load(Ordering::Relaxed);
+            if cur == fp {
+                return true;
+            }
+            if cur == 0 {
+                return false;
+            }
+            i += 1;
+            if i == cap {
+                i = 0;
+            }
+        }
+        false
+    }
+
     /// `insert_at`, reporting the table full after `probes` probes
     pub(crate) fn insert_within<P: Spec>(&self, fp: u64, probes: u64) -> (u32, usize) {
         let cap = self.0.len() as u64;
@@ -2306,6 +2327,128 @@ pub(crate) fn par_over_at<T: Sync, S: Send, V: AsRef<[T]> + Sync>(segs: &[V], th
         let handles: Vec<_> = (0..workers).map(|_| sc.spawn(work)).collect();
         handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
     })
+}
+
+/// Runs `f` on contiguous chunks of at most `chunk_len` items of `segs` across up to `threads`
+/// workers, returning each chunk's result in `segs`'s exact order. Each worker reuses its own
+/// `W` scratch across chunks.
+pub(crate) fn par_chunks_ordered<T: Sync, S: Send, W: Default, V: AsRef<[T]> + Sync>(
+    segs: &[V],
+    chunk_len: usize,
+    threads: usize,
+    f: impl Fn(&mut W, usize, &[T]) -> S + Sync,
+) -> Vec<S> {
+    let mut chunks: Vec<(usize, &[T])> = Vec::new();
+    let mut base = 0usize;
+    for v in segs {
+        let s = v.as_ref();
+        let mut off = 0;
+        while off < s.len() {
+            let end = (off + chunk_len).min(s.len());
+            chunks.push((base + off, &s[off..end]));
+            off = end;
+        }
+        base += s.len();
+    }
+    if chunks.is_empty() {
+        return Vec::new();
+    }
+    let workers = threads.min(chunks.len()).max(1);
+    if workers == 1 {
+        let mut scratch = W::default();
+        return chunks
+            .into_iter()
+            .map(|(at, slice)| f(&mut scratch, at, slice))
+            .collect();
+    }
+    let idx = AtomicUsize::new(0);
+    let mut outs: Vec<(usize, S)> = std::thread::scope(|sc| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                sc.spawn(|| {
+                    let mut scratch = W::default();
+                    let mut mine = Vec::new();
+                    loop {
+                        let k = idx.fetch_add(1, Ordering::Relaxed);
+                        let Some(&(at, slice)) = chunks.get(k) else { break };
+                        mine.push((k, f(&mut scratch, at, slice)));
+                    }
+                    mine
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .flat_map(|h| h.join().expect("ordered worker panicked"))
+            .collect()
+    });
+    outs.sort_by_key(|(k, _)| *k);
+    outs.into_iter().map(|(_, s)| s).collect()
+}
+
+/// One chunk expanded in parallel under SYMMETRY: counts, non-visited candidates deduplicated
+/// within the chunk in exact `(parent, succ)` order, and expansion-phase faults
+pub(crate) struct SymChunk<St> {
+    pub(crate) cands: Vec<(St, u64)>,
+    pub(crate) gen_all: u64,
+    pub(crate) gen_in: u64,
+    pub(crate) err: u64,
+    pub(crate) inv: u32,
+}
+
+impl<St> Default for SymChunk<St> {
+    fn default() -> Self {
+        Self { cands: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0 }
+    }
+}
+
+/// Sink for parallel SYMMETRY chunk expansion: filters out states already in the read-only
+/// visited set `visited` and deduplicates within the chunk in exact `(parent, succ)` order
+pub(crate) struct SymChunkSink<'a, P: Spec, V> {
+    visited: V,
+    seen: &'a mut trace::FpSet,
+    pub(crate) chunk: SymChunk<P::St>,
+}
+
+impl<'a, P: Spec, V: Fn(u64) -> bool> SymChunkSink<'a, P, V> {
+    pub(crate) fn new(visited: V, seen: &'a mut trace::FpSet) -> Self {
+        seen.clear();
+        Self { visited, seen, chunk: SymChunk::default() }
+    }
+
+    pub(crate) fn deadlock(&mut self) {
+        self.chunk.err |= ERR_DEADLOCK;
+    }
+}
+
+impl<P: Spec, V: Fn(u64) -> bool> GenSink<P::St> for SymChunkSink<'_, P, V> {
+    fn generated(&mut self) {
+        self.chunk.gen_all += 1;
+    }
+
+    fn emit(&mut self, s: &P::St) {
+        self.chunk.gen_in += 1;
+        let fp = P::fingerprint(s);
+        if (self.visited)(fp) {
+            return;
+        }
+        if self.seen.insert(fp) {
+            self.chunk.cands.push((*s, fp));
+        }
+    }
+
+    fn overflow(&mut self) {
+        self.chunk.err |= ERR_ENCODING;
+    }
+
+    fn pruned(&mut self, code: u32) {
+        let mut f = Faults::default();
+        PrunedFail::parse::<P>(code).fold_safety(&mut f.err, &mut f.inv);
+        if f.err != 0 {
+            self.chunk.err |= f.err;
+            self.chunk.inv = first_failure(self.chunk.inv, f.inv);
+        }
+    }
 }
 
 /// Append-only storage in chunks of bounded capacity: a level's buffers stay within one chunk
@@ -2508,29 +2651,53 @@ fn filter_insert<P: Spec>(
 ) -> Result<Vec<Vec<P::St>>> {
     let (before, depth) = (tot.distinct, tot.depth);
     let check_new = checks == crate::spill::SeedChecks::Check;
-    let fresh = par_over(
-        cands,
-        threads,
-        || Fresh::<P::St> {
-            states: Chunks::new(),
-            fps: Chunks::new(),
-            err: 0,
-            inv: 0,
-        },
-        |f, &(s, fp, slot)| {
-            level.0[slot].store(0, Ordering::Relaxed);
-            if !v.has(fp) {
-                let c = if check_new { P::invariants_hold(&s) } else { 0 };
-                if c != 0 {
-                    f.err |= ERR_INVARIANT;
-                    f.inv = first_failure(f.inv, c);
+    let fresh = if P::meta().symmetry && threads > 1 {
+        par_chunks_ordered(cands, 1024, threads, |(): &mut (), _, slice| {
+            let mut f = Fresh::<P::St> {
+                states: Chunks::new(),
+                fps: Chunks::new(),
+                err: 0,
+                inv: 0,
+            };
+            for &(s, fp, slot) in slice {
+                level.0[slot].store(0, Ordering::Relaxed);
+                if !v.has(fp) {
+                    let c = if check_new { P::invariants_hold(&s) } else { 0 };
+                    if c != 0 {
+                        f.err |= ERR_INVARIANT;
+                        f.inv = first_failure(f.inv, c);
+                    }
+                    f.states.push(s);
+                    f.fps.push(fp);
                 }
-
-                f.states.push(s);
-                f.fps.push(fp);
             }
-        },
-    );
+            f
+        })
+    } else {
+        par_over(
+            cands,
+            threads,
+            || Fresh::<P::St> {
+                states: Chunks::new(),
+                fps: Chunks::new(),
+                err: 0,
+                inv: 0,
+            },
+            |f, &(s, fp, slot)| {
+                level.0[slot].store(0, Ordering::Relaxed);
+                if !v.has(fp) {
+                    let c = if check_new { P::invariants_hold(&s) } else { 0 };
+                    if c != 0 {
+                        f.err |= ERR_INVARIANT;
+                        f.inv = first_failure(f.inv, c);
+                    }
+
+                    f.states.push(s);
+                    f.fps.push(fp);
+                }
+            },
+        )
+    };
     let mut multi_inv = false;
     let inv = fresh.iter().fold(expanded.inv, |a, f| {
         if a != 0 && f.inv != 0 && a != f.inv {
@@ -2625,20 +2792,59 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
         tot.widest = tot.widest.max(width as u64);
         let gen_all0 = tot.gen_all;
         crate::progress::level(tot.depth, gen_all0, tot.distinct, width as u64);
-        let sinks = par_over(&cur, threads, || LevelSink::<P>::new(&level), |sink, s| {
-            if P::successors(s, inline, sink) == 0 && deadlock {
-                sink.deadlock();
-            }
-        });
-        let mut cands = Vec::with_capacity(sinks.len());
         // a pruned state's failed invariant is reported with the filter's, as one level's
         let mut found = Expansion::default();
-        for s in sinks {
-            found.add(&s);
-            tot.gen_all += s.gen_all;
-            tot.gen_in += s.gen_in;
-            cands.extend(s.cand.0);
-        }
+        let cands = if P::meta().symmetry && threads > 1 {
+            // Under SYMMETRY, expand chunks in parallel against the read-only compact set,
+            // then commit into the level table in exact frontier order so earlier parents
+            // always win shared orbits and the next frontier preserves 1-worker BFS order.
+            let expanded = par_chunks_ordered(&cur, 256, threads, |seen: &mut trace::FpSet, _, slice| {
+                let mut sink = SymChunkSink::<P, _>::new(|fp| v.has(fp), seen);
+                for s in slice {
+                    if P::successors(s, inline, &mut sink) == 0 && deadlock {
+                        sink.deadlock();
+                    }
+                }
+                sink.chunk
+            });
+            let mut ordered = Chunks::<(P::St, u64, usize)>::new();
+            for chunk in expanded {
+                tot.gen_all += chunk.gen_all;
+                tot.gen_in += chunk.gen_in;
+                if chunk.err != 0 && Late::of::<P>(found.err, found.late) == Late::Open {
+                    found.err |= chunk.err;
+                    found.inv = first_failure(found.inv, chunk.inv);
+                }
+                if found.err & ERR_TABLE_FULL != 0 {
+                    continue;
+                }
+                for (s, fp) in chunk.cands {
+                    match level.insert_within::<P>(fp, MAX_PROBE.into()) {
+                        (0, _) => {}
+                        (1, slot) => ordered.push((s, fp, slot)),
+                        _ => {
+                            found.err |= ERR_TABLE_FULL;
+                            break;
+                        }
+                    }
+                }
+            }
+            ordered.0
+        } else {
+            let sinks = par_over(&cur, threads, || LevelSink::<P>::new(&level), |sink, s| {
+                if P::successors(s, inline, sink) == 0 && deadlock {
+                    sink.deadlock();
+                }
+            });
+            let mut cands = Vec::with_capacity(sinks.len());
+            for s in sinks {
+                found.add(&s);
+                tot.gen_all += s.gen_all;
+                tot.gen_in += s.gen_in;
+                cands.extend(s.cand.0);
+            }
+            cands
+        };
 
         // a deadlock ends the level before the filter: replay in TLC's one-worker order to pick
         // whichever failure TLC meets first along with its totals (`cur` is already in that order
@@ -3153,6 +3359,29 @@ impl<'a, P: Spec> CpuSink<'a, P> {
             return;
         }
         let fp = P::fingerprint(s);
+        self.admit_fp_inner(s, fp, how);
+    }
+
+    /// [`CpuSink::admit_as`] when `s`'s fingerprint `fp` has already been computed (e.g. in
+    /// parallel SYMMETRY chunk expansion before ordered commit)
+    #[inline(always)]
+    fn admit_fp(&mut self, s: &P::St, fp: u64, how: Admit) {
+        if self.table.failed() || self.done() {
+            return;
+        }
+        if self.err & ERR_TABLE_FULL != 0 {
+            self.unfit(s, how);
+            return;
+        }
+        if self.room == NoRoom::Wait && (self.defer || !self.pending.is_empty()) {
+            self.pending.push(*s);
+            return;
+        }
+        self.admit_fp_inner(s, fp, how);
+    }
+
+    #[inline(always)]
+    fn admit_fp_inner(&mut self, s: &P::St, fp: u64, how: Admit) {
         loop {
             match self.table.table().insert_within::<P>(fp, self.probes).0 {
                 0 => return,
@@ -3386,8 +3615,16 @@ pub(crate) struct Level<'a, V> {
 
 /// The chunks of at most `CHUNK` states `cur`'s segments are handed out in, as `Level` takes them
 pub(crate) fn chunks_of<St>(cur: &[Vec<St>]) -> Vec<(usize, usize)> {
-    cur.iter().enumerate().flat_map(|(g, v)| (0..v.len()).step_by(CHUNK).map(move |a| (g, a))).collect()
+    chunks_of_len(cur, CHUNK)
 }
+
+/// The chunks of at most `len` states `cur`'s segments are handed out in
+pub(crate) fn chunks_of_len<St>(cur: &[Vec<St>], len: usize) -> Vec<(usize, usize)> {
+    cur.iter().enumerate().flat_map(|(g, v)| (0..v.len()).step_by(len).map(move |a| (g, a))).collect()
+}
+
+/// States per chunk for parallel SYMMETRY expansion
+const SYM_CHUNK: usize = 256;
 
 /// A worker's sink as `expand_from` runs it
 pub(crate) trait Worker {
@@ -4173,7 +4410,14 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         let regs = P::meta().runtime.filter(|r| r.one_worker).map(|_| crate::rt::snapshot());
 
         let single = seed || threads == 1;
-        let chunks = if single { Vec::new() } else { chunks_of(&cur) };
+        let sym_par = !single && P::meta().symmetry;
+        let chunks = if single {
+            Vec::new()
+        } else if sym_par {
+            chunks_of_len(&cur, SYM_CHUNK)
+        } else {
+            chunks_of(&cur)
+        };
         let mut part = Part::<P::St>::default();
         let mut from = 0;
         let mut cursor = (0usize, 0usize);
@@ -4350,6 +4594,130 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     }
                 }
                 cursor = (g, j);
+                let grow_err = sink.table.take_err();
+                part.take(sink);
+                grow_err?;
+            } else if sym_par {
+                // Under SYMMETRY, expand a bounded batch of chunks in parallel against the
+                // read-only table, then commit them in exact frontier order so earlier parents
+                // always win shared orbits and the next frontier preserves 1-worker BFS order.
+                let probes = room.probes(&table);
+                let max_chunks = (threads * 4).max(16);
+                let batch_end = (from + max_chunks).min(chunks.len());
+                let cand_bytes = std::mem::size_of::<(P::St, u64)>().max(1) as u64;
+                let cand_budget = trip.min((64 << 20) / cand_bytes).max(1);
+                let idx = AtomicUsize::new(from);
+                let held = AtomicU64::new(0);
+                let workers = threads.min(batch_end - from).max(1);
+                let mut batch: Vec<(usize, SymChunk<P::St>)> = std::thread::scope(|sc| {
+                    let table = &table;
+                    let cur = &cur;
+                    let chunks = &chunks;
+                    let failed = &failed;
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            sc.spawn(|| {
+                                let mut seen = trace::FpSet::default();
+                                let mut steps = Vec::new();
+                                let mut mine = Vec::new();
+                                while held.load(Ordering::Relaxed) < cand_budget {
+                                    let k = idx.fetch_add(1, Ordering::Relaxed);
+                                    if k >= batch_end {
+                                        break;
+                                    }
+                                    let (g, a) = chunks[k];
+                                    let seg = &cur[g];
+                                    let slice = &seg[a..(a + SYM_CHUNK).min(seg.len())];
+                                    let mut sink = SymChunkSink::<P, _>::new(
+                                        |fp| table.contains_within::<P>(fp, probes),
+                                        &mut seen,
+                                    );
+                                    for s in slice {
+                                        let n = match props {
+                                            Props::Off => P::successors(s, inline, &mut sink),
+                                            Props::Checked => {
+                                                steps.resize(step_words, 0);
+                                                P::successors(
+                                                    s,
+                                                    inline,
+                                                    &mut StepCheck::<P, _> {
+                                                        cur: s,
+                                                        inner: &mut sink,
+                                                        failed,
+                                                        bits: &mut steps,
+                                                    },
+                                                )
+                                            }
+                                        };
+                                        if n == 0 && deadlock {
+                                            sink.deadlock();
+                                        }
+                                    }
+                                    held.fetch_add(sink.chunk.cands.len() as u64, Ordering::Relaxed);
+                                    mine.push((k, sink.chunk));
+                                }
+                                mine
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().expect("symmetry worker panicked"))
+                        .collect()
+                });
+                batch.sort_by_key(|(k, _)| *k);
+
+                let base_states = width + part.added + part.pending.len() as u64;
+                let t_ref = TableRef::unique::<P>(
+                    &mut table,
+                    auto.filter(|_| !stops),
+                    tot.distinct + part.added,
+                    base_states,
+                    tot.depth,
+                    &mut grows,
+                    &mut grow_s,
+                );
+                let mut sink = CpuSink::<P>::with_table(t_ref, room, !part.pending.is_empty());
+                for (k, chunk) in batch {
+                    if sink.table.failed() || sink.done() {
+                        if !sink.table.failed() {
+                            from = chunks.len();
+                        }
+                        break;
+                    }
+                    sink.gen_all += chunk.gen_all;
+                    sink.gen_in += chunk.gen_in;
+                    if chunk.err != 0 {
+                        sink.record(Faults { err: chunk.err, inv: chunk.inv }, Site::Counted);
+                    }
+                    for (t, fp) in chunk.cands {
+                        sink.admit_fp(&t, fp, Admit::Check);
+                        if sink.table.failed() || sink.done() {
+                            break;
+                        }
+                    }
+                    from = k + 1;
+                    if sink.table.failed() {
+                        break;
+                    }
+                    if sink.done() {
+                        from = chunks.len();
+                        break;
+                    }
+                    if !stops
+                        && sink.err == 0
+                        && (sink.waiting()
+                            || sink.table.must_spill::<P>(
+                                sink.added,
+                                sink.pending.len(),
+                                sink.waiting(),
+                                &mut sink.probes,
+                                sink.room,
+                            ))
+                    {
+                        break;
+                    }
+                }
                 let grow_err = sink.table.take_err();
                 part.take(sink);
                 grow_err?;

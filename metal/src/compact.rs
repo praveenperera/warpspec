@@ -93,6 +93,24 @@ struct CGeo {
     pad: u32,
 }
 
+/// msl/compact.metal's `CSymExpandArgs`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct CSymExpandArgs {
+    n: u64,
+    cand_cap: u64,
+    deadlock: u32,
+    pad: u32,
+}
+
+/// Extra staging buffers for deterministic SYMMETRY expansion in Metal compact/spill
+struct MetalCompactSym {
+    cand_key: Buffer,
+    init_code: Buffer,
+    seed_seen: std::collections::HashSet<u64>,
+    in_seed: bool,
+}
+
 /// Metal buffers and kernels implementing `warpspec_gpu::spill::SpillDevice`.
 struct Metal<'g> {
     gpu: &'g Gpu,
@@ -100,6 +118,8 @@ struct Metal<'g> {
     seed: Kernel,
     seed_ordered: Kernel,
     expand: Kernel,
+    expand_sym: Kernel,
+    init_eval: Kernel,
     zero: Kernel,
     grid_k: Kernel,
     filter: Kernel,
@@ -129,6 +149,7 @@ struct Metal<'g> {
     deadlock: bool,
     threads: usize,
     gpu_s: f64,
+    sym: Option<MetalCompactSym>,
 }
 
 /// Most states the candidate buffer holds: the kernels count candidates in uints, and a
@@ -156,10 +177,12 @@ impl<'g> Metal<'g> {
         threads: usize,
     ) -> Result<Self> {
         let kernel = |name: &str| gpu.kernel(lib, name);
-        let (seed, seed_ordered, expand, zero) = (
+        let (seed, seed_ordered, expand, expand_sym, init_eval, zero) = (
             kernel("ws_seed")?,
             kernel("ws_seed_ordered")?,
             kernel("ws_expand")?,
+            kernel("ws_cexpand_sym")?,
+            kernel("ws_init_eval")?,
             kernel("ws_czero")?,
         );
         let (grid_k, filter, insert, check) = (
@@ -168,12 +191,23 @@ impl<'g> Metal<'g> {
             kernel("ws_cinsert")?,
             kernel("ws_ccheck")?,
         );
-        let group = [&seed, &expand, &filter, &insert, &check]
+        let group = [&seed, &expand, &expand_sym, &filter, &insert, &check]
             .iter()
             .fold(opts.group, |g, k| g.min(k.max_threads()));
         let words = model.meta.words;
         let g = cset::Geo::new(opts.buckets);
         let cands_fp = usize::try_from(opts.cands)? * 8;
+        let sym = if model.meta.symmetry {
+            Some(MetalCompactSym {
+                cand_key: gpu.buffer(cands_fp, "symmetry candidate keys")?,
+                init_code: gpu
+                    .buffer(usize::try_from(opts.cands)? * 4, "seed invariant scratch")?,
+                seed_seen: std::collections::HashSet::new(),
+                in_seed: false,
+            })
+        } else {
+            None
+        };
         let mut eng = Metal {
             g,
             cgeo: CGeo {
@@ -201,6 +235,8 @@ impl<'g> Metal<'g> {
             seed,
             seed_ordered,
             expand,
+            expand_sym,
+            init_eval,
             zero,
             grid_k,
             filter,
@@ -215,6 +251,7 @@ impl<'g> Metal<'g> {
             deadlock: model.meta.check_deadlock,
             threads,
             gpu_s: 0.0,
+            sym,
         };
         eng.zero(|m| &m.set)?;
         eng.zero(|m| &m.level)?;
@@ -286,6 +323,145 @@ impl SpillDevice for Metal<'_> {
             self.cand_len.slice_mut::<u32>(1)[0] = 0;
             self.miss_len.slice_mut::<u32>(1)[0] = 0;
             self.ctl.slice_mut::<u32>(CTL_WORDS)[CTL_N] = n as u32;
+        }
+        if self.ordered && !seed {
+            let sym = self
+                .sym
+                .as_mut()
+                .ok_or_else(|| eyre!("compact SYMMETRY buffers were not allocated"))?;
+            if sym.in_seed {
+                sym.in_seed = false;
+                sym.seed_seen.clear();
+                sym.seed_seen.shrink_to_fit();
+            }
+            let sym_args = CSymExpandArgs {
+                n,
+                cand_cap: self.cands,
+                deadlock: u32::from(self.deadlock),
+                pad: 0,
+            };
+            let mut b = self.gpu.batch()?;
+            b.dispatch(
+                &self.expand_sym,
+                &[
+                    Arg::Buf(&self.cur),
+                    Arg::Buf(&self.cand),
+                    Arg::Buf(&self.miss_fp),
+                    Arg::Buf(&sym.cand_key),
+                    Arg::Buf(&self.cand_len),
+                    Arg::Buf(&self.set),
+                    Arg::Bytes(bytes_of(&self.cgeo)),
+                    Arg::Buf(&self.stats),
+                    Arg::Bytes(bytes_of(&sym_args)),
+                ],
+                n,
+                self.group,
+            );
+            self.gpu_s += b.finish()?.gpu_s;
+
+            let st = read_stats(&self.stats);
+            // SAFETY: the command buffer finished
+            let n_cand = u64::from(unsafe { self.cand_len.slice::<u32>(1)[0] });
+            let overflowed =
+                n_cand > self.cands || st.err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0;
+            if !overflowed && n_cand > 0 {
+                let k = usize::try_from(n_cand)?;
+                // SAFETY: the command buffer finished and wrote `k` entries in unified memory
+                unsafe {
+                    let fps = self.miss_fp.slice::<u64>(k);
+                    let keys = sym.cand_key.slice::<u64>(k);
+                    let cand_words = self.cand.slice::<u64>(k * w);
+                    let winners = warpspec_gpu::symmetry::select_winners(fps, keys);
+                    out.words.reserve(winners.len() * w);
+                    out.fps.reserve(winners.len());
+                    for idx in winners {
+                        let i = idx as usize;
+                        out.words.extend_from_slice(&cand_words[i * w..(i + 1) * w]);
+                        out.fps.push(fps[i]);
+                    }
+                }
+            }
+            return Ok(SpanExpand {
+                n_cand,
+                gen_all: st.gen_all,
+                gen_in: st.gen_in,
+                added: 0,
+                err: st.err,
+                inv: st.inv,
+                misses_collected: !overflowed,
+            });
+        }
+        if self.ordered && seed {
+            let sym = self
+                .sym
+                .as_mut()
+                .ok_or_else(|| eyre!("compact SYMMETRY buffers were not allocated"))?;
+            sym.in_seed = true;
+            let args = Args {
+                n,
+                next_cap: self.cands,
+                k: self.k,
+                deadlock: u32::from(self.deadlock),
+            };
+            let mut b = self.gpu.batch()?;
+            b.dispatch(
+                &self.seed_ordered,
+                &[
+                    Arg::Buf(&self.cur),
+                    Arg::Buf(&self.cand),
+                    Arg::Buf(&self.cand_len),
+                    Arg::Buf(&self.level),
+                    Arg::Buf(&self.stats),
+                    Arg::Bytes(args.bytes()),
+                ],
+                1,
+                1,
+            );
+            self.gpu_s += b.finish()?.gpu_s;
+
+            let st = read_stats(&self.stats);
+            // SAFETY: the command buffer finished
+            let n_cand = u64::from(unsafe { self.cand_len.slice::<u32>(1)[0] });
+            let overflowed =
+                n_cand > self.cands || st.err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0;
+            if !overflowed && n_cand > 0 {
+                // Compute fingerprints in exact Init order via `ws_init_eval` instead of
+                // scrambling via parallel `ws_cfilter`.
+                let mut fb = self.gpu.batch()?;
+                fb.dispatch(
+                    &self.init_eval,
+                    &[
+                        Arg::Buf(&self.cand),
+                        Arg::Buf(&self.miss_fp),
+                        Arg::Buf(&sym.init_code),
+                        Arg::Bytes(bytes_of(&n_cand)),
+                    ],
+                    n_cand,
+                    self.group.min(self.init_eval.max_threads()),
+                );
+                self.gpu_s += fb.finish()?.gpu_s;
+                let k = usize::try_from(n_cand)?;
+                // SAFETY: the command buffer finished and wrote `k` entries in unified memory
+                unsafe {
+                    let cand_words = self.cand.slice::<u64>(k * w);
+                    let cand_fps = self.miss_fp.slice::<u64>(k);
+                    for (i, &fp) in cand_fps.iter().enumerate() {
+                        if !sym.seed_seen.contains(&fp) {
+                            out.words.extend_from_slice(&cand_words[i * w..(i + 1) * w]);
+                            out.fps.push(fp);
+                        }
+                    }
+                }
+            }
+            return Ok(SpanExpand {
+                n_cand,
+                gen_all: st.gen_all,
+                gen_in: st.gen_in,
+                added: st.added,
+                err: st.err,
+                inv: st.inv,
+                misses_collected: !overflowed,
+            });
         }
         let args = Args {
             n,
@@ -433,6 +609,11 @@ impl SpillDevice for Metal<'_> {
     }
 
     fn insert_batch(&mut self, _words: &[u64], fps: &[u64]) -> Result<u64> {
+        if let Some(sym) = self.sym.as_mut()
+            && sym.in_seed
+        {
+            sym.seed_seen.extend(fps.iter().copied());
+        }
         if fps.len() > self.cands as usize {
             bail!(
                 "insert batch of {} fingerprints exceeds buffer capacity {}",

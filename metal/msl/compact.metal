@@ -259,3 +259,115 @@ kernel void ws_ccheck(
         }
     }
 }
+
+/// Scalar arguments for `ws_cexpand_sym`
+struct CSymExpandArgs {
+    ulong n;
+    ulong cand_cap;
+    uint deadlock;
+    uint pad;
+};
+
+/// Sink for deterministic SYMMETRY span expansion against the read-only compact set
+struct CSymSink {
+    device const ulong* set;
+    constant CGeo* g;
+    device ulong* cand;
+    device ulong* cand_fp;
+    device ulong* cand_key;
+    device atomic_uint* cand_len;
+    ulong cand_cap;
+    uint parent;
+    uint ord;
+    uint gen_all;
+    uint gen_in;
+    uint err;
+    uint inv;
+
+    void generated() {
+        gen_all += 1;
+    }
+
+    void overflow() {
+        err |= ERR_ENCODING;
+    }
+
+    void pruned(uint code) {
+        if (PRUNED_TRUNCATED != 0u && code == PRUNED_TRUNCATED) {
+            err |= ERR_ENCODING;
+        } else if ((code & PRUNED_PROPERTY) == 0u) {
+            err |= ERR_INVARIANT;
+            inv = inv == 0 ? code : min(inv, code);
+        }
+    }
+
+    void emit(thread const State& s) {
+        gen_in += 1;
+        ulong fp = fingerprint(s);
+        if (cs_has(set, *g, fp)) {
+            return;
+        }
+        uint my_ord = ord;
+        if (ord < 0xffffffffu) {
+            ord += 1;
+        }
+        uint at = atomic_fetch_add_explicit(cand_len, 1u, memory_order_relaxed);
+        if (ulong(at) < cand_cap) {
+            ws_store(cand + ulong(at) * WS_W, s);
+            cand_fp[at] = fp;
+            cand_key[at] = (ulong(parent) << 32) | ulong(my_ord);
+        } else {
+            err |= ERR_FRONTIER_FULL;
+        }
+    }
+};
+
+/// Expands `cur[0..n]` under SYMMETRY against the read-only compact set, tagging
+/// non-visited candidates with `(local_parent << 32) | ord`
+kernel void ws_cexpand_sym(
+    device const ulong* cur [[buffer(0)]],
+    device ulong* cand [[buffer(1)]],
+    device ulong* cand_fp [[buffer(2)]],
+    device ulong* cand_key [[buffer(3)]],
+    device atomic_uint* cand_len [[buffer(4)]],
+    device const ulong* set [[buffer(5)]],
+    constant CGeo& g [[buffer(6)]],
+    device atomic_uint* stats [[buffer(7)]],
+    constant CSymExpandArgs& a [[buffer(8)]],
+    uint tid [[thread_position_in_grid]])
+{
+    CSymSink sink;
+    sink.set = set;
+    sink.g = &g;
+    sink.cand = cand;
+    sink.cand_fp = cand_fp;
+    sink.cand_key = cand_key;
+    sink.cand_len = cand_len;
+    sink.cand_cap = a.cand_cap;
+    sink.parent = tid;
+    sink.ord = 0;
+    sink.gen_all = 0;
+    sink.gen_in = 0;
+    sink.err = 0;
+    sink.inv = 0;
+    if (ulong(tid) < a.n) {
+        State s = ws_load(cur + ulong(tid) * WS_W);
+        if (successors(s, sink) == 0 && a.deadlock != 0) {
+            sink.err |= ERR_DEADLOCK;
+        }
+    }
+    uint ga = simd_sum(sink.gen_all);
+    uint gi = simd_sum(sink.gen_in);
+    uint e = simd_or(sink.err);
+    uint m = simd_max(sink.inv == 0 ? 0u : 0xffffffffu - sink.inv);
+    if (simd_is_first()) {
+        ws_add64(stats + ST_GEN_ALL, ga);
+        ws_add64(stats + ST_GEN_IN, gi);
+        if (e != 0) {
+            atomic_fetch_or_explicit(stats + ST_ERR, e, memory_order_relaxed);
+        }
+        if (m != 0) {
+            atomic_fetch_max_explicit(stats + ST_INV, m, memory_order_relaxed);
+        }
+    }
+}

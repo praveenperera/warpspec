@@ -90,6 +90,22 @@ pub trait CompactDevice {
 
     /// Evaluate Init fingerprints and invariant codes (for `resolve_init_stop`).
     fn eval_init(&self, init: &[u64]) -> Result<(Vec<u64>, Vec<u32>), Self::Error>;
+
+    /// Copy `n_cand` ordered seed states from `cand` into `next` (used at depth 0 under
+    /// `SYMMETRY` when the compact set is empty so `ws_filter` does not scramble Init order).
+    fn sym_seed_to_next(&mut self, n_cand: u64) -> Result<(), Self::Error>;
+
+    /// Expand `n` parents from `cur` against the read-only compact set into `cand`, `cand_fp`,
+    /// `cand_key` (used at levels >= 1 under `SYMMETRY`).
+    fn sym_expand(&mut self, n: u64) -> Result<(), Self::Error>;
+
+    /// Read `(cand_fp[0..n_cand], cand_key[0..n_cand])` produced by `sym_expand`.
+    fn sym_read_candidates(&self, n_cand: u64) -> Result<(Vec<u64>, Vec<u64>), Self::Error>;
+
+    /// Gather winning candidate indices `winners` from `cand` into `next[0..winners.len()]` in
+    /// exact `(parent, succ)` order (writing only entries `< frontier` and setting
+    /// `ERR_FRONTIER_FULL` if `winners.len() > frontier`) and check their invariants into `stats`.
+    fn sym_gather_and_check(&mut self, winners: &[u32]) -> Result<(), Self::Error>;
 }
 
 /// Runs the three-phase device-resident compact search: per level, expand `cur` into `cand`
@@ -149,6 +165,19 @@ pub fn run_device_compact<D: CompactDevice>(
         dev.zero_next_len()?;
         let n_next = if meta.symmetry && (full || n_cand > cfg.cands) {
             0
+        } else if meta.symmetry && tot.depth == 0 {
+            let keep = n_cand.min(cfg.frontier);
+            dev.sym_seed_to_next(keep)?;
+            dev.check(keep)?;
+            n_cand
+        } else if meta.symmetry {
+            let (fps, keys) = dev.sym_read_candidates(n_cand)?;
+            let winners = crate::symmetry::select_winners(&fps, &keys);
+            let n_win = winners.len() as u64;
+            if n_win > 0 {
+                dev.sym_gather_and_check(&winners)?;
+            }
+            n_win
         } else {
             let n_next = dev.filter(n_cand.min(cfg.cands))?;
             dev.check(n_next.min(cfg.frontier))?;
@@ -194,8 +223,14 @@ pub fn run_device_compact<D: CompactDevice>(
 
         let f = dev.vinsert(n_next)?;
         if f[3] & ERR_SET_FULL != 0 {
-            // f[2] counts every new state the filter passed, lost ones included
-            let (held, lost) = (f[2] - f[0], f[0]);
+            // In non-symmetry mode f[2] tracks cumulative distinct states across filter calls;
+            // in symmetry mode we track `distinct` directly on the host.
+            let lost = f[0];
+            let held = if meta.symmetry {
+                distinct + n_next - lost
+            } else {
+                f[2] - lost
+            };
             let cap = g.nb * g.per as u64;
             return Err(D::capacity_limit_error(
                 warpspec_abi::CapacityKind::CompactSetFull,
@@ -208,10 +243,16 @@ pub fn run_device_compact<D: CompactDevice>(
                 ),
             ));
         }
-        distinct = f[2];
+        distinct = if meta.symmetry {
+            distinct + n_next
+        } else {
+            f[2]
+        };
 
-        // The level table only deduplicates within a level.
-        dev.zero_table()?;
+        // The level table only deduplicates within a level (unused past depth 0 under SYMMETRY).
+        if !meta.symmetry || tot.depth == 0 {
+            dev.zero_table()?;
+        }
         if cfg.levels {
             dev.synchronize()?;
             let ms = t_level.elapsed().as_secs_f64() * 1e3;
@@ -226,19 +267,23 @@ pub fn run_device_compact<D: CompactDevice>(
             tot.init = n_next;
         }
         if n_next == 0 {
-            let (st, f) = dev.read_stats_pair()?;
+            let (st, _) = dev.read_stats_pair()?;
             tot.gen_all = st[0] + meta.init_generated;
             tot.gen_in = st[1];
-            tot.distinct = f[2];
+            tot.distinct = distinct;
             break;
         }
         tot.depth += 1;
         tot.widest = tot.widest.max(n_next);
         if let Some(p) = cfg.progress {
-            p(tot.depth, st[0] + meta.init_generated, f[2], n_next);
+            p(tot.depth, st[0] + meta.init_generated, distinct, n_next);
         }
         dev.swap_frontiers()?;
-        dev.expand(false, n_next)?;
+        if meta.symmetry {
+            dev.sym_expand(n_next)?;
+        } else {
+            dev.expand(false, n_next)?;
+        }
     }
 
     let extra = report(&tot);

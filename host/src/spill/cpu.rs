@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Overflowed, Store, decode, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
-use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, par_over, peak_rss, summary};
+use crate::generated::{Auto, CSet, FpTable, GenSink, Late, LevelSink, Spec, SymChunkSink, par_chunks_ordered, par_over, peak_rss, summary};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
 
 /// Probes after which a level-table insert overflows the span; linear probing at half load
@@ -37,23 +37,116 @@ struct Fresh {
     fps: Vec<u64>,
 }
 
+/// Sink shared by [`Cpu::expand_by`]'s non-SYMMETRY (`LevelSink`) and ordered SYMMETRY
+/// (`SymChunkSink`) paths
+pub(crate) trait SpillSink<St>: GenSink<St> {
+    fn deadlock(&mut self);
+}
+
+impl<P: Spec> SpillSink<P::St> for LevelSink<'_, P> {
+    fn deadlock(&mut self) {
+        LevelSink::deadlock(self);
+    }
+}
+
+impl<P: Spec, V: Fn(u64) -> bool> SpillSink<P::St> for SymChunkSink<'_, P, V> {
+    fn deadlock(&mut self) {
+        SymChunkSink::deadlock(self);
+    }
+}
+
+/// Per-state expansion callback for [`Cpu::expand_by`], polymorphic over the sink so
+/// non-SYMMETRY runs keep monomorphized `LevelSink` with zero overhead
+pub(crate) trait ExpandWork<P: Spec>: Sync {
+    type Extra: Default + Send;
+    fn expand<S: SpillSink<P::St>>(&self, sink: &mut S, x: &mut Self::Extra, s: &P::St);
+}
+
+struct SafetyWork {
+    inline: bool,
+}
+
+impl<P: Spec> ExpandWork<P> for SafetyWork {
+    type Extra = ();
+    fn expand<S: SpillSink<P::St>>(&self, sink: &mut S, (): &mut (), s: &P::St) {
+        if P::successors(s, self.inline, sink) == 0 && P::meta().check_deadlock {
+            sink.deadlock();
+        }
+    }
+}
+
 impl<P: Spec> Cpu<P> {
     /// `Engine::expand`, with `work` expanding each state of a level past Init's into its
     /// worker's sink beside the worker's own `X`; with the workers' `X`s once the chunk ran
     /// whole, and none when it overflowed and runs again
-    pub(crate) fn expand_by<X: Default + Send>(&mut self, words: &[u64], seed: bool, out: &mut Misses, work: impl Fn(&mut LevelSink<'_, P>, &mut X, &P::St) + Sync) -> Result<(Expanded, Vec<X>)> {
+    pub(crate) fn expand_by<W: ExpandWork<P>>(&mut self, words: &[u64], seed: bool, out: &mut Misses, work: &W) -> Result<(Expanded, Vec<W::Extra>)> {
         let states = [words.chunks_exact(P::W).map(P::load).collect::<Vec<P::St>>()];
         // a span of one state has nowhere smaller to go, so it may probe the whole table
         let probes = if states[0].len() == 1 { MAX_PROBE } else { PROBES };
         let level = &self.level;
-        let (sinks, xs): (Vec<LevelSink<'_, P>>, Vec<X>) = if seed {
+        let hot = &self.hot;
+
+        if P::meta().symmetry && !seed && self.threads > 1 {
+            // Under SYMMETRY, expand indexed chunks in parallel against the read-only hot set,
+            // then commit into the level table in exact frontier order so earlier parents
+            // always win shared orbits and `out` preserves 1-worker BFS order.
+            let parts = par_chunks_ordered(&states, 256, self.threads, |seen: &mut crate::trace::FpSet, _, slice| {
+                let mut sink = SymChunkSink::<P, _>::new(|fp| hot.has(fp), seen);
+                let mut x = W::Extra::default();
+                for s in slice {
+                    work.expand(&mut sink, &mut x, s);
+                }
+                (sink.chunk, x)
+            });
+
+            let mut c = Counts::default();
+            let mut full = false;
+            let mut ordered: Vec<(P::St, u64, usize)> = Vec::new();
+            let mut xs = Vec::with_capacity(parts.len());
+            for (chunk, x) in parts {
+                xs.push(x);
+                c.gen_all += chunk.gen_all;
+                c.gen_in += chunk.gen_in;
+                if chunk.err != 0 && Late::of::<P>(c.expand.err, c.late) == Late::Open {
+                    c.expand.add(Faults { err: chunk.err, inv: chunk.inv });
+                }
+                if full {
+                    continue;
+                }
+                for (s, fp) in chunk.cands {
+                    match level.insert_within::<P>(fp, probes.into()) {
+                        (0, _) => {}
+                        (1, slot) => ordered.push((s, fp, slot)),
+                        _ => {
+                            full = true;
+                            c.expand.add(Faults { err: ERR_TABLE_FULL, inv: 0 });
+                            break;
+                        }
+                    }
+                }
+            }
+
+            // Every candidate in `ordered` already missed `hot` and is in exact frontier order.
+            for (s, fp, slot) in ordered {
+                level.0[slot].store(0, Ordering::Relaxed);
+                out.words.extend_from_slice(s.as_ref());
+                out.fps.push(fp);
+            }
+            if full {
+                let spec = ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT;
+                return Ok((Expanded::Overflow(Overflowed { before: Faults { err: c.expand.err & spec, inv: c.expand.inv }, after: Faults { err: c.late.err & spec, inv: c.late.inv } }), Vec::new()));
+            }
+            return Ok((Expanded::Done(c), xs));
+        }
+
+        let (sinks, xs): (Vec<LevelSink<'_, P>>, Vec<W::Extra>) = if seed {
             let mut s = LevelSink::<P>::bounded(level, probes);
             for st in &states[0] {
                 s.emit(st);
             }
             (vec![s], Vec::new())
         } else {
-            par_over(&states, self.threads, || (LevelSink::<P>::bounded(level, probes), X::default()), |(sink, x), s| work(sink, x, s)).into_iter().unzip()
+            par_over(&states, self.threads, || (LevelSink::<P>::bounded(level, probes), W::Extra::default()), |(sink, x), s| work.expand(sink, x, s)).into_iter().unzip()
         };
 
         let mut c = Counts::default();
@@ -69,7 +162,6 @@ impl<P: Spec> Cpu<P> {
             cands.extend(s.cand.0);
         }
 
-        let hot = &self.hot;
         if full {
             // every key in the level table came from this chunk, so clearing their slots
             // empties it. The successors it kept that the hot tier lacks go out as misses,
@@ -94,13 +186,27 @@ impl<P: Spec> Cpu<P> {
         // A chunk of candidates is freed once filtered, so one state's many wide successors
         // are held about once, not as candidates, filtered copies and misses at the same time
         for c in cands {
-            let fresh = par_over(&[&c[..]], self.threads, Fresh::default, |f, &(s, fp, slot)| {
-                level.0[slot].store(0, Ordering::Relaxed);
-                if !hot.has(fp) {
-                    f.words.extend_from_slice(s.as_ref());
-                    f.fps.push(fp);
-                }
-            });
+            let fresh = if P::meta().symmetry && self.threads > 1 {
+                par_chunks_ordered(&[&c[..]], 1024, self.threads, |(): &mut (), _, slice| {
+                    let mut f = Fresh::default();
+                    for &(s, fp, slot) in slice {
+                        level.0[slot].store(0, Ordering::Relaxed);
+                        if !hot.has(fp) {
+                            f.words.extend_from_slice(s.as_ref());
+                            f.fps.push(fp);
+                        }
+                    }
+                    f
+                })
+            } else {
+                par_over(&[&c[..]], self.threads, Fresh::default, |f, &(s, fp, slot)| {
+                    level.0[slot].store(0, Ordering::Relaxed);
+                    if !hot.has(fp) {
+                        f.words.extend_from_slice(s.as_ref());
+                        f.fps.push(fp);
+                    }
+                })
+            };
             drop(c);
             for f in fresh {
                 out.words.extend(f.words);
@@ -130,12 +236,8 @@ impl<P: Spec> Engine for Cpu<P> {
     }
 
     fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
-        let inline = self.inline;
-        let (e, _) = self.expand_by(words, seed, out, |sink, (), s| {
-            if P::successors(s, inline, sink) == 0 && P::meta().check_deadlock {
-                sink.deadlock();
-            }
-        })?;
+        let work = SafetyWork { inline: self.inline };
+        let (e, _) = self.expand_by(words, seed, out, &work)?;
         Ok(e)
     }
 

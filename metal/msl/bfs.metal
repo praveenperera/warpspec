@@ -107,6 +107,33 @@ inline uint ws_insert(device atomic_uint* t, uint k, ulong fp,
     return ws_insert_at(t, k, fp, at, err_word);
 }
 
+/// Read-only probe of the visited table; must only run while no thread inserts into `t`.
+/// Returns true if `fp` is already present within the probe window.
+inline bool ws_contains(device atomic_uint* t, uint k, ulong fp) {
+    ulong mask = (1ul << k) - 1ul;
+    ulong i = fp >> (64u - k);
+    uint sh = 32u - k;
+    uint hi32 = uint(fp >> 32);
+    uint lo32 = uint(fp);
+    uint lw = (lo32 >> 1) | 0x80000000u;
+    uint low = (lo32 & 1u) << 31;
+    uint enc = ((MAX_PROBE - 1u) << sh) + (hi32 & ((1u << sh) - 1u)) + 1u;
+    uint step = 1u << sh;
+    for (uint d = 0; d < MAX_PROBE; d++) {
+        uint hw = enc | low;
+        uint cur = atomic_load_explicit(t + 2 * i, memory_order_relaxed);
+        if (cur == 0) {
+            return false;
+        }
+        if (cur == hw && atomic_load_explicit(t + 2 * i + 1, memory_order_relaxed) == lw) {
+            return true;
+        }
+        i = (i + 1) & mask;
+        enc -= step;
+    }
+    return false;
+}
+
 /// A 64-bit counter kept as two uints: an add that wraps the low word carries into the high
 inline void ws_add64(device atomic_uint* p, uint v) {
     if (v != 0) {
@@ -425,5 +452,179 @@ kernel void ws_init_eval(
         State s = ws_load(cur + ulong(tid) * WS_W);
         fp[tid] = fingerprint(s);
         code[tid] = invariants_hold(s);
+    }
+}
+
+/// Scalar arguments for `ws_expand_sym`
+struct SymExpandArgs {
+    ulong base_in;
+    ulong n;
+    ulong cand_cap;
+    uint k;
+    uint deadlock;
+};
+
+/// Sink for deterministic SYMMETRY span expansion against the read-only visited table
+struct SymSink {
+    device atomic_uint* table;
+    device ulong* cand;
+    device ulong* cand_fp;
+    device ulong* cand_key;
+    device atomic_uint* cand_len;
+    ulong cand_cap;
+    uint k;
+    uint parent;
+    uint ord;
+    uint gen_all;
+    uint gen_in;
+    uint err;
+    uint inv;
+
+    void generated() {
+        gen_all += 1;
+    }
+
+    void overflow() {
+        err |= ERR_ENCODING;
+    }
+
+    void pruned(uint code) {
+        if (PRUNED_TRUNCATED != 0u && code == PRUNED_TRUNCATED) {
+            err |= ERR_ENCODING;
+        } else if ((code & PRUNED_PROPERTY) == 0u) {
+            err |= ERR_INVARIANT;
+            inv = inv == 0 ? code : min(inv, code);
+        }
+    }
+
+    void emit(thread const State& s) {
+        gen_in += 1;
+        ulong fp = fingerprint(s);
+        if (ws_contains(table, k, fp)) {
+            return;
+        }
+        uint my_ord = ord;
+        if (ord < 0xffffffffu) {
+            ord += 1;
+        }
+        uint at = atomic_fetch_add_explicit(cand_len, 1u, memory_order_relaxed);
+        if (ulong(at) < cand_cap) {
+            ws_store(cand + ulong(at) * WS_W, s);
+            cand_fp[at] = fp;
+            cand_key[at] = (ulong(parent) << 32) | ulong(my_ord);
+        } else {
+            err |= ERR_FRONTIER_FULL;
+        }
+    }
+};
+
+/// Expands `cur[base_in..base_in + n]` under SYMMETRY against the read-only visited table,
+/// tagging non-visited candidates with `(local_parent << 32) | ord`
+kernel void ws_expand_sym(
+    device const ulong* cur [[buffer(0)]],
+    device ulong* cand [[buffer(1)]],
+    device ulong* cand_fp [[buffer(2)]],
+    device ulong* cand_key [[buffer(3)]],
+    device atomic_uint* cand_len [[buffer(4)]],
+    device atomic_uint* table [[buffer(5)]],
+    device atomic_uint* stats [[buffer(6)]],
+    constant SymExpandArgs& a [[buffer(7)]],
+    uint tid [[thread_position_in_grid]])
+{
+    SymSink sink;
+    sink.table = table;
+    sink.cand = cand;
+    sink.cand_fp = cand_fp;
+    sink.cand_key = cand_key;
+    sink.cand_len = cand_len;
+    sink.cand_cap = a.cand_cap;
+    sink.k = a.k;
+    sink.parent = tid;
+    sink.ord = 0;
+    sink.gen_all = 0;
+    sink.gen_in = 0;
+    sink.err = 0;
+    sink.inv = 0;
+    if (ulong(tid) < a.n) {
+        State s = ws_load(cur + (a.base_in + ulong(tid)) * WS_W);
+        if (successors(s, sink) == 0 && a.deadlock != 0) {
+            sink.err |= ERR_DEADLOCK;
+        }
+    }
+    uint ga = simd_sum(sink.gen_all);
+    uint gi = simd_sum(sink.gen_in);
+    uint e = simd_or(sink.err);
+    uint m = simd_max(sink.inv == 0 ? 0u : 0xffffffffu - sink.inv);
+    if (simd_is_first()) {
+        ws_add64(stats + ST_GEN_ALL, ga);
+        ws_add64(stats + ST_GEN_IN, gi);
+        if (e != 0) {
+            atomic_fetch_or_explicit(stats + ST_ERR, e, memory_order_relaxed);
+        }
+        if (m != 0) {
+            atomic_fetch_max_explicit(stats + ST_INV, m, memory_order_relaxed);
+        }
+    }
+}
+
+/// Scalar arguments for `ws_sym_commit`
+struct SymCommitArgs {
+    ulong n_win;
+    ulong base_out;
+    ulong next_cap;
+    uint k;
+    uint pad;
+};
+
+/// Commits deduplicated, parent-ordered SYMMETRY winners `winners[0..n_win]` into `table`,
+/// checks invariants (unless `WS_DEFER_INV`), and stores them directly at `next[base_out + tid]`
+kernel void ws_sym_commit(
+    device const ulong* cand [[buffer(0)]],
+    device const ulong* cand_fp [[buffer(1)]],
+    device const uint* winners [[buffer(2)]],
+    device ulong* next [[buffer(3)]],
+    device atomic_uint* table [[buffer(4)]],
+    device atomic_uint* stats [[buffer(5)]],
+    constant SymCommitArgs& a [[buffer(6)]],
+    uint tid [[thread_position_in_grid]])
+{
+    uint added = 0;
+    uint err = 0;
+    uint inv = 0;
+    if (ulong(tid) < a.n_win) {
+        uint src = winners[tid];
+        State s = ws_load(cand + ulong(src) * WS_W);
+        uint r = ws_insert(table, a.k, cand_fp[src], stats + ST_ERR);
+        if (r == 2) {
+            err |= ERR_TABLE_FULL;
+            atomic_fetch_or_explicit(stats + ST_ERR, ERR_TABLE_FULL, memory_order_relaxed);
+        } else if (r == 1) {
+            added = 1;
+#ifndef WS_DEFER_INV
+            uint c = invariants_hold(s);
+            if (c != 0) {
+                err |= ERR_INVARIANT;
+                inv = c;
+            }
+#endif
+            ulong dst = a.base_out + ulong(tid);
+            if (dst < a.next_cap) {
+                ws_store(next + dst * WS_W, s);
+            } else {
+                err |= ERR_FRONTIER_FULL;
+            }
+        }
+    }
+    uint c = simd_sum(added);
+    uint e = simd_or(err);
+    uint m = simd_max(inv == 0 ? 0u : 0xffffffffu - inv);
+    if (simd_is_first()) {
+        ws_add64(stats + ST_ADDED, c);
+        if (e != 0) {
+            atomic_fetch_or_explicit(stats + ST_ERR, e, memory_order_relaxed);
+        }
+        if (m != 0) {
+            atomic_fetch_max_explicit(stats + ST_INV, m, memory_order_relaxed);
+        }
     }
 }

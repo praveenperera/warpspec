@@ -28,8 +28,9 @@ use crate::abi::{
     STOP_DONE, STOP_PAUSE, WALK_DONE, WALK_FAILED, fair_bit, flag_words, inv_key,
 };
 use crate::bfs::{
-    BfsControl, BfsDevice, BfsStats, MAX_SLOTS, Next, PlainConfig, first_fit, front_at, grow_at,
-    grown_frontier, grown_slots, growth_sizes, next, run_plain,
+    BfsControl, BfsDevice, BfsStats, MAX_SLOTS, Next, PlainConfig, SymCommitResult,
+    SymExpandResult, first_fit, front_at, grow_at, grown_frontier, grown_slots, growth_sizes, next,
+    run_plain,
 };
 use crate::compact::{
     CompactDevice, DeviceCompactConfig, HostCompactOutcome, run_device_compact, run_host_compact,
@@ -177,6 +178,11 @@ struct MockBfsState {
     refilling: bool,
     /// Counts how many `grow_table` calls occurred
     used_words: u64,
+    /// Staging buffers for deterministic SYMMETRY span expansion
+    sym_cand: Vec<u64>,
+    sym_cand_fp: Vec<u64>,
+    sym_cand_key: Vec<u64>,
+    sym_cand_cap: u64,
 }
 
 impl MockBfsState {
@@ -226,6 +232,10 @@ impl BfsDevice for MockBfsModel {
             },
             refilling: false,
             used_words: need,
+            sym_cand: Vec::new(),
+            sym_cand_fp: Vec::new(),
+            sym_cand_key: Vec::new(),
+            sym_cand_cap: frontier,
         }))
     }
 
@@ -398,6 +408,7 @@ impl BfsDevice for MockBfsModel {
         };
         st.used_words = st.used_words - 2 * cur_f + 2 * new_f;
         st.frontier_cap = new_f;
+        st.sym_cand_cap = new_f;
         Ok(Some(new_f))
     }
 
@@ -423,6 +434,109 @@ impl BfsDevice for MockBfsModel {
             init.iter().map(|&s| (self.fp)(s)).collect(),
             init.iter().map(|&s| (self.inv)(s)).collect(),
         ))
+    }
+
+    fn sym_cand_cap(&self, state: &Self::State) -> u64 {
+        state.borrow().sym_cand_cap
+    }
+
+    fn sym_expand_span(
+        &self,
+        state: &mut Self::State,
+        cur: usize,
+        offset: u64,
+        n: u64,
+    ) -> Result<SymExpandResult, SearchError> {
+        let mut st = state.borrow_mut();
+        st.sym_cand.clear();
+        st.sym_cand_fp.clear();
+        st.sym_cand_key.clear();
+        let cap = st.sym_cand_cap;
+        let parents: Vec<u64> = st.front[cur][offset as usize..(offset + n) as usize].to_vec();
+        let mut res = SymExpandResult::default();
+        // Deliberately expand parents in REVERSE order to simulate worst-case GPU warp races!
+        for local_i in (0..parents.len()).rev() {
+            let s = parents[local_i];
+            let succs = (self.succ)(s);
+            if succs.is_empty() && self.deadlock {
+                res.err |= ERR_DEADLOCK;
+            }
+            res.gen_all += succs.len() as u64;
+            res.gen_in += succs.len() as u64;
+            let mut ord = 0u32;
+            for t in succs {
+                let fp = (self.fp)(t);
+                if st.table.contains(&fp) {
+                    continue;
+                }
+                let my_ord = ord;
+                ord = ord.saturating_add(1);
+                res.n_cand += 1;
+                if (st.sym_cand.len() as u64) < cap {
+                    st.sym_cand.push(t);
+                    st.sym_cand_fp.push(fp);
+                    st.sym_cand_key
+                        .push(crate::symmetry::pack_key(local_i as u32, my_ord));
+                } else {
+                    res.err |= ERR_FRONTIER_FULL;
+                }
+            }
+        }
+        Ok(res)
+    }
+
+    fn sym_read_candidates(
+        &self,
+        state: &Self::State,
+        n_cand: u64,
+    ) -> Result<(Vec<u64>, Vec<u64>), SearchError> {
+        let st = state.borrow();
+        let n = n_cand as usize;
+        Ok((st.sym_cand_fp[..n].to_vec(), st.sym_cand_key[..n].to_vec()))
+    }
+
+    fn sym_commit_winners(
+        &self,
+        state: &mut Self::State,
+        next: usize,
+        base_out: u64,
+        winners: &[u32],
+    ) -> Result<SymCommitResult, SearchError> {
+        let mut st = state.borrow_mut();
+        let cap = st.frontier_cap;
+        let need_len = ((base_out + winners.len() as u64).min(cap)) as usize;
+        if base_out == 0 {
+            st.front[next].clear();
+        }
+        if st.front[next].len() < need_len {
+            st.front[next].resize(need_len, 0);
+        }
+        let mut res = SymCommitResult::default();
+        for (tid, &src) in winners.iter().enumerate() {
+            let s = st.sym_cand[src as usize];
+            let fp = st.sym_cand_fp[src as usize];
+            if st.table.contains(&fp) {
+                continue;
+            }
+            if (st.table.len() as u64) >= st.slots {
+                res.err |= ERR_TABLE_FULL;
+                continue;
+            }
+            st.table.insert(fp);
+            res.added += 1;
+            let c = (self.inv)(s);
+            if c != 0 {
+                res.err |= ERR_INVARIANT;
+                res.inv = if res.inv == 0 { c } else { res.inv.min(c) };
+            }
+            let dst = base_out + tid as u64;
+            if dst < cap {
+                st.front[next][dst as usize] = s;
+            } else {
+                res.err |= ERR_FRONTIER_FULL;
+            }
+        }
+        Ok(res)
     }
 }
 
@@ -767,6 +881,8 @@ struct MockDeviceCompact {
     table: HashSet<u64>,
     cur: Vec<u64>,
     cand: Vec<u64>,
+    cand_fp: Vec<u64>,
+    cand_key: Vec<u64>,
     next: Vec<u64>,
     n_cand: u64,
     stats: [u64; 5],
@@ -794,6 +910,8 @@ impl MockDeviceCompact {
             table: HashSet::new(),
             cur: Vec::new(),
             cand: Vec::new(),
+            cand_fp: Vec::new(),
+            cand_key: Vec::new(),
             next: Vec::new(),
             n_cand: 0,
             stats: [0; 5],
@@ -940,6 +1058,66 @@ impl CompactDevice for MockDeviceCompact {
             init.iter().map(|&s| (self.inv)(s)).collect(),
         ))
     }
+
+    fn sym_seed_to_next(&mut self, n_cand: u64) -> Result<(), SearchError> {
+        self.next = self.cand[..n_cand as usize].to_vec();
+        Ok(())
+    }
+
+    fn sym_expand(&mut self, n: u64) -> Result<(), SearchError> {
+        self.cand.clear();
+        self.cand_fp.clear();
+        self.cand_key.clear();
+        self.n_cand = 0;
+        let inputs: Vec<u64> = self.cur[..n as usize].to_vec();
+        // Deliberately expand in REVERSE parent order to simulate GPU warp races.
+        for parent_i in (0..inputs.len()).rev() {
+            let s = inputs[parent_i];
+            let succs = (self.succ)(s);
+            self.stats[0] += succs.len() as u64;
+            self.stats[1] += succs.len() as u64;
+            let mut ord = 0u32;
+            for t in succs {
+                let fp = (self.fp)(t);
+                if self.set.contains(&fp) {
+                    continue;
+                }
+                let my_ord = ord;
+                ord = ord.saturating_add(1);
+                self.n_cand += 1;
+                if self.cand.len() < self.cands_cap {
+                    self.cand.push(t);
+                    self.cand_fp.push(fp);
+                    self.cand_key
+                        .push(crate::symmetry::pack_key(parent_i as u32, my_ord));
+                } else {
+                    self.stats[3] |= ERR_FRONTIER_FULL;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn sym_read_candidates(&self, n_cand: u64) -> Result<(Vec<u64>, Vec<u64>), SearchError> {
+        let n = n_cand as usize;
+        Ok((self.cand_fp[..n].to_vec(), self.cand_key[..n].to_vec()))
+    }
+
+    fn sym_gather_and_check(&mut self, winners: &[u32]) -> Result<(), SearchError> {
+        self.checked_calls += 1;
+        self.next.clear();
+        for &src in winners {
+            let s = self.cand[src as usize];
+            let c = (self.inv)(s);
+            if c != 0 {
+                self.stats[3] |= ERR_INVARIANT;
+                let k = u64::from(inv_key(c));
+                self.stats[4] = self.stats[4].max(k);
+            }
+            self.next.push(s);
+        }
+        Ok(())
+    }
 }
 
 #[test]
@@ -981,23 +1159,22 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
         "{err}"
     );
 
-    // Under SYMMETRY, an overflow skips filter+check so dropped-orbit copies are never checked
+    // Under SYMMETRY, a candidate overflow skips gather+check so dropped-orbit copies are never checked
     let mut sym_dev = MockDeviceCompact::new(
         |s| if s == 0 { vec![1, 2, 3, 4] } else { vec![s] },
         |s| s + 1,
-        |_| 1,
+        |s| if s == 0 { 0 } else { 1 },
         100,
-        2, // forces ERR_TABLE_FULL at level 1
         100,
+        2, // forces ERR_FRONTIER_FULL (candidate overflow) at level 1
     );
     let mut sym_meta = base_meta(vec![0], vec!["Inv"]);
     sym_meta.symmetry = true;
-    // Level 0 passes (state 0 has inv 1 -> make state 0 pass, successors fail)
-    sym_dev.inv = |s| if s == 0 { 0 } else { 1 };
-    let out = run_device_compact(&mut sym_dev, &sym_meta, &cfg, Instant::now()).unwrap();
-    let stop = out.stop.expect("stops on ERR_TABLE_FULL");
-    assert_eq!(stop.err, ERR_TABLE_FULL);
-    // Only checked level 0 (init), NOT level 1 where table overflowed!
+    let sym_cfg = DeviceCompactConfig { cands: 2, ..cfg };
+    let out = run_device_compact(&mut sym_dev, &sym_meta, &sym_cfg, Instant::now()).unwrap();
+    let stop = out.stop.expect("stops on ERR_FRONTIER_FULL");
+    assert_eq!(stop.err, ERR_FRONTIER_FULL);
+    // Only checked level 0 (init), NOT level 1 where candidates overflowed!
     assert_eq!(sym_dev.checked_calls, 1);
 
     // Candidate or frontier overflow beside a deadlock preserves ERR_FRONTIER_FULL in stop.err
@@ -1060,6 +1237,118 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
     let stop = out.stop.expect("stops at level 2");
     assert_ne!(stop.err & ERR_DEADLOCK, 0, "{stop:?}");
     assert_ne!(stop.err & ERR_FRONTIER_FULL, 0, "{stop:?}");
+}
+
+#[test]
+fn plain_and_compact_symmetry_c2c_tie_breaking_and_asymmetric_inv() {
+    // C2c-like model with reverse-order GPU parent expansion:
+    // State encoding: (x << 16) | y, where x in {0=a, 1=b, 2=c, 3=d}, y in 1..=64.
+    // Init: (c, 1..=64) followed by (d, 1..=64) -> 128 states.
+    // Next:
+    //   c -> (a, y) and Stay
+    //   d -> (b, y) and Stay
+    //   a -> Stay (1 succ)
+    //   b -> Stay and Extra (2 succs)
+    // Perms({a, b}): fp((a, y)) == fp((b, y)).
+    // 1-worker TLC order keeps (a, y) for every y ->
+    //   Init: 128 distinct, 128 generated
+    //   Depth 1: 128*2 = 256 generated, 64 distinct ((a, y))
+    //   Depth 2: 64*1 = 64 generated (if (b, y) won, it would be 128!)
+    //   Total: 448 generated, 192 distinct, depth 2.
+    fn c2c_succ(s: u64) -> Vec<u64> {
+        let (x, y) = (s >> 16, s & 0xffff);
+        match x {
+            2 => vec![y, s],             // c -> (a, y), Stay
+            3 => vec![(1 << 16) | y, s], // d -> (b, y), Stay
+            0 => vec![s],                // a -> Stay
+            1 => vec![s, s],             // b -> Stay, Extra
+            _ => unreachable!(),
+        }
+    }
+    fn c2c_fp(s: u64) -> u64 {
+        let (x, y) = (s >> 16, s & 0xffff);
+        let canon_x = if x == 1 { 0 } else { x };
+        ((canon_x << 16) | y) + 1
+    }
+    // Asymmetric invariant: x != b (holds for (a, y), fails for (b, y)!).
+    // Since (c, y) precedes (d, y), 1-worker TLC only visits (a, y) and NEVER fails Inv.
+    fn asym_inv(s: u64) -> u32 {
+        if (s >> 16) == 1 { 1 } else { 0 }
+    }
+
+    let mut init = Vec::with_capacity(128);
+    for y in 1..=64u64 {
+        init.push((2 << 16) | y); // (c, y)
+    }
+    for y in 1..=64u64 {
+        init.push((3 << 16) | y); // (d, y)
+    }
+    let mut meta = base_meta(init, vec!["AsymInv"]);
+    meta.symmetry = true;
+
+    // 1. Plain BFS with small table + small candidate staging (triggers table growth + span halving!)
+    let dev = MockBfsModel {
+        succ: c2c_succ,
+        fp: c2c_fp,
+        inv: asym_inv,
+        deadlock: true,
+        mem_words: 0,
+    };
+    let cfg = PlainConfig {
+        slots: 64,
+        max_slots: 1024,
+        frontier: 128,
+        max_frontier: 512,
+        batch: 4,
+        grow_load: 0.5,
+        fourfold_below: 1 << 26,
+        max_in_flight: 1,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    };
+    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    assert_eq!(
+        out.stop, None,
+        "asymmetric invariant must hold when (a, y) wins"
+    );
+    assert_eq!(out.totals.distinct, 192);
+    assert_eq!(out.totals.gen_all, 448);
+    assert_eq!(out.totals.depth, 2);
+
+    // 2. Device-resident compact BFS with reverse parent expansion
+    let mut cdev = MockDeviceCompact::new(c2c_succ, c2c_fp, asym_inv, 512, 512, 512);
+    let ccfg = DeviceCompactConfig {
+        slots: 512,
+        frontier: 512,
+        cands: 512,
+        buckets: cset::MIN_NB,
+        levels: false,
+        progress: None,
+    };
+    let cout = run_device_compact(&mut cdev, &meta, &ccfg, Instant::now()).unwrap();
+    assert_eq!(cout.stop, None);
+    assert_eq!(cout.totals.distinct, 192);
+    assert_eq!(cout.totals.gen_all, 448);
+    assert_eq!(cout.totals.depth, 2);
+
+    // 3. Reversing Init order puts (d, y) before (c, y) -> (b, y) wins -> AsymInv MUST fail!
+    let mut rev_init = Vec::with_capacity(128);
+    for y in 1..=64u64 {
+        rev_init.push((3 << 16) | y); // (d, y) first
+    }
+    for y in 1..=64u64 {
+        rev_init.push((2 << 16) | y); // (c, y) second
+    }
+    let mut rev_meta = base_meta(rev_init, vec!["AsymInv"]);
+    rev_meta.symmetry = true;
+    let out_fail = run_plain(&dev, &rev_meta, &cfg, Instant::now()).unwrap();
+    let stop = out_fail
+        .stop
+        .expect("when (b, y) comes first, AsymInv must fail");
+    assert_eq!((stop.err, stop.inv), (ERR_INVARIANT, 1));
 }
 
 // ---------------------------------------------------------------------------

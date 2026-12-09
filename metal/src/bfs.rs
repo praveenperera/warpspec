@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use eyre::{Result, bail, eyre};
 use serde_json::Value;
 use warpspec_gpu::abi::inv_key;
-use warpspec_gpu::bfs::{BfsControl, BfsDevice, BfsStats, PlainConfig, run_plain};
+use warpspec_gpu::bfs::{
+    BfsControl, BfsDevice, BfsStats, PlainConfig, SymCommitResult, SymExpandResult, run_plain,
+};
 use warpspec_gpu::init_pruned_stop;
 use warpspec_lir::meta::ModelMeta;
 
@@ -130,6 +132,28 @@ struct StepArgs {
     pad: u32,
 }
 
+/// msl/bfs.metal's `SymExpandArgs`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SymExpandArgs {
+    base_in: u64,
+    n: u64,
+    cand_cap: u64,
+    k: u32,
+    deadlock: u32,
+}
+
+/// msl/bfs.metal's `SymCommitArgs`
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SymCommitArgs {
+    n_win: u64,
+    base_out: u64,
+    next_cap: u64,
+    k: u32,
+    pad: u32,
+}
+
 /// The bytes of a plain value, for `setBytes`
 pub(crate) fn bytes_of<T: Copy>(v: &T) -> &[u8] {
     // SAFETY: T is plain data the caller passes by value to a kernel
@@ -214,6 +238,8 @@ struct MetalBfs<'g> {
     seed: Kernel,
     seed_ordered: Kernel,
     expand: Kernel,
+    expand_sym: Kernel,
+    sym_commit: Kernel,
     step: Kernel,
     zero: Kernel,
     rehash: Kernel,
@@ -221,6 +247,16 @@ struct MetalBfs<'g> {
     group: usize,
     group_u32: u32,
     deadlock: bool,
+}
+
+struct MetalSymBufs {
+    cand: Buffer,
+    cand_fp: Buffer,
+    cand_key: Buffer,
+    cand_len: Buffer,
+    winners: Buffer,
+    span_stats: Buffer,
+    cap: u64,
 }
 
 struct MetalBfsState {
@@ -232,6 +268,7 @@ struct MetalBfsState {
     grid: Buffer,
     k: u32,
     frontier: u64,
+    sym: Option<MetalSymBufs>,
 }
 
 impl MetalBfs<'_> {
@@ -298,6 +335,25 @@ impl BfsDevice for MetalBfs<'_> {
             st[6] = init.err as u32;
             st[7] = inv_key(init.inv);
         }
+        let sym = if meta.symmetry {
+            let cap = frontier.min(u64::from(u32::MAX));
+            let cap_usize = usize::try_from(cap)?;
+            Some(MetalSymBufs {
+                cand: self
+                    .gpu
+                    .buffer(state_bytes(cap, self.words)?, "symmetry candidates")?,
+                cand_fp: self
+                    .gpu
+                    .buffer(cap_usize * 8, "symmetry candidate fingerprints")?,
+                cand_key: self.gpu.buffer(cap_usize * 8, "symmetry candidate keys")?,
+                cand_len: self.gpu.buffer(4, "symmetry candidate count")?,
+                winners: self.gpu.buffer(cap_usize.max(1) * 4, "symmetry winners")?,
+                span_stats: self.gpu.buffer(STATS_WORDS * 4, "symmetry span stats")?,
+                cap,
+            })
+        } else {
+            None
+        };
         Ok(MetalBfsState {
             front,
             table,
@@ -307,6 +363,7 @@ impl BfsDevice for MetalBfs<'_> {
             grid,
             k,
             frontier,
+            sym,
         })
     }
 
@@ -468,6 +525,139 @@ impl BfsDevice for MetalBfs<'_> {
     fn eval_init(&self, init: &[u64]) -> Result<(Vec<u64>, Vec<u32>)> {
         eval_init_states(self.gpu, self.lib, self.words, init)
     }
+
+    fn sym_cand_cap(&self, state: &MetalBfsState) -> u64 {
+        state.sym.as_ref().map_or(0, |s| s.cap)
+    }
+
+    fn sym_expand_span(
+        &self,
+        state: &mut MetalBfsState,
+        cur: usize,
+        offset: u64,
+        n: u64,
+    ) -> Result<SymExpandResult> {
+        let sym = state
+            .sym
+            .as_mut()
+            .ok_or_else(|| eyre!("SYMMETRY staging buffers were not allocated"))?;
+        // SAFETY: no command buffer is queued on these buffers
+        unsafe {
+            sym.cand_len.slice_mut::<u32>(1)[0] = 0;
+            sym.span_stats.slice_mut::<u32>(STATS_WORDS).fill(0);
+        }
+        let args = SymExpandArgs {
+            base_in: offset,
+            n,
+            cand_cap: sym.cap,
+            k: state.k,
+            deadlock: u32::from(self.deadlock),
+        };
+        let mut b = self.gpu.batch()?;
+        b.dispatch(
+            &self.expand_sym,
+            &[
+                Arg::Buf(&state.front[cur]),
+                Arg::Buf(&sym.cand),
+                Arg::Buf(&sym.cand_fp),
+                Arg::Buf(&sym.cand_key),
+                Arg::Buf(&sym.cand_len),
+                Arg::Buf(&state.table),
+                Arg::Buf(&sym.span_stats),
+                Arg::Bytes(bytes_of(&args)),
+            ],
+            n,
+            self.group.min(self.expand_sym.max_threads()),
+        );
+        let gpu_s = b.finish()?.gpu_s;
+        let st = read_stats(&sym.span_stats);
+        // SAFETY: the command buffer finished
+        let n_cand = u64::from(unsafe { sym.cand_len.slice::<u32>(1)[0] });
+        Ok(SymExpandResult {
+            n_cand,
+            gen_all: st.gen_all,
+            gen_in: st.gen_in,
+            err: st.err,
+            inv: st.inv,
+            gpu_s_nanos: (gpu_s * 1e9) as u64,
+        })
+    }
+
+    fn sym_read_candidates(
+        &self,
+        state: &MetalBfsState,
+        n_cand: u64,
+    ) -> Result<(Vec<u64>, Vec<u64>)> {
+        let sym = state
+            .sym
+            .as_ref()
+            .ok_or_else(|| eyre!("SYMMETRY staging buffers were not allocated"))?;
+        let n = usize::try_from(n_cand)?;
+        // SAFETY: the expand command buffer finished and wrote `n` entries
+        Ok(unsafe {
+            (
+                sym.cand_fp.slice::<u64>(n).to_vec(),
+                sym.cand_key.slice::<u64>(n).to_vec(),
+            )
+        })
+    }
+
+    fn sym_commit_winners(
+        &self,
+        state: &mut MetalBfsState,
+        next: usize,
+        base_out: u64,
+        winners: &[u32],
+    ) -> Result<SymCommitResult> {
+        let sym = state
+            .sym
+            .as_mut()
+            .ok_or_else(|| eyre!("SYMMETRY staging buffers were not allocated"))?;
+        if winners.is_empty() {
+            return Ok(SymCommitResult::default());
+        }
+        let need_bytes = winners.len() * 4;
+        if need_bytes > sym.winners.bytes {
+            sym.winners = self.gpu.buffer(need_bytes, "symmetry winners")?;
+        }
+        // SAFETY: no command buffer is queued on these buffers
+        unsafe {
+            sym.winners
+                .slice_mut::<u32>(winners.len())
+                .copy_from_slice(winners);
+            sym.span_stats.slice_mut::<u32>(STATS_WORDS).fill(0);
+        }
+        let args = SymCommitArgs {
+            n_win: winners.len() as u64,
+            base_out,
+            next_cap: state.frontier,
+            k: state.k,
+            pad: 0,
+        };
+        let mut b = self.gpu.batch()?;
+        b.dispatch(
+            &self.sym_commit,
+            &[
+                Arg::Buf(&sym.cand),
+                Arg::Buf(&sym.cand_fp),
+                Arg::Buf(&sym.winners),
+                Arg::Buf(&state.front[next]),
+                Arg::Buf(&state.table),
+                Arg::Buf(&sym.span_stats),
+                Arg::Bytes(bytes_of(&args)),
+            ],
+            winners.len() as u64,
+            self.group.min(self.sym_commit.max_threads()),
+        );
+        let gpu_s = b.finish()?.gpu_s;
+        let st = read_stats(&sym.span_stats);
+        Ok(SymCommitResult {
+            added: st.added,
+            err: st.err,
+            inv: st.inv,
+            gpu_s_nanos: (gpu_s * 1e9) as u64,
+        })
+    }
 }
 
 /// Compiles `model` and searches its state space
@@ -501,6 +691,8 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let seed = gpu.kernel(&lib, "ws_seed")?;
     let seed_ordered = gpu.kernel(&lib, "ws_seed_ordered")?;
     let expand = gpu.kernel(&lib, "ws_expand")?;
+    let expand_sym = gpu.kernel(&lib, "ws_expand_sym")?;
+    let sym_commit = gpu.kernel(&lib, "ws_sym_commit")?;
     let step = gpu.kernel(&lib, "ws_step")?;
     let zero = gpu.kernel(&lib, "ws_zero")?;
     let rehash = gpu.kernel(&lib, "ws_rehash")?;
@@ -515,6 +707,8 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         seed,
         seed_ordered,
         expand,
+        expand_sym,
+        sym_commit,
         step,
         zero,
         rehash,

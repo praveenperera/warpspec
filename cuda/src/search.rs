@@ -6,12 +6,15 @@ use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
 use warpspec_gpu::abi::inv_code;
-use warpspec_gpu::bfs::{BfsControl, BfsDevice, BfsStats, PlainConfig, run_plain};
+use warpspec_gpu::bfs::{
+    BfsControl, BfsDevice, BfsStats, PlainConfig, SymCommitResult, SymExpandResult, run_plain,
+};
 use warpspec_gpu::compact::{CompactDevice, DeviceCompactConfig, run_device_compact};
 use warpspec_gpu::{checks_pruned, init_pruned_stats};
 use warpspec_lir::meta::ViewMode;
 use warpspec_ptx::abi::{
-    CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST, CTL_WORDS, FLAG_DEADLOCK, FLAG_DEFER_INV,
+    CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST, CTL_WORDS, FLAG_CSET, FLAG_DEADLOCK,
+    FLAG_DEFER_INV,
 };
 
 pub use warpspec_gpu::abi::{
@@ -108,6 +111,8 @@ pub(crate) fn drv_err(e: DriverError) -> SearchError {
 struct Fns {
     seed: Function,
     expand: Function,
+    expand_sym: Option<Function>,
+    sym_commit: Option<Function>,
     step: Function,
     rehash: Function,
     check: Function,
@@ -185,9 +190,20 @@ impl Gpu {
                 .function(name)
                 .map_err(|e| SearchError::Load(e.to_string()))
         };
+        let symmetry = kernels.model().meta.symmetry;
         let fns = Fns {
             seed: f("ws_seed")?,
             expand: f("ws_expand")?,
+            expand_sym: if symmetry {
+                Some(f("ws_expand_sym")?)
+            } else {
+                None
+            },
+            sym_commit: if symmetry {
+                Some(f("ws_sym_commit")?)
+            } else {
+                None
+            },
             step: f("ws_step")?,
             rehash: f("ws_rehash")?,
             check: f("ws_check")?,
@@ -488,6 +504,141 @@ impl Gpu {
         }
         .map_err(drv_err)
     }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn expand_sym(
+        &self,
+        cur: &Buffer,
+        base_in: u64,
+        n: u64,
+        cand: &Buffer,
+        cand_fp: &Buffer,
+        cand_key: &Buffer,
+        cand_len: &Buffer,
+        cand_cap: u64,
+        visited: Option<(&Buffer, u64)>,
+        use_cset: bool,
+        stats: &Buffer,
+    ) -> R<()> {
+        let f = self.fns.expand_sym.as_ref().ok_or_else(|| {
+            SearchError::Load("ws_expand_sym kernel missing for SYMMETRY model".into())
+        })?;
+        let w = self.w;
+        fits(
+            f.name(),
+            &[
+                (cur, base_in.saturating_add(n), w),
+                (cand, cand_cap, w),
+                (cand_fp, cand_cap, 1),
+                (cand_key, cand_cap, 1),
+                (cand_len, 1, 1),
+                (stats, 5, 1),
+            ],
+        )?;
+        let (vis_arg, cap_or_nb) = match visited {
+            Some((buf, cap)) => {
+                let words = if use_cset { cset::WORDS } else { 1 };
+                fits(f.name(), &[(buf, cap, words)])?;
+                (Arg::Buf(buf), cap)
+            }
+            None => (Arg::U64(0), 0),
+        };
+        let flags = self.flags | if use_cset { FLAG_CSET } else { 0 };
+        // SAFETY: arguments match ws_expand_sym in bfs.cuh / warpspec-ptx and passed `fits`
+        unsafe {
+            self.dev.launch(
+                f,
+                grid(n).min(self.wide),
+                BLOCK,
+                &[
+                    Arg::Buf(cur),
+                    Arg::U64(base_in),
+                    Arg::U64(n),
+                    Arg::Buf(cand),
+                    Arg::Buf(cand_fp),
+                    Arg::Buf(cand_key),
+                    Arg::Buf(cand_len),
+                    Arg::U64(cand_cap),
+                    vis_arg,
+                    Arg::U64(cap_or_nb),
+                    Arg::Buf(stats),
+                    Arg::U64(flags),
+                ],
+            )
+        }
+        .map_err(drv_err)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn sym_commit(
+        &self,
+        cand: &Buffer,
+        cand_fp: &Buffer,
+        winners: &Buffer,
+        n_win: u64,
+        next: &Buffer,
+        base_out: u64,
+        next_cap: u64,
+        table: Option<(&Buffer, u64)>,
+        stats: &Buffer,
+        defer: Defer,
+    ) -> R<()> {
+        if n_win == 0 {
+            return Ok(());
+        }
+        let f = self.fns.sym_commit.as_ref().ok_or_else(|| {
+            SearchError::Load("ws_sym_commit kernel missing for SYMMETRY model".into())
+        })?;
+        let w = self.w;
+        fits(
+            f.name(),
+            &[
+                (winners, n_win.div_ceil(2), 1),
+                (next, next_cap, w),
+                (stats, 5, 1),
+            ],
+        )?;
+        let (tab_arg, cap) = match table {
+            Some((buf, slots)) => {
+                fits(f.name(), &[(buf, slots, 1)])?;
+                (Arg::Buf(buf), slots)
+            }
+            None => (Arg::U64(0), 0),
+        };
+        // SAFETY: arguments match ws_sym_commit in bfs.cuh / warpspec-ptx and passed `fits`
+        unsafe {
+            self.dev.launch(
+                f,
+                grid(n_win).min(self.wide),
+                BLOCK,
+                &[
+                    Arg::Buf(cand),
+                    Arg::Buf(cand_fp),
+                    Arg::Buf(winners),
+                    Arg::U64(n_win),
+                    Arg::Buf(next),
+                    Arg::U64(base_out),
+                    Arg::U64(next_cap),
+                    tab_arg,
+                    Arg::U64(cap),
+                    Arg::Buf(stats),
+                    Arg::U64(defer.flag()),
+                ],
+            )
+        }
+        .map_err(drv_err)
+    }
+}
+
+/// Packs `u32` candidate indices into little-endian `u64` words for upload into a CUDA `Buffer`.
+pub(crate) fn pack_u32s(vals: &[u32]) -> Vec<u64> {
+    vals.chunks(2)
+        .map(|c| {
+            let lo = u64::from(c[0]);
+            let hi = c.get(1).map_or(0, |&x| u64::from(x));
+            lo | (hi << 32)
+        })
+        .collect()
 }
 
 /// What the plain search does after stopping with control words `ctl` and stats `st`, its
@@ -522,6 +673,18 @@ pub fn next(
     )
 }
 
+/// Staging buffers allocated only when `meta.symmetry` is true for deterministic parent-order
+/// orbit tie-breaking in plain BFS.
+struct SymBufs {
+    cand: Buffer,
+    cand_fp: Buffer,
+    cand_key: Buffer,
+    cand_len: Buffer,
+    winners: Buffer,
+    span_stats: Buffer,
+    cap: u64,
+}
+
 /// Buffers held by one CUDA plain BFS session.
 struct PlainState {
     front: [Buffer; 2],
@@ -531,6 +694,7 @@ struct PlainState {
     ctl: Buffer,
     slots: u64,
     frontier: u64,
+    sym: Option<SymBufs>,
 }
 
 /// Private adapter so `BfsDevice` associated types stay internal to `warpspec-cuda`.
@@ -558,6 +722,23 @@ impl BfsDevice for CudaBfs<'_> {
     }
 
     fn init_state(&self, slots: u64, frontier: u64, meta: &ModelMeta) -> R<PlainState> {
+        let sym = if meta.symmetry {
+            let cap = frontier.min(u64::from(u32::MAX));
+            let mut sb = SymBufs {
+                cand: self.0.alloc(cap, self.0.w)?,
+                cand_fp: self.0.alloc(cap, 1)?,
+                cand_key: self.0.alloc(cap, 1)?,
+                cand_len: self.0.alloc(1, 1)?,
+                winners: self.0.alloc(cap.div_ceil(2), 1)?,
+                span_stats: self.0.alloc(5, 1)?,
+                cap,
+            };
+            sb.cand_len.zero().map_err(drv_err)?;
+            sb.span_stats.zero().map_err(drv_err)?;
+            Some(sb)
+        } else {
+            None
+        };
         let mut p = PlainState {
             front: [
                 self.0.alloc(frontier, self.0.w)?,
@@ -569,6 +750,7 @@ impl BfsDevice for CudaBfs<'_> {
             ctl: self.0.alloc(CTL_WORDS as u64, 1)?,
             slots,
             frontier,
+            sym,
         };
         for b in [&mut p.table, &mut p.next_len, &mut p.stats, &mut p.ctl] {
             b.zero().map_err(drv_err)?;
@@ -720,6 +902,102 @@ impl BfsDevice for CudaBfs<'_> {
     fn eval_init(&self, init: &[u64]) -> R<(Vec<u64>, Vec<u32>)> {
         self.0.eval_init(init)
     }
+
+    fn sym_cand_cap(&self, state: &PlainState) -> u64 {
+        state.sym.as_ref().map_or(0, |s| s.cap)
+    }
+
+    fn sym_expand_span(
+        &self,
+        state: &mut PlainState,
+        cur: usize,
+        offset: u64,
+        n: u64,
+    ) -> R<SymExpandResult> {
+        let sym = state.sym.as_mut().ok_or_else(|| {
+            SearchError::Stopped("SYMMETRY staging buffers were not allocated".into())
+        })?;
+        sym.cand_len.zero().map_err(drv_err)?;
+        sym.span_stats.zero().map_err(drv_err)?;
+        self.0.expand_sym(
+            &state.front[cur],
+            offset,
+            n,
+            &sym.cand,
+            &sym.cand_fp,
+            &sym.cand_key,
+            &sym.cand_len,
+            sym.cap,
+            Some((&state.table, state.slots)),
+            false,
+            &sym.span_stats,
+        )?;
+        let n_cand = sym.cand_len.download_prefix(1).map_err(drv_err)?[0];
+        let st = sym.span_stats.download_prefix(5).map_err(drv_err)?;
+        Ok(SymExpandResult {
+            n_cand,
+            gen_all: st[0],
+            gen_in: st[1],
+            err: st[3],
+            inv: inv_code(st[4]),
+            gpu_s_nanos: 0,
+        })
+    }
+
+    fn sym_read_candidates(&self, state: &PlainState, n_cand: u64) -> R<(Vec<u64>, Vec<u64>)> {
+        let sym = state.sym.as_ref().ok_or_else(|| {
+            SearchError::Stopped("SYMMETRY staging buffers were not allocated".into())
+        })?;
+        let n = usize::try_from(n_cand)
+            .map_err(|_| SearchError::Stopped(format!("candidate count overflow: {n_cand}")))?;
+        let fps = sym.cand_fp.download_prefix(n).map_err(drv_err)?;
+        let keys = sym.cand_key.download_prefix(n).map_err(drv_err)?;
+        Ok((fps, keys))
+    }
+
+    fn sym_commit_winners(
+        &self,
+        state: &mut PlainState,
+        next: usize,
+        base_out: u64,
+        winners: &[u32],
+    ) -> R<SymCommitResult> {
+        let sym = state.sym.as_mut().ok_or_else(|| {
+            SearchError::Stopped("SYMMETRY staging buffers were not allocated".into())
+        })?;
+        let packed = pack_u32s(winners);
+        if packed.len() > sym.winners.len() {
+            sym.winners = self.0.alloc(packed.len() as u64, 1)?;
+        }
+        sym.winners.upload(&packed).map_err(drv_err)?;
+        sym.span_stats.zero().map_err(drv_err)?;
+        self.0.sym_commit(
+            &sym.cand,
+            &sym.cand_fp,
+            &sym.winners,
+            winners.len() as u64,
+            &state.front[next],
+            base_out,
+            state.frontier,
+            Some((&state.table, state.slots)),
+            &sym.span_stats,
+            Defer::No,
+        )?;
+        let st = sym.span_stats.download_prefix(5).map_err(drv_err)?;
+        Ok(SymCommitResult {
+            added: st[2],
+            err: st[3],
+            inv: inv_code(st[4]),
+            gpu_s_nanos: 0,
+        })
+    }
+}
+
+/// Device-resident compact-set symmetry staging buffers.
+struct CompactSymBufs {
+    cand_fp: Buffer,
+    cand_key: Buffer,
+    winners: Buffer,
 }
 
 /// Device-resident compact-set adapter for `warpspec_gpu::compact::run_device_compact`.
@@ -738,11 +1016,28 @@ struct CudaCompact<'g> {
     frontier: u64,
     cands: u64,
     nb: u64,
+    sym: Option<CompactSymBufs>,
 }
 
 impl<'g> CudaCompact<'g> {
-    fn new(gpu: &'g Gpu, slots: u64, frontier: u64, cands: u64, nb: u64) -> R<Self> {
+    fn new(
+        gpu: &'g Gpu,
+        slots: u64,
+        frontier: u64,
+        cands: u64,
+        nb: u64,
+        symmetry: bool,
+    ) -> R<Self> {
         let w = gpu.w;
+        let sym = if symmetry {
+            Some(CompactSymBufs {
+                cand_fp: gpu.alloc(cands, 1)?,
+                cand_key: gpu.alloc(cands, 1)?,
+                winners: gpu.alloc(cands.div_ceil(2), 1)?,
+            })
+        } else {
+            None
+        };
         let mut c = Self {
             gpu,
             set: gpu.alloc(nb, cset::WORDS)?,
@@ -758,6 +1053,7 @@ impl<'g> CudaCompact<'g> {
             frontier,
             cands,
             nb,
+            sym,
         };
         for b in [
             &mut c.set,
@@ -875,6 +1171,70 @@ impl CompactDevice for CudaCompact<'_> {
     fn eval_init(&self, init: &[u64]) -> R<(Vec<u64>, Vec<u32>)> {
         self.gpu.eval_init(init)
     }
+
+    fn sym_seed_to_next(&mut self, n_cand: u64) -> R<()> {
+        if n_cand == 0 {
+            return Ok(());
+        }
+        let words = usize::try_from(n_cand)
+            .ok()
+            .and_then(|n| n.checked_mul(self.gpu.w))
+            .ok_or_else(|| SearchError::Stopped(format!("seed state count overflow: {n_cand}")))?;
+        self.next.copy_from(&self.cand, words).map_err(drv_err)
+    }
+
+    fn sym_expand(&mut self, n: u64) -> R<()> {
+        let sym = self.sym.as_ref().ok_or_else(|| {
+            SearchError::Stopped("compact SYMMETRY buffers were not allocated".into())
+        })?;
+        self.gpu.expand_sym(
+            &self.cur,
+            0,
+            n,
+            &self.cand,
+            &sym.cand_fp,
+            &sym.cand_key,
+            &self.cand_len,
+            self.cands,
+            Some((&self.set, self.nb)),
+            true,
+            &self.stats,
+        )
+    }
+
+    fn sym_read_candidates(&self, n_cand: u64) -> R<(Vec<u64>, Vec<u64>)> {
+        let sym = self.sym.as_ref().ok_or_else(|| {
+            SearchError::Stopped("compact SYMMETRY buffers were not allocated".into())
+        })?;
+        let n = usize::try_from(n_cand)
+            .map_err(|_| SearchError::Stopped(format!("candidate count overflow: {n_cand}")))?;
+        let fps = sym.cand_fp.download_prefix(n).map_err(drv_err)?;
+        let keys = sym.cand_key.download_prefix(n).map_err(drv_err)?;
+        Ok((fps, keys))
+    }
+
+    fn sym_gather_and_check(&mut self, winners: &[u32]) -> R<()> {
+        let sym = self.sym.as_mut().ok_or_else(|| {
+            SearchError::Stopped("compact SYMMETRY buffers were not allocated".into())
+        })?;
+        let packed = pack_u32s(winners);
+        if packed.len() > sym.winners.len() {
+            sym.winners = self.gpu.alloc(packed.len() as u64, 1)?;
+        }
+        sym.winners.upload(&packed).map_err(drv_err)?;
+        self.gpu.sym_commit(
+            &self.cand,
+            &sym.cand_fp,
+            &sym.winners,
+            winners.len() as u64,
+            &self.next,
+            0,
+            self.frontier,
+            None,
+            &self.stats,
+            Defer::No,
+        )
+    }
 }
 
 /// Searches the model `kernels` were compiled from with them, on CUDA device `opts.device`.
@@ -981,7 +1341,7 @@ fn compact(
             message: "frontier or candidate buffer smaller than Init".into(),
         });
     }
-    let mut dev = CudaCompact::new(gpu, opts.slots, frontier, cands, nb)?;
+    let mut dev = CudaCompact::new(gpu, opts.slots, frontier, cands, nb, model.meta.symmetry)?;
     let cfg = DeviceCompactConfig {
         slots: opts.slots,
         frontier,
@@ -1176,6 +1536,7 @@ mod tests {
             ("WS_STOP_PAUSE", STOP_PAUSE),
             ("WS_FLAG_DEADLOCK", FLAG_DEADLOCK),
             ("WS_FLAG_DEFER_INV", FLAG_DEFER_INV),
+            ("WS_FLAG_CSET", FLAG_CSET),
             ("WS_ERR_INVARIANT", ERR_INVARIANT),
             ("WS_ERR_FRONTIER_FULL", ERR_FRONTIER_FULL),
             ("WS_ERR_ENCODING", ERR_ENCODING),

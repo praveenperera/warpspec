@@ -13,8 +13,18 @@ use crate::cset;
 use crate::driver::Buffer;
 use crate::search::{
     Defer, Gpu, Options, Progress, R, SearchError, Searched, SpillConfig, Totals, drv_err, finish,
+    pack_u32s,
 };
 use crate::{Model, ModelMeta, Stop};
+
+/// Extra staging buffers for deterministic SYMMETRY expansion in CUDA `--spill`.
+struct SpillSymBufs {
+    cand_key: Buffer,
+    winners: Buffer,
+    /// Tracks fingerprints already inserted into the hot tier during multi-batch `seed` levels.
+    seed_seen: std::collections::HashSet<u64>,
+    in_seed: bool,
+}
 
 /// CUDA buffers implementing `warpspec_gpu::spill::SpillDevice`.
 struct CudaSpill<'a> {
@@ -36,6 +46,7 @@ struct CudaSpill<'a> {
     cands: u64,
     threads: usize,
     progress: Option<Progress>,
+    sym: Option<SpillSymBufs>,
 }
 
 impl CudaSpill<'_> {
@@ -79,12 +90,82 @@ impl SpillDevice for CudaSpill<'_> {
         Ok(())
     }
 
-    fn expand_span(&mut self, words: &[u64], seed: bool, _out: &mut Misses) -> Result<SpanExpand> {
+    fn expand_span(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<SpanExpand> {
         let w = self.meta.words;
         let n = (words.len() / w) as u64;
         self.cur.upload(words)?;
         self.stats.zero()?;
         self.cand_len.zero()?;
+
+        if !seed
+            && let Some(sym) = self.sym.as_mut()
+        {
+            if sym.in_seed {
+                sym.in_seed = false;
+                sym.seed_seen.clear();
+                sym.seed_seen.shrink_to_fit();
+            }
+            self.gpu.expand_sym(
+                &self.cur,
+                0,
+                n,
+                &self.cand,
+                &self.fps,
+                &sym.cand_key,
+                &self.cand_len,
+                self.cands,
+                Some((&self.set, self.g.nb)),
+                true,
+                &self.stats,
+            )?;
+            let st = self.stats.download_prefix(5)?;
+            let n_cand = self.cand_len.download_prefix(1)?[0];
+            let overflowed = n_cand > self.cands
+                || st[3] & (warpspec_gpu::abi::ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0;
+            if !overflowed && n_cand > 0 {
+                let k = usize::try_from(n_cand)?;
+                let fps = self.fps.download_prefix(k)?;
+                let keys = sym.cand_key.download_prefix(k)?;
+                let winners = warpspec_gpu::symmetry::select_winners(&fps, &keys);
+                let n_win = winners.len();
+                if n_win > 0 {
+                    let packed = pack_u32s(&winners);
+                    if packed.len() > sym.winners.len() {
+                        sym.winners = self.gpu.alloc(packed.len() as u64, 1)?;
+                    }
+                    sym.winners.upload(&packed)?;
+                    self.gpu.sym_commit(
+                        &self.cand,
+                        &self.fps,
+                        &sym.winners,
+                        n_win as u64,
+                        &self.miss,
+                        0,
+                        self.cands,
+                        None,
+                        &self.stats,
+                        Defer::Invariants,
+                    )?;
+                    let at = out.words.len();
+                    out.words.resize(at + n_win * w, 0);
+                    self.miss.download(&mut out.words[at..])?;
+                    out.fps.reserve(n_win);
+                    for &idx in &winners {
+                        out.fps.push(fps[idx as usize]);
+                    }
+                }
+            }
+            return Ok(SpanExpand {
+                n_cand,
+                gen_all: st[0],
+                gen_in: st[1],
+                added: 0,
+                err: st[3],
+                inv: inv_code(st[4]),
+                misses_collected: !overflowed,
+            });
+        }
+
         self.gpu.expand(
             seed,
             &self.cur,
@@ -100,6 +181,34 @@ impl SpillDevice for CudaSpill<'_> {
         )?;
         let st = self.stats.download_prefix(5)?;
         let n_cand = self.cand_len.download_prefix(1)?[0];
+        if seed && let Some(sym) = self.sym.as_mut() {
+            sym.in_seed = true;
+            let overflowed = n_cand > self.cands
+                || st[3] & (warpspec_gpu::abi::ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0;
+            if !overflowed && n_cand > 0 {
+                // `ws_seed` wrote candidates in exact Init order; preserve that order instead
+                // of scrambling via parallel `ws_filter`.
+                self.gpu.fingerprints(&self.cand, n_cand, &self.fps)?;
+                let k = usize::try_from(n_cand)?;
+                let cand_words = self.cand.download_prefix(k * w)?;
+                let cand_fps = self.fps.download_prefix(k)?;
+                for (i, &fp) in cand_fps.iter().enumerate() {
+                    if !sym.seed_seen.contains(&fp) {
+                        out.words.extend_from_slice(&cand_words[i * w..(i + 1) * w]);
+                        out.fps.push(fp);
+                    }
+                }
+            }
+            return Ok(SpanExpand {
+                n_cand,
+                gen_all: st[0],
+                gen_in: st[1],
+                added: st[2],
+                err: st[3],
+                inv: inv_code(st[4]),
+                misses_collected: !overflowed,
+            });
+        }
         Ok(SpanExpand {
             n_cand,
             gen_all: st[0],
@@ -153,9 +262,14 @@ impl SpillDevice for CudaSpill<'_> {
         })
     }
 
-    fn insert_batch(&mut self, words: &[u64], _fps: &[u64]) -> Result<u64> {
+    fn insert_batch(&mut self, words: &[u64], fps: &[u64]) -> Result<u64> {
         let w = self.meta.words;
         let n = (words.len() / w) as u64;
+        if let Some(sym) = self.sym.as_mut()
+            && sym.in_seed
+        {
+            sym.seed_seen.extend(fps.iter().copied());
+        }
         self.cur.upload(words)?;
         self.fstats.zero()?;
         self.gpu
@@ -219,6 +333,16 @@ pub(crate) fn run(
     let slots = opts.slots;
     let cands = frontier;
     let threads = opts.threads.max(1);
+    let sym = if m.symmetry {
+        Some(SpillSymBufs {
+            cand_key: gpu.alloc(cands, 1)?,
+            winners: gpu.alloc(cands.div_ceil(2), 1)?,
+            seed_seen: std::collections::HashSet::new(),
+            in_seed: false,
+        })
+    } else {
+        None
+    };
     let mut dev = CudaSpill {
         gpu: &gpu,
         meta: m,
@@ -238,6 +362,7 @@ pub(crate) fn run(
         cands,
         threads,
         progress: opts.progress,
+        sym,
     };
     for b in [
         &mut dev.set,

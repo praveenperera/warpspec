@@ -314,8 +314,8 @@ pub fn compile_direct_program(
     let start = Instant::now();
     let target = target(arch)?;
     let agreed = format!(
-        "words={} view={} init_error={}",
-        model.meta.words, model.meta.view, model.meta.view_init_error
+        "words={} view={} init_error={} symmetry={}",
+        model.meta.words, model.meta.view, model.meta.view_init_error, model.meta.symmetry
     );
     let which = match program {
         Program::Search => "search",
@@ -389,6 +389,12 @@ fn agrees(
         return Err(Blocker::construct(
             warpspec_ptx::BACKEND,
             "the IR's VIEW and its metadata's disagree",
+        ));
+    }
+    if ir.symmetry != meta.symmetry {
+        return Err(Blocker::construct(
+            warpspec_ptx::BACKEND,
+            "the IR's SYMMETRY and its metadata's disagree",
         ));
     }
     Ok(())

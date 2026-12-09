@@ -24,8 +24,8 @@ use crate::check_order::{
     rank_continue as rank, scan_invariants, walk_init_continue,
 };
 use crate::cset;
-use crate::generated::{Auto, ExpandFrom, FpTable, GenSink, InvFailure, Level, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, expand_from_at, grown, human_bytes, in_order, par_over, summary};
-use crate::spill::cpu::Cpu;
+use crate::generated::{Auto, ExpandFrom, FpTable, GenSink, InvFailure, Level, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, chunks_of_len, expand_from_at, grown, human_bytes, in_order, par_over, summary};
+use crate::spill::cpu::{Cpu, ExpandWork, SpillSink};
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, FpSet, PrunedChecks, Target};
 
@@ -291,6 +291,21 @@ impl<'a, P: Spec> Sink<'a, P> {
             return;
         }
         let fp = P::fingerprint(s);
+        self.admit_fp_inner(s, fp);
+    }
+
+    fn admit_fp(&mut self, s: &P::St, fp: u64) {
+        if self.table.failed() {
+            return;
+        }
+        if self.room == NoRoom::Wait && (self.defer || !self.pending.is_empty()) {
+            self.pending.push((*s, self.at));
+            return;
+        }
+        self.admit_fp_inner(s, fp);
+    }
+
+    fn admit_fp_inner(&mut self, s: &P::St, fp: u64) {
         loop {
             match self.table.table().insert_within::<P>(fp, self.probes).0 {
                 0 => return,
@@ -637,7 +652,26 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
         crate::progress::level(tot.depth, tot.gen_all, tot.distinct, width);
         let depth = tot.depth;
         let single = seed || threads == 1;
-        let chunks = if single { Vec::new() } else { chunks_of(&cur) };
+        let sym_par = !single && P::meta().symmetry;
+        const SYM_CHUNK: usize = 256;
+        let chunks = if single {
+            Vec::new()
+        } else if sym_par {
+            chunks_of_len(&cur, SYM_CHUNK)
+        } else {
+            chunks_of(&cur)
+        };
+        let seg_base: Vec<usize> = if sym_par {
+            cur.iter()
+                .scan(0usize, |at, v| {
+                    let b = *at;
+                    *at += v.len();
+                    Some(b)
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
         let mut part = Part::<P>::default();
         let mut from = 0;
         let mut cursor = (0usize, 0usize);
@@ -735,6 +769,136 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                 let grow_err = sink.table.take_err();
                 part.take(sink)?;
                 grow_err?;
+            } else if sym_par {
+                // Under SYMMETRY, expand a batch of chunks in parallel against the read-only
+                // table, then commit in exact frontier order so orbit representatives and
+                // `--continue` violation counts match 1-worker TLC.
+                struct SymContChunk<St> {
+                    cands: Vec<(St, u64, Met)>,
+                    gen_all: u64,
+                    gen_in: u64,
+                    found: Found<St>,
+                }
+                struct SymContSink<'a, P: Spec> {
+                    table: &'a FpTable,
+                    probes: u64,
+                    seen: &'a mut FpSet,
+                    at: Met,
+                    cands: Vec<(P::St, u64, Met)>,
+                    gen_all: u64,
+                    gen_in: u64,
+                }
+                impl<P: Spec> GenSink<P::St> for SymContSink<'_, P> {
+                    fn generated(&mut self) {
+                        self.gen_all += 1;
+                    }
+                    fn emit(&mut self, s: &P::St) {
+                        self.gen_in += 1;
+                        let fp = P::fingerprint(s);
+                        if self.table.contains_within::<P>(fp, self.probes) {
+                            return;
+                        }
+                        if self.seen.insert(fp) {
+                            self.cands.push((*s, fp, self.at));
+                        }
+                    }
+                    fn overflow(&mut self) {}
+                    fn pruned(&mut self, _: u32) {}
+                    fn ordinal(&mut self, seq: u64) {
+                        self.at = self.at.nth(seq);
+                    }
+                }
+                let probes = room.probes(&table);
+                let max_chunks = (threads * 4).max(16);
+                let batch_end = (from + max_chunks).min(chunks.len());
+                let cand_bytes = std::mem::size_of::<(P::St, u64, Met)>().max(1) as u64;
+                let cand_budget = trip.min((64 << 20) / cand_bytes).max(1);
+                let idx = std::sync::atomic::AtomicUsize::new(from);
+                let held = std::sync::atomic::AtomicU64::new(0);
+                let workers = threads.min(batch_end - from).max(1);
+                let mut batch: Vec<(usize, SymContChunk<P::St>)> = std::thread::scope(|sc| {
+                    let table = &table;
+                    let cur = &cur;
+                    let chunks = &chunks;
+                    let seg_base = &seg_base;
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            sc.spawn(|| {
+                                let mut seen = FpSet::default();
+                                let mut mine = Vec::new();
+                                while held.load(std::sync::atomic::Ordering::Relaxed) < cand_budget {
+                                    let k = idx.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                    if k >= batch_end {
+                                        break;
+                                    }
+                                    let (g, a) = chunks[k];
+                                    let seg = &cur[g];
+                                    let slice = &seg[a..(a + SYM_CHUNK).min(seg.len())];
+                                    seen.clear();
+                                    let mut sink = SymContSink::<P> {
+                                        table,
+                                        probes,
+                                        seen: &mut seen,
+                                        at: Met::somewhere(depth),
+                                        cands: Vec::new(),
+                                        gen_all: 0,
+                                        gen_in: 0,
+                                    };
+                                    let mut local_found = Found::default();
+                                    for (j, s) in slice.iter().enumerate() {
+                                        let at = Met::at(depth, (seg_base[g] + a + j) as u64);
+                                        sink.at = at;
+                                        let notes = expand_noting::<P, _>(s, inline, deadlock, depth, at, &mut sink);
+                                        local_found.merge(notes);
+                                    }
+                                    held.fetch_add(sink.cands.len() as u64, std::sync::atomic::Ordering::Relaxed);
+                                    mine.push((
+                                        k,
+                                        SymContChunk {
+                                            cands: sink.cands,
+                                            gen_all: sink.gen_all,
+                                            gen_in: sink.gen_in,
+                                            found: local_found,
+                                        },
+                                    ));
+                                }
+                                mine
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().expect("continue symmetry worker panicked"))
+                        .collect()
+                });
+                batch.sort_by_key(|(k, _)| *k);
+
+                let base_states = width + part.added + part.pending.len() as u64;
+                let t_ref = TableRef::unique::<P>(&mut table, auto, tot.distinct + part.added, base_states, tot.depth, &mut grows, &mut grow_s);
+                let mut sink = Sink::<P>::with_table(t_ref, depth + 1, room, !part.pending.is_empty());
+                for (k, chunk) in batch {
+                    sink.gen_all += chunk.gen_all;
+                    sink.gen_in += chunk.gen_in;
+                    sink.found.merge(chunk.found);
+                    for (t, fp, met) in chunk.cands {
+                        sink.at = met;
+                        sink.admit_fp(&t, fp);
+                        if sink.table.failed() || sink.full {
+                            break;
+                        }
+                    }
+                    from = k + 1;
+                    if sink.table.failed()
+                        || sink.full
+                        || sink.waiting()
+                        || sink.table.must_spill::<P>(sink.added, sink.pending.len(), sink.waiting(), &mut sink.probes, sink.room)
+                    {
+                        break;
+                    }
+                }
+                let grow_err = sink.table.take_err();
+                part.take(sink)?;
+                grow_err?;
             } else {
                 let level = Level { segs: &cur, chunks: &chunks };
                 let defer = !part.pending.is_empty();
@@ -793,10 +957,21 @@ impl<P: Spec> Engine for NotingCpu<P> {
     }
 
     fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
-        let (inline, deadlock, depth) = (self.inline, self.deadlock, self.depth);
-        // the tier's chunks keep no place in the level
-        let at = Met::somewhere(depth);
-        let (e, notes) = self.cpu.expand_by(words, seed, out, |sink, found: &mut Found<P::St>, s| found.merge(expand_noting::<P, _>(s, inline, deadlock, depth, at, sink)))?;
+        struct NotingWork {
+            inline: bool,
+            deadlock: bool,
+            depth: u64,
+        }
+        impl<P: Spec> ExpandWork<P> for NotingWork {
+            type Extra = Found<P::St>;
+            fn expand<S: SpillSink<P::St>>(&self, sink: &mut S, found: &mut Found<P::St>, s: &P::St) {
+                // the tier's chunks keep no place in the level
+                let at = Met::somewhere(self.depth);
+                found.merge(expand_noting::<P, _>(s, self.inline, self.deadlock, self.depth, at, sink));
+            }
+        }
+        let work = NotingWork { inline: self.inline, deadlock: self.deadlock, depth: self.depth };
+        let (e, notes) = self.cpu.expand_by(words, seed, out, &work)?;
         // a chunk that overflowed runs again, and notes its failures then
         if let Expanded::Done(_) = e {
             for n in notes {

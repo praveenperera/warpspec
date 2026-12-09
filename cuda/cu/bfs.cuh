@@ -47,6 +47,8 @@
 // dropped the states it holds
 #define WS_FLAG_DEADLOCK 1ull
 #define WS_FLAG_DEFER_INV 2ull
+// visited pointer in ws_expand_sym is a compact set (nb buckets) rather than an FpTable
+#define WS_FLAG_CSET 4ull
 
 // a relaxed atomic read of a word other threads change with atomicCAS while this runs: a
 // plain or volatile read of it would race under CUDA C++'s memory model. Before Volta, PTX has
@@ -575,6 +577,167 @@ WS_KERNEL ws_vinsert(const ws_u64* cur, ws_u64 n, ws_u64* v, ws_u64 nb, ws_u64* 
     }
     ws_flush(stats, lost, 0, 0, err);
 }
+
+#if WS_ORDERED_SEED
+/// Read-only probe of the open-addressed visited table; must only run while no thread writes
+/// to `table`. Returns true if `fp` is already present within the probe window.
+WS_FN bool ws_contains(const ws_u64* table, ws_u64 cap, ws_u64 fp) {
+    ws_u64 i = ws_slot_of(fp, cap);
+    ws_u64 window = cap < WS_MAX_PROBE ? cap : WS_MAX_PROBE;
+    for (ws_u64 probes = 0; probes < window; probes++) {
+        ws_u64 cur = table[i];
+        if (cur == fp) {
+            return true;
+        }
+        if (cur == 0) {
+            return false;
+        }
+        i += 1;
+        if (i == cap) {
+            i = 0;
+        }
+    }
+    return false;
+}
+
+/// Sink for deterministic SYMMETRY span expansion: skips states already in the read-only
+/// visited set (FpTable or CSet) and tags every remaining candidate with `(parent << 32) | ord`.
+struct SymSink {
+    const ws_u64* visited;
+    ws_u64 cap_or_nb;
+    bool use_cset;
+    WsGeo geo;
+    ws_u64* cand;
+    ws_u64* cand_fp;
+    ws_u64* cand_key;
+    ws_u64* cand_len;
+    ws_u64 cand_cap;
+    ws_u64 parent;
+    ws_u32 ord;
+    ws_u64 gen_all;
+    ws_u64 gen_in;
+    ws_u64 err;
+    ws_u32 inv;
+
+    WS_FN void generated() { gen_all += 1; }
+
+    WS_FN void overflow() { err |= WS_ERR_ENCODING; }
+
+    WS_FN void pruned(ws_u32 code) {
+        if (PRUNED_TRUNCATED != 0u && code == PRUNED_TRUNCATED) {
+            err |= WS_ERR_ENCODING;
+        } else if ((code & PRUNED_PROPERTY) == 0u) {
+            err |= WS_ERR_INVARIANT;
+            inv = inv == 0 ? code : ws_min(inv, code);
+        }
+    }
+
+    WS_FN void emit(const State& s) {
+        gen_in += 1;
+        ws_u64 fp = fingerprint(s);
+        if (cap_or_nb != 0) {
+            bool hit = use_cset ? ws_cset_has(visited, geo, fp) : ws_contains(visited, cap_or_nb, fp);
+            if (hit) {
+                return;
+            }
+        }
+        ws_u32 my_ord = ord;
+        if (ord < 0xffffffffu) {
+            ord += 1;
+        }
+        ws_u64 k = atomicAdd(cand_len, 1ull);
+        if (k < cand_cap) {
+            ws_store(cand + k * WS_W, s);
+            cand_fp[k] = fp;
+            cand_key[k] = (parent << 32) | (ws_u64)my_ord;
+        } else {
+            err |= WS_ERR_FRONTIER_FULL;
+        }
+    }
+};
+
+/// Expands `cur[base_in..base_in + n]` in parallel under SYMMETRY against the read-only
+/// visited set, emitting non-visited candidates with `(local_parent << 32) | ord` keys.
+WS_KERNEL ws_expand_sym(const ws_u64* cur, ws_u64 base_in, ws_u64 n, ws_u64* cand, ws_u64* cand_fp,
+                        ws_u64* cand_key, ws_u64* cand_len, ws_u64 cand_cap, const ws_u64* visited,
+                        ws_u64 cap_or_nb, ws_u64* stats, ws_u64 flags) {
+    if (ws_warp_idle(n)) {
+        return;
+    }
+    SymSink sink;
+    sink.visited = visited;
+    sink.cap_or_nb = cap_or_nb;
+    sink.use_cset = (flags & WS_FLAG_CSET) != 0;
+    sink.geo = sink.use_cset && cap_or_nb != 0 ? ws_geo(cap_or_nb) : WsGeo{0, 0, 0, 0};
+    sink.cand = cand;
+    sink.cand_fp = cand_fp;
+    sink.cand_key = cand_key;
+    sink.cand_len = cand_len;
+    sink.cand_cap = cand_cap;
+    sink.parent = 0;
+    sink.ord = 0;
+    sink.gen_all = 0;
+    sink.gen_in = 0;
+    sink.err = 0;
+    sink.inv = 0;
+    bool deadlock = (flags & WS_FLAG_DEADLOCK) != 0;
+    for (ws_u64 i = ws_tid(); i < n; i += ws_nthreads()) {
+        sink.parent = i;
+        sink.ord = 0;
+        State s = ws_load(cur + (base_in + i) * WS_W);
+        if (successors(s, sink) == 0 && deadlock) {
+            sink.err |= WS_ERR_DEADLOCK;
+        }
+    }
+    ws_flush(stats, sink.gen_all, sink.gen_in, 0ull, sink.err);
+    ws_flush_inv(stats, sink.inv);
+}
+
+/// Commits winning SYMMETRY candidates `winners[0..n_win]` (already deduplicated and ordered
+/// in exact 1-worker BFS order): inserts into `table` when `cap != 0`, checks invariants
+/// unless `WS_FLAG_DEFER_INV`, and writes states directly to `next[base_out + tid]`.
+WS_KERNEL ws_sym_commit(const ws_u64* cand, const ws_u64* cand_fp, const ws_u32* winners, ws_u64 n_win,
+                        ws_u64* next, ws_u64 base_out, ws_u64 next_cap, ws_u64* table, ws_u64 cap,
+                        ws_u64* stats, ws_u64 flags) {
+    if (ws_warp_idle(n_win)) {
+        return;
+    }
+    bool check_inv = (flags & WS_FLAG_DEFER_INV) == 0;
+    ws_u64 added = 0, err = 0;
+    ws_u32 inv = 0;
+    for (ws_u64 tid = ws_tid(); tid < n_win; tid += ws_nthreads()) {
+        ws_u64 src = (ws_u64)winners[tid];
+        State s = ws_load(cand + src * WS_W);
+        if (cap != 0) {
+            ws_u32 r = ws_insert(table, cap, cand_fp[src], stats + 3);
+            if (r == 2) {
+                err |= WS_ERR_TABLE_FULL;
+                atomicOr(stats + 3, WS_ERR_TABLE_FULL);
+                continue;
+            }
+            if (r == 0) {
+                continue;
+            }
+            added += 1;
+        }
+        if (check_inv) {
+            ws_u32 c = invariants_hold(s);
+            if (c != 0) {
+                err |= WS_ERR_INVARIANT;
+                inv = inv == 0 ? c : ws_min(inv, c);
+            }
+        }
+        ws_u64 dst = base_out + tid;
+        if (dst < next_cap) {
+            ws_store(next + dst * WS_W, s);
+        } else {
+            err |= WS_ERR_FRONTIER_FULL;
+        }
+    }
+    ws_flush(stats, 0ull, 0ull, added, err);
+    ws_flush_inv(stats, inv);
+}
+#endif
 
 // ---- counterexample traces: the successor function warpspec_trace::reconstruct searches
 // with, as metal/msl/trace.metal. The model provides
