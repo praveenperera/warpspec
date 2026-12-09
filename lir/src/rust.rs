@@ -2350,8 +2350,12 @@ impl<'m> FnCx<'m> {
                 out.stmts.push(s);
                 Ok(())
             }
-            SynExpr::Return(_) | SynExpr::Continue(_) | SynExpr::Loop(_) => {
-                self.stmt_expr(e, ret, out)
+            SynExpr::Return(_) | SynExpr::Continue(_) => self.stmt_expr(e, ret, out),
+            SynExpr::Loop(lp) if !syn_block_has_bare_break(&lp.body) => self.stmt_expr(e, ret, out),
+            SynExpr::Loop(_) if *ret == T::Unit => {
+                self.stmt_expr(e, ret, out)?;
+                out.stmts.push(self.yield_(Some(unit())));
+                Ok(())
             }
             SynExpr::Break(br) if br.label.is_some() => self.stmt_expr(e, ret, out),
             // a trace decoder's arm, which yields nothing: its call is a statement

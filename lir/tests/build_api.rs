@@ -1558,6 +1558,57 @@ fn builder_rejects_all_malformed_constructs() {
         mb_bad_w_ty.finish(),
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "W"
     ));
+    // Non-canonical `INIT` element type (`[[u32; 1]; 1]` instead of `[[u64; 1]; 1]`) is rejected.
+    let mut mb_bad_init_ty = ModuleBuilder::new();
+    mb_bad_init_ty.set_init(1, vec![0], 1);
+    mb_bad_init_ty
+        .add_const(
+            "INIT",
+            Ty::Array(Box::new(Ty::Array(Box::new(Ty::Int(Int::U32)), 1)), 1),
+            ConstVal::Array(vec![ConstVal::Array(vec![ConstVal::Int(0)])]),
+        )
+        .unwrap();
+    assert!(matches!(
+        mb_bad_init_ty.finish(),
+        Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT"
+    ));
+    // `sink_emit` with the wrong word count (`[u64; 1]` when `W = 2`) is rejected.
+    let mut mb_bad_emit_w = ModuleBuilder::new();
+    mb_bad_emit_w.set_init(2, vec![0, 0], 1);
+    assert!(matches!(
+        mb_bad_emit_w.func("successors", Ty::Int(Int::U32), true, |fb| {
+            let mut b = fb.body();
+            b.sink_emit(StagedVal::array(
+                Ty::Int(Int::U64),
+                vec![StagedVal::u64(0)],
+            )?)?;
+            b.ret(TypedVal::lit(0u32))
+        }),
+        Err(BuildError::TypeMismatch {
+            context: "sink.emit",
+            ..
+        })
+    ));
+    // Also rejected in `finish()` if `set_init(2, ...)` is called AFTER defining `successors`.
+    let mut mb_bad_emit_late = ModuleBuilder::new();
+    mb_bad_emit_late
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let mut b = fb.body();
+            b.sink_emit(StagedVal::array(
+                Ty::Int(Int::U64),
+                vec![StagedVal::u64(0)],
+            )?)?;
+            b.ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_bad_emit_late.set_init(2, vec![0, 0], 1);
+    assert!(matches!(
+        mb_bad_emit_late.finish(),
+        Err(BuildError::TypeMismatch {
+            context: "sink.emit",
+            ..
+        })
+    ));
 
     let mut mb_init_gen = ModuleBuilder::new();
     mb_init_gen.set_init(1, vec![0], 5);

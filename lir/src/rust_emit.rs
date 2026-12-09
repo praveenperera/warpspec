@@ -404,6 +404,12 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     } else {
         sink_state_words
     };
+    if let Some(expected_words) = state_words {
+        for f in &m.funcs {
+            check_sink_emit_words(&f.body, expected_words)
+                .map_err(|e| format!("{}: {e}", f.name))?;
+        }
+    }
 
     if let Some(w) = state_words
         && (opts.emit_meta_consts || (opts.emit_sink_trait && features.uses_sink))
@@ -459,6 +465,92 @@ fn is_valid_module_path(path: &str) -> bool {
         && path
             .split("::")
             .all(|seg| matches!(seg, "crate" | "super" | "self") || is_valid_ident(seg))
+}
+
+fn check_sink_emit_words(b: &Block, expected: u64) -> R<()> {
+    fn in_expr(e: &Expr, expected: u64) -> R<()> {
+        match &e.kind {
+            ExprKind::Sink(SinkCall::Emit(s)) => {
+                if !matches!(s.ty.array(), Some((Ty::Int(Int::U64), n)) if n == expected) {
+                    return Err(format!(
+                        "sink.emit expects [u64; {expected}], found {:?}",
+                        s.ty
+                    ));
+                }
+                in_expr(s, expected)
+            }
+            ExprKind::Block { body, .. } => check_sink_emit_words(body, expected),
+            ExprKind::Unary(_, x)
+            | ExprKind::Cast(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Fill(x)
+            | ExprKind::Sink(SinkCall::Pruned(x)) => in_expr(x, expected),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                in_expr(a, expected)?;
+                in_expr(b, expected)
+            }
+            ExprKind::Select(c, a, b) => {
+                in_expr(c, expected)?;
+                in_expr(a, expected)?;
+                in_expr(b, expected)
+            }
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => xs.iter().try_for_each(|x| in_expr(x, expected)),
+            ExprKind::Call { args, .. } => args.iter().try_for_each(|a| match a {
+                Arg::Value(x) => in_expr(x, expected),
+                Arg::Place(p) => in_place(p, expected),
+            }),
+            _ => Ok(()),
+        }
+    }
+    fn in_place(p: &Place, expected: u64) -> R<()> {
+        match p {
+            Place::Local(_) => Ok(()),
+            Place::Index(b, i) => {
+                in_place(b, expected)?;
+                in_expr(i, expected)
+            }
+            Place::Field(b, _) => in_place(b, expected),
+        }
+    }
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::Exit { value: Some(e), .. } => in_expr(e, expected)?,
+            Stmt::Assign { place, value } => {
+                in_place(place, expected)?;
+                in_expr(value, expected)?;
+            }
+            Stmt::LetRef { place, .. } => in_place(place, expected)?,
+            Stmt::If { cond, then, els } => {
+                in_expr(cond, expected)?;
+                check_sink_emit_words(then, expected)?;
+                if let Some(els) = els {
+                    check_sink_emit_words(els, expected)?;
+                }
+            }
+            Stmt::While { cond, body } => {
+                in_expr(cond, expected)?;
+                check_sink_emit_words(body, expected)?;
+            }
+            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+                check_sink_emit_words(body, expected)?;
+            }
+            Stmt::Switch { scrutinee, arms } => {
+                in_expr(scrutinee, expected)?;
+                for a in arms {
+                    check_sink_emit_words(&a.body, expected)?;
+                }
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
+        }
+    }
+    Ok(())
 }
 
 fn find_sink_emit_words(b: &Block) -> Option<u64> {

@@ -381,17 +381,25 @@ pub fn const_val_matches_ty(val: &ConstVal, ty: &Ty) -> bool {
 ///
 /// Returns `Err((const_name, const_ty))` on the first mismatch.
 pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), (String, Ty)> {
-    let words_match_init = |val: &ConstVal| -> bool {
+    let words_match_init = |ty: &Ty, val: &ConstVal| -> bool {
         let Ok(w) = usize::try_from(meta.words) else {
             return false;
         };
         if w == 0 || !meta.init.len().is_multiple_of(w) {
             return false;
         }
+        let n_states = meta.init.len() / w;
+        let expected_ty = Ty::Array(
+            Box::new(Ty::Array(Box::new(Ty::Int(Int::U64)), meta.words)),
+            n_states as u64,
+        );
+        if ty != &expected_ty {
+            return false;
+        }
         let ConstVal::Array(states) = val else {
             return false;
         };
-        if states.len() != meta.init.len() / w {
+        if states.len() != n_states {
             return false;
         }
         states
@@ -411,7 +419,7 @@ pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), 
                 c.ty != Ty::Int(Int::U64) || *v != i128::from(meta.words)
             }
             ("W", _) if meta.words > 0 => true,
-            ("INIT", v) if meta.words > 0 => !words_match_init(v),
+            ("INIT", v) if meta.words > 0 => !words_match_init(&c.ty, v),
             ("INIT_GENERATED", ConstVal::Int(v)) => {
                 c.ty != Ty::Int(Int::U64) || *v != i128::from(meta.init_generated)
             }
@@ -2370,6 +2378,7 @@ impl ModuleBuilder {
         }
         let mut fb = FnBuilder::new(
             self.mod_id,
+            self.meta.words,
             name.clone(),
             ret,
             sink,
@@ -2475,6 +2484,11 @@ impl ModuleBuilder {
                     .into(),
             ));
         }
+        if self.meta.words > 0 {
+            for f in &self.funcs {
+                validate_sink_emit_width(&f.body, self.meta.words)?;
+            }
+        }
         Ok(Module {
             consts: self.consts,
             funcs: self.funcs,
@@ -2556,6 +2570,7 @@ impl LiveBuilder<'_> {
         }
         let mut fb = FnBuilder::new(
             self.mod_id,
+            0,
             name.clone(),
             ret,
             false,
@@ -2585,6 +2600,7 @@ impl LiveBuilder<'_> {
 /// [`BlockBuilder`]s.
 struct FnState<'m> {
     mod_id: u64,
+    state_words: u64,
     fn_id: u64,
     name: String,
     params: Vec<Param>,
@@ -2985,8 +3001,10 @@ pub struct FnBuilder<'m> {
 }
 
 impl<'m> FnBuilder<'m> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         mod_id: u64,
+        state_words: u64,
         name: String,
         ret: Ty,
         sink: bool,
@@ -2997,6 +3015,7 @@ impl<'m> FnBuilder<'m> {
         Ok(Self {
             state: FnState {
                 mod_id,
+                state_words,
                 fn_id,
                 name,
                 params: Vec::new(),
@@ -3273,11 +3292,19 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
             });
         }
         self.state.check_expr(&state.expr, state.owner)?;
-        let is_word_array = matches!(state.expr.ty.array(), Some((Ty::Int(Int::U64), _)));
-        if !is_word_array {
+        let state_words = self.state.state_words;
+        let valid_state = match state.expr.ty.array() {
+            Some((Ty::Int(Int::U64), n)) => state_words == 0 || n == state_words,
+            _ => false,
+        };
+        if !valid_state {
             return Err(BuildError::TypeMismatch {
                 context: "sink.emit",
-                expected: "[u64; W]".into(),
+                expected: if state_words > 0 {
+                    format!("[u64; {state_words}]")
+                } else {
+                    "[u64; W]".into()
+                },
                 found: state.expr.ty,
             });
         }
@@ -3882,6 +3909,94 @@ fn block_has_local(b: &Block) -> bool {
         }
         Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => false,
     })
+}
+
+/// Validates that every `SinkCall::Emit` in `b` passes a `[u64; words]` state array.
+fn validate_sink_emit_width(b: &Block, words: u64) -> BuildResult<()> {
+    fn in_expr(e: &Expr, words: u64) -> BuildResult<()> {
+        match &e.kind {
+            ExprKind::Sink(SinkCall::Emit(s)) => {
+                if !matches!(s.ty.array(), Some((Ty::Int(Int::U64), n)) if n == words) {
+                    return Err(BuildError::TypeMismatch {
+                        context: "sink.emit",
+                        expected: format!("[u64; {words}]"),
+                        found: s.ty.clone(),
+                    });
+                }
+                in_expr(s, words)
+            }
+            ExprKind::Block { body, .. } => validate_sink_emit_width(body, words),
+            ExprKind::Unary(_, x)
+            | ExprKind::Cast(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Fill(x)
+            | ExprKind::Sink(SinkCall::Pruned(x)) => in_expr(x, words),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                in_expr(a, words)?;
+                in_expr(b, words)
+            }
+            ExprKind::Select(c, a, b) => {
+                in_expr(c, words)?;
+                in_expr(a, words)?;
+                in_expr(b, words)
+            }
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => xs.iter().try_for_each(|x| in_expr(x, words)),
+            ExprKind::Call { args, .. } => args.iter().try_for_each(|a| match a {
+                Arg::Value(x) => in_expr(x, words),
+                Arg::Place(p) => in_place(p, words),
+            }),
+            _ => Ok(()),
+        }
+    }
+    fn in_place(p: &Place, words: u64) -> BuildResult<()> {
+        match p {
+            Place::Local(_) => Ok(()),
+            Place::Index(b, i) => {
+                in_place(b, words)?;
+                in_expr(i, words)
+            }
+            Place::Field(b, _) => in_place(b, words),
+        }
+    }
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::Exit { value: Some(e), .. } => in_expr(e, words)?,
+            Stmt::Assign { place, value } => {
+                in_place(place, words)?;
+                in_expr(value, words)?;
+            }
+            Stmt::LetRef { place, .. } => in_place(place, words)?,
+            Stmt::If { cond, then, els } => {
+                in_expr(cond, words)?;
+                validate_sink_emit_width(then, words)?;
+                if let Some(els) = els {
+                    validate_sink_emit_width(els, words)?;
+                }
+            }
+            Stmt::While { cond, body } => {
+                in_expr(cond, words)?;
+                validate_sink_emit_width(body, words)?;
+            }
+            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+                validate_sink_emit_width(body, words)?;
+            }
+            Stmt::Switch { scrutinee, arms } => {
+                in_expr(scrutinee, words)?;
+                for a in arms {
+                    validate_sink_emit_width(&a.body, words)?;
+                }
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
+        }
+    }
+    Ok(())
 }
 
 /// Whether every control path through `b` diverges (never reaches the end with `Flow::Normal`).

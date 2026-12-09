@@ -2864,6 +2864,34 @@ fn main() {{
         ns_it.call("continue_switch", &mut [], None).unwrap(),
         Value::Int(Int::U32, 2)
     );
+
+    // `let _: () = match 0u32 { _ => loop { break; } }; 1u32` lowers with an explicit unit exit
+    // after the breaking loop so `Interp` returns `1` instead of `a switch arm falls through`.
+    let loop_break_match_src = raw_local_src.replace(
+        "pub fn invariants_hold(_s: &State) -> u32 { helper() }",
+        "pub fn invariants_hold(_s: &State) -> u32 { let _: () = match 0u32 { _ => loop { break; } }; 1u32 }",
+    );
+    let lbm_mod = lower(&loop_break_match_src).expect("loop { break; } match arm lowers");
+    let lbm_it = Interp::new(&lbm_mod).unwrap();
+    assert_eq!(
+        lbm_it
+            .call(
+                "invariants_hold",
+                &mut [Value::Array(vec![Value::Int(Int::U64, 0)])],
+                None
+            )
+            .unwrap(),
+        Value::Int(Int::U32, 1)
+    );
+
+    // Raw module with mismatched `SinkCall::Emit` word count is refused by `emit_rust`.
+    let mut bad_emit_raw = ns_mod.clone();
+    bad_emit_raw.meta.words = 2;
+    bad_emit_raw.meta.init = vec![0, 0];
+    assert!(
+        emit_rust(&bad_emit_raw).is_err(),
+        "emit_rust must refuse sink.emit([u64; 1]) when meta.words == 2"
+    );
     assert_eq!(
         ns_it.call("discarded_unit_block", &mut [], None).unwrap(),
         Value::Unit
