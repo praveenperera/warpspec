@@ -1044,13 +1044,26 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
     write_file(
         dir.path(),
         "PruneAndKeepTwo.tla",
-        "---- MODULE PruneAndKeepTwo ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' \\in {1, 2, 9}\nC == x # 9\n====\n",
+        "---- MODULE PruneAndKeepTwo ----\nEXTENDS Naturals, Sequences\nVARIABLES x, h\nInit == x = 0 /\\ h = <<>>\nNext == \\E v \\in {1, 2, 9} : x' = v /\\ h' = Append(h, v)\nC == x # 9\nStopAt4 == Len(h) < 4\n====\n",
     );
     write_file(
         dir.path(),
         "PruneAndKeepTwo.cfg",
         "INIT Init\nNEXT Next\nCONSTRAINT C\n",
     );
+    write_file(
+        dir.path(),
+        "PruneAndKeepTwoFail.cfg",
+        "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT StopAt4\n",
+    );
+
+    // Sole deterministic successor printing once with no constraints has unambiguous effect order
+    write_file(
+        dir.path(),
+        "SolePrint.tla",
+        "---- MODULE SolePrint ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == PrintT(x) /\\ x' = x + 1\n====\n",
+    );
+    write_file(dir.path(), "SolePrint.cfg", "INIT Init\nNEXT Next\n");
 
     // Spec with 2 successors per step for checking inherited env isolation on --simulate
     write_file(
@@ -1149,7 +1162,7 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
         // 4. -generate file=PREFIX with pruned + 2 kept candidates matches checked kept sequence
         let out_dir = tempfile::tempdir().expect("out_dir");
         let prefix = out_dir.path().join("pk");
-        let opt = format!("num=3,file={}", prefix.display());
+        let opt = format!("num=1,file={}", prefix.display());
         let pk = tlc_on(
             backend,
             dir.path(),
@@ -1163,21 +1176,95 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
                 "PruneAndKeepTwo",
             ],
         );
+        let pk_stdout = stdout(&pk);
         assert_eq!(
             pk.status.code(),
             Some(0),
-            "{backend}: {}\n{}",
-            stdout(&pk),
+            "{backend}: {pk_stdout}\n{}",
             stderr(&pk)
         );
-        for idx in 0..3 {
-            let body = std::fs::read_to_string(out_dir.path().join(format!("pk_0_{idx}")))
-                .expect("behavior file written");
-            assert!(
-                body.contains("STATE_1 ==") && body.contains("x = 0") && !body.contains("x = 9"),
-                "{backend}: {body}"
-            );
-        }
+        let seed_str = pk_stdout
+            .lines()
+            .find_map(|l| {
+                l.strip_prefix("Simulation using seed ")
+                    .and_then(|rest| rest.split_whitespace().next())
+            })
+            .unwrap_or_else(|| panic!("{backend}: seed not found in {pk_stdout}"));
+        let body =
+            std::fs::read_to_string(out_dir.path().join("pk_0_0")).expect("behavior file written");
+        let file_xs: Vec<i64> = body
+            .lines()
+            .filter_map(|l| {
+                l.trim()
+                    .strip_prefix("/\\ x = ")
+                    .and_then(|v| v.trim().parse::<i64>().ok())
+            })
+            .collect();
+        assert_eq!(file_xs.len(), 5, "{backend}: {body}");
+        assert!(!file_xs.contains(&9), "{backend}: {body}");
+
+        // Replay the same seed through `--generate` with StopAt4 failing at step 4 and verify
+        // the checked trace's `x` sequence matches `pk_0_0` state-for-state
+        let checked = check_on(
+            backend,
+            dir.path(),
+            &[
+                "PruneAndKeepTwo.tla",
+                "PruneAndKeepTwoFail.cfg",
+                "--generate",
+                "--num-traces",
+                "1",
+                "--depth",
+                "4",
+                "--seed",
+                seed_str,
+                "--json",
+            ],
+        );
+        assert_eq!(
+            checked.status.code(),
+            Some(12),
+            "{backend}: {}",
+            stdout(&checked)
+        );
+        let cv = json(&checked);
+        let checked_xs: Vec<i64> = cv["trace"]
+            .as_array()
+            .expect("trace states")
+            .iter()
+            .map(|st| st["vars"]["x"].as_i64().expect("x"))
+            .collect();
+        assert_eq!(
+            file_xs, checked_xs,
+            "{backend}: file=PREFIX sequence diverged from checked -generate sequence"
+        );
+
+        // 4b. Sole deterministic successor printing once with no constraints succeeds
+        let sole = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                "num=1",
+                "-depth",
+                "3",
+                "SolePrint",
+            ],
+        );
+        assert_eq!(
+            sole.status.code(),
+            Some(0),
+            "{backend}: {}\n{}",
+            stdout(&sole),
+            stderr(&sole)
+        );
+        assert!(
+            stdout(&sole).contains("The number of states generated: 4\n"),
+            "{backend}: {}",
+            stdout(&sole)
+        );
 
         // 5. Inherited WARPSPEC_SIMULATE_GENERATE=1 must NOT override explicit --simulate
         let mut env = vec![

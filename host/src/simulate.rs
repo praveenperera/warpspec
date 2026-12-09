@@ -534,12 +534,39 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                     return failed(Fault::Draw(d), std::mem::take(path), std::mem::take(&mut regs));
                 }
             }
-            // Refuse ANY TLCSet/Print/PrintT side effect executed during `P::successors`:
-            // disabled branches may mutate registers before enabled ones, multi-successor
+            // Refuse TLCSet/Print/PrintT side effects executed during `P::successors` whenever
+            // multiple actions, multiple successors, or CONSTRAINT/ACTION_CONSTRAINT checks
+            // exist (disabled branches may mutate registers before enabled ones, multi-successor
             // expansions mutate/print for every successor, and CONSTRAINT effects run before
-            // invariant checks (reversing TLC's invariant-before-constraint order)
-            if crate::rt::effects() != effects {
+            // invariant checks). A lone deterministic successor with one action and no
+            // constraints has unambiguous effect order.
+            if crate::rt::effects() != effects && (!one_action || P::meta().pruned_checks || ex.generated > 1) {
                 return failed(Fault::GenerateEffects { level }, std::mem::take(path), std::mem::take(&mut regs));
+            }
+            // Any non-TLC encoding or wide-fork overflow in `ex.events` must stop with
+            // `ERR_ENCODING` on both rustc and JIT (`model_abi` increments `generated` for
+            // both the wide-fork representative and its overflow marker), so `-generate`
+            // triggers layout widening identically across backends instead of bypassing it.
+            let has_overflow = ex.events.iter().any(|e| matches!(e, Event::Overflow { .. }));
+            if has_overflow {
+                if let Some(r) = regs.last() {
+                    crate::rt::restore(r);
+                }
+                let action = P::overflow_action(&cur, PrunedChecks::Checked);
+                let is_tlc_error = matches!(action, Some(OverflowAction::Slot { fault, .. }) if Raised::of(Some(fault)).is_some());
+                if !is_tlc_error {
+                    let pruning = matches!(action, Some(OverflowAction::Slot { stage, .. }) if stage.is_pruning());
+                    if pruning {
+                        tally.generated += 1;
+                    }
+                    return Walk::Failed(Failure {
+                        trace_id: id,
+                        fault: Fault::Safety { err: ERR_ENCODING, code: 0 },
+                        states: std::mem::take(path),
+                        end: End::Kept,
+                        regs: std::mem::take(&mut regs),
+                    });
+                }
             }
             let Candidates { kept, mut non_kept, mut pruned_ok } = build_candidates(ex);
             let k = kept.len() as u64;
