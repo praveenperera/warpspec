@@ -1005,7 +1005,6 @@ fn emit_pruned_trace_module(
     let mut fn_passes = base_fn_passes.clone();
     let mut trace_names: HashSet<&str> = HashSet::new();
     let mut trace_reserved = reserved_globals.clone();
-    trace_reserved.insert(VISIT_PARAM.to_string());
     trace_reserved.insert("Kind".to_string());
     trace_reserved.insert("Visit".to_string());
     trace_reserved.insert("init_pruned_var".to_string());
@@ -1292,6 +1291,10 @@ struct FnEmitter<'a> {
     w_is_usize: bool,
     opts: &'a RustOptions,
     features: &'a mut EmittedFeatures,
+    /// Hygienic sink parameter identifier (disambiguated against all constants/globals).
+    sink_param: String,
+    /// Hygienic trace visitor parameter identifier (disambiguated against all constants/globals).
+    visit_param: String,
     /// Valid, unique Rust identifier per local slot.
     names: Vec<String>,
     /// All identifiers already in use in this function (locals, globals, temporaries).
@@ -1323,26 +1326,29 @@ impl<'a> FnEmitter<'a> {
         let n = f.locals.len();
         let mut names = Vec::with_capacity(n);
         let mut used: HashSet<String> = HashSet::new();
-        used.insert(SINK_PARAM.to_string());
         for g in reserved_globals {
             used.insert(g.clone());
         }
-        for decl in &f.locals {
-            let base = sanitize_ident(&decl.name);
-            let unique = if used.insert(base.clone()) {
-                base
+        let alloc_unique = |base: &str, used: &mut HashSet<String>| -> String {
+            if used.insert(base.to_string()) {
+                base.to_string()
             } else {
                 let sep = if base.ends_with('_') { "" } else { "_" };
                 let mut k: u64 = 1;
                 loop {
                     let cand = format!("{base}{sep}{k}");
                     if used.insert(cand.clone()) {
-                        break cand;
+                        return cand;
                     }
                     k += 1;
                 }
-            };
-            names.push(unique);
+            }
+        };
+        let sink_param = alloc_unique(SINK_PARAM, &mut used);
+        let visit_param = alloc_unique(VISIT_PARAM, &mut used);
+        for decl in &f.locals {
+            let base = sanitize_ident(&decl.name);
+            names.push(alloc_unique(&base, &mut used));
         }
 
         let mut kinds = vec![BindingKind::Owned; n];
@@ -1377,6 +1383,8 @@ impl<'a> FnEmitter<'a> {
             w_is_usize,
             opts,
             features,
+            sink_param,
+            visit_param,
             names,
             used_names: used,
             kinds,
@@ -1420,11 +1428,11 @@ impl<'a> FnEmitter<'a> {
         }
         let mut generic_params = Vec::new();
         if self.f.sink {
-            params.push(format!("{SINK_PARAM}: &mut S"));
+            params.push(format!("{}: &mut S", self.sink_param));
             generic_params.push(format!("S: {}", self.scope.sink_trait()));
         }
         if self.scope.is_trace() {
-            params.push(format!("{VISIT_PARAM}: &mut V"));
+            params.push(format!("{}: &mut V", self.visit_param));
             generic_params.push("V: Visit".into());
         }
         let generics = if generic_params.is_empty() {
@@ -1881,10 +1889,10 @@ impl<'a> FnEmitter<'a> {
                     if !self.f.sink {
                         return Err(format!("{func}: sink call from function without sink"));
                     }
-                    rendered.push(SINK_PARAM.into());
+                    rendered.push(self.sink_param.clone());
                 }
                 if self.scope.is_trace_callee(func) {
-                    rendered.push(VISIT_PARAM.into());
+                    rendered.push(self.visit_param.clone());
                 }
                 let path = self.scope.func_path(func);
                 (format!("{path}({})", rendered.join(", ")), true)
@@ -1893,17 +1901,18 @@ impl<'a> FnEmitter<'a> {
                 if !self.f.sink {
                     return Err("sink call from function without sink".into());
                 }
+                let sp = self.sink_param.clone();
                 let code = match call {
-                    SinkCall::Generated => format!("{SINK_PARAM}.generated()"),
-                    SinkCall::Overflow => format!("{SINK_PARAM}.overflow()"),
+                    SinkCall::Generated => format!("{sp}.generated()"),
+                    SinkCall::Overflow => format!("{sp}.overflow()"),
                     SinkCall::Emit(x) => {
                         let c = self.expr(x)?;
                         if expr_may_have_effects(x) {
                             let t = self.fresh_temp("emit")?;
                             let ty = fmt_ty(&x.ty);
-                            format!("{{ let {t}: {ty} = {c}; {SINK_PARAM}.emit(&{t}); }}")
+                            format!("{{ let {t}: {ty} = {c}; {sp}.emit(&{t}); }}")
                         } else {
-                            format!("{SINK_PARAM}.emit(&{{ {c} }})")
+                            format!("{sp}.emit(&{{ {c} }})")
                         }
                     }
                     SinkCall::Pruned(x) => {
@@ -1915,11 +1924,11 @@ impl<'a> FnEmitter<'a> {
                             x.kind,
                             ExprKind::Int(_) | ExprKind::Const(_) | ExprKind::Local(_)
                         ) {
-                            format!("if S::PRUNED {{ {SINK_PARAM}.pruned({c}); }}")
+                            format!("if S::PRUNED {{ {sp}.pruned({c}); }}")
                         } else {
                             let t = self.fresh_temp("pruned")?;
                             format!(
-                                "{{ let {t}: u32 = {c}; if S::PRUNED {{ {SINK_PARAM}.pruned({t}); }} }}"
+                                "{{ let {t}: u32 = {c}; if S::PRUNED {{ {sp}.pruned({t}); }} }}"
                             )
                         }
                     }
@@ -2123,16 +2132,15 @@ impl<'a> FnEmitter<'a> {
                 .ok_or_else(|| format!("{}: string index {i} out of range", f.name()))?;
             Ok(rust_str_lit(s))
         };
+        let vp = self.visit_param.clone();
         match (f, args) {
-            (HostFn::VisitInt, [x]) => Ok(format!("{VISIT_PARAM}.int({})", self.expr(x)?)),
-            (HostFn::VisitBool, [x]) => Ok(format!("{VISIT_PARAM}.boolean({})", self.expr(x)?)),
-            (HostFn::VisitString, [x]) => {
-                Ok(format!("{VISIT_PARAM}.string({})", str_arg(Some(x))?))
-            }
+            (HostFn::VisitInt, [x]) => Ok(format!("{vp}.int({})", self.expr(x)?)),
+            (HostFn::VisitBool, [x]) => Ok(format!("{vp}.boolean({})", self.expr(x)?)),
+            (HostFn::VisitString, [x]) => Ok(format!("{vp}.string({})", str_arg(Some(x))?)),
             (HostFn::VisitModelValue, [x]) => {
-                Ok(format!("{VISIT_PARAM}.model_value({})", str_arg(Some(x))?))
+                Ok(format!("{vp}.model_value({})", str_arg(Some(x))?))
             }
-            (HostFn::VisitField, [x]) => Ok(format!("{VISIT_PARAM}.field({})", str_arg(Some(x))?)),
+            (HostFn::VisitField, [x]) => Ok(format!("{vp}.field({})", str_arg(Some(x))?)),
             (
                 HostFn::VisitOpen,
                 [
@@ -2144,13 +2152,10 @@ impl<'a> FnEmitter<'a> {
             ) => {
                 let code = u32::try_from(*code)
                     .map_err(|_| format!("visit_open: invalid kind code {code}"))?;
-                Ok(format!(
-                    "{VISIT_PARAM}.open(Kind::{})",
-                    visit_kind_ident(code)?
-                ))
+                Ok(format!("{vp}.open(Kind::{})", visit_kind_ident(code)?))
             }
-            (HostFn::VisitClose, []) => Ok(format!("{VISIT_PARAM}.close()")),
-            (HostFn::VisitHandle, [x]) => Ok(format!("{VISIT_PARAM}.handle({})", self.expr(x)?)),
+            (HostFn::VisitClose, []) => Ok(format!("{vp}.close()")),
+            (HostFn::VisitHandle, [x]) => Ok(format!("{vp}.handle({})", self.expr(x)?)),
             _ => Err(format!("malformed trace visitor call {}", f.name())),
         }
     }

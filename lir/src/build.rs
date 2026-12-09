@@ -382,54 +382,22 @@ pub fn const_val_matches_ty(val: &ConstVal, ty: &Ty) -> bool {
 ///
 /// Returns `Err((const_name, const_ty))` on the first mismatch.
 pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), (String, Ty)> {
-    let words_match_init = |ty: &Ty, val: &ConstVal| -> bool {
-        let Ok(w) = usize::try_from(meta.words) else {
-            return false;
-        };
-        if w == 0 || !meta.init.len().is_multiple_of(w) {
-            return false;
-        }
-        let n_states = meta.init.len() / w;
-        let expected_ty = Ty::Array(
-            Box::new(Ty::Array(Box::new(Ty::Int(Int::U64)), meta.words)),
-            n_states as u64,
-        );
-        if ty != &expected_ty {
-            return false;
-        }
-        let ConstVal::Array(states) = val else {
-            return false;
-        };
-        if states.len() != n_states {
-            return false;
-        }
-        states
-            .iter()
-            .zip(meta.init.chunks(w))
-            .all(|(st, want_words)| match st {
-                ConstVal::Array(ws) if ws.len() == w => ws
-                    .iter()
-                    .zip(want_words)
-                    .all(|(v, &want)| matches!(v, ConstVal::Int(x) if *x == i128::from(want))),
-                _ => false,
-            })
-    };
     for c in consts {
         let mismatch = match (c.name.as_str(), &c.value) {
             ("W", ConstVal::Int(v)) if meta.words > 0 => {
                 c.ty != Ty::Int(Int::U64) || *v != i128::from(meta.words)
             }
             ("W", _) if meta.words > 0 => true,
-            ("INIT", v) if meta.words > 0 => !words_match_init(&c.ty, v),
             ("INIT_GENERATED", ConstVal::Int(v)) => {
                 c.ty != Ty::Int(Int::U64) || *v != i128::from(meta.init_generated)
             }
             ("INIT_GENERATED", _) => true,
-            // `INIT_PRUNED`, `INIT_AT`, `INVARIANT_NAMES`, `INIT_EVAL_ERROR`, and
-            // `INIT_CONSTRAINT_ERROR` are slice/string constants owned by `Meta`, not
-            // `Module::consts`.
+            // `INIT`, `INIT_PRUNED`, `INIT_AT`, `INVARIANT_NAMES`, `INIT_EVAL_ERROR`, and
+            // `INIT_CONSTRAINT_ERROR` are owned by `Meta`, not `Module::consts` (and are not
+            // registered as addressable constants by `lir::rust::lower`).
             (
-                "INIT_PRUNED"
+                "INIT"
+                | "INIT_PRUNED"
                 | "INIT_AT"
                 | "INVARIANT_NAMES"
                 | "INIT_EVAL_ERROR"

@@ -2973,6 +2973,59 @@ fn main() {{
     let ais_emitted = emit_rust(&mb_assign_idx_sink.finish().unwrap())
         .expect("sink width inferred from assignment index expression");
     assert!(ais_emitted.contains("pub type State = [u64; 1];"));
+
+    // Top-level constants named `ws_sink` and `ws_v` must not collide with the generated sink or
+    // trace visitor parameter bindings.
+    let mut mb_ws_const = ModuleBuilder::new();
+    mb_ws_const
+        .set_init(1, vec![0], 1)
+        .set_check_deadlock(false);
+    mb_ws_const.add_u64_const("W", 1).unwrap();
+    mb_ws_const.add_u32_const("ws_sink", 0).unwrap();
+    mb_ws_const.add_u32_const("ws_v", 0).unwrap();
+    mb_ws_const
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let mut b = fb.body();
+            b.sink_generated()?;
+            let c = b.const_typed::<u32>("ws_sink")?;
+            b.ret(c)
+        })
+        .unwrap();
+    mb_ws_const
+        .func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_ws_const
+        .func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let w = s.get().index(StagedVal::u64(0))?;
+            fb.body().ret(w)
+        })
+        .unwrap();
+    let ws_c_emitted = emit_rust_with(&mb_ws_const.finish().unwrap(), &RustOptions::default())
+        .expect("emit with ws_sink/ws_v constants");
+    let ws_c_rs = dir.join("ws_param_const.rs");
+    let ws_c_rlib = dir.join("libws_param_const.rlib");
+    std::fs::write(&ws_c_rs, &ws_c_emitted.code).unwrap();
+    compile_lib(&ws_c_rs, &ws_c_rlib, &["-C", "overflow-checks=on"])
+        .expect("ws_sink/ws_v constants do not collide with sink/visit parameter bindings");
+
+    // Unit-valued expression block inside `trace::pruned_var` (`let _: () = { v.int(0); v.int(1) };`)
+    // yields `()` cleanly and visits all values without aborting replay.
+    let trace_unit_blk_src = ts_emitted.code.replace(
+        "ws_v.int(super::init_pruned_var());",
+        "let _: () = { ws_v.int(0i64); ws_v.int(1i64) }; ws_v.int(2i64);",
+    );
+    let tub_mod =
+        lower_checking_pruned(&trace_unit_blk_src).expect("trace unit block lowers cleanly");
+    let tub_dec = warpspec_lir::pruned::Decoder::new(&tub_mod).expect("trace decoder builds");
+    let ops = tub_dec
+        .successor_var(&[0u64], 0, &[0u64], 0)
+        .expect("trace unit block replays without aborting");
+    assert_eq!(ops.len(), 3, "expected all three VisitInt ops, got {ops:?}");
     assert_eq!(
         ns_it.call("discarded_unit_block", &mut [], None).unwrap(),
         Value::Unit

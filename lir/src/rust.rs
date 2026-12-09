@@ -2442,7 +2442,13 @@ impl<'m> FnCx<'m> {
             }
             SynExpr::Break(br) if br.label.is_some() => self.stmt_expr(e, ret, out),
             // a trace decoder's arm, which yields nothing: its call is a statement
-            e if self.m.in_trace && *ret == T::Unit => self.stmt_expr(e, ret, out),
+            e if self.m.in_trace && *ret == T::Unit => {
+                self.stmt_expr(e, ret, out)?;
+                if self.inside_value_block() {
+                    out.stmts.push(self.yield_(Some(unit())));
+                }
+                Ok(())
+            }
             e => {
                 let (c, t) = self.expr(e, Some(ret))?;
                 let c = self.coerce(c, &t, ret)?;
