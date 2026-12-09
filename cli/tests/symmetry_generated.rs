@@ -388,6 +388,81 @@ fn asymmetric_invariant_under_symmetry_agrees_across_storage_modes_and_threads()
     }
 }
 
+/// Under `SYMMETRY` with `PrintT` and `--threads 4`, no speculative batch may print twice
+/// across auto-table growth or print past an earlier failure.
+#[test]
+fn symmetry_with_print_never_double_prints_across_table_growth() {
+    // 3,000 initial states exceed AUTO_START's 50% load (2,048), triggering auto-table growth
+    // mid-level while every parent runs PrintT once.
+    const PRINT_SYM_TLA: &str = r#"---- MODULE SymPrintGrow ----
+EXTENDS Naturals, TLC
+CONSTANTS a, b, c, d
+VARIABLES x, y
+Init == x = c /\ y \in 1..2500
+Go == x = c /\ PrintT(<<"step", y>>) /\ x' = a /\ y' = y
+Stay == x = a /\ UNCHANGED <<x, y>>
+Next == Go \/ Stay
+Perms == Permutations({a, b})
+TypeOK == x \in {a, b, c, d} /\ y \in 1..2500
+====
+"#;
+    const PRINT_SYM_CFG: &str = "\
+CONSTANTS a = a
+          b = b
+          c = c
+          d = d
+INIT Init
+NEXT Next
+SYMMETRY Perms
+INVARIANT TypeOK
+";
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (spec, cfg) = write_spec(dir.path(), "SymPrintGrow", PRINT_SYM_TLA, PRINT_SYM_CFG);
+    for backend in ["jit", "rustc"] {
+        let o1 = run(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let o4 = run(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "4",
+            "--json",
+        ]);
+        let v1 = json(&o1);
+        let v4 = json(&o4);
+        assert_eq!(o1.status.code(), Some(0), "{backend} t=1: {v1}");
+        assert_eq!(o4.status.code(), Some(0), "{backend} t=4: {v4}");
+        assert_eq!(counts(&v4), counts(&v1), "{backend} counts mismatch");
+        assert_eq!(counts(&v4), (5_000, 7_500, 2), "{backend}: {v4}");
+        let p1 = v1["prints"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{backend} t=1 missing prints: {v1}"));
+        let p4 = v4["prints"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{backend} t=4 missing prints: {v4}"));
+        assert_eq!(p1.len(), 2_500, "{backend} t=1 print count");
+        assert_eq!(
+            p4.len(),
+            2_500,
+            "{backend} t=4 print count (no speculative duplicates)"
+        );
+        assert_eq!(p4, p1, "{backend} print order must match 1-worker");
+    }
+}
+
 /// GPU check for `C2c` (skipped automatically when no GPU device is visible, e.g. under
 /// `CUDA_VISIBLE_DEVICES=""` on CPU-only CI).
 #[test]

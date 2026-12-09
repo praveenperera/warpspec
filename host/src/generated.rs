@@ -2794,44 +2794,60 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
         crate::progress::level(tot.depth, gen_all0, tot.distinct, width as u64);
         // a pruned state's failed invariant is reported with the filter's, as one level's
         let mut found = Expansion::default();
-        let cands = if P::meta().symmetry && threads > 1 {
-            // Under SYMMETRY, expand chunks in parallel against the read-only compact set,
-            // then commit into the level table in exact frontier order so earlier parents
-            // always win shared orbits and the next frontier preserves 1-worker BFS order.
-            let expanded = par_chunks_ordered(&cur, 256, threads, |seen: &mut trace::FpSet, _, slice| {
-                let mut sink = SymChunkSink::<P, _>::new(|fp| v.has(fp), seen);
-                for s in slice {
-                    if P::successors(s, inline, &mut sink) == 0 && deadlock {
-                        sink.deadlock();
-                    }
-                }
-                sink.chunk
-            });
+        let cands = if P::meta().symmetry && threads > 1 && P::meta().runtime.is_none() {
+            // Under SYMMETRY, expand bounded batches of chunks in parallel against the
+            // read-only compact set, committing each batch into the level table in exact
+            // frontier order and stopping immediately if `--slots` overflows so staging RAM
+            // stays bounded regardless of level width.
+            let chunks = chunks_of_len(&cur, SYM_CHUNK);
+            let batch_chunks = (threads * 4).max(16);
             let mut ordered = Chunks::<(P::St, u64, usize)>::new();
-            for chunk in expanded {
-                tot.gen_all += chunk.gen_all;
-                tot.gen_in += chunk.gen_in;
-                if chunk.err != 0 && Late::of::<P>(found.err, found.late) == Late::Open {
-                    found.err |= chunk.err;
-                    found.inv = first_failure(found.inv, chunk.inv);
-                }
+            let mut from = 0usize;
+            while from < chunks.len() {
                 if found.err & ERR_TABLE_FULL != 0 {
-                    continue;
+                    break;
                 }
-                for (s, fp) in chunk.cands {
-                    match level.insert_within::<P>(fp, MAX_PROBE.into()) {
-                        (0, _) => {}
-                        (1, slot) => ordered.push((s, fp, slot)),
-                        _ => {
-                            found.err |= ERR_TABLE_FULL;
-                            break;
+                let end = (from + batch_chunks).min(chunks.len());
+                let slice_refs: Vec<&[P::St]> = chunks[from..end]
+                    .iter()
+                    .map(|&(g, a)| &cur[g][a..(a + SYM_CHUNK).min(cur[g].len())])
+                    .collect();
+                let expanded = par_chunks_ordered(&slice_refs, SYM_CHUNK, threads, |seen: &mut trace::FpSet, _, slice| {
+                    let mut sink = SymChunkSink::<P, _>::new(|fp| v.has(fp), seen);
+                    for s in slice {
+                        if P::successors(s, inline, &mut sink) == 0 && deadlock {
+                            sink.deadlock();
+                        }
+                    }
+                    sink.chunk
+                });
+                for chunk in expanded {
+                    tot.gen_all += chunk.gen_all;
+                    tot.gen_in += chunk.gen_in;
+                    if chunk.err != 0 && Late::of::<P>(found.err, found.late) == Late::Open {
+                        found.err |= chunk.err;
+                        found.inv = first_failure(found.inv, chunk.inv);
+                    }
+                    if found.err & ERR_TABLE_FULL != 0 {
+                        break;
+                    }
+                    for (s, fp) in chunk.cands {
+                        match level.insert_within::<P>(fp, MAX_PROBE.into()) {
+                            (0, _) => {}
+                            (1, slot) => ordered.push((s, fp, slot)),
+                            _ => {
+                                found.err |= ERR_TABLE_FULL;
+                                break;
+                            }
                         }
                     }
                 }
+                from = end;
             }
             ordered.0
         } else {
-            let sinks = par_over(&cur, threads, || LevelSink::<P>::new(&level), |sink, s| {
+            let expand_threads = if P::meta().symmetry && P::meta().runtime.is_some() { 1 } else { threads };
+            let sinks = par_over(&cur, expand_threads, || LevelSink::<P>::new(&level), |sink, s| {
                 if P::successors(s, inline, sink) == 0 && deadlock {
                     sink.deadlock();
                 }
@@ -4409,7 +4425,10 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         // TLC's registers as the level starts, which a replay of the level reads again
         let regs = P::meta().runtime.filter(|r| r.one_worker).map(|_| crate::rt::snapshot());
 
-        let single = seed || threads == 1;
+        // Never run speculative parallel SYMMETRY batches on models with runtime effects
+        // (`Print`, `PrintT`, `TLCSet`), so effects never fire twice on table-growth/spill
+        // re-expansion or past an earlier failure.
+        let single = seed || threads == 1 || (P::meta().symmetry && P::meta().runtime.is_some());
         let sym_par = !single && P::meta().symmetry;
         let chunks = if single {
             Vec::new()

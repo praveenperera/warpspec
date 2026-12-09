@@ -265,7 +265,7 @@ fn source_hash(src: &[u8], init_at: &[u32]) -> u64 {
 /// it depends on how the model was compiled (its name in the runner, or the width the drivers
 /// pad its states to), so a generated model's checkpoint resumes under any CPU backend
 fn identity<P: Spec>(deadlock: bool) -> Value {
-    json!({
+    let mut id = json!({
         "source_hash": format!("{:016x}", match P::meta().code {
             ModelCode::Generated(src) => source_hash(src, match P::meta().init_replay {
                 crate::generated::InitReplay::Indexed(at) => at,
@@ -279,7 +279,11 @@ fn identity<P: Spec>(deadlock: bool) -> Value {
         "check_deadlock": deadlock,
         "init_generated": P::meta().init_generated,
         "little_endian": cfg!(target_endian = "little"),
-    })
+    });
+    if P::meta().symmetry {
+        id["symmetry_frontier_order"] = json!("bfs-1-worker");
+    }
+    id
 }
 
 /// A saved data file: its name in the checkpoint's data directory, its length and checksum
@@ -780,6 +784,7 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
                 let why = match k.as_str() {
                     "source_hash" => "the checkpoint is of a different model: the spec, its cfg, a generator flag such as --int-bits or the --lib library differs from the run that saved it".to_string(),
                     "check_deadlock" => format!("the run that saved the checkpoint had deadlock checking {got}, and this one has it {want}; resume with --no-deadlock exactly when the saving run had it"),
+                    "symmetry_frontier_order" => "the checkpoint was saved without deterministic SYMMETRY frontier ordering and cannot be resumed safely; start a fresh check".to_string(),
                     _ => format!("the checkpoint is of a different model: its {k} is {got}, this model's is {want}"),
                 };
                 return Err(bad(&why));
@@ -1384,6 +1389,58 @@ mod tests {
         write_manifest(json!({"init": "bad", "generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 0, "widest_level": 1}));
         let err = Session::open::<P>(&args, Mode::Plain, true).err().expect("malformed init fails");
         assert!(format!("{err:#}").contains("corrupt"), "{err:#}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A non-SYMMETRY model keeps its exact prior checkpoint identity, while a SYMMETRY model
+    /// requires `symmetry_frontier_order` so pre-fix checkpoints whose frontiers may hold
+    /// race-selected orbit representatives are refused on recovery
+    #[test]
+    fn symmetry_checkpoints_refuse_pre_ordered_manifests() {
+        type NonSym = crate::generated::trace_diehard::Params;
+        type Sym = crate::generated::voting::Params;
+        assert!(identity::<NonSym>(true).get("symmetry_frontier_order").is_none());
+        let sym_id = identity::<Sym>(true);
+        assert_eq!(sym_id.get("symmetry_frontier_order"), Some(&json!("bfs-1-worker")));
+
+        let dir = std::env::temp_dir().join(format!("warpspec-ck-sym-order-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let data_name = "data-000000";
+        let data = dir.join(data_name);
+        fs::create_dir_all(&data).expect("create checkpoint dir");
+        let w = Sym::words();
+        let write_words = |path: &Path, words: &[u64]| -> String {
+            let mut sum = Sum::new();
+            sum.add(words);
+            fs::write(path, as_bytes(words)).expect("write words");
+            format!("{:016x}", sum.0)
+        };
+        let v_sum = write_words(&data.join("visited-0.bin"), &[0x1234_5678_9abc_def0]);
+        let f_sum = write_words(&data.join("frontier.bin"), &vec![0u64; w]);
+
+        // Pre-fix manifest: same model identity except `symmetry_frontier_order` is absent
+        let mut old_id = sym_id;
+        old_id.as_object_mut().expect("object").remove("symmetry_frontier_order");
+        let mut m = json!({
+            "format": FORMAT,
+            "version": VERSION,
+            "seq": 0,
+            "mode": "plain",
+            "data": data_name,
+            "identity": old_id,
+            "totals": {"init": 1, "generated_all": 1, "generated_in_model": 1, "distinct": 1, "depth": 0, "widest_level": 1},
+            "visited": [{"kind": "keys", "file": "visited-0.bin", "words": 1, "sum": v_sum}],
+            "frontier": {"file": "frontier.bin", "words": w, "sum": f_sum, "states": 1},
+            "milliseconds": 10,
+        });
+        let sum = format!("{:016x}", fnv(canonical(&m).as_bytes()));
+        m["checksum"] = Value::String(sum);
+        fs::write(dir.join(MANIFEST), serde_json::to_vec_pretty(&m).expect("json")).expect("write manifest");
+
+        let args = CheckpointArgs { checkpoint: None, checkpoint_interval: None, recover: Some(dir.clone()) };
+        let err = Session::open::<Sym>(&args, Mode::Plain, true).err().expect("pre-fix symmetry checkpoint must be refused");
+        assert!(format!("{err:#}").contains("deterministic SYMMETRY frontier ordering"), "{err:#}");
 
         let _ = fs::remove_dir_all(&dir);
     }

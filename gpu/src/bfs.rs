@@ -17,6 +17,11 @@ use crate::{Progress, Totals, resolve_init_stop};
 /// Levels queued per batch by default.
 pub const BATCH: u32 = 16;
 
+/// Minimum capacity (in candidates) of the `SYMMETRY` candidate staging buffers on GPU so a
+/// single parent producing multiple copies of the same new orbit fits even under a tiny fixed
+/// `--frontier` (e.g. `--frontier 1`).
+pub const MIN_SYM_CANDS: u64 = 4096;
+
 /// Most slots a table holds: the slot of a key is `((fp >> 32) * slots) >> 32`.
 pub const MAX_SLOTS: u64 = 1 << 32;
 
@@ -1034,11 +1039,12 @@ fn run_plain_symmetry<D: BfsDevice>(
                         continue;
                     }
                     // Single state overflowed the candidate staging buffer.
+                    // Under SYMMETRY, never check invariants on dropped copies and never let a
+                    // spec error from this incomplete expansion mask the capacity overflow
+                    // (earlier completed spans' errors in `level_err` still precede it).
                     gen_all += exp.gen_all;
                     gen_in += exp.gen_in;
-                    level_err |= exp.err | ERR_FRONTIER_FULL;
-                    level_inv = min_nonzero(level_inv, exp.inv);
-                    // Under SYMMETRY, never check invariants on dropped copies.
+                    level_err |= ERR_FRONTIER_FULL;
                     break;
                 }
 

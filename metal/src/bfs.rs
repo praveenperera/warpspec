@@ -7,7 +7,8 @@ use eyre::{Result, bail, eyre};
 use serde_json::Value;
 use warpspec_gpu::abi::inv_key;
 use warpspec_gpu::bfs::{
-    BfsControl, BfsDevice, BfsStats, PlainConfig, SymCommitResult, SymExpandResult, run_plain,
+    BfsControl, BfsDevice, BfsStats, MIN_SYM_CANDS, PlainConfig, SymCommitResult, SymExpandResult,
+    run_plain,
 };
 use warpspec_gpu::init_pruned_stop;
 use warpspec_lir::meta::ModelMeta;
@@ -336,7 +337,7 @@ impl BfsDevice for MetalBfs<'_> {
             st[7] = inv_key(init.inv);
         }
         let sym = if meta.symmetry {
-            let cap = frontier.min(u64::from(u32::MAX));
+            let cap = frontier.max(MIN_SYM_CANDS).min(u64::from(u32::MAX));
             let cap_usize = usize::try_from(cap)?;
             Some(MetalSymBufs {
                 cand: self

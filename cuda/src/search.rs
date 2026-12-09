@@ -7,7 +7,8 @@ use std::time::{Duration, Instant};
 use serde_json::{Value, json};
 use warpspec_gpu::abi::inv_code;
 use warpspec_gpu::bfs::{
-    BfsControl, BfsDevice, BfsStats, PlainConfig, SymCommitResult, SymExpandResult, run_plain,
+    BfsControl, BfsDevice, BfsStats, MIN_SYM_CANDS, PlainConfig, SymCommitResult, SymExpandResult,
+    run_plain,
 };
 use warpspec_gpu::compact::{CompactDevice, DeviceCompactConfig, run_device_compact};
 use warpspec_gpu::{checks_pruned, init_pruned_stats};
@@ -723,7 +724,7 @@ impl BfsDevice for CudaBfs<'_> {
 
     fn init_state(&self, slots: u64, frontier: u64, meta: &ModelMeta) -> R<PlainState> {
         let sym = if meta.symmetry {
-            let cap = frontier.min(u64::from(u32::MAX));
+            let cap = frontier.max(MIN_SYM_CANDS).min(u64::from(u32::MAX));
             let mut sb = SymBufs {
                 cand: self.0.alloc(cap, self.0.w)?,
                 cand_fp: self.0.alloc(cap, 1)?,

@@ -163,7 +163,8 @@ pub fn run_device_compact<D: CompactDevice>(
         // never checks, so a level that dropped any checks none; the expansion's own faults,
         // a deadlock say, still come first.
         dev.zero_next_len()?;
-        let n_next = if meta.symmetry && (full || n_cand > cfg.cands) {
+        let sym_overflowed = meta.symmetry && (full || n_cand > cfg.cands);
+        let n_next = if sym_overflowed {
             0
         } else if meta.symmetry && tot.depth == 0 {
             let keep = n_cand.min(cfg.frontier);
@@ -185,12 +186,25 @@ pub fn run_device_compact<D: CompactDevice>(
         };
 
         let (st, f) = dev.read_stats_pair()?;
-        let mut err = st[3] | f[3];
+        // When a SYMMETRY level overflowed before deduplication and skipped candidate invariant
+        // checks, never report a spec error (e.g. a later parent's deadlock) from the incomplete
+        // expansion over the capacity stop; report the capacity overflow alone.
+        let mut err = if sym_overflowed {
+            let cap_bits = (st[3] | f[3]) & (ERR_TABLE_FULL | ERR_FRONTIER_FULL);
+            if cap_bits != 0 {
+                cap_bits
+            } else {
+                ERR_FRONTIER_FULL
+            }
+        } else {
+            st[3] | f[3]
+        };
         if err != 0 {
             if n_cand > cfg.cands || n_next > cfg.frontier {
                 err |= ERR_FRONTIER_FULL;
             }
-            let mut stop = Stop::new(err, inv_code(st[4]));
+            let inv = if sym_overflowed { 0 } else { inv_code(st[4]) };
+            let mut stop = Stop::new(err, inv);
             if tot.depth == 0 {
                 stop = resolve_init_stop(meta, stop, |init| dev.eval_init(init))?;
             }

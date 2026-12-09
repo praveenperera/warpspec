@@ -235,7 +235,7 @@ impl BfsDevice for MockBfsModel {
             sym_cand: Vec::new(),
             sym_cand_fp: Vec::new(),
             sym_cand_key: Vec::new(),
-            sym_cand_cap: frontier,
+            sym_cand_cap: frontier.max(crate::bfs::MIN_SYM_CANDS),
         }))
     }
 
@@ -408,7 +408,7 @@ impl BfsDevice for MockBfsModel {
         };
         st.used_words = st.used_words - 2 * cur_f + 2 * new_f;
         st.frontier_cap = new_f;
-        st.sym_cand_cap = new_f;
+        st.sym_cand_cap = new_f.max(crate::bfs::MIN_SYM_CANDS);
         Ok(Some(new_f))
     }
 
@@ -1074,6 +1074,9 @@ impl CompactDevice for MockDeviceCompact {
         for parent_i in (0..inputs.len()).rev() {
             let s = inputs[parent_i];
             let succs = (self.succ)(s);
+            if succs.is_empty() {
+                self.stats[3] |= ERR_DEADLOCK;
+            }
             self.stats[0] += succs.len() as u64;
             self.stats[1] += succs.len() as u64;
             let mut ord = 0u32;
@@ -1349,6 +1352,80 @@ fn plain_and_compact_symmetry_c2c_tie_breaking_and_asymmetric_inv() {
         .stop
         .expect("when (b, y) comes first, AsymInv must fail");
     assert_eq!((stop.err, stop.inv), (ERR_INVARIANT, 1));
+}
+
+#[test]
+fn device_compact_symmetry_overflow_never_reports_later_parent_deadlock() {
+    // Parent 0 (state 10) emits 3 candidates in 2 orbits, with the first violating Inv;
+    // Parent 1 (state 20) deadlocks. With cands = 2, raw candidates overflow before dedup:
+    // the search must stop with ERR_FRONTIER_FULL (capacity), NEVER ERR_DEADLOCK!
+    let mut dev = MockDeviceCompact::new(
+        |s| match s {
+            10 => vec![100, 101, 200],
+            20 => vec![],
+            _ => vec![s],
+        },
+        |s| match s {
+            100 | 101 => 1000,
+            _ => s + 1,
+        },
+        |s| if s == 100 { 1 } else { 0 },
+        64,
+        64,
+        2,
+    );
+    let mut meta = base_meta(vec![10, 20], vec!["Inv"]);
+    meta.symmetry = true;
+    let cfg = DeviceCompactConfig {
+        slots: 64,
+        frontier: 2,
+        cands: 2,
+        buckets: cset::MIN_NB,
+        levels: false,
+        progress: None,
+    };
+    let out = run_device_compact(&mut dev, &meta, &cfg, Instant::now()).unwrap();
+    let stop = out.stop.expect("must stop on candidate overflow");
+    assert_eq!(
+        stop.err, ERR_FRONTIER_FULL,
+        "must not mask overflow with deadlock: {stop:?}"
+    );
+    assert_eq!(stop.inv, 0);
+}
+
+#[test]
+fn plain_symmetry_fixed_frontier_one_handles_duplicate_orbit_from_single_parent() {
+    // Fixed --frontier 1: single parent 0 emits two members (10 and 11) of the SAME new orbit.
+    // The deduplicated next frontier has size 1 (fits in --frontier 1!), so it must succeed.
+    let dev = MockBfsModel {
+        succ: |s| if s == 0 { vec![10, 11] } else { vec![s] },
+        fp: |s| if s == 0 { 1 } else { 2 },
+        inv: |_| 0,
+        deadlock: true,
+        mem_words: 0,
+    };
+    let mut meta = base_meta(vec![0], vec![]);
+    meta.symmetry = true;
+    let cfg = PlainConfig {
+        slots: 16,
+        max_slots: 16,
+        frontier: 1,
+        max_frontier: 1,
+        batch: 4,
+        grow_load: 0.5,
+        fourfold_below: 1 << 26,
+        max_in_flight: 1,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    };
+    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    assert_eq!(out.stop, None);
+    assert_eq!(out.totals.distinct, 2);
+    assert_eq!(out.totals.gen_all, 4); // 1 init + 2 from 0 + 1 self-loop from 10
+    assert_eq!(out.totals.depth, 2); // depth 1 = Init (state 0), depth 2 = state 10
 }
 
 // ---------------------------------------------------------------------------

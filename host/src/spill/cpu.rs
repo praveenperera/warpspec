@@ -86,41 +86,46 @@ impl<P: Spec> Cpu<P> {
         let level = &self.level;
         let hot = &self.hot;
 
-        if P::meta().symmetry && !seed && self.threads > 1 {
-            // Under SYMMETRY, expand indexed chunks in parallel against the read-only hot set,
-            // then commit into the level table in exact frontier order so earlier parents
-            // always win shared orbits and `out` preserves 1-worker BFS order.
-            let parts = par_chunks_ordered(&states, 256, self.threads, |seen: &mut crate::trace::FpSet, _, slice| {
-                let mut sink = SymChunkSink::<P, _>::new(|fp| hot.has(fp), seen);
-                let mut x = W::Extra::default();
-                for s in slice {
-                    work.expand(&mut sink, &mut x, s);
-                }
-                (sink.chunk, x)
-            });
-
+        if P::meta().symmetry && !seed && self.threads > 1 && P::meta().runtime.is_none() {
+            // Under SYMMETRY, expand bounded batches of indexed chunks in parallel against the
+            // read-only hot set, committing each batch into the level table in exact frontier
+            // order and stopping immediately if the level table overflows.
             let mut c = Counts::default();
             let mut full = false;
             let mut ordered: Vec<(P::St, u64, usize)> = Vec::new();
-            let mut xs = Vec::with_capacity(parts.len());
-            for (chunk, x) in parts {
-                xs.push(x);
-                c.gen_all += chunk.gen_all;
-                c.gen_in += chunk.gen_in;
-                if chunk.err != 0 && Late::of::<P>(c.expand.err, c.late) == Late::Open {
-                    c.expand.add(Faults { err: chunk.err, inv: chunk.inv });
-                }
+            let mut xs = Vec::new();
+            let batch_states = ((self.threads * 4).max(16)) * 256;
+            for batch in states[0].chunks(batch_states) {
                 if full {
-                    continue;
+                    break;
                 }
-                for (s, fp) in chunk.cands {
-                    match level.insert_within::<P>(fp, probes.into()) {
-                        (0, _) => {}
-                        (1, slot) => ordered.push((s, fp, slot)),
-                        _ => {
-                            full = true;
-                            c.expand.add(Faults { err: ERR_TABLE_FULL, inv: 0 });
-                            break;
+                let parts = par_chunks_ordered(&[batch], 256, self.threads, |seen: &mut crate::trace::FpSet, _, slice| {
+                    let mut sink = SymChunkSink::<P, _>::new(|fp| hot.has(fp), seen);
+                    let mut x = W::Extra::default();
+                    for s in slice {
+                        work.expand(&mut sink, &mut x, s);
+                    }
+                    (sink.chunk, x)
+                });
+                for (chunk, x) in parts {
+                    xs.push(x);
+                    c.gen_all += chunk.gen_all;
+                    c.gen_in += chunk.gen_in;
+                    if chunk.err != 0 && Late::of::<P>(c.expand.err, c.late) == Late::Open {
+                        c.expand.add(Faults { err: chunk.err, inv: chunk.inv });
+                    }
+                    if full {
+                        break;
+                    }
+                    for (s, fp) in chunk.cands {
+                        match level.insert_within::<P>(fp, probes.into()) {
+                            (0, _) => {}
+                            (1, slot) => ordered.push((s, fp, slot)),
+                            _ => {
+                                full = true;
+                                c.expand.add(Faults { err: ERR_TABLE_FULL, inv: 0 });
+                                break;
+                            }
                         }
                     }
                 }
@@ -139,6 +144,7 @@ impl<P: Spec> Cpu<P> {
             return Ok((Expanded::Done(c), xs));
         }
 
+        let expand_threads = if P::meta().symmetry && P::meta().runtime.is_some() { 1 } else { self.threads };
         let (sinks, xs): (Vec<LevelSink<'_, P>>, Vec<W::Extra>) = if seed {
             let mut s = LevelSink::<P>::bounded(level, probes);
             for st in &states[0] {
@@ -146,7 +152,7 @@ impl<P: Spec> Cpu<P> {
             }
             (vec![s], Vec::new())
         } else {
-            par_over(&states, self.threads, || (LevelSink::<P>::bounded(level, probes), W::Extra::default()), |(sink, x), s| work.expand(sink, x, s)).into_iter().unzip()
+            par_over(&states, expand_threads, || (LevelSink::<P>::bounded(level, probes), W::Extra::default()), |(sink, x), s| work.expand(sink, x, s)).into_iter().unzip()
         };
 
         let mut c = Counts::default();
