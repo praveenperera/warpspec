@@ -267,6 +267,10 @@ impl BfsDevice for MetalBfs<'_> {
         eyre!("{msg}")
     }
 
+    fn capacity_limit_error(kind: warpspec_gpu::CapacityKind, msg: String) -> eyre::Report {
+        eyre::Report::new(warpspec_gpu::CapacityLimit::new(kind, msg))
+    }
+
     fn init_state(&self, slots: u64, frontier: u64, meta: &ModelMeta) -> Result<MetalBfsState> {
         let k = slots.trailing_zeros();
         let mut b = self.gpu.batch()?;
@@ -479,7 +483,10 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     }
     let n_init = model.init_states() as u64;
     if n_init > opts.frontier {
-        bail!("frontier smaller than Init");
+        return Err(eyre::Report::new(warpspec_gpu::CapacityLimit::new(
+            warpspec_gpu::CapacityKind::FrontierOverflow,
+            "frontier smaller than Init",
+        )));
     }
     if opts.frontier > MAX_FRONTIER {
         bail!(

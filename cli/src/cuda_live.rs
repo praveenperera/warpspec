@@ -256,6 +256,7 @@ pub fn run(
             ran.stdout = summary.to_string();
         }
         Verdict::Stopped(stop) => {
+            ran.stdout = crate::outcome::gpu_stop_record(meta, &stop).to_string();
             ran.stderr = format!("Error: {}", meta.stop_message(&stop));
             ran.stopped = Some(json!({"extra": summary["extra"]}));
             ran.stopped_bfs = crate::outcome::BfsTotals::of_stop(meta, &stop);
@@ -288,7 +289,7 @@ pub fn run(
             )));
         }
         Verdict::AtomError(e) => {
-            ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
+            ran.stdout = crate::outcome::liveness_atom_error_record(&e).to_string();
             if let warpspec_lir::meta::AtomPhase::Init(cut) = e.phase {
                 ran.stopped_bfs = Some(crate::outcome::BfsTotals::of_init_cutoff(cut));
             }

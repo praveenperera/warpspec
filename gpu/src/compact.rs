@@ -50,6 +50,10 @@ pub trait CompactDevice {
     fn device_name(&self) -> String;
     fn stopped_error(msg: String) -> Self::Error;
 
+    fn capacity_limit_error(_kind: warpspec_abi::CapacityKind, msg: String) -> Self::Error {
+        Self::stopped_error(msg)
+    }
+
     /// Upload `meta.init` into `cur` and seed `init_pruned_stats(meta)` into `stats`.
     fn seed_init(&mut self, meta: &ModelMeta) -> Result<(), Self::Error>;
 
@@ -100,7 +104,8 @@ pub fn run_device_compact<D: CompactDevice>(
     let g = cset::Geo::new(cfg.buckets);
     let n_init = meta.init_states() as u64;
     if n_init > cfg.frontier.min(cfg.cands) {
-        return Err(D::stopped_error(
+        return Err(D::capacity_limit_error(
+            warpspec_abi::CapacityKind::FrontierOverflow,
             "frontier or candidate buffer smaller than Init".into(),
         ));
     }
@@ -172,16 +177,16 @@ pub fn run_device_compact<D: CompactDevice>(
             });
         }
         if n_cand > cfg.cands {
-            return Err(D::stopped_error(format!(
-                "candidate overflow: {n_cand} > {}",
-                cfg.cands
-            )));
+            return Err(D::capacity_limit_error(
+                warpspec_abi::CapacityKind::CandidateOverflow,
+                format!("candidate overflow: {n_cand} > {}", cfg.cands),
+            ));
         }
         if n_next > cfg.frontier {
-            return Err(D::stopped_error(format!(
-                "frontier overflow: {n_next} > {}",
-                cfg.frontier
-            )));
+            return Err(D::capacity_limit_error(
+                warpspec_abi::CapacityKind::FrontierOverflow,
+                format!("frontier overflow: {n_next} > {}", cfg.frontier),
+            ));
         }
 
         let f = dev.vinsert(n_next)?;
@@ -189,13 +194,16 @@ pub fn run_device_compact<D: CompactDevice>(
             // f[2] counts every new state the filter passed, lost ones included
             let (held, lost) = (f[2] - f[0], f[0]);
             let cap = g.nb * g.per as u64;
-            return Err(D::stopped_error(format!(
-                "checker error: compact set full at depth {}: {lost} states found no entry with {held} of {cap} held (load {:.4}, {} buckets of {})",
-                tot.depth,
-                held as f64 / cap as f64,
-                g.nb,
-                g.per
-            )));
+            return Err(D::capacity_limit_error(
+                warpspec_abi::CapacityKind::CompactSetFull,
+                format!(
+                    "compact set full at depth {}: {lost} states found no entry with {held} of {cap} held (load {:.4}, {} buckets of {})",
+                    tot.depth,
+                    held as f64 / cap as f64,
+                    g.nb,
+                    g.per
+                ),
+            ));
         }
         distinct = f[2];
 

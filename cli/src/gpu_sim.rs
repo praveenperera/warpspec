@@ -276,6 +276,13 @@ pub fn ran(
             )),
         ),
     };
+    let mut summary = summary;
+    if let (Some(o), Some(s)) = (summary.as_object_mut(), stop.as_ref()) {
+        o.insert(
+            "runner_stop".into(),
+            crate::outcome::gpu_stop_value(meta, s),
+        );
+    }
     Ran {
         success: cause.is_none(),
         stdout: summary.to_string(),

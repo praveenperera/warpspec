@@ -1,19 +1,16 @@
-//! GPU kernel ABI constants shared across CUDA and Metal host orchestration.
-//!
-//! Keeping all kernel error bits, stop codes, walk statuses, and liveness control/flag
-//! constants in one module keeps both backends aligned and makes wiring to a shared ABI
-//! crate a single import.
+//! GPU kernel ABI constants shared across CUDA and Metal host orchestration, sourced from
+//! `warpspec-abi`.
 
 /// Search and simulation error bits reported by GPU kernels.
-pub const ERR_INVARIANT: u64 = 1;
-pub const ERR_FRONTIER_FULL: u64 = 2;
-pub const ERR_ENCODING: u64 = 4;
-pub const ERR_TABLE_FULL: u64 = 8;
-pub const ERR_DEADLOCK: u64 = 16;
-pub const ERR_SET_FULL: u64 = 32;
+pub const ERR_INVARIANT: u64 = warpspec_abi::ERR_INVARIANT;
+pub const ERR_FRONTIER_FULL: u64 = warpspec_abi::ERR_FRONTIER_FULL;
+pub const ERR_ENCODING: u64 = warpspec_abi::ERR_ENCODING;
+pub const ERR_TABLE_FULL: u64 = warpspec_abi::ERR_TABLE_FULL;
+pub const ERR_DEADLOCK: u64 = warpspec_abi::ERR_DEADLOCK;
+pub const ERR_SET_FULL: u64 = warpspec_abi::ERR_SET_FULL;
 
 /// Spec-level error bits that represent model violations or faults rather than buffer limits.
-pub const SPEC_ERRS: u64 = ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT;
+pub const SPEC_ERRS: u64 = warpspec_abi::SPEC_ERRORS;
 
 /// Liveness recording error bits.
 pub const ERR_STATES_FULL: u64 = 64;
@@ -58,7 +55,7 @@ pub const F_ACCEPT: u32 = 2;
 
 /// Seek need kind codes shared between Metal and CUDA liveness kernels.
 pub const NEED_ACCEPT: u32 = 0;
-pub const NEED_DISABLED: u32 = 1;
+pub const NEED_DISABLED: u32 = warpspec_abi::NEED_DISABLED as u32;
 pub const NEED_TAKEN: u32 = 2;
 pub const NEED_ANY_EDGE: u32 = 3;
 pub const NEED_CELL: u32 = 4;

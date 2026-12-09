@@ -207,8 +207,13 @@ pub trait BfsDevice {
     /// growth/restart ladders to step down to a smaller size.
     fn is_capacity_error(err: &Self::Error) -> bool;
 
-    /// Constructs a backend error for a search stop message (such as frontier smaller than Init).
+    /// Constructs a backend error for a search stop message.
     fn stopped_error(msg: String) -> Self::Error;
+
+    /// Constructs a backend error for a typed capacity limit (frontier/candidate overflow).
+    fn capacity_limit_error(_kind: warpspec_abi::CapacityKind, msg: String) -> Self::Error {
+        Self::stopped_error(msg)
+    }
 
     /// Allocates and initializes buffers for `(slots, frontier)` with `meta.init` and
     /// `init_pruned_stop(meta)`.
@@ -300,7 +305,10 @@ pub fn run_plain<D: BfsDevice>(
 ) -> Result<PlainOutcome, D::Error> {
     let n_init = meta.init_states() as u64;
     if n_init > cfg.max_frontier {
-        return Err(D::stopped_error("frontier smaller than Init".into()));
+        return Err(D::capacity_limit_error(
+            warpspec_abi::CapacityKind::FrontierOverflow,
+            "frontier smaller than Init".into(),
+        ));
     }
     let init_only = meta.view_init_error;
     let per_batch = if cfg.levels || init_only {

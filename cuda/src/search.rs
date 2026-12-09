@@ -553,6 +553,10 @@ impl BfsDevice for CudaBfs<'_> {
         SearchError::Stopped(msg)
     }
 
+    fn capacity_limit_error(kind: warpspec_gpu::CapacityKind, message: String) -> SearchError {
+        SearchError::CapacityLimit { kind, message }
+    }
+
     fn init_state(&self, slots: u64, frontier: u64, meta: &ModelMeta) -> R<PlainState> {
         let mut p = PlainState {
             front: [
@@ -784,6 +788,10 @@ impl CompactDevice for CudaCompact<'_> {
         SearchError::Stopped(msg)
     }
 
+    fn capacity_limit_error(kind: warpspec_gpu::CapacityKind, message: String) -> SearchError {
+        SearchError::CapacityLimit { kind, message }
+    }
+
     fn seed_init(&mut self, meta: &ModelMeta) -> R<()> {
         self.cur.upload(&meta.init).map_err(drv_err)?;
         self.stats
@@ -968,9 +976,10 @@ fn compact(
 ) -> R<Searched> {
     let cands = frontier;
     if (model.meta.init_states() as u64) > frontier.min(cands) {
-        return Err(SearchError::Stopped(
-            "frontier or candidate buffer smaller than Init".into(),
-        ));
+        return Err(SearchError::CapacityLimit {
+            kind: warpspec_gpu::CapacityKind::FrontierOverflow,
+            message: "frontier or candidate buffer smaller than Init".into(),
+        });
     }
     let mut dev = CudaCompact::new(gpu, opts.slots, frontier, cands, nb)?;
     let cfg = DeviceCompactConfig {
@@ -1145,6 +1154,12 @@ mod tests {
             ("WS_STOP_PAUSE", STOP_PAUSE),
             ("WS_FLAG_DEADLOCK", FLAG_DEADLOCK),
             ("WS_FLAG_DEFER_INV", FLAG_DEFER_INV),
+            ("WS_ERR_INVARIANT", ERR_INVARIANT),
+            ("WS_ERR_FRONTIER_FULL", ERR_FRONTIER_FULL),
+            ("WS_ERR_ENCODING", ERR_ENCODING),
+            ("WS_ERR_TABLE_FULL", ERR_TABLE_FULL),
+            ("WS_ERR_DEADLOCK", ERR_DEADLOCK),
+            ("WS_ERR_SET_FULL", ERR_SET_FULL),
         ] {
             assert!(
                 crate::KERNELS.contains(&format!("#define {name} {v}ull\n")),

@@ -9,6 +9,7 @@ repository.workspace = true
 [dependencies]
 eyre = "0.6"
 serde_json = { version = "1", features = ["preserve_order"] }
+warpspec-abi = { workspace = true }
 warpspec-lir = { workspace = true }
 warpspec-store = { workspace = true }
 warpspec-trace = { workspace = true }

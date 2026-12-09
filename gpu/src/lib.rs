@@ -24,7 +24,7 @@ use std::collections::HashMap;
 
 use warpspec_lir::meta::{ModelMeta, Pruned, Stop};
 
-pub use error::{Full, Limit, LiveError, SearchError};
+pub use error::{CapacityKind, CapacityLimit, Full, Limit, LiveError, SearchError};
 
 /// Minimal core abstraction over a GPU device and its u64-word buffers.
 ///

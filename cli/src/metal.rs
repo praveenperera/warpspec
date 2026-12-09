@@ -230,6 +230,7 @@ pub fn run(
         return live(model, &out, slots, frontier, ran);
     }
     if let Some(stop) = out.stop {
+        ran.stdout = crate::outcome::gpu_stop_record(&model.meta, &stop).to_string();
         ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
         ran.stopped_bfs = crate::outcome::BfsTotals::of_stop(&model.meta, &stop);
         ran.stop = Some(stop);
@@ -348,8 +349,11 @@ fn safety(
                 return if e.downcast_ref::<CompileError>().is_some() {
                     Err(Stop::new(StopKind::Build, msg))
                 } else {
-                    // `frontier overflow: ...` and Metal's own failures, which the runner
-                    // parser recognises by message as it does the CUDA driver's
+                    if let Some(limit) = e.downcast_ref::<warpspec_gpu::CapacityLimit>() {
+                        ran.stdout =
+                            crate::outcome::gpu_capacity_stop_record(limit.kind, &limit.message)
+                                .to_string();
+                    }
                     ran.stderr = format!("Error: {msg}");
                     Ok(None)
                 };
@@ -508,6 +512,7 @@ fn live(
             ran.stdout = summary.to_string();
         }
         live::Verdict::Stopped(stop) => {
+            ran.stdout = crate::outcome::gpu_stop_record(&model.meta, &stop).to_string();
             ran.stderr = format!("Error: {}", model.meta.stop_message(&stop));
             ran.stopped_bfs = crate::outcome::BfsTotals::of_stop(&model.meta, &stop);
             ran.stop = Some(stop);
@@ -538,7 +543,7 @@ fn live(
             )));
         }
         live::Verdict::AtomError(e) => {
-            ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
+            ran.stdout = crate::outcome::liveness_atom_error_record(&e).to_string();
             if let warpspec_lir::meta::AtomPhase::Init(cut) = e.phase {
                 ran.stopped_bfs = Some(crate::outcome::BfsTotals::of_init_cutoff(cut));
             }
@@ -750,11 +755,15 @@ pub fn run_compact(
             return if e.downcast_ref::<CompileError>().is_some() {
                 Err(Stop::new(StopKind::Build, msg))
             } else {
-                // Metal's own failures, which the runner parser recognises by message as it
-                // does the CUDA driver's
+                let stdout = e
+                    .downcast_ref::<warpspec_gpu::CapacityLimit>()
+                    .map(|l| {
+                        crate::outcome::gpu_capacity_stop_record(l.kind, &l.message).to_string()
+                    })
+                    .unwrap_or_default();
                 Ok(Compacted::Ran(Ran {
                     success: false,
-                    stdout: String::new(),
+                    stdout,
                     stderr: format!("Error: {msg}"),
                     stop: None,
                     compile_s: 0.0,
@@ -771,7 +780,7 @@ pub fn run_compact(
     if let Some(stop) = out.stop {
         return Ok(Compacted::Ran(Ran {
             success: false,
-            stdout: String::new(),
+            stdout: crate::outcome::gpu_stop_record(&model.meta, &stop).to_string(),
             stderr: format!("Error: {}", model.meta.stop_message(&stop)),
             stopped_bfs: crate::outcome::BfsTotals::of_stop(&model.meta, &stop),
             stop: Some(stop),
@@ -1259,7 +1268,7 @@ pub fn stage(
     let parsed = parse_runner(ran.success, &ran.stdout, &ran.stderr);
     // the stop names an overflow beside the invariant its level failed, as the CPU runner's
     // does, so the check settles it with a wider layout
-    let level_overflow = crate::outcome::level_overflowed(&ran.stderr);
+    let level_overflow = parsed.level_overflow;
     if let Some(stats) = parsed.verdict.stats() {
         report.timings.search_s = stats.search.seconds;
     }
@@ -1270,7 +1279,6 @@ pub fn stage(
         .or(ran.stopped_bfs.map(crate::outcome::StopTotals::Compiled));
     report.init_generated = parsed.init_generated;
     let mut verdict = parsed.verdict;
-    let stop_err = ran.stop.as_ref().map_or(0, |s| s.err);
     // a level that failed more than one way goes to the CPU runner, which replays it in TLC's
     // order: an overflow beside the invariant its level failed may be an error TLC raises,
     // which every layout raises, rather than a value a wider layout holds
@@ -1289,7 +1297,7 @@ pub fn stage(
     let to_cpu_trace = |verdict: Verdict| {
         Stage::Trace(crate::cuda::Found {
             gpu: crate::eligibility::Gpu::Metal,
-            level: crate::cuda::level_verdicts(&model.meta, &ran.stderr, stop_err),
+            level: crate::cuda::level_verdicts(&model.meta, ran.stop.as_ref()),
             verdict,
             replay: None,
             view: model.meta.view,
@@ -1467,8 +1475,8 @@ fn simulate(
     let init_failure = gpu_sim::init_failure(&codes, &model.meta);
     // the runner's own words, which parse to the same stop
     if init_failure.is_none() && model.init_states() == 0 {
-        let msg = "Error: no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk";
-        return Ok(Stage::Done(parse_runner(false, "", msg).verdict));
+        let msg = "no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk";
+        return Ok(Stage::Done(Stop::new(StopKind::Runner, msg).into()));
     }
     let (walked, ended, seconds, extra) = match init_failure {
         Some(e) => (

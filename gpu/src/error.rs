@@ -2,6 +2,33 @@
 
 use std::fmt;
 
+pub use warpspec_abi::CapacityKind;
+
+/// Typed runtime capacity stop raised by GPU orchestration (frontier/candidate overflow or
+/// compact set exhaustion), carrying both the [`CapacityKind`] and human display message.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CapacityLimit {
+    pub kind: CapacityKind,
+    pub message: String,
+}
+
+impl CapacityLimit {
+    pub fn new(kind: CapacityKind, message: impl Into<String>) -> Self {
+        Self {
+            kind,
+            message: message.into(),
+        }
+    }
+}
+
+impl fmt::Display for CapacityLimit {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for CapacityLimit {}
+
 /// Why a GPU search, simulation, or trace could not run to a verdict.
 #[derive(Debug)]
 pub enum SearchError {
@@ -11,17 +38,21 @@ pub enum SearchError {
     Load(String),
     /// The buffers the options ask for do not fit the GPU.
     Capacity(String),
-    /// The search stopped with a message in the runner's words, such as
-    /// `frontier overflow: ...`, or the driver failed mid-search.
+    /// A runtime buffer limit (frontier/candidate overflow or compact set full) stopped the
+    /// search with a typed [`CapacityKind`].
+    CapacityLimit { kind: CapacityKind, message: String },
+    /// The search stopped with a message, or the driver failed mid-search.
     Stopped(String),
 }
 
 impl fmt::Display for SearchError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Device(m) | Self::Load(m) | Self::Capacity(m) | Self::Stopped(m) => {
-                f.write_str(m)
-            }
+            Self::Device(m)
+            | Self::Load(m)
+            | Self::Capacity(m)
+            | Self::CapacityLimit { message: m, .. }
+            | Self::Stopped(m) => f.write_str(m),
         }
     }
 }
@@ -85,6 +116,16 @@ pub enum Limit {
         buckets: u64,
         per: u32,
     },
+}
+
+impl Limit {
+    /// Typed capacity kind for this compact/spill buffer limit.
+    pub const fn capacity_kind(self) -> CapacityKind {
+        match self {
+            Limit::Span(_) => CapacityKind::TableFull,
+            Limit::SetFull { .. } => CapacityKind::CompactSetFull,
+        }
+    }
 }
 
 impl fmt::Display for Limit {

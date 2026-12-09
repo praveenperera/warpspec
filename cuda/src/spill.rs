@@ -302,6 +302,24 @@ pub(crate) fn run(
                 extra,
             ))
         }
-        Err(e) => Err(SearchError::Stopped(format!("{e:#}"))),
+        Err(e) => {
+            if let Some(limit) = e.downcast_ref::<warpspec_gpu::Limit>() {
+                let raw = limit.to_string();
+                return Err(SearchError::CapacityLimit {
+                    kind: limit.capacity_kind(),
+                    message: raw
+                        .strip_prefix("checker error: ")
+                        .unwrap_or(&raw)
+                        .to_string(),
+                });
+            }
+            if let Some(limit) = e.downcast_ref::<warpspec_gpu::CapacityLimit>() {
+                return Err(SearchError::CapacityLimit {
+                    kind: limit.kind,
+                    message: limit.message.clone(),
+                });
+            }
+            Err(SearchError::Stopped(format!("{e:#}")))
+        }
     }
 }

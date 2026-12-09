@@ -1860,25 +1860,160 @@ fn classify_runner_stop(stop: &Value, raw: Option<&Value>) -> (Verdict, bool) {
     }
 }
 
+/// Builds the typed `runner_stop` JSON value for a GPU search/simulation stop from `(meta, stop)`.
+pub fn gpu_stop_value(
+    meta: &warpspec_lir::meta::ModelMeta,
+    stop: &warpspec_lir::meta::Stop,
+) -> Value {
+    use warpspec_abi::{
+        CheckerCauseKind, ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, InvFailureKind, RaisedOn,
+        SPEC_ERRORS, StopReason,
+    };
+    use warpspec_lir::meta::{ERR_INIT_VIEW, InvFailure};
+
+    if stop.err & ERR_INIT_VIEW != 0 {
+        return serde_json::json!({ "kind": StopReason::InitViewError.as_wire() });
+    }
+    let capacity = stop.err & !SPEC_ERRORS;
+    if stop.err & ERR_DEADLOCK != 0 {
+        return serde_json::json!({
+            "kind": StopReason::CheckerStop.as_wire(),
+            "cause": { "kind": CheckerCauseKind::Deadlock.as_wire() },
+            "other_errors": capacity,
+            "level_overflow": false,
+        });
+    }
+    if stop.err & ERR_INVARIANT != 0 {
+        let level_overflow = (stop.err & ERR_ENCODING) != 0;
+        let other_errors = capacity | (stop.err & ERR_ENCODING);
+        let cause = match meta.inv_failure(stop.inv) {
+            Some(InvFailure::Violated(name)) => serde_json::json!({
+                "kind": CheckerCauseKind::Invariant.as_wire(),
+                "invariant_kind": InvFailureKind::Violated.as_wire(),
+                "name": name,
+            }),
+            Some(InvFailure::EvalError(name)) => serde_json::json!({
+                "kind": CheckerCauseKind::Invariant.as_wire(),
+                "invariant_kind": InvFailureKind::EvalError.as_wire(),
+                "name": name,
+                "raised_on": if stop.init.is_some() {
+                    RaisedOn::Initial.as_wire()
+                } else {
+                    RaisedOn::Kept.as_wire()
+                },
+            }),
+            Some(InvFailure::Overflow(name)) => serde_json::json!({
+                "kind": CheckerCauseKind::Invariant.as_wire(),
+                "invariant_kind": InvFailureKind::Overflow.as_wire(),
+                "name": name,
+            }),
+            None => serde_json::json!({
+                "kind": CheckerCauseKind::Invariant.as_wire(),
+                "invariant_kind": InvFailureKind::Violated.as_wire(),
+                "name": "invariant violated",
+            }),
+        };
+        return serde_json::json!({
+            "kind": StopReason::CheckerStop.as_wire(),
+            "cause": cause,
+            "other_errors": other_errors,
+            "level_overflow": level_overflow,
+        });
+    }
+    if stop.err & ERR_ENCODING != 0 {
+        return serde_json::json!({
+            "kind": StopReason::CheckerStop.as_wire(),
+            "cause": { "kind": CheckerCauseKind::EncodingOverflow.as_wire() },
+            "other_errors": capacity,
+            "level_overflow": false,
+        });
+    }
+    serde_json::json!({
+        "kind": StopReason::CheckerBits.as_wire(),
+        "errors": stop.err,
+        "level_overflow": false,
+    })
+}
+
+/// Wraps [`gpu_stop_value`] in a standalone stdout JSON record (`{"runner_stop": ...}`).
+pub fn gpu_stop_record(
+    meta: &warpspec_lir::meta::ModelMeta,
+    stop: &warpspec_lir::meta::Stop,
+) -> Value {
+    serde_json::json!({ "runner_stop": gpu_stop_value(meta, stop) })
+}
+
+/// Builds a standalone typed `runner_stop` JSON record for a GPU capacity stop.
+pub fn gpu_capacity_stop_record(kind: warpspec_abi::CapacityKind, message: &str) -> Value {
+    serde_json::json!({
+        "runner_stop": {
+            "kind": warpspec_abi::StopReason::Capacity(kind).as_wire(),
+            "message": message,
+        }
+    })
+}
+
+/// Builds a standalone typed `runner_stop` JSON record for a GPU liveness atom error.
+pub fn liveness_atom_error_record(e: &warpspec_lir::meta::AtomError) -> Value {
+    serde_json::json!({
+        "runner_stop": {
+            "kind": warpspec_abi::StopReason::LivenessAtomError.as_wire(),
+            "atom": e.atom,
+            "initial": matches!(e.phase, warpspec_lir::meta::AtomPhase::Init(_)),
+        }
+    })
+}
+
+/// Every failure verdict a GPU search's failing level raised, decoded directly from
+/// `(meta, stop)` without parsing stderr.
+pub fn gpu_level_failures(
+    meta: &warpspec_lir::meta::ModelMeta,
+    stop: &warpspec_lir::meta::Stop,
+) -> Vec<Verdict> {
+    use warpspec_abi::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
+    use warpspec_lir::meta::{ERR_INIT_VIEW, InvFailure};
+
+    let mut out = Vec::new();
+    if stop.err & ERR_INVARIANT != 0 {
+        match meta.inv_failure(stop.inv) {
+            Some(InvFailure::Violated(property)) => out.push(Verdict::Violated { property }),
+            Some(InvFailure::EvalError(name)) => out.push(Verdict::Error(if stop.init.is_some() {
+                EvalError::InitInvariant(name)
+            } else {
+                EvalError::Invariant(name)
+            })),
+            Some(InvFailure::Overflow(name)) => {
+                out.push(Verdict::EncodingLimit(OverflowSite::Invariant(name)))
+            }
+            None => out.push(Verdict::Violated {
+                property: "invariant violated".to_string(),
+            }),
+        }
+    }
+    if stop.err & ERR_ENCODING != 0 {
+        out.push(Verdict::EncodingLimit(OverflowSite::Next {
+            action: None,
+            site: None,
+        }));
+    }
+    if stop.err & ERR_DEADLOCK != 0 {
+        out.push(Verdict::Deadlock);
+    }
+    if stop.err & ERR_INIT_VIEW != 0 {
+        out.push(Verdict::Error(EvalError::InitView));
+    }
+    out
+}
+
 /// Parses a runner's structured JSON output into a typed [`RunnerOutcome`] without scanning
 /// stderr for verdict classification.
 pub fn parse_typed_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome {
-    parse_runner_impl(success, stdout, stderr, false)
+    parse_runner(success, stdout, stderr)
 }
 
-/// Parses a runner's output, delegating to [`parse_typed_runner`] whenever typed JSON output
-/// (`status` or `runner_stop`) is present and falling back to [`crate::gpu_compat`] only for
-/// unowned legacy GPU callers that still pass stderr-only stops.
+/// Parses a runner's structured JSON output into a typed [`RunnerOutcome`] without scanning
+/// stderr for verdict classification.
 pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome {
-    parse_runner_impl(success, stdout, stderr, true)
-}
-
-fn parse_runner_impl(
-    success: bool,
-    stdout: &str,
-    stderr: &str,
-    allow_gpu_compat: bool,
-) -> RunnerOutcome {
     let mut raw = stdout
         .lines()
         .rev()
@@ -2091,11 +2226,6 @@ fn parse_runner_impl(
     let report = EyreReport::parse(stderr);
     let (verdict, level_overflow) = if let Some(stop) = runner_stop.as_ref() {
         classify_runner_stop(stop, raw.as_ref())
-    } else if allow_gpu_compat {
-        (
-            crate::gpu_compat::classify_untyped_gpu_stop(report.message(), raw.as_ref()),
-            crate::gpu_compat::level_overflowed(stderr),
-        )
     } else {
         (Stop::new(StopKind::Runner, report.message()).into(), false)
     };
@@ -2554,21 +2684,6 @@ pub const TABLE_FULL_HINT: &str =
 
 pub(crate) const FRONTIER_HINT: &str = "a GPU frontier or candidate buffer filled: raise --frontier (states per buffer; under --compact it sizes the candidate buffer too), or rerun on the CPU with --cpu in place of --gpu and without --frontier";
 
-/// Compatibility bridge for unowned GPU CLI glue (`cli/src/{metal,cuda,cuda_live}.rs`)
-pub fn liveness_atom_error(e: &warpspec_lir::meta::AtomError) -> String {
-    crate::gpu_compat::liveness_atom_error(e)
-}
-
-/// Compatibility bridge for unowned GPU CLI glue (`cli/src/cuda.rs`)
-pub fn level_failures(stderr: &str) -> Vec<Verdict> {
-    crate::gpu_compat::level_failures(stderr)
-}
-
-/// Compatibility bridge for unowned GPU CLI glue (`cli/src/{metal,cuda}.rs`)
-pub fn level_overflowed(stderr: &str) -> bool {
-    crate::gpu_compat::level_overflowed(stderr)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2845,8 +2960,21 @@ mod tests {
 
     #[test]
     fn a_level_lists_each_of_its_failures() {
-        let stderr = "Error: \n   0: \u{1b}[91mchecker error: invariant violated: Inv, encoding overflow, table full, deadlock\u{1b}[0m\n";
-        let got: Vec<String> = level_failures(stderr)
+        let meta = warpspec_lir::meta::ModelMeta::parse(serde_json::json!({
+            "name": "M", "words": 1, "init": [0], "init_generated": 1,
+            "check_deadlock": true, "invariant_names": ["Inv"],
+            "inv_eval_error": 1u32 << 30, "inv_overflow": 1u32 << 29, "liveness": null,
+            "symmetry": false,
+        }))
+        .unwrap();
+        let stop = warpspec_lir::meta::Stop::new(
+            warpspec_abi::ERR_INVARIANT
+                | warpspec_abi::ERR_ENCODING
+                | warpspec_abi::ERR_TABLE_FULL
+                | warpspec_abi::ERR_DEADLOCK,
+            1,
+        );
+        let got: Vec<String> = gpu_level_failures(&meta, &stop)
             .iter()
             .map(|v| format!("{v:?}"))
             .collect();
@@ -2864,13 +2992,14 @@ mod tests {
         .map(|v| format!("{v:?}"))
         .collect();
         assert_eq!(got, want);
-        assert!(level_failures("Error: no GPU\n").is_empty());
+        assert!(gpu_level_failures(&meta, &warpspec_lir::meta::Stop::new(0, 0)).is_empty());
     }
 
     #[test]
     fn parses_color_eyre_reports() {
         let stderr = "level 1\nError: \n   0: \u{1b}[91mchecker error: invariant violated: NotSolved, table full\u{1b}[0m\n\nLocation:\n   host/src/main.rs:239\n";
-        let out = parse_runner(false, "", stderr);
+        let stdout = r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"violated","name":"NotSolved"},"other_errors":8,"level_overflow":false}}"#;
+        let out = parse_runner(false, stdout, stderr);
         assert!(
             matches!(out.verdict, Verdict::Violated { ref property } if property == "NotSolved")
         );
@@ -2996,7 +3125,7 @@ mod tests {
                 atom: "P: initial predicate".to_string(),
                 phase,
             };
-            parse_runner(false, "", &format!("Error: {}", liveness_atom_error(&e))).verdict
+            parse_runner(false, &liveness_atom_error_record(&e).to_string(), "").verdict
         };
         // an initial predicate's error stops TLC inside Init, exit 75
         let init = parsed(AtomPhase::Init(InitCutoff {
@@ -3193,7 +3322,7 @@ mod tests {
             "Error: \n",
             "   0: \u{1b}[91mchecker error: invariant violated: NotSolved\u{1b}[0m\n",
         );
-        let trace_stdout = r#"{"violation":{"kind":"invariant","name":"NotSolved"},"trace":[{"state":1,"action":"Initial predicate","vars":{"big":0,"small":0}}]}"#;
+        let trace_stdout = r#"{"violation":{"kind":"invariant","name":"NotSolved"},"trace":[{"state":1,"action":"Initial predicate","vars":{"big":0,"small":0}}],"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"violated","name":"NotSolved"},"other_errors":0,"level_overflow":false}}"#;
         let out = parse_runner(false, trace_stdout, trace_stderr);
         assert!(
             matches!(out.verdict, Verdict::Violated { ref property } if property == "NotSolved")
@@ -3241,7 +3370,7 @@ mod tests {
         assert!(lasso.trace.is_none());
 
         let sim_stderr = "Error: Invariant NotSolved is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ big = 0\n\nError: \n   0: checker error: invariant violated: NotSolved\n";
-        let sim_stdout = r#"{"mode":"simulate","seconds":0.5,"simulation":{"seed":5,"traces":1000,"depth":20,"traces_completed":239,"states_generated":28765,"max_depth_reached":20,"mean_depth":20.0,"states_per_s":1.0,"failing_trace":239},"violation":{"kind":"invariant","name":"NotSolved"},"trace":[{"state":1,"action":"Initial predicate","vars":{"big":0}}]}"#;
+        let sim_stdout = r#"{"mode":"simulate","seconds":0.5,"simulation":{"seed":5,"traces":1000,"depth":20,"traces_completed":239,"states_generated":28765,"max_depth_reached":20,"mean_depth":20.0,"states_per_s":1.0,"failing_trace":239},"violation":{"kind":"invariant","name":"NotSolved"},"trace":[{"state":1,"action":"Initial predicate","vars":{"big":0}}],"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"violated","name":"NotSolved"},"other_errors":0,"level_overflow":false}}"#;
         let sim = parse_runner(false, sim_stdout, sim_stderr);
         assert!(
             matches!(sim.verdict, Verdict::Violated { ref property } if property == "NotSolved")

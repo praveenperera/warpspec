@@ -1523,6 +1523,7 @@ dependencies = [
  "eyre",
  "serde_json",
  "tempfile",
+ "warpspec-abi",
  "warpspec-lir",
  "warpspec-store",
  "warpspec-trace",
