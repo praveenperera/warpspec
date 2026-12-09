@@ -1160,29 +1160,33 @@ impl ModuleCx {
                     self.live_consts.clear();
                     for it in &items {
                         match it {
-                            Item::Const(c) => {
+                            Item::Const(c) if !host_only(&c.attrs) => {
                                 self.live_consts.insert(c.ident.to_string(), None);
                             }
-                            Item::Fn(_) => {}
-                            Item::Use(u) if is_use_super_glob(u) => {}
+                            Item::Fn(f) if !host_only(&f.attrs) => {}
+                            Item::Use(u) if !host_only(&u.attrs) && is_use_super_glob(u) => {}
                             _ => {
                                 self.live_consts.clear();
                                 return Err(
-                                    "unsupported item inside mod live (only `use super::*;`, consts, and fns are supported)"
+                                    "unsupported or conditional item inside mod live (only unconditional `use super::*;`, consts, and fns are supported)"
                                         .into(),
                                 );
                             }
                         }
                     }
                     let on_res = (|| -> R<bool> {
+                        let mut found = None;
                         for it in &items {
                             if let Item::Const(c) = it
                                 && c.ident == "ON"
                             {
-                                return Ok(self.eval(&c.expr, &T::Bool)? != 0);
+                                if found.is_some() {
+                                    return Err("duplicate live::ON declaration".into());
+                                }
+                                found = Some(self.eval(&c.expr, &T::Bool)? != 0);
                             }
                         }
-                        Ok(false)
+                        Ok(found.unwrap_or(false))
                     })();
                     self.live_consts.clear();
                     let on = on_res?;
@@ -3199,7 +3203,14 @@ impl<'m> FnCx<'m> {
             let (code, at) = self.expr(a, Some(pt.deref()))?;
             let code = self.coerce(code, &at, pt.deref())?;
             args.push(match pt {
-                T::Ref(_, true) => Arg::Place(to_place(code)?),
+                T::Ref(_, true) => {
+                    if is_mut_snapshot_ref(a) {
+                        return Err(format!(
+                            "{name}: mutable reference to a temporary value is unsupported"
+                        ));
+                    }
+                    Arg::Place(to_place(code)?)
+                }
                 T::Ref(_, false) => match try_place(&code) {
                     Some(p) if !is_snapshot_ref(a) => Arg::Place(p),
                     _ => Arg::Value(code),
@@ -3417,6 +3428,15 @@ fn to_place(e: Expr) -> R<Place> {
 fn is_snapshot_ref(e: &SynExpr) -> bool {
     match strip_parens(e) {
         SynExpr::Reference(r) if r.mutability.is_none() => !is_rust_place(&r.expr),
+        _ => false,
+    }
+}
+
+/// Whether `e` is a mutable reference `&mut expr` to a temporary value (e.g. `&mut { x }`),
+/// which mutates a copy in Rust rather than the original local.
+fn is_mut_snapshot_ref(e: &SynExpr) -> bool {
+    match strip_parens(e) {
+        SynExpr::Reference(r) if r.mutability.is_some() => !is_rust_place(&r.expr),
         _ => false,
     }
 }

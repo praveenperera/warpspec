@@ -1582,8 +1582,8 @@ pub mod live {
     compile_lib(&nr_rs, &nr_rlib, &["-C", "overflow-checks=on"])
         .expect("nested disjoint reborrow compiles cleanly");
 
-    // `live::ON = ENABLED` with local `const`/`static` `ENABLED = true` vs outer `ENABLED = false`
-    // must NOT silently evaluate `ON = false` (`Liveness::Off`).
+    // `live::ON = ENABLED` with local `const`/`static` `ENABLED = true` vs outer `ENABLED = false`,
+    // or a conditional `#[cfg(any())] const ON: bool = false`, must NOT silently disable liveness.
     for local_decl in [
         "pub const ENABLED: bool = true;",
         "pub static ENABLED: bool = true;",
@@ -1602,6 +1602,100 @@ pub mod live {
             "live::ON referencing `{local_decl}` must error instead of reading outer false"
         );
     }
+    let cfg_on_src = live_const_src.replace(
+        "pub const ON: bool = true;",
+        "#[cfg(any())]\n    pub const ON: bool = false;\n    pub const ON: bool = true;",
+    );
+    assert!(
+        lower(&cfg_on_src).is_err(),
+        "conditional #[cfg(...)] inside mod live must be rejected instead of reading disabled ON"
+    );
+
+    // Mutable reference to a temporary `&mut { y }` must be refused by `lir::rust::lower`
+    // rather than mutating the original local `y`.
+    let mut_tmp_src = r#"
+pub const W: usize = 1;
+pub type State = [u64; W];
+pub trait Sink { fn generated(&mut self); fn emit(&mut self, s: &State); fn overflow(&mut self); fn pruned(&mut self, c: u32); }
+pub const INIT: [State; 1] = [[0]];
+pub const INIT_GENERATED: u64 = 1;
+pub const CHECK_DEADLOCK: bool = false;
+pub const INVARIANT_NAMES: &[&str] = &[];
+pub const INV_EVAL_ERROR: u32 = 1 << 30;
+pub const INV_OVERFLOW: u32 = 1 << 29;
+pub fn successors<S: Sink>(_s: &State, _sink: &mut S) -> u32 { 0 }
+pub fn invariants_hold(_s: &State) -> u32 { 0 }
+pub fn fingerprint(s: &State) -> u64 { s[0] }
+fn set42(p: &mut u32) { *p = 42; }
+pub fn bad_mut_tmp() -> u32 {
+    let mut y: u32 = 7;
+    set42(&mut { y });
+    y
+}
+"#;
+    let mut_tmp_err = lower(mut_tmp_src)
+        .expect_err("&mut { y } must be rejected instead of mutating y")
+        .reason;
+    assert!(
+        mut_tmp_err.contains("mutable reference to a temporary"),
+        "{mut_tmp_err}"
+    );
+
+    // `lir::c::emit` must NOT bind a live-only `invariants_hold` as the GPU safety check.
+    let mut mb_live_only_inv = ModuleBuilder::new();
+    mb_live_only_inv
+        .set_init(1, vec![0], 1)
+        .set_check_deadlock(false);
+    mb_live_only_inv.add_u64_const("W", 1).unwrap();
+    mb_live_only_inv
+        .add_bool_const("CHECK_DEADLOCK", false)
+        .unwrap();
+    mb_live_only_inv
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_live_only_inv
+        .func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let w = s.get().index(StagedVal::u64(0))?;
+            fb.body().ret(w)
+        })
+        .unwrap();
+    let mut loi_tables = BTreeMap::new();
+    loi_tables.insert("atom_names".into(), Table::List(vec![]));
+    loi_tables.insert("fair".into(), Table::List(vec![]));
+    loi_tables.insert("init".into(), Table::List(vec![]));
+    loi_tables.insert("action".into(), Table::List(vec![]));
+    loi_tables.insert("checks".into(), Table::List(vec![]));
+    loi_tables.insert("solutions".into(), Table::List(vec![]));
+    mb_live_only_inv
+        .build_live(0, 0, loi_tables, |lb| {
+            lb.func("live_state", Ty::Int(Int::U32), |fb| {
+                let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+                let _init = fb.param_typed::<bool>("init", Pass::Value)?;
+                let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+                fb.body().ret(TypedVal::lit(0u32))
+            })?;
+            lb.func("live_step", Ty::Int(Int::U32), |fb| {
+                let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+                let _t = fb.param("t", state_ty.clone(), Pass::Ref)?;
+                let _real = fb.param_typed::<bool>("real", Pass::Value)?;
+                let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+                fb.body().ret(TypedVal::lit(0u32))
+            })?;
+            lb.func("invariants_hold", Ty::Int(Int::U32), |fb| {
+                let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+                fb.body().ret(TypedVal::lit(0u32))
+            })
+        })
+        .unwrap();
+    let loi_mod = mb_live_only_inv.finish().unwrap();
+    assert!(
+        warpspec_lir::emit(&loi_mod, warpspec_lir::Dialect::Cuda).is_err(),
+        "live-only invariants_hold must not satisfy GPU safety entry points"
+    );
 
     // Top-level `fn live_step_fault` colliding with `mod live { fn step_fault }` must be refused.
     let hook_col_src = live_const_src

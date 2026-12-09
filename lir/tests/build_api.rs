@@ -1285,7 +1285,12 @@ fn builder_rejects_all_malformed_constructs() {
 
     // Defining a safety function with the same name as a previously defined liveness function
     // is rejected, and `Interp::new` also refuses duplicate safety/liveness names.
+    let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    let bits_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
     let mut mb_dup_live = ModuleBuilder::new();
+    mb_dup_live
+        .set_init(1, vec![0], 1)
+        .set_check_deadlock(false);
     let mut ok_tables = BTreeMap::new();
     ok_tables.insert("atom_names".into(), Table::List(vec![]));
     ok_tables.insert("fair".into(), Table::List(vec![]));
@@ -1296,21 +1301,46 @@ fn builder_rejects_all_malformed_constructs() {
     mb_dup_live
         .build_live(0, 0, ok_tables.clone(), |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
+                let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+                let _init = fb.param_typed::<bool>("init", Pass::Value)?;
+                let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
                 fb.body().ret(TypedVal::lit(0u32))
             })?;
             lb.func("live_step", Ty::Int(Int::U32), |fb| {
+                let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+                let _t = fb.param("t", state_ty.clone(), Pass::Ref)?;
+                let _real = fb.param_typed::<bool>("real", Pass::Value)?;
+                let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
                 fb.body().ret(TypedVal::lit(0u32))
             })?;
             lb.func("invariants_hold", Ty::Int(Int::U32), |fb| {
+                let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
                 fb.body().ret(TypedVal::lit(0u32))
             })
         })
         .unwrap();
-    // Missing `live_step` in `build_live` is rejected.
+    // Missing `live_step` or wrong `live_state` signature in `build_live` is rejected.
     let mut mb_missing_step = ModuleBuilder::new();
+    mb_missing_step.set_init(1, vec![0], 1);
     assert!(matches!(
-        mb_missing_step.build_live(0, 0, ok_tables, |lb| {
+        mb_missing_step.build_live(0, 0, ok_tables.clone(), |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
+                let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+                let _init = fb.param_typed::<bool>("init", Pass::Value)?;
+                let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+                fb.body().ret(TypedVal::lit(0u32))
+            })
+        }),
+        Err(BuildError::InvalidLiveness(_))
+    ));
+    let mut mb_bad_sig = ModuleBuilder::new();
+    mb_bad_sig.set_init(1, vec![0], 1);
+    assert!(matches!(
+        mb_bad_sig.build_live(0, 0, ok_tables, |lb| {
+            lb.func("live_state", Ty::Int(Int::U32), |fb| {
+                fb.body().ret(TypedVal::lit(0u32))
+            })?;
+            lb.func("live_step", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })
         }),

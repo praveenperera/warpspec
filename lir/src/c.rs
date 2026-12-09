@@ -297,7 +297,9 @@ pub(crate) fn entry_points(m: &Module) -> R<()> {
         ("fingerprint", false, Int::U64),
     ] {
         let f = m
-            .func(name)
+            .funcs
+            .iter()
+            .find(|f| f.name == name)
             .ok_or_else(|| format!("the model has no {name}"))?;
         let ok = f.sink == sink
             && f.ret == Ty::Int(ret)

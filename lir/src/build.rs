@@ -251,6 +251,65 @@ pub(crate) fn is_reserved_meta_item(name: &str) -> bool {
     )
 }
 
+/// Validates that `live_state` and `live_step` exist inside `live.funcs` with the expected
+/// liveness runner signatures.
+fn validate_live_hooks(live: &Live, words: u64) -> BuildResult<()> {
+    let words_ty = |n: u64| Ty::Array(Box::new(Ty::Int(Int::U64)), n);
+    let state_ty = (words > 0).then(|| words_ty(words));
+    let check_hook = |name: &str, expected_params: Vec<(Pass, Option<Ty>)>| -> BuildResult<()> {
+        let Some(f) = live.funcs.iter().find(|f| f.name == name) else {
+            return Err(BuildError::InvalidLiveness(format!(
+                "lowered liveness module is missing `{name}`"
+            )));
+        };
+        if f.sink || f.ret != Ty::Int(Int::U32) || f.params.len() != expected_params.len() {
+            return Err(BuildError::InvalidLiveness(format!(
+                "`{name}` does not match the liveness runner signature"
+            )));
+        }
+        for (p, (want_pass, want_ty)) in f.params.iter().zip(expected_params) {
+            let actual_ty = &f.locals[p.local.0 as usize].ty;
+            if p.pass != want_pass {
+                return Err(BuildError::InvalidLiveness(format!(
+                    "`{name}` parameter pass mode does not match the liveness runner signature"
+                )));
+            }
+            match want_ty {
+                Some(wt) if actual_ty != &wt => {
+                    return Err(BuildError::InvalidLiveness(format!(
+                        "`{name}` parameter type {actual_ty:?} does not match expected {wt:?}"
+                    )));
+                }
+                None if !matches!(actual_ty.array(), Some((Ty::Int(Int::U64), _))) => {
+                    return Err(BuildError::InvalidLiveness(format!(
+                        "`{name}` state parameter must be `[u64; W]`, found {actual_ty:?}"
+                    )));
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    };
+    check_hook(
+        "live_state",
+        vec![
+            (Pass::Ref, state_ty.clone()),
+            (Pass::Value, Some(Ty::Bool)),
+            (Pass::RefMut, Some(words_ty(live.state_words()))),
+        ],
+    )?;
+    check_hook(
+        "live_step",
+        vec![
+            (Pass::Ref, state_ty.clone()),
+            (Pass::Ref, state_ty),
+            (Pass::Value, Some(Ty::Bool)),
+            (Pass::RefMut, Some(words_ty(live.step_words()))),
+        ],
+    )?;
+    Ok(())
+}
+
 /// Validates that `val` matches `ty` recursively, including integer ranges and aggregate shapes.
 pub fn const_val_matches_ty(val: &ConstVal, ty: &Ty) -> bool {
     match (val, ty) {
@@ -2232,13 +2291,7 @@ impl ModuleBuilder {
             tables,
         };
         live.meta().map_err(BuildError::InvalidLiveness)?;
-        for required in ["live_state", "live_step"] {
-            if !live.funcs.iter().any(|f| f.name == required) {
-                return Err(BuildError::InvalidLiveness(format!(
-                    "lowered liveness module is missing `{required}`"
-                )));
-            }
-        }
+        validate_live_hooks(&live, self.meta.words)?;
         self.live_funcs = lb.defined_live;
         self.live = Liveness::Lowered(live);
         Ok(())
@@ -2260,13 +2313,7 @@ impl ModuleBuilder {
                     return Err(BuildError::DuplicateFunc(f.name.clone()));
                 }
             }
-            for required in ["live_state", "live_step"] {
-                if !live.funcs.iter().any(|f| f.name == required) {
-                    return Err(BuildError::InvalidLiveness(format!(
-                        "lowered liveness module is missing `{required}`"
-                    )));
-                }
-            }
+            validate_live_hooks(live, self.meta.words)?;
         }
         if let Err((name, ty)) = validate_meta_consts(&self.consts, &self.meta) {
             return Err(BuildError::InvalidConstVal { name, ty });
