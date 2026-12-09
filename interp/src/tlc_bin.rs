@@ -143,10 +143,22 @@ fn encode_val(
                 encode_val(x, model_index, budget, depth + 1, out)?;
             }
         }
-        Value::Seq(xs, _) => {
+        Value::Seq(xs, Dom::Interval) => {
             out.push(TUPLE_VALUE);
             write_nat(out, xs.len())?;
             for x in xs.iter() {
+                encode_val(x, model_index, budget, depth + 1, out)?;
+            }
+        }
+        // A function on `1..n` built with listed keys (e.g. `1 :> 0`) is held by TLC as a
+        // FcnRcdValue, not a TupleValue, so its `DOMAIN` stays `{1}` rather than `1..1`.
+        Value::Seq(xs, Dom::Listed | Dom::Unbuilt) => {
+            out.push(FCN_RCD_VALUE);
+            write_nat(out, xs.len())?;
+            out.push(2);
+            for (idx, x) in xs.iter().enumerate() {
+                let k = Value::Int(idx as i64 + 1);
+                encode_val(&k, model_index, budget, depth + 1, out)?;
                 encode_val(x, model_index, budget, depth + 1, out)?;
             }
         }
@@ -209,12 +221,20 @@ fn encode_val(
     Ok(())
 }
 
+/// TLC's ValueInputStream HandleTable keeps StringValue and UniqueString (record field names)
+/// as distinct object types, so a DUMMY_VALUE back-reference in value position cannot resolve
+/// to a field-name handle and vice versa.
+enum HandleEntry {
+    Val(Value),
+    FieldName(crate::value::Atom),
+}
+
 struct Decoder<'a> {
     bytes: &'a [u8],
     pos: usize,
     interner: &'a Interner,
     models: &'a [String],
-    handles: Vec<Option<Value>>,
+    handles: Vec<Option<HandleEntry>>,
     budget: Budget<'a>,
 }
 
@@ -298,7 +318,7 @@ impl<'a> Decoder<'a> {
                 let h = self.alloc_handle();
                 let s = self.read_unique_string_body()?;
                 let val = Value::Str(self.interner.atom(&s));
-                self.handles[h] = Some(val.clone());
+                self.handles[h] = Some(HandleEntry::Val(val.clone()));
                 Ok(val)
             }
             MODEL_VALUE => {
@@ -322,7 +342,7 @@ impl<'a> Decoder<'a> {
                     xs.push(self.read_value(depth + 1)?);
                 }
                 let val = Value::set_unsized(xs, self.budget, false)?;
-                self.handles[h] = Some(val.clone());
+                self.handles[h] = Some(HandleEntry::Val(val.clone()));
                 Ok(val)
             }
             TUPLE_VALUE => {
@@ -333,7 +353,7 @@ impl<'a> Decoder<'a> {
                     xs.push(self.read_value(depth + 1)?);
                 }
                 let val = Value::tuple(self.budget.items(xs)?);
-                self.handles[h] = Some(val.clone());
+                self.handles[h] = Some(HandleEntry::Val(val.clone()));
                 Ok(val)
             }
             RECORD_VALUE => {
@@ -345,18 +365,18 @@ impl<'a> Decoder<'a> {
                     let ktag = self.read_u8()?;
                     let atom = match ktag {
                         STRING_VALUE => {
-                            // Record field names register in TLC's stream HandleTable so later
-                            // records with the same field emit DUMMY_VALUE back-references.
+                            // Record field names register in TLC's stream HandleTable as
+                            // UniqueStrings (distinct from StringValue handles).
                             let kh = self.alloc_handle();
                             let name = self.read_unique_string_body()?;
                             let a = self.interner.atom(&name);
-                            self.handles[kh] = Some(Value::Str(a.clone()));
+                            self.handles[kh] = Some(HandleEntry::FieldName(a.clone()));
                             a
                         }
                         DUMMY_VALUE => {
                             let idx = self.read_nat()?;
                             match self.handles.get(idx).and_then(Option::as_ref) {
-                                Some(Value::Str(a)) => a.clone(),
+                                Some(HandleEntry::FieldName(a)) => a.clone(),
                                 _ => {
                                     return Err(Fault::eval(format!(
                                         "IODeserialize: invalid field-name back-reference {idx}"
@@ -374,7 +394,7 @@ impl<'a> Decoder<'a> {
                     fs.push((atom, val));
                 }
                 let val = Value::rec(fs, self.budget)?;
-                self.handles[h] = Some(val.clone());
+                self.handles[h] = Some(HandleEntry::Val(val.clone()));
                 Ok(val)
             }
             FCN_RCD_VALUE => {
@@ -413,18 +433,17 @@ impl<'a> Decoder<'a> {
                         )));
                     }
                 };
-                self.handles[h] = Some(val.clone());
+                self.handles[h] = Some(HandleEntry::Val(val.clone()));
                 Ok(val)
             }
             DUMMY_VALUE => {
                 let idx = self.read_nat()?;
-                self.handles
-                    .get(idx)
-                    .and_then(Option::as_ref)
-                    .cloned()
-                    .ok_or_else(|| {
-                        Fault::eval(format!("IODeserialize: invalid back-reference {idx}"))
-                    })
+                match self.handles.get(idx).and_then(Option::as_ref) {
+                    Some(HandleEntry::Val(v)) => Ok(v.clone()),
+                    _ => Err(Fault::eval(format!(
+                        "IODeserialize: invalid back-reference {idx}"
+                    ))),
+                }
             }
             other => Err(Fault::eval(format!(
                 "IODeserialize: unsupported TLC value tag {other}"
@@ -887,5 +906,13 @@ mod tests {
             Value::rec(vec![(dup_i.atom("dup"), Value::Int(2))], b).unwrap(),
         ]));
         assert_eq!(s1_got, s1_want);
+
+        // Listed-domain function `1 :> 0` round-trips as FcnRcdValue preserving `Dom::Listed` (`{1}`)
+        let listed_fn = Value::fun(vec![(Value::Int(1), Value::Int(0))], Dom::Listed, b).unwrap();
+        assert!(matches!(listed_fn, Value::Seq(_, Dom::Listed)));
+        let fn_bytes = encode(&listed_fn, &|_| 0, false, b).unwrap();
+        assert_eq!(fn_bytes[0], FCN_RCD_VALUE);
+        let fn_got = decode(&fn_bytes, false, &interner, &[], b).unwrap();
+        assert!(matches!(fn_got, Value::Seq(_, Dom::Listed)));
     }
 }

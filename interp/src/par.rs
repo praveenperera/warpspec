@@ -73,7 +73,7 @@ pub(crate) fn inv_uses_level(prog: &Program) -> bool {
         .any(|(_, e)| expr_reaches_pred(e, &op_hit, &|e| matches!(e, Expr::Builtin(Bi::TlcGet, _))))
 }
 
-fn is_impure_expr(e: &Expr) -> bool {
+fn is_impure_expr(e: &Expr, unseeded_fp: bool) -> bool {
     match e {
         Expr::Builtin(
             Bi::Print
@@ -84,18 +84,22 @@ fn is_impure_expr(e: &Expr) -> bool {
             | Bi::JavaTime,
             _,
         ) => true,
+        Expr::Builtin(Bi::DotDiGraph, _) => unseeded_fp,
         Expr::Builtin(Bi::TlcGet, args) => !matches!(
             args.as_slice(),
             [Expr::Lit(Value::Str(s))] if matches!(s.as_str(), "level" | "config")
         ),
+        Expr::Builtin(Bi::Java(crate::java::Java::TlcFp), _) => unseeded_fp,
         Expr::Builtin(Bi::Java(j), _) => j.reach() != Reach::Pure,
         _ => false,
     }
 }
 
 fn search_uses_impure(prog: &Program) -> bool {
-    let op_hit = ops_reaching_pred(&prog.ops, &is_impure_expr);
-    let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, &is_impure_expr);
+    let unseeded_fp = prog.fp.is_none();
+    let pred = |e: &Expr| is_impure_expr(e, unseeded_fp);
+    let op_hit = ops_reaching_pred(&prog.ops, &pred);
+    let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, &pred);
     check_expr(&prog.next)
         || prog.invariants.iter().any(|(_, e)| check_expr(e))
         || prog.init_props.iter().any(|(_, e)| check_expr(e))
@@ -1752,6 +1756,31 @@ fn mark_init(shared: &Shared, failed: bool) {
     }
 }
 
+/// Whether `v` contains an `Origin::Filter` (directly or inside `Lazy::Held` / compounds),
+/// whose `Listed` flag under `VIEW` depends on whether `VIEW` fingerprinted that exact filter.
+fn value_holds_filter(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(value_holds_filter),
+        Value::Rec(fs) => fs.iter().any(|(_, x)| value_holds_filter(x)),
+        Value::Fun(kv, _) => kv
+            .iter()
+            .any(|(k, x)| value_holds_filter(k) || value_holds_filter(x)),
+        Value::Lazy(l) => match &**l {
+            Lazy::Unreduced(_, _, Origin::Filter(..)) => true,
+            Lazy::Held(xs, held) => value_holds_filter(held) || xs.iter().any(value_holds_filter),
+            Lazy::Subset(s) | Lazy::Seq(s) => value_holds_filter(s),
+            Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Diff(a, b) => {
+                value_holds_filter(a) || value_holds_filter(b)
+            }
+            Lazy::RecSet(fs) => fs.iter().any(|(_, s)| value_holds_filter(s)),
+            Lazy::Product(ss) => ss.iter().any(value_holds_filter),
+            Lazy::Unreduced(xs, _, _) => xs.iter().any(value_holds_filter),
+            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
+        },
+    }
+}
+
 fn fault_to_send(m: &Machine<'_>, f: Fault) -> SendFault {
     if let Some(why) = m.memory.stopped() {
         return SendFault::Memory(why);
@@ -2059,9 +2088,20 @@ fn expand_one_parent(
         }
     };
     // Restore TLC's `Listed` marker on filters kept inside a state ONLY when no VIEW is in
-    // use (under VIEW, serial search fingerprints only the VIEW key, not projected-away vars).
+    // use. Under VIEW, if any state variable holds an unreduced `Origin::Filter`, fall back to
+    // sequential execution so the per-filter `Listed` flag set by VIEW fingerprinting is exact.
     if prog.view.is_none() {
         s.iter().for_each(value::fingerprinted);
+    } else if s.iter().any(value_holds_filter) {
+        return ParentResult {
+            buf: Vec::new(),
+            count: 0,
+            entries: Vec::new(),
+            stutter_ebits: None,
+            next_error: None,
+            fault: None,
+            interned_fresh: true,
+        };
     }
 
     let mut wbuf = Vec::with_capacity(256);
@@ -2167,6 +2207,9 @@ fn expand_one_parent(
                     stopped_early = true;
                 }
                 let state = encode_succ_state(&mut wbuf, &s, t, base_ranked, &mut fresh);
+                if prog.view.is_some() && t.iter().any(value_holds_filter) {
+                    fresh = true;
+                }
                 let derived_key = derived
                     .as_ref()
                     .map(|k| encode_key_with_refs(&mut wbuf, k, t, base_ranked, &mut fresh));

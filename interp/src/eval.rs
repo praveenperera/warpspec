@@ -2168,28 +2168,6 @@ impl<'p> Machine<'p> {
     }
 }
 
-/// One sorted factor of a lazy Cartesian product, kept unlisted for intervals
-pub(crate) enum Factor {
-    Interval(i64, u128),
-    Listed(Items<Value>),
-}
-
-impl Factor {
-    fn len(&self) -> u128 {
-        match self {
-            Self::Interval(_, n) => *n,
-            Self::Listed(xs) => xs.len() as u128,
-        }
-    }
-
-    fn get(&self, i: u128) -> Value {
-        match self {
-            Self::Interval(a, _) => Value::Int(a + i as i64),
-            Self::Listed(xs) => xs[i as usize].clone(),
-        }
-    }
-}
-
 /// The members of a set value in one of TLC's enumeration orders, an interval kept as its
 /// ends. [`Members::of`] is TLC's `elements()`, which a membership assignment `x' \in S`
 /// walks; [`Members::normalized`] is TLC's `Ordering.NORMALIZED`, which `CHOOSE` and every
@@ -2216,10 +2194,11 @@ pub(crate) enum Members {
         sets: Vec<Members>,
         len: u128,
     },
-    /// `S1 \X S2 \X ...` with sorted factors, enumerated lazily without materializing all
-    /// tuples (last factor changes fastest)
+    /// `S1 \X S2 \X ...` enumerated lazily without materializing all tuples (last factor
+    /// changes fastest). Preserves raw repeats and order when any factor is unsorted
+    /// (`!s.sorted()`), and computes raw length in O(k) time before `-maxSetSize` checks.
     Product {
-        sets: Vec<Factor>,
+        sets: Vec<Members>,
         len: u128,
     },
     /// A lazy union `a \cup b` whose sides are enumerated in order without deduplicating, as
@@ -2311,65 +2290,26 @@ impl Members {
                     let mb = Self::of(b, budget)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
                 }
-                // `SetOfTuplesValue`'s enumerator walks each factor's `elements()`, so a
-                // factor's repeats repeat its tuples; sorted factors stream lazily without
-                // materializing the product
+                // `SetOfTuplesValue`'s enumerator walks each factor's `elements()`, preserving
+                // raw repeats and order lazily without building all tuples up front.
                 Lazy::Product(ss) => {
-                    let mut all_sorted = true;
-                    let mut factors: Vec<Factor> = Vec::with_capacity(ss.len());
+                    let mut factors = Vec::with_capacity(ss.len());
                     let mut empty = false;
                     for s in ss {
-                        if let Value::Lazy(fl) = s {
-                            match &**fl {
-                                Lazy::Interval(a, z) => {
-                                    let len = if z < a {
-                                        0
-                                    } else {
-                                        (*z as i128 - *a as i128 + 1) as u128
-                                    };
-                                    if len == 0 {
-                                        empty = true;
-                                    }
-                                    factors.push(Factor::Interval(*a, len));
-                                    continue;
-                                }
-                                Lazy::Cup(..) | Lazy::Unreduced(_, value::Walk::Elements, _) => {
-                                    all_sorted = false;
-                                    break;
-                                }
-                                _ => {}
-                            }
+                        let m = Self::of(s, budget)?;
+                        if m.len() == 0 {
+                            empty = true;
                         }
-                        match s.members_for_enum(budget) {
-                            Ok(m) => {
-                                if m.is_empty() {
-                                    empty = true;
-                                }
-                                factors.push(Factor::Listed(m));
-                            }
-                            Err(_) => {
-                                all_sorted = false;
-                                break;
-                            }
-                        }
+                        factors.push(m);
                     }
-                    if all_sorted {
-                        if empty {
-                            return Ok(Self::Listed(Items::small(Vec::new())));
-                        }
-                        if let Some(len) = factors
-                            .iter()
-                            .try_fold(1u128, |acc, f| acc.checked_mul(f.len()))
-                        {
-                            return Ok(Self::Product { sets: factors, len });
-                        }
-                    } else if let Ok(ms) = ss
+                    if empty {
+                        return Ok(Self::Listed(Items::small(Vec::new())));
+                    }
+                    if let Some(len) = factors
                         .iter()
-                        .map(|s| Self::of(s, budget))
-                        .collect::<R<Vec<_>>>()
-                        && !ms.iter().all(Self::sorted)
+                        .try_fold(1u128, |acc, f| acc.checked_mul(f.len()))
                     {
-                        return Ok(Self::Walk(Self::tuples(&ms, budget)?));
+                        return Ok(Self::Product { sets: factors, len });
                     }
                 }
                 // TLC sorts an unsorted set enumeration to walk it
@@ -2437,43 +2377,12 @@ impl Members {
         ))
     }
 
-    /// The tuples of `factors` in the order TLC's `SetOfTuplesValue` enumerator walks them,
-    /// the last factor fastest
-    fn tuples(factors: &[Self], budget: value::Budget<'_>) -> R<Items<Value>> {
-        let mut out = Vec::new();
-        if factors.iter().any(|m| m.len() == 0) {
-            return budget.items(out);
-        }
-        let mut idx = vec![0u128; factors.len()];
-        loop {
-            budget.tick()?;
-            let mut vals = budget.vec(idx.len())?;
-            for (&i, m) in idx.iter().zip(factors) {
-                vals.push(m.get(i, budget)?);
-            }
-            let tuple = Value::tuple(budget.items(vals)?);
-            budget.push(&mut out, tuple)?;
-            let mut j = factors.len();
-            loop {
-                if j == 0 {
-                    return budget.items(out);
-                }
-                j -= 1;
-                idx[j] += 1;
-                if idx[j] < factors[j].len() {
-                    break;
-                }
-                idx[j] = 0;
-            }
-        }
-    }
-
     /// Whether the members are in TLC's order without repeats
     fn sorted(&self) -> bool {
         match self {
-            Self::Interval(..) | Self::Subset(..) | Self::Product { .. } | Self::Listed(_) => true,
+            Self::Interval(..) | Self::Subset(..) | Self::Listed(_) => true,
             Self::FunSet { rng, .. } => rng.sorted(),
-            Self::RecSet { sets, .. } => sets.iter().all(Self::sorted),
+            Self::RecSet { sets, .. } | Self::Product { sets, .. } => sets.iter().all(Self::sorted),
             Self::Pair(..) | Self::Walk(_) => false,
         }
     }
@@ -2537,9 +2446,12 @@ impl Members {
                     indices[j] = rem % slen;
                     rem /= slen;
                 }
-                Value::tuple(
-                    budget.items_from(plen, sets.iter().zip(indices).map(|(s, si)| s.get(si)))?,
-                )
+                let mut vals = budget.vec(plen)?;
+                for (s, si) in sets.iter().zip(indices) {
+                    let v = s.get(si, budget)?.normalized(budget)?;
+                    vals.push(v);
+                }
+                Value::tuple(budget.items(vals)?)
             }
             Self::Pair(a, b) => {
                 let n = a.len();

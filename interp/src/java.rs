@@ -2238,15 +2238,17 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// `TLCExt!TLCCache(expr, delay)`: dispatches on the semantic level of `expr` as TLC does:
-    /// - action/temporal level (or primed/next-state context): evaluates `expr` directly without
-    ///   evaluating `delay` or caching (matching `TLCCache(x' = x + 1, 1 \div 0)` in TLC);
-    /// - constant level: caches by `(site, delay)` across all states;
-    /// - state level: caches by `(site, delay, current_state)` so values never bleed across states.
+    /// `TLCExt!TLCCache(expr, delay)`: dispatches on the semantic level of `expr` (following
+    /// LET bindings and local arguments) as TLC does:
+    /// - action/temporal level or primed context: evaluates `expr` directly without evaluating
+    ///   `delay` or caching (matching `TLCCache(x' > x, 1 \div 0)` in TLC);
+    /// - constant level: evaluates `delay` and caches by `(site, delay)` across all states;
+    /// - state level: evaluates `delay` and caches by `(site, delay, current_state)` so values
+    ///   never bleed across states.
     fn tlc_cache(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let levels = crate::load::op_levels(&self.prog.ops);
-        let expr_lvl = expr_semantic_level(&args[0], &levels);
-        if expr_lvl >= 2 || cx.primed || !matches!(cx.next, crate::eval::St::None) {
+        let expr_lvl = expr_semantic_level(&args[0], env, 0, &levels, 0);
+        if expr_lvl >= 2 || cx.primed {
             return self.eval(&args[0], env, cx);
         }
         let closure = self.eval(&args[1], env, cx)?.normalized(self.budget())?;
@@ -2269,14 +2271,18 @@ impl<'p> Machine<'p> {
         Ok(val)
     }
 
-    /// `TLCExt!PickSuccessor(exp)`: in TLC, evaluates to `TRUE` in state-level contexts or when
-    /// the successor state is not yet fully assigned; on a fully assigned successor, evaluates
-    /// `exp` and refuses `FALSE` because interactive selection cannot run non-interactively.
+    /// `TLCExt!PickSuccessor(exp)`: evaluates and type-checks `exp` first (matching TLC), then
+    /// returns `TRUE` when `exp` holds or when no complete successor state is present; on a
+    /// complete successor with `FALSE`, refuses because interactive selection is unavailable.
     fn pick_successor(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         if matches!(cx.cur, crate::eval::St::None) {
             return Err(Fault::eval(
                 "PickSuccessor cannot be evaluated outside a state",
             ));
+        }
+        let guard = self.bool(&args[0], env, cx)?;
+        if guard {
+            return Ok(Value::TRUE);
         }
         let next_complete = match cx.next {
             crate::eval::St::None => false,
@@ -2289,12 +2295,9 @@ impl<'p> Machine<'p> {
         if !next_complete {
             return Ok(Value::TRUE);
         }
-        if !self.bool(&args[0], env, cx)? {
-            return Err(Fault::unsupported(
-                "PickSuccessor with a FALSE guard requires interactive successor selection",
-            ));
-        }
-        Ok(Value::TRUE)
+        Err(Fault::unsupported(
+            "PickSuccessor with a FALSE guard requires interactive successor selection",
+        ))
     }
 
     /// `TLCExt!ToTrace(CE)`: TLC accepts only a native `CounterExample` value (returning `<<>>`
@@ -2485,23 +2488,112 @@ impl<'p> Machine<'p> {
     }
 }
 
-/// Semantic level of an IR expression (0 = constant, 1 = state, 2 = action, 3 = temporal).
-fn expr_semantic_level(e: &Expr, op_levels: &[u8]) -> u8 {
+/// Semantic level of an IR expression (0 = constant, 1 = state, 2 = action, 3 = temporal),
+/// resolving local LET definitions, operator arguments, and thunks through `env`.
+fn expr_semantic_level<'p>(
+    e: &'p Expr,
+    env: &Env<'p>,
+    inner: u32,
+    op_levels: &[u8],
+    fuel: u32,
+) -> u8 {
+    if fuel > 64 {
+        return 2;
+    }
+    let f = fuel + 1;
+    let binding_level = |s: crate::ir::Slot| -> u8 {
+        if s.depth < inner {
+            return 0;
+        }
+        let outer = crate::ir::Slot {
+            depth: s.depth - inner,
+            idx: s.idx,
+        };
+        let (b, frame) = lookup(env, outer);
+        match b {
+            Binding::Val(_) => 0,
+            Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
+                expr_semantic_level(x, tenv, 0, op_levels, f)
+            }
+            Binding::Let(d, ..) => {
+                let ps = u32::from(!d.params.is_empty());
+                expr_semantic_level(&d.body, &Some(frame.clone()), ps, op_levels, f)
+            }
+            Binding::Op(Closure::Global(id)) => op_levels[*id as usize],
+            Binding::Op(Closure::Lambda(l, lenv)) => {
+                expr_semantic_level(&l.body, lenv, 1, op_levels, f)
+            }
+            Binding::Op(Closure::Let(d, f2)) => {
+                let ps = u32::from(!d.params.is_empty());
+                expr_semantic_level(&d.body, &Some(f2.clone()), ps, op_levels, f)
+            }
+        }
+    };
     match e {
         Expr::Var(_) | Expr::Enabled(_) => 1,
         Expr::Primed(_) | Expr::Prime(_) | Expr::Unchanged(_) => 2,
         Expr::SquareAct(..) | Expr::AngleAct(..) | Expr::Temporal(..) => 3,
+        Expr::Local(s) => binding_level(*s),
+        Expr::CallLocal(s, args) => {
+            let mut l = binding_level(*s);
+            for a in args {
+                l = l.max(expr_semantic_level(a, env, inner, op_levels, f));
+            }
+            l
+        }
         Expr::Call(id, args) => {
             let mut l = op_levels[*id as usize];
             for a in args {
-                l = l.max(expr_semantic_level(a, op_levels));
+                l = l.max(expr_semantic_level(a, env, inner, op_levels, f));
             }
             l
         }
         Expr::OpRef(id) => op_levels[*id as usize],
+        Expr::Let(g, body) => {
+            let mut l = expr_semantic_level(body, env, inner + 1, op_levels, f);
+            for d in &g.defs {
+                let ps = u32::from(!d.params.is_empty());
+                l = l.max(expr_semantic_level(
+                    &d.body,
+                    env,
+                    inner + 1 + ps,
+                    op_levels,
+                    f,
+                ));
+            }
+            l
+        }
+        Expr::Lambda(lam) => expr_semantic_level(&lam.body, env, inner + 1, op_levels, f),
+        Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
+            let mut l = expr_semantic_level(body, env, inner + bs.len() as u32, op_levels, f);
+            for b in bs {
+                l = l.max(expr_semantic_level(&b.set, env, inner, op_levels, f));
+            }
+            l
+        }
+        Expr::Choose(b, body) | Expr::SetFilter(b, body) => expr_semantic_level(
+            &b.set, env, inner, op_levels, f,
+        )
+        .max(expr_semantic_level(body, env, inner + 1, op_levels, f)),
+        Expr::Except(g, ups) => {
+            let mut l = expr_semantic_level(g, env, inner, op_levels, f);
+            for (path, x) in ups {
+                for el in path {
+                    if let PathEl::Idx(ix) = el {
+                        for i in ix {
+                            l = l.max(expr_semantic_level(i, env, inner, op_levels, f));
+                        }
+                    }
+                }
+                l = l.max(expr_semantic_level(x, env, inner + 1, op_levels, f));
+            }
+            l
+        }
         _ => {
             let mut l = 0;
-            e.each_child(&mut |c| l = l.max(expr_semantic_level(c, op_levels)));
+            e.each_child(&mut |c| {
+                l = l.max(expr_semantic_level(c, env, inner, op_levels, f));
+            });
             l
         }
     }

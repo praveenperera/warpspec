@@ -914,14 +914,14 @@ Next == x' = x
         r.verdict
     );
 
-    // TLCCache on action-level expression skips evaluating closure argument (`1 \div 0`)
+    // TLCCache on action-level guard skips evaluating closure argument (`1 \div 0`)
     let r = check_temp(
         "CacheActionSkipDelay",
         r#"---- MODULE CacheActionSkipDelay ----
 EXTENDS Naturals, TLCExt
 VARIABLE x
 Init == x = 0
-Next == x < 1 /\ TLCCache(x' = x + 1, 1 \div 0)
+Next == x < 1 /\ x' = x + 1 /\ TLCCache(x' > x, 1 \div 0)
 ====
 "#,
         "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
@@ -932,13 +932,53 @@ Next == x < 1 /\ TLCCache(x' = x + 1, 1 \div 0)
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (2, 2));
 
-    // Normalized FunSet enforces -maxSetSize against raw element count (16 > 15) before dedup
+    // TLCCache through a LET-bound state read caches per state (not constant)
+    let r = check_temp(
+        "CacheLetState",
+        r#"---- MODULE CacheLetState ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Inv == LET Read == x IN TLCCache(Read, 0) = x
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheLetState checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    // PickSuccessor evaluates and type-checks its guard even in state-level invariants
+    let r = check_temp(
+        "PickSuccGuardErr",
+        r#"---- MODULE PickSuccGuardErr ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == PickSuccessor(1 \div 0 = 0)
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("PickSuccGuardErr checks");
+    assert!(
+        matches!(r.verdict, Verdict::InvariantError { .. }),
+        "{:?}",
+        r.verdict
+    );
+
+    // Normalized nested Product over FunSet enforces -maxSetSize against raw element count (16 > 15)
     let r = check_temp(
         "NormFunSetRawCap",
         r#"---- MODULE NormFunSetRawCap ----
 EXTENDS Naturals
 VARIABLE x
-ASSUME \E f \in [1..1 -> ((SUBSET {1, 2, 3}) \cup (SUBSET {1, 2, 4}))] : f[1] = {}
+ASSUME \E p \in ([1..1 -> ((SUBSET {1, 2, 3}) \cup (SUBSET {1, 2, 4}))] \X {0}) : p[1][1] = {}
 Init == x = 0
 Next == x' = x
 ====
@@ -953,6 +993,28 @@ Next == x' = x
     .expect("NormFunSetRawCap checks");
     assert!(
         matches!(&r.verdict, Verdict::Assumption { message } if message.contains("too many elements (>15)")),
+        "{:?}",
+        r.verdict
+    );
+
+    // FoldBag validates interval-bag multiplicities lazily per key as TLC visits them
+    let r = check_temp(
+        "FoldBagLazyCount",
+        r#"---- MODULE FoldBagLazyCount ----
+EXTENDS Naturals, BagsExt, TLC
+VARIABLE x
+ASSUME FoldBag(LAMBDA a, b : Assert(FALSE, "hit first"), 0, <<1, 0>>) = 0
+Init == x = 0
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("FoldBagLazyCount checks");
+    assert!(
+        matches!(&r.verdict, Verdict::Assumption { message } if message.contains("hit first")),
         "{:?}",
         r.verdict
     );
