@@ -30,6 +30,9 @@ def error_exit(err):
         return 76
     if kind in ("encoding_overflow", "view_evaluation"):
         return 75
+    # an error in a PROPERTY's or fairness condition's liveness atom is TLC's general error
+    if kind == "liveness_evaluation":
+        return 255
     return None
 
 

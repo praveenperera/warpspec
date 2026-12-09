@@ -291,8 +291,23 @@ enum Enabled {
         &'static str,
     ),
     /// TLC's error (exit 255) with its (distinct, generated, left on queue) and x in each
-    /// state of the behavior up to the error
+    /// state of the behavior up to the error, where y is 0
     Error(u64, u64, u64, &'static [&'static str]),
+}
+
+/// A state of an `ENABLED <<A>>_v` regression behavior as TLC prints it: x and y as given, and
+/// the variables none of `module`'s behaviors change at their initial values
+fn enabled_state(module: &str, x: &str, y: &str) -> serde_json::Value {
+    let mut vars = serde_json::json!({ "x": x, "y": y });
+    let fixed: &[(&str, &str)] = match module {
+        "InternEnabled" => &[("q", "<<<<1>>, <<2, 2>>>>")],
+        "EnabledUnassigned" => &[("q", "0"), ("s", "{1, 2}")],
+        _ => panic!("no fixed variables for {module}"),
+    };
+    for (k, val) in fixed {
+        vars[*k] = (*val).into();
+    }
+    vars
 }
 
 /// `specs/regress/InternEnabled.tla` and `EnabledUnassigned.tla`, with TLC's answers
@@ -412,12 +427,13 @@ fn enabled_regress_specs_follow_tlc_on_every_backend() {
                             .as_array()
                             .expect("a cycle")
                             .iter()
-                            .map(|s| {
-                                let x = s["tla"]["x"].as_str().expect("x");
-                                (x, s["tla"]["y"].as_str().expect("y"))
-                            })
+                            .map(|s| s["tla"].clone())
                             .collect();
-                        assert_eq!(states, *cycle, "{at}");
+                        let want: Vec<_> = cycle
+                            .iter()
+                            .map(|(x, y)| enabled_state(module, x, y))
+                            .collect();
+                        assert_eq!(states, want, "{at}");
                         assert_eq!(lasso["back_to"]["state"], 1, "{at}");
                         assert_eq!(lasso["back_to"]["action"], *back, "{at}");
                     }
@@ -434,9 +450,11 @@ fn enabled_regress_specs_follow_tlc_on_every_backend() {
                             .as_array()
                             .expect("a trace")
                             .iter()
-                            .map(|s| s["tla"]["x"].as_str().expect("x"))
+                            .map(|s| s["tla"].clone())
                             .collect();
-                        assert_eq!(trace, *xs, "{at}");
+                        let want: Vec<_> =
+                            xs.iter().map(|x| enabled_state(module, x, "0")).collect();
+                        assert_eq!(trace, want, "{at}");
                     }
                 }
                 // tier 0 answers the passing and violated cfgs itself
