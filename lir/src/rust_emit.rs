@@ -249,6 +249,17 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         writeln!(consts_out, "pub const {}: {ty} = {val};", c.name).unwrap();
     }
 
+    if opts.emit_abi_helpers && m.meta.words > 0 {
+        for helper in ["load", "store", "slot_of"] {
+            if fn_passes.contains_key(helper) || const_names.contains(helper) {
+                return Err(format!(
+                    "emit_abi_helpers collides with existing item `{helper}`"
+                ));
+            }
+            reserved_globals.insert(helper.to_string());
+        }
+    }
+
     // Emit top-level functions.
     let mut fns_out = String::new();
     let mut sink_state_words: Option<u64> = None;
@@ -637,6 +648,15 @@ fn emit_live_module(
     ]);
     let mut live_mapped_names: HashSet<&str> = HashSet::with_capacity(live.funcs.len());
     for f in &live.funcs {
+        if matches!(
+            f.name.as_str(),
+            "state" | "step" | "init" | "step_fault" | "atom_fault" | "tableau"
+        ) {
+            return Err(format!(
+                "liveness function `{}` uses a bare hook name; use its canonical `live_*` name",
+                f.name
+            ));
+        }
         let mapped = live_fn_name(&f.name);
         if live_const_names.contains(mapped) {
             return Err(format!(
@@ -1028,8 +1048,12 @@ impl Scope<'_> {
     fn const_path(self, name: &str) -> String {
         match self {
             Scope::LiveSubmod {
-                live_const_names, ..
-            } if live_const_names.contains(name) => format!("super::{name}"),
+                live_const_names,
+                live_mapped_names,
+                ..
+            } if live_const_names.contains(name) || live_mapped_names.contains(name) => {
+                format!("super::{name}")
+            }
             _ => name.to_string(),
         }
     }
@@ -1229,6 +1253,11 @@ impl<'a> FnEmitter<'a> {
             format!(" -> {}", fmt_ty(&self.f.ret))
         };
         self.block(&self.f.body)?;
+        if self.emitted_name.bytes().any(|b| b.is_ascii_uppercase())
+            || self.emitted_name.contains("__")
+        {
+            writeln!(dst, "#[allow(non_snake_case)]").unwrap();
+        }
         writeln!(
             dst,
             "pub fn {}{generics}({}){ret} {{\n{}}}",
@@ -2126,17 +2155,36 @@ fn field_proj(base: &str, idx: usize) -> String {
     }
 }
 
-/// Whether two borrowed places may conflict under Rust's MIR borrow checker: same resolved
-/// root local (following `LetRef` aliases) and not separated by two distinct tuple field
-/// projections along their shared projection path (Rust allows `&mut a[i].0` alongside
-/// `&mut a[j].1` even for dynamic indices).
+/// Whether two borrowed places may conflict under Rust's MIR borrow checker.
+///
+/// - When `a` and `b` share the exact same root binding (e.g. `r.0` and `r.1`, or `a[i].0` and
+///   `a[j].1`), Rust allows disjoint tuple field projections along their shared path.
+/// - When either place passes through a `LetRef` alias (e.g. `let r = &mut x;`), that alias
+///   already holds a live borrow over its target place (`x`), so accessing `r.1` alongside
+///   `x.0` conflicts on `x` unless the alias's own target place is disjoint from the other place
+///   (e.g. `let r = &mut x.0; take(r, &mut x.1)`).
 fn places_conflict_in_rust(a: &Place, b: &Place, aliases: &HashMap<u32, Place>) -> bool {
     #[derive(PartialEq, Eq)]
     enum Step {
         Field(u32),
         Index,
     }
-    fn resolve(
+    fn own_path(p: &Place, out: &mut Vec<Step>) -> Local {
+        match p {
+            Place::Local(l) => *l,
+            Place::Field(base, j) => {
+                let root = own_path(base, out);
+                out.push(Step::Field(*j));
+                root
+            }
+            Place::Index(base, _) => {
+                let root = own_path(base, out);
+                out.push(Step::Index);
+                root
+            }
+        }
+    }
+    fn resolve_target(
         p: &Place,
         aliases: &HashMap<u32, Place>,
         seen: &mut HashSet<u32>,
@@ -2147,37 +2195,58 @@ fn places_conflict_in_rust(a: &Place, b: &Place, aliases: &HashMap<u32, Place>) 
                 if let Some(target) = aliases.get(&l.0)
                     && seen.insert(l.0)
                 {
-                    resolve(target, aliases, seen, out)
+                    resolve_target(target, aliases, seen, out)
                 } else {
                     *l
                 }
             }
             Place::Field(base, j) => {
-                let root = resolve(base, aliases, seen, out);
-                out.push(Step::Field(*j));
-                root
+                // If `base` is rooted at an alias, the alias already borrows its whole target
+                // place, so projecting `.j` off the alias does NOT narrow the parent borrow.
+                let base_root = base.root();
+                if aliases.contains_key(&base_root.0) {
+                    resolve_target(&Place::Local(base_root), aliases, seen, out)
+                } else {
+                    let root = resolve_target(base, aliases, seen, out);
+                    out.push(Step::Field(*j));
+                    root
+                }
             }
             Place::Index(base, _) => {
-                let root = resolve(base, aliases, seen, out);
-                out.push(Step::Index);
-                root
+                let base_root = base.root();
+                if aliases.contains_key(&base_root.0) {
+                    resolve_target(&Place::Local(base_root), aliases, seen, out)
+                } else {
+                    let root = resolve_target(base, aliases, seen, out);
+                    out.push(Step::Index);
+                    root
+                }
             }
         }
     }
+    fn steps_conflict(pa: &[Step], pb: &[Step]) -> bool {
+        for (sa, sb) in pa.iter().zip(pb) {
+            match (sa, sb) {
+                (Step::Field(x), Step::Field(y)) if x != y => return false,
+                (Step::Field(_), Step::Field(_)) | (Step::Index, Step::Index) => continue,
+                _ => return true,
+            }
+        }
+        true
+    }
     let (mut pa, mut pb) = (Vec::new(), Vec::new());
-    let ra = resolve(a, aliases, &mut HashSet::new(), &mut pa);
-    let rb = resolve(b, aliases, &mut HashSet::new(), &mut pb);
-    if ra != rb {
+    let ra = own_path(a, &mut pa);
+    let rb = own_path(b, &mut pb);
+    if ra == rb {
+        return steps_conflict(&pa, &pb);
+    }
+    let (mut ta, mut tb) = (Vec::new(), Vec::new());
+    let tra = resolve_target(a, aliases, &mut HashSet::new(), &mut ta);
+    let trb = resolve_target(b, aliases, &mut HashSet::new(), &mut tb);
+    if tra != trb {
         return false;
     }
-    for (sa, sb) in pa.iter().zip(&pb) {
-        match (sa, sb) {
-            (Step::Field(x), Step::Field(y)) if x != y => return false,
-            (Step::Field(_), Step::Field(_)) | (Step::Index, Step::Index) => continue,
-            _ => return true,
-        }
-    }
-    true
+    steps_conflict(&ta, &tb)
 }
 
 fn place_indices_conflict(p: &Place, borrowed: &Place, aliases: &HashMap<u32, Place>) -> bool {

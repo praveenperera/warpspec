@@ -365,11 +365,21 @@ impl LiveCode {
                 .copied()
                 .ok_or_else(|| format!("the live module has no {n}"))
         };
-        let atoms = |n: &str| -> R<u64> {
-            u64::try_from(m.eval(get(n)?, &T::Int(Int::U64))?)
-                .map_err(|_| format!("{n} is negative"))
-        };
-        let (state_atoms, step_atoms) = (atoms("STATE_ATOMS")?, atoms("STEP_ATOMS")?);
+        // Block silent fallback to outer constants for any local `const` declared in `mod live`
+        // while evaluating `STATE_ATOMS` and `STEP_ATOMS`.
+        m.live_consts.clear();
+        for name in &local_consts {
+            m.live_consts.insert(name.clone(), None);
+        }
+        let atoms_res = (|| -> R<(u64, u64)> {
+            let sa = u64::try_from(m.eval(get("STATE_ATOMS")?, &T::Int(Int::U64))?)
+                .map_err(|_| "STATE_ATOMS is negative")?;
+            let ea = u64::try_from(m.eval(get("STEP_ATOMS")?, &T::Int(Int::U64))?)
+                .map_err(|_| "STEP_ATOMS is negative")?;
+            Ok((sa, ea))
+        })();
+        m.live_consts.clear();
+        let (state_atoms, step_atoms) = atoms_res?;
         let mut tables = BTreeMap::new();
         for (key, n) in [
             ("atom_names", "ATOM_NAMES"),
@@ -443,6 +453,12 @@ impl LiveCode {
             *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {words}]"))
                 .map_err(|e| e.to_string())?;
             let sig = m.sig(&f)?;
+            let ir_name = f.sig.ident.to_string();
+            if m.fns.contains_key(&ir_name) {
+                return Err(format!(
+                    "live::{ir_name} collides with a top-level model function"
+                ));
+            }
             fns.push((f, sig));
         }
         // the [][A]_v conjuncts' checks told apart, which a model generated before it lacks
@@ -452,6 +468,11 @@ impl LiveCode {
         }) {
             let mut f = (*f).clone();
             f.sig.ident = syn::Ident::new("live_step_fault", f.sig.ident.span());
+            if m.fns.contains_key("live_step_fault") {
+                return Err(
+                    "live::live_step_fault collides with a top-level model function".into(),
+                );
+            }
             let sig = m.sig(&f)?;
             fns.push((f, sig));
         }
@@ -463,6 +484,9 @@ impl LiveCode {
         }) {
             let mut f = (*f).clone();
             f.sig.ident = syn::Ident::new("live_init", f.sig.ident.span());
+            if m.fns.contains_key("live_init") {
+                return Err("live::live_init collides with a top-level model function".into());
+            }
             let out = f
                 .sig
                 .inputs
@@ -489,6 +513,9 @@ impl LiveCode {
         {
             let mut f = (*f).clone();
             f.sig.ident = syn::Ident::new("live_tableau", f.sig.ident.span());
+            if m.fns.contains_key("live_tableau") {
+                return Err("live::live_tableau collides with a top-level model function".into());
+            }
             let out = f
                 .sig
                 .inputs
@@ -513,6 +540,11 @@ impl LiveCode {
         }) {
             let mut f = (*f).clone();
             f.sig.ident = syn::Ident::new("live_atom_fault", f.sig.ident.span());
+            if m.fns.contains_key("live_atom_fault") {
+                return Err(
+                    "live::live_atom_fault collides with a top-level model function".into(),
+                );
+            }
             let sig = m.sig(&f)?;
             fns.push((f, sig));
         }
@@ -1114,14 +1146,26 @@ impl ModuleCx {
                 Item::Mod(md) if md.ident == "live" => {
                     let items: Vec<&Item> =
                         md.content.iter().flat_map(|(_, items)| items).collect();
-                    let mut on = false;
+                    // Block silent fallback to outer constants for any local `const` inside
+                    // `mod live` while evaluating `live::ON`.
+                    self.live_consts.clear();
                     for it in &items {
-                        if let Item::Const(c) = it
-                            && c.ident == "ON"
-                        {
-                            on = self.eval(&c.expr, &T::Bool)? != 0;
+                        if let Item::Const(c) = it {
+                            self.live_consts.insert(c.ident.to_string(), None);
                         }
                     }
+                    let on_res = (|| -> R<bool> {
+                        for it in &items {
+                            if let Item::Const(c) = it
+                                && c.ident == "ON"
+                            {
+                                return Ok(self.eval(&c.expr, &T::Bool)? != 0);
+                            }
+                        }
+                        Ok(false)
+                    })();
+                    self.live_consts.clear();
+                    let on = on_res?;
                     live_items = on.then_some(items);
                 }
                 Item::Mod(md) if md.ident == "trace" && self.keep_pruned => {

@@ -1410,11 +1410,18 @@ pub mod live {
         );
     }
 
-    // Parameter named `ON` in `live_state` must be disambiguated so rustc does not fail with E0005.
+    // Parameter named `ON` in `live_state`, outer `const state: u64` shadowed by `live::state`,
+    // and `camelCase` function name all emit warning-free Rust under `-D warnings`.
     let mut mb_live_param = ModuleBuilder::new();
     mb_live_param
         .set_init(1, vec![0], 1)
         .set_check_deadlock(false);
+    mb_live_param.add_u64_const("state", 55).unwrap();
+    mb_live_param
+        .func("camelCaseFn", Ty::Int(Int::U64), false, |fb| {
+            fb.body().ret(TypedVal::lit(1u64))
+        })
+        .unwrap();
     let mut lp_tables = BTreeMap::new();
     lp_tables.insert(
         "atom_names".into(),
@@ -1430,17 +1437,114 @@ pub mod live {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
                 let on_param = fb.param_typed::<bool>("ON", Pass::Value)?;
-                let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
-                fb.body().ret(on_param.get().cast::<u32>())
+                let out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+                let mut b = fb.body();
+                let c_state = b.const_val("state")?;
+                b.assign(out.place().index(StagedVal::u64(0))?, c_state)?;
+                b.ret(on_param.get().cast::<u32>())
             })
         })
         .unwrap();
-    let lp_code = emit_rust(&mb_live_param.finish().unwrap()).expect("emit live param named ON");
+    let lp_mod = mb_live_param.finish().unwrap();
+    let lp_code = emit_rust(&lp_mod).expect("emit live param ON + const state + camelCaseFn");
     let lp_rs = dir.join("live_param_on.rs");
     let lp_rlib = dir.join("liblive_param_on.rlib");
     std::fs::write(&lp_rs, &lp_code).unwrap();
     compile_lib(&lp_rs, &lp_rlib, &["-C", "overflow-checks=on"])
-        .expect("parameter named ON in live_state compiles cleanly");
+        .expect("live param ON, outer const state, and camelCaseFn compile warning-free");
+
+    // Raw liveness IR using bare hook name `step_fault` is rejected by `emit_rust`.
+    let mut raw_bare_live = lp_mod.clone();
+    if let Liveness::Lowered(live) = &mut raw_bare_live.live {
+        let mut bare = live.funcs[0].clone();
+        bare.name = "step_fault".into();
+        live.funcs.push(bare);
+    }
+    assert!(emit_rust(&raw_bare_live).is_err());
+
+    // `emit_abi_helpers: true` rejects collision with user-defined `slot_of`.
+    let mut mb_slot = ModuleBuilder::new();
+    mb_slot.set_init(1, vec![0], 1).set_check_deadlock(false);
+    mb_slot
+        .func("slot_of", Ty::Int(Int::U64), false, |fb| {
+            fb.body().ret(TypedVal::lit(0u64))
+        })
+        .unwrap();
+    assert!(
+        emit_rust_with(
+            &mb_slot.finish().unwrap(),
+            &RustOptions {
+                emit_abi_helpers: true,
+                ..RustOptions::default()
+            }
+        )
+        .is_err()
+    );
+
+    // Alias parent borrow conflict: `let r = &mut x; swap2(&mut x.0, &mut r.1)` must be rejected.
+    let mut mb_parent_alias = ModuleBuilder::new();
+    mb_parent_alias
+        .func("swap2", Ty::Unit, false, |fb| {
+            let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
+            let b = fb.param_typed::<u32>("b", Pass::RefMut)?;
+            let mut body = fb.body();
+            let tmp = body.let_typed("tmp", a.get())?;
+            body.assign_typed(&a, b.get())?;
+            body.assign_typed(&b, tmp.get())?;
+            body.ret_unit()
+        })
+        .unwrap();
+    mb_parent_alias
+        .func("bad_parent_alias", Ty::Unit, false, |fb| {
+            let mut b = fb.body();
+            let x = b.let_val(
+                "x",
+                StagedVal::tuple(vec![StagedVal::u32(1), StagedVal::u32(2)]),
+            )?;
+            let r = b.let_ref("r", x.place(), true)?;
+            b.call_stmt(
+                "swap2",
+                vec![
+                    StagedArg::place(x.place().field(0)?),
+                    StagedArg::place(r.place().field(1)?),
+                ],
+            )?;
+            b.ret_unit()
+        })
+        .unwrap();
+    assert!(emit_rust(&mb_parent_alias.finish().unwrap()).is_err());
+
+    // `live::ON = ENABLED` with local `ENABLED = true` vs outer `ENABLED = false` must NOT
+    // silently evaluate `ON = false` (`Liveness::Off`).
+    let on_shadow_src = live_const_src
+        .replace(
+            "pub const ON: bool = false;",
+            "pub const ENABLED: bool = false;",
+        )
+        .replace(
+            "pub const ON: bool = true;",
+            "pub const ENABLED: bool = true;\n    pub const ON: bool = ENABLED;",
+        );
+    assert!(
+        lower(&on_shadow_src).is_err(),
+        "live::ON referencing shadowed local const ENABLED must error instead of reading outer false"
+    );
+
+    // Top-level `fn live_step_fault` colliding with `mod live { fn step_fault }` must be refused.
+    let hook_col_src = live_const_src
+        .replace(
+            "pub fn fingerprint(s: &State) -> u64 { s[0] }",
+            "pub fn fingerprint(s: &State) -> u64 { s[0] }\npub fn live_step_fault(_s: &State, _t: &State, _k: u32) -> u32 { 0 }",
+        )
+        .replace(
+            "pub fn step(_s: &State, _t: &State, _real: bool, out: &mut [u64; 1]) -> u32 { let _ = out; 0 }",
+            "pub fn step(_s: &State, _t: &State, _real: bool, out: &mut [u64; 1]) -> u32 { let _ = out; 0 }\n    pub fn step_fault(_s: &State, _t: &State, _k: u32) -> u32 { 1 }",
+        );
+    let hc_mod = lower(&hook_col_src).expect("outer lowers");
+    assert!(
+        matches!(hc_mod.live, Liveness::Unsupported(_)),
+        "live::step_fault colliding with top-level live_step_fault must be rejected"
+    );
 
     // Projected snapshot `&{ x }[0]` lowered through `warpspec_lir::lower` preserves snapshot value.
     let proj_src = r#"
