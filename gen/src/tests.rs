@@ -3888,13 +3888,44 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
     });
     let r_seq = V::Rec(vec![
         ("kind".into(), V::C(CV::Str("Log".into()))),
-        ("h".into(), V::Seq(seq_ty, "h".into(), stage::Repr::Tuple)),
+        (
+            "h".into(),
+            V::Seq(seq_ty.clone(), "h".into(), stage::Repr::Tuple),
+        ),
     ]);
     let r_const = V::C(CV::rec(vec![
         ("kind".into(), CV::Str("Log".into())),
         ("h".into(), CV::Tup(vec![CV::Int(1)])),
     ]));
     assert!(g.vals_compare(&r_seq, &r_const));
+
+    // vals_compare: set-valued fields `{<<0>>}` vs `{[i \in {M} |-> 0]}` (untyped model value M)
+    // must NOT be treated as comparable, because TLC rejects comparing a tuple's integer domain
+    // with an explicit function's non-integer domain
+    let r_tup_set = V::C(CV::rec(vec![(
+        "s".into(),
+        CV::set(vec![CV::Tup(vec![CV::Int(0)])]),
+    )]));
+    let r_fun_set = V::C(CV::rec(vec![(
+        "s".into(),
+        CV::set(vec![CV::fun(vec![(CV::Model("M".into()), CV::Int(0))])]),
+    )]));
+    assert!(!g.vals_compare(&r_tup_set, &r_fun_set));
+
+    // vals_compare: same-size records with DIFFERENT field-name sets compare their domains first
+    // in TLC and never compare shared field values (such as `tag: 0` vs `tag: "X"`)
+    let r_shape_a = V::C(CV::rec(vec![
+        ("tag".into(), CV::Int(0)),
+        ("other".into(), CV::Int(0)),
+    ]));
+    let r_shape_b = V::Rec(vec![
+        ("tag".into(), V::C(CV::Str("X".into()))),
+        (
+            "hist".into(),
+            V::Seq(seq_ty, "h".into(), stage::Repr::Tuple),
+        ),
+    ]);
+    assert!(g.vals_compare(&r_shape_a, &r_shape_b));
 }
 
 #[test]
@@ -4003,6 +4034,31 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
     let mut cx = Cx::default();
     assert!(
         g.listed_append(&mut cx, &u, "s", &V::E(u_empty, "x".into()))
+            .unwrap()
+            .is_none()
+    );
+
+    // Append of a constant symbolic interval copies it without comparing or sizing it
+    let mut cx = Cx::default();
+    let huge_iv = V::C(CV::Sym(Box::new(crate::cv::Sym::Interval(
+        0,
+        i32::MAX as i64,
+    ))));
+    let res = g.listed_append(&mut cx, &u, "s", &huge_iv).unwrap();
+    match res {
+        Some(V::E(w, _)) => assert_eq!(w.list.len(), u.list.len()),
+        other => panic!("expected enum for constant-interval Append, got {other:?}"),
+    }
+
+    // Append of an integer whose static bounds span > i64::MAX must not overflow or panic
+    let mut cx = Cx::default();
+    let huge_int = g.ti(
+        &mut cx,
+        "x".into(),
+        Some((-8_000_000_000_000_000_000i64, 8_000_000_000_000_000_000i64)),
+    );
+    assert!(
+        g.listed_append(&mut cx, &u, "s", &huge_int)
             .unwrap()
             .is_none()
     );

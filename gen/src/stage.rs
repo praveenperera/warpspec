@@ -3858,7 +3858,7 @@ fn possible<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<Gen
         v if let Some(c) = g.const_cv(v) => vec![c],
         V::I(_) => {
             let (lo, hi) = g.irange(v)?;
-            if hi - lo >= MAX as i64 {
+            if hi < lo || (hi as i128 - lo as i128) >= MAX as i128 {
                 return None;
             }
             (lo..=hi).map(CV::Int).collect()
@@ -8936,6 +8936,86 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             .then_some(xs)
     }
 
+    /// Whether two record field lists have the exact same set of field names
+    fn same_field_names<T, U>(fs: &[(String, T)], gs: &[(String, U)]) -> bool {
+        fs.len() == gs.len()
+            && fs.iter().all(|(n, _)| gs.iter().any(|(m, _)| m == n))
+            && gs.iter().all(|(m, _)| fs.iter().any(|(n, _)| n == m))
+    }
+
+    /// Whether every pair of constants in `xs` compares in TLC without error, distinguishing
+    /// tuples, records, and general functions (unlike `SortShape`, which unifies a tuple's
+    /// integer domain with an explicit function on an untyped model value)
+    fn cvs_compare<'c>(xs: impl Iterator<Item = &'c CV> + Clone) -> bool {
+        #[derive(Clone, PartialEq)]
+        enum StrictShape {
+            Any,
+            Bool,
+            Int,
+            Str,
+            Model(char),
+            Set(Box<StrictShape>),
+            Seq(Box<StrictShape>),
+            Rec(BTreeMap<String, StrictShape>),
+            Bad,
+        }
+        impl StrictShape {
+            fn of(c: &CV) -> Self {
+                match c {
+                    CV::Bool(_) => Self::Bool,
+                    CV::Int(_) => Self::Int,
+                    CV::Str(_) => Self::Str,
+                    CV::Model(m) => crate::cv::model_type(m).map_or(Self::Any, Self::Model),
+                    CV::Tup(xs) => Self::Seq(Box::new(Self::all(xs.iter()))),
+                    CV::Rec(fs) => {
+                        Self::Rec(fs.iter().map(|(n, x)| (n.clone(), Self::of(x))).collect())
+                    }
+                    CV::Set(xs) => Self::Set(Box::new(Self::all(xs.iter()))),
+                    CV::Fun(_) | CV::Sym(_) => Self::Bad,
+                }
+            }
+            fn all<'d>(xs: impl Iterator<Item = &'d CV>) -> Self {
+                xs.fold(Self::Any, |a, x| a.unify(Self::of(x)))
+            }
+            fn unify(self, o: Self) -> Self {
+                match (self, o) {
+                    (Self::Any, x) | (x, Self::Any) => x,
+                    (Self::Set(a), Self::Set(b)) => Self::Set(Box::new(a.unify(*b))),
+                    (Self::Seq(a), Self::Seq(b)) => Self::Seq(Box::new(a.unify(*b))),
+                    (Self::Rec(mut m1), Self::Rec(m2)) => {
+                        for (k, x) in m2 {
+                            let y = match m1.remove(&k) {
+                                Some(y) => y.unify(x),
+                                None => x,
+                            };
+                            m1.insert(k, y);
+                        }
+                        Self::Rec(m1)
+                    }
+                    (a, b) if a == b && a != Self::Bad => a,
+                    _ => Self::Bad,
+                }
+            }
+            fn bad(&self) -> bool {
+                match self {
+                    Self::Bad => true,
+                    Self::Set(x) | Self::Seq(x) => x.bad(),
+                    Self::Rec(m) => m.values().any(Self::bad),
+                    _ => false,
+                }
+            }
+        }
+        if !StrictShape::all(xs.clone()).bad() {
+            return true;
+        }
+        let all: Vec<&CV> = xs.collect();
+        all.len() <= 64
+            && all
+                .iter()
+                .enumerate()
+                .all(|(i, a)| all[i..].iter().all(|b| Self::cv_compares_cv(a, b)))
+    }
+
     /// Whether TLC compares constants `a` and `b` without error regardless of field order
     fn cv_compares_cv(a: &CV, b: &CV) -> bool {
         match (a, b) {
@@ -8949,27 +9029,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
             }
             (CV::Model(m), other) | (other, CV::Model(m)) if crate::cv::model_type(m).is_none() => {
-                !SortShape::of(other).bad()
+                Self::cv_compares_cv(other, other)
             }
             (CV::Tup(xs), CV::Tup(ys)) => {
                 xs.len() != ys.len() || xs.iter().zip(ys).all(|(x, y)| Self::cv_compares_cv(x, y))
             }
             (CV::Rec(fs), CV::Rec(gs)) => {
-                fs.len() != gs.len()
+                !Self::same_field_names(fs, gs)
                     || fs.iter().all(|(n, x)| {
                         gs.iter()
                             .filter(|(m, _)| m == n)
                             .all(|(_, y)| Self::cv_compares_cv(x, y))
                     })
             }
-            (CV::Set(xs), CV::Set(ys)) => {
-                let has_rec = xs.iter().chain(ys).any(|c| matches!(c, CV::Rec(_)));
-                let has_other_fn = xs
-                    .iter()
-                    .chain(ys)
-                    .any(|c| matches!(c, CV::Tup(_) | CV::Fun(_)));
-                !(has_rec && has_other_fn) && !SortShape::all(xs.iter().chain(ys)).bad()
-            }
+            (CV::Set(xs), CV::Set(ys)) => Self::cvs_compare(xs.iter().chain(ys)),
             _ => false,
         }
     }
@@ -8978,32 +9051,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     fn ty_self_comparable(t: &Ty) -> bool {
         match t {
             Ty::Int { .. } | Ty::Bool => true,
-            Ty::Enum(u) => {
-                let has_rec = u.list.iter().any(|c| matches!(c, CV::Rec(_)));
-                let has_other_fn = u.list.iter().any(|c| matches!(c, CV::Tup(_) | CV::Fun(_)));
-                if !(has_rec && has_other_fn) && !SortShape::all(u.list.iter()).bad() {
-                    true
-                } else {
-                    u.list.len() <= 64
-                        && u.list
-                            .iter()
-                            .enumerate()
-                            .all(|(i, a)| u.list[i..].iter().all(|b| Self::cv_compares_cv(a, b)))
-                }
-            }
-            Ty::Set(u) => {
-                let has_rec = u.list.iter().any(|c| matches!(c, CV::Rec(_)));
-                let has_other_fn = u.list.iter().any(|c| matches!(c, CV::Tup(_) | CV::Fun(_)));
-                !(has_rec && has_other_fn) && !SortShape::all(u.list.iter()).bad()
-            }
+            Ty::Enum(u) | Ty::Set(u) => Self::cvs_compare(u.list.iter()),
             Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => Self::ty_self_comparable(elem),
             Ty::Rec(fs) => fs.iter().all(|(_, ft)| Self::ty_self_comparable(ft)),
             Ty::Fun(kv) => {
-                !SortShape::all(kv.iter().map(|(k, _)| k)).bad()
+                Self::cvs_compare(kv.iter().map(|(k, _)| k))
                     && kv.iter().all(|(_, vt)| Self::ty_self_comparable(vt))
             }
             Ty::Map { keys, val } => {
-                !SortShape::all(keys.list.iter()).bad() && Self::ty_self_comparable(val)
+                Self::cvs_compare(keys.list.iter()) && Self::ty_self_comparable(val)
             }
             Ty::Var { shapes, fields } => {
                 shapes.list.iter().all(|sh| {
@@ -9022,30 +9078,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             (Ty::Enum(u), _) => u.list.iter().all(|m| Self::cv_compares_cv(m, c)),
             (Ty::Seq { elem, .. }, CV::Tup(xs)) => xs.iter().all(|x| Self::cv_compares(elem, x)),
             (Ty::Rec(fs), CV::Rec(gs)) => {
-                fs.len() != gs.len()
+                !Self::same_field_names(fs, gs)
                     || fs.iter().all(|(n, ft)| {
                         gs.iter()
                             .filter(|(m, _)| m == n)
                             .all(|(_, x)| Self::cv_compares(ft, x))
                     })
             }
-            (Ty::Set(u), CV::Set(xs)) => {
-                let has_rec = u.list.iter().chain(xs).any(|c| matches!(c, CV::Rec(_)));
-                let has_other_fn = u
-                    .list
-                    .iter()
-                    .chain(xs)
-                    .any(|c| matches!(c, CV::Tup(_) | CV::Fun(_)));
-                !(has_rec && has_other_fn) && !SortShape::all(u.list.iter().chain(xs)).bad()
-            }
+            (Ty::Set(u), CV::Set(xs)) => Self::cvs_compare(u.list.iter().chain(xs)),
             _ => false,
         }
     }
 
-    /// Whether TLC compares the values `p` and `q` without an error. Two records compare at
-    /// once where their sizes differ, and otherwise where each field both have compares: TLC
-    /// stops at the first field that differs, in an order of its own, so every shared field
-    /// is asked to compare
+    /// Whether TLC compares the values `p` and `q` without an error. TLC compares two
+    /// records' domains (field-name sets) first, and compares field values only when those
+    /// sets match; because field iteration order may vary, every field is asked to compare
+    /// when the domains match
     pub(crate) fn vals_compare(&self, p: &V, q: &V) -> bool {
         let fields = |v: &V| -> Option<Vec<(String, V)>> {
             match v {
@@ -9059,7 +9107,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
         };
         if let (Some(fs), Some(gs)) = (fields(p), fields(q)) {
-            return fs.len() != gs.len()
+            return !Self::same_field_names(&fs, &gs)
                 || fs.iter().all(|(n, x)| {
                     gs.iter()
                         .filter(|(m, _)| m == n)
@@ -20965,35 +21013,47 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if u.list.is_empty() || !u.list.iter().all(|t| matches!(t, CV::Tup(_))) {
             return Ok(None);
         }
-        let Some(ps) = possible(self, x) else {
-            return Ok(None);
-        };
-        if ps.is_empty()
-            || !ps
-                .len()
-                .checked_mul(u.len())
-                .is_some_and(|total| total <= MAX_POSSIBLE)
-        {
-            return Ok(None);
-        }
         let mut outs = Vec::new();
-        for p in &ps {
-            let hit = self.same(cx, x, &V::C(p.clone()))?;
-            let hit = match hit {
-                V::C(CV::Bool(false)) => continue,
-                V::C(CV::Bool(true)) => "true".to_string(),
-                _ => bv(&hit)?,
-            };
+        if let V::C(p) = x {
+            if u.len() > MAX_POSSIBLE {
+                return Ok(None);
+            }
             for (i, t) in u.list.iter().enumerate() {
                 let CV::Tup(xs) = t else { unreachable!() };
                 let mut ys = xs.clone();
                 ys.push(p.clone());
-                let at = if hit == "true" {
-                    format!("{c} == {i}")
-                } else {
-                    format!("{c} == {i} && {hit}")
+                outs.push((format!("{c} == {i}"), CV::Tup(ys)));
+            }
+        } else {
+            let Some(ps) = possible(self, x) else {
+                return Ok(None);
+            };
+            if ps.is_empty()
+                || !ps
+                    .len()
+                    .checked_mul(u.len())
+                    .is_some_and(|total| total <= MAX_POSSIBLE)
+            {
+                return Ok(None);
+            }
+            for p in &ps {
+                let hit = self.same(cx, x, &V::C(p.clone()))?;
+                let hit = match hit {
+                    V::C(CV::Bool(false)) => continue,
+                    V::C(CV::Bool(true)) => "true".to_string(),
+                    _ => bv(&hit)?,
                 };
-                outs.push((at, CV::Tup(ys)));
+                for (i, t) in u.list.iter().enumerate() {
+                    let CV::Tup(xs) = t else { unreachable!() };
+                    let mut ys = xs.clone();
+                    ys.push(p.clone());
+                    let at = if hit == "true" {
+                        format!("{c} == {i}")
+                    } else {
+                        format!("{c} == {i} && {hit}")
+                    };
+                    outs.push((at, CV::Tup(ys)));
+                }
             }
         }
         if outs.is_empty() {
