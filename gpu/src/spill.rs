@@ -109,6 +109,9 @@ pub struct SpillAdapter<D> {
     single_overflow_seen: bool,
     /// Whether `meta.symmetry` is enabled (set when a search claims this adapter).
     orbits: bool,
+    /// True when driven by `warpspec_store::spill::search`, whose `past_overflow` skips
+    /// sifting after a prior late fault; false for `run_host_compact`, which always drains.
+    check_late_misses: bool,
     used: bool,
 }
 
@@ -122,17 +125,19 @@ impl<D: SpillDevice> SpillAdapter<D> {
             level_faults: Faults::default(),
             single_overflow_seen: false,
             orbits: false,
+            check_late_misses: false,
             used: false,
         }
     }
 
     /// Marks this adapter as consumed by one search run, refusing reuse against a dirty hot set.
-    pub(crate) fn claim_run(&mut self, orbits: bool) -> Result<()> {
+    pub(crate) fn claim_run(&mut self, orbits: bool, check_late_misses: bool) -> Result<()> {
         if self.used {
             bail!("SpillAdapter cannot be reused across searches; construct a fresh adapter");
         }
         self.used = true;
         self.orbits = orbits;
+        self.check_late_misses = check_late_misses;
         Ok(())
     }
 
@@ -202,8 +207,10 @@ impl<D: SpillDevice> SpillAdapter<D> {
                     Full::LevelTable
                 };
                 self.last_overflow.get_or_insert(which);
-                let skip_sift =
-                    self.single_overflow_seen && !self.orbits && self.level_faults.err != 0;
+                let skip_sift = self.check_late_misses
+                    && self.single_overflow_seen
+                    && !self.orbits
+                    && self.level_faults.err != 0;
                 self.single_overflow_seen = true;
                 self.level_faults.add(Faults {
                     err: res.err & SPEC_ERRS,
@@ -232,7 +239,10 @@ impl<D: SpillDevice> SpillAdapter<D> {
             err: res.err,
             inv: res.inv,
         };
-        let skip_sift = self.single_overflow_seen && !self.orbits && self.level_faults.err != 0;
+        let skip_sift = self.check_late_misses
+            && self.single_overflow_seen
+            && !self.orbits
+            && self.level_faults.err != 0;
         self.level_faults.add(Faults {
             err: res.err & SPEC_ERRS,
             inv: res.inv,
@@ -401,7 +411,7 @@ pub fn run_spill<D: SpillDevice>(
 ) -> Result<SpillOutcome> {
     meta.refuse_under_view(ViewMode::Compact)
         .map_err(|why| eyre::eyre!(why))?;
-    adapter.claim_run(meta.symmetry)?;
+    adapter.claim_run(meta.symmetry, true)?;
     let threads = threads.max(1);
     let check = |err: u64, inv: u32| -> Result<()> {
         if err == 0 {

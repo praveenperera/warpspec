@@ -350,7 +350,7 @@ pub fn run_host_compact<D: SpillDevice>(
 ) -> Result<HostCompactOutcome> {
     meta.refuse_under_view(ViewMode::Compact)
         .map_err(|why| eyre::eyre!(why))?;
-    adapter.claim_run(meta.symmetry)?;
+    adapter.claim_run(meta.symmetry, false)?;
     let w = adapter.dev().words();
     let chunk = adapter.dev().chunk().max(1);
     let batch = batch_len(w, chunk, 0) * 4;
