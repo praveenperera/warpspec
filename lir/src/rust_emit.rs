@@ -1723,95 +1723,10 @@ impl<'a> FnEmitter<'a> {
                 // `f(&mut x, &{ x })` where an earlier `&mut` borrow is still live while a later
                 // argument reads or borrows `x`), while permitting disjoint tuple fields
                 // (`f(&mut t.0, &mut t.1)` and `f(&mut a[i].0, &mut a[j].1)`).
-                let mut active_borrows: Vec<(&Place, bool)> = Vec::new();
-                for (arg, &pass) in args.iter().zip(passes) {
-                    match (arg, pass) {
-                        (Arg::Place(p), Pass::Ref | Pass::RefMut) => {
-                            let is_mut = pass == Pass::RefMut;
-                            for &(prev, prev_mut) in &active_borrows {
-                                if (is_mut || prev_mut)
-                                    && places_conflict_in_rust(prev, p, &self.ref_aliases)
-                                {
-                                    let name = self.local_name(p.root())?;
-                                    return Err(format!(
-                                        "{func}: overlapping borrows of `{name}` across call arguments are not valid safe Rust"
-                                    ));
-                                }
-                                if prev_mut && place_indices_conflict(p, prev, &self.ref_aliases) {
-                                    let name = self.local_name(prev.root())?;
-                                    return Err(format!(
-                                        "{func}: reading `{name}` in an argument index while mutably borrowed by an earlier argument is not valid safe Rust"
-                                    ));
-                                }
-                                if !prev_mut
-                                    && place_indices_mutably_borrow(
-                                        p,
-                                        prev,
-                                        self.fn_passes,
-                                        &self.ref_aliases,
-                                    )
-                                {
-                                    let name = self.local_name(prev.root())?;
-                                    return Err(format!(
-                                        "{func}: mutably borrowing `{name}` in an argument index while borrowed by an earlier argument is not valid safe Rust"
-                                    ));
-                                }
-                            }
-                            active_borrows.push((p, is_mut));
-                        }
-                        (Arg::Place(p), Pass::Value) => {
-                            for &(prev, prev_mut) in &active_borrows {
-                                if prev_mut
-                                    && (places_conflict_in_rust(prev, p, &self.ref_aliases)
-                                        || place_indices_conflict(p, prev, &self.ref_aliases))
-                                {
-                                    let name = self.local_name(prev.root())?;
-                                    return Err(format!(
-                                        "{func}: reading `{name}` while mutably borrowed by an earlier argument is not valid safe Rust"
-                                    ));
-                                }
-                                if !prev_mut
-                                    && place_indices_mutably_borrow(
-                                        p,
-                                        prev,
-                                        self.fn_passes,
-                                        &self.ref_aliases,
-                                    )
-                                {
-                                    let name = self.local_name(prev.root())?;
-                                    return Err(format!(
-                                        "{func}: mutably borrowing `{name}` in an argument index while borrowed by an earlier argument is not valid safe Rust"
-                                    ));
-                                }
-                            }
-                        }
-                        (Arg::Value(x), Pass::Value | Pass::Ref) => {
-                            for &(prev, prev_mut) in &active_borrows {
-                                if prev_mut
-                                    && expr_reads_conflicting_place(x, prev, &self.ref_aliases)
-                                {
-                                    let name = self.local_name(prev.root())?;
-                                    return Err(format!(
-                                        "{func}: evaluating `{name}` while mutably borrowed by an earlier argument is not valid safe Rust"
-                                    ));
-                                }
-                                if !prev_mut
-                                    && expr_mutably_borrows_conflict(
-                                        x,
-                                        prev,
-                                        self.fn_passes,
-                                        &self.ref_aliases,
-                                    )
-                                {
-                                    let name = self.local_name(prev.root())?;
-                                    return Err(format!(
-                                        "{func}: mutably borrowing `{name}` while borrowed by an earlier argument is not valid safe Rust"
-                                    ));
-                                }
-                            }
-                        }
-                        (Arg::Value(_), Pass::RefMut) => {}
-                    }
+                if let Err((_, detail)) =
+                    check_call_arg_borrows(args, passes, self.fn_passes, &self.ref_aliases)
+                {
+                    return Err(format!("{func}: {detail}"));
                 }
                 let mut rendered = Vec::with_capacity(args.len() + usize::from(*sink));
                 for (k, (arg, &pass)) in args.iter().zip(passes).enumerate() {
@@ -2252,6 +2167,83 @@ fn field_proj(base: &str, idx: usize) -> String {
     } else {
         format!("{base}.{idx}")
     }
+}
+
+/// Checks that call arguments obey Rust's non-aliasing borrow rules (rejecting overlapping
+/// `&mut`/`&` or `&mut`/`&mut` borrows across arguments and reads/mut-borrows of earlier
+/// borrowed places while evaluating later arguments). Shared by both `build` and `rust_emit`.
+pub(crate) fn check_call_arg_borrows(
+    args: &[Arg],
+    passes: &[Pass],
+    fn_passes: &HashMap<&str, Vec<Pass>>,
+    ref_aliases: &HashMap<u32, Place>,
+) -> Result<(), (usize, &'static str)> {
+    let mut active_borrows: Vec<(&Place, bool)> = Vec::new();
+    for (idx, (arg, &pass)) in args.iter().zip(passes).enumerate() {
+        match (arg, pass) {
+            (Arg::Place(p), Pass::Ref | Pass::RefMut) => {
+                let is_mut = pass == Pass::RefMut;
+                for &(prev, prev_mut) in &active_borrows {
+                    if (is_mut || prev_mut) && places_conflict_in_rust(prev, p, ref_aliases) {
+                        return Err((
+                            idx,
+                            "overlapping borrows across call arguments violate non-aliasing rules",
+                        ));
+                    }
+                    if prev_mut && place_indices_conflict(p, prev, ref_aliases) {
+                        return Err((
+                            idx,
+                            "reading a mutably borrowed place inside a later argument index",
+                        ));
+                    }
+                    if !prev_mut && place_indices_mutably_borrow(p, prev, fn_passes, ref_aliases) {
+                        return Err((
+                            idx,
+                            "mutably borrowing a borrowed place inside a later argument index",
+                        ));
+                    }
+                }
+                active_borrows.push((p, is_mut));
+            }
+            (Arg::Place(p), Pass::Value) => {
+                for &(prev, prev_mut) in &active_borrows {
+                    if prev_mut
+                        && (places_conflict_in_rust(prev, p, ref_aliases)
+                            || place_indices_conflict(p, prev, ref_aliases))
+                    {
+                        return Err((
+                            idx,
+                            "reading a place while mutably borrowed by an earlier argument",
+                        ));
+                    }
+                    if !prev_mut && place_indices_mutably_borrow(p, prev, fn_passes, ref_aliases) {
+                        return Err((
+                            idx,
+                            "mutably borrowing a borrowed place inside a later argument index",
+                        ));
+                    }
+                }
+            }
+            (Arg::Value(x), Pass::Value | Pass::Ref) => {
+                for &(prev, prev_mut) in &active_borrows {
+                    if prev_mut && expr_reads_conflicting_place(x, prev, ref_aliases) {
+                        return Err((
+                            idx,
+                            "evaluating a place while mutably borrowed by an earlier argument",
+                        ));
+                    }
+                    if !prev_mut && expr_mutably_borrows_conflict(x, prev, fn_passes, ref_aliases) {
+                        return Err((
+                            idx,
+                            "mutably borrowing a place while borrowed by an earlier argument",
+                        ));
+                    }
+                }
+            }
+            (Arg::Value(_), Pass::RefMut) => {}
+        }
+    }
+    Ok(())
 }
 
 /// Whether two borrowed places may conflict under Rust's MIR borrow checker.

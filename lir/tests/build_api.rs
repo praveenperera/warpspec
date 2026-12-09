@@ -1461,9 +1461,10 @@ fn builder_rejects_all_malformed_constructs() {
         mb_bad_hpc.finish(),
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "HAS_PRUNED_CHECKS"
     ));
-    // Foreign `ConstRef` from another `ModuleBuilder` with a different type is rejected.
+    // Foreign `ConstRef` from another `ModuleBuilder` (different type, missing, or even same
+    // name and same type with a different value) is rejected with `BuildError::ForeignConst`.
     let mut mb_const_a = ModuleBuilder::new();
-    let foreign_k = mb_const_a.add_u32_const("K", 0).unwrap();
+    let foreign_k = mb_const_a.add_u32_const("K", 1).unwrap();
     let mut mb_const_b = ModuleBuilder::new();
     mb_const_b.add_u64_const("K", 0).unwrap();
     assert!(matches!(
@@ -1471,17 +1472,49 @@ fn builder_rejects_all_malformed_constructs() {
             let v = foreign_k.val().bit_not()?.cast(Int::U64)?;
             fb.body().ret(v)
         }),
-        Err(BuildError::TypeMismatch {
-            context: "constant reference",
-            ..
-        })
+        Err(BuildError::ForeignConst(_))
+    ));
+    let mut mb_const_same_ty = ModuleBuilder::new();
+    mb_const_same_ty.add_u32_const("K", 2).unwrap();
+    assert!(matches!(
+        mb_const_same_ty.func("bad_foreign_same_ty", Ty::Int(Int::U32), false, |fb| {
+            fb.body().ret(foreign_k.val())
+        }),
+        Err(BuildError::ForeignConst(_))
     ));
     let mut mb_const_c = ModuleBuilder::new();
     assert!(matches!(
         mb_const_c.func("bad_missing_const", Ty::Int(Int::U32), false, |fb| {
             fb.body().ret(foreign_k.val())
         }),
-        Err(BuildError::UnknownConst(ref n)) if n == "K"
+        Err(BuildError::ForeignConst(_))
+    ));
+    // Aliased `&mut` + `&` call arguments (`helper(&mut x, &x)`) are rejected at build time so
+    // C++/CUDA/MSL and `Interp` can never disagree on aliasing.
+    let mut mb_alias = ModuleBuilder::new();
+    mb_alias
+        .func("helper", Ty::Int(Int::U32), false, |fb| {
+            let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
+            let b = fb.param_typed::<u32>("b", Pass::Ref)?;
+            let mut body = fb.body();
+            body.assign_typed(&a, TypedVal::lit(1u32))?;
+            body.ret(b.get())
+        })
+        .unwrap();
+    assert!(matches!(
+        mb_alias.func("bad_alias_call", Ty::Int(Int::U32), false, |fb| {
+            let mut b = fb.body();
+            let x = b.let_typed("x", TypedVal::lit(0u32))?;
+            let r = b.call(
+                "helper",
+                vec![
+                    StagedArg::place(x.place().into_staged()),
+                    StagedArg::place(x.place().into_staged()),
+                ],
+            )?;
+            b.ret(r)
+        }),
+        Err(BuildError::InvalidPass { .. })
     ));
 
     let mut mb_mismatch = ModuleBuilder::new();

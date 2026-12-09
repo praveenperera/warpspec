@@ -1112,27 +1112,69 @@ fn main() {{
             body.ret_unit()
         })
         .unwrap();
-    mb_borrow
-        .func("bad_arr_split", Ty::Unit, false, |fb| {
-            let mut b = fb.body();
-            let arr = b.let_val(
-                "arr",
-                StagedVal::array(
-                    Ty::Int(Int::U32),
-                    vec![StagedVal::u32(1), StagedVal::u32(2)],
-                )?,
-            )?;
-            b.call_stmt(
-                "swap2",
-                vec![
-                    StagedArg::place(arr.place().index(StagedVal::u64(0))?),
-                    StagedArg::place(arr.place().index(StagedVal::u64(1))?),
-                ],
-            )?;
-            b.ret_unit()
-        })
-        .unwrap();
-    assert!(emit_rust(&mb_borrow.finish().unwrap()).is_err());
+    assert!(
+        mb_borrow
+            .func("bad_arr_split", Ty::Unit, false, |fb| {
+                let mut b = fb.body();
+                let arr = b.let_val(
+                    "arr",
+                    StagedVal::array(
+                        Ty::Int(Int::U32),
+                        vec![StagedVal::u32(1), StagedVal::u32(2)],
+                    )?,
+                )?;
+                b.call_stmt(
+                    "swap2",
+                    vec![
+                        StagedArg::place(arr.place().index(StagedVal::u64(0))?),
+                        StagedArg::place(arr.place().index(StagedVal::u64(1))?),
+                    ],
+                )?;
+                b.ret_unit()
+            })
+            .is_err(),
+        "builder must reject overlapping array mutable borrows"
+    );
+    // Also verify `emit_rust` independently refuses raw hand-constructed aliased call IR.
+    let mut raw_borrow_mod = mb_borrow.finish().unwrap();
+    raw_borrow_mod.funcs.push(warpspec_lir::ir::Func {
+        name: "raw_bad_alias".into(),
+        params: vec![],
+        sink: false,
+        ret: Ty::Unit,
+        locals: vec![warpspec_lir::ir::LocalDecl {
+            name: "x".into(),
+            ty: Ty::Int(Int::U32),
+        }],
+        labels: 0,
+        body: warpspec_lir::ir::Block {
+            stmts: vec![
+                warpspec_lir::ir::Stmt::Let {
+                    local: warpspec_lir::ir::Local(0),
+                    init: warpspec_lir::ir::Expr {
+                        kind: warpspec_lir::ir::ExprKind::Int(0),
+                        ty: Ty::Int(Int::U32),
+                    },
+                },
+                warpspec_lir::ir::Stmt::Expr(warpspec_lir::ir::Expr {
+                    kind: warpspec_lir::ir::ExprKind::Call {
+                        func: "swap2".into(),
+                        args: vec![
+                            warpspec_lir::ir::Arg::Place(warpspec_lir::ir::Place::Local(
+                                warpspec_lir::ir::Local(0),
+                            )),
+                            warpspec_lir::ir::Arg::Place(warpspec_lir::ir::Place::Local(
+                                warpspec_lir::ir::Local(0),
+                            )),
+                        ],
+                        sink: false,
+                    },
+                    ty: Ty::Unit,
+                }),
+            ],
+        },
+    });
+    assert!(emit_rust(&raw_borrow_mod).is_err());
 
     let mut mb_tup_split = ModuleBuilder::new();
     mb_tup_split
@@ -1225,21 +1267,22 @@ fn main() {{
             fb.body().ret(dst.get() + snap.get())
         })
         .unwrap();
-    mb_mut_then_snap
-        .func("bad_mut_then_snap", Ty::Int(Int::U32), false, |fb| {
-            let mut b = fb.body();
-            let x = b.let_typed::<u32>("x", TypedVal::lit(5u32))?;
-            let r = b.call(
-                "mut_then_ref",
-                vec![
-                    StagedArg::place(x.place().into_staged()),
-                    StagedArg::value(x.get()),
-                ],
-            )?;
-            b.ret(r)
-        })
-        .unwrap();
-    assert!(emit_rust(&mb_mut_then_snap.finish().unwrap()).is_err());
+    assert!(
+        mb_mut_then_snap
+            .func("bad_mut_then_snap", Ty::Int(Int::U32), false, |fb| {
+                let mut b = fb.body();
+                let x = b.let_typed::<u32>("x", TypedVal::lit(5u32))?;
+                let r = b.call(
+                    "mut_then_ref",
+                    vec![
+                        StagedArg::place(x.place().into_staged()),
+                        StagedArg::value(x.get()),
+                    ],
+                )?;
+                b.ret(r)
+            })
+            .is_err()
+    );
 
     // Shared borrow first, then mutable borrow inside a later place argument's index expression
     // (`f(&x, &mut a[bump(&mut x)])`) causes E0502 in rustc and must be rejected cleanly.
@@ -1261,23 +1304,24 @@ fn main() {{
             b.ret(x.get())
         })
         .unwrap();
-    mb_idx_mut
-        .func("bad_idx_mut", Ty::Int(Int::U64), false, |fb| {
-            let mut b = fb.body();
-            let x = b.let_typed::<u64>("x", TypedVal::lit(0u64))?;
-            let arr = b.let_val("arr", StagedVal::fill(StagedVal::u64(0), 2))?;
-            let idx = b.call("bump_idx", vec![StagedArg::place(x.place().into_staged())])?;
-            let r = b.call(
-                "take_ref_and_mut",
-                vec![
-                    StagedArg::place(x.place().into_staged()),
-                    StagedArg::place(arr.place().index(idx)?),
-                ],
-            )?;
-            b.ret(r)
-        })
-        .unwrap();
-    assert!(emit_rust(&mb_idx_mut.finish().unwrap()).is_err());
+    assert!(
+        mb_idx_mut
+            .func("bad_idx_mut", Ty::Int(Int::U64), false, |fb| {
+                let mut b = fb.body();
+                let x = b.let_typed::<u64>("x", TypedVal::lit(0u64))?;
+                let arr = b.let_val("arr", StagedVal::fill(StagedVal::u64(0), 2))?;
+                let idx = b.call("bump_idx", vec![StagedArg::place(x.place().into_staged())])?;
+                let r = b.call(
+                    "take_ref_and_mut",
+                    vec![
+                        StagedArg::place(x.place().into_staged()),
+                        StagedArg::place(arr.place().index(idx)?),
+                    ],
+                )?;
+                b.ret(r)
+            })
+            .is_err()
+    );
 
     // Alias-aware borrow check: `let r = &mut x; take(&x, &mut a[bump(&mut *r)])` must also be rejected.
     let mut mb_alias_mut = ModuleBuilder::new();
@@ -1298,24 +1342,25 @@ fn main() {{
             b.ret(x.get())
         })
         .unwrap();
-    mb_alias_mut
-        .func("bad_alias_idx_mut", Ty::Int(Int::U64), false, |fb| {
-            let mut b = fb.body();
-            let x = b.let_typed::<u64>("x", TypedVal::lit(0u64))?;
-            let r = b.let_ref("r", x.place().into_staged(), true)?;
-            let arr = b.let_val("arr", StagedVal::fill(StagedVal::u64(0), 2))?;
-            let idx = b.call("bump_idx", vec![StagedArg::place(r.place())])?;
-            let out = b.call(
-                "take_ref_and_mut",
-                vec![
-                    StagedArg::place(x.place().into_staged()),
-                    StagedArg::place(arr.place().index(idx)?),
-                ],
-            )?;
-            b.ret(out)
-        })
-        .unwrap();
-    assert!(emit_rust(&mb_alias_mut.finish().unwrap()).is_err());
+    assert!(
+        mb_alias_mut
+            .func("bad_alias_idx_mut", Ty::Int(Int::U64), false, |fb| {
+                let mut b = fb.body();
+                let x = b.let_typed::<u64>("x", TypedVal::lit(0u64))?;
+                let r = b.let_ref("r", x.place().into_staged(), true)?;
+                let arr = b.let_val("arr", StagedVal::fill(StagedVal::u64(0), 2))?;
+                let idx = b.call("bump_idx", vec![StagedArg::place(r.place())])?;
+                let out = b.call(
+                    "take_ref_and_mut",
+                    vec![
+                        StagedArg::place(x.place().into_staged()),
+                        StagedArg::place(arr.place().index(idx)?),
+                    ],
+                )?;
+                b.ret(out)
+            })
+            .is_err()
+    );
 
     // Helper inside `mod live` reading `ON`, using `[u64; STATE_ATOMS]` in BOTH signature and body,
     // and using `(super::BIG_N as usize) >> 32` must resolve every const and type accurately,
@@ -1521,25 +1566,26 @@ pub mod live {
             body.ret_unit()
         })
         .unwrap();
-    mb_parent_alias
-        .func("bad_parent_alias", Ty::Unit, false, |fb| {
-            let mut b = fb.body();
-            let x = b.let_val(
-                "x",
-                StagedVal::tuple(vec![StagedVal::u32(1), StagedVal::u32(2)]),
-            )?;
-            let r = b.let_ref("r", x.place(), true)?;
-            b.call_stmt(
-                "swap2",
-                vec![
-                    StagedArg::place(x.place().field(0)?),
-                    StagedArg::place(r.place().field(1)?),
-                ],
-            )?;
-            b.ret_unit()
-        })
-        .unwrap();
-    assert!(emit_rust(&mb_parent_alias.finish().unwrap()).is_err());
+    assert!(
+        mb_parent_alias
+            .func("bad_parent_alias", Ty::Unit, false, |fb| {
+                let mut b = fb.body();
+                let x = b.let_val(
+                    "x",
+                    StagedVal::tuple(vec![StagedVal::u32(1), StagedVal::u32(2)]),
+                )?;
+                let r = b.let_ref("r", x.place(), true)?;
+                b.call_stmt(
+                    "swap2",
+                    vec![
+                        StagedArg::place(x.place().field(0)?),
+                        StagedArg::place(r.place().field(1)?),
+                    ],
+                )?;
+                b.ret_unit()
+            })
+            .is_err()
+    );
 
     // Nested disjoint reborrow: `let r = &mut x; let a = &mut r.0; swap2(&mut *a, &mut r.1)`
     // IS valid Rust and must be accepted and compile cleanly.
@@ -2613,6 +2659,14 @@ pub fn fingerprint(s: &State) -> u64 { s[0] }
         lower(&cont_match_src).is_err(),
         "continue across a statement match into an enclosing loop must be rejected"
     );
+    let lbl_break_match_src = break_match_src.replace(
+        "let mut n = 0u32;\n    while n < 2 {\n        n = n.wrapping_add(1);\n        match 0u32 {\n            0 => break,\n            _ => {}\n        }\n    }\n    n",
+        "'done: { match _s[0] { 0 => break 'done, _ => {} } }\n    9u32",
+    );
+    assert!(
+        lower(&lbl_break_match_src).is_err(),
+        "labeled break across a statement match into an enclosing block must be rejected"
+    );
 
     // 2) `sink_pruned(1u32 / divisor)` evaluates the division unconditionally before `if S::PRUNED`
     //    so `PRUNED = false` still faults on `divisor == 0` just like `Interp`.
@@ -2736,6 +2790,12 @@ fn main() {{
             fb.body().ret(w)
         })
         .unwrap();
+    mb_nested_sink
+        .func("unit_ret_switch", Ty::Unit, false, |fb| {
+            fb.body()
+                .switch(StagedVal::u32(0), |sw| sw.default(|arm| arm.ret_unit()))
+        })
+        .unwrap();
     let ns_mod = mb_nested_sink.finish().unwrap();
     let ns_cuda = warpspec_lir::emit(&ns_mod, warpspec_lir::Dialect::Cuda)
         .expect("emit CUDA without explicit CHECK_DEADLOCK const");
@@ -2748,7 +2808,9 @@ fn main() {{
     let ns_rlib = dir.join("libnested_sink.rlib");
     std::fs::write(&ns_rs, &ns_emitted.code).unwrap();
     compile_lib(&ns_rs, &ns_rlib, &["-C", "overflow-checks=on"])
-        .expect("nested sink_emit(make_state()) compiles cleanly without E0499");
+        .expect("nested sink_emit(make_state()) and unit ret switch compile cleanly");
+    let ns_rt = lower(&ns_emitted.code).expect("unit returning switch round-trips through lower");
+    assert!(ns_rt.func("unit_ret_switch").is_some());
 
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.
     let mut mb_live_only_inv = ModuleBuilder::new();

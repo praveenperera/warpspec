@@ -77,6 +77,7 @@ pub enum BuildError {
     InvalidSwitch(String),
     InvalidLabel(Label),
     ForeignLocal(String),
+    ForeignConst(String),
     OutOfScopeLocal(String),
     ControlFlowCrossing(&'static str),
     MissingReturn {
@@ -139,6 +140,9 @@ impl fmt::Display for BuildError {
             Self::InvalidLabel(l) => write!(f, "invalid label {}", l.0),
             Self::ForeignLocal(name) => {
                 write!(f, "local handle `{name}` belongs to a different function")
+            }
+            Self::ForeignConst(name) => {
+                write!(f, "constant handle `{name}` belongs to a different module")
             }
             Self::OutOfScopeLocal(name) => {
                 write!(f, "local handle `{name}` is out of lexical scope")
@@ -543,28 +547,66 @@ impl SignedInt for i32 {}
 impl SignedInt for i64 {}
 impl SignedInt for i128 {}
 
-/// Tracks which [`FnBuilder`] owns any local references embedded in an expression.
+/// Ownership tag for a single ID domain (function-local or module-constant).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ValOwner {
-    /// Expression references no locals (literals, module constants, etc.).
+enum IdOwner {
     None,
-    /// Every local referenced in this expression belongs to this function ID.
-    Fn(u64),
-    /// Expression combined locals from two different functions.
+    Id(u64),
     Conflict,
 }
 
-impl ValOwner {
+impl IdOwner {
     fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::None, x) | (x, Self::None) => x,
-            (Self::Fn(a), Self::Fn(b)) if a == b => Self::Fn(a),
+            (Self::Id(a), Self::Id(b)) if a == b => Self::Id(a),
             _ => Self::Conflict,
         }
     }
 }
 
+/// Tracks which [`FnBuilder`] owns embedded locals and which [`ModuleBuilder`] owns embedded
+/// `ConstRef` handles in an expression.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValOwner {
+    fn_id: IdOwner,
+    mod_id: IdOwner,
+}
+
+impl ValOwner {
+    const NONE: Self = Self {
+        fn_id: IdOwner::None,
+        mod_id: IdOwner::None,
+    };
+    const CONFLICT: Self = Self {
+        fn_id: IdOwner::Conflict,
+        mod_id: IdOwner::None,
+    };
+
+    const fn for_fn(id: u64) -> Self {
+        Self {
+            fn_id: IdOwner::Id(id),
+            mod_id: IdOwner::None,
+        }
+    }
+
+    const fn for_mod(id: u64) -> Self {
+        Self {
+            fn_id: IdOwner::None,
+            mod_id: IdOwner::Id(id),
+        }
+    }
+
+    fn merge(self, other: Self) -> Self {
+        Self {
+            fn_id: self.fn_id.merge(other.fn_id),
+            mod_id: self.mod_id.merge(other.mod_id),
+        }
+    }
+}
+
 static NEXT_FN_ID: AtomicU64 = AtomicU64::new(1);
+static NEXT_MOD_ID: AtomicU64 = AtomicU64::new(1);
 
 fn alloc_fn_id() -> BuildResult<u64> {
     let id = NEXT_FN_ID.fetch_add(1, Ordering::Relaxed);
@@ -574,6 +616,10 @@ fn alloc_fn_id() -> BuildResult<u64> {
         ));
     }
     Ok(id)
+}
+
+fn alloc_mod_id() -> u64 {
+    NEXT_MOD_ID.fetch_add(1, Ordering::Relaxed)
 }
 
 /// A compile-time typed expression handle wrapping an [`Expr`] guaranteed to have type `T`.
@@ -587,7 +633,7 @@ pub struct TypedVal<T: IrType> {
 impl<T: IrType> TypedVal<T> {
     /// Constructs a compile-time typed literal (`bool`, integer, or `()`).
     pub fn lit(v: T) -> Self {
-        Self::new_unchecked(v.into_lit_kind(), ValOwner::None)
+        Self::new_unchecked(v.into_lit_kind(), ValOwner::NONE)
     }
 
     fn new_unchecked(kind: ExprKind, owner: ValOwner) -> Self {
@@ -681,7 +727,7 @@ impl<T: IrType> TypedVal<T> {
 
 impl TypedVal<()> {
     pub fn unit() -> Self {
-        Self::new_unchecked(ExprKind::Tuple(Vec::new()), ValOwner::None)
+        Self::new_unchecked(ExprKind::Tuple(Vec::new()), ValOwner::NONE)
     }
 }
 
@@ -1064,7 +1110,7 @@ impl<T: IrType> TypedLocal<T> {
     }
 
     pub fn get(&self) -> TypedVal<T> {
-        TypedVal::new_unchecked(ExprKind::Local(self.local), ValOwner::Fn(self.fn_id))
+        TypedVal::new_unchecked(ExprKind::Local(self.local), ValOwner::for_fn(self.fn_id))
     }
 
     pub fn place(&self) -> TypedPlace<T> {
@@ -1106,7 +1152,7 @@ impl<T: IrType> TypedPlace<T> {
             ty: T::ir_ty(),
             root_name: self.root_name,
             shared: self.shared,
-            index_owner: ValOwner::None,
+            index_owner: ValOwner::NONE,
         }
     }
 }
@@ -1126,9 +1172,9 @@ impl StagedVal {
     /// Wraps a standalone [`Expr`] that references no function-local slots.
     pub fn from_expr(expr: Expr) -> Self {
         let owner = if expr_has_local(&expr) {
-            ValOwner::Conflict
+            ValOwner::CONFLICT
         } else {
-            ValOwner::None
+            ValOwner::NONE
         };
         Self { expr, owner }
     }
@@ -1151,7 +1197,7 @@ impl StagedVal {
                 kind: ExprKind::Bool(v),
                 ty: Ty::Bool,
             },
-            owner: ValOwner::None,
+            owner: ValOwner::NONE,
         }
     }
 
@@ -1161,7 +1207,7 @@ impl StagedVal {
                 kind: ExprKind::Tuple(Vec::new()),
                 ty: Ty::Unit,
             },
-            owner: ValOwner::None,
+            owner: ValOwner::NONE,
         }
     }
 
@@ -1172,7 +1218,7 @@ impl StagedVal {
                 kind: ExprKind::Int(ty.wrap(value)),
                 ty: Ty::Int(ty),
             },
-            owner: ValOwner::None,
+            owner: ValOwner::NONE,
         }
     }
 
@@ -1187,7 +1233,7 @@ impl StagedVal {
                 kind: ExprKind::Int(value),
                 ty: Ty::Int(ty),
             },
-            owner: ValOwner::None,
+            owner: ValOwner::NONE,
         })
     }
 
@@ -1226,7 +1272,7 @@ impl StagedVal {
     pub fn array(elem_ty: Ty, elems: Vec<StagedVal>) -> BuildResult<Self> {
         let len = elems.len() as u64;
         let mut exprs = Vec::with_capacity(elems.len());
-        let mut owner = ValOwner::None;
+        let mut owner = ValOwner::NONE;
         for e in elems {
             if e.expr.ty != elem_ty {
                 return Err(BuildError::TypeMismatch {
@@ -1267,7 +1313,7 @@ impl StagedVal {
         let tys = elems.iter().map(|e| e.expr.ty.clone()).collect();
         let owner = elems
             .iter()
-            .fold(ValOwner::None, |acc, e| acc.merge(e.owner));
+            .fold(ValOwner::NONE, |acc, e| acc.merge(e.owner));
         let exprs = elems.into_iter().map(|e| e.expr).collect();
         Self {
             expr: Expr {
@@ -1572,7 +1618,7 @@ impl StagedVal {
         };
         let owner = args
             .iter()
-            .fold(ValOwner::None, |acc, a| acc.merge(a.owner));
+            .fold(ValOwner::NONE, |acc, a| acc.merge(a.owner));
         Ok(Self {
             expr: Expr {
                 kind: ExprKind::Intrinsic(k, args.into_iter().map(|a| a.expr).collect()),
@@ -1664,7 +1710,7 @@ impl StagedVal {
                 found: args.len(),
             });
         }
-        let mut owner = ValOwner::None;
+        let mut owner = ValOwner::NONE;
         for (a, expected) in args.iter().zip(&param_tys) {
             if &a.expr.ty != expected {
                 return Err(BuildError::TypeMismatch {
@@ -1694,7 +1740,7 @@ impl StagedVal {
                 found: args.len(),
             });
         }
-        let mut owner = ValOwner::None;
+        let mut owner = ValOwner::NONE;
         for (a, expected) in args.iter().zip(&param_tys) {
             if &a.expr.ty != expected {
                 return Err(BuildError::TypeMismatch {
@@ -1748,7 +1794,7 @@ impl StagedLocal {
                 kind: ExprKind::Local(self.local),
                 ty: self.ty.clone(),
             },
-            owner: ValOwner::Fn(self.fn_id),
+            owner: ValOwner::for_fn(self.fn_id),
         }
     }
 
@@ -1759,7 +1805,7 @@ impl StagedLocal {
             ty: self.ty.clone(),
             root_name: self.name.clone(),
             shared: self.shared,
-            index_owner: ValOwner::None,
+            index_owner: ValOwner::NONE,
         }
     }
 }
@@ -1873,6 +1919,7 @@ impl StagedArg {
 /// Handle to a declared module constant.
 #[derive(Clone, Debug, PartialEq)]
 pub struct ConstRef {
+    mod_id: u64,
     name: String,
     ty: Ty,
 }
@@ -1892,7 +1939,7 @@ impl ConstRef {
                 kind: ExprKind::Const(self.name.clone()),
                 ty: self.ty.clone(),
             },
-            owner: ValOwner::None,
+            owner: ValOwner::for_mod(self.mod_id),
         }
     }
 }
@@ -1990,6 +2037,7 @@ struct FuncSig {
 /// Typed builder for constructing a complete [`Module`] and its [`ModelMeta`].
 #[derive(Clone, Debug)]
 pub struct ModuleBuilder {
+    mod_id: u64,
     consts: Vec<Const>,
     const_tys: HashMap<String, Ty>,
     funcs: Vec<Func>,
@@ -2018,6 +2066,7 @@ impl ModuleBuilder {
             ..Meta::default()
         };
         Self {
+            mod_id: alloc_mod_id(),
             consts: Vec::new(),
             const_tys: HashMap::new(),
             funcs: Vec::new(),
@@ -2109,7 +2158,11 @@ impl ModuleBuilder {
             ty: ty.clone(),
             value,
         });
-        Ok(ConstRef { name, ty })
+        Ok(ConstRef {
+            mod_id: self.mod_id,
+            name,
+            ty,
+        })
     }
 
     pub fn add_bool_const(&mut self, name: impl Into<String>, v: bool) -> BuildResult<ConstRef> {
@@ -2232,6 +2285,7 @@ impl ModuleBuilder {
             return Err(BuildError::UnknownConst(name.into()));
         };
         Ok(ConstRef {
+            mod_id: self.mod_id,
             name: name.into(),
             ty: ty.clone(),
         })
@@ -2288,7 +2342,14 @@ impl ModuleBuilder {
         {
             return Err(BuildError::DuplicateFunc(name));
         }
-        let mut fb = FnBuilder::new(name.clone(), ret, sink, &self.const_tys, &self.func_sigs)?;
+        let mut fb = FnBuilder::new(
+            self.mod_id,
+            name.clone(),
+            ret,
+            sink,
+            &self.const_tys,
+            &self.func_sigs,
+        )?;
         build(&mut fb)?;
         let func = fb.finish()?;
         let sig = FuncSig {
@@ -2327,6 +2388,7 @@ impl ModuleBuilder {
         F: FnOnce(&mut LiveBuilder<'_>) -> BuildResult<()>,
     {
         let mut lb = LiveBuilder {
+            mod_id: self.mod_id,
             const_tys: &self.const_tys,
             func_sigs: self.func_sigs.clone(),
             defined_live: HashSet::new(),
@@ -2414,6 +2476,7 @@ impl ModuleBuilder {
 
 /// Builder for a module's liveness atom functions (`live_state`, `live_step`, etc.).
 pub struct LiveBuilder<'m> {
+    mod_id: u64,
     const_tys: &'m HashMap<String, Ty>,
     func_sigs: HashMap<String, FuncSig>,
     defined_live: HashSet<String>,
@@ -2465,7 +2528,14 @@ impl LiveBuilder<'_> {
         {
             return Err(BuildError::DuplicateFunc(name));
         }
-        let mut fb = FnBuilder::new(name.clone(), ret, false, self.const_tys, &self.func_sigs)?;
+        let mut fb = FnBuilder::new(
+            self.mod_id,
+            name.clone(),
+            ret,
+            false,
+            self.const_tys,
+            &self.func_sigs,
+        )?;
         build(&mut fb)?;
         let func = fb.finish()?;
         let sig = FuncSig {
@@ -2488,6 +2558,7 @@ impl LiveBuilder<'_> {
 /// Shared function state (locals, labels, lexical scopes, signatures) borrowed by nested
 /// [`BlockBuilder`]s.
 struct FnState<'m> {
+    mod_id: u64,
     fn_id: u64,
     name: String,
     params: Vec<Param>,
@@ -2511,6 +2582,8 @@ struct FnState<'m> {
     switch_loop_depths: Vec<u32>,
     /// Nesting depth of enclosing loops (`while` / `loop`).
     loop_depth: u32,
+    /// Targets of `Stmt::LetRef` locals (`local.0 -> place`), used for call-argument borrow checks.
+    ref_aliases: HashMap<u32, Place>,
     const_tys: &'m HashMap<String, Ty>,
     func_sigs: &'m HashMap<String, FuncSig>,
 }
@@ -2545,14 +2618,26 @@ impl<'m> FnState<'m> {
         Ok(())
     }
 
-    fn check_expr(&self, expr: &Expr, owner: ValOwner) -> BuildResult<()> {
-        match owner {
-            ValOwner::None => {}
-            ValOwner::Fn(id) if id == self.fn_id => {}
-            ValOwner::Fn(_) | ValOwner::Conflict => {
-                return Err(BuildError::ForeignLocal("<expr>".into()));
+    fn check_owner(&self, owner: ValOwner, local_ctx: &str) -> BuildResult<()> {
+        match owner.fn_id {
+            IdOwner::None => {}
+            IdOwner::Id(id) if id == self.fn_id => {}
+            IdOwner::Id(_) | IdOwner::Conflict => {
+                return Err(BuildError::ForeignLocal(local_ctx.into()));
             }
         }
+        match owner.mod_id {
+            IdOwner::None => {}
+            IdOwner::Id(id) if id == self.mod_id => {}
+            IdOwner::Id(_) | IdOwner::Conflict => {
+                return Err(BuildError::ForeignConst(local_ctx.into()));
+            }
+        }
+        Ok(())
+    }
+
+    fn check_expr(&self, expr: &Expr, owner: ValOwner) -> BuildResult<()> {
+        self.check_owner(owner, "<expr>")?;
         let mut bound = HashSet::new();
         self.check_expr_scopes(expr, &mut bound)
     }
@@ -2687,13 +2772,7 @@ impl<'m> FnState<'m> {
         if place.fn_id != self.fn_id {
             return Err(BuildError::ForeignLocal(place.root_name.clone()));
         }
-        match place.index_owner {
-            ValOwner::None => {}
-            ValOwner::Fn(id) if id == self.fn_id => {}
-            ValOwner::Fn(_) | ValOwner::Conflict => {
-                return Err(BuildError::ForeignLocal("<index>".into()));
-            }
-        }
+        self.check_owner(place.index_owner, "<index>")?;
         let mut bound = HashSet::new();
         self.check_place_scopes(&place.place, &mut bound)
     }
@@ -2745,7 +2824,7 @@ impl<'m> FnState<'m> {
                 kind: ExprKind::Const(name.into()),
                 ty: ty.clone(),
             },
-            owner: ValOwner::None,
+            owner: ValOwner::NONE,
         })
     }
 
@@ -2812,6 +2891,28 @@ impl<'m> FnState<'m> {
                 }
             }
         }
+        let passes: Vec<Pass> = sig.params.iter().map(|(p, _)| *p).collect();
+        let mut fn_passes: HashMap<&str, Vec<Pass>> = self
+            .func_sigs
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.params.iter().map(|(p, _)| *p).collect()))
+            .collect();
+        fn_passes.insert(
+            self.name.as_str(),
+            self.params.iter().map(|p| p.pass).collect(),
+        );
+        if let Err((param, detail)) = crate::rust_emit::check_call_arg_borrows(
+            &ir_args,
+            &passes,
+            &fn_passes,
+            &self.ref_aliases,
+        ) {
+            return Err(BuildError::InvalidPass {
+                func: func.into(),
+                param,
+                detail,
+            });
+        }
         Ok(StagedVal {
             expr: Expr {
                 kind: ExprKind::Call {
@@ -2821,7 +2922,7 @@ impl<'m> FnState<'m> {
                 },
                 ty: sig.ret,
             },
-            owner: ValOwner::Fn(self.fn_id),
+            owner: ValOwner::for_fn(self.fn_id),
         })
     }
 }
@@ -2859,6 +2960,7 @@ pub struct FnBuilder<'m> {
 
 impl<'m> FnBuilder<'m> {
     fn new(
+        mod_id: u64,
         name: String,
         ret: Ty,
         sink: bool,
@@ -2868,6 +2970,7 @@ impl<'m> FnBuilder<'m> {
         let fn_id = alloc_fn_id()?;
         Ok(Self {
             state: FnState {
+                mod_id,
                 fn_id,
                 name,
                 params: Vec::new(),
@@ -2883,6 +2986,7 @@ impl<'m> FnBuilder<'m> {
                 active_labels: Vec::new(),
                 switch_loop_depths: Vec::new(),
                 loop_depth: 0,
+                ref_aliases: HashMap::new(),
                 const_tys,
                 func_sigs,
             },
@@ -3028,6 +3132,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         }
         let ty = place.ty.clone();
         let (local, actual_name) = self.state.alloc_local(name, ty.clone())?;
+        self.state.ref_aliases.insert(local.0, place.place.clone());
         self.stmts.push(Stmt::LetRef {
             local,
             place: place.place,
@@ -3357,7 +3462,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
         let cond = cursor.get().lt(end_local.get());
         self.while_loop(cond, |b| {
             let item = b.let_typed(var_name, cursor.get())?;
-            let one = TypedVal::<T>::new_unchecked(ExprKind::Int(1), ValOwner::None);
+            let one = TypedVal::<T>::new_unchecked(ExprKind::Int(1), ValOwner::NONE);
             b.assign_typed(&cursor, cursor.get().wrapping_add(one))?;
             body_fn(b, item.get())
         })
@@ -3556,7 +3661,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 kind: ExprKind::Block { label, body },
                 ty,
             },
-            owner: ValOwner::Fn(self.state.fn_id),
+            owner: ValOwner::for_fn(self.state.fn_id),
         })
     }
 

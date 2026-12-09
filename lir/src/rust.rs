@@ -2316,7 +2316,11 @@ impl<'m> FnCx<'m> {
                 Ok(())
             }
             SynExpr::Match(mt) if *ret == T::Unit => {
-                let s = self.unit_switch(mt, ret)?;
+                let s = if match_arms_all_return(mt) {
+                    self.switch(mt, ret)?
+                } else {
+                    self.unit_switch(mt, ret)?
+                };
                 out.stmts.push(s);
                 Ok(())
             }
@@ -2325,6 +2329,7 @@ impl<'m> FnCx<'m> {
                 out.stmts.push(s);
                 Ok(())
             }
+            SynExpr::Return(_) => self.stmt_expr(e, ret, out),
             // a trace decoder's arm, which yields nothing: its call is a statement
             e if self.m.in_trace && *ret == T::Unit => self.stmt_expr(e, ret, out),
             e => {
@@ -2611,9 +2616,15 @@ impl<'m> FnCx<'m> {
 
     fn stmt_expr(&mut self, e: &SynExpr, fn_ret: &T, out: &mut Block) -> R<()> {
         match e {
-            // a statement-position `match` yields nothing and exits its enclosing switch block
+            // a statement-position `match`: if every arm returns, lower directly as a diverging
+            // `Stmt::Switch` (no synthetic `Stmt::Labeled` wrapper); otherwise lower via
+            // `unit_switch`, which wraps in `Stmt::Labeled` and forbids control flow crossing it.
             SynExpr::Match(mt) => {
-                let s = self.unit_switch(mt, fn_ret)?;
+                let s = if match_arms_all_return(mt) {
+                    self.switch(mt, fn_ret)?
+                } else {
+                    self.unit_switch(mt, fn_ret)?
+                };
                 out.stmts.push(s);
                 Ok(())
             }
@@ -3993,6 +4004,33 @@ fn pat_tests(p: &Pat, it: Int, x: &Expr, out: &mut Vec<Expr>) -> R<()> {
         _ => return Err("unsupported matches! pattern".into()),
     }
     Ok(())
+}
+
+/// Whether every arm of `mt` unconditionally diverges via `return` (so the `match` can lower
+/// directly as a diverging `Stmt::Switch` with no synthetic `Stmt::Labeled` wrapper).
+fn match_arms_all_return(mt: &ExprMatch) -> bool {
+    !mt.arms.is_empty() && mt.arms.iter().all(|a| expr_always_returns(&a.body))
+}
+
+fn expr_always_returns(e: &SynExpr) -> bool {
+    match strip_parens(e) {
+        SynExpr::Return(_) => true,
+        SynExpr::Block(b) if b.label.is_none() => b.block.stmts.iter().any(|s| match s {
+            SynStmt::Expr(inner, _) => expr_always_returns(inner),
+            _ => false,
+        }),
+        SynExpr::If(i) => {
+            i.else_branch
+                .as_ref()
+                .is_some_and(|(_, els)| expr_always_returns(els))
+                && i.then_branch.stmts.iter().any(|s| match s {
+                    SynStmt::Expr(inner, _) => expr_always_returns(inner),
+                    _ => false,
+                })
+        }
+        SynExpr::Match(m) => match_arms_all_return(m),
+        _ => false,
+    }
 }
 
 fn arm_cases(p: &Pat, it: Int, out: &mut Vec<i128>, default: &mut bool) -> R<()> {
