@@ -184,28 +184,34 @@ impl<'a> Scopes<'a> {
     }
 
     /// Returns every candidate target module for a named `INSTANCE` `instance_name` visible in
-    /// module `module`, in SANY's declaration order (own declarations first, then `EXTENDS` and
-    /// bare `INSTANCE` imports in declared order). When `include_local` is `true`, `module`'s
-    /// own `LOCAL` named instances are included; inherited `LOCAL` instances are always skipped,
-    /// and when `include_local` is `false` (nested lookup inside an instantiated module), even
-    /// `module`'s own `LOCAL` named instances are skipped.
+    /// module `module`, in SANY's declaration order (own declarations first, then depth-first
+    /// through `EXTENDS` and bare `INSTANCE` imports in declared order so an earlier import's
+    /// full transitive context precedes a later import). When `include_local` is `true`,
+    /// `module`'s own `LOCAL` named instances are included; inherited `LOCAL` instances are
+    /// always skipped, and when `include_local` is `false` (nested lookup inside an
+    /// instantiated module), even `module`'s own `LOCAL` named instances are skipped.
     pub fn named_instance_modules(
         &self,
         module: &str,
         instance_name: &str,
         include_local: bool,
     ) -> Vec<&str> {
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        let mut queue = std::collections::VecDeque::from([module]);
-        while let Some(m) = queue.pop_front() {
+        fn visit<'a>(
+            scopes: &'a Scopes<'a>,
+            root: &str,
+            m: &'a str,
+            instance_name: &str,
+            include_local: bool,
+            seen: &mut HashSet<&'a str>,
+            out: &mut Vec<&'a str>,
+        ) {
             if !seen.insert(m) {
-                continue;
+                return;
             }
-            let Some((md, _)) = self.module(m) else {
-                continue;
+            let Some((md, _)) = scopes.module(m) else {
+                return;
             };
-            let allow_local = include_local && m == module;
+            let allow_local = include_local && m == root;
             for inst in &md.instances {
                 if !inst.name.is_empty()
                     && inst.name == instance_name
@@ -216,13 +222,42 @@ impl<'a> Scopes<'a> {
                 }
             }
             for e in &md.extends {
-                queue.push_back(e.as_str());
+                visit(
+                    scopes,
+                    root,
+                    e.as_str(),
+                    instance_name,
+                    include_local,
+                    seen,
+                    out,
+                );
             }
             for inst in &md.instances {
                 if inst.name.is_empty() && (!inst.local || allow_local) {
-                    queue.push_back(inst.module.as_str());
+                    visit(
+                        scopes,
+                        root,
+                        inst.module.as_str(),
+                        instance_name,
+                        include_local,
+                        seen,
+                        out,
+                    );
                 }
             }
+        }
+        let mut out = Vec::new();
+        let mut seen = HashSet::new();
+        if let Some((root_md, _)) = self.module(module) {
+            visit(
+                self,
+                module,
+                root_md.name.as_str(),
+                instance_name,
+                include_local,
+                &mut seen,
+                &mut out,
+            );
         }
         out
     }

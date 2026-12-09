@@ -992,11 +992,13 @@ pub(super) fn check(
 
     // the component's nodes in order, each with its place among them in `rindex`
     let cl = label[start as usize];
-    let mut comp = Vec::new();
+    let mut comp: BudgetedVec<u32> = BudgetedVec::new();
     for v in 0..n {
         if label[v] == cl {
             rindex[v] = comp.len() as u32;
-            comp.push(v as u32);
+            comp.push(v as u32, Some(&clock.m.memory), || {
+                format!("the liveness accepting component of {n} product nodes")
+            })?;
         }
     }
     let k = Comp {
@@ -1016,9 +1018,20 @@ pub(super) fn check(
     };
     if g.view {
         out.stems = stems_into(&p, &inits, &found, &mut clock)?;
-        out.comp_states = comp.iter().map(|&v| p.st[v as usize]).collect();
-        out.comp_states.sort_unstable();
-        out.comp_states.dedup();
+        let mut comp_states: BudgetedVec<u32> =
+            BudgetedVec::with_capacity(comp.len(), Some(&clock.m.memory), || {
+                format!("the liveness component states of {} nodes", comp.len())
+            })?;
+        for &v in &comp {
+            comp_states.push_within_capacity(p.st[v as usize]);
+        }
+        comp_states.sort_by_key_budgeted(
+            Some(&clock.m.memory),
+            || format!("the liveness component states of {} nodes", comp.len()),
+            |&s| s,
+        )?;
+        comp_states.dedup_by_key(|s| *s);
+        out.comp_states = comp_states.into_inner();
         // the search stopped at the first component; another finds them all, recording
         // which nodes reach the selected one
         let all = search(&p, &rules, &inits, false, true, Some(&found), &mut clock)?;
@@ -1287,6 +1300,7 @@ fn path_back_with(
     parent: &[u32],
     mut v: u32,
     at: impl Fn(u32) -> usize,
+    drop_first: bool,
     gate: &Gate,
 ) -> R<BudgetedVec<u32>> {
     let why = || "a liveness counterexample path".to_string();
@@ -1296,12 +1310,17 @@ fn path_back_with(
         v = parent[at(v)] - 1;
         path.push(v, Some(gate), why)?;
     }
+    if drop_first {
+        // Before reversing, the start node sits at the back, so popping drops it in O(1)
+        // with no second allocation.
+        path.pop();
+    }
     path.reverse();
     Ok(path)
 }
 
 fn path_back(parent: &[u32], v: u32, gate: &Gate) -> R<BudgetedVec<u32>> {
-    path_back_with(parent, v, |v| v as usize, gate)
+    path_back_with(parent, v, |v| v as usize, false, gate)
 }
 
 /// What a cycle through a component must pass: a node, an edge, or either
@@ -1532,19 +1551,9 @@ fn seek(
     }
     let (_, v, past) =
         best.expect("a strongly connected component reaches every need it was found to meet");
-    let path = path_back_with(&parent, v, |v| k.at(v), gate)?;
-    // the path starts at `from`, where the walk already is
-    let mut out = BudgetedVec::with_capacity(
-        path.len().saturating_sub(1) + usize::from(past.is_some()),
-        Some(gate),
-        why,
-    )?;
-    for &node in path.iter().skip(1) {
-        out.push_within_capacity(node);
-    }
+    let mut path = path_back_with(&parent, v, |v| k.at(v), true, gate)?;
     if let Some(w) = past {
-        out.push_within_capacity(w);
+        path.push(w, Some(gate), why)?;
     }
-    drop(path);
-    Ok(out.into_inner())
+    Ok(path.into_inner())
 }
