@@ -180,6 +180,32 @@ impl<'a> Scopes<'a> {
         }
     }
 
+    /// Returns the target module name of a named `INSTANCE` `instance_name` visible in module
+    /// `module` (declared directly in `module` or inherited via `EXTENDS`).
+    pub fn named_instance_module(&self, module: &str, instance_name: &str) -> Option<&str> {
+        let mut seen = HashSet::new();
+        let mut stack = vec![module];
+        while let Some(m) = stack.pop() {
+            if !seen.insert(m) {
+                continue;
+            }
+            let Some((md, _)) = self.module(m) else {
+                continue;
+            };
+            if let Some(inst) = md
+                .instances
+                .iter()
+                .find(|i| !i.name.is_empty() && i.name == instance_name)
+            {
+                return Some(inst.module.as_str());
+            }
+            for e in &md.extends {
+                stack.push(e.as_str());
+            }
+        }
+        None
+    }
+
     /// The names module `m` sees: its own, then those its EXTENDS and bare INSTANCEs bring in,
     /// less what those modules make LOCAL.
     pub fn scope(&self, m: &str) -> Option<Scope> {

@@ -183,10 +183,13 @@ impl<'p> Recorder<'p> {
         if self.view {
             return self.expanded_views(m, from);
         }
-        let mut out = std::mem::take(&mut self.pending).into_inner();
+        let mut out = std::mem::take(&mut self.pending);
+        let kept_states = self.states.len();
         // a step reached through several actions is one edge, named by the first; the
         // stuttering step is named by none, unless an action leaves the state as it was
-        out.push((from, None, None));
+        out.push((from, None, None), Some(&m.memory), || {
+            format!("the liveness graph of {kept_states} states")
+        })?;
         out.sort_by_key(|&(t, ..)| t);
         out.dedup_by_key(|&mut (t, ..)| t);
         self.room(m, 1, out.len())?;
@@ -214,13 +217,22 @@ impl<'p> Recorder<'p> {
     /// reached, as is each tableau atom. Edges to one node keep that order, and one with an
     /// earlier one's atoms, and successor where a tableau reads it, adds nothing
     fn expanded_views(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
-        let mut out = std::mem::take(&mut self.pending).into_inner();
+        let mut out = std::mem::take(&mut self.pending);
+        let kept_states = self.states.len();
         let s = self.states[from as usize].clone();
-        out.push((from, None, Some(s.clone())));
+        out.push((from, None, Some(s.clone())), Some(&m.memory), || {
+            format!("the liveness graph of {kept_states} states")
+        })?;
         out.sort_by_key(|&(t, ..)| t);
         let (ew, dw) = (self.ew, self.dw);
         // each successor's step and tableau atoms, every one evaluated as TLC evaluates them
-        let mut bits = vec![0u64; out.len() * (ew + dw)];
+        let mut bits = BudgetedVec::new();
+        bits.resize(
+            out.len().saturating_mul(ew + dw),
+            0u64,
+            Some(&m.memory),
+            || format!("the liveness graph of {kept_states} states"),
+        )?;
         for (i, (_, _, reached)) in out.iter().enumerate() {
             let t = reached
                 .as_ref()
@@ -240,7 +252,10 @@ impl<'p> Recorder<'p> {
             }
         }
         let row = |i: usize| &bits[i * (ew + dw)..(i + 1) * (ew + dw)];
-        let mut kept: Vec<usize> = Vec::with_capacity(out.len());
+        let mut kept: BudgetedVec<usize> =
+            BudgetedVec::with_capacity(out.len(), Some(&m.memory), || {
+                format!("the liveness graph of {kept_states} states")
+            })?;
         let mut group = 0;
         for i in 0..out.len() {
             if kept.last().is_some_and(|&j| out[j].0 != out[i].0) {
@@ -250,7 +265,7 @@ impl<'p> Recorder<'p> {
                 .iter()
                 .any(|&j| row(j) == row(i) && (dw == 0 || out[j].2 == out[i].2));
             if !repeats {
-                kept.push(i);
+                kept.push_within_capacity(i);
             }
         }
         self.room(m, 1, kept.len())?;

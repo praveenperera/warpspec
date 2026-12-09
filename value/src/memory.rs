@@ -381,7 +381,9 @@ impl<T> BudgetedVec<T> {
         gate: &Gate,
     ) -> Result<(), ReserveFailed> {
         let old_cap = self.inner.capacity();
-        self.inner.try_reserve(additional).map_err(|_| ReserveFailed)?;
+        self.inner
+            .try_reserve(additional)
+            .map_err(|_| ReserveFailed)?;
         let new_cap = self.inner.capacity();
         if new_cap > old_cap {
             let delta = (new_cap - old_cap) as u64 * size_of::<T>() as u64;
@@ -428,6 +430,15 @@ impl<T> BudgetedVec<T> {
     #[inline]
     pub fn as_mut_slice(&mut self) -> &mut [T] {
         &mut self.inner
+    }
+
+    #[inline]
+    pub fn dedup_by_key<F, K>(&mut self, key: F)
+    where
+        F: FnMut(&mut T) -> K,
+        K: PartialEq,
+    {
+        self.inner.dedup_by_key(key);
     }
 
     #[inline]

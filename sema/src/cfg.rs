@@ -151,9 +151,7 @@ pub fn parse_file(path: &Path, tlc_ints: bool) -> Result<ParsedCfg, CfgError> {
 impl ParsedCfg {
     /// Lowers the parsed cfg, refusing entries not supported by the generator.
     pub fn lower(self) -> Result<Cfg, CfgError> {
-        let mut cfg = from_config(self.config).map_err(CfgError::Unsupported)?;
-        cfg.base.tables = self.tables;
-        Ok(cfg)
+        from_config_with_tables(self.config, self.tables)
     }
 
     /// Access the raw parsed `warpspec_syntax::cfg::Config`.
@@ -208,10 +206,18 @@ pub fn last_by<T, K: PartialEq>(entries: impl Iterator<Item = T>, key: impl Fn(&
     out
 }
 
-/// Lowers a parsed `Config` into [`Cfg`], refusing unsupported constructs.
-pub fn from_config(c: Config) -> Result<Cfg, String> {
+/// Lowers a parsed `Config` into [`Cfg`], preserving operator point tables and refusing
+/// unsupported constructs.
+pub fn from_config(c: Config) -> Result<Cfg, CfgError> {
+    let tbls = tables(&c)?;
+    from_config_with_tables(c, tbls)
+}
+
+fn from_config_with_tables(c: Config, tbls: Vec<Table>) -> Result<Cfg, CfgError> {
     if let Some(n) = &c.periodic {
-        return Err(format!("_PERIODIC {n} is not supported"));
+        return Err(CfgError::Unsupported(format!(
+            "_PERIODIC {n} is not supported"
+        )));
     }
     for entry in &c.constants {
         let name = entry.name();
@@ -219,22 +225,22 @@ pub fn from_config(c: Config) -> Result<Cfg, String> {
             Constant::Point {
                 module: Some(m), ..
             } => {
-                return Err(format!(
+                return Err(CfgError::Unsupported(format!(
                     "CONSTANT {name}(..) = [{m}] v: a value of module {m}'s operator at given arguments is not supported"
-                ));
+                )));
             }
             Constant::Replace { by, .. } if !plain(by) && !by.is_operator_symbol() => {
-                return Err(format!(
+                return Err(CfgError::Unsupported(format!(
                     "CONSTANT {name} <- {by}: a replacement by {by}, which is not a plain name, is not supported"
-                ));
+                )));
             }
             // `++ <- Plus`, `++ <- **` and `++ <-[M] Plus` replace the definition of the
             // operator `++`, which the lowered modules name by its symbol
             Constant::Replace { .. } if name.is_operator_symbol() => {}
             _ if !plain(name) => {
-                return Err(format!(
+                return Err(CfgError::Unsupported(format!(
                     "CONSTANT {name}: an entry for {name}, which is not a plain name, is not supported"
-                ));
+                )));
             }
             _ => {}
         }
@@ -256,7 +262,7 @@ pub fn from_config(c: Config) -> Result<Cfg, String> {
                 c.scoped_replacements().map(|(m, x, y)| (s(m), s(x), s(y))),
                 |(m, x, _)| (m.clone(), x.clone()),
             ),
-            tables: Vec::new(),
+            tables: tbls,
             invariants: names(&c.invariants),
             properties: names(&c.properties),
             constraints: names(&c.constraints),
@@ -439,5 +445,16 @@ mod tests {
             |(k, _)| *k,
         );
         assert_eq!(out, vec![("B", 2), ("A", 3), ("C", 4)]);
+    }
+
+    #[test]
+    fn from_config_preserves_operator_point_tables() {
+        let parsed =
+            syntax::parse("Main.cfg", "CONSTANTS\n  F(1) = 2\n  F(2) = 3\nINIT Init\n").unwrap();
+        let cfg = from_config(parsed).unwrap();
+        assert_eq!(cfg.base.tables.len(), 1);
+        assert_eq!(cfg.base.tables[0].name, "F");
+        assert_eq!(cfg.base.tables[0].arity, 1);
+        assert_eq!(cfg.base.tables[0].rows.len(), 2);
     }
 }

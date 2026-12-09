@@ -188,12 +188,28 @@ impl<'a> Budget<'a> {
         Ok(())
     }
 
+    /// Records `bytes` allocated for a value being built against the memory gate's byte cap.
+    #[inline]
+    fn record_growth(&self, bytes: u64) {
+        if let Some(gate) = self.memory {
+            gate.record_growth(bytes);
+        }
+    }
+
+    #[inline]
+    fn record_items<T>(&self, n: usize) {
+        self.record_growth((n as u64).saturating_mul(size_of::<T>() as u64));
+    }
+
     #[cold]
     fn grow<T>(&self, v: &mut Vec<T>) -> R<()> {
-        let want = v.capacity().saturating_mul(2).max(8);
+        let old_cap = v.capacity();
+        let want = old_cap.saturating_mul(2).max(8);
         self.admit_items::<T>(want)?;
         v.try_reserve_exact(want - v.len())
-            .map_err(|_| self.failed::<T>(want))
+            .map_err(|_| self.failed::<T>(want))?;
+        self.record_items::<T>(v.capacity().saturating_sub(old_cap));
+        Ok(())
     }
 
     /// An empty vector with room for `n` values of a value being built, admitted as
@@ -202,21 +218,28 @@ impl<'a> Budget<'a> {
         self.admit_items::<T>(n)?;
         let mut v = Vec::new();
         v.try_reserve_exact(n).map_err(|_| self.failed::<T>(n))?;
+        self.record_items::<T>(v.capacity());
         Ok(v)
     }
 
     /// `xs` as the entries a value holds, which copies them: the copy is admitted as
     /// [`Budget::push`] admits a growth
     pub fn items<T>(&self, xs: Vec<T>) -> R<Items<T>> {
-        self.admit_items::<T>(xs.len())?;
-        Ok(Items(List::from(xs)))
+        let len = xs.len();
+        self.admit_items::<T>(len)?;
+        let out = Items(List::from(xs));
+        self.record_items::<T>(len);
+        Ok(out)
     }
 
     /// A copy of `xs` as the entries a value holds, admitted as [`Budget::items`] admits one,
     /// with no vector between
     pub fn items_of<T: Clone>(&self, xs: &[T]) -> R<Items<T>> {
-        self.admit_items::<T>(xs.len())?;
-        Ok(Items(List::from(xs)))
+        let len = xs.len();
+        self.admit_items::<T>(len)?;
+        let out = Items(List::from(xs));
+        self.record_items::<T>(len);
+        Ok(out)
     }
 
     /// The `n` entries `xs` yields as the entries a value holds, admitted before any is
@@ -224,7 +247,9 @@ impl<'a> Budget<'a> {
     /// over slices does
     pub fn items_from<T>(&self, n: usize, xs: impl Iterator<Item = T>) -> R<Items<T>> {
         self.admit_items::<T>(n)?;
-        Ok(Items(xs.collect()))
+        let list: List<T> = xs.collect();
+        self.record_items::<T>(list.len());
+        Ok(Items(list))
     }
 
     /// A copy of `xs` as a vector to build a value from, admitted as [`Budget::vec`] admits
@@ -263,13 +288,13 @@ impl<'a> Budget<'a> {
         if s.capacity() - s.len() >= n {
             return Ok(());
         }
-        let want = s
-            .capacity()
-            .saturating_mul(2)
-            .max(s.len().saturating_add(n));
+        let old_cap = s.capacity();
+        let want = old_cap.saturating_mul(2).max(s.len().saturating_add(n));
         self.admit(want as u64)?;
         s.try_reserve_exact(want - s.len())
-            .map_err(|_| self.failed::<u8>(want))
+            .map_err(|_| self.failed::<u8>(want))?;
+        self.record_growth(s.capacity().saturating_sub(old_cap) as u64);
+        Ok(())
     }
 
     /// Stops the check where allocating `n` values of type `T` failed
@@ -3320,5 +3345,18 @@ mod tests {
         };
         fingerprinted(&held);
         assert!(matches!(member(&odd, &hs[0], B), Err(Fault::Eval(_))));
+    }
+
+    #[test]
+    fn budget_with_memory_charges_aggregate_value_allocations() {
+        let gate = Gate::with_byte_cap(crate::memory::MemoryLimit::default(), 100);
+        let budget = Budget::with_memory(&gate);
+        let v1 = budget.vec::<u8>(64).expect("first 64-byte vec fits in 100");
+        assert!(v1.capacity() >= 64);
+        assert!(
+            budget.vec::<u8>(64).is_err(),
+            "second 64-byte vec must exceed 100-byte aggregate budget"
+        );
+        assert!(gate.stopped().is_some());
     }
 }

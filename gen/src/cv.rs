@@ -2531,10 +2531,11 @@ impl CV {
                     a.to_value(interner, budget)?,
                     b.to_value(interner, budget)?,
                 )))),
-                Sym::Unlisted(inner) => inner.to_value(interner, budget),
-                Sym::Any | Sym::Perms(_) => Err(warpspec_value::Fault::unsupported(format!(
-                    "converting {self} to dynamic warpspec-value"
-                ))),
+                Sym::Unlisted(_) | Sym::Any | Sym::Perms(_) => {
+                    Err(warpspec_value::Fault::unsupported(format!(
+                        "converting {self} to dynamic warpspec-value"
+                    )))
+                }
             },
         }
     }

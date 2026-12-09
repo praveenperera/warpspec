@@ -172,7 +172,18 @@ impl<'a> SpecProcessor<'a> {
     }
 
     /// Resolves which override or Java binding governs symbol `name` in module `module_name`.
+    ///
+    /// Supports both direct names (following `Node::Copied` body chains back to their inner
+    /// written bodies) and named instance paths (`I!Op` or nested `I!J!Op`).
     pub fn resolve_in_name(&self, module_name: &str, name: &str) -> ResolvedOverride {
+        // Handle named instance paths such as `I!Op` or `I!J!Op` by stepping into the
+        // instantiated module's scope.
+        if let Some((inst_name, rest)) = name.split_once('!')
+            && let Some(target_mod) = self.scopes.named_instance_module(module_name, inst_name)
+        {
+            return self.resolve_in_name(target_mod, rest);
+        }
+
         // 1. Check unscoped override on this exact declaration (takes precedence over body
         //    overrides because TLC checks the root defns table before the OpDefNode body).
         if let Some(decl) = self.scopes.node(module_name, name)
@@ -181,11 +192,31 @@ impl<'a> SpecProcessor<'a> {
             return ResolvedOverride::Cfg(entry.clone());
         }
 
-        // 2. Check module-scoped override on this declaration's body DeclId.
-        if let Some(body) = self.scopes.body(module_name, name)
-            && let Some(entry) = self.scoped_by_body.get(&body)
-        {
-            return ResolvedOverride::Cfg(entry.clone());
+        // 2. Check module-scoped override along this declaration's body chain (outermost
+        //    SubstInNode wrapper down to the inner written body).
+        if let Some(mut body) = self.scopes.body(module_name, name) {
+            let mut visited = std::collections::HashSet::new();
+            loop {
+                if let Some(entry) = self.scoped_by_body.get(&body) {
+                    return ResolvedOverride::Cfg(entry.clone());
+                }
+                if !visited.insert(body.clone()) {
+                    break;
+                }
+                match &body.at {
+                    Node::Copied { from, .. } => {
+                        let next = self
+                            .scopes
+                            .body(from, &body.name)
+                            .unwrap_or_else(|| DeclId {
+                                name: body.name.clone(),
+                                at: Node::Written(from.clone()),
+                            });
+                        body = next;
+                    }
+                    Node::Written(_) => break,
+                }
+            }
         }
 
         // 3. Check unscoped override for a declared CONSTANT in scope (no DeclId of kind
@@ -222,9 +253,27 @@ impl<'a> SpecProcessor<'a> {
 }
 
 /// Picks the winning module-scoped override for a single body [`DeclId`] under TLC's
-/// topological module-application order (`scopes.reads(a, b)` means `a` runs after `b` and
-/// wins; within the same module, the later entry in `.cfg` wins).
+/// precedence: TLC applies all scoped values before all scoped substitutions, so any
+/// [`OverrideKind::Replace`] targeting `body` beats every [`OverrideKind::Value`] targeting
+/// `body`. Within each kind, SANY topological order governs (`scopes.reads(a, b)` means `a`
+/// runs after `b` and wins; within the same module, the later entry in `.cfg` wins).
 fn select_body_winner(
+    scopes: &Scopes<'_>,
+    body: &DeclId,
+    entries: Vec<(String, OverrideEntry)>,
+) -> Result<OverrideEntry, String> {
+    let (replaces, values): (Vec<_>, Vec<_>) = entries
+        .into_iter()
+        .partition(|(_, e)| matches!(e.kind, OverrideKind::Replace(_)));
+    let active = if !replaces.is_empty() {
+        replaces
+    } else {
+        values
+    };
+    select_topological_winner(scopes, body, active)
+}
+
+fn select_topological_winner(
     scopes: &Scopes<'_>,
     body: &DeclId,
     mut entries: Vec<(String, OverrideEntry)>,
@@ -410,5 +459,69 @@ mod tests {
                 ..
             }) if by == "Alt"
         ));
+    }
+
+    #[test]
+    fn scoped_substitution_beats_scoped_value_across_extends() {
+        let a = "---- MODULE A ----\nF == 1\n====\n";
+        let b = "---- MODULE B ----\nEXTENDS A\nG == F\n====\n";
+        let root = "---- MODULE Root ----\nEXTENDS B\nAlt == 99\nH == G\n====\n";
+        let user = load("Root", root, &[("A", a), ("B", b)]);
+        let std = HashMap::new();
+        let scopes = Scopes::new(&user, &std, "Root");
+
+        // B extends A, but TLC applies scoped substitutions after all scoped values, so
+        // `F <-[A] Alt` must beat `F = [B] 20`.
+        let parsed = syntax_cfg::parse(
+            "Root.cfg",
+            "CONSTANTS\n  F = [B] 20\n  F <-[A] Alt\nINIT H\n",
+        )
+        .unwrap();
+        let cfg = from_config(parsed).unwrap();
+        let proc = SpecProcessor::new(&scopes, &cfg.base, &cfg.scoped_values).unwrap();
+
+        match proc.resolve_in_name("Root", "F") {
+            ResolvedOverride::Cfg(e) => {
+                assert_eq!(e.module.as_deref(), Some("A"));
+                assert_eq!(e.kind, OverrideKind::Replace("Alt".into()));
+            }
+            other => panic!("expected scoped substitution to win, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn bare_and_named_instances_inherit_inner_written_scoped_override() {
+        let base = "---- MODULE Base ----\nCONSTANT C\nF == C\n====\n";
+        let root = "---- MODULE Root ----\nCONSTANT X\nINSTANCE Base WITH C <- X\nI == INSTANCE Base WITH C <- X\nG == {F, I!F}\n====\n";
+        let user = load("Root", root, &[("Base", base)]);
+        let std = HashMap::new();
+        let scopes = Scopes::new(&user, &std, "Root");
+
+        let parsed =
+            syntax_cfg::parse("Root.cfg", "CONSTANTS\n  X = 1\n  F = [Base] 10\nINIT G\n").unwrap();
+        let cfg = from_config(parsed).unwrap();
+        let proc = SpecProcessor::new(&scopes, &cfg.base, &cfg.scoped_values).unwrap();
+
+        // Bare substituting INSTANCE wraps F in Root, but with no Root override it falls back
+        // to Base's written override.
+        assert_eq!(
+            proc.resolve_in_name("Root", "F"),
+            ResolvedOverride::Cfg(OverrideEntry {
+                module: Some("Base".into()),
+                name: "F".into(),
+                kind: OverrideKind::Value(Value::Int(10)),
+                order: 1,
+            })
+        );
+        // Named instance `I!F` steps into Base and sees Base's scoped override too.
+        assert_eq!(
+            proc.resolve_in_name("Root", "I!F"),
+            ResolvedOverride::Cfg(OverrideEntry {
+                module: Some("Base".into()),
+                name: "F".into(),
+                kind: OverrideKind::Value(Value::Int(10)),
+                order: 1,
+            })
+        );
     }
 }

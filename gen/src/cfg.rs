@@ -71,6 +71,7 @@ mod tests {
 
     fn read(src: &str) -> Result<Cfg, String> {
         warpspec_sema::cfg::from_config(syntax::parse("Main.cfg", src).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
     }
 
     #[test]

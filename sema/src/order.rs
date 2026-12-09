@@ -13,6 +13,9 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+
+static NEXT_INTERNER_ID: AtomicU64 = AtomicU64::new(1);
 
 /// The type of a typed model value: TLC types a model value whose name is longer than two
 /// characters with `_` second, such as `a_1`, by its first character, and stops when it
@@ -264,6 +267,7 @@ impl TlcNameOrder {
 pub struct Atom(Rc<AtomData>);
 
 struct AtomData {
+    interner_id: u64,
     rank: u32,
     text: Box<str>,
     /// The type a model value of this name has ([`model_type`]), read as it is interned, as
@@ -272,7 +276,13 @@ struct AtomData {
 }
 
 impl Atom {
-    /// How many strings were interned before it.
+    /// Identifier of the [`Interner`] that minted this atom.
+    #[inline]
+    pub fn interner_id(&self) -> u64 {
+        self.0.interner_id
+    }
+
+    /// How many strings were interned before it in its [`Interner`].
     #[inline]
     pub fn rank(&self) -> usize {
         self.0.rank as usize
@@ -294,7 +304,10 @@ impl Atom {
 impl PartialEq for Atom {
     #[inline]
     fn eq(&self, other: &Self) -> bool {
-        self.0.rank == other.0.rank
+        // Every distinct string in a given Interner has a single canonical Rc<AtomData>, so
+        // pointer equality is exact within an Interner and prevents cross-Interner rank
+        // collisions.
+        Rc::ptr_eq(&self.0, &other.0)
     }
 }
 
@@ -303,6 +316,7 @@ impl Eq for Atom {}
 impl Hash for Atom {
     #[inline]
     fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.interner_id.hash(state);
         self.0.rank.hash(state);
     }
 }
@@ -317,7 +331,13 @@ impl PartialOrd for Atom {
 impl Ord for Atom {
     #[inline]
     fn cmp(&self, other: &Self) -> Ordering {
-        self.0.rank.cmp(&other.0.rank)
+        if Rc::ptr_eq(&self.0, &other.0) {
+            Ordering::Equal
+        } else if self.0.interner_id == other.0.interner_id {
+            self.0.rank.cmp(&other.0.rank)
+        } else {
+            self.0.interner_id.cmp(&other.0.interner_id)
+        }
     }
 }
 
@@ -329,9 +349,18 @@ impl fmt::Debug for Atom {
 
 /// Interns strings into [`Atom`]s, ranked in the order first seen (matching TLC's
 /// `UniqueString` token table).
-#[derive(Default)]
 pub struct Interner {
+    id: u64,
     map: RefCell<HashMap<Box<str>, Atom>>,
+}
+
+impl Default for Interner {
+    fn default() -> Self {
+        Self {
+            id: NEXT_INTERNER_ID.fetch_add(1, AtomicOrdering::Relaxed),
+            map: RefCell::new(HashMap::new()),
+        }
+    }
 }
 
 impl Interner {
@@ -364,6 +393,7 @@ impl Interner {
             return a.clone();
         }
         let a = Atom(Rc::new(AtomData {
+            interner_id: self.id,
             rank: map.len() as u32,
             text: s.into(),
             model_type: model_type(s),
@@ -463,5 +493,18 @@ mod tests {
         assert_eq!(i.get("missing"), None);
         assert_eq!(i.get("a"), Some(a));
         assert_eq!(i.names(), vec!["z", "a", "a_1"]);
+    }
+
+    #[test]
+    fn atoms_from_distinct_interners_never_collide() {
+        let i1 = Interner::default();
+        let i2 = Interner::default();
+        let a1 = i1.atom("foo");
+        let a2 = i2.atom("bar");
+        assert_eq!(a1.rank(), 0);
+        assert_eq!(a2.rank(), 0);
+        assert_ne!(a1, a2);
+        assert_ne!(a1.cmp(&a2), Ordering::Equal);
+        assert_ne!(a1.interner_id(), a2.interner_id());
     }
 }

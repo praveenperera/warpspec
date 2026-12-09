@@ -261,17 +261,22 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
     };
 
     // a breadth-first search over the pairs, each marked in its state's mask as reached
-    let mut queue = VecDeque::new();
+    let mut queue: BudgetedVec<(u32, usize)> = BudgetedVec::new();
     for &s in &g.init {
         for (q, node) in nodes.iter().enumerate() {
             let at = s as usize * kw * 64 + q;
             if node.init && p.state_ok(q, s) && p.mask[at / 64] >> (at % 64) & 1 == 0 {
                 p.mask[at / 64] |= 1 << (at % 64);
-                queue.push_back((s, q));
+                queue.push((s, q), Some(&clock.m.memory), || {
+                    format!("the liveness product BFS queue of {n} states")
+                })?;
             }
         }
     }
-    while let Some((s, q)) = queue.pop_front() {
+    let mut head = 0usize;
+    while head < queue.len() {
+        let (s, q) = queue[head];
+        head += 1;
         clock.tick()?;
         for e in g.edges(s) {
             if !p.step_ok(q, e) {
@@ -288,7 +293,9 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
                     })
                 {
                     p.mask[at / 64] |= 1 << (at % 64);
-                    queue.push_back((t, q2));
+                    queue.push((t, q2), Some(&clock.m.memory), || {
+                        format!("the liveness product BFS queue of {n} states")
+                    })?;
                 }
             }
         }
