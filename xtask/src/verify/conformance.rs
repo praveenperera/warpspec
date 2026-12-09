@@ -836,12 +836,28 @@ fn toolchain_digest(
     community_modules_dir: Option<&Path>,
     suite_root: &Path,
 ) -> Result<String> {
-    let mut hash = Sha256::new();
     let version = capture_now(Command::new("java").arg("-version")).wrap_err("run java")?;
     if !version.status.success() {
         bail!("java -version failed: {}", version.both().trim());
     }
-    hash.update(version.both().as_bytes());
+    toolchain_digest_with_java_version(
+        &version.both(),
+        jar,
+        deps_jar,
+        community_modules_dir,
+        suite_root,
+    )
+}
+
+fn toolchain_digest_with_java_version(
+    java_version: &str,
+    jar: &Path,
+    deps_jar: Option<&Path>,
+    community_modules_dir: Option<&Path>,
+    suite_root: &Path,
+) -> Result<String> {
+    let mut hash = Sha256::new();
+    hash.update(java_version.as_bytes());
     hash.update([0]);
     hash.update(Sha256::digest(
         fs::read(jar).wrap_err_with(|| format!("read {}", jar.display()))?,
@@ -1314,9 +1330,11 @@ mod tests {
         fs::create_dir_all(&cm).unwrap();
         fs::write(cm.join("Foo.tla"), "---- MODULE Foo ----\nA == 1\n====\n").unwrap();
 
-        let d1 = toolchain_digest(&jar, None, Some(&cm), &suite).unwrap();
+        let d1 = toolchain_digest_with_java_version("openjdk 21", &jar, None, Some(&cm), &suite)
+            .unwrap();
         fs::write(cm.join("Foo.tla"), "---- MODULE Foo ----\nA == 2\n====\n").unwrap();
-        let d2 = toolchain_digest(&jar, None, Some(&cm), &suite).unwrap();
+        let d2 = toolchain_digest_with_java_version("openjdk 21", &jar, None, Some(&cm), &suite)
+            .unwrap();
         assert_ne!(d1, d2);
         // Editing a shared `.tla` module directly under `suite_root` also invalidates the digest
         fs::write(
@@ -1324,14 +1342,16 @@ mod tests {
             "---- MODULE Shared ----\nX == 1\n====\n",
         )
         .unwrap();
-        let d3 = toolchain_digest(&jar, None, Some(&cm), &suite).unwrap();
+        let d3 = toolchain_digest_with_java_version("openjdk 21", &jar, None, Some(&cm), &suite)
+            .unwrap();
         assert_ne!(d2, d3);
         fs::write(
             suite.join("Shared.tla"),
             "---- MODULE Shared ----\nX == 2\n====\n",
         )
         .unwrap();
-        let d4 = toolchain_digest(&jar, None, Some(&cm), &suite).unwrap();
+        let d4 = toolchain_digest_with_java_version("openjdk 21", &jar, None, Some(&cm), &suite)
+            .unwrap();
         assert_ne!(d3, d4);
     }
 
