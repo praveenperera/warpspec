@@ -1057,7 +1057,7 @@ impl MetaFile {
             .and_then(serde_json::Value::as_u64);
         let want = warpspec_trace::GENERATOR_CONTRACT;
         if found == Some(u64::from(want)) {
-            return value
+            let meta = value
                 .map(serde_json::from_value::<GenMeta>)
                 .and_then(Result::ok)
                 .ok_or_else(|| {
@@ -1068,7 +1068,19 @@ impl MetaFile {
                             bin.display()
                         ),
                     )
-                });
+                })?;
+            if meta.abi_hash != warpspec_abi::ABI_SCHEMA_HASH {
+                return Err(Stop::new(
+                    StopKind::Generation,
+                    format!(
+                        "{} __gen wrote ABI schema hash {:#x}, expected {:#x}",
+                        bin.display(),
+                        meta.abi_hash,
+                        warpspec_abi::ABI_SCHEMA_HASH
+                    ),
+                ));
+            }
+            return Ok(meta);
         }
         Err(Stop::new(
             StopKind::Generation,
@@ -1259,6 +1271,7 @@ impl InputKey {
             // a generation is recorded once its contract was read, and never read back by a
             // warpspec that reads another
             &warpspec_trace::GENERATOR_CONTRACT.to_le_bytes(),
+            &warpspec_trace::GENERATOR_CONTRACT_HASH.to_le_bytes(),
             bin_digest.as_bytes(),
             self.content.as_bytes(),
         ])

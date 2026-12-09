@@ -179,13 +179,12 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
     }
     for (k, r, t, from) in builds {
         // a count past MULT_MAX packs as 0: one copy, and an overflow
-        let (c, raw) = (r & 3, r >> 2);
-        let wide = c != 2 && raw == 0;
-        let j = raw.max(1);
-        if c != 2 {
-            out.generated = out.generated.saturating_add(j);
+        let dec = warpspec_abi::decode_build(r);
+        let j = dec.copies;
+        if dec.outcome != warpspec_abi::BuildOutcome::Disabled {
+            out.generated = warpspec_abi::saturating_copies_add(out.generated, j);
         }
-        if c == 0 {
+        if dec.outcome == warpspec_abi::BuildOutcome::Built {
             let fp = one("fingerprint", &t)?;
             let code = one("invariants_hold", &t)? as u32;
             for _ in 0..j {
@@ -195,15 +194,15 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
         // the first build that overflows or cuts a pruned sequence short names the overflow,
         // as host/src/generated.rs's `overflow_action` names it; a count past MULT_MAX on a
         // build no check of which failed names FORK_SITE
-        if (c == 3 || wide) && out.over == u32::MAX {
+        if dec.stops_search() && out.over == warpspec_abi::NO_SLOT {
             out.over = k;
-            out.site = if c == 3 { t[0] } else { FORK_SITE };
+            out.site = dec.overflow_site(t[0]);
         }
-        if c == 1 && has("pruned") {
+        if dec.outcome == warpspec_abi::BuildOutcome::Constrained && has("pruned") {
             let kv = Value::Int(Int::U32, i128::from(k));
             let code = scalar(&call("pruned", &mut [words(s), kv, words(&from)])?) as u32;
             if trunc != 0 && code == trunc {
-                if out.over == u32::MAX {
+                if out.over == warpspec_abi::NO_SLOT {
                     out.over = k;
                     out.site = TRUNCATED_SITE;
                 }
@@ -453,6 +452,77 @@ fn trace_kernels_cover_pruning_faults() {
         2 | 8 | 16,
         "FAULT_EVAL | FAULT_ACTION_CONSTRAINT | FAULT_MODULE"
     );
+}
+
+/// abi_faults covers every `warpspec_abi::FaultKind` class (`AssertFalse`, `EvalError`,
+/// `ModuleError`, `ConstraintError`, `ActionConstraintError`, `EncodingLimit`) across both
+/// the PTX trace kernels and the LIR interpreter.
+#[test]
+fn trace_kernels_cover_all_abi_fault_kinds() {
+    use warpspec_abi::{FaultCause, FaultKind, GENERATED_SITE, NO_SITE, NO_SLOT};
+
+    let m = model("abi_faults");
+    let it = Interp::new(&m).expect("an interpreter");
+    let p = ptx(&m);
+    let fault_code = |s: &[u64], slot: u32| -> u32 {
+        let mut args = [state(s), state(s), Value::Int(Int::U32, i128::from(slot))];
+        scalar(&it.call("fault", &mut args, None).expect("fault runs")) as u32
+    };
+
+    // x = 0: clean kept successor, no overflow
+    let s0 = [0u64];
+    let want0 = interp_traced(&m, &it, &s0).expect("interp x = 0");
+    let got0 = ptx_traced(&p, m.meta.words, 1, &s0).expect("ptx x = 0");
+    assert_eq!(got0, want0);
+    agrees_with_successors(&m, &it, &s0, &want0).expect("successors agree on x = 0");
+    assert_eq!(
+        (got0.kept.len(), got0.over, got0.site),
+        (1, NO_SLOT, NO_SITE)
+    );
+
+    let cases: [(u64, FaultKind, Option<u64>); 6] = [
+        (1, FaultKind::AssertFalse, Some(0)),
+        (2, FaultKind::EvalError, Some(0)),
+        (3, FaultKind::ModuleError, Some(0)),
+        (
+            4,
+            FaultKind::ConstraintError(FaultCause::AssertFalse),
+            Some(GENERATED_SITE),
+        ),
+        (
+            5,
+            FaultKind::ActionConstraintError(FaultCause::ModuleError),
+            Some(GENERATED_SITE),
+        ),
+        (6, FaultKind::EncodingLimit, None),
+    ];
+    for (x, expected_kind, expected_site) in cases {
+        let s = [x];
+        let want = interp_traced(&m, &it, &s).expect("interp");
+        let got = ptx_traced(&p, m.meta.words, 1, &s).expect("ptx");
+        assert_eq!(got, want, "x = {x}");
+        agrees_with_successors(&m, &it, &s, &want).expect("successors agree");
+        assert_ne!(got.over, NO_SLOT, "x = {x}");
+        let code = fault_code(&s, got.over);
+        assert_eq!(
+            FaultKind::from_code(code),
+            Some(expected_kind),
+            "x = {x}, code = {code}"
+        );
+        assert_eq!(code, expected_kind.to_code(), "x = {x}");
+        if let Some(site) = expected_site {
+            assert_eq!(got.site, site, "x = {x}");
+        } else {
+            assert!(
+                matches!(
+                    warpspec_abi::classify_site(got.site),
+                    warpspec_abi::SiteRef::Table(_)
+                ),
+                "x = {x}: expected table site, got {}",
+                got.site
+            );
+        }
+    }
 }
 
 /// wide_fork from x = 0 and from x = 2 forks 2^30 copies of one successor, past what `build`

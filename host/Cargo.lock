@@ -457,6 +457,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ba73ea9cf16a25df0c8caa16c51acb937d5712a8429db78a3ee29d5dcacd3a65"
 
 [[package]]
+name = "warpspec-abi"
+version = "0.3.1"
+
+[[package]]
 name = "warpspec-host"
 version = "0.3.1"
 dependencies = [
@@ -467,6 +471,7 @@ dependencies = [
  "libloading",
  "memmap2",
  "serde_json",
+ "warpspec-abi",
  "warpspec-intern",
  "warpspec-store",
  "windows-sys",

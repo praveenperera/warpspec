@@ -1,0 +1,274 @@
+//! Typed fault classification splitting encoding limits, core TLC evaluation errors, false
+//! `Assert`, standard-module errors, `CONSTRAINT` errors, and `ACTION_CONSTRAINT` errors.
+
+/// Low 2-bit mask selecting the base fault kind.
+pub const FAULT_KIND_MASK: u32 = 3;
+
+/// Base fault code: value fell outside the state encoding (warpspec limit).
+pub const FAULT_OVERFLOW: u32 = 1;
+/// Base fault code: TLC evaluation error (or standard-module error when [`FAULT_MODULE`] is set).
+pub const FAULT_EVAL: u32 = 2;
+/// Base fault code: `Assert(FALSE, _)` evaluated to false.
+pub const FAULT_ASSERT: u32 = 3;
+
+/// Stage flag: fault raised evaluating a state `CONSTRAINT` on the built successor.
+pub const FAULT_CONSTRAINT: u32 = 4;
+/// Stage flag: fault raised evaluating an `ACTION_CONSTRAINT` on `(source, successor)`.
+pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
+/// Mask for either pruning check stage (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`).
+pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
+
+/// Flag set beside [`FAULT_EVAL`] when a standard module's operator raised the error (TLC BFS
+/// exit 255 rather than core evaluator exit 75).
+pub const FAULT_MODULE: u32 = 16;
+
+/// Mask of every defined bit in a wire `fault` code.
+pub const FAULT_VALID_MASK: u32 = FAULT_KIND_MASK | FAULT_PRUNING | FAULT_MODULE;
+
+/// Underlying cause of a fault, independent of which check stage raised it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FaultCause {
+    /// A value fell outside warpspec's state encoding (not a TLC error).
+    EncodingLimit,
+    /// Core TLC evaluator error (BFS exit 75).
+    EvalError,
+    /// False `Assert(FALSE, _)` (BFS exit 14).
+    AssertFalse,
+    /// Standard module operator error, e.g. `\div` by zero (BFS exit 255).
+    ModuleError,
+}
+
+impl FaultCause {
+    /// Base wire bits (with no stage flag).
+    #[inline]
+    pub const fn to_base_code(self) -> u32 {
+        match self {
+            Self::EncodingLimit => FAULT_OVERFLOW,
+            Self::EvalError => FAULT_EVAL,
+            Self::AssertFalse => FAULT_ASSERT,
+            Self::ModuleError => FAULT_EVAL | FAULT_MODULE,
+        }
+    }
+
+    /// Parses the cause from a wire `fault` code, ignoring stage flags but rejecting unknown
+    /// bits or invalid bit combinations (such as `FAULT_MODULE` without `FAULT_EVAL`).
+    #[inline]
+    pub const fn from_code(code: u32) -> Option<Self> {
+        if code & !FAULT_VALID_MASK != 0 {
+            return None;
+        }
+        match (code & FAULT_KIND_MASK, code & FAULT_MODULE != 0) {
+            (FAULT_OVERFLOW, false) => Some(Self::EncodingLimit),
+            (FAULT_EVAL, false) => Some(Self::EvalError),
+            (FAULT_EVAL, true) => Some(Self::ModuleError),
+            (FAULT_ASSERT, false) => Some(Self::AssertFalse),
+            _ => None,
+        }
+    }
+
+    /// Whether this cause is a TLC-raised error rather than a warpspec encoding limit.
+    #[inline]
+    pub const fn raised(self) -> Option<RaisedKind> {
+        match self {
+            Self::EncodingLimit => None,
+            Self::EvalError => Some(RaisedKind::Core),
+            Self::AssertFalse => Some(RaisedKind::Assert),
+            Self::ModuleError => Some(RaisedKind::Module),
+        }
+    }
+
+    /// Trace JSON `violation.kind` string.
+    #[inline]
+    pub const fn violation_kind(self) -> &'static str {
+        match self {
+            Self::EncodingLimit => "encoding overflow",
+            Self::EvalError | Self::ModuleError => "evaluation error",
+            Self::AssertFalse => "assert",
+        }
+    }
+}
+
+/// Which check stage raised a fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FaultStage {
+    /// Inside `Next`, before a successor was generated.
+    Next,
+    /// Inside a state `CONSTRAINT` on the built successor.
+    Constraint,
+    /// Inside an `ACTION_CONSTRAINT` on `(source, successor)`.
+    ActionConstraint,
+}
+
+impl FaultStage {
+    #[inline]
+    pub const fn of_code(code: u32) -> Self {
+        if code & FAULT_ACTION_CONSTRAINT != 0 {
+            Self::ActionConstraint
+        } else if code & FAULT_CONSTRAINT != 0 {
+            Self::Constraint
+        } else {
+            Self::Next
+        }
+    }
+
+    #[inline]
+    pub const fn flag(self) -> u32 {
+        match self {
+            Self::Next => 0,
+            Self::Constraint => FAULT_CONSTRAINT,
+            Self::ActionConstraint => FAULT_ACTION_CONSTRAINT,
+        }
+    }
+
+    #[inline]
+    pub const fn is_pruning(self) -> bool {
+        matches!(self, Self::Constraint | Self::ActionConstraint)
+    }
+
+    #[inline]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Next => "next",
+            Self::Constraint => "constraint",
+            Self::ActionConstraint => "action_constraint",
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "next" => Some(Self::Next),
+            "constraint" => Some(Self::Constraint),
+            "action_constraint" => Some(Self::ActionConstraint),
+            _ => None,
+        }
+    }
+}
+
+/// Which TLC exception class an evaluation raised (determines BFS exit code).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RaisedKind {
+    /// False `Assert(FALSE, _)` (exit 14).
+    Assert,
+    /// Core TLC evaluator error (exit 75).
+    Core,
+    /// Standard module operator error (exit 255).
+    Module,
+}
+
+impl RaisedKind {
+    #[inline]
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Assert => "assert",
+            Self::Core => "error",
+            Self::Module => "module",
+        }
+    }
+
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "assert" => Some(Self::Assert),
+            "error" => Some(Self::Core),
+            "module" => Some(Self::Module),
+            _ => None,
+        }
+    }
+}
+
+/// Complete typed fault classification, explicitly separating encoding limits from core
+/// evaluation errors, false assertions, standard-module errors, state `CONSTRAINT` errors,
+/// and `ACTION_CONSTRAINT` errors.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum FaultKind {
+    /// Value outside warpspec's state encoding while evaluating `Next`.
+    EncodingLimit,
+    /// Core TLC evaluator error while evaluating `Next`.
+    EvalError,
+    /// False `Assert` while evaluating `Next`.
+    AssertFalse,
+    /// Standard module error while evaluating `Next`.
+    ModuleError,
+    /// Fault raised while evaluating a state `CONSTRAINT` on a built successor.
+    ConstraintError(FaultCause),
+    /// Fault raised while evaluating an `ACTION_CONSTRAINT` on `(source, successor)`.
+    ActionConstraintError(FaultCause),
+}
+
+impl FaultKind {
+    /// Combines a [`FaultCause`] and [`FaultStage`] into a [`FaultKind`].
+    #[inline]
+    pub const fn new(cause: FaultCause, stage: FaultStage) -> Self {
+        match stage {
+            FaultStage::Next => match cause {
+                FaultCause::EncodingLimit => Self::EncodingLimit,
+                FaultCause::EvalError => Self::EvalError,
+                FaultCause::AssertFalse => Self::AssertFalse,
+                FaultCause::ModuleError => Self::ModuleError,
+            },
+            FaultStage::Constraint => Self::ConstraintError(cause),
+            FaultStage::ActionConstraint => Self::ActionConstraintError(cause),
+        }
+    }
+
+    /// Decodes a wire `fault` code (`FAULT_*` bitmask) into a typed [`FaultKind`].
+    /// Returns `None` for `0`, unknown bits, or contradictory flags (`FAULT_CONSTRAINT` and
+    /// `FAULT_ACTION_CONSTRAINT` set together, or `FAULT_MODULE` without `FAULT_EVAL`).
+    #[inline]
+    pub const fn from_code(code: u32) -> Option<Self> {
+        if code & FAULT_PRUNING == FAULT_PRUNING {
+            return None;
+        }
+        let Some(cause) = FaultCause::from_code(code) else {
+            return None;
+        };
+        Some(Self::new(cause, FaultStage::of_code(code)))
+    }
+
+    /// Encodes this [`FaultKind`] back into its wire `FAULT_*` code.
+    #[inline]
+    pub const fn to_code(self) -> u32 {
+        self.cause().to_base_code() | self.stage().flag()
+    }
+
+    /// Underlying cause independent of stage.
+    #[inline]
+    pub const fn cause(self) -> FaultCause {
+        match self {
+            Self::EncodingLimit => FaultCause::EncodingLimit,
+            Self::EvalError => FaultCause::EvalError,
+            Self::AssertFalse => FaultCause::AssertFalse,
+            Self::ModuleError => FaultCause::ModuleError,
+            Self::ConstraintError(c) | Self::ActionConstraintError(c) => c,
+        }
+    }
+
+    /// Check stage where this fault occurred.
+    #[inline]
+    pub const fn stage(self) -> FaultStage {
+        match self {
+            Self::EncodingLimit | Self::EvalError | Self::AssertFalse | Self::ModuleError => {
+                FaultStage::Next
+            }
+            Self::ConstraintError(_) => FaultStage::Constraint,
+            Self::ActionConstraintError(_) => FaultStage::ActionConstraint,
+        }
+    }
+
+    /// Whether this fault was raised by a pruning check (`CONSTRAINT` or `ACTION_CONSTRAINT`).
+    #[inline]
+    pub const fn is_pruning(self) -> bool {
+        self.stage().is_pruning()
+    }
+
+    /// Whether this fault is a warpspec encoding limit rather than a TLC error.
+    #[inline]
+    pub const fn is_encoding_limit(self) -> bool {
+        matches!(self.cause(), FaultCause::EncodingLimit)
+    }
+
+    /// TLC exception class if this fault is a TLC error rather than an encoding limit.
+    #[inline]
+    pub const fn raised(self) -> Option<RaisedKind> {
+        self.cause().raised()
+    }
+}

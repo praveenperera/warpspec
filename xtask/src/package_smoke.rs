@@ -294,6 +294,8 @@ fn runtime_tree(cache: &Path) -> Result<()> {
         bail!("expected one runtime tree, found {trees:?}");
     };
     for file in [
+        "abi/Cargo.toml",
+        "abi/src/lib.rs",
         "host/Cargo.toml",
         "host/Cargo.lock",
         "host/build.rs",
@@ -311,6 +313,7 @@ fn runtime_tree(cache: &Path) -> Result<()> {
     let manifest: toml::Table =
         toml::from_str(&std::fs::read_to_string(tree.join("host/Cargo.toml"))?)?;
     for (dep, path) in [
+        ("warpspec-abi", "../abi"),
         ("warpspec-intern", "../intern"),
         ("warpspec-store", "../store"),
     ] {

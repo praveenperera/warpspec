@@ -10,15 +10,15 @@ use std::fmt;
 use crate::search::{Expansion, PrunedKid, States};
 
 /// The slot a count pass writes for a state none of whose builds overflows
-pub const NO_SLOT: u32 = u32::MAX;
+pub const NO_SLOT: u32 = warpspec_abi::NO_SLOT;
 
 /// Where a count pass's counts of kept successors and failed pruned ones stop, so a state with
 /// more than fit in a u32 never wraps to a smaller count the emit pass would write past
-pub const SATURATED: u32 = u32::MAX;
+pub const SATURATED: u32 = warpspec_abi::SATURATED;
 
 /// The site a count pass writes for a state that overflows nowhere, or whose backend does
 /// not read the site
-pub const NO_SITE: u64 = u64::MAX;
+pub const NO_SITE: u64 = warpspec_abi::NO_SITE;
 
 /// What the count pass found for each state of a run, with no count saturated
 #[derive(Clone, Debug, Default, PartialEq, Eq)]

@@ -703,6 +703,12 @@ pub struct Diagnosed {
     inner: Report,
 }
 
+impl Diagnosed {
+    pub fn inner(&self) -> &Report {
+        &self.inner
+    }
+}
+
 impl std::fmt::Display for Diagnosed {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.inner)

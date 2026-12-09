@@ -930,9 +930,17 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     let p = build(g, nodes, graph_ram, mem)?;
     if g.view {
         if p.tableau {
-            late_pairs_reach_their_views(&p, mem).map_err(|e| eyre!("{e}: TLC expands {property}'s tableau there from that state, which the graph of views does not hold (--skip-liveness checks safety only)"))?;
+            late_pairs_reach_their_views(&p, mem).map_err(|e| {
+                color_eyre::Report::new(crate::HostStop::need_skip_liveness(format!(
+                    "{e}: TLC expands {property}'s tableau there from that state, which the graph of views does not hold (--skip-liveness checks safety only)"
+                )))
+            })?;
         }
-        check_view_edges(&p, fair).map_err(|e| eyre!("{e} while checking {property} (--skip-liveness checks safety only)"))?;
+        check_view_edges(&p, fair).map_err(|e| {
+            color_eyre::Report::new(crate::HostStop::need_skip_liveness(format!(
+                "{e} while checking {property} (--skip-liveness checks safety only)"
+            )))
+        })?;
     }
     let m = p.len();
     if m == 0 {

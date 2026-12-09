@@ -840,6 +840,10 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
+name = "warpspec-abi"
+version = "0.3.1"
+
+[[package]]
 name = "warpspec-lir"
 version = "0.3.1"
 dependencies = [
@@ -848,6 +852,7 @@ dependencies = [
  "serde_json",
  "sha2",
  "syn 2.0.119",
+ "warpspec-abi",
 ]
 
 [[package]]
@@ -861,6 +866,7 @@ dependencies = [
 name = "warpspec-ptx"
 version = "0.3.1"
 dependencies = [
+ "warpspec-abi",
  "warpspec-lir",
 ]
 

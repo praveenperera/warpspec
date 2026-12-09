@@ -8,6 +8,7 @@
 
 use std::ops::ControlFlow;
 
+use warpspec_abi::{COUNT_SHIFT, FORK_SITE, OUTCOME_MASK, build_raw_count};
 use warpspec_lir::ir::{
     Arg, Block, ConstVal, Expr, ExprKind, Func, Int, Local, LocalDecl, Module, Param, Pass, Place,
     Stmt, Ty,
@@ -26,10 +27,6 @@ type BuildFamFn = unsafe extern "C" fn(*const u64, *mut u64, u32, *mut u64) -> u
 type CursorDoneFn = unsafe extern "C" fn(*const u64) -> u8;
 type EnabledWordFn = unsafe extern "C" fn(*const u64, u64) -> u64;
 type PrunedFn = unsafe extern "C" fn(*const u64, u32, *const u64) -> u32;
-
-/// The site [`FirstFailure::Overflow`] names for a build whose branch count passed
-/// `MULT_MAX`, which no check failed for, as the host's `generated::FORK_SITE` does
-const FORK_SITE: u64 = u64::MAX - 2;
 
 /// The first build of a state that stops the search, as [`TracedModel::first_failure`] finds
 /// it
@@ -258,7 +255,7 @@ impl TracedModel {
                     t.copy_from_slice(s);
                     // SAFETY: `s` and `t` each hold one state and do not overlap
                     let r = unsafe { build(s.as_ptr(), t.as_mut_ptr(), k) };
-                    if r & 3 == constrained {
+                    if r & OUTCOME_MASK == constrained {
                         // SAFETY: `s` holds one state and `it` the cursor's words
                         let code = unsafe { pruned(s.as_ptr(), k, it.as_ptr()) };
                         if code != 0 {
@@ -273,7 +270,7 @@ impl TracedModel {
                         t.copy_from_slice(s);
                         // SAFETY: as above, and `it` holds the cursor's words
                         let r = unsafe { build(s.as_ptr(), t.as_mut_ptr(), k, it.as_mut_ptr()) };
-                        if r & 3 == constrained {
+                        if r & OUTCOME_MASK == constrained {
                             // SAFETY: `s` holds one state and `from` the cursor's words
                             let code = unsafe { pruned(s.as_ptr(), k, from.as_ptr()) };
                             if code != 0 {
@@ -339,7 +336,7 @@ impl TracedModel {
                 }
                 // a count past `MULT_MAX` on a build no check of which failed leaves the
                 // successor, not a site, in t[0]
-                let site = if r & 3 == self.overflow {
+                let site = if r & OUTCOME_MASK == self.overflow {
                     t[0]
                 } else {
                     FORK_SITE
@@ -351,7 +348,7 @@ impl TracedModel {
                     it: from.to_vec(),
                 });
             }
-            if r >> 2 == 0 {
+            if build_raw_count(r) == 0 {
                 return None;
             }
             let (pruned, constrained, _) = self.pruned?;
@@ -363,7 +360,8 @@ impl TracedModel {
                 from.to_vec()
             };
             // SAFETY: `s` holds one state and `cursor` the cursor's words
-            (r & 3 == constrained && unsafe { pruned(s.as_ptr(), k, cursor.as_ptr()) } == want)
+            (r & OUTCOME_MASK == constrained
+                && unsafe { pruned(s.as_ptr(), k, cursor.as_ptr()) } == want)
                 .then_some(FirstFailure::Pruned { slot: k })
         };
         let _ = self.slots(s, &mut |k| {
@@ -420,13 +418,14 @@ impl TracedModel {
     /// encoding, or a count past `MULT_MAX`, which `build` packs as 0, says it forks more
     /// copies than a result holds
     fn overflows(&self, r: u32) -> bool {
-        r & 3 == self.overflow || (r & 3 != self.disabled && r >> 2 == 0)
+        let outcome = r & OUTCOME_MASK;
+        outcome == self.overflow || (outcome != self.disabled && (r >> COUNT_SHIFT) == 0)
     }
 
     /// Builds each enabled slot's successors of `s`, calling `f` with the slot and the state
     /// once per copy of each build the CONSTRAINT keeps, until `f` breaks
     fn walk(&self, s: &[u64], f: &mut dyn FnMut(u32, &[u64]) -> ControlFlow<()>) {
-        let picks = |r: u32| r & 3 == self.built;
+        let picks = |r: u32| r & OUTCOME_MASK == self.built;
         assert_eq!(s.len(), self.words, "a state of the model's width");
         let mut t = vec![0u64; self.words];
         let mut it = match self.build {
@@ -482,7 +481,7 @@ fn copies(
     t: &[u64],
     f: &mut dyn FnMut(u32, &[u64]) -> ControlFlow<()>,
 ) -> ControlFlow<()> {
-    for _ in 0..(r >> 2).max(1) {
+    for _ in 0..build_raw_count(r).max(1) {
         f(k, t)?;
     }
     ControlFlow::Continue(())

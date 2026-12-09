@@ -564,7 +564,7 @@ impl<'a> Gen<'a> {
 
     /// Raises TLC's error where `sure` holds and stops the run where `unsure` does
     pub(super) fn raise_sure(&self, cx: &mut Cx, (sure, unsure): (V, V)) -> R<()> {
-        let unsure_kind = overflow(Why::Value, "function", "its keys");
+        let unsure_kind = overflow(Why::EvalUncertain, "function", "its keys");
         for (c, kind) in [
             (sure, Kind::Error(crate::stage::Raise::Core)),
             (unsure, unsure_kind),
@@ -1061,7 +1061,7 @@ impl<'a> Gen<'a> {
                             crate::stage::want(keys, &CV::Int(k));
                             let ok = self.not(cx, inside)?;
                             if !matches!(ok, V::C(CV::Bool(true))) {
-                                let k = overflow(Why::Value, "function", "its keys");
+                                let k = overflow(Why::EncodingLimit, "function", "its keys");
                                 self.check(cx, bv(&ok)?, k);
                             }
                         }
@@ -1086,7 +1086,7 @@ impl<'a> Gen<'a> {
                     let one =
                         Self::under(cx, &cs, true, |cx| self.as_map(cx, &V::C(x.clone()), keys))?;
                     let Some((d, vs)) = one else {
-                        let k = overflow(Why::Value, "function", "its keys");
+                        let k = overflow(Why::EncodingLimit, "function", "its keys");
                         self.check(cx, format!("{c} != {i}"), k);
                         continue;
                     };
@@ -1113,7 +1113,7 @@ impl<'a> Gen<'a> {
                 if let Some(rec) = self.is_record(cx, v)
                     && !matches!(rec, V::C(CV::Bool(true)))
                 {
-                    let k = overflow(Why::Value, "function", "records of its field sets");
+                    let k = overflow(Why::EncodingLimit, "function", "records of its field sets");
                     self.check(cx, bv(&rec)?, k);
                 }
                 let shape = V::E(u.clone(), c.clone());
@@ -1131,7 +1131,7 @@ impl<'a> Gen<'a> {
                             crate::stage::want(keys, &k);
                             let ok = self.not(cx, has)?;
                             if !matches!(ok, V::C(CV::Bool(true))) {
-                                let k = overflow(Why::Value, "function", "its keys");
+                                let k = overflow(Why::EncodingLimit, "function", "its keys");
                                 self.check(cx, bv(&ok)?, k);
                             }
                         }
@@ -1156,7 +1156,7 @@ impl<'a> Gen<'a> {
                         }
                         None => {
                             crate::stage::want(keys, &k);
-                            let k = overflow(Why::Value, "function", "its keys");
+                            let k = overflow(Why::EncodingLimit, "function", "its keys");
                             self.check(cx, "false".into(), k);
                         }
                     }
@@ -1740,7 +1740,7 @@ impl<'a> Gen<'a> {
             let both = self.and(cx, other, empty)?;
             if !matches!(both, V::C(CV::Bool(false))) {
                 let ok = self.not(cx, both)?;
-                let k = overflow(Why::Value, "function", "its keys");
+                let k = overflow(Why::EvalUncertain, "function", "its keys");
                 self.check(cx, bv(&ok)?, k);
             }
         }
@@ -1801,7 +1801,7 @@ impl<'a> Gen<'a> {
         // key, keeps every key the map may hold, so the next round types a map over them
         if !matches!(ok, V::C(CV::Bool(true))) {
             self.widen_to_map(elem, 0, &graph);
-            let k = overflow(Why::Value, "function", "its keys");
+            let k = overflow(Why::EncodingLimit, "function", "its keys");
             self.check(cx, bv(&ok)?, k);
         }
         let long = self.and(cx, ok, long)?;
@@ -1981,7 +1981,7 @@ impl<'a> Gen<'a> {
         }
         if !matches!(unsure, V::C(CV::Bool(false))) {
             let ok = self.not(cx, unsure)?;
-            let k = overflow(Why::Value, "function", "its keys");
+            let k = overflow(Why::EvalUncertain, "function", "its keys");
             self.check(cx, bv(&ok)?, k);
         }
         Ok(acc)
@@ -2881,12 +2881,12 @@ impl<'a> Gen<'a> {
         let ix = match same {
             (V::C(CV::Bool(true)), ix) => ix,
             (V::C(CV::Bool(false)), _) => {
-                let k = overflow(Why::Value, "function", "its keys");
+                let k = overflow(Why::EncodingLimit, "function", "its keys");
                 self.check(cx, "false".into(), k);
                 return Ok(None);
             }
             (b, ix) => {
-                let k = overflow(Why::Value, "function", "its keys");
+                let k = overflow(Why::EncodingLimit, "function", "its keys");
                 self.check(cx, bv(&b)?, k);
                 ix
             }

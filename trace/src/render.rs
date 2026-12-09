@@ -48,27 +48,26 @@ pub enum Raised {
 impl Raised {
     /// The error a model's `fault` code names, or `None` for one the encoding failed
     pub fn of_fault(code: u32) -> Option<Self> {
-        match code & FAULT_KIND {
-            FAULT_ASSERT => Some(Self::Assert),
-            FAULT_EVAL if code & FAULT_MODULE != 0 => Some(Self::Module),
-            FAULT_EVAL => Some(Self::Error),
-            _ => None,
+        match warpspec_abi::FaultCause::from_code(code)?.raised()? {
+            warpspec_abi::RaisedKind::Assert => Some(Self::Assert),
+            warpspec_abi::RaisedKind::Core => Some(Self::Error),
+            warpspec_abi::RaisedKind::Module => Some(Self::Module),
         }
     }
 }
 
 /// The bits of a model's `fault` code that name its kind; the bits above flag the check stage
 /// that raised it (`FAULT_CONSTRAINT`, `FAULT_ACTION_CONSTRAINT`) and by what (`FAULT_MODULE`)
-pub const FAULT_KIND: u32 = 3;
+pub const FAULT_KIND: u32 = warpspec_abi::FAULT_KIND_MASK;
 
 /// The model's `FAULT_EVAL`: a check of an error TLC raises failed
-pub const FAULT_EVAL: u32 = 2;
+pub const FAULT_EVAL: u32 = warpspec_abi::FAULT_EVAL;
 
 /// The model's `FAULT_ASSERT`: an Assert's first argument was FALSE
-pub const FAULT_ASSERT: u32 = 3;
+pub const FAULT_ASSERT: u32 = warpspec_abi::FAULT_ASSERT;
 
 /// The model's `FAULT_MODULE`: flags a `FAULT_EVAL` a standard module's operator raised
-pub const FAULT_MODULE: u32 = 16;
+pub const FAULT_MODULE: u32 = warpspec_abi::FAULT_MODULE;
 
 impl Failure {
     /// The state the trace search looks for
@@ -112,7 +111,7 @@ pub fn render(
                 site = at;
                 let a = op_name(layout.slot_name(k));
                 (
-                    "encoding overflow",
+                    warpspec_abi::FaultCause::EncodingLimit.violation_kind(),
                     Some(a),
                     format!(
                         "Error: Encoding overflow computing a successor of state {n} with action {a}"
@@ -120,7 +119,7 @@ pub fn render(
                 )
             }
             _ => (
-                "encoding overflow",
+                warpspec_abi::FaultCause::EncodingLimit.violation_kind(),
                 None,
                 format!("Error: Encoding overflow computing a successor of state {n}"),
             ),
@@ -135,14 +134,14 @@ pub fn render(
             let a = op_name(layout.slot_name(k));
             match raised {
                 Raised::Assert => (
-                    "assert",
+                    warpspec_abi::FaultCause::AssertFalse.violation_kind(),
                     Some(a),
                     format!(
                         "Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"
                     ),
                 ),
                 Raised::Error | Raised::Module => (
-                    "evaluation error",
+                    warpspec_abi::FaultCause::EvalError.violation_kind(),
                     Some(a),
                     format!(
                         "Error: Evaluating action {a} failed computing a successor of state {n}"

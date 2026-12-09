@@ -57,6 +57,11 @@ fn main() {
     let lir = format!("warpspec-lir {lir}");
     a = fnv(a, lir.as_bytes());
     b = fnv(b, lir.as_bytes());
+    let abi = std::env::var("DEP_WARPSPEC_ABI_SOURCES")
+        .expect("warpspec-abi's build script reports its sources' hash");
+    let abi = format!("warpspec-abi {abi}");
+    a = fnv(a, abi.as_bytes());
+    b = fnv(b, abi.as_bytes());
     // a file, not rustc-env, which rustdoc's doctest builds do not get
     let out = PathBuf::from(std::env::var_os("OUT_DIR").expect("set by cargo"));
     std::fs::write(out.join("sources.txt"), format!("{a:016x}{b:016x}"))

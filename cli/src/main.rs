@@ -35,6 +35,7 @@ mod eligibility;
 mod explain;
 mod generator;
 mod gpu_build;
+mod gpu_compat;
 mod gpu_sim;
 mod gpu_trace;
 mod interp;

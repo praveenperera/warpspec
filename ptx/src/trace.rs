@@ -29,19 +29,19 @@ use crate::kernels::{
 };
 use crate::lower::{DataSet, ModuleCx, R, Val, translate, translate_out};
 
-/// `build`'s results, as the generated models number them
-const BUILT: u64 = 0;
-const CONSTRAINED: u64 = 1;
-const DISABLED: u64 = 2;
-const OVERFLOW: u64 = 3;
+/// `build`'s results, from `warpspec-abi`
+const BUILT: u64 = warpspec_abi::BUILT as u64;
+const CONSTRAINED: u64 = warpspec_abi::CONSTRAINED as u64;
+const DISABLED: u64 = warpspec_abi::DISABLED as u64;
+const OVERFLOW: u64 = warpspec_abi::OVERFLOW as u64;
+const OUTCOME_MASK: u64 = warpspec_abi::OUTCOME_MASK as u64;
+const COUNT_SHIFT: u64 = warpspec_abi::COUNT_SHIFT as u64;
 
-/// The overflow sites the count kernel names beside the generator's own, as
-/// `warpspec_trace::twopass::NO_SITE` and the host's `generated::TRUNCATED_SITE` and
-/// `generated::FORK_SITE` number them: no overflow, a sequence a pruned successor cut short,
-/// and a branch count past `MULT_MAX`
-pub(crate) const NO_SITE: u64 = u64::MAX;
-pub(crate) const TRUNCATED_SITE: u64 = u64::MAX - 1;
-pub(crate) const FORK_SITE: u64 = u64::MAX - 2;
+/// The overflow sites the count kernel names beside the generator's own, from `warpspec-abi`:
+/// no overflow, a sequence a pruned successor cut short, and a branch count past `MULT_MAX`
+pub(crate) const NO_SITE: u64 = warpspec_abi::NO_SITE;
+pub(crate) const TRUNCATED_SITE: u64 = warpspec_abi::TRUNCATED_SITE;
+pub(crate) const FORK_SITE: u64 = warpspec_abi::FORK_SITE;
 
 /// The functions that build a state's successors slot by slot
 pub(crate) struct Slots<'m> {
@@ -230,8 +230,8 @@ struct Split {
 }
 
 fn split(b: &mut Body, r: Reg) -> Split {
-    let c = b.op2(Op2::And, It::U32, r, 3);
-    let raw = b.op2(Op2::Shr, It::U32, r, 2);
+    let c = b.op2(Op2::And, It::U32, r, OUTCOME_MASK);
+    let raw = b.op2(Op2::Shr, It::U32, r, COUNT_SHIFT);
     let j = b.op2(Op2::Max, It::U32, raw, 1);
     let zero = b.setp(Cmp::Eq, It::U32, raw, 0);
     let on = b.setp(Cmp::Ne, It::U32, c, DISABLED);

@@ -18,7 +18,7 @@ use crate::generator::{
 use crate::nvrtc_install;
 use crate::outcome::{
     BfsTotals, CheckStage, Diagnostics, EvalError, Failure, InitTotals, OverflowSite, Stop,
-    StopKind, StopTotals, Verdict, parse_runner,
+    StopKind, StopTotals, Verdict,
 };
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, Exe, RunPlan, Search, Simulate};
@@ -1111,10 +1111,10 @@ fn run_ready(opts: &CheckOptions, report: &mut Draft, mut ready: Ready) -> Resul
             );
         }
     };
-    let mut parsed = parse_runner(output.success, &output.stdout, &output.stderr);
-    // the runner names an overflow beside the invariant a level failed, whose successor may
-    // fail an invariant TLC checks first
-    let rerun_overflow = crate::outcome::level_overflowed(&output.stderr);
+    let mut parsed = output.parse_outcome();
+    // the runner names an overflow beside the invariant a level failed in its typed stop record,
+    // whose successor may fail an invariant TLC checks first
+    let rerun_overflow = parsed.level_overflow;
     report.level_overflow = rerun_overflow;
     if opts.continue_search && !report.no_next_action {
         continued(report, opts, &mut parsed.verdict);

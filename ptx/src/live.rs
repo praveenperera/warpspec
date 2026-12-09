@@ -97,7 +97,7 @@ pub const F_ACCEPT: u32 = 2;
 /// constraint x's A is disabled, an edge that is constraint x's `<<A>>_v` step, any edge, or
 /// cell x
 pub const NEED_ACCEPT: u64 = 0;
-pub const NEED_DISABLED: u64 = 1;
+pub const NEED_DISABLED: u64 = warpspec_abi::NEED_DISABLED;
 pub const NEED_TAKEN: u64 = 2;
 pub const NEED_ANY_EDGE: u64 = 3;
 pub const NEED_CELL: u64 = 4;

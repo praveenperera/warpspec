@@ -685,7 +685,7 @@ impl Gen<'_> {
             return match self.key_const(t, c) {
                 Some(k) => Ok(format!("{k}u64")),
                 None => {
-                    let k = overflow(Why::Value, "set", "members its keys encode");
+                    let k = overflow(Why::EncodingLimit, "set", "members its keys encode");
                     self.check(cx, "false".into(), k);
                     Ok("0u64".into())
                 }
@@ -2025,5 +2025,5 @@ fn top_of_all<'c>(mut xs: impl Iterator<Item = &'c CV>) -> Option<Top> {
 /// The kind of a check that fails where a sparse set outgrows the member slots it is built
 /// with, which no wider layout flag holds
 fn sp_overflow() -> Kind {
-    overflow(Why::Value, "set", "members up to its capacity")
+    overflow(Why::EncodingLimit, "set", "members up to its capacity")
 }

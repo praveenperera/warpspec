@@ -16,6 +16,10 @@ use serde::{Deserialize, Serialize};
 pub struct GenMeta {
     /// `GENERATOR_CONTRACT` of the generator that wrote it
     pub contract: u32,
+    /// Compile-time `warpspec-abi` schema fingerprint (`warpspec_abi::ABI_SCHEMA_HASH`),
+    /// detecting any ABI wire drift automatically
+    #[serde(default)]
+    pub abi_hash: u64,
     /// The identity of the running generator executable (its file's device, inode, size,
     /// times and path), which warpspec compares across a check's generator runs so one
     /// replaced partway through is refused; None where the platform gives none
@@ -55,6 +59,10 @@ pub struct GenMeta {
     /// Why the run failed, None for a run that succeeded or crashed
     #[serde(default)]
     pub failure: Option<GenFailure>,
+    /// Typed actionable hint attached to [`Self::failure`], so `warpspec` never scans error
+    /// text to pick a hint
+    #[serde(default)]
+    pub hint: Option<GenHint>,
     /// Whether `--no-effects` refused a process, or a write before one, whose result the
     /// evaluation needed: only then may a run that performs the effects get further
     #[serde(default)]
@@ -70,6 +78,7 @@ impl GenMeta {
     pub fn started() -> Self {
         Self {
             contract: crate::GENERATOR_CONTRACT,
+            abi_hash: warpspec_abi::ABI_SCHEMA_HASH,
             ..Self::default()
         }
     }
@@ -191,6 +200,128 @@ pub struct UnderSymmetry {
     pub tableau: Vec<String>,
 }
 
+/// Typed actionable hint emitted alongside a generator failure
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GenHint {
+    /// Suggest `--lib` for a missing module
+    MissingModule,
+    /// Suggest `--skip-liveness` for an unsupported liveness/fairness/PROPERTY construct
+    SkipLiveness,
+}
+
+impl GenHint {
+    pub const fn abi_kind(self) -> warpspec_abi::GenHintKind {
+        match self {
+            Self::MissingModule => warpspec_abi::GenHintKind::MissingModule,
+            Self::SkipLiveness => warpspec_abi::GenHintKind::SkipLiveness,
+        }
+    }
+
+    pub const fn from_abi_kind(kind: warpspec_abi::GenHintKind) -> Self {
+        match kind {
+            warpspec_abi::GenHintKind::MissingModule => Self::MissingModule,
+            warpspec_abi::GenHintKind::SkipLiveness => Self::SkipLiveness,
+        }
+    }
+}
+
+impl Serialize for GenHint {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.abi_kind().as_wire())
+    }
+}
+
+impl<'de> Deserialize<'de> for GenHint {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let s = String::deserialize(deserializer)?;
+        warpspec_abi::GenHintKind::from_wire(&s)
+            .map(Self::from_abi_kind)
+            .ok_or_else(|| serde::de::Error::custom(format!("unknown GenHint: {s}")))
+    }
+}
+
+/// Typed reason TLC failed to build a temporal formula's tableau
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TemporalFailure {
+    /// A constant part is no Boolean, `EC.TLC_EXPECTED_VALUE`, naming the expression
+    NotBoolean(String),
+    /// `<><<A>>_v` under no `[]`, `EC.TLC_LIVE_WRONG_FORMULA_FORMAT`
+    ActionForm,
+    /// `x \div 0` in a constant part, `EC.TLC_MODULE_DIVISION_BY_ZERO`
+    DivisionByZero,
+    /// Any other error, which TLC reports as an EvalException
+    Eval(String),
+}
+
+impl Serialize for TemporalFailure {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        use serde::ser::SerializeMap;
+        let detail = match self {
+            Self::NotBoolean(e) | Self::Eval(e) => Some(e.as_str()),
+            Self::ActionForm | Self::DivisionByZero => None,
+        };
+        let mut map = serializer.serialize_map(Some(if detail.is_some() { 2 } else { 1 }))?;
+        map.serialize_entry("kind", self.abi_kind().as_wire())?;
+        if let Some(d) = detail {
+            map.serialize_entry("detail", d)?;
+        }
+        map.end()
+    }
+}
+
+impl<'de> Deserialize<'de> for TemporalFailure {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        struct Wire {
+            kind: String,
+            #[serde(default)]
+            detail: Option<String>,
+        }
+        let w = Wire::deserialize(deserializer)?;
+        let kind = warpspec_abi::TemporalFailureKind::from_wire(&w.kind).ok_or_else(|| {
+            serde::de::Error::custom(format!("unknown TemporalFailure: {}", w.kind))
+        })?;
+        match kind {
+            warpspec_abi::TemporalFailureKind::NotBoolean => w
+                .detail
+                .map(Self::NotBoolean)
+                .ok_or_else(|| serde::de::Error::missing_field("detail")),
+            warpspec_abi::TemporalFailureKind::ActionForm => Ok(Self::ActionForm),
+            warpspec_abi::TemporalFailureKind::DivisionByZero => Ok(Self::DivisionByZero),
+            warpspec_abi::TemporalFailureKind::Eval => w
+                .detail
+                .map(Self::Eval)
+                .ok_or_else(|| serde::de::Error::missing_field("detail")),
+        }
+    }
+}
+
+impl TemporalFailure {
+    const NOT_BOOLEAN: &str = "TLC expected a boolean value, but did not find one. ";
+    const ACTION_FORM: &str =
+        "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
+    const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
+
+    pub const fn abi_kind(&self) -> warpspec_abi::TemporalFailureKind {
+        match self {
+            Self::NotBoolean(_) => warpspec_abi::TemporalFailureKind::NotBoolean,
+            Self::ActionForm => warpspec_abi::TemporalFailureKind::ActionForm,
+            Self::DivisionByZero => warpspec_abi::TemporalFailureKind::DivisionByZero,
+            Self::Eval(_) => warpspec_abi::TemporalFailureKind::Eval,
+        }
+    }
+
+    /// TLC's message, or the generator's for `Eval`
+    pub fn message(&self) -> String {
+        match self {
+            Self::NotBoolean(e) => format!("{}{e}", Self::NOT_BOOLEAN),
+            Self::ActionForm => Self::ACTION_FORM.to_string(),
+            Self::DivisionByZero => Self::DIVISION_BY_ZERO.to_string(),
+            Self::Eval(m) => m.clone(),
+        }
+    }
+}
+
 /// Why a generator run failed, with TLC's verdict where TLC fails the same way
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -214,9 +345,11 @@ pub enum GenFailure {
     /// negation has no behavior to search for: TLC's `EC.TLC_LIVE_FORMULA_TAUTOLOGY`, exit 77
     Tautology,
     /// A constant part of a PROPERTY fails to evaluate, or is no Boolean, as TLC builds its
-    /// liveness tableau before it checks the ASSUMEs: TLC's general error, exit 255. `error`
-    /// is TLC's message
-    Temporal { property: String, error: String },
+    /// liveness tableau before it checks the ASSUMEs: TLC's general error, exit 255
+    Temporal {
+        property: String,
+        failure: TemporalFailure,
+    },
     /// Anything else, such as a construct the generator does not support
     Other(String),
 }
@@ -242,5 +375,27 @@ mod tests {
         assert_eq!(back, meta);
         assert_eq!(back.symmetry_liveness, None);
         assert_eq!(back.contract, crate::GENERATOR_CONTRACT);
+    }
+
+    #[test]
+    fn gen_hint_and_temporal_failure_use_abi_wire_tags() {
+        for hint in [GenHint::MissingModule, GenHint::SkipLiveness] {
+            let s = serde_json::to_string(&hint).unwrap();
+            assert_eq!(s, format!("\"{}\"", hint.abi_kind().as_wire()));
+            assert_eq!(serde_json::from_str::<GenHint>(&s).unwrap(), hint);
+        }
+        for failure in [
+            TemporalFailure::NotBoolean("42".into()),
+            TemporalFailure::ActionForm,
+            TemporalFailure::DivisionByZero,
+            TemporalFailure::Eval("boom".into()),
+        ] {
+            let v = serde_json::to_value(&failure).unwrap();
+            assert_eq!(v["kind"].as_str(), Some(failure.abi_kind().as_wire()));
+            assert_eq!(
+                serde_json::from_value::<TemporalFailure>(v).unwrap(),
+                failure
+            );
+        }
     }
 }

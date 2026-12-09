@@ -334,10 +334,11 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     if sl.cx.probe {
         // an error TLC raises, or a value cut short that TLC reads, before evaluating the
         // branch's later guards, which may be false; each check leaves its own site
+        let shift = warpspec_abi::COUNT_SHIFT;
         for (i, (c, k)) in sl.cx.checks.iter().enumerate() {
             writeln!(
                 o,
-                "{ind}    if !({c}) {{ t[0] = {}; break 'b (1 << 2) | OVERFLOW; }}",
+                "{ind}    if !({c}) {{ t[0] = {}; break 'b (1 << {shift}) | OVERFLOW; }}",
                 check_site(sl, i, *k)
             )
             .unwrap();
@@ -396,19 +397,21 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             } else {
                 run[0].0.clone()
             };
+            let shift = warpspec_abi::COUNT_SHIFT;
             writeln!(
                 o,
-                "{ind}    if !{c} {{ t[0] = {site}; break 'b ({kc} << 2) | OVERFLOW; }}"
+                "{ind}    if !{c} {{ t[0] = {site}; break 'b ({kc} << {shift}) | OVERFLOW; }}"
             )
             .unwrap();
         }
     };
     let prune = |o: &mut String, xs: &[String]| {
         if !xs.is_empty() {
+            let shift = warpspec_abi::COUNT_SHIFT;
             let r = if fault {
                 "0".to_string()
             } else {
-                format!("({kc} << 2) | CONSTRAINED")
+                format!("({kc} << {shift}) | CONSTRAINED")
             };
             writeln!(o, "{ind}    if !({}) {{ break 'b {r}; }}", conj(xs)).unwrap();
         }
@@ -485,9 +488,10 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         } else {
             ""
         };
+        let shift = warpspec_abi::COUNT_SHIFT;
         writeln!(
             o,
-            "{ind}    let cs: u64 = constraint_status(t);\n{ind}    if cs >= 2 {{ t[0] = cs - 2; break 'b ({kc} << 2) | OVERFLOW; }}\n{ind}    if cs == 1 {{ {pruned}break 'b ({kc} << 2) | CONSTRAINED; }}"
+            "{ind}    let cs: u64 = constraint_status(t);\n{ind}    if cs >= 2 {{ t[0] = cs - 2; break 'b ({kc} << {shift}) | OVERFLOW; }}\n{ind}    if cs == 1 {{ {pruned}break 'b ({kc} << {shift}) | CONSTRAINED; }}"
         )
         .unwrap();
         // TLC fingerprints a successor only after the runtime CONSTRAINT keeps it
@@ -496,14 +500,15 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     }
     // TLC evaluates the VIEW only on a successor the constraints keep, and stops on its error;
     // the view's checks name no site
+    let shift = warpspec_abi::COUNT_SHIFT;
     if m.view.as_ref().is_some_and(|v| v.ok != "true") {
         writeln!(
             o,
-            "{ind}    if !view_ok(t) {{ t[0] = NO_SITE; break 'b ({kc} << 2) | OVERFLOW; }}"
+            "{ind}    if !view_ok(t) {{ t[0] = NO_SITE; break 'b ({kc} << {shift}) | OVERFLOW; }}"
         )
         .unwrap();
     }
-    writeln!(o, "{ind}    ({kc} << 2) | BUILT").unwrap();
+    writeln!(o, "{ind}    ({kc} << {shift}) | BUILT").unwrap();
     write!(o, "{ind}}}").unwrap();
     o
 }
@@ -614,6 +619,8 @@ fn pruned_fn(k: usize, sl: &Slot, p: &Pruned) -> String {
 /// no overflow: TLC meets that failure in the successor whatever its count, and an overflow
 /// beside it would stop the level as one that can hide another failure
 fn copies(ind: &str, t: &str, pruned: Option<&str>, forks: bool) -> String {
+    let mask = warpspec_abi::OUTCOME_MASK;
+    let shift = warpspec_abi::COUNT_SHIFT;
     let fails = if forks { "fork = false;\n" } else { "" };
     let pruned = pruned.map_or(String::new(), |call| {
         let fails = if forks {
@@ -622,7 +629,7 @@ fn copies(ind: &str, t: &str, pruned: Option<&str>, forks: bool) -> String {
             String::new()
         };
         format!(
-            "{ind}    if S::PRUNED && c == CONSTRAINED {{\n{ind}        let code = {call};\n{fails}{ind}        let mut j = if wide {{ 1 }} else {{ r >> 2 }};\n{ind}        while code != 0 && j > 0 {{\n{ind}            j -= 1;\n{ind}            sink.pruned(code);\n{ind}        }}\n{ind}    }}\n"
+            "{ind}    if S::PRUNED && c == CONSTRAINED {{\n{ind}        let code = {call};\n{fails}{ind}        let mut j = if wide {{ 1 }} else {{ r >> {shift} }};\n{ind}        while code != 0 && j > 0 {{\n{ind}            j -= 1;\n{ind}            sink.pruned(code);\n{ind}        }}\n{ind}    }}\n"
         )
     });
     let tail = if forks {
@@ -633,7 +640,7 @@ fn copies(ind: &str, t: &str, pruned: Option<&str>, forks: bool) -> String {
         format!("{ind}    if wide {{\n{ind}        sink.overflow();\n{ind}    }}\n{pruned}")
     };
     format!(
-        "let c = r & 3;\n{ind}if c != DISABLED {{\n{ind}    let wide = r >> 2 == 0;\n{ind}    let mut j = if wide {{ 1 }} else {{ r >> 2 }};\n{ind}    // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0\n{ind}    n = if n > 0xffff_ffffu32 - j {{ 0xffff_ffffu32 }} else {{ n + j }};\n{ind}    while j > 0 {{\n{ind}        j -= 1;\n{ind}        sink.generated();\n{ind}        if c == BUILT {{\n{ind}            sink.emit({t});\n{ind}        }} else if c == OVERFLOW {{\n{ind}            sink.overflow();\n{ind}        }}\n{ind}    }}\n{tail}{ind}}}"
+        "let c = r & {mask};\n{ind}if c != DISABLED {{\n{ind}    let wide = r >> {shift} == 0;\n{ind}    let mut j = if wide {{ 1 }} else {{ r >> {shift} }};\n{ind}    // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0\n{ind}    n = if n > 0xffff_ffffu32 - j {{ 0xffff_ffffu32 }} else {{ n + j }};\n{ind}    while j > 0 {{\n{ind}        j -= 1;\n{ind}        sink.generated();\n{ind}        if c == BUILT {{\n{ind}            sink.emit({t});\n{ind}        }} else if c == OVERFLOW {{\n{ind}            sink.overflow();\n{ind}        }}\n{ind}    }}\n{tail}{ind}}}"
     )
 }
 
@@ -954,42 +961,9 @@ pub trait Sink {
     fn pruned(&mut self, code: u32);
 }
 
-const BUILT: u32 = 0;
-const CONSTRAINED: u32 = 1;
-const DISABLED: u32 = 2;
-const OVERFLOW: u32 = 3;
-/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
-/// 0 for an error TLC raises
-#[allow(dead_code)]
-const NO_SITE: u64 = u64::MAX;
-/// The site `trace::overflows` names for a pruned successor whose sequence its slot cut
-/// short, which no entry of the generator's `site:` table names; the host's TRUNCATED_SITE
-#[allow(dead_code)]
-const TRUNCATED_SITE: u64 = u64::MAX - 1;
-/// The site `trace::overflows` names for a build whose branch count passed MULT_MAX, which
-/// no check failed for, so `t[0]` holds no site; the host's FORK_SITE
-#[allow(dead_code)]
-const FORK_SITE: u64 = u64::MAX - 2;
-
-/// `fault`'s codes: a value outside the state encoding, an error TLC raises, a false Assert
-pub const FAULT_OVERFLOW: u32 = 1;
-pub const FAULT_EVAL: u32 = 2;
-pub const FAULT_ASSERT: u32 = 3;
-/// Set in a `fault` code whose check is the state CONSTRAINT's, on the successor Next built,
-/// so TLC counts that successor as generated and its trace ends there
-pub const FAULT_CONSTRAINT: u32 = 4;
-/// Set in a `fault` code whose check is the ACTION_CONSTRAINT's, on `(source, successor)` Next
-/// built, so TLC counts that successor as generated and its trace ends there
-pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
-/// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
-pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
-/// Set beside FAULT_EVAL where a standard module's operator raised the error, which TLC's
-/// breadth-first search exits on with its generic code. One line, as the host's checkpoint
-/// identity leaves exactly this line out, so a model that never sets it keeps its identity
-#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;
-
 "#,
     );
+    warpspec_abi::codegen::emit_rust_model_consts(&mut o).unwrap();
     // explicit per-word loads and stores keep the state in registers on the device,
     // where a loop over W could spill it to local memory
     let idx: Vec<usize> = (0..w).collect();
@@ -1279,24 +1253,7 @@ pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
         names.join(", ")
     )
     .unwrap();
-    o.push_str(
-        r#"/// Set in an `invariants_hold` code when evaluating the invariant raised an error TLC
-/// reports too, such as a failed Assert or a function applied outside its domain
-pub const INV_EVAL_ERROR: u32 = 1 << 30;
-/// Set in an `invariants_hold` code when evaluating the invariant gave a value outside the
-/// state encoding
-pub const INV_OVERFLOW: u32 = 1 << 29;
-/// Set in the code of a failed check on a pruned state (`Sink::pruned`, `INIT_PRUNED`) when it
-/// names a PROPERTY conjunct rather than an invariant; then `INV_EVAL_ERROR` marks an error
-/// evaluating it that TLC raises, a false Assert with `INV_OVERFLOW` too, and `INV_OVERFLOW`
-/// alone a value outside the encoding
-pub const PRUNED_PROPERTY: u32 = 1 << 28;
-/// The code `Sink::pruned` takes for a pruned successor whose sequence the slot cut short at
-/// its capacity, so no check can run on it: an encoding overflow
-pub const PRUNED_TRUNCATED: u32 = 1 << 27;
-
-"#,
-    );
+    warpspec_abi::codegen::emit_rust_inv_consts(&mut o).unwrap();
     // the search reports a level's lowest code, which is the first state TLC meets that
     // fails only where every failing state fails with the same one
     let one_code =
@@ -3069,25 +3026,35 @@ fn trace_module(m: &Model, families: bool) -> String {
             )
         }
     };
+    let mask = warpspec_abi::OUTCOME_MASK;
+    let shift = warpspec_abi::COUNT_SHIFT;
     let pruned_build = if families {
-        "let mut it = [0u64; super::FAM];\n                loop {\n                    let from = it;\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    let code = if r & 3 == super::CONSTRAINED { super::pruned(s, k, &from) } else { 0 };\n                    if code != 0 {\n                        f(k, code, &from);\n                    }\n                    if super::cursor_done(&it) {\n                        break;\n                    }\n                }"
+        format!(
+            "let mut it = [0u64; super::FAM];\n                loop {{\n                    let from = it;\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    let code = if r & {mask} == super::CONSTRAINED {{ super::pruned(s, k, &from) }} else {{ 0 }};\n                    if code != 0 {{\n                        f(k, code, &from);\n                    }}\n                    if super::cursor_done(&it) {{\n                        break;\n                    }}\n                }}"
+        )
     } else {
-        "let mut t = *s;\n                let r = super::build(s, &mut t, k);\n                let code = if r & 3 == super::CONSTRAINED { super::pruned(s, k, &[]) } else { 0 };\n                if code != 0 {\n                    f(k, code, &[]);\n                }"
+        format!(
+            "let mut t = *s;\n                let r = super::build(s, &mut t, k);\n                let code = if r & {mask} == super::CONSTRAINED {{ super::pruned(s, k, &[]) }} else {{ 0 }};\n                if code != 0 {{\n                    f(k, code, &[]);\n                }}"
+        )
     };
     // once per copy, as `successors` emits them, so each copy keeps the slot that built it;
     // a count past MULT_MAX, packed as 0, emits one
     let build = slot_body(
-        "r & 3 == super::BUILT",
-        "for _ in 0..(r >> 2).max(1) { f(k, &t); }",
+        &format!("r & {mask} == super::BUILT"),
+        &format!("for _ in 0..(r >> {shift}).max(1) {{ f(k, &t); }}"),
     );
     // the fault of the copy that overflowed, from the cursor `build` started at, and the
     // overflow site its failed check left in t[0]; a count past MULT_MAX, packed as 0,
     // overflows too, though no check of the slot's fails, so it names FORK_SITE; with `cuts`,
     // a pruned copy whose sequence its slot cut short too, where the walk meets it
     let overflow = if families {
-        "let mut it = [0u64; super::FAM];\n                loop {\n                    let from = it;\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    if r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && r >> 2 == 0) {\n                        let site = if r & 3 == super::OVERFLOW { t[0] } else { super::FORK_SITE };\n                        let mut at = from;\n                        let mut t = *s;\n                        f(k, super::fault(s, &mut t, k, &mut at), site, &from);\n                    } else if cuts && r & 3 == super::CONSTRAINED && super::pruned(s, k, &from) == super::PRUNED_TRUNCATED {\n                        f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &from);\n                    }\n                    if super::cursor_done(&it) {\n                        break;\n                    }\n                }".to_string()
+        format!(
+            "let mut it = [0u64; super::FAM];\n                loop {{\n                    let from = it;\n                    let mut t = *s;\n                    let r = super::build(s, &mut t, k, &mut it);\n                    if r & {mask} == super::OVERFLOW || (r & {mask} != super::DISABLED && r >> {shift} == 0) {{\n                        let site = if r & {mask} == super::OVERFLOW {{ t[0] }} else {{ super::FORK_SITE }};\n                        let mut at = from;\n                        let mut t = *s;\n                        f(k, super::fault(s, &mut t, k, &mut at), site, &from);\n                    }} else if cuts && r & {mask} == super::CONSTRAINED && super::pruned(s, k, &from) == super::PRUNED_TRUNCATED {{\n                        f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &from);\n                    }}\n                    if super::cursor_done(&it) {{\n                        break;\n                    }}\n                }}"
+        )
     } else {
-        "let mut t = *s;\n                let r = super::build(s, &mut t, k);\n                if r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && r >> 2 == 0) {\n                    let site = if r & 3 == super::OVERFLOW { t[0] } else { super::FORK_SITE };\n                    let mut t = *s;\n                    f(k, super::fault(s, &mut t, k), site, &[]);\n                } else if cuts && r & 3 == super::CONSTRAINED && super::pruned(s, k, &[]) == super::PRUNED_TRUNCATED {\n                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &[]);\n                }".to_string()
+        format!(
+            "let mut t = *s;\n                let r = super::build(s, &mut t, k);\n                if r & {mask} == super::OVERFLOW || (r & {mask} != super::DISABLED && r >> {shift} == 0) {{\n                    let site = if r & {mask} == super::OVERFLOW {{ t[0] }} else {{ super::FORK_SITE }};\n                    let mut t = *s;\n                    f(k, super::fault(s, &mut t, k), site, &[]);\n                }} else if cuts && r & {mask} == super::CONSTRAINED && super::pruned(s, k, &[]) == super::PRUNED_TRUNCATED {{\n                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE, &[]);\n                }}"
+        )
     };
     // a model that runs TLC's runtime operators builds every slot in order, as its
     // `successors` does, so a slot's guard reads the registers the slots before it wrote

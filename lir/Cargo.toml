@@ -10,6 +10,7 @@ links = "warpspec_lir"
 build = "build.rs"
 
 [dependencies]
+warpspec-abi = { workspace = true }
 quote = "1"
 serde = { version = "1", features = ["derive"] }
 # the IR nests as deeply as a model's expressions, past serde_json's default of 128 levels

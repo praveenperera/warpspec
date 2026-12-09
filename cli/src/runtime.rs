@@ -218,6 +218,7 @@ fn runtime_manifest_rel_ok(rel: &str) -> bool {
     };
     let source = |rest: &str| rest.starts_with("src/") && rest.ends_with(".rs");
     match head {
+        "abi" => matches!(rest, "Cargo.toml" | "build.rs") || source(rest),
         "host" => matches!(rest, "Cargo.toml" | "Cargo.lock" | "build.rs") || source(rest),
         "intern" => {
             matches!(rest, "Cargo.toml" | "build.rs")

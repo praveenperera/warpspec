@@ -14,7 +14,7 @@ use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeSet, HashSet};
 use std::hash::{BuildHasherDefault, Hasher};
 
-use color_eyre::eyre::{Report, Result, bail, eyre};
+use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 
 use crate::generated::{
@@ -560,12 +560,13 @@ pub(crate) fn atom_error<P: Spec>(base: usize, code: u32, initial: bool) -> Resu
             .init
             .iter()
             .any(|&(_, a)| base == 0 && u64::from(a) + 1 == u64::from(code));
-        let on = if initial && init_pred {
-            INIT_SUFFIX
-        } else {
-            ""
-        };
-        bail!("checker error: error evaluating liveness atom {name}{on}");
+        let is_init = initial && init_pred;
+        let on = if is_init { INIT_SUFFIX } else { "" };
+        return Err(Report::new(crate::HostStop::liveness_atom_error(
+            name,
+            is_init,
+            format!("checker error: error evaluating liveness atom {name}{on}"),
+        )));
     }
     Ok(())
 }
@@ -573,11 +574,11 @@ pub(crate) fn atom_error<P: Spec>(base: usize, code: u32, initial: bool) -> Resu
 /// The error that stops a run when evaluating liveness atom `code` past `base` hit an encoding
 /// limit so a wider layout can rerun it.
 pub(crate) fn atom_overflow<P: Spec>(base: usize, code: u32) -> Report {
-    eyre!(
-        "checker error: {}{}",
-        ATOM_OVERFLOW_PREFIX,
-        atom_name::<P>(base, code)
-    )
+    let name = atom_name::<P>(base, code);
+    Report::new(crate::HostStop::liveness_atom_overflow(
+        name,
+        format!("checker error: {ATOM_OVERFLOW_PREFIX}{name}"),
+    ))
 }
 
 /// A hash of a state's own words, distinguishing concrete states within one orbit or view.
@@ -1048,7 +1049,10 @@ fn walk_init<P: Spec, F>(
 /// errors let earlier initial states be checked first.
 pub fn check_pre_init_eval<P: Spec>() -> Result<()> {
     match P::meta().init_error {
-        Some(InitStop::Eval(m)) => bail!("checker error: {m}"),
+        Some(InitStop::Eval(m)) => Err(Report::new(crate::HostStop::init_eval_error(
+            m,
+            format!("checker error: {m}"),
+        ))),
         Some(InitStop::View | InitStop::Constraint(_)) | None => Ok(()),
     }
 }

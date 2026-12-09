@@ -679,6 +679,14 @@ pub struct RunOutput {
     pub seconds: f64,
 }
 
+impl RunOutput {
+    /// Parses this runner's structured JSON output into a typed [`crate::outcome::RunnerOutcome`]
+    /// without scanning stderr for verdicts
+    pub fn parse_outcome(&self) -> crate::outcome::RunnerOutcome {
+        crate::outcome::parse_typed_runner(self.success, &self.stdout, &self.stderr)
+    }
+}
+
 pub fn run(exe: &Exe, plan: &RunPlan) -> Result<RunOutput, Stop> {
     let mut cmd = command_for(exe, plan);
     let start = Instant::now();

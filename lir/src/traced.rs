@@ -47,24 +47,24 @@ const TRACED_FAMILY: &str = "            @CURSOR@ it = ws_fill<@U64@, @FAMW@>(0u
 /// successor that fails a check TLC still makes on it (`@PRUNED@`). A count past `MULT_MAX`,
 /// which `build` packs as 0, is one copy and an overflow, as `successors` has it, at the
 /// host's FORK_SITE where no check failed, and `n` saturates as there
-const TRACED_BODY: &str = "            @U32@ j = r >> 2;
-            bool wide = (r & 3u) != m_DISABLED && j == 0u;
+const TRACED_BODY: &str = "            @U32@ j = r >> @COUNT_SHIFT@;
+            bool wide = (r & @OUTCOME_MASK@u) != m_DISABLED && j == 0u;
             if (wide) {
                 j = 1u;
             }
-            if ((r & 3u) != m_DISABLED) {
+            if ((r & @OUTCOME_MASK@u) != m_DISABLED) {
                 n = n > 0xffffffffu - j ? 0xffffffffu : n + j;
             }
-            if ((r & 3u) == m_BUILT) {
+            if ((r & @OUTCOME_MASK@u) == m_BUILT) {
                 for (; j > 0u; j--) {
                     f.emit(k, t);
                 }
             }
-            if ((r & 3u) == m_OVERFLOW || wide) {
-                f.overflow(k, (r & 3u) == m_OVERFLOW ? t[0] : 0xfffffffffffffffdul);
+            if ((r & @OUTCOME_MASK@u) == m_OVERFLOW || wide) {
+                f.overflow(k, (r & @OUTCOME_MASK@u) == m_OVERFLOW ? t[0] : @FORK_SITE@);
             }
 @PRUNED@";
-const TRACED_PRUNED: &str = "            if ((r & 3u) == m_CONSTRAINED) {
+const TRACED_PRUNED: &str = "            if ((r & @OUTCOME_MASK@u) == m_CONSTRAINED) {
                 @U32@ code = m_pruned(s, k, from);
                 if (code != 0u) {
                     f.pruned(k, code, from);
@@ -132,6 +132,10 @@ pub(crate) fn traced_successors(m: &Module, d: Dialect) -> Result<String, Blocke
             format!("ws_array<ws_u64, {famw}>"),
         ),
     };
+    let fork_site = match d {
+        Dialect::Msl => format!("{:#x}ul", warpspec_abi::FORK_SITE),
+        Dialect::Cuda => format!("{:#x}ull", warpspec_abi::FORK_SITE),
+    };
     let text = TRACED_HEAD.to_string() + &slot.replace("@BODY@", &body) + TRACED_TAIL;
     Ok(text
         .replace("@CURSOR@", &cursor)
@@ -139,7 +143,10 @@ pub(crate) fn traced_successors(m: &Module, d: Dialect) -> Result<String, Blocke
         .replace("@FN@", f)
         .replace("@T@", t)
         .replace("@U32@", u32_)
-        .replace("@U64@", u64_))
+        .replace("@U64@", u64_)
+        .replace("@COUNT_SHIFT@", &warpspec_abi::COUNT_SHIFT.to_string())
+        .replace("@OUTCOME_MASK@", &warpspec_abi::OUTCOME_MASK.to_string())
+        .replace("@FORK_SITE@", &fork_site))
 }
 
 /// A generated model without the slot functions the trace kernels call, which no generator

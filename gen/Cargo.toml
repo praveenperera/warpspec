@@ -15,6 +15,7 @@ name = "warpspec-gen"
 path = "src/main.rs"
 
 [dependencies]
+warpspec-abi = { workspace = true }
 warpspec-syntax = { workspace = true }
 # shared semantic resolution, cfg override precedence, UniqueString interning, and shadowing
 warpspec-sema = { workspace = true }

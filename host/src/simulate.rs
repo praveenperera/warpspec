@@ -664,7 +664,10 @@ fn run_walks<P: Spec>(plan: Plan<'_>, threads: NonZeroUsize) -> (Tally, Option<F
 /// whichever behaviors walk around it
 fn replay<P: Spec>(plan: Plan<'_>, id: u64) -> Result<(Tally, Option<Failure<P::St>>)> {
     if id >= plan.traces {
-        bail!("--replay {id}: the run walks behaviors 0 to {}", plan.traces - 1);
+        return Err(color_eyre::Report::new(crate::HostStop::usage(
+            format!("--replay {id}: the run walks behaviors 0 to {}", plan.traces - 1),
+            None,
+        )));
     }
     let mut tally = Tally::default();
     let mut path = Vec::new();

@@ -38,13 +38,13 @@ use crate::lower::{DataSet, ModuleCx, PrunedCodes, R, Sink, Val, fold_first_fail
 use crate::trace::Slots;
 use crate::wide;
 
-pub(crate) const ERR_INVARIANT: u64 = 1;
-pub(crate) const ERR_FRONTIER_FULL: u64 = 2;
-/// The error bit an encoding overflow sets, as kernels/src/lib.rs numbers them
-pub(crate) const ERR_ENCODING: u64 = 4;
-pub(crate) const ERR_TABLE_FULL: u64 = 8;
-pub(crate) const ERR_DEADLOCK: u64 = 16;
-pub(crate) const ERR_SET_FULL: u64 = 32;
+pub(crate) const ERR_INVARIANT: u64 = warpspec_abi::ERR_INVARIANT;
+pub(crate) const ERR_FRONTIER_FULL: u64 = warpspec_abi::ERR_FRONTIER_FULL;
+/// The error bit an encoding overflow sets, from `warpspec-abi`
+pub(crate) const ERR_ENCODING: u64 = warpspec_abi::ERR_ENCODING;
+pub(crate) const ERR_TABLE_FULL: u64 = warpspec_abi::ERR_TABLE_FULL;
+pub(crate) const ERR_DEADLOCK: u64 = warpspec_abi::ERR_DEADLOCK;
+pub(crate) const ERR_SET_FULL: u64 = warpspec_abi::ERR_SET_FULL;
 
 /// A probe sequence this long means the table is effectively full
 pub(crate) const MAX_PROBE: u64 = 1 << 16;

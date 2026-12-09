@@ -93,6 +93,7 @@ fn build_tag() -> Result<&'static str, String> {
             warpspec_host::model_abi::ABI_VERSION
                 .to_le_bytes()
                 .as_slice(),
+            warpspec_abi::ABI_SCHEMA_HASH.to_le_bytes().as_slice(),
             CODE_BUILD.as_bytes(),
             target.as_bytes(),
         ] {

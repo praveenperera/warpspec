@@ -341,13 +341,13 @@ fn check_gen<M: Registry>(model: &generated::GenArgs, compact: Option<u64>, spil
     Ok(())
 }
 
-const ERR_INVARIANT: u64 = 1;
-const ERR_FRONTIER_FULL: u64 = 2;
-const ERR_ENCODING: u64 = 4;
-const ERR_TABLE_FULL: u64 = 8;
-const ERR_DEADLOCK: u64 = 16;
+const ERR_INVARIANT: u64 = warpspec_abi::ERR_INVARIANT;
+const ERR_FRONTIER_FULL: u64 = warpspec_abi::ERR_FRONTIER_FULL;
+const ERR_ENCODING: u64 = warpspec_abi::ERR_ENCODING;
+const ERR_TABLE_FULL: u64 = warpspec_abi::ERR_TABLE_FULL;
+const ERR_DEADLOCK: u64 = warpspec_abi::ERR_DEADLOCK;
 /// The compact visited set had no free entry for a new state
-const ERR_SET_FULL: u64 = 32;
+const ERR_SET_FULL: u64 = warpspec_abi::ERR_SET_FULL;
 const TAG: u64 = 1 << 63;
 const MAX_PROBE: u32 = 1 << 16;
 
@@ -363,14 +363,125 @@ fn buf_len(n: u64, words: usize) -> Result<usize> {
         .ok_or_else(|| color_eyre::eyre::eyre!("buffer of {n} entries of {words} words doesn't fit in memory"))
 }
 
+/// Typed runner stop error carrying a [`warpspec_abi::StopReason`] alongside its exact human
+/// message (so stderr remains unchanged while `run_cli` emits structured JSON on stdout).
+#[derive(Debug)]
+pub(crate) struct HostStop {
+    pub reason: warpspec_abi::StopReason,
+    pub message: String,
+    pub hint: Option<&'static str>,
+    pub atom: Option<String>,
+    pub initial: bool,
+    pub errors: u64,
+    pub invariant: Option<String>,
+}
+
+impl HostStop {
+    pub(crate) fn checker_bits(err: u64, inv: &str, message: String) -> Self {
+        Self {
+            reason: warpspec_abi::StopReason::CheckerBits,
+            message,
+            hint: None,
+            atom: None,
+            initial: false,
+            errors: err,
+            invariant: (!inv.is_empty()).then(|| inv.to_string()),
+        }
+    }
+
+    pub(crate) fn capacity(kind: warpspec_abi::CapacityKind, message: impl Into<String>) -> Self {
+        Self {
+            reason: warpspec_abi::StopReason::Capacity(kind),
+            message: message.into(),
+            hint: None,
+            atom: None,
+            initial: false,
+            errors: 0,
+            invariant: None,
+        }
+    }
+
+    pub(crate) fn liveness_atom_error(atom: impl Into<String>, initial: bool, message: impl Into<String>) -> Self {
+        Self {
+            reason: warpspec_abi::StopReason::LivenessAtomError,
+            message: message.into(),
+            hint: None,
+            atom: Some(atom.into()),
+            initial,
+            errors: 0,
+            invariant: None,
+        }
+    }
+
+    pub(crate) fn liveness_atom_overflow(atom: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            reason: warpspec_abi::StopReason::LivenessAtomOverflow,
+            message: message.into(),
+            hint: None,
+            atom: Some(atom.into()),
+            initial: false,
+            errors: 0,
+            invariant: None,
+        }
+    }
+
+    pub(crate) fn init_eval_error(raw: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            reason: warpspec_abi::StopReason::InitEvalError,
+            message: message.into(),
+            hint: None,
+            atom: Some(raw.into()),
+            initial: true,
+            errors: 0,
+            invariant: None,
+        }
+    }
+
+    pub(crate) fn usage(message: impl Into<String>, hint: Option<&'static str>) -> Self {
+        Self {
+            reason: warpspec_abi::StopReason::Usage,
+            message: message.into(),
+            hint,
+            atom: None,
+            initial: false,
+            errors: 0,
+            invariant: None,
+        }
+    }
+
+    pub(crate) fn need_skip_liveness(message: impl Into<String>) -> Self {
+        Self {
+            reason: warpspec_abi::StopReason::NeedSkipLiveness,
+            message: message.into(),
+            hint: None,
+            atom: None,
+            initial: false,
+            errors: 0,
+            invariant: None,
+        }
+    }
+}
+
+impl std::fmt::Display for HostStop {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for HostStop {}
+
 fn check_err(err: u64) -> Result<()> {
     check_err_inv(err, "invariant violated")
 }
 
 /// `check_err`, reporting `inv` for a failed invariant
 fn check_err_inv(err: u64, inv: &str) -> Result<()> {
+    const KNOWN_ERRORS: u64 = ERR_INVARIANT | ERR_FRONTIER_FULL | ERR_ENCODING | ERR_TABLE_FULL | ERR_DEADLOCK | ERR_SET_FULL;
+    if err & !KNOWN_ERRORS != 0 {
+        return Err(color_eyre::Report::new(HostStop::checker_bits(err, inv, format!("checker error: unknown error bits {err:#x}"))));
+    }
     match err_message(err, inv) {
-        Some(m) => bail!("{m}"),
+        Some(m) => Err(color_eyre::Report::new(HostStop::checker_bits(err, inv, m))),
         None => Ok(()),
     }
 }
@@ -591,7 +702,10 @@ mod gpu {
             let st = stream.clone_dtoh(&stats)?;
             check_err(st[3])?;
             if n_cur > frontier {
-                bail!("frontier overflow: {n_cur} > {frontier}");
+                return Err(color_eyre::Report::new(HostStop::capacity(
+                    warpspec_abi::CapacityKind::FrontierOverflow,
+                    format!("frontier overflow: {n_cur} > {frontier}"),
+                )));
             }
 
             if n_cur == 0 {
@@ -890,9 +1004,126 @@ fn exit_on(code: u8) -> Result<()> {
     }
 }
 
+fn runner_stop_json(e: &color_eyre::Report) -> Value {
+    use warpspec_abi::{CheckerCauseKind, InvFailureKind, RaisedOn as AbiRaisedOn, StopReason};
+
+    if let Some(d) = e.downcast_ref::<explore::Diagnosed>() {
+        return runner_stop_json(d.inner());
+    }
+    if let Some(stop) = e.downcast_ref::<generated::Stopped>() {
+        let raised_on = match stop.raised_on {
+            generated::RaisedOn::Unknown => AbiRaisedOn::Unknown,
+            generated::RaisedOn::Kept => AbiRaisedOn::Kept,
+            generated::RaisedOn::Initial => AbiRaisedOn::Initial,
+            generated::RaisedOn::Pruned => AbiRaisedOn::Pruned,
+        };
+        let cause = match stop.cause {
+            generated::Cause::Deadlock => json!({ "kind": CheckerCauseKind::Deadlock.as_wire() }),
+            generated::Cause::Overflow => json!({ "kind": CheckerCauseKind::EncodingOverflow.as_wire() }),
+            generated::Cause::Invariant { failure, .. } => match failure {
+                generated::InvFailure::Violated(name) => json!({
+                    "kind": CheckerCauseKind::Invariant.as_wire(),
+                    "invariant_kind": InvFailureKind::Violated.as_wire(),
+                    "name": name,
+                }),
+                generated::InvFailure::EvalError(name) => json!({
+                    "kind": CheckerCauseKind::Invariant.as_wire(),
+                    "invariant_kind": InvFailureKind::EvalError.as_wire(),
+                    "name": name,
+                    "raised_on": raised_on.as_wire(),
+                }),
+                generated::InvFailure::Overflow(name) => json!({
+                    "kind": CheckerCauseKind::Invariant.as_wire(),
+                    "invariant_kind": InvFailureKind::Overflow.as_wire(),
+                    "name": name,
+                }),
+            },
+        };
+        return json!({
+            "kind": StopReason::CheckerStop.as_wire(),
+            "cause": cause,
+            "other_errors": stop.other,
+            "level_overflow": (stop.other & ERR_ENCODING) != 0,
+        });
+    }
+    if let Some(p) = e.downcast_ref::<init_order::PropertyError>() {
+        return json!({
+            "kind": StopReason::LivenessAtomError.as_wire(),
+            "atom": p.atom,
+            "initial": true,
+        });
+    }
+    if let Some(err) = e.downcast_ref::<generated::InitError>() {
+        return match err.stop {
+            generated::InitStop::View => json!({
+                "kind": StopReason::InitViewError.as_wire(),
+            }),
+            generated::InitStop::Eval(m) | generated::InitStop::Constraint(m) => json!({
+                "kind": StopReason::InitEvalError.as_wire(),
+                "message": m,
+            }),
+        };
+    }
+    if let Some(r) = e.downcast_ref::<generated::RecountLimit>() {
+        return json!({
+            "kind": StopReason::RecountLimit.as_wire(),
+            "message": r.to_string(),
+            "ambiguous": r.ambiguous,
+        });
+    }
+    if let Some(h) = e.downcast_ref::<HostStop>() {
+        return match h.reason {
+            StopReason::CheckerBits => json!({
+                "kind": StopReason::CheckerBits.as_wire(),
+                "errors": h.errors,
+                "invariant": h.invariant,
+                "level_overflow": (h.errors & ERR_ENCODING) != 0,
+                "message": h.message,
+            }),
+            StopReason::InitEvalError => json!({
+                "kind": StopReason::InitEvalError.as_wire(),
+                "message": h.atom.as_deref().unwrap_or(&h.message),
+            }),
+            StopReason::LivenessAtomError => json!({
+                "kind": StopReason::LivenessAtomError.as_wire(),
+                "atom": h.atom,
+                "initial": h.initial,
+            }),
+            StopReason::LivenessAtomOverflow => json!({
+                "kind": StopReason::LivenessAtomOverflow.as_wire(),
+                "atom": h.atom,
+            }),
+            StopReason::Usage => json!({
+                "kind": StopReason::Usage.as_wire(),
+                "message": h.message,
+                "hint": h.hint,
+            }),
+            StopReason::NeedSkipLiveness => json!({
+                "kind": StopReason::NeedSkipLiveness.as_wire(),
+                "message": h.message,
+            }),
+            StopReason::Capacity(_) => json!({
+                "kind": h.reason.as_wire(),
+                "message": h.message.strip_prefix("checker error: ").unwrap_or(&h.message),
+            }),
+            other => json!({
+                "kind": other.as_wire(),
+                "message": h.message,
+            }),
+        };
+    }
+    json!({
+        "kind": StopReason::RunnerError.as_wire(),
+        "message": format!("{e:#}"),
+    })
+}
+
 fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
     let cmd = cli.cmd;
-    cmd.validate::<M>()?;
+    if let Err(e) = cmd.validate::<M>() {
+        println!("{}", json!({ "runner_stop": runner_stop_json(&e) }));
+        return Err(e);
+    }
     // cargo xtask verify gpu-suite's dry pass: the command line is fine, and nothing else runs
     if std::env::var_os("TLAGPU_ARGS_ONLY").is_some() {
         return Ok(0);
@@ -901,6 +1132,7 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
     let out = match run::<M>(cmd) {
         Ok(out) => out,
         Err(e) => {
+            let stop_json = runner_stop_json(&e);
             // a counterexample goes to stderr as TLC prints it and to stdout as the run's JSON,
             // with what the run measured when it reports that on a stop too
             if let Some(stop) = e.downcast_ref::<generated::Stopped>() {
@@ -937,25 +1169,32 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 {
                     o.insert("stopped_bfs".into(), at);
                 }
-                if out.as_object().is_some_and(|o| !o.is_empty()) {
-                    println!("{out}");
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("runner_stop".into(), stop_json);
                 }
+                println!("{out}");
             } else if let Some(p) = e.downcast_ref::<init_order::PropertyError>() {
                 // TLC's totals after an error in a PROPERTY's initial predicate inside Init
-                println!("{}", json!({"stopped_bfs": p.cutoff.stopped_bfs()}));
+                println!("{}", json!({"stopped_bfs": p.cutoff.stopped_bfs(), "runner_stop": stop_json}));
             } else if let Some(err) = e.downcast_ref::<generated::InitError>() {
                 // TLC's totals after a later Init branch or VIEW error inside Init
-                println!("{}", json!({"stopped_bfs": err.cutoff.stopped_bfs()}));
+                println!("{}", json!({"stopped_bfs": err.cutoff.stopped_bfs(), "runner_stop": stop_json}));
             } else if let Some(d) = e.downcast_ref::<explore::Diagnosed>() {
                 // what --dump-dot and --coverage measured before another error stopped the run
-                println!("{}", d.diagnostics);
+                let mut out = d.diagnostics.clone();
+                if let Some(o) = out.as_object_mut() {
+                    o.insert("runner_stop".into(), stop_json);
+                }
+                println!("{out}");
             } else if e.downcast_ref::<generated::RecountLimit>().is_none()
                 && let Some(at) = progress::last_level()
             {
                 // a run that stopped on an evaluation error (such as a liveness atom) keeps
                 // its last level's counts for TLC's closing summary; one past the replay
                 // limit has no totals to keep
-                println!("{}", json!({"stopped_bfs": at}));
+                println!("{}", json!({"stopped_bfs": at, "runner_stop": stop_json}));
+            } else {
+                println!("{}", json!({"runner_stop": stop_json}));
             }
 
             return Err(e);

@@ -1403,13 +1403,13 @@ impl StepLevels {
 /// The site a model names for a successor that leaves a variable unassigned
 /// ([`Kind::Incomplete`]), which TLC generates and then rejects; no entry of the site table.
 /// The host's and the trace readers' `INCOMPLETE_SITE`
-pub const INCOMPLETE_SITE: u64 = u64::MAX - 3;
+pub const INCOMPLETE_SITE: u64 = warpspec_abi::INCOMPLETE_SITE;
 
 /// The site a model names for an error TLC raises inside an action composition `A \cdot B`,
 /// which TLC reports as its general error (exit 255) where the same error elsewhere in Next
 /// is its error computing a successor (exit 75); no entry of the site table. The host's and
 /// the trace readers' `COMPOSED_SITE`
-pub const COMPOSED_SITE: u64 = u64::MAX - 4;
+pub const COMPOSED_SITE: u64 = warpspec_abi::COMPOSED_SITE;
 
 /// The overflow site a failed check of kind `k` leaves in `t[0]`: its entry in the site
 /// table, [`INCOMPLETE_SITE`], or 0 for an error TLC raises
@@ -1425,7 +1425,7 @@ pub fn site_of(k: Kind) -> u64 {
 /// generated: one its CONSTRAINT, an ACTION_CONSTRAINT or fingerprinting it raises, which
 /// TLC's worker evaluates after it counts the successor, where an error building it leaves
 /// it uncounted; no entry of the site table. The host's `GENERATED_SITE`
-pub const GENERATED_SITE: u64 = u64::MAX - 5;
+pub const GENERATED_SITE: u64 = warpspec_abi::GENERATED_SITE;
 
 /// The site a failed check of kind `k` leaves in `t[0]` where TLC evaluates it on a successor
 /// it has generated: [`GENERATED_SITE`] for an error TLC raises, else as [`site_of`]
@@ -1451,7 +1451,11 @@ pub fn cut() -> Kind {
 /// elements in, sorted or as the spec wrote them, which the generator does not keep, so
 /// the run stops unsupported where `op` reaches it
 fn unordered_kind(op: &str) -> Kind {
-    overflow(Why::Value, op, "an order TLC meets the set's members in")
+    overflow(
+        Why::EvalUncertain,
+        op,
+        "an order TLC meets the set's members in",
+    )
 }
 
 /// The kind of a raised check on a value TLC cannot fingerprint, which stops the run where
@@ -2998,11 +3002,11 @@ fn bv(v: &V) -> R<String> {
 
 /// The largest branch count `build` packs above its 2-bit outcome; a count past it packs as
 /// 0, which a consumer reads as one copy and a run stopped by an overflow
-pub const MULT_MAX: i64 = 0x3fff_ffff;
+pub const MULT_MAX: i64 = warpspec_abi::MULT_MAX_I64;
 
 /// Where branch counts saturate, one past every count `build` packs: TLC never bounds a count
 /// as it bounds integers, and two counts in `0..=MULT_CAP` multiply within an i64
-pub const MULT_CAP: i64 = MULT_MAX + 1;
+pub const MULT_CAP: i64 = warpspec_abi::MULT_CAP_I64;
 
 /// A slot's branch count, the product of its factors, as `build` packs it
 #[derive(Clone, Debug, PartialEq)]
@@ -3244,9 +3248,13 @@ pub enum Why {
     /// A sequence longer than its encoding holds, which `--seq-words` sets where no
     /// invariant, TypeOK or CONSTRAINT bounds its length
     SeqLen,
-    /// A value no wider layout holds: one outside a finite universe, record shape or
-    /// function domain. warpspec's own limit, which TLC does not have
-    Value,
+    /// A value outside the packed state representation: outside a finite universe, record
+    /// shape, fixed function domain, or sparse set key/capacity limit. warpspec's own
+    /// encoding limit, which TLC does not have
+    EncodingLimit,
+    /// Semantic/provenance uncertainty where staging cannot prove whether TLC raises an
+    /// evaluation error or which set order TLC picks (not a state-encoding capacity limit)
+    EvalUncertain,
     /// A value TLC may hold in a form or meet in an order warpspec does not know, where
     /// staging substitutes a placeholder or cannot tell whether TLC raises an error: stops the
     /// run right there before any later guard, Assert or CONSTRAINT
@@ -3272,7 +3280,7 @@ impl Why {
         match self {
             Why::Int => SiteKind::Int,
             Why::SeqLen | Why::SeqCut => SiteKind::SeqLen,
-            Why::Value | Why::Form => SiteKind::Value,
+            Why::EncodingLimit | Why::EvalUncertain | Why::Form => SiteKind::Value,
             Why::Limit => SiteKind::Limit,
             Why::Cut => SiteKind::Cut,
             Why::Fingerprint => SiteKind::Fingerprint,
@@ -7514,7 +7522,7 @@ impl<'a> Gen<'a> {
                     };
                 }
                 let r = self.t(cx, "u64", e);
-                let k = overflow(Why::Value, "enum", "a value of its universe");
+                let k = overflow(Why::EncodingLimit, "enum", "a value of its universe");
                 self.check(cx, format!("{r} != u64::MAX"), k);
                 Ok(r)
             }
@@ -7560,7 +7568,7 @@ impl<'a> Gen<'a> {
                     };
                 }
                 let r = self.t(cx, "u64", e);
-                let k = overflow(Why::Value, "enum", "a value of its universe");
+                let k = overflow(Why::EncodingLimit, "enum", "a value of its universe");
                 self.check(cx, format!("{r} != u64::MAX"), k);
                 Ok(r)
             }
@@ -7577,7 +7585,7 @@ impl<'a> Gen<'a> {
     /// is no integer is one the encoding cannot hold rather than an error of TLC's
     fn int_stored(&self, cx: &mut Cx, v: V) -> R<V> {
         self.int_in(cx, v, || {
-            overflow(Why::Value, "enum", "a value of its universe")
+            overflow(Why::EncodingLimit, "enum", "a value of its universe")
         })
     }
 
@@ -7598,7 +7606,7 @@ impl<'a> Gen<'a> {
         // an empty universe no round widens holds no value, so reaching it stops the run as
         // an overflow
         if u.list.is_empty() {
-            let k = overflow(Why::Value, "integer", "members of its universe");
+            let k = overflow(Why::EncodingLimit, "integer", "members of its universe");
             self.check(cx, "false".into(), k);
             return Ok(V::C(CV::Int(0)));
         }
@@ -7644,7 +7652,7 @@ impl<'a> Gen<'a> {
                         Some(i) => ws[i / 64] |= 1 << (i % 64),
                         None => {
                             want(u, &x);
-                            let k = overflow(Why::Value, "set", "members of its universe");
+                            let k = overflow(Why::EncodingLimit, "set", "members of its universe");
                             self.check(cx, "false".into(), k)
                         }
                     }
@@ -7678,7 +7686,7 @@ impl<'a> Gen<'a> {
                         // it is a copy (see `PAST_ROOM`)
                         None => {
                             want_listed(u, x);
-                            let k = overflow(Why::Value, "set", "members of its universe");
+                            let k = overflow(Why::EncodingLimit, "set", "members of its universe");
                             self.check(cx, format!("(({code} >> {}) & 1) == 0", i % 64), k)
                         }
                     }
@@ -7733,7 +7741,7 @@ impl<'a> Gen<'a> {
                         any = self.or(cx, any, hit)?;
                     }
                     let ok = bv(&any)?;
-                    let k = overflow(Why::Value, "set", "members of its universe");
+                    let k = overflow(Why::EncodingLimit, "set", "members of its universe");
                     self.check(cx, ok, k);
                 }
                 Ok(terms
@@ -7779,7 +7787,7 @@ impl<'a> Gen<'a> {
                     let absent = self.not(cx, g.clone())?;
                     let ok = self.or(cx, absent, any)?;
                     let ok = bv(&ok)?;
-                    let k = overflow(Why::Value, "set", "members of its universe");
+                    let k = overflow(Why::EncodingLimit, "set", "members of its universe");
                     self.check(cx, ok, k);
                 }
                 Ok(terms
@@ -7809,7 +7817,7 @@ impl<'a> Gen<'a> {
                 let n = self.count(cx, bits.clone())?;
                 let all = self.eq(cx, &inside, &n)?;
                 let ok = bv(&all)?;
-                let k = overflow(Why::Value, "set", "members of its universe");
+                let k = overflow(Why::EncodingLimit, "set", "members of its universe");
                 self.check(cx, ok, k);
                 let V::Set(_, ws) = self.bits_to_set(cx, u.clone(), bits)? else {
                     unreachable!()
@@ -10962,7 +10970,7 @@ impl<'a> Gen<'a> {
             .enumerate()
             .all(|(i, k)| *k == CV::Int(i as i64 + 1))
         {
-            let k = overflow(Why::Value, "sequence", "functions over 1..n");
+            let k = overflow(Why::EncodingLimit, "sequence", "functions over 1..n");
             self.check(cx, "false".into(), k);
             return Ok(None);
         }
@@ -10973,7 +10981,7 @@ impl<'a> Gen<'a> {
         }
         let len = self.seq_len(cx, t, c);
         let same = self.eq(cx, &len, &V::C(CV::Int(n as i64)))?;
-        let k = overflow(Why::Value, "function", "its fixed domain");
+        let k = overflow(Why::EncodingLimit, "function", "its fixed domain");
         match same {
             V::C(CV::Bool(true)) => {}
             V::C(CV::Bool(false)) => {
@@ -11901,7 +11909,11 @@ impl<'a> Gen<'a> {
         if (cap as i64) < nhi {
             let ni = iv(&n)?;
             // no wider layout moves the two-word cap
-            let k = overflow(Why::Value, "sequence", format!("at most {cap} elements"));
+            let k = overflow(
+                Why::EncodingLimit,
+                "sequence",
+                format!("at most {cap} elements"),
+            );
             self.check(cx, format!("{ni} <= {cap}"), k);
             elems.truncate(cap);
         }
@@ -12111,7 +12123,7 @@ impl<'a> Gen<'a> {
                     self.encode(cx, t, &V::C(x.clone()))
                 } else {
                     widen_kind(t, &V::C(x.clone()));
-                    let k = overflow(Why::Value, "value", "members of its kind");
+                    let k = overflow(Why::EncodingLimit, "value", "members of its kind");
                     self.check(cx, "false".into(), k);
                     Ok(Word::of(t).zero())
                 };
@@ -12172,7 +12184,7 @@ impl<'a> Gen<'a> {
                         if let Edge::Inferred { leaf, .. } = lo_e {
                             WIDEN.with(|w| w.borrow_mut().push((leaf.to_string(), x.clone())));
                         }
-                        let k = overflow(Why::Value, "integer", "integers only");
+                        let k = overflow(Why::EncodingLimit, "integer", "integers only");
                         self.check(cx, "false".into(), k);
                         "0u64".into()
                     }
@@ -12192,7 +12204,7 @@ impl<'a> Gen<'a> {
                 let code = match cv_v.as_ref() {
                     Some(x) if !u.idx.contains_key(x) => {
                         want(u, x);
-                        let k = overflow(Why::Value, "enum", "a value of its universe");
+                        let k = overflow(Why::EncodingLimit, "enum", "a value of its universe");
                         self.check(cx, "false".into(), k);
                         "0u64".into()
                     }
@@ -12250,7 +12262,7 @@ impl<'a> Gen<'a> {
                     // values as one would make it equal to one
                     if seq_graph(v).is_none() {
                         self.widen_to_map(elem, cap.unwrap_or(0), &g);
-                        let k = overflow(Why::Value, "sequence", "sequences only");
+                        let k = overflow(Why::EncodingLimit, "sequence", "sequences only");
                         self.check(cx, "false".into(), k);
                         return Ok(wd.zero());
                     }
@@ -12297,7 +12309,7 @@ impl<'a> Gen<'a> {
                                 }
                             }
                         }
-                        let k = overflow(Why::Value, "record", "records of its shapes");
+                        let k = overflow(Why::EncodingLimit, "record", "records of its shapes");
                         self.check(cx, "false".into(), k);
                         return Ok("0u64".into());
                     }
@@ -12343,7 +12355,7 @@ impl<'a> Gen<'a> {
                     if let Ty::Rec(fs) = t {
                         self.widen_rec_shape(Ty::rec_path(fs), v);
                     }
-                    let k = overflow(Why::Value, "function", "its fixed domain");
+                    let k = overflow(Why::EncodingLimit, "function", "its fixed domain");
                     self.check(cx, "false".into(), k);
                     return Ok("0u64".into());
                 }
@@ -14653,7 +14665,7 @@ impl<'a> Gen<'a> {
                     if let Lay::Rec(fs) = lay {
                         self.widen_rec_shape(lay_rec_path(fs), v);
                     }
-                    let k = overflow(Why::Value, "function", "its fixed domain");
+                    let k = overflow(Why::EncodingLimit, "function", "its fixed domain");
                     self.check(cx, "false".into(), k);
                     return Ok(());
                 }
@@ -20018,7 +20030,7 @@ impl<'a> Gen<'a> {
                 let hit = self.eq(cx, &v, &V::C(x.clone()))?;
                 let ok = self.not(cx, hit)?;
                 let ok = bv(&ok)?;
-                let k = overflow(Why::Value, "record", "records of its shapes");
+                let k = overflow(Why::EncodingLimit, "record", "records of its shapes");
                 self.check(cx, ok, k);
             }
         }

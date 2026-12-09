@@ -73,4 +73,12 @@ pub use value::Val;
 /// - 10: the `fingerprint` site kind for a state TLC cannot fingerprint, which a site of kind
 ///   `value` stood for before, and `SubSeq` outside its sequence raised as the Sequences
 ///   module's error rather than at a `value` site
-pub const GENERATOR_CONTRACT: u32 = 10;
+/// - 11: typed `GenFailure::Temporal` (`TemporalFailure` enum instead of formatted error text),
+///   typed `GenMeta.hint` (`GenHint`), and `GenMeta.abi_hash` (`warpspec_abi::ABI_SCHEMA_HASH`)
+pub const GENERATOR_CONTRACT: u32 = 11;
+
+/// Derived compile-time hash combining [`GENERATOR_CONTRACT`] with `warpspec-abi`'s
+/// [`warpspec_abi::ABI_SCHEMA_HASH`], so any ABI wire change automatically invalidates cached
+/// generator outputs without manual version bumps
+pub const GENERATOR_CONTRACT_HASH: u64 =
+    warpspec_abi::derive_contract_hash(GENERATOR_CONTRACT, b"warpspec-gen");

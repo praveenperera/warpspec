@@ -1061,7 +1061,9 @@ fn explore<P: Spec>(
     if let Some(LiveInit::Raised { atom, .. }) = end {
         init_atom_overflow::<P>(atom.item, atom.fail)?;
         if prints {
-            bail!("{INIT_REPLAY_PRINTS}");
+            return Err(color_eyre::Report::new(crate::HostStop::need_skip_liveness(
+                INIT_REPLAY_PRINTS,
+            )));
         }
     }
     let fx = ordered.then(|| InitFx { places: &places, stop: end.and_then(|e| e.stop_at()) });
@@ -1489,10 +1491,12 @@ fn explore<P: Spec>(
                     }
                 }
                 if r.ambiguous_component {
-                    bail!(
-                        "liveness under the cfg's VIEW: {} is violated in multiple fair accepting components, where TLC's counterexample depends on its fingerprint order (--skip-liveness checks safety only)",
-                        c.0
-                    );
+                    return Err(color_eyre::Report::new(crate::HostStop::need_skip_liveness(
+                        format!(
+                            "liveness under the cfg's VIEW: {} is violated in multiple fair accepting components, where TLC's counterexample depends on its fingerprint order (--skip-liveness checks safety only)",
+                            c.0
+                        ),
+                    )));
                 }
             }
             // the counterexample as TLC prints it, rendered before the report counts its steps.

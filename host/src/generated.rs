@@ -23,10 +23,14 @@ use crate::trace;
 /// temporal pass walks single states, whose fingerprints are not their views
 pub(crate) fn view_liveness_ok<P: Spec>() -> Result<()> {
     if P::meta().view && P::meta().symmetry {
-        bail!("liveness PROPERTIES under both the cfg's VIEW and SYMMETRY are not supported: the liveness pass under SYMMETRY walks single states, which a VIEW would merge (--skip-liveness checks safety only)");
+        return Err(Report::new(crate::HostStop::need_skip_liveness(
+            "liveness PROPERTIES under both the cfg's VIEW and SYMMETRY are not supported: the liveness pass under SYMMETRY walks single states, which a VIEW would merge (--skip-liveness checks safety only)",
+        )));
     }
     if P::meta().view && P::meta().live.tableau.is_none() {
-        bail!("liveness PROPERTIES under the cfg's VIEW need a model library of ABI version 11 or later, which lists the state atoms TLC tests on each successor (regenerate the library, or --skip-liveness checks safety only)");
+        return Err(Report::new(crate::HostStop::need_skip_liveness(
+            "liveness PROPERTIES under the cfg's VIEW need a model library of ABI version 11 or later, which lists the state atoms TLC tests on each successor (regenerate the library, or --skip-liveness checks safety only)",
+        )));
     }
     Ok(())
 }
@@ -170,19 +174,19 @@ pub enum Fault {
 }
 
 /// The bits of a model's `fault` code that name the [`Fault`]
-pub const FAULT_KIND: u32 = 3;
+pub const FAULT_KIND: u32 = warpspec_abi::FAULT_KIND_MASK;
 
 /// Set in a model's `FAULT_*` code when the check that failed is the state CONSTRAINT's, on the
 /// successor Next built ([`Stage::Constraint`])
-pub const FAULT_CONSTRAINT: u32 = 4;
+pub const FAULT_CONSTRAINT: u32 = warpspec_abi::FAULT_CONSTRAINT;
 /// Set in a model's `FAULT_*` code when the check that failed is the ACTION_CONSTRAINT's, on
 /// `(source, successor)` Next built ([`Stage::ActionConstraint`])
-pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
+pub const FAULT_ACTION_CONSTRAINT: u32 = warpspec_abi::FAULT_ACTION_CONSTRAINT;
 /// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
-pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
+pub const FAULT_PRUNING: u32 = warpspec_abi::FAULT_PRUNING;
 /// Set beside an evaluation error's code where a standard module's operator raised it
 /// ([`Fault::Module`]), from ABI version 15
-pub const FAULT_MODULE: u32 = 16;
+pub const FAULT_MODULE: u32 = warpspec_abi::FAULT_MODULE;
 
 /// Where the check that stopped a slot ran, which decides what TLC generated before it stopped
 /// and which predicate explains a `--tlc-ints` overflow
@@ -201,21 +205,19 @@ pub enum Stage {
 impl Stage {
     /// The stage a model's `FAULT_*` code names
     pub fn of_code(code: u32) -> Self {
-        if code & FAULT_ACTION_CONSTRAINT != 0 {
-            Self::ActionConstraint
-        } else if code & FAULT_CONSTRAINT != 0 {
-            Self::Constraint
-        } else {
-            Self::Next
+        match warpspec_abi::FaultStage::of_code(code) {
+            warpspec_abi::FaultStage::Next => Self::Next,
+            warpspec_abi::FaultStage::Constraint => Self::Constraint,
+            warpspec_abi::FaultStage::ActionConstraint => Self::ActionConstraint,
         }
     }
 
     /// The stage flag bits for a model's `FAULT_*` code
     pub fn flag(self) -> u32 {
         match self {
-            Self::Next => 0,
-            Self::Constraint => FAULT_CONSTRAINT,
-            Self::ActionConstraint => FAULT_ACTION_CONSTRAINT,
+            Self::Next => warpspec_abi::FaultStage::Next.flag(),
+            Self::Constraint => warpspec_abi::FaultStage::Constraint.flag(),
+            Self::ActionConstraint => warpspec_abi::FaultStage::ActionConstraint.flag(),
         }
     }
 
@@ -228,19 +230,18 @@ impl Stage {
     /// The wire name in the trace's `violation.stage`
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Next => "next",
-            Self::Constraint => "constraint",
-            Self::ActionConstraint => "action_constraint",
+            Self::Next => warpspec_abi::FaultStage::Next.as_wire(),
+            Self::Constraint => warpspec_abi::FaultStage::Constraint.as_wire(),
+            Self::ActionConstraint => warpspec_abi::FaultStage::ActionConstraint.as_wire(),
         }
     }
 
     /// Parses a wire name from the trace's `violation.stage`
     pub fn parse(s: &str) -> Option<Self> {
-        match s {
-            "next" => Some(Self::Next),
-            "constraint" => Some(Self::Constraint),
-            "action_constraint" => Some(Self::ActionConstraint),
-            _ => None,
+        match warpspec_abi::FaultStage::from_wire(s)? {
+            warpspec_abi::FaultStage::Next => Some(Self::Next),
+            warpspec_abi::FaultStage::Constraint => Some(Self::Constraint),
+            warpspec_abi::FaultStage::ActionConstraint => Some(Self::ActionConstraint),
         }
     }
 }
@@ -250,25 +251,21 @@ impl Fault {
     /// evaluation error, with [`FAULT_MODULE`] a standard module's, 3 a false Assert; `None`
     /// for 0, no fault, or a code no model writes
     pub fn from_code(code: u32) -> Option<Self> {
-        if code & !(FAULT_KIND | FAULT_PRUNING | FAULT_MODULE) != 0 {
-            return None;
-        }
-        match (code & FAULT_KIND, code & FAULT_MODULE != 0) {
-            (1, false) => Some(Self::Overflow),
-            (2, true) => Some(Self::Module),
-            (2, false) => Some(Self::Eval),
-            (3, false) => Some(Self::Assert),
-            _ => None,
+        match warpspec_abi::FaultCause::from_code(code)? {
+            warpspec_abi::FaultCause::EncodingLimit => Some(Self::Overflow),
+            warpspec_abi::FaultCause::EvalError => Some(Self::Eval),
+            warpspec_abi::FaultCause::ModuleError => Some(Self::Module),
+            warpspec_abi::FaultCause::AssertFalse => Some(Self::Assert),
         }
     }
 
     /// The model's `FAULT_*` code, with no stage flag
     pub fn code(self) -> u32 {
         match self {
-            Self::Overflow => 1,
-            Self::Eval => 2,
-            Self::Module => 2 | FAULT_MODULE,
-            Self::Assert => 3,
+            Self::Overflow => warpspec_abi::FaultCause::EncodingLimit.to_base_code(),
+            Self::Eval => warpspec_abi::FaultCause::EvalError.to_base_code(),
+            Self::Module => warpspec_abi::FaultCause::ModuleError.to_base_code(),
+            Self::Assert => warpspec_abi::FaultCause::AssertFalse.to_base_code(),
         }
     }
 
@@ -276,9 +273,10 @@ impl Fault {
     /// a standard module raised says so in the violation's `raised` ([`Raised::Module`])
     pub fn kind(self) -> &'static str {
         match self {
-            Self::Overflow => "encoding overflow",
-            Self::Eval | Self::Module => "evaluation error",
-            Self::Assert => "assert",
+            Self::Overflow => warpspec_abi::FaultCause::EncodingLimit.violation_kind(),
+            Self::Eval => warpspec_abi::FaultCause::EvalError.violation_kind(),
+            Self::Module => warpspec_abi::FaultCause::ModuleError.violation_kind(),
+            Self::Assert => warpspec_abi::FaultCause::AssertFalse.violation_kind(),
         }
     }
 }
@@ -344,7 +342,7 @@ impl Failed {
 /// The overflow site a model names for a sequence that a pruned successor's capacity cut
 /// short, which the CONSTRAINT bounding the sequence sizes, so no layout flag widens it; no
 /// entry of the generator's `site:` table
-pub const TRUNCATED_SITE: u64 = u64::MAX - 1;
+pub const TRUNCATED_SITE: u64 = warpspec_abi::TRUNCATED_SITE;
 
 /// Whether Next itself fails from a state, skipping CONSTRAINT and ACTION_CONSTRAINT checks
 /// that TLC does not evaluate when rebuilding a trace's last step
@@ -392,22 +390,22 @@ impl TraceRebuild {
 /// The overflow site a model names for a build whose primeless `\E` and `\/` fork one
 /// successor past `MULT_MAX` copies, more than a run counts, which no check of the slot's
 /// failed and no layout flag widens; no entry of the generator's `site:` table
-pub const FORK_SITE: u64 = u64::MAX - 2;
+pub const FORK_SITE: u64 = warpspec_abi::FORK_SITE;
 
 /// The overflow site a model names for a successor that leaves a variable unassigned, which
 /// TLC generates and then rejects with its error; no entry of the generator's `site:` table
-pub const INCOMPLETE_SITE: u64 = u64::MAX - 3;
+pub const INCOMPLETE_SITE: u64 = warpspec_abi::INCOMPLETE_SITE;
 
 /// The overflow site a model names for an error TLC raises inside an action composition
 /// `A \cdot B`, which TLC reports as its general error; no entry of the generator's `site:`
 /// table
-pub const COMPOSED_SITE: u64 = u64::MAX - 4;
+pub const COMPOSED_SITE: u64 = warpspec_abi::COMPOSED_SITE;
 
 /// The overflow site a model names for an error TLC raises on a successor it has already
 /// counted as generated: one its CONSTRAINT, an ACTION_CONSTRAINT or fingerprinting it
 /// raises, all of which TLC's worker evaluates after it counts the successor; no entry of the
 /// generator's `site:` table
-pub const GENERATED_SITE: u64 = u64::MAX - 5;
+pub const GENERATED_SITE: u64 = warpspec_abi::GENERATED_SITE;
 
 /// The registers a state's expansion starts from, taken before the model's `successors` runs,
 /// which [`overflow_counts`] expands the state again from; none for a model that writes no
@@ -1034,7 +1032,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
 #[derive(Debug)]
 pub struct RecountLimit {
     /// The level failed more than one way, so which failure TLC reports first is unknown too
-    ambiguous: bool,
+    pub ambiguous: bool,
 }
 
 impl RecountLimit {
@@ -2432,7 +2430,10 @@ impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
 /// failure near the design load reads apart from one that would point at lost entries
 fn set_full(g: &cset::Geo, depth: u64, held: u64, lost: u64) -> Report {
     let cap = g.nb * g.per as u64;
-    eyre!("checker error: compact set full at depth {depth}: {lost} states found no entry with {held} of {cap} held (load {:.4}, {} buckets of {})", held as f64 / cap as f64, g.nb, g.per)
+    Report::new(crate::HostStop::capacity(
+        warpspec_abi::CapacityKind::CompactSetFull,
+        format!("checker error: compact set full at depth {depth}: {lost} states found no entry with {held} of {cap} held (load {:.4}, {} buckets of {})", held as f64 / cap as f64, g.nb, g.per),
+    ))
 }
 
 /// What expanding a level found before its filter: the sinks' error bits and lowest invariant
@@ -3645,11 +3646,16 @@ impl WithModel for CpuBfs<'_> {
             {
                 props = Props::Checked;
             } else if compact.is_some() {
-                bail!("the liveness pass keeps its own state graph; --compact needs --skip-liveness");
+                return Err(Report::new(crate::HostStop::need_skip_liveness(
+                    "the liveness pass keeps its own state graph; --compact needs --skip-liveness",
+                )));
             }
 
             if ck.active() {
-                bail!("checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness");
+                return Err(Report::new(crate::HostStop::usage(
+                    "checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness",
+                    Some("rerun with --skip-liveness to checkpoint the safety check"),
+                )));
             }
 
             if spill.spill.is_some() && args.liveness_engine == crate::fair::LiveEngine::Coloring {
@@ -3849,13 +3855,24 @@ impl WithModel for GpuLiveness<'_> {
         }
 
         match (args.liveness_engine, compact, args.inline) {
-            (LiveEngine::Tarjan, ..) => bail!("the GPU driver checks safety only, and liveness with --liveness-engine coloring (not yet verified on a GPU); run gen-cpu-bfs for the model's liveness PROPERTIES, or pass --skip-liveness"),
+            (LiveEngine::Tarjan, ..) => Err(Report::new(crate::HostStop::need_skip_liveness(
+                "the GPU driver checks safety only, and liveness with --liveness-engine coloring (not yet verified on a GPU); run gen-cpu-bfs for the model's liveness PROPERTIES, or pass --skip-liveness",
+            ))),
             (LiveEngine::Cross, ..) => bail!("--liveness-engine cross runs both CPU passes; use it with gen-cpu-bfs"),
-            _ if P::meta().symmetry => bail!("the coloring pass does not check liveness under SYMMETRY; run gen-cpu-bfs, or pass --skip-liveness"),
-            _ if P::meta().view => bail!("the coloring pass does not check liveness under a VIEW; run gen-cpu-bfs, or pass --skip-liveness"),
+            _ if P::meta().symmetry => Err(Report::new(crate::HostStop::need_skip_liveness(
+                "the coloring pass does not check liveness under SYMMETRY; run gen-cpu-bfs, or pass --skip-liveness",
+            ))),
+            _ if P::meta().view => Err(Report::new(crate::HostStop::need_skip_liveness(
+                "the coloring pass does not check liveness under a VIEW; run gen-cpu-bfs, or pass --skip-liveness",
+            ))),
             // the pass would miss a failure only a pruned state shows, and report ok
-            _ if P::meta().pruned_checks && checks == trace::PrunedChecks::Unchecked => bail!("{}'s CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks, which these kernels skip (built without --cfg warpspec_gpu_pruned_checks); run gen-cpu-bfs, or pass --skip-liveness", P::meta().name),
-            (LiveEngine::Coloring, Some(_), _) => bail!("the GPU liveness pass keeps its own state graph; --compact needs --skip-liveness"),
+            _ if P::meta().pruned_checks && checks == trace::PrunedChecks::Unchecked => Err(Report::new(crate::HostStop::need_skip_liveness(format!(
+                "{}'s CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks, which these kernels skip (built without --cfg warpspec_gpu_pruned_checks); run gen-cpu-bfs, or pass --skip-liveness",
+                P::meta().name
+            )))),
+            (LiveEngine::Coloring, Some(_), _) => Err(Report::new(crate::HostStop::need_skip_liveness(
+                "the GPU liveness pass keeps its own state graph; --compact needs --skip-liveness",
+            ))),
             (LiveEngine::Coloring, None, true) => bail!("the GPU liveness pass has no inline ablation; drop --inline"),
             (LiveEngine::Coloring, None, false) => crate::fair::check_slots(slots).map(|()| true),
         }
@@ -3882,7 +3899,9 @@ impl WithModel for CpuContinue<'_> {
     fn run<P: Spec>(self) -> Result<Value> {
         let Self { args, threads, sizing } = self;
         if !args.skip_liveness && P::meta().live.on {
-            bail!("--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked");
+            return Err(Report::new(crate::HostStop::need_skip_liveness(
+                "--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked",
+            )));
         }
         // the search neither stops at `INIT_ERROR` nor tells a view's evaluation error, which TLC
         // stops at even with -continue, from an encoding overflow it notes and passes
@@ -3908,7 +3927,9 @@ impl WithModel for CpuDfid<'_> {
     fn run<P: Spec>(self) -> Result<Value> {
         let Self { args, max_depth } = self;
         if !args.skip_liveness && P::meta().live.on {
-            bail!("--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness");
+            return Err(Report::new(crate::HostStop::need_skip_liveness(
+                "--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness",
+            )));
         }
         // TLC's depth-first workers take successors in a random order, and under a VIEW the order
         // picks which state stands for each view, so its counts and verdict follow no fixed order;
@@ -4550,7 +4571,10 @@ pub mod gpu {
         let init = P::init();
         seed_checks::<P>()?;
         if init.len() as u64 > frontier.min(cands) {
-            bail!("frontier or candidate buffer smaller than Init");
+            return Err(Report::new(crate::HostStop::capacity(
+                warpspec_abi::CapacityKind::FrontierOverflow,
+                "frontier or candidate buffer smaller than Init",
+            )));
         }
 
         let mut set = stream.alloc_zeros::<u64>(crate::buf_len(nb, cset::WORDS)?)?;
@@ -4590,7 +4614,10 @@ pub mod gpu {
                 init_error::<P>()?;
             }
             if n_cand > cands {
-                bail!("candidate overflow: {n_cand} > {cands}");
+                return Err(Report::new(crate::HostStop::capacity(
+                    warpspec_abi::CapacityKind::CandidateOverflow,
+                    format!("candidate overflow: {n_cand} > {cands}"),
+                )));
             }
 
             // filter, then insert once the filter has finished reading the set
@@ -4608,7 +4635,10 @@ pub mod gpu {
             }
             check_err(stream.clone_dtoh(&fstats)?[3])?;
             if n_next > frontier {
-                bail!("frontier overflow: {n_next} > {frontier}");
+                return Err(Report::new(crate::HostStop::capacity(
+                    warpspec_abi::CapacityKind::FrontierOverflow,
+                    format!("frontier overflow: {n_next} > {frontier}"),
+                )));
             }
 
             {
@@ -4670,7 +4700,10 @@ pub mod gpu {
         let init = P::init();
         seed_checks::<P>()?;
         if init.len() as u64 > frontier {
-            bail!("frontier smaller than Init");
+            return Err(Report::new(crate::HostStop::capacity(
+                warpspec_abi::CapacityKind::FrontierOverflow,
+                "frontier smaller than Init",
+            )));
         }
 
         let mut table = stream.alloc_zeros::<u64>(crate::buf_len(slots, 1)?)?;
@@ -4706,7 +4739,10 @@ pub mod gpu {
                 tot.init = n_cur;
             }
             if n_cur > frontier {
-                bail!("frontier overflow: {n_cur} > {frontier}");
+                return Err(Report::new(crate::HostStop::capacity(
+                    warpspec_abi::CapacityKind::FrontierOverflow,
+                    format!("frontier overflow: {n_cur} > {frontier}"),
+                )));
             }
 
             if n_cur == 0 {

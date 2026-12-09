@@ -84,7 +84,7 @@ use crate::generated::{Fault, GenSink, InitReplay, InitStop, LiveCheck, LiveMeta
 use crate::trace;
 
 /// The version of the table layout this runner reads, and a model it builds declares
-pub const ABI_VERSION: u32 = 15;
+pub const ABI_VERSION: u32 = warpspec_abi::ABI_VERSION;
 /// The oldest table layout this runner reads: version 1 is version 2 without `overflow_slot`,
 /// version 3 is version 2's layout, version 4 is version 3 with `runtime`, version 5 is
 /// version 4 with `pruned`, version 6 is version 5 with `invariant_failed`, version 7 is version
@@ -94,49 +94,49 @@ pub const ABI_VERSION: u32 = 15;
 /// and `live_tableau`, version 12 is version 11 with `init_at`, version 13 is version 12
 /// with `live_solutions`, version 14 is version 13 with `decode_overflow_var` and
 /// `overflow_next`, and version 15 is version 14 with `init_constraint_error`
-pub const MIN_ABI_VERSION: u32 = 1;
+pub const MIN_ABI_VERSION: u32 = warpspec_abi::MIN_ABI_VERSION;
 /// The symbol a model library exports
-pub const ENTRY_SYMBOL: &str = "warpspec_model_vtable";
+pub const ENTRY_SYMBOL: &str = warpspec_abi::ENTRY_SYMBOL;
 /// The state widths, in words, the drivers are compiled for; `with_dynamic!` has an arm for each
-pub const WIDTHS: &[usize] = &[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 48, 64, 80, 96, 128, 192, 256, 384, 512];
+pub const WIDTHS: &[usize] = warpspec_abi::WIDTHS;
 /// The widest state a model may have: 4 KiB, past which a frontier of a million states alone
 /// takes 4 GiB
-pub const MAX_WORDS: usize = 512;
+pub const MAX_WORDS: usize = warpspec_abi::MAX_WORDS;
 
 /// `successors` event: a successor Next generated that the CONSTRAINT keeps; `state` points at it
-pub const SUCC_KEPT: u32 = 0;
+pub const SUCC_KEPT: u32 = warpspec_abi::SUCC_KEPT;
 /// `successors` event: a successor Next generated that the CONSTRAINT prunes; `state` is unused
-pub const SUCC_CONSTRAINED: u32 = 1;
+pub const SUCC_CONSTRAINED: u32 = warpspec_abi::SUCC_CONSTRAINED;
 /// `successors` event: a successor whose value left the state encoding, or whose evaluation
 /// raised an error TLC raises; it stops the run. `state` is unused, and the event names no slot:
 /// the overflow's trace names the action `overflow_slot` gives, if the table has it
-pub const SUCC_OVERFLOW: u32 = 2;
+pub const SUCC_OVERFLOW: u32 = warpspec_abi::SUCC_OVERFLOW;
 /// `successors` event, version 5: a successor the CONSTRAINT or ACTION_CONSTRAINT pruned failed
 /// a check TLC still makes on it. `state` points at one word whose low 32 bits are the code: an
 /// `invariants_hold` code, `PRUNED_PROPERTY` | 1 + an index into the liveness tables' `action`
 /// (with `INV_EVAL_ERROR` when evaluating it raised an error), or `PRUNED_TRUNCATED`. It follows
 /// the kept successors and overflows Next generated before it, once per copy of the pruned
 /// successor, and is not a successor itself
-pub const SUCC_PRUNED: u32 = 3;
+pub const SUCC_PRUNED: u32 = warpspec_abi::SUCC_PRUNED;
 
 /// Set in an `invariants_hold` code when evaluating the invariant raised an error TLC reports
 /// too, as in a generated model
-pub const INV_EVAL_ERROR: u32 = 1 << 30;
+pub const INV_EVAL_ERROR: u32 = warpspec_abi::INV_EVAL_ERROR;
 /// Set in an `invariants_hold` code when evaluating the invariant gave a value outside the
 /// state encoding
-pub const INV_OVERFLOW: u32 = 1 << 29;
+pub const INV_OVERFLOW: u32 = warpspec_abi::INV_OVERFLOW;
 /// Set in a pruned state's code (`SUCC_PRUNED`, `ModelPruned::init_codes`) when it fails a
 /// PROPERTY conjunct rather than an invariant
-pub const PRUNED_PROPERTY: u32 = 1 << 28;
+pub const PRUNED_PROPERTY: u32 = warpspec_abi::PRUNED_PROPERTY;
 /// The code of a pruned successor whose sequence its slot cut short, so nothing on it can be
 /// checked
-pub const PRUNED_TRUNCATED: u32 = 1 << 27;
+pub const PRUNED_TRUNCATED: u32 = warpspec_abi::PRUNED_TRUNCATED;
 
 /// `ValueVisitor::open` kinds
-pub const KIND_SET: u32 = 0;
-pub const KIND_SEQ: u32 = 1;
-pub const KIND_REC: u32 = 2;
-pub const KIND_FUN: u32 = 3;
+pub const KIND_SET: u32 = warpspec_abi::KIND_SET;
+pub const KIND_SEQ: u32 = warpspec_abi::KIND_SEQ;
+pub const KIND_REC: u32 = warpspec_abi::KIND_REC;
+pub const KIND_FUN: u32 = warpspec_abi::KIND_FUN;
 
 /// UTF-8 text, not NUL-terminated
 #[repr(C)]
@@ -1250,24 +1250,26 @@ impl Events {
         let mut n_kept = 0usize;
         for &ev in events {
             let (kind, code) = (ev as u32, (ev >> 32) as u32);
-            let bad = match kind {
-                SUCC_KEPT | SUCC_CONSTRAINED | SUCC_OVERFLOW if code != 0 => Some(format!("successor event {kind} with code {code:#x}")),
-                SUCC_KEPT => {
+            let bad = match warpspec_abi::StepEvent::from_u32(kind) {
+                Some(warpspec_abi::StepEvent::Kept | warpspec_abi::StepEvent::Constrained | warpspec_abi::StepEvent::Overflow) if code != 0 => {
+                    Some(format!("successor event {kind} with code {code:#x}"))
+                }
+                Some(warpspec_abi::StepEvent::Kept) => {
                     n_kept += 1;
                     self.tags.push(kind);
                     None
                 }
-                SUCC_CONSTRAINED | SUCC_OVERFLOW => {
+                Some(warpspec_abi::StepEvent::Constrained | warpspec_abi::StepEvent::Overflow) => {
                     self.tags.push(kind);
                     None
                 }
-                SUCC_PRUNED if !self.pruned => Some("a pruned successor's failure from a model without the pruned table".into()),
-                SUCC_PRUNED if code == 0 || code & PRUNED_TAG != 0 => Some(format!("a pruned successor's failure with code {code:#x}, which the model ABI does not define")),
-                SUCC_PRUNED => {
+                Some(warpspec_abi::StepEvent::Pruned) if !self.pruned => Some("a pruned successor's failure from a model without the pruned table".into()),
+                Some(warpspec_abi::StepEvent::Pruned) if code == 0 || code & PRUNED_TAG != 0 => Some(format!("a pruned successor's failure with code {code:#x}, which the model ABI does not define")),
+                Some(warpspec_abi::StepEvent::Pruned) => {
                     self.tags.push(PRUNED_TAG | code);
                     None
                 }
-                k => Some(format!("successor event {k}, which the model ABI does not define")),
+                None => Some(format!("successor event {kind}, which the model ABI does not define")),
             };
             if let Some(why) = bad {
                 self.bad.get_or_insert(why);

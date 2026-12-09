@@ -38,6 +38,7 @@ sha2 = "0.10"
 toml = "1"
 # the CPU drivers, run in-process over models compiled without rustc (src/zero_rustc.rs); the
 # sweep feature keeps the repository's own models out, and lean the ablation drivers
+warpspec-abi = { workspace = true }
 warpspec-host = { workspace = true, features = ["dynamic", "sweep", "lean"] }
 warpspec-cranelift = { workspace = true }
 warpspec-cachefile = { workspace = true }

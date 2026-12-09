@@ -58,7 +58,9 @@ use warpspec_modules::Standard;
 use warpspec_syntax::lower::{Assume, Ast, Def, InternalRef, Module};
 use warpspec_syntax::resolved::Level;
 use warpspec_syntax::{Library, SearchDir, check_file};
-use warpspec_trace::gen_meta::{GenFailure, InitCut, Site as MetaSite, Summary};
+use warpspec_trace::gen_meta::{
+    GenFailure, GenHint, InitCut, Site as MetaSite, Summary, TemporalFailure,
+};
 
 #[derive(Clone, clap::Parser)]
 #[command(version)]
@@ -411,10 +413,38 @@ impl Rejected {
             Self::Tautology => GenFailure::Tautology,
             Self::Temporal { property, error } => GenFailure::Temporal {
                 property: property.clone(),
-                error: error.to_string(),
+                failure: match error {
+                    liveness::TableauError::NotBoolean(e) => TemporalFailure::NotBoolean(e.clone()),
+                    liveness::TableauError::ActionForm => TemporalFailure::ActionForm,
+                    liveness::TableauError::DivisionByZero => TemporalFailure::DivisionByZero,
+                    liveness::TableauError::Eval(m) => TemporalFailure::Eval(m.clone()),
+                },
             },
         }
     }
+}
+
+/// An error carrying a typed [`GenHint`] so `warpspec` attaches the right hint without
+/// scanning error strings
+#[derive(Debug)]
+struct Hinted {
+    message: String,
+    hint: GenHint,
+}
+
+impl std::fmt::Display for Hinted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for Hinted {}
+
+fn hinted(hint: GenHint, message: impl Into<String>) -> color_eyre::Report {
+    color_eyre::Report::new(Hinted {
+        message: message.into(),
+        hint,
+    })
 }
 
 impl std::fmt::Display for Rejected {
@@ -1098,7 +1128,12 @@ fn load(
     let mut m = match sources.modules.get(name) {
         Some(Ok(m)) => m.clone(),
         Some(Err(e)) => return Err(NotLowered(e.clone()).into()),
-        None => bail!("module {name} not found"),
+        None => {
+            return Err(hinted(
+                GenHint::MissingModule,
+                format!("module {name} not found"),
+            ));
+        }
     };
     let params: HashMap<String, Vec<String>> = m
         .instances
@@ -5686,7 +5721,10 @@ fn compile_staged(
                 } else {
                     format!("PROPERTY {n}: {m}")
                 };
-                eyre!("{m} (--skip-liveness checks safety only)")
+                hinted(
+                    GenHint::SkipLiveness,
+                    format!("{m} (--skip-liveness checks safety only)"),
+                )
             })?;
             for _ in before..live.invs.len() {
                 notes.push(format!(
@@ -5714,11 +5752,16 @@ fn compile_staged(
         Err(liveness::SetupStop::Raises { property, error }) => {
             return Err(Rejected::Temporal { property, error }.into());
         }
-        Err(liveness::SetupStop::Unsupported(m)) => bail!(
-            "unsupported: {m}; TLC evaluates it once as it sets up the liveness checks, so the \
-             check stops rather than leave an error there to the search (--skip-liveness \
-             checks safety only)"
-        ),
+        Err(liveness::SetupStop::Unsupported(m)) => {
+            return Err(hinted(
+                GenHint::SkipLiveness,
+                format!(
+                    "unsupported: {m}; TLC evaluates it once as it sets up the liveness checks, so the \
+                     check stops rather than leave an error there to the search (--skip-liveness \
+                     checks safety only)"
+                ),
+            ));
+        }
     }
     for (n, p, env) in std::mem::take(&mut live.invs) {
         notes.push(format!(
@@ -7127,7 +7170,7 @@ fn compile_staged(
                         }
                         fp_from = Some(b.checks.len());
                         let k = stage::overflow(
-                            stage::Why::Value,
+                            stage::Why::EvalUncertain,
                             "Next",
                             format!(
                                 "a lazy \\cap or \\ that raises TLC's error when evaluated, which TLC under the VIEW stores unevaluated ({why})"
@@ -7444,9 +7487,12 @@ fn compile_staged(
         each,
     };
 
-    let (live, live_notes) = live
-        .lower(&g, canon.is_some())
-        .map_err(|m| eyre!("{m} (--skip-liveness checks safety only)"))?;
+    let (live, live_notes) = live.lower(&g, canon.is_some()).map_err(|m| {
+        hinted(
+            GenHint::SkipLiveness,
+            format!("{m} (--skip-liveness checks safety only)"),
+        )
+    })?;
     // TLC checks them over the views' graph, with the first state found for each view standing
     // for it: its predicates and ENABLED are that state's, and its steps go to the views of
     // its own successors. The host's graph is keyed by `fingerprint`, which hashes the view,
@@ -7478,17 +7524,23 @@ fn compile_staged(
     // write would need
     let prints = ops.iter().any(|o| o.name == "Print" || o.name == "PrintT");
     if live.on() && (g.rt.writes() || (prints && live.reevaluates_actions)) {
-        bail!(
-            "{} with liveness PROPERTIES is not supported: TLC's liveness checker evaluates the actions again as it checks steps and ENABLED (--skip-liveness checks safety only)",
-            rt::names(&ops)
-        );
+        return Err(hinted(
+            GenHint::SkipLiveness,
+            format!(
+                "{} with liveness PROPERTIES is not supported: TLC's liveness checker evaluates the actions again as it checks steps and ENABLED (--skip-liveness checks safety only)",
+                rt::names(&ops)
+            ),
+        ));
     }
     // the pass evaluates the atoms without their effects, so a print or register write TLC
     // makes each time it evaluates one would go missing
     if let Some(atom) = &live.effectful {
-        bail!(
-            "{atom} calls Print, PrintT or TLCSet, which TLC runs each time its liveness checker evaluates the formula: not supported (--skip-liveness checks safety only)"
-        );
+        return Err(hinted(
+            GenHint::SkipLiveness,
+            format!(
+                "{atom} calls Print, PrintT or TLCSet, which TLC runs each time its liveness checker evaluates the formula: not supported (--skip-liveness checks safety only)"
+            ),
+        ));
     }
     if let Some(r) = &rt {
         notes.push(format!(
@@ -8883,12 +8935,15 @@ pub struct RunOutput {
     pub stderr: String,
 }
 
-/// Converts a generator error into the typed failure written into `GenMeta`
-fn to_failure(e: &color_eyre::Report) -> GenFailure {
-    match e.downcast_ref::<Rejected>() {
-        Some(r) => r.failure(),
-        None => GenFailure::Other(cv::unmarked(&format!("{e:#}"))),
+/// Converts a generator error into the typed failure and optional hint written into `GenMeta`
+fn to_failure(e: &color_eyre::Report) -> (GenFailure, Option<GenHint>) {
+    if let Some(r) = e.downcast_ref::<Rejected>() {
+        return (r.failure(), None);
     }
+    if let Some(h) = e.downcast_ref::<Hinted>() {
+        return (GenFailure::Other(cv::unmarked(&h.message)), Some(h.hint));
+    }
+    (GenFailure::Other(cv::unmarked(&format!("{e:#}"))), None)
 }
 
 /// Runs the generator in-process on a fresh `GEN_STACK` worker thread from `argv` (whose
@@ -9147,7 +9202,11 @@ fn run(args: &Args) -> Result<()> {
     // `generate` does
     perform_effects(args, &report.io)?;
     if CodeSize::of(src.len()) == CodeSize::TooLarge {
-        bail!("{}", too_large(src.len(), model.live.on()));
+        let msg = too_large(src.len(), model.live.on());
+        if model.live.on() {
+            return Err(hinted(GenHint::SkipLiveness, msg));
+        }
+        bail!("{msg}");
     }
     std::fs::write(&args.out, &src)?;
     let spec_src = locate::Source::read(&args.spec);

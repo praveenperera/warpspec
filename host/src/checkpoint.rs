@@ -1137,7 +1137,10 @@ pub(crate) fn restore_table<P: Spec>(l: &Loaded, t: &FpTable, threads: usize) ->
         l.read_keys(seg, threads, |keys| {
             let full: u64 = par_over(&[keys], threads, || 0u64, |full, &k| *full += u64::from(t.insert::<P>(k) == 2)).into_iter().sum();
             if full > 0 {
-                bail!("checker error: table full: the checkpoint's {} states do not fit in {} slots; raise --slots", l.tot.distinct, t.0.len());
+                return Err(color_eyre::Report::new(crate::HostStop::capacity(
+                    warpspec_abi::CapacityKind::TableFull,
+                    format!("checker error: table full: the checkpoint's {} states do not fit in {} slots; raise --slots", l.tot.distinct, t.0.len()),
+                )));
             }
 
             Ok(())
@@ -1176,7 +1179,10 @@ pub(crate) fn restore_cset(l: &Loaded, v: &CSet, threads: usize) -> Result<()> {
             .concat();
             let lost: u64 = par_over(&[fresh], threads, || 0u64, |lost, &k| *lost += u64::from(!v.add(k))).into_iter().sum();
             if lost > 0 {
-                bail!("checker error: compact set full: the checkpoint's {} states do not fit in {} buckets; raise --compact or add --spill", l.tot.distinct, v.g.nb);
+                return Err(color_eyre::Report::new(crate::HostStop::capacity(
+                    warpspec_abi::CapacityKind::CompactSetFull,
+                    format!("checker error: compact set full: the checkpoint's {} states do not fit in {} buckets; raise --compact or add --spill", l.tot.distinct, v.g.nb),
+                )));
             }
 
             Ok(())

@@ -2048,12 +2048,17 @@ fn is_scratch_tree(name: &str, dir: &Path, stamped: bool) -> bool {
 }
 
 /// Whether `dir` is a partial or complete embedded tree staged under `tmp/runtime-*` or
-/// `tmp/runtime-stale-*`: only `.complete`, `host/`, `intern/`, `store/`, `gen/modules/` and the
-/// `model/` of releases before warpspec-store, with warpspec's known file shapes and no
+/// `tmp/runtime-stale-*`: only `.complete`, `abi/`, `host/`, `intern/`, `store/`, `gen/modules/`
+/// and the `model/` of releases before warpspec-store, with warpspec's known file shapes and no
 /// symlinks or foreign files
 fn is_staged_embedded_tree(dir: &Path) -> bool {
     each_child(dir, |kind, name, path| match (kind, name) {
         (FileKind::File, ".complete") => true,
+        (FileKind::Dir, "abi") => each_child(path, |kind, name, path| match (kind, name) {
+            (FileKind::File, "Cargo.toml" | "build.rs") => true,
+            (FileKind::Dir, "src") => only_rs_files(path),
+            _ => false,
+        }),
         (FileKind::Dir, "host") => each_child(path, |kind, name, path| match (kind, name) {
             (FileKind::File, "Cargo.toml" | "Cargo.lock" | "build.rs") => true,
             (FileKind::Dir, "src") => only_rs_files(path),
@@ -3003,5 +3008,29 @@ mod tests {
 
         std::fs::write(krate.join(lib).join("out/notes.txt"), "mine").unwrap();
         assert!(!super::is_build_script_dir(&krate));
+    }
+
+    #[test]
+    fn staged_embedded_tree_recognizes_abi_crate() {
+        let dir = tempfile::tempdir().unwrap();
+        let staged = dir.path().join("runtime-123");
+        for rel in [
+            "abi/Cargo.toml",
+            "abi/build.rs",
+            "abi/src/lib.rs",
+            "host/Cargo.toml",
+            "host/Cargo.lock",
+            "host/build.rs",
+            "host/src/lib.rs",
+            "intern/Cargo.toml",
+            "store/Cargo.toml",
+        ] {
+            let p = staged.join(rel);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, "// test\n").unwrap();
+        }
+        assert!(super::is_staged_embedded_tree(&staged));
+        std::fs::write(staged.join("abi/foreign.txt"), "nope").unwrap();
+        assert!(!super::is_staged_embedded_tree(&staged));
     }
 }

@@ -8,7 +8,8 @@ use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use warpspec_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
-use warpspec_trace::gen_meta::{GenFailure, GenMeta};
+pub use warpspec_trace::gen_meta::TemporalFailure;
+use warpspec_trace::gen_meta::{GenFailure, GenHint, GenMeta};
 
 /// What TLC checks once the search is done, in this order: the command line's
 /// postconditions (`-postcondition`), the cfg's `_POSSIBLE` predicates, then its
@@ -292,50 +293,6 @@ pub enum EvalError {
         property: String,
         failure: TemporalFailure,
     },
-}
-
-/// Why TLC failed to build a temporal formula's tableau, as the generator words it in TLC's
-/// words (`TableauError` in gen/src/liveness.rs), which tells TLC's message codes apart
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TemporalFailure {
-    /// A constant part is no Boolean, `EC.TLC_EXPECTED_VALUE`, naming the expression
-    NotBoolean(String),
-    /// `<><<A>>_v` under no `[]`, `EC.TLC_LIVE_WRONG_FORMULA_FORMAT`
-    ActionForm,
-    /// `x \div 0` in a constant part, `EC.TLC_MODULE_DIVISION_BY_ZERO`, which TLC frames inside
-    /// the EvalException it reports as its general error
-    DivisionByZero,
-    /// Any other error, which TLC reports as an EvalException, as the generator words it
-    Eval(String),
-}
-
-impl TemporalFailure {
-    const NOT_BOOLEAN: &str = "TLC expected a boolean value, but did not find one. ";
-    const ACTION_FORM: &str =
-        "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
-    const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
-
-    /// The failure the generator's message `m` reports
-    pub fn parse(m: &str) -> Self {
-        if let Some(e) = m.strip_prefix(Self::NOT_BOOLEAN) {
-            return Self::NotBoolean(e.to_string());
-        }
-        match m {
-            Self::ACTION_FORM => Self::ActionForm,
-            Self::DIVISION_BY_ZERO => Self::DivisionByZero,
-            _ => Self::Eval(m.to_string()),
-        }
-    }
-
-    /// TLC's message, or the generator's for `Eval`
-    pub fn message(&self) -> String {
-        match self {
-            Self::NotBoolean(e) => format!("{}{e}", Self::NOT_BOOLEAN),
-            Self::ActionForm => Self::ACTION_FORM.to_string(),
-            Self::DivisionByZero => Self::DIVISION_BY_ZERO.to_string(),
-            Self::Eval(m) => m.clone(),
-        }
-    }
 }
 
 /// A false check TLC reports, with the initial state that fails it, beside an error that
@@ -1018,8 +975,7 @@ pub struct Stop {
     pub hint: Option<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "snake_case")]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StopKind {
     /// Bad arguments
     Usage,
@@ -1043,21 +999,31 @@ pub enum StopKind {
     Runner,
 }
 
+impl Serialize for StopKind {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.abi_kind().as_wire())
+    }
+}
+
 impl StopKind {
+    pub const fn abi_kind(self) -> warpspec_abi::StopKind {
+        match self {
+            Self::Usage => warpspec_abi::StopKind::Usage,
+            Self::Spec => warpspec_abi::StopKind::Spec,
+            Self::Config => warpspec_abi::StopKind::Config,
+            Self::Generation => warpspec_abi::StopKind::Generation,
+            Self::Build => warpspec_abi::StopKind::Build,
+            Self::GpuUnavailable => warpspec_abi::StopKind::GpuUnavailable,
+            Self::Capacity => warpspec_abi::StopKind::Capacity,
+            Self::RecountLimit => warpspec_abi::StopKind::RecountLimit,
+            Self::Runner => warpspec_abi::StopKind::Runner,
+        }
+    }
+
     /// The exit code of a check that stopped for this reason: TLC's for a spec or cfg TLC
     /// rejects too, and 1 for the rest, which TLC has no code for
     pub fn exit_code(self) -> u8 {
-        match self {
-            Self::Spec => 150,
-            Self::Config => 151,
-            Self::Usage
-            | Self::Generation
-            | Self::Build
-            | Self::GpuUnavailable
-            | Self::Capacity
-            | Self::RecountLimit
-            | Self::Runner => 1,
-        }
+        self.abi_kind().exit_code()
     }
 }
 
@@ -1303,9 +1269,9 @@ impl EyreReport {
     }
 }
 
-/// The verdict of a failed generator run that exited with `status`, from the failure its
-/// `--meta-out` record names. Only a run that crashed names none, so its stderr's tail is the
-/// message, as display text
+/// The verdict of a failed generator run that exited with `status`, from the typed failure and
+/// hint its `--meta-out` record names. Only a run that crashed names none, so its stderr's
+/// tail is the message, as display text
 pub fn generator_failure(meta: &GenMeta, stderr: &[u8], status: Option<i32>) -> Verdict {
     let msg = match &meta.failure {
         Some(GenFailure::Spec(m)) => return Stop::new(StopKind::Spec, m.clone()).into(),
@@ -1322,10 +1288,10 @@ pub fn generator_failure(meta: &GenMeta, stderr: &[u8], status: Option<i32>) -> 
             return Verdict::Error(EvalError::InvariantLevel(invariant.clone()));
         }
         Some(GenFailure::Tautology) => return Verdict::Error(EvalError::Tautology),
-        Some(GenFailure::Temporal { property, error }) => {
+        Some(GenFailure::Temporal { property, failure }) => {
             return Verdict::Error(EvalError::Temporal {
                 property: property.clone(),
-                failure: TemporalFailure::parse(error),
+                failure: failure.clone(),
             });
         }
         Some(GenFailure::Other(m)) => m.clone(),
@@ -1337,12 +1303,12 @@ pub fn generator_failure(meta: &GenMeta, stderr: &[u8], status: Option<i32>) -> 
             }
         }
     };
-    let hint = if msg.contains("not found") && msg.contains("module") {
-        Some("pass the directory holding it with --lib, such as CommunityModules/modules")
-    } else if msg.contains("liveness") || msg.contains("fairness") || msg.contains("PROPERTY") {
-        Some("rerun with --skip-liveness to check safety only")
-    } else {
-        None
+    let hint = match meta.hint {
+        Some(GenHint::MissingModule) => {
+            Some("pass the directory holding it with --lib, such as CommunityModules/modules")
+        }
+        Some(GenHint::SkipLiveness) => Some("rerun with --skip-liveness to check safety only"),
+        None => None,
     };
     let stop = Stop::new(StopKind::Generation, msg);
     Verdict::Stopped(match hint {
@@ -1378,6 +1344,9 @@ pub struct RunnerOutcome {
     pub prints: Vec<String>,
     /// Why TLC fails (or may fail) rebuilding the trace's last step, after the states before it
     pub trace_rebuild: Option<TraceRebuild>,
+    /// Whether the failing level also observed an encoding overflow in Next beside a failed
+    /// invariant (from the typed `runner_stop` record)
+    pub level_overflow: bool,
 }
 
 /// TLC's totals where a failure stopped a breadth-first search, typed by who counted them,
@@ -1512,21 +1481,452 @@ pub fn runner_prints(stdout: &str) -> Vec<String> {
         .collect()
 }
 
-/// Parses the host driver's output: one JSON object on stdout on success or property violation,
-/// an optional trace JSON on stdout plus TLC trace text on stderr on invariant/deadlock failure,
-/// and a color-eyre report whose message is `checker error: <errors>`
+// Compile-time lock keeping unowned GPU crate search error masks synchronized with warpspec-abi
+// until warpspec-gpu consumes warpspec-abi directly
+const _: () = {
+    assert!(warpspec_cuda::search::ERR_INVARIANT == warpspec_abi::ERR_INVARIANT);
+    assert!(warpspec_cuda::search::ERR_FRONTIER_FULL == warpspec_abi::ERR_FRONTIER_FULL);
+    assert!(warpspec_cuda::search::ERR_ENCODING == warpspec_abi::ERR_ENCODING);
+    assert!(warpspec_cuda::search::ERR_TABLE_FULL == warpspec_abi::ERR_TABLE_FULL);
+    assert!(warpspec_cuda::search::ERR_DEADLOCK == warpspec_abi::ERR_DEADLOCK);
+    assert!(warpspec_cuda::search::ERR_SET_FULL == warpspec_abi::ERR_SET_FULL);
+};
+
+#[cfg(all(target_os = "macos", feature = "metal"))]
+const _: () = {
+    assert!(warpspec_metal::bfs::ERR_INVARIANT == warpspec_abi::ERR_INVARIANT);
+    assert!(warpspec_metal::bfs::ERR_FRONTIER_FULL == warpspec_abi::ERR_FRONTIER_FULL);
+    assert!(warpspec_metal::bfs::ERR_ENCODING == warpspec_abi::ERR_ENCODING);
+    assert!(warpspec_metal::bfs::ERR_TABLE_FULL == warpspec_abi::ERR_TABLE_FULL);
+    assert!(warpspec_metal::bfs::ERR_DEADLOCK == warpspec_abi::ERR_DEADLOCK);
+    assert!(warpspec_metal::bfs::ERR_SET_FULL == warpspec_abi::ERR_SET_FULL);
+};
+
+/// Classifies a typed `runner_stop` JSON record emitted by `warpspec-host` using
+/// `warpspec-abi`'s [`warpspec_abi::StopReason`] without inspecting stderr.
+/// Returns `(verdict, level_overflow)`.
+fn classify_runner_stop(stop: &Value, raw: Option<&Value>) -> (Verdict, bool) {
+    use warpspec_abi::{
+        CapacityKind, CheckerCauseKind, ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL,
+        ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL, InvFailureKind, RaisedOn, StopReason,
+    };
+
+    let Some(kind) = stop
+        .get("kind")
+        .and_then(Value::as_str)
+        .and_then(StopReason::from_wire)
+    else {
+        return (
+            Stop::new(
+                StopKind::Runner,
+                format!("unrecognized runner_stop: {stop}"),
+            )
+            .into(),
+            false,
+        );
+    };
+    let msg = || {
+        stop.get("message")
+            .and_then(Value::as_str)
+            .unwrap_or("runner stopped")
+            .to_string()
+    };
+    let declared_level_overflow = match stop.get("level_overflow") {
+        None => None,
+        Some(v) => match v.as_bool() {
+            Some(b) => Some(b),
+            None => {
+                return (
+                    Stop::new(
+                        StopKind::Runner,
+                        format!("runner_stop non-boolean level_overflow: {stop}"),
+                    )
+                    .into(),
+                    false,
+                );
+            }
+        },
+    };
+
+    const KNOWN_ERRORS: u64 = ERR_INVARIANT
+        | ERR_FRONTIER_FULL
+        | ERR_ENCODING
+        | ERR_TABLE_FULL
+        | ERR_DEADLOCK
+        | ERR_SET_FULL;
+
+    match kind {
+        StopReason::CheckerStop => {
+            let Some(other_errors) = stop.get("other_errors").and_then(Value::as_u64) else {
+                return (
+                    Stop::new(
+                        StopKind::Runner,
+                        format!("runner_stop checker_stop missing other_errors: {stop}"),
+                    )
+                    .into(),
+                    false,
+                );
+            };
+            if other_errors & !KNOWN_ERRORS != 0 {
+                return (
+                    Stop::new(
+                        StopKind::Runner,
+                        format!("runner_stop checker_stop unknown other_errors bits: {stop}"),
+                    )
+                    .into(),
+                    false,
+                );
+            }
+            let level_overflow = (other_errors & ERR_ENCODING) != 0;
+            if declared_level_overflow.is_some_and(|b| b != level_overflow) {
+                return (
+                    Stop::new(
+                        StopKind::Runner,
+                        format!("runner_stop checker_stop level_overflow disagrees with other_errors: {stop}"),
+                    )
+                    .into(),
+                    false,
+                );
+            }
+            let Some(cause) = stop.get("cause") else {
+                return (
+                    Stop::new(StopKind::Runner, "runner_stop checker_stop missing cause").into(),
+                    level_overflow,
+                );
+            };
+            let Some(cause_kind) = cause
+                .get("kind")
+                .and_then(Value::as_str)
+                .and_then(CheckerCauseKind::from_wire)
+            else {
+                return (
+                    Stop::new(
+                        StopKind::Runner,
+                        format!("invalid checker_stop cause: {cause}"),
+                    )
+                    .into(),
+                    level_overflow,
+                );
+            };
+            let allowed_other = (KNOWN_ERRORS & !warpspec_abi::SPEC_ERRORS)
+                | if cause_kind == CheckerCauseKind::Invariant {
+                    ERR_ENCODING
+                } else {
+                    0
+                };
+            if other_errors & !allowed_other != 0 {
+                return (
+                    Stop::new(
+                        StopKind::Runner,
+                        format!("runner_stop checker_stop contradictory other_errors for {cause_kind:?}: {stop}"),
+                    )
+                    .into(),
+                    false,
+                );
+            }
+            let verdict = match cause_kind {
+                CheckerCauseKind::Deadlock => Verdict::Deadlock,
+                CheckerCauseKind::EncodingOverflow => next_failure(raw),
+                CheckerCauseKind::Invariant => {
+                    let Some(name) = cause
+                        .get("name")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                        .map(str::to_string)
+                    else {
+                        return (
+                            Stop::new(
+                                StopKind::Runner,
+                                format!("runner_stop invariant missing name: {cause}"),
+                            )
+                            .into(),
+                            level_overflow,
+                        );
+                    };
+                    match cause
+                        .get("invariant_kind")
+                        .and_then(Value::as_str)
+                        .and_then(InvFailureKind::from_wire)
+                    {
+                        Some(InvFailureKind::Violated) => Verdict::Violated { property: name },
+                        Some(InvFailureKind::Overflow) => {
+                            Verdict::EncodingLimit(OverflowSite::Invariant(name))
+                        }
+                        Some(InvFailureKind::EvalError) => {
+                            let Some(raised_on) = cause
+                                .get("raised_on")
+                                .and_then(Value::as_str)
+                                .and_then(RaisedOn::from_wire)
+                            else {
+                                return (
+                                    Stop::new(
+                                        StopKind::Runner,
+                                        format!("runner_stop invariant invalid raised_on: {cause}"),
+                                    )
+                                    .into(),
+                                    level_overflow,
+                                );
+                            };
+                            match raised_on {
+                                RaisedOn::Initial => Verdict::Error(EvalError::InitInvariant(name)),
+                                RaisedOn::Pruned => Verdict::Error(EvalError::PrunedInvariant {
+                                    name,
+                                    cause: PrunedCause::Eval,
+                                }),
+                                RaisedOn::Kept | RaisedOn::Unknown => {
+                                    Verdict::Error(EvalError::Invariant(name))
+                                }
+                            }
+                        }
+                        None => Stop::new(
+                            StopKind::Runner,
+                            format!("invalid invariant cause: {cause}"),
+                        )
+                        .into(),
+                    }
+                }
+            };
+            (verdict, level_overflow)
+        }
+        StopReason::CheckerBits => {
+            let Some(err) = stop.get("errors").and_then(Value::as_u64) else {
+                return (
+                    Stop::new(
+                        StopKind::Runner,
+                        format!("runner_stop checker_bits missing errors: {stop}"),
+                    )
+                    .into(),
+                    false,
+                );
+            };
+            if err & !KNOWN_ERRORS != 0 {
+                return (
+                    Stop::new(
+                        StopKind::Runner,
+                        format!("runner_stop checker_bits unknown error bits: {stop}"),
+                    )
+                    .into(),
+                    false,
+                );
+            }
+            let level_overflow = (err & ERR_ENCODING) != 0;
+            if declared_level_overflow.is_some_and(|b| b != level_overflow) {
+                return (
+                    Stop::new(
+                        StopKind::Runner,
+                        format!(
+                            "runner_stop checker_bits level_overflow disagrees with errors: {stop}"
+                        ),
+                    )
+                    .into(),
+                    false,
+                );
+            }
+            let verdict = if err & ERR_DEADLOCK != 0 {
+                Verdict::Deadlock
+            } else if err & ERR_INVARIANT != 0 {
+                match stop
+                    .get("invariant")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                {
+                    Some(inv) => Verdict::Violated {
+                        property: inv.to_string(),
+                    },
+                    None => Stop::new(
+                        StopKind::Runner,
+                        format!("runner_stop checker_bits invariant missing name: {stop}"),
+                    )
+                    .into(),
+                }
+            } else if err & ERR_ENCODING != 0 {
+                next_failure(raw)
+            } else if err & ERR_FRONTIER_FULL != 0 {
+                Stop::new(StopKind::Capacity, "frontier full")
+                    .with_hint(FRONTIER_HINT)
+                    .into()
+            } else if err & ERR_TABLE_FULL != 0 {
+                Stop::new(StopKind::Capacity, "table full")
+                    .with_hint(TABLE_FULL_HINT)
+                    .into()
+            } else if err & ERR_SET_FULL != 0 {
+                Stop::new(StopKind::Capacity, "compact set full")
+                    .with_hint(TABLE_FULL_HINT)
+                    .into()
+            } else {
+                Stop::new(StopKind::Runner, msg()).into()
+            };
+            (verdict, level_overflow)
+        }
+        StopReason::InitViewError => (Verdict::Error(EvalError::InitView), false),
+        StopReason::InitEvalError => match stop
+            .get("message")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
+            Some(m) => (Verdict::Error(EvalError::Init(m.to_string())), false),
+            None => (
+                Stop::new(
+                    StopKind::Runner,
+                    format!("runner_stop init_eval_error missing message: {stop}"),
+                )
+                .into(),
+                false,
+            ),
+        },
+        StopReason::LivenessAtomError => {
+            let Some(atom) = stop
+                .get("atom")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return (
+                    Stop::new(
+                        StopKind::Runner,
+                        format!("runner_stop liveness_atom_error missing atom: {stop}"),
+                    )
+                    .into(),
+                    false,
+                );
+            };
+            let Some(initial) = stop.get("initial").and_then(Value::as_bool) else {
+                return (
+                    Stop::new(
+                        StopKind::Runner,
+                        format!("runner_stop liveness_atom_error missing initial: {stop}"),
+                    )
+                    .into(),
+                    false,
+                );
+            };
+            let verdict = if initial {
+                Verdict::Error(EvalError::InitAtom(atom))
+            } else {
+                Verdict::Error(EvalError::LivenessAtom { atom, raised: None })
+            };
+            (verdict, false)
+        }
+        StopReason::LivenessAtomOverflow => {
+            let Some(atom) = stop
+                .get("atom")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+            else {
+                return (
+                    Stop::new(
+                        StopKind::Runner,
+                        format!("runner_stop liveness_atom_overflow missing atom: {stop}"),
+                    )
+                    .into(),
+                    false,
+                );
+            };
+            (
+                Verdict::EncodingLimit(OverflowSite::LivenessAtom(atom)),
+                false,
+            )
+        }
+        StopReason::RecountLimit => (Stop::new(StopKind::RecountLimit, msg()).into(), false),
+        StopReason::Capacity(cap) => {
+            let hint = match cap {
+                CapacityKind::TableFull => TABLE_FULL_HINT,
+                CapacityKind::CompactSetFull => "raise --compact",
+                CapacityKind::FrontierFull
+                | CapacityKind::FrontierOverflow
+                | CapacityKind::CandidateOverflow => FRONTIER_HINT,
+            };
+            (
+                Stop::new(StopKind::Capacity, msg()).with_hint(hint).into(),
+                false,
+            )
+        }
+        StopReason::Usage => {
+            let s = Stop::new(StopKind::Usage, msg());
+            let s = match stop.get("hint").and_then(Value::as_str) {
+                Some(h) => s.with_hint(h),
+                None => s,
+            };
+            (s.into(), false)
+        }
+        StopReason::NeedSkipLiveness => (
+            Stop::new(StopKind::Runner, msg())
+                .with_hint("rerun with --skip-liveness to check safety only")
+                .into(),
+            false,
+        ),
+        StopReason::RunnerError => (Stop::new(StopKind::Runner, msg()).into(), false),
+    }
+}
+
+/// Parses a runner's structured JSON output into a typed [`RunnerOutcome`] without scanning
+/// stderr for verdict classification.
+pub fn parse_typed_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome {
+    parse_runner_impl(success, stdout, stderr, false)
+}
+
+/// Parses a runner's output, delegating to [`parse_typed_runner`] whenever typed JSON output
+/// (`status` or `runner_stop`) is present and falling back to [`crate::gpu_compat`] only for
+/// unowned legacy GPU callers that still pass stderr-only stops.
 pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome {
-    let raw = stdout
+    parse_runner_impl(success, stdout, stderr, true)
+}
+
+fn parse_runner_impl(
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+    allow_gpu_compat: bool,
+) -> RunnerOutcome {
+    let mut raw = stdout
         .lines()
         .rev()
         .find(|l| l.trim_start().starts_with('{'))
         .and_then(|l| serde_json::from_str::<Value>(l).ok());
+    // Always extract internal `runner_stop` before evaluating success or status so it can
+    // never leak into public JSON or be bypassed by a contradictory exit 0 / status payload.
+    let runner_stop = raw
+        .as_mut()
+        .and_then(Value::as_object_mut)
+        .and_then(|o| o.remove("runner_stop"));
+    if raw
+        .as_ref()
+        .and_then(Value::as_object)
+        .is_some_and(serde_json::Map::is_empty)
+    {
+        raw = None;
+    }
     let init_generated = raw
         .as_ref()
         .and_then(|v| v.get("init_generated"))
         .and_then(Value::as_u64);
     let simulation = raw.as_ref().and_then(simulation_of);
     let prints = runner_prints(stdout);
+
+    if runner_stop.is_some() && (success || raw.as_ref().is_some_and(|v| v.get("status").is_some()))
+    {
+        let log = strip_ansi(stderr).lines().map(str::to_string).collect();
+        return RunnerOutcome {
+            verdict: Stop::new(
+                StopKind::Runner,
+                "contradictory runner output: runner_stop alongside success or status summary",
+            )
+            .into(),
+            raw,
+            trace: None,
+            lasso_trace: None,
+            trace_text: None,
+            log,
+            simulation,
+            stopped_dfid: None,
+            stopped_bfs: None,
+            init_generated,
+            prints,
+            trace_rebuild: None,
+            level_overflow: false,
+        };
+    }
 
     if success {
         let log = strip_ansi(stderr).lines().map(str::to_string).collect();
@@ -1552,6 +1952,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             init_generated,
             prints,
             trace_rebuild: None,
+            level_overflow: false,
         };
     }
 
@@ -1683,47 +2084,20 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             init_generated,
             prints,
             trace_rebuild: None,
+            level_overflow: false,
         };
     }
 
     let report = EyreReport::parse(stderr);
-    let msg = report.message();
-    let verdict = match msg.split_once("checker error: ") {
-        Some((_, errs)) => match checker_errors(errs) {
-            // the trace of an overflow in Next names the action that overflowed and the site
-            // of its failed check, or the error TLC raises too that it raised instead
-            Verdict::EncodingLimit(OverflowSite::Next {
-                action: None,
-                site: None,
-            }) => next_failure(raw.as_ref()),
-            v => v,
-        },
-        // the GPU driver's own checks on its frontier buffers, outside the kernels' error bits
-        None if msg.starts_with("frontier overflow")
-            || msg.starts_with("candidate overflow")
-            || msg.starts_with("frontier smaller than Init")
-            || msg.starts_with("frontier or candidate buffer smaller than Init") =>
-        {
-            Stop::new(StopKind::Capacity, msg)
-                .with_hint(FRONTIER_HINT)
-                .into()
-        }
-        // the runner's `RecountLimit` (host/src/generated.rs), which carries no totals
-        None if msg.contains("-state replay limit") => {
-            Stop::new(StopKind::RecountLimit, msg).into()
-        }
-        // the flags ask for what the model cannot give, which only the runner can tell
-        None if msg.contains("--checkpoint and --recover need --skip-liveness") => {
-            Stop::new(StopKind::Usage, msg)
-                .with_hint("rerun with --skip-liveness to checkpoint the safety check")
-                .into()
-        }
-        // a replay of a behavior past the run's last
-        None if msg.starts_with("--replay ") => Stop::new(StopKind::Usage, msg).into(),
-        None if msg.contains("--skip-liveness") => Stop::new(StopKind::Runner, msg)
-            .with_hint("rerun with --skip-liveness to check safety only")
-            .into(),
-        None => Stop::new(StopKind::Runner, msg).into(),
+    let (verdict, level_overflow) = if let Some(stop) = runner_stop.as_ref() {
+        classify_runner_stop(stop, raw.as_ref())
+    } else if allow_gpu_compat {
+        (
+            crate::gpu_compat::classify_untyped_gpu_stop(report.message(), raw.as_ref()),
+            crate::gpu_compat::level_overflowed(stderr),
+        )
+    } else {
+        (Stop::new(StopKind::Runner, report.message()).into(), false)
     };
     let (log, trace_text) = split_trace_text(report.before);
     // a level can fail more than one way, so the error the runner reports can come with a
@@ -1756,6 +2130,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         init_generated,
         prints,
         trace_rebuild,
+        level_overflow,
     }
 }
 
@@ -1777,24 +2152,29 @@ pub(crate) fn next_failure(raw: Option<&Value>) -> Verdict {
             .unwrap_or(CheckStage::Next)
     };
     let site = violation.and_then(|v| v["site"].as_u64());
+    const EVAL_KIND: &str = warpspec_abi::FaultCause::EvalError.violation_kind();
+    const OVF_KIND: &str = warpspec_abi::FaultCause::EncodingLimit.violation_kind();
+    const ASSERT_KIND: &str = warpspec_abi::FaultCause::AssertFalse.violation_kind();
     let error = match (kind, site) {
         // the model's sites for errors TLC words apart from the rest of Next's, which no
         // layout flag widens
-        (Some("evaluation error"), Some(COMPOSED_SITE)) => EvalError::Composed { action: action() },
-        (Some("encoding overflow"), Some(INCOMPLETE_SITE)) => {
+        (Some(k), Some(COMPOSED_SITE)) if k == EVAL_KIND => {
+            EvalError::Composed { action: action() }
+        }
+        (Some(k), Some(INCOMPLETE_SITE)) if k == OVF_KIND => {
             EvalError::Incomplete { action: action() }
         }
-        (Some("assert"), _) => EvalError::Next {
+        (Some(k), _) if k == ASSERT_KIND => EvalError::Next {
             action: action(),
             raised: Raised::Assert,
             stage: stage(),
         },
-        (Some("evaluation error"), _) => EvalError::Next {
+        (Some(k), _) if k == EVAL_KIND => EvalError::Next {
             action: action(),
             raised: Raised::of_field(violation.and_then(|v| v["raised"].as_str())),
             stage: stage(),
         },
-        (Some("encoding overflow"), site) => {
+        (Some(k), site) if k == OVF_KIND => {
             return Verdict::EncodingLimit(OverflowSite::Next {
                 action: action(),
                 site,
@@ -1813,6 +2193,9 @@ pub(crate) fn next_failure(raw: Option<&Value>) -> Verdict {
 /// Whether the trace the runner printed with `raw` leads to the evaluation error or the
 /// encoding limit `verdict` reports
 fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
+    const EVAL_KIND: &str = warpspec_abi::FaultCause::EvalError.violation_kind();
+    const OVF_KIND: &str = warpspec_abi::FaultCause::EncodingLimit.violation_kind();
+    const ASSERT_KIND: &str = warpspec_abi::FaultCause::AssertFalse.violation_kind();
     let violation = raw.and_then(|v| v.get("violation"));
     let field = |k: &str| violation.and_then(|v| v.get(k)).and_then(Value::as_str);
     let e = match verdict {
@@ -1821,7 +2204,7 @@ fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
                 && field("name") == Some(n.as_str());
         }
         Verdict::EncodingLimit(OverflowSite::Next { .. }) => {
-            return field("kind") == Some("encoding overflow");
+            return field("kind") == Some(OVF_KIND);
         }
         // the liveness checks stop on it with no behavior
         Verdict::EncodingLimit(OverflowSite::LivenessAtom(_)) => return false,
@@ -1836,13 +2219,13 @@ fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
         | EvalError::PrunedInvariant { name: n, .. } => {
             field("kind") == Some("invariant evaluation error") && field("name") == Some(n.as_str())
         }
-        EvalError::Incomplete { .. } => field("kind") == Some("encoding overflow"),
-        EvalError::Composed { .. } => field("kind") == Some("evaluation error"),
+        EvalError::Incomplete { .. } => field("kind") == Some(OVF_KIND),
+        EvalError::Composed { .. } => field("kind") == Some(EVAL_KIND),
         EvalError::Next { raised, .. } => {
             field("kind")
                 == Some(match raised {
-                    Raised::Assert => "assert",
-                    Raised::Error | Raised::Module => "evaluation error",
+                    Raised::Assert => ASSERT_KIND,
+                    Raised::Error | Raised::Module => EVAL_KIND,
                 })
         }
         EvalError::ActionProperty { property, .. } => {
@@ -1890,6 +2273,7 @@ fn continued(
         init_generated: v.get("init_generated").and_then(Value::as_u64),
         prints,
         trace_rebuild: None,
+        level_overflow: false,
     };
     let Some(stats) = stats else {
         return bad(
@@ -1945,6 +2329,7 @@ fn continued(
         init_generated: v.get("init_generated").and_then(Value::as_u64),
         prints,
         trace_rebuild: None,
+        level_overflow: false,
     }
 }
 
@@ -2167,206 +2552,21 @@ impl Diagnostics {
 pub const TABLE_FULL_HINT: &str =
     "raise --slots or use --compact; on the CPU, leave out --slots to let the table grow";
 
-const FRONTIER_HINT: &str = "a GPU frontier or candidate buffer filled: raise --frontier (states per buffer; under --compact it sizes the candidate buffer too), or rerun on the CPU with --cpu in place of --gpu and without --frontier";
+pub(crate) const FRONTIER_HINT: &str = "a GPU frontier or candidate buffer filled: raise --frontier (states per buffer; under --compact it sizes the candidate buffer too), or rerun on the CPU with --cpu in place of --gpu and without --frontier";
 
-/// One error the drivers report in a `checker error:` list
-#[derive(Debug, PartialEq)]
-enum CheckerError {
-    Violated(String),
-    EvalError(String),
-    /// An invariant's evaluation error an initial state raised
-    InitEvalError(String),
-    /// An invariant's evaluation error a successor CONSTRAINT or ACTION_CONSTRAINT prunes raised
-    PrunedEvalError(String),
-    /// A liveness atom's evaluation error, outside an initial predicate on an initial state
-    LivenessAtom(String),
-    /// A PROPERTY predicate's evaluation error an initial state raised inside Init
-    InitAtomError(String),
-    Overflow(OverflowSite),
-    InitView,
-    Deadlock,
-    Capacity(String),
-    Other(String),
-}
-
-/// The checker error a GPU liveness pass reports for `e`, in the CPU runner's words, which
-/// [`parse_errors`] reads back: an initial predicate's error carries Init's phase, as TLC
-/// stops inside Init on it (exit 75), and any other atom's is TLC's general error as the
-/// search adds a state to the liveness graph (exit 255)
+/// Compatibility bridge for unowned GPU CLI glue (`cli/src/{metal,cuda,cuda_live}.rs`)
 pub fn liveness_atom_error(e: &warpspec_lir::meta::AtomError) -> String {
-    let on = match e.phase {
-        warpspec_lir::meta::AtomPhase::Init(_) => warpspec_host::generated::INIT_SUFFIX,
-        warpspec_lir::meta::AtomPhase::Initial | warpspec_lir::meta::AtomPhase::Search => "",
-    };
-    format!(
-        "checker error: error evaluating liveness atom {}{on}",
-        e.atom
-    )
+    crate::gpu_compat::liveness_atom_error(e)
 }
 
-/// The errors of a `checker error:` list, in order
-fn parse_errors(errs: &str) -> Vec<CheckerError> {
-    let mut parsed: Vec<CheckerError> = Vec::new();
-    for part in errs.split(", ") {
-        let part = part.trim();
-        let e = if let Some(n) = part.strip_prefix("invariant violated: ") {
-            CheckerError::Violated(n.to_string())
-        } else if let Some(n) = part.strip_prefix("error evaluating invariant ") {
-            if let Some(n) = n.strip_suffix(warpspec_host::generated::INIT_SUFFIX) {
-                CheckerError::InitEvalError(n.to_string())
-            } else if let Some(n) = n.strip_suffix(warpspec_host::generated::PRUNED_SUFFIX) {
-                CheckerError::PrunedEvalError(n.to_string())
-            } else {
-                CheckerError::EvalError(n.to_string())
-            }
-        } else if let Some(n) = part.strip_prefix("error evaluating liveness atom ") {
-            match n.strip_suffix(warpspec_host::generated::INIT_SUFFIX) {
-                Some(n) => CheckerError::InitAtomError(n.to_string()),
-                None => CheckerError::LivenessAtom(n.to_string()),
-            }
-        } else if let Some(n) = part.strip_prefix(warpspec_host::generated::ATOM_OVERFLOW_PREFIX) {
-            CheckerError::Overflow(OverflowSite::LivenessAtom(n.to_string()))
-        } else if let Some(n) = part.strip_prefix("encoding overflow in invariant ") {
-            CheckerError::Overflow(OverflowSite::Invariant(n.to_string()))
-        } else if part == warpspec_host::generated::INIT_VIEW_ERROR {
-            CheckerError::InitView
-        } else if part == "encoding overflow" {
-            CheckerError::Overflow(OverflowSite::Next {
-                action: None,
-                site: None,
-            })
-        } else if part == "deadlock" {
-            CheckerError::Deadlock
-        } else if matches!(part, "table full" | "frontier full" | "compact set full") {
-            CheckerError::Capacity(part.to_string())
-        } else {
-            CheckerError::Other(part.to_string())
-        };
-        parsed.push(e);
-    }
-    parsed
-}
-
-/// The verdict for the comma-separated errors a level raised. The runner reports one of the
-/// spec's errors a level found (host/src/generated.rs `Cause`), so this ranks them the same
-/// way for robustness: a deadlock at the level's depth before a failed invariant one deeper,
-/// that before an overflow computing a successor, and all of them before a capacity error
-fn checker_errors(errs: &str) -> Verdict {
-    // a later branch of Init that raised once the initial states were checked comes alone,
-    // in words that can carry commas of their own
-    if errs.starts_with(warpspec_host::generated::INIT_EVAL_ERROR) {
-        return Verdict::Error(EvalError::Init(errs.trim().to_string()));
-    }
-    // the compact set's message carries commas of its own and comes alone
-    if errs.starts_with("compact set full") {
-        return Stop::new(StopKind::Capacity, errs.trim())
-            .with_hint("raise --compact")
-            .into();
-    }
-
-    let parsed = parse_errors(errs);
-
-    let find = |f: fn(&CheckerError) -> bool| parsed.iter().find(|e| f(e));
-    if find(|e| matches!(e, CheckerError::Deadlock)).is_some() {
-        return Verdict::Deadlock;
-    }
-    if let Some(CheckerError::Violated(n)) = find(|e| matches!(e, CheckerError::Violated(_))) {
-        return Verdict::Violated {
-            property: n.clone(),
-        };
-    }
-    if let Some(CheckerError::EvalError(n)) = find(|e| matches!(e, CheckerError::EvalError(_))) {
-        return Verdict::Error(EvalError::Invariant(n.clone()));
-    }
-    if let Some(CheckerError::InitEvalError(n)) =
-        find(|e| matches!(e, CheckerError::InitEvalError(_)))
-    {
-        return Verdict::Error(EvalError::InitInvariant(n.clone()));
-    }
-    if let Some(CheckerError::PrunedEvalError(n)) =
-        find(|e| matches!(e, CheckerError::PrunedEvalError(_)))
-    {
-        return Verdict::Error(EvalError::PrunedInvariant {
-            name: n.clone(),
-            cause: PrunedCause::Eval,
-        });
-    }
-    if let Some(CheckerError::InitAtomError(n)) =
-        find(|e| matches!(e, CheckerError::InitAtomError(_)))
-    {
-        return Verdict::Error(EvalError::InitAtom(n.clone()));
-    }
-    // the liveness pass reports its atom's error alone, as TLC stops there
-    if let Some(CheckerError::LivenessAtom(n)) =
-        find(|e| matches!(e, CheckerError::LivenessAtom(_)))
-    {
-        return Verdict::Error(EvalError::LivenessAtom {
-            atom: n.clone(),
-            raised: None,
-        });
-    }
-    // the initial states hold no deeper error, and the run stops once they are checked
-    if find(|e| matches!(e, CheckerError::InitView)).is_some() {
-        return Verdict::Error(EvalError::InitView);
-    }
-    // an overflow in an invariant comes from the invariant's check, before one in Next
-    let overflow = find(|e| matches!(e, CheckerError::Overflow(OverflowSite::Invariant(_))))
-        .or_else(|| find(|e| matches!(e, CheckerError::Overflow(_))));
-    if let Some(CheckerError::Overflow(site)) = overflow {
-        return Verdict::EncodingLimit(site.clone());
-    }
-    if let Some(CheckerError::Capacity(what)) = find(|e| matches!(e, CheckerError::Capacity(_))) {
-        let hint = if what == "frontier full" {
-            FRONTIER_HINT
-        } else {
-            TABLE_FULL_HINT
-        };
-        return Stop::new(StopKind::Capacity, what.clone())
-            .with_hint(hint)
-            .into();
-    }
-    Stop::new(StopKind::Runner, format!("checker error: {errs}")).into()
-}
-
-/// Every failure in the `checker error:` list of a GPU search's `stderr`, each as the verdict
-/// it would be alone. A level that fails more than one way reports them all, while TLC, and so
-/// the CPU runner, stops at whichever its search order meets first
+/// Compatibility bridge for unowned GPU CLI glue (`cli/src/cuda.rs`)
 pub fn level_failures(stderr: &str) -> Vec<Verdict> {
-    let msg = EyreReport::parse(stderr).message();
-    let Some((_, errs)) = msg.split_once("checker error: ") else {
-        return Vec::new();
-    };
-    parse_errors(errs)
-        .into_iter()
-        .filter_map(|e| match e {
-            CheckerError::Violated(property) => Some(Verdict::Violated { property }),
-            CheckerError::EvalError(n) => Some(Verdict::Error(EvalError::Invariant(n))),
-            CheckerError::InitEvalError(n) => Some(Verdict::Error(EvalError::InitInvariant(n))),
-            CheckerError::PrunedEvalError(n) => Some(Verdict::Error(EvalError::PrunedInvariant {
-                name: n,
-                cause: PrunedCause::Eval,
-            })),
-            CheckerError::LivenessAtom(n) => Some(Verdict::Error(EvalError::LivenessAtom {
-                atom: n,
-                raised: None,
-            })),
-            CheckerError::InitAtomError(n) => Some(Verdict::Error(EvalError::InitAtom(n))),
-            CheckerError::Overflow(n) => Some(Verdict::EncodingLimit(n)),
-            CheckerError::InitView => Some(Verdict::Error(EvalError::InitView)),
-            CheckerError::Deadlock => Some(Verdict::Deadlock),
-            CheckerError::Capacity(_) | CheckerError::Other(_) => None,
-        })
-        .collect()
+    crate::gpu_compat::level_failures(stderr)
 }
 
-/// Whether a stop's `checker error:` message names a successor that overflowed in Next beside
-/// the invariant its level failed, which that successor may fail first in a wider layout. Every
-/// backend reporting through the runner's message (the CPU runner, CUDA's settle run, Metal)
-/// lists each failure of the level it stopped in
+/// Compatibility bridge for unowned GPU CLI glue (`cli/src/{metal,cuda}.rs`)
 pub fn level_overflowed(stderr: &str) -> bool {
-    level_failures(stderr)
-        .iter()
-        .any(|v| matches!(v, Verdict::EncodingLimit(OverflowSite::Next { .. })))
+    crate::gpu_compat::level_overflowed(stderr)
 }
 
 #[cfg(test)]
@@ -2374,10 +2574,202 @@ mod tests {
     use super::*;
 
     #[test]
+    fn typed_runner_stops_classify_without_stderr_parsing() {
+        // Hostile stderr claiming deadlock/frontier overflow/recount limit never overrides
+        // the typed runner_stop record
+        let hostile =
+            "Error: \n   0: checker error: deadlock, frontier overflow, -state replay limit\n";
+        let inv_stop = r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"violated","name":"NotSolved"},"other_errors":4,"level_overflow":true}}"#;
+        let out = parse_typed_runner(false, inv_stop, hostile);
+        assert!(
+            matches!(out.verdict, Verdict::Violated { ref property } if property == "NotSolved"),
+            "{:?}",
+            out.verdict
+        );
+        assert!(out.level_overflow);
+        // Protocol-only runner_stop objects are stripped and never leaked into `--json`'s `runner`
+        assert_eq!(out.raw, None);
+
+        // When runner_stop appears alongside trace/violation fields, only runner_stop is stripped
+        let with_trace = r#"{"violation":{"kind":"invariant","name":"NotSolved"},"trace":[{"state":1}],"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"violated","name":"NotSolved"},"other_errors":0,"level_overflow":false}}"#;
+        let out = parse_typed_runner(false, with_trace, "");
+        assert!(
+            out.raw
+                .as_ref()
+                .is_some_and(|v| v.get("runner_stop").is_none() && v.get("trace").is_some())
+        );
+
+        // Without runner_stop, parse_typed_runner NEVER parses stderr strings into verdicts
+        let crashed = parse_typed_runner(false, "", hostile);
+        assert!(matches!(
+            crashed.verdict,
+            Verdict::Stopped(Stop {
+                kind: StopKind::Runner,
+                ..
+            })
+        ));
+        assert!(!crashed.level_overflow);
+
+        // RecountLimit
+        let recount = r#"{"runner_stop":{"kind":"recount_limit","message":"past replay limit","ambiguous":false}}"#;
+        let out = parse_typed_runner(false, recount, "");
+        assert!(matches!(
+            out.verdict,
+            Verdict::Stopped(Stop {
+                kind: StopKind::RecountLimit,
+                ..
+            })
+        ));
+
+        // Capacity stops
+        for (wire, want_hint) in [
+            ("capacity_table_full", TABLE_FULL_HINT),
+            ("capacity_compact_set_full", "raise --compact"),
+            ("capacity_frontier_full", FRONTIER_HINT),
+            ("capacity_frontier_overflow", FRONTIER_HINT),
+            ("capacity_candidate_overflow", FRONTIER_HINT),
+        ] {
+            let stdout = format!(r#"{{"runner_stop":{{"kind":"{wire}","message":"full"}}}}"#);
+            let out = parse_typed_runner(false, &stdout, "");
+            let Verdict::Stopped(stop) = out.verdict else {
+                panic!("{wire}: {:?}", out.verdict);
+            };
+            assert_eq!(stop.kind, StopKind::Capacity);
+            assert_eq!(stop.hint.as_deref(), Some(want_hint));
+        }
+
+        // Liveness atom error (initial vs search) & overflow
+        let init_atom =
+            r#"{"runner_stop":{"kind":"liveness_atom_error","atom":"P: init","initial":true}}"#;
+        assert!(matches!(
+            parse_typed_runner(false, init_atom, "").verdict,
+            Verdict::Error(EvalError::InitAtom(ref a)) if a == "P: init"
+        ));
+        let search_atom =
+            r#"{"runner_stop":{"kind":"liveness_atom_error","atom":"P: step","initial":false}}"#;
+        assert!(matches!(
+            parse_typed_runner(false, search_atom, "").verdict,
+            Verdict::Error(EvalError::LivenessAtom { ref atom, raised: None }) if atom == "P: step"
+        ));
+        let atom_ovf = r#"{"runner_stop":{"kind":"liveness_atom_overflow","atom":"P: [A]_v"}}"#;
+        assert!(matches!(
+            parse_typed_runner(false, atom_ovf, "").verdict,
+            Verdict::EncodingLimit(OverflowSite::LivenessAtom(ref a)) if a == "P: [A]_v"
+        ));
+
+        // InitViewError & InitEvalError
+        assert!(matches!(
+            parse_typed_runner(false, r#"{"runner_stop":{"kind":"init_view_error"}}"#, "").verdict,
+            Verdict::Error(EvalError::InitView)
+        ));
+        assert!(matches!(
+            parse_typed_runner(
+                false,
+                r#"{"runner_stop":{"kind":"init_eval_error","message":"Evaluating Init failed: boom"}}"#,
+                ""
+            )
+            .verdict,
+            Verdict::Error(EvalError::Init(ref m)) if m == "Evaluating Init failed: boom"
+        ));
+
+        // Pruned invariant evaluation error
+        let pruned_inv = r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"eval_error","name":"Inv","raised_on":"pruned"},"other_errors":0,"level_overflow":false}}"#;
+        assert!(matches!(
+            parse_typed_runner(false, pruned_inv, "").verdict,
+            Verdict::Error(EvalError::PrunedInvariant { ref name, cause: PrunedCause::Eval }) if name == "Inv"
+        ));
+
+        // Malformed invariant/liveness stop records are rejected as Runner errors, never coerced
+        for bad in [
+            r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"violated"}}}"#,
+            r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"eval_error","name":"Inv"}}}"#,
+            r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"eval_error","name":"Inv","raised_on":"bogus"}}}"#,
+            r#"{"runner_stop":{"kind":"liveness_atom_error","initial":true}}"#,
+            r#"{"runner_stop":{"kind":"liveness_atom_error","atom":"P"}}"#,
+            r#"{"runner_stop":{"kind":"liveness_atom_overflow"}}"#,
+            r#"{"runner_stop":{"kind":"checker_bits","errors":1}}"#,
+            r#"{"runner_stop":{"kind":"checker_bits","errors":1,"invariant":""}}"#,
+            r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"deadlock"}}}"#,
+            r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"deadlock"},"other_errors":4,"level_overflow":false}}"#,
+            r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"deadlock"},"other_errors":0,"level_overflow":"yes"}}"#,
+            r#"{"runner_stop":{"kind":"checker_bits","errors":4,"level_overflow":false}}"#,
+            r#"{"runner_stop":{"kind":"checker_bits","errors":9223372036854775824}}"#,
+            r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"deadlock"},"other_errors":128}}"#,
+            r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"deadlock"},"other_errors":1}}"#,
+            r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"deadlock"},"other_errors":4,"level_overflow":true}}"#,
+            r#"{"runner_stop":{"kind":"init_eval_error"}}"#,
+            r#"{"runner_stop":{"kind":"init_eval_error","message":""}}"#,
+        ] {
+            assert!(
+                matches!(
+                    parse_typed_runner(false, bad, "").verdict,
+                    Verdict::Stopped(Stop {
+                        kind: StopKind::Runner,
+                        ..
+                    })
+                ),
+                "expected Runner stop for {bad}"
+            );
+        }
+
+        // Contradictory runner_stop alongside success=true or non-ok status fails closed as Runner
+        let mixed_ok = r#"{"init":1,"distinct":1,"generated_all":1,"depth":1,"seconds":0.01,"runner_stop":{"kind":"init_view_error"}}"#;
+        let out = parse_typed_runner(true, mixed_ok, "");
+        assert!(matches!(
+            out.verdict,
+            Verdict::Stopped(Stop {
+                kind: StopKind::Runner,
+                ..
+            })
+        ));
+        assert!(
+            out.raw
+                .as_ref()
+                .is_some_and(|v| v.get("runner_stop").is_none())
+        );
+
+        let mixed_status = r#"{"status":"liveness_violated","property":"P","runner_stop":{"kind":"init_view_error"}}"#;
+        let out = parse_typed_runner(false, mixed_status, "");
+        assert!(matches!(
+            out.verdict,
+            Verdict::Stopped(Stop {
+                kind: StopKind::Runner,
+                ..
+            })
+        ));
+        assert!(
+            out.raw
+                .as_ref()
+                .is_some_and(|v| v.get("runner_stop").is_none())
+        );
+
+        let mixed_ok_status = r#"{"status":"ok","runner_stop":{"kind":"init_view_error"}}"#;
+        let out = parse_typed_runner(false, mixed_ok_status, "");
+        assert!(matches!(
+            out.verdict,
+            Verdict::Stopped(Stop {
+                kind: StopKind::Runner,
+                ..
+            })
+        ));
+
+        // CheckerBits ranking (deadlock > invariant > encoding > capacity)
+        let bits = format!(
+            r#"{{"runner_stop":{{"kind":"checker_bits","errors":{},"invariant":"Inv","level_overflow":true}}}}"#,
+            warpspec_abi::ERR_DEADLOCK | warpspec_abi::ERR_ENCODING | warpspec_abi::ERR_TABLE_FULL
+        );
+        let out = parse_typed_runner(false, &bits, "");
+        assert!(matches!(out.verdict, Verdict::Deadlock));
+        assert!(out.level_overflow);
+    }
+
+    #[test]
     fn a_failure_past_the_replay_limit_is_a_recount_limit_stop() {
         let msg = "the run failed in a level past the 4194304-state replay limit, so warpspec cannot recount TLC's totals at the failure; rerun with --threads 1 and without --compact or --spill";
-        let stderr = format!("Error: \n   0: \u{1b}[91m{msg}\u{1b}[0m\n");
-        let out = parse_runner(false, "", &stderr);
+        let stdout = format!(
+            r#"{{"runner_stop":{{"kind":"recount_limit","message":"{msg}","ambiguous":false}}}}"#
+        );
+        let out = parse_typed_runner(false, &stdout, "");
         let Verdict::Stopped(stop) = out.verdict else {
             panic!("a stop: {:?}", out.verdict)
         };
@@ -2525,7 +2917,7 @@ mod tests {
         let temporal = generator_failure(
             &failed(GenFailure::Temporal {
                 property: "P".into(),
-                error: "The second argument of \\div is 0.".into(),
+                failure: TemporalFailure::DivisionByZero,
             }),
             b"",
             Some(255),
@@ -2533,6 +2925,32 @@ mod tests {
         assert!(
             matches!(temporal, Verdict::Error(EvalError::Temporal { ref property, failure: TemporalFailure::DivisionByZero }) if property == "P"),
             "{temporal:?}"
+        );
+        // typed hints come strictly from GenMeta.hint, never from scanning failure strings
+        let hostile_msg = generator_failure(
+            &failed(GenFailure::Other(
+                "not found module liveness fairness PROPERTY".into(),
+            )),
+            b"",
+            Some(1),
+        );
+        assert!(
+            matches!(hostile_msg, Verdict::Stopped(ref s) if s.hint.is_none()),
+            "{hostile_msg:?}"
+        );
+        let hinted = generator_failure(
+            &GenMeta {
+                failure: Some(GenFailure::Other("module Foo not found".into())),
+                hint: Some(GenHint::MissingModule),
+                finished: true,
+                ..GenMeta::started()
+            },
+            b"",
+            Some(1),
+        );
+        assert!(
+            matches!(hinted, Verdict::Stopped(ref s) if s.hint.as_deref().is_some_and(|h| h.contains("--lib"))),
+            "{hinted:?}"
         );
         // a crash names no failure, so its stderr is only the message
         let crashed = generator_failure(&GenMeta::started(), forged.as_bytes(), None);
@@ -2670,8 +3088,8 @@ mod tests {
 
     #[test]
     fn frontier_overflow_hints_at_the_flag() {
-        let stderr = "Error: \n   0: \u{1b}[91mfrontier overflow: 20000000 > 16777216\u{1b}[0m\n";
-        let Verdict::Stopped(stop) = parse_runner(false, "", stderr).verdict else {
+        let stdout = r#"{"runner_stop":{"kind":"capacity_frontier_overflow","message":"frontier overflow: 20000000 > 16777216"}}"#;
+        let Verdict::Stopped(stop) = parse_typed_runner(false, stdout, "").verdict else {
             panic!("a stop")
         };
         assert_eq!(stop.kind, StopKind::Capacity);
@@ -2681,7 +3099,9 @@ mod tests {
                 .as_deref()
                 .is_some_and(|h| h.contains("raise --frontier"))
         );
-        let Verdict::Stopped(full) = checker_errors("frontier full") else {
+        let full_out =
+            r#"{"runner_stop":{"kind":"capacity_frontier_full","message":"frontier full"}}"#;
+        let Verdict::Stopped(full) = parse_typed_runner(false, full_out, "").verdict else {
             panic!("a stop")
         };
         assert!(
@@ -2689,9 +3109,9 @@ mod tests {
                 .as_deref()
                 .is_some_and(|h| h.contains("raise --frontier"))
         );
-        let cand = "Error: \n   0: candidate overflow: 9 > 8\n";
+        let cand = r#"{"runner_stop":{"kind":"capacity_candidate_overflow","message":"candidate overflow: 9 > 8"}}"#;
         assert!(matches!(
-            parse_runner(false, "", cand).verdict,
+            parse_typed_runner(false, cand, "").verdict,
             Verdict::Stopped(Stop {
                 kind: StopKind::Capacity,
                 ..
@@ -2701,53 +3121,57 @@ mod tests {
 
     #[test]
     fn ranks_errors_of_one_level() {
+        let bits = |err: u64, inv: &str| {
+            let stdout = format!(
+                r#"{{"runner_stop":{{"kind":"checker_bits","errors":{err},"invariant":"{inv}","level_overflow":{}}}}}"#,
+                err & warpspec_abi::ERR_ENCODING != 0
+            );
+            parse_typed_runner(false, &stdout, "").verdict
+        };
         assert!(matches!(
-            checker_errors("deadlock, encoding overflow"),
+            bits(warpspec_abi::ERR_DEADLOCK | warpspec_abi::ERR_ENCODING, ""),
             Verdict::Deadlock
         ));
         assert!(matches!(
-            checker_errors("invariant violated: Inv, deadlock"),
+            bits(
+                warpspec_abi::ERR_INVARIANT | warpspec_abi::ERR_DEADLOCK,
+                "Inv"
+            ),
             Verdict::Deadlock
         ));
         assert!(
-            matches!(checker_errors("encoding overflow, invariant violated: Inv"), Verdict::Violated { ref property } if property == "Inv")
+            matches!(bits(warpspec_abi::ERR_ENCODING | warpspec_abi::ERR_INVARIANT, "Inv"), Verdict::Violated { ref property } if property == "Inv")
         );
         assert!(matches!(
-            checker_errors("encoding overflow, table full"),
+            bits(
+                warpspec_abi::ERR_ENCODING | warpspec_abi::ERR_TABLE_FULL,
+                ""
+            ),
             Verdict::EncodingLimit(OverflowSite::Next {
                 action: None,
                 site: None
             })
         ));
         assert!(matches!(
-            checker_errors("encoding overflow, encoding overflow in invariant Inv"),
-            Verdict::EncodingLimit(OverflowSite::Invariant(ref n)) if n == "Inv"
+            bits(warpspec_abi::ERR_DEADLOCK, ""),
+            Verdict::Deadlock
         ));
-        assert!(
-            matches!(checker_errors("error evaluating invariant Inv"), Verdict::Error(EvalError::Invariant(ref n)) if n == "Inv")
-        );
-        let pruned = checker_errors("error evaluating invariant Inv on a pruned successor");
-        assert!(
-            matches!(
-                pruned,
-                Verdict::Error(EvalError::PrunedInvariant { ref name, cause: PrunedCause::Eval })
-                    if name == "Inv"
-            ),
-            "{pruned:?}"
-        );
-        assert_eq!(pruned.exit_code(Mode::Exhaustive), 75);
-        assert!(matches!(checker_errors("deadlock"), Verdict::Deadlock));
-        // a spilling level that filled its table and met a deadlock names both
         assert!(matches!(
-            checker_errors("table full, deadlock"),
+            bits(
+                warpspec_abi::ERR_TABLE_FULL | warpspec_abi::ERR_DEADLOCK,
+                ""
+            ),
             Verdict::Deadlock
         ));
         assert!(
-            matches!(checker_errors("invariant violated: NonZero, table full"), Verdict::Violated { ref property } if property == "NonZero")
+            matches!(bits(warpspec_abi::ERR_INVARIANT | warpspec_abi::ERR_TABLE_FULL, "NonZero"), Verdict::Violated { ref property } if property == "NonZero")
         );
-        let full = checker_errors(
-            "compact set full at depth 3: 5 states found no entry with 10 of 12 held (load 0.8333, 1 buckets of 12)",
-        );
+        let full = parse_typed_runner(
+            false,
+            r#"{"runner_stop":{"kind":"capacity_compact_set_full","message":"compact set full at depth 3"}}"#,
+            "",
+        )
+        .verdict;
         assert!(matches!(
             full,
             Verdict::Stopped(Stop {

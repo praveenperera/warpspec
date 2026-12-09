@@ -125,6 +125,7 @@ impl Package {
 
 /// The runtime tree's packages, from their build scripts' reports
 struct Runtime {
+    abi: Package,
     host: Package,
     intern: Package,
     store: Package,
@@ -135,6 +136,7 @@ impl Runtime {
     /// The packages, `packaged` when this crate builds outside the repository
     fn from_dependencies(packaged: bool) -> Result<Self, String> {
         Ok(Self {
+            abi: Package::from_links("abi", "warpspec_abi", packaged)?,
             host: Package::from_links("host", "warpspec_host", packaged)?,
             intern: Package::from_links("intern", "warpspec_intern", packaged)?,
             store: Package::from_links("store", "warpspec_store", packaged)?,
@@ -150,10 +152,11 @@ impl Runtime {
             rel: "host/Cargo.lock".to_owned(),
             source: path_locked(
                 &self.host.root.join("Cargo.lock"),
-                &[self.intern.name(), self.store.name()],
+                &[self.abi.name(), self.intern.name(), self.store.name()],
                 out_dir,
             ),
         });
+        files.extend(self.abi.entries(&["build.rs"]));
         // intern's manifest declares this bench target, so cargo wants the file to exist
         files.extend(self.intern.entries(&["build.rs", "benches/intern.rs"]));
         files.extend(self.store.entries(&["build.rs"]));
@@ -381,6 +384,7 @@ fn runtime_files(mut files: Vec<Entry>, kernels: bool, out_dir: &Path) {
 fn code_build_files(root: &Path) -> Vec<PathBuf> {
     let mut files = vec![
         PathBuf::from("Cargo.lock"),
+        PathBuf::from("abi/Cargo.toml"),
         PathBuf::from("cranelift/Cargo.toml"),
         PathBuf::from("lir/Cargo.toml"),
         PathBuf::from("intern/Cargo.toml"),
@@ -388,6 +392,7 @@ fn code_build_files(root: &Path) -> Vec<PathBuf> {
         PathBuf::from("host/src/model_abi.rs"),
         PathBuf::from("host/src/rt.rs"),
     ];
+    files.extend(walk(root, "abi/src", true, "rs"));
     files.extend(walk(root, "cranelift/src", true, "rs"));
     files.extend(walk(root, "lir/src", true, "rs"));
     files.extend(walk(root, "intern/src", true, "rs"));
@@ -416,6 +421,7 @@ fn code_build(root: &Path, files: &[PathBuf], out_dir: &Path) {
         }
     }
     for dir in [
+        "abi/src",
         "cranelift/src",
         "lir/src",
         "intern/src",

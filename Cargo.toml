@@ -11,7 +11,7 @@
 # is published to crates.io; `cargo xtask publish-order` prints the order
 [workspace]
 resolver = "3"
-members = ["cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "gpu", "intern", "interp", "lir", "metal", "pcal", "ptx", "sema", "store", "syntax", "tableau", "trace", "value"]
+members = ["abi", "cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "gpu", "intern", "interp", "lir", "metal", "pcal", "ptx", "sema", "store", "syntax", "tableau", "trace", "value"]
 exclude = ["host", "kernels"]
 
 [workspace.package]
@@ -23,8 +23,9 @@ repository = "https://github.com/praveenperera/warpspec"
 # The published crates, each with the exact version pin `cargo package` and crates.io need on
 # a path dependency. `node npm/scripts/npm.mjs version` moves every pin with [workspace.package],
 # and with the crates that spell out their own version because `warpspec check` builds them
-# outside this workspace (warpspec-host, warpspec-intern and warpspec-store)
+# outside this workspace (warpspec-abi, warpspec-host, warpspec-intern and warpspec-store)
 [workspace.dependencies]
+warpspec-abi = { path = "abi", version = "=0.3.1" }
 warpspec-cachefile = { path = "cachefile", version = "=0.3.1" }
 warpspec-cranelift = { path = "cranelift", version = "=0.3.1" }
 warpspec-cuda = { path = "cuda", version = "=0.3.1" }

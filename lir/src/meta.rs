@@ -156,10 +156,10 @@ impl PrunedCodes {
         for &c in &self.init {
             match self.parse(c) {
                 PrunedFail::Invariant(c) => {
-                    stop.err |= 1;
+                    stop.err |= warpspec_abi::ERR_INVARIANT;
                     stop.inv = first_failure(stop.inv, c);
                 }
-                PrunedFail::Truncated => stop.err |= 4,
+                PrunedFail::Truncated => stop.err |= warpspec_abi::ERR_ENCODING,
                 PrunedFail::Property => {}
             }
         }
@@ -544,7 +544,7 @@ impl ViewMode {
 }
 
 /// The error bit of a failed invariant, whose code `Stop::inv` holds, as every kernel sets it
-pub const ERR_INVARIANT: u64 = 1;
+pub const ERR_INVARIANT: u64 = warpspec_abi::ERR_INVARIANT;
 
 impl Stop {
     /// The stop of a search that failed the invariant with `code`
@@ -782,7 +782,7 @@ impl ModelMeta {
     /// encoding error), but not after a false invariant, as host/src/generated.rs
     /// `check_init_with` decides. None for a stop outside Init
     pub fn init_totals(&self, stop: &Stop) -> Option<InitCutoff> {
-        let violated = stop.err & 1 != 0
+        let violated = stop.err & ERR_INVARIANT != 0
             && matches!(self.inv_failure(stop.inv), Some(InvFailure::Violated(_)));
         stop.init.filter(|_| !violated)
     }
@@ -801,11 +801,11 @@ impl ModelMeta {
         );
         let names: [(u64, &str); 7] = [
             (ERR_INVARIANT, &inv),
-            (2, "frontier full"),
-            (4, "encoding overflow"),
-            (8, "table full"),
-            (16, "deadlock"),
-            (32, "compact set full"),
+            (warpspec_abi::ERR_FRONTIER_FULL, "frontier full"),
+            (warpspec_abi::ERR_ENCODING, "encoding overflow"),
+            (warpspec_abi::ERR_TABLE_FULL, "table full"),
+            (warpspec_abi::ERR_DEADLOCK, "deadlock"),
+            (warpspec_abi::ERR_SET_FULL, "compact set full"),
             (ERR_INIT_VIEW, INIT_VIEW_ERROR),
         ];
         let hit: Vec<&str> = names

@@ -39,9 +39,9 @@ const DONE: u64 = 1;
 const FAILED: u64 = 2;
 const ABANDONED: u64 = 3;
 
-const ERR_INVARIANT: u64 = 1;
-const ERR_ENCODING: u64 = 4;
-const ERR_DEADLOCK: u64 = 16;
+const ERR_INVARIANT: u64 = warpspec_abi::ERR_INVARIANT;
+const ERR_ENCODING: u64 = warpspec_abi::ERR_ENCODING;
+const ERR_DEADLOCK: u64 = warpspec_abi::ERR_DEADLOCK;
 
 /// Words of a walk record
 const WALK_WORDS: u64 = 5;

@@ -240,7 +240,10 @@ pub mod gpu {
             let st = stream.clone_dtoh(&stats)?;
             check_err(st[3])?;
             if n_cur > frontier {
-                bail!("frontier overflow: {n_cur} > {frontier}");
+                return Err(color_eyre::Report::new(crate::HostStop::capacity(
+                    warpspec_abi::CapacityKind::FrontierOverflow,
+                    format!("frontier overflow: {n_cur} > {frontier}"),
+                )));
             }
 
             if n_cur == 0 {

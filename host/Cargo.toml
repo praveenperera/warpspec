@@ -57,6 +57,8 @@ color-eyre = "0.6"
 # the liveness pass's arrays, once it spills, are mapped files
 memmap2 = "0.9"
 serde_json = "1"
+# the shared no_std ABI constants, packed encodings, fault and stop types
+warpspec-abi = { path = "../abi", version = "=0.3.1" }
 # the interned-value arena a generated model whose states hold handles links against
 warpspec-intern = { path = "../intern", version = "=0.3.1" }
 # the compact visited set, the spill tier and the memory probe, shared with the GPU backends

@@ -74,6 +74,7 @@ on:
       - cli/**
       # the sources warpspec embeds or runs, so a pull request that breaks a check of the
       # skill's example fails here rather than on the tag
+      - abi/**
       - gen/**
       - host/**
       - syntax/**

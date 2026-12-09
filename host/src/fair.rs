@@ -19,12 +19,21 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::check_order::{ActionFail, OrderedStep, OrderedStop, StepConfig};
-use crate::fairstep::{At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
+use crate::fairstep::{self, At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
     AtomAt, Fault, GenSink, LiveCheck, SPEC_ERRORS, SafetyStop, Spec, check, mask_deadlock, summary,
 };
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
+
+// Compile-time lock between the kernel-shared `shared/fair.rs` error bits and `warpspec-abi`
+const _: () = {
+    assert!(fairstep::ERR_INVARIANT == warpspec_abi::ERR_INVARIANT);
+    assert!(fairstep::ERR_ENCODING == warpspec_abi::ERR_ENCODING);
+    assert!(fairstep::ERR_TABLE_FULL == warpspec_abi::ERR_TABLE_FULL);
+    assert!(fairstep::ERR_DEADLOCK == warpspec_abi::ERR_DEADLOCK);
+    assert!((fairstep::Need::Disabled(0).code() >> 32) == warpspec_abi::NEED_DISABLED);
+};
 
 /// Where the coloring pass runs its steps
 #[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -456,7 +465,10 @@ fn check_room(err: u64, caps: &LiveCaps, slots: u64) -> Result<()> {
     }
 
     if err & crate::fairstep::ERR_TABLE_FULL != 0 {
-        bail!("checker error: table full (--slots {slots})");
+        return Err(color_eyre::Report::new(crate::HostStop::capacity(
+            warpspec_abi::CapacityKind::TableFull,
+            format!("checker error: table full (--slots {slots})"),
+        )));
     }
 
     Ok(())

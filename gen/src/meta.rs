@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use warpspec_trace::gen_meta::{
-    Effect, GenFailure, GenMeta, InitCut, Site, Summary, UnderSymmetry,
+    Effect, GenFailure, GenHint, GenMeta, InitCut, Site, Summary, UnderSymmetry,
 };
 
 enum Sink {
@@ -145,7 +145,7 @@ pub fn enter_cli(file: Option<PathBuf>) {
 }
 
 /// Finishes CLI-mode metadata recording on the current worker thread and writes `--meta-out`
-pub fn leave_cli(failure: Option<GenFailure>) -> Result<()> {
+pub fn leave_cli(failure: Option<(GenFailure, Option<GenHint>)>) -> Result<()> {
     let sink = SINK.with(|cell| cell.borrow_mut().take());
     let Some(Sink::Cli {
         file: Some(path),
@@ -155,7 +155,10 @@ pub fn leave_cli(failure: Option<GenFailure>) -> Result<()> {
         return Ok(());
     };
     meta.finished = true;
-    meta.failure = failure;
+    if let Some((f, h)) = failure {
+        meta.failure = Some(f);
+        meta.hint = h;
+    }
     write(&path, &meta)
 }
 
@@ -176,18 +179,24 @@ pub fn enter_in_process() {
 
 /// Finishes in-process metadata recording on the current worker thread, returning the final
 /// [`GenMeta`] and captured protocol lines
-pub fn leave_in_process(failure: Option<GenFailure>) -> (GenMeta, String) {
+pub fn leave_in_process(failure: Option<(GenFailure, Option<GenHint>)>) -> (GenMeta, String) {
     let sink = SINK.with(|cell| cell.borrow_mut().take());
+    let (failure, hint) = match failure {
+        Some((f, h)) => (Some(f), h),
+        None => (None, None),
+    };
     match sink {
         Some(Sink::InProcess { mut meta, stderr }) => {
             meta.finished = true;
             meta.failure = failure;
+            meta.hint = hint;
             (meta, stderr)
         }
         _ => (
             GenMeta {
                 finished: true,
                 failure,
+                hint,
                 generator_id: identity(),
                 ..GenMeta::started()
             },

@@ -587,7 +587,7 @@ impl Gen<'_> {
                     "u64",
                     format!("{tab}.iter().position(|&x| x == {h}).map_or(u64::MAX, |i| i as u64)"),
                 );
-                let k = overflow(Why::Value, "enum", "a value of its universe");
+                let k = overflow(Why::EncodingLimit, "enum", "a value of its universe");
                 self.check(cx, format!("{at} != u64::MAX"), k);
                 V::E(
                     u.clone(),
@@ -612,7 +612,7 @@ impl Gen<'_> {
                             "{{ let mut w = 0u64; let mut all = true; for &x in {ms}.0 {{ match {tab}.iter().position(|&y| y == x) {{ Some(i) if i / 64 == {c} => w |= 1u64 << (i % 64), Some(_) => {{}} None => all = false }} }} (w, all) }}"
                         ),
                     );
-                    let k = overflow(Why::Value, "set", "members of its universe");
+                    let k = overflow(Why::EncodingLimit, "set", "members of its universe");
                     self.check(cx, format!("{w}.1"), k);
                     ws.push((self.t(cx, "u64", format!("{w}.0")), mask(n as u32)));
                 }
