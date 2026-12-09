@@ -1538,19 +1538,26 @@ fn compile_staged(
     let inv_rt: Vec<bool> = inv_list
         .iter()
         .map(|(_, body, env)| {
-            prunes
-                && g.pure_probe(|pg| {
-                    let mut cx = Cx::on("s");
-                    cx.when = rt::When::Successor;
-                    let _ = pg.ev(&mut cx, env, body);
-                })
-                .1
+            if !prunes {
+                return false;
+            }
+            let (res, used_rt) = g.pure_probe(|pg| {
+                let mut cx = Cx::on("s");
+                cx.when = rt::When::Successor;
+                pg.ev(&mut cx, env, body)
+            });
+            used_rt
+                || (matches!(res, Err(ref m) if m == const_eval::PURE_EFFECT_REFUSAL)
+                    && g.reaches_rt_ops(body, env))
         })
         .collect();
     let rt_checks = !residual.is_empty()
-        && (inv_rt.iter().any(|&x| x)
-            || g.pure_probe(|pg| stage_rt_constraint(pg, &residual, false))
-                .1);
+        && (inv_rt.iter().any(|&x| x) || {
+            let (res, used_rt) = g.pure_probe(|pg| stage_rt_constraint(pg, &residual, false));
+            used_rt
+                || (matches!(res, Err(ref e) if e.to_string() == const_eval::PURE_EFFECT_REFUSAL)
+                    && residual.iter().any(|(a, env)| g.reaches_rt_ops(a, env)))
+        });
     if rt_checks && !action_constraints.is_empty() {
         bail!(
             "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, \

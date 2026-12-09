@@ -2034,6 +2034,38 @@ fn conditional_origins(origins: &[(CacheId, bool)]) -> FnOrigins {
     origins.iter().map(|(id, _)| (id.clone(), true)).collect()
 }
 
+/// Whether an AST expression can evaluate directly to an unnormalized TLC `FcnLambdaValue`
+/// (`direct`) or to a container holding one (`nested`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct LazyFnReach {
+    direct: bool,
+    nested: bool,
+}
+
+impl LazyFnReach {
+    const NONE: Self = Self {
+        direct: false,
+        nested: false,
+    };
+    const BOTH: Self = Self {
+        direct: true,
+        nested: true,
+    };
+
+    #[inline]
+    fn any(self) -> bool {
+        self.direct || self.nested
+    }
+
+    #[inline]
+    fn or(self, other: Self) -> Self {
+        Self {
+            direct: self.direct || other.direct,
+            nested: self.nested || other.nested,
+        }
+    }
+}
+
 /// Whether `v` may represent a TLA+ function constructor (whose cached `FcnLambdaValue`
 /// behaves differently before and after TLC's `toFcnRcd` normalization)
 fn may_be_fn(v: &V) -> bool {
@@ -15565,155 +15597,294 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// Whether `ast` in `env` can evaluate to an unnormalized TLC `FcnLambdaValue` whose
     /// behavior differs before and after `toFcnRcd` normalization. Tuples (`<<0>>`), records,
-    /// scalars, sets, `CHOOSE` over non-singleton sets, and state-variable projections never
-    /// produce a lazy `FcnLambdaValue`, so tracking normalization state on them is unnecessary
-    /// and must not trigger cross-branch ambiguity refusals.
-    fn ast_may_be_lazy_fn(&self, env: &Env<'a>, ast: &'a Ast, depth: usize) -> bool {
+    /// scalars, sets, `CHOOSE` over non-singleton sets, `@@` of non-nested-lazy functions,
+    /// and state-variable projections never produce a lazy `FcnLambdaValue`, so tracking
+    /// normalization state on them is unnecessary and must not trigger cross-branch ambiguity
+    /// refusals.
+    ///
+    /// Uses a single memoized pass returning `(direct, nested)` so nested projections such as
+    /// `<<t[1]>>` run in linear time in the AST size.
+    fn ast_may_be_lazy_fn(&self, env: &Env<'a>, ast: &'a Ast, _depth: usize) -> bool {
+        let mut memo = HashMap::new();
+        self.ast_lazy_fn_reach(env, ast, 0, &mut memo).direct
+    }
+
+    fn ast_lazy_fn_reach(
+        &self,
+        env: &Env<'a>,
+        ast: &'a Ast,
+        depth: usize,
+        memo: &mut HashMap<(usize, u64), LazyFnReach>,
+    ) -> LazyFnReach {
         if depth > 64 {
+            return LazyFnReach::BOTH;
+        }
+        let key = (ast as *const Ast as usize, frame_id(env));
+        if let Some(&cached) = memo.get(&key) {
+            return cached;
+        }
+        // Conservative cycle breaker for recursive definitions
+        memo.insert(key, LazyFnReach::BOTH);
+        let res = match ast {
+            Ast::FuncCons(_, body) => {
+                let b = self.ast_lazy_fn_reach(env, body, depth + 1, memo);
+                LazyFnReach {
+                    direct: true,
+                    nested: b.any(),
+                }
+            }
+            Ast::At => LazyFnReach::BOTH,
+            Ast::Tuple(xs) => LazyFnReach {
+                direct: false,
+                nested: xs
+                    .iter()
+                    .any(|x| self.ast_lazy_fn_reach(env, x, depth + 1, memo).any()),
+            },
+            Ast::Record(fs) => LazyFnReach {
+                direct: false,
+                nested: fs
+                    .iter()
+                    .any(|(_, x)| self.ast_lazy_fn_reach(env, x, depth + 1, memo).any()),
+            },
+            // `k :> v` builds a normalized FcnRcdValue whose image is `v` (never `k`)
+            Ast::Bin(":>", _, v) => LazyFnReach {
+                direct: false,
+                nested: self.ast_lazy_fn_reach(env, v, depth + 1, memo).any(),
+            },
+            // `f @@ g` builds a normalized FcnRcdValue whose images come from `f` and `g`'s
+            // images (so `f` itself being a lazy constructor does NOT make its images lazy)
+            Ast::Bin("@@", a, b) => LazyFnReach {
+                direct: false,
+                nested: self.ast_lazy_fn_reach(env, a, depth + 1, memo).nested
+                    || self.ast_lazy_fn_reach(env, b, depth + 1, memo).nested,
+            },
+            Ast::App(g, _) | Ast::Field(g, _) => {
+                let r = self.ast_lazy_fn_reach(env, g, depth + 1, memo);
+                LazyFnReach {
+                    direct: r.nested,
+                    nested: r.nested,
+                }
+            }
+            Ast::Except(base, ups) => {
+                let b = self.ast_lazy_fn_reach(env, base, depth + 1, memo);
+                let u = ups
+                    .iter()
+                    .any(|(_, rhs)| self.ast_lazy_fn_reach(env, rhs, depth + 1, memo).any());
+                LazyFnReach {
+                    direct: b.direct,
+                    nested: b.nested || u,
+                }
+            }
+            Ast::If(_, a, b) => self
+                .ast_lazy_fn_reach(env, a, depth + 1, memo)
+                .or(self.ast_lazy_fn_reach(env, b, depth + 1, memo)),
+            Ast::Case(arms, other) => {
+                let mut acc = LazyFnReach::NONE;
+                for (_, b) in arms {
+                    acc = acc.or(self.ast_lazy_fn_reach(env, b, depth + 1, memo));
+                }
+                if let Some(o) = other {
+                    acc = acc.or(self.ast_lazy_fn_reach(env, o, depth + 1, memo));
+                }
+                acc
+            }
+            Ast::Let(defs, body) => {
+                self.ast_lazy_fn_reach(&self.bind_let(env, defs), body, depth + 1, memo)
+            }
+            Ast::Choose(b, _) => match &b.set {
+                Ast::SetEnum(xs) if xs.len() == 1 => {
+                    self.ast_lazy_fn_reach(env, &xs[0], depth + 1, memo)
+                }
+                Ast::SetEnum(xs) => LazyFnReach {
+                    direct: false,
+                    nested: xs
+                        .iter()
+                        .any(|x| self.ast_lazy_fn_reach(env, x, depth + 1, memo).nested),
+                },
+                _ => LazyFnReach::NONE,
+            },
+            Ast::Ident(n) => {
+                if let Some(f) = lookup_frame(env, n) {
+                    match &f.b {
+                        Bind::Lazy(a, e, _) => self.ast_lazy_fn_reach(e, a, depth + 1, memo),
+                        Bind::Op([], _, body, e) => {
+                            self.ast_lazy_fn_reach(e, body, depth + 1, memo)
+                        }
+                        Bind::Val(_) => LazyFnReach {
+                            direct: !f.origins.direct.is_empty() || !f.origins.other.is_empty(),
+                            nested: !f.origins.entries.is_empty()
+                                || !f.origins.elems.is_empty()
+                                || !f.origins.other.is_empty(),
+                        },
+                        Bind::At(_) => LazyFnReach::BOTH,
+                        Bind::Op(..) => LazyFnReach::NONE,
+                    }
+                } else if let Some(r) = self.resolve_subst(n) {
+                    if self.vars.iter().any(|v| v == r) || self.consts.contains_key(r) {
+                        LazyFnReach::NONE
+                    } else {
+                        self.defs
+                            .get(r)
+                            .copied()
+                            .filter(|d| d.params.is_empty())
+                            .map_or(LazyFnReach::NONE, |d| {
+                                self.ast_lazy_fn_reach(&None, &d.body, depth + 1, memo)
+                            })
+                    }
+                } else {
+                    LazyFnReach::NONE
+                }
+            }
+            Ast::Apply(n, args) => {
+                if n == "Print" && args.len() == 2 {
+                    self.ast_lazy_fn_reach(env, &args[1], depth + 1, memo)
+                } else if n == "Head" && args.len() == 1 {
+                    let r = self.ast_lazy_fn_reach(env, &args[0], depth + 1, memo);
+                    LazyFnReach {
+                        direct: r.nested,
+                        nested: r.nested,
+                    }
+                } else if matches!(n.as_str(), "Tail" | "SubSeq") && !args.is_empty() {
+                    LazyFnReach {
+                        direct: false,
+                        nested: self
+                            .ast_lazy_fn_reach(env, &args[0], depth + 1, memo)
+                            .nested,
+                    }
+                } else if n == "Append" && args.len() == 2 {
+                    LazyFnReach {
+                        direct: false,
+                        nested: self
+                            .ast_lazy_fn_reach(env, &args[0], depth + 1, memo)
+                            .nested
+                            || self.ast_lazy_fn_reach(env, &args[1], depth + 1, memo).any(),
+                    }
+                } else if let Some(Bind::Op(_, _, body, _)) = self.op_named(env, n)
+                    && self.is_recursive(n, body)
+                {
+                    LazyFnReach::BOTH
+                } else {
+                    match self.user_call(env, n, args) {
+                        Ok(Some((body, e))) => self.ast_lazy_fn_reach(&e, body, depth + 1, memo),
+                        _ => LazyFnReach::NONE,
+                    }
+                }
+            }
+            _ => LazyFnReach::NONE,
+        };
+        memo.insert(key, res);
+        res
+    }
+
+    /// Whether constructing the lazy function represented by `ast` in `env` evaluates a domain
+    /// set or outer projection/selector/update with runtime effects (`Print`, `PrintT`,
+    /// `TLCSet`). TLC evaluates those once when caching an expression `LET` binding; replaying
+    /// `lazy_fn` at multiple call sites would run those setup effects more than once.
+    fn lazy_fn_setup_has_effects(&self, env: &Env<'a>, ast: &'a Ast, depth: usize) -> bool {
+        if depth > 32 {
             return true;
         }
         match ast {
-            Ast::FuncCons(..) | Ast::At => true,
-            Ast::If(_, a, b) => {
-                self.ast_may_be_lazy_fn(env, a, depth + 1)
-                    || self.ast_may_be_lazy_fn(env, b, depth + 1)
+            Ast::FuncCons(bounds, _) => bounds.iter().any(|b| self.runs_effects(&b.set, env)),
+            Ast::If(c, a, b) => {
+                self.runs_effects(c, env)
+                    || self.lazy_fn_setup_has_effects(env, a, depth + 1)
+                    || self.lazy_fn_setup_has_effects(env, b, depth + 1)
             }
             Ast::Case(arms, other) => {
-                arms.iter()
-                    .any(|(_, b)| self.ast_may_be_lazy_fn(env, b, depth + 1))
-                    || other
-                        .as_deref()
-                        .is_some_and(|o| self.ast_may_be_lazy_fn(env, o, depth + 1))
+                arms.iter().any(|(c, b)| {
+                    self.runs_effects(c, env) || self.lazy_fn_setup_has_effects(env, b, depth + 1)
+                }) || other
+                    .as_deref()
+                    .is_some_and(|o| self.lazy_fn_setup_has_effects(env, o, depth + 1))
+            }
+            Ast::App(g, args) => {
+                args.iter().any(|a| self.runs_effects(a, env))
+                    || self.lazy_fn_setup_has_effects_container(env, g, depth + 1)
+            }
+            Ast::Except(g, ups) => {
+                self.lazy_fn_setup_has_effects(env, g, depth + 1)
+                    || ups.iter().any(|(path, rhs)| {
+                        path.iter().any(|el| match el {
+                            PathEl::Idx(xs) => xs.iter().any(|x| self.runs_effects(x, env)),
+                            PathEl::Field(_) => false,
+                        }) || self.runs_effects(rhs, env)
+                    })
             }
             Ast::Let(defs, body) => {
-                self.ast_may_be_lazy_fn(&self.bind_let(env, defs), body, depth + 1)
+                self.lazy_fn_setup_has_effects(&self.bind_let(env, defs), body, depth + 1)
             }
-            Ast::Except(base, _) => self.ast_may_be_lazy_fn(env, base, depth + 1),
-            Ast::Choose(b, _) => {
-                matches!(&b.set, Ast::SetEnum(xs) if xs.len() == 1 && self.ast_may_be_lazy_fn(env, &xs[0], depth + 1))
-            }
-            Ast::App(g, _) | Ast::Field(g, _) => self.ast_may_hold_lazy_fn(env, g, depth + 1),
             Ast::Ident(n) => {
                 if let Some(f) = lookup_frame(env, n) {
                     return match &f.b {
-                        Bind::Lazy(a, e, _) => self.ast_may_be_lazy_fn(e, a, depth + 1),
-                        Bind::Op([], _, body, e) => self.ast_may_be_lazy_fn(e, body, depth + 1),
-                        Bind::Val(_) => !f.origins.is_empty(),
-                        Bind::At(_) => true,
-                        Bind::Op(..) => false,
+                        Bind::Lazy(a, e, _) => self.lazy_fn_setup_has_effects(e, a, depth + 1),
+                        Bind::Op([], _, body, e) => {
+                            self.lazy_fn_setup_has_effects(e, body, depth + 1)
+                        }
+                        _ => false,
                     };
                 }
                 let Some(r) = self.resolve_subst(n) else {
                     return false;
                 };
-                if self.vars.iter().any(|v| v == r) || self.consts.contains_key(r) {
-                    return false;
-                }
                 self.defs
                     .get(r)
                     .copied()
                     .filter(|d| d.params.is_empty())
-                    .is_some_and(|d| self.ast_may_be_lazy_fn(&None, &d.body, depth + 1))
+                    .is_some_and(|d| self.lazy_fn_setup_has_effects(&None, &d.body, depth + 1))
             }
-            Ast::Apply(n, args) => {
-                if n == "Print" && args.len() == 2 {
-                    return self.ast_may_be_lazy_fn(env, &args[1], depth + 1);
-                }
-                if n == "Head" && args.len() == 1 {
-                    return self.ast_may_hold_lazy_fn(env, &args[0], depth + 1);
-                }
-                if let Some(Bind::Op(_, _, body, _)) = self.op_named(env, n)
-                    && self.is_recursive(n, body)
-                {
-                    return true;
-                }
-                match self.user_call(env, n, args) {
-                    Ok(Some((body, e))) => self.ast_may_be_lazy_fn(&e, body, depth + 1),
-                    _ => false,
-                }
-            }
+            Ast::Apply(n, args) => match self.user_call(env, n, args) {
+                Ok(Some((body, e))) => self.lazy_fn_setup_has_effects(&e, body, depth + 1),
+                _ => false,
+            },
             _ => false,
         }
     }
 
-    /// Whether container expression `ast` in `env` can hold an unnormalized TLC
-    /// `FcnLambdaValue` inside a tuple slot, record field, or function image (at any nesting
-    /// depth, such as a tuple returned by a function constructor).
-    fn ast_may_hold_lazy_fn(&self, env: &Env<'a>, ast: &'a Ast, depth: usize) -> bool {
-        if depth > 64 {
+    fn lazy_fn_setup_has_effects_container(
+        &self,
+        env: &Env<'a>,
+        ast: &'a Ast,
+        depth: usize,
+    ) -> bool {
+        if depth > 32 {
             return true;
         }
-        let item_has = |this: &Self, e: &Env<'a>, x: &'a Ast| {
-            this.ast_may_be_lazy_fn(e, x, depth + 1) || this.ast_may_hold_lazy_fn(e, x, depth + 1)
-        };
         match ast {
-            Ast::FuncCons(_, body) => item_has(self, env, body),
-            Ast::Tuple(xs) => xs.iter().any(|x| item_has(self, env, x)),
-            Ast::Record(fs) => fs.iter().any(|(_, x)| item_has(self, env, x)),
-            Ast::Bin(":>" | "@@", a, b) => item_has(self, env, a) || item_has(self, env, b),
-            Ast::Except(base, ups) => {
-                self.ast_may_hold_lazy_fn(env, base, depth + 1)
-                    || ups.iter().any(|(_, rhs)| item_has(self, env, rhs))
+            Ast::FuncCons(bounds, body) => {
+                bounds.iter().any(|b| self.runs_effects(&b.set, env))
+                    || self.lazy_fn_setup_has_effects(env, body, depth + 1)
+                    || self.lazy_fn_setup_has_effects_container(env, body, depth + 1)
             }
-            Ast::Choose(b, _) => {
-                matches!(&b.set, Ast::SetEnum(xs) if xs.iter().any(|x| item_has(self, env, x)))
+            Ast::Tuple(xs) => xs.iter().any(|x| {
+                self.lazy_fn_setup_has_effects(env, x, depth + 1)
+                    || self.lazy_fn_setup_has_effects_container(env, x, depth + 1)
+            }),
+            Ast::Record(fs) => fs.iter().any(|(_, x)| {
+                self.lazy_fn_setup_has_effects(env, x, depth + 1)
+                    || self.lazy_fn_setup_has_effects_container(env, x, depth + 1)
+            }),
+            Ast::App(g, args) => {
+                args.iter().any(|a| self.runs_effects(a, env))
+                    || self.lazy_fn_setup_has_effects_container(env, g, depth + 1)
             }
-            Ast::If(_, a, b) => {
-                self.ast_may_hold_lazy_fn(env, a, depth + 1)
-                    || self.ast_may_hold_lazy_fn(env, b, depth + 1)
+            Ast::If(c, a, b) => {
+                self.runs_effects(c, env)
+                    || self.lazy_fn_setup_has_effects_container(env, a, depth + 1)
+                    || self.lazy_fn_setup_has_effects_container(env, b, depth + 1)
             }
             Ast::Case(arms, other) => {
-                arms.iter()
-                    .any(|(_, b)| self.ast_may_hold_lazy_fn(env, b, depth + 1))
-                    || other
-                        .as_deref()
-                        .is_some_and(|o| self.ast_may_hold_lazy_fn(env, o, depth + 1))
+                arms.iter().any(|(c, b)| {
+                    self.runs_effects(c, env)
+                        || self.lazy_fn_setup_has_effects_container(env, b, depth + 1)
+                }) || other
+                    .as_deref()
+                    .is_some_and(|o| self.lazy_fn_setup_has_effects_container(env, o, depth + 1))
             }
             Ast::Let(defs, body) => {
-                self.ast_may_hold_lazy_fn(&self.bind_let(env, defs), body, depth + 1)
+                self.lazy_fn_setup_has_effects_container(&self.bind_let(env, defs), body, depth + 1)
             }
-            Ast::App(g, _) | Ast::Field(g, _) => self.ast_may_hold_lazy_fn(env, g, depth + 1),
-            Ast::Ident(n) => {
-                if let Some(f) = lookup_frame(env, n) {
-                    return match &f.b {
-                        Bind::Lazy(a, e, _) => self.ast_may_hold_lazy_fn(e, a, depth + 1),
-                        Bind::Op([], _, body, e) => self.ast_may_hold_lazy_fn(e, body, depth + 1),
-                        Bind::Val(_) => !f.origins.is_empty(),
-                        Bind::At(_) => true,
-                        Bind::Op(..) => false,
-                    };
-                }
-                let Some(r) = self.resolve_subst(n) else {
-                    return false;
-                };
-                if self.vars.iter().any(|v| v == r) || self.consts.contains_key(r) {
-                    return false;
-                }
-                self.defs
-                    .get(r)
-                    .copied()
-                    .filter(|d| d.params.is_empty())
-                    .is_some_and(|d| self.ast_may_hold_lazy_fn(&None, &d.body, depth + 1))
-            }
-            Ast::Apply(n, args) => {
-                if n == "Print" && args.len() == 2 {
-                    return self.ast_may_hold_lazy_fn(env, &args[1], depth + 1);
-                }
-                if matches!(n.as_str(), "Head" | "Tail" | "SubSeq" | "Append") {
-                    return args.iter().any(|a| item_has(self, env, a));
-                }
-                if let Some(Bind::Op(_, _, body, _)) = self.op_named(env, n)
-                    && self.is_recursive(n, body)
-                {
-                    return true;
-                }
-                match self.user_call(env, n, args) {
-                    Ok(Some((body, e))) => self.ast_may_hold_lazy_fn(&e, body, depth + 1),
-                    _ => false,
-                }
-            }
-            Ast::At => true,
-            _ => false,
+            _ => self.lazy_fn_setup_has_effects(env, ast, depth + 1),
         }
     }
 
@@ -16016,6 +16187,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub fn runs_effects(&self, e: &'a Ast, env: &Env<'a>) -> bool {
         self.reaches(e, env, &|a| {
             matches!(a, Ast::Apply(n, _) if matches!(n.as_str(), "Print" | "PrintT" | "TLCSet"))
+        })
+    }
+
+    /// Whether `e` syntactically reaches any runtime TLC operator (`Print`, `PrintT`,
+    /// `TLCSet`, `TLCGet`), used as a conservative fallback when a pure probe aborts early on
+    /// `PURE_EFFECT_REFUSAL`.
+    pub(crate) fn reaches_rt_ops(&self, e: &'a Ast, env: &Env<'a>) -> bool {
+        self.reaches(e, env, &|a| {
+            matches!(a, Ast::Apply(n, _) if matches!(n.as_str(), "Print" | "PrintT" | "TLCSet" | "TLCGet"))
         })
     }
 
@@ -23825,7 +24005,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ast::Ident(n) => {
                 if let Some(fr) = lookup_frame(env, n) {
                     return match &fr.b {
-                        Bind::Lazy(a, e, _) => {
+                        Bind::Lazy(a, e, from) => {
                             if !self.ast_may_be_lazy_fn(e, a, 0) {
                                 return Ok(None);
                             }
@@ -23836,7 +24016,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                     "{} is conditionally normalized across branches",
                                     cid.label()
                                 )),
-                                NormStatus::Lazy => self.lazy_fn(cx, e, a, hops + 1),
+                                NormStatus::Lazy => {
+                                    if *from == LazyFrom::Expr
+                                        && self.lazy_fn_setup_has_effects(e, a, 0)
+                                    {
+                                        return Err(
+                                            "cached LET function with effectful domain or projection cannot be applied lazily across uses"
+                                                .to_string(),
+                                        );
+                                    }
+                                    self.lazy_fn(cx, e, a, hops + 1)
+                                }
                             }
                         }
                         Bind::Op([], _, body, e) => self.lazy_fn(cx, e, body, hops + 1),

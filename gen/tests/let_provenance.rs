@@ -146,4 +146,111 @@ fn nested_projection_lazy_function_and_wide_key_effect_fallback_generate_cleanly
         "WideKeyPureEffectFallback should fall through past !pure-effect:\n{}",
         String::from_utf8_lossy(&res2.stderr)
     );
+
+    // Wide key with CBORDeserialize (always PURE_EFFECT_REFUSAL in PureBuiltins) on unvisited key 65
+    let tla3 = dir.path().join("WideKeyDeserializeFallback.tla");
+    let cfg3 = dir.path().join("WideKeyDeserializeFallback.cfg");
+    let out3 = dir.path().join("WideKeyDeserializeFallback.rs");
+    std::fs::write(
+        &tla3,
+        "---- MODULE WideKeyDeserializeFallback ----\nEXTENDS Integers, CBOR\nVARIABLE v\nInit == v \\in 0..64\nNext == UNCHANGED v\nInv == [i \\in 0..65 |-> IF i = 65 THEN CBORDeserialize(\"nope.cbor\") ELSE i][v] = v\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg3, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res3 = generate(&tla3, &cfg3, &out3);
+    assert!(
+        res3.status.success(),
+        "WideKeyDeserializeFallback should fall through past !pure-effect:\n{}",
+        String::from_utf8_lossy(&res3.stderr)
+    );
+}
+
+#[test]
+fn combine_non_lazy_image_deep_projections_and_effectful_let_domain() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg_text = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+
+    // `@@` of a function constructor whose image is an ordinary tuple (`<<0>>`) produces a
+    // normalized function with non-lazy images: reading `a[1]` across branches must not spuriously refuse.
+    let tla_combine = dir.path().join("CombineTupleImage.tla");
+    let cfg_combine = dir.path().join("CombineTupleImage.cfg");
+    let out_combine = dir.path().join("CombineTupleImage.rs");
+    std::fs::write(
+        &tla_combine,
+        "---- MODULE CombineTupleImage ----\nEXTENDS Integers, TLC\nVARIABLE y\nInit == y = 0\nNext == LET a == ([i \\in {1} |-> <<0>>] @@ (2 :> <<0>>))[1] IN\n        IF y = 0 /\\ a[1] = 0 THEN y' = 1 ELSE y' = a[1]\nTypeOK == y \\in {0, 1}\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_combine, cfg_text).unwrap();
+    let res_combine = generate(&tla_combine, &cfg_combine, &out_combine);
+    assert!(
+        res_combine.status.success(),
+        "CombineTupleImage should generate cleanly:\n{}",
+        String::from_utf8_lossy(&res_combine.stderr)
+    );
+
+    // 32 nested `<<t[1]>>` layers must classify in linear time (no exponential blowup).
+    let mut expr = "t".to_string();
+    for _ in 0..32 {
+        expr = format!("<<({expr})[1]>>");
+    }
+    let tla_deep = dir.path().join("DeepProjLinear.tla");
+    let cfg_deep = dir.path().join("DeepProjLinear.cfg");
+    let out_deep = dir.path().join("DeepProjLinear.rs");
+    std::fs::write(
+        &tla_deep,
+        format!(
+            "---- MODULE DeepProjLinear ----\nVARIABLE y\nInit == y = 0\nNext == LET t == <<0>> IN LET a == {expr} IN\n        IF y = 0 /\\ a[1] = 0 THEN y' = 1 ELSE y' = a[1]\nTypeOK == y \\in {{0, 1}}\n====\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(&cfg_deep, cfg_text).unwrap();
+    let res_deep = generate(&tla_deep, &cfg_deep, &out_deep);
+    assert!(
+        res_deep.status.success(),
+        "DeepProjLinear should generate quickly:\n{}",
+        String::from_utf8_lossy(&res_deep.stderr)
+    );
+
+    // Cached expression LET whose lazy function domain mutates a TLC register must fail closed
+    // rather than re-evaluating the domain on each application and reporting a false violation.
+    let tla_fx = dir.path().join("EffectfulLetDomain.tla");
+    let cfg_fx = dir.path().join("EffectfulLetDomain.cfg");
+    let out_fx = dir.path().join("EffectfulLetDomain.rs");
+    std::fs::write(
+        &tla_fx,
+        "---- MODULE EffectfulLetDomain ----\nEXTENDS Integers, TLC\nVARIABLE v\nASSUME TLCSet(1, 0)\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == [k \\in {1} |-> <<[i \\in {IF TLCSet(1, TLCGet(1) + 1) THEN 0 ELSE 0, 1} |-> 1 \\div (1 - i)]>>][1][1]\n       IN f[0] = 1 /\\ f[0] = 1 /\\ TLCGet(1) = 1\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_fx, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_fx = generate(&tla_fx, &cfg_fx, &out_fx);
+    assert!(
+        !res_fx.status.success(),
+        "EffectfulLetDomain must fail closed rather than double-evaluating the cached LET domain"
+    );
+
+    // CONSTRAINT with FromCBOR before PrintT must still detect PrintT as a runtime operator.
+    let tla_cbor = dir.path().join("ConstraintCborPrint.tla");
+    let cfg_cbor = dir.path().join("ConstraintCborPrint.cfg");
+    let out_cbor = dir.path().join("ConstraintCborPrint.rs");
+    std::fs::write(
+        &tla_cbor,
+        "---- MODULE ConstraintCborPrint ----\nEXTENDS Integers, TLC, CBOR\nVARIABLE v\nInit == v = 0\nNext == v = 0 /\\ v' = 1\nKeep == IF v = FromCBOR(<<1>>) THEN PrintT(v) ELSE v = 0\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg_cbor,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    let res_cbor = generate(&tla_cbor, &cfg_cbor, &out_cbor);
+    assert!(
+        res_cbor.status.success(),
+        "ConstraintCborPrint should generate cleanly:\n{}",
+        String::from_utf8_lossy(&res_cbor.stderr)
+    );
+    let generated = std::fs::read_to_string(&out_cbor).unwrap();
+    assert!(
+        generated.contains("pub const RT_PRINTS: bool = true;"),
+        "ConstraintCborPrint must emit RT_PRINTS = true so successor PrintT runs"
+    );
 }

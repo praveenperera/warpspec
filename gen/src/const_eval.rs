@@ -2395,6 +2395,11 @@ impl Builtins {
             ("Json!ToJsonArray", [v]) => self.json_pure(v, held(0), json_array),
             ("Json!ToJsonObject", [v]) => self.json_pure(v, held(0), json_object),
             ("CBOR!ToCBOR", [v]) => cbor::encode(v, "ToCBOR").map(bytes_tuple),
+            ("CBOR!FromCBOR", [v])
+                if !matches!(self.made_at(), Some(crate::cv::MadeAt::Startup)) =>
+            {
+                self.decode_cbor(v)
+            }
             ("SVG!SVGElemToString", [e]) => {
                 if fcns.first().copied().unwrap_or(false) {
                     Err(eval_error(format!(
