@@ -2243,6 +2243,45 @@ pub fn fingerprint(s: &State) -> u64 { s[0] }
         ts_rt.pruned_trace
     );
 
+    // Raw module with inline `sink.pruned(...)` and `pruned_checks = false` must be refused by
+    // `emit_rust` instead of silently stripping the check on re-lowering.
+    let mut raw_unmarked_pruned = ip_mod.clone();
+    raw_unmarked_pruned.meta.pruned_checks = false;
+    raw_unmarked_pruned.meta.pruned_lowered = false;
+    assert!(
+        emit_rust(&raw_unmarked_pruned).is_err(),
+        "emit_rust must refuse inline sink.pruned(...) without pruned_checks && pruned_lowered"
+    );
+
+    // `mod trace` calling `super::u0()` when `trace::u0()` exists (and no top-level `u0`) must
+    // NOT bind to `trace::u0()`.
+    let trace_super_u0_src = ts_emitted
+        .code
+        .replace(
+            "pub fn pruned_var",
+            "fn u0() -> i64 { 1 }\n    pub fn pruned_var",
+        )
+        .replace("super::init_pruned_var()", "super::u0()");
+    let tsu_rt = lower_checking_pruned(&trace_super_u0_src).expect("safety lowers");
+    assert!(
+        tsu_rt.pruned_trace.as_ref().is_some_and(Result::is_err),
+        "mod trace super::u0() must not bind to trace-local u0"
+    );
+
+    // `live::state` with an incompatible output-buffer array width (`&mut [u64; 2]` for 1 word)
+    // must be rejected (`Liveness::Unsupported`) instead of silently rewritten to `&mut [u64; 1]`.
+    let bad_out_width_src = live_const_src.replace(
+        "pub fn state(_s: &State, _init: bool, out: &mut [u64; 1]) -> u32 {\n        out[0] = helper([0u64; STATE_ATOMS]);\n        0\n    }",
+        "pub fn state(_s: &State, _init: bool, bits: &mut [u64; 2]) -> u32 {\n        bits[0] = helper([0u64; STATE_ATOMS]);\n        bits.len() as u32\n    }",
+    );
+    assert!(
+        matches!(
+            lower(&bad_out_width_src).expect("safety lowers").live,
+            Liveness::Unsupported(ref why) if why.contains("expected 1 words")
+        ),
+        "live::state with &mut [u64; 2] when STATE_ATOMS=1 must not silently rewrite to [u64; 1]"
+    );
+
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.
     let mut mb_live_only_inv = ModuleBuilder::new();
     mb_live_only_inv

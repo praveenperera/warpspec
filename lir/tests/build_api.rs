@@ -1434,6 +1434,33 @@ fn builder_rejects_all_malformed_constructs() {
         mb_bad_pruned.finish(),
         Err(BuildError::InvalidMeta(_))
     ));
+    // Inline `sink_pruned` without `pruned_checks && pruned_lowered` is also rejected by `finish`.
+    let mut mb_unmarked_pruned = ModuleBuilder::new();
+    mb_unmarked_pruned.set_init(1, vec![0], 1);
+    mb_unmarked_pruned
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let mut b = fb.body();
+            b.sink_pruned(TypedVal::lit(1u32))?;
+            b.ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    assert!(matches!(
+        mb_unmarked_pruned.finish(),
+        Err(BuildError::InvalidMeta(_))
+    ));
+    // Explicit `HAS_PRUNED_CHECKS = false` disagreeing with `meta.pruned_checks = true` is rejected.
+    let mut mb_bad_hpc = ModuleBuilder::new();
+    mb_bad_hpc.set_init(1, vec![0], 1);
+    mb_bad_hpc.meta_mut().pruned_checks = true;
+    mb_bad_hpc.meta_mut().pruned_lowered = true;
+    mb_bad_hpc.meta_mut().init_pruned = vec![1];
+    mb_bad_hpc
+        .add_bool_const("HAS_PRUNED_CHECKS", false)
+        .unwrap();
+    assert!(matches!(
+        mb_bad_hpc.finish(),
+        Err(BuildError::InvalidConstVal { ref name, .. }) if name == "HAS_PRUNED_CHECKS"
+    ));
 
     let mut mb_mismatch = ModuleBuilder::new();
     mb_mismatch.set_check_deadlock(true);

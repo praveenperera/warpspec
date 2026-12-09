@@ -410,6 +410,8 @@ pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), 
             ("INIT_ERROR", _) => true,
             ("INV_ONE_CODE", ConstVal::Bool(b)) => *b != meta.inv_one_code,
             ("INV_ONE_CODE", _) => true,
+            ("HAS_PRUNED_CHECKS", ConstVal::Bool(b)) => *b != meta.pruned_checks,
+            ("HAS_PRUNED_CHECKS", _) => true,
             ("PRUNED_PROPERTY", ConstVal::Int(v)) if meta.pruned_lowered => {
                 *v != i128::from(meta.pruned_property)
             }
@@ -2352,11 +2354,15 @@ impl ModuleBuilder {
         }
         if (!self.meta.init_pruned.is_empty()
             || self.meta.pruned_property != 0
-            || self.meta.pruned_truncated != 0)
+            || self.meta.pruned_truncated != 0
+            || self
+                .funcs
+                .iter()
+                .any(crate::rust_emit::func_has_sink_pruned))
             && (!self.meta.pruned_checks || !self.meta.pruned_lowered)
         {
             return Err(BuildError::InvalidMeta(
-                "meta sets init_pruned/pruned_property/pruned_truncated without pruned_checks && pruned_lowered"
+                "meta sets init_pruned/pruned_property/pruned_truncated or contains sink.pruned(...) without pruned_checks && pruned_lowered"
                     .into(),
             ));
         }

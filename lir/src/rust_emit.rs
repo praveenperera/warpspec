@@ -183,13 +183,20 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             "meta.runtime is false, but the module defines an `rt_start` function; emitted Rust would enable runtime metadata on re-lowering".into()
         });
     }
+    let any_sink_pruned = m.funcs.iter().any(func_has_sink_pruned);
+    if any_sink_pruned && !(m.meta.pruned_checks && m.meta.pruned_lowered) {
+        return Err(
+            "module contains sink.pruned(...) calls without meta.pruned_checks && meta.pruned_lowered; emitted Rust would drop pruned checks on re-lowering"
+                .into(),
+        );
+    }
     if m.meta.pruned_checks && m.meta.pruned_lowered {
         let has_pruned_marker = !m.meta.init_pruned.is_empty()
+            || any_sink_pruned
             || m.funcs.iter().any(|f| {
                 f.name
                     .strip_prefix("pruned_")
                     .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
-                    || func_has_sink_pruned(f)
             });
         if !has_pruned_marker {
             return Err(
@@ -2977,7 +2984,7 @@ fn expr_may_have_effects(e: &Expr) -> bool {
     }
 }
 
-fn func_has_sink_pruned(f: &Func) -> bool {
+pub(crate) fn func_has_sink_pruned(f: &Func) -> bool {
     fn in_block(b: &Block) -> bool {
         b.stmts.iter().any(in_stmt)
     }

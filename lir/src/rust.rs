@@ -180,15 +180,25 @@ fn pruned_trace(m: &mut ModuleCx, items: &[Item]) -> R<PrunedTrace> {
                 .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
     };
     m.in_trace = true;
+    m.trace_fns.clear();
     let mut sigs = Vec::new();
     for f in fns.iter().filter(|f| decoder(f)) {
         let name = ident_str(&f.sig.ident);
         if m.fns.contains_key(&name) {
+            m.trace_fns.clear();
+            m.in_trace = false;
             return Err(format!("trace::{name} shares the name of a model function"));
         }
-        let sig = m.sig(f).map_err(|e| format!("trace::{e}"))?;
+        let sig = match m.sig(f) {
+            Ok(s) => s,
+            Err(e) => {
+                m.trace_fns.clear();
+                m.in_trace = false;
+                return Err(format!("trace::{e}"));
+            }
+        };
         sigs.push((*f, sig.clone()));
-        m.fns.insert(name, sig);
+        m.trace_fns.insert(name, sig);
     }
     let mut funcs = Vec::new();
     let mut failed = None;
@@ -201,10 +211,7 @@ fn pruned_trace(m: &mut ModuleCx, items: &[Item]) -> R<PrunedTrace> {
             }
         }
     }
-    // the decoders' names leave the model's functions as they were
-    for (f, _) in &sigs {
-        m.fns.remove(&ident_str(&f.sig.ident));
-    }
+    m.trace_fns.clear();
     m.in_trace = false;
     if let Some(e) = failed {
         return Err(e);
@@ -459,9 +466,9 @@ impl LiveCode {
                 .ok_or_else(|| format!("the live module has no fn {name}"))?;
             let mut f = (*f).clone();
             f.sig.ident = syn::Ident::new(&format!("live_{name}"), f.sig.ident.span());
-            // `out: &mut [u64]` (the last parameter) holds the atom bits, one fixed-length array in the IR
-            let out = find_live_out_param(&mut f)
-                .ok_or_else(|| format!("live::{name} has no out parameter"))?;
+            // `out: &mut [u64]` or `&mut [u64; words]` (the last parameter) holds the atom bits
+            let out =
+                find_live_out_param(&mut f, m, words).map_err(|e| format!("live::{name}: {e}"))?;
             *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {words}]"))
                 .map_err(|e| e.to_string())?;
             let sig = m.sig(&f)?;
@@ -499,8 +506,8 @@ impl LiveCode {
             if m.fns.contains_key("live_init") {
                 return Err("live::live_init collides with a top-level model function".into());
             }
-            let out = find_live_out_param(&mut f)
-                .ok_or_else(|| "live::init has no out parameter".to_string())?;
+            let out = find_live_out_param(&mut f, m, words(state_atoms))
+                .map_err(|e| format!("live::init: {e}"))?;
             *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {}]", words(state_atoms)))
                 .map_err(|e| e.to_string())?;
             let sig = m.sig(&f)?;
@@ -519,8 +526,8 @@ impl LiveCode {
             if m.fns.contains_key("live_tableau") {
                 return Err("live::live_tableau collides with a top-level model function".into());
             }
-            let out = find_live_out_param(&mut f)
-                .ok_or_else(|| "live::tableau has no out parameter".to_string())?;
+            let out = find_live_out_param(&mut f, m, words(state_atoms))
+                .map_err(|e| format!("live::tableau: {e}"))?;
             *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {}]", words(state_atoms)))
                 .map_err(|e| e.to_string())?;
             let sig = m.sig(&f)?;
@@ -852,6 +859,10 @@ struct ModuleCx {
     /// lowered functions, `None` for unlowered ones such as `tableau` when `VIEW` is off) so
     /// unqualified calls never silently fall back to top-level functions.
     live_fns: HashMap<String, Option<(String, Sig)>>,
+    /// While lowering `mod trace`, maps trace-local decoder names (`pruned_var`, `u0`, ...) to
+    /// their signatures without polluting top-level `fns` (so `super::` resolves strictly to
+    /// top-level model functions).
+    trace_fns: HashMap<String, Sig>,
     /// While lowering `mod live`, shadows every `const` declared inside `mod live`
     /// (`ON`, `STATE_ATOMS`, `STEP_ATOMS` as `Some`, tables and unsupported local consts as `None`)
     /// so unqualified references never silently resolve to outer constants.
@@ -903,16 +914,38 @@ fn host_fn(p: &syn::Path) -> Option<HostFn> {
     }
 }
 
-/// Finds the output-buffer parameter of a `mod live` hook (`state`, `step`, `init`, `tableau`):
-/// the final `&mut [u64]` / `&mut [u64; N]` parameter. Never rewrites an earlier parameter even if
-/// it happens to be named `out`.
-fn find_live_out_param(f: &mut ItemFn) -> Option<&mut syn::PatType> {
-    let last = f.sig.inputs.last_mut()?;
-    match last {
-        FnArg::Typed(pt) if matches!(&*pt.ty, Type::Reference(r) if r.mutability.is_some()) => {
-            Some(pt)
+/// Finds and validates the output-buffer parameter of a `mod live` hook (`state`, `step`,
+/// `init`, `tableau`): the final parameter must be `&mut [u64]` or `&mut [u64; words]`.
+/// Never rewrites an earlier parameter or an array of a different length.
+fn find_live_out_param<'a>(f: &'a mut ItemFn, m: &ModuleCx, words: u64) -> R<&'a mut syn::PatType> {
+    let Some(FnArg::Typed(pt)) = f.sig.inputs.last_mut() else {
+        return Err("has no out parameter".into());
+    };
+    let Type::Reference(r) = &*pt.ty else {
+        return Err("out parameter must be &mut [u64] or &mut [u64; words]".into());
+    };
+    if r.mutability.is_none() {
+        return Err("out parameter must be &mut [u64] or &mut [u64; words]".into());
+    }
+    let is_u64 = |t: &Type| {
+        matches!(
+            t,
+            Type::Path(p) if p.path.get_ident().is_some_and(|id| ident_str(id) == "u64")
+        )
+    };
+    match &*r.elem {
+        Type::Slice(sl) if is_u64(&sl.elem) => Ok(pt),
+        Type::Array(arr) if is_u64(&arr.elem) => {
+            let n = u64::try_from(m.eval(&arr.len, &T::Int(Int::U64))?)
+                .map_err(|_| "out parameter array length out of range")?;
+            if n != words {
+                return Err(format!(
+                    "out parameter has length {n}, expected {words} words"
+                ));
+            }
+            Ok(pt)
         }
-        _ => None,
+        _ => Err("out parameter must be &mut [u64] or &mut [u64; words]".into()),
     }
 }
 
@@ -3491,6 +3524,8 @@ impl<'m> FnCx<'m> {
                     Some((ir_name, sig)) => (ir_name.clone(), sig.clone()),
                     None => return Err(format!("live::{ident} was not lowered for this model")),
                 }
+            } else if let Some(sig) = self.m.trace_fns.get(&ident) {
+                (ident, sig.clone())
             } else {
                 let sig = self
                     .m
