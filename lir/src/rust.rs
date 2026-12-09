@@ -2681,6 +2681,13 @@ impl<'m> FnCx<'m> {
             }
             Pat::Tuple(pt) => {
                 let (c, t) = self.expr(&init.expr, ann.as_ref())?;
+                if pt.elems.is_empty()
+                    && (matches!(t.deref(), T::Unit)
+                        || matches!(t.deref(), T::Tuple(ts) if ts.is_empty()))
+                {
+                    out.stmts.push(Stmt::Expr(c));
+                    return Ok(());
+                }
                 let T::Tuple(ts) = t.deref().clone() else {
                     return Err("tuple pattern on a non-tuple".into());
                 };

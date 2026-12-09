@@ -2871,7 +2871,7 @@ fn main() {{
     // (both unbraced `_ => noop()` and braced `_ => { noop() }`) lower cleanly and return `1`.
     let loop_break_match_src = raw_local_src.replace(
         "pub fn invariants_hold(_s: &State) -> u32 { helper() }",
-        "fn noop() {}\nfn mark(code: &mut u32) { *code = 7; }\npub fn invariants_hold(_s: &State) -> u32 { let mut code = 0u32; let mut u = (); u = mark(&mut code); let _ = u; let _: () = match 0u32 { _ => loop { break; } }; let _: () = match 0u32 { _ => match 0u32 { _ => noop() } }; let _: () = match 0u32 { _ => match 0u32 { _ => { noop() } } }; let _: () = match 0u32 { _ => { if code == 7 { code = 8; } } }; code }",
+        "fn noop() {}\nfn mark(code: &mut u32) { *code = 7; }\npub fn invariants_hold(_s: &State) -> u32 { let mut code = 0u32; let mut u = (); let () = u; u = mark(&mut code); let () = u; let _: () = match 0u32 { _ => loop { break; } }; let _: () = match 0u32 { _ => match 0u32 { _ => noop() } }; let _: () = match 0u32 { _ => match 0u32 { _ => { noop() } } }; let _: () = match 0u32 { _ => { if code == 7 { code = 8; } } }; let _: () = match 0u32 { _ => { while code < 9 { code = 9; } } }; code }",
     );
     let lbm_mod = lower(&loop_break_match_src)
         .expect("loop { break; }, nested unit match, and unit assign lower");
@@ -2884,7 +2884,7 @@ fn main() {{
                 None
             )
             .unwrap(),
-        Value::Int(Int::U32, 8)
+        Value::Int(Int::U32, 9)
     );
     // Conditional `#[cfg(any())]` on a unit tail block inside a match arm must be rejected.
     let cfg_tail_src = raw_local_src.replace(

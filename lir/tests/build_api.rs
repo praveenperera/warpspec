@@ -1617,6 +1617,30 @@ fn builder_rejects_all_malformed_constructs() {
         mb_partial_init.finish(),
         Err(BuildError::InvalidMeta(_))
     ));
+    // Foreign label handle saved from function A's `labeled` block cannot exit function B's block.
+    let mut mb_lbl = ModuleBuilder::new();
+    let mut leaked_lbl = None;
+    mb_lbl
+        .func("lbl_a", Ty::Unit, false, |fb| {
+            fb.body().labeled(|bb, lbl| {
+                leaked_lbl = Some(lbl);
+                bb.exit_unit(lbl)
+            })
+        })
+        .unwrap();
+    assert!(matches!(
+        mb_lbl.func("lbl_b", Ty::Unit, false, |fb| {
+            fb.body().labeled(|bb, _| bb.exit_unit(leaked_lbl.unwrap()))
+        }),
+        Err(BuildError::InvalidLabel(_))
+    ));
+    // Reserved metadata constant name `HAS_PRUNED_CHECKS` cannot be used as a function name.
+    assert!(matches!(
+        mb_lbl.func("HAS_PRUNED_CHECKS", Ty::Int(Int::U32), false, |fb| {
+            fb.body().ret(TypedVal::lit(0u32))
+        }),
+        Err(BuildError::InvalidIdent(_))
+    ));
 
     let mut mb_init_gen = ModuleBuilder::new();
     mb_init_gen.set_init(1, vec![0], 5);

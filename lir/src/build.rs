@@ -258,6 +258,7 @@ pub(crate) fn is_reserved_meta_item(name: &str) -> bool {
             | "INIT_CONSTRAINT_ERROR"
             | "INIT_PRUNED"
             | "INIT_AT"
+            | "HAS_PRUNED_CHECKS"
             | "PRUNED_PROPERTY"
             | "PRUNED_TRUNCATED"
             | "RT_ONE_WORKER"
@@ -3122,6 +3123,21 @@ pub struct BlockBuilder<'a, 'm> {
     stmts: &'a mut Vec<Stmt>,
 }
 
+/// Function-owned label handle yielded by [`BlockBuilder::labeled`] and
+/// [`BlockBuilder::expr_block`] so labels from one function cannot exit another function's block.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LabelHandle {
+    fn_id: u64,
+    label: Label,
+}
+
+impl LabelHandle {
+    /// Returns the underlying raw IR [`Label`].
+    pub fn raw(self) -> Label {
+        self.label
+    }
+}
+
 impl<'a, 'm> BlockBuilder<'a, 'm> {
     /// Looks up a declared module constant as a typed [`StagedVal`].
     pub fn const_val(&self, name: &str) -> BuildResult<StagedVal> {
@@ -3631,9 +3647,13 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     /// Emits a labeled statement block `'l: { ... }` exited via [`Self::exit_unit`].
     pub fn labeled<F>(&mut self, body_fn: F) -> BuildResult<()>
     where
-        F: FnOnce(&mut BlockBuilder<'_, 'm>, Label) -> BuildResult<()>,
+        F: FnOnce(&mut BlockBuilder<'_, 'm>, LabelHandle) -> BuildResult<()>,
     {
         let label = self.state.alloc_label(None)?;
+        let handle = LabelHandle {
+            fn_id: self.state.fn_id,
+            label,
+        };
         let mut stmts = Vec::new();
         let depth = self.state.loop_depth;
         self.state.active_labels.push((label, depth));
@@ -3643,7 +3663,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 state: self.state,
                 stmts: &mut stmts,
             };
-            body_fn(&mut bb, label)
+            body_fn(&mut bb, handle)
         };
         self.state.pop_scope();
         self.state.active_labels.pop();
@@ -3656,8 +3676,11 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     }
 
     /// Emits `break 'label;` to exit the innermost labeled statement block.
-    pub fn exit_unit(&mut self, label: Label) -> BuildResult<()> {
-        if self.state.active_labels.last().map(|&(l, _)| l) != Some(label) {
+    pub fn exit_unit(&mut self, handle: LabelHandle) -> BuildResult<()> {
+        let label = handle.label;
+        if handle.fn_id != self.state.fn_id
+            || self.state.active_labels.last().map(|&(l, _)| l) != Some(label)
+        {
             return Err(BuildError::InvalidLabel(label));
         }
         if let Some(Some(expected)) = self.state.label_tys.get(label.0 as usize) {
@@ -3672,8 +3695,15 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     }
 
     /// Emits `break 'label value;` to exit the innermost value-producing expression block.
-    pub fn exit_val(&mut self, label: Label, value: impl Into<StagedVal>) -> BuildResult<()> {
-        if self.state.active_labels.last().map(|&(l, _)| l) != Some(label) {
+    pub fn exit_val(
+        &mut self,
+        handle: LabelHandle,
+        value: impl Into<StagedVal>,
+    ) -> BuildResult<()> {
+        let label = handle.label;
+        if handle.fn_id != self.state.fn_id
+            || self.state.active_labels.last().map(|&(l, _)| l) != Some(label)
+        {
             return Err(BuildError::InvalidLabel(label));
         }
         let value = value.into();
@@ -3709,9 +3739,13 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
     /// Every reachable path must exit the block via [`Self::exit_val`].
     pub fn expr_block<F>(&mut self, ty: Ty, body_fn: F) -> BuildResult<StagedVal>
     where
-        F: FnOnce(&mut BlockBuilder<'_, 'm>, Label) -> BuildResult<()>,
+        F: FnOnce(&mut BlockBuilder<'_, 'm>, LabelHandle) -> BuildResult<()>,
     {
         let label = self.state.alloc_label(Some(ty.clone()))?;
+        let handle = LabelHandle {
+            fn_id: self.state.fn_id,
+            label,
+        };
         let mut stmts = Vec::new();
         let depth = self.state.loop_depth;
         self.state.active_labels.push((label, depth));
@@ -3721,7 +3755,7 @@ impl<'a, 'm> BlockBuilder<'a, 'm> {
                 state: self.state,
                 stmts: &mut stmts,
             };
-            body_fn(&mut bb, label)
+            body_fn(&mut bb, handle)
         };
         self.state.pop_scope();
         self.state.active_labels.pop();
