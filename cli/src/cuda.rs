@@ -708,7 +708,7 @@ fn compile_nvrtc(
                     "set WARPSPEC_ARCH to a target this NVRTC supports if the GPU is not {}, {}or install a CUDA toolkit whose NVRTC supports it and point CUDA_HOME or WARPSPEC_NVRTC at it",
                     tc.arch,
                     if download {
-                        "pass --install-nvrtc (or run `warpspec install-nvrtc`) to download an NVRTC that does, "
+                        "pass --install-nvrtc (or set WARPSPEC_INSTALL_NVRTC=1) to download an NVRTC that does, "
                     } else {
                         ""
                     }

@@ -485,15 +485,6 @@ fn detect_oxide() -> Result<Oxide, Blocker> {
     })
 }
 
-/// The PTX target of CUDA device `device`, such as `sm_120`, from WARPSPEC_ARCH or a probe of
-/// the GPU, when either names one
-pub fn gpu_arch(device: usize) -> Option<String> {
-    std::env::var("WARPSPEC_ARCH")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| probe_gpu(device).ok().map(|(_, arch)| arch))
-}
-
 /// The name and PTX target of CUDA device `device`: asked of the CUDA driver library, which
 /// numbers devices after CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER exactly as the search
 /// will, and costs no subprocess; from nvidia-smi only where the library does not load

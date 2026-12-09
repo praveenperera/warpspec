@@ -8,9 +8,9 @@
 //! the copies installed here under `<cache>/nvrtc/<version>/`, then Python and conda
 //! environments. Only when all of them come up empty does [`Setup::run`] offer the download,
 //! and only with consent: `--install-nvrtc`, `WARPSPEC_INSTALL_NVRTC` set to `1`, `true` or
-//! `yes`, or a yes at a prompt on an interactive terminal; `warpspec install-nvrtc` asks for
-//! it by name. `--json`, a pipe or CI never prompts, and without consent nothing is
-//! downloaded: the check gets a blocker whose hint names the download
+//! `yes`, or a yes at a prompt on an interactive terminal. `--json`, a pipe or CI never
+//! prompts, and without consent nothing is downloaded: the check gets a blocker whose hint
+//! names the download
 //!
 //! The release is one of the [`RELEASES`] pinned below, from NVIDIA's `redistrib_*.json`
 //! manifests: CUDA 13's NVRTC when the driver runs CUDA 13 and the GPU is one CUDA 13
@@ -24,7 +24,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use warpspec_cuda::nvrtc::{Candidate, Loaded, NAMES, Nvrtc, NvrtcError, Source, load_first};
+use warpspec_cuda::nvrtc::{Loaded, NAMES, Nvrtc, NvrtcError};
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
 use crate::download::{ArchiveKind, Consent, Curl, Fetch, Prompt, TempDir, Terminal, sha256_file};
@@ -275,18 +275,6 @@ pub fn managed_dirs(cache_root: &Path, preferred: Option<&NvrtcRelease>) -> Vec<
         .collect()
 }
 
-/// The first NVRTC in `dirs`, warpspec's own installs, that opens with its builtins, as
-/// discovery picks one (`load_first`)
-pub fn load_managed(dirs: &[PathBuf], capability: Option<u32>) -> Result<Loaded, NvrtcError> {
-    let candidates = dirs.iter().flat_map(|d| {
-        NAMES.iter().map(|n| Candidate {
-            path: d.join(n),
-            source: Source::Managed,
-        })
-    });
-    load_first(candidates, capability)
-}
-
 /// What to tell a person before downloading `release` into `dir`
 pub fn notice(release: &NvrtcRelease, dir: &Path) -> String {
     format!(
@@ -303,7 +291,7 @@ pub fn notice(release: &NvrtcRelease, dir: &Path) -> String {
 /// What a check without NVRTC is told to do, naming the download it may allow
 fn hint(release: &NvrtcRelease) -> String {
     format!(
-        "run `warpspec install-nvrtc` or pass --install-nvrtc (or set WARPSPEC_INSTALL_NVRTC=1) to download NVIDIA's NVRTC {} ({} MB) into warpspec's cache; or install the CUDA toolkit (12 or later), or set WARPSPEC_NVRTC to its NVRTC library",
+        "pass --install-nvrtc (or set WARPSPEC_INSTALL_NVRTC=1) to download NVIDIA's NVRTC {} ({} MB) into warpspec's cache; or install the CUDA toolkit (12 or later), or set WARPSPEC_NVRTC to its NVRTC library",
         release.version,
         release.megabytes()
     )
@@ -732,113 +720,27 @@ pub fn find_or_install(
     .run()
 }
 
-/// What `warpspec install-nvrtc` left in the cache
-pub struct Installed {
-    pub release: &'static NvrtcRelease,
-    pub dir: PathBuf,
-    /// Whether this run downloaded it, rather than finding it installed
-    pub downloaded: bool,
-    /// The installed copy, loaded
-    pub nvrtc: Nvrtc,
-    /// The NVRTC a check uses: discovery's first that compiles for the GPU, which an install
-    /// it tries earlier, such as the CUDA toolkit's, may be ahead of this one; marked when
-    /// none compiles for it
-    pub selected: Result<Loaded, NvrtcError>,
-}
-
-/// What `warpspec install-nvrtc` did
-pub enum InstallOutcome {
-    /// warpspec's own copy, downloaded now or found in the cache
-    Installed(Installed),
-    /// Nothing: an NVRTC installed elsewhere, such as the CUDA toolkit's, already compiles
-    /// for the GPU, so the download would be unused
-    Usable(Loaded),
-}
-
-/// `warpspec install-nvrtc`: installs the release this machine's driver and GPU (of `arch`,
-/// when known) can use into the cache, unless it is there and loads, or, without `force`, an
-/// NVRTC found elsewhere already compiles for the GPU
-pub fn install_command(
-    cache_root: &Path,
-    arch: Option<&str>,
-    force: bool,
-) -> Result<InstallOutcome, String> {
-    let platform = this_platform().ok_or_else(|| {
-        if cfg!(target_os = "macos") {
-            "macOS has no NVIDIA GPUs for NVRTC to compile for: warpspec checks on Apple silicon GPUs with Metal, which needs no NVRTC".to_string()
-        } else {
-            format!(
-                "warpspec pins no NVRTC download for {}-{}; install the CUDA toolkit, or set WARPSPEC_NVRTC to its NVRTC library",
-                std::env::consts::ARCH,
-                std::env::consts::OS
-            )
-        }
-    })?;
-    let driver = warpspec_cuda::driver::Driver::load()
-        .ok()
-        .and_then(|d| d.version().ok());
-    let capability = arch.and_then(capability);
-    let release = pick(platform, driver, capability).ok_or_else(|| {
-        let pinned: Vec<&str> = RELEASES
-            .iter()
-            .filter(|r| r.platform == platform)
-            .map(|r| r.version)
-            .collect();
-        format!(
-            "no NVRTC warpspec downloads ({}) compiles for {arch}; install a CUDA toolkit whose NVRTC does and point CUDA_HOME or WARPSPEC_NVRTC at it, or set WARPSPEC_ARCH if the GPU is not {arch}",
-            pinned.join(", "),
-            arch = arch.unwrap_or_default()
-        )
-    })?;
-    let dir = install_dir(cache_root, release);
-    let here = library_dirs(&dir);
-    let load = || load_managed(&here, None).map(|l| l.nvrtc);
-    // one install per cache at a time, and a copy an interrupted install set aside comes back
-    // before deciding to download
-    let _lock = lock(cache_root)?;
-    recover(cache_root, release)?;
-    let (nvrtc, downloaded) = match load() {
-        Ok(n) => (n, false),
-        Err(_) => {
-            // the download, about 74 MB, buys nothing when checks already find an NVRTC
-            // that compiles for the GPU
-            if !force
-                && let Ok(found) =
-                    Nvrtc::load_for(&managed_dirs(cache_root, Some(release)), capability)
-                && found.fits
-            {
-                return Ok(InstallOutcome::Usable(found));
-            }
-            eprintln!(
-                "warpspec: {}",
-                notice(release, &dir).replace("? NVIDIA", ". NVIDIA")
-            );
-            install(release, cache_root, &Curl)?;
-            let n = load().map_err(|e| {
-                format!(
-                    "installed NVRTC {} into {}, but it does not load: {e}",
-                    release.version,
-                    dir.display()
-                )
-            })?;
-            (n, true)
-        }
-    };
-    Ok(InstallOutcome::Installed(Installed {
-        release,
-        dir,
-        downloaded,
-        nvrtc,
-        selected: Nvrtc::load_for(&managed_dirs(cache_root, Some(release)), capability),
-    }))
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
     use std::cell::Cell;
 
     use super::*;
+    #[cfg(unix)]
+    use warpspec_cuda::nvrtc::{Candidate, Source, load_first};
+
+    /// The first NVRTC in `dirs`, warpspec's own installs, that opens with its builtins, as
+    /// discovery picks one (`load_first`)
+    #[cfg(unix)]
+    fn load_managed(dirs: &[PathBuf], capability: Option<u32>) -> Result<Loaded, NvrtcError> {
+        let candidates = dirs.iter().flat_map(|d| {
+            NAMES.iter().map(|n| Candidate {
+                path: d.join(n),
+                source: Source::Managed,
+            })
+        });
+        load_first(candidates, capability)
+    }
 
     /// Where NVIDIA serves its redistributable CUDA components
     const REDIST: &str = "https://developer.download.nvidia.com/compute/cuda/redist/";
@@ -954,23 +856,6 @@ mod tests {
         assert_eq!(capability("sm_120"), Some(120));
         assert_eq!(capability("sm_90a"), Some(90));
         assert_eq!(capability("compute_90"), None);
-    }
-
-    /// `warpspec install-nvrtc` for a target no pinned release compiles for names it and
-    /// downloads nothing
-    #[test]
-    fn install_nvrtc_refuses_a_target_no_release_compiles_for() {
-        if this_platform().is_none() {
-            return;
-        }
-        let r = tempfile::tempdir().unwrap();
-        let err = install_command(r.path(), Some("sm_85"), false)
-            .err()
-            .expect("no release compiles for sm_85");
-        assert!(err.contains("compiles for sm_85"), "{err}");
-        assert!(err.contains("13.5.37, 12.9.86"), "{err}");
-        assert!(err.ends_with("if the GPU is not sm_85"), "{err}");
-        assert!(!r.path().join("nvrtc").exists());
     }
 
     #[test]
@@ -1277,8 +1162,8 @@ mod tests {
         assert_eq!((never.1.len(), fetch.calls.get()), (0, 0));
         assert_eq!(b.kind, Kind::Device);
         assert!(b.reason.starts_with("no NVRTC"), "{b}");
+        assert!(!b.hint.contains("warpspec install-nvrtc"), "{b}");
         for want in [
-            "warpspec install-nvrtc",
             "--install-nvrtc",
             "WARPSPEC_INSTALL_NVRTC=1",
             "WARPSPEC_NVRTC",

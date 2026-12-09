@@ -8,7 +8,7 @@
 //! `<hash>` shares, where the host library compiles once and a new model recompiles only the
 //! runner binary. `code/` holds the native code Cranelift compiled for each model
 //! (`zero_rustc::code_cache`), `ptx/` and `cuda/` compiled GPU kernels, `target-oxide/`
-//! cuda-oxide's build directory, `nvrtc/` the NVRTC `warpspec install-nvrtc` downloads,
+//! cuda-oxide's build directory, `nvrtc/` the NVRTC `--install-nvrtc` downloads,
 //! `spill/` a search's spilled states and `tmp/` scratch space.
 //!
 //! Every process that opens the layout holds its `cache.lock` shared, so `cache.lock` held

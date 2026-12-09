@@ -3497,62 +3497,26 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
     );
 }
 
-/// `warpspec install-nvrtc` against NVIDIA's server: the pinned archive downloads, matches its
-/// SHA-256 and unpacks NVRTC beside its builtins, and a check compiles the model's kernels with
-/// that copy, which is on no loader path. Needs the network, so run it by name:
+/// `warpspec check --install-nvrtc` against NVIDIA's server, on a machine with no NVRTC: the
+/// pinned archive downloads, matches its SHA-256 and unpacks NVRTC beside its builtins in the
+/// cache, and the check compiles the model's kernels with that copy, which is on no loader
+/// path. Needs the network, so run it by name:
 /// `cargo test -p warpspec --test check -- --ignored installs_nvidia_s_nvrtc`
 #[test]
 #[ignore = "downloads about 75-115 MB from NVIDIA"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn installs_nvidia_s_nvrtc_and_compiles_with_it() {
-    let cache = tempfile::tempdir().expect("a temporary directory");
-    let install = || {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .env("WARPSPEC_TIER0", "off")
-            .args(["install-nvrtc", "--json", "--force", "--cache-dir"])
-            .arg(cache.path())
-            .env("WARPSPEC_ARCH", "sm_120")
-            .output()
-            .expect("run warpspec");
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
+    if let Ok(n) = warpspec_cuda::nvrtc::Nvrtc::load() {
+        eprintln!(
+            "skipped: NVRTC at {} is found first, so nothing downloads",
+            n.path
         );
-        json(&out)
-    };
-    let v = install();
-    assert_eq!(v["nvrtc"]["downloaded"], true, "{v}");
-    assert_eq!(
-        v["eula"], "https://docs.nvidia.com/cuda/eula/index.html",
-        "{v}"
-    );
-    let url = v["nvrtc"]["url"].as_str().expect("a url");
-    assert!(
-        url.starts_with("https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/"),
-        "{v}"
-    );
-    let library = v["nvrtc"]["library"]
-        .as_str()
-        .expect("a library")
-        .to_string();
-    let builtins = v["nvrtc"]["builtins"].as_str().expect("builtins");
-    assert!(
-        library.starts_with(&cache.path().display().to_string()),
-        "{v}"
-    );
-    assert_eq!(
-        Path::new(builtins).parent(),
-        Path::new(&library).parent(),
-        "{v}"
-    );
-    // a second run finds it in place
-    assert_eq!(install()["nvrtc"]["downloaded"], false);
-
-    let out = nvrtc_check(cache.path(), &["--json"])
+        return;
+    }
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
         .env("WARPSPEC_CUDA_BACKEND", "nvrtc")
-        .env("WARPSPEC_NVRTC", &library)
+        .env_remove("WARPSPEC_NVRTC")
         .output()
         .expect("run warpspec");
     assert_eq!(
@@ -3563,6 +3527,34 @@ fn installs_nvidia_s_nvrtc_and_compiles_with_it() {
     );
     let v = json(&out);
     assert_eq!(v["result"], "built", "{v}");
+    // NVRTC and its builtins land side by side under the cache's nvrtc/ directory
+    let installed = cache.path().join("nvrtc");
+    let mut files = Vec::new();
+    let mut dirs = vec![installed.clone()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).expect("the installed NVRTC") {
+            let e = e.expect("an entry");
+            if e.file_type().expect("a type").is_dir() {
+                dirs.push(e.path());
+            } else {
+                files.push(e.path());
+            }
+        }
+    }
+    let named = |prefix: &str| {
+        files.iter().find(|f| {
+            f.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with(prefix))
+        })
+    };
+    let library = named("libnvrtc.so")
+        .or_else(|| named("nvrtc64"))
+        .unwrap_or_else(|| panic!("no NVRTC library under {}: {files:?}", installed.display()));
+    let builtins = named("libnvrtc-builtins")
+        .or_else(|| named("nvrtc-builtins64"))
+        .unwrap_or_else(|| panic!("no builtins under {}: {files:?}", installed.display()));
+    assert_eq!(library.parent(), builtins.parent(), "{files:?}");
 }
 
 /// `--build-only` for an arch, on a machine with NVRTC and no GPU: the model compiles in this

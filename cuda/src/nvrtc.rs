@@ -8,7 +8,7 @@
 //!
 //! [`candidates`] lists where to look, in a fixed order: `WARPSPEC_NVRTC` alone when set;
 //! else the toolkit `CUDA_HOME` or `CUDA_PATH` names, the default toolkit install and the
-//! loader's own search, the copies `warpspec install-nvrtc` put in its cache, and last the
+//! loader's own search, the copies `warpspec check --install-nvrtc` put in its cache, and last the
 //! NVIDIA packages of a Python or conda environment. NVRTC opens a second library, its
 //! builtins (`libnvrtc-builtins.so.MAJOR.MINOR`, `nvrtc-builtins64_MAJORMINOR.dll`), by name
 //! when it first compiles; outside the loader's path that open fails, so [`Nvrtc::load_from`]
@@ -91,7 +91,7 @@ pub enum Source {
     System,
     /// The loader's own search, by file name alone
     Loader,
-    /// A copy `warpspec install-nvrtc` downloaded into warpspec's cache
+    /// A copy `warpspec check --install-nvrtc` downloaded into warpspec's cache
     Managed,
     /// A Python or conda environment's NVIDIA package
     Python,

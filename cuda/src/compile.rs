@@ -396,7 +396,7 @@ pub(crate) fn target(arch: &str) -> Result<Target, CompileError> {
                     warpspec_ptx::BACKEND,
                     warpspec_ptx::MIN_SM
                 ),
-                "install NVRTC (`warpspec install-nvrtc`), or set WARPSPEC_ARCH if the GPU is not this arch",
+                "pass --install-nvrtc to `warpspec check` to download NVRTC, or install the CUDA toolkit, or set WARPSPEC_ARCH if the GPU is not this arch",
             )
             .about(SubjectKind::Env, "WARPSPEC_ARCH"),
         )
