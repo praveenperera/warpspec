@@ -2648,6 +2648,8 @@ struct FnState<'m> {
     switch_loop_depths: Vec<u32>,
     /// Nesting depth of enclosing loops (`while` / `loop`).
     loop_depth: u32,
+    /// Set once [`FnBuilder::body`] is entered; prevents adding new parameters after body/self-calls.
+    body_started: bool,
     /// Targets of `Stmt::LetRef` locals (`local.0 -> place`), used for call-argument borrow checks.
     ref_aliases: HashMap<u32, Place>,
     const_tys: &'m HashMap<String, Ty>,
@@ -3055,6 +3057,7 @@ impl<'m> FnBuilder<'m> {
                 active_labels: Vec::new(),
                 switch_loop_depths: Vec::new(),
                 loop_depth: 0,
+                body_started: false,
                 ref_aliases: HashMap::new(),
                 const_tys,
                 func_sigs,
@@ -3063,8 +3066,14 @@ impl<'m> FnBuilder<'m> {
         })
     }
 
-    /// Adds a parameter to the function.
+    /// Adds a parameter to the function. Must be called before [`Self::body`].
     pub fn param(&mut self, name: &str, ty: Ty, pass: Pass) -> BuildResult<StagedLocal> {
+        if self.state.body_started {
+            return Err(BuildError::SignatureMismatch {
+                func: self.state.name.clone(),
+                detail: "cannot add parameters after starting the function body".into(),
+            });
+        }
         let (local, actual_name) = self.state.alloc_local(name, ty.clone())?;
         self.state.params.push(Param { local, pass });
         Ok(StagedLocal {
@@ -3076,8 +3085,15 @@ impl<'m> FnBuilder<'m> {
         })
     }
 
-    /// Adds a compile-time typed scalar parameter to the function.
+    /// Adds a compile-time typed scalar parameter to the function. Must be called before
+    /// [`Self::body`].
     pub fn param_typed<T: IrType>(&mut self, name: &str, pass: Pass) -> BuildResult<TypedLocal<T>> {
+        if self.state.body_started {
+            return Err(BuildError::SignatureMismatch {
+                func: self.state.name.clone(),
+                detail: "cannot add parameters after starting the function body".into(),
+            });
+        }
         let (local, actual_name) = self.state.alloc_local(name, T::ir_ty())?;
         self.state.params.push(Param { local, pass });
         Ok(TypedLocal {
@@ -3091,6 +3107,7 @@ impl<'m> FnBuilder<'m> {
 
     /// Returns a [`BlockBuilder`] over the function's top-level body.
     pub fn body(&mut self) -> BlockBuilder<'_, 'm> {
+        self.state.body_started = true;
         BlockBuilder {
             state: &mut self.state,
             stmts: &mut self.stmts,

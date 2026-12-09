@@ -1641,6 +1641,15 @@ fn builder_rejects_all_malformed_constructs() {
         }),
         Err(BuildError::InvalidIdent(_))
     ));
+    // Adding parameters after calling `fb.body()` (which would invalidate staged self-calls) is rejected.
+    assert!(matches!(
+        mb_lbl.func("late_param", Ty::Int(Int::U32), false, |fb| {
+            let staged = fb.body().call("late_param", vec![])?;
+            let _p = fb.param_typed::<u32>("x", Pass::Value)?;
+            fb.body().ret(staged)
+        }),
+        Err(BuildError::SignatureMismatch { ref func, .. }) if func == "late_param"
+    ));
 
     let mut mb_init_gen = ModuleBuilder::new();
     mb_init_gen.set_init(1, vec![0], 5);

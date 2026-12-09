@@ -568,13 +568,26 @@ fn find_sink_emit_words(b: &Block) -> Option<u64> {
     None
 }
 
+fn find_sink_emit_words_place(p: &Place) -> Option<u64> {
+    match p {
+        Place::Local(_) => None,
+        Place::Index(b, i) => {
+            find_sink_emit_words_place(b).or_else(|| find_sink_emit_words_expr(i))
+        }
+        Place::Field(b, _) => find_sink_emit_words_place(b),
+    }
+}
+
 fn find_sink_emit_words_stmt(s: &Stmt) -> Option<u64> {
     match s {
         Stmt::Let { init: e, .. }
-        | Stmt::Assign { value: e, .. }
         | Stmt::Expr(e)
         | Stmt::Return(Some(e))
         | Stmt::Exit { value: Some(e), .. } => find_sink_emit_words_expr(e),
+        Stmt::Assign { place, value } => {
+            find_sink_emit_words_place(place).or_else(|| find_sink_emit_words_expr(value))
+        }
+        Stmt::LetRef { place, .. } => find_sink_emit_words_place(place),
         Stmt::If { cond, then, els } => find_sink_emit_words_expr(cond)
             .or_else(|| find_sink_emit_words(then))
             .or_else(|| els.as_ref().and_then(find_sink_emit_words)),
@@ -586,17 +599,14 @@ fn find_sink_emit_words_stmt(s: &Stmt) -> Option<u64> {
         }
         Stmt::Switch { scrutinee, arms } => find_sink_emit_words_expr(scrutinee)
             .or_else(|| arms.iter().find_map(|a| find_sink_emit_words(&a.body))),
-        Stmt::LetRef { .. }
-        | Stmt::Break
-        | Stmt::Continue
-        | Stmt::Return(None)
-        | Stmt::Exit { value: None, .. } => None,
+        Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => None,
     }
 }
 
 fn find_sink_emit_words_expr(e: &Expr) -> Option<u64> {
     match &e.kind {
         ExprKind::Sink(SinkCall::Emit(x)) => x.ty.array().map(|(_, n)| n),
+        ExprKind::Sink(SinkCall::Pruned(x)) => find_sink_emit_words_expr(x),
         ExprKind::Block { body, .. } => find_sink_emit_words(body),
         ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
             find_sink_emit_words_expr(x)
@@ -614,7 +624,7 @@ fn find_sink_emit_words_expr(e: &Expr) -> Option<u64> {
         | ExprKind::Arena(_, xs) => xs.iter().find_map(find_sink_emit_words_expr),
         ExprKind::Call { args, .. } => args.iter().find_map(|a| match a {
             Arg::Value(x) => find_sink_emit_words_expr(x),
-            Arg::Place(_) => None,
+            Arg::Place(p) => find_sink_emit_words_place(p),
         }),
         _ => None,
     }

@@ -2948,6 +2948,31 @@ fn main() {{
         trace_err_msg.contains("sink.emit expects [u64; 1]"),
         "expected trace sink.emit width error, got: {trace_err_msg}"
     );
+
+    // Sink width inference finds `SinkCall::Emit` inside an assignment target's index expression
+    // even when `meta.words == 0`.
+    let mut mb_assign_idx_sink = ModuleBuilder::new();
+    mb_assign_idx_sink
+        .func("emit_in_idx", Ty::Unit, true, |fb| {
+            let mut b = fb.body();
+            let a = b.let_val(
+                "a",
+                StagedVal::array(Ty::Int(Int::U32), vec![StagedVal::u32(0)])?,
+            )?;
+            let idx = b.expr_block(Ty::Int(Int::U64), |bb, lbl| {
+                bb.sink_emit(StagedVal::array(
+                    Ty::Int(Int::U64),
+                    vec![StagedVal::u64(7)],
+                )?)?;
+                bb.exit_val(lbl, StagedVal::u64(0))
+            })?;
+            b.assign(a.place().index(idx)?, StagedVal::u32(1))?;
+            b.ret_unit()
+        })
+        .unwrap();
+    let ais_emitted = emit_rust(&mb_assign_idx_sink.finish().unwrap())
+        .expect("sink width inferred from assignment index expression");
+    assert!(ais_emitted.contains("pub type State = [u64; 1];"));
     assert_eq!(
         ns_it.call("discarded_unit_block", &mut [], None).unwrap(),
         Value::Unit
