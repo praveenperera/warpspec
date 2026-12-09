@@ -52,6 +52,10 @@ pub struct Runtime {
     pub cuda_oxide_kernels: bool,
     /// Why there is no cuda-oxide kernel crate
     pub cuda_oxide_error: Option<String>,
+    /// Whether `WARPSPEC_CUDA_BACKEND=oxide` asks for cuda-oxide, the only case where a missing
+    /// kernel crate matters enough to print
+    #[serde(skip)]
+    pub cuda_oxide_requested: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -129,11 +133,14 @@ const RUST_NOTE: &str = "only needed for --cpu-backend rustc; the default backen
 
 /// Looks over this machine, with the cache at `cache_dir` or where checks put it
 pub fn run(cache_dir: Option<&Path>) -> Report {
-    run_with(
+    let mut report = run_with(
         cache_dir,
         crate::runtime::embedded(),
         crate::runtime::cuda_oxide_kernels(),
-    )
+    );
+    report.runtime.cuda_oxide_requested =
+        std::env::var_os("WARPSPEC_CUDA_BACKEND").is_some_and(|v| v == "oxide");
+    report
 }
 
 /// [`run`], with `embedded` as whether this build has its runtime sources and `kernels` as
@@ -192,6 +199,7 @@ fn runtime(
         error,
         cuda_oxide_kernels: kernels.is_ok(),
         cuda_oxide_error: kernels.err().map(str::to_string),
+        cuda_oxide_requested: false,
     }
 }
 
@@ -219,7 +227,7 @@ fn cpu(hints: &mut Vec<String>) -> Cpu {
         },
         Err(e) => {
             hints.push(
-                "Cranelift cannot compile for this CPU, so CPU checks run on the tier-0 interpreter, or with --cpu-backend rustc and a Rust toolchain"
+                "Cranelift cannot compile for this CPU, so CPU checks run on the interpreter, or with --cpu-backend rustc and a Rust toolchain"
                     .to_string(),
             );
             Cranelift {
@@ -575,8 +583,9 @@ fn nvrtc(root: &Path, arch: &str, hints: &mut Vec<String>) -> Nvrtc {
             );
             if let Some(c) = unfit {
                 hints.push(format!(
-                    "NVRTC {version} at {} does not compile for sm_{c}: run `warpspec install-nvrtc`, or install a CUDA toolkit whose NVRTC does",
-                    n.path
+                    "NVRTC {version} at {} does not compile for sm_{c}, which matters only for models the PTX emitter refuses or a GPU older than sm_70: {}",
+                    n.path,
+                    nvrtc_advice(Some(c)),
                 ));
             }
             Nvrtc {
@@ -588,9 +597,10 @@ fn nvrtc(root: &Path, arch: &str, hints: &mut Vec<String>) -> Nvrtc {
             }
         }
         Err(b) => {
-            hints.push(
-                "no NVRTC for this GPU: run `warpspec install-nvrtc` so models the PTX emitter refuses run on the GPU".to_string(),
-            );
+            hints.push(format!(
+                "no NVRTC for this GPU, which only models the PTX emitter refuses and GPUs older than sm_70 need: {}",
+                nvrtc_advice(crate::nvrtc_install::capability(arch)),
+            ));
             Nvrtc {
                 ok: false,
                 version: None,
@@ -602,11 +612,31 @@ fn nvrtc(root: &Path, arch: &str, hints: &mut Vec<String>) -> Nvrtc {
     }
 }
 
+/// How a check, as `WARPSPEC_CUDA_BACKEND` and `WARPSPEC_NVRTC` are set now, would get an
+/// NVRTC for a GPU of compute capability `capability`
+#[cfg(not(target_os = "macos"))]
+fn nvrtc_advice(capability: Option<u32>) -> String {
+    crate::nvrtc_advice::Situation::here(crate::backend::nvrtc_route_from_env(), capability)
+        .advice()
+}
+
 /// The GPU's compute capability when NVRTC's targets (`archs`, None when it cannot list them)
 /// leave it out
 #[cfg(not(target_os = "macos"))]
 fn unfit_for(capability: Option<u32>, archs: Option<Vec<u32>>) -> Option<u32> {
     capability.filter(|c| archs.is_some_and(|a| !a.contains(c)))
+}
+
+/// The note that cuda-oxide is unavailable, shown only on Linux, where cuda-oxide builds run,
+/// and only when `WARPSPEC_CUDA_BACKEND=oxide` asks for it, since no other check needs it
+fn cuda_oxide_line(runtime: &Runtime) -> Option<String> {
+    if !cfg!(target_os = "linux") || !runtime.cuda_oxide_requested {
+        return None;
+    }
+    let e = runtime.cuda_oxide_error.as_ref()?;
+    Some(format!(
+        "[--  ] cuda-oxide kernels: {e}, so WARPSPEC_CUDA_BACKEND=oxide cannot build GPU checks; unset it to write the kernels as PTX"
+    ))
 }
 
 /// The first line `name --version` prints, when it runs
@@ -629,22 +659,12 @@ pub fn print(r: &Report) {
         path(&r.warpspec.path)
     );
 
-    let g = &r.generator;
-    println!(
-        "[ok  ] generator: built-in (v{})",
-        g.version.as_deref().unwrap_or(env!("CARGO_PKG_VERSION")),
-    );
     match &r.runtime.error {
         None => println!("[ok  ] runtime sources embedded"),
         Some(e) => println!("[{}] runtime: {e}", mark(false)),
     }
-    // cuda-oxide builds run on Linux only, where the kernel crate matters
-    if cfg!(target_os = "linux")
-        && let Some(e) = &r.runtime.cuda_oxide_error
-    {
-        println!(
-            "[--  ] cuda-oxide kernels: {e}, so WARPSPEC_CUDA_BACKEND=oxide is unavailable; GPU checks write PTX directly or use NVRTC instead"
-        );
+    if let Some(line) = cuda_oxide_line(&r.runtime) {
+        println!("{line}");
     }
 
     let c = &r.cpu;
@@ -797,6 +817,43 @@ mod tests {
         let report = run_with(Some(t.path()), Ok(()), Ok(()));
         assert!(report.runtime.cuda_oxide_kernels);
         assert_eq!(report.runtime.cuda_oxide_error, None);
+    }
+
+    /// The text report names the missing cuda-oxide kernel crate only when
+    /// `WARPSPEC_CUDA_BACKEND=oxide` asks for it, and `--json` reports it either way
+    #[test]
+    fn the_cuda_oxide_line_shows_only_when_oxide_is_asked_for() {
+        use super::cuda_oxide_line;
+        let t = tempfile::tempdir().unwrap();
+        let mut report = run_with(
+            Some(t.path()),
+            Ok(()),
+            Err(crate::runtime::NO_CUDA_OXIDE_KERNELS),
+        );
+        assert_eq!(cuda_oxide_line(&report.runtime), None);
+        report.runtime.cuda_oxide_requested = true;
+        let json = serde_json::to_value(&report).unwrap();
+        assert!(
+            json["runtime"].get("cuda_oxide_requested").is_none(),
+            "{json}"
+        );
+        assert_eq!(json["runtime"]["cuda_oxide_kernels"], false);
+        let line = cuda_oxide_line(&report.runtime);
+        if cfg!(target_os = "linux") {
+            assert_eq!(
+                line,
+                Some(format!(
+                    "[--  ] cuda-oxide kernels: {}, so WARPSPEC_CUDA_BACKEND=oxide cannot build GPU checks; unset it to write the kernels as PTX",
+                    crate::runtime::NO_CUDA_OXIDE_KERNELS
+                ))
+            );
+        } else {
+            assert_eq!(line, None);
+        }
+        // with the kernel crate there, there is nothing to say
+        let mut report = run_with(Some(t.path()), Ok(()), Ok(()));
+        report.runtime.cuda_oxide_requested = true;
+        assert_eq!(cuda_oxide_line(&report.runtime), None);
     }
 
     #[test]

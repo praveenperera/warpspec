@@ -30,7 +30,8 @@ fn bare(args: &[&str]) -> Command {
         .env_remove("WARPSPEC_CACHE_DIR")
         .env_remove("WARPSPEC_CACHE_MAX")
         .env_remove("WARPSPEC_CODE_CACHE_MAX")
-        .env_remove("WARPSPEC_NO_GPU");
+        .env_remove("WARPSPEC_NO_GPU")
+        .env_remove("WARPSPEC_CUDA_BACKEND");
     cmd
 }
 
@@ -838,7 +839,9 @@ fn doctor_reports_a_ready_machine() {
     let o = doctor(false, t.path());
     ok(&o);
     let text = stdout(&o);
-    assert!(text.contains("generator: built-in"), "{text}");
+    assert!(!text.contains("generator: built-in"), "{text}");
+    // the cuda-oxide note shows only when WARPSPEC_CUDA_BACKEND=oxide asks for it
+    assert!(!text.contains("cuda-oxide"), "{text}");
     assert!(text.contains("Cranelift JIT"), "{text}");
     assert!(text.contains("ready: "), "{text}");
 }

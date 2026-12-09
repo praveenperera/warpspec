@@ -3185,7 +3185,9 @@ fn a_broken_nvrtc_override_is_never_replaced_by_a_download() {
     assert_eq!(b["kind"], "device", "{v}");
     assert_eq!(b["subject"]["kind"], "env", "{v}");
     assert_eq!(b["subject"]["name"], "WARPSPEC_NVRTC", "{v}");
-    assert_eq!(b["hint"], "fix or unset WARPSPEC_NVRTC", "{v}");
+    let hint = b["hint"].as_str().expect("a hint");
+    assert!(hint.starts_with("point WARPSPEC_NVRTC at an NVRTC"), "{v}");
+    assert!(!hint.contains("WARPSPEC_INSTALL_NVRTC"), "{v}");
     let reason = b["reason"].as_str().expect("a reason");
     assert!(
         reason.starts_with("WARPSPEC_NVRTC=/nowhere/libnvrtc.so.13 does not load"),
@@ -3339,6 +3341,88 @@ fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
         !ptx.exists() || std::fs::read_dir(&ptx).expect("ptx/").next().is_none(),
         "{v}"
     );
+}
+
+/// `WARPSPEC_CUDA_BACKEND=ptx` on a GPU older than sm_70 refuses the model with advice the
+/// check can follow: NVRTC compiles for it only once that setting is unset, so the hint says
+/// that before naming any download
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn direct_ptx_alone_on_an_old_gpu_says_to_unset_the_backend() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
+        .env("WARPSPEC_CUDA_BACKEND", "ptx")
+        .env("WARPSPEC_ARCH", "sm_61")
+        .env_remove("WARPSPEC_NVRTC")
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let blockers = v["gpu_ineligible"]["blockers"]
+        .as_array()
+        .expect("blockers");
+    assert_eq!(blockers.len(), 1, "{v}");
+    let b = &blockers[0];
+    assert_eq!(
+        b["reason"], "the direct PTX backend targets sm_70 and newer, not sm_61",
+        "{v}"
+    );
+    let hint = b["hint"].as_str().expect("a hint");
+    assert!(
+        hint.starts_with("unset WARPSPEC_CUDA_BACKEND (or set it to nvrtc)"),
+        "{v}"
+    );
+    assert!(
+        hint.ends_with("or set WARPSPEC_ARCH if the GPU is not sm_61"),
+        "{v}"
+    );
+    // the flag never downloads where the backend cannot use NVRTC
+    assert!(!cache.path().join("nvrtc").exists());
+}
+
+/// A liveness check on a GPU older than sm_70 offers no NVRTC download and no backend change:
+/// CUDA runs the liveness pass only with the direct PTX backend's kernels, so `--install-nvrtc`
+/// downloads nothing and no hint names it
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn a_liveness_check_on_an_old_gpu_offers_no_nvrtc() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check_of(
+        &[
+            "cli/tests/specs/tier0_liveness/Cycle.tla",
+            "cli/tests/specs/tier0_liveness/CycleOften.cfg",
+        ],
+        cache.path(),
+        &["--json", "--install-nvrtc"],
+    )
+    .env("WARPSPEC_ARCH", "sm_61")
+    .env_remove("WARPSPEC_NVRTC")
+    .env_remove("WARPSPEC_CUDA_BACKEND")
+    .output()
+    .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let blockers = v["gpu_ineligible"]["blockers"]
+        .as_array()
+        .expect("blockers");
+    assert_eq!(
+        blockers[0]["reason"], "the direct PTX backend targets sm_70 and newer, not sm_61",
+        "{v}"
+    );
+    assert_eq!(
+        blockers[0]["hint"],
+        "check on the CPU, as CUDA runs the liveness pass only with the direct PTX backend's kernels, which no NVRTC replaces; or set WARPSPEC_ARCH if the GPU is not sm_61",
+        "{v}"
+    );
+    // WARPSPEC_CUDA_BACKEND is unset and direct PTX has refused, so only skipping helps
+    assert_eq!(blockers.len(), 2, "{v}");
+    assert_eq!(blockers[1]["kind"], "liveness", "{v}");
+    assert_eq!(
+        blockers[1]["hint"],
+        "rerun with --skip-liveness to check safety on the GPU, leaving the liveness PROPERTIES unchecked",
+        "{v}"
+    );
+    assert!(!cache.path().join("nvrtc").exists());
 }
 
 /// `WARPSPEC_CUDA_BACKEND=ptx` writes a model with a 124-bit state variable as PTX, its
@@ -3497,62 +3581,19 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
     );
 }
 
-/// `warpspec install-nvrtc` against NVIDIA's server: the pinned archive downloads, matches its
-/// SHA-256 and unpacks NVRTC beside its builtins, and a check compiles the model's kernels with
-/// that copy, which is on no loader path. Needs the network, so run it by name:
+/// `warpspec check --install-nvrtc` against NVIDIA's server, on a machine with no NVRTC: the
+/// pinned archive downloads, matches its SHA-256 and unpacks NVRTC beside its builtins in the
+/// cache, and the check compiles the model's kernels with that copy, which is on no loader
+/// path. Needs the network, so run it by name:
 /// `cargo test -p warpspec --test check -- --ignored installs_nvidia_s_nvrtc`
 #[test]
 #[ignore = "downloads about 75-115 MB from NVIDIA"]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn installs_nvidia_s_nvrtc_and_compiles_with_it() {
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let install = || {
-        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .env("WARPSPEC_TIER0", "off")
-            .args(["install-nvrtc", "--json", "--force", "--cache-dir"])
-            .arg(cache.path())
-            .env("WARPSPEC_ARCH", "sm_120")
-            .output()
-            .expect("run warpspec");
-        assert_eq!(
-            out.status.code(),
-            Some(0),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        json(&out)
-    };
-    let v = install();
-    assert_eq!(v["nvrtc"]["downloaded"], true, "{v}");
-    assert_eq!(
-        v["eula"], "https://docs.nvidia.com/cuda/eula/index.html",
-        "{v}"
-    );
-    let url = v["nvrtc"]["url"].as_str().expect("a url");
-    assert!(
-        url.starts_with("https://developer.download.nvidia.com/compute/cuda/redist/cuda_nvrtc/"),
-        "{v}"
-    );
-    let library = v["nvrtc"]["library"]
-        .as_str()
-        .expect("a library")
-        .to_string();
-    let builtins = v["nvrtc"]["builtins"].as_str().expect("builtins");
-    assert!(
-        library.starts_with(&cache.path().display().to_string()),
-        "{v}"
-    );
-    assert_eq!(
-        Path::new(builtins).parent(),
-        Path::new(&library).parent(),
-        "{v}"
-    );
-    // a second run finds it in place
-    assert_eq!(install()["nvrtc"]["downloaded"], false);
-
-    let out = nvrtc_check(cache.path(), &["--json"])
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
         .env("WARPSPEC_CUDA_BACKEND", "nvrtc")
-        .env("WARPSPEC_NVRTC", &library)
+        .env_remove("WARPSPEC_NVRTC")
         .output()
         .expect("run warpspec");
     assert_eq!(
@@ -3563,6 +3604,39 @@ fn installs_nvidia_s_nvrtc_and_compiles_with_it() {
     );
     let v = json(&out);
     assert_eq!(v["result"], "built", "{v}");
+    // NVRTC and its builtins land side by side under the cache's nvrtc/ directory, unless
+    // discovery found an NVRTC that compiles for sm_120, which leaves nothing to download
+    let installed = cache.path().join("nvrtc");
+    if !installed.exists() {
+        eprintln!("skipped: an NVRTC on this machine compiles for sm_120, so nothing downloaded");
+        return;
+    }
+    let mut files = Vec::new();
+    let mut dirs = vec![installed.clone()];
+    while let Some(d) = dirs.pop() {
+        for e in std::fs::read_dir(&d).expect("the installed NVRTC") {
+            let e = e.expect("an entry");
+            if e.file_type().expect("a type").is_dir() {
+                dirs.push(e.path());
+            } else {
+                files.push(e.path());
+            }
+        }
+    }
+    let named = |prefix: &str| {
+        files.iter().find(|f| {
+            f.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.to_ascii_lowercase().starts_with(prefix))
+        })
+    };
+    let library = named("libnvrtc.so")
+        .or_else(|| named("nvrtc64"))
+        .unwrap_or_else(|| panic!("no NVRTC library under {}: {files:?}", installed.display()));
+    let builtins = named("libnvrtc-builtins")
+        .or_else(|| named("nvrtc-builtins64"))
+        .unwrap_or_else(|| panic!("no builtins under {}: {files:?}", installed.display()));
+    assert_eq!(library.parent(), builtins.parent(), "{files:?}");
 }
 
 /// `--build-only` for an arch, on a machine with NVRTC and no GPU: the model compiles in this

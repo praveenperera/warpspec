@@ -402,7 +402,7 @@ fn java_fixtures_reach_tlcs_exit_code_or_a_named_refusal_under_interp() {
             Interp::Refuses(why) => {
                 assert_eq!(out.status.code(), Some(1), "{spec}: {text}");
                 assert!(
-                    text.contains("unsupported by the tier-0 interpreter"),
+                    text.contains("unsupported by the interpreter"),
                     "{spec}: {text}"
                 );
                 assert!(text.contains(why), "{spec}: {text}");

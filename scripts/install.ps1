@@ -39,7 +39,12 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
 $Bin = "warpspec.exe"
 $Gen = "tla-gpu-gen.exe"
 $Target = "x86_64-pc-windows-msvc"
-$FromSource = "cargo install --locked --git https://github.com/$Git warpspec"
+# crates.io holds only the upstream package, so a fork builds from its own repository
+$FromSource = if ($Git -eq "praveenperera/warpspec") {
+    "cargo install --locked warpspec"
+} else {
+    "cargo install --locked --git https://github.com/$Git warpspec"
+}
 
 function Say([string]$Message) {
     [Console]::Error.WriteLine("install.ps1: $Message")
@@ -187,7 +192,7 @@ try {
             $genKind = ""
         }
         if ($genKind -ne "generator: builtin") {
-            Fail "$archive does not contain $Gen"
+            Fail "$archive holds neither $Gen nor a $Bin with a built-in generator"
         }
     }
 
@@ -231,11 +236,11 @@ if (-not $onPath) {
     $run = Join-Path $To $Bin
 }
 
-# the CPU JIT and NVIDIA direct PTX need no compiler, so only mention Rust
+# the interpreter, the CPU JIT and NVIDIA direct PTX need no compiler, so only mention Rust
 if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    Say "note: no Rust or C toolchain is needed for CPU (Cranelift JIT) or NVIDIA GPU checks;"
-    Say "      stable Rust from https://rustup.rs and the Visual Studio C++ build tools are optional, for --cpu-backend rustc"
-    Say "      or the rare spec the JIT cannot compile"
+    Say "note: CPU checks (interpreter and Cranelift JIT) and NVIDIA GPU checks need no Rust toolchain;"
+    Say "      stable Rust from https://rustup.rs and the Visual Studio C++ build tools are needed only for --cpu-backend rustc,"
+    Say "      for the rare spec neither the JIT nor the interpreter checks"
 }
 
 Say "run: $run check Spec.tla"

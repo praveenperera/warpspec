@@ -160,7 +160,7 @@ pub(crate) fn java_format(template: &str, params: &[String]) -> R<String> {
                     // Java cuts at a UTF-16 unit, which may split a character past the BMP
                     Some(_) if text.chars().any(|c| c.len_utf16() > 1) => {
                         return Err(Fault::unsupported(format!(
-                            "the format {spec} of {text:?}, which Java cuts in UTF-16 units, past what tier 0 reproduces"
+                            "the format {spec} of {text:?}, which Java cuts in UTF-16 units, past what the interpreter reproduces"
                         )));
                     }
                     Some(n) => text.chars().take(n).collect(),
@@ -482,7 +482,7 @@ pub(crate) fn json_file_value(
 ) -> R<Value> {
     if text.starts_with('\u{feff}') {
         return Err(Fault::unsupported(format!(
-            "JsonDeserialize of {path}, which starts with a byte order mark Gson reads past in a way tier 0 does not reproduce"
+            "JsonDeserialize of {path}, which starts with a byte order mark Gson reads past in a way the interpreter does not reproduce"
         )));
     }
     let j: serde_json::Value = serde_json::from_str(text).map_err(|e| unparsed(path, e))?;

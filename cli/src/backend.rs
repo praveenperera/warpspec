@@ -17,6 +17,7 @@ use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
 use crate::download::Consent;
 use crate::eligibility::Gpu;
+use crate::nvrtc_advice::Route;
 
 /// The cuda-rust revision kernels/ builds against (scripts/env.sh)
 pub const OXIDE_REPO: &str = "https://github.com/NVIDIA/cuda-rust.git";
@@ -72,6 +73,16 @@ pub enum CudaBuild {
     Ptx(DirectPtx),
     /// The model's Rust kernels built by cuda-oxide into a per-spec runner
     Oxide(Oxide),
+}
+
+impl CudaBuild {
+    /// Whether a check of this build may compile with NVRTC
+    pub fn nvrtc_route(&self) -> Route {
+        match self {
+            Self::Ptx(DirectPtx::Chosen) | Self::Oxide(_) => Route::NvrtcOff,
+            Self::Nvrtc(_) | Self::Ptx(DirectPtx::Default(_)) => Route::Nvrtc,
+        }
+    }
 }
 
 /// Why a CUDA check writes its kernels as PTX itself
@@ -257,6 +268,34 @@ pub fn no_gpu_env() -> Option<Blocker> {
         })
 }
 
+/// The compiler `WARPSPEC_CUDA_BACKEND` (`var`) names, None for a value that names none
+fn parse_compiler(var: Option<&str>) -> Option<Compiler> {
+    match var {
+        None | Some("") => Some(Compiler::Default),
+        Some("nvrtc") => Some(Compiler::Nvrtc),
+        Some("ptx") => Some(Compiler::Ptx),
+        Some("oxide") => Some(Compiler::Oxide),
+        Some(_) => None,
+    }
+}
+
+/// Whether `WARPSPEC_CUDA_BACKEND`, as set now, lets a check compile with NVRTC, for reports
+/// made outside a check (`doctor`); a value naming no compiler stops the check before it
+/// looks for NVRTC, so it lets none
+#[cfg(not(target_os = "macos"))]
+pub fn nvrtc_route_from_env() -> Route {
+    nvrtc_route(std::env::var("WARPSPEC_CUDA_BACKEND").ok().as_deref())
+}
+
+/// [`nvrtc_route_from_env`] for `WARPSPEC_CUDA_BACKEND` set to `var`
+#[cfg(not(target_os = "macos"))]
+fn nvrtc_route(var: Option<&str>) -> Route {
+    match parse_compiler(var) {
+        Some(Compiler::Default | Compiler::Nvrtc) => Route::Nvrtc,
+        Some(Compiler::Ptx | Compiler::Oxide) | None => Route::NvrtcOff,
+    }
+}
+
 /// The compiler `WARPSPEC_CUDA_BACKEND` (`var`) picks, or why the CUDA backend it picks
 /// cannot run the check. A simulation is refused cuda-oxide, which writes no simulation
 /// kernels, before any toolchain is looked for, as installing one would not help; so is a
@@ -268,12 +307,10 @@ fn compiler_choice(
     no_compiler: bool,
     kernels: Result<(), &'static str>,
 ) -> Result<Compiler, Blocker> {
-    let compiler = match var {
-        None | Some("") => Compiler::Default,
-        Some("nvrtc") => Compiler::Nvrtc,
-        Some("ptx") => Compiler::Ptx,
-        Some("oxide") => Compiler::Oxide,
-        Some(other) => {
+    let compiler = match parse_compiler(var) {
+        Some(compiler) => compiler,
+        None => {
+            let other = var.unwrap_or_default();
             return Err(missing(
                 format!("WARPSPEC_CUDA_BACKEND={other} is none of nvrtc, ptx and oxide"),
                 "unset WARPSPEC_CUDA_BACKEND to write the kernels as PTX (with NVRTC for a model the PTX emitter refuses), or set it to nvrtc or ptx to use only that compiler, or to oxide to build with cuda-oxide",
@@ -485,15 +522,6 @@ fn detect_oxide() -> Result<Oxide, Blocker> {
     })
 }
 
-/// The PTX target of CUDA device `device`, such as `sm_120`, from WARPSPEC_ARCH or a probe of
-/// the GPU, when either names one
-pub fn gpu_arch(device: usize) -> Option<String> {
-    std::env::var("WARPSPEC_ARCH")
-        .ok()
-        .filter(|v| !v.is_empty())
-        .or_else(|| probe_gpu(device).ok().map(|(_, arch)| arch))
-}
-
 /// The name and PTX target of CUDA device `device`: asked of the CUDA driver library, which
 /// numbers devices after CUDA_VISIBLE_DEVICES and CUDA_DEVICE_ORDER exactly as the search
 /// will, and costs no subprocess; from nvidia-smi only where the library does not load
@@ -662,6 +690,19 @@ fn which(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `doctor` offers NVRTC only where the check would compile with it: a value naming no
+    /// backend stops the check first, so it needs unsetting just as ptx and oxide do
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn only_the_default_and_nvrtc_backends_route_to_nvrtc() {
+        for var in [None, Some(""), Some("nvrtc")] {
+            assert_eq!(nvrtc_route(var), Route::Nvrtc, "{var:?}");
+        }
+        for var in [Some("ptx"), Some("oxide"), Some("clang"), Some("nvrct")] {
+            assert_eq!(nvrtc_route(var), Route::NvrtcOff, "{var:?}");
+        }
+    }
 
     #[test]
     fn a_driver_shows_in_proc_or_dev_or_as_wsl_s_gpu_device() {

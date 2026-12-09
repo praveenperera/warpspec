@@ -35,6 +35,7 @@ use crate::cuda_live;
 use crate::eligibility::{Gpu, off_gpu};
 use crate::gpu_sim::{self, Ended, Walked};
 use crate::gpu_trace::{self, NoTrace, TraceLayout, take_layout};
+use crate::nvrtc_advice::Route;
 use crate::outcome::{
     EvalError, OverflowSite, RunnerOutcome, Stop, StopKind, Verdict, level_failures, parse_runner,
 };
@@ -542,7 +543,11 @@ fn nvrtc_instead(
     why: Blocker,
 ) -> Result<Stage, Stop> {
     if cuda_live::needed(opts, &model.meta) {
-        return to_cpu(opts, report, vec![why, cuda_live::no_nvrtc_pass()]);
+        return to_cpu(
+            opts,
+            report,
+            vec![why, cuda_live::no_nvrtc_pass(cuda_live::NvrtcBy::Fallback)],
+        );
     }
     let nvrtc = match fallback.find(&tc.arch) {
         Ok(n) => n,
@@ -662,6 +667,11 @@ fn compile_ptx(
             }))
         }
         Ok(Ok(Err(CompileError::Direct(b)))) => Ok(Err(b)),
+        Ok(Ok(Err(e @ CompileError::ArchTooOld { .. }))) => Ok(Err(arch_too_old(
+            &e,
+            tc,
+            cuda_live::needed(opts, &model.meta),
+        ))),
         Ok(Ok(Err(e))) => Err(Stop::new(StopKind::Build, e.to_string())),
         Ok(Err(_)) => Err(Stop::new(
             StopKind::Build,
@@ -672,6 +682,33 @@ fn compile_ptx(
             format!("start the direct PTX emitter's thread: {e}"),
         )),
     }
+}
+
+/// How to get an NVRTC that compiles for `tc`'s GPU, as far as `tc`'s build and the check's
+/// liveness pass (`liveness`) let the check use one
+fn nvrtc_advice(tc: &GpuToolchain, liveness: bool) -> String {
+    let route = if liveness {
+        Route::LivenessNeedsPtx
+    } else {
+        tc.build.nvrtc_route()
+    };
+    crate::nvrtc_advice::Situation::here(route, crate::nvrtc_install::capability(&tc.arch)).advice()
+}
+
+/// The blocker of a GPU older than the direct PTX emitter's oldest target (`e`,
+/// [`CompileError::ArchTooOld`]), with what compiles for it instead, for a check that runs
+/// the liveness pass or not (`liveness`)
+pub fn arch_too_old(e: &CompileError, tc: &GpuToolchain, liveness: bool) -> Blocker {
+    Blocker::new(
+        Kind::Device,
+        e.to_string(),
+        format!(
+            "{}; or set WARPSPEC_ARCH if the GPU is not {}",
+            nvrtc_advice(tc, liveness),
+            tc.arch
+        ),
+    )
+    .about(SubjectKind::Env, "WARPSPEC_ARCH")
 }
 
 /// The model's kernels compiled by `nvrtc`, cached under `cuda/`; or the blocker that sends
@@ -697,21 +734,13 @@ fn compile_nvrtc(
     ) {
         Ok(k) => k,
         Err(e @ CompileError::UnsupportedArch { .. }) => {
-            // the download is worth naming only when a pinned release compiles for the GPU
-            let download = crate::nvrtc_install::capability(&tc.arch)
-                .is_some_and(crate::nvrtc_install::offers)
-                && std::env::var_os("WARPSPEC_NVRTC").is_none_or(|v| v.is_empty());
             let b = Blocker::new(
                 Kind::Device,
                 format!("{e} ({library})"),
                 format!(
-                    "set WARPSPEC_ARCH to a target this NVRTC supports if the GPU is not {}, {}or install a CUDA toolkit whose NVRTC supports it and point CUDA_HOME or WARPSPEC_NVRTC at it",
-                    tc.arch,
-                    if download {
-                        "pass --install-nvrtc (or run `warpspec install-nvrtc`) to download an NVRTC that does, "
-                    } else {
-                        ""
-                    }
+                    "{}; or set WARPSPEC_ARCH to a target this NVRTC supports if the GPU is not {}",
+                    nvrtc_advice(tc, cuda_live::needed(opts, &model.meta)),
+                    tc.arch
                 ),
             )
             .about(SubjectKind::Env, "WARPSPEC_ARCH");

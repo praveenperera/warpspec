@@ -41,6 +41,7 @@ mod interp;
 mod java;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
+mod nvrtc_advice;
 mod nvrtc_install;
 mod outcome;
 mod pause;
@@ -103,11 +104,6 @@ enum Cmd {
     Java(PassedArgs),
     /// Generate the Rust model for a spec and cfg
     Gen(GenArgs),
-    /// Download NVIDIA NVRTC into the cache
-    ///
-    /// Downloads the pinned NVRTC release matching this machine's CUDA driver and GPU, verified by
-    /// SHA-256, under NVIDIA's CUDA Toolkit EULA.
-    InstallNvrtc(InstallNvrtcArgs),
     /// Translate a PlusCal algorithm to TLA+
     ///
     /// Rewrites the translation between `\* BEGIN TRANSLATION` and `\* END TRANSLATION`, saves
@@ -148,19 +144,6 @@ struct PassedArgs {
     /// Arguments passed through to the tool
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<OsString>,
-}
-
-#[derive(Args)]
-struct InstallNvrtcArgs {
-    /// Output JSON instead of text
-    #[arg(long)]
-    json: bool,
-    /// Cache directory for NVRTC [default: $WARPSPEC_CACHE_DIR or OS cache dir]
-    #[arg(long, value_name = "DIR")]
-    cache_dir: Option<PathBuf>,
-    /// Download NVRTC even if one is already installed
-    #[arg(long)]
-    force: bool,
 }
 
 #[derive(Subcommand)]
@@ -505,7 +488,7 @@ struct GenArgs {
     spec: PathBuf,
     /// TLC config file
     cfg: PathBuf,
-    /// Output directory for the generated Rust model
+    /// File to write the generated Rust model to (one `.rs` source file)
     out: PathBuf,
     #[command(flatten)]
     generator: GeneratorFlags,
@@ -644,7 +627,6 @@ fn main() -> ExitCode {
                 }
             }
         }
-        Cmd::InstallNvrtc(args) => install_nvrtc(&args),
         Cmd::Pcal(args) => pcal::run(&args),
         Cmd::Cache(cmd) => cache_command(cmd),
         Cmd::Upgrade(args) => upgrade::run(&args),
@@ -762,103 +744,6 @@ fn cache_command(cmd: CacheCmd) -> ExitCode {
             }
         }
     }
-}
-
-/// `warpspec install-nvrtc`: installs NVIDIA's NVRTC into the cache and reports the NVRTC
-/// checks use
-fn install_nvrtc(args: &InstallNvrtcArgs) -> ExitCode {
-    let fail = |msg: String| {
-        if args.json {
-            println!("{}", serde_json::json!({"nvrtc": null, "error": msg}));
-        } else {
-            eprintln!("warpspec: {msg}");
-        }
-        ExitCode::from(1)
-    };
-    let cache = match cache::Cache::locate(args.cache_dir.as_deref()) {
-        Ok(c) => c,
-        Err(e) => return fail(format!("{e:#}")),
-    };
-    let arch = backend::gpu_arch(0);
-    let version = |n: &warpspec_cuda::nvrtc::Nvrtc| format!("{}.{}", n.version.0, n.version.1);
-    let done = match nvrtc_install::install_command(&cache.base, arch.as_deref(), args.force) {
-        Ok(nvrtc_install::InstallOutcome::Installed(d)) => d,
-        Ok(nvrtc_install::InstallOutcome::Usable(l)) => {
-            let n = &l.nvrtc;
-            if args.json {
-                println!(
-                    "{}",
-                    serde_json::json!({
-                        "nvrtc": null,
-                        "selected": {
-                            "library": n.path, "builtins": n.builtins, "source": n.source.name(),
-                            "version": version(n), "compiles_for_gpu": l.fits,
-                        },
-                        "eula": nvrtc_install::EULA,
-                    })
-                );
-            } else {
-                println!(
-                    "checks use NVRTC {} at {} ({}), which compiles for this GPU, so nothing was downloaded (--force downloads NVIDIA's copy into the cache anyway)",
-                    version(n),
-                    n.path,
-                    n.source.name()
-                );
-            }
-            return ExitCode::SUCCESS;
-        }
-        Err(e) => return fail(e),
-    };
-    if args.json {
-        let selected = done.selected.as_ref().ok().map(|l| {
-            let n = &l.nvrtc;
-            serde_json::json!({
-                "library": n.path, "builtins": n.builtins, "source": n.source.name(),
-                "version": version(n), "compiles_for_gpu": l.fits,
-            })
-        });
-        println!(
-            "{}",
-            serde_json::json!({
-                "nvrtc": {
-                    "version": done.release.version, "cuda": done.release.cuda,
-                    "dir": done.dir, "url": done.release.url, "sha256": done.release.sha256,
-                    "downloaded": done.downloaded, "library": done.nvrtc.path,
-                    "builtins": done.nvrtc.builtins,
-                },
-                "selected": selected,
-                "eula": nvrtc_install::EULA,
-            })
-        );
-    } else {
-        println!(
-            "NVRTC {} {} {} (from {}, SHA-256 {})",
-            done.release.version,
-            if done.downloaded {
-                "installed in"
-            } else {
-                "already installed in"
-            },
-            done.dir.display(),
-            done.release.url,
-            done.release.sha256
-        );
-        match &done.selected {
-            Ok(l) => println!(
-                "checks use NVRTC {} at {} ({}){}",
-                version(&l.nvrtc),
-                l.nvrtc.path,
-                l.nvrtc.source.name(),
-                if l.fits {
-                    ""
-                } else {
-                    ", which does not compile for this GPU"
-                }
-            ),
-            Err(e) => println!("checks find no NVRTC: {e}"),
-        }
-    }
-    ExitCode::SUCCESS
 }
 
 /// The options `warpspec check` runs with, from its arguments
@@ -1114,13 +999,8 @@ mod tests {
             check::nvrtc_consent(&json, Some("1"), true),
             Consent::Granted
         );
-        let cli = Cli::try_parse_from(["warpspec", "install-nvrtc", "--json", "--cache-dir", "d"])
-            .expect("the arguments parse");
-        let Cmd::InstallNvrtc(args) = cli.cmd else {
-            panic!("install-nvrtc")
-        };
-        assert!(args.json);
-        assert_eq!(args.cache_dir, Some(PathBuf::from("d")));
+        // NVRTC installs only through a check that needs it, never a command of its own
+        assert!(Cli::try_parse_from(["warpspec", "install-nvrtc"]).is_err());
     }
 
     /// Every table indexes at most 2^32 slots, so a larger --slots never reaches a backend,

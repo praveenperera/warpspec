@@ -5,6 +5,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
+readme = "../README.md"
 
 # `cargo binstall warpspec` installs the binary from the GitHub release archive
 # (.github/workflows/release.yml), which holds it at its root

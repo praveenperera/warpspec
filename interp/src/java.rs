@@ -662,7 +662,7 @@ impl<'p> Machine<'p> {
     fn changes_world(&self, op: Java, what: &str) -> R<()> {
         if self.stage.get() == Stage::Search {
             return Err(Fault::unsupported(format!(
-                "{} {what}, which TLC does each time it evaluates the call, for each state; tier 0 does it only in the definitions and ASSUMEs TLC evaluates once at startup",
+                "{} {what}, which TLC does each time it evaluates the call, for each state; the interpreter does it only in the definitions and ASSUMEs TLC evaluates once at startup",
                 op.name()
             )));
         }
@@ -676,7 +676,7 @@ impl<'p> Machine<'p> {
                 op.name()
             ))),
             EffectPolicy::Decline => Err(Fault::unsupported(format!(
-                "{} {what}, an effect this speculative tier-0 check does not perform",
+                "{} {what}, an effect this speculative interpreter check does not perform",
                 op.name()
             ))),
             EffectPolicy::Performed => Err(Fault::unsupported(format!(
@@ -894,7 +894,7 @@ impl<'p> Machine<'p> {
             _ => None,
         };
         let (Some(nodes), Some(edges)) = (listed(nodes), listed(edges)) else {
-            return decline("whose node or edge field is no set tier 0 lists");
+            return decline("whose node or edge field is no set the interpreter lists");
         };
         // one kind of node, integers or strings, which compare as TLC compares them
         let kind = |v: &Value| match v {
@@ -935,7 +935,7 @@ impl<'p> Machine<'p> {
                 break;
             }
             let Ok(ends) = e.members(budget) else {
-                return decline("whose edge field holds a set tier 0 does not list");
+                return decline("whose edge field holds a set the interpreter does not list");
             };
             if ends.iter().any(|x| kind(x) != first) {
                 return decline("whose edges hold values of another kind than its nodes");
@@ -996,7 +996,7 @@ impl<'p> Machine<'p> {
             || p.is_empty();
         if odd {
             return Err(Fault::unsupported(format!(
-                "{op} of the path {p:?}, spelled empty, with a `.`, an empty name or a trailing slash, which Java resolves otherwise than tier 0"
+                "{op} of the path {p:?}, spelled empty, with a `.`, an empty name or a trailing slash, which Java resolves otherwise than the interpreter does"
             )));
         }
         let raw = Path::new(p);
@@ -1260,7 +1260,7 @@ impl<'p> Machine<'p> {
     fn longest_common_prefix(&self, s: &Value) -> R<Value> {
         let refuse = |why: &str| {
             Err(Fault::unsupported(format!(
-                "LongestCommonPrefix of {s}, {why}, whose Java error tier 0 does not word as TLC does"
+                "LongestCommonPrefix of {s}, {why}, whose Java error the interpreter does not word as TLC does"
             )))
         };
         if !s.is_set() {
@@ -1302,7 +1302,7 @@ impl<'p> Machine<'p> {
     fn set_to_seqs(&self, s: &Value) -> R<Value> {
         if !s.is_set() {
             return Err(Fault::unsupported(format!(
-                "SetToSeqs of {s}, which is not a set, whose Java error tier 0 does not word as TLC does"
+                "SetToSeqs of {s}, which is not a set, whose Java error the interpreter does not word as TLC does"
             )));
         }
         // TLC fails on a set it cannot list, in words tier 0 does not give
@@ -1367,7 +1367,7 @@ impl<'p> Machine<'p> {
         match &self.prog.record_order {
             RecordOrder::MayDiffer(why) if crate::value::holds_multi_field_record(v) => {
                 Err(Fault::unsupported(format!(
-                    "{what} of a record, which TLC writes with its fields in the order it was built where nothing normalized it, while tier 0 holds only TLC's order of their names; this spec has {why}"
+                    "{what} of a record, which TLC writes with its fields in the order it was built where nothing normalized it, while the interpreter holds only TLC's order of their names; this spec has {why}"
                 )))
             }
             _ => Ok(()),
@@ -1575,7 +1575,7 @@ impl<'p> Machine<'p> {
                 Held::Plain => {}
                 _ => {
                     return Err(Fault::unsupported(
-                        "Serialize's open options, which tier 0 cannot tell TLC holds as a tuple rather than a function",
+                        "Serialize's open options, which the interpreter cannot tell TLC holds as a tuple rather than a function",
                     ));
                 }
             }
@@ -1584,18 +1584,18 @@ impl<'p> Machine<'p> {
         let dest = self.caught_arg(op, &args[1], env, cx)?;
         let (Value::Str(payload), Value::Str(path)) = (&payload, &dest) else {
             return Err(Fault::unsupported(format!(
-                "Serialize of {payload} to {dest}, which TLC's Java fails to cast with an exception text tier 0 does not reproduce"
+                "Serialize of {payload} to {dest}, which TLC's Java fails to cast with an exception text the interpreter does not reproduce"
             )));
         };
         let (payload, path) = (payload.as_str(), path.as_str());
         let Some(open) = &txt.open else {
             return Err(Fault::unsupported(
-                "Serialize's open options, which TLC's Java fails on with an exception text tier 0 does not reproduce",
+                "Serialize's open options, which TLC's Java fails on with an exception text the interpreter does not reproduce",
             ));
         };
         if !txt.charset_holds(payload) {
             return Err(Fault::unsupported(
-                "Serialize of characters outside its charset, which Java replaces in a way tier 0 does not reproduce",
+                "Serialize of characters outside its charset, which Java replaces in a way the interpreter does not reproduce",
             ));
         }
         let failed = |m: String| {
@@ -1661,7 +1661,7 @@ impl<'p> Machine<'p> {
             }
             FileWas::Unreadable(e) => {
                 return Err(Fault::unsupported(format!(
-                    "Serialize over part of {}, which tier 0 cannot read to keep the rest: {e}",
+                    "Serialize over part of {}, which the interpreter cannot read to keep the rest: {e}",
                     p.display()
                 )));
             }
@@ -1722,7 +1722,7 @@ impl<'p> Machine<'p> {
         let src = self.caught_arg(op, &args[0], env, cx)?;
         let Value::Str(path) = &src else {
             return Err(Fault::unsupported(format!(
-                "Deserialize of {src}, which TLC's Java fails to cast with an exception text tier 0 does not reproduce"
+                "Deserialize of {src}, which TLC's Java fails to cast with an exception text the interpreter does not reproduce"
             )));
         };
         let path = path.as_str();
@@ -1749,11 +1749,11 @@ impl<'p> Machine<'p> {
                     formats::java_malformed_len(e.as_bytes())
                 )),
                 _ => Err(Fault::unsupported(
-                    "Deserialize of characters outside its charset, whose Java error tier 0 does not reproduce",
+                    "Deserialize of characters outside its charset, whose Java error the interpreter does not reproduce",
                 )),
             },
             FileWas::Unreadable(e) => Err(Fault::unsupported(format!(
-                "Deserialize of {}, which reading fails on with an error whose Java text tier 0 does not reproduce: {e}",
+                "Deserialize of {}, which reading fails on with an error whose Java text the interpreter does not reproduce: {e}",
                 p.display()
             ))),
         }
@@ -2027,7 +2027,7 @@ impl<'p> Machine<'p> {
 /// cannot tell whether TLC holds it as a function
 fn unheld(op: Java, v: &Value) -> Fault {
     Fault::unsupported(format!(
-        "{} of {v}, which TLC's Java takes only as a tuple or record, where tier 0 cannot tell whether TLC holds it as a function",
+        "{} of {v}, which TLC's Java takes only as a tuple or record, where the interpreter cannot tell whether TLC holds it as a function",
         op.name()
     ))
 }

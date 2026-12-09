@@ -14,7 +14,7 @@ use std::time::Instant;
 use sha2::{Digest, Sha256};
 
 use warpspec_cachefile::{CacheDir, Replace};
-use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
+use warpspec_lir::gpu::Blocker;
 use warpspec_ptx::Target;
 
 use crate::nvrtc::{Nvrtc, NvrtcError};
@@ -122,8 +122,11 @@ pub enum CompileError {
     Compile { log: String },
     /// No NVRTC, or an NVRTC call failed outside compilation
     Nvrtc(NvrtcError),
-    /// The direct PTX emitter does not translate the model, or targets no such arch
+    /// The direct PTX emitter does not translate the model
     Direct(Blocker),
+    /// The GPU is older than the direct PTX emitter's oldest target ([`warpspec_ptx::MIN_SM`]);
+    /// the caller says what compiles for it, as only it knows which compilers a check may use
+    ArchTooOld { arch: String },
     /// The model holds integers wider than NVRTC compiles on this platform ([`NVRTC_INT_BITS`])
     WideInteger { bits: u32, limit: u32 },
 }
@@ -145,6 +148,12 @@ impl fmt::Display for CompileError {
             Self::Compile { log } => write!(f, "NVRTC could not compile the model:\n{log}"),
             Self::Nvrtc(e) => write!(f, "{e}"),
             Self::Direct(b) => write!(f, "{b}"),
+            Self::ArchTooOld { arch } => write!(
+                f,
+                "the {} backend targets sm_{} and newer, not {arch}",
+                warpspec_ptx::BACKEND,
+                warpspec_ptx::MIN_SM
+            ),
             Self::WideInteger { bits, limit } => write!(
                 f,
                 "the model holds {bits}-bit integers, and NVRTC's on this platform hold at most {limit} bits"
@@ -385,21 +394,10 @@ fn agrees(
     Ok(())
 }
 
-/// The direct PTX emitter's target for `arch`, or the blocker of an arch older than it
+/// The direct PTX emitter's target for `arch`, or [`CompileError::ArchTooOld`]
 pub(crate) fn target(arch: &str) -> Result<Target, CompileError> {
-    Target::parse(arch).ok_or_else(|| {
-        CompileError::Direct(
-            Blocker::new(
-                Kind::Device,
-                format!(
-                    "the {} backend targets sm_{} and newer, not {arch}",
-                    warpspec_ptx::BACKEND,
-                    warpspec_ptx::MIN_SM
-                ),
-                "install NVRTC (`warpspec install-nvrtc`), or set WARPSPEC_ARCH if the GPU is not this arch",
-            )
-            .about(SubjectKind::Env, "WARPSPEC_ARCH"),
-        )
+    Target::parse(arch).ok_or_else(|| CompileError::ArchTooOld {
+        arch: arch.to_string(),
     })
 }
 

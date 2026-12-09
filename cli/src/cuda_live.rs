@@ -57,17 +57,34 @@ pub fn refusal(
         .with_hint(
             "pass --skip-liveness to check safety only under --compact, or drop --compact and --spill to check the PROPERTIES",
         )),
-        Some(Liveness::Lowered(_)) if nvrtc => Ok(Some(no_nvrtc_pass())),
+        Some(Liveness::Lowered(_)) if nvrtc => Ok(Some(no_nvrtc_pass(NvrtcBy::Chosen))),
         _ => Ok(None),
     }
 }
 
-/// The blocker of a model with liveness PROPERTIES whose kernels NVRTC compiles
-pub fn no_nvrtc_pass() -> Blocker {
+/// Why NVRTC would compile a model's kernels
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NvrtcBy {
+    /// `WARPSPEC_CUDA_BACKEND=nvrtc`, which unsetting gives the direct PTX backend back
+    Chosen,
+    /// The default backend's fallback, taken only once direct PTX has refused the model
+    Fallback,
+}
+
+/// The blocker of a model with liveness PROPERTIES whose kernels NVRTC would compile, for the
+/// reason `by`
+pub fn no_nvrtc_pass(by: NvrtcBy) -> Blocker {
+    let hint = match by {
+        NvrtcBy::Chosen => {
+            format!("unset WARPSPEC_CUDA_BACKEND to write the kernels as PTX, or {SKIP}")
+        }
+        // direct PTX has refused already, so only skipping the pass keeps the check on the GPU
+        NvrtcBy::Fallback => SKIP.to_string(),
+    };
     Blocker::new(
         Kind::Liveness,
         "the cfg's PROPERTIES need the liveness pass, which CUDA runs only with the kernels warpspec-ptx writes, not NVRTC's",
-        format!("unset WARPSPEC_CUDA_BACKEND to write the kernels as PTX, or {SKIP}"),
+        hint,
     )
 }
 
@@ -100,6 +117,9 @@ pub fn compile(
     match live::compile_direct_live(model, src, &tc.arch, cache) {
         Ok(k) => Ok(Ok(k)),
         Err(CompileError::Direct(b)) => Ok(Err(b)),
+        Err(e @ CompileError::ArchTooOld { .. }) => {
+            Ok(Err(crate::cuda::arch_too_old(&e, tc, true)))
+        }
         Err(e) => Err(Stop::new(StopKind::Build, e.to_string())),
     }
 }
