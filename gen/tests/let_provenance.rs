@@ -353,6 +353,71 @@ fn combine_non_lazy_image_deep_projections_and_effectful_let_domain() {
         String::from_utf8_lossy(&res_pure_get.stderr)
     );
 
+    // Higher-order operator parameter invoking TLCGet in a cached LET selector must fail closed.
+    let tla_ho = dir.path().join("HigherOrderOpVolatileLet.tla");
+    let cfg_ho = dir.path().join("HigherOrderOpVolatileLet.cfg");
+    let out_ho = dir.path().join("HigherOrderOpVolatileLet.rs");
+    std::fs::write(
+        &tla_ho,
+        "---- MODULE HigherOrderOpVolatileLet ----\nEXTENDS Integers, TLC\nVARIABLE v\nASSUME TLCSet(1, 0)\nRead(i) == TLCGet(i)\nRun(Op(_)) == Op(1)\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == IF Run(Read) = 0 THEN [i \\in {0} |-> 0] ELSE [i \\in {0} |-> 1] IN f[0] = 0 /\\ TLCSet(1, 1) /\\ f[0] = 0\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_ho, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_ho = generate(&tla_ho, &cfg_ho, &out_ho);
+    assert!(
+        !res_ho.status.success(),
+        "HigherOrderOpVolatileLet must fail closed when higher-order op reads TLCGet"
+    );
+    let ho_err = String::from_utf8_lossy(&res_ho.stderr);
+    assert!(
+        ho_err.contains("cached LET function with effectful domain or projection"),
+        "expected cached LET setup guard diagnostic, got:\n{ho_err}"
+    );
+
+    // Unselected tuple member wrapping a FuncCons in IF is eagerly evaluated by apply_picked,
+    // so a runtime TLCGet(99) inside it must fail closed rather than emit an undefined-register check.
+    let tla_if_sib = dir.path().join("IfWrappedSiblingFn.tla");
+    let cfg_if_sib = dir.path().join("IfWrappedSiblingFn.cfg");
+    let out_if_sib = dir.path().join("IfWrappedSiblingFn.rs");
+    std::fs::write(
+        &tla_if_sib,
+        "---- MODULE IfWrappedSiblingFn ----\nEXTENDS Integers, TLC\nVARIABLE v\nInit == v \\in {0, 1}\nNext == UNCHANGED v\nInv == LET f == <<[i \\in {0} |-> 1], IF v = 1 THEN [j \\in {0} |-> TLCGet(99)] ELSE [j \\in {0} |-> 0]>>[1] IN f[0] = 1\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_if_sib, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_if_sib = generate(&tla_if_sib, &cfg_if_sib, &out_if_sib);
+    assert!(
+        !res_if_sib.status.success(),
+        "IfWrappedSiblingFn must fail closed rather than eagerly forcing IF sibling TLCGet(99)"
+    );
+    let if_sib_err = String::from_utf8_lossy(&res_if_sib.stderr);
+    assert!(
+        if_sib_err.contains("cached LET function with effectful domain or projection"),
+        "expected cached LET setup guard diagnostic, got:\n{if_sib_err}"
+    );
+
+    // EXCEPT replacement holding a FuncCons with TLCGet(99) in a cached LET must fail closed
+    // rather than materializing the unapplied replacement body on each read of f[0].
+    let tla_exc = dir.path().join("ExceptReplacementRtLet.tla");
+    let cfg_exc = dir.path().join("ExceptReplacementRtLet.cfg");
+    let out_exc = dir.path().join("ExceptReplacementRtLet.rs");
+    std::fs::write(
+        &tla_exc,
+        "---- MODULE ExceptReplacementRtLet ----\nEXTENDS Integers, TLC\nVARIABLE v\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == [[i \\in {0, 1} |-> 0] EXCEPT ![1] = [j \\in {0} |-> TLCGet(99)]] IN f[0] = 0 /\\ f[0] = 0\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_exc, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_exc = generate(&tla_exc, &cfg_exc, &out_exc);
+    assert!(
+        !res_exc.status.success(),
+        "ExceptReplacementRtLet must fail closed rather than forcing EXCEPT replacement TLCGet(99)"
+    );
+    let exc_err = String::from_utf8_lossy(&res_exc.stderr);
+    assert!(
+        exc_err.contains("cached LET function with effectful domain or projection"),
+        "expected cached LET setup guard diagnostic, got:\n{exc_err}"
+    );
+
     // Local user-defined `Tail(x)` returning a lazy function must stay lazy (never misclassified as Sequences!Tail).
     let tla_tail = dir.path().join("LocalTailLazy.tla");
     let cfg_tail = dir.path().join("LocalTailLazy.cfg");

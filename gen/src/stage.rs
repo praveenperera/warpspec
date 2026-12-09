@@ -15834,14 +15834,36 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         && self.lazy_fn_setup_walk(env, body, depth + 1, apply_depth - 1, visits))
             }
             Ast::Tuple(xs) => {
+                // `apply_picked` keeps only direct `FuncCons` elements lazy without forcing their
+                // bodies; any other element (e.g. an `IF` wrapping a `FuncCons`) is eagerly
+                // evaluated during setup unless an outer projection digs further into a nested
+                // tuple/record (`apply_depth > 1`).
                 let next_depth = apply_depth.saturating_sub(1);
-                xs.iter()
-                    .any(|x| self.lazy_fn_setup_walk(env, x, depth + 1, next_depth, visits))
+                xs.iter().any(|x| match x {
+                    Ast::FuncCons(bounds, _) if next_depth == 0 => {
+                        bounds.iter().any(|b| self.reaches_rt_ops(&b.set, env))
+                    }
+                    Ast::Tuple(_) | Ast::Record(_) | Ast::App(..) | Ast::Field(..)
+                        if next_depth > 0 =>
+                    {
+                        self.lazy_fn_setup_walk(env, x, depth + 1, next_depth, visits)
+                    }
+                    _ => self.reaches_rt_ops(x, env),
+                })
             }
             Ast::Record(fs) => {
                 let next_depth = apply_depth.saturating_sub(1);
-                fs.iter()
-                    .any(|(_, x)| self.lazy_fn_setup_walk(env, x, depth + 1, next_depth, visits))
+                fs.iter().any(|(_, x)| match x {
+                    Ast::FuncCons(bounds, _) if next_depth == 0 => {
+                        bounds.iter().any(|b| self.reaches_rt_ops(&b.set, env))
+                    }
+                    Ast::Tuple(_) | Ast::Record(_) | Ast::App(..) | Ast::Field(..)
+                        if next_depth > 0 =>
+                    {
+                        self.lazy_fn_setup_walk(env, x, depth + 1, next_depth, visits)
+                    }
+                    _ => self.reaches_rt_ops(x, env),
+                })
             }
             Ast::If(c, a, b) => {
                 self.reaches_rt_ops(c, env)
@@ -15862,18 +15884,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ast::Field(g, _) => self.lazy_fn_setup_walk(env, g, depth + 1, apply_depth + 1, visits),
             Ast::Except(g, ups) => {
+                // `apply_except` can materialize replacement bodies on each application, so check
+                // every replacement expression conservatively with `reaches_rt_ops`.
                 self.lazy_fn_setup_walk(env, g, depth + 1, apply_depth, visits)
                     || ups.iter().any(|(path, rhs)| {
                         path.iter().any(|el| match el {
                             PathEl::Idx(xs) => xs.iter().any(|x| self.reaches_rt_ops(x, env)),
                             PathEl::Field(_) => false,
-                        }) || self.lazy_fn_setup_walk(
-                            env,
-                            rhs,
-                            depth + 1,
-                            apply_depth.saturating_sub(path.len()),
-                            visits,
-                        )
+                        }) || self.reaches_rt_ops(rhs, env)
                     })
             }
             Ast::Let(defs, body) => self.lazy_fn_setup_walk(
@@ -16281,43 +16299,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     if let Some(std_name) = n.strip_prefix(STANDARD) {
                         return matches!(std_name, "Print" | "PrintT" | "TLCSet" | "TLCGet");
                     }
-                    if let Some(f) = lookup_frame(env, n) {
-                        return match &f.b {
-                            Bind::Op(ps, _, body, e2) => {
-                                if g.is_recursive(n, body) {
-                                    // Walk the body in its own scope; args were already checked.
-                                    walk(g, body, e2, visits, seen)
-                                } else {
-                                    let mut call_env = e2.clone();
-                                    for (p, arg) in ps.iter().zip(args) {
-                                        call_env = bind(
-                                            &call_env,
-                                            p,
-                                            Bind::Lazy(arg, env.clone(), LazyFrom::Action),
-                                        );
-                                    }
-                                    walk(g, body, &call_env, visits, seen)
-                                }
+                    // Delegate to `user_call` so higher-order operator parameters (`Run(Read)`),
+                    // LAMBDAs, local operators, and `.cfg` substitutions bind accurately.
+                    match g.user_call(env, n, args) {
+                        Ok(Some((body, call_env))) => walk(g, body, &call_env, visits, seen),
+                        Ok(None) => {
+                            if let Some(f) = lookup_frame(env, n) {
+                                return match &f.b {
+                                    Bind::Lazy(b, e2, _) => walk(g, b, e2, visits, seen),
+                                    _ => false,
+                                };
                             }
-                            Bind::Lazy(b, e2, _) => walk(g, b, e2, visits, seen),
-                            Bind::Val(_) | Bind::At(_) => false,
-                        };
-                    }
-                    let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
-                    if let Some(d) = g.defs.get(r).copied()
-                        && !g.evaluated.contains(r)
-                    {
-                        if g.is_recursive(r, &d.body) {
-                            return walk(g, &d.body, &None, visits, seen);
+                            let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+                            matches!(r, "Print" | "PrintT" | "TLCSet" | "TLCGet")
                         }
-                        let mut call_env = None;
-                        for (p, arg) in d.params.iter().zip(args) {
-                            call_env =
-                                bind(&call_env, p, Bind::Lazy(arg, env.clone(), LazyFrom::Action));
-                        }
-                        return walk(g, &d.body, &call_env, visits, seen);
+                        Err(_) => true,
                     }
-                    matches!(r, "Print" | "PrintT" | "TLCSet" | "TLCGet")
                 }
                 _ => warpspec_syntax::lower::children(a)
                     .into_iter()
