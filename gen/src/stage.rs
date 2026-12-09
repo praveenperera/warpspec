@@ -15602,11 +15602,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// normalization state on them is unnecessary and must not trigger cross-branch ambiguity
     /// refusals.
     ///
-    /// Uses a single memoized pass returning `(direct, nested)` so nested projections such as
-    /// `<<t[1]>>` run in linear time in the AST size.
+    /// Uses a single memoized pass with a fixed visit budget returning `(direct, nested)` so
+    /// both nested projections (`<<t[1]>>`) and deep parameterized operator diamonds run in
+    /// bounded time.
     fn ast_may_be_lazy_fn(&self, env: &Env<'a>, ast: &'a Ast, _depth: usize) -> bool {
         let mut memo = HashMap::new();
-        self.ast_lazy_fn_reach(env, ast, 0, &mut memo).direct
+        let mut visits = 0usize;
+        self.ast_lazy_fn_reach(env, ast, 0, &mut visits, &mut memo)
+            .direct
     }
 
     fn ast_lazy_fn_reach(
@@ -15614,20 +15617,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         env: &Env<'a>,
         ast: &'a Ast,
         depth: usize,
+        visits: &mut usize,
         memo: &mut HashMap<(usize, u64), LazyFnReach>,
     ) -> LazyFnReach {
-        if depth > 64 {
+        const MAX_VISITS: usize = 4096;
+        if depth > 64 || *visits >= MAX_VISITS {
             return LazyFnReach::BOTH;
         }
         let key = (ast as *const Ast as usize, frame_id(env));
         if let Some(&cached) = memo.get(&key) {
             return cached;
         }
+        *visits += 1;
         // Conservative cycle breaker for recursive definitions
         memo.insert(key, LazyFnReach::BOTH);
         let res = match ast {
             Ast::FuncCons(_, body) => {
-                let b = self.ast_lazy_fn_reach(env, body, depth + 1, memo);
+                let b = self.ast_lazy_fn_reach(env, body, depth + 1, visits, memo);
                 LazyFnReach {
                     direct: true,
                     nested: b.any(),
@@ -15636,79 +15642,91 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ast::At => LazyFnReach::BOTH,
             Ast::Tuple(xs) => LazyFnReach {
                 direct: false,
-                nested: xs
-                    .iter()
-                    .any(|x| self.ast_lazy_fn_reach(env, x, depth + 1, memo).any()),
+                nested: xs.iter().any(|x| {
+                    self.ast_lazy_fn_reach(env, x, depth + 1, visits, memo)
+                        .any()
+                }),
             },
             Ast::Record(fs) => LazyFnReach {
                 direct: false,
-                nested: fs
-                    .iter()
-                    .any(|(_, x)| self.ast_lazy_fn_reach(env, x, depth + 1, memo).any()),
+                nested: fs.iter().any(|(_, x)| {
+                    self.ast_lazy_fn_reach(env, x, depth + 1, visits, memo)
+                        .any()
+                }),
             },
             // `k :> v` builds a normalized FcnRcdValue whose image is `v` (never `k`)
             Ast::Bin(":>", _, v) => LazyFnReach {
                 direct: false,
-                nested: self.ast_lazy_fn_reach(env, v, depth + 1, memo).any(),
+                nested: self
+                    .ast_lazy_fn_reach(env, v, depth + 1, visits, memo)
+                    .any(),
             },
             // `f @@ g` builds a normalized FcnRcdValue whose images come from `f` and `g`'s
             // images (so `f` itself being a lazy constructor does NOT make its images lazy)
             Ast::Bin("@@", a, b) => LazyFnReach {
                 direct: false,
-                nested: self.ast_lazy_fn_reach(env, a, depth + 1, memo).nested
-                    || self.ast_lazy_fn_reach(env, b, depth + 1, memo).nested,
+                nested: self
+                    .ast_lazy_fn_reach(env, a, depth + 1, visits, memo)
+                    .nested
+                    || self
+                        .ast_lazy_fn_reach(env, b, depth + 1, visits, memo)
+                        .nested,
             },
             Ast::App(g, _) | Ast::Field(g, _) => {
-                let r = self.ast_lazy_fn_reach(env, g, depth + 1, memo);
+                let r = self.ast_lazy_fn_reach(env, g, depth + 1, visits, memo);
                 LazyFnReach {
                     direct: r.nested,
                     nested: r.nested,
                 }
             }
             Ast::Except(base, ups) => {
-                let b = self.ast_lazy_fn_reach(env, base, depth + 1, memo);
-                let u = ups
-                    .iter()
-                    .any(|(_, rhs)| self.ast_lazy_fn_reach(env, rhs, depth + 1, memo).any());
+                let b = self.ast_lazy_fn_reach(env, base, depth + 1, visits, memo);
+                let u = ups.iter().any(|(_, rhs)| {
+                    self.ast_lazy_fn_reach(env, rhs, depth + 1, visits, memo)
+                        .any()
+                });
                 LazyFnReach {
                     direct: b.direct,
                     nested: b.nested || u,
                 }
             }
             Ast::If(_, a, b) => self
-                .ast_lazy_fn_reach(env, a, depth + 1, memo)
-                .or(self.ast_lazy_fn_reach(env, b, depth + 1, memo)),
+                .ast_lazy_fn_reach(env, a, depth + 1, visits, memo)
+                .or(self.ast_lazy_fn_reach(env, b, depth + 1, visits, memo)),
             Ast::Case(arms, other) => {
                 let mut acc = LazyFnReach::NONE;
                 for (_, b) in arms {
-                    acc = acc.or(self.ast_lazy_fn_reach(env, b, depth + 1, memo));
+                    acc = acc.or(self.ast_lazy_fn_reach(env, b, depth + 1, visits, memo));
                 }
                 if let Some(o) = other {
-                    acc = acc.or(self.ast_lazy_fn_reach(env, o, depth + 1, memo));
+                    acc = acc.or(self.ast_lazy_fn_reach(env, o, depth + 1, visits, memo));
                 }
                 acc
             }
             Ast::Let(defs, body) => {
-                self.ast_lazy_fn_reach(&self.bind_let(env, defs), body, depth + 1, memo)
+                self.ast_lazy_fn_reach(&self.bind_let(env, defs), body, depth + 1, visits, memo)
             }
             Ast::Choose(b, _) => match &b.set {
                 Ast::SetEnum(xs) if xs.len() == 1 => {
-                    self.ast_lazy_fn_reach(env, &xs[0], depth + 1, memo)
+                    self.ast_lazy_fn_reach(env, &xs[0], depth + 1, visits, memo)
                 }
                 Ast::SetEnum(xs) => LazyFnReach {
                     direct: false,
-                    nested: xs
-                        .iter()
-                        .any(|x| self.ast_lazy_fn_reach(env, x, depth + 1, memo).nested),
+                    nested: xs.iter().any(|x| {
+                        self.ast_lazy_fn_reach(env, x, depth + 1, visits, memo)
+                            .nested
+                    }),
                 },
                 _ => LazyFnReach::NONE,
             },
             Ast::Ident(n) => {
                 if let Some(f) = lookup_frame(env, n) {
                     match &f.b {
-                        Bind::Lazy(a, e, _) => self.ast_lazy_fn_reach(e, a, depth + 1, memo),
+                        Bind::Lazy(a, e, _) => {
+                            self.ast_lazy_fn_reach(e, a, depth + 1, visits, memo)
+                        }
                         Bind::Op([], _, body, e) => {
-                            self.ast_lazy_fn_reach(e, body, depth + 1, memo)
+                            self.ast_lazy_fn_reach(e, body, depth + 1, visits, memo)
                         }
                         Bind::Val(_) => LazyFnReach {
                             direct: !f.origins.direct.is_empty() || !f.origins.other.is_empty(),
@@ -15728,7 +15746,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             .copied()
                             .filter(|d| d.params.is_empty())
                             .map_or(LazyFnReach::NONE, |d| {
-                                self.ast_lazy_fn_reach(&None, &d.body, depth + 1, memo)
+                                self.ast_lazy_fn_reach(&None, &d.body, depth + 1, visits, memo)
                             })
                     }
                 } else {
@@ -15736,36 +15754,42 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
             }
             Ast::Apply(n, args) => {
-                if n == "Print" && args.len() == 2 {
-                    self.ast_lazy_fn_reach(env, &args[1], depth + 1, memo)
-                } else if n == "Head" && args.len() == 1 {
-                    let r = self.ast_lazy_fn_reach(env, &args[0], depth + 1, memo);
-                    LazyFnReach {
-                        direct: r.nested,
-                        nested: r.nested,
-                    }
-                } else if matches!(n.as_str(), "Tail" | "SubSeq") && !args.is_empty() {
-                    LazyFnReach {
-                        direct: false,
-                        nested: self
-                            .ast_lazy_fn_reach(env, &args[0], depth + 1, memo)
-                            .nested,
-                    }
-                } else if n == "Append" && args.len() == 2 {
-                    LazyFnReach {
-                        direct: false,
-                        nested: self
-                            .ast_lazy_fn_reach(env, &args[0], depth + 1, memo)
-                            .nested
-                            || self.ast_lazy_fn_reach(env, &args[1], depth + 1, memo).any(),
-                    }
-                } else if let Some(Bind::Op(_, _, body, _)) = self.op_named(env, n)
+                // Resolve local/module user operators and cfg substitutions BEFORE matching
+                // built-in operator names so a user-defined `Tail(x)` or `Print(a, b)` is
+                // classified by its own body rather than the standard operator.
+                if let Some(Bind::Op(_, _, body, _)) = self.op_named(env, n)
                     && self.is_recursive(n, body)
                 {
                     LazyFnReach::BOTH
+                } else if let Ok(Some((body, e))) = self.user_call(env, n, args) {
+                    self.ast_lazy_fn_reach(&e, body, depth + 1, visits, memo)
                 } else {
-                    match self.user_call(env, n, args) {
-                        Ok(Some((body, e))) => self.ast_lazy_fn_reach(&e, body, depth + 1, memo),
+                    match n.strip_prefix(STANDARD).unwrap_or(n.as_str()) {
+                        "Print" if args.len() == 2 => {
+                            self.ast_lazy_fn_reach(env, &args[1], depth + 1, visits, memo)
+                        }
+                        "Head" if args.len() == 1 => {
+                            let r = self.ast_lazy_fn_reach(env, &args[0], depth + 1, visits, memo);
+                            LazyFnReach {
+                                direct: r.nested,
+                                nested: r.nested,
+                            }
+                        }
+                        "Tail" | "SubSeq" if !args.is_empty() => LazyFnReach {
+                            direct: false,
+                            nested: self
+                                .ast_lazy_fn_reach(env, &args[0], depth + 1, visits, memo)
+                                .nested,
+                        },
+                        "Append" if args.len() == 2 => LazyFnReach {
+                            direct: false,
+                            nested: self
+                                .ast_lazy_fn_reach(env, &args[0], depth + 1, visits, memo)
+                                .nested
+                                || self
+                                    .ast_lazy_fn_reach(env, &args[1], depth + 1, visits, memo)
+                                    .any(),
+                        },
                         _ => LazyFnReach::NONE,
                     }
                 }
@@ -15777,49 +15801,81 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// Whether constructing the lazy function represented by `ast` in `env` evaluates a domain
-    /// set or outer projection/selector/update with runtime effects (`Print`, `PrintT`,
-    /// `TLCSet`). TLC evaluates those once when caching an expression `LET` binding; replaying
-    /// `lazy_fn` at multiple call sites would run those setup effects more than once.
+    /// set, selector condition, sibling tuple/record element, or outer projection/update with
+    /// runtime operators (`Print`, `PrintT`, `TLCSet`, `TLCGet`). TLC evaluates those once when
+    /// caching an expression `LET` binding; replaying `lazy_fn` at multiple call sites would
+    /// duplicate effects or observe mutated registers.
     fn lazy_fn_setup_has_effects(&self, env: &Env<'a>, ast: &'a Ast, depth: usize) -> bool {
-        if depth > 32 {
+        let mut visits = 0usize;
+        self.lazy_fn_setup_walk(env, ast, depth, false, &mut visits)
+    }
+
+    fn lazy_fn_setup_walk(
+        &self,
+        env: &Env<'a>,
+        ast: &'a Ast,
+        depth: usize,
+        in_container: bool,
+        visits: &mut usize,
+    ) -> bool {
+        const MAX_VISITS: usize = 4096;
+        if depth > 32 || *visits >= MAX_VISITS {
             return true;
         }
+        *visits += 1;
         match ast {
-            Ast::FuncCons(bounds, _) => bounds.iter().any(|b| self.runs_effects(&b.set, env)),
+            Ast::FuncCons(bounds, body) => {
+                bounds.iter().any(|b| self.reaches_rt_ops(&b.set, env))
+                    || (in_container && self.lazy_fn_setup_walk(env, body, depth + 1, true, visits))
+            }
+            Ast::Tuple(xs) if in_container => xs
+                .iter()
+                .any(|x| self.lazy_fn_setup_walk(env, x, depth + 1, true, visits)),
+            Ast::Record(fs) if in_container => fs
+                .iter()
+                .any(|(_, x)| self.lazy_fn_setup_walk(env, x, depth + 1, true, visits)),
             Ast::If(c, a, b) => {
-                self.runs_effects(c, env)
-                    || self.lazy_fn_setup_has_effects(env, a, depth + 1)
-                    || self.lazy_fn_setup_has_effects(env, b, depth + 1)
+                self.reaches_rt_ops(c, env)
+                    || self.lazy_fn_setup_walk(env, a, depth + 1, in_container, visits)
+                    || self.lazy_fn_setup_walk(env, b, depth + 1, in_container, visits)
             }
             Ast::Case(arms, other) => {
                 arms.iter().any(|(c, b)| {
-                    self.runs_effects(c, env) || self.lazy_fn_setup_has_effects(env, b, depth + 1)
-                }) || other
-                    .as_deref()
-                    .is_some_and(|o| self.lazy_fn_setup_has_effects(env, o, depth + 1))
+                    self.reaches_rt_ops(c, env)
+                        || self.lazy_fn_setup_walk(env, b, depth + 1, in_container, visits)
+                }) || other.as_deref().is_some_and(|o| {
+                    self.lazy_fn_setup_walk(env, o, depth + 1, in_container, visits)
+                })
             }
             Ast::App(g, args) => {
-                args.iter().any(|a| self.runs_effects(a, env))
-                    || self.lazy_fn_setup_has_effects_container(env, g, depth + 1)
+                args.iter().any(|a| self.reaches_rt_ops(a, env))
+                    || self.lazy_fn_setup_walk(env, g, depth + 1, true, visits)
             }
+            Ast::Field(g, _) => self.lazy_fn_setup_walk(env, g, depth + 1, true, visits),
             Ast::Except(g, ups) => {
-                self.lazy_fn_setup_has_effects(env, g, depth + 1)
+                self.lazy_fn_setup_walk(env, g, depth + 1, in_container, visits)
                     || ups.iter().any(|(path, rhs)| {
                         path.iter().any(|el| match el {
-                            PathEl::Idx(xs) => xs.iter().any(|x| self.runs_effects(x, env)),
+                            PathEl::Idx(xs) => xs.iter().any(|x| self.reaches_rt_ops(x, env)),
                             PathEl::Field(_) => false,
-                        }) || self.runs_effects(rhs, env)
+                        }) || self.lazy_fn_setup_walk(env, rhs, depth + 1, true, visits)
                     })
             }
-            Ast::Let(defs, body) => {
-                self.lazy_fn_setup_has_effects(&self.bind_let(env, defs), body, depth + 1)
-            }
+            Ast::Let(defs, body) => self.lazy_fn_setup_walk(
+                &self.bind_let(env, defs),
+                body,
+                depth + 1,
+                in_container,
+                visits,
+            ),
             Ast::Ident(n) => {
                 if let Some(f) = lookup_frame(env, n) {
                     return match &f.b {
-                        Bind::Lazy(a, e, _) => self.lazy_fn_setup_has_effects(e, a, depth + 1),
+                        Bind::Lazy(a, e, _) => {
+                            self.lazy_fn_setup_walk(e, a, depth + 1, in_container, visits)
+                        }
                         Bind::Op([], _, body, e) => {
-                            self.lazy_fn_setup_has_effects(e, body, depth + 1)
+                            self.lazy_fn_setup_walk(e, body, depth + 1, in_container, visits)
                         }
                         _ => false,
                     };
@@ -15831,60 +15887,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .get(r)
                     .copied()
                     .filter(|d| d.params.is_empty())
-                    .is_some_and(|d| self.lazy_fn_setup_has_effects(&None, &d.body, depth + 1))
+                    .is_some_and(|d| {
+                        self.lazy_fn_setup_walk(&None, &d.body, depth + 1, in_container, visits)
+                    })
             }
-            Ast::Apply(n, args) => match self.user_call(env, n, args) {
-                Ok(Some((body, e))) => self.lazy_fn_setup_has_effects(&e, body, depth + 1),
-                _ => false,
-            },
-            _ => false,
-        }
-    }
-
-    fn lazy_fn_setup_has_effects_container(
-        &self,
-        env: &Env<'a>,
-        ast: &'a Ast,
-        depth: usize,
-    ) -> bool {
-        if depth > 32 {
-            return true;
-        }
-        match ast {
-            Ast::FuncCons(bounds, body) => {
-                bounds.iter().any(|b| self.runs_effects(&b.set, env))
-                    || self.lazy_fn_setup_has_effects(env, body, depth + 1)
-                    || self.lazy_fn_setup_has_effects_container(env, body, depth + 1)
+            Ast::Apply(n, args) => {
+                if let Some(Bind::Op(_, _, body, _)) = self.op_named(env, n)
+                    && self.is_recursive(n, body)
+                {
+                    return true;
+                }
+                match self.user_call(env, n, args) {
+                    Ok(Some((body, e))) => {
+                        self.lazy_fn_setup_walk(&e, body, depth + 1, in_container, visits)
+                    }
+                    _ => self.reaches_rt_ops(ast, env),
+                }
             }
-            Ast::Tuple(xs) => xs.iter().any(|x| {
-                self.lazy_fn_setup_has_effects(env, x, depth + 1)
-                    || self.lazy_fn_setup_has_effects_container(env, x, depth + 1)
-            }),
-            Ast::Record(fs) => fs.iter().any(|(_, x)| {
-                self.lazy_fn_setup_has_effects(env, x, depth + 1)
-                    || self.lazy_fn_setup_has_effects_container(env, x, depth + 1)
-            }),
-            Ast::App(g, args) => {
-                args.iter().any(|a| self.runs_effects(a, env))
-                    || self.lazy_fn_setup_has_effects_container(env, g, depth + 1)
-            }
-            Ast::If(c, a, b) => {
-                self.runs_effects(c, env)
-                    || self.lazy_fn_setup_has_effects_container(env, a, depth + 1)
-                    || self.lazy_fn_setup_has_effects_container(env, b, depth + 1)
-            }
-            Ast::Case(arms, other) => {
-                arms.iter().any(|(c, b)| {
-                    self.runs_effects(c, env)
-                        || self.lazy_fn_setup_has_effects_container(env, b, depth + 1)
-                }) || other
-                    .as_deref()
-                    .is_some_and(|o| self.lazy_fn_setup_has_effects_container(env, o, depth + 1))
-            }
-            Ast::Let(defs, body) => {
-                self.lazy_fn_setup_has_effects_container(&self.bind_let(env, defs), body, depth + 1)
-            }
-            _ => self.lazy_fn_setup_has_effects(env, ast, depth + 1),
+            // Any other expression evaluated while building the container or selecting the
+            // function (such as a sibling `TLCSet` inside a tuple literal) is checked directly.
+            _ => self.reaches_rt_ops(ast, env),
         }
     }
 
@@ -16195,7 +16217,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// `PURE_EFFECT_REFUSAL`.
     pub(crate) fn reaches_rt_ops(&self, e: &'a Ast, env: &Env<'a>) -> bool {
         self.reaches(e, env, &|a| {
-            matches!(a, Ast::Apply(n, _) if matches!(n.as_str(), "Print" | "PrintT" | "TLCSet" | "TLCGet"))
+            matches!(a, Ast::Apply(n, _) if matches!(
+                n.strip_prefix(STANDARD).unwrap_or(n.as_str()),
+                "Print" | "PrintT" | "TLCSet" | "TLCGet"
+            ))
         })
     }
 

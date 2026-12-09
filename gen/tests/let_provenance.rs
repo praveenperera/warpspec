@@ -253,4 +253,78 @@ fn combine_non_lazy_image_deep_projections_and_effectful_let_domain() {
         generated.contains("pub const RT_PRINTS: bool = true;"),
         "ConstraintCborPrint must emit RT_PRINTS = true so successor PrintT runs"
     );
+
+    // Sibling TLCSet in a LET-bound tuple projection must fail closed rather than running twice.
+    let tla_sib = dir.path().join("SiblingTupleSetLet.tla");
+    let cfg_sib = dir.path().join("SiblingTupleSetLet.cfg");
+    let out_sib = dir.path().join("SiblingTupleSetLet.rs");
+    std::fs::write(
+        &tla_sib,
+        "---- MODULE SiblingTupleSetLet ----\nEXTENDS Integers, TLC\nVARIABLE v\nASSUME TLCSet(1, 0)\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == <<[i \\in {0} |-> 1], TLCSet(1, TLCGet(1) + 1)>>[1] IN f[0] = 1 /\\ f[0] = 1 /\\ TLCGet(1) = 1\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_sib, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    assert!(
+        !generate(&tla_sib, &cfg_sib, &out_sib).status.success(),
+        "SiblingTupleSetLet must fail closed rather than double-executing sibling TLCSet"
+    );
+
+    // Volatile TLCGet selector in a cached LET function must fail closed rather than re-selecting.
+    let tla_sel = dir.path().join("VolatileSelectorLet.tla");
+    let cfg_sel = dir.path().join("VolatileSelectorLet.cfg");
+    let out_sel = dir.path().join("VolatileSelectorLet.rs");
+    std::fs::write(
+        &tla_sel,
+        "---- MODULE VolatileSelectorLet ----\nEXTENDS Integers, TLC\nVARIABLE v\nASSUME TLCSet(1, 0)\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == IF TLCGet(1) = 0 THEN [i \\in {0} |-> 0] ELSE [i \\in {0} |-> 1] IN f[0] = 0 /\\ TLCSet(1, 1) /\\ f[0] = 0\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_sel, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    assert!(
+        !generate(&tla_sel, &cfg_sel, &out_sel).status.success(),
+        "VolatileSelectorLet must fail closed rather than re-evaluating volatile TLCGet selector"
+    );
+
+    // Local user-defined `Tail(x)` returning a lazy function must stay lazy (never misclassified as Sequences!Tail).
+    let tla_tail = dir.path().join("LocalTailLazy.tla");
+    let cfg_tail = dir.path().join("LocalTailLazy.cfg");
+    let out_tail = dir.path().join("LocalTailLazy.rs");
+    std::fs::write(
+        &tla_tail,
+        "---- MODULE LocalTailLazy ----\nEXTENDS Integers\nVARIABLE v\nInit == v = 0\nNext == UNCHANGED v\nInv == LET Tail(x) == [i \\in {0, 1} |-> 1 \\div (1 - i)] IN LET f == Tail(0) IN f[0] = 1\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_tail, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_tail = generate(&tla_tail, &cfg_tail, &out_tail);
+    assert!(
+        res_tail.status.success(),
+        "LocalTailLazy must stay lazy and generate cleanly:\n{}",
+        String::from_utf8_lossy(&res_tail.stderr)
+    );
+
+    // 24-level parameterized operator diamond must classify within visit budget without hanging.
+    let mut defs = String::from("D0(x) == <<x>>\n");
+    for k in 1..=24 {
+        defs.push_str(&format!(
+            "D{k}(x) == IF TRUE THEN D{}(x) ELSE D{}(x)\n",
+            k - 1,
+            k - 1
+        ));
+    }
+    let tla_dia = dir.path().join("ParamDiamondBounded.tla");
+    let cfg_dia = dir.path().join("ParamDiamondBounded.cfg");
+    let out_dia = dir.path().join("ParamDiamondBounded.rs");
+    std::fs::write(
+        &tla_dia,
+        format!(
+            "---- MODULE ParamDiamondBounded ----\nVARIABLE y\n{defs}Init == y = 0\nNext == LET a == D24(0) IN y' = a[1]\nTypeOK == y \\in {{0}}\n====\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(&cfg_dia, cfg_text).unwrap();
+    let res_dia = generate(&tla_dia, &cfg_dia, &out_dia);
+    assert!(
+        res_dia.status.success(),
+        "ParamDiamondBounded should finish within budget:\n{}",
+        String::from_utf8_lossy(&res_dia.stderr)
+    );
 }
