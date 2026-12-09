@@ -289,7 +289,7 @@ if [ -f "$td/$GEN" ] && [ -x "$td/$GEN" ]; then
 else
     gen_kind=$("$td/$BIN" upgrade --print-generator 2>/dev/null || true)
     if [ "$gen_kind" != "generator: builtin" ]; then
-        err "$archive does not contain an executable $GEN"
+        err "$archive holds neither an executable $GEN nor a $BIN with a built-in generator"
     fi
 fi
 
@@ -330,10 +330,11 @@ case ":$PATH:" in
         ;;
 esac
 
-# the CPU JIT, Apple silicon Metal and NVIDIA direct PTX need no compiler, so only mention Rust
+# the interpreter, the CPU JIT, Apple silicon Metal and NVIDIA direct PTX need no compiler, so
+# only mention Rust
 if ! command -v cargo > /dev/null 2>&1; then
-    say "note: no Rust or C toolchain is needed for CPU (Cranelift JIT), Apple silicon Metal or NVIDIA GPU checks;"
-    say "      stable Rust from https://rustup.rs is optional, for --cpu-backend rustc or the rare spec the JIT cannot compile"
+    say "note: CPU checks (interpreter and Cranelift JIT), Apple silicon Metal and NVIDIA GPU checks need no Rust toolchain;"
+    say "      stable Rust from https://rustup.rs is needed only for --cpu-backend rustc, for the rare spec neither the JIT nor the interpreter checks"
 fi
 
 say "run: $run check Spec.tla"
