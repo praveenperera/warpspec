@@ -2819,6 +2819,12 @@ fn main() {{
                 bb.exit_val(lbl, c)
             })?;
             let _bound = b.let_val("u", u)?;
+            let u2 = b.expr_block(Ty::Unit, |bb, lbl| {
+                bb.switch(StagedVal::u32(0), |sw| {
+                    sw.default(|arm| arm.exit_val(lbl, StagedVal::unit()))
+                })
+            })?;
+            let _bound2 = b.let_val("u2", u2)?;
             b.ret_unit()
         })
         .unwrap();
@@ -2863,6 +2869,34 @@ fn main() {{
             Liveness::Unsupported(ref why) if why.contains("bit")
         ),
         "live local const shadowing top-level fn must not silently call top-level fn"
+    );
+
+    // Top-level `fn TABLEAU_ATOMS() -> u64 { 1 }` remains callable from `mod live` via
+    // `use super::*` when `live::TABLEAU_ATOMS` is not declared.
+    let live_tableau_fn_src = live_const_src
+        .replace(
+            "pub fn invariants_hold(_s: &State) -> u32 { 0 }",
+            "pub fn invariants_hold(_s: &State) -> u32 { 0 }\npub fn TABLEAU_ATOMS() -> u64 { 1 }",
+        )
+        .replace(
+            "if ON { (arr.len() + wide.len()) as u64 } else { 99 }",
+            "TABLEAU_ATOMS()",
+        );
+    let ltf_mod = lower(&live_tableau_fn_src).expect("top-level TABLEAU_ATOMS fn lowers");
+    assert!(matches!(ltf_mod.live, Liveness::Lowered(_)));
+
+    // Non-usize/u64 `STEP_ATOMS: u8 = 0` inside `mod live` must be rejected instead of silently
+    // widening arithmetic to `u64`.
+    let narrow_step_atoms_src = live_const_src.replace(
+        "pub const STEP_ATOMS: usize = 0;",
+        "pub const STEP_ATOMS: u8 = 0;",
+    );
+    assert!(
+        matches!(
+            lower(&narrow_step_atoms_src).expect("safety lowers").live,
+            Liveness::Unsupported(ref why) if why.contains("STEP_ATOMS")
+        ),
+        "STEP_ATOMS with non-usize/u64 type must be rejected"
     );
 
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.

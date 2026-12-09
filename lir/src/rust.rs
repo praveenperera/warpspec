@@ -367,10 +367,10 @@ impl LiveCode {
 
     /// The `live` module's items: its atom functions, with their signatures, and its tables
     fn collect(m: &mut ModuleCx, items: &[&Item]) -> R<Self> {
-        let consts: HashMap<String, &SynExpr> = items
+        let consts: HashMap<String, &ItemConst> = items
             .iter()
             .filter_map(|it| match it {
-                Item::Const(c) => Some((ident_str(&c.ident), &*c.expr)),
+                Item::Const(c) => Some((ident_str(&c.ident), c)),
                 _ => None,
             })
             .collect();
@@ -382,12 +382,13 @@ impl LiveCode {
                 _ => None,
             })
             .collect();
-        let get = |n: &str| {
+        let get_item = |n: &str| {
             consts
                 .get(n)
                 .copied()
                 .ok_or_else(|| format!("the live module has no {n}"))
         };
+        let get = |n: &str| get_item(n).map(|c| &*c.expr);
         // Block silent fallback to outer constants for any local `const` declared in `mod live`
         // while evaluating `STATE_ATOMS` and `STEP_ATOMS`.
         m.in_live = true;
@@ -396,10 +397,16 @@ impl LiveCode {
             m.live_consts.insert(name.clone(), None);
         }
         let atoms_res = (|| -> R<(u64, u64)> {
-            let sa = u64::try_from(m.eval(get("STATE_ATOMS")?, &T::Int(Int::U64))?)
-                .map_err(|_| "STATE_ATOMS is negative")?;
-            let ea = u64::try_from(m.eval(get("STEP_ATOMS")?, &T::Int(Int::U64))?)
-                .map_err(|_| "STEP_ATOMS is negative")?;
+            let check_atom_const = |n: &str| -> R<u64> {
+                let item = get_item(n)?;
+                if m.ty(&item.ty)? != T::Int(Int::U64) {
+                    return Err(format!("{n} must have type usize or u64"));
+                }
+                u64::try_from(m.eval(&item.expr, &T::Int(Int::U64))?)
+                    .map_err(|_| format!("{n} is negative"))
+            };
+            let sa = check_atom_const("STATE_ATOMS")?;
+            let ea = check_atom_const("STEP_ATOMS")?;
             Ok((sa, ea))
         })();
         m.live_consts.clear();
@@ -422,10 +429,10 @@ impl LiveCode {
         // the state atoms TLC's tableaux read, which only a VIEW's graph tests apart from the
         // rest; a model generated before it lacks them
         let view = m.consts.contains_key("VIEW") && m.int_const("VIEW")? != 0;
-        if view && let Some(e) = consts.get("TABLEAU_ATOMS") {
+        if view && let Some(c) = consts.get("TABLEAU_ATOMS") {
             tables.insert(
                 "tableau_atoms".to_string(),
-                table(e).map_err(|e| format!("TABLEAU_ATOMS: {e}"))?,
+                table(&c.expr).map_err(|e| format!("TABLEAU_ATOMS: {e}"))?,
             );
         }
         // Install `mod live` constants BEFORE parsing function signatures so helper parameter
@@ -653,20 +660,10 @@ fn install_live_consts_map(
     local_consts: &[String],
 ) {
     m.live_consts.clear();
-    // Every `const` declared inside `mod live` blocks fallback to outer constants of the same name.
+    // Every `const` declared inside `mod live` blocks fallback to outer items of the same name.
+    // Do NOT unconditionally insert optional names like `TABLEAU_ATOMS` when absent from `mod live`.
     for name in local_consts {
         m.live_consts.insert(name.clone(), None);
-    }
-    for table_const in [
-        "ATOM_NAMES",
-        "FAIR",
-        "INIT",
-        "ACTION",
-        "CHECKS",
-        "SOLUTIONS",
-        "TABLEAU_ATOMS",
-    ] {
-        m.live_consts.insert(table_const.to_string(), None);
     }
     m.live_consts.insert(
         "ON".to_string(),
@@ -2282,6 +2279,18 @@ impl<'m> FnCx<'m> {
         false
     }
 
+    fn enclosing_value_label(&self) -> Option<&str> {
+        for f in self.frames.iter().rev() {
+            match f {
+                Frame::Value { name, .. } => return name.as_deref(),
+                Frame::Fn => return None,
+                Frame::Tail(l) => return Some(l.as_str()),
+                Frame::Loop | Frame::Switch => {}
+            }
+        }
+        None
+    }
+
     /// Lowers `b` as a function's or expression block's body whose value has type `ret`
     fn block_tail(&mut self, b: &SynBlock, ret: &T) -> R<Block> {
         self.scopes.push(Vec::new());
@@ -2328,7 +2337,7 @@ impl<'m> FnCx<'m> {
                 Ok(())
             }
             SynExpr::Match(mt) if *ret == T::Unit => {
-                let s = if match_arms_all_return(mt) {
+                let s = if match_arms_all_diverge(mt, self.enclosing_value_label()) {
                     self.switch(mt, ret)?
                 } else {
                     self.unit_switch(mt, ret)?
@@ -2342,6 +2351,7 @@ impl<'m> FnCx<'m> {
                 Ok(())
             }
             SynExpr::Return(_) => self.stmt_expr(e, ret, out),
+            SynExpr::Break(br) if br.label.is_some() => self.stmt_expr(e, ret, out),
             // a trace decoder's arm, which yields nothing: its call is a statement
             e if self.m.in_trace && *ret == T::Unit => self.stmt_expr(e, ret, out),
             e => {
@@ -2629,12 +2639,13 @@ impl<'m> FnCx<'m> {
 
     fn stmt_expr(&mut self, e: &SynExpr, fn_ret: &T, out: &mut Block) -> R<()> {
         match e {
-            // a statement-position `match`: if every arm returns, lower directly as a diverging
-            // `Stmt::Switch` (no synthetic `Stmt::Labeled` wrapper); otherwise lower via
-            // `unit_switch`, which wraps in `Stmt::Labeled` and forbids control flow crossing it.
+            // a statement-position `match`: if every arm diverges (returns or exits the
+            // immediately enclosing labeled block), lower directly as a diverging `Stmt::Switch`
+            // (no synthetic `Stmt::Labeled` wrapper); otherwise lower via `unit_switch`.
             SynExpr::Match(mt) => {
-                let s = if match_arms_all_return(mt) {
-                    self.switch(mt, fn_ret)?
+                let s = if match_arms_all_diverge(mt, self.enclosing_value_label()) {
+                    let target_ret = self.yield_ty(fn_ret);
+                    self.switch(mt, &target_ret)?
                 } else {
                     self.unit_switch(mt, fn_ret)?
                 };
@@ -4047,29 +4058,39 @@ fn pat_tests(p: &Pat, it: Int, x: &Expr, out: &mut Vec<Expr>) -> R<()> {
     Ok(())
 }
 
-/// Whether every arm of `mt` unconditionally diverges via `return` (so the `match` can lower
-/// directly as a diverging `Stmt::Switch` with no synthetic `Stmt::Labeled` wrapper).
-fn match_arms_all_return(mt: &ExprMatch) -> bool {
-    !mt.arms.is_empty() && mt.arms.iter().all(|a| expr_always_returns(&a.body))
+/// Whether every arm of `mt` unconditionally diverges via `return` or `break 'enclosing` (so the
+/// `match` can lower directly as a diverging `Stmt::Switch` with no synthetic `Stmt::Labeled`).
+fn match_arms_all_diverge(mt: &ExprMatch, enclosing_label: Option<&str>) -> bool {
+    !mt.arms.is_empty()
+        && mt
+            .arms
+            .iter()
+            .all(|a| expr_always_diverges(&a.body, enclosing_label))
 }
 
-fn expr_always_returns(e: &SynExpr) -> bool {
+fn expr_always_diverges(e: &SynExpr, enclosing_label: Option<&str>) -> bool {
     match strip_parens(e) {
         SynExpr::Return(_) => true,
+        SynExpr::Break(br) => {
+            matches!(
+                (&br.label, enclosing_label),
+                (Some(l), Some(target)) if ident_str(&l.ident) == target
+            )
+        }
         SynExpr::Block(b) if b.label.is_none() => b.block.stmts.iter().any(|s| match s {
-            SynStmt::Expr(inner, _) => expr_always_returns(inner),
+            SynStmt::Expr(inner, _) => expr_always_diverges(inner, enclosing_label),
             _ => false,
         }),
         SynExpr::If(i) => {
             i.else_branch
                 .as_ref()
-                .is_some_and(|(_, els)| expr_always_returns(els))
+                .is_some_and(|(_, els)| expr_always_diverges(els, enclosing_label))
                 && i.then_branch.stmts.iter().any(|s| match s {
-                    SynStmt::Expr(inner, _) => expr_always_returns(inner),
+                    SynStmt::Expr(inner, _) => expr_always_diverges(inner, enclosing_label),
                     _ => false,
                 })
         }
-        SynExpr::Match(m) => match_arms_all_return(m),
+        SynExpr::Match(m) => match_arms_all_diverge(m, enclosing_label),
         _ => false,
     }
 }
