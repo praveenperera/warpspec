@@ -1382,7 +1382,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             return false;
         };
         matches!(bounds.as_slice(), [b] if b.tuple || b.names.len() == 1)
-            && self.rt.probe(|| self.h_bounds(br, env, bounds)).0 == Ok(true)
+            && self.pure_probe(|g| g.h_bounds(br, env, bounds)).0 == Ok(true)
     }
 
     /// Fails, and sets `over_cap`, where a conjunction has forked into more branches or more
@@ -2808,10 +2808,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     ) -> bool {
         // the probes only look at the branches, so whatever they note is dropped
         let snap = self.snap_enum();
-        let (matters, used_rt) = self.rt.probe(|| {
+        let (matters, used_rt) = self.pure_probe(|g| {
             let mut forking = 0;
             for (e2, _, _) in combos {
-                let Ok(brs) = self.enumerate(body, e2, b0.clone()) else {
+                let Ok(brs) = g.enumerate(body, e2, b0.clone()) else {
                     return true;
                 };
                 if brs.iter().any(|b| {

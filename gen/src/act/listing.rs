@@ -1259,9 +1259,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 // a large constant SUBSET filter whose predicate is pure still uses subset_filter
                 if matches!(bound.set, Ast::Prefix("SUBSET", _)) {
                     let mut probe = br.clone();
-                    let (res, used_rt) = self.rt.probe(|| {
+                    let (res, used_rt) = self.pure_probe(|g| {
                         let mark = (probe.checks.len(), probe.err_at.len());
-                        let v = self.subset_filter(&mut probe, env, bound, pred);
+                        let v = g.subset_filter(&mut probe, env, bound, pred);
                         (v, probe.checks.len() == mark.0 && probe.err_at.len() == mark.1)
                     });
                     if !used_rt && let (Ok(Some(_)), true) = res {
@@ -1290,12 +1290,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let Some((body, e2)) = self.called(env, n, args) else {
                     // preserve specific generation errors (such as Java overrides) before
                     // falling back to the generic set-form refusal
-                    let (ev_res, _) = self.rt.probe(|| {
+                    let (ev_res, _) = self.pure_probe(|g| {
                         let mut probe = br.clone();
-                        self.ev(&mut probe, env, s)
+                        g.ev(&mut probe, env, s)
                     });
                     if let Err(m) = ev_res
                         && !m.starts_with(EVAL_ERROR)
+                        && m != crate::const_eval::PURE_EFFECT_REFUSAL
                     {
                         return Err(m);
                     }
@@ -3360,7 +3361,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let saved_undecided = UNDECIDED_ORDER.with(|u| u.borrow().clone());
         let mut probe = br.clone();
         let mark = (probe.checks.len(), probe.err_at.len());
-        let (ev_res, used_rt) = self.rt.probe(|| self.ev(&mut probe, env, e));
+        let (ev_res, used_rt) = self.pure_probe(|g| g.ev(&mut probe, env, e));
         let probe_undecided = UNDECIDED_ORDER.with(|u| {
             let now = u.borrow().clone();
             if saved_undecided.is_none() && now.is_some() {

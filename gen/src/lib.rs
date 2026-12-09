@@ -562,7 +562,7 @@ pub(crate) fn init_invariants_may_fail(
             assigns: assigns.clone(),
             ..Default::default()
         };
-        let (held, used) = g.rt.probe(|| g.ev(&mut cx, env, p));
+        let (held, used) = g.pure_probe(|g| g.ev(&mut cx, env, p));
         used || !cx.checks.is_empty() || !matches!(held, Ok(V::C(CV::Bool(true))))
     })
 }

@@ -1769,6 +1769,14 @@ impl Builtins {
             }
             ("TLCGet", [CV::Str(s)]) if s.starts_with("-D") => self.config.jvm.get(s),
             ("TLCGet", [CV::Str(s)]) if s == "action" && self.in_assume() => Ok(unnamed_action()),
+            ("RandomElement", [_]) if !self.in_frame() => Err(per_state(
+                "RandomElement",
+                "a new value each time TLC evaluates it, for each state",
+            )),
+            ("TLCSet", [_, _]) if !self.in_assume() => Err(per_state(
+                "TLCSet",
+                "a register TLC writes for each worker as it explores",
+            )),
             ("RandomElement", [_]) | ("TLCGet", [_]) | ("TLCSet", [_, _]) => {
                 Err(PURE_EFFECT_REFUSAL.to_string())
             }
@@ -1801,6 +1809,10 @@ impl Builtins {
     pub fn tlc_name_pure(&self, name: &str) -> Option<R<CV>> {
         match name {
             "Any" => Some(Ok(CV::Sym(Box::new(Sym::Any)))),
+            "JavaTime" if !self.in_frame() => Some(Err(per_state(
+                "JavaTime",
+                "the wall-clock time TLC reads for each state",
+            ))),
             "JavaTime" => Some(Err(PURE_EFFECT_REFUSAL.to_string())),
             _ => None,
         }
@@ -2398,6 +2410,31 @@ impl Builtins {
                 chi_square(e, a, alpha, &self.order)
             }
             ("TLCExt!ToTrace", [ce]) => to_trace(ce),
+            (
+                "Randomization!RandomSubset"
+                | "Randomization!RandomSetOfSubsets"
+                | "Randomization!TestRandomSetOfSubsets",
+                _,
+            ) if !self.in_frame() => {
+                let short = op.split_once('!').map_or(op, |(_, s)| s);
+                Err(per_state(
+                    short,
+                    "a new value each time TLC evaluates it, for each state",
+                ))
+            }
+            (
+                "IOUtils!IOExec"
+                | "IOUtils!IOEnvExec"
+                | "IOUtils!IOExecTemplate"
+                | "IOUtils!IOEnvExecTemplate",
+                _,
+            ) if !self.in_assume() => {
+                let short = op.split_once('!').map_or(op, |(_, s)| s);
+                Err(per_state(
+                    short,
+                    "a process TLC runs each time it evaluates the call, which the generator does only in an ASSUME",
+                ))
+            }
             (
                 "IOUtils!IOEnv"
                 | "Json!JsonSerialize"
