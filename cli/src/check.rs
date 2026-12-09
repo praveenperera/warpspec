@@ -392,8 +392,21 @@ fn no_next_action(draft: &mut Draft, verdict: &mut Verdict) {
 /// report is the last run's. Tier 0's cold check runs once, before the first compiled run,
 /// and its fallback takes only what the last compiled run left: a refusal, or an overflow
 /// no wider layout settled
-pub fn run(mut opts: CheckOptions) -> Report {
+pub fn run(opts: CheckOptions) -> Report {
+    run_with_generate(opts, false)
+}
+
+/// Runs a check in TLC `-generate` probabilistic single-successor mode on the CPU
+pub fn run_generate(opts: CheckOptions) -> Report {
+    run_with_generate(opts, true)
+}
+
+fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
     let start = Instant::now();
+    if generate {
+        // Probabilistic single-successor generation runs on the CPU driver
+        opts.backend = BackendChoice::Cpu;
+    }
     // TLC's integer overflow is told from the failing state, and a POSTCONDITION reads the
     // counterexample, so for either the trace is always built, as it is for an overflow
     // computing a successor (`CheckOptions::traces`), and `--no-trace` only leaves it out of
@@ -465,11 +478,17 @@ pub fn run(mut opts: CheckOptions) -> Report {
         draft.mode = mode;
         draft.pcal_warnings = pcal_warnings.clone();
         let mut after = None;
-        let (mut verdict, compiled) =
-            match run_into(&opts, &mut generator, &mut draft, &mut after, &mut cold) {
-                Ran::Settled(v) => (v, false),
-                Ran::Compiled(v) => (v, true),
-            };
+        let (mut verdict, compiled) = match run_into(
+            &opts,
+            &mut generator,
+            &mut draft,
+            &mut after,
+            &mut cold,
+            generate,
+        ) {
+            Ran::Settled(v) => (v, false),
+            Ran::Compiled(v) => (v, true),
+        };
         // tier 0 declines a SPECIFICATION with no [][Next]_v, so only a compiled verdict
         // reads the model's own stop there
         if compiled {
@@ -675,6 +694,22 @@ fn spec_reads_tlc_config(opts: &CheckOptions) -> bool {
     let library = warpspec_syntax::Library::with_path(search);
     let mut paths = vec![opts.spec.clone()];
     paths.extend(warpspec_syntax::resolved_paths(&opts.spec, &library));
+    let spec_dir = opts.spec.parent().unwrap_or_else(|| Path::new("."));
+    for op in &opts.generator.postconditions {
+        let filename = format!("{}.tla", op.module);
+        let candidate = opts
+            .generator
+            .lib_first
+            .iter()
+            .chain(std::iter::once(&spec_dir.to_path_buf()))
+            .chain(opts.generator.libs.iter())
+            .map(|d| d.join(&filename))
+            .find(|p| p.is_file());
+        if let Some(p) = candidate {
+            paths.extend(warpspec_syntax::resolved_paths(&p, &library));
+            paths.push(p);
+        }
+    }
     for path in paths {
         let Ok(text) = std::fs::read_to_string(&path) else {
             continue;
@@ -1255,9 +1290,10 @@ fn run_into(
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
     cold: &mut Cold,
+    generate: bool,
 ) -> Ran {
     // the options are refused alike whichever tier checks the spec
-    if let Err(s) = check_options(opts) {
+    if let Err(s) = check_options_with_generate(opts, generate) {
         return Ran::Settled(Verdict::Stopped(s));
     }
     let race = match cold {
@@ -1276,10 +1312,10 @@ fn run_into(
         }
     };
     let raced = race.is_some();
-    let ran = match prepare(opts, generator, report, after, race) {
-        Ok(Prep::Ready(ready)) => {
-            Ran::Compiled(run_ready(opts, report, *ready).unwrap_or_else(Verdict::Stopped))
-        }
+    let ran = match prepare_with_generate(opts, generator, report, after, race, generate) {
+        Ok(Prep::Ready(ready)) => Ran::Compiled(
+            run_ready(opts, report, *ready, generate).unwrap_or_else(Verdict::Stopped),
+        ),
         Ok(Prep::Done(v)) => Ran::Compiled(v),
         Ok(Prep::Settled(v)) => Ran::Settled(v),
         Err(s) => Ran::Compiled(Verdict::Stopped(s)),
@@ -1291,9 +1327,32 @@ fn run_into(
     ran
 }
 
+/// Spawns the simulation runner in TLC `-generate` probabilistic single-successor mode
+fn run_generate_runner(exe: &Exe, plan: &RunPlan) -> Result<runner::RunOutput, Stop> {
+    let mut cmd = runner::command_for(exe, plan);
+    cmd.env("WARPSPEC_SIMULATE_GENERATE", "1");
+    let start = Instant::now();
+    let runner = PathBuf::from(cmd.get_program());
+    let filter: crate::proc::LineFilter = crate::progress::runner_line;
+    let out = crate::proc::output_filtered(&mut cmd, filter)
+        .map_err(|e| Stop::new(StopKind::Runner, format!("run {}: {e}", runner.display())))?
+        .1;
+    Ok(runner::RunOutput {
+        success: out.status.success(),
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        seconds: start.elapsed().as_secs_f64(),
+    })
+}
+
 /// [`run_into`] through a compiled runner, once [`prepare`] made it `ready`, which keeps the
 /// scratch space the runner reads until this function returns
-fn run_ready(opts: &CheckOptions, report: &mut Draft, mut ready: Ready) -> Result<Verdict, Stop> {
+fn run_ready(
+    opts: &CheckOptions,
+    report: &mut Draft,
+    mut ready: Ready,
+    generate: bool,
+) -> Result<Verdict, Stop> {
     let (exe, gpu, cache) = (&ready.exe, ready.gpu, &ready.cache);
     let cuda_found = ready.cuda_found.take();
     if opts.build_only {
@@ -1356,7 +1415,11 @@ fn run_ready(opts: &CheckOptions, report: &mut Draft, mut ready: Ready) -> Resul
         plan.threads = 1;
     }
     crate::progress::search_starts(report);
-    let output = match runner::run(exe, &plan) {
+    let output = match if generate {
+        run_generate_runner(exe, &plan)
+    } else {
+        runner::run(exe, &plan)
+    } {
         Ok(o) => o,
         Err(e) => {
             report.symmetry_liveness = None;
@@ -1511,7 +1574,7 @@ pub(crate) enum Prep {
 
 /// Refuses the options no check can honor, before either tier reads the spec: a `--lib`
 /// that is no directory, diagnostics that conflict, or two dumps to one file
-fn check_options(opts: &CheckOptions) -> Result<(), Stop> {
+fn check_options_with_generate(opts: &CheckOptions, generate: bool) -> Result<(), Stop> {
     if let Some(dir) = opts.generator.libs.iter().find(|d| !d.is_dir()) {
         return Err(Stop::new(
             StopKind::Usage,
@@ -1530,6 +1593,12 @@ fn check_options(opts: &CheckOptions) -> Result<(), Stop> {
             "-depth -1 cannot expose -1 via TLCGet(\"config\").depth; pass a positive depth when the spec reads TLCGet(\"config\")",
         ));
     }
+    if generate && spec_reads_tlc_config(opts) {
+        return Err(Stop::new(
+            StopKind::Usage,
+            "-generate cannot yet expose \"generate\" via TLCGet(\"config\").mode; remove TLCGet(\"config\") reads or wait for generator RunMode::Generate support",
+        ));
+    }
     Ok(())
 }
 
@@ -1544,6 +1613,17 @@ pub(crate) fn prepare(
     after: &mut Option<AfterCheck>,
     race: Option<crate::interp::Race>,
 ) -> Result<Prep, Stop> {
+    prepare_with_generate(opts, check_generator, report, after, race, false)
+}
+
+fn prepare_with_generate(
+    opts: &CheckOptions,
+    check_generator: &mut generator::CheckGenerator,
+    report: &mut Draft,
+    after: &mut Option<AfterCheck>,
+    race: Option<crate::interp::Race>,
+    generate: bool,
+) -> Result<Prep, Stop> {
     let usage = |m: String| Stop::new(StopKind::Usage, m);
     report.simulation = opts
         .simulate
@@ -1552,7 +1632,7 @@ pub(crate) fn prepare(
     let inputs = Inputs::resolve(&opts.spec, opts.cfg.as_deref())?;
     report.spec = Some(inputs.spec.clone());
     report.cfg = Some(inputs.cfg.clone());
-    check_options(opts)?;
+    check_options_with_generate(opts, generate)?;
     // one generator for the whole check: its generation and every evaluation after the search
     let generator = check_generator.get()?;
     // --no-cache keeps nothing it builds, and so never trims what earlier checks cached

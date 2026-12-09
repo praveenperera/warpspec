@@ -1,0 +1,1004 @@
+//! Integration tests for TLC `-generate` / `warpspec check --generate` probabilistic
+//! single-successor behavior generation, verifying exit codes, state counts, `-tool` framing,
+//! `file=PREFIX`, `-depth -1`, `-aril`, invariants, action properties, temporal liveness,
+//! postconditions, soundness guards, and side-by-side TLC agreement.
+
+#[path = "support/harness.rs"]
+mod harness;
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
+
+use harness::{AUTO_COLD, cache_dir, cpu_backend, json, repo};
+
+const BACKENDS: &[&str] = &[AUTO_COLD, "jit", "rustc"];
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_warpspec")
+}
+
+fn run_raw(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(bin());
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("WARPSPEC_CACHE_DIR", cache_dir())
+        .env("WARPSPEC_CACHE_MAX", "2G")
+        .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env_remove("WARPSPEC_TIER0_RACE");
+    for &(k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run warpspec")
+}
+
+fn tlc_on(backend: &str, cwd: &Path, args: &[&str]) -> Output {
+    let mut full = vec!["tlc"];
+    full.extend_from_slice(args);
+    let mut env = vec![("WARPSPEC_CPU_BACKEND", cpu_backend(backend))];
+    if backend != AUTO_COLD {
+        env.push(("WARPSPEC_TIER0", "off"));
+    }
+    run_raw(cwd, &full, &env)
+}
+
+fn check_on(backend: &str, cwd: &Path, args: &[&str]) -> Output {
+    let mut full = vec!["check", "--cpu", "--cpu-backend", cpu_backend(backend)];
+    if backend == AUTO_COLD {
+        full.push("--no-cache");
+    }
+    full.extend_from_slice(args);
+    let mut env = Vec::new();
+    if backend != AUTO_COLD {
+        env.push(("WARPSPEC_TIER0", "off"));
+    }
+    run_raw(cwd, &full, &env)
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn write_file(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, text).expect("write fixture file");
+    p
+}
+
+fn assert_strict_tool_frames(text: &str) {
+    let mut inside = false;
+    let mut frames = 0usize;
+    for line in text.lines() {
+        if line.starts_with("@!@!@STARTMSG ") && line.ends_with(" @!@!@") {
+            assert!(!inside, "nested STARTMSG: {line}\n{text}");
+            inside = true;
+            frames += 1;
+        } else if line.starts_with("@!@!@ENDMSG ") && line.ends_with(" @!@!@") {
+            assert!(inside, "unmatched ENDMSG: {line}\n{text}");
+            inside = false;
+        } else {
+            assert!(
+                inside,
+                "text written outside -tool frames: {line:?}\n{text}"
+            );
+        }
+    }
+    assert!(!inside, "unclosed -tool frame:\n{text}");
+    assert!(frames > 0, "no -tool frames found:\n{text}");
+}
+
+fn tla2tools_jar() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TLA2TOOLS_JAR") {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let candidates = [
+        repo().join("tools/tla2tools.jar"),
+        PathBuf::from("/home/praveen/code/warpspec/tools/tla2tools.jar"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+fn run_real_tlc(cwd: &Path, args: &[&str]) -> Option<Output> {
+    let jar = tla2tools_jar()?;
+    let mut cmd = Command::new("java");
+    cmd.arg("-cp")
+        .arg(jar)
+        .arg("tlc2.TLC")
+        .args(args)
+        .current_dir(cwd);
+    cmd.output().ok()
+}
+
+#[test]
+fn generate_counts_one_successor_per_step_vs_simulate_and_matches_tlc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "GenCount.tla",
+        "---- MODULE GenCount ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in {0, 1}\nNext == x' \\in {x, (x + 1) % 3}\nInv == x < 3\nPost == TLCGet(\"stats\").traces = 2\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "GenCount.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n",
+    );
+
+    // 2 initial states + 2 behaviors * 5 steps * 1 successor/step = 12 states generated
+    // (-simulate generates 2 + 2 * 5 * 2 = 22 states)
+    for backend in BACKENDS {
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                "num=2",
+                "-depth",
+                "5",
+                "-tool",
+                "GenCount",
+            ],
+        );
+        let text = stdout(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{backend}: {text}\n{}",
+            stderr(&out)
+        );
+        assert_strict_tool_frames(&text);
+        assert!(
+            text.contains("@!@!@STARTMSG 2188:0 @!@!@")
+                && text.contains("@!@!@STARTMSG 2209:0 @!@!@")
+                && text.contains("@!@!@STARTMSG 2210:0 @!@!@")
+                && text.contains("The number of states generated: 12\n"),
+            "{backend}: {text}"
+        );
+
+        let sim_out = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-simulate",
+                "num=2",
+                "-depth",
+                "5",
+                "-tool",
+                "GenCount",
+            ],
+        );
+        let sim_text = stdout(&sim_out);
+        assert_eq!(sim_out.status.code(), Some(0), "{backend}: {sim_text}");
+        assert!(
+            sim_text.contains("The number of states generated: 22\n"),
+            "{backend}: {sim_text}"
+        );
+    }
+
+    for backend in ["jit", "rustc"] {
+        let gen_out = check_on(
+            backend,
+            dir.path(),
+            &[
+                "GenCount.tla",
+                "GenCount.cfg",
+                "--generate",
+                "--num-traces",
+                "2",
+                "--depth",
+                "5",
+                "--seed",
+                "42",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            gen_out.status.code(),
+            Some(0),
+            "{backend}: {}\n{}",
+            stdout(&gen_out),
+            stderr(&gen_out)
+        );
+        let v = json(&gen_out);
+        assert_eq!(v["simulation"]["states_generated"], 12, "{backend}: {v}");
+        assert_eq!(v["simulation"]["traces_completed"], 2, "{backend}: {v}");
+        assert_eq!(v["simulation"]["max_depth_reached"], 5, "{backend}: {v}");
+
+        let sim_out = check_on(
+            backend,
+            dir.path(),
+            &[
+                "GenCount.tla",
+                "GenCount.cfg",
+                "--simulate",
+                "--num-traces",
+                "2",
+                "--depth",
+                "5",
+                "--seed",
+                "42",
+                "--json",
+            ],
+        );
+        assert_eq!(sim_out.status.code(), Some(0), "{backend}");
+        let sv = json(&sim_out);
+        assert_eq!(sv["simulation"]["states_generated"], 22, "{backend}: {sv}");
+    }
+
+    if let Some(tlc_out) = run_real_tlc(
+        dir.path(),
+        &[
+            "-workers",
+            "1",
+            "-generate",
+            "num=2",
+            "-depth",
+            "5",
+            "-seed",
+            "42",
+            "-tool",
+            "GenCount",
+        ],
+    ) {
+        let text = stdout(&tlc_out);
+        assert_eq!(tlc_out.status.code(), Some(0), "TLC: {text}");
+        assert!(
+            text.contains("The number of states generated: 12\n"),
+            "TLC: {text}"
+        );
+    }
+}
+
+#[test]
+fn generate_checks_only_chosen_successor_for_invariants_action_props_and_errors() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "PickInv.tla",
+        "---- MODULE PickInv ----\nVARIABLE x\nInit == x = 0\nA == x' = 0\nB == x' = 1\nNext == A \\/ B\nInv == x = 0\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "PickInv.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    write_file(
+        dir.path(),
+        "PickAct.tla",
+        "---- MODULE PickAct ----\nVARIABLE x\nInit == x = 0\nA == x' = 0\nB == x' = 1\nNext == A \\/ B\nProp == [][x' = 0]_x\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "PickAct.cfg",
+        "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+    );
+    write_file(
+        dir.path(),
+        "PickErr.tla",
+        "---- MODULE PickErr ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nA == x' = 0\nB == x' = 1 \\div x\nNext == A \\/ B\n====\n",
+    );
+    write_file(dir.path(), "PickErr.cfg", "INIT Init\nNEXT Next\n");
+
+    for backend in ["jit", "rustc"] {
+        // Under --simulate, PickInv ALWAYS fails (exit 12) because all successors are checked
+        let sim_out = check_on(
+            backend,
+            dir.path(),
+            &[
+                "PickInv.tla",
+                "PickInv.cfg",
+                "--simulate",
+                "--num-traces",
+                "1",
+                "--depth",
+                "1",
+                "--seed",
+                "1",
+                "--json",
+            ],
+        );
+        assert_eq!(sim_out.status.code(), Some(12), "{backend}");
+
+        // Under --generate, some seeds pick A (exit 0, 2 states) and some pick B (exit 12, 2 states)
+        let (mut saw_pass, mut saw_fail) = (false, false);
+        for seed in 1..=20 {
+            let s = seed.to_string();
+            let out = check_on(
+                backend,
+                dir.path(),
+                &[
+                    "PickInv.tla",
+                    "PickInv.cfg",
+                    "--generate",
+                    "--num-traces",
+                    "1",
+                    "--depth",
+                    "1",
+                    "--seed",
+                    &s,
+                    "--json",
+                ],
+            );
+            let v = json(&out);
+            match out.status.code() {
+                Some(0) => {
+                    assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
+                    saw_pass = true;
+                }
+                Some(12) => {
+                    assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
+                    saw_fail = true;
+                }
+                other => panic!("{backend} seed={seed}: unexpected exit {other:?}: {v}"),
+            }
+            if saw_pass && saw_fail {
+                break;
+            }
+        }
+        assert!(
+            saw_pass && saw_fail,
+            "{backend}: pass={saw_pass}, fail={saw_fail}"
+        );
+
+        // Action property [][x' = 0]_x: some seeds pick A (exit 0), some pick B (exit 13)
+        let (mut act_pass, mut act_fail) = (false, false);
+        for seed in 1..=20 {
+            let s = seed.to_string();
+            let out = check_on(
+                backend,
+                dir.path(),
+                &[
+                    "PickAct.tla",
+                    "PickAct.cfg",
+                    "--generate",
+                    "--num-traces",
+                    "1",
+                    "--depth",
+                    "1",
+                    "--seed",
+                    &s,
+                    "--json",
+                ],
+            );
+            let v = json(&out);
+            match out.status.code() {
+                Some(0) => {
+                    assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
+                    act_pass = true;
+                }
+                Some(13) => {
+                    assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
+                    act_fail = true;
+                }
+                other => panic!("{backend} PickAct seed={seed}: unexpected exit {other:?}: {v}"),
+            }
+            if act_pass && act_fail {
+                break;
+            }
+        }
+        assert!(
+            act_pass && act_fail,
+            "{backend}: act_pass={act_pass}, act_fail={act_fail}"
+        );
+
+        // Error branch 1 \div 0: some seeds pick A (exit 0, 2 states), some pick B (exit 255, 1 state)
+        let (mut err_pass, mut err_fail) = (false, false);
+        for seed in 1..=20 {
+            let s = seed.to_string();
+            let out = check_on(
+                backend,
+                dir.path(),
+                &[
+                    "PickErr.tla",
+                    "PickErr.cfg",
+                    "--generate",
+                    "--num-traces",
+                    "1",
+                    "--depth",
+                    "1",
+                    "--seed",
+                    &s,
+                    "--tlc-ints",
+                    "--json",
+                ],
+            );
+            let v = json(&out);
+            match out.status.code() {
+                Some(0) => {
+                    assert_eq!(v["simulation"]["states_generated"], 2, "{backend}: {v}");
+                    err_pass = true;
+                }
+                Some(255) => {
+                    assert_eq!(v["simulation"]["states_generated"], 1, "{backend}: {v}");
+                    err_fail = true;
+                }
+                other => panic!("{backend} PickErr seed={seed}: unexpected exit {other:?}: {v}"),
+            }
+            if err_pass && err_fail {
+                break;
+            }
+        }
+        assert!(
+            err_pass && err_fail,
+            "{backend}: err_pass={err_pass}, err_fail={err_fail}"
+        );
+    }
+}
+
+#[test]
+fn generate_pruned_constraint_retries_and_all_pruned_deadlocks() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "PruneRetry.tla",
+        "---- MODULE PruneRetry ----\nVARIABLE x\nInit == x = 0\nNext == x' \\in {0, 1}\nC == x = 0\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "PruneRetry.cfg",
+        "INIT Init\nNEXT Next\nCONSTRAINT C\n",
+    );
+    write_file(
+        dir.path(),
+        "AllPruned.tla",
+        "---- MODULE AllPruned ----\nVARIABLE x\nInit == x = 0\nNext == x' \\in {1, 2}\nC == x = 0\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "AllPruned.cfg",
+        "INIT Init\nNEXT Next\nCONSTRAINT C\n",
+    );
+
+    for backend in ["jit", "rustc"] {
+        // One successor kept, one pruned: retries pruned successor, reaches full depth without deadlock
+        let retry = check_on(
+            backend,
+            dir.path(),
+            &[
+                "PruneRetry.tla",
+                "PruneRetry.cfg",
+                "--generate",
+                "--num-traces",
+                "5",
+                "--depth",
+                "5",
+                "--seed",
+                "7",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            retry.status.code(),
+            Some(0),
+            "{backend}: {}",
+            stdout(&retry)
+        );
+        let rv = json(&retry);
+        assert_eq!(rv["simulation"]["traces_completed"], 5, "{backend}: {rv}");
+        assert_eq!(rv["simulation"]["max_depth_reached"], 5, "{backend}: {rv}");
+        let generated = rv["simulation"]["states_generated"]
+            .as_u64()
+            .expect("generated");
+        assert!(
+            (26..=51).contains(&generated),
+            "{backend}: expected 26..=51, got {generated}"
+        );
+
+        // All successors pruned: deadlock (exit 11) with deadlock checking on, exit 0 with --no-deadlock
+        let dead = check_on(
+            backend,
+            dir.path(),
+            &[
+                "AllPruned.tla",
+                "AllPruned.cfg",
+                "--generate",
+                "--num-traces",
+                "2",
+                "--depth",
+                "3",
+                "--seed",
+                "1",
+                "--json",
+            ],
+        );
+        assert_eq!(dead.status.code(), Some(11), "{backend}: {}", stdout(&dead));
+
+        let no_dead = check_on(
+            backend,
+            dir.path(),
+            &[
+                "AllPruned.tla",
+                "AllPruned.cfg",
+                "--generate",
+                "--no-deadlock",
+                "--num-traces",
+                "2",
+                "--depth",
+                "3",
+                "--seed",
+                "1",
+                "--json",
+            ],
+        );
+        assert_eq!(
+            no_dead.status.code(),
+            Some(0),
+            "{backend}: {}",
+            stdout(&no_dead)
+        );
+        let ndv = json(&no_dead);
+        assert_eq!(ndv["simulation"]["traces_completed"], 2, "{backend}: {ndv}");
+    }
+
+    if let Some(tlc_dead) = run_real_tlc(
+        dir.path(),
+        &[
+            "-workers",
+            "1",
+            "-generate",
+            "num=1",
+            "-depth",
+            "3",
+            "-seed",
+            "1",
+            "AllPruned",
+        ],
+    ) {
+        assert_eq!(
+            tlc_dead.status.code(),
+            Some(11),
+            "TLC: {}",
+            stdout(&tlc_dead)
+        );
+    }
+    if let Some(tlc_ok) = run_real_tlc(
+        dir.path(),
+        &[
+            "-workers",
+            "1",
+            "-deadlock",
+            "-generate",
+            "num=2",
+            "-depth",
+            "3",
+            "-seed",
+            "1",
+            "AllPruned",
+        ],
+    ) {
+        assert_eq!(tlc_ok.status.code(), Some(0), "TLC: {}", stdout(&tlc_ok));
+    }
+}
+
+#[test]
+fn generate_file_prefix_depth_minus_one_aril_replay_and_seed_refusal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "TwoVar.tla",
+        "---- MODULE TwoVar ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = 0 /\\ y = 1\nNext == (x < 3 /\\ x' = x + 1 /\\ y' = y + 1) \\/ (x = 3 /\\ x' = 0 /\\ y' = 1)\n====\n",
+    );
+    write_file(dir.path(), "TwoVar.cfg", "INIT Init\nNEXT Next\n");
+
+    write_file(
+        dir.path(),
+        "DeepFail.tla",
+        "---- MODULE DeepFail ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == x < 120\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "DeepFail.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+
+    write_file(
+        dir.path(),
+        "Branch.tla",
+        "---- MODULE Branch ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' \\in {x, (x + 1) % 7, (x + 2) % 7}\nInv == x # 5\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "Branch.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+
+    for backend in ["jit", "rustc"] {
+        // -generate num=3,file=PREFIX,stats=off writes 3 valid TLA+ modules
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        let prefix = out_dir.path().join("gen");
+        let opt = format!("num=3,file={},stats=off", prefix.display());
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                &opt,
+                "-depth",
+                "4",
+                "-seed",
+                "42",
+                "TwoVar",
+            ],
+        );
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{backend}: {}\n{}",
+            stdout(&out),
+            stderr(&out)
+        );
+        for idx in 0..3 {
+            let p = out_dir.path().join(format!("gen_0_{idx}"));
+            let body = std::fs::read_to_string(&p)
+                .unwrap_or_else(|e| panic!("{backend}: missing {}: {e}", p.display()));
+            assert!(
+                body.contains(&format!("MODULE gen_0_{idx}"))
+                    && body.contains("STATE_1 ==")
+                    && body.contains("STATE_5 ==")
+                    && body.contains("x = 0"),
+                "{backend}: {body}"
+            );
+        }
+
+        // -generate -depth -1 on deterministic DeepFail: exit 12, code 2120/2216, 121 states
+        let deep = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                "num=1",
+                "-depth",
+                "-1",
+                "-seed",
+                "1",
+                "-tool",
+                "DeepFail",
+            ],
+        );
+        let deep_text = stdout(&deep);
+        assert_eq!(deep.status.code(), Some(12), "{backend}: {deep_text}");
+        assert_strict_tool_frames(&deep_text);
+        assert!(
+            deep_text.contains("@!@!@STARTMSG 2120:0 @!@!@")
+                && deep_text.contains("@!@!@STARTMSG 2216:4 @!@!@")
+                && deep_text.contains("The number of states generated: 121\n"),
+            "{backend}: {deep_text}"
+        );
+
+        // -generate -seed N on non-deterministic spec refuses rather than forging TLC's draws
+        let refused = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                "num=1",
+                "-depth",
+                "2",
+                "-seed",
+                "5",
+                "Branch",
+            ],
+        );
+        assert_eq!(
+            refused.status.code(),
+            Some(1),
+            "{backend}: {}",
+            stdout(&refused)
+        );
+        assert!(
+            stdout(&refused).contains("does not reproduce the draws of TLC's simulator"),
+            "{backend}: {}",
+            stdout(&refused)
+        );
+
+        // --generate --seed + --aril + --replay reproducibility
+        let run1 = check_on(
+            backend,
+            dir.path(),
+            &[
+                "Branch.tla",
+                "Branch.cfg",
+                "--generate",
+                "--num-traces",
+                "100",
+                "--depth",
+                "15",
+                "--seed",
+                "7",
+                "--aril",
+                "0",
+                "--json",
+            ],
+        );
+        assert_eq!(run1.status.code(), Some(12), "{backend}");
+        let v1 = json(&run1);
+        let failing = v1["simulation"]["failing_trace"]
+            .as_u64()
+            .expect("failing trace");
+        let replay = check_on(
+            backend,
+            dir.path(),
+            &[
+                "Branch.tla",
+                "Branch.cfg",
+                "--generate",
+                "--num-traces",
+                "100",
+                "--depth",
+                "15",
+                "--seed",
+                "7",
+                "--aril",
+                "0",
+                "--replay",
+                &failing.to_string(),
+                "--json",
+            ],
+        );
+        assert_eq!(replay.status.code(), Some(12), "{backend}");
+        let vr = json(&replay);
+        assert_eq!(vr["trace"], v1["trace"], "{backend}: replay trace mismatch");
+    }
+
+    if let Some(tlc_deep) = run_real_tlc(
+        dir.path(),
+        &[
+            "-workers",
+            "1",
+            "-generate",
+            "num=1",
+            "-depth",
+            "-1",
+            "-seed",
+            "1",
+            "-tool",
+            "DeepFail",
+        ],
+    ) {
+        let text = stdout(&tlc_deep);
+        assert_eq!(tlc_deep.status.code(), Some(12), "TLC: {text}");
+        assert!(
+            text.contains("@!@!@STARTMSG 2120:0 @!@!@")
+                && text.contains("@!@!@STARTMSG 2216:4 @!@!@")
+                && text.contains("The number of states generated: 121\n"),
+            "TLC: {text}"
+        );
+    }
+}
+
+#[test]
+fn generate_postcondition_liveness_and_soundness_guards() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Temporal liveness property under -generate
+    write_file(
+        dir.path(),
+        "GenLive.tla",
+        "---- MODULE GenLive ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nLive == <>(x = 1)\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "GenLive.cfg",
+        "INIT Init\nNEXT Next\nPROPERTY Live\n",
+    );
+
+    // False postcondition under -generate exits 255
+    write_file(
+        dir.path(),
+        "GenPostFail.tla",
+        "---- MODULE GenPostFail ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x\nPost == TLCGet(\"stats\").traces = 99\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "GenPostFail.cfg",
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    );
+
+    // Spec reading TLCGet("config").mode = "generate": must refuse with exit 1, NOT exit 10
+    write_file(
+        dir.path(),
+        "GenConfig.tla",
+        "---- MODULE GenConfig ----\nEXTENDS TLC\nVARIABLE x\nASSUME TLCGet(\"config\").mode = \"generate\"\nInit == x = 0\nNext == x' = x\n====\n",
+    );
+    write_file(dir.path(), "GenConfig.cfg", "INIT Init\nNEXT Next\n");
+
+    // Multi-successor TLCSet side effect: must refuse with exit 1 instead of over-counting
+    write_file(
+        dir.path(),
+        "GenMultiSet.tla",
+        "---- MODULE GenMultiSet ----\nEXTENDS Naturals, TLC\nVARIABLE x\nASSUME TLCSet(1, 0)\nInit == x = 0\nNext == x' \\in {0, 1}\nStats == TLCSet(1, TLCGet(1) + 1)\nPost == TLCGet(1) = 4\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "GenMultiSet.cfg",
+        "INIT Init\nNEXT Next\nCONSTRAINT Stats\nPOSTCONDITION Post\n",
+    );
+
+    for backend in ["jit", "rustc"] {
+        let live = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                "num=2",
+                "-depth",
+                "3",
+                "GenLive",
+            ],
+        );
+        let live_text = stdout(&live);
+        assert_eq!(live.status.code(), Some(13), "{backend}: {live_text}");
+        assert!(
+            live_text.contains("The number of states generated: 4\n"),
+            "{backend}: {live_text}"
+        );
+
+        let post_fail = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                "num=2",
+                "-depth",
+                "3",
+                "GenPostFail",
+            ],
+        );
+        assert_eq!(
+            post_fail.status.code(),
+            Some(10),
+            "{backend}: {}",
+            stdout(&post_fail)
+        );
+
+        let cfg_guard = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                "num=1",
+                "-depth",
+                "2",
+                "GenConfig",
+            ],
+        );
+        assert_eq!(
+            cfg_guard.status.code(),
+            Some(1),
+            "{backend}: {}",
+            stdout(&cfg_guard)
+        );
+        assert!(
+            stdout(&cfg_guard).contains("TLCGet(\"config\").mode"),
+            "{backend}: {}",
+            stdout(&cfg_guard)
+        );
+
+        let fx_guard = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                "num=1",
+                "-depth",
+                "3",
+                "GenMultiSet",
+            ],
+        );
+        assert_eq!(
+            fx_guard.status.code(),
+            Some(1),
+            "{backend}: {}",
+            stdout(&fx_guard)
+        );
+        assert!(
+            stdout(&fx_guard).contains("cannot isolate TLCSet/Print/PrintT side effects"),
+            "{backend}: {}",
+            stdout(&fx_guard)
+        );
+    }
+
+    if let Some(tlc_live) = run_real_tlc(
+        dir.path(),
+        &[
+            "-workers",
+            "1",
+            "-generate",
+            "num=2",
+            "-depth",
+            "3",
+            "-seed",
+            "1",
+            "GenLive",
+        ],
+    ) {
+        assert_eq!(
+            tlc_live.status.code(),
+            Some(13),
+            "TLC: {}",
+            stdout(&tlc_live)
+        );
+        assert!(
+            stdout(&tlc_live).contains("The number of states generated: 4\n"),
+            "TLC: {}",
+            stdout(&tlc_live)
+        );
+    }
+
+    // DiningPhilosophers without TLCGet("config") / TLCSet: verify 1 + 10 * 20 = 201 states
+    // generated under -generate, matching TLC's DiningPhilosophers_stats state count
+    let dp_dir =
+        Path::new("/home/praveen/code/warpspec/corpus/examples/specifications/DiningPhilosophers");
+    if dp_dir.join("DiningPhilosophers.tla").is_file() {
+        let out = tlc_on(
+            "jit",
+            dp_dir,
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                "num=10",
+                "-depth",
+                "20",
+                "-config",
+                "DiningPhilosophers.cfg",
+                "DiningPhilosophers.tla",
+            ],
+        );
+        let text = stdout(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "DiningPhilosophers: {text}\n{}",
+            stderr(&out)
+        );
+        assert!(
+            text.contains("The number of states generated: 201\n"),
+            "DiningPhilosophers: {text}"
+        );
+
+        // Real DiningPhilosophers_stats.tla reads TLCGet("config").mode = "generate" -> exit 1 refusal
+        let stats_out = tlc_on(
+            "jit",
+            dp_dir,
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                "num=2",
+                "-depth",
+                "5",
+                "DiningPhilosophers_stats.tla",
+            ],
+        );
+        assert_eq!(
+            stats_out.status.code(),
+            Some(1),
+            "DiningPhilosophers_stats: {}",
+            stdout(&stats_out)
+        );
+    }
+}

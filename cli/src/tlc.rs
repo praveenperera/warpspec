@@ -102,6 +102,8 @@ Options:
   -dfid N             Depth-first iterative deepening up to N states
   -simulate [num=N][,file=PREFIX]
                       Walk random behaviors (unbounded without num=N)
+  -generate [num=N][,file=PREFIX][,stats=off]
+                      Generate random behaviors probabilistically (one successor per step)
   -depth N            Maximum steps per simulated behavior, or -1 for unbounded [default: 100]
   -seed N             Seed reported in TLC's config record
   -aril N             Aril mixed into the simulation RNG seed [default: 0]
@@ -233,6 +235,8 @@ pub struct Invocation {
     pub continue_search: bool,
     pub dfid: Option<NonZeroU32>,
     pub simulate: Option<runner::Simulate>,
+    /// `-generate`: probabilistic single-successor behavior generation (`Tool.PROBABILISTIC`)
+    pub generate: bool,
     /// `-checkpoint MIN`: the minutes between checkpoints, when more than 0
     pub checkpoint_minutes: Option<u64>,
     pub recover: Option<PathBuf>,
@@ -348,6 +352,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         continue_search: false,
         dfid: None,
         simulate: None,
+        generate: false,
         checkpoint_minutes: None,
         recover: None,
         metadir: None,
@@ -368,9 +373,9 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         lncheck_off: false,
         jvm_properties: JvmProperties::default(),
     };
-    let (mut simulate, mut traces, mut sim_file, mut depth, mut seed, mut aril) =
-        (false, None, None, None, None, None);
-    // the arguments after -simulate that TLC reads as its options, such as `num=10`
+    let (mut simulate, mut generate, mut traces, mut sim_file, mut depth, mut seed, mut aril) =
+        (false, false, None, None, None, None, None);
+    // the arguments after -simulate / -generate that TLC reads as its options, such as `num=10`
     let mut sim_options: Option<String> = None;
     while let Some(arg) = args.next() {
         let mut value = |flag: &str| {
@@ -398,6 +403,11 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             "-simulate" => {
                 simulate = true;
                 // TLC's sub-options follow as one argument, `num=10,file=t`
+                sim_options = args.next_if(|n| n.contains('=') && !n.starts_with('-'));
+            }
+            "-generate" => {
+                generate = true;
+                // TLC's sub-options follow as one argument, `num=10,file=t,stats=off`
                 sim_options = args.next_if(|n| n.contains('=') && !n.starts_with('-'));
             }
             "-depth" => depth = Some(sim_depth(&value("-depth")?)?),
@@ -592,30 +602,56 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     } else {
         PathBuf::from(format!("{spec}.tla"))
     };
+    if simulate && generate {
+        return Err(ArgError::Conflict {
+            flag: "-generate",
+            with: "-simulate",
+        });
+    }
+    let sim_flag = if generate { "-generate" } else { "-simulate" };
     if let Some(options) = sim_options {
         for option in options.split(',') {
             match option.split_once('=') {
-                Some(("num", n)) => traces = Some(sim_num(n)?),
+                Some(("num", n)) => traces = Some(sim_num(sim_flag, n)?),
                 Some(("file", f)) => {
                     if f.is_empty() {
                         return Err(bad(
-                            "-simulate file",
+                            &format!("{sim_flag} file"),
                             f,
                             "expected a non-empty file prefix".into(),
                         ));
                     }
                     sim_file = Some(absolute(PathBuf::from(f)));
                 }
+                Some(("stats", "off")) => {}
+                Some(("stats", v @ ("basic" | "full"))) => {
+                    return Err(ArgError::Unsupported {
+                        flag: format!("{sim_flag} stats={v}"),
+                        why: "warpspec does not write simulation action-flow statistics",
+                    });
+                }
+                Some(("stats", v)) => {
+                    return Err(bad(
+                        &format!("{sim_flag} stats"),
+                        v,
+                        "expected off, basic, or full".into(),
+                    ));
+                }
                 _ => {
                     return Err(ArgError::Unsupported {
-                        flag: format!("-simulate {option}"),
-                        why: "warpspec's -simulate takes only num=N and file=PREFIX",
+                        flag: format!("{sim_flag} {option}"),
+                        why: if generate {
+                            "warpspec's -generate takes only num=N, file=PREFIX, and stats=off"
+                        } else {
+                            "warpspec's -simulate takes only num=N and file=PREFIX"
+                        },
                     });
                 }
             }
         }
     }
-    if simulate {
+    if simulate || generate {
+        inv.generate = generate;
         if sim_file.is_some() && traces.is_none_or(|n| n == i64::MAX) {
             return Err(ArgError::Tlc(
                 "Error: You need to specify a 'num' argument when using the 'file' argument, for example: '\"num=5,file=test.txt\"'.".into(),
@@ -647,21 +683,23 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             )
             .map_err(|why| {
                 bad(
-                    "-simulate num",
+                    &format!("{sim_flag} num"),
                     &traces.unwrap_or_default().to_string(),
                     why,
                 )
             })?,
         );
     } else {
-        // TLC reads them only to simulate
+        // TLC reads them only to simulate or generate
         if depth.is_some() {
-            inv.ignored
-                .push(("-depth".into(), "it applies only to -simulate"));
+            inv.ignored.push((
+                "-depth".into(),
+                "it applies only to -simulate and -generate",
+            ));
         }
         if aril.is_some() {
             inv.ignored
-                .push(("-aril".into(), "it applies only to -simulate"));
+                .push(("-aril".into(), "it applies only to -simulate and -generate"));
         }
     }
     // TLCGet("config").seed reads the long's bits back as TLC's
@@ -767,12 +805,12 @@ fn workers(v: &str) -> Result<Threads, ArgError> {
         .ok_or_else(|| ArgError::Tlc("Error: at least one worker required.".into()))
 }
 
-/// `-simulate num=N` as TLC parses it, any Java long: a worker checks its count only after
-/// each behavior, so with N of 0 or less each walks one ([`runner::Simulate::tlc`])
-fn sim_num(v: &str) -> Result<i64, ArgError> {
+/// `-simulate num=N` / `-generate num=N` as TLC parses it, any Java long: a worker checks its
+/// count only after each behavior, so with N of 0 or less each walks one ([`runner::Simulate::tlc`])
+fn sim_num(flag: &str, v: &str) -> Result<i64, ArgError> {
     v.parse().map_err(|_| {
         bad(
-            "-simulate num",
+            &format!("{flag} num"),
             v,
             "TLC reads it as a Java long, and stops on any other value".into(),
         )
@@ -818,29 +856,29 @@ fn conflicts(inv: &Invocation) -> Result<(), ArgError> {
     } else {
         "-coverage"
     };
+    let sim_flag = if inv.generate {
+        "-generate"
+    } else {
+        "-simulate"
+    };
     let pairs = [
-        (labeled, diagnostic, inv.simulate.is_some(), "-simulate"),
+        (labeled, diagnostic, inv.simulate.is_some(), sim_flag),
         (labeled, diagnostic, inv.dfid.is_some(), "-dfid"),
         (labeled, diagnostic, inv.continue_search, "-continue"),
         (labeled, diagnostic, checkpointing, checkpoint),
         (
             inv.simulate.is_some(),
-            "-simulate",
+            sim_flag,
             inv.continue_search,
             "-continue",
         ),
         (
             inv.simulate.is_some(),
-            "-simulate",
+            sim_flag,
             inv.dfid.is_some(),
             "-dfid",
         ),
-        (
-            inv.simulate.is_some(),
-            "-simulate",
-            checkpointing,
-            checkpoint,
-        ),
+        (inv.simulate.is_some(), sim_flag, checkpointing, checkpoint),
         (
             inv.dfid.is_some(),
             "-dfid",
@@ -887,6 +925,7 @@ impl Invocation {
                 self.dfid.is_some()
                     || self.dump.is_some()
                     || self.coverage
+                    || self.generate
                     || self.simulate.as_ref().is_some_and(|s| s.file.is_some()),
                 false,
             ),
@@ -1030,7 +1069,12 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
                     every: TLC_PROGRESS_INTERVAL,
                 }),
             );
-            let mut report = check::run(inv.check_options(choice, started));
+            let opts = inv.check_options(choice, started);
+            let mut report = if inv.generate {
+                check::run_generate(opts)
+            } else {
+                check::run(opts)
+            };
             // an in-process GPU search that traced its own stop counts its levels only through
             // the progress hook, as the failing level started; a CPU search always says what
             // its totals are, and a level past the replay limit started at counts that are not
@@ -1969,7 +2013,8 @@ fn coverage(out: &mut Lines, draft: &Draft, clock: &Clock) {
         .finished
         .duration_since(clock.started)
         .unwrap_or_default();
-    if elapsed >= Duration::from_secs(300) {
+    // TLC's CostModelCreator emits EC.TLC_COVERAGE_END_OVERHEAD (2777) iff elapsed > 300_000ms
+    if elapsed > Duration::from_secs(300) {
         out.push(Msg::new(
             2777,
             Class::Info,
@@ -3336,7 +3381,7 @@ mod tests {
 
         let short_clock = Clock {
             started: SystemTime::UNIX_EPOCH,
-            finished: SystemTime::UNIX_EPOCH + Duration::from_secs(299),
+            finished: SystemTime::UNIX_EPOCH + Duration::from_secs(300),
         };
         let mut short_out = Lines(Vec::new());
         coverage(&mut short_out, &draft, &short_clock);
@@ -3345,10 +3390,16 @@ mod tests {
             matches!(short_last, Line::Msg(m) if m.code == 2202 && m.text == "End of statistics."),
             "{short_last:?}"
         );
+        let short_framed = render(&short_out.0, true);
+        assert!(
+            short_framed
+                .contains("@!@!@STARTMSG 2202:0 @!@!@\nEnd of statistics.\n@!@!@ENDMSG 2202 @!@!@"),
+            "{short_framed}"
+        );
 
         let long_clock = Clock {
             started: SystemTime::UNIX_EPOCH,
-            finished: SystemTime::UNIX_EPOCH + Duration::from_secs(300),
+            finished: SystemTime::UNIX_EPOCH + Duration::from_millis(300_001),
         };
         let mut long_out = Lines(Vec::new());
         coverage(&mut long_out, &draft, &long_clock);
@@ -3361,6 +3412,85 @@ mod tests {
                         && m.text.contains("End of statistics (please note that for performance reasons")
             ),
             "{long_last:?}"
+        );
+        let long_framed = render(&long_out.0, true);
+        assert!(
+            long_framed.contains("@!@!@STARTMSG 2777:0 @!@!@\nEnd of statistics (please note that for performance reasons large models\nare best checked with coverage and cost statistics disabled).\n@!@!@ENDMSG 2777 @!@!@"),
+            "{long_framed}"
+        );
+    }
+
+    #[test]
+    fn parses_generate_options_and_conflicts() {
+        let bare = parsed(&["-generate", "S"]).expect("bare -generate parses");
+        assert!(bare.generate);
+        assert_eq!(bare.spec, PathBuf::from("S.tla"));
+        assert_eq!(
+            bare.simulate.map(|s| (s.traces, s.num)),
+            Some((runner::Simulate::UNBOUNDED_TRACES, Some(i64::MAX)))
+        );
+
+        let full = parsed(&[
+            "-workers",
+            "2",
+            "-generate",
+            "num=4,file=gen_out,stats=off",
+            "-depth",
+            "-1",
+            "-seed",
+            "11",
+            "-aril",
+            "5",
+            "S",
+        ])
+        .expect("-generate with num, file, stats=off, depth -1, seed, aril parses");
+        assert!(full.generate);
+        assert!(full.ignored.is_empty(), "{:?}", full.ignored);
+        let sim = full.simulate.expect("generate populates simulate");
+        assert_eq!(sim.traces, 8);
+        assert_eq!(sim.num, Some(4));
+        assert!(sim.unbounded_depth);
+        assert_eq!(sim.aril, 5);
+        assert!(sim.file.as_ref().is_some_and(|p| p.ends_with("gen_out")));
+
+        assert_eq!(
+            parsed(&["-generate", "num=1", "-simulate", "num=1", "S"]).unwrap_err(),
+            ArgError::Conflict {
+                flag: "-generate",
+                with: "-simulate",
+            }
+        );
+        assert_eq!(
+            parsed(&["-generate", "num=1,stats=basic", "S"]).unwrap_err(),
+            ArgError::Unsupported {
+                flag: "-generate stats=basic".into(),
+                why: "warpspec does not write simulation action-flow statistics",
+            }
+        );
+        assert_eq!(
+            parsed(&["-generate", "num=1,stats=full", "S"]).unwrap_err(),
+            ArgError::Unsupported {
+                flag: "-generate stats=full".into(),
+                why: "warpspec does not write simulation action-flow statistics",
+            }
+        );
+        assert!(matches!(
+            parsed(&["-generate", "file=only_file", "S"]).unwrap_err(),
+            ArgError::Tlc(m) if m.contains("specify a 'num' argument")
+        ));
+        assert_eq!(
+            parsed(&["-generate", "-continue", "S"]).unwrap_err(),
+            ArgError::Conflict {
+                flag: "-generate",
+                with: "-continue",
+            }
+        );
+        assert_eq!(
+            parsed(&["-coverage", "1", "-generate", "S"]).unwrap_err(),
+            ArgError::Conflict {
+                flag: "-coverage",
+                with: "-generate",
+            }
         );
     }
 }

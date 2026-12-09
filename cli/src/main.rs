@@ -301,7 +301,10 @@ impl GeneratorFlags {
 }
 
 #[derive(Args)]
-#[command(group(ArgGroup::new("checkpointing").args(["checkpoint", "recover"]).multiple(true)))]
+#[command(
+    group(ArgGroup::new("checkpointing").args(["checkpoint", "recover"]).multiple(true)),
+    group(ArgGroup::new("random_walk").args(["simulate", "generate"]))
+)]
 struct CheckArgs {
     /// Root TLA+ module
     spec: PathBuf,
@@ -377,25 +380,31 @@ struct CheckArgs {
         conflicts_with_all = ["slots", "compact", "frontier", "spill", "trace_limit", "continue_search", "dfid", "checkpoint", "recover"]
     )]
     simulate: bool,
-    /// Number of random behaviors to walk with --simulate [default: 10000]
-    #[arg(long, alias = "traces", value_name = "N", value_parser = check::parse_traces, requires = "simulate")]
+    /// Explore random behaviors by probabilistically generating one successor per step (TLC -generate)
+    #[arg(
+        long,
+        conflicts_with_all = ["gpu", "slots", "compact", "frontier", "spill", "trace_limit", "continue_search", "dfid", "checkpoint", "recover", "dump_dot", "dump_states", "coverage"]
+    )]
+    generate: bool,
+    /// Number of random behaviors to walk with --simulate or --generate [default: 10000]
+    #[arg(long, alias = "traces", value_name = "N", value_parser = check::parse_traces, requires = "random_walk")]
     num_traces: Option<u64>,
-    /// Maximum steps per behavior with --simulate, or -1 for unbounded [default: 100]
-    #[arg(long, value_name = "N", allow_hyphen_values = true, value_parser = check::parse_sim_depth, requires = "simulate")]
+    /// Maximum steps per behavior with --simulate or --generate, or -1 for unbounded [default: 100]
+    #[arg(long, value_name = "N", allow_hyphen_values = true, value_parser = check::parse_sim_depth, requires = "random_walk")]
     depth: Option<u64>,
-    /// Random seed for --simulate
-    #[arg(long, value_name = "N", requires = "simulate")]
+    /// Random seed for --simulate or --generate
+    #[arg(long, value_name = "N", requires = "random_walk")]
     seed: Option<u64>,
-    /// Aril mixed into the simulation RNG seed for --simulate [default: 0]
+    /// Aril mixed into the simulation RNG seed for --simulate or --generate [default: 0]
     #[arg(
         long,
         value_name = "N",
         allow_hyphen_values = true,
-        requires = "simulate"
+        requires = "random_walk"
     )]
     aril: Option<i64>,
-    /// Replay a single behavior index N from a --simulate --seed run
-    #[arg(long, value_name = "N", requires_all = ["simulate", "seed"], conflicts_with = "gpu")]
+    /// Replay a single behavior index N from a --simulate/--generate --seed run
+    #[arg(long, value_name = "N", requires_all = ["random_walk", "seed"], conflicts_with = "gpu")]
     replay: Option<u64>,
     /// Disable deadlock checking even if CHECK_DEADLOCK is true in the cfg
     #[arg(long)]
@@ -548,7 +557,7 @@ fn main() -> ExitCode {
                 println!("{}", report.to_json());
             } else if flag_given("--json") {
                 let mut draft = report::Draft::new(None);
-                if flag_given("--simulate") {
+                if flag_given("--simulate") || flag_given("--generate") {
                     draft.mode = report::Mode::Simulate;
                 } else if flag_given("--dfid") {
                     draft.mode = report::Mode::Dfid;
@@ -574,13 +583,18 @@ fn main() -> ExitCode {
             let env = std::env::var(cpu_backend::ENV).ok();
             let report = match CpuBackendChoice::resolve(args.cpu_backend, env.as_deref()) {
                 Ok(choice) => {
+                    let generate = args.generate;
                     let opts = check_options(*args, choice);
                     // the live line goes before the report prints
                     let _live = opts.progress.then(|| {
                         let (render, cadence) = progress::Human::for_stderr();
                         progress::Reporter::start(render, cadence)
                     });
-                    check::run(opts)
+                    if generate {
+                        check::run_generate(opts)
+                    } else {
+                        check::run(opts)
+                    }
                 }
                 Err(e) => report::Report {
                     draft: report::Draft::new(Some(&args.spec)),
@@ -796,11 +810,15 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         // the depth-first search, and the labeled search --dump-dot and --coverage need, run
         // on the CPU only
         backend: BackendChoice::from_flags(
-            args.cpu || args.dfid.is_some() || args.replay.is_some() || diagnostics.any(),
+            args.cpu
+                || args.dfid.is_some()
+                || args.replay.is_some()
+                || args.generate
+                || diagnostics.any(),
             args.gpu,
         ),
         cpu_backend,
-        simulate: args.simulate.then(|| {
+        simulate: (args.simulate || args.generate).then(|| {
             let depth = args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH);
             let unbounded_depth = args.depth == Some(runner::Simulate::UNBOUNDED_DEPTH);
             runner::Simulate::total(
@@ -1112,6 +1130,55 @@ mod tests {
         }
         assert!(opts(&["--seed", "1"]).is_err(), "--seed needs --simulate");
         assert!(opts(&["--simulate", "--depth", "0"]).is_err());
+    }
+
+    #[test]
+    fn generate_defaults_and_conflicts() {
+        let parse = |extra: &[&str]| {
+            Cli::try_parse_from([&["warpspec", "check", "S.tla"], extra].concat()).map(|cli| {
+                let Cmd::Check(args) = cli.cmd else {
+                    panic!("a check")
+                };
+                let g = args.generate;
+                (g, check_options(*args, CpuBackendChoice::Auto))
+            })
+        };
+        let (is_gen, opts) = parse(&[
+            "--generate",
+            "--num-traces",
+            "8",
+            "--depth",
+            "12",
+            "--seed",
+            "7",
+            "--aril",
+            "3",
+        ])
+        .expect("--generate parses");
+        assert!(is_gen);
+        assert_eq!(opts.backend, BackendChoice::Cpu);
+        let sim = opts.simulate.expect("generate populates simulate plan");
+        assert_eq!(
+            (sim.traces, sim.depth, sim.seed, sim.aril),
+            (8, 12, runner::SimSeed::Own(7), 3)
+        );
+        for conflict in [
+            &["--simulate"][..],
+            &["--gpu"],
+            &["--continue"],
+            &["--dfid", "3"],
+            &["--coverage"],
+            &["--dump-dot", "g.dot"],
+            &["--dump-states", "s.dump"],
+            &["--checkpoint", "/c"],
+            &["--recover", "/c"],
+        ] {
+            assert!(
+                parse(&[&["--generate"], conflict].concat()).is_err(),
+                "{conflict:?}"
+            );
+        }
+        assert!(parse(&["--generate", "--seed", "7", "--replay", "0"]).is_ok());
     }
 
     /// A CUDA check that found a violation keeps it when the CPU hand-off for its trace
