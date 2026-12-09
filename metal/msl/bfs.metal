@@ -144,6 +144,21 @@ inline void ws_add64(device atomic_uint* p, uint v) {
     }
 }
 
+/// Adds a full 64-bit `ulong` value into a two-uint counter with carry (no silent u32 wrap)
+inline void ws_add64_u64(device atomic_uint* p, ulong v) {
+    uint lo = uint(v);
+    uint hi = uint(v >> 32);
+    if (lo != 0) {
+        uint old = atomic_fetch_add_explicit(p, lo, memory_order_relaxed);
+        if (old + lo < old) {
+            hi += 1u;
+        }
+    }
+    if (hi != 0) {
+        atomic_fetch_add_explicit(p + 1, hi, memory_order_relaxed);
+    }
+}
+
 /// The single emit site: insert the fingerprint, and on a new state check the invariants and
 /// append it to the next frontier
 struct DevSink {
@@ -475,8 +490,8 @@ struct SymSink {
     uint k;
     uint parent;
     uint ord;
-    uint gen_all;
-    uint gen_in;
+    ulong gen_all;
+    ulong gen_in;
     uint err;
     uint inv;
 
@@ -551,13 +566,20 @@ kernel void ws_expand_sym(
             sink.err |= ERR_DEADLOCK;
         }
     }
-    uint ga = simd_sum(sink.gen_all);
-    uint gi = simd_sum(sink.gen_in);
+    if (simd_any((sink.gen_all | sink.gen_in) >= (1ul << 26))) {
+        ws_add64_u64(stats + ST_GEN_ALL, sink.gen_all);
+        ws_add64_u64(stats + ST_GEN_IN, sink.gen_in);
+    } else {
+        uint ga = simd_sum(uint(sink.gen_all));
+        uint gi = simd_sum(uint(sink.gen_in));
+        if (simd_is_first()) {
+            ws_add64(stats + ST_GEN_ALL, ga);
+            ws_add64(stats + ST_GEN_IN, gi);
+        }
+    }
     uint e = simd_or(sink.err);
     uint m = simd_max(sink.inv == 0 ? 0u : 0xffffffffu - sink.inv);
     if (simd_is_first()) {
-        ws_add64(stats + ST_GEN_ALL, ga);
-        ws_add64(stats + ST_GEN_IN, gi);
         if (e != 0) {
             atomic_fetch_or_explicit(stats + ST_ERR, e, memory_order_relaxed);
         }

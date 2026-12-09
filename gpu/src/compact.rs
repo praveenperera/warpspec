@@ -502,6 +502,9 @@ impl<D: SpillDevice> HostCompact<'_, D> {
             acc.expand.add(self.init_faults);
         }
         while let Some(words) = cur.pop() {
+            if self.blinded() {
+                break;
+            }
             self.expand(&words, seed, &mut misses, &mut acc, &mut next)?;
         }
 
@@ -555,6 +558,9 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         let n = words.len() / w;
         let mut a = 0;
         while a < n {
+            if self.blinded() {
+                break;
+            }
             let b = (a + self.span).min(n);
             let kept = out.fps.len();
             match self.adapter.expand(&words[a * w..b * w], seed, out)? {
@@ -573,10 +579,15 @@ impl<D: SpillDevice> HostCompact<'_, D> {
                 }
                 Expanded::Overflow(o) if b - a == 1 => {
                     let which = self.adapter.last_overflow().unwrap_or(Full::LevelTable);
-                    acc.expand.add(o.before);
+                    if !self.orbits {
+                        acc.expand.add(o.before);
+                    }
                     self.full.get_or_insert(Limit::Span(which));
                     a = b;
                     self.spanned(out, next, acc)?;
+                    if self.orbits {
+                        break;
+                    }
                 }
                 Expanded::Overflow(_) => {
                     out.truncate(kept, w);

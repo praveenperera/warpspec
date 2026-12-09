@@ -194,6 +194,12 @@ impl<D: SpillDevice> SpillAdapter<D> {
                 self.dev.chunk()
             );
         }
+        if self.orbits && self.single_overflow_seen {
+            // Under SYMMETRY, an earlier single-state overflow already dropped candidates
+            // unchecked and settled the level; do not expand later parents whose faults
+            // (such as a deadlock) could mask an invariant violation among the dropped states.
+            return Ok(Expanded::Done(Counts::default()));
+        }
         let cands = self.dev.cands();
         let before_words = out.words.len();
         let res = self.dev.expand_span(words, seed, out).map_err(Into::into)?;
@@ -235,10 +241,11 @@ impl<D: SpillDevice> SpillAdapter<D> {
                     && self.late_fault_seen;
                 let was_overflowed = self.single_overflow_seen;
                 self.single_overflow_seen = true;
-                let span_err = res.err & SPEC_ERRS;
+                let span_err = if self.orbits { 0 } else { res.err & SPEC_ERRS };
+                let span_inv = if self.orbits { 0 } else { res.inv };
                 self.level_faults.add(Faults {
                     err: span_err,
-                    inv: res.inv,
+                    inv: span_inv,
                 });
                 if was_overflowed && span_err != 0 {
                     self.late_fault_seen = true;
@@ -251,6 +258,13 @@ impl<D: SpillDevice> SpillAdapter<D> {
                     let span_words = out.words[before_words..].to_vec();
                     self.check_new(&span_words)?;
                 }
+                return Ok(Expanded::Overflow(Overflowed {
+                    before: Faults {
+                        err: span_err,
+                        inv: span_inv,
+                    },
+                    after: Faults::default(),
+                }));
             }
             return Ok(Expanded::Overflow(Overflowed {
                 before: Faults {

@@ -1927,6 +1927,44 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
         assert_ne!(stop.err & ERR_DEADLOCK, 0, "{stop:?}");
         assert_ne!(stop.err & ERR_SET_FULL, 0, "{stop:?}");
     }
+
+    // 11. Under SYMMETRY, once an overflowing single-state span drops candidates unchecked,
+    //     a later parent's deadlock must NEVER mask the capacity stop in host-compact or --spill
+    {
+        fn overflow_then_deadlock(s: u64) -> Range<u64> {
+            match s >> 8 {
+                1 => 0..10, // overflows cap=2 (would fail Inv if checked)
+                _ => 0..0,  // later parent deadlocks
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = base_meta(vec![1 << 8 | 1, 2 << 8], vec!["Inv"]);
+        meta.symmetry = true;
+        let cfg = SpillConfig {
+            dir: dir.path().to_path_buf(),
+            ram: 0,
+        };
+
+        let mut mock1 = MockSpill::new(overflow_then_deadlock, 2);
+        mock1.chunk_size = 1;
+        let mut a1 = SpillAdapter::new(mock1);
+        let err = run_host_compact(&mut a1, &meta, 1, false)
+            .err()
+            .expect("host-compact must stop with capacity limit, not later deadlock");
+        assert_eq!(
+            err.downcast_ref::<Limit>(),
+            Some(&Limit::Span(Full::Candidates))
+        );
+
+        let mut mock2 = MockSpill::new(overflow_then_deadlock, 2);
+        mock2.chunk_size = 1;
+        let mut a2 = SpillAdapter::new(mock2);
+        let out = run_spill(&mut a2, &meta, &cfg, 1, false).unwrap();
+        assert!(
+            matches!(out, SpillOutcome::SpanLimit(Limit::Span(Full::Candidates))),
+            "spill must stop with SpanLimit, not later deadlock"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

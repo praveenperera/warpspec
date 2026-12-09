@@ -88,26 +88,58 @@ impl<P: Spec> Cpu<P> {
 
         if P::meta().symmetry && !seed && self.threads > 1 && P::meta().runtime.is_none() {
             // Under SYMMETRY, expand bounded batches of indexed chunks in parallel against the
-            // read-only hot set, committing each batch into the level table in exact frontier
-            // order and stopping immediately if the level table overflows.
+            // read-only hot set, capping each batch by both chunk count and candidate
+            // memory/slots budget so high-fanout spans trigger overflow promptly without
+            // exhausting host RAM.
+            const CHUNK: usize = 256;
             let mut c = Counts::default();
             let mut full = false;
             let mut ordered: Vec<(P::St, u64, usize)> = Vec::new();
             let mut xs = Vec::new();
-            let batch_states = ((self.threads * 4).max(16)) * 256;
-            for batch in states[0].chunks(batch_states) {
-                if full {
-                    break;
-                }
-                let parts = par_chunks_ordered(&[batch], 256, self.threads, |seen: &mut crate::trace::FpSet, _, slice| {
-                    let mut sink = SymChunkSink::<P, _>::new(|fp| hot.has(fp), seen);
-                    let mut x = W::Extra::default();
-                    for s in slice {
-                        work.expand(&mut sink, &mut x, s);
-                    }
-                    (sink.chunk, x)
+            let n_chunks = states[0].len().div_ceil(CHUNK);
+            let max_chunks = (self.threads * 4).max(16);
+            let cand_bytes = std::mem::size_of::<(P::St, u64)>().max(1) as u64;
+            let cand_budget = (level.0.len() as u64).min((64 << 20) / cand_bytes).max(1);
+            let mut from = 0usize;
+            while from < n_chunks && !full {
+                let batch_end = (from + max_chunks).min(n_chunks);
+                let idx = std::sync::atomic::AtomicUsize::new(from);
+                let held = std::sync::atomic::AtomicU64::new(0);
+                let workers = self.threads.min(batch_end - from).max(1);
+                let mut parts: Vec<(usize, crate::generated::SymChunk<P::St>, W::Extra)> = std::thread::scope(|sc| {
+                    let all = &states[0];
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            sc.spawn(|| {
+                                let mut seen = crate::trace::FpSet::default();
+                                let mut mine = Vec::new();
+                                while held.load(Ordering::Relaxed) < cand_budget {
+                                    let k = idx.fetch_add(1, Ordering::Relaxed);
+                                    if k >= batch_end {
+                                        break;
+                                    }
+                                    let a = k * CHUNK;
+                                    let slice = &all[a..(a + CHUNK).min(all.len())];
+                                    let mut sink = SymChunkSink::<P, _>::new(|fp| hot.has(fp), &mut seen);
+                                    let mut x = W::Extra::default();
+                                    for s in slice {
+                                        work.expand(&mut sink, &mut x, s);
+                                    }
+                                    held.fetch_add(sink.chunk.cands.len() as u64, Ordering::Relaxed);
+                                    mine.push((k, sink.chunk, x));
+                                }
+                                mine
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().expect("spill symmetry worker panicked"))
+                        .collect()
                 });
-                for (chunk, x) in parts {
+                parts.sort_by_key(|(k, _, _)| *k);
+                for (k, chunk, x) in parts {
+                    from = k + 1;
                     xs.push(x);
                     c.gen_all += chunk.gen_all;
                     c.gen_in += chunk.gen_in;

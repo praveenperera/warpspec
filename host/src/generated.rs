@@ -2796,32 +2796,60 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
         let mut found = Expansion::default();
         let cands = if P::meta().symmetry && threads > 1 && P::meta().runtime.is_none() {
             // Under SYMMETRY, expand bounded batches of chunks in parallel against the
-            // read-only compact set, committing each batch into the level table in exact
-            // frontier order and stopping immediately if `--slots` overflows so staging RAM
-            // stays bounded regardless of level width.
+            // read-only compact set, capping each batch by both chunk count and candidate
+            // memory/slots budget so high-fanout levels enforce `--slots` without exhausting RAM.
             let chunks = chunks_of_len(&cur, SYM_CHUNK);
-            let batch_chunks = (threads * 4).max(16);
+            let max_chunks = (threads * 4).max(16);
+            let cand_bytes = std::mem::size_of::<(P::St, u64)>().max(1) as u64;
+            let cand_budget = (level.0.len() as u64).min((64 << 20) / cand_bytes).max(1);
             let mut ordered = Chunks::<(P::St, u64, usize)>::new();
             let mut from = 0usize;
             while from < chunks.len() {
                 if found.err & ERR_TABLE_FULL != 0 {
                     break;
                 }
-                let end = (from + batch_chunks).min(chunks.len());
-                let slice_refs: Vec<&[P::St]> = chunks[from..end]
-                    .iter()
-                    .map(|&(g, a)| &cur[g][a..(a + SYM_CHUNK).min(cur[g].len())])
-                    .collect();
-                let expanded = par_chunks_ordered(&slice_refs, SYM_CHUNK, threads, |seen: &mut trace::FpSet, _, slice| {
-                    let mut sink = SymChunkSink::<P, _>::new(|fp| v.has(fp), seen);
-                    for s in slice {
-                        if P::successors(s, inline, &mut sink) == 0 && deadlock {
-                            sink.deadlock();
-                        }
-                    }
-                    sink.chunk
+                let batch_end = (from + max_chunks).min(chunks.len());
+                let idx = AtomicUsize::new(from);
+                let held = AtomicU64::new(0);
+                let workers = threads.min(batch_end - from).max(1);
+                let mut batch: Vec<(usize, SymChunk<P::St>)> = std::thread::scope(|sc| {
+                    let cur = &cur;
+                    let chunks = &chunks;
+                    let v = &v;
+                    let handles: Vec<_> = (0..workers)
+                        .map(|_| {
+                            sc.spawn(|| {
+                                let mut seen = trace::FpSet::default();
+                                let mut mine = Vec::new();
+                                while held.load(Ordering::Relaxed) < cand_budget {
+                                    let k = idx.fetch_add(1, Ordering::Relaxed);
+                                    if k >= batch_end {
+                                        break;
+                                    }
+                                    let (g, a) = chunks[k];
+                                    let seg = &cur[g];
+                                    let slice = &seg[a..(a + SYM_CHUNK).min(seg.len())];
+                                    let mut sink = SymChunkSink::<P, _>::new(|fp| v.has(fp), &mut seen);
+                                    for s in slice {
+                                        if P::successors(s, inline, &mut sink) == 0 && deadlock {
+                                            sink.deadlock();
+                                        }
+                                    }
+                                    held.fetch_add(sink.chunk.cands.len() as u64, Ordering::Relaxed);
+                                    mine.push((k, sink.chunk));
+                                }
+                                mine
+                            })
+                        })
+                        .collect();
+                    handles
+                        .into_iter()
+                        .flat_map(|h| h.join().expect("compact symmetry worker panicked"))
+                        .collect()
                 });
-                for chunk in expanded {
+                batch.sort_by_key(|(k, _)| *k);
+                for (k, chunk) in batch {
+                    from = k + 1;
                     tot.gen_all += chunk.gen_all;
                     tot.gen_in += chunk.gen_in;
                     if chunk.err != 0 && Late::of::<P>(found.err, found.late) == Late::Open {
@@ -2842,7 +2870,6 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
                         }
                     }
                 }
-                from = end;
             }
             ordered.0
         } else {
