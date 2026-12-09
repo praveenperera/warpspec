@@ -1087,6 +1087,8 @@ fn run_plain_symmetry<D: BfsDevice>(
 
                         // Commit winning candidates; retry idempotently after table growth if
                         // `ERR_TABLE_FULL` happens while the table can still grow.
+                        let mut commit_err = 0u64;
+                        let mut commit_inv = 0u32;
                         loop {
                             let cm = dev.sym_commit_winners(
                                 &mut state,
@@ -1096,11 +1098,11 @@ fn run_plain_symmetry<D: BfsDevice>(
                             )?;
                             gpu_s += cm.gpu_s_nanos as f64 * 1e-9;
                             distinct += cm.added;
-                            level_inv = min_nonzero(level_inv, cm.inv);
+                            commit_inv = min_nonzero(commit_inv, cm.inv);
                             if cm.err & ERR_TABLE_FULL != 0 && slots < max_slots {
                                 // Preserve any non-table-full faults (e.g. invariant or frontier
                                 // overflow) observed on the partial commit before retrying.
-                                level_err |= cm.err & !ERR_TABLE_FULL;
+                                commit_err |= cm.err & !ERR_TABLE_FULL;
                                 let t_grow = Instant::now();
                                 let was = slots;
                                 let target = grown_slots_with(slots, max_slots, cfg.fourfold_below);
@@ -1121,18 +1123,27 @@ fn run_plain_symmetry<D: BfsDevice>(
                                 }
                                 max_slots = slots;
                             }
-                            level_err |= cm.err;
+                            commit_err |= cm.err;
                             terminal_table_full = cm.err & ERR_TABLE_FULL != 0;
                             break;
                         }
 
                         next_offset += n_win;
-                        // On a fixed table that filled under SYMMETRY, stop before merging this
-                        // span's expansion faults (e.g. a later parent's deadlock) or checking
-                        // any later span that might contain a copy of a dropped orbit.
+                        // On a fixed table that filled under SYMMETRY, stop before checking any
+                        // later span that might contain a copy of a dropped orbit. If this span
+                        // also had expansion-phase faults (e.g. a deadlock), we cannot order
+                        // them against the partial commit's invariants, so report capacity alone.
                         if terminal_table_full {
+                            if exp.err == 0 {
+                                level_err |= commit_err;
+                                level_inv = min_nonzero(level_inv, commit_inv);
+                            } else {
+                                level_err |= ERR_TABLE_FULL;
+                            }
                             break;
                         }
+                        level_err |= commit_err;
+                        level_inv = min_nonzero(level_inv, commit_inv);
                         if next_offset > frontier {
                             level_err |= ERR_FRONTIER_FULL;
                             if frontier < max_frontier

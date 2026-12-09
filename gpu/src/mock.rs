@@ -1471,6 +1471,38 @@ fn plain_symmetry_terminal_table_full_never_masks_with_later_parent_deadlock() {
         "must report capacity alone, not later parent's deadlock: {stop:?}"
     );
     assert_eq!(stop.inv, 0);
+
+    // Reverse mixed case: fixed 4-slot table holds 3 Init states (1 slot left).
+    // Parent 0 (state 10) deadlocks; Parent 1 (state 20) emits 2 distinct states both violating
+    // Inv (1 fits, 1 hits ERR_TABLE_FULL). Must report ERR_TABLE_FULL alone, never hiding
+    // Parent 0's deadlock behind Parent 1's partial commit invariant failure!
+    let dev2 = MockBfsModel {
+        succ: |s| match s {
+            10 => vec![],
+            20 => vec![100, 101],
+            _ => vec![s],
+        },
+        fp: |s| s + 1,
+        inv: |s| if s >= 100 { 1 } else { 0 },
+        deadlock: true,
+        mem_words: 0,
+    };
+    let mut meta2 = base_meta(vec![10, 20, 30], vec!["Inv"]);
+    meta2.symmetry = true;
+    let cfg2 = PlainConfig {
+        slots: 4,
+        max_slots: 4,
+        ..cfg
+    };
+    let out2 = run_plain(&dev2, &meta2, &cfg2, Instant::now()).unwrap();
+    let stop2 = out2
+        .stop
+        .expect("mixed deadlock + partial commit overflow stops on capacity");
+    assert_eq!(
+        stop2.err, ERR_TABLE_FULL,
+        "must report capacity alone, not partial-commit invariant over earlier deadlock: {stop2:?}"
+    );
+    assert_eq!(stop2.inv, 0);
 }
 
 // ---------------------------------------------------------------------------
