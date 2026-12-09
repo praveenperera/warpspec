@@ -478,7 +478,13 @@ fn c2c_gpu_matches_tlc_when_device_available() {
     let (spec, cfg) = write_spec(dir.path(), "C2c", C2C_TLA, C2C_CFG);
     let o = run(&["check", arg(&spec), arg(&cfg), "--gpu", "--json"]);
     let v = json(&o);
-    if o.status.code() != Some(0) && v["result"] == "stopped" && v["error"]["kind"] == "device" {
+    if o.status.code() != Some(0)
+        && v["result"] == "stopped"
+        && matches!(
+            v["error"]["kind"].as_str(),
+            Some("gpu_unavailable" | "device")
+        )
+    {
         return;
     }
     assert_eq!(o.status.code(), Some(0), "GPU C2c: {v}");

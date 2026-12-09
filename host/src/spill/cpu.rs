@@ -86,7 +86,7 @@ impl<P: Spec> Cpu<P> {
         let level = &self.level;
         let hot = &self.hot;
 
-        if P::meta().symmetry && !seed && self.threads > 1 && P::meta().runtime.is_none() {
+        if P::meta().symmetry && !seed && self.threads > 1 && states[0].len() > 1 && P::meta().runtime.is_none() {
             // Under SYMMETRY, expand bounded batches of indexed chunks in parallel against the
             // read-only hot set, capping each batch by both chunk count and candidate
             // memory/slots budget so high-fanout spans trigger overflow promptly without
