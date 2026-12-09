@@ -21,7 +21,7 @@ use std::process::ExitCode;
 use clap::Parser;
 
 use crate::generator::JvmProperties;
-use crate::{pcal, sany, tlc};
+use crate::{pcal, sany, sany_xml, tlc};
 
 /// The Java system property SANY and TLC read their module search path from
 const TLA_LIBRARY_NAME: &str = "TLA-Library";
@@ -40,9 +40,10 @@ Run TLA+ Java tool command lines with warpspec
 Usage: warpspec java [JVM_OPTIONS] MAIN_CLASS [ARGS]...
 
 Dispatches the main class to its warpspec equivalent with the same arguments and exit codes:
-  tlc2.TLC        warpspec tlc   [also -jar tla2tools.jar]
-  tla2sany.SANY   warpspec sany
-  pcal.trans      warpspec pcal
+  tlc2.TLC                 warpspec tlc   [also -jar tla2tools.jar]
+  tla2sany.SANY            warpspec sany
+  tla2sany.xml.XMLExporter SANY XML parse tree exporter
+  pcal.trans               warpspec pcal
 
 Module search order: working directory, spec directory for TLC, -DTLA-Library directories,
 tla2sany/StandardModules under classpath directories, built-in CommunityModules/TLC/TLAPS,
@@ -60,6 +61,8 @@ pub enum Tool {
     Tlc,
     /// `tla2sany.SANY`, run as `warpspec sany`
     Sany,
+    /// `tla2sany.xml.XMLExporter`, SANY XML parse tree exporter
+    XmlExporter,
     /// `pcal.trans`, run as `warpspec pcal`
     Pcal,
 }
@@ -69,6 +72,7 @@ impl Tool {
         match class {
             "tlc2.TLC" => Some(Self::Tlc),
             "tla2sany.SANY" => Some(Self::Sany),
+            "tla2sany.xml.XMLExporter" => Some(Self::XmlExporter),
             "pcal.trans" => Some(Self::Pcal),
             _ => None,
         }
@@ -238,7 +242,7 @@ impl fmt::Display for ArgError {
             ),
             Self::UnsupportedClass(class) => write!(
                 f,
-                "warpspec java runs only tlc2.TLC (warpspec tlc), tla2sany.SANY (warpspec sany) and pcal.trans (warpspec pcal), not {class}; run {class} with Java and the TLA+ tools"
+                "warpspec java runs only tlc2.TLC (warpspec tlc), tla2sany.SANY (warpspec sany), tla2sany.xml.XMLExporter and pcal.trans (warpspec pcal), not {class}; run {class} with Java and the TLA+ tools"
             ),
             Self::Unreadable { source, option } => write!(
                 f,
@@ -454,6 +458,12 @@ pub fn main(args: &[OsString]) -> ExitCode {
             args,
             ..
         }) => sany::main(&args, sany::Search::Java(path)),
+        Ok(Invocation {
+            tool: Tool::XmlExporter,
+            path,
+            args,
+            ..
+        }) => sany_xml::main(&args, &path),
         // pcal.trans reads only the file it translates, so the search path does not matter
         Ok(Invocation {
             tool: Tool::Pcal,
@@ -467,7 +477,7 @@ pub fn main(args: &[OsString]) -> ExitCode {
         // java prints its version on stderr, where a script that probes it looks
         Err(ArgError::Version) => {
             eprintln!(
-                "warpspec {}: runs tlc2.TLC, tla2sany.SANY and pcal.trans without Java",
+                "warpspec {}: runs tlc2.TLC, tla2sany.SANY, tla2sany.xml.XMLExporter and pcal.trans without Java",
                 env!("CARGO_PKG_VERSION")
             );
             ExitCode::SUCCESS
@@ -740,6 +750,17 @@ mod tests {
         assert_eq!(
             parse(&args(&["-cp", "t.jar", "pcal.trans", "-wf", "S"])).map(|i| (i.tool, i.args)),
             Ok((Tool::Pcal, args(&["-wf", "S"])))
+        );
+        assert_eq!(
+            parse(&args(&[
+                "-cp",
+                "t.jar",
+                "tla2sany.xml.XMLExporter",
+                "-t",
+                "S.tla"
+            ]))
+            .map(|i| (i.tool, i.args)),
+            Ok((Tool::XmlExporter, args(&["-t", "S.tla"])))
         );
         for jar in ["other.jar", "tla2tools-old.jar", "/x/tla2tools.jar.bak"] {
             assert_eq!(

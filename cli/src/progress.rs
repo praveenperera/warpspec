@@ -77,6 +77,8 @@ pub struct Header {
     pub mode: Mode,
     /// What Print and PrintT printed before the search, as the ASSUMEs printed it
     pub prints: Vec<String>,
+    /// Stale PlusCal translation warnings detected during module loading
+    pub pcal_warnings: Vec<String>,
     /// TLC would warn that symmetry during liveness checking may miss violations
     pub symmetry_warning: bool,
 }
@@ -94,6 +96,7 @@ impl Header {
             device: draft.device.clone(),
             mode: draft.mode,
             prints: draft.prints.clone(),
+            pcal_warnings: draft.pcal_warnings.clone(),
             symmetry_warning: draft
                 .symmetry_liveness
                 .as_ref()

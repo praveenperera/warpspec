@@ -393,6 +393,8 @@ mod tests {
             traces: 2000,
             depth: 30,
             seed: SimSeed::Own(7),
+            aril: 0,
+            file: None,
             num: Some(2000),
         }
     }

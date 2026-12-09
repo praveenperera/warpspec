@@ -7345,8 +7345,7 @@ fn tool_output_follows_tlcs_on_the_statechart_corpus() {
                 "{backend} {args:?}: {f:#?}"
             );
         }
-        // a periodic strategy is ignored with a warning, and `off`, which skips TLC's cycle
-        // search, is refused
+        // a periodic strategy is ignored with a warning, and `off` skips temporal liveness cycles
         let out = tlc_on(
             backend,
             dir.path(),
@@ -7361,13 +7360,8 @@ fn tool_output_follows_tlcs_on_the_statechart_corpus() {
             &["-tool", "-workers", "1", "-lncheck", "off", "Past"],
         );
         let f = frames(&stdout(&out));
-        assert_eq!(out.status.code(), Some(1), "{backend}: {f:#?}");
-        assert!(
-            text_of(&f, 1102)
-                .iter()
-                .any(|t| t.contains("-lncheck off is not supported")),
-            "{backend}: {f:#?}"
-        );
+        assert_eq!(out.status.code(), Some(0), "{backend}: {f:#?}");
+        assert!(f.iter().all(|(c, ..)| *c != 1000), "{backend}: {f:#?}");
 
         let out = tlc_on(backend, dir.path(), &["-tool", "-workers", "1", "Boxed"]);
         let f = frames(&stdout(&out));

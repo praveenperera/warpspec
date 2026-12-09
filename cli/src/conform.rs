@@ -354,6 +354,7 @@ fn check_options(opts: &ConformOptions) -> CheckOptions {
         trace_output: Default::default(),
         // a log is checked against the spec's own states, never the reduced graph
         symmetry_liveness: None,
+        wall_clock_java_time: false,
         // a log is matched against the layout its flags give, which a wider one would change
         auto_widen: false,
     }

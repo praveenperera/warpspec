@@ -1,0 +1,829 @@
+//! `tla2sany.xml.XMLExporter` for `warpspec java`: parses and semantically checks a TLA+ module
+//! with `warpspec-syntax` and writes SANY's XML parse tree (`sany.xsd`) to stdout without Java.
+//!
+//! Accepts the flags of TLC's `tla2sany.xml.XMLExporter`:
+//! - `-I DIR` (repeatable): add `DIR` to the module search path
+//! - `-o`: offline mode (skip XML schema validation; always offline here)
+//! - `-r`: restrict mode (include only the root module's entries, excluding imported modules)
+//! - `-t`: terse (compact XML without indentation or unnecessary newlines)
+//! - `-u`: uncomment (accepted for compatibility)
+//! - `-s`: accepted for compatibility
+//! - `-h`, `-help`, `--help`: print usage and exit 0
+
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::ffi::OsString;
+use std::fmt::{self, Write as _};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+
+use warpspec_modules::Standard;
+use warpspec_syntax::{Checked, Library, SearchDir, check_file};
+
+use crate::java::ModulePath;
+
+/// The pseudo-module name SANY assigns to built-in operators in XML `<filename>`
+const BUILTINS_FILE: &str = "--TLA+ BUILTINS--";
+
+const USAGE: &str =
+    "Usage: tla2sany.xml.XMLExporter [-I DIR]... [-o] [-r] [-t] [-u] [-s] [-h] FILE";
+
+const HELP: &str = "\
+Emit SANY's semantic parse tree as XML (warpspec)
+
+Usage: tla2sany.xml.XMLExporter [-I DIR]... [-o] [-r] [-t] [-u] [-s] [-h] FILE
+
+Options:
+  -I DIR              Include directory to search for module dependencies; repeatable
+  -o                  Offline mode; skip XML schema validation step
+  -r                  Restrict mode; include only entries of the specified module
+  -t                  Terse; format XML without indentation or extra newlines
+  -u                  Uncomment; accepted for compatibility
+  -s                  Accepted for compatibility
+  -h, -help, --help   Print this usage information";
+
+/// Known SANY XML context entry tags that appear as reference targets (`<TagRef>`)
+const ENTRY_TAGS: &[&str] = &[
+    "BuiltInKind",
+    "UserDefinedOpKind",
+    "ModuleInstanceKind",
+    "NumberedProofStepKind",
+    "OpDeclNode",
+    "FormalParamNode",
+    "ModuleNode",
+    "TheoremDefNode",
+    "AssumeDef",
+    "TheoremNode",
+    "AssumeNode",
+];
+
+/// A parsed `tla2sany.xml.XMLExporter` command line
+#[derive(Debug, PartialEq, Eq)]
+pub struct Invocation {
+    pub spec: PathBuf,
+    pub includes: Vec<PathBuf>,
+    pub offline: bool,
+    pub restrict: bool,
+    pub terse: bool,
+    pub uncomment: bool,
+}
+
+/// Why an `XMLExporter` command line cannot run
+#[derive(Debug, PartialEq, Eq)]
+pub enum ArgError {
+    Help,
+    Unknown(String),
+    MissingValue(String),
+    NoSpec,
+    TooManySpecs(String, String),
+}
+
+impl fmt::Display for ArgError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Help => f.write_str("-help"),
+            Self::Unknown(flag) => write!(f, "unrecognized option: {flag}"),
+            Self::MissingValue(flag) => write!(f, "the option {flag} needs a value"),
+            Self::NoSpec => f.write_str("at least one .tla file must be given"),
+            Self::TooManySpecs(a, b) => {
+                write!(f, "only one TLA file to check allowed (got {a} and {b})")
+            }
+        }
+    }
+}
+
+/// Parses `tla2sany.xml.XMLExporter`'s command line
+pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
+    let mut spec: Option<PathBuf> = None;
+    let mut includes = Vec::new();
+    let mut offline = false;
+    let mut restrict = false;
+    let mut terse = false;
+    let mut uncomment = false;
+    let mut only_specs = false;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        let text = arg.to_string_lossy();
+        if only_specs || !text.starts_with('-') || text == "-" {
+            let next = with_extension(PathBuf::from(arg));
+            if let Some(first) = &spec {
+                return Err(ArgError::TooManySpecs(
+                    first.display().to_string(),
+                    next.display().to_string(),
+                ));
+            }
+            spec = Some(next);
+            continue;
+        }
+        match &*text {
+            "--" => only_specs = true,
+            "-h" | "-help" | "--help" => return Err(ArgError::Help),
+            "-o" => offline = true,
+            "-r" => restrict = true,
+            "-t" => terse = true,
+            "-u" => uncomment = true,
+            "-s" => {}
+            "-I" => {
+                let dir = iter
+                    .next()
+                    .ok_or_else(|| ArgError::MissingValue("-I".into()))?;
+                includes.push(PathBuf::from(dir));
+            }
+            flag if flag.starts_with("-I") && flag.len() > 2 => {
+                includes.push(PathBuf::from(&flag[2..]));
+            }
+            // Combined short flags such as `-ot` or `-ru`
+            flag if flag.len() > 2
+                && flag.starts_with('-')
+                && !flag.starts_with("--")
+                && flag[1..].chars().all(|c| "ortus".contains(c)) =>
+            {
+                for c in flag[1..].chars() {
+                    match c {
+                        'o' => offline = true,
+                        'r' => restrict = true,
+                        't' => terse = true,
+                        'u' => uncomment = true,
+                        's' => {}
+                        _ => unreachable!(),
+                    }
+                }
+            }
+            flag => return Err(ArgError::Unknown(flag.into())),
+        }
+    }
+
+    let spec = spec.ok_or(ArgError::NoSpec)?;
+    Ok(Invocation {
+        spec,
+        includes,
+        offline,
+        restrict,
+        terse,
+        uncomment,
+    })
+}
+
+fn with_extension(spec: PathBuf) -> PathBuf {
+    if spec
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tla"))
+    {
+        return spec;
+    }
+    let mut name = spec.into_os_string();
+    name.push(".tla");
+    PathBuf::from(name)
+}
+
+/// Runs `tla2sany.xml.XMLExporter` under `warpspec java`
+pub fn main(args: &[OsString], module_path: &ModulePath) -> ExitCode {
+    let inv = match parse(args) {
+        Ok(inv) => inv,
+        Err(ArgError::Help) => {
+            println!("{HELP}");
+            return ExitCode::SUCCESS;
+        }
+        Err(e) => {
+            eprintln!("ERROR: {e}\n{USAGE}");
+            return ExitCode::from(1);
+        }
+    };
+
+    let spec = find_spec(&inv.spec, &inv.includes, module_path);
+    let library = build_library(&spec, &inv.includes, module_path);
+    let checked = check_file(&spec, &library);
+
+    if !checked.accepted() {
+        for d in checked.errors() {
+            eprintln!(
+                "ERROR: {} error in module {}: {}",
+                d.phase, d.module, d.message
+            );
+        }
+        eprintln!("ERROR: Failed to parse module.");
+        return ExitCode::from(2);
+    }
+
+    let xml = export_xml(&checked, &library, inv.restrict, inv.terse);
+    print!("{xml}");
+    ExitCode::SUCCESS
+}
+
+/// Finds the root spec as `tla2sany.xml.XMLExporter` does: where its path points, then `-I`
+/// directories, then `ModulePath`
+fn find_spec(spec: &Path, includes: &[PathBuf], module_path: &ModulePath) -> PathBuf {
+    if spec.is_file() || spec.is_absolute() {
+        return spec.to_path_buf();
+    }
+    for dir in includes.iter().cloned().chain(module_path.dirs()) {
+        let candidate = dir.join(spec);
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    spec.to_path_buf()
+}
+
+/// Module search path for `XMLExporter`: working directory, `-I` dirs, spec's parent dir,
+/// Java module path, then built-in CommunityModules/TLC/TLAPS and SANY standard modules
+fn build_library(spec: &Path, includes: &[PathBuf], module_path: &ModulePath) -> Library {
+    let mut dirs = vec![SearchDir::Dir(PathBuf::new())];
+    dirs.extend(includes.iter().cloned().map(SearchDir::Dir));
+    if let Some(parent) = spec.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        dirs.push(SearchDir::Dir(parent.to_path_buf()));
+    }
+    dirs.extend(module_path.dirs().map(SearchDir::Dir));
+    warpspec_modules::add_to(Library::with_path(dirs), Standard::Sany)
+}
+
+/// Parsed S-expression from `warpspec_syntax::Checked::dump()`
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum SExpr {
+    Element { tag: String, children: Vec<SExpr> },
+    Leaf { tag: String, text: String },
+    Ref(RefKey),
+}
+
+/// Canonical identity of a context table entry
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+struct RefKey {
+    tag: String,
+    name: String,
+    /// `None` for built-in operators (`--TLA+ BUILTINS--`), `Some((module, line, col))` otherwise
+    loc: Option<(String, u32, u32)>,
+}
+
+/// Parses one line of `Checked::dump()` into an [`SExpr`]
+fn parse_dump_line(line: &str, default_module: &str) -> Option<SExpr> {
+    let mut p = Parser {
+        bytes: line.as_bytes(),
+        src: line,
+        pos: 0,
+        default_module,
+    };
+    p.skip_ws();
+    p.parse_expr()
+}
+
+struct Parser<'a> {
+    bytes: &'a [u8],
+    src: &'a str,
+    pos: usize,
+    default_module: &'a str,
+}
+
+impl<'a> Parser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len() && self.bytes[self.pos] == b' ' {
+            self.pos += 1;
+        }
+    }
+
+    fn parse_expr(&mut self) -> Option<SExpr> {
+        self.skip_ws();
+        let b = *self.bytes.get(self.pos)?;
+        if b == b'(' {
+            self.pos += 1;
+            let tag_start = self.pos;
+            while self.pos < self.bytes.len() && !matches!(self.bytes[self.pos], b' ' | b')') {
+                self.pos += 1;
+            }
+            let tag = self.src[tag_start..self.pos].to_string();
+            let mut children = Vec::new();
+            loop {
+                self.skip_ws();
+                match self.bytes.get(self.pos) {
+                    Some(b')') => {
+                        self.pos += 1;
+                        return Some(SExpr::Element { tag, children });
+                    }
+                    Some(_) => {
+                        children.push(self.parse_expr()?);
+                    }
+                    None => return None,
+                }
+            }
+        }
+
+        // Either a leaf `tag="json-string"` or a reference `EntryTag:name[@[file:]line:col]`
+        let start = self.pos;
+        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphanumeric()
+            || self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'-' | b'_')
+        {
+            self.pos += 1;
+        }
+        let head = &self.src[start..self.pos];
+        match self.bytes.get(self.pos) {
+            Some(b'=') => {
+                self.pos += 1; // skip '='
+                let text = self.parse_json_string()?;
+                Some(SExpr::Leaf {
+                    tag: head.to_string(),
+                    text,
+                })
+            }
+            Some(b':') if ENTRY_TAGS.contains(&head) => {
+                self.pos += 1; // skip ':'
+                let rest_start = self.pos;
+                // Operator names like `(+)` or `(\X)` contain balanced parentheses
+                let mut paren_depth = 0usize;
+                while self.pos < self.bytes.len() {
+                    match self.bytes[self.pos] {
+                        b'(' => {
+                            paren_depth += 1;
+                            self.pos += 1;
+                        }
+                        b')' if paren_depth > 0 => {
+                            paren_depth -= 1;
+                            self.pos += 1;
+                        }
+                        b' ' | b')' => break,
+                        _ => self.pos += 1,
+                    }
+                }
+                let rest = &self.src[rest_start..self.pos];
+                Some(SExpr::Ref(parse_ref_key(head, rest, self.default_module)))
+            }
+            _ => None,
+        }
+    }
+
+    fn parse_json_string(&mut self) -> Option<String> {
+        if self.bytes.get(self.pos) != Some(&b'"') {
+            return None;
+        }
+        let start = self.pos;
+        self.pos += 1;
+        while self.pos < self.bytes.len() {
+            match self.bytes[self.pos] {
+                b'\\' => self.pos += 2,
+                b'"' => {
+                    self.pos += 1;
+                    return serde_json::from_str(&self.src[start..self.pos]).ok();
+                }
+                _ => self.pos += 1,
+            }
+        }
+        None
+    }
+}
+
+/// Splits the part after `Tag:` in a dump reference into `(name, loc)`
+fn parse_ref_key(tag: &str, rest: &str, default_module: &str) -> RefKey {
+    // Location suffix is `@line:col` or `@module:line:col` at the last `@`
+    if let Some((before, after)) = rest.rsplit_once('@')
+        && !before.is_empty()
+        && let Some((module, line, col)) = parse_loc_suffix(after, default_module)
+    {
+        return RefKey {
+            tag: tag.to_string(),
+            name: before.to_string(),
+            loc: Some((module, line, col)),
+        };
+    }
+    RefKey {
+        tag: tag.to_string(),
+        name: rest.to_string(),
+        loc: None,
+    }
+}
+
+fn parse_loc_suffix(s: &str, default_module: &str) -> Option<(String, u32, u32)> {
+    let mut parts = s.rsplitn(3, ':');
+    let col: u32 = parts.next()?.parse().ok()?;
+    let line: u32 = parts.next()?.parse().ok()?;
+    let module = match parts.next() {
+        Some(m) if !m.is_empty() => m.to_string(),
+        None => default_module.to_string(),
+        Some(_) => return None,
+    };
+    Some((module, line, col))
+}
+
+/// Collects every `RefKey` referenced anywhere inside `expr`
+fn collect_refs(expr: &SExpr, out: &mut Vec<RefKey>) {
+    match expr {
+        SExpr::Ref(k) => out.push(k.clone()),
+        SExpr::Element { children, .. } => {
+            for c in children {
+                collect_refs(c, out);
+            }
+        }
+        SExpr::Leaf { .. } => {}
+    }
+}
+
+/// Returns the `uniquename` child text of a top-level entry element, or `"_"` if unnamed
+fn entry_uniquename(children: &[SExpr]) -> &str {
+    children
+        .iter()
+        .find_map(|c| match c {
+            SExpr::Leaf { tag, text } if tag == "uniquename" => Some(text.as_str()),
+            _ => None,
+        })
+        .unwrap_or("_")
+}
+
+/// Returns the `originalOperator` `RefKey` of a `UserDefinedOpKind`, if present
+fn original_operator_ref(children: &[SExpr]) -> Option<&RefKey> {
+    children.iter().find_map(|c| match c {
+        SExpr::Element { tag, children } if tag == "originalOperator" => {
+            children.iter().find_map(|k| match k {
+                SExpr::Ref(r) => Some(r),
+                _ => None,
+            })
+        }
+        _ => None,
+    })
+}
+
+/// Renders an accepted [`Checked`] spec to SANY XML (`<modules>...</modules>`)
+pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: bool) -> String {
+    let root = checked.root();
+
+    // Parse the root module's dump entries
+    let mut module_entries: Vec<(String, Vec<SExpr>)> = Vec::new();
+    if let Some(lines) = checked.dump() {
+        let parsed: Vec<SExpr> = lines
+            .iter()
+            .filter_map(|l| parse_dump_line(l, root))
+            .collect();
+        module_entries.push((root.to_string(), parsed));
+    }
+
+    // When not restricted (`-r`), also check on-disk dependency modules so their entries carry
+    // full semantic definitions in `<context>`
+    if !restrict {
+        for src in checked.sources() {
+            if &*src.name == root {
+                continue;
+            }
+            if let Some(path) = &src.path {
+                let dep = check_file(path, library);
+                if let Some(lines) = dep.dump() {
+                    let parsed: Vec<SExpr> = lines
+                        .iter()
+                        .filter_map(|l| parse_dump_line(l, &src.name))
+                        .collect();
+                    module_entries.push((src.name.to_string(), parsed));
+                }
+            }
+        }
+    }
+
+    // Gather all references across all collected entries so every entry and reference gets a
+    // consistent UID
+    let mut all_refs = Vec::new();
+    for (_, entries) in &module_entries {
+        for e in entries {
+            collect_refs(e, &mut all_refs);
+        }
+    }
+
+    // Group known locations per `(module, tag, name)` so each entry matches its referenced
+    // `(line, col)` deterministically
+    let mut locs_by_target: HashMap<(String, String, String), VecDeque<(u32, u32)>> =
+        HashMap::new();
+    let mut seen_locs: HashMap<(String, String, String), Vec<(u32, u32)>> = HashMap::new();
+    for r in &all_refs {
+        if let Some((module, line, col)) = &r.loc {
+            let bucket = seen_locs
+                .entry((module.clone(), r.tag.clone(), r.name.clone()))
+                .or_default();
+            if !bucket.contains(&(*line, *col)) {
+                bucket.push((*line, *col));
+            }
+        }
+    }
+    for (k, mut v) in seen_locs {
+        v.sort_unstable();
+        locs_by_target.insert(k, VecDeque::from(v));
+    }
+
+    // Assign UIDs to all referenced keys first in sorted deterministic order
+    let mut uid_of: BTreeMap<RefKey, u32> = BTreeMap::new();
+    let mut next_uid = 1u32;
+    let mut intern = |key: RefKey| -> u32 {
+        *uid_of.entry(key).or_insert_with(|| {
+            let id = next_uid;
+            next_uid += 1;
+            id
+        })
+    };
+
+    // Match each full entry to its RefKey and UID
+    let mut full_entries: BTreeMap<u32, (RefKey, String, Vec<SExpr>)> = BTreeMap::new();
+    let mut root_module_uid: Option<u32> = None;
+
+    for (module_name, entries) in module_entries {
+        for expr in entries {
+            let SExpr::Element { tag, children } = expr else {
+                continue;
+            };
+            let name = entry_uniquename(&children).to_string();
+            // For `UserDefinedOpKind`, `originalOperator` carries its own `(line, col)` when
+            // defined in this module
+            let explicit_loc = if tag == "UserDefinedOpKind" {
+                original_operator_ref(&children).and_then(|r| {
+                    r.loc
+                        .as_ref()
+                        .filter(|(m, _, _)| m == &module_name && r.name == name)
+                        .map(|(_, l, c)| (*l, *c))
+                })
+            } else {
+                None
+            };
+            let (line, col) = if let Some(lc) = explicit_loc {
+                if let Some(q) =
+                    locs_by_target.get_mut(&(module_name.clone(), tag.clone(), name.clone()))
+                    && let Some(pos) = q.iter().position(|&x| x == lc)
+                {
+                    q.remove(pos);
+                }
+                lc
+            } else if let Some(q) =
+                locs_by_target.get_mut(&(module_name.clone(), tag.clone(), name.clone()))
+                && let Some(lc) = q.pop_front()
+            {
+                lc
+            } else if tag == "ModuleNode" {
+                (1, 1)
+            } else {
+                (0, 0)
+            };
+
+            let key = RefKey {
+                tag: tag.clone(),
+                name: name.clone(),
+                loc: Some((module_name.clone(), line, col)),
+            };
+            let uid = intern(key.clone());
+            if tag == "ModuleNode" && module_name == root && name == root {
+                root_module_uid = Some(uid);
+            }
+            full_entries.entry(uid).or_insert((key, tag, children));
+        }
+    }
+
+    // Ensure every reference in every full entry has an assigned UID
+    for r in all_refs {
+        intern(r);
+    }
+
+    // Emit XML
+    let mut w = XmlWriter::new(terse);
+    w.raw("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>");
+    w.nl();
+    w.open("modules");
+    w.leaf("RootModule", root);
+    w.open("context");
+
+    // Emit every UID in order: full entry if available, else a minimal stub entry for
+    // built-ins (`--TLA+ BUILTINS--`) and external/standard module symbols
+    let mut by_uid: Vec<(u32, RefKey)> = uid_of.iter().map(|(k, &u)| (u, k.clone())).collect();
+    by_uid.sort_by_key(|(u, _)| *u);
+
+    for (uid, key) in by_uid {
+        w.open("entry");
+        w.leaf("UID", &uid.to_string());
+        if let Some((_, tag, children)) = full_entries.get(&uid) {
+            w.open(tag);
+            write_location(&mut w, &key);
+            for child in children {
+                write_sexpr(&mut w, child, &uid_of);
+            }
+            w.close(tag);
+        } else {
+            // Stub entry for built-ins or external module symbols
+            w.open(&key.tag);
+            write_location(&mut w, &key);
+            if key.name != "_" {
+                w.leaf("uniquename", &key.name);
+            }
+            w.close(&key.tag);
+        }
+        w.close("entry");
+    }
+
+    w.close("context");
+    if let Some(uid) = root_module_uid {
+        w.open("ModuleNodeRef");
+        w.leaf("UID", &uid.to_string());
+        w.close("ModuleNodeRef");
+    }
+    w.close("modules");
+    w.finish()
+}
+
+fn write_location(w: &mut XmlWriter, key: &RefKey) {
+    let (file, line, col) = match &key.loc {
+        Some((m, l, c)) => (m.as_str(), *l, *c),
+        None => (BUILTINS_FILE, 0, 0),
+    };
+    let line_s = line.to_string();
+    let col_s = col.to_string();
+    w.open("location");
+    w.open("column");
+    w.leaf("begin", &col_s);
+    w.leaf("end", &col_s);
+    w.close("column");
+    w.open("line");
+    w.leaf("begin", &line_s);
+    w.leaf("end", &line_s);
+    w.close("line");
+    w.leaf("filename", file);
+    w.close("location");
+}
+
+fn write_sexpr(w: &mut XmlWriter, expr: &SExpr, uid_of: &BTreeMap<RefKey, u32>) {
+    match expr {
+        SExpr::Leaf { tag, text } => w.leaf(tag, text),
+        SExpr::Ref(key) => {
+            let ref_tag = format!("{}Ref", key.tag);
+            let uid = uid_of.get(key).copied().unwrap_or(0);
+            w.open(&ref_tag);
+            w.leaf("UID", &uid.to_string());
+            w.close(&ref_tag);
+        }
+        SExpr::Element { tag, children } => {
+            if children.is_empty() {
+                w.empty(tag);
+            } else {
+                w.open(tag);
+                for c in children {
+                    write_sexpr(w, c, uid_of);
+                }
+                w.close(tag);
+            }
+        }
+    }
+}
+
+struct XmlWriter {
+    out: String,
+    depth: usize,
+    terse: bool,
+}
+
+impl XmlWriter {
+    fn new(terse: bool) -> Self {
+        Self {
+            out: String::new(),
+            depth: 0,
+            terse,
+        }
+    }
+
+    fn raw(&mut self, s: &str) {
+        self.out.push_str(s);
+    }
+
+    fn nl(&mut self) {
+        if !self.terse {
+            self.out.push('\n');
+        }
+    }
+
+    fn indent(&mut self) {
+        if !self.terse {
+            for _ in 0..self.depth {
+                self.out.push_str("  ");
+            }
+        }
+    }
+
+    fn open(&mut self, tag: &str) {
+        self.indent();
+        let _ = write!(self.out, "<{tag}>");
+        self.nl();
+        self.depth += 1;
+    }
+
+    fn close(&mut self, tag: &str) {
+        self.depth = self.depth.saturating_sub(1);
+        self.indent();
+        let _ = write!(self.out, "</{tag}>");
+        self.nl();
+    }
+
+    fn empty(&mut self, tag: &str) {
+        self.indent();
+        let _ = write!(self.out, "<{tag}/>");
+        self.nl();
+    }
+
+    fn leaf(&mut self, tag: &str, text: &str) {
+        self.indent();
+        let _ = write!(self.out, "<{tag}>");
+        write_escaped(&mut self.out, text);
+        let _ = write!(self.out, "</{tag}>");
+        self.nl();
+    }
+
+    fn finish(mut self) -> String {
+        if self.terse && !self.out.ends_with('\n') {
+            self.out.push('\n');
+        }
+        self.out
+    }
+}
+
+fn write_escaped(out: &mut String, text: &str) {
+    for ch in text.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(a: &[&str]) -> Vec<OsString> {
+        a.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn parses_xmlexporter_flags() {
+        let inv = parse(&args(&[
+            "-I", "dir1", "-Idir2", "-o", "-r", "-t", "-u", "-s", "Spec",
+        ]))
+        .expect("parses");
+        assert_eq!(
+            inv,
+            Invocation {
+                spec: PathBuf::from("Spec.tla"),
+                includes: vec![PathBuf::from("dir1"), PathBuf::from("dir2")],
+                offline: true,
+                restrict: true,
+                terse: true,
+                uncomment: true,
+            }
+        );
+        let combined = parse(&args(&["-ortu", "Spec.tla"])).expect("combined flags parse");
+        assert!(combined.offline && combined.restrict && combined.terse && combined.uncomment);
+        assert_eq!(parse(&args(&["-h"])), Err(ArgError::Help));
+        assert_eq!(parse(&args(&["-help"])), Err(ArgError::Help));
+        assert_eq!(parse(&args(&[])), Err(ArgError::NoSpec));
+        assert_eq!(
+            parse(&args(&["-I"])),
+            Err(ArgError::MissingValue("-I".into()))
+        );
+        assert!(matches!(
+            parse(&args(&["A.tla", "B.tla"])),
+            Err(ArgError::TooManySpecs(..))
+        ));
+    }
+
+    #[test]
+    fn parses_dump_sexpr_with_tricky_operators() {
+        let line = r#"(OpApplNode level="1" (operator BuiltInKind:(:>)) (operands (OpApplNode level="1" (operator UserDefinedOpKind:(+)@5:1) (operands)) (StringNode level="0" StringValue=" a \"q\"")))"#;
+        let expr = parse_dump_line(line, "M").expect("parses");
+        let mut refs = Vec::new();
+        collect_refs(&expr, &mut refs);
+        assert_eq!(
+            refs,
+            vec![
+                RefKey {
+                    tag: "BuiltInKind".into(),
+                    name: "(:>)".into(),
+                    loc: None,
+                },
+                RefKey {
+                    tag: "UserDefinedOpKind".into(),
+                    name: "(+)".into(),
+                    loc: Some(("M".into(), 5, 1)),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn exports_valid_xml_for_a_module() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("Sample.tla");
+        std::fs::write(
+            &path,
+            "---- MODULE Sample ----\nEXTENDS Naturals\nCONSTANT N\nVARIABLE x\nASSUME N > 0\nInc(a) == a + 1\nInit == x = 0\nNext == x' = Inc(x)\n====\n",
+        )
+        .expect("write");
+        let lib = build_library(&path, &[], &ModulePath::default());
+        let checked = check_file(&path, &lib);
+        assert!(checked.accepted(), "{:?}", checked.errors());
+        let xml = export_xml(&checked, &lib, true, false);
+        assert!(xml.contains("<RootModule>Sample</RootModule>"), "{xml}");
+        assert!(xml.contains("<uniquename>Inc</uniquename>"), "{xml}");
+        assert!(xml.contains("<leibnizparam>"), "{xml}");
+        assert!(xml.contains("<leibniz/>"), "{xml}");
+        assert!(xml.contains("<ModuleNodeRef>"), "{xml}");
+        let terse = export_xml(&checked, &lib, true, true);
+        assert_eq!(terse.lines().count(), 1, "terse output should be one line");
+    }
+}

@@ -178,6 +178,8 @@ pub struct Draft {
     /// Set for a `--simulate` check once its options parsed, from before it runs
     pub simulation: Option<Simulation>,
     pub notes: Vec<String>,
+    /// Stale PlusCal translation warnings detected in loaded `.tla` files
+    pub pcal_warnings: Vec<String>,
     /// What Print and PrintT printed, in the order TLC prints it, one line each: the ASSUMEs'
     /// and constant definitions' lines, then the search's
     pub prints: Vec<String>,
@@ -264,6 +266,7 @@ impl Draft {
             mode: Mode::Exhaustive,
             simulation: None,
             notes: Vec::new(),
+            pcal_warnings: Vec::new(),
             prints: Vec::new(),
             gpu_ineligible: None,
             model_summary: None,
@@ -512,7 +515,12 @@ impl Report {
             "trace": self.draft.trace,
             "lasso_trace": self.draft.lasso_trace,
             "error": error,
-            "notes": self.draft.notes,
+            "notes": self
+                .draft
+                .notes
+                .iter()
+                .chain(&self.draft.pcal_warnings)
+                .collect::<Vec<_>>(),
             "prints": self.draft.prints,
             "gpu_ineligible": self.draft.gpu_ineligible,
             "model": self.draft.model_summary,
@@ -626,6 +634,9 @@ impl Report {
                 "warpspec {}: {verb} {spec} with {cfg} {on}",
                 env!("CARGO_PKG_VERSION")
             );
+        }
+        for w in &self.draft.pcal_warnings {
+            println!("Warning: {w}");
         }
         // TLC prints these as it evaluates the ASSUMEs and constants and explores states,
         // before its result

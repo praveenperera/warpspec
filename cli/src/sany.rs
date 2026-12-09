@@ -187,6 +187,7 @@ impl Outcome {
 pub struct SpecResult {
     pub spec: PathBuf,
     pub checked: Checked,
+    pub pcal_warnings: Vec<Diagnostic>,
 }
 
 impl SpecResult {
@@ -235,7 +236,22 @@ pub fn run(inv: &Invocation, search: &Search, tla_path: &[PathBuf]) -> Vec<SpecR
         };
         let checked = check_file(&spec, &library);
         let accepted = checked.accepted();
-        results.push(SpecResult { spec, checked });
+        let paths: Vec<PathBuf> = checked
+            .sources()
+            .iter()
+            .filter_map(|s| s.path.clone())
+            .collect();
+        let pcal_warnings = crate::pcal::check_stale_files(&paths)
+            .into_iter()
+            .map(|(module, path, msg)| {
+                Diagnostic::new(Phase::Parse, module, None, msg).in_file(Some(path))
+            })
+            .collect();
+        results.push(SpecResult {
+            spec,
+            checked,
+            pcal_warnings,
+        });
         if !accepted {
             break;
         }
@@ -303,7 +319,7 @@ pub fn main(args: &[OsString], search: Search) -> ExitCode {
         for d in r.checked.errors() {
             eprintln!("{}", Shown::new(d, &r.spec, "error"));
         }
-        for d in r.checked.warnings() {
+        for d in r.checked.warnings().iter().chain(&r.pcal_warnings) {
             eprintln!("{}", Shown::new(d, &r.spec, "warning"));
         }
     }
@@ -403,12 +419,19 @@ fn to_json(results: &[SpecResult], last: Outcome) -> Value {
             let diags = |list: &[Diagnostic]| -> Vec<Value> {
                 list.iter().map(|d| diagnostic_json(d, &r.spec)).collect()
             };
+            let warnings: Vec<Value> = r
+                .checked
+                .warnings()
+                .iter()
+                .chain(&r.pcal_warnings)
+                .map(|d| diagnostic_json(d, &r.spec))
+                .collect();
             json!({
                 "spec": r.spec,
                 "module": r.checked.root(),
                 "accepted": r.checked.accepted(),
                 "errors": diags(r.checked.errors()),
-                "warnings": diags(r.checked.warnings()),
+                "warnings": warnings,
             })
         })
         .collect();

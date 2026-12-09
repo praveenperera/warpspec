@@ -1,0 +1,987 @@
+//! Integration tests for CLI parity with TLC and EveryState across `-simulate`, stale PlusCal
+//! translation warnings, `-lncheck off`, `--coverage --json`, `warpspec java
+//! tla2sany.xml.XMLExporter`, and `JavaTime` handling in `warpspec tlc`.
+
+#[path = "support/harness.rs"]
+mod harness;
+
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use harness::{AUTO_COLD, cache_dir, cpu_backend, json, repo};
+
+const BACKENDS: &[&str] = &[AUTO_COLD, "jit", "rustc"];
+
+fn bin() -> &'static str {
+    env!("CARGO_BIN_EXE_warpspec")
+}
+
+fn run_raw(cwd: &Path, args: &[&str], env: &[(&str, &str)]) -> Output {
+    let mut cmd = Command::new(bin());
+    cmd.args(args)
+        .current_dir(cwd)
+        .env("WARPSPEC_CACHE_DIR", cache_dir())
+        .env("WARPSPEC_CACHE_MAX", "2G")
+        .env_remove("WARPSPEC_CODE_CACHE_MAX")
+        .env_remove("WARPSPEC_TIER0_RACE");
+    for &(k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.output().expect("run warpspec")
+}
+
+fn tlc_on(backend: &str, cwd: &Path, args: &[&str]) -> Output {
+    let mut full = vec!["tlc"];
+    full.extend_from_slice(args);
+    let mut env = vec![("WARPSPEC_CPU_BACKEND", cpu_backend(backend))];
+    if backend != AUTO_COLD {
+        env.push(("WARPSPEC_TIER0", "off"));
+    }
+    run_raw(cwd, &full, &env)
+}
+
+fn check_on(backend: &str, cwd: &Path, args: &[&str]) -> Output {
+    let mut full = vec!["check", "--cpu", "--cpu-backend", cpu_backend(backend)];
+    if backend == AUTO_COLD {
+        full.push("--no-cache");
+    }
+    full.extend_from_slice(args);
+    let mut env = Vec::new();
+    if backend != AUTO_COLD {
+        env.push(("WARPSPEC_TIER0", "off"));
+    }
+    run_raw(cwd, &full, &env)
+}
+
+fn stdout(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+fn stderr(out: &Output) -> String {
+    String::from_utf8_lossy(&out.stderr).into_owned()
+}
+
+fn write_file(dir: &Path, name: &str, text: &str) -> PathBuf {
+    let p = dir.join(name);
+    std::fs::write(&p, text).expect("write fixture file");
+    p
+}
+
+/// Checks that every non-empty line in `-tool` stdout sits strictly inside
+/// `@!@!@STARTMSG ... @!@!@` / `@!@!@ENDMSG ... @!@!@` frames
+fn assert_strict_tool_frames(text: &str) {
+    let mut inside = false;
+    let mut frames = 0usize;
+    for line in text.lines() {
+        if line.starts_with("@!@!@STARTMSG ") && line.ends_with(" @!@!@") {
+            assert!(!inside, "nested STARTMSG: {line}\n{text}");
+            inside = true;
+            frames += 1;
+        } else if line.starts_with("@!@!@ENDMSG ") && line.ends_with(" @!@!@") {
+            assert!(inside, "unmatched ENDMSG: {line}\n{text}");
+            inside = false;
+        } else {
+            assert!(
+                inside,
+                "text written outside -tool frames: {line:?}\n{text}"
+            );
+        }
+    }
+    assert!(!inside, "unclosed -tool frame:\n{text}");
+    assert!(frames > 0, "no -tool frames found:\n{text}");
+}
+
+/// Locates `tla2tools.jar` if present on this machine for side-by-side TLC verification
+fn tla2tools_jar() -> Option<PathBuf> {
+    if let Some(p) = std::env::var_os("TLA2TOOLS_JAR") {
+        let path = PathBuf::from(p);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    let candidates = [
+        repo().join("tools/tla2tools.jar"),
+        PathBuf::from("/home/praveen/code/warpspec/tools/tla2tools.jar"),
+    ];
+    candidates.into_iter().find(|p| p.is_file())
+}
+
+#[test]
+fn simulate_file_prefix_writes_valid_tla_modules() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "TwoVar.tla",
+        "---- MODULE TwoVar ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = 0 /\\ y = 1\nNext == (x < 3 /\\ x' = x + 1 /\\ y' = y + 1) \\/ (x = 3 /\\ x' = 0 /\\ y' = 1)\nInv == x < 2\n====\n",
+    );
+    write_file(dir.path(), "TwoVar.cfg", "INIT Init\nNEXT Next\n");
+    write_file(
+        dir.path(),
+        "TwoVarFail.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+
+    for backend in ["jit", "rustc"] {
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        let prefix = out_dir.path().join("sim");
+        let sim_opt = format!("num=3,file={}", prefix.display());
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-simulate",
+                &sim_opt,
+                "-depth",
+                "4",
+                "-seed",
+                "42",
+                "TwoVar",
+            ],
+        );
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
+        assert!(
+            text.contains("The number of states generated:"),
+            "{backend}: {text}"
+        );
+
+        for i in 0..3 {
+            let file = out_dir.path().join(format!("sim_0_{i}"));
+            assert!(file.is_file(), "{backend}: missing {}", file.display());
+            let body = std::fs::read_to_string(&file).expect("read trace file");
+            assert!(
+                body.contains(&format!("MODULE sim_0_{i}")),
+                "{backend}: {body}"
+            );
+            assert!(body.contains("STATE_1 == "), "{backend}: {body}");
+            assert!(body.contains("/\\ x = 0"), "{backend}: {body}");
+            assert!(body.contains("/\\ y = 1"), "{backend}: {body}");
+            assert!(body.contains("STATE_5 == "), "{backend}: {body}");
+            assert!(body.contains("===="), "{backend}: {body}");
+
+            // Each written behavior module parses cleanly as TLA+ syntax (matching TLC's
+            // SimulationWorker format, which omits VARIABLE declarations so SANY reports only
+            // undeclared identifiers with exit 4, never a parse error exit 255)
+            let tla_copy = out_dir.path().join(format!("sim_0_{i}.tla"));
+            std::fs::copy(&file, &tla_copy).expect("copy as .tla");
+            let sany = run_raw(
+                out_dir.path(),
+                &["sany", tla_copy.to_str().expect("utf-8")],
+                &[],
+            );
+            assert_eq!(
+                sany.status.code(),
+                Some(4),
+                "{backend} sany unexpected parse error on {}:\n{}\n{}",
+                file.display(),
+                stdout(&sany),
+                stderr(&sany)
+            );
+        }
+        assert!(
+            !out_dir.path().join("sim_0_3").exists(),
+            "{backend}: unexpected 4th trace file"
+        );
+
+        // When behavior 0 fails an invariant, TLC writes no trace file for the failed behavior
+        let fail_dir = tempfile::tempdir().expect("fail_dir");
+        let fail_prefix = fail_dir.path().join("fail");
+        let fail_opt = format!("num=2,file={}", fail_prefix.display());
+        let fail_out = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-simulate",
+                &fail_opt,
+                "-depth",
+                "4",
+                "-config",
+                "TwoVarFail.cfg",
+                "TwoVar",
+            ],
+        );
+        assert_eq!(
+            fail_out.status.code(),
+            Some(12),
+            "{backend}: {}",
+            stdout(&fail_out)
+        );
+        assert!(
+            !fail_dir.path().join("fail_0_0").exists(),
+            "{backend}: failed behavior 0 should not write a completed trace file"
+        );
+    }
+}
+
+#[test]
+fn simulate_unbounded_runs_until_error_or_signal() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "AlwaysFail.tla",
+        "---- MODULE AlwaysFail ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == x < 3\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "AlwaysFail.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    // Omitting `num=` stops as soon as an error is found
+    let out = tlc_on(
+        "jit",
+        dir.path(),
+        &["-workers", "1", "-simulate", "-depth", "5", "AlwaysFail"],
+    );
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(12), "{text}");
+    assert!(text.contains("Invariant Inv is violated."), "{text}");
+
+    // On a passing spec, omitting `num=` keeps simulating past 10,000 until killed by SIGINT
+    #[cfg(unix)]
+    {
+        write_file(
+            dir.path(),
+            "SafeLoop.tla",
+            "---- MODULE SafeLoop ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nInv == x < 3\n====\n",
+        );
+        write_file(
+            dir.path(),
+            "SafeLoop.cfg",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        let mut child = Command::new(bin())
+            .args([
+                "tlc",
+                "-workers",
+                "1",
+                "-simulate",
+                "-depth",
+                "2",
+                "SafeLoop",
+            ])
+            .current_dir(dir.path())
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_CACHE_MAX", "2G")
+            .env("WARPSPEC_CPU_BACKEND", "jit")
+            .env("WARPSPEC_TIER0", "off")
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .expect("spawn unbounded simulate");
+
+        // Wait up to 3s for model compilation + startup; a bounded 10k depth-2 simulation finishes
+        // in milliseconds once started, whereas unbounded keeps running until signalled
+        std::thread::sleep(std::time::Duration::from_millis(1200));
+        assert!(
+            child.try_wait().expect("try_wait").is_none(),
+            "unbounded -simulate exited early instead of running until Ctrl-C"
+        );
+        // SAFETY: sending SIGINT to our own spawned child process
+        unsafe {
+            libc::kill(child.id() as libc::pid_t, libc::SIGINT);
+        }
+        let status = child.wait().expect("wait child after SIGINT");
+        assert!(
+            !status.success(),
+            "expected non-zero termination after SIGINT, got {status:?}"
+        );
+    }
+}
+
+#[test]
+fn simulate_depth_minus_one_walks_past_default_depth() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "DeepFail.tla",
+        "---- MODULE DeepFail ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == x < 150\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "DeepFail.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+
+    // Default depth 100 misses x = 150
+    let bounded = tlc_on(
+        "jit",
+        dir.path(),
+        &["-workers", "1", "-simulate", "num=1", "DeepFail"],
+    );
+    assert_eq!(bounded.status.code(), Some(0), "{}", stdout(&bounded));
+
+    // `warpspec tlc -depth -1` reaches x = 150 and reports violation (exit 12)
+    for backend in ["jit", "rustc"] {
+        let out = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-simulate",
+                "num=1",
+                "-depth",
+                "-1",
+                "DeepFail",
+            ],
+        );
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("Invariant Inv is violated."),
+            "{backend}: {text}"
+        );
+    }
+
+    // `warpspec check --simulate --depth -1` also reaches x = 150 (exit 12)
+    let chk = check_on(
+        "jit",
+        dir.path(),
+        &[
+            "DeepFail.tla",
+            "DeepFail.cfg",
+            "--simulate",
+            "--num-traces",
+            "1",
+            "--depth",
+            "-1",
+            "--json",
+        ],
+    );
+    assert_eq!(chk.status.code(), Some(12), "{}", stdout(&chk));
+    let report = json(&chk);
+    assert_eq!(report["result"], "violation");
+    assert_eq!(report["violation"]["property"], "Inv");
+}
+
+#[test]
+fn simulate_aril_is_honored_and_mixes_rng_seed() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "BranchAril.tla",
+        "---- MODULE BranchAril ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == IF x < 3 THEN x' \\in {0, x + 1} ELSE x' = 4\nInv == x # 4\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "BranchAril.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    write_file(
+        dir.path(),
+        "DetAril.tla",
+        "---- MODULE DetAril ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\n====\n",
+    );
+    write_file(dir.path(), "DetAril.cfg", "INIT Init\nNEXT Next\n");
+
+    // In `warpspec tlc`, `-aril 7` emits no ignored-flag warning and prints `and aril 7`
+    let out = tlc_on(
+        "jit",
+        dir.path(),
+        &[
+            "-workers",
+            "1",
+            "-simulate",
+            "num=2",
+            "-depth",
+            "4",
+            "-seed",
+            "42",
+            "-aril",
+            "7",
+            "DetAril",
+        ],
+    );
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains("Simulation using seed 42 and aril 7"),
+        "{text}"
+    );
+    assert!(!text.contains("-aril is ignored"), "{text}");
+
+    // Mixing different `aril` values into the same base seed alters the random trajectories
+    let run_aril = |aril: &str| {
+        let o = check_on(
+            "jit",
+            dir.path(),
+            &[
+                "BranchAril.tla",
+                "BranchAril.cfg",
+                "--simulate",
+                "--num-traces",
+                "200",
+                "--depth",
+                "20",
+                "--seed",
+                "42",
+                "--aril",
+                aril,
+                "--json",
+            ],
+        );
+        assert_eq!(o.status.code(), Some(12), "{}", stdout(&o));
+        let v = json(&o);
+        (
+            v["simulation"]["failing_trace"].as_u64(),
+            v["simulation"]["states_generated"].as_u64(),
+            v["trace"].clone(),
+        )
+    };
+    let a0 = run_aril("0");
+    let a0_repeat = run_aril("0");
+    assert_eq!(a0, a0_repeat, "same seed and aril must be reproducible");
+    // Try a few aril values; at least one must produce a different trajectory/count
+    let diff = ["7", "13", "99"].iter().any(|aril| run_aril(aril) != a0);
+    assert!(diff, "mixing aril into RNG seed should vary random walks");
+}
+
+#[test]
+fn stale_pluscal_warnings_in_sany_check_and_tlc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let src = "\
+---- MODULE PcalStale ----
+EXTENDS Naturals
+(*--algorithm PcalStale
+variable x = 0;
+begin
+  Step: x := x + 1;
+end algorithm; *)
+====
+";
+    let path = write_file(dir.path(), "PcalStale.tla", src);
+    // Translate cleanly using `warpspec pcal`
+    let tr = run_raw(
+        dir.path(),
+        &["pcal", "-nocfg", path.to_str().expect("utf-8")],
+        &[],
+    );
+    assert_eq!(
+        tr.status.code(),
+        Some(0),
+        "pcal failed:\n{}\n{}",
+        stdout(&tr),
+        stderr(&tr)
+    );
+    write_file(
+        dir.path(),
+        "PcalStale.cfg",
+        "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n",
+    );
+    let fresh = std::fs::read_to_string(&path).expect("read translated");
+
+    // 1. Fresh translation produces NO stale-translation warnings
+    let sany_ok = run_raw(dir.path(), &["sany", "--json", "PcalStale.tla"], &[]);
+    assert_eq!(sany_ok.status.code(), Some(0));
+    assert!(
+        json(&sany_ok)["specs"][0]["warnings"]
+            .as_array()
+            .expect("warnings")
+            .is_empty(),
+        "fresh translation should emit no warnings: {}",
+        stdout(&sany_ok)
+    );
+
+    let tlc_ok = tlc_on("jit", dir.path(), &["-tool", "-workers", "1", "PcalStale"]);
+    let tlc_ok_text = stdout(&tlc_ok);
+    assert_eq!(tlc_ok.status.code(), Some(0), "{tlc_ok_text}");
+    assert_strict_tool_frames(&tlc_ok_text);
+    assert!(
+        !tlc_ok_text.contains("changed since the last translation"),
+        "{tlc_ok_text}"
+    );
+
+    // 2. Edit ONLY the TLA+ translation -> TLA-only warning
+    let tla_edited = fresh.replace("x' = x + 1", "x' = x + 2");
+    assert_ne!(tla_edited, fresh);
+    std::fs::write(&path, &tla_edited).expect("write tla-edited");
+
+    let want_tla =
+        "The TLA+ translation in module PcalStale has changed since the last translation.";
+    let sany_tla = run_raw(dir.path(), &["sany", "PcalStale.tla"], &[]);
+    assert_eq!(sany_tla.status.code(), Some(0));
+    assert!(
+        stderr(&sany_tla).contains(want_tla),
+        "{}",
+        stderr(&sany_tla)
+    );
+
+    let sany_tla_json = run_raw(dir.path(), &["sany", "--json", "PcalStale.tla"], &[]);
+    assert_eq!(sany_tla_json.status.code(), Some(0));
+    assert!(
+        json(&sany_tla_json)["specs"][0]["warnings"]
+            .as_array()
+            .expect("warnings")
+            .iter()
+            .any(|w| w["message"].as_str() == Some(want_tla)),
+        "{}",
+        stdout(&sany_tla_json)
+    );
+
+    let chk_tla = check_on(
+        "jit",
+        dir.path(),
+        &["PcalStale.tla", "PcalStale.cfg", "--json"],
+    );
+    assert_eq!(chk_tla.status.code(), Some(0));
+    assert!(
+        json(&chk_tla)["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .any(|n| n.as_str() == Some(want_tla)),
+        "{}",
+        stdout(&chk_tla)
+    );
+
+    let tlc_tla_tool = tlc_on("jit", dir.path(), &["-tool", "-workers", "1", "PcalStale"]);
+    let tlc_tla_text = stdout(&tlc_tla_tool);
+    assert_eq!(tlc_tla_tool.status.code(), Some(0), "{tlc_tla_text}");
+    assert_strict_tool_frames(&tlc_tla_text);
+    assert!(tlc_tla_text.contains(want_tla), "{tlc_tla_text}");
+    assert!(
+        stderr(&tlc_tla_tool).is_empty(),
+        "tlc -tool should not leak warnings to stderr: {}",
+        stderr(&tlc_tla_tool)
+    );
+
+    // 3. Edit ONLY the PlusCal algorithm -> PlusCal-only warning
+    let pcal_edited = fresh.replace("x := x + 1;", "x := x + 2;");
+    assert_ne!(pcal_edited, fresh);
+    std::fs::write(&path, &pcal_edited).expect("write pcal-edited");
+    let want_pcal =
+        "The PlusCal algorithm in module PcalStale has changed since the last translation.";
+    let tlc_pcal = tlc_on("jit", dir.path(), &["-workers", "1", "PcalStale"]);
+    assert_eq!(tlc_pcal.status.code(), Some(0));
+    assert!(
+        stdout(&tlc_pcal).contains(want_pcal),
+        "{}",
+        stdout(&tlc_pcal)
+    );
+
+    // 4. Edit BOTH -> combined warning (even with `-nowarning`, matching TLC)
+    let both_edited = fresh
+        .replace("x := x + 1;", "x := x + 2;")
+        .replace("x' = x + 1", "x' = x + 3");
+    std::fs::write(&path, &both_edited).expect("write both-edited");
+    let want_both = "Both the PlusCal algorithm and its TLA+ translation in module PcalStale have changed since the last translation.";
+    let tlc_both = tlc_on(
+        "jit",
+        dir.path(),
+        &["-tool", "-nowarning", "-workers", "1", "PcalStale"],
+    );
+    let tlc_both_text = stdout(&tlc_both);
+    assert_eq!(tlc_both.status.code(), Some(0), "{tlc_both_text}");
+    assert_strict_tool_frames(&tlc_both_text);
+    assert!(tlc_both_text.contains(want_both), "{tlc_both_text}");
+
+    // 5. Wildcard `\in STRING` suppresses both checksums
+    let suppressed: String = both_edited
+        .lines()
+        .map(|l| {
+            if l.starts_with("\\* BEGIN TRANSLATION") {
+                "\\* BEGIN TRANSLATION (chksum(pcal) \\in STRING /\\ chksum(tla) \\in STRING)"
+            } else {
+                l
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    std::fs::write(&path, &suppressed).expect("write wildcard");
+    let sany_wild = run_raw(dir.path(), &["sany", "--json", "PcalStale.tla"], &[]);
+    assert_eq!(sany_wild.status.code(), Some(0));
+    assert!(
+        json(&sany_wild)["specs"][0]["warnings"]
+            .as_array()
+            .expect("warnings")
+            .is_empty(),
+        "wildcard checksum should suppress warnings: {}",
+        stdout(&sany_wild)
+    );
+}
+
+#[test]
+fn lncheck_off_skips_temporal_liveness_and_preserves_init_and_action_properties() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "LiveOff.tla",
+        "---- MODULE LiveOff ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nInitBad == x = 1\nBoxBad == [](x < 1)\nActBad == [][x' = 0]_x\nTempBad == <>(x = 5)\n====\n",
+    );
+    for (cfg_name, prop) in [
+        ("InitBad.cfg", "PROPERTY InitBad\n"),
+        ("BoxBad.cfg", "PROPERTY BoxBad\n"),
+        ("ActBad.cfg", "PROPERTY ActBad\n"),
+        ("TempBad.cfg", "PROPERTY TempBad\n"),
+        ("Mixed.cfg", "PROPERTY ActBad\nPROPERTY TempBad\n"),
+    ] {
+        write_file(dir.path(), cfg_name, &format!("SPECIFICATION Spec\n{prop}"));
+    }
+
+    for backend in BACKENDS {
+        // Temporal liveness property fails without `-lncheck off` (exit 13), passes with `-lncheck off` (exit 0)
+        let normal = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-deadlock",
+                "-config",
+                "TempBad.cfg",
+                "LiveOff",
+            ],
+        );
+        assert_eq!(
+            normal.status.code(),
+            Some(13),
+            "{backend}: {}",
+            stdout(&normal)
+        );
+
+        let temp_off = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-deadlock",
+                "-lncheck",
+                "off",
+                "-config",
+                "TempBad.cfg",
+                "LiveOff",
+            ],
+        );
+        assert_eq!(
+            temp_off.status.code(),
+            Some(0),
+            "{backend}: {}",
+            stdout(&temp_off)
+        );
+
+        // `[]P` remains checked as an invariant (exit 12)
+        let box_off = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-deadlock",
+                "-lncheck",
+                "off",
+                "-config",
+                "BoxBad.cfg",
+                "LiveOff",
+            ],
+        );
+        assert_eq!(
+            box_off.status.code(),
+            Some(12),
+            "{backend}: {}",
+            stdout(&box_off)
+        );
+
+        // Initial-state PROPERTY remains checked (exit 13)
+        let init_off = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-deadlock",
+                "-lncheck",
+                "off",
+                "-config",
+                "InitBad.cfg",
+                "LiveOff",
+            ],
+        );
+        assert_eq!(
+            init_off.status.code(),
+            Some(13),
+            "{backend}: {}",
+            stdout(&init_off)
+        );
+        assert!(
+            stdout(&init_off).contains("Property InitBad is violated by the initial state"),
+            "{backend}: {}",
+            stdout(&init_off)
+        );
+
+        // Action PROPERTY `[][A]_v` remains checked (exit 13)
+        let act_off = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-deadlock",
+                "-lncheck",
+                "off",
+                "-config",
+                "ActBad.cfg",
+                "LiveOff",
+            ],
+        );
+        assert_eq!(
+            act_off.status.code(),
+            Some(13),
+            "{backend}: {}",
+            stdout(&act_off)
+        );
+        assert!(
+            stdout(&act_off).contains("Action property ActBad is violated"),
+            "{backend}: {}",
+            stdout(&act_off)
+        );
+
+        // Mixed action + temporal liveness refuses cleanly rather than silently disagreeing with TLC
+        let mixed_off = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-deadlock",
+                "-lncheck",
+                "off",
+                "-config",
+                "Mixed.cfg",
+                "LiveOff",
+            ],
+        );
+        assert_eq!(
+            mixed_off.status.code(),
+            Some(1),
+            "{backend}: {}",
+            stdout(&mixed_off)
+        );
+    }
+}
+
+#[test]
+fn coverage_json_reports_init_and_actions_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    write_file(
+        dir.path(),
+        "CovSpec.tla",
+        "---- MODULE CovSpec ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nInc == x < 2 /\\ x' = x + 1\nReset == x = 2 /\\ x' = 0\nNext == Inc \\/ Reset\n====\n",
+    );
+    write_file(dir.path(), "CovSpec.cfg", "INIT Init\nNEXT Next\n");
+
+    let out = check_on(
+        "jit",
+        dir.path(),
+        &["CovSpec.tla", "CovSpec.cfg", "--coverage", "--json"],
+    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let v = json(&out);
+    let rows = v["coverage"].as_array().expect("coverage array");
+    assert_eq!(rows.len(), 3, "{v:#}");
+    assert_eq!(rows[0]["action"], "Init");
+    assert_eq!(rows[0]["distinct"], 1);
+    assert_eq!(rows[0]["generated"], 1);
+    assert!(rows[0]["location"].is_string());
+
+    let by_name: HashMap<&str, (u64, u64)> = rows
+        .iter()
+        .map(|r| {
+            (
+                r["action"].as_str().expect("action"),
+                (
+                    r["distinct"].as_u64().expect("distinct"),
+                    r["generated"].as_u64().expect("generated"),
+                ),
+            )
+        })
+        .collect();
+    assert_eq!(by_name.get("Inc"), Some(&(2, 2)), "{rows:#?}");
+    assert_eq!(by_name.get("Reset"), Some(&(0, 1)), "{rows:#?}");
+}
+
+#[test]
+fn java_xmlexporter_exports_sany_xml_and_matches_tla2tools() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let inc_dir = dir.path().join("inc");
+    std::fs::create_dir(&inc_dir).expect("mkdir inc");
+    write_file(
+        &inc_dir,
+        "Helper.tla",
+        "---- MODULE Helper ----\nEXTENDS Naturals\nDouble(n) == n + n\n====\n",
+    );
+    let spec = write_file(
+        dir.path(),
+        "XmlSample.tla",
+        "---- MODULE XmlSample ----\nEXTENDS Naturals, Helper\nCONSTANT N\nVARIABLE x\nASSUME N > 0\nInc(a) == Double(a) + 1\nInit == x = 0\nNext == x' = Inc(x)\n====\n",
+    );
+
+    // `-h` prints usage and exits 0
+    let help = run_raw(
+        dir.path(),
+        &[
+            "java",
+            "-cp",
+            "tla2tools.jar",
+            "tla2sany.xml.XMLExporter",
+            "-h",
+        ],
+        &[],
+    );
+    assert_eq!(help.status.code(), Some(0), "{}", stdout(&help));
+    assert!(stdout(&help).contains("XMLExporter"));
+
+    // Standard flags `-I`, `-o`, `-u`, `-s`, `-r`, `-t`
+    let out = run_raw(
+        dir.path(),
+        &[
+            "java",
+            "-cp",
+            "tla2tools.jar",
+            "tla2sany.xml.XMLExporter",
+            "-I",
+            inc_dir.to_str().expect("utf-8"),
+            "-o",
+            "-u",
+            "-s",
+            spec.to_str().expect("utf-8"),
+        ],
+        &[],
+    );
+    let xml = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr(&out));
+    assert!(
+        xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\""),
+        "{xml}"
+    );
+    assert!(xml.contains("<RootModule>XmlSample</RootModule>"), "{xml}");
+    assert!(xml.contains("<uniquename>Inc</uniquename>"), "{xml}");
+    assert!(xml.contains("<uniquename>Double</uniquename>"), "{xml}");
+    assert!(xml.contains("<leibnizparam>"), "{xml}");
+    assert!(xml.contains("<ModuleNodeRef>"), "{xml}");
+
+    // Every `<...Ref><UID>k</UID>` must resolve to an `<entry><UID>k</UID>` in `<context>`
+    let defined_uids: std::collections::HashSet<&str> = xml
+        .split("<entry>")
+        .skip(1)
+        .filter_map(|chunk| {
+            let after = chunk.split("<UID>").nth(1)?;
+            Some(after.split("</UID>").next()?.trim())
+        })
+        .collect();
+    assert!(!defined_uids.is_empty());
+    for part in xml.split("Ref>").skip(1) {
+        if let Some(after) = part.split("<UID>").nth(1)
+            && let Some(uid) = after.split("</UID>").next()
+            && !part.starts_with("\n  <")
+        {
+            let uid = uid.trim();
+            if uid.chars().all(|c| c.is_ascii_digit()) && !uid.is_empty() {
+                assert!(
+                    defined_uids.contains(uid),
+                    "dangling UID {uid} in XMLExporter output"
+                );
+            }
+        }
+    }
+
+    // `-t` terse mode produces single-line XML
+    let terse = run_raw(
+        dir.path(),
+        &[
+            "java",
+            "-cp",
+            "tla2tools.jar",
+            "tla2sany.xml.XMLExporter",
+            "-I",
+            inc_dir.to_str().expect("utf-8"),
+            "-r",
+            "-t",
+            spec.to_str().expect("utf-8"),
+        ],
+        &[],
+    );
+    assert_eq!(terse.status.code(), Some(0), "{}", stderr(&terse));
+    assert_eq!(stdout(&terse).lines().count(), 1);
+
+    // Invalid syntax exits 2
+    let bad = write_file(
+        dir.path(),
+        "Broken.tla",
+        "---- MODULE Broken ----\nInit == =\n====\n",
+    );
+    let bad_out = run_raw(
+        dir.path(),
+        &[
+            "java",
+            "tla2sany.xml.XMLExporter",
+            bad.to_str().expect("utf-8"),
+        ],
+        &[],
+    );
+    assert_eq!(bad_out.status.code(), Some(2));
+
+    // When `tla2tools.jar` + `java` are available, verify both produce the same core symbol set
+    if let Some(jar) = tla2tools_jar()
+        && let Ok(tlc_xml) = Command::new("java")
+            .args([
+                "-cp",
+                jar.to_str().expect("utf-8"),
+                "tla2sany.xml.XMLExporter",
+                "-I",
+                inc_dir.to_str().expect("utf-8"),
+                "-r",
+                spec.to_str().expect("utf-8"),
+            ])
+            .output()
+        && tlc_xml.status.success()
+    {
+        let tlc_text = stdout(&tlc_xml);
+        for sym in ["XmlSample", "N", "x", "Inc", "Init", "Next", "a"] {
+            let tag = format!("<uniquename>{sym}</uniquename>");
+            assert!(
+                tlc_text.contains(&tag) && xml.contains(&tag),
+                "symbol {sym} mismatch between TLC XMLExporter and warpspec XMLExporter"
+            );
+        }
+    }
+}
+
+#[test]
+fn tlc_java_time_works_at_startup_and_refuses_per_state_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Constant/ASSUME `JavaTime` works in `warpspec tlc`
+    write_file(
+        dir.path(),
+        "StartupTime.tla",
+        "---- MODULE StartupTime ----\nEXTENDS Naturals, TLC\nVARIABLE x\nASSUME JavaTime >= 0\nInit == x = 0\nNext == x' = x\n====\n",
+    );
+    write_file(dir.path(), "StartupTime.cfg", "INIT Init\nNEXT Next\n");
+    let ok = tlc_on("jit", dir.path(), &["-workers", "1", "StartupTime"]);
+    assert_eq!(ok.status.code(), Some(0), "{}", stdout(&ok));
+
+    // Per-state `JavaTime` is refused cleanly with a diagnostic (never silently returning 0)
+    write_file(
+        dir.path(),
+        "StateTime.tla",
+        "---- MODULE StateTime ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == IF x = 0 THEN JavaTime >= 0 ELSE TRUE\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "StateTime.cfg",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    let refused = tlc_on("jit", dir.path(), &["-workers", "1", "StateTime"]);
+    assert_eq!(refused.status.code(), Some(1), "{}", stdout(&refused));
+    assert!(
+        stdout(&refused).contains("JavaTime"),
+        "{}",
+        stdout(&refused)
+    );
+}

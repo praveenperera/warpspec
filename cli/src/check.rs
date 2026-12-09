@@ -93,8 +93,11 @@ pub fn parse_traces(s: &str) -> Result<u64, String> {
 }
 
 /// `--depth` under `--simulate`: a count as [`parse_count`] reads it, up to 2^31 - 1, the
-/// largest `-depth` TLC takes, a Java int
+/// largest `-depth` TLC takes, a Java int, or `-1` for unbounded behavior length
 pub fn parse_sim_depth(s: &str) -> Result<u64, String> {
+    if s == "-1" {
+        return Ok(Simulate::UNBOUNDED_DEPTH);
+    }
     let n = parse_count(s)?;
     if i32::try_from(n).is_err() {
         return Err(format!(
@@ -238,6 +241,17 @@ pub struct CheckOptions {
     /// `--unsafe-symmetry-liveness`, or `warpspec tlc`'s default and `--sound-symmetry-liveness`;
     /// None for a run that never checks them over the state graph (`warpspec conform`)
     pub symmetry_liveness: Option<crate::symmetry_liveness::SymmetryRequest>,
+    /// Compatibility hook for `warpspec tlc`: opt in to wall-clock `JavaTime` semantics where
+    /// the evaluator supports it, keeping `warpspec check` deterministic by default.
+    ///
+    /// Current refusal points in the evaluator crates (outside `cli/`):
+    /// - `gen/src/const_eval.rs` (`Builtins::tlc_name`): evaluates `JavaTime` at constant/ASSUME
+    ///   startup frames (recording the read for replay), and refuses per-state `JavaTime` calls
+    /// - `gen/src/const_eval.rs` (`Builtins::config_fields`): refuses `TLCGet("config").install`
+    ///   (used by `SmokeEWD998_SC.tla` alongside `IOEnvExec`)
+    /// - `interp/src/builtins.rs`: refuses `Bi::JavaTime` in the tier-0 interpreter
+    #[allow(dead_code)]
+    pub wall_clock_java_time: bool,
 }
 
 impl CheckOptions {
@@ -449,11 +463,14 @@ pub fn run(mut opts: CheckOptions) -> Report {
     let mut log = widen::Log::default();
     let mut narrow: Option<Narrow> = None;
     let mut cold = Cold::Pending;
+    // Check loaded `.tla` files once for stale PlusCal translations, matching TLC/SANY
+    let pcal_warnings = stale_pcal_warnings(&opts);
     // every layout the check tries runs the generator its first run pinned
     let mut generator = generator::CheckGenerator::default();
     loop {
         let mut draft = Draft::new(Some(&opts.spec));
         draft.mode = mode;
+        draft.pcal_warnings = pcal_warnings.clone();
         let mut after = None;
         let (mut verdict, compiled) =
             match run_into(&opts, &mut generator, &mut draft, &mut after, &mut cold) {
@@ -627,6 +644,35 @@ pub fn run(mut opts: CheckOptions) -> Report {
         draft.timings.total_s = start.elapsed().as_secs_f64();
         return Report { draft, verdict };
     }
+}
+
+/// Checks the root spec and any on-disk modules it imports for stale PlusCal translations
+fn stale_pcal_warnings(opts: &CheckOptions) -> Vec<String> {
+    if !opts.spec.is_file() {
+        return Vec::new();
+    }
+    let search: Vec<warpspec_syntax::SearchDir> = opts
+        .generator
+        .lib_first
+        .iter()
+        .cloned()
+        .map(warpspec_syntax::SearchDir::Dir)
+        .chain(std::iter::once(warpspec_syntax::SearchDir::RootDir))
+        .chain(
+            opts.generator
+                .libs
+                .iter()
+                .cloned()
+                .map(warpspec_syntax::SearchDir::Dir),
+        )
+        .collect();
+    let library = warpspec_syntax::Library::with_path(search);
+    let mut paths = vec![opts.spec.clone()];
+    paths.extend(warpspec_syntax::resolved_paths(&opts.spec, &library));
+    crate::pcal::check_stale_files(&paths)
+        .into_iter()
+        .map(|(_, _, msg)| msg)
+        .collect()
 }
 
 /// Moves the state dump the runner wrote to `stage` to its own path, as TLC wrote it: whole
@@ -1092,7 +1138,7 @@ fn run_ready(opts: &CheckOptions, report: &mut Draft, mut ready: Ready) -> Resul
         (&plan.search, cuda_found.as_ref().and_then(|f| f.replay))
     {
         plan.search = Search::Replay {
-            sim: *sim,
+            sim: sim.clone(),
             behavior,
         };
         plan.threads = 1;
@@ -1161,7 +1207,38 @@ fn run_ready(opts: &CheckOptions, report: &mut Draft, mut ready: Ready) -> Resul
     }
     if let (Some(sim), Some(run)) = (report.simulation.as_mut(), parsed.simulation) {
         report.timings.search_s = run.seconds;
+        let completed = run.traces_completed;
         sim.run = Some(run);
+        if let Some(prefix) = &sim.plan.file
+            && completed > 0
+        {
+            let (zero_model, code_cache) = match (&ready.exe, &ready.sim_model) {
+                (Exe::Zero { model, cache, .. }, _) => (
+                    Some(model),
+                    cache
+                        .as_deref()
+                        .and_then(|d| crate::zero_rustc::code_cache::CodeCache::new(d).ok()),
+                ),
+                (_, Some(model)) => (Some(model), None),
+                _ => (None, None),
+            };
+            let Some(model) = zero_model else {
+                return Err(Stop::new(
+                    StopKind::Runner,
+                    "-simulate file= requires a zero-rustc lowering to decode simulated behaviors",
+                ));
+            };
+            crate::sim_file::write_behaviors(
+                prefix,
+                &model.model,
+                &model.description,
+                code_cache.as_ref(),
+                sim.plan.rng_seed(),
+                sim.plan.depth,
+                completed,
+            )
+            .map_err(|e| Stop::new(StopKind::Runner, format!("write -simulate file: {e:#}")))?;
+        }
     }
     report.prints.extend(parsed.prints);
     report.runner_log = parsed.log;
@@ -1201,6 +1278,8 @@ pub(crate) struct Ready {
     pub actions: Vec<String>,
     /// How the liveness pass decides temporal PROPERTIES under a SYMMETRY, when it meets them
     pub symmetry_liveness: Option<SymmetryRun>,
+    /// Lowered zero-rustc model metadata for `-simulate file=PREFIX` when `exe` is `Exe::Built`
+    pub sim_model: Option<runner::ZeroModel>,
     /// The generation's scratch space, where a `--no-cache` check keeps the model the runner
     /// reads, which lives until the runner is done
     _files: GenFiles,
@@ -1245,7 +1324,10 @@ pub(crate) fn prepare(
     race: Option<crate::interp::Race>,
 ) -> Result<Prep, Stop> {
     let usage = |m: String| Stop::new(StopKind::Usage, m);
-    report.simulation = opts.simulate.map(|plan| Simulation { plan, run: None });
+    report.simulation = opts
+        .simulate
+        .clone()
+        .map(|plan| Simulation { plan, run: None });
     let inputs = Inputs::resolve(&opts.spec, opts.cfg.as_deref())?;
     report.spec = Some(inputs.spec.clone());
     report.cfg = Some(inputs.cfg.clone());
@@ -1264,12 +1346,12 @@ pub(crate) fn prepare(
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
     // every generator run evaluates `TLCGet("config")` as the run reports it
     let flags = GenFlags {
-        seed: match (opts.seed, opts.simulate) {
+        seed: match (opts.seed, &opts.simulate) {
             (Some(s), _) => RunSeed::Given(s),
             (None, Some(sim)) => RunSeed::Picked(sim.seed.bits()),
             (None, None) => RunSeed::Random,
         },
-        simulate: opts.simulate.map(|s| SimulateMode {
+        simulate: opts.simulate.as_ref().map(|s| SimulateMode {
             num: s.num,
             depth: s.depth,
         }),
@@ -1483,7 +1565,7 @@ pub(crate) fn prepare(
                 .clone()
                 .expect("a GPU check's generation, run or recorded, holds its blockers");
             // a simulation checks the PROPERTIES on each behavior, on the CPU
-            let blockers = match opts.simulate {
+            let blockers = match &opts.simulate {
                 Some(sim) => crate::gpu_sim::for_simulation(blockers, sim.seed),
                 None => blockers,
             };
@@ -1646,6 +1728,20 @@ pub(crate) fn prepare(
         dir: (!opts.no_cache).then(|| model_dir.clone()),
     });
     report.timings.build_s = built.build_seconds;
+    let sim_model = if matches!(built.exe, Exe::Built(_))
+        && opts.simulate.as_ref().is_some_and(|s| s.file.is_some())
+    {
+        let dir = files.scratch.path().join("sim_file");
+        let zfiles = zero_rustc::ModelFiles::in_dir(&dir);
+        lower_for_cpu(&plan, &zfiles, &generated)
+            .ok()
+            .map(|_| runner::ZeroModel {
+                model: zfiles.rust,
+                description: zfiles.description,
+            })
+    } else {
+        None
+    };
     Ok(Prep::Ready(Box::new(Ready {
         exe: built.exe,
         model_src,
@@ -1654,6 +1750,7 @@ pub(crate) fn prepare(
         cache,
         actions: generated.actions.clone(),
         symmetry_liveness,
+        sim_model,
         _files: files,
     })))
 }
@@ -2584,10 +2681,13 @@ pub(crate) fn describe(report: &mut Draft, opts: &CheckOptions, backend: &Backen
 
 /// How to run the runner for `opts`, on the GPU driver when `gpu`
 pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
-    let search = match (opts.simulate, opts.dfid) {
+    let search = match (&opts.simulate, opts.dfid) {
         (Some(sim), _) => match opts.replay {
-            Some(behavior) => Search::Replay { sim, behavior },
-            None => Search::Simulate(sim),
+            Some(behavior) => Search::Replay {
+                sim: sim.clone(),
+                behavior,
+            },
+            None => Search::Simulate(sim.clone()),
         },
         (None, Some(depth)) => Search::Dfid(depth),
         (None, None) => Search::Bfs(Box::new(runner::Bfs {

@@ -404,6 +404,40 @@ fn ready(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Resul
     })
 }
 
+/// A compiled model loaded in-process without leaking, for replaying simulated behaviors to
+/// `-simulate file=PREFIX`
+pub(crate) struct SimLoaded {
+    pub compiled: warpspec_cranelift::CompiledModel,
+    pub layout: Layout,
+    pub init: Vec<u64>,
+    pub words: usize,
+    pub hosts: Hosts,
+}
+
+/// Compiles or loads from `code` the model at `model_rs`/`description` for writing simulated
+/// behaviors to disk without installing it into the global model ABI table
+pub(crate) fn load_for_sim(
+    model_rs: &Path,
+    description: &Path,
+    code: Option<&CodeCache>,
+) -> Result<SimLoaded> {
+    let r = ready(model_rs, description, code)?;
+    let image_meta = r.artifact.model.meta();
+    let hosts = r.artifact.model.hosts(image_meta.runtime.then(runtime));
+    let compiled = r
+        .artifact
+        .model
+        .load_in(&hosts)
+        .map_err(|e| eyre!("load the compiled model: {e}"))?;
+    Ok(SimLoaded {
+        compiled,
+        layout: r.desc.layout,
+        init: r.desc.meta.init,
+        words: r.desc.meta.words,
+        hosts,
+    })
+}
+
 /// Installs the generated model at `model_rs`, described by the generator's `description`, as
 /// the model the drivers run: the one [`prepare`] made in this process, or one read from
 /// `code` or compiled now
@@ -676,7 +710,7 @@ unsafe extern "C" fn intern_install(ctx: *mut c_void, bytes: *const u8, len: usi
 }
 
 /// The value handle `x` names in arena `a`, as the generated model's `dyn_visit` decodes it
-fn arena_val(a: &InternArena, x: u32) -> Val {
+pub(crate) fn arena_val(a: &InternArena, x: u32) -> Val {
     let each = |xs: &[warpspec_intern::Handle]| xs.iter().map(|x| arena_val(a, x.raw())).collect();
     match gm::get(a, x) {
         ArenaVal::Bool(b) => Val::Bool(*b),

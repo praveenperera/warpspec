@@ -271,6 +271,188 @@ pub fn is_pcal_command(args: &[std::ffi::OsString]) -> bool {
         .is_some_and(|a| a == "pcal")
 }
 
+/// Checks whether `text` (for module `module`) contains a PlusCal translation whose
+/// `chksum(pcal)` or `chksum(tla)` in `\* BEGIN TRANSLATION` no longer matches the current
+/// algorithm or TLA+ translation, returning TLC's exact SANY warning string when stale
+pub fn check_stale_translation(module: &str, text: &str) -> Option<String> {
+    if !text.contains("\\* BEGIN TRANSLATION")
+        || (!text.contains("--algorithm") && !text.contains("--fair"))
+    {
+        return None;
+    }
+    let lines = warpspec_pcal::split_lines(text);
+    let begin = find_token_pair(&lines, 0, ("BEGIN", "TRANSLATION"))?;
+    let end = find_token_pair(&lines, begin + 1, ("END", "TRANSLATION"))?;
+    let recorded = parse_checksum_line(&lines[begin])?;
+    if recorded.pcal.is_none() && recorded.tla.is_none() {
+        return None;
+    }
+
+    let tla_stale = recorded.tla.as_deref().is_some_and(|want| {
+        let actual = warpspec_pcal::checksum::checksum_lines(&lines[begin + 1..end]);
+        !want.eq_ignore_ascii_case(&actual)
+    });
+
+    let pcal_stale = match recorded.pcal.as_deref() {
+        Some(want) => {
+            let mut params = Params::default();
+            match warpspec_pcal::translate_source(text, &mut params) {
+                Ok(tr) => {
+                    let tr_begin = find_token_pair(&tr.lines, 0, ("BEGIN", "TRANSLATION"))
+                        .and_then(|idx| parse_checksum_line(&tr.lines[idx]))
+                        .and_then(|c| c.pcal);
+                    tr_begin.is_some_and(|actual| !want.eq_ignore_ascii_case(&actual))
+                }
+                Err(_) => false,
+            }
+        }
+        None => false,
+    };
+
+    match (pcal_stale, tla_stale) {
+        (true, true) => Some(format!(
+            "Both the PlusCal algorithm and its TLA+ translation in module {module} have changed since the last translation."
+        )),
+        (true, false) => Some(format!(
+            "The PlusCal algorithm in module {module} has changed since the last translation."
+        )),
+        (false, true) => Some(format!(
+            "The TLA+ translation in module {module} has changed since the last translation."
+        )),
+        (false, false) => None,
+    }
+}
+
+/// Checks each on-disk `.tla` file in `paths` for stale PlusCal translations, returning
+/// `(module_name, path, warning_message)` for each stale file in order (deduplicated by path)
+pub fn check_stale_files(paths: &[PathBuf]) -> Vec<(String, PathBuf, String)> {
+    let mut seen = std::collections::HashSet::new();
+    let mut warnings = Vec::new();
+    for path in paths {
+        let key = std::fs::canonicalize(path).unwrap_or_else(|_| path.clone());
+        if !seen.insert(key) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let module = path
+            .file_stem()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        if let Some(msg) = check_stale_translation(&module, &text) {
+            warnings.push((module, path.clone(), msg));
+        }
+    }
+    warnings
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct Checksums {
+    pcal: Option<String>,
+    tla: Option<String>,
+}
+
+fn find_token_pair(lines: &[String], from: usize, (first, second): (&str, &str)) -> Option<usize> {
+    lines.iter().enumerate().skip(from).find_map(|(i, line)| {
+        let col = line.find(first)?;
+        let after = &line[col + first.len()..];
+        let next = col + first.len() + (after.len() - after.trim_start_matches(' ').len());
+        (next < line.len() && line.find(second) == Some(next)).then_some(i)
+    })
+}
+
+/// Parses TLC's `\* BEGIN TRANSLATION (chksum(pcal) = "hex" /\ chksum(tla) = "hex")` line
+/// (accepting `\in STRING` wildcards and case-insensitive `checksum`/`pluscal`/`tla+` spellings)
+fn parse_checksum_line(line: &str) -> Option<Checksums> {
+    const PREFIX: &str = "\\* BEGIN TRANSLATION";
+    let mut from = 0;
+    while let Some(at) = line[from..].find(PREFIX) {
+        let start = from + at;
+        if let Some(c) = parse_checksum_at(line.as_bytes(), start + PREFIX.len()) {
+            return Some(c);
+        }
+        from = start + 1;
+    }
+    None
+}
+
+fn parse_checksum_at(s: &[u8], mut i: usize) -> Option<Checksums> {
+    let ws = |i: &mut usize| {
+        while *i < s.len() && matches!(s[*i], b' ' | b'\t' | b'\n' | 0x0B | 0x0C | b'\r') {
+            *i += 1;
+        }
+    };
+    let lit = |i: &mut usize, text: &str, ci: bool| -> bool {
+        let t = text.as_bytes();
+        let ok = s.len() >= *i + t.len()
+            && s[*i..*i + t.len()].iter().zip(t).all(|(a, b)| {
+                if ci {
+                    a.eq_ignore_ascii_case(b)
+                } else {
+                    a == b
+                }
+            });
+        if ok {
+            *i += t.len();
+        }
+        ok
+    };
+    let name = |i: &mut usize, alternatives: &[&str]| -> bool {
+        if !lit(i, "ch", true) {
+            return false;
+        }
+        let _ = lit(i, "ec", true);
+        if !lit(i, "ksum(", true) {
+            return false;
+        }
+        alternatives.iter().any(|alt| lit(i, alt, true))
+    };
+    let value = |i: &mut usize| -> Option<Option<String>> {
+        if lit(i, "=", false) {
+            ws(i);
+            if !lit(i, "\"", false) {
+                return None;
+            }
+            let begin = *i;
+            while *i < s.len() && s[*i].is_ascii_hexdigit() {
+                *i += 1;
+            }
+            let hex = std::str::from_utf8(&s[begin..*i]).ok()?.to_string();
+            lit(i, "\"", false).then_some(Some(hex))
+        } else if lit(i, "\\in", false) {
+            ws(i);
+            lit(i, "STRING", false).then_some(None)
+        } else {
+            None
+        }
+    };
+
+    let before = i;
+    ws(&mut i);
+    if i == before || !lit(&mut i, "(", false) {
+        return None;
+    }
+    ws(&mut i);
+    if !name(&mut i, &["pluscal)", "pcal)"]) {
+        return None;
+    }
+    ws(&mut i);
+    let pcal = value(&mut i)?;
+    ws(&mut i);
+    if !lit(&mut i, "/\\", false) {
+        return None;
+    }
+    ws(&mut i);
+    if !name(&mut i, &["tla+)", "tla)"]) {
+        return None;
+    }
+    ws(&mut i);
+    let tla = value(&mut i)?;
+    ws(&mut i);
+    lit(&mut i, ")", false).then_some(Checksums { pcal, tla })
+}
+
 /// The `--json` object for a command line clap refused, in the shape of a failed translation
 pub fn usage_error_json(message: &str) -> serde_json::Value {
     serde_json::json!({

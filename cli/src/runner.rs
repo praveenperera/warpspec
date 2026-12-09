@@ -600,12 +600,16 @@ impl serde::Serialize for SimSeed {
 }
 
 /// `--simulate`: how many random behaviors to walk, how far, and the seed they derive from
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Simulate {
     pub traces: u64,
     /// The most steps a behavior takes after its initial state
     pub depth: u64,
     pub seed: SimSeed,
+    /// `-aril N`: mixed into the simulation RNG seed (0 leaves the seed unchanged)
+    pub aril: i64,
+    /// `-simulate file=PREFIX`: write completed behaviors to `PREFIX_0_<n>` as TLA+ modules
+    pub file: Option<PathBuf>,
     /// TLC's `-simulate num`, the behaviors each of its workers walks, which
     /// `TLCGet("config").traces` reports times the workers: Long.MAX_VALUE when `warpspec tlc`
     /// was given none, as TLC then walks until it is stopped, and None when no TLC run walks
@@ -614,6 +618,26 @@ pub struct Simulate {
 }
 
 impl Simulate {
+    /// Unbounded trace count for `warpspec tlc -simulate` when `num=` is omitted
+    pub const UNBOUNDED_TRACES: u64 = i64::MAX as u64;
+    /// Unbounded behavior depth for `-depth -1`
+    pub const UNBOUNDED_DEPTH: u64 = i32::MAX as u64;
+
+    /// Effective 64-bit seed passed to the simulation RNG, mixing `aril` into `seed` when
+    /// `aril != 0`
+    pub fn rng_seed(&self) -> u64 {
+        let base = self.seed.bits();
+        if self.aril == 0 {
+            base
+        } else {
+            let mut z = (self.aril as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+            z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+            z ^= z >> 31;
+            base ^ z
+        }
+    }
+
     /// TLC's `-simulate num=N` (`num`, None when not given) on `workers` workers, each of
     /// which walks N behaviors, or one when N is 0 or less, as a TLC worker checks its count
     /// only after each behavior; an error when warpspec cannot count them all
@@ -622,10 +646,12 @@ impl Simulate {
         workers: crate::generator::TlcWorkers,
         depth: u64,
         seed: SimSeed,
+        aril: i64,
+        file: Option<PathBuf>,
     ) -> Result<Self, String> {
         let traces = match num {
-            // without num TLC walks until it is stopped, and warpspec walks its default
-            None => Self::DEFAULT_TRACES,
+            // without num TLC walks until an error or Ctrl-C
+            None => Self::UNBOUNDED_TRACES,
             Some(n) => n
                 .max(1)
                 .unsigned_abs()
@@ -641,6 +667,8 @@ impl Simulate {
             traces,
             depth,
             seed,
+            aril,
+            file,
             num: Some(num.unwrap_or(i64::MAX)),
         })
     }
@@ -652,6 +680,7 @@ impl Simulate {
         workers: crate::generator::TlcWorkers,
         depth: u64,
         seed: SimSeed,
+        aril: i64,
     ) -> Self {
         let w = u64::from(workers.get());
         let num = traces
@@ -662,6 +691,8 @@ impl Simulate {
             traces,
             depth,
             seed,
+            aril,
+            file: None,
             num,
         }
     }
@@ -1004,7 +1035,7 @@ pub fn command_for(exe: &Exe, plan: &RunPlan) -> Command {
                 .args(["--threads", &threads]);
             cmd.arg("--num-traces").arg(sim.traces.to_string());
             cmd.arg("--depth").arg(sim.depth.to_string());
-            cmd.arg("--seed").arg(sim.seed.bits().to_string());
+            cmd.arg("--seed").arg(sim.rng_seed().to_string());
             if sim.seed.refuses_draws() {
                 cmd.arg("--refuse-draws");
             }
@@ -1547,6 +1578,8 @@ mod tests {
                 traces: 500,
                 depth: 40,
                 seed: SimSeed::Own(9),
+                aril: 0,
+                file: None,
                 num: Some(500),
             }),
         };
@@ -1565,6 +1598,8 @@ mod tests {
                 traces: 1,
                 depth: 2,
                 seed: SimSeed::Tlc(-3),
+                aril: 0,
+                file: None,
                 num: Some(1),
             }),
             ..plan
@@ -1590,6 +1625,8 @@ mod tests {
                     traces: 500,
                     depth: 40,
                     seed: SimSeed::Own(9),
+                    aril: 0,
+                    file: None,
                     num: Some(500),
                 },
                 behavior: 141,

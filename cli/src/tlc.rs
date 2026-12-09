@@ -100,9 +100,11 @@ Options:
   -workers N|auto     CPU worker threads [default: auto; 1 under VIEW]
   -continue           Keep checking past violations
   -dfid N             Depth-first iterative deepening up to N states
-  -simulate [num=N]   Walk N random behaviors [default: 10000]
-  -depth N            Maximum steps per simulated behavior [default: 100]
+  -simulate [num=N][,file=PREFIX]
+                      Walk random behaviors (unbounded without num=N)
+  -depth N            Maximum steps per simulated behavior, or -1 for unbounded [default: 100]
   -seed N             Seed reported in TLC's config record
+  -aril N             Aril mixed into the simulation RNG seed [default: 0]
   -fp N               Fingerprint polynomial index reported in TLC's config record
   -checkpoint MIN     Save checkpoints every MIN minutes into -metadir; 0 disables [default: 0]
   -recover DIR        Resume a checkpoint from DIR
@@ -121,9 +123,9 @@ Options:
                       Check MOD!OP after search finishes; repeatable
   -userFile FILE      Write Print and PrintT output to FILE
   -maxSetSize N       Maximum enumerated set size [default: 1000000]
-  -lncheck WHEN       Accepts final or seqfinal; off is refused
+  -lncheck WHEN       Accepts final, seqfinal, or off
   -cleanup, -terse, -gzip, -fpbits N, -fpmem X, -noGenerateSpecTE,
-  -teSpecOutDir DIR, -aril N
+  -teSpecOutDir DIR
                       Ignored with a warning
   -generateSpecTE, -debugger
                       Unsupported; exits with an error
@@ -182,14 +184,6 @@ const IGNORED: &[(&str, Takes, &str)] = &[
         "-teSpecOutDir",
         Takes::Text,
         "warpspec writes no trace-exploration spec",
-    ),
-    (
-        "-aril",
-        Takes::Integer {
-            min: i64::MIN,
-            max: i64::MAX,
-        },
-        "warpspec derives no seed from it",
     ),
 ];
 
@@ -280,6 +274,9 @@ pub struct Invocation {
     /// `--sound-symmetry-liveness`, warpspec's own: check temporal PROPERTIES under a SYMMETRY
     /// over every state rather than over the orbits as TLC does
     pub sound_symmetry_liveness: bool,
+    /// `-lncheck off`: skip temporal liveness cycle checking while keeping initial-state and
+    /// action properties
+    pub lncheck_off: bool,
     /// The Java system properties `warpspec java` takes from the command line, which
     /// `TLCGet("-D...")` reads
     pub jvm_properties: JvmProperties,
@@ -368,9 +365,11 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         lib_first: Vec::new(),
         libs: Vec::new(),
         sound_symmetry_liveness: false,
+        lncheck_off: false,
         jvm_properties: JvmProperties::default(),
     };
-    let (mut simulate, mut traces, mut depth, mut seed) = (false, None, None, None);
+    let (mut simulate, mut traces, mut sim_file, mut depth, mut seed, mut aril) =
+        (false, None, None, None, None, None);
     // the arguments after -simulate that TLC reads as its options, such as `num=10`
     let mut sim_options: Option<String> = None;
     while let Some(arg) = args.next() {
@@ -410,6 +409,14 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                     .map_err(|_| bad("-seed", &v, "expected an integer".into()))?;
                 seed = Some(n);
             }
+            "-aril" => {
+                let v = value("-aril")?;
+                // TLC's aril is a Java long
+                let n: i64 = v
+                    .parse()
+                    .map_err(|_| bad("-aril", &v, "expected an integer".into()))?;
+                aril = Some(n);
+            }
             "-fp" => {
                 let v = value("-fp")?;
                 inv.fp = Some(v.parse().ok().and_then(FpIndex::new).ok_or_else(|| {
@@ -421,17 +428,15 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 })?);
             }
             "-lncheck" => match LivenessCheck::parse(&value("-lncheck")?) {
-                LivenessCheck::Final => {}
-                LivenessCheck::Off => {
-                    return Err(ArgError::Unsupported {
-                        flag: "-lncheck off".into(),
-                        why: "warpspec always searches the complete state graph for liveness cycles, which TLC skips under it",
-                    });
+                LivenessCheck::Final => inv.lncheck_off = false,
+                LivenessCheck::Off => inv.lncheck_off = true,
+                LivenessCheck::Periodic => {
+                    inv.lncheck_off = false;
+                    inv.ignored.push((
+                        "-lncheck".into(),
+                        "warpspec checks liveness once the state graph is complete",
+                    ));
                 }
-                LivenessCheck::Periodic => inv.ignored.push((
-                    "-lncheck".into(),
-                    "warpspec checks liveness once the state graph is complete",
-                )),
             },
             "-maxSetSize" => {
                 let v = value("-maxSetSize")?;
@@ -591,10 +596,20 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         for option in options.split(',') {
             match option.split_once('=') {
                 Some(("num", n)) => traces = Some(sim_num(n)?),
+                Some(("file", f)) => {
+                    if f.is_empty() {
+                        return Err(bad(
+                            "-simulate file",
+                            f,
+                            "expected a non-empty file prefix".into(),
+                        ));
+                    }
+                    sim_file = Some(absolute(PathBuf::from(f)));
+                }
                 _ => {
                     return Err(ArgError::Unsupported {
                         flag: format!("-simulate {option}"),
-                        why: "warpspec's -simulate takes only num=N",
+                        why: "warpspec's -simulate takes only num=N and file=PREFIX",
                     });
                 }
             }
@@ -612,6 +627,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                     || runner::SimSeed::Own(check::random_seed()),
                     runner::SimSeed::Tlc,
                 ),
+                aril.unwrap_or(0),
+                sim_file,
             )
             .map_err(|why| {
                 bad(
@@ -626,6 +643,10 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         if depth.is_some() {
             inv.ignored
                 .push(("-depth".into(), "it applies only to -simulate"));
+        }
+        if aril.is_some() {
+            inv.ignored
+                .push(("-aril".into(), "it applies only to -simulate"));
         }
     }
     // TLCGet("config").seed reads the long's bits back as TLC's
@@ -743,19 +764,21 @@ fn sim_num(v: &str) -> Result<i64, ArgError> {
     })
 }
 
-/// `-depth N` as TLC parses it, a Java int, of which warpspec walks only a positive number of
-/// steps
+/// `-depth N` as TLC parses it, a Java int: positive, or `-1` for unbounded behavior length
 fn sim_depth(v: &str) -> Result<u64, ArgError> {
     let n: i32 = v.parse().map_err(|_| {
         ArgError::Tlc(format!(
             "Error: An integer for trace length required. But encountered {v}"
         ))
     })?;
+    if n == -1 {
+        return Ok(runner::Simulate::UNBOUNDED_DEPTH);
+    }
     u64::try_from(n).ok().filter(|&n| n > 0).ok_or_else(|| {
         bad(
             "-depth",
             v,
-            "warpspec walks a positive number of steps".into(),
+            "warpspec walks a positive number of steps, or -1 for unbounded".into(),
         )
     })
 }
@@ -841,11 +864,14 @@ impl Invocation {
             // the depth-first search, and the labeled search -dump and -coverage need, run on
             // the CPU only
             backend: BackendChoice::from_flags(
-                self.dfid.is_some() || self.dump.is_some() || self.coverage,
+                self.dfid.is_some()
+                    || self.dump.is_some()
+                    || self.coverage
+                    || self.simulate.as_ref().is_some_and(|s| s.file.is_some()),
                 false,
             ),
             cpu_backend,
-            simulate: self.simulate,
+            simulate: self.simulate.clone(),
             replay: None,
             seed: self.seed,
             threads: self.workers.unwrap_or(Threads::Auto),
@@ -919,7 +945,336 @@ impl Invocation {
                 self.sound_symmetry_liveness,
                 self.no_warning,
             )),
+            wall_clock_java_time: true,
         }
+    }
+}
+
+/// Resolves `-lncheck off` against the spec and cfg's `PROPERTY` list:
+/// - Returns `Ok(true)` (`skip_liveness = true`) when skipping temporal liveness cycles drops no
+///   initial-state or `[][A]_v` action properties (all properties are `[]P` or temporal liveness,
+///   or there are no properties).
+/// - Returns `Ok(false)` (`skip_liveness = false`) when the cfg has no temporal liveness
+///   properties, so initial-state and `[][A]_v` action properties remain checked just as in TLC.
+/// - Returns `Err(Stop)` when both temporal liveness and initial-state/action properties coexist
+///   in the same run (or cannot be classified cleanly), so warpspec never gives a different
+///   verdict from TLC.
+fn lncheck_off_plan(inv: &Invocation) -> Result<bool, Stop> {
+    if !inv.lncheck_off {
+        return Ok(false);
+    }
+    let cfg_path = match &inv.config {
+        Some(c) => config_path(c, &inv.spec),
+        None => inv.spec.with_extension("cfg"),
+    };
+    let Ok(cfg) = warpspec_syntax::cfg::parse_file(&cfg_path) else {
+        return Ok(false);
+    };
+    if cfg.properties.is_empty() {
+        return Ok(true);
+    }
+    let search: Vec<warpspec_syntax::SearchDir> = inv
+        .lib_first
+        .iter()
+        .cloned()
+        .map(warpspec_syntax::SearchDir::Dir)
+        .chain(std::iter::once(warpspec_syntax::SearchDir::RootDir))
+        .chain(
+            inv.libs
+                .iter()
+                .cloned()
+                .map(warpspec_syntax::SearchDir::Dir),
+        )
+        .collect();
+    let library = warpspec_modules::add_to(
+        warpspec_syntax::Library::with_path(search),
+        warpspec_modules::Standard::Sany,
+    );
+    let checked = warpspec_syntax::check_file(&inv.spec, &library);
+    let Some(spec) = checked.spec() else {
+        return Ok(false);
+    };
+    let root = spec.root();
+
+    // Parse on-disk source modules to inspect top-level `PROPERTY` expression shapes
+    let mut defs: std::collections::HashMap<String, warpspec_syntax::ast::Expr> =
+        std::collections::HashMap::new();
+    for src in checked.sources() {
+        let Some(path) = &src.path else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(path) else {
+            continue;
+        };
+        let Ok(module) = warpspec_syntax::parse(&src.name, &text) else {
+            continue;
+        };
+        for unit in module.units {
+            if let warpspec_syntax::ast::Unit::Def(def) = unit
+                && !def.local
+                && let warpspec_syntax::ast::DefKind::Op { params, body } = def.kind
+                && params.is_empty()
+            {
+                defs.insert(def.name.name.to_string(), body);
+            }
+        }
+    }
+
+    let mut has_init_or_action = false;
+    let mut has_temporal = false;
+    let mut ambiguous = false;
+
+    for prop in &cfg.properties {
+        let Some(def) = root.definition(prop.as_str()) else {
+            return Ok(false);
+        };
+        match def.level() {
+            Some(warpspec_syntax::resolved::Level::Constant) => {}
+            Some(
+                warpspec_syntax::resolved::Level::State | warpspec_syntax::resolved::Level::Action,
+            ) => {
+                has_init_or_action = true;
+            }
+            Some(warpspec_syntax::resolved::Level::Temporal) => {
+                let mut visited = std::collections::HashSet::new();
+                classify_property_name(
+                    prop.as_str(),
+                    &defs,
+                    &mut visited,
+                    &mut has_init_or_action,
+                    &mut has_temporal,
+                    &mut ambiguous,
+                );
+            }
+            None => ambiguous = true,
+        }
+    }
+
+    if !has_temporal && !ambiguous {
+        Ok(false)
+    } else if !has_init_or_action && !ambiguous {
+        Ok(true)
+    } else {
+        Err(Stop::new(
+            StopKind::Usage,
+            "-lncheck off cannot skip temporal liveness while also checking initial-state or action properties in the same run",
+        ))
+    }
+}
+
+fn classify_property_name(
+    name: &str,
+    defs: &std::collections::HashMap<String, warpspec_syntax::ast::Expr>,
+    visited: &mut std::collections::HashSet<String>,
+    has_init_or_action: &mut bool,
+    has_temporal: &mut bool,
+    ambiguous: &mut bool,
+) {
+    if !visited.insert(name.to_string()) {
+        *ambiguous = true;
+        return;
+    }
+    match defs.get(name) {
+        Some(expr) => classify_property_expr(
+            expr,
+            defs,
+            visited,
+            has_init_or_action,
+            has_temporal,
+            ambiguous,
+        ),
+        None => *ambiguous = true,
+    }
+    visited.remove(name);
+}
+
+fn classify_property_expr(
+    expr: &warpspec_syntax::ast::Expr,
+    defs: &std::collections::HashMap<String, warpspec_syntax::ast::Expr>,
+    visited: &mut std::collections::HashSet<String>,
+    has_init_or_action: &mut bool,
+    has_temporal: &mut bool,
+    ambiguous: &mut bool,
+) {
+    use warpspec_syntax::ast::ExprKind;
+    match &expr.kind {
+        ExprKind::Paren(inner) => classify_property_expr(
+            inner,
+            defs,
+            visited,
+            has_init_or_action,
+            has_temporal,
+            ambiguous,
+        ),
+        ExprKind::Infix(op, lhs, rhs)
+            if op.name.as_ref() == "/\\" || op.name.as_ref() == "\\land" =>
+        {
+            classify_property_expr(
+                lhs,
+                defs,
+                visited,
+                has_init_or_action,
+                has_temporal,
+                ambiguous,
+            );
+            classify_property_expr(
+                rhs,
+                defs,
+                visited,
+                has_init_or_action,
+                has_temporal,
+                ambiguous,
+            );
+        }
+        ExprKind::Conj(items) => {
+            for item in items {
+                classify_property_expr(
+                    item,
+                    defs,
+                    visited,
+                    has_init_or_action,
+                    has_temporal,
+                    ambiguous,
+                );
+            }
+        }
+        ExprKind::Name(gid) => {
+            if let Some(ident) = gid.simple() {
+                classify_property_name(
+                    ident.name.as_ref(),
+                    defs,
+                    visited,
+                    has_init_or_action,
+                    has_temporal,
+                    ambiguous,
+                );
+            } else {
+                *ambiguous = true;
+            }
+        }
+        ExprKind::Prefix(op, inner) if op.name.as_ref() == "[]" => {
+            let mut target = inner.as_ref();
+            while let ExprKind::Paren(p) = &target.kind {
+                target = p;
+            }
+            if matches!(target.kind, ExprKind::Action { square: true, .. }) {
+                *has_init_or_action = true;
+            } else if expr_has_temporal(target, defs, visited) {
+                *has_temporal = true;
+            } else if expr_has_prime(target, defs, visited) {
+                *ambiguous = true;
+            }
+            // Otherwise `[]P` with state predicate P is checked as an invariant in both modes
+        }
+        ExprKind::Prefix(op, _) if op.name.as_ref() == "<>" => {
+            *has_temporal = true;
+        }
+        ExprKind::Infix(op, _, _) if op.name.as_ref() == "~>" || op.name.as_ref() == "-+->" => {
+            *has_temporal = true;
+        }
+        ExprKind::Fairness { .. } => {
+            *has_temporal = true;
+        }
+        _ => {
+            if expr_has_temporal(expr, defs, visited) {
+                *has_temporal = true;
+            } else {
+                *has_init_or_action = true;
+            }
+        }
+    }
+}
+
+fn expr_has_temporal(
+    expr: &warpspec_syntax::ast::Expr,
+    defs: &std::collections::HashMap<String, warpspec_syntax::ast::Expr>,
+    visited: &mut std::collections::HashSet<String>,
+) -> bool {
+    use warpspec_syntax::ast::ExprKind;
+    match &expr.kind {
+        ExprKind::Prefix(op, inner) => {
+            matches!(op.name.as_ref(), "[]" | "<>") || expr_has_temporal(inner, defs, visited)
+        }
+        ExprKind::Infix(op, a, b) => {
+            matches!(op.name.as_ref(), "~>" | "-+->")
+                || expr_has_temporal(a, defs, visited)
+                || expr_has_temporal(b, defs, visited)
+        }
+        ExprKind::Postfix(_, inner) | ExprKind::Paren(inner) => {
+            expr_has_temporal(inner, defs, visited)
+        }
+        ExprKind::Fairness { .. } | ExprKind::TemporalQuant { .. } => true,
+        ExprKind::Conj(items)
+        | ExprKind::Disj(items)
+        | ExprKind::Times(items)
+        | ExprKind::SetEnum(items)
+        | ExprKind::Tuple(items) => items.iter().any(|e| expr_has_temporal(e, defs, visited)),
+        ExprKind::If(c, t, e) => {
+            expr_has_temporal(c, defs, visited)
+                || expr_has_temporal(t, defs, visited)
+                || expr_has_temporal(e, defs, visited)
+        }
+        ExprKind::Quant { body, .. } | ExprKind::Choose { body, .. } => {
+            expr_has_temporal(body, defs, visited)
+        }
+        ExprKind::Name(gid) => gid.simple().is_some_and(|id| {
+            let name = id.name.as_ref();
+            if !visited.insert(name.to_string()) {
+                return false;
+            }
+            let found = defs
+                .get(name)
+                .is_some_and(|d| expr_has_temporal(d, defs, visited));
+            visited.remove(name);
+            found
+        }),
+        _ => false,
+    }
+}
+
+fn expr_has_prime(
+    expr: &warpspec_syntax::ast::Expr,
+    defs: &std::collections::HashMap<String, warpspec_syntax::ast::Expr>,
+    visited: &mut std::collections::HashSet<String>,
+) -> bool {
+    use warpspec_syntax::ast::ExprKind;
+    match &expr.kind {
+        ExprKind::Postfix(op, inner) => {
+            op.name.as_ref() == "'" || expr_has_prime(inner, defs, visited)
+        }
+        ExprKind::Prefix(op, inner) => {
+            op.name.as_ref() == "UNCHANGED" || expr_has_prime(inner, defs, visited)
+        }
+        ExprKind::Infix(_, a, b) => {
+            expr_has_prime(a, defs, visited) || expr_has_prime(b, defs, visited)
+        }
+        ExprKind::Paren(inner) => expr_has_prime(inner, defs, visited),
+        ExprKind::Action { .. } => true,
+        ExprKind::Conj(items)
+        | ExprKind::Disj(items)
+        | ExprKind::Times(items)
+        | ExprKind::SetEnum(items)
+        | ExprKind::Tuple(items) => items.iter().any(|e| expr_has_prime(e, defs, visited)),
+        ExprKind::If(c, t, e) => {
+            expr_has_prime(c, defs, visited)
+                || expr_has_prime(t, defs, visited)
+                || expr_has_prime(e, defs, visited)
+        }
+        ExprKind::Quant { body, .. } | ExprKind::Choose { body, .. } => {
+            expr_has_prime(body, defs, visited)
+        }
+        ExprKind::Name(gid) => gid.simple().is_some_and(|id| {
+            let name = id.name.as_ref();
+            if !visited.insert(name.to_string()) {
+                return false;
+            }
+            let found = defs
+                .get(name)
+                .is_some_and(|d| expr_has_prime(d, defs, visited));
+            visited.remove(name);
+            found
+        }),
+        _ => false,
     }
 }
 
@@ -969,8 +1324,11 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
     let prints = Prints(inv.user_file.as_ref().map(|u| Arc::clone(&u.file)));
     let env = std::env::var(cpu_backend::ENV).ok();
     let live = Arc::new(Mutex::new(Live::default()));
-    let report = match CpuBackendChoice::resolve(None, env.as_deref()) {
-        Ok(choice) => {
+    let report = match (
+        CpuBackendChoice::resolve(None, env.as_deref()),
+        lncheck_off_plan(&inv),
+    ) {
+        (Ok(choice), Ok(skip_liveness)) => {
             let _reporter = progress::Reporter::start(
                 Box::new(Progress {
                     inv: inv.clone(),
@@ -983,7 +1341,9 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
                     every: TLC_PROGRESS_INTERVAL,
                 }),
             );
-            let mut report = check::run(inv.check_options(choice, started));
+            let mut opts = inv.check_options(choice, started);
+            opts.generator.skip_liveness = skip_liveness;
+            let mut report = check::run(opts);
             // an in-process GPU search that traced its own stop counts its levels only through
             // the progress hook, as the failing level started; a CPU search always says what
             // its totals are, and a level past the replay limit started at counts that are not
@@ -999,9 +1359,13 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
             }
             report
         }
-        Err(e) => Report {
+        (Err(e), _) => Report {
             draft: Draft::new(Some(&inv.spec)),
             verdict: Stop::new(StopKind::Usage, e).into(),
+        },
+        (_, Err(stop)) => Report {
+            draft: Draft::new(Some(&inv.spec)),
+            verdict: stop.into(),
         },
     };
     let report = unordered_stops(report, inv.continue_search);
@@ -1505,6 +1869,10 @@ fn searching(out: &mut Lines, header: &progress::Header, inv: &Invocation) {
 /// SANY's end, the start of the check, the warnings for ignored options and the prints
 /// before the search
 fn opening(out: &mut Lines, header: &progress::Header, inv: &Invocation, started: SystemTime) {
+    // SANY emits stale PlusCal translation warnings during syntax parsing (even with -nowarning)
+    for w in &header.pcal_warnings {
+        out.push(Msg::new(CODE_GENERAL, Class::Warning, w.clone()));
+    }
     out.push(Msg::new(2219, Class::Info, "SANY finished."));
     out.push(Msg::new(
         2185,
@@ -1814,8 +2182,8 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             2210,
             Class::Info,
             format!(
-                "The number of states generated: {}\nSimulation using seed {} and aril 0",
-                run.states_generated, sim.plan.seed
+                "The number of states generated: {}\nSimulation using seed {} and aril {}",
+                run.states_generated, sim.plan.seed, sim.plan.aril
             ),
         ));
     } else if let Some(s) = counted
@@ -1910,7 +2278,19 @@ fn coverage(out: &mut Lines, draft: &Draft, clock: &Clock) {
             format!("<{at}>: {}:{}", a.distinct, a.generated),
         ));
     }
-    out.push(Msg::new(2202, Class::Info, "End of statistics."));
+    let elapsed = clock
+        .finished
+        .duration_since(clock.started)
+        .unwrap_or_default();
+    if elapsed >= Duration::from_secs(300) {
+        out.push(Msg::new(
+            2777,
+            Class::Info,
+            "End of statistics (please note that for performance reasons large models\nare best checked with coverage and cost statistics disabled).",
+        ));
+    } else {
+        out.push(Msg::new(2202, Class::Info, "End of statistics."));
+    }
 }
 
 /// The breadth-first totals TLC closes with: tier 0's at a failure that stopped the search,
@@ -2864,12 +3244,33 @@ mod tests {
         // -simulate without sub-options leaves the next argument alone
         let bare = parsed(&["-simulate", "S"]).expect("a bare -simulate parses");
         assert_eq!(bare.spec, PathBuf::from("S.tla"));
-        // without num TLC walks until stopped and reports Long.MAX_VALUE, where warpspec
-        // walks its default
+        // without num TLC walks until stopped and reports Long.MAX_VALUE
         assert_eq!(
             bare.simulate.map(|s| (s.traces, s.num)),
-            Some((10_000, Some(i64::MAX)))
+            Some((runner::Simulate::UNBOUNDED_TRACES, Some(i64::MAX)))
         );
+        // -simulate file=PREFIX,num=N and -depth -1 and -aril N
+        let with_file = parsed(&[
+            "-simulate",
+            "file=sim_out,num=3",
+            "-depth",
+            "-1",
+            "-aril",
+            "42",
+            "S",
+        ])
+        .expect("simulate with file, depth -1, aril parses");
+        assert!(with_file.ignored.is_empty(), "{:?}", with_file.ignored);
+        let sim = with_file.simulate.expect("simulation");
+        assert_eq!(sim.traces, 3);
+        assert_eq!(sim.depth, runner::Simulate::UNBOUNDED_DEPTH);
+        assert_eq!(sim.aril, 42);
+        assert!(
+            sim.file.as_ref().is_some_and(|p| p.ends_with("sim_out")),
+            "{:?}",
+            sim.file
+        );
+        assert_ne!(sim.rng_seed(), sim.seed.bits());
 
         let inv = parsed(&["-depth", "5", "-seed", "-1", "-dfid", "6", "S"]).expect("parses");
         assert_eq!(inv.dfid, NonZeroU32::new(6));
@@ -2927,10 +3328,10 @@ mod tests {
                 },
             ),
             (
-                &["-simulate", "file=t,num=3", "S"],
+                &["-simulate", "unknown=t,num=3", "S"],
                 ArgError::Unsupported {
-                    flag: "-simulate file=t".into(),
-                    why: "warpspec's -simulate takes only num=N",
+                    flag: "-simulate unknown=t".into(),
+                    why: "warpspec's -simulate takes only num=N and file=PREFIX",
                 },
             ),
             (&["-workers"], ArgError::MissingValue("-workers".into())),
@@ -3191,6 +3592,48 @@ mod tests {
             format!(
                 "Finished computing initial states: 1 state generated, with 0 of them distinct at {ts}."
             )
+        );
+    }
+
+    #[test]
+    fn coverage_emits_code_2777_after_five_minutes() {
+        let mut draft = Draft::new(None);
+        draft.diagnostics.coverage = Some(outcome::Coverage {
+            actions: vec![outcome::ActionCoverage {
+                action: "Init".into(),
+                distinct: 1,
+                generated: 1,
+            }],
+            constraint_pruned: 0,
+        });
+
+        let short_clock = Clock {
+            started: SystemTime::UNIX_EPOCH,
+            finished: SystemTime::UNIX_EPOCH + Duration::from_secs(299),
+        };
+        let mut short_out = Lines(Vec::new());
+        coverage(&mut short_out, &draft, &short_clock);
+        let short_last = short_out.0.last().expect("closing message");
+        assert!(
+            matches!(short_last, Line::Msg(m) if m.code == 2202 && m.text == "End of statistics."),
+            "{short_last:?}"
+        );
+
+        let long_clock = Clock {
+            started: SystemTime::UNIX_EPOCH,
+            finished: SystemTime::UNIX_EPOCH + Duration::from_secs(300),
+        };
+        let mut long_out = Lines(Vec::new());
+        coverage(&mut long_out, &draft, &long_clock);
+        let long_last = long_out.0.last().expect("closing message");
+        assert!(
+            matches!(
+                long_last,
+                Line::Msg(m)
+                    if m.code == 2777
+                        && m.text.contains("End of statistics (please note that for performance reasons")
+            ),
+            "{long_last:?}"
         );
     }
 }

@@ -1458,7 +1458,7 @@ fn simulate(
     let o = SimOptions {
         traces: plan.traces,
         depth: plan.depth,
-        seed: plan.seed.bits(),
+        seed: plan.rng_seed(),
         deadlock: gpu_sim::deadlock(opts, &model.meta),
         chunk: CHUNK,
         group: GROUP,
