@@ -1702,4 +1702,43 @@ Next == x' = x /\ TLCCache(LET Id(a) == a Ignore(b) == Id(TRUE) IN Ignore(x), x'
     )
     .expect("CacheSiblingLetNoAlias checks");
     assert_eq!(r.verdict, Verdict::Passed);
+
+    // Enclosing LET alias over a literal `<-` replacement and unscoped `=` operator override are both refused
+    let r = check_temp(
+        "CacheLetAliasLiteralReplace",
+        r#"---- MODULE CacheLetAliasLiteralReplace ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Before == x
+Init == x = 0
+Next == x' = x /\ LET Alias == Before IN TLCCache(Alias, x')
+====
+"#,
+        "CONSTANT Before <- TRUE\nINIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(
+        matches!(r, Err(warpspec_interp::Stop::Unsupported(_))),
+        "expected Unsupported for LET alias over literal cfg replacement, got {r:?}"
+    );
+
+    let r = check_temp(
+        "CacheEqOverrideRefused",
+        r#"---- MODULE CacheEqOverrideRefused ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Before == x
+Init == x = 0
+Next == x' = x /\ TLCCache(Before, x')
+====
+"#,
+        "CONSTANT Before = TRUE\nINIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(
+        matches!(r, Err(warpspec_interp::Stop::Unsupported(_))),
+        "expected Unsupported for unscoped `=` override in TLCCache, got {r:?}"
+    );
 }

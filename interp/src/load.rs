@@ -1384,6 +1384,13 @@ impl<'a> Loader<'a> {
                 )));
             }
         }
+        // Any cfg `=` or `<-` value in `self.consts` that overrides a defined operator (present
+        // in `self.index`) changes the value while TLC retains the original operator's SANY level.
+        for k in self.consts.keys() {
+            if self.index.contains_key(k) {
+                self.replaced_consts.insert(k.clone());
+            }
+        }
         for m in self.modules {
             for k in &m.constants {
                 if !self.consts.contains_key(k) && !self.replace.contains_key(k) {

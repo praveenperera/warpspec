@@ -121,6 +121,8 @@ pub struct LetDef {
     /// Whether a zero-argument definition's value may be kept once computed: it reads no
     /// primed variable, so it means one thing wherever its frame is
     pub memo: bool,
+    /// Whether compiling this LET definition's body resolved any cfg replacement/override
+    pub uses_cfg_replace: bool,
 }
 
 /// `LAMBDA x, y : e`, or an operator symbol passed as an argument

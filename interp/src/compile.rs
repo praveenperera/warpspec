@@ -829,12 +829,16 @@ impl<'a> Compiler<'a> {
         let group: Vec<LetDef> = defs
             .iter()
             .map(|d| {
+                let prev = self.hit_replace.replace(false);
                 let body = self.def(d);
+                let def_replaced = self.hit_replace.get();
+                self.hit_replace.set(prev || def_replaced);
                 LetDef {
                     name: d.name.clone(),
                     params: d.op_arity.iter().map(|&a| a as u32).collect(),
                     body,
                     memo: false,
+                    uses_cfg_replace: def_replaced,
                 }
             })
             .collect();

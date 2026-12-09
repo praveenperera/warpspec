@@ -2585,23 +2585,26 @@ where
     Ok(())
 }
 
-/// Whether `e` transitively references any global operator whose body resolved a cfg
-/// `CONSTANT X <- Y` replacement (so TLC's pre-replacement SANY level can differ).
+/// Whether `e` transitively references any global or local LET operator whose body resolved
+/// a cfg replacement/override (so TLC's pre-replacement SANY level can differ).
 fn expr_reaches_cfg_replace<'p>(e: &'p Expr, env: &Env<'p>, ops: &[crate::ir::OpDef]) -> bool {
-    if !ops.iter().any(|op| op.uses_cfg_replace) {
+    let any_op = ops.iter().any(|op| op.uses_cfg_replace);
+    if !any_op && env.is_none() {
         return false;
     }
     let mut op_hit: Vec<bool> = ops.iter().map(|op| op.uses_cfg_replace).collect();
-    loop {
-        let mut changed = false;
-        for (i, op) in ops.iter().enumerate() {
-            if !op_hit[i] && expr_mentions_op(&op.body, &op_hit) {
-                op_hit[i] = true;
-                changed = true;
+    if any_op {
+        loop {
+            let mut changed = false;
+            for (i, op) in ops.iter().enumerate() {
+                if !op_hit[i] && expr_mentions_op(&op.body, &op_hit) {
+                    op_hit[i] = true;
+                    changed = true;
+                }
             }
-        }
-        if !changed {
-            break;
+            if !changed {
+                break;
+            }
         }
     }
     let mut seen_lets = std::collections::HashSet::new();
@@ -2662,30 +2665,34 @@ fn expr_mentions_op_with_env<'p>(
                 };
                 let (b, frame) = lookup(env, outer);
                 if let Binding::Let(d, ..) = b {
-                    let ptr = std::ptr::from_ref(*d);
-                    let key = (ptr, std::rc::Rc::as_ptr(frame) as usize);
-                    if let Some(&cached) = memo.get(&key) {
-                        hit = cached;
-                    } else if seen_lets.insert(ptr) {
-                        let ps = u32::from(!d.params.is_empty());
-                        let mut local_cycle = false;
-                        hit = expr_mentions_op_with_env(
-                            &d.body,
-                            &Some(frame.clone()),
-                            ps,
-                            op_hit,
-                            seen_lets,
-                            memo,
-                            &mut local_cycle,
-                        );
-                        seen_lets.remove(&ptr);
-                        if local_cycle {
-                            *hit_cycle = true;
-                        } else {
-                            memo.insert(key, hit);
-                        }
+                    if d.uses_cfg_replace {
+                        hit = true;
                     } else {
-                        *hit_cycle = true;
+                        let ptr = std::ptr::from_ref(*d);
+                        let key = (ptr, std::rc::Rc::as_ptr(frame) as usize);
+                        if let Some(&cached) = memo.get(&key) {
+                            hit = cached;
+                        } else if seen_lets.insert(ptr) {
+                            let ps = u32::from(!d.params.is_empty());
+                            let mut local_cycle = false;
+                            hit = expr_mentions_op_with_env(
+                                &d.body,
+                                &Some(frame.clone()),
+                                ps,
+                                op_hit,
+                                seen_lets,
+                                memo,
+                                &mut local_cycle,
+                            );
+                            seen_lets.remove(&ptr);
+                            if local_cycle {
+                                *hit_cycle = true;
+                            } else {
+                                memo.insert(key, hit);
+                            }
+                        } else {
+                            *hit_cycle = true;
+                        }
                     }
                 }
             }
@@ -2698,15 +2705,16 @@ fn expr_mentions_op_with_env<'p>(
         }
         Expr::Let(g, body) => {
             g.defs.iter().any(|d| {
-                expr_mentions_op_with_env(
-                    &d.body,
-                    env,
-                    inner + 1 + u32::from(!d.params.is_empty()),
-                    op_hit,
-                    seen_lets,
-                    memo,
-                    hit_cycle,
-                )
+                d.uses_cfg_replace
+                    || expr_mentions_op_with_env(
+                        &d.body,
+                        env,
+                        inner + 1 + u32::from(!d.params.is_empty()),
+                        op_hit,
+                        seen_lets,
+                        memo,
+                        hit_cycle,
+                    )
             }) || expr_mentions_op_with_env(
                 body,
                 env,
