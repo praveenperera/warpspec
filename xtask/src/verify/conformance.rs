@@ -18,7 +18,7 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::tlc_suite::{self, Model, Run};
-use crate::fuzz::adapter::generator_crashed;
+use crate::fuzz::adapter::{generator_crashed, init_outside_encoding};
 use crate::util::{Waited, absolute, capture, capture_now};
 
 /// Subpath of the `pstack` statechart corpus inside a `pstack` checkout
@@ -409,7 +409,9 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
     }
 
     let refused = *we == 1
-        && ((wres == "stopped:generation" && !generator_crashed(werr))
+        && ((wres == "stopped:generation"
+            && !generator_crashed(werr)
+            && !init_outside_encoding(werr))
             || matches!(
                 wres.as_str(),
                 "stopped:encoding_overflow" | "stopped:capacity"
@@ -762,8 +764,8 @@ impl TlcOracle<'_> {
         let classpath = std::env::join_paths(cp_entries)
             .wrap_err("a classpath entry holds the path separator")?;
 
-        let safe_name = m.name.replace(['/', '\\', ' '], "_");
-        let metadir = self.meta.join(safe_name);
+        let name_hash = hex(&Sha256::digest(m.name.as_bytes()));
+        let metadir = self.meta.join(&name_hash[..16]);
         let mut cmd = Command::new("java");
         cmd.current_dir(&m.dir).args(JVM);
         if let Some(cm) = self.community_modules_dir
@@ -1202,6 +1204,22 @@ mod tests {
                 "{stop}"
             );
         }
+        // Out-of-encoding initial values indicate a wrong inferred encoding, not a refusal
+        assert_eq!(
+            classify(
+                &done(0, Some(5), Some(10), "", None, ""),
+                &done(
+                    1,
+                    None,
+                    None,
+                    "stopped:generation",
+                    None,
+                    "initial value 7 does not fit Int"
+                )
+            )
+            .0,
+            Status::Mismatch
+        );
         // Generator panics or empty messages on stopped:generation must be Mismatch, never Refused
         for crash in [
             "thread 'main' panicked at gen/src/ty.rs:10:5",

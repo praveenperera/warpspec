@@ -20,9 +20,9 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 
 use super::adapter::{self, Tagged};
-use super::corpus::{self, Class, Corpus, Entry, Failure, StageRecord, Verdict, classify};
+use super::corpus::{self, Class, Corpus, Entry, Failure, StageRecord, Triage, Verdict, classify};
+use super::set_key;
 use super::setup::FUZZTLA_REV;
-use super::{Tools, set_key};
 use crate::util;
 
 /// `cargo xtask fuzz matrix-plan`
@@ -233,6 +233,10 @@ pub struct ShardSummary {
     pub timeout: usize,
     pub tlc_inconclusive: usize,
     pub tlc_rejected: usize,
+    /// Disagreements on TLC-rejected entries other than TLC's benign pre-search rejection of a
+    /// constantly-FALSE invariant or property (e.g., warpspec passing when TLC rejected).
+    #[serde(default)]
+    pub tlc_rejected_soundness_disagree: usize,
     pub disagree: usize,
     pub disagree_by_triage: BTreeMap<String, usize>,
     pub tlc_valid_disagree_by_triage: BTreeMap<String, usize>,
@@ -265,6 +269,7 @@ pub struct AggregateSummary {
     pub total_timeout: usize,
     pub total_tlc_inconclusive: usize,
     pub total_tlc_rejected: usize,
+    pub total_tlc_rejected_soundness_disagree: usize,
     pub total_disagree: usize,
     pub total_fault: usize,
     pub total_unchecked: usize,
@@ -631,16 +636,24 @@ pub fn summarize_entries(
             }
             Class::Disagree(m) => {
                 summary.disagree += 1;
+                let triage = m.triage();
                 *summary
                     .disagree_by_triage
-                    .entry(m.triage().label().into())
+                    .entry(triage.label().into())
                     .or_default() += 1;
                 if tlc_valid {
                     summary.tlc_valid_disagree += 1;
                     *summary
                         .tlc_valid_disagree_by_triage
-                        .entry(m.triage().label().into())
+                        .entry(triage.label().into())
                         .or_default() += 1;
+                } else if tlc_rejected
+                    && !matches!(
+                        triage,
+                        Triage::TlcRejectsFalseInvariant | Triage::TlcRejectsFalseProperty
+                    )
+                {
+                    summary.tlc_rejected_soundness_disagree += 1;
                 }
             }
             Class::Fault(_) => {
@@ -775,6 +788,9 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
         .unwrap_or_default();
 
     let found_indices: BTreeSet<u32> = by_index.keys().copied().collect();
+    if let Some(&bad) = found_indices.iter().find(|&&i| i >= expected) {
+        bail!("shard_index {bad} is out of range for expected shard count {expected}");
+    }
     let missing_shards: Vec<u32> = (0..expected)
         .filter(|i| !found_indices.contains(i))
         .collect();
@@ -808,6 +824,7 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
         agg.total_timeout += shard.timeout;
         agg.total_tlc_inconclusive += shard.tlc_inconclusive;
         agg.total_tlc_rejected += shard.tlc_rejected;
+        agg.total_tlc_rejected_soundness_disagree += shard.tlc_rejected_soundness_disagree;
         agg.total_disagree += shard.disagree;
         agg.total_fault += shard.fault;
         agg.total_unchecked += shard.unchecked;
@@ -849,8 +866,13 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
         agg.shards.push(shard);
     }
 
-    agg.passed =
-        agg.missing_shards.is_empty() && agg.tlc_valid_disagree == 0 && agg.total_fault == 0;
+    let all_shards_ran =
+        !agg.shards.is_empty() && agg.shards.iter().all(|s| s.entries > 0 && s.checked > 0);
+    agg.passed = agg.missing_shards.is_empty()
+        && all_shards_ran
+        && agg.tlc_valid_disagree == 0
+        && agg.total_tlc_rejected_soundness_disagree == 0
+        && agg.total_fault == 0;
 
     if let Some(parent) = args.out_json.parent() {
         fs::create_dir_all(parent)?;
@@ -1031,10 +1053,6 @@ pub fn render_markdown(agg: &AggregateSummary) -> String {
     md
 }
 
-/// Keeps [`Tools`] referenced so callers inspecting `fuzz::Tools` share one entry point.
-#[allow(dead_code)]
-fn _tools_marker(_: &Tools) {}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1198,9 +1216,21 @@ mod tests {
         assert_eq!(s.tlc_valid_refused, 1);
         assert_eq!(s.tlc_valid_disagree, 1);
         assert_eq!(s.tlc_rejected, 1);
+        assert_eq!(s.tlc_rejected_soundness_disagree, 0);
         assert_eq!(s.disagree, 2);
         assert_eq!(s.bugs.len(), 2);
         assert_eq!(s.bugs.iter().filter(|b| b.tlc_valid).count(), 1);
+
+        // A warpspec pass against a TLC-rejected spec (150/151) is a soundness disagreement
+        let pass_on_rejected = vec![make_entry(
+            "555555555555",
+            Some(stage(Verdict::Fail, Some(150), None)),
+            Some(stage(Verdict::Pass, Some(0), Some(1))),
+            None,
+        )];
+        let bad_rej = summarize_entries(&pass_on_rejected, 0, 1, 0, 1, 1, "fba7108");
+        assert_eq!(bad_rej.tlc_rejected, 1);
+        assert_eq!(bad_rej.tlc_rejected_soundness_disagree, 1);
     }
 
     #[test]

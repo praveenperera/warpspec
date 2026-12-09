@@ -368,8 +368,11 @@ impl Outcome {
                     || generator_crashed(&msg)
                     || combined.contains("panicked at")
                     || lower.contains("cargo build failed")
+                    || lower.contains("compiling the runner failed")
                     || lower.contains("runner_stop")
                     || lower.contains("runner printed no summary")
+                    || lower.contains("model library failed")
+                    || lower.contains("disagreed")
                     || lower.contains("internal error")
                 {
                     Self::Fault {
@@ -388,7 +391,7 @@ impl Outcome {
                         reason: Refusal::Capacity,
                         message: msg,
                     }
-                } else if is_explicit_tlc_refusal(&lower) {
+                } else if is_explicit_tlc_refusal(&msg.to_ascii_lowercase()) {
                     Self::Refused {
                         reason: Refusal::Unsupported,
                         message: msg,
@@ -531,9 +534,10 @@ struct ReportError {
     message: Option<String>,
 }
 
-/// Whether a lowercased `warpspec tlc` exit-1 diagnostic names an intentional refusal rather
-/// than an unexpected internal failure.
-fn is_explicit_tlc_refusal(lower: &str) -> bool {
+/// Whether a lowercased `warpspec tlc` exit-1 `Error:` line names an intentional refusal rather
+/// than an unexpected internal failure. Checked only on the primary error line (never `hint:`
+/// lines or rustc stderr) so internal engine disagreements and build failures always fault.
+fn is_explicit_tlc_refusal(lower_error_line: &str) -> bool {
     [
         "unsupported",
         "not supported",
@@ -541,15 +545,12 @@ fn is_explicit_tlc_refusal(lower: &str) -> bool {
         "is implemented by tlc in java",
         "cannot lower",
         "does not track",
-        "check this spec with tlc",
-        "not implemented",
         "refused",
-        "unbounded",
         "too many states",
         "exceeds limit",
     ]
     .iter()
-    .any(|needle| lower.contains(needle))
+    .any(|needle| lower_error_line.contains(needle))
 }
 
 /// A generation stop's message that is a Rust panic, signal termination, or silent exit:
@@ -1188,6 +1189,24 @@ mod tests {
                 message: "table full at depth 3".into()
             }
         );
+        // Internal engine disagreements (`hint: check this spec with TLC`) and runner build
+        // failures (`compiling the runner failed:`) must always fault, never refuse.
+        assert!(matches!(
+            Outcome::from_tlc_output(
+                "Error: tier-0 interpreter and compiled engine disagreed\nhint: check this spec with TLC\n",
+                "",
+                Some(1)
+            ),
+            Outcome::Fault { kind, .. } if kind == "process"
+        ));
+        assert!(matches!(
+            Outcome::from_tlc_output(
+                "Error: compiling the runner failed:\nerror[E0277]: trait bound not implemented\n",
+                "",
+                Some(1)
+            ),
+            Outcome::Fault { kind, .. } if kind == "process"
+        ));
         // Unrecognized exit-1 diagnostics (e.g. runner crashes) must fault, never refuse.
         assert!(matches!(
             Outcome::from_tlc_output("Error: the runner printed no summary\n", "", Some(1)),
