@@ -164,6 +164,12 @@ pub struct AdapterArgs {
     /// Invoke `warpspec tlc -workers 1 -deadlock` instead of `warpspec check --json`
     #[arg(long)]
     pub tlc: bool,
+    /// Optional TLC `-seed` value forwarded when `--tlc` is set
+    #[arg(long)]
+    pub tlc_seed: Option<u64>,
+    /// Optional TLC `-fp` polynomial index forwarded when `--tlc` is set
+    #[arg(long)]
+    pub tlc_fp: Option<u8>,
     /// The cfg FuzzTLA wrote
     pub cfg: PathBuf,
     /// The module FuzzTLA wrote
@@ -291,7 +297,15 @@ pub fn run(root: Option<&Path>, command: FuzzCommand) -> Result<std::process::Ex
                 archive: a.archive,
             };
             let outcome = if a.tlc {
-                adapter::check_tlc(&opts, &a.cfg, &a.module)?
+                adapter::check_tlc(
+                    &opts,
+                    &a.cfg,
+                    &a.module,
+                    adapter::TlcSeedOpts {
+                        seed: a.tlc_seed,
+                        fp: a.tlc_fp,
+                    },
+                )?
             } else {
                 adapter::check(&opts, &a.cfg, &a.module)?
             };

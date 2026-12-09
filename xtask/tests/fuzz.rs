@@ -295,7 +295,13 @@ fn check_tlc_fixture(dir: &str, name: &str) -> Outcome {
         archive: None,
     };
     let module = scratch.path().join(format!("{name}.tla"));
-    adapter::check_tlc(&opts, &module.with_extension("cfg"), &module).unwrap()
+    adapter::check_tlc(
+        &opts,
+        &module.with_extension("cfg"),
+        &module,
+        adapter::TlcSeedOpts::default(),
+    )
+    .unwrap()
 }
 
 #[test]

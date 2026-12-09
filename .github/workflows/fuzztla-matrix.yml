@@ -89,7 +89,6 @@ jobs:
         with:
           distribution: temurin
           java-version: "25"
-          cache: maven
 
       - name: Build warpspec and xtask (release)
         run: |
@@ -158,7 +157,7 @@ jobs:
             --seed "$SEED" \
             --fuzztla-ref "$FUZZTLA_SHA")"
           echo "matrix=$plan_json" >> "$GITHUB_OUTPUT"
-          shard_count="$(printf '%s' "$plan_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["shard_count"])')"
+          shard_count="$(printf '%s' "$plan_json" | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["include"]))')"
           echo "shard_count=$shard_count" >> "$GITHUB_OUTPUT"
           echo "warpspec_timeout=$WARPSPEC_TIMEOUT" >> "$GITHUB_OUTPUT"
           echo "$plan_json"

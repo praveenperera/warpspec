@@ -329,10 +329,23 @@ impl Outcome {
                     what,
                 }
             }
-            Some(code @ (14 | 75 | 76 | 77 | 255)) => Self::EvalError {
+            Some(code @ (14 | 75 | 76 | 77)) => Self::EvalError {
                 exit: code as u8,
                 message: first_error(),
             },
+            Some(255) => {
+                // Stock FuzzTLA's TlcOutcomeClassifier only treats exit 255 as SPEC_EVAL when
+                // the diagnostic names TLC's integer-overflow string; other CLI 255 evaluation
+                // errors (e.g. \div by zero, SubSeq out of range) map to SPEC_EVAL (75) so
+                // FuzzTLA compares them as evaluation failures rather than filing a crash.
+                let message = first_error();
+                let exit = if combined.contains("TLC can't handle a number this big.") {
+                    255
+                } else {
+                    75
+                };
+                Self::EvalError { exit, message }
+            }
             Some(code @ (150 | 151)) => Self::Rejected {
                 exit: code as u8,
                 message: first_error(),
@@ -347,6 +360,8 @@ impl Outcome {
                     || combined.contains("panicked at")
                     || lower.contains("cargo build failed")
                     || lower.contains("runner_stop")
+                    || lower.contains("runner printed no summary")
+                    || lower.contains("internal error")
                 {
                     Self::Fault {
                         kind: "process".into(),
@@ -364,10 +379,15 @@ impl Outcome {
                         reason: Refusal::Capacity,
                         message: msg,
                     }
-                } else {
+                } else if is_explicit_tlc_refusal(&lower) {
                     Self::Refused {
                         reason: Refusal::Unsupported,
                         message: msg,
+                    }
+                } else {
+                    Self::Fault {
+                        kind: "process".into(),
+                        message: format!("unrecognized warpspec tlc exit 1: {msg}"),
                     }
                 }
             }
@@ -500,6 +520,27 @@ struct ReportError {
     #[serde(default)]
     kind: String,
     message: Option<String>,
+}
+
+/// Whether a lowercased `warpspec tlc` exit-1 diagnostic names an intentional refusal rather
+/// than an unexpected internal failure.
+fn is_explicit_tlc_refusal(lower: &str) -> bool {
+    [
+        "unsupported",
+        "not supported",
+        "does not support",
+        "is implemented by tlc in java",
+        "cannot lower",
+        "does not track",
+        "check this spec with tlc",
+        "not implemented",
+        "refused",
+        "unbounded",
+        "too many states",
+        "exceeds limit",
+    ]
+    .iter()
+    .any(|needle| lower.contains(needle))
 }
 
 /// A generation stop's message that is a Rust panic, or none, as after a signal: warpspec
@@ -647,11 +688,29 @@ pub fn warpspec_command(opts: &AdapterOpts, module: &Path, cfg: &Path) -> Comman
     cmd
 }
 
+/// Optional TLC seed/fingerprint settings passed to `warpspec tlc`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct TlcSeedOpts {
+    pub seed: Option<u64>,
+    pub fp: Option<u8>,
+}
+
 /// The `warpspec tlc` check of `module` under `cfg` with `opts.warpspec`
-pub fn warpspec_tlc_command(opts: &AdapterOpts, module: &Path, cfg: &Path) -> Command {
+pub fn warpspec_tlc_command(
+    opts: &AdapterOpts,
+    module: &Path,
+    cfg: &Path,
+    seeds: TlcSeedOpts,
+) -> Command {
     let mut cmd = Command::new(opts.warpspec.path());
-    cmd.arg("tlc")
-        .args(["-workers", "1", "-deadlock", "-config"])
+    cmd.arg("tlc").args(["-workers", "1", "-deadlock"]);
+    if let Some(seed) = seeds.seed {
+        cmd.arg("-seed").arg(seed.to_string());
+    }
+    if let Some(fp) = seeds.fp {
+        cmd.arg("-fp").arg(fp.to_string());
+    }
+    cmd.arg("-config")
         .arg(cfg)
         .arg(module)
         .env("WARPSPEC_NO_GPU", "1")
@@ -660,7 +719,12 @@ pub fn warpspec_tlc_command(opts: &AdapterOpts, module: &Path, cfg: &Path) -> Co
 }
 
 /// Checks `module` under `cfg` with `warpspec tlc` on one CPU worker
-pub fn check_tlc(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcome> {
+pub fn check_tlc(
+    opts: &AdapterOpts,
+    cfg: &Path,
+    module: &Path,
+    seeds: TlcSeedOpts,
+) -> Result<Outcome> {
     let cfg = &util::absolute(cfg)?;
     let module = &util::absolute(module)?;
     let text = fs::read_to_string(cfg).wrap_err_with(|| format!("read {}", cfg.display()))?;
@@ -680,7 +744,7 @@ pub fn check_tlc(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcom
         None => None,
     };
 
-    let mut cmd = warpspec_tlc_command(opts, module, &ours);
+    let mut cmd = warpspec_tlc_command(opts, module, &ours, seeds);
     if let Some(dir) = module.parent() {
         cmd.current_dir(dir);
     }
@@ -1054,6 +1118,26 @@ mod tests {
                 message: "Evaluating Next failed.".into()
             }
         );
+        // Exit 255 without TLC's integer-overflow marker maps to SPEC_EVAL (75) so stock
+        // FuzzTLA compares it as an evaluation failure rather than filing a crash.
+        assert_eq!(
+            Outcome::from_tlc_output("Error: Division by zero.\n", "", Some(255)),
+            Outcome::EvalError {
+                exit: 75,
+                message: "Division by zero.".into()
+            }
+        );
+        assert_eq!(
+            Outcome::from_tlc_output(
+                "Error: TLC can't handle a number this big.\n",
+                "",
+                Some(255)
+            ),
+            Outcome::EvalError {
+                exit: 255,
+                message: "TLC can't handle a number this big.".into()
+            }
+        );
         assert_eq!(
             Outcome::from_tlc_output("Error: Parse error.\n", "", Some(150)),
             Outcome::Rejected {
@@ -1075,6 +1159,15 @@ mod tests {
                 message: "table full at depth 3".into()
             }
         );
+        // Unrecognized exit-1 diagnostics (e.g. runner crashes) must fault, never refuse.
+        assert!(matches!(
+            Outcome::from_tlc_output("Error: the runner printed no summary\n", "", Some(1)),
+            Outcome::Fault { kind, .. } if kind == "process"
+        ));
+        assert!(matches!(
+            Outcome::from_tlc_output("Error: unexpected exit from helper\n", "", Some(1)),
+            Outcome::Fault { kind, .. } if kind == "process"
+        ));
         assert!(matches!(
             Outcome::from_tlc_output("Error: Encoding overflow\n", "", Some(1)),
             Outcome::EncodingStop { .. }

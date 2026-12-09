@@ -54,13 +54,11 @@ pub struct ShardSpec {
     pub fuzztla_ref: String,
 }
 
-/// Matrix JSON accepted by GitHub Actions `strategy.matrix`
+/// Matrix JSON accepted directly by GitHub Actions `strategy.matrix` (`{"include": [...]}`).
+/// Only `include` may appear at top level because GitHub Actions treats every other top-level
+/// key as a matrix axis requiring an array value.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MatrixPlan {
-    pub total_entries: u64,
-    pub shard_count: u32,
-    pub base_seed: u64,
-    pub fuzztla_ref: String,
     pub include: Vec<ShardSpec>,
 }
 
@@ -95,13 +93,7 @@ pub fn plan(
             fuzztla_ref: fuzztla_ref.to_string(),
         });
     }
-    Ok(MatrixPlan {
-        total_entries,
-        shard_count: effective,
-        base_seed,
-        fuzztla_ref: fuzztla_ref.to_string(),
-        include,
-    })
+    Ok(MatrixPlan { include })
 }
 
 /// `cargo xtask fuzz matrix-shard`
@@ -310,24 +302,45 @@ pub fn run_shard(a: &ShardArgs) -> Result<ShardSummary> {
     }
     let out = util::absolute(&a.out)?;
     fs::create_dir_all(&out)?;
-    let work = match &a.work_dir {
+    let work_base = match &a.work_dir {
         Some(d) => util::absolute(d)?,
         None => out.join("work"),
     };
-    if work.exists() {
-        fs::remove_dir_all(&work).wrap_err_with(|| format!("clear {}", work.display()))?;
+    fs::create_dir_all(&work_base)?;
+    // Isolate this shard's scratch files in a fresh private subdirectory so we never
+    // delete a caller-supplied `--work-dir` (e.g. `.` or a shared temp directory).
+    let run_work = work_base.join(format!(
+        "shard-{}-pid-{}",
+        a.shard_index,
+        std::process::id()
+    ));
+    if run_work.exists() {
+        bail!(
+            "scratch directory {} already exists; choose a fresh --work-dir",
+            run_work.display()
+        );
     }
-    fs::create_dir_all(&work)?;
+    fs::create_dir_all(&run_work)?;
 
-    let corpus = work.join(format!("shard-{}", a.shard_index));
+    let corpus = run_work.join(format!("shard-{}", a.shard_index));
     let archive = super::archive_dir(&corpus);
-    let cache_root = work.join("warpspec-cache");
+    let cache_root = run_work.join("warpspec-cache");
     fs::create_dir_all(&cache_root)?;
     let xtask = std::env::current_exe()?;
-    let generic_toml = work.join("warpspec-tlc.toml");
+    let tlc_seed = a.seed;
+    let tlc_fp = (a.seed % 131) as u8;
+    let generic_toml = run_work.join("warpspec-tlc.toml");
     fs::write(
         &generic_toml,
-        generic_tlc_table(&xtask, &warpspec, &cache_root, &archive, a.warpspec_timeout),
+        generic_tlc_table(
+            &xtask,
+            &warpspec,
+            &cache_root,
+            &archive,
+            a.warpspec_timeout,
+            tlc_seed,
+            tlc_fp,
+        ),
     )?;
 
     let mut init_cmd = fuzztla_command(&fuzztla_bin, a.java_home.as_deref());
@@ -350,6 +363,8 @@ pub fn run_shard(a: &ShardArgs) -> Result<ShardSummary> {
     let generation_size = target_entries.clamp(1, 500);
     let settings = [
         ("seeds", "generator", a.seed.to_string()),
+        ("seeds", "tlc_seed", tlc_seed.to_string()),
+        ("seeds", "tlc_fp", tlc_fp.to_string()),
         ("workflow", "max_entries", target_entries.to_string()),
         ("workflow", "checkers", r#"["tlc", "generic"]"#.to_string()),
         (
@@ -436,20 +451,22 @@ pub fn run_shard(a: &ShardArgs) -> Result<ShardSummary> {
     )?;
 
     if !a.keep_corpus {
-        let _ = fs::remove_dir_all(&work);
+        let _ = fs::remove_dir_all(&run_work);
     }
 
     Ok(summary)
 }
 
 /// Build the `[generic]` table that runs `warpspec tlc` through `xtask fuzz adapter --tlc`
-/// with FuzzTLA's per-slot `{cache}` directory.
+/// with FuzzTLA's per-slot `{cache}` directory and matching TLC `-seed` / `-fp`.
 pub fn generic_tlc_table(
     xtask: &Path,
     warpspec: &Path,
     cache_root: &Path,
     archive: &Path,
     timeout: u64,
+    tlc_seed: u64,
+    tlc_fp: u8,
 ) -> String {
     let q = |p: &Path| format!("{:?}", p.display().to_string());
     format!(
@@ -459,7 +476,7 @@ pub fn generic_tlc_table(
          compatibility = \"tlc\"\n\
          executable = {}\n\
          cache_dir = {}\n\
-         arguments = [\"fuzz\", \"adapter\", \"--tlc\", \"--warpspec\", {}, \"--cache-dir\", \"{{cache}}\", \"--timeout\", \"{timeout}\", \"--archive\", {}, \"{{config}}\", \"{{module}}\"]\n\
+         arguments = [\"fuzz\", \"adapter\", \"--tlc\", \"--tlc-seed\", \"{tlc_seed}\", \"--tlc-fp\", \"{tlc_fp}\", \"--warpspec\", {}, \"--cache-dir\", \"{{cache}}\", \"--timeout\", \"{timeout}\", \"--archive\", {}, \"{{config}}\", \"{{module}}\"]\n\
          # warpspec does not read the Apalache and Variants modules\n\
          apalache = false\n",
         q(xtask),
@@ -732,9 +749,6 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
         .collect();
 
     if let Some(repros_dir) = &args.repros_dir {
-        if repros_dir.exists() {
-            fs::remove_dir_all(repros_dir)?;
-        }
         fs::create_dir_all(repros_dir)?;
     }
 
@@ -789,6 +803,9 @@ pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
                     let short = &bug.hash[..bug.hash.len().min(12)];
                     let dest_name = format!("shard-{}-{short}", shard.shard_index);
                     let dest = repros_dir.join(&dest_name);
+                    if dest.exists() {
+                        fs::remove_dir_all(&dest)?;
+                    }
                     copy_dir_all(&src, &dest)?;
                     bug.dir = Some(dest_name);
                 }
@@ -1024,8 +1041,8 @@ mod tests {
     #[test]
     fn plan_partitions_entries_deterministically() {
         let p = plan(1600, 8, 1, "fba7108").unwrap();
-        assert_eq!(p.shard_count, 8);
         assert_eq!(p.include.len(), 8);
+        assert_eq!(p.include[0].shard_count, 8);
         assert_eq!(p.include[0].start_entry, 0);
         assert_eq!(p.include[0].end_entry, 200);
         assert_eq!(p.include[0].entries, 200);
@@ -1033,6 +1050,12 @@ mod tests {
         assert_eq!(p.include[7].start_entry, 1400);
         assert_eq!(p.include[7].end_entry, 1600);
         assert_eq!(p.include[7].seed, 8);
+
+        // GitHub Actions strategy.matrix rejects non-array top-level keys, so only `include`
+        // may be serialized at the root of the JSON object.
+        let v = serde_json::to_value(&p).unwrap();
+        let keys: Vec<&str> = v.as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(keys, vec!["include"]);
 
         // Uneven split sums exactly to total_entries with contiguous ranges
         let uneven = plan(10, 3, 42, "fba7108").unwrap();
@@ -1046,8 +1069,8 @@ mod tests {
 
         // More shards than entries clamps to non-empty shards
         let small = plan(4, 8, 10, "fba7108").unwrap();
-        assert_eq!(small.shard_count, 4);
         assert_eq!(small.include.len(), 4);
+        assert_eq!(small.include[0].shard_count, 4);
         assert!(small.include.iter().all(|s| s.entries == 1));
 
         assert!(plan(0, 8, 1, "fba7108").is_err());
