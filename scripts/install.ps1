@@ -39,7 +39,12 @@ if ($PSVersionTable.PSVersion.Major -lt 6) {
 $Bin = "warpspec.exe"
 $Gen = "tla-gpu-gen.exe"
 $Target = "x86_64-pc-windows-msvc"
-$FromSource = "cargo install --locked warpspec"
+# crates.io holds only the upstream package, so a fork builds from its own repository
+$FromSource = if ($Git -eq "praveenperera/warpspec") {
+    "cargo install --locked warpspec"
+} else {
+    "cargo install --locked --git https://github.com/$Git warpspec"
+}
 
 function Say([string]$Message) {
     [Console]::Error.WriteLine("install.ps1: $Message")
