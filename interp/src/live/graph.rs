@@ -369,7 +369,7 @@ fn enabled<'p>(
                 | Fault::Overflow(why)
                 | Fault::Assert(why),
             ) if partial => Err(Fault::unsupported(format!(
-                "ENABLED <<A>>_v of a successor A leaves partly unassigned, where reading v fails ({why}), which TLC reports in words tier 0 does not give"
+                "ENABLED <<A>>_v of a successor A leaves partly unassigned, where reading v fails ({why}), which TLC reports in words the interpreter does not give"
             ))),
             Err(f) => Err(f),
         }

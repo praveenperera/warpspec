@@ -136,7 +136,7 @@ impl Machine<'_> {
                 .map(|&p| long(p))
                 .ok_or_else(|| unknown("fingerprint polynomial", "-fp N")),
             _ => Err(Fault::unsupported(format!(
-                "TLCGet(\"config\").{name}, a field of the run's settings tier 0 does not report"
+                "TLCGet(\"config\").{name}, a field of the run's settings the interpreter does not report"
             ))),
         }
     }

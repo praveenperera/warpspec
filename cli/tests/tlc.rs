@@ -5925,7 +5925,7 @@ fn a_handed_on_error_closes_with_tier0s_totals() {
         let err = String::from_utf8_lossy(&out.stderr);
         assert_eq!(out.status.code(), Some(code), "{module}: {text}{err}");
         assert!(
-            err.contains("tier 0 declined: it met an evaluation error"),
+            err.contains("interpreter declined: it met an evaluation error"),
             "{module}: {err}"
         );
         assert!(

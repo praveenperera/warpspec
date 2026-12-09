@@ -320,7 +320,7 @@ fn liveness_under_symmetry_is_checked_over_every_state() {
     let msg = v["error"]["message"].as_str().expect("a message");
     assert!(
         msg.starts_with(
-            "unsupported by the tier-0 interpreter: liveness: temporal PROPERTIES under a SYMMETRY checked over its orbits"
+            "unsupported by the interpreter: liveness: temporal PROPERTIES under a SYMMETRY checked over its orbits"
         ),
         "{msg}"
     );

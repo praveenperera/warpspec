@@ -2048,7 +2048,7 @@ impl<'a> Loader<'a> {
                     // an operator computed natively runs where it is applied; its definition,
                     // which says something else, is never evaluated, even passed as an argument
                     _ if Java::of(om, on).is_some() => Expr::Unsupported(Rc::from(format!(
-                        "{om}!{on} passed as an operator, which tier 0 computes only where it is applied"
+                        "{om}!{on} passed as an operator, which the interpreter computes only where it is applied"
                     ))),
                     _ if java => Expr::Unsupported(Rc::from(format!(
                         "{om}!{on}, which TLC computes in Java"
@@ -2534,7 +2534,7 @@ impl<'a> Loader<'a> {
                 let (om, on) = &self.origins[id as usize];
                 if writes[id as usize] && *om != root.name {
                     return Err(unsupported(format!(
-                        "{om}!{on}, a definition of another module than the root that writes a file at startup, which TLC computes in an order tier 0 does not reproduce"
+                        "{om}!{on}, a definition of another module than the root that writes a file at startup, which TLC computes in an order the interpreter does not reproduce"
                     )));
                 }
             }

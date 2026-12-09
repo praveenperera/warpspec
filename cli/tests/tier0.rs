@@ -185,7 +185,7 @@ fn a_compiled_check_the_generator_refuses_or_overflows_falls_back() {
         assert_eq!(counts(&v), want, "{name}");
         let notes = v["notes"].to_string();
         assert!(
-            notes.contains("the tier-0 interpreter checked it instead"),
+            notes.contains("the interpreter checked it instead"),
             "{name}: {notes}"
         );
     }
@@ -249,10 +249,7 @@ fn forcing_the_interpreter_stops_on_what_it_does_not_evaluate() {
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["error"]["kind"], "generation", "{v}");
     let msg = v["error"]["message"].as_str().expect("a message");
-    assert!(
-        msg.starts_with("unsupported by the tier-0 interpreter"),
-        "{msg}"
-    );
+    assert!(msg.starts_with("unsupported by the interpreter"), "{msg}");
 
     // forced, it checks with no limit
     let out = tier0(&[
@@ -309,7 +306,7 @@ fn a_cfg_the_interpreter_does_not_model_is_unsupported_not_a_cfg_error() {
         assert_eq!(out.status.code(), Some(1), "{cfg} on interp: {v}");
         let msg = v["error"]["message"].as_str().expect("a message");
         assert!(
-            msg.starts_with("unsupported by the tier-0 interpreter"),
+            msg.starts_with("unsupported by the interpreter"),
             "{cfg} on interp: {msg}"
         );
         let out = tier0(&["check", &s, &c, "--cpu", "--no-cache", "--json"])

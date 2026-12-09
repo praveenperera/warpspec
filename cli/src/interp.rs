@@ -368,7 +368,7 @@ fn after_check(
     if changed_world {
         return Err(Stop::new(
             StopKind::Generation,
-            "unsupported by the tier-0 interpreter: an evaluation after the check, which would read the files past what the check's startup wrote or ran".to_string(),
+            "unsupported by the interpreter: an evaluation after the check, which would read the files past what the check's startup wrote or ran".to_string(),
         )
         .with_hint("use --cpu-backend auto, which records what its startup read for the evaluations after it"));
     }
@@ -637,7 +637,7 @@ pub(crate) fn fallback(
                 crate::check::note_to(
                     report,
                     opts,
-                    format!("{why}; the tier-0 interpreter reported TLC's error instead"),
+                    format!("{why}; the interpreter reported TLC's error instead"),
                 );
                 if let Some(t) = report.tier0.as_mut() {
                     t.reason = Some(why);
@@ -650,7 +650,7 @@ pub(crate) fn fallback(
                 Stop::new(
                     StopKind::Runner,
                     format!(
-                        "the compiled pipeline met `{}`, where the tier-0 interpreter found \
+                        "the compiled pipeline met `{}`, where the interpreter found \
                          `{}`; the two disagree, so the check gives neither",
                         v.label(),
                         found.label()
@@ -670,7 +670,7 @@ pub(crate) fn fallback(
             crate::check::note_to(
                 report,
                 opts,
-                format!("{why}; the tier-0 interpreter checked it instead"),
+                format!("{why}; the interpreter checked it instead"),
             );
             if let Some(t) = report.tier0.as_mut() {
                 t.reason = Some(why);
@@ -689,7 +689,7 @@ pub(crate) fn fallback(
             crate::check::note_to(
                 report,
                 opts,
-                format!("{why}; the tier-0 interpreter stopped on it instead"),
+                format!("{why}; the interpreter stopped on it instead"),
             );
             if let Some(t) = report.tier0.as_mut() {
                 t.outcome = Outcome::Fallback;
@@ -764,7 +764,7 @@ pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdi
         v => format!("`{}`", v.label()),
     };
     let message = format!(
-        "the tier-0 interpreter met an evaluation error TLC raises{tlc} ({}), where the \
+        "the interpreter met an evaluation error TLC raises{tlc} ({}), where the \
          compiled pipeline found {found}; the two disagree, so the check gives neither",
         met.message
     );
@@ -850,7 +850,7 @@ fn run(
     };
     let declined = |report: &mut Draft, outcome, why: String| {
         if opts.progress {
-            eprintln!("warpspec: tier 0 {outcome}: {why}");
+            eprintln!("warpspec: interpreter {outcome}: {why}");
         }
         report.tier0 = Some(tier0(outcome, Some(why)));
         Ok(None)
@@ -874,7 +874,7 @@ fn run(
             report.tier0 = Some(tier0(Outcome::Checked, None));
             return Err(Stop::new(
                 StopKind::Capacity,
-                format!("the tier-0 interpreter stopped short of the memory it may hold: {why}"),
+                format!("the interpreter stopped short of the memory it may hold: {why}"),
             )
             .with_hint("use --cpu-backend auto or jit, whose search keeps states compactly and spills them to disk"));
         }
@@ -912,7 +912,7 @@ fn run(
         (Err(warpspec_interp::Stop::MaybeEval(why)), Use::Only) => {
             return Err(Stop::new(
                 StopKind::Generation,
-                format!("unsupported by the tier-0 interpreter: {why}"),
+                format!("unsupported by the interpreter: {why}"),
             )
             .with_hint(
                 "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
@@ -931,7 +931,7 @@ fn run(
         (Err(warpspec_interp::Stop::Unsupported(why)), Use::Only) => {
             return Err(Stop::new(
                 StopKind::Generation,
-                format!("unsupported by the tier-0 interpreter: {why}"),
+                format!("unsupported by the interpreter: {why}"),
             )
             .with_hint(
                 "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
