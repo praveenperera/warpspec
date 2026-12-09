@@ -1208,8 +1208,15 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
         };
         let out = run_device_compact(&mut dl_dev, &m, &tight_cfg, Instant::now()).unwrap();
         let stop = out.stop.expect("stops at level 2");
-        assert_ne!(stop.err & ERR_DEADLOCK, 0, "sym={sym}: {stop:?}");
         assert_ne!(stop.err & ERR_FRONTIER_FULL, 0, "sym={sym}: {stop:?}");
+        if sym {
+            // Under SYMMETRY, an overflowing level skips candidate invariant checks, so
+            // run_device_compact reports the capacity stop alone without a later deadlock.
+            assert_eq!(stop.err & ERR_DEADLOCK, 0, "sym={sym}: {stop:?}");
+            assert_eq!(stop.inv, 0, "sym={sym}: {stop:?}");
+        } else {
+            assert_ne!(stop.err & ERR_DEADLOCK, 0, "sym={sym}: {stop:?}");
+        }
     }
 
     // Even if `filter` exceeds `cfg.frontier` without setting fstats[3], run_device_compact
@@ -1949,9 +1956,9 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             ram: 0,
         };
         for sym in [false, true] {
-            for (cap, level_slots, want_bit) in [
-                (2u64, 1 << 16, ERR_FRONTIER_FULL),
-                (16u64, 2u64, ERR_TABLE_FULL),
+            for (cap, level_slots, want_bit, want_full) in [
+                (2u64, 1 << 16, ERR_FRONTIER_FULL, Full::Candidates),
+                (16u64, 2u64, ERR_TABLE_FULL, Full::LevelTable),
             ] {
                 let mut meta = base_meta(vec![1 << 8, 2 << 8], vec!["Inv"]);
                 meta.symmetry = sym;
@@ -1960,29 +1967,45 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
                 m1.chunk_size = 1;
                 m1.level_slots = level_slots;
                 let mut a1 = SpillAdapter::new(m1);
-                let out1 = run_host_compact(&mut a1, &meta, 1, false).unwrap();
-                let HostCompactOutcome::Stopped { stop } = out1 else {
-                    panic!("expected Stopped for host compact (sym={sym}, want={want_bit})");
-                };
-                assert_ne!(stop.err & ERR_DEADLOCK, 0, "{stop:?}");
-                assert_ne!(stop.err & want_bit, 0, "{stop:?}");
+                if sym {
+                    // Under SYMMETRY, once an overflowing single-state span drops orbits
+                    // unchecked, later parents are skipped so the capacity limit stops cleanly.
+                    let err = run_host_compact(&mut a1, &meta, 1, false)
+                        .err()
+                        .expect("expected capacity limit for sym host compact");
+                    assert_eq!(err.downcast_ref::<Limit>(), Some(&Limit::Span(want_full)));
+                } else {
+                    let out1 = run_host_compact(&mut a1, &meta, 1, false).unwrap();
+                    let HostCompactOutcome::Stopped { stop } = out1 else {
+                        panic!("expected Stopped for host compact (sym={sym}, want={want_bit})");
+                    };
+                    assert_ne!(stop.err & ERR_DEADLOCK, 0, "{stop:?}");
+                    assert_ne!(stop.err & want_bit, 0, "{stop:?}");
+                }
 
                 let mut m2 = MockSpill::new(overflow_and_deadlock, cap);
                 m2.chunk_size = 1;
                 m2.level_slots = level_slots;
                 let mut a2 = SpillAdapter::new(m2);
                 let out2 = run_spill(&mut a2, &meta, &cfg, 1, false).unwrap();
-                let SpillOutcome::Stopped(stop) = out2 else {
-                    panic!("expected Stopped for spill (sym={sym}, want={want_bit})");
-                };
-                assert_ne!(stop.err & ERR_DEADLOCK, 0, "{stop:?}");
-                assert_ne!(stop.err & want_bit, 0, "{stop:?}");
+                if sym {
+                    assert!(
+                        matches!(out2, SpillOutcome::SpanLimit(Limit::Span(f)) if f == want_full),
+                        "expected SpanLimit({want_full:?}) for sym spill"
+                    );
+                } else {
+                    let SpillOutcome::Stopped(stop) = out2 else {
+                        panic!("expected Stopped for spill (sym={sym}, want={want_bit})");
+                    };
+                    assert_ne!(stop.err & ERR_DEADLOCK, 0, "{stop:?}");
+                    assert_ne!(stop.err & want_bit, 0, "{stop:?}");
+                }
             }
         }
     }
 
-    // 10. Under SYMMETRY, a full compact set (Limit::SetFull) beside a deadlock preserves
-    //     ERR_SET_FULL in HostCompactOutcome::Stopped so the CLI settles the incomplete level.
+    // 10. Under SYMMETRY, a full compact set (Limit::SetFull) beside a deadlock never lets the
+    //     deadlock mask the capacity stop in run_host_compact.
     {
         const BATCH: usize = 4 * MIN_BATCH;
         fn fill_set_then_deadlock(s: u64) -> Range<u64> {
@@ -1997,12 +2020,13 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
         mock.chunk_size = 1;
         mock.room = BATCH - 1;
         let mut adapter = SpillAdapter::new(mock);
-        let out = run_host_compact(&mut adapter, &meta, 1, false).unwrap();
-        let HostCompactOutcome::Stopped { stop } = out else {
-            panic!("expected Stopped with ERR_SET_FULL | ERR_DEADLOCK");
-        };
-        assert_ne!(stop.err & ERR_DEADLOCK, 0, "{stop:?}");
-        assert_ne!(stop.err & ERR_SET_FULL, 0, "{stop:?}");
+        let err = run_host_compact(&mut adapter, &meta, 1, false)
+            .err()
+            .expect("expected SetFull capacity stop, not later deadlock");
+        assert!(
+            matches!(err.downcast_ref::<Limit>(), Some(Limit::SetFull { .. })),
+            "expected Limit::SetFull, got {err:?}"
+        );
     }
 
     // 11. Under SYMMETRY, once an overflowing single-state span drops candidates unchecked,

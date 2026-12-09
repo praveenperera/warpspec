@@ -2157,27 +2157,6 @@ impl FpTable {
         idx.into_iter().map(|i| &states[i]).collect()
     }
 
-    /// Read-only lookup: `true` if `fp` is already present within `probes` slots.
-    /// Must only be called while no thread is inserting into `self`.
-    pub(crate) fn contains_within<P: Spec>(&self, fp: u64, probes: u64) -> bool {
-        let cap = self.0.len() as u64;
-        let mut i = P::slot_of(fp, cap);
-        for _ in 0..probes {
-            let cur = self.0[i as usize].load(Ordering::Relaxed);
-            if cur == fp {
-                return true;
-            }
-            if cur == 0 {
-                return false;
-            }
-            i += 1;
-            if i == cap {
-                i = 0;
-            }
-        }
-        false
-    }
-
     /// `insert_at`, reporting the table full after `probes` probes
     pub(crate) fn insert_within<P: Spec>(&self, fp: u64, probes: u64) -> (u32, usize) {
         let cap = self.0.len() as u64;
