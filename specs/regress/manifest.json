@@ -6673,6 +6673,98 @@
           "stateDepth": 2
         }
       ]
+    },
+    {
+      "path": "specs/regress/InternEnabled.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternEnabledSome.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 5,
+          "stateDepth": 2
+        },
+        {
+          "path": "specs/regress/InternEnabledNone.cfg",
+          "result": "liveness failure: Flips"
+        },
+        {
+          "path": "specs/regress/InternEnabledOr.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 5,
+          "stateDepth": 2
+        },
+        {
+          "path": "specs/regress/InternEnabledStay.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 7,
+          "stateDepth": 2
+        },
+        {
+          "path": "specs/regress/InternEnabledStrong.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 5,
+          "stateDepth": 3
+        },
+        {
+          "path": "specs/regress/InternEnabledWeak.cfg",
+          "result": "liveness failure: Touched"
+        },
+        {
+          "path": "specs/regress/InternEnabledMerge.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 5,
+          "stateDepth": 2
+        },
+        {
+          "path": "specs/regress/InternEnabledMergeSF.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 5,
+          "stateDepth": 2
+        },
+        {
+          "path": "specs/regress/InternEnabledBad.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/InternEnabledUnassigned.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/InternEnabledUnassignedPlain.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/InternEnabledUnassignedFirst.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/EnabledUnassigned.tla",
+      "models": [
+        {
+          "path": "specs/regress/EnabledUnassignedPlain.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/EnabledUnassignedDom.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/EnabledUnassignedLoop.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/EnabledUnassignedCase.cfg",
+          "result": "evaluation error"
+        }
+      ]
     }
   ]
 }

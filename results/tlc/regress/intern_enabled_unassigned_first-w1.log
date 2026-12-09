@@ -1,0 +1,55 @@
+TLC2 Version 2026.11.28.004411 (rev: 40a7882)
+Running breadth-first search Model-Checking with fp 72 and seed 8430854168787590585 with 1 worker on 32 cores with 12565MB heap and 64MB offheap memory [pid: 1683791] (Linux 7.0.0-44-generic amd64, Ubuntu 25.0.5.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file <repo>/specs/regress/InternEnabled.tla
+Parsing file /tmp/tlc-8111494777860419479/Naturals.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-8111494777860419479/Sequences.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-8111494777860419479/_TLCTrace.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-8111494777860419479/TLC.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-8111494777860419479/TLCExt.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /tmp/tlc-8111494777860419479/FiniteSets.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-8111494777860419479/Integers.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module InternEnabled
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module InternEnabled
+Starting... (2026-12-08 22:07:57)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-08 22:07:57.
+Error: The error occurred when TLC was evaluating the nested
+expressions at the following positions:
+0. Line 69, column 55 to line 69, column 82 in InternEnabled
+1. Line 69, column 71 to line 69, column 82 in InternEnabled
+2. Line 68, column 17 to line 68, column 94 in InternEnabled
+3. Line 68, column 74 to line 68, column 94 in InternEnabled
+4. Line 68, column 74 to line 68, column 79 in InternEnabled
+5. Line 68, column 84 to line 68, column 94 in InternEnabled
+6. Line 68, column 94 to line 68, column 94 in InternEnabled
+7. Line 69, column 50 to line 69, column 53 in InternEnabled
+8. Line 10, column 9 to line 10, column 19 in InternEnabled
+9. Line 10, column 17 to line 10, column 17 in InternEnabled
+
+
+Error: TLC threw an unexpected exception.
+This was probably caused by an error in the spec or model.
+See the User Output or TLC Console for clues to what happened.
+The exception was a java.lang.RuntimeException
+: The action formula A appearing in a WF_v(A) or SF_v(A) operator does not specify the primed value of the variable y occurring in the state formula v.
+
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ q = <<<<1>>, <<2, 2>>>>
+/\ x = 0
+/\ y = 0
+
+3 states generated, 2 distinct states found, 1 states left on queue.
+The depth of the complete state graph search is 2.
+The average outdegree of the complete state graph is 1 (minimum is 1, the maximum 1 and the 95th percentile is 1).
+Finished in 00s at (2026-12-08 22:07:57)

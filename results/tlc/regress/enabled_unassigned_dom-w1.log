@@ -1,0 +1,54 @@
+TLC2 Version 2026.12.04.215226 (rev: faafd17)
+Running breadth-first search Model-Checking with fp 40 and seed 1295927221612153748 with 1 worker on 40 cores with 27305MB heap and 64MB offheap memory [pid: 3615606] (Linux 5.4.0-228-generic amd64, Private Build 14.0.2 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file <repo>/specs/regress/EnabledUnassigned.tla
+Parsing file /tmp/tlc-8784451182608850041/Naturals.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-8784451182608850041/_TLCTrace.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-8784451182608850041/TLC.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-8784451182608850041/TLCExt.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /tmp/tlc-8784451182608850041/Sequences.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-8784451182608850041/FiniteSets.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-8784451182608850041/Integers.tla (jar:file:/tmp/claude-1004/-scratch-eslaught-realm/1cccc3eb-fc32-4c1f-a02d-70ec77af438a/scratchpad/tlc-new/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module EnabledUnassigned
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module EnabledUnassigned
+Starting... (2026-12-05 09:44:45)
+Implied-temporal checking--satisfiability problem has 1 branches.
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-05 09:44:47.
+Error: The error occurred when TLC was evaluating the nested
+expressions at the following positions:
+0. Line 27, column 66 to line 27, column 68 in EnabledUnassigned
+1. Line 20, column 8 to line 20, column 31 in EnabledUnassigned
+2. Line 20, column 8 to line 20, column 16 in EnabledUnassigned
+3. Line 20, column 21 to line 20, column 31 in EnabledUnassigned
+4. Line 20, column 31 to line 20, column 31 in EnabledUnassigned
+5. Line 27, column 61 to line 27, column 64 in EnabledUnassigned
+6. Line 9, column 9 to line 9, column 22 in EnabledUnassigned
+7. Line 9, column 11 to line 9, column 11 in EnabledUnassigned
+
+
+Error: TLC threw an unexpected exception.
+This was probably caused by an error in the spec or model.
+See the User Output or TLC Console for clues to what happened.
+The exception was a java.lang.RuntimeException
+: The action formula A appearing in a WF_v(A) or SF_v(A) operator does not specify the primed value of the variable q occurring in the state formula v.
+
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ q = 0
+/\ s = {1, 2}
+/\ x = 0
+/\ y = 0
+
+2 states generated, 2 distinct states found, 1 states left on queue.
+The depth of the complete state graph search is 2.
+The average outdegree of the complete state graph is 1 (minimum is 1, the maximum 1 and the 95th percentile is 1).
+Finished in 03s at (2026-12-05 09:44:47)

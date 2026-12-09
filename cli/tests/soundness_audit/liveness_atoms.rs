@@ -1,11 +1,12 @@
 //! How the liveness pass stages its atoms: an error TLC raises evaluating a fairness
 //! condition's subscript is an error wherever the guards and checks before it hold, never a
 //! false ENABLED; `ENABLED <<A>>_v` compares v after each witness of A, one a loop over an
-//! interned set finds included; and an operator called within its own argument is no
+//! interned set finds included, and a variable of v the witness leaves unassigned is TLC's
+//! error; and an operator called within its own argument is no
 //! recursion, so its level is the level of what it returns
 
-use crate::harness::{AUTO_COLD, counts, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::harness::{AUTO_COLD, counts, json, repo, run};
+use crate::support::{BACKENDS, arg, stop_totals, write_spec};
 
 /// The first action of the composition leaves y unassigned, so comparing the subscript
 /// <<x, y>> in the state between the two actions reads an undefined y
@@ -276,6 +277,195 @@ fn a_fairness_witness_over_an_interned_set_compares_the_subscript() {
 
 /// `[A]_y` with A failing to evaluate on the step x = 0 -> 1, which leaves y unchanged: as a
 /// composition's second action, and alone, where A's IF reads the stutter step
+/// TLC's answer for one cfg of the `ENABLED <<A>>_v` regression specs
+enum Enabled {
+    /// No error, with TLC's (distinct, generated, depth)
+    Ok(u64, u64, u64),
+    /// The PROPERTY violated (exit 13), with TLC's (distinct, generated), the lasso's cycle
+    /// as (x, y) in each state from the initial one, and how it returns to its first state
+    Violated(
+        &'static str,
+        u64,
+        u64,
+        &'static [(&'static str, &'static str)],
+        &'static str,
+    ),
+    /// TLC's error (exit 255) with its (distinct, generated, left on queue) and x in each
+    /// state of the behavior up to the error, where y is 0
+    Error(u64, u64, u64, &'static [&'static str]),
+}
+
+/// A state of an `ENABLED <<A>>_v` regression behavior as TLC prints it: x and y as given, and
+/// the variables none of `module`'s behaviors change at their initial values
+fn enabled_state(module: &str, x: &str, y: &str) -> serde_json::Value {
+    let mut vars = serde_json::json!({ "x": x, "y": y });
+    let fixed: &[(&str, &str)] = match module {
+        "InternEnabled" => &[("q", "<<<<1>>, <<2, 2>>>>")],
+        "EnabledUnassigned" => &[("q", "0"), ("s", "{1, 2}")],
+        _ => panic!("no fixed variables for {module}"),
+    };
+    for (k, val) in fixed {
+        vars[*k] = (*val).into();
+    }
+    vars
+}
+
+/// `specs/regress/InternEnabled.tla` and `EnabledUnassigned.tla`, with TLC's answers
+/// (`-workers 1`, `results/tlc/regress/intern_enabled_*` and `enabled_unassigned_*`)
+const ENABLED_SPECS: [(&str, &str, Enabled); 16] = [
+    ("InternEnabled", "InternEnabledSome", Enabled::Ok(2, 5, 2)),
+    (
+        "InternEnabled",
+        "InternEnabledNone",
+        Enabled::Violated("Flips", 2, 5, &[("0", "0")], "Stuttering"),
+    ),
+    ("InternEnabled", "InternEnabledOr", Enabled::Ok(2, 5, 2)),
+    ("InternEnabled", "InternEnabledStay", Enabled::Ok(2, 7, 2)),
+    ("InternEnabled", "InternEnabledStrong", Enabled::Ok(3, 5, 3)),
+    (
+        "InternEnabled",
+        "InternEnabledWeak",
+        Enabled::Violated("Touched", 3, 5, &[("0", "0"), ("0", "1")], "Toggle"),
+    ),
+    ("InternEnabled", "InternEnabledMerge", Enabled::Ok(2, 5, 2)),
+    (
+        "InternEnabled",
+        "InternEnabledMergeSF",
+        Enabled::Ok(2, 5, 2),
+    ),
+    (
+        "InternEnabled",
+        "InternEnabledBad",
+        Enabled::Error(1, 3, 0, &["0"]),
+    ),
+    (
+        "InternEnabled",
+        "InternEnabledUnassigned",
+        Enabled::Error(2, 3, 1, &["0"]),
+    ),
+    (
+        "InternEnabled",
+        "InternEnabledUnassignedPlain",
+        Enabled::Error(2, 3, 1, &["0"]),
+    ),
+    (
+        "InternEnabled",
+        "InternEnabledUnassignedFirst",
+        Enabled::Error(2, 3, 1, &["0"]),
+    ),
+    (
+        "EnabledUnassigned",
+        "EnabledUnassignedPlain",
+        Enabled::Error(2, 2, 1, &["0"]),
+    ),
+    (
+        "EnabledUnassigned",
+        "EnabledUnassignedDom",
+        Enabled::Error(2, 2, 1, &["0"]),
+    ),
+    (
+        "EnabledUnassigned",
+        "EnabledUnassignedLoop",
+        Enabled::Error(2, 3, 1, &["0"]),
+    ),
+    (
+        "EnabledUnassigned",
+        "EnabledUnassignedCase",
+        Enabled::Error(2, 3, 0, &["0", "1"]),
+    ),
+];
+
+/// `ENABLED <<A>>_v` compares v once a branch of A has assigned, as TLC does: inside the loop
+/// that searches an `\E` over an interned set, so a member that stutters witnesses nothing and
+/// the search goes on to the next, and where a branch leaves a variable of v unassigned, as
+/// TLC's error ("does not specify the primed value of the variable"), never a false ENABLED
+/// that lets WF or SF hold vacuously. Every CPU backend, in memory and spilled, and tier 0 on a
+/// cold default check give TLC's exit, counts and behavior
+#[test]
+fn enabled_regress_specs_follow_tlc_on_every_backend() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    for (module, cfg, want) in &ENABLED_SPECS {
+        let spec = repo().join(format!("specs/regress/{module}.tla"));
+        let conf = repo().join(format!("specs/regress/{cfg}.cfg"));
+        for b in BACKENDS {
+            let spilled = ["--spill", spill, "--spill-ram", "0"];
+            // tier 0 runs no spilled search, so a cold spilled check is the JIT's
+            let modes: &[&[&str]] = match b == AUTO_COLD {
+                true => &[&[]],
+                false => &[&[], &spilled],
+            };
+            for extra in modes {
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(*extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{cfg} {b} {extra:?}: {v}");
+                match want {
+                    Enabled::Ok(d, g, depth) => {
+                        assert_eq!(out.status.code(), Some(0), "{at}");
+                        assert_eq!(v["result"], "ok", "{at}");
+                        assert_eq!(counts(&v), (*d, *g, *depth), "{at}");
+                    }
+                    Enabled::Violated(property, d, g, cycle, back) => {
+                        assert_eq!(out.status.code(), Some(13), "{at}");
+                        assert_eq!(v["violation"]["property"], *property, "{at}");
+                        assert_eq!((counts(&v).0, counts(&v).1), (*d, *g), "{at}");
+                        // TLC's behavior loops from the initial state with no stem
+                        let lasso = &v["lasso_trace"];
+                        assert_eq!(lasso["stem"].as_array().map(Vec::len), Some(0), "{at}");
+                        let states: Vec<_> = lasso["cycle"]
+                            .as_array()
+                            .expect("a cycle")
+                            .iter()
+                            .map(|s| s["tla"].clone())
+                            .collect();
+                        let want: Vec<_> = cycle
+                            .iter()
+                            .map(|(x, y)| enabled_state(module, x, y))
+                            .collect();
+                        assert_eq!(states, want, "{at}");
+                        assert_eq!(lasso["back_to"]["state"], 1, "{at}");
+                        assert_eq!(lasso["back_to"]["action"], *back, "{at}");
+                    }
+                    Enabled::Error(d, g, queue, xs) => {
+                        assert_eq!(out.status.code(), Some(255), "{at}");
+                        assert_eq!(v["result"], "error", "{at}");
+                        let stop = stop_totals(&v);
+                        let totals: Vec<_> = ["distinct", "generated", "queue"]
+                            .iter()
+                            .map(|k| stop[*k].as_u64())
+                            .collect();
+                        assert_eq!(totals, [Some(*d), Some(*g), Some(*queue)], "{at}");
+                        let trace: Vec<_> = v["trace"]
+                            .as_array()
+                            .expect("a trace")
+                            .iter()
+                            .map(|s| s["tla"].clone())
+                            .collect();
+                        let want: Vec<_> =
+                            xs.iter().map(|x| enabled_state(module, x, "0")).collect();
+                        assert_eq!(trace, want, "{at}");
+                    }
+                }
+                // tier 0 answers the passing and violated cfgs itself
+                if b == AUTO_COLD && !matches!(want, Enabled::Error(..)) {
+                    assert_eq!(v["tier0"]["outcome"], "checked", "{at}");
+                }
+            }
+        }
+    }
+}
+
 const SQUARE_COMPOSED: &str = r"---- MODULE CdotMaskedError ----
 EXTENDS Integers
 VARIABLES x, y
