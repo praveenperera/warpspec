@@ -15807,15 +15807,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// duplicate effects or observe mutated registers.
     fn lazy_fn_setup_has_effects(&self, env: &Env<'a>, ast: &'a Ast, depth: usize) -> bool {
         let mut visits = 0usize;
-        self.lazy_fn_setup_walk(env, ast, depth, false, &mut visits)
+        self.lazy_fn_setup_walk(env, ast, depth, 0, &mut visits)
     }
 
+    /// Walks the setup expression of a lazy function with `apply_depth` tracking how many
+    /// enclosing projections (`[k]` / `.f`) will be applied during setup: a `FuncCons` body is
+    /// inspected only when `apply_depth > 0`, and tuple/record elements step `apply_depth` down
+    /// by 1 so unselected function siblings check only their domains, never their bodies.
     fn lazy_fn_setup_walk(
         &self,
         env: &Env<'a>,
         ast: &'a Ast,
         depth: usize,
-        in_container: bool,
+        apply_depth: usize,
         visits: &mut usize,
     ) -> bool {
         const MAX_VISITS: usize = 4096;
@@ -15826,56 +15830,67 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         match ast {
             Ast::FuncCons(bounds, body) => {
                 bounds.iter().any(|b| self.reaches_rt_ops(&b.set, env))
-                    || (in_container && self.lazy_fn_setup_walk(env, body, depth + 1, true, visits))
+                    || (apply_depth > 0
+                        && self.lazy_fn_setup_walk(env, body, depth + 1, apply_depth - 1, visits))
             }
-            Ast::Tuple(xs) if in_container => xs
-                .iter()
-                .any(|x| self.lazy_fn_setup_walk(env, x, depth + 1, true, visits)),
-            Ast::Record(fs) if in_container => fs
-                .iter()
-                .any(|(_, x)| self.lazy_fn_setup_walk(env, x, depth + 1, true, visits)),
+            Ast::Tuple(xs) => {
+                let next_depth = apply_depth.saturating_sub(1);
+                xs.iter()
+                    .any(|x| self.lazy_fn_setup_walk(env, x, depth + 1, next_depth, visits))
+            }
+            Ast::Record(fs) => {
+                let next_depth = apply_depth.saturating_sub(1);
+                fs.iter()
+                    .any(|(_, x)| self.lazy_fn_setup_walk(env, x, depth + 1, next_depth, visits))
+            }
             Ast::If(c, a, b) => {
                 self.reaches_rt_ops(c, env)
-                    || self.lazy_fn_setup_walk(env, a, depth + 1, in_container, visits)
-                    || self.lazy_fn_setup_walk(env, b, depth + 1, in_container, visits)
+                    || self.lazy_fn_setup_walk(env, a, depth + 1, apply_depth, visits)
+                    || self.lazy_fn_setup_walk(env, b, depth + 1, apply_depth, visits)
             }
             Ast::Case(arms, other) => {
                 arms.iter().any(|(c, b)| {
                     self.reaches_rt_ops(c, env)
-                        || self.lazy_fn_setup_walk(env, b, depth + 1, in_container, visits)
+                        || self.lazy_fn_setup_walk(env, b, depth + 1, apply_depth, visits)
                 }) || other.as_deref().is_some_and(|o| {
-                    self.lazy_fn_setup_walk(env, o, depth + 1, in_container, visits)
+                    self.lazy_fn_setup_walk(env, o, depth + 1, apply_depth, visits)
                 })
             }
             Ast::App(g, args) => {
                 args.iter().any(|a| self.reaches_rt_ops(a, env))
-                    || self.lazy_fn_setup_walk(env, g, depth + 1, true, visits)
+                    || self.lazy_fn_setup_walk(env, g, depth + 1, apply_depth + 1, visits)
             }
-            Ast::Field(g, _) => self.lazy_fn_setup_walk(env, g, depth + 1, true, visits),
+            Ast::Field(g, _) => self.lazy_fn_setup_walk(env, g, depth + 1, apply_depth + 1, visits),
             Ast::Except(g, ups) => {
-                self.lazy_fn_setup_walk(env, g, depth + 1, in_container, visits)
+                self.lazy_fn_setup_walk(env, g, depth + 1, apply_depth, visits)
                     || ups.iter().any(|(path, rhs)| {
                         path.iter().any(|el| match el {
                             PathEl::Idx(xs) => xs.iter().any(|x| self.reaches_rt_ops(x, env)),
                             PathEl::Field(_) => false,
-                        }) || self.lazy_fn_setup_walk(env, rhs, depth + 1, true, visits)
+                        }) || self.lazy_fn_setup_walk(
+                            env,
+                            rhs,
+                            depth + 1,
+                            apply_depth.saturating_sub(path.len()),
+                            visits,
+                        )
                     })
             }
             Ast::Let(defs, body) => self.lazy_fn_setup_walk(
                 &self.bind_let(env, defs),
                 body,
                 depth + 1,
-                in_container,
+                apply_depth,
                 visits,
             ),
             Ast::Ident(n) => {
                 if let Some(f) = lookup_frame(env, n) {
                     return match &f.b {
                         Bind::Lazy(a, e, _) => {
-                            self.lazy_fn_setup_walk(e, a, depth + 1, in_container, visits)
+                            self.lazy_fn_setup_walk(e, a, depth + 1, apply_depth, visits)
                         }
                         Bind::Op([], _, body, e) => {
-                            self.lazy_fn_setup_walk(e, body, depth + 1, in_container, visits)
+                            self.lazy_fn_setup_walk(e, body, depth + 1, apply_depth, visits)
                         }
                         _ => false,
                     };
@@ -15888,7 +15903,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     .copied()
                     .filter(|d| d.params.is_empty())
                     .is_some_and(|d| {
-                        self.lazy_fn_setup_walk(&None, &d.body, depth + 1, in_container, visits)
+                        self.lazy_fn_setup_walk(&None, &d.body, depth + 1, apply_depth, visits)
                     })
             }
             Ast::Apply(n, args) => {
@@ -15899,13 +15914,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 match self.user_call(env, n, args) {
                     Ok(Some((body, e))) => {
-                        self.lazy_fn_setup_walk(&e, body, depth + 1, in_container, visits)
+                        self.lazy_fn_setup_walk(&e, body, depth + 1, apply_depth, visits)
                     }
                     _ => self.reaches_rt_ops(ast, env),
                 }
             }
             // Any other expression evaluated while building the container or selecting the
-            // function (such as a sibling `TLCSet` inside a tuple literal) is checked directly.
+            // function (such as a sibling `PrintT` inside a tuple literal) is checked directly.
             _ => self.reaches_rt_ops(ast, env),
         }
     }
@@ -16212,16 +16227,105 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         })
     }
 
-    /// Whether `e` syntactically reaches any runtime TLC operator (`Print`, `PrintT`,
-    /// `TLCSet`, `TLCGet`), used as a conservative fallback when a pure probe aborts early on
-    /// `PURE_EFFECT_REFUSAL`.
+    /// Whether `e` in lexical scope `env` reaches a built-in runtime TLC operator (`Print`,
+    /// `PrintT`, `TLCSet`, `TLCGet`), resolving local operators, captured argument scopes, and
+    /// `.cfg` substitutions before matching standard names.
     pub(crate) fn reaches_rt_ops(&self, e: &'a Ast, env: &Env<'a>) -> bool {
-        self.reaches(e, env, &|a| {
-            matches!(a, Ast::Apply(n, _) if matches!(
-                n.strip_prefix(STANDARD).unwrap_or(n.as_str()),
-                "Print" | "PrintT" | "TLCSet" | "TLCGet"
-            ))
-        })
+        const MAX_VISITS: usize = 4096;
+        fn walk<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a>>>(
+            g: &Gen<'a, B, C>,
+            a: &'a Ast,
+            env: &Env<'a>,
+            visits: &mut usize,
+            seen: &mut HashSet<(usize, u64)>,
+        ) -> bool {
+            if *visits >= MAX_VISITS {
+                return true;
+            }
+            let key = (a as *const Ast as usize, frame_id(env));
+            if !seen.insert(key) {
+                return false;
+            }
+            *visits += 1;
+            match a {
+                Ast::Let(defs, body) => {
+                    let env2 = g.bind_let(env, defs);
+                    walk(g, body, &env2, visits, seen)
+                }
+                Ast::Ident(n) => {
+                    if let Some(f) = lookup_frame(env, n) {
+                        return match &f.b {
+                            Bind::Lazy(b, e2, _) | Bind::Op(_, _, b, e2) => {
+                                walk(g, b, e2, visits, seen)
+                            }
+                            Bind::Val(_) | Bind::At(_) => false,
+                        };
+                    }
+                    if g.vars.iter().any(|v| v == n) || g.consts.contains_key(n) {
+                        return false;
+                    }
+                    let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+                    if g.consts.contains_key(r) {
+                        return false;
+                    }
+                    g.defs
+                        .get(r)
+                        .copied()
+                        .filter(|d| d.params.is_empty())
+                        .is_some_and(|d| walk(g, &d.body, &None, visits, seen))
+                }
+                Ast::Apply(n, args) => {
+                    if args.iter().any(|arg| walk(g, arg, env, visits, seen)) {
+                        return true;
+                    }
+                    if let Some(std_name) = n.strip_prefix(STANDARD) {
+                        return matches!(std_name, "Print" | "PrintT" | "TLCSet" | "TLCGet");
+                    }
+                    if let Some(f) = lookup_frame(env, n) {
+                        return match &f.b {
+                            Bind::Op(ps, _, body, e2) => {
+                                if g.is_recursive(n, body) {
+                                    // Walk the body in its own scope; args were already checked.
+                                    walk(g, body, e2, visits, seen)
+                                } else {
+                                    let mut call_env = e2.clone();
+                                    for (p, arg) in ps.iter().zip(args) {
+                                        call_env = bind(
+                                            &call_env,
+                                            p,
+                                            Bind::Lazy(arg, env.clone(), LazyFrom::Action),
+                                        );
+                                    }
+                                    walk(g, body, &call_env, visits, seen)
+                                }
+                            }
+                            Bind::Lazy(b, e2, _) => walk(g, b, e2, visits, seen),
+                            Bind::Val(_) | Bind::At(_) => false,
+                        };
+                    }
+                    let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+                    if let Some(d) = g.defs.get(r).copied()
+                        && !g.evaluated.contains(r)
+                    {
+                        if g.is_recursive(r, &d.body) {
+                            return walk(g, &d.body, &None, visits, seen);
+                        }
+                        let mut call_env = None;
+                        for (p, arg) in d.params.iter().zip(args) {
+                            call_env =
+                                bind(&call_env, p, Bind::Lazy(arg, env.clone(), LazyFrom::Action));
+                        }
+                        return walk(g, &d.body, &call_env, visits, seen);
+                    }
+                    matches!(r, "Print" | "PrintT" | "TLCSet" | "TLCGet")
+                }
+                _ => warpspec_syntax::lower::children(a)
+                    .into_iter()
+                    .any(|c| walk(g, c, env, visits, seen)),
+            }
+        }
+        let mut visits = 0;
+        walk(self, e, env, &mut visits, &mut HashSet::new())
     }
 
     /// Whether `e`, or a definition it names, has a subterm that `bad` holds of

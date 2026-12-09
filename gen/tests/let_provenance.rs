@@ -254,22 +254,30 @@ fn combine_non_lazy_image_deep_projections_and_effectful_let_domain() {
         "ConstraintCborPrint must emit RT_PRINTS = true so successor PrintT runs"
     );
 
-    // Sibling TLCSet in a LET-bound tuple projection must fail closed rather than running twice.
-    let tla_sib = dir.path().join("SiblingTupleSetLet.tla");
-    let cfg_sib = dir.path().join("SiblingTupleSetLet.cfg");
-    let out_sib = dir.path().join("SiblingTupleSetLet.rs");
+    // Sibling PrintT in a LET-bound tuple projection must fail closed with the cached-LET guard
+    // rather than running PrintT twice across applications.
+    let tla_sib = dir.path().join("SiblingTuplePrintLet.tla");
+    let cfg_sib = dir.path().join("SiblingTuplePrintLet.cfg");
+    let out_sib = dir.path().join("SiblingTuplePrintLet.rs");
     std::fs::write(
         &tla_sib,
-        "---- MODULE SiblingTupleSetLet ----\nEXTENDS Integers, TLC\nVARIABLE v\nASSUME TLCSet(1, 0)\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == <<[i \\in {0} |-> 1], TLCSet(1, TLCGet(1) + 1)>>[1] IN f[0] = 1 /\\ f[0] = 1 /\\ TLCGet(1) = 1\n====\n",
+        "---- MODULE SiblingTuplePrintLet ----\nEXTENDS Integers, TLC\nVARIABLE v\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == <<[i \\in {0} |-> 1], PrintT(v)>>[1] IN f[0] = 1 /\\ f[0] = 1\n====\n",
     )
     .unwrap();
     std::fs::write(&cfg_sib, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_sib = generate(&tla_sib, &cfg_sib, &out_sib);
     assert!(
-        !generate(&tla_sib, &cfg_sib, &out_sib).status.success(),
-        "SiblingTupleSetLet must fail closed rather than double-executing sibling TLCSet"
+        !res_sib.status.success(),
+        "SiblingTuplePrintLet must fail closed rather than double-executing sibling PrintT"
+    );
+    let sib_err = String::from_utf8_lossy(&res_sib.stderr);
+    assert!(
+        sib_err.contains("cached LET function with effectful domain or projection"),
+        "expected cached LET setup guard diagnostic, got:\n{sib_err}"
     );
 
-    // Volatile TLCGet selector in a cached LET function must fail closed rather than re-selecting.
+    // Volatile TLCGet selector in a cached LET function (both direct and via captured argument
+    // scope) must fail closed with the cached-LET guard rather than re-selecting.
     let tla_sel = dir.path().join("VolatileSelectorLet.tla");
     let cfg_sel = dir.path().join("VolatileSelectorLet.cfg");
     let out_sel = dir.path().join("VolatileSelectorLet.rs");
@@ -279,9 +287,70 @@ fn combine_non_lazy_image_deep_projections_and_effectful_let_domain() {
     )
     .unwrap();
     std::fs::write(&cfg_sel, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_sel = generate(&tla_sel, &cfg_sel, &out_sel);
     assert!(
-        !generate(&tla_sel, &cfg_sel, &out_sel).status.success(),
+        !res_sel.status.success(),
         "VolatileSelectorLet must fail closed rather than re-evaluating volatile TLCGet selector"
+    );
+    let sel_err = String::from_utf8_lossy(&res_sel.stderr);
+    assert!(
+        sel_err.contains("cached LET function with effectful domain or projection"),
+        "expected cached LET setup guard diagnostic, got:\n{sel_err}"
+    );
+
+    let tla_cap = dir.path().join("CapturedArgVolatileLet.tla");
+    let cfg_cap = dir.path().join("CapturedArgVolatileLet.cfg");
+    let out_cap = dir.path().join("CapturedArgVolatileLet.rs");
+    std::fs::write(
+        &tla_cap,
+        "---- MODULE CapturedArgVolatileLet ----\nEXTENDS Integers, TLC\nVARIABLE v\nASSUME TLCSet(1, 0)\nPick(c) == IF c = 0 THEN [i \\in {0} |-> 0] ELSE [i \\in {0} |-> 1]\nInit == v = 0\nNext == UNCHANGED v\nInv == LET Read(k) == TLCGet(k) IN LET f == Pick(Read(1)) IN f[0] = 0 /\\ TLCSet(1, 1) /\\ f[0] = 0\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_cap, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_cap = generate(&tla_cap, &cfg_cap, &out_cap);
+    assert!(
+        !res_cap.status.success(),
+        "CapturedArgVolatileLet must fail closed when captured argument reads TLCGet"
+    );
+    let cap_err = String::from_utf8_lossy(&res_cap.stderr);
+    assert!(
+        cap_err.contains("cached LET function with effectful domain or projection"),
+        "expected cached LET setup guard diagnostic, got:\n{cap_err}"
+    );
+
+    // Unselected sibling function whose body reads TLCGet(99) is never applied when constructing
+    // the tuple, so `<<[i \in {0} |-> i], [j \in {0} |-> TLCGet(99)]>>[1]` must generate cleanly.
+    let tla_unsel = dir.path().join("UnselectedSiblingFnBody.tla");
+    let cfg_unsel = dir.path().join("UnselectedSiblingFnBody.cfg");
+    let out_unsel = dir.path().join("UnselectedSiblingFnBody.rs");
+    std::fs::write(
+        &tla_unsel,
+        "---- MODULE UnselectedSiblingFnBody ----\nEXTENDS Integers, TLC\nVARIABLE v\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == <<[i \\in {0} |-> i], [j \\in {0} |-> TLCGet(99)]>>[1] IN f[0] = 0\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_unsel, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_unsel = generate(&tla_unsel, &cfg_unsel, &out_unsel);
+    assert!(
+        res_unsel.status.success(),
+        "UnselectedSiblingFnBody should generate cleanly:\n{}",
+        String::from_utf8_lossy(&res_unsel.stderr)
+    );
+
+    // Pure local `TLCGet(k) == k` without EXTENDS TLC must NOT be treated as TLC's runtime op.
+    let tla_pure_get = dir.path().join("PureLocalTlcGet.tla");
+    let cfg_pure_get = dir.path().join("PureLocalTlcGet.cfg");
+    let out_pure_get = dir.path().join("PureLocalTlcGet.rs");
+    std::fs::write(
+        &tla_pure_get,
+        "---- MODULE PureLocalTlcGet ----\nEXTENDS Integers\nVARIABLE v\nInit == v = 0\nNext == UNCHANGED v\nInv == LET TLCGet(k) == k IN LET f == IF TLCGet(0) = 0 THEN [i \\in {0} |-> 0] ELSE [i \\in {0} |-> 1] IN f[0] = 0\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_pure_get, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_pure_get = generate(&tla_pure_get, &cfg_pure_get, &out_pure_get);
+    assert!(
+        res_pure_get.status.success(),
+        "PureLocalTlcGet should generate cleanly:\n{}",
+        String::from_utf8_lossy(&res_pure_get.stderr)
     );
 
     // Local user-defined `Tail(x)` returning a lazy function must stay lazy (never misclassified as Sequences!Tail).
