@@ -132,7 +132,8 @@ impl Limit {
 impl fmt::Display for Limit {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match *self {
-            Limit::Span(_) => f.write_str("checker error: table full"),
+            Limit::Span(Full::LevelTable) => f.write_str("checker error: table full"),
+            Limit::Span(Full::Candidates) => f.write_str("checker error: frontier full"),
             Limit::SetFull {
                 depth,
                 lost,

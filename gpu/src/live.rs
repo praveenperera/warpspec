@@ -691,22 +691,37 @@ fn record<D: LiveDevice>(
                         return Ok(Some(Verdict::Stopped(Stop::in_init(ERR_ENCODING, 0, cut))));
                     }
                     PrunedFail::Property => {
-                        if let Some((k, is_err)) =
-                            p.parse_property(code, meta.inv_eval_error, meta.inv_overflow)
-                        {
-                            if is_err {
-                                let a = live.init.get(k).map_or(0, |&(_, a)| a + 1);
-                                apply_cutoff(tot, cut, kept_seen);
-                                return Ok(Some(atom(0, u64::from(a), AtomPhase::Init(cut))));
-                            }
-                            if let Some((name, _)) = live.init.get(k) {
-                                apply_cutoff(tot, cut, kept_seen);
-                                return Ok(Some(Verdict::InitialViolated {
-                                    property: name.clone(),
-                                    at: item,
-                                }));
-                            }
+                        if p.truncated.is_power_of_two() && (code & p.truncated) != 0 {
+                            return Err(LiveError::Failed(format!(
+                                "invalid pruned initial property code {code:#x}"
+                            )));
                         }
+                        let Some((k, is_err)) =
+                            p.parse_property(code, meta.inv_eval_error, meta.inv_overflow)
+                        else {
+                            return Err(LiveError::Failed(format!(
+                                "invalid pruned initial property code {code:#x}"
+                            )));
+                        };
+                        if is_err {
+                            let Some(&(_, a)) = live.init.get(k) else {
+                                return Err(LiveError::Failed(format!(
+                                    "out-of-range pruned initial property index {k} (code {code:#x})"
+                                )));
+                            };
+                            apply_cutoff(tot, cut, kept_seen);
+                            return Ok(Some(atom(0, u64::from(a + 1), AtomPhase::Init(cut))));
+                        }
+                        let Some((name, _)) = live.init.get(k) else {
+                            return Err(LiveError::Failed(format!(
+                                "out-of-range pruned initial property index {k} (code {code:#x})"
+                            )));
+                        };
+                        apply_cutoff(tot, cut, kept_seen);
+                        return Ok(Some(Verdict::InitialViolated {
+                            property: name.clone(),
+                            at: item,
+                        }));
                     }
                 }
             }

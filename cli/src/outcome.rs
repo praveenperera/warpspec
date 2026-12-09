@@ -1874,6 +1874,17 @@ pub fn gpu_stop_value(
     if stop.err & ERR_INIT_VIEW != 0 {
         return serde_json::json!({ "kind": StopReason::InitViewError.as_wire() });
     }
+    let inv = if stop.err & ERR_INVARIANT != 0 {
+        let Some(inv) = meta.inv_failure(stop.inv) else {
+            return serde_json::json!({
+                "kind": StopReason::RunnerError.as_wire(),
+                "message": format!("undecodable GPU invariant failure code {:#x}", stop.inv),
+            });
+        };
+        Some(inv)
+    } else {
+        None
+    };
     let capacity = stop.err & !SPEC_ERRORS;
     if stop.err & ERR_DEADLOCK != 0 {
         return serde_json::json!({
@@ -1883,15 +1894,9 @@ pub fn gpu_stop_value(
             "level_overflow": false,
         });
     }
-    if stop.err & ERR_INVARIANT != 0 {
+    if let Some(inv) = inv {
         let level_overflow = (stop.err & ERR_ENCODING) != 0;
         let other_errors = capacity | (stop.err & ERR_ENCODING);
-        let Some(inv) = meta.inv_failure(stop.inv) else {
-            return serde_json::json!({
-                "kind": StopReason::RunnerError.as_wire(),
-                "message": format!("undecodable GPU invariant failure code {:#x}", stop.inv),
-            });
-        };
         let cause = match inv {
             InvFailure::Violated(name) => serde_json::json!({
                 "kind": CheckerCauseKind::Invariant.as_wire(),
@@ -2993,18 +2998,24 @@ mod tests {
         .collect();
         assert_eq!(got, want);
         assert!(gpu_level_failures(&meta, &warpspec_lir::meta::Stop::new(0, 0)).is_empty());
-        // Undecodable GPU invariant codes fail closed as Runner errors and never fabricate a violation
+        // Undecodable GPU invariant codes fail closed as Runner errors (including mixed masks)
         for bad_code in [0u32, 99] {
+            for mask in [
+                warpspec_abi::ERR_INVARIANT,
+                warpspec_abi::ERR_DEADLOCK | warpspec_abi::ERR_INVARIANT,
+            ] {
+                let bad = warpspec_lir::meta::Stop::new(mask, bad_code);
+                let parsed = parse_runner(false, &gpu_stop_record(&meta, &bad).to_string(), "");
+                assert!(matches!(
+                    parsed.verdict,
+                    Verdict::Stopped(Stop {
+                        kind: StopKind::Runner,
+                        ..
+                    })
+                ));
+            }
             let bad = warpspec_lir::meta::Stop::new(warpspec_abi::ERR_INVARIANT, bad_code);
             assert!(gpu_level_failures(&meta, &bad).is_empty());
-            let parsed = parse_runner(false, &gpu_stop_record(&meta, &bad).to_string(), "");
-            assert!(matches!(
-                parsed.verdict,
-                Verdict::Stopped(Stop {
-                    kind: StopKind::Runner,
-                    ..
-                })
-            ));
         }
     }
 

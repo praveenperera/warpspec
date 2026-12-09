@@ -258,13 +258,19 @@ pub fn ran(
         },
         "extra": extra,
     });
-    let (cause, stop) = match ended {
-        Ended::Passed => (None, None),
+    const SIM_KNOWN_ERRORS: u64 = ERR_INVARIANT | ERR_ENCODING | ERR_DEADLOCK;
+    let (success, cause, stop, bad_err) = match ended {
+        Ended::Passed => (true, None, None, None),
         Ended::Failed { err, code, .. } => {
-            let c = Cause::of(err, code);
-            (c, c.map(Cause::stop))
+            if err == 0 || (err & !SIM_KNOWN_ERRORS) != 0 {
+                (false, None, None, Some(err))
+            } else {
+                let c = Cause::of(err, code);
+                (false, c, c.map(Cause::stop), None)
+            }
         }
         Ended::Init { code, .. } => (
+            false,
             Some(Cause::Invariant(code)),
             Some(KernelStop::in_init(
                 ERR_INVARIANT,
@@ -274,19 +280,35 @@ pub fn ran(
                     distinct: 0,
                 },
             )),
+            None,
         ),
     };
     let mut summary = summary;
-    if let (Some(o), Some(s)) = (summary.as_object_mut(), stop.as_ref()) {
-        o.insert(
-            "runner_stop".into(),
-            crate::outcome::gpu_stop_value(meta, s),
-        );
+    if let Some(o) = summary.as_object_mut() {
+        if let Some(s) = stop.as_ref() {
+            o.insert(
+                "runner_stop".into(),
+                crate::outcome::gpu_stop_value(meta, s),
+            );
+        } else if let Some(err) = bad_err {
+            o.insert(
+                "runner_stop".into(),
+                json!({
+                    "kind": warpspec_abi::StopReason::RunnerError.as_wire(),
+                    "message": format!("unrecognized GPU simulation error bits {err:#x}"),
+                }),
+            );
+        }
     }
+    let stderr = match (&stop, bad_err) {
+        (Some(s), _) => format!("Error: {}", meta.stop_message(s)),
+        (None, Some(err)) => format!("Error: unrecognized GPU simulation error bits {err:#x}"),
+        (None, None) => String::new(),
+    };
     Ran {
-        success: cause.is_none(),
+        success,
         stdout: summary.to_string(),
-        stderr: stop.map_or_else(String::new, |s| format!("Error: {}", meta.stop_message(&s))),
+        stderr,
         cause,
     }
 }
@@ -443,6 +465,36 @@ mod tests {
         let p = parse_runner(ok.success, &ok.stdout, &ok.stderr);
         assert!(matches!(p.verdict, Verdict::Simulated), "{:?}", p.verdict);
         assert_eq!(p.simulation.map(|s| s.failing_trace), Some(None));
+
+        // Zero or unknown simulation error bits never report success
+        for bad_err in [0u64, 1 << 60, ERR_DEADLOCK | (1 << 60)] {
+            let bad = ran(
+                &meta(),
+                &plan(),
+                &walked,
+                Ended::Failed {
+                    id: 1,
+                    steps: 1,
+                    err: bad_err,
+                    code: 0,
+                },
+                0.5,
+                json!({}),
+            );
+            assert!(!bad.success, "bad_err={bad_err:#x}");
+            let p = parse_runner(bad.success, &bad.stdout, &bad.stderr);
+            assert!(
+                matches!(
+                    p.verdict,
+                    Verdict::Stopped(crate::outcome::Stop {
+                        kind: crate::outcome::StopKind::Runner,
+                        ..
+                    })
+                ),
+                "bad_err={bad_err:#x}: {:?}",
+                p.verdict
+            );
+        }
     }
 
     #[test]
