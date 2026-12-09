@@ -1,5 +1,6 @@
-//! Writes simulated behaviors to `PREFIX_0_<n>` as TLA+ modules for `-simulate file=PREFIX`,
-//! matching TLC's `SimulationWorker` trace-file format.
+//! Writes simulated behaviors to `PREFIX_<worker>_<n>` as TLA+ modules for `-simulate file=PREFIX`,
+//! matching TLC's `SimulationWorker` trace-file format (worker-local filenames and collapsing
+//! consecutive duplicate stuttering states).
 //!
 //! Uses the exact same SplitMix64 RNG (`mix`, `Rng::for_trace`, `Rng::below`, `Rng::pick`) as
 //! `host/src/simulate.rs` so each written behavior `id` matches the states walked by the
@@ -53,7 +54,9 @@ impl Rng {
 }
 
 /// Writes behaviors `0..traces_completed` of a simulation with `rng_seed` and `depth` to
-/// `{prefix}_0_{id}` as TLA+ modules
+/// `{prefix}_{worker}_{local_id}` as TLA+ modules, collapsing consecutive duplicate (stuttering)
+/// states as TLC's `SimulationWorker` does
+#[allow(clippy::too_many_arguments)]
 pub fn write_behaviors(
     prefix: &Path,
     model_rs: &Path,
@@ -61,6 +64,8 @@ pub fn write_behaviors(
     code_cache: Option<&CodeCache>,
     rng_seed: u64,
     depth: u64,
+    workers: u32,
+    per_worker: u64,
     traces_completed: u64,
 ) -> Result<Vec<PathBuf>> {
     if traces_completed == 0 {
@@ -72,6 +77,8 @@ pub fn write_behaviors(
         return Ok(Vec::new());
     }
 
+    let workers = u64::from(workers.max(1));
+    let per_worker = per_worker.max(1);
     let mut written = Vec::with_capacity(usize::try_from(traces_completed).unwrap_or(1024));
     let mut buf = StateBuf::new(loaded.words);
     let mut path: Vec<Vec<u64>> = Vec::new();
@@ -98,9 +105,23 @@ pub fn write_behaviors(
         }
         warpspec_host::rt::set_thread_level(None);
 
-        let file_path = trace_file_path(prefix, id);
+        // Collapse consecutive identical (stuttering) states, matching TLC's `SimulationWorker`
+        let mut deduped: Vec<&[u64]> = Vec::with_capacity(path.len());
+        for st in &path {
+            if deduped.last().is_none_or(|prev| *prev != st.as_slice()) {
+                deduped.push(st.as_slice());
+            }
+        }
+
+        let worker = (id / per_worker).min(workers - 1);
+        let local_id = if worker < workers - 1 {
+            id % per_worker
+        } else {
+            id - worker * per_worker
+        };
+        let file_path = trace_file_path(prefix, worker, local_id);
         let module_name = module_name_for(&file_path);
-        let text = format_module(&module_name, &loaded, &var_names, &path)?;
+        let text = format_module(&module_name, &loaded, &var_names, &deduped)?;
         std::fs::write(&file_path, text)
             .wrap_err_with(|| format!("write simulated behavior to {}", file_path.display()))?;
         written.push(file_path);
@@ -109,10 +130,10 @@ pub fn write_behaviors(
     Ok(written)
 }
 
-/// `{prefix}_0_{id}` matching TLC's `SimulationWorker` file naming (`worker 0`, trace `id`)
-pub fn trace_file_path(prefix: &Path, id: u64) -> PathBuf {
+/// `{prefix}_{worker}_{id}` matching TLC's `SimulationWorker` file naming
+pub fn trace_file_path(prefix: &Path, worker: u64, id: u64) -> PathBuf {
     let mut os = prefix.as_os_str().to_os_string();
-    os.push(format!("_0_{id}"));
+    os.push(format!("_{worker}_{id}"));
     PathBuf::from(os)
 }
 
@@ -128,7 +149,7 @@ fn format_module(
     module_name: &str,
     loaded: &SimLoaded,
     var_names: &[String],
-    states: &[Vec<u64>],
+    states: &[&[u64]],
 ) -> Result<String> {
     let mut out = String::new();
     let _ = writeln!(
@@ -173,10 +194,13 @@ mod tests {
     #[test]
     fn trace_file_path_appends_worker_and_index() {
         assert_eq!(
-            trace_file_path(Path::new("/tmp/sim"), 0),
+            trace_file_path(Path::new("/tmp/sim"), 0, 0),
             PathBuf::from("/tmp/sim_0_0")
         );
-        assert_eq!(trace_file_path(Path::new("tr"), 3), PathBuf::from("tr_0_3"));
+        assert_eq!(
+            trace_file_path(Path::new("tr"), 1, 3),
+            PathBuf::from("tr_1_3")
+        );
         assert_eq!(module_name_for(Path::new("/tmp/sim_0_2")), "sim_0_2");
     }
 }

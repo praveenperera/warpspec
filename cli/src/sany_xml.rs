@@ -4,13 +4,13 @@
 //! Accepts the flags of TLC's `tla2sany.xml.XMLExporter`:
 //! - `-I DIR` (repeatable): add `DIR` to the module search path
 //! - `-o`: offline mode (skip XML schema validation; always offline here)
-//! - `-r`: restrict mode (include only the root module's entries, excluding imported modules)
+//! - `-r`: restrict mode (include only entries reachable from the root module)
 //! - `-t`: terse (compact XML without indentation or unnecessary newlines)
 //! - `-u`: uncomment (accepted for compatibility)
 //! - `-s`: accepted for compatibility
 //! - `-h`, `-help`, `--help`: print usage and exit 0
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::ffi::OsString;
 use std::fmt::{self, Write as _};
 use std::path::{Path, PathBuf};
@@ -35,7 +35,7 @@ Usage: tla2sany.xml.XMLExporter [-I DIR]... [-o] [-r] [-t] [-u] [-s] [-h] FILE
 Options:
   -I DIR              Include directory to search for module dependencies; repeatable
   -o                  Offline mode; skip XML schema validation step
-  -r                  Restrict mode; include only entries of the specified module
+  -r                  Restrict mode; include only entries reachable from the specified module
   -t                  Terse; format XML without indentation or extra newlines
   -u                  Uncomment; accepted for compatibility
   -s                  Accepted for compatibility
@@ -310,8 +310,9 @@ impl<'a> Parser<'a> {
 
         // Either a leaf `tag="json-string"` or a reference `EntryTag:name[@[file:]line:col]`
         let start = self.pos;
-        while self.pos < self.bytes.len() && self.bytes[self.pos].is_ascii_alphanumeric()
-            || self.pos < self.bytes.len() && matches!(self.bytes[self.pos], b'-' | b'_')
+        while self.pos < self.bytes.len()
+            && (self.bytes[self.pos].is_ascii_alphanumeric()
+                || matches!(self.bytes[self.pos], b'-' | b'_'))
         {
             self.pos += 1;
         }
@@ -373,7 +374,6 @@ impl<'a> Parser<'a> {
 
 /// Splits the part after `Tag:` in a dump reference into `(name, loc)`
 fn parse_ref_key(tag: &str, rest: &str, default_module: &str) -> RefKey {
-    // Location suffix is `@line:col` or `@module:line:col` at the last `@`
     if let Some((before, after)) = rest.rsplit_once('@')
         && !before.is_empty()
         && let Some((module, line, col)) = parse_loc_suffix(after, default_module)
@@ -440,12 +440,127 @@ fn original_operator_ref(children: &[SExpr]) -> Option<&RefKey> {
     })
 }
 
-/// Renders an accepted [`Checked`] spec to SANY XML (`<modules>...</modules>`)
+/// Reorders `ModuleNode` children into the exact sequence required by `sany.xsd`:
+/// `uniquename`, then `extends`, then declarations/definitions/assumes/theorems/instances
+fn order_module_children(mut children: Vec<SExpr>) -> Vec<SExpr> {
+    let rank = |e: &SExpr| -> u8 {
+        match e {
+            SExpr::Leaf { tag, .. } if tag == "uniquename" => 0,
+            SExpr::Element { tag, .. } if tag == "extends" => 1,
+            _ => 2,
+        }
+    };
+    children.sort_by_key(rank);
+    children
+}
+
+/// Arity of SANY's built-in operators (`--TLA+ BUILTINS--`), per `BuiltInOperators.Properties`
+fn builtin_arity(name: &str) -> i32 {
+    match name {
+        "FALSE" | "TRUE" | "BOOLEAN" | "STRING" => 0,
+        "\\lnot"
+        | "\\neg"
+        | "UNION"
+        | "SUBSET"
+        | "DOMAIN"
+        | "'"
+        | "[]"
+        | "<>"
+        | "ENABLED"
+        | "UNCHANGED"
+        | "$SquareAct"
+        | "$AngleAct"
+        | "$BoundedChoose"
+        | "$UnboundedChoose"
+        | "$BoundedExists"
+        | "$UnboundedExists"
+        | "$BoundedForall"
+        | "$UnboundedForall"
+        | "$TemporalExists"
+        | "$TemporalForall"
+        | "$SubsetOf"
+        | "$SetOfAll"
+        | "$FcnConstructor"
+        | "$NonRecursiveFcnSpec"
+        | "$RecursiveFcnSpec"
+        | "$TemporalWhile" => 1,
+        "=" | "/=" | "\\in" | "\\notin" | "\\subseteq" | "\\" | "\\intersect" | "\\union"
+        | "\\land" | "\\lor" | "=>" | "\\equiv" | "~>" | "-+->" | "\\cdot" | "$Pair"
+        | "$SetOfFcns" | "$RcdSelect" | "$WF" | "$SF" => 2,
+        "$IfThenElse" => 3,
+        "$SetEnumerate" | "$Tuple" | "$Seq" | "$CartesianProd" | "$ConjList" | "$DisjList"
+        | "$Case" | "$Except" | "$FcnApply" | "$RcdConstructor" | "$SetOfRcds" => -1,
+        _ => -1,
+    }
+}
+
+/// Small RAII temporary directory so standard/built-in modules can be dumped via `check_file`
+struct ScratchDir(PathBuf);
+
+impl ScratchDir {
+    fn new() -> Option<Self> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("warpspec-sany-xml-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(Self(dir))
+    }
+
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for ScratchDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Checks a dependency module (on-disk or standard/built-in) to obtain its full dump entries
+fn check_dependency(
+    name: &str,
+    path: Option<&Path>,
+    library: &Library,
+    scratch: &mut Option<ScratchDir>,
+) -> Option<Vec<SExpr>> {
+    if let Some(p) = path {
+        let dep = check_file(p, library);
+        return dep.dump().map(|lines| {
+            lines
+                .iter()
+                .filter_map(|l| parse_dump_line(l, name))
+                .collect()
+        });
+    }
+    // Standard or built-in module: write into a scratch dir once so `check_file` can dump it
+    let src = warpspec_syntax::standard_source(name).or_else(|| warpspec_modules::source(name))?;
+    let dir = match scratch {
+        Some(d) => d,
+        None => scratch.insert(ScratchDir::new()?),
+    };
+    let tmp = dir.path().join(format!("{name}.tla"));
+    std::fs::write(&tmp, src).ok()?;
+    let dep = check_file(&tmp, library);
+    dep.dump().map(|lines| {
+        lines
+            .iter()
+            .filter_map(|l| parse_dump_line(l, name))
+            .collect()
+    })
+}
+
+/// Renders an accepted [`Checked`] spec to `sany.xsd`-compliant SANY XML (`<modules>...</modules>`)
 pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: bool) -> String {
     let root = checked.root();
 
-    // Parse the root module's dump entries
+    // Always collect full entries for the root module AND every dependency module so every
+    // referenced `<TagRef><UID>` resolves to a schema-valid full entry (even under `-r`, where
+    // unreferenced dependency entries are pruned after reachability analysis)
     let mut module_entries: Vec<(String, Vec<SExpr>)> = Vec::new();
+    let mut root_keys: Vec<RefKey> = Vec::new();
     if let Some(lines) = checked.dump() {
         let parsed: Vec<SExpr> = lines
             .iter()
@@ -454,23 +569,15 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
         module_entries.push((root.to_string(), parsed));
     }
 
-    // When not restricted (`-r`), also check on-disk dependency modules so their entries carry
-    // full semantic definitions in `<context>`
-    if !restrict {
-        for src in checked.sources() {
-            if &*src.name == root {
-                continue;
-            }
-            if let Some(path) = &src.path {
-                let dep = check_file(path, library);
-                if let Some(lines) = dep.dump() {
-                    let parsed: Vec<SExpr> = lines
-                        .iter()
-                        .filter_map(|l| parse_dump_line(l, &src.name))
-                        .collect();
-                    module_entries.push((src.name.to_string(), parsed));
-                }
-            }
+    let mut scratch: Option<ScratchDir> = None;
+    for src in checked.sources() {
+        if &*src.name == root {
+            continue;
+        }
+        if let Some(parsed) =
+            check_dependency(&src.name, src.path.as_deref(), library, &mut scratch)
+        {
+            module_entries.push((src.name.to_string(), parsed));
         }
     }
 
@@ -503,7 +610,7 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
         locs_by_target.insert(k, VecDeque::from(v));
     }
 
-    // Assign UIDs to all referenced keys first in sorted deterministic order
+    // Assign UIDs deterministically
     let mut uid_of: BTreeMap<RefKey, u32> = BTreeMap::new();
     let mut next_uid = 1u32;
     let mut intern = |key: RefKey| -> u32 {
@@ -523,9 +630,12 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
             let SExpr::Element { tag, children } = expr else {
                 continue;
             };
+            let children = if tag == "ModuleNode" {
+                order_module_children(children)
+            } else {
+                children
+            };
             let name = entry_uniquename(&children).to_string();
-            // For `UserDefinedOpKind`, `originalOperator` carries its own `(line, col)` when
-            // defined in this module
             let explicit_loc = if tag == "UserDefinedOpKind" {
                 original_operator_ref(&children).and_then(|r| {
                     r.loc
@@ -561,8 +671,11 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
                 loc: Some((module_name.clone(), line, col)),
             };
             let uid = intern(key.clone());
-            if tag == "ModuleNode" && module_name == root && name == root {
-                root_module_uid = Some(uid);
+            if module_name == root {
+                root_keys.push(key.clone());
+                if tag == "ModuleNode" && name == root {
+                    root_module_uid = Some(uid);
+                }
             }
             full_entries.entry(uid).or_insert((key, tag, children));
         }
@@ -573,6 +686,38 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
         intern(r);
     }
 
+    // Under `-r` (restrict mode), keep only the root module's entries plus the transitive closure
+    // of UIDs referenced by them so the XML stays self-contained and schema-valid
+    let keep_uids: Option<BTreeSet<u32>> = if restrict {
+        let mut kept = BTreeSet::new();
+        let mut work = VecDeque::new();
+        for key in &root_keys {
+            if let Some(&uid) = uid_of.get(key)
+                && kept.insert(uid)
+            {
+                work.push_back(uid);
+            }
+        }
+        while let Some(uid) = work.pop_front() {
+            if let Some((_, _, children)) = full_entries.get(&uid) {
+                let mut refs = Vec::new();
+                for c in children {
+                    collect_refs(c, &mut refs);
+                }
+                for r in refs {
+                    if let Some(&target) = uid_of.get(&r)
+                        && kept.insert(target)
+                    {
+                        work.push_back(target);
+                    }
+                }
+            }
+        }
+        Some(kept)
+    } else {
+        None
+    };
+
     // Emit XML
     let mut w = XmlWriter::new(terse);
     w.raw("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"no\"?>");
@@ -581,9 +726,11 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
     w.leaf("RootModule", root);
     w.open("context");
 
-    // Emit every UID in order: full entry if available, else a minimal stub entry for
-    // built-ins (`--TLA+ BUILTINS--`) and external/standard module symbols
-    let mut by_uid: Vec<(u32, RefKey)> = uid_of.iter().map(|(k, &u)| (u, k.clone())).collect();
+    let mut by_uid: Vec<(u32, RefKey)> = uid_of
+        .iter()
+        .filter(|(_, u)| keep_uids.as_ref().is_none_or(|k| k.contains(u)))
+        .map(|(k, &u)| (u, k.clone()))
+        .collect();
     by_uid.sort_by_key(|(u, _)| *u);
 
     for (uid, key) in by_uid {
@@ -597,13 +744,7 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
             }
             w.close(tag);
         } else {
-            // Stub entry for built-ins or external module symbols
-            w.open(&key.tag);
-            write_location(&mut w, &key);
-            if key.name != "_" {
-                w.leaf("uniquename", &key.name);
-            }
-            w.close(&key.tag);
+            write_stub_entry(&mut w, &key, uid);
         }
         w.close("entry");
     }
@@ -616,6 +757,64 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
     }
     w.close("modules");
     w.finish()
+}
+
+/// Emits a `sany.xsd`-valid entry for built-ins (`--TLA+ BUILTINS--`) and any unresolved external
+/// reference
+fn write_stub_entry(w: &mut XmlWriter, key: &RefKey, uid: u32) {
+    w.open(&key.tag);
+    write_location(w, key);
+    match key.tag.as_str() {
+        "BuiltInKind" => {
+            w.leaf("level", "0");
+            w.leaf("uniquename", &key.name);
+            w.leaf("arity", &builtin_arity(&key.name).to_string());
+            w.empty("params");
+        }
+        "OpDeclNode" => {
+            w.leaf("level", "0");
+            w.leaf("uniquename", &key.name);
+            w.leaf("arity", "0");
+            w.leaf("kind", "2");
+        }
+        "FormalParamNode" => {
+            w.leaf("level", "0");
+            w.leaf("uniquename", &key.name);
+            w.leaf("arity", "0");
+        }
+        "ModuleNode" => {
+            w.leaf("uniquename", &key.name);
+            w.empty("extends");
+        }
+        "UserDefinedOpKind" => {
+            w.leaf("level", "0");
+            w.leaf("uniquename", &key.name);
+            w.leaf("arity", "0");
+            w.open("originalOperator");
+            w.open("UserDefinedOpKindRef");
+            w.leaf("UID", &uid.to_string());
+            w.close("UserDefinedOpKindRef");
+            w.close("originalOperator");
+            w.open("originallyDefinedInModule");
+            w.open("ModuleNodeRef");
+            w.leaf("UID", &uid.to_string());
+            w.close("ModuleNodeRef");
+            w.close("originallyDefinedInModule");
+            w.open("body");
+            w.open("StringNode");
+            w.leaf("level", "0");
+            w.leaf("StringValue", "");
+            w.close("StringNode");
+            w.close("body");
+            w.empty("params");
+        }
+        _ => {
+            if key.name != "_" {
+                w.leaf("uniquename", &key.name);
+            }
+        }
+    }
+    w.close(&key.tag);
 }
 
 fn write_location(w: &mut XmlWriter, key: &RefKey) {

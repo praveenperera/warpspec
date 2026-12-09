@@ -415,20 +415,39 @@ pub(crate) struct SimLoaded {
 }
 
 /// Compiles or loads from `code` the model at `model_rs`/`description` for writing simulated
-/// behaviors to disk without installing it into the global model ABI table
+/// behaviors to disk without installing it into the global model ABI table.
+///
+/// Uses a silent print runtime so `Print`/`PrintT` never re-execute or leak outside `-tool`
+/// frames, and refuses models whose runtime mutates TLC registers (`one_worker`), whose
+/// per-step register state is owned by the runner process.
 pub(crate) fn load_for_sim(
     model_rs: &Path,
     description: &Path,
     code: Option<&CodeCache>,
 ) -> Result<SimLoaded> {
     let r = ready(model_rs, description, code)?;
+    if r.desc.meta.runtime.as_ref().is_some_and(|rt| rt.one_worker) {
+        return Err(eyre!(
+            "-simulate file= does not support models that mutate TLC registers (TLCSet) during simulation"
+        ));
+    }
     let image_meta = r.artifact.model.meta();
-    let hosts = r.artifact.model.hosts(image_meta.runtime.then(runtime));
+    let hosts = r
+        .artifact
+        .model
+        .hosts(image_meta.runtime.then(silent_runtime));
     let compiled = r
         .artifact
         .model
         .load_in(&hosts)
         .map_err(|e| eyre!("load the compiled model: {e}"))?;
+    if let Some(start) = compiled.entry_points().rt_start {
+        // Seed startup registers read by `Next` without printing
+        // SAFETY: `rt_start` takes no arguments and initializes runtime register state
+        let _ = unsafe { start() };
+        warpspec_host::rt::start_rest();
+        warpspec_host::rt::started();
+    }
     Ok(SimLoaded {
         compiled,
         layout: r.desc.layout,
@@ -650,6 +669,50 @@ fn install_ready(ready: Ready) -> Result<()> {
     // SAFETY: the table, its names and the code it points at are leaked, so they live as long
     // as the process, and the callbacks below keep the ABI's contract
     unsafe { model_abi::install_with(vt, None, code, extras) }
+}
+
+extern "C" fn silent_pr_begin(_: bool, _: u64) -> u64 {
+    0
+}
+extern "C" fn silent_pr_text(_: u64, _: bool, _: u64, _: u32) -> u64 {
+    0
+}
+extern "C" fn silent_pr_int(_: u64, _: bool, _: i64) -> u64 {
+    0
+}
+extern "C" fn silent_pr_next(_: u64, _: bool) -> u64 {
+    0
+}
+extern "C" fn silent_pr_end(_: u64, _: bool) -> u64 {
+    0
+}
+
+/// Like [`runtime`], but drops `Print`/`PrintT` output so replaying behaviors for `-simulate file=`
+/// never prints twice or writes outside `-tool` frames
+fn silent_runtime() -> Runtime {
+    let h: &Hooks = &HOOKS;
+    let addrs = HostFn::ALL.map(|f| match f {
+        HostFn::Level => h.level as usize,
+        HostFn::RegHas => h.reg_has as usize,
+        HostFn::RegGet => h.reg_get as usize,
+        HostFn::RegSet => h.reg_set as usize,
+        HostFn::PrBegin => silent_pr_begin as *const () as usize,
+        HostFn::PrText => silent_pr_text as *const () as usize,
+        HostFn::PrInt => silent_pr_int as *const () as usize,
+        HostFn::PrNext => silent_pr_next as *const () as usize,
+        HostFn::PrEnd => silent_pr_end as *const () as usize,
+        HostFn::ExpandBegin => h.expand_begin as usize,
+        HostFn::VisitInt
+        | HostFn::VisitBool
+        | HostFn::VisitString
+        | HostFn::VisitModelValue
+        | HostFn::VisitOpen
+        | HostFn::VisitField
+        | HostFn::VisitClose
+        | HostFn::VisitHandle => unreachable!("HostFn::ALL lists only the runtime's functions"),
+    });
+    // SAFETY: each hook is a static `extern "C"` function matching the runner's `Hooks` ABI
+    unsafe { Runtime::new(addrs) }
 }
 
 /// The runner's runtime functions, which the compiled code calls by address

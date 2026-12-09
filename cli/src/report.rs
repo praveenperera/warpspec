@@ -998,14 +998,19 @@ fn print_simulation(sim: &Simulation) {
 /// The seed a simulation ran with and how to repeat it, once the runner walked its behaviors
 fn print_seed(sim: &Simulation) {
     let seed = sim.plan.seed;
+    let aril = if sim.plan.aril != 0 {
+        format!(" --aril {}", sim.plan.aril)
+    } else {
+        String::new()
+    };
     let Some(run) = &sim.run else { return };
     match run.failing_trace {
         Some(i) => println!(
-            "The simulation with seed {seed} found this in behavior {i} (counting from 0), after {} behaviors passed and {} states were generated; rerun with --seed {seed} to reproduce it, or add --replay {i} to walk that behavior alone.",
+            "The simulation with seed {seed} found this in behavior {i} (counting from 0), after {} behaviors passed and {} states were generated; rerun with --seed {seed}{aril} to reproduce it, or add --replay {i} to walk that behavior alone.",
             run.traces_completed, run.states_generated
         ),
         None => println!(
-            "Simulation seed: {seed} (rerun with --seed {seed} to repeat these behaviors)."
+            "Simulation seed: {seed} (rerun with --seed {seed}{aril} to repeat these behaviors)."
         ),
     }
 }

@@ -801,10 +801,13 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         ),
         cpu_backend,
         simulate: args.simulate.then(|| {
+            let depth = args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH);
+            let unbounded_depth = args.depth == Some(runner::Simulate::UNBOUNDED_DEPTH);
             runner::Simulate::total(
                 args.num_traces.unwrap_or(runner::Simulate::DEFAULT_TRACES),
                 generator::TlcWorkers::of(args.threads),
-                args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
+                depth,
+                unbounded_depth,
                 runner::SimSeed::Own(args.seed.unwrap_or_else(check::random_seed)),
                 args.aril.unwrap_or(0),
             )
@@ -861,7 +864,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         diagnostics,
         trace_output,
         symmetry_liveness: Some(SymmetryRequest::check(args.unsafe_symmetry_liveness)),
-        wall_clock_java_time: false,
+        lncheck_off: false,
     }
 }
 
@@ -1076,6 +1079,9 @@ mod tests {
                 seed: runner::SimSeed::Own(5),
                 aril: 0,
                 file: None,
+                unbounded: false,
+                unbounded_depth: false,
+                workers: 4,
                 num: Some(2_500),
             }
         );

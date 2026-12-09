@@ -616,13 +616,23 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         }
     }
     if simulate {
+        if sim_file.is_some() && traces.is_none() {
+            return Err(ArgError::Tlc(
+                "Error: You need to specify a 'num' argument when using the 'file' argument, for example: '\"num=5,file=test.txt\"'.".into(),
+            ));
+        }
         // TLC's workers each walk num behaviors
         let workers = inv.workers.map_or_else(TlcWorkers::default, TlcWorkers::of);
+        let (sim_depth, unbounded_depth) = match depth {
+            Some((d, u)) => (d, u),
+            None => (runner::Simulate::DEFAULT_DEPTH, false),
+        };
         inv.simulate = Some(
             runner::Simulate::tlc(
                 traces,
                 workers,
-                depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
+                sim_depth,
+                unbounded_depth,
                 seed.map_or_else(
                     || runner::SimSeed::Own(check::random_seed()),
                     runner::SimSeed::Tlc,
@@ -765,22 +775,26 @@ fn sim_num(v: &str) -> Result<i64, ArgError> {
 }
 
 /// `-depth N` as TLC parses it, a Java int: positive, or `-1` for unbounded behavior length
-fn sim_depth(v: &str) -> Result<u64, ArgError> {
+fn sim_depth(v: &str) -> Result<(u64, bool), ArgError> {
     let n: i32 = v.parse().map_err(|_| {
         ArgError::Tlc(format!(
             "Error: An integer for trace length required. But encountered {v}"
         ))
     })?;
     if n == -1 {
-        return Ok(runner::Simulate::UNBOUNDED_DEPTH);
+        return Ok((runner::Simulate::UNBOUNDED_DEPTH, true));
     }
-    u64::try_from(n).ok().filter(|&n| n > 0).ok_or_else(|| {
-        bad(
-            "-depth",
-            v,
-            "warpspec walks a positive number of steps, or -1 for unbounded".into(),
-        )
-    })
+    u64::try_from(n)
+        .ok()
+        .filter(|&n| n > 0)
+        .map(|n| (n, false))
+        .ok_or_else(|| {
+            bad(
+                "-depth",
+                v,
+                "warpspec walks a positive number of steps, or -1 for unbounded".into(),
+            )
+        })
 }
 
 /// The options `warpspec check` refuses together, refused here before any check runs
@@ -945,336 +959,8 @@ impl Invocation {
                 self.sound_symmetry_liveness,
                 self.no_warning,
             )),
-            wall_clock_java_time: true,
+            lncheck_off: self.lncheck_off && self.simulate.is_none() && self.dfid.is_none(),
         }
-    }
-}
-
-/// Resolves `-lncheck off` against the spec and cfg's `PROPERTY` list:
-/// - Returns `Ok(true)` (`skip_liveness = true`) when skipping temporal liveness cycles drops no
-///   initial-state or `[][A]_v` action properties (all properties are `[]P` or temporal liveness,
-///   or there are no properties).
-/// - Returns `Ok(false)` (`skip_liveness = false`) when the cfg has no temporal liveness
-///   properties, so initial-state and `[][A]_v` action properties remain checked just as in TLC.
-/// - Returns `Err(Stop)` when both temporal liveness and initial-state/action properties coexist
-///   in the same run (or cannot be classified cleanly), so warpspec never gives a different
-///   verdict from TLC.
-fn lncheck_off_plan(inv: &Invocation) -> Result<bool, Stop> {
-    if !inv.lncheck_off {
-        return Ok(false);
-    }
-    let cfg_path = match &inv.config {
-        Some(c) => config_path(c, &inv.spec),
-        None => inv.spec.with_extension("cfg"),
-    };
-    let Ok(cfg) = warpspec_syntax::cfg::parse_file(&cfg_path) else {
-        return Ok(false);
-    };
-    if cfg.properties.is_empty() {
-        return Ok(true);
-    }
-    let search: Vec<warpspec_syntax::SearchDir> = inv
-        .lib_first
-        .iter()
-        .cloned()
-        .map(warpspec_syntax::SearchDir::Dir)
-        .chain(std::iter::once(warpspec_syntax::SearchDir::RootDir))
-        .chain(
-            inv.libs
-                .iter()
-                .cloned()
-                .map(warpspec_syntax::SearchDir::Dir),
-        )
-        .collect();
-    let library = warpspec_modules::add_to(
-        warpspec_syntax::Library::with_path(search),
-        warpspec_modules::Standard::Sany,
-    );
-    let checked = warpspec_syntax::check_file(&inv.spec, &library);
-    let Some(spec) = checked.spec() else {
-        return Ok(false);
-    };
-    let root = spec.root();
-
-    // Parse on-disk source modules to inspect top-level `PROPERTY` expression shapes
-    let mut defs: std::collections::HashMap<String, warpspec_syntax::ast::Expr> =
-        std::collections::HashMap::new();
-    for src in checked.sources() {
-        let Some(path) = &src.path else {
-            continue;
-        };
-        let Ok(text) = std::fs::read_to_string(path) else {
-            continue;
-        };
-        let Ok(module) = warpspec_syntax::parse(&src.name, &text) else {
-            continue;
-        };
-        for unit in module.units {
-            if let warpspec_syntax::ast::Unit::Def(def) = unit
-                && !def.local
-                && let warpspec_syntax::ast::DefKind::Op { params, body } = def.kind
-                && params.is_empty()
-            {
-                defs.insert(def.name.name.to_string(), body);
-            }
-        }
-    }
-
-    let mut has_init_or_action = false;
-    let mut has_temporal = false;
-    let mut ambiguous = false;
-
-    for prop in &cfg.properties {
-        let Some(def) = root.definition(prop.as_str()) else {
-            return Ok(false);
-        };
-        match def.level() {
-            Some(warpspec_syntax::resolved::Level::Constant) => {}
-            Some(
-                warpspec_syntax::resolved::Level::State | warpspec_syntax::resolved::Level::Action,
-            ) => {
-                has_init_or_action = true;
-            }
-            Some(warpspec_syntax::resolved::Level::Temporal) => {
-                let mut visited = std::collections::HashSet::new();
-                classify_property_name(
-                    prop.as_str(),
-                    &defs,
-                    &mut visited,
-                    &mut has_init_or_action,
-                    &mut has_temporal,
-                    &mut ambiguous,
-                );
-            }
-            None => ambiguous = true,
-        }
-    }
-
-    if !has_temporal && !ambiguous {
-        Ok(false)
-    } else if !has_init_or_action && !ambiguous {
-        Ok(true)
-    } else {
-        Err(Stop::new(
-            StopKind::Usage,
-            "-lncheck off cannot skip temporal liveness while also checking initial-state or action properties in the same run",
-        ))
-    }
-}
-
-fn classify_property_name(
-    name: &str,
-    defs: &std::collections::HashMap<String, warpspec_syntax::ast::Expr>,
-    visited: &mut std::collections::HashSet<String>,
-    has_init_or_action: &mut bool,
-    has_temporal: &mut bool,
-    ambiguous: &mut bool,
-) {
-    if !visited.insert(name.to_string()) {
-        *ambiguous = true;
-        return;
-    }
-    match defs.get(name) {
-        Some(expr) => classify_property_expr(
-            expr,
-            defs,
-            visited,
-            has_init_or_action,
-            has_temporal,
-            ambiguous,
-        ),
-        None => *ambiguous = true,
-    }
-    visited.remove(name);
-}
-
-fn classify_property_expr(
-    expr: &warpspec_syntax::ast::Expr,
-    defs: &std::collections::HashMap<String, warpspec_syntax::ast::Expr>,
-    visited: &mut std::collections::HashSet<String>,
-    has_init_or_action: &mut bool,
-    has_temporal: &mut bool,
-    ambiguous: &mut bool,
-) {
-    use warpspec_syntax::ast::ExprKind;
-    match &expr.kind {
-        ExprKind::Paren(inner) => classify_property_expr(
-            inner,
-            defs,
-            visited,
-            has_init_or_action,
-            has_temporal,
-            ambiguous,
-        ),
-        ExprKind::Infix(op, lhs, rhs)
-            if op.name.as_ref() == "/\\" || op.name.as_ref() == "\\land" =>
-        {
-            classify_property_expr(
-                lhs,
-                defs,
-                visited,
-                has_init_or_action,
-                has_temporal,
-                ambiguous,
-            );
-            classify_property_expr(
-                rhs,
-                defs,
-                visited,
-                has_init_or_action,
-                has_temporal,
-                ambiguous,
-            );
-        }
-        ExprKind::Conj(items) => {
-            for item in items {
-                classify_property_expr(
-                    item,
-                    defs,
-                    visited,
-                    has_init_or_action,
-                    has_temporal,
-                    ambiguous,
-                );
-            }
-        }
-        ExprKind::Name(gid) => {
-            if let Some(ident) = gid.simple() {
-                classify_property_name(
-                    ident.name.as_ref(),
-                    defs,
-                    visited,
-                    has_init_or_action,
-                    has_temporal,
-                    ambiguous,
-                );
-            } else {
-                *ambiguous = true;
-            }
-        }
-        ExprKind::Prefix(op, inner) if op.name.as_ref() == "[]" => {
-            let mut target = inner.as_ref();
-            while let ExprKind::Paren(p) = &target.kind {
-                target = p;
-            }
-            if matches!(target.kind, ExprKind::Action { square: true, .. }) {
-                *has_init_or_action = true;
-            } else if expr_has_temporal(target, defs, visited) {
-                *has_temporal = true;
-            } else if expr_has_prime(target, defs, visited) {
-                *ambiguous = true;
-            }
-            // Otherwise `[]P` with state predicate P is checked as an invariant in both modes
-        }
-        ExprKind::Prefix(op, _) if op.name.as_ref() == "<>" => {
-            *has_temporal = true;
-        }
-        ExprKind::Infix(op, _, _) if op.name.as_ref() == "~>" || op.name.as_ref() == "-+->" => {
-            *has_temporal = true;
-        }
-        ExprKind::Fairness { .. } => {
-            *has_temporal = true;
-        }
-        _ => {
-            if expr_has_temporal(expr, defs, visited) {
-                *has_temporal = true;
-            } else {
-                *has_init_or_action = true;
-            }
-        }
-    }
-}
-
-fn expr_has_temporal(
-    expr: &warpspec_syntax::ast::Expr,
-    defs: &std::collections::HashMap<String, warpspec_syntax::ast::Expr>,
-    visited: &mut std::collections::HashSet<String>,
-) -> bool {
-    use warpspec_syntax::ast::ExprKind;
-    match &expr.kind {
-        ExprKind::Prefix(op, inner) => {
-            matches!(op.name.as_ref(), "[]" | "<>") || expr_has_temporal(inner, defs, visited)
-        }
-        ExprKind::Infix(op, a, b) => {
-            matches!(op.name.as_ref(), "~>" | "-+->")
-                || expr_has_temporal(a, defs, visited)
-                || expr_has_temporal(b, defs, visited)
-        }
-        ExprKind::Postfix(_, inner) | ExprKind::Paren(inner) => {
-            expr_has_temporal(inner, defs, visited)
-        }
-        ExprKind::Fairness { .. } | ExprKind::TemporalQuant { .. } => true,
-        ExprKind::Conj(items)
-        | ExprKind::Disj(items)
-        | ExprKind::Times(items)
-        | ExprKind::SetEnum(items)
-        | ExprKind::Tuple(items) => items.iter().any(|e| expr_has_temporal(e, defs, visited)),
-        ExprKind::If(c, t, e) => {
-            expr_has_temporal(c, defs, visited)
-                || expr_has_temporal(t, defs, visited)
-                || expr_has_temporal(e, defs, visited)
-        }
-        ExprKind::Quant { body, .. } | ExprKind::Choose { body, .. } => {
-            expr_has_temporal(body, defs, visited)
-        }
-        ExprKind::Name(gid) => gid.simple().is_some_and(|id| {
-            let name = id.name.as_ref();
-            if !visited.insert(name.to_string()) {
-                return false;
-            }
-            let found = defs
-                .get(name)
-                .is_some_and(|d| expr_has_temporal(d, defs, visited));
-            visited.remove(name);
-            found
-        }),
-        _ => false,
-    }
-}
-
-fn expr_has_prime(
-    expr: &warpspec_syntax::ast::Expr,
-    defs: &std::collections::HashMap<String, warpspec_syntax::ast::Expr>,
-    visited: &mut std::collections::HashSet<String>,
-) -> bool {
-    use warpspec_syntax::ast::ExprKind;
-    match &expr.kind {
-        ExprKind::Postfix(op, inner) => {
-            op.name.as_ref() == "'" || expr_has_prime(inner, defs, visited)
-        }
-        ExprKind::Prefix(op, inner) => {
-            op.name.as_ref() == "UNCHANGED" || expr_has_prime(inner, defs, visited)
-        }
-        ExprKind::Infix(_, a, b) => {
-            expr_has_prime(a, defs, visited) || expr_has_prime(b, defs, visited)
-        }
-        ExprKind::Paren(inner) => expr_has_prime(inner, defs, visited),
-        ExprKind::Action { .. } => true,
-        ExprKind::Conj(items)
-        | ExprKind::Disj(items)
-        | ExprKind::Times(items)
-        | ExprKind::SetEnum(items)
-        | ExprKind::Tuple(items) => items.iter().any(|e| expr_has_prime(e, defs, visited)),
-        ExprKind::If(c, t, e) => {
-            expr_has_prime(c, defs, visited)
-                || expr_has_prime(t, defs, visited)
-                || expr_has_prime(e, defs, visited)
-        }
-        ExprKind::Quant { body, .. } | ExprKind::Choose { body, .. } => {
-            expr_has_prime(body, defs, visited)
-        }
-        ExprKind::Name(gid) => gid.simple().is_some_and(|id| {
-            let name = id.name.as_ref();
-            if !visited.insert(name.to_string()) {
-                return false;
-            }
-            let found = defs
-                .get(name)
-                .is_some_and(|d| expr_has_prime(d, defs, visited));
-            visited.remove(name);
-            found
-        }),
-        _ => false,
     }
 }
 
@@ -1324,11 +1010,8 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
     let prints = Prints(inv.user_file.as_ref().map(|u| Arc::clone(&u.file)));
     let env = std::env::var(cpu_backend::ENV).ok();
     let live = Arc::new(Mutex::new(Live::default()));
-    let report = match (
-        CpuBackendChoice::resolve(None, env.as_deref()),
-        lncheck_off_plan(&inv),
-    ) {
-        (Ok(choice), Ok(skip_liveness)) => {
+    let report = match CpuBackendChoice::resolve(None, env.as_deref()) {
+        Ok(choice) => {
             let _reporter = progress::Reporter::start(
                 Box::new(Progress {
                     inv: inv.clone(),
@@ -1341,9 +1024,7 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
                     every: TLC_PROGRESS_INTERVAL,
                 }),
             );
-            let mut opts = inv.check_options(choice, started);
-            opts.generator.skip_liveness = skip_liveness;
-            let mut report = check::run(opts);
+            let mut report = check::run(inv.check_options(choice, started));
             // an in-process GPU search that traced its own stop counts its levels only through
             // the progress hook, as the failing level started; a CPU search always says what
             // its totals are, and a level past the replay limit started at counts that are not
@@ -1359,13 +1040,9 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
             }
             report
         }
-        (Err(e), _) => Report {
+        Err(e) => Report {
             draft: Draft::new(Some(&inv.spec)),
             verdict: Stop::new(StopKind::Usage, e).into(),
-        },
-        (_, Err(stop)) => Report {
-            draft: Draft::new(Some(&inv.spec)),
-            verdict: stop.into(),
         },
     };
     let report = unordered_stops(report, inv.continue_search);
@@ -1880,7 +1557,7 @@ fn opening(out: &mut Lines, header: &progress::Header, inv: &Invocation, started
         format!("Starting... ({})", timestamp(started, ' ')),
     ));
     // TLC warns as it starts, before the ASSUMEs print
-    if header.symmetry_warning && !inv.no_warning {
+    if header.symmetry_warning && !inv.no_warning && !inv.lncheck_off {
         // without -tool, TLC follows it with how to turn it off
         out.push(Msg {
             plain: Some(format!(

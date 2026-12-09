@@ -608,8 +608,15 @@ pub struct Simulate {
     pub seed: SimSeed,
     /// `-aril N`: mixed into the simulation RNG seed (0 leaves the seed unchanged)
     pub aril: i64,
-    /// `-simulate file=PREFIX`: write completed behaviors to `PREFIX_0_<n>` as TLA+ modules
+    /// `-simulate file=PREFIX`: write completed behaviors to `PREFIX_<worker>_<n>` as TLA+ modules
     pub file: Option<PathBuf>,
+    /// True when `warpspec tlc -simulate` omitted `num=`, so the CLI loops bounded chunks in O(1)
+    /// memory until an error is found or Ctrl-C terminates the run
+    pub unbounded: bool,
+    /// True when `-depth -1` / `--depth -1` requested unbounded behavior length
+    pub unbounded_depth: bool,
+    /// TLC worker count, used to name worker-local behavior files `{prefix}_{worker}_{n}`
+    pub workers: u32,
     /// TLC's `-simulate num`, the behaviors each of its workers walks, which
     /// `TLCGet("config").traces` reports times the workers: Long.MAX_VALUE when `warpspec tlc`
     /// was given none, as TLC then walks until it is stopped, and None when no TLC run walks
@@ -618,8 +625,10 @@ pub struct Simulate {
 }
 
 impl Simulate {
-    /// Unbounded trace count for `warpspec tlc -simulate` when `num=` is omitted
+    /// Unbounded trace count reported for `warpspec tlc -simulate` when `num=` is omitted
     pub const UNBOUNDED_TRACES: u64 = i64::MAX as u64;
+    /// Behaviors walked per chunk in unbounded simulation so host block buffers stay O(1)
+    pub const UNBOUNDED_CHUNK: u64 = 100_000;
     /// Unbounded behavior depth for `-depth -1`
     pub const UNBOUNDED_DEPTH: u64 = i32::MAX as u64;
 
@@ -645,10 +654,12 @@ impl Simulate {
         num: Option<i64>,
         workers: crate::generator::TlcWorkers,
         depth: u64,
+        unbounded_depth: bool,
         seed: SimSeed,
         aril: i64,
         file: Option<PathBuf>,
     ) -> Result<Self, String> {
+        let unbounded = num.is_none();
         let traces = match num {
             // without num TLC walks until an error or Ctrl-C
             None => Self::UNBOUNDED_TRACES,
@@ -669,6 +680,9 @@ impl Simulate {
             seed,
             aril,
             file,
+            unbounded,
+            unbounded_depth,
+            workers: workers.get(),
             num: Some(num.unwrap_or(i64::MAX)),
         })
     }
@@ -679,6 +693,7 @@ impl Simulate {
         traces: u64,
         workers: crate::generator::TlcWorkers,
         depth: u64,
+        unbounded_depth: bool,
         seed: SimSeed,
         aril: i64,
     ) -> Self {
@@ -693,6 +708,9 @@ impl Simulate {
             seed,
             aril,
             file: None,
+            unbounded: false,
+            unbounded_depth,
+            workers: workers.get(),
             num,
         }
     }
@@ -1580,6 +1598,9 @@ mod tests {
                 seed: SimSeed::Own(9),
                 aril: 0,
                 file: None,
+                unbounded: false,
+                unbounded_depth: false,
+                workers: 1,
                 num: Some(500),
             }),
         };
@@ -1600,6 +1621,9 @@ mod tests {
                 seed: SimSeed::Tlc(-3),
                 aril: 0,
                 file: None,
+                unbounded: false,
+                unbounded_depth: false,
+                workers: 1,
                 num: Some(1),
             }),
             ..plan
@@ -1627,6 +1651,9 @@ mod tests {
                     seed: SimSeed::Own(9),
                     aril: 0,
                     file: None,
+                    unbounded: false,
+                    unbounded_depth: false,
+                    workers: 1,
                     num: Some(500),
                 },
                 behavior: 141,

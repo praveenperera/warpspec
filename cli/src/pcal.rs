@@ -303,7 +303,9 @@ pub fn check_stale_translation(module: &str, text: &str) -> Option<String> {
                         .and_then(|c| c.pcal);
                     tr_begin.is_some_and(|actual| !want.eq_ignore_ascii_case(&actual))
                 }
-                Err(_) => false,
+                // TLC's Validator treats an unparseable PlusCal algorithm with a recorded checksum
+                // as a mismatch so syntax-breaking edits still warn while old TLA+ runs
+                Err(_) => true,
             }
         }
         None => false,
