@@ -30,9 +30,13 @@ use std::time::Instant;
 use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 
-use crate::generated::{Cause, Fault, GenSink, InvFailure, PrunedFail, RaisedOn, Spec, Stopped, summary};
-use crate::trace::{self, Target};
 use crate::Totals;
+use crate::check_order::{
+    Beside, DfidInitStop, PrunedCheck, check_pre_init_eval, deadlock_on_expansion,
+    overflow_beats_invariant, walk_init_dfid,
+};
+use crate::generated::{Cause, GenSink, InvFailure, RaisedOn, Spec, Stopped, summary};
+use crate::trace::{self, Target};
 
 /// Fingerprints are hashes already, so the map uses them as they are
 #[derive(Default)]
@@ -125,31 +129,6 @@ impl<St: Copy> GenSink<St> for Collect<St> {
 
     fn pruned(&mut self, code: u32) {
         self.pruned.push((self.out.len(), code));
-    }
-}
-
-/// Where the first successor an expansion failed to compute falls beside the one that failed
-/// an invariant
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Beside {
-    /// None failed before it
-    No,
-    /// One failed before it, which TLC meets first
-    Before,
-    /// One failed at the same place as a pruned successor, so either may come first
-    Tied,
-}
-
-impl Beside {
-    /// Where an expansion's first failure, after `overflow_at` kept successors, falls beside
-    /// a successor after `at` of them; `pruned`, a pruned one, which the count cannot order
-    /// against a failure at the same place
-    fn of(overflow_at: Option<usize>, at: usize, pruned: bool) -> Self {
-        match overflow_at {
-            Some(o) if o < at || (o == at && !pruned) => Self::Before,
-            Some(o) if o == at => Self::Tied,
-            _ => Self::No,
-        }
     }
 }
 
@@ -289,9 +268,9 @@ impl<P: Spec> Search<P> {
         let pruned = std::mem::take(&mut self.sink.pruned);
         let mut failed_pruned = None;
         for &(at, code) in &pruned {
-            match PrunedFail::parse::<P>(code) {
-                PrunedFail::Invariant(c) if failed_pruned.is_none() => failed_pruned = Some((at, c)),
-                PrunedFail::Truncated => {
+            match PrunedCheck::parse::<P>(code) {
+                PrunedCheck::Invariant { code: c, .. } if failed_pruned.is_none() => failed_pruned = Some((at, c)),
+                PrunedCheck::Truncated => {
                     self.sink.overflow = true;
                     let first = self.sink.overflow_at.get_or_insert(at);
                     *first = (*first).min(at);
@@ -307,7 +286,7 @@ impl<P: Spec> Search<P> {
         self.tot.gen_in += self.sink.gen_in;
         // an error evaluating Next outranks the deadlock it leaves, as in the breadth-first
         // search and TLC, and a successor that fails an invariant outranks the error
-        if n == 0 && self.deadlock && !self.sink.overflow {
+        if deadlock_on_expansion(n, self.deadlock, self.sink.overflow) {
             return Err(Failure::Deadlock(self.path(None)));
         }
 
@@ -449,37 +428,17 @@ impl<P: Spec> Search<P> {
     fn run(&mut self, max_depth: u32) -> Result<(bool, u32), Failure<P::St>> {
         // Init's states the CONSTRAINT rejects still count as generated, as in TLC
         self.tot.gen_all += P::meta().init_generated;
-        let mut roots = Vec::new();
-        for (at, item) in crate::init_order::items::<P>() {
-            // Init's own effects are done; the CONSTRAINT's on this state come as it is checked
-            crate::init_order::start_through::<P>(at);
-            match item {
-                crate::init_order::Item::Kept(i) => {
-                    let s = &P::init()[i];
-                    self.tot.gen_in += 1;
-                    let fp = P::fingerprint(s);
-                    if self.discover(fp, 0).1 {
-                        let code = P::invariants_hold(s);
-                        if code != 0 {
-                            return Err(Failure::Invariant { code, states: vec![*s], beside: Beside::No });
-                        }
-                        roots.push((*s, fp));
-                    }
-                }
-                crate::init_order::Item::Pruned(j) => {
-                    if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(P::meta().init_pruned[j]) {
-                        return Err(Failure::PrunedInit(c, j));
-                    }
-                }
+        let mut gen_in = 0u64;
+        let roots = walk_init_dfid::<P>(|fp| self.discover(fp, 0).1, || gen_in += 1).map_err(|stop| {
+            self.tot.gen_in += gen_in;
+            match stop {
+                DfidInitStop::Invariant { code, state } => Failure::Invariant { code, states: vec![state], beside: Beside::No },
+                DfidInitStop::PrunedInit { code, index } => Failure::PrunedInit(code, index),
+                DfidInitStop::InitStop(e) => Failure::InitStop(e),
             }
-        }
-
-        crate::rt::start_rest();
-        crate::rt::started();
+        })?;
+        self.tot.gen_in += gen_in;
         self.tot.init = roots.len() as u64;
-        if let Err(e) = crate::generated::init_error::<P>() {
-            return Err(Failure::InitStop(e));
-        }
 
         if roots.is_empty() {
             return Ok((true, 0));
@@ -509,7 +468,7 @@ impl<P: Spec> Search<P> {
 /// unless `trace` is off
 pub fn run<P: Spec>(inline: bool, max_depth: u32, trace: bool, deadlock: bool) -> Result<Value> {
     // TLC's depth-first search computes all of Init before it checks a state
-    crate::generated::init_eval_error::<P>()?;
+    check_pre_init_eval::<P>()?;
     let start = Instant::now();
     let mut search = Search::<P>::new(inline, max_depth, deadlock);
     crate::rt::set_thread_level(Some(0));
@@ -547,7 +506,7 @@ fn settled<P: Spec>(f: Failure<P::St>) -> Failure<P::St> {
         _ => return f,
     };
     match trace::behavior_fault::<P>(&states[..from], trace::PrunedChecks::Checked) {
-        Some(failed) if failed.fault != Fault::Overflow => Failure::Encoding(states[..from].to_vec()),
+        Some(failed) if overflow_beats_invariant(Some(failed.fault)) => Failure::Encoding(states[..from].to_vec()),
         _ => f,
     }
 }

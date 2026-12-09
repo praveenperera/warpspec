@@ -21,14 +21,16 @@ use std::time::Instant;
 use color_eyre::eyre::{Report, Result, eyre};
 use serde_json::{Value, json};
 
+use crate::check_order::{
+    ActionFail, LevelTotals, PrunedCheck, StepTo, overflow_generated_at,
+};
 use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
 use crate::witness::WitnessLog;
 use crate::generated::{
-    Fault, GenArgs, GenSink, NextOverflow, OverflowAction, PrunedFail, Raised, Spec, Stage, Stopped, TraceRebuild, check, first_failure, init_error,
+    Fault, GenArgs, GenSink, NextOverflow, OverflowAction, Raised, Spec, Stopped, TraceRebuild, check, first_failure, init_error,
     summary,
 };
-use crate::liveness::{ActionFail, StepTo};
 use crate::trace::{self, PropertyKind, PrunedChecks};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
 
@@ -333,7 +335,7 @@ fn expand_chunk<P: Spec>(
             let run = rec.pruned[i..].iter().take_while(|&&(_, e)| e == end).count();
             chunk.pruned.push((end + 1 - run as u64, code));
             for &(c, _) in &rec.pruned[i..i + run] {
-                PrunedFail::parse::<P>(c).fold_safety(&mut pruned_err, &mut pruned_inv);
+                PrunedCheck::parse::<P>(c).fold_safety(&mut pruned_err, &mut pruned_inv);
             }
             i += run;
         }
@@ -800,21 +802,18 @@ fn other_stop<P: Spec>(o: Other, from: &P::St, actions: bool, at: &dyn Fn(u64) -
     match o {
         Other::Failed(g) => match P::overflow_action(from, PrunedChecks::Checked) {
             Some(OverflowAction::Slot { fault, stage, .. }) if Raised::of(Some(fault)).is_some() => {
-                let generated = match stage {
-                    Stage::Next => g.saturating_sub(1),
-                    Stage::Constraint | Stage::ActionConstraint => g,
-                };
+                let generated = overflow_generated_at(g, stage.is_pruning());
                 (Some(FirstStop::Placed(Stop { failure: Failure::Raised, at: at(generated), rebuild: Rebuild::Clean })), true)
             }
             _ => (Some(FirstStop::Unplaced), true),
         },
         Other::Pruned(g, code) => {
             let placed = |failure| Some(FirstStop::Placed(Stop { failure, at: at(g), rebuild: Rebuild::Clean }));
-            match PrunedFail::parse::<P>(code) {
-            PrunedFail::Invariant(c) => (placed(Failure::Invariant(c)), false),
-            PrunedFail::Truncated => (Some(FirstStop::Unplaced), true),
+            match PrunedCheck::parse::<P>(code) {
+            PrunedCheck::Invariant { code: c, .. } => (placed(Failure::Invariant(c)), false),
+            PrunedCheck::Truncated => (Some(FirstStop::Unplaced), true),
             // a [][A]_v conjunct is checked only when the liveness pass ran
-            PrunedFail::Property { .. } => match ActionFail::pruned::<P>(code).filter(|_| actions) {
+            PrunedCheck::Property { .. } => match ActionFail::pruned::<P>(code).filter(|_| actions) {
                 Some((fail, to)) => (placed(Failure::Action { fail, from: *from, to }), false),
                 None => (None, false),
             },
@@ -1028,7 +1027,7 @@ fn search<P: Spec>(
     // first that fails
     let init_stop = crate::init_order::first_failure::<P>(PrunedChecks::Checked, crate::init_order::Candidates::Distinct);
     // a pruned initial state that fails an invariant, which the witness log cannot place
-    let pruned = P::meta().init_pruned.iter().any(|&c| matches!(PrunedFail::parse::<P>(c), PrunedFail::Invariant(_)));
+    let pruned = P::meta().init_pruned.iter().any(|&c| matches!(PrunedCheck::parse::<P>(c), PrunedCheck::Invariant { .. }));
     dump.first = match (init_stop, init_failing, pruned) {
         (None, ..) => FirstStop::Clear,
         (Some(stop), 1, false) => FirstStop::Init(stop.fail.inv),
@@ -1111,12 +1110,12 @@ fn search<P: Spec>(
                     let (gen_before, depth, distinct) = (tot.gen_all, tot.depth, tot.distinct);
                     let queued = (level.len() - src) as u64;
                     let at = |g: u64, found: usize, own: bool| {
-                        let found = found as u64;
+                        let t = LevelTotals::at_stop(depth, gen_before, distinct, queued, g, found as u64, u64::from(own));
                         AtStop {
-                            depth: if found == 0 { depth } else { depth + 1 },
-                            generated: gen_before.saturating_add(g),
-                            distinct: distinct.saturating_add(found),
-                            queue: queued.saturating_add(found) - u64::from(own),
+                            depth: t.depth,
+                            generated: t.generated,
+                            distinct: t.distinct,
+                            queue: t.queue,
                             init,
                             init_generated: P::meta().init_generated,
                         }

@@ -26,6 +26,7 @@ mod ewd998;
 
 use ewd998::{Params, Sink};
 
+pub mod check_order;
 mod checkpoint;
 pub mod conform;
 mod continue_check;

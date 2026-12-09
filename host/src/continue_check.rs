@@ -18,35 +18,26 @@ use color_eyre::eyre::{Result, bail};
 use serde_json::{Value, json};
 
 use super::{ERR_TABLE_FULL, Totals, check_err};
+use crate::check_order::{
+    ContinueFailure as Failure, ContinueInitEnd as InitEnd, InvariantScan, OrderedStep,
+    OrderedStop, PrunedCheck, SafetyStop, StepConfig, is_continue_fatal as fatal,
+    rank_continue as rank, scan_invariants, walk_init_continue,
+};
 use crate::cset;
-use crate::generated::{Auto, FpTable, GenSink, InitStop, InvFailure, Level, NoRoom, Owed, PrunedFail, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, expand_from_at, grown, human_bytes, in_order, par_over, summary};
-use crate::init_order::Item;
+use crate::generated::{Auto, ExpandFrom, FpTable, GenSink, InvFailure, Level, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, expand_from_at, grown, human_bytes, in_order, par_over, summary};
 use crate::spill::cpu::Cpu;
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, FpSet, PrunedChecks, Target};
 
-/// One kind of failure the search notes
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum Failure {
-    /// A state whose `invariants_hold` code is this nonzero code
-    Invariant(u32),
-    /// A state with a successor outside the state encoding
-    Overflow,
-    /// A state Next generates no successor from, when the cfg checks deadlock
-    Deadlock,
-}
-
-impl Failure {
-    fn target(self, origin: RaisedOn) -> Target {
-        match self {
-            Self::Invariant(code) => match origin {
-                RaisedOn::Pruned => Target::PrunedInvariant(code),
-                RaisedOn::Kept => Target::KeptInvariant(code),
-                RaisedOn::Initial | RaisedOn::Unknown => Target::Invariant(code),
-            },
-            Self::Overflow => Target::Overflow,
-            Self::Deadlock => Target::Deadlock,
-        }
+fn failure_target(f: Failure, origin: RaisedOn) -> Target {
+    match f {
+        Failure::Invariant(code) => match origin {
+            RaisedOn::Pruned => Target::PrunedInvariant(code),
+            RaisedOn::Kept => Target::KeptInvariant(code),
+            RaisedOn::Initial | RaisedOn::Unknown => Target::Invariant(code),
+        },
+        Failure::Overflow => Target::Overflow,
+        Failure::Deadlock => Target::Deadlock,
     }
 }
 
@@ -179,17 +170,13 @@ impl<St: Copy + AsRef<[u64]>> Found<St> {
     }
 }
 
-/// Notes the invariants a new state at `depth`, met `at`, fails: TLC's -continue checks every
-/// invariant on an initial state, and only up to the first that fails on a successor
+/// Notes the invariants a new state at `depth`, met `at`, fails according to the authoritative
+/// `--continue` scan policy (`InvariantScan::for_continue`).
 fn note_invariants<P: Spec>(found: &mut Found<P::St>, s: &P::St, depth: u64, at: Met) {
-    if depth == 1 {
-        P::invariant_failures(s, &mut |code| found.note(Failure::Invariant(code), depth, at, RaisedOn::Initial, None));
-    } else {
-        let code = P::invariants_hold(s);
-        if code != 0 {
-            found.note(Failure::Invariant(code), depth, at, RaisedOn::Kept, None);
-        }
-    }
+    let origin = if depth == 1 { RaisedOn::Initial } else { RaisedOn::Kept };
+    scan_invariants::<P>(s, InvariantScan::for_continue(depth), |code, _| {
+        found.note(Failure::Invariant(code), depth, at, origin, None);
+    });
 }
 
 /// Hands a state's successors to `inner` and notes the failures TLC's -continue notes on them:
@@ -226,10 +213,10 @@ impl<P: Spec, K: GenSink<P::St>> GenSink<P::St> for Noting<'_, P, K> {
     fn pruned(&mut self, code: u32) {
         let at = self.at;
         self.at.seq += 1;
-        match PrunedFail::parse::<P>(code) {
-            PrunedFail::Invariant(c) => self.found.note(Failure::Invariant(c), self.depth + 1, at, RaisedOn::Pruned, Some((self.parent, c))),
-            PrunedFail::Truncated => self.overflowed = true,
-            PrunedFail::Property { .. } => {}
+        match PrunedCheck::parse::<P>(code) {
+            PrunedCheck::Invariant { code: c, .. } => self.found.note(Failure::Invariant(c), self.depth + 1, at, RaisedOn::Pruned, Some((self.parent, c))),
+            PrunedCheck::Truncated => self.overflowed = true,
+            PrunedCheck::Property { .. } => {}
         }
     }
 }
@@ -431,42 +418,6 @@ impl<P: Spec> Part<P> {
     }
 }
 
-/// How the walk over Init's states ends under -continue
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum InitEnd {
-    /// Every state is generated and checked, and the search goes on from the kept ones
-    Done,
-    /// An error evaluating an invariant on the state at this place in Init's order stops
-    /// Init there: no later state or branch of Init is generated
-    Fatal(u32),
-    /// Every state is generated and checked, then a later branch of Init raises this error
-    Raised(&'static str),
-    /// The fixed table had no slot for the state at this place in Init's order, so the run
-    /// stops there on capacity, with nothing after it generated, printed or written
-    Full(u32),
-}
-
-/// Where a kind of failure goes in the report, which is also its weight for the exit code:
-/// false invariants in the cfg's order, then errors evaluating one, then overflows while
-/// evaluating one, then successors outside the encoding, then deadlocks
-fn rank<P: Spec>(f: Failure) -> (u8, u32) {
-    match f {
-        Failure::Invariant(code) => {
-            let index = code & !(P::meta().inv_eval_error | P::meta().inv_overflow);
-            let class = if code & P::meta().inv_overflow != 0 {
-                2
-            } else if code & P::meta().inv_eval_error != 0 {
-                1
-            } else {
-                0
-            };
-            (class, index)
-        }
-        Failure::Overflow => (3, 0),
-        Failure::Deadlock => (4, 0),
-    }
-}
-
 /// The search: every reachable state, whatever fails in it, and then the failures found
 /// with a trace to the first state of each kind unless `t` asks for none. An auto-sized table
 /// grows as the plain search's does, and past its memory budget the search goes on in the
@@ -512,14 +463,6 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     Ok(out)
 }
 
-/// Whether TLC's -continue stops at a failure of this kind: any but a false invariant
-fn fatal<P: Spec>(f: Failure) -> bool {
-    match f {
-        Failure::Invariant(code) => code & (P::meta().inv_eval_error | P::meta().inv_overflow) != 0,
-        Failure::Overflow | Failure::Deadlock => true,
-    }
-}
-
 /// Where TLC's -continue stops, with one worker: the first failure of a kind it stops at, met
 /// past Init's states, and its totals there as TLC prints them (`stopped_bfs`)
 struct StopTotals {
@@ -529,82 +472,12 @@ struct StopTotals {
     before: BTreeSet<Failure>,
 }
 
-/// Counts what one worker's breadth-first search generates expanding one state, up to the
-/// first failure TLC's -continue stops at, which ends the count: an error computing a
-/// successor, before which Next's earlier successors count, or a new successor whose
-/// invariant fails to evaluate, which counts as generated and distinct but is never queued.
-/// The false invariants met before the stop go in `before`
-struct StopCount<'a, P: Spec> {
-    seen: &'a mut FpSet,
-    next: &'a mut Vec<P::St>,
-    before: &'a mut BTreeSet<Failure>,
-    generated: u64,
-    /// The slot just counted a successor it has not yet emitted or pruned
-    pending: bool,
-    /// The stop came from a slot too wide to count, so TLC's totals there are unknown
-    uncounted: bool,
-    stop: Option<Failure>,
-}
-
-impl<P: Spec> GenSink<P::St> for StopCount<'_, P> {
-    fn generated(&mut self) {
-        if self.stop.is_none() {
-            self.generated += 1;
-            self.pending = true;
-        }
-    }
-
-    fn emit(&mut self, s: &P::St) {
-        self.pending = false;
-        if self.stop.is_some() || !self.seen.insert(P::fingerprint(s)) {
-            return;
-        }
-        match P::invariants_hold(s) {
-            c if fatal::<P>(Failure::Invariant(c)) => self.stop = Some(Failure::Invariant(c)),
-            0 => self.next.push(*s),
-            c => {
-                self.before.insert(Failure::Invariant(c));
-                self.next.push(*s);
-            }
-        }
-    }
-
-    fn overflow(&mut self) {
-        if self.stop.is_some() {
-            return;
-        }
-        // TLC does not count a successor that fails to evaluate; an overflow after the slot
-        // emitted is a fork too wide to count, whose totals TLC's order cannot place
-        if self.pending {
-            self.generated -= 1;
-        } else {
-            self.uncounted = true;
-        }
-        self.stop = Some(Failure::Overflow);
-    }
-
-    fn pruned(&mut self, code: u32) {
-        self.pending = false;
-        if self.stop.is_some() {
-            return;
-        }
-        match PrunedFail::parse::<P>(code) {
-            PrunedFail::Invariant(c) if fatal::<P>(Failure::Invariant(c)) => self.stop = Some(Failure::Invariant(c)),
-            PrunedFail::Invariant(c) => {
-                self.before.insert(Failure::Invariant(c));
-            }
-            PrunedFail::Truncated => self.stop = Some(Failure::Overflow),
-            PrunedFail::Property { .. } => {}
-        }
-    }
-}
-
 /// The first failure TLC's -continue stops at past Init's states, found by exploring again
-/// in one worker's order, with TLC's totals there: the states generated and distinct so far,
-/// the ones still on the queue, and the depth of the last new state, and the false
-/// invariants it met before. None where no such failure comes before the search holds
-/// `limit` states, or Init's states fail first, where TLC stops computing them and the
-/// search's own totals stand
+/// in one worker's order through [`OrderedStep`], with TLC's totals there: the states
+/// generated and distinct so far, the ones still on the queue, and the depth of the last new
+/// state, and the false invariants it met before. None where no such failure comes before the
+/// search holds `limit` states, or Init's states fail first, where TLC stops computing them
+/// and the search's own totals stand
 fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<StopTotals> {
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
@@ -620,11 +493,11 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
         before.insert(f);
     };
     for s in &cur {
-        P::invariant_failures(s, &mut init_failed);
+        scan_invariants::<P>(s, InvariantScan::for_continue(1), |c, _| init_failed(c));
     }
     for &c in P::meta().init_pruned {
-        if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(c) {
-            init_failed(c);
+        if let PrunedCheck::Invariant { code, .. } = PrunedCheck::parse::<P>(c) {
+            init_failed(code);
         }
     }
     if init_fatal {
@@ -635,42 +508,45 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
     let mut depth = 1u64;
     while !cur.is_empty() {
         crate::rt::set_level(depth);
-        let mut next = Vec::new();
         // TLC's depth is that of the last new state it found, so one found in this level
         // before the stop, queued or not, puts it a level deeper
-        let known = seen.len();
+        let known = seen.len() as u64;
+        let mut step = OrderedStep::<P, _, _, _>::new(
+            StepConfig::continue_fatal(deadlock),
+            cur[0],
+            |fp| seen.insert(fp),
+            P::fingerprint,
+            |_, fp| fp,
+        );
         for (p, s) in cur.iter().enumerate() {
-            let mut k = StopCount::<P> { seen: &mut seen, next: &mut next, before: &mut before, generated: 0, pending: false, uncounted: false, stop: None };
-            let n = P::successors(s, inline, &mut k);
-            if k.uncounted {
+            step.begin_state(*s, p as u32);
+            let from = ExpandFrom::now::<P>();
+            let n = P::successors(s, inline, &mut step);
+            if step.uncounted_fork {
                 return None;
             }
-            let (count, stop) = (k.generated, k.stop);
-            generated += count;
-            let stop = stop.or((n == 0 && deadlock).then_some(Failure::Deadlock));
-            if let Some(failure) = stop {
-                let queue = (cur.len() - p - 1 + next.len()) as u64;
-                let depth = depth + u64::from(seen.len() > known);
-                let totals = json!({"depth": depth, "generated": generated, "distinct": seen.len(), "queue": queue, "init": init, "init_generated": P::meta().init_generated});
+            step.finish_state(s, n, &from);
+            if let Some(OrderedStop::Safety(sstop)) = step.stop {
+                let failure = match sstop {
+                    SafetyStop::Invariant(c) => Failure::Invariant(c),
+                    SafetyStop::Overflow | SafetyStop::Raised => Failure::Overflow,
+                    SafetyStop::Deadlock => Failure::Deadlock,
+                };
+                before.extend(step.nonfatal_invs.iter().map(|&c| Failure::Invariant(c)));
+                let t = step.totals_at_stop(depth, generated, known, (cur.len() - p - 1) as u64);
+                let totals = json!({"depth": t.depth, "generated": t.generated, "distinct": t.distinct, "queue": t.queue, "init": init, "init_generated": P::meta().init_generated});
                 return Some(StopTotals { failure, totals, before });
             }
-            if seen.len() as u64 > limit {
+            if known + step.added > limit {
                 return None;
             }
         }
-        cur = next;
+        generated += step.gen_all;
+        before.extend(step.nonfatal_invs.iter().map(|&c| Failure::Invariant(c)));
+        cur = step.next;
         depth += 1;
     }
     None
-}
-
-/// TLC's error a later branch of Init raises once the states before it are checked, as
-/// `--continue` reports it; a VIEW's error there is no such branch, and `--continue` refuses a VIEW
-fn init_eval_error<P: Spec>() -> Option<&'static str> {
-    match P::meta().init_error {
-        Some(InitStop::Eval(m) | InitStop::Constraint(m)) => Some(m),
-        Some(InitStop::View) | None => None,
-    }
 }
 
 /// What the walk over Init's states found
@@ -683,77 +559,13 @@ struct InitWalk<St> {
     found: Found<St>,
 }
 
-/// Walks Init's states in TLC's order ([`crate::init_order`]): TLC checks each initial state
-/// as Init generates it, kept or pruned, between Init's prints, and notes each failure, but an
-/// error evaluating an invariant stops Init there even under -continue, so no later state is
-/// generated, checked or printed. A fixed `table` takes the kept states as the walk meets
-/// them, so one with no room for a state stops Init there; an auto-sized search (None) takes
-/// them as Init's level once the walk has checked them, as its table may grow or spill
+/// Walks Init's states in TLC's order through [`walk_init_continue`].
 fn walk_init<P: Spec>(table: Option<&FpTable>) -> InitWalk<P::St> {
-    let fatal = P::meta().inv_eval_error | P::meta().inv_overflow;
-    let mut seen = FpSet::default();
-    let mut w = InitWalk { end: InitEnd::Done, kept: Vec::new(), gen_in: 0, found: Found::default() };
-    for (at, item) in crate::init_order::items::<P>() {
-        crate::init_order::start_through::<P>(at);
-        let met = Met::at(0, u64::from(at));
-        let stops = match item {
-            Item::Kept(i) => {
-                let s = &P::init()[i];
-                w.gen_in += 1;
-                let fp = P::fingerprint(s);
-                let new = match table {
-                    None => seen.insert(fp),
-                    Some(t) => match t.insert::<P>(fp) {
-                        0 => false,
-                        1 => true,
-                        _ => {
-                            w.end = InitEnd::Full(at);
-                            break;
-                        }
-                    },
-                };
-                if !new {
-                    continue;
-                }
-                w.kept.push(*s);
-                // TLC's -continue checks every invariant on an initial state
-                let (found, mut stops) = (&mut w.found, false);
-                P::invariant_failures(s, &mut |code| {
-                    found.note(Failure::Invariant(code), 1, met, RaisedOn::Initial, None);
-                    stops |= code & fatal != 0;
-                });
-                stops
-            }
-            Item::Pruned(j) => match PrunedFail::parse::<P>(P::meta().init_pruned[j]) {
-                PrunedFail::Invariant(c) => {
-                    w.found.note(Failure::Invariant(c), 1, met, RaisedOn::Initial, None);
-                    c & fatal != 0
-                }
-                PrunedFail::Truncated | PrunedFail::Property { .. } => false,
-            },
-        };
-        if stops {
-            w.end = InitEnd::Fatal(at);
-            break;
-        }
-    }
-    // a later branch of Init that raises stops TLC inside Init after the violations before it
-    // are reported, but only when the walk gets past every state before it: a fatal error on
-    // one of those stops Init before that branch is generated
-    if w.end == InitEnd::Done
-        && let Some(m) = init_eval_error::<P>()
-    {
-        w.end = InitEnd::Raised(m);
-    }
-    match w.end {
-        InitEnd::Fatal(_) | InitEnd::Full(_) if P::meta().runtime.is_some() => crate::rt::halt(),
-        InitEnd::Fatal(_) | InitEnd::Full(_) => {}
-        InitEnd::Done | InitEnd::Raised(_) => {
-            crate::rt::start_rest();
-            crate::rt::started();
-        }
-    }
-    w
+    let mut found = Found::default();
+    let w = walk_init_continue::<P>(table, |at, code| {
+        found.note(Failure::Invariant(code), 1, Met::at(0, u64::from(at)), RaisedOn::Initial, None);
+    });
+    InitWalk { end: w.end, kept: w.kept, gen_in: w.gen_in, found }
 }
 
 /// The search `run` reports: the totals, the failures, the summary's extra fields and how
@@ -1077,7 +889,7 @@ fn kinds<P: Spec>(found: Found<P::St>) -> Result<Vec<Kind<P::St>>> {
 /// Each kind of failure as the report lists it, with its trace when `t` asks for one; prints
 /// each trace on stderr as TLC prints a counterexample
 fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs) -> Vec<Value> {
-    let targets: Vec<Target> = kinds.iter().flat_map(|k| k.failures.iter().map(|&(f, origin)| f.target(origin))).collect();
+    let targets: Vec<Target> = kinds.iter().flat_map(|k| k.failures.iter().map(|&(f, origin)| failure_target(f, origin))).collect();
     let mut paths = match (t.no_trace, targets.is_empty()) {
         (false, false) => crate::generated::exploring_again::<P, _>(threads, |threads| trace::reconstruct_all::<P>(&targets, PrunedChecks::Checked, threads, t.trace_limit)).into_iter().map(Some).collect(),
         _ => targets.iter().map(|_| None).collect::<Vec<_>>(),

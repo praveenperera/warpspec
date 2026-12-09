@@ -34,7 +34,11 @@ use serde_json::{Value, json};
 
 use super::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use crate::check_err;
-use crate::generated::{Cause, GenArgs, GenSink, OverflowAction, PrunedFail, Raised, RaisedOn, SPEC_ERRORS, Spec, Stopped};
+use crate::check_order::{
+    ActionFail, PrunedCheck, check_post_init_stop, check_pre_init_eval, deadlock_on_simulation,
+    eval_action_props, overflow_generated_at, pruned_burst_first_gen,
+};
+use crate::generated::{Cause, GenArgs, GenSink, OverflowAction, Raised, RaisedOn, SPEC_ERRORS, Spec, Stopped};
 use crate::liveness::{self, BehaviorViolation};
 use crate::trace::{self, PropertyKind, PrunedChecks, Target};
 
@@ -159,10 +163,7 @@ fn action_fails<P: Spec>(cur: &P::St, t: &P::St, bits: &mut Vec<u64>) -> bool {
 
 /// [`Halt::pruned_fails`] for model `P`, as the walk's event loop classifies the code
 fn pruned_fails<P: Spec>(code: u32, props: bool) -> bool {
-    match PrunedFail::parse::<P>(code) {
-        PrunedFail::Invariant(_) | PrunedFail::Truncated => true,
-        PrunedFail::Property { .. } => props,
-    }
+    PrunedCheck::parse::<P>(code).stops_simulation(props)
 }
 
 impl<St: Copy> Expansion<St> {
@@ -366,11 +367,6 @@ struct Plan<'a> {
     refuse_draws: bool,
 }
 
-/// Whether bit `atom` of `bits` is set
-fn bit(bits: &[u64], atom: u32) -> bool {
-    bits[atom as usize / 64] >> (atom % 64) & 1 != 0
-}
-
 /// Maps a `[][A]_v` conjunct evaluation failure into `Fault`
 fn property_error<P: Spec>(k: usize, f: Option<crate::generated::Fault>) -> Fault<P::St> {
     let live = &P::meta().live;
@@ -391,20 +387,11 @@ fn kept_action_fault<P: Spec>(cur: &P::St, t: &P::St, bits: &mut Vec<u64>) -> Op
     if live.action.is_empty() {
         return None;
     }
-    bits.clear();
     bits.resize(live.step_atoms.div_ceil(64).max(1), 0);
-    let e = P::live_step(cur, t, true, bits);
-    // the model evaluates the conjuncts first and in order, stopping at an error, so the
-    // first that errs or fails is the one TLC reports
-    for (k, &(_, a)) in live.action.iter().enumerate() {
-        if e == a + 1 {
-            return Some(property_error::<P>(k, crate::generated::Fault::from_code(P::step_fault(cur, t))));
-        }
-        if !bit(bits, a) {
-            return Some(Fault::Property(PropertyKind::Action, k));
-        }
+    match eval_action_props::<P>(cur, t, bits)? {
+        ActionFail::Error(k) => Some(property_error::<P>(k, crate::generated::Fault::from_code(P::step_fault(cur, t)))),
+        ActionFail::Violated(k) => Some(Fault::Property(PropertyKind::Action, k)),
     }
-    None
 }
 
 /// Walks behavior `id` of block `block`, giving up once `stop` names a lower block; the states
@@ -499,9 +486,9 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                         .iter()
                         .take_while(|e| matches!(e, Event::Pruned { at_gen: g, .. } if *g == at_gen))
                         .count();
-                    let first_gen = at_gen.saturating_sub(burst as u64 - 1);
-                    match PrunedFail::parse::<P>(code) {
-                        PrunedFail::Invariant(c) => {
+                    let first_gen = pruned_burst_first_gen(at_gen, burst);
+                    match PrunedCheck::parse::<P>(code) {
+                        PrunedCheck::Invariant { code: c, .. } => {
                             tally.generated += first_gen;
                             return Walk::Failed(Failure {
                                 trace_id: id,
@@ -511,7 +498,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                                 regs: std::mem::take(&mut regs),
                             });
                         }
-                        PrunedFail::Truncated => {
+                        PrunedCheck::Truncated => {
                             tally.generated += first_gen;
                             return Walk::Failed(Failure {
                                 trace_id: id,
@@ -521,7 +508,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                                 regs: std::mem::take(&mut regs),
                             });
                         }
-                        PrunedFail::Property { k, error } if plan.props => {
+                        PrunedCheck::Property { index: k, error } if plan.props => {
                             let fault = match error {
                                 Some(f) => property_error::<P>(k, Some(f)),
                                 None => Fault::Property(PropertyKind::Action, k),
@@ -535,7 +522,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                                 regs: std::mem::take(&mut regs),
                             });
                         }
-                        PrunedFail::Property { .. } => {}
+                        PrunedCheck::Property { .. } => {}
                     }
                 }
                 Event::Overflow { at_gen } => {
@@ -550,7 +537,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                         P::overflow_action(&cur, PrunedChecks::Checked),
                         Some(OverflowAction::Slot { stage, .. }) if stage.is_pruning()
                     );
-                    tally.generated += if pruning { at_gen } else { at_gen.saturating_sub(1) };
+                    tally.generated += overflow_generated_at(at_gen, pruning);
                     return Walk::Failed(Failure {
                         trace_id: id,
                         fault: Fault::Safety { err: ERR_ENCODING, code: 0 },
@@ -565,7 +552,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
         tally.generated += ex.generated;
         // TLC's simulator reports a deadlock at a state whose successors the CONSTRAINT all
         // prunes too, where its search reports none, after checking every successor above
-        if (n == 0 || ex.kept.is_empty()) && plan.deadlock {
+        if deadlock_on_simulation(n, ex.kept.is_empty(), plan.deadlock) {
             return Walk::Failed(Failure {
                 trace_id: id,
                 fault: Fault::Safety { err: ERR_DEADLOCK, code: 0 },
@@ -696,7 +683,7 @@ fn replay<P: Spec>(plan: Plan<'_>, id: u64) -> Result<(Tally, Option<Failure<P::
 /// summary, or a `Stopped` error carrying it when a behavior fails
 pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Value> {
     // TLC's simulator computes all of Init before it walks a behavior
-    crate::generated::init_eval_error::<P>()?;
+    check_pre_init_eval::<P>()?;
     // the runner's own --threads 0 runs on one worker, which the summary reports
     let threads = NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN);
     let live = &P::meta().live;
@@ -753,7 +740,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
     crate::rt::start_rest();
     crate::rt::started();
     // a CONSTRAINT or VIEW error on a later initial state stops once earlier ones are checked
-    crate::generated::init_error::<P>()?;
+    check_post_init_stop::<P>()?;
 
     // TLC stops on an Init no state satisfies, and a pass over no behavior would claim too much
     if P::init().is_empty() {

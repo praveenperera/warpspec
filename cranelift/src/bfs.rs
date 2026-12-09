@@ -1,13 +1,14 @@
 //! A single-threaded breadth-first search with TLC's counts, over any [`Model`]
 //!
-//! It counts as TLC does: distinct states by the model's fingerprint, states generated (Init's
-//! plus every successor Next generates) and depth, and stops at the first invariant violation,
-//! encoding overflow or deadlock in that order, as lir/tests/host/bfs.h does
+//! It follows TLC's sequential check-order and stop-precedence contract (`Init` in `init_at`
+//! order with duplicate-fingerprint skipping -> per-state `Next` event stream in emission order
+//! interleaving kept invariants, pruned checks, and overflows -> deadlock when `n == 0` and no
+//! overflow occurred), mirroring `warpspec_host::check_order`.
 
 use std::collections::HashSet;
 use std::hash::{BuildHasherDefault, Hasher};
 
-use crate::StateBuf;
+use crate::{SinkEvent, StateBuf};
 
 /// What the search needs from a model
 pub trait Model {
@@ -77,6 +78,129 @@ impl Hasher for FpHasher {
 
 type Seen = HashSet<u64, BuildHasherDefault<FpHasher>>;
 
+/// One initial-state item ordered by `init_at`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitItem {
+    Kept(usize),
+    Pruned(usize),
+}
+
+/// Sorts Init's kept states and pruned failures into TLC's generation order (`init_at`).
+fn init_items<M: Model + ?Sized>(m: &M, kept: usize) -> Vec<(u32, InitItem)> {
+    let pruned = m.init_pruned();
+    let init_at = m.init_at();
+    let mut order = Vec::with_capacity(kept + pruned.len());
+    for i in 0..kept {
+        order.push((
+            init_at.get(i).copied().unwrap_or(i as u32),
+            InitItem::Kept(i),
+        ));
+    }
+    for j in 0..pruned.len() {
+        order.push((
+            init_at.get(kept + j).copied().unwrap_or((kept + j) as u32),
+            InitItem::Pruned(j),
+        ));
+    }
+    order.sort_by_key(|&(at, _)| at);
+    order
+}
+
+/// Evaluates Init in TLC's generation order, admitting distinct kept states into `seen` and
+/// `cur` and stopping at the first kept invariant or pruned-check failure.
+fn check_init<M: Model + ?Sized>(m: &M, seen: &mut Seen, cur: &mut Vec<u64>) -> Option<Stop> {
+    let w = m.words();
+    let init = m.init();
+    let kept = init.len() / w;
+    let pruned = m.init_pruned();
+    for (_, item) in init_items(m, kept) {
+        match item {
+            InitItem::Pruned(j) => {
+                let c = pruned[j];
+                if c != 0 {
+                    return Some(Stop::Pruned(c));
+                }
+            }
+            InitItem::Kept(i) => {
+                let s = &init[i * w..(i + 1) * w];
+                if !seen.insert(m.fingerprint(s)) {
+                    continue;
+                }
+                let c = m.invariants_hold(s);
+                if c != 0 {
+                    return Some(Stop::Invariant(c));
+                }
+                cur.extend_from_slice(s);
+            }
+        }
+    }
+    None
+}
+
+/// Evaluates one expanded state's `StateBuf` in TLC's exact check-order and stop-precedence:
+/// - Fast path (`events().is_empty()`): zero overhead when every generated successor is kept.
+/// - Event-stream path (`!events().is_empty()`): walks kept states, pruned checks, and
+///   overflows in emission order, stopping at the very first failure.
+/// - Deadlock only triggers if `n == 0`, no overflow occurred, and `check_deadlock()` is true.
+#[inline]
+fn check_step<M: Model + ?Sized>(
+    m: &M,
+    n: u32,
+    depth: u64,
+    out: &StateBuf,
+    seen: &mut Seen,
+    next: &mut Vec<u64>,
+) -> Option<(u64, Stop)> {
+    let events = out.events();
+    if events.is_empty() {
+        if n == 0 && m.check_deadlock() {
+            return Some((depth, Stop::Deadlock));
+        }
+        for t in out.states() {
+            if !seen.insert(m.fingerprint(t)) {
+                continue;
+            }
+            let c = m.invariants_hold(t);
+            if c != 0 {
+                return Some((depth + 1, Stop::Invariant(c)));
+            }
+            next.extend_from_slice(t);
+        }
+        return None;
+    }
+
+    let mut states = out.states();
+    for &ev in events {
+        match ev {
+            SinkEvent::Kept => {
+                if let Some(t) = states.next() {
+                    if !seen.insert(m.fingerprint(t)) {
+                        continue;
+                    }
+                    let c = m.invariants_hold(t);
+                    if c != 0 {
+                        return Some((depth + 1, Stop::Invariant(c)));
+                    }
+                    next.extend_from_slice(t);
+                }
+            }
+            SinkEvent::Pruned(code) => {
+                if code != 0 {
+                    return Some((depth, Stop::Pruned(code)));
+                }
+            }
+            SinkEvent::Overflow => {
+                return Some((depth, Stop::Encoding));
+            }
+            SinkEvent::Constrained => {}
+        }
+    }
+    if n == 0 && !out.overflowed() && m.check_deadlock() {
+        return Some((depth, Stop::Deadlock));
+    }
+    None
+}
+
 /// Searches `m` from its initial states to the end or the first stop
 pub fn search<M: Model + ?Sized>(m: &M) -> Counts {
     let w = m.words();
@@ -91,39 +215,8 @@ pub fn search<M: Model + ?Sized>(m: &M) -> Counts {
         depth,
         stop,
     };
-    let init = m.init();
-    let kept = init.len() / w;
-    let pruned = m.init_pruned();
-    let init_at = m.init_at();
-    let mut order: Vec<(u32, bool, usize)> = Vec::with_capacity(kept + pruned.len());
-    for i in 0..kept {
-        order.push((init_at.get(i).copied().unwrap_or(i as u32), false, i));
-    }
-    for j in 0..pruned.len() {
-        order.push((
-            init_at.get(kept + j).copied().unwrap_or((kept + j) as u32),
-            true,
-            j,
-        ));
-    }
-    order.sort_by_key(|&(at, _, _)| at);
-    for (_, is_pruned, idx) in order {
-        if is_pruned {
-            let c = pruned[idx];
-            if c != 0 {
-                return counts(&seen, generated, 1, Some(Stop::Pruned(c)));
-            }
-            continue;
-        }
-        let s = &init[idx * w..(idx + 1) * w];
-        if !seen.insert(m.fingerprint(s)) {
-            continue;
-        }
-        let c = m.invariants_hold(s);
-        if c != 0 {
-            return counts(&seen, generated, 1, Some(Stop::Invariant(c)));
-        }
-        cur.extend_from_slice(s);
+    if let Some(stop) = check_init(m, &mut seen, &mut cur) {
+        return counts(&seen, generated, 1, Some(stop));
     }
     let mut depth = u64::from(!cur.is_empty());
     while !cur.is_empty() {
@@ -132,28 +225,8 @@ pub fn search<M: Model + ?Sized>(m: &M) -> Counts {
             out.clear();
             let n = m.successors(s, &mut out);
             generated += out.generated_count();
-            // a failed check on a pruned successor stops the run where Next met it, so before
-            // an overflow only when it came first
-            if let Some(p) = out.pruned().first()
-                && (p.overflows == 0 || !out.overflowed())
-            {
-                return counts(&seen, generated, depth, Some(Stop::Pruned(p.code)));
-            }
-            if out.overflowed() {
-                return counts(&seen, generated, depth, Some(Stop::Encoding));
-            }
-            if n == 0 && m.check_deadlock() {
-                return counts(&seen, generated, depth, Some(Stop::Deadlock));
-            }
-            for t in out.states() {
-                if !seen.insert(m.fingerprint(t)) {
-                    continue;
-                }
-                let c = m.invariants_hold(t);
-                if c != 0 {
-                    return counts(&seen, generated, depth + 1, Some(Stop::Invariant(c)));
-                }
-                next.extend_from_slice(t);
+            if let Some((stop_depth, stop)) = check_step(m, n, depth, &out, &mut seen, &mut next) {
+                return counts(&seen, generated, stop_depth, Some(stop));
             }
         }
         if !next.is_empty() {
@@ -225,5 +298,125 @@ mod tests {
             init_at: vec![1, 2, 0],
         };
         assert_eq!(search(&m).stop, Some(Stop::Pruned(2)));
+    }
+
+    struct StepCase {
+        deadlock: bool,
+        run: fn(&mut StateBuf) -> u32,
+        inv: fn(u64) -> u32,
+    }
+
+    impl Model for StepCase {
+        fn words(&self) -> usize {
+            1
+        }
+        fn init(&self) -> &[u64] {
+            &[0]
+        }
+        fn init_generated(&self) -> u64 {
+            1
+        }
+        fn check_deadlock(&self) -> bool {
+            self.deadlock
+        }
+        fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
+            if s[0] == 0 { (self.run)(out) } else { 0 }
+        }
+        fn invariants_hold(&self, s: &[u64]) -> u32 {
+            (self.inv)(s[0])
+        }
+        fn fingerprint(&self, s: &[u64]) -> u64 {
+            s[0] + 1
+        }
+    }
+
+    #[test]
+    fn step_check_order_follows_emission_precedence() {
+        // 1. Kept invariant failure before pruned failure -> Invariant wins
+        let m = StepCase {
+            deadlock: true,
+            run: |out| {
+                out.generated();
+                out.push(&[1]);
+                out.generated();
+                out.push_pruned(2);
+                2
+            },
+            inv: |x| if x == 1 { 1 } else { 0 },
+        };
+        assert_eq!(search(&m).stop, Some(Stop::Invariant(1)));
+
+        // 2. Pruned failure before kept invariant failure -> Pruned wins
+        let m = StepCase {
+            deadlock: true,
+            run: |out| {
+                out.generated();
+                out.push_pruned(2);
+                out.generated();
+                out.push(&[1]);
+                2
+            },
+            inv: |x| if x == 1 { 1 } else { 0 },
+        };
+        assert_eq!(search(&m).stop, Some(Stop::Pruned(2)));
+
+        // 3. Pruned failure before overflow -> Pruned wins
+        let m = StepCase {
+            deadlock: true,
+            run: |out| {
+                out.generated();
+                out.push_pruned(3);
+                out.generated();
+                out.overflow();
+                2
+            },
+            inv: |_| 0,
+        };
+        assert_eq!(search(&m).stop, Some(Stop::Pruned(3)));
+
+        // 4. Overflow before pruned failure -> Encoding wins
+        let m = StepCase {
+            deadlock: true,
+            run: |out| {
+                out.generated();
+                out.overflow();
+                out.generated();
+                out.push_pruned(3);
+                2
+            },
+            inv: |_| 0,
+        };
+        assert_eq!(search(&m).stop, Some(Stop::Encoding));
+
+        // 5. Overflow with n == 0 outranks deadlock
+        let m = StepCase {
+            deadlock: true,
+            run: |out| {
+                out.generated();
+                out.overflow();
+                0
+            },
+            inv: |_| 0,
+        };
+        assert_eq!(search(&m).stop, Some(Stop::Encoding));
+
+        // 6. All successors constrained (n > 0, no kept) is NOT deadlock in BFS
+        let m = StepCase {
+            deadlock: true,
+            run: |out| {
+                out.generated();
+                1
+            },
+            inv: |_| 0,
+        };
+        assert_eq!(search(&m).stop, None);
+
+        // 7. Plain deadlock (n == 0, no overflow)
+        let m = StepCase {
+            deadlock: true,
+            run: |_| 0,
+            inv: |_| 0,
+        };
+        assert_eq!(search(&m).stop, Some(Stop::Deadlock));
     }
 }

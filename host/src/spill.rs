@@ -16,8 +16,9 @@ use serde_json::Value;
 use warpspec_store::spill as tier;
 
 use crate::Totals;
+use crate::check_order::SpillLevelGate;
 use crate::checkpoint::{Kind, Loaded, Out, Session, Stage};
-use crate::generated::{Spec, StopReplay, check, check_level_stop, init_error, mask_deadlock, recount_stop};
+use crate::generated::Spec;
 use tier::{Checkpoints, Handover, Put, Resume, Save, Shape};
 pub(crate) use tier::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Misses, Overflowed, SeedChecks, SpillTotals, Store, as_bytes, as_bytes_mut, decode, first_failure, par_sort};
 
@@ -83,19 +84,8 @@ pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usi
     let init: Vec<u64> = P::init().iter().flat_map(|x| x.as_ref().iter().copied()).collect();
     // the first level the tier checks is Init's, after which TLC stops where a later branch
     // of Init raises its error, or evaluating the VIEW of the next initial state fails
-    let seeded = std::cell::Cell::new(false);
-    let found = std::cell::OnceCell::new();
-    let check = |err: u64, inv: u32| {
-        let err = mask_deadlock(err, deadlock);
-        if seeded.get() {
-            return stop_level::<P>(&found, err, inv, deadlock);
-        }
-        check::<P>(err, inv)?;
-        if !seeded.replace(true) {
-            init_error::<P>()?;
-        }
-        Ok(())
-    };
+    let level_gate = SpillLevelGate::new(true, deadlock);
+    let check = |err: u64, inv: u32| level_gate.check_level::<P>(err, inv);
     // the tier checks a level's states in no fixed order, so Init's walk stops the run at the
     // first of Init's failures in TLC's order first, pruned ones too when the engine checks them
     let seed_checks = crate::init_order::stop_first::<P>(gate)?;
@@ -103,13 +93,6 @@ pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usi
     let shape = Shape { w: P::W, init: &init, init_generated: P::meta().init_generated, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults, orbits: orbits::<P>(), seed_checks };
     let (t, report, paused) = tier::search(eng, &shape, cfg, threads, levels, ck.map(|c| c as &mut dyn Checkpoints))?;
     Ok((totals(&t), report, paused))
-}
-
-/// Stops a level past Init on the first failure TLC meets, with TLC's totals there: the tier
-/// no longer holds the level's states, so a search from Init finds it once (`recount_stop`),
-/// kept in `found` across the tier's checks of the level
-fn stop_level<P: Spec>(found: &std::cell::OnceCell<StopReplay>, err: u64, inv: u32, deadlock: bool) -> Result<()> {
-    check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || *found.get_or_init(|| recount_stop::<P>(deadlock)))
 }
 
 /// A search the plain CPU search began with an auto-sized table and hands over partway through
@@ -177,22 +160,11 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
         checked,
         acc: r.acc,
     };
-    let deadlock = r.deadlock;
-    let at_init = std::cell::Cell::new(r.seed);
-    let found = std::cell::OnceCell::new();
+    let level_gate = SpillLevelGate::new(r.seed, r.deadlock);
     // a later branch of Init that raises, or a VIEW that fails on the next initial state, stops
     // TLC once Init's level is checked, as `search` stops; a later level's failure replays in
     // TLC's order for its totals
-    let check = |err: u64, inv: u32| {
-        let err = mask_deadlock(err, deadlock);
-        if !at_init.get() {
-            return stop_level::<P>(&found, err, inv, deadlock);
-        }
-        check::<P>(err, inv)?;
-        init_error::<P>()?;
-        at_init.set(false);
-        Ok(())
-    };
+    let check = |err: u64, inv: u32| level_gate.check_level::<P>(err, inv);
     // Init's pruned failures, when this is Init's level, are among the handed-over counts, and
     // the plain search's walk over Init checked its states with their effects before it
     let shape = Shape { w: P::W, init: &[], init_generated: 0, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults: Faults::default(), orbits: orbits::<P>(), seed_checks: SeedChecks::Checked };

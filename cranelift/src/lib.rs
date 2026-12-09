@@ -465,6 +465,24 @@ impl StateBuf {
         self.synced_gen = self.sink.generated;
     }
 
+    /// Records a pruned-state failure in event order (used by unit tests driving `StateBuf`
+    /// directly without compiled code).
+    #[cfg(test)]
+    pub(crate) fn push_pruned(&mut self, code: u32) {
+        self.sink.len = (self.store.len() / self.words) as u64;
+        self.pruned.push(PrunedAt {
+            at: self.sink.len as usize,
+            overflows: self.sink.overflow,
+            code,
+        });
+        self.activate_events();
+        for _ in self.synced_gen..self.sink.generated {
+            self.events.push(SinkEvent::Constrained);
+        }
+        self.events.push(SinkEvent::Pruned(code));
+        self.synced_gen = self.sink.generated;
+    }
+
     /// Ordered events for a non-plain call; empty when every generated successor was kept
     pub fn events(&self) -> &[SinkEvent] {
         &self.events

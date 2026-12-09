@@ -18,9 +18,10 @@ use std::time::Instant;
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
+use crate::check_order::{ActionFail, OrderedStep, OrderedStop, StepConfig};
 use crate::fairstep::{At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
-    AtomAt, Fault, GenSink, LiveCheck, PrunedFail, SPEC_ERRORS, SafetyStop, Spec, check, mask_deadlock, summary,
+    AtomAt, Fault, GenSink, LiveCheck, SPEC_ERRORS, SafetyStop, Spec, check, mask_deadlock, summary,
 };
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
@@ -324,19 +325,11 @@ impl Lasso {
 }
 
 /// Stops the run where evaluating the liveness atom `code` names failed, `initial` where an
-/// initial state raised it. TLC reports that in a PROPERTY's initial predicate while computing
-/// the initial states (exit 75), and in any other atom with an exception of its own
+/// initial state raised it.
 fn atom_error<P: Spec>(base: usize, code: u64, initial: bool) -> Result<()> {
     if code != ctl::NONE && code != 0 {
-        let name = P::meta().live.atom_names
-            .get(base + code as usize - 1)
-            .copied()
-            .unwrap_or("?");
-        let init_pred = P::meta().live.init.iter().any(|&(_, a)| base == 0 && u64::from(a) + 1 == code);
-        let on = if initial && init_pred { crate::generated::INIT_SUFFIX } else { "" };
-        bail!("checker error: error evaluating liveness atom {name}{on}");
+        crate::check_order::atom_error::<P>(base, code as u32, initial)?;
     }
-
     Ok(())
 }
 
@@ -375,139 +368,11 @@ struct Firsts {
     stop_new: bool,
 }
 
-
-/// A one-worker search's sink: it remembers the first failures of the steps it sees, and the
-/// new states in the order it meets them
-struct FirstSink<'a, P: Spec> {
-    cur: P::St,
-    seen: &'a mut HashSet<u64>,
-    next: &'a mut Vec<P::St>,
-    bits: Vec<u64>,
-    /// Distinct kept successors of `cur` in generation order (TLC's `liveNextStates`)
-    cur_next: Vec<P::St>,
-    cur_fps: HashSet<u64>,
-    f: Firsts,
-    checks: PrunedChecks,
-    /// Whether the last event was `generated`, for the successor the next event is about
-    building: bool,
-    /// Whether the overflow that stopped the search took back the count of the successor it
-    /// was building, which `SafetyStop::of_overflow` may give back
-    uncounted: bool,
-    /// Whether the search's first failure is an overflow a build met, which
-    /// `SafetyStop::of_overflow` settles once the state's expansion returns
-    overflowed: bool,
-}
-
-impl<P: Spec> FirstSink<'_, P> {
-    /// Whether the search met a failure, where TLC stops
-    fn failed(&self) -> bool {
-        self.f.action.is_some() || self.f.stopped.is_some() || self.f.atom.is_some()
-    }
-
-    /// Notes a failure that stops the search, unless one came before it
-    fn stop(&mut self, stop: SafetyStop) {
-        if !self.failed() {
-            self.f.stopped = Some(stop);
-        }
-    }
-
-    fn step(&mut self, t: &P::St, real: bool) {
-        self.bits.fill(0);
-        let e = P::live_step(&self.cur, t, real, &mut self.bits);
-        if real && !self.failed() {
-            // the model evaluates the conjuncts in order and stops at an error
-            self.f.action = P::meta().live.action.iter().enumerate().find_map(|(k, &(_, a))| {
-                if e == a + 1 {
-                    Some((k, false))
-                } else if self.bits[a as usize / 64] >> (a % 64) & 1 == 0 {
-                    Some((k, true))
-                } else {
-                    None
-                }
-            });
-            if matches!(self.f.action, Some((_, false))) {
-                self.f.action_fault = Fault::from_code(P::step_fault(&self.cur, t));
-            }
-        }
-    }
-}
-
-impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
-
-    fn generated(&mut self) {
-        if !self.failed() {
-            self.f.gen_all += 1;
-            self.building = true;
-        }
-    }
-
-    fn emit(&mut self, t: &P::St) {
-        self.building = false;
-        let counted = !self.failed();
-        if counted {
-            self.f.gen_in += 1;
-        }
-        // TLC checks a new successor's invariants as it adds it, before the `[][A]_v`
-        // conjuncts on the step to it (Worker.addElement)
-        let fp = P::fingerprint(t);
-        let added = self.seen.insert(fp);
-        if added {
-            self.next.push(*t);
-            if counted {
-                self.f.distinct += 1;
-                let c = P::invariants_hold(t);
-                if c != 0 {
-                    self.f.stop_new = true;
-                    self.stop(SafetyStop::Invariant(c));
-                }
-            }
-        }
-        let was_failed = self.failed();
-        self.step(t, true);
-        if !was_failed && self.f.action.is_some() && added {
-            self.f.stop_new = true;
-        }
-        if !self.failed() && self.cur_fps.insert(fp) {
-            self.cur_next.push(*t);
-        }
-    }
-
-    fn overflow(&mut self) {
-        // TLC never generates the successor whose evaluation raised its error
-        if !self.failed() {
-            self.overflowed = true;
-            if std::mem::take(&mut self.building) {
-                self.f.gen_all -= 1;
-                self.uncounted = true;
-            }
-        }
-        self.stop(SafetyStop::Overflow);
-    }
-
-    fn pruned(&mut self, code: u32) {
-        self.building = false;
-        // TLC checks the [][A]_v conjuncts on the step to a pruned successor too, in the
-        // order it generates them; the replay names what the recording saw
-        if self.checks == PrunedChecks::Unchecked {
-            return;
-        }
-        match PrunedFail::parse::<P>(code) {
-            PrunedFail::Property { k, error, .. } => {
-                if !self.failed() {
-                    self.f.action = Some((k, error.is_none()));
-                    self.f.action_fault = error;
-                }
-            }
-            PrunedFail::Invariant(c) => self.stop(SafetyStop::Invariant(c)),
-            PrunedFail::Truncated => self.stop(SafetyStop::Overflow),
-        }
-    }
-}
-
 /// The first failures of the level reached after `depth` expansions, from an ordered search
-/// on one host thread. The sweeps record in no fixed order, so the pass replays the levels up
-/// to a failing one to report what the Tarjan pass would; this runs only when one fails.
-/// `checks` is the recording's, so the replay sees the pruned steps it saw
+/// on one host thread through [`OrderedStep`]. The sweeps record in no fixed order, so the
+/// pass replays the levels up to a failing one to report what the Tarjan pass would; this
+/// runs only when one fails. `checks` is the recording's, so the replay sees the pruned steps
+/// it saw
 fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
     let mut seen = HashSet::new();
     let mut level: Vec<P::St> = P::init()
@@ -517,56 +382,58 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
         .collect();
     let mut f = Firsts::default();
     for d in 0..depth {
-        let mut next = Vec::new();
-        let mut sink = FirstSink::<P> {
-            cur: level[0],
-            seen: &mut seen,
-            next: &mut next,
-            bits: vec![0u64; words(P::meta().live.step_atoms)],
-            cur_next: Vec::new(),
-            cur_fps: HashSet::new(),
-            f: Firsts::default(),
-            checks,
-            building: false,
-            uncounted: false,
-            overflowed: false,
-        };
-        let target = d + 1 == depth;
-        for (i, s) in level.iter().enumerate() {
-            sink.cur = *s;
-            sink.cur_next.clear();
-            sink.cur_fps.clear();
-            let from = crate::generated::ExpandFrom::now::<P>();
-            if P::successors(s, false, &mut sink) == 0 && deadlock {
-                sink.stop(SafetyStop::Deadlock);
-            }
-            if std::mem::take(&mut sink.overflowed) {
-                let (stop, counts) = SafetyStop::of_overflow::<P>(s, &from);
-                sink.f.stopped = Some(stop);
-                if std::mem::take(&mut sink.uncounted) && counts {
-                    sink.f.gen_all += 1;
-                }
-            }
-            // finish this source state's temporal graph checks before expanding the next,
-            // keeping each solution's action, source-state and tableau checks together
-            if !sink.failed() {
-                if sink.cur_fps.insert(P::fingerprint(s)) {
-                    sink.cur_next.push(*s);
-                }
-                if let Some(r) = crate::liveness::first_next_state_atom_err::<P>(s, d == 0, &sink.cur_next) {
-                    sink.f.atom = Some(FirstAtom { base: r.base::<P>(), code: r.code, fault: r.fault::<P>() });
-                }
-            }
-            if target && sink.failed() {
-                sink.f.queue = (level.len() - 1 - i) as u64 + sink.f.distinct - u64::from(sink.f.stop_new);
-                break;
-            }
-        }
-        f = sink.f;
-        level = next;
         if level.is_empty() {
             break;
         }
+        let mut step = OrderedStep::<P, _, _, _>::new(
+            StepConfig::coloring_replay(deadlock, checks),
+            level[0],
+            |fp| seen.insert(fp),
+            P::fingerprint,
+            |_, fp| fp,
+        );
+        let target = d + 1 == depth;
+        let mut queue = 0u64;
+        for (i, s) in level.iter().enumerate() {
+            step.begin_state(*s, i as u32);
+            let from = crate::generated::ExpandFrom::now::<P>();
+            let n = P::successors(s, false, &mut step);
+            step.finish_state(s, n, &from);
+            step.check_next_state_atoms(s, d == 0);
+            if target && step.stopped() {
+                queue = step.totals_at_stop(d + 1, 0, 0, (level.len() - 1 - i) as u64).queue;
+                break;
+            }
+        }
+        f = Firsts {
+            action: match step.stop {
+                Some(OrderedStop::Action { fail: ActionFail::Violated(k), .. }) => Some((k, true)),
+                Some(OrderedStop::Action { fail: ActionFail::Error(k), .. }) => Some((k, false)),
+                _ => None,
+            },
+            action_fault: match step.stop {
+                Some(OrderedStop::Action { fault, .. }) => fault,
+                _ => None,
+            },
+            stopped: match step.stop {
+                Some(OrderedStop::Safety(s)) => Some(s),
+                _ => None,
+            },
+            atom: match step.stop {
+                Some(OrderedStop::Atom { raised, .. }) => Some(FirstAtom {
+                    base: raised.base::<P>(),
+                    code: raised.code,
+                    fault: raised.fault::<P>(),
+                }),
+                _ => None,
+            },
+            gen_all: step.gen_all,
+            gen_in: step.gen_in,
+            distinct: step.added,
+            queue,
+            stop_new: step.unqueued > 0,
+        };
+        level = step.next;
     }
 
     f
