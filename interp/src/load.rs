@@ -1065,6 +1065,9 @@ struct Loader<'a> {
     /// Each definition a module other than the root sees alone renamed apart, by its new
     /// name: that module and the definition's name there
     renamed: HashMap<String, (String, String)>,
+    /// Nullary definition copies created for cfg `CONSTANT X <- Y` replacements (whose
+    /// `self.replace` entry is removed once copied)
+    replaced_defs: HashSet<OpId>,
 }
 
 /// What a cfg replacement of a standard operator, `Seq <- LimitedSeq`, may reach
@@ -1110,6 +1113,7 @@ impl<'a> Loader<'a> {
             interner,
             sany_levels: HashMap::new(),
             renamed,
+            replaced_defs: HashSet::new(),
         };
         for (mi, m) in modules.iter().enumerate() {
             // an INSTANCE copies a definition apart from the one a module extending the
@@ -1729,6 +1733,7 @@ impl<'a> Loader<'a> {
         self.scopes.push(scope);
         self.index.insert(x.to_string(), id);
         self.replace.remove(x);
+        self.replaced_defs.insert(id);
         id
     }
 
@@ -1936,7 +1941,7 @@ impl<'a> Loader<'a> {
                 let (d, (om, on), params) = (&self.defs[id], &self.origins[id], &op_params[id]);
                 let java = bundled::refused(om, on)
                     || JAVA_DIFFERS.iter().any(|(m, o)| m == om && o == on);
-                let mut uses_cfg_replace = false;
+                let mut uses_cfg_replace = self.replaced_defs.contains(&(id as OpId));
                 let body = match crate::compile::java_override(om, on) {
                     // an operator computed natively runs where it is applied; its definition,
                     // which says something else, is never evaluated, even passed as an argument
@@ -1958,13 +1963,13 @@ impl<'a> Loader<'a> {
                         Some(f) => {
                             let mut c = Compiler::primed_apart(&g, f);
                             let e = c.def(d);
-                            uses_cfg_replace = c.used_replace();
+                            uses_cfg_replace |= c.used_replace();
                             e
                         }
                         None => {
                             let mut c = Compiler::new(&g);
                             let e = c.def(d);
-                            uses_cfg_replace = c.used_replace();
+                            uses_cfg_replace |= c.used_replace();
                             e
                         }
                     },

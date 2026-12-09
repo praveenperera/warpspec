@@ -2256,7 +2256,19 @@ impl<'p> Machine<'p> {
             let (levels, weights) =
                 cached.get_or_insert_with(|| sany_op_levels_and_weights(&self.prog.ops));
             let mut seen_lets = Vec::new();
-            expr_semantic_level(&args[0], env, &[], levels, weights, &mut [], &mut seen_lets)
+            let mut let_memo = HashMap::new();
+            let mut hit_cycle = false;
+            expr_semantic_level(
+                &args[0],
+                env,
+                &[],
+                levels,
+                weights,
+                &mut [],
+                &mut seen_lets,
+                &mut let_memo,
+                &mut hit_cycle,
+            )
         };
         if expr_lvl >= 2 {
             return self.eval(&args[0], env, cx);
@@ -2683,6 +2695,17 @@ fn expr_mentions_op_with_env<'p>(
             expr_mentions_op_with_env(&b.set, env, inner, op_hit, seen_lets)
                 || expr_mentions_op_with_env(body, env, inner + 1, op_hit, seen_lets)
         }
+        Expr::Except(g, ups) => {
+            expr_mentions_op_with_env(g, env, inner, op_hit, seen_lets)
+                || ups.iter().any(|(path, x)| {
+                    path.iter().any(|el| match el {
+                        PathEl::Idx(ix) => ix
+                            .iter()
+                            .any(|i| expr_mentions_op_with_env(i, env, inner, op_hit, seen_lets)),
+                        PathEl::Field(_) => false,
+                    }) || expr_mentions_op_with_env(x, env, inner + 1, op_hit, seen_lets)
+                })
+        }
         _ => {
             let mut hit = false;
             e.each_child(&mut |c| {
@@ -2695,6 +2718,12 @@ fn expr_mentions_op_with_env<'p>(
     }
 }
 
+/// Memoized result of analyzing one `LetDef` in a fixed lexical environment:
+/// `(body_level, param_weights, referenced_outer_track_bits)` so exponential DAG chains of
+/// `LET` definitions are analyzed in linear O(AST) time.
+type LetMemoEntry = (u8, Option<Vec<bool>>, Vec<(usize, Vec<bool>)>);
+type LetMemo = HashMap<(*const crate::ir::LetDef, usize), LetMemoEntry>;
+
 /// Computes SANY lexical operator levels and per-parameter level weights (ignoring unused `LET`
 /// definitions and zero-weight formal parameters such as `Ignore(a) == 0`), matching TLC's
 /// `expr.getLevel()`.
@@ -2702,6 +2731,7 @@ fn sany_op_levels_and_weights(ops: &[crate::ir::OpDef]) -> (Vec<u8>, Vec<Vec<boo
     let mut levels: Vec<u8> = ops.iter().map(|op| op.least_level).collect();
     let mut weights: Vec<Vec<bool>> = ops.iter().map(|op| vec![false; op.params.len()]).collect();
     let mut seen_lets = Vec::new();
+    let mut let_memo: LetMemo = HashMap::new();
     loop {
         let mut changed = false;
         for (i, op) in ops.iter().enumerate() {
@@ -2709,6 +2739,8 @@ fn sany_op_levels_and_weights(ops: &[crate::ir::OpDef]) -> (Vec<u8>, Vec<Vec<boo
                 if op.params.is_empty() { &[] } else { &[None] };
             let mut used = vec![false; op.params.len()];
             seen_lets.clear();
+            let_memo.clear();
+            let mut hit_cycle = false;
             let l = if op.params.is_empty() {
                 expr_semantic_level(
                     &op.body,
@@ -2718,6 +2750,8 @@ fn sany_op_levels_and_weights(ops: &[crate::ir::OpDef]) -> (Vec<u8>, Vec<Vec<boo
                     &weights,
                     &mut [],
                     &mut seen_lets,
+                    &mut let_memo,
+                    &mut hit_cycle,
                 )
             } else {
                 let mut tr = [(0usize, used.as_mut_slice())];
@@ -2729,6 +2763,8 @@ fn sany_op_levels_and_weights(ops: &[crate::ir::OpDef]) -> (Vec<u8>, Vec<Vec<boo
                     &weights,
                     &mut tr,
                     &mut seen_lets,
+                    &mut let_memo,
+                    &mut hit_cycle,
                 )
             };
             if l > levels[i] {
@@ -2751,8 +2787,9 @@ fn sany_op_levels_and_weights(ops: &[crate::ir::OpDef]) -> (Vec<u8>, Vec<Vec<boo
 /// SANY lexical level of an IR expression (0 = constant, 1 = state, 2 = action, 3 = temporal).
 /// Formal operator/value parameters and bound variables have lexical level 0; local `LET`
 /// definitions inherit the lexical level of their bodies (and unused `LET` definitions and
-/// zero-weight operator arguments do not raise the level). Cycle-safe via `seen_lets` so
-/// recursive `LET` definitions are traversed at most once per walk.
+/// zero-weight operator arguments do not raise the level). Cycle-safe via `seen_lets` and
+/// linear on DAGs via `let_memo`.
+#[allow(clippy::too_many_arguments)]
 fn expr_semantic_level<'p>(
     e: &'p Expr,
     env: &Env<'p>,
@@ -2761,10 +2798,14 @@ fn expr_semantic_level<'p>(
     op_weights: &[Vec<bool>],
     tracks: &mut [(usize, &mut [bool])],
     seen_lets: &mut Vec<*const crate::ir::LetDef>,
+    let_memo: &mut LetMemo,
+    hit_cycle: &mut bool,
 ) -> u8 {
     let resolve_let_def = |s: crate::ir::Slot,
                            trs: &mut [(usize, &mut [bool])],
-                           seen: &mut Vec<*const crate::ir::LetDef>|
+                           seen: &mut Vec<*const crate::ir::LetDef>,
+                           memo: &mut LetMemo,
+                           cycled: &mut bool|
      -> (u8, Option<Vec<bool>>) {
         let depth = s.depth as usize;
         if depth < local_frames.len() {
@@ -2785,14 +2826,47 @@ fn expr_semantic_level<'p>(
                         return (0, None);
                     };
                     let ptr = std::ptr::from_ref(d);
+                    let env_key = env.as_ref().map_or(0, |r| std::rc::Rc::as_ptr(r) as usize);
+                    if let Some((lvl, pw, outer_bits)) = memo.get(&(ptr, env_key)) {
+                        for (ti, cached_bits) in outer_bits {
+                            if let Some((_, dst)) = trs.iter_mut().find(|(k, _)| k == ti) {
+                                for (a, &b) in dst.iter_mut().zip(cached_bits) {
+                                    *a |= b;
+                                }
+                            }
+                        }
+                        return (*lvl, pw.clone());
+                    }
                     if seen.contains(&ptr) {
+                        *cycled = true;
                         return (0, None);
                     }
                     seen.push(ptr);
+                    // Only tracks for frames still in scope (`*ti <= frame_idx`) survive frame
+                    // truncation; tracks for sibling/inner frames (`*ti > frame_idx`) are dropped
+                    // so sibling LET parameter frames never alias one another.
+                    let mut outer_bufs: Vec<(usize, Vec<bool>)> = trs
+                        .iter()
+                        .filter(|(ti, _)| *ti <= frame_idx)
+                        .map(|(ti, b)| (*ti, vec![false; b.len()]))
+                        .collect();
                     let mut prefix = local_frames[..=frame_idx].to_vec();
-                    let res = if d.params.is_empty() {
+                    let mut local_cycle = false;
+                    let (l, pw) = if d.params.is_empty() {
+                        let mut next_trs: Vec<(usize, &mut [bool])> = outer_bufs
+                            .iter_mut()
+                            .map(|(ti, b)| (*ti, b.as_mut_slice()))
+                            .collect();
                         let l = expr_semantic_level(
-                            &d.body, env, &prefix, op_levels, op_weights, trs, seen,
+                            &d.body,
+                            env,
+                            &prefix,
+                            op_levels,
+                            op_weights,
+                            &mut next_trs,
+                            seen,
+                            memo,
+                            &mut local_cycle,
                         );
                         (l, None)
                     } else {
@@ -2800,9 +2874,9 @@ fn expr_semantic_level<'p>(
                         prefix.push(None);
                         let mut d_used = vec![false; d.params.len()];
                         let mut next_trs: Vec<(usize, &mut [bool])> =
-                            Vec::with_capacity(trs.len() + 1);
-                        for (ti, b) in trs.iter_mut() {
-                            next_trs.push((*ti, &mut **b));
+                            Vec::with_capacity(outer_bufs.len() + 1);
+                        for (ti, b) in outer_bufs.iter_mut() {
+                            next_trs.push((*ti, b.as_mut_slice()));
                         }
                         next_trs.push((param_frame, d_used.as_mut_slice()));
                         let l = expr_semantic_level(
@@ -2813,11 +2887,25 @@ fn expr_semantic_level<'p>(
                             op_weights,
                             &mut next_trs,
                             seen,
+                            memo,
+                            &mut local_cycle,
                         );
                         (l, Some(d_used))
                     };
                     seen.pop();
-                    res
+                    for (ti, local_bits) in &outer_bufs {
+                        if let Some((_, dst)) = trs.iter_mut().find(|(k, _)| k == ti) {
+                            for (a, &b) in dst.iter_mut().zip(local_bits) {
+                                *a |= b;
+                            }
+                        }
+                    }
+                    if local_cycle {
+                        *cycled = true;
+                    } else {
+                        memo.insert((ptr, env_key), (l, pw.clone(), outer_bufs));
+                    }
+                    (l, pw)
                 }
             };
         }
@@ -2832,11 +2920,17 @@ fn expr_semantic_level<'p>(
             Binding::Val(_) | Binding::Thunk(..) | Binding::Arg(..) | Binding::Op(..) => (0, None),
             Binding::Let(d, ..) => {
                 let ptr = std::ptr::from_ref(*d);
+                let env_key = std::rc::Rc::as_ptr(frame) as usize;
+                if let Some((lvl, pw, _)) = memo.get(&(ptr, env_key)) {
+                    return (*lvl, pw.clone());
+                }
                 if seen.contains(&ptr) {
+                    *cycled = true;
                     return (0, None);
                 }
                 seen.push(ptr);
-                let res = if d.params.is_empty() {
+                let mut local_cycle = false;
+                let (l, pw) = if d.params.is_empty() {
                     let l = expr_semantic_level(
                         &d.body,
                         &Some(frame.clone()),
@@ -2845,6 +2939,8 @@ fn expr_semantic_level<'p>(
                         op_weights,
                         &mut [],
                         seen,
+                        memo,
+                        &mut local_cycle,
                     );
                     (l, None)
                 } else {
@@ -2858,11 +2954,18 @@ fn expr_semantic_level<'p>(
                         op_weights,
                         &mut tr,
                         seen,
+                        memo,
+                        &mut local_cycle,
                     );
                     (l, Some(d_used))
                 };
                 seen.pop();
-                res
+                if local_cycle {
+                    *cycled = true;
+                } else {
+                    memo.insert((ptr, env_key), (l, pw.clone(), Vec::new()));
+                }
+                (l, pw)
             }
         }
     };
@@ -2883,9 +2986,10 @@ fn expr_semantic_level<'p>(
         | Expr::SquareAct(..)
         | Expr::AngleAct(..) => 2,
         Expr::Temporal(..) => 3,
-        Expr::Local(s) => resolve_let_def(*s, tracks, seen_lets).0,
+        Expr::Local(s) => resolve_let_def(*s, tracks, seen_lets, let_memo, hit_cycle).0,
         Expr::CallLocal(s, args) => {
-            let (mut l, param_weights) = resolve_let_def(*s, tracks, seen_lets);
+            let (mut l, param_weights) =
+                resolve_let_def(*s, tracks, seen_lets, let_memo, hit_cycle);
             for (idx, a) in args.iter().enumerate() {
                 if param_weights
                     .as_ref()
@@ -2899,6 +3003,8 @@ fn expr_semantic_level<'p>(
                         op_weights,
                         tracks,
                         seen_lets,
+                        let_memo,
+                        hit_cycle,
                     ));
                 }
             }
@@ -2917,6 +3023,8 @@ fn expr_semantic_level<'p>(
                         op_weights,
                         tracks,
                         seen_lets,
+                        let_memo,
+                        hit_cycle,
                     ));
                 }
             }
@@ -2926,18 +3034,22 @@ fn expr_semantic_level<'p>(
         // SANY defines a LET's level solely by its body while resolving referenced LET defs.
         Expr::Let(g, body) => {
             let next = with_local(Some(&g.defs), 1);
-            expr_semantic_level(body, env, &next, op_levels, op_weights, tracks, seen_lets)
+            expr_semantic_level(
+                body, env, &next, op_levels, op_weights, tracks, seen_lets, let_memo, hit_cycle,
+            )
         }
         Expr::Lambda(lam) => {
             let next = with_local(None, 1);
             expr_semantic_level(
-                &lam.body, env, &next, op_levels, op_weights, tracks, seen_lets,
+                &lam.body, env, &next, op_levels, op_weights, tracks, seen_lets, let_memo,
+                hit_cycle,
             )
         }
         Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
             let next = with_local(None, bs.len());
-            let mut l =
-                expr_semantic_level(body, env, &next, op_levels, op_weights, tracks, seen_lets);
+            let mut l = expr_semantic_level(
+                body, env, &next, op_levels, op_weights, tracks, seen_lets, let_memo, hit_cycle,
+            );
             for b in bs {
                 l = l.max(expr_semantic_level(
                     &b.set,
@@ -2947,6 +3059,8 @@ fn expr_semantic_level<'p>(
                     op_weights,
                     tracks,
                     seen_lets,
+                    let_memo,
+                    hit_cycle,
                 ));
             }
             l
@@ -2961,9 +3075,12 @@ fn expr_semantic_level<'p>(
                 op_weights,
                 tracks,
                 seen_lets,
+                let_memo,
+                hit_cycle,
             );
-            let l2 =
-                expr_semantic_level(body, env, &next, op_levels, op_weights, tracks, seen_lets);
+            let l2 = expr_semantic_level(
+                body, env, &next, op_levels, op_weights, tracks, seen_lets, let_memo, hit_cycle,
+            );
             l1.max(l2)
         }
         Expr::Except(g, ups) => {
@@ -2975,6 +3092,8 @@ fn expr_semantic_level<'p>(
                 op_weights,
                 tracks,
                 seen_lets,
+                let_memo,
+                hit_cycle,
             );
             let next = with_local(None, 1);
             for (path, x) in ups {
@@ -2989,12 +3108,14 @@ fn expr_semantic_level<'p>(
                                 op_weights,
                                 tracks,
                                 seen_lets,
+                                let_memo,
+                                hit_cycle,
                             ));
                         }
                     }
                 }
                 l = l.max(expr_semantic_level(
-                    x, env, &next, op_levels, op_weights, tracks, seen_lets,
+                    x, env, &next, op_levels, op_weights, tracks, seen_lets, let_memo, hit_cycle,
                 ));
             }
             l
@@ -3010,6 +3131,8 @@ fn expr_semantic_level<'p>(
                     op_weights,
                     tracks,
                     seen_lets,
+                    let_memo,
+                    hit_cycle,
                 ));
             });
             l

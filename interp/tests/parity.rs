@@ -1644,4 +1644,62 @@ Next == x' = x /\ TLCCache(F(x), x') = 0
         matches!(r, Err(warpspec_interp::Stop::Unsupported(_))),
         "expected Unsupported for TLCCache over cfg-replaced operator, got {r:?}"
     );
+
+    // Nullary cfg replacement (`CONSTANT Before <- After`) is also caught by TLCCache guard
+    let r = check_temp(
+        "CacheNullaryCfgReplaced",
+        r#"---- MODULE CacheNullaryCfgReplaced ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Before == x
+After == TRUE
+Init == x = 0
+Next == x' = x /\ TLCCache(Before, x')
+====
+"#,
+        "CONSTANT Before <- After\nINIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(
+        matches!(r, Err(warpspec_interp::Stop::Unsupported(_))),
+        "expected Unsupported for TLCCache over nullary cfg replacement, got {r:?}"
+    );
+
+    // EXCEPT `@` frame inside TLCCache when another op uses cfg replacement does not panic
+    let r = check_temp(
+        "CacheExceptAtWithCfgReplace",
+        r#"---- MODULE CacheExceptAtWithCfgReplace ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Unused == x
+After == 0
+Init == x = 0
+Next == UNCHANGED x
+Inv == TLCCache([[v |-> x] EXCEPT !.v = @], 0).v = x
+====
+"#,
+        "CONSTANT Unused <- After\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheExceptAtWithCfgReplace checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    // Sibling LET parameter frames do not alias (`Id(a) == a` does not mark `Ignore(b)`'s `b` used)
+    let r = check_temp(
+        "CacheSiblingLetNoAlias",
+        r#"---- MODULE CacheSiblingLetNoAlias ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x' = x /\ TLCCache(LET Id(a) == a Ignore(b) == Id(TRUE) IN Ignore(x), x')
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheSiblingLetNoAlias checks");
+    assert_eq!(r.verdict, Verdict::Passed);
 }
