@@ -1999,12 +1999,12 @@ impl<'m, 'p> Search<'m, 'p> {
                 || r.fault.is_some()
                 || (r.count == 0 && self.prog.check_deadlock)
                 || r.entries.iter().any(|e| match e {
-                    SuccEntry::Kept { act_prop, .. } => act_prop.is_some(),
+                    SuccEntry::Kept { act_prop, .. } => !matches!(act_prop, Ok(None)),
                     SuccEntry::Pruned {
                         inv_breach,
                         act_prop,
                         ..
-                    } => inv_breach.is_some() || act_prop.is_some(),
+                    } => inv_breach.is_some() || !matches!(act_prop, Ok(None)),
                     SuccEntry::ConstraintBroken { .. } => true,
                 });
             if stops {
@@ -2196,7 +2196,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                 to_check_meta.push((off, ei));
                                 inv_ranges.push(r);
                             }
-                            if act_prop.is_some() {
+                            if !matches!(act_prop, Ok(None)) {
                                 break 'probe;
                             }
                         }
@@ -2205,7 +2205,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             act_prop,
                             ..
                         } => {
-                            if inv_breach.is_some() || act_prop.is_some() {
+                            if inv_breach.is_some() || !matches!(act_prop, Ok(None)) {
                                 break 'probe;
                             }
                         }
@@ -2382,20 +2382,28 @@ impl<'m, 'p> Search<'m, 'p> {
                                     &mut intern,
                                 )?
                             };
-                            // Restore TLC's `Listed` marker on any filter held inside this kept state.
-                            pooled.iter().for_each(value::fingerprinted);
+                            // Restore TLC's `Listed` marker on filters held inside a kept state
+                            // only when no VIEW is active; under VIEW, TLC fingerprints only the
+                            // VIEW key (which shares `Rc`s with projected vars via `TAG_VAR_REF`).
+                            if self.prog.view.is_none() {
+                                pooled.iter().for_each(value::fingerprinted);
+                            }
                             let key_val = match &derived_key {
                                 Some(k_r) => {
                                     let pool_ref = &mut self.pool;
                                     let mut intern = |v: Value| pool_ref.intern_budgeted(v, gate);
-                                    Some(par::decode_key_pooled(
+                                    let k = par::decode_key_pooled(
                                         &pbuf[k_r.clone()],
                                         &pooled,
                                         atoms,
                                         interner,
                                         budget,
                                         &mut intern,
-                                    )?)
+                                    )?;
+                                    if self.prog.view.is_some() {
+                                        value::fingerprinted(&k);
+                                    }
+                                    Some(k)
                                 }
                                 None => None,
                             };
@@ -2435,7 +2443,36 @@ impl<'m, 'p> Search<'m, 'p> {
                             (Some(id), true, id)
                         };
 
-                        if has_live && let Some(bits) = ebits {
+                        if has_live && let Some(mut bits_res) = ebits {
+                            // Serial liveness evaluates step atoms on the RETAINED target state
+                            // (`self.nodes[to].state`), not a generated duplicate whose domain
+                            // form (`Dom`) may differ; recompute if `to` was Seen and non-identical.
+                            if !is_new
+                                && let Some(g) = &self.live
+                                && !g.plan.used_step.is_empty()
+                                && !par::wire_identical_state(
+                                    s_wire,
+                                    &parent_state,
+                                    &self.nodes[to as usize].state,
+                                    atoms,
+                                    &self.prog.interner,
+                                    budget,
+                                )?
+                            {
+                                bits_res = Recorder::eval_step_bits(
+                                    self.m,
+                                    &g.plan,
+                                    &parent_state,
+                                    &self.nodes[to as usize].state,
+                                )
+                                .map_err(|f| match f {
+                                    Fault::Unsupported(w) => SendFault::Unsupported(w),
+                                    Fault::MaybeEval(w) => SendFault::MaybeEval(w),
+                                    other => SendFault::MaybeEval(format!(
+                                        "an evaluation error outside a state: {other}"
+                                    )),
+                                });
+                            }
                             let lbl = par::decode_label(
                                 pbuf,
                                 &action,
@@ -2443,7 +2480,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                 &self.prog.interner,
                                 budget,
                             )?;
-                            parent_pending.push((to, Some(lbl), bits));
+                            parent_pending.push((to, Some(lbl), bits_res));
                         }
 
                         let breach_opt = if !is_new {
@@ -2493,34 +2530,38 @@ impl<'m, 'p> Search<'m, 'p> {
                             early_failure = Some((Failure::Invariant(k, at_fail, breach), i));
                             break 'commit;
                         }
-                        if let Some(k) = act_prop {
-                            let at_fail = match went_id {
-                                Some(id) => At::Kept(id),
-                                None => At::Seen {
-                                    parent: i,
-                                    state: par::decode_state(
-                                        s_wire,
-                                        Some(&parent_state),
-                                        vars,
-                                        atoms,
-                                        &self.prog.interner,
-                                        budget,
-                                    )?,
-                                    action: par::decode_label(
-                                        pbuf,
-                                        &action,
-                                        atoms,
-                                        &self.prog.interner,
-                                        budget,
-                                    )?,
-                                },
-                            };
-                            self.stats.generated += committed_count;
-                            let queued = next_level.len() - usize::from(went_id.is_some());
-                            self.stats.queue = (level.len() - at - 1 + queued) as u64;
-                            early_failure =
-                                Some((Failure::Property(PropertyKind::Action, k, at_fail), i));
-                            break 'commit;
+                        match act_prop {
+                            Ok(None) => {}
+                            Ok(Some(k)) => {
+                                let at_fail = match went_id {
+                                    Some(id) => At::Kept(id),
+                                    None => At::Seen {
+                                        parent: i,
+                                        state: par::decode_state(
+                                            s_wire,
+                                            Some(&parent_state),
+                                            vars,
+                                            atoms,
+                                            &self.prog.interner,
+                                            budget,
+                                        )?,
+                                        action: par::decode_label(
+                                            pbuf,
+                                            &action,
+                                            atoms,
+                                            &self.prog.interner,
+                                            budget,
+                                        )?,
+                                    },
+                                };
+                                self.stats.generated += committed_count;
+                                let queued = next_level.len() - usize::from(went_id.is_some());
+                                self.stats.queue = (level.len() - at - 1 + queued) as u64;
+                                early_failure =
+                                    Some((Failure::Property(PropertyKind::Action, k, at_fail), i));
+                                break 'commit;
+                            }
+                            Err(sf) => return Err(self.apply_send_fault(sf)),
                         }
                         self.within_limits()?;
                     }
@@ -2563,37 +2604,41 @@ impl<'m, 'p> Search<'m, 'p> {
                             ));
                             break 'commit;
                         }
-                        if let Some(k) = act_prop {
-                            let state_list = par::decode_state(
-                                &pbuf[state_r],
-                                Some(&parent_state),
-                                vars,
-                                atoms,
-                                &self.prog.interner,
-                                budget,
-                            )?;
-                            let lbl = par::decode_label(
-                                pbuf,
-                                &action,
-                                atoms,
-                                &self.prog.interner,
-                                budget,
-                            )?;
-                            self.stats.generated += committed_count;
-                            self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
-                            early_failure = Some((
-                                Failure::Property(
-                                    PropertyKind::Action,
-                                    k,
-                                    At::Pruned {
-                                        parent: Some(i),
-                                        state: state_list,
-                                        action: Some(lbl),
-                                    },
-                                ),
-                                i,
-                            ));
-                            break 'commit;
+                        match act_prop {
+                            Ok(None) => {}
+                            Ok(Some(k)) => {
+                                let state_list = par::decode_state(
+                                    &pbuf[state_r],
+                                    Some(&parent_state),
+                                    vars,
+                                    atoms,
+                                    &self.prog.interner,
+                                    budget,
+                                )?;
+                                let lbl = par::decode_label(
+                                    pbuf,
+                                    &action,
+                                    atoms,
+                                    &self.prog.interner,
+                                    budget,
+                                )?;
+                                self.stats.generated += committed_count;
+                                self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
+                                early_failure = Some((
+                                    Failure::Property(
+                                        PropertyKind::Action,
+                                        k,
+                                        At::Pruned {
+                                            parent: Some(i),
+                                            state: state_list,
+                                            action: Some(lbl),
+                                        },
+                                    ),
+                                    i,
+                                ));
+                                break 'commit;
+                            }
+                            Err(sf) => return Err(self.apply_send_fault(sf)),
                         }
                         self.within_limits()?;
                     }

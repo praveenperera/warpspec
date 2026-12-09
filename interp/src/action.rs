@@ -193,6 +193,7 @@ fn may_fork(e: &Expr) -> bool {
         | Expr::Implies(..)
         | Expr::In(..)
         | Expr::Builtin(Bi::Subseteq, _)
+        | Expr::Builtin(Bi::Java(crate::java::Java::TlcCache), _)
         | Expr::Call(..)
         | Expr::CallLocal(..)
         | Expr::App(..) => true,
@@ -832,6 +833,13 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     return self.assign_each(i, &subsets, k, &act);
                 }
                 self.guard(e, env, k, &act)
+            }
+            // TLC does not cache action-level TLCCache calls and skips the delay argument;
+            // walking the first argument directly allows primed assignments inside it.
+            Expr::Builtin(Bi::Java(crate::java::Java::TlcCache), xs)
+                if xs.len() == 2 && !self.init =>
+            {
+                self.go(&xs[0], env, k, act)
             }
             Expr::Unchanged(x) => {
                 let act = act.fix();

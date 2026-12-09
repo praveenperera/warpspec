@@ -2395,13 +2395,13 @@ impl Members {
             match &**l {
                 Lazy::Interval(..) | Lazy::Subset(_) => return Self::of(set, budget),
                 Lazy::FunSet(..) | Lazy::RecSet(..) | Lazy::Product(..) => {
-                    // TLC's `toSetEnum` enforces `-maxSetSize` before listing; once within
-                    // the bound, stream lazily only if the walk is already strictly sorted
-                    // without repeats (otherwise materialize via `set.members` so `CHOOSE`
-                    // and quantifiers observe TLC's exact `Ordering.NORMALIZED`).
+                    // TLC's `toSetEnum` appends raw elements into a `ValueVec` before sorting
+                    // and deduplicating, so `-maxSetSize` bounds the raw element count (`m.len()`),
+                    // not only the deduplicated `lazy_len`.
                     if let Some(n) = value::lazy_len(l, budget)? {
                         budget.check_set_size(n)?;
                         let m = Self::of(set, budget)?;
+                        budget.check_set_size(m.len().min(u64::MAX as u128) as u64)?;
                         if m.sorted() {
                             return Ok(m);
                         }

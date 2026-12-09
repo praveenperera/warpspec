@@ -716,6 +716,7 @@ impl<'a> WireReader<'a> {
         &mut self,
         v: &Value,
         succ_wire: Option<(&[u8], &[Value])>,
+        exact_dom: bool,
     ) -> Option<bool> {
         let tag = self.u8();
         match (tag, v) {
@@ -735,9 +736,13 @@ impl<'a> WireReader<'a> {
                     skip_value(&mut sr);
                 }
                 if sr.data[sr.pos] == TAG_SAME_AS_PARENT {
-                    Some(parent[idx] == *v)
+                    Some(if exact_dom {
+                        parent[idx].identical(v)
+                    } else {
+                        parent[idx] == *v
+                    })
                 } else {
-                    sr.eq_value_with_refs(v, None)
+                    sr.eq_value_with_refs(v, None, exact_dom)
                 }
             }
             (TAG_SET, Value::Set(xs)) => {
@@ -746,20 +751,20 @@ impl<'a> WireReader<'a> {
                     return Some(false);
                 }
                 for x in xs.iter() {
-                    if !self.eq_value_with_refs(x, succ_wire)? {
+                    if !self.eq_value_with_refs(x, succ_wire, exact_dom)? {
                         return Some(false);
                     }
                 }
                 Some(true)
             }
-            (TAG_SEQ, Value::Seq(xs, _)) => {
-                let _dom = self.u8();
+            (TAG_SEQ, Value::Seq(xs, dom)) => {
+                let wdom = u8_to_dom(self.u8());
                 let len = self.u32() as usize;
-                if len != xs.len() {
+                if len != xs.len() || (exact_dom && wdom != *dom) {
                     return Some(false);
                 }
                 for x in xs.iter() {
-                    if !self.eq_value_with_refs(x, succ_wire)? {
+                    if !self.eq_value_with_refs(x, succ_wire, exact_dom)? {
                         return Some(false);
                     }
                 }
@@ -776,21 +781,21 @@ impl<'a> WireReader<'a> {
                     } else {
                         k.as_str() == self.str_bytes()
                     };
-                    if !eq_k || !self.eq_value_with_refs(x, succ_wire)? {
+                    if !eq_k || !self.eq_value_with_refs(x, succ_wire, exact_dom)? {
                         return Some(false);
                     }
                 }
                 Some(true)
             }
-            (TAG_FUN, Value::Fun(kv, _)) => {
-                let _dom = self.u8();
+            (TAG_FUN, Value::Fun(kv, dom)) => {
+                let wdom = u8_to_dom(self.u8());
                 let len = self.u32() as usize;
-                if len != kv.len() {
+                if len != kv.len() || (exact_dom && wdom != *dom) {
                     return Some(false);
                 }
                 for (k, x) in kv.iter() {
-                    if !self.eq_value_with_refs(k, succ_wire)?
-                        || !self.eq_value_with_refs(x, succ_wire)?
+                    if !self.eq_value_with_refs(k, succ_wire, exact_dom)?
+                        || !self.eq_value_with_refs(x, succ_wire, exact_dom)?
                     {
                         return Some(false);
                     }
@@ -801,8 +806,12 @@ impl<'a> WireReader<'a> {
                 Lazy::Interval(lo, hi) => {
                     let wlo = self.i64();
                     let whi = self.i64();
-                    // All empty intervals (lo > hi) are equal in TLC and share the same hash.
-                    Some((wlo > whi && *lo > *hi) || (wlo == *lo && whi == *hi))
+                    if exact_dom {
+                        Some(wlo == *lo && whi == *hi)
+                    } else {
+                        // All empty intervals (lo > hi) are equal in TLC and share the same hash.
+                        Some((wlo > whi && *lo > *hi) || (wlo == *lo && whi == *hi))
+                    }
                 }
                 _ => None,
             },
@@ -876,7 +885,8 @@ pub(crate) fn wire_eq_key(
     interner: &Interner,
     budget: Budget<'_>,
 ) -> R<bool> {
-    if let Some(eq) = WireReader::new(key_wire).eq_value_with_refs(cand, Some((succ_wire, parent)))
+    if let Some(eq) =
+        WireReader::new(key_wire).eq_value_with_refs(cand, Some((succ_wire, parent)), false)
     {
         return Ok(eq);
     }
@@ -903,22 +913,58 @@ pub(crate) fn wire_eq_state(
     interner: &Interner,
     budget: Budget<'_>,
 ) -> R<bool> {
+    wire_eq_state_inner(wire, parent, cand, atoms, interner, budget, false)
+}
+
+/// Zero-allocation identity check (including domain form `Dom` and interval bounds) so
+/// parallel liveness only reuses precomputed step-atom bits on a `Seen` duplicate when the
+/// generated successor is observationally identical to the retained state.
+pub(crate) fn wire_identical_state(
+    wire: &[u8],
+    parent: &[Value],
+    cand: &[Value],
+    atoms: &[Atom],
+    interner: &Interner,
+    budget: Budget<'_>,
+) -> R<bool> {
+    wire_eq_state_inner(wire, parent, cand, atoms, interner, budget, true)
+}
+
+fn wire_eq_state_inner(
+    wire: &[u8],
+    parent: &[Value],
+    cand: &[Value],
+    atoms: &[Atom],
+    interner: &Interner,
+    budget: Budget<'_>,
+    exact_dom: bool,
+) -> R<bool> {
     let mut r = WireReader::new(wire);
     for k in 0..cand.len() {
         if r.data[r.pos] == TAG_SAME_AS_PARENT {
             r.pos += 1;
-            if parent[k] != cand[k] {
+            let same = if exact_dom {
+                parent[k].identical(&cand[k])
+            } else {
+                parent[k] == cand[k]
+            };
+            if !same {
                 return Ok(false);
             }
         } else {
             let start = r.pos;
-            match r.eq_value_with_refs(&cand[k], None) {
+            match r.eq_value_with_refs(&cand[k], None, exact_dom) {
                 Some(true) => {}
                 Some(false) => return Ok(false),
                 None => {
                     r.pos = start;
                     let v = r.value(atoms, interner, budget)?;
-                    if v != cand[k] {
+                    let same = if exact_dom {
+                        v.identical(&cand[k])
+                    } else {
+                        v == cand[k]
+                    };
+                    if !same {
                         return Ok(false);
                     }
                 }
@@ -1099,7 +1145,9 @@ pub(crate) enum SuccEntry {
         hash: u64,
         action: WireLabel,
         inv_breach: Option<(usize, SendBreach)>,
-        act_prop: Option<usize>,
+        /// Result of action-property evaluation; stored as `Result` so an action-property
+        /// error never preempts an invariant breach on the same newly discovered successor.
+        act_prop: Result<Option<usize>, SendFault>,
         /// Precomputed liveness step-atom bits for `(parent, succ)` when `has_live && !has_view`,
         /// evaluated after parent enumeration completes so step-atom errors never preempt safety.
         ebits: Option<Result<Vec<u64>, SendFault>>,
@@ -1108,7 +1156,7 @@ pub(crate) enum SuccEntry {
         state: Range<usize>,
         action: WireLabel,
         inv_breach: Option<(usize, SendBreach)>,
-        act_prop: Option<usize>,
+        act_prop: Result<Option<usize>, SendFault>,
     },
     ConstraintBroken {
         action: String,
@@ -1184,6 +1232,56 @@ pub(crate) fn decode_label(
 // ---------------------------------------------------------------------------
 
 static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+/// Creates an exclusive, owner-only (`0700` on Unix) temporary directory with a random nonce
+/// and writes `snapshot.root_text` exclusively (`create_new(true)`).
+fn create_private_snapshot_dir(
+    snapshot: &WorkerSnapshot,
+) -> Option<(std::path::PathBuf, std::path::PathBuf)> {
+    use std::hash::{BuildHasher, Hasher};
+    use std::io::Write as _;
+
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    for _ in 0..32 {
+        let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let nonce = std::collections::hash_map::RandomState::new()
+            .build_hasher()
+            .finish();
+        let dir = base.join(format!("warpspec_interp_snap_{pid}_{seq}_{nonce:016x}"));
+        let mut builder = std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::DirBuilderExt as _;
+            builder.mode(0o700);
+        }
+        match builder.create(&dir) {
+            Ok(()) => {
+                let root_path = dir.join(&snapshot.root_file);
+                let mut open = std::fs::OpenOptions::new();
+                open.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt as _;
+                    open.mode(0o600);
+                }
+                match open
+                    .open(&root_path)
+                    .and_then(|mut f| f.write_all(snapshot.root_text.as_bytes()))
+                {
+                    Ok(()) => return Some((dir, root_path)),
+                    Err(_) => {
+                        let _ = std::fs::remove_dir_all(&dir);
+                        return None;
+                    }
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(_) => return None,
+        }
+    }
+    None
+}
 
 struct WorkerInit {
     root_spec_path: std::path::PathBuf,
@@ -1291,20 +1389,9 @@ impl ParPool {
         if workers <= 1 {
             return None;
         }
-        // Write only the captured root `.tla` text to a private temp directory for worker
-        // initialization; imported modules and cfg are loaded strictly from `snapshot` in memory,
-        // and the temp directory is removed as soon as workers finish loading.
-        let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
-        let snap_dir =
-            std::env::temp_dir().join(format!("warpspec_interp_snap_{}_{seq}", std::process::id()));
-        if std::fs::create_dir_all(&snap_dir).is_err() {
-            return None;
-        }
-        let root_spec_path = snap_dir.join(&snapshot.root_file);
-        if std::fs::write(&root_spec_path, &snapshot.root_text).is_err() {
-            let _ = std::fs::remove_dir_all(&snap_dir);
-            return None;
-        }
+        // Create an exclusive, owner-only temporary directory with a random nonce so no
+        // pre-existing path can be reused, disclosed, or overwritten on shared temp volumes.
+        let (snap_dir, root_spec_path) = create_private_snapshot_dir(&snapshot)?;
 
         let interner_names = prog.interner.names();
         let base_ranked = interner_names.len();
@@ -1920,12 +2007,12 @@ fn run_expand_job(
                 || pr.interned_fresh
                 || (pr.count == 0 && prog.check_deadlock)
                 || pr.entries.iter().any(|e| match e {
-                    SuccEntry::Kept { act_prop, .. } => act_prop.is_some(),
+                    SuccEntry::Kept { act_prop, .. } => !matches!(act_prop, Ok(None)),
                     SuccEntry::Pruned {
                         inv_breach,
                         act_prop,
                         ..
-                    } => inv_breach.is_some() || act_prop.is_some(),
+                    } => inv_breach.is_some() || !matches!(act_prop, Ok(None)),
                     SuccEntry::ConstraintBroken { .. } => true,
                 });
             if stopped {
@@ -1971,13 +2058,15 @@ fn expand_one_parent(
             };
         }
     };
-    // Restore TLC's `Listed` marker on any filter kept inside this already-fingerprinted state.
-    s.iter().for_each(value::fingerprinted);
+    // Restore TLC's `Listed` marker on filters kept inside a state ONLY when no VIEW is in
+    // use (under VIEW, serial search fingerprints only the VIEW key, not projected-away vars).
+    if prog.view.is_none() {
+        s.iter().for_each(value::fingerprinted);
+    }
 
     let mut wbuf = Vec::with_capacity(256);
     let mut count = 0u64;
     let mut entries = Vec::new();
-    let mut kept_for_live: Vec<(usize, List<Value>)> = Vec::new();
     let mut fresh = false;
     let mut stopped_early = false;
     let mut next_admit_bytes = 1usize << 20;
@@ -2068,18 +2157,14 @@ fn expand_one_parent(
                 } else {
                     None
                 };
-                // Action properties run on every generated step (Seen or New), so always evaluate
-                // them; if an invariant fails on a Kept successor, do NOT abandon enumerating
-                // remaining successors because the coordinator may discard `inv_breach` if the
-                // successor turns out to be an already-Seen duplicate with a different domain form.
-                let act_prop = eval_action_props(m, prog, &s, t.st(), depth)?;
-                if act_prop.is_some() {
+                // Action properties run on every generated step (Seen or New), but an error
+                // evaluating an action property must not discard an earlier `inv_breach` on a
+                // newly discovered state, so store the `Result` and resolve order at commit.
+                let act_prop =
+                    eval_action_props(m, prog, &s, t.st(), depth).map_err(|f| fault_to_send(m, f));
+                if !matches!(act_prop, Ok(None)) {
                     stop_now = true;
                     stopped_early = true;
-                }
-                let entry_idx = entries.len();
-                if plan.is_some() && !stop_now {
-                    kept_for_live.push((entry_idx, t.to_list()));
                 }
                 let state = encode_succ_state(&mut wbuf, &s, t, base_ranked, &mut fresh);
                 let derived_key = derived
@@ -2097,11 +2182,11 @@ fn expand_one_parent(
             } else {
                 let inv_breach = eval_invariants(m, prog, t.st(), depth + 1)?;
                 let act_prop = if inv_breach.is_none() {
-                    eval_action_props(m, prog, &s, t.st(), depth)?
+                    eval_action_props(m, prog, &s, t.st(), depth).map_err(|f| fault_to_send(m, f))
                 } else {
-                    None
+                    Ok(None)
                 };
-                if inv_breach.is_some() || act_prop.is_some() {
+                if inv_breach.is_some() || !matches!(act_prop, Ok(None)) {
                     stop_now = true;
                     stopped_early = true;
                 }
@@ -2135,25 +2220,46 @@ fn expand_one_parent(
 
     match res {
         Ok(()) => {
-            // Evaluate liveness step atoms AFTER enumeration finishes so a step-atom fault
-            // never preempts a safety violation on a later successor; errors are stored per
-            // edge and surfaced by the coordinator only when the parent reaches `expanded()`.
+            // Evaluate liveness step atoms AFTER enumeration finishes, decoding each successor
+            // on demand from `wbuf` (zero retained `List<Value>` buffering), and skipping
+            // decoding altogether when `plan.used_step` is empty.
             let stutter_ebits = if let Some(p) = plan
                 && !stopped_early
                 && !fresh
                 && !(count == 0 && prog.check_deadlock)
             {
-                for (entry_idx, tv) in kept_for_live {
-                    let bits =
-                        Recorder::eval_step_bits(m, p, &s, &tv).map_err(|f| fault_to_send(m, f));
-                    if let SuccEntry::Kept { ebits, .. } = &mut entries[entry_idx] {
-                        *ebits = Some(bits);
+                let ew = p.step.len().div_ceil(64).max(1);
+                if p.used_step.is_empty() {
+                    for entry in &mut entries {
+                        if let SuccEntry::Kept { ebits, .. } = entry {
+                            *ebits = Some(Ok(vec![0u64; ew]));
+                        }
                     }
+                    Some(Ok(vec![0u64; ew]))
+                } else {
+                    for entry in &mut entries {
+                        if let SuccEntry::Kept { state, ebits, .. } = entry {
+                            let bits = decode_state(
+                                &wbuf[state.clone()],
+                                Some(&s),
+                                prog.vars.len(),
+                                atoms,
+                                &prog.interner,
+                                m.budget(),
+                            )
+                            .and_then(|tv| {
+                                tv.iter().for_each(value::fingerprinted);
+                                Recorder::eval_step_bits(m, p, &s, &tv)
+                            })
+                            .map_err(|f| fault_to_send(m, f));
+                            *ebits = Some(bits);
+                        }
+                    }
+                    if prog.interner.ranked() > base_ranked {
+                        fresh = true;
+                    }
+                    Some(Recorder::eval_step_bits(m, p, &s, &s).map_err(|f| fault_to_send(m, f)))
                 }
-                if prog.interner.ranked() > base_ranked {
-                    fresh = true;
-                }
-                Some(Recorder::eval_step_bits(m, p, &s, &s).map_err(|f| fault_to_send(m, f)))
             } else {
                 None
             };
@@ -2250,7 +2356,9 @@ fn run_inv_job(m: &Machine<'_>, prog: &Program, atoms: &[Atom], base_ranked: usi
                 m.budget(),
             ) {
                 Ok(s) => {
-                    s.iter().for_each(value::fingerprinted);
+                    if prog.view.is_none() {
+                        s.iter().for_each(value::fingerprinted);
+                    }
                     match eval_invariants(m, prog, St::Full(&s), job.depth) {
                         Ok(breach) => {
                             if prog.interner.ranked() > base_ranked {
@@ -2306,7 +2414,9 @@ fn run_live_states_job(
                 m.budget(),
             )
             .and_then(|s| {
-                s.iter().for_each(value::fingerprinted);
+                if prog.view.is_none() {
+                    s.iter().for_each(value::fingerprinted);
+                }
                 Recorder::eval_state_bits(m, plan, &s)
             })
             .map_err(|f| fault_to_send(m, f));

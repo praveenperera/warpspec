@@ -702,11 +702,13 @@ impl<'p> Machine<'p> {
     }
 
     /// `TLCExt!TLCGetAndSet(key, Op(_, _), val, defaultVal)`: matches TLC's definition order —
-    /// evaluates `key`, reads the existing register (evaluating `defaultVal` only when unset),
-    /// then evaluates `val`, stores `Op(oldVal, val)`, and returns `oldVal`.
+    /// `TLCGetOrDefault(key, defaultVal)` eagerly evaluates `key` and `defaultVal` before
+    /// reading the register, then `val` is evaluated, `Op(oldVal, val)` is stored, and `oldVal`
+    /// is returned.
     fn tlc_get_and_set(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let key = self.eval(&args[0], env, cx)?;
         let op = self.closure_of(&args[1], env)?;
+        let default_val = self.eval(&args[3], env, cx)?;
         let k = match key {
             Value::Int(k) if k >= 0 => k,
             v => {
@@ -715,11 +717,7 @@ impl<'p> Machine<'p> {
                 )));
             }
         };
-        let existing = self.regs.borrow().get(&k).cloned();
-        let old = match existing {
-            Some(v) => v,
-            None => self.eval(&args[3], env, cx)?,
-        };
+        let old = self.regs.borrow().get(&k).cloned().unwrap_or(default_val);
         let val = self.eval(&args[2], env, cx)?;
         let new = self.apply_closure(&op, vec![old.clone(), val], cx)?;
         self.regs.borrow_mut().insert(k, new);
@@ -945,14 +943,15 @@ impl<'p> Machine<'p> {
                 }
                 // TLC's FoldBag walks the bag's domain in construction order (e.g. `(2 :> 1) @@ (1 :> 1)`
                 // visits 2 before 1), which the interpreter's sorted function form does not preserve.
-                // Multi-key non-sequence bags are therefore only folded when `op` is commutative &
-                // associative (e.g. `+`, `*`, `\cup`, `\cap`, `/\`, `\/`).
+                // Multi-key non-interval bags are therefore only folded when `op` is provably
+                // order-independent on these exact values (including verifying that no permutation
+                // can hit an intermediate 32-bit integer overflow under `+` or `*`).
                 if entries.len() > 1
                     && !matches!(bag, Value::Seq(_, Dom::Interval))
-                    && !is_commutative_fold_op(op, &self.prog.ops)
+                    && !is_order_independent_fold(op, base, &entries, &self.prog.ops)
                 {
                     return Err(Fault::unsupported(
-                        "BagsExt!FoldBag with a non-commutative operator over a multi-key bag, whose TLC domain construction order is not tracked",
+                        "BagsExt!FoldBag with an order-sensitive or overflow-prone operator over a multi-key bag, whose TLC domain construction order is not tracked",
                     ));
                 }
                 let mut acc = base.clone();
@@ -1146,9 +1145,15 @@ impl<'p> Machine<'p> {
     }
 }
 
-/// Whether binary closure `op` is syntactically commutative and associative in its two
-/// parameters (so `FoldBag` yields the same value regardless of TLC's bag key order).
-fn is_commutative_fold_op(op: &Closure<'_>, ops: &[crate::ir::OpDef]) -> bool {
+/// Whether binary closure `op` is provably order-independent across EVERY permutation of
+/// `entries` starting from `base` (including checking that no permutation of `+` or `*` can
+/// trigger an intermediate 32-bit integer overflow that another permutation avoids).
+fn is_order_independent_fold(
+    op: &Closure<'_>,
+    base: &Value,
+    entries: &[(Value, Value)],
+    ops: &[crate::ir::OpDef],
+) -> bool {
     let body = match op {
         Closure::Lambda(l, _) if l.params == 2 => &l.body,
         Closure::Global(id) if ops[*id as usize].params == [0, 0] => &ops[*id as usize].body,
@@ -1168,12 +1173,57 @@ fn is_commutative_fold_op(op: &Closure<'_>, ops: &[crate::ir::OpDef]) -> bool {
         )
     };
     match body {
-        Expr::Builtin(Bi::Plus | Bi::Times | Bi::Union | Bi::Intersect, args)
-            if args.len() == 2 =>
-        {
-            is_param_pair(&args[0], &args[1])
+        Expr::Builtin(Bi::Plus, args) if args.len() == 2 && is_param_pair(&args[0], &args[1]) => {
+            let Value::Int(b) = *base else { return false };
+            let mut pos: i128 = 0;
+            let mut neg: i128 = 0;
+            for (k, mult) in entries {
+                let (Value::Int(kv), Value::Int(c)) = (k, mult) else {
+                    return false;
+                };
+                let term = i128::from(*kv).saturating_mul(i128::from(*c));
+                if term >= 0 {
+                    pos = pos.saturating_add(term);
+                } else {
+                    neg = neg.saturating_add(term);
+                }
+            }
+            let hi = i128::from(b).saturating_add(pos);
+            let lo = i128::from(b).saturating_add(neg);
+            lo >= i128::from(i32::MIN) && hi <= i128::from(i32::MAX)
         }
-        Expr::And(xs) | Expr::Or(xs) if xs.len() == 2 => is_param_pair(&xs[0], &xs[1]),
+        Expr::Builtin(Bi::Times, args) if args.len() == 2 && is_param_pair(&args[0], &args[1]) => {
+            let Value::Int(b) = *base else { return false };
+            if b == 0 {
+                return entries.iter().all(|(k, _)| matches!(k, Value::Int(_)));
+            }
+            // Worst-case intermediate magnitude ignores any 0 elements (a permutation might
+            // multiply all non-zero elements before reaching 0).
+            let mut mag: i128 = i128::from(b).abs();
+            for (k, mult) in entries {
+                let (Value::Int(kv), Value::Int(c)) = (k, mult) else {
+                    return false;
+                };
+                if *kv == 0 {
+                    continue;
+                }
+                let ak = i128::from(*kv).abs();
+                if ak > 1 {
+                    for _ in 0..*c {
+                        mag = mag.saturating_mul(ak);
+                        if mag > i128::from(i32::MAX) {
+                            return false;
+                        }
+                    }
+                }
+            }
+            // Allow -2^31 only if magnitude stays strictly within i32::MAX so sign flips cannot overflow.
+            mag <= i128::from(i32::MAX)
+        }
+        Expr::And(xs) | Expr::Or(xs) if xs.len() == 2 && is_param_pair(&xs[0], &xs[1]) => {
+            matches!(base, Value::Bool(_))
+                && entries.iter().all(|(k, _)| matches!(k, Value::Bool(_)))
+        }
         _ => false,
     }
 }

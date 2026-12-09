@@ -293,8 +293,13 @@ impl<'a> Decoder<'a> {
             BOOL_VALUE => Ok(Value::Bool(self.read_u8()? != 0)),
             INT_VALUE => Ok(Value::Int(i64::from(self.read_i32()?))),
             STRING_VALUE => {
+                // TLC's ValueInputStream registers ordinary StringValues in HandleTable just
+                // like record field UniqueStrings, shifting subsequent handle indices.
+                let h = self.alloc_handle();
                 let s = self.read_unique_string_body()?;
-                Ok(Value::Str(self.interner.atom(&s)))
+                let val = Value::Str(self.interner.atom(&s));
+                self.handles[h] = Some(val.clone());
+                Ok(val)
             }
             MODEL_VALUE => {
                 let idx = self.read_i16()?;
@@ -865,5 +870,22 @@ mod tests {
             budget: b,
         };
         assert_eq!(dec.read_nat().unwrap(), 32768);
+
+        // Exact bytes produced by TLC for <<"dup", [dup |-> 1], [dup |-> 2]> where the
+        // ordinary string takes handle 1, record 1 takes handle 2, field "dup" takes handle 3,
+        // and record 2 back-references handle 3 via DUMMY_VALUE (1a 00 03).
+        let s1_hex = "0700030300000170ffffffff0000000364757004ffffffff0300000170ffffffff00000003647570010000000104ffffffff1a00030100000002";
+        let s1_bytes: Vec<u8> = (0..s1_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s1_hex[i..i + 2], 16).unwrap())
+            .collect();
+        let dup_i = Interner::with_order(["dup"].map(String::from));
+        let s1_got = decode(&s1_bytes, false, &dup_i, &[], b).unwrap();
+        let s1_want = Value::tuple(Items::small(vec![
+            Value::Str(dup_i.atom("dup")),
+            Value::rec(vec![(dup_i.atom("dup"), Value::Int(1))], b).unwrap(),
+            Value::rec(vec![(dup_i.atom("dup"), Value::Int(2))], b).unwrap(),
+        ]));
+        assert_eq!(s1_got, s1_want);
     }
 }

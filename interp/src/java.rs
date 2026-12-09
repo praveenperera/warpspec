@@ -2238,18 +2238,26 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// `TLCExt!TLCCache(expr, delay)`: caches constant-level expressions by `(site, delay)`
-    /// and state-level expressions by `(site, delay, current_state)` so cached values never
-    /// bleed across states; action-level and primed contexts evaluate directly without caching.
+    /// `TLCExt!TLCCache(expr, delay)`: dispatches on the semantic level of `expr` as TLC does:
+    /// - action/temporal level (or primed/next-state context): evaluates `expr` directly without
+    ///   evaluating `delay` or caching (matching `TLCCache(x' = x + 1, 1 \div 0)` in TLC);
+    /// - constant level: caches by `(site, delay)` across all states;
+    /// - state level: caches by `(site, delay, current_state)` so values never bleed across states.
     fn tlc_cache(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let closure = self.eval(&args[1], env, cx)?.normalized(self.budget())?;
-        if cx.primed || !matches!(cx.next, crate::eval::St::None) {
+        let levels = crate::load::op_levels(&self.prog.ops);
+        let expr_lvl = expr_semantic_level(&args[0], &levels);
+        if expr_lvl >= 2 || cx.primed || !matches!(cx.next, crate::eval::St::None) {
             return self.eval(&args[0], env, cx);
         }
-        let state_key: Option<Vec<Option<Value>>> = match cx.cur {
-            crate::eval::St::None => None,
-            crate::eval::St::Full(s) => Some(s.iter().cloned().map(Some).collect()),
-            crate::eval::St::Partial(p) => Some(p.to_vec()),
+        let closure = self.eval(&args[1], env, cx)?.normalized(self.budget())?;
+        let state_key: Option<Vec<Option<Value>>> = if expr_lvl == 0 {
+            None
+        } else {
+            match cx.cur {
+                crate::eval::St::None => None,
+                crate::eval::St::Full(s) => Some(s.iter().cloned().map(Some).collect()),
+                crate::eval::St::Partial(p) => Some(p.to_vec()),
+            }
         };
         let key_expr = std::ptr::from_ref(&args[0]) as usize;
         let cache_key = (key_expr, closure, state_key);
@@ -2261,14 +2269,25 @@ impl<'p> Machine<'p> {
         Ok(val)
     }
 
-    /// `TLCExt!PickSuccessor(exp)`: evaluates `exp` in a state/action context; returns `TRUE`
-    /// when `exp` holds, and refuses `FALSE` because interactive successor selection cannot be
-    /// reproduced non-interactively.
+    /// `TLCExt!PickSuccessor(exp)`: in TLC, evaluates to `TRUE` in state-level contexts or when
+    /// the successor state is not yet fully assigned; on a fully assigned successor, evaluates
+    /// `exp` and refuses `FALSE` because interactive selection cannot run non-interactively.
     fn pick_successor(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         if matches!(cx.cur, crate::eval::St::None) {
             return Err(Fault::eval(
                 "PickSuccessor cannot be evaluated outside a state",
             ));
+        }
+        let next_complete = match cx.next {
+            crate::eval::St::None => false,
+            crate::eval::St::Full(_) => true,
+            crate::eval::St::Partial(p) => {
+                p.len() >= self.prog.vars.len()
+                    && p[..self.prog.vars.len()].iter().all(Option::is_some)
+            }
+        };
+        if !next_complete {
+            return Ok(Value::TRUE);
         }
         if !self.bool(&args[0], env, cx)? {
             return Err(Fault::unsupported(
@@ -2279,8 +2298,10 @@ impl<'p> Machine<'p> {
     }
 
     /// `TLCExt!ToTrace(CE)`: TLC accepts only a native `CounterExample` value (returning `<<>>`
-    /// during startup/search when no counterexample has been recorded) and rejects ordinary
-    /// user-constructed records.
+    /// during startup/search when no counterexample exists) and rejects ordinary records. When
+    /// the argument evaluates to the empty counterexample shape `[state |-> {}, action |-> {}]`
+    /// via an expression whose origin cannot be proven (e.g. `Head(<<CounterExample>>)`), refuse
+    /// cleanly instead of falsely accepting or rejecting.
     fn to_trace_arg(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let is_ce = self.resolve(&args[0], env.clone(), 0).is_some_and(
             |(e, _)| matches!(e, Expr::Builtin(Bi::Java(Java::CounterExample), a) if a.is_empty()),
@@ -2288,6 +2309,25 @@ impl<'p> Machine<'p> {
         let ce = self.eval(&args[0], env, cx)?;
         if is_ce {
             return Ok(Value::empty_seq());
+        }
+        let i = &self.prog.interner;
+        let is_empty_ce_shape = if let Value::Rec(fs) = &ce {
+            fs.len() == 2
+                && i.get("state").is_some_and(|sa| {
+                    fs.iter()
+                        .any(|(k, v)| *k == sa && matches!(v, Value::Set(xs) if xs.is_empty()))
+                })
+                && i.get("action").is_some_and(|aa| {
+                    fs.iter()
+                        .any(|(k, v)| *k == aa && matches!(v, Value::Set(xs) if xs.is_empty()))
+                })
+        } else {
+            false
+        };
+        if is_empty_ce_shape {
+            return Err(Fault::unsupported(
+                "ToTrace of a record whose runtime origin (native CounterExample vs ordinary record) is not tracked",
+            ));
         }
         Err(Fault::eval(format!(
             "ToTrace: {ce} is not a TLC CounterExample"
@@ -2442,6 +2482,28 @@ impl<'p> Machine<'p> {
             }
         }
         self.java(op, args, env, cx, taken)
+    }
+}
+
+/// Semantic level of an IR expression (0 = constant, 1 = state, 2 = action, 3 = temporal).
+fn expr_semantic_level(e: &Expr, op_levels: &[u8]) -> u8 {
+    match e {
+        Expr::Var(_) | Expr::Enabled(_) => 1,
+        Expr::Primed(_) | Expr::Prime(_) | Expr::Unchanged(_) => 2,
+        Expr::SquareAct(..) | Expr::AngleAct(..) | Expr::Temporal(..) => 3,
+        Expr::Call(id, args) => {
+            let mut l = op_levels[*id as usize];
+            for a in args {
+                l = l.max(expr_semantic_level(a, op_levels));
+            }
+            l
+        }
+        Expr::OpRef(id) => op_levels[*id as usize],
+        _ => {
+            let mut l = 0;
+            e.each_child(&mut |c| l = l.max(expr_semantic_level(c, op_levels)));
+            l
+        }
     }
 }
 

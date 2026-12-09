@@ -873,4 +873,147 @@ Next == x' = x
         Limits::default(),
     );
     assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
+
+    // FoldBag with `+` that could overflow depending on key order is refused
+    let r = check_temp(
+        "FoldBagOverflow",
+        r#"---- MODULE FoldBagOverflow ----
+EXTENDS Integers, BagsExt, TLC
+VARIABLE x
+ASSUME FoldBag(LAMBDA a, b : a + b, 2147483647, (1 :> 1) @@ ((-1) :> 1)) = 2147483647
+Init == x = 0
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
+
+    // TLCGetAndSet evaluates defaultVal eagerly (matching TLCGetOrDefault) even when set
+    let r = check_temp(
+        "GetAndSetDefaultEager",
+        r#"---- MODULE GetAndSetDefaultEager ----
+EXTENDS Integers, TLC, TLCExt
+VARIABLE x
+ASSUME TLCSet(5, 10)
+ASSUME TLCGetAndSet(5, LAMBDA a, b : a + b, 1, 1 \div 0) = 10
+Init == x = 0
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("GetAndSetDefaultEager checks");
+    assert!(
+        matches!(r.verdict, Verdict::Assumption { .. }),
+        "{:?}",
+        r.verdict
+    );
+
+    // TLCCache on action-level expression skips evaluating closure argument (`1 \div 0`)
+    let r = check_temp(
+        "CacheActionSkipDelay",
+        r#"---- MODULE CacheActionSkipDelay ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ TLCCache(x' = x + 1, 1 \div 0)
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheActionSkipDelay checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (2, 2));
+
+    // Normalized FunSet enforces -maxSetSize against raw element count (16 > 15) before dedup
+    let r = check_temp(
+        "NormFunSetRawCap",
+        r#"---- MODULE NormFunSetRawCap ----
+EXTENDS Naturals
+VARIABLE x
+ASSUME \E f \in [1..1 -> ((SUBSET {1, 2, 3}) \cup (SUBSET {1, 2, 4}))] : f[1] = {}
+Init == x = 0
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options {
+            max_set_size: 15,
+            ..Options::default()
+        },
+        Limits::default(),
+    )
+    .expect("NormFunSetRawCap checks");
+    assert!(
+        matches!(&r.verdict, Verdict::Assumption { message } if message.contains("too many elements (>15)")),
+        "{:?}",
+        r.verdict
+    );
+
+    // PickSuccessor(FALSE) returns TRUE in state-level invariant and incomplete Next contexts
+    let r = check_temp(
+        "PickSuccNonInteractive",
+        r#"---- MODULE PickSuccNonInteractive ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == PickSuccessor(FALSE) /\ x' = 1
+Inv == PickSuccessor(FALSE)
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("PickSuccNonInteractive checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    // Parallel liveness evaluates step atoms on the retained target state (not generated duplicate's Dom)
+    let live_dom_tla = r#"---- MODULE ParLiveDom ----
+EXTENDS Naturals, TLC
+VARIABLES id, b, f
+PreIntern == <<"2..2", "{2}">>
+Init == id \in 0..39 /\ b \in BOOLEAN /\ f = [i \in 2..2 |-> 0]
+Next == id' = id /\ b' = ~b /\ f' = (2 :> 0)
+Spec == Init /\ [][Next]_<<id, b, f>>
+Prop == <>[][ToString(DOMAIN f') = "2..2"]_b
+====
+"#;
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+    let r1 = check_temp(
+        "ParLiveDom",
+        live_dom_tla,
+        "SPECIFICATION Spec\nPROPERTY Prop\n",
+        &o1,
+        Limits::default(),
+    )
+    .expect("ParLiveDom w1");
+    let r4 = check_temp(
+        "ParLiveDom",
+        live_dom_tla,
+        "SPECIFICATION Spec\nPROPERTY Prop\n",
+        &o4,
+        Limits::default(),
+    )
+    .expect("ParLiveDom w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!(r4.verdict, Verdict::Passed);
+    assert_eq!(
+        (r1.stats.distinct, r1.stats.generated),
+        (r4.stats.distinct, r4.stats.generated)
+    );
 }
