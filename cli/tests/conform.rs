@@ -1256,7 +1256,7 @@ fn dead_end_hidden_invariants_do_not_run_and_mixed_violations_distinguish_witnes
                 .as_array()
                 .is_some_and(|notes| notes.iter().any(|n| {
                     n.as_str().is_some_and(|s| {
-                        s.contains("different consistent behaviors fail different checks")
+                        s.contains("different consistent behaviors have different first failures")
                             && s.contains("invariant A")
                             && s.contains("invariant B")
                             && s.contains("one witness")
@@ -1274,8 +1274,61 @@ fn dead_end_hidden_invariants_do_not_run_and_mixed_violations_distinguish_witnes
                 .as_array()
                 .is_some_and(|notes| notes.iter().all(|n| {
                     !n.as_str().is_some_and(|s| {
-                        s.contains("different consistent behaviors fail different checks")
+                        s.contains("different consistent behaviors have different first failures")
                     })
+                })),
+            "{backend}: {v}"
+        );
+    }
+
+    // transition that both matches an observation and is a useful hidden step is checked once:
+    // at `x = 1`, Inv sets register 1 on first evaluation and fails if called a second time
+    let once_tla = dir.path().join("HiddenCheckedOnce.tla");
+    let once_cfg = dir.path().join("HiddenCheckedOnce.cfg");
+    std::fs::write(
+        &once_tla,
+        "---- MODULE HiddenCheckedOnce ----\n\
+         EXTENDS Naturals, TLC\n\
+         VARIABLE x\n\
+         Init == x = 0 /\\ TLCSet(1, 0)\n\
+         Next == (x = 0 /\\ x' = 1) \\/ (x = 1 /\\ x' = 2)\n\
+         Inv == IF x = 1 THEN IF TLCGet(1) = 0 THEN TLCSet(1, 1) ELSE FALSE ELSE x # 2\n\
+         ====\n",
+    )
+    .expect("write spec");
+    std::fs::write(&once_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
+    let once_spec = [
+        once_tla.to_str().expect("UTF-8"),
+        once_cfg.to_str().expect("UTF-8"),
+    ];
+    let obs_once = log(dir.path(), "once.jsonl", &[r#"{"x": 0}"#, r#"{}"#]);
+    for backend in ["jit", "rustc"] {
+        let (code, v) = conform_json(
+            once_spec,
+            &obs_once,
+            &[
+                "--hidden",
+                "1",
+                "--no-stutter",
+                "--behavior",
+                "--cpu-backend",
+                backend,
+            ],
+        );
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        let xs: Vec<&Value> = v["behavior"]
+            .as_array()
+            .expect("behavior")
+            .iter()
+            .map(|s| &s["vars"]["x"])
+            .collect();
+        assert_eq!(xs, [0, 1], "{backend}: {v}");
+        assert!(
+            v["notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().any(|n| {
+                    n.as_str()
+                        .is_some_and(|s| s.contains("undecidable check") && s.contains("Inv"))
                 })),
             "{backend}: {v}"
         );
