@@ -2236,11 +2236,54 @@ impl<'m> FnCx<'m> {
                 Ok(e)
             }
             (T::Lit | T::Var(_), T::Lit | T::Var(_)) => Ok(e),
-            (T::Tuple(ts), T::Unit) if ts.is_empty() => Ok(unit()),
-            (T::Unit, T::Tuple(ts)) if ts.is_empty() => Ok(Expr {
-                kind: ExprKind::Tuple(Vec::new()),
-                ty: Ty::Tuple(Vec::new()),
-            }),
+            (T::Tuple(ts), T::Unit) if ts.is_empty() => {
+                if matches!(&e.kind, ExprKind::Tuple(v) if v.is_empty()) {
+                    Ok(unit())
+                } else {
+                    let label = self.label();
+                    Ok(Expr {
+                        kind: ExprKind::Block {
+                            label,
+                            body: Block {
+                                stmts: vec![
+                                    Stmt::Expr(e),
+                                    Stmt::Exit {
+                                        label,
+                                        value: Some(unit()),
+                                    },
+                                ],
+                            },
+                        },
+                        ty: Ty::Unit,
+                    })
+                }
+            }
+            (T::Unit, T::Tuple(ts)) if ts.is_empty() => {
+                let empty = Expr {
+                    kind: ExprKind::Tuple(Vec::new()),
+                    ty: Ty::Tuple(Vec::new()),
+                };
+                if matches!(&e.kind, ExprKind::Tuple(v) if v.is_empty()) {
+                    Ok(empty)
+                } else {
+                    let label = self.label();
+                    Ok(Expr {
+                        kind: ExprKind::Block {
+                            label,
+                            body: Block {
+                                stmts: vec![
+                                    Stmt::Expr(e),
+                                    Stmt::Exit {
+                                        label,
+                                        value: Some(empty),
+                                    },
+                                ],
+                            },
+                        },
+                        ty: Ty::Tuple(Vec::new()),
+                    })
+                }
+            }
             _ if self.infer => Ok(e),
             _ => Err(format!("{have:?} where {want:?} is expected")),
         }
@@ -2333,6 +2376,9 @@ impl<'m> FnCx<'m> {
     /// Lowers `e`, the value of the enclosing function or expression block, as statements that
     /// yield it
     fn tail(&mut self, e: &SynExpr, ret: &T, out: &mut Block) -> R<()> {
+        if has_any_cfg(expr_attrs(e)) {
+            return Err("conditional cfg attribute on expression is unsupported".into());
+        }
         match e {
             SynExpr::Paren(p) => self.tail(&p.expr, ret, out),
             SynExpr::Block(b) => {
@@ -2356,6 +2402,21 @@ impl<'m> FnCx<'m> {
                     then,
                     els: Some(els),
                 });
+                Ok(())
+            }
+            SynExpr::If(i) if *ret == T::Unit => {
+                let s = self.if_stmt(i, ret)?;
+                out.stmts.push(s);
+                if self.inside_value_block() {
+                    out.stmts.push(self.yield_(Some(unit())));
+                }
+                Ok(())
+            }
+            SynExpr::While(_) if *ret == T::Unit => {
+                self.stmt_expr(e, ret, out)?;
+                if self.inside_value_block() {
+                    out.stmts.push(self.yield_(Some(unit())));
+                }
                 Ok(())
             }
             SynExpr::Match(mt) if *ret == T::Unit && (self.m.in_trace || self.yield_is_stmt()) => {
@@ -3159,6 +3220,7 @@ impl<'m> FnCx<'m> {
                 ))
             }
             SynExpr::Macro(m) if m.mac.path.is_ident("matches") => self.matches(m),
+            SynExpr::Tuple(tu) if tu.elems.is_empty() => Ok((unit(), T::Unit)),
             SynExpr::Tuple(tu) => {
                 let ts = match want.map(|w| w.deref()) {
                     Some(T::Tuple(ts)) => ts.clone(),

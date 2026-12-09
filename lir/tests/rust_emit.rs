@@ -2871,10 +2871,10 @@ fn main() {{
     // (both unbraced `_ => noop()` and braced `_ => { noop() }`) lower cleanly and return `1`.
     let loop_break_match_src = raw_local_src.replace(
         "pub fn invariants_hold(_s: &State) -> u32 { helper() }",
-        "fn noop() {}\npub fn invariants_hold(_s: &State) -> u32 { let _: () = match 0u32 { _ => loop { break; } }; let _: () = match 0u32 { _ => match 0u32 { _ => noop() } }; let _: () = match 0u32 { _ => match 0u32 { _ => { noop() } } }; 1u32 }",
+        "fn noop() {}\nfn mark(code: &mut u32) { *code = 7; }\npub fn invariants_hold(_s: &State) -> u32 { let mut code = 0u32; let mut u = (); u = mark(&mut code); let _ = u; let _: () = match 0u32 { _ => loop { break; } }; let _: () = match 0u32 { _ => match 0u32 { _ => noop() } }; let _: () = match 0u32 { _ => match 0u32 { _ => { noop() } } }; let _: () = match 0u32 { _ => { if code == 7 { code = 8; } } }; code }",
     );
-    let lbm_mod =
-        lower(&loop_break_match_src).expect("loop { break; } and nested unit match lower");
+    let lbm_mod = lower(&loop_break_match_src)
+        .expect("loop { break; }, nested unit match, and unit assign lower");
     let lbm_it = Interp::new(&lbm_mod).unwrap();
     assert_eq!(
         lbm_it
@@ -2884,7 +2884,16 @@ fn main() {{
                 None
             )
             .unwrap(),
-        Value::Int(Int::U32, 1)
+        Value::Int(Int::U32, 8)
+    );
+    // Conditional `#[cfg(any())]` on a unit tail block inside a match arm must be rejected.
+    let cfg_tail_src = raw_local_src.replace(
+        "pub fn invariants_hold(_s: &State) -> u32 { helper() }",
+        "pub fn invariants_hold(_s: &State) -> u32 { let mut code = 0u32; let _: () = match 0u32 { _ => { #[cfg(any())] { code = 7; } } }; code }",
+    );
+    assert!(
+        lower(&cfg_tail_src).is_err(),
+        "#[cfg(any())] on unit tail block must be rejected"
     );
 
     // Raw module with consistent `W == meta.words == 1` but mismatched `SinkCall::Emit` operand
