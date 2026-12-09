@@ -107,6 +107,9 @@ pub struct SpillAdapter<D> {
     level_faults: Faults,
     /// True once a single-state capacity overflow happened in the current level.
     single_overflow_seen: bool,
+    /// True once a spec fault was observed *after* `single_overflow_seen` (which causes
+    /// `warpspec_store::spill::past_overflow` to skip sifting subsequent spans).
+    late_fault_seen: bool,
     /// Whether `meta.symmetry` is enabled (set when a search claims this adapter).
     orbits: bool,
     /// True when driven by `warpspec_store::spill::search`, whose `past_overflow` skips
@@ -124,6 +127,7 @@ impl<D: SpillDevice> SpillAdapter<D> {
             last_overflow: None,
             level_faults: Faults::default(),
             single_overflow_seen: false,
+            late_fault_seen: false,
             orbits: false,
             check_late_misses: false,
             used: false,
@@ -157,6 +161,7 @@ impl<D: SpillDevice> SpillAdapter<D> {
         self.depth = depth;
         self.level_faults = Faults::default();
         self.single_overflow_seen = false;
+        self.late_fault_seen = false;
     }
 
     pub(crate) fn end_level(&mut self) -> Result<()> {
@@ -210,13 +215,18 @@ impl<D: SpillDevice> SpillAdapter<D> {
                 let skip_sift = self.check_late_misses
                     && self.single_overflow_seen
                     && !self.orbits
-                    && self.level_faults.err != 0;
+                    && self.late_fault_seen;
+                let was_overflowed = self.single_overflow_seen;
                 self.single_overflow_seen = true;
+                let span_err = res.err & SPEC_ERRS;
                 self.level_faults.add(Faults {
-                    err: res.err & SPEC_ERRS,
+                    err: span_err,
                     inv: res.inv,
                 });
-                // When a prior overflow and a spec fault have already been recorded without
+                if was_overflowed && span_err != 0 {
+                    self.late_fault_seen = true;
+                }
+                // When a prior overflow and a late spec fault have already been recorded without
                 // SYMMETRY, `tier::search::past_overflow` skips sifting; check this span's
                 // kept misses directly so no invariant violation is hidden behind an unordered
                 // GPU deadlock.
@@ -242,11 +252,15 @@ impl<D: SpillDevice> SpillAdapter<D> {
         let skip_sift = self.check_late_misses
             && self.single_overflow_seen
             && !self.orbits
-            && self.level_faults.err != 0;
+            && self.late_fault_seen;
+        let span_err = res.err & SPEC_ERRS;
         self.level_faults.add(Faults {
-            err: res.err & SPEC_ERRS,
+            err: span_err,
             inv: res.inv,
         });
+        if self.single_overflow_seen && span_err != 0 {
+            self.late_fault_seen = true;
+        }
         let c = Counts {
             gen_all: res.gen_all,
             gen_in: res.gen_in,
@@ -279,10 +293,14 @@ impl<D: SpillDevice> SpillAdapter<D> {
             }
             faults.add(self.dev.check_chunk(piece).map_err(Into::into)?);
         }
+        let err = faults.err & SPEC_ERRS;
         self.level_faults.add(Faults {
-            err: faults.err & SPEC_ERRS,
+            err,
             inv: faults.inv,
         });
+        if self.single_overflow_seen && err != 0 {
+            self.late_fault_seen = true;
+        }
         Ok(faults)
     }
 
