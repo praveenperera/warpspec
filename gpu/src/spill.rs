@@ -278,7 +278,6 @@ pub enum SpillOutcome {
     Done {
         totals: Totals,
         spill: Value,
-        levels: Vec<Value>,
     },
     /// A spec fault (invariant, deadlock, encoding overflow), with Init resolved if at depth 0.
     Stopped(Stop),
@@ -322,12 +321,7 @@ pub fn run_spill<D: SpillDevice>(
         },
     };
     match tier::search(adapter, &shape, cfg, threads, levels, None) {
-        Ok((t, mut spill, _)) => {
-            let level_entries = spill
-                .as_object_mut()
-                .and_then(|o| o.remove("levels"))
-                .and_then(|v| v.as_array().cloned())
-                .unwrap_or_default();
+        Ok((t, spill, _)) => {
             let totals = Totals {
                 init: t.init,
                 gen_all: t.gen_all,
@@ -336,11 +330,7 @@ pub fn run_spill<D: SpillDevice>(
                 depth: t.depth,
                 widest: t.widest,
             };
-            Ok(SpillOutcome::Done {
-                totals,
-                spill,
-                levels: level_entries,
-            })
+            Ok(SpillOutcome::Done { totals, spill })
         }
         Err(e) => match stop.take() {
             Some(s) if s.err == ERR_TABLE_FULL => {

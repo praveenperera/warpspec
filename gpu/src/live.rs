@@ -957,7 +957,7 @@ fn lasso<D: LiveDevice>(
     let cur = *cycle.last().expect("nonempty");
     cycle.extend(seek(run, c, k, cur, Need::Cell(start))?);
 
-    let g = Sub::of(run, k, stem.iter().chain(&cycle))?;
+    let g = Sub::of(run, k, &stem, &cycle)?;
     let label = run.dev.backend_label();
     validate(&g, chk, &run.live.fair, &stem, &cycle).map_err(|e| {
         checker(format!(
@@ -1042,31 +1042,39 @@ fn seek<D: LiveDevice>(
     Ok(path)
 }
 
-/// The part of the recorded graph a lasso walks, read back from the GPU.
+/// The part of the recorded graph a lasso walks, read back from the GPU: only the states
+/// and state-to-state edge pairs that the lasso's stem and cycle traverse.
 struct Sub {
     k: u32,
     n_init: u32,
     sbits: HashMap<u32, Vec<u64>>,
-    out: HashMap<u32, Vec<(u32, Vec<u64>)>>,
+    out: HashMap<(u32, u32), Vec<Vec<u64>>>,
 }
 
 impl Sub {
-    fn of<'c, D: LiveDevice>(
+    fn of<D: LiveDevice>(
         run: &State<D>,
         k: u32,
-        cells: impl Iterator<Item = &'c u32>,
+        stem: &[u32],
+        cycle: &[u32],
     ) -> Result<Self, LiveError> {
         let sw = run.live.state_words();
         let ew = run.live.step_words();
-        let states: HashSet<u32> = cells.map(|v| v / k).collect();
+        let states: HashSet<u32> = stem.iter().chain(cycle).map(|v| v / k).collect();
+        let wanted_pairs: HashSet<(u32, u32)> = stem
+            .windows(2)
+            .chain(cycle.windows(2))
+            .map(|w| (w[0] / k, w[1] / k))
+            .collect();
+        let wanted_sources: HashSet<u32> = wanted_pairs.iter().map(|&(s, _)| s).collect();
         let mut sub = Sub {
             k,
             n_init: run.n_init,
-            sbits: HashMap::new(),
-            out: HashMap::new(),
+            sbits: HashMap::with_capacity(states.len()),
+            out: HashMap::with_capacity(wanted_pairs.len()),
         };
         let n = u64::from(run.n);
-        let mut levels: Vec<usize> = states
+        let mut levels: Vec<usize> = wanted_sources
             .iter()
             .filter_map(|&s| {
                 // `run.levels` partitions recorded state ids into contiguous sorted ranges.
@@ -1081,29 +1089,25 @@ impl Sub {
         levels.dedup();
         for &s in &states {
             sub.sbits.insert(s, run.dev.read_state_bits(s, sw)?);
-            sub.out
-                .entry(s)
-                .or_default()
-                .push((s, run.dev.read_step_bits(u64::from(s), ew)?));
+            if wanted_pairs.contains(&(s, s)) {
+                sub.out
+                    .entry((s, s))
+                    .or_default()
+                    .push(run.dev.read_step_bits(u64::from(s), ew)?);
+            }
         }
         for l in levels {
             let band = run.levels[l];
             let (lo, hi) = (n + u64::from(band.edges.0), n + u64::from(band.edges.1));
             let (src, dst) = run.dev.read_edges(lo, hi)?;
             for (i, (&s, &t)) in src.iter().zip(&dst).enumerate() {
-                if states.contains(&s) {
+                if wanted_pairs.contains(&(s, t)) {
                     let e = lo + i as u64;
                     sub.out
-                        .entry(s)
+                        .entry((s, t))
                         .or_default()
-                        .push((t, run.dev.read_step_bits(e, ew)?));
+                        .push(run.dev.read_step_bits(e, ew)?);
                 }
-            }
-        }
-        let targets: HashSet<u32> = sub.out.values().flatten().map(|(t, _)| *t).collect();
-        for t in targets {
-            if let std::collections::hash_map::Entry::Vacant(e) = sub.sbits.entry(t) {
-                e.insert(run.dev.read_state_bits(t, sw)?);
             }
         }
         Ok(sub)
@@ -1136,11 +1140,11 @@ impl Sub {
             return Vec::new();
         }
         self.out
-            .get(&s)
+            .get(&(s, t))
             .into_iter()
             .flatten()
-            .filter(|(d, eb)| *d == t && Self::step_ok(chk, q, eb))
-            .map(|(_, eb)| eb.as_slice())
+            .filter(|eb| Self::step_ok(chk, q, eb))
+            .map(Vec::as_slice)
             .collect()
     }
 }

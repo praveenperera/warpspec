@@ -967,6 +967,11 @@ fn compact(
     t_setup: Instant,
 ) -> R<Searched> {
     let cands = frontier;
+    if (model.meta.init_states() as u64) > frontier.min(cands) {
+        return Err(SearchError::Stopped(
+            "frontier or candidate buffer smaller than Init".into(),
+        ));
+    }
     let mut dev = CudaCompact::new(gpu, opts.slots, frontier, cands, nb)?;
     let cfg = DeviceCompactConfig {
         slots: opts.slots,

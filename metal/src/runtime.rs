@@ -606,8 +606,12 @@ impl warpspec_gpu::GpuDevice for Gpu {
     }
 
     fn zero(&self, buf: &mut Buffer) -> Result<()> {
-        // SAFETY: caller ensures no command buffer touches `buf`
-        unsafe { buf.slice_mut::<u8>(buf.bytes).fill(0) };
+        // Ensure no previously committed async command buffer is still using `buf`.
+        self.synchronize()?;
+        let len = buf.raw.length();
+        // SAFETY: `self.synchronize()` completed all queued GPU work and `len` is the actual
+        // Metal allocation length (not the mutable `buf.bytes` field).
+        unsafe { std::slice::from_raw_parts_mut(buf.ptr::<u8>(), len).fill(0) };
         Ok(())
     }
 
@@ -616,11 +620,16 @@ impl warpspec_gpu::GpuDevice for Gpu {
         let end = off
             .checked_add(data.len())
             .ok_or_else(|| eyre!("upload offset overflow"))?;
-        if end.checked_mul(8).is_none_or(|b| b > buf.bytes) {
+        let len = buf.raw.length();
+        if end.checked_mul(8).is_none_or(|b| b > len) {
             bail!("upload of {} words at {off} exceeds buffer", data.len());
         }
-        // SAFETY: range verified against buf.bytes and no command buffer touches `buf`
-        unsafe { buf.slice_mut::<u64>(end)[off..end].copy_from_slice(data) };
+        self.synchronize()?;
+        // SAFETY: `self.synchronize()` completed all queued GPU work and `end * 8 <= len`,
+        // where `len` is the actual Metal allocation length.
+        unsafe {
+            std::slice::from_raw_parts_mut(buf.ptr::<u64>(), end)[off..end].copy_from_slice(data);
+        }
         Ok(())
     }
 
@@ -629,23 +638,31 @@ impl warpspec_gpu::GpuDevice for Gpu {
         let end = off
             .checked_add(out.len())
             .ok_or_else(|| eyre!("download offset overflow"))?;
-        if end.checked_mul(8).is_none_or(|b| b > buf.bytes) {
+        let len = buf.raw.length();
+        if end.checked_mul(8).is_none_or(|b| b > len) {
             bail!("download of {} words at {off} exceeds buffer", out.len());
         }
-        // SAFETY: range verified against buf.bytes and no command buffer writes `buf`
-        out.copy_from_slice(unsafe { &buf.slice::<u64>(end)[off..end] });
+        self.synchronize()?;
+        // SAFETY: `self.synchronize()` completed all queued GPU work and `end * 8 <= len`,
+        // where `len` is the actual Metal allocation length.
+        out.copy_from_slice(unsafe {
+            &std::slice::from_raw_parts(buf.ptr::<u64>(), end)[off..end]
+        });
         Ok(())
     }
 
     fn copy(&self, dst: &mut Buffer, src: &Buffer, words: u64) -> Result<()> {
         let n = usize::try_from(words)?;
         let bytes = n.checked_mul(8).ok_or_else(|| eyre!("copy overflow"))?;
-        if bytes > dst.bytes || bytes > src.bytes {
+        if bytes > dst.raw.length() || bytes > src.raw.length() {
             bail!("copy of {words} words exceeds buffer");
         }
-        // SAFETY: range verified against both buffers and no command buffer touches them
+        self.synchronize()?;
+        // SAFETY: `self.synchronize()` completed all queued GPU work, `dst` and `src` cannot
+        // alias by Rust's borrow rules, and `bytes` fits inside both actual Metal allocations.
         unsafe {
-            dst.slice_mut::<u64>(n).copy_from_slice(src.slice::<u64>(n));
+            std::slice::from_raw_parts_mut(dst.ptr::<u64>(), n)
+                .copy_from_slice(std::slice::from_raw_parts(src.ptr::<u64>(), n));
         }
         Ok(())
     }

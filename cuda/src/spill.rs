@@ -261,18 +261,22 @@ pub(crate) fn run(
     let mut adapter = SpillAdapter::new(dev);
     let start = Instant::now();
     match run_spill(&mut adapter, m, &config, threads, opts.levels) {
-        Ok(SpillOutcome::Done {
-            totals,
-            spill,
-            levels,
-        }) => {
+        Ok(SpillOutcome::Done { totals, spill }) => {
             let extra = json!({
                 "level_slots": slots,
                 "candidates": cands,
                 "compact": compact,
                 "spill": spill,
             });
-            Ok(finish(totals, None, device, setup_s, start, levels, extra))
+            Ok(finish(
+                totals,
+                None,
+                device,
+                setup_s,
+                start,
+                Vec::new(),
+                extra,
+            ))
         }
         Ok(SpillOutcome::Stopped(stop)) => {
             let extra = json!({"level_slots": slots, "candidates": cands, "compact": compact});

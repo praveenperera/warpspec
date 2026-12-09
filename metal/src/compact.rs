@@ -559,11 +559,14 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let start = Instant::now();
     let (totals, spill_report, per_level, stop) = match &spill {
         Some(cfg) => match run_spill(&mut adapter, &model.meta, cfg, threads, opts.levels)? {
-            SpillOutcome::Done {
-                totals,
-                spill,
-                levels,
-            } => (totals, Some(spill), levels, None),
+            SpillOutcome::Done { totals, mut spill } => {
+                let levels = spill
+                    .as_object_mut()
+                    .and_then(|o| o.remove("levels"))
+                    .and_then(|v| v.as_array().cloned())
+                    .unwrap_or_default();
+                (totals, Some(spill), levels, None)
+            }
             SpillOutcome::Stopped(stop) => (Totals::default(), None, Vec::new(), Some(stop)),
             SpillOutcome::SpanLimit(limit) => return Err(limit.into()),
         },
