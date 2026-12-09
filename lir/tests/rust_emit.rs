@@ -1241,8 +1241,47 @@ fn main() {{
         .unwrap();
     assert!(emit_rust(&mb_mut_then_snap.finish().unwrap()).is_err());
 
-    // Helper inside `mod live` reading `ON` must see `live::ON` (true), NOT an outer `ON = false`,
-    // and defining both `live::state` and `live::live_state` must be refused.
+    // Shared borrow first, then mutable borrow inside a later place argument's index expression
+    // (`f(&x, &mut a[bump(&mut x)])`) causes E0502 in rustc and must be rejected cleanly.
+    let mut mb_idx_mut = ModuleBuilder::new();
+    mb_idx_mut
+        .func("bump_idx", Ty::Int(Int::U64), false, |fb| {
+            let x = fb.param_typed::<u64>("x", Pass::RefMut)?;
+            let mut b = fb.body();
+            b.assign_typed(&x, x.get() + TypedVal::lit(1u64))?;
+            b.ret(TypedVal::lit(0u64))
+        })
+        .unwrap();
+    mb_idx_mut
+        .func("take_ref_and_mut", Ty::Int(Int::U64), false, |fb| {
+            let x = fb.param_typed::<u64>("x", Pass::Ref)?;
+            let elem = fb.param_typed::<u64>("elem", Pass::RefMut)?;
+            let mut b = fb.body();
+            b.assign_typed(&elem, elem.get() + TypedVal::lit(1u64))?;
+            b.ret(x.get())
+        })
+        .unwrap();
+    mb_idx_mut
+        .func("bad_idx_mut", Ty::Int(Int::U64), false, |fb| {
+            let mut b = fb.body();
+            let x = b.let_typed::<u64>("x", TypedVal::lit(0u64))?;
+            let arr = b.let_val("arr", StagedVal::fill(StagedVal::u64(0), 2))?;
+            let idx = b.call("bump_idx", vec![StagedArg::place(x.place().into_staged())])?;
+            let r = b.call(
+                "take_ref_and_mut",
+                vec![
+                    StagedArg::place(x.place().into_staged()),
+                    StagedArg::place(arr.place().index(idx)?),
+                ],
+            )?;
+            b.ret(r)
+        })
+        .unwrap();
+    assert!(emit_rust(&mb_idx_mut.finish().unwrap()).is_err());
+
+    // Helper inside `mod live` reading `ON` AND using `[0u64; STATE_ATOMS].len()` must see
+    // `live::ON` (true) and `live::STATE_ATOMS` (1), NOT outer `ON = false` / `STATE_ATOMS = 2`,
+    // and defining `live::live_state` or `live::live_init` must be refused.
     let live_const_src = r#"
 pub const W: usize = 1;
 pub type State = [u64; W];
@@ -1254,6 +1293,7 @@ pub const INVARIANT_NAMES: &[&str] = &[];
 pub const INV_EVAL_ERROR: u32 = 1 << 30;
 pub const INV_OVERFLOW: u32 = 1 << 29;
 pub const ON: bool = false;
+pub const STATE_ATOMS: usize = 2;
 pub fn successors<S: Sink>(_s: &State, _sink: &mut S) -> u32 { 0 }
 pub fn invariants_hold(_s: &State) -> u32 { 0 }
 pub fn fingerprint(s: &State) -> u64 { s[0] }
@@ -1268,7 +1308,10 @@ pub mod live {
     pub const ACTION: &[(&str, u32)] = &[];
     pub const CHECKS: &[(&str, &[(bool, &[u32], &[u32])], &[&[u32]])] = &[];
     pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[];
-    pub fn helper() -> u64 { if ON { 1 } else { 0 } }
+    pub fn helper() -> u64 {
+        let arr: [u64; STATE_ATOMS] = [0u64; STATE_ATOMS];
+        if ON { arr.len() as u64 } else { 99 }
+    }
     pub fn state(_s: &State, _init: bool, out: &mut [u64; 1]) -> u32 {
         out[0] = helper();
         0
@@ -1276,9 +1319,9 @@ pub mod live {
     pub fn step(_s: &State, _t: &State, _real: bool, out: &mut [u64; 1]) -> u32 { let _ = out; 0 }
 }
 "#;
-    let lc_mod = lower(live_const_src).expect("lower live ON shadowing");
+    let lc_mod = lower(live_const_src).expect("lower live ON/STATE_ATOMS shadowing");
     assert!(matches!(lc_mod.live, Liveness::Lowered(_)));
-    let lc_it = Interp::new(&lc_mod).expect("interp live ON");
+    let lc_it = Interp::new(&lc_mod).expect("interp live ON/STATE_ATOMS");
     let mut lc_args = [
         Value::Array(vec![Value::Int(Int::U64, 0)]),
         Value::Bool(false),
@@ -1291,18 +1334,57 @@ pub mod live {
     assert_eq!(
         lc_args[2],
         Value::Array(vec![Value::Int(Int::U64, 1)]),
-        "live::helper reading ON must resolve to live::ON (true), not outer ON (false)"
+        "live::helper must read live::ON (true) and live::STATE_ATOMS (1), not outer consts"
     );
 
-    let live_dup_src = live_const_src.replace(
-        "pub fn helper() -> u64 { if ON { 1 } else { 0 } }",
-        "pub fn helper() -> u64 { 1 }\n    pub fn live_state(_s: &State, _init: bool, _out: &mut [u64; 1]) -> u32 { 0 }",
+    for bad_helper in [
+        "pub fn live_state(_s: &State, _init: bool, _out: &mut [u64; 1]) -> u32 { 0 }",
+        "pub fn live_init(_s: &State, _out: &mut [u64; 1]) -> u32 { 0 }",
+    ] {
+        let live_dup_src = live_const_src.replace(
+            "pub fn step(_s: &State, _t: &State, _real: bool, out: &mut [u64; 1]) -> u32 { let _ = out; 0 }",
+            &format!(
+                "pub fn step(_s: &State, _t: &State, _real: bool, out: &mut [u64; 1]) -> u32 {{ let _ = out; 0 }}\n    {bad_helper}"
+            ),
+        );
+        let ld_mod = lower(&live_dup_src).expect("outer lowers");
+        assert!(
+            matches!(ld_mod.live, Liveness::Unsupported(_)),
+            "reserved live hook name `{bad_helper}` must be rejected"
+        );
+    }
+
+    // Parameter named `ON` in `live_state` must be disambiguated so rustc does not fail with E0005.
+    let mut mb_live_param = ModuleBuilder::new();
+    mb_live_param
+        .set_init(1, vec![0], 1)
+        .set_check_deadlock(false);
+    let mut lp_tables = BTreeMap::new();
+    lp_tables.insert(
+        "atom_names".into(),
+        Table::List(vec![Table::Str("a".into())]),
     );
-    let ld_mod = lower(&live_dup_src).expect("outer lowers");
-    assert!(
-        matches!(ld_mod.live, Liveness::Unsupported(_)),
-        "live::state + live::live_state collision must be rejected"
-    );
+    lp_tables.insert("fair".into(), Table::List(vec![]));
+    lp_tables.insert("init".into(), Table::List(vec![]));
+    lp_tables.insert("action".into(), Table::List(vec![]));
+    lp_tables.insert("checks".into(), Table::List(vec![]));
+    lp_tables.insert("solutions".into(), Table::List(vec![]));
+    mb_live_param
+        .build_live(1, 0, lp_tables, |lb| {
+            lb.func("live_state", Ty::Int(Int::U32), |fb| {
+                let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+                let on_param = fb.param_typed::<bool>("ON", Pass::Value)?;
+                let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+                fb.body().ret(on_param.get().cast::<u32>())
+            })
+        })
+        .unwrap();
+    let lp_code = emit_rust(&mb_live_param.finish().unwrap()).expect("emit live param named ON");
+    let lp_rs = dir.join("live_param_on.rs");
+    let lp_rlib = dir.join("liblive_param_on.rlib");
+    std::fs::write(&lp_rs, &lp_code).unwrap();
+    compile_lib(&lp_rs, &lp_rlib, &["-C", "overflow-checks=on"])
+        .expect("parameter named ON in live_state compiles cleanly");
 
     // Projected snapshot `&{ x }[0]` lowered through `warpspec_lir::lower` preserves snapshot value.
     let proj_src = r#"

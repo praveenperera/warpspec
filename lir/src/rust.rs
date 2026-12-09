@@ -496,6 +496,27 @@ impl LiveCode {
             ) {
                 continue;
             }
+            if matches!(
+                name.as_str(),
+                "live_state"
+                    | "live_step"
+                    | "live_init"
+                    | "live_step_fault"
+                    | "live_tableau"
+                    | "live_atom_fault"
+                    | "ON"
+                    | "STATE_ATOMS"
+                    | "STEP_ATOMS"
+                    | "ATOM_NAMES"
+                    | "FAIR"
+                    | "INIT"
+                    | "ACTION"
+                    | "CHECKS"
+                    | "SOLUTIONS"
+                    | "TABLEAU_ATOMS"
+            ) {
+                return Err(format!("live::{name} uses a reserved liveness identifier"));
+            }
             if m.fns.contains_key(&name)
                 || fns.iter().any(|(existing, _)| existing.sig.ident == name)
             {
@@ -909,11 +930,41 @@ impl ModuleCx {
                     .map(|s| s.ident.to_string())
                     .collect();
                 match segs.as_slice() {
-                    [n] => self
+                    [n] => {
+                        if let Some(live_c) = self.live_consts.get(n.as_str()) {
+                            match live_c {
+                                Some((
+                                    Expr {
+                                        kind: ExprKind::Bool(b),
+                                        ..
+                                    },
+                                    _,
+                                )) => i128::from(*b),
+                                Some((
+                                    Expr {
+                                        kind: ExprKind::Int(v),
+                                        ..
+                                    },
+                                    _,
+                                )) => *v,
+                                _ => {
+                                    return Err(format!(
+                                        "live::{n} is a liveness table, not a scalar constant"
+                                    ));
+                                }
+                            }
+                        } else {
+                            self.consts
+                                .get(n)
+                                .and_then(|c| c.value)
+                                .ok_or_else(|| format!("unknown constant {n}"))?
+                        }
+                    }
+                    [s, n] if s == "super" => self
                         .consts
                         .get(n)
                         .and_then(|c| c.value)
-                        .ok_or_else(|| format!("unknown constant {n}"))?,
+                        .ok_or_else(|| format!("unknown constant super::{n}"))?,
                     [t, which] => {
                         let i = Int::from_rust(t)
                             .ok_or_else(|| format!("unknown path {t}::{which}"))?;

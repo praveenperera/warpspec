@@ -274,9 +274,17 @@ pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), 
             ("INIT", v) if meta.words > 0 => !words_match_init(v),
             ("INIT_GENERATED", ConstVal::Int(v)) => *v != i128::from(meta.init_generated),
             ("INIT_GENERATED", _) => true,
-            // `INIT_PRUNED` and `INIT_AT` are slice constants (`&[u32]`) owned by `Meta`, not
-            // fixed-array `Module::consts`.
-            ("INIT_PRUNED" | "INIT_AT", _) => true,
+            // `INIT_PRUNED`, `INIT_AT`, `INVARIANT_NAMES`, `INIT_EVAL_ERROR`, and
+            // `INIT_CONSTRAINT_ERROR` are slice/string constants owned by `Meta`, not
+            // `Module::consts`.
+            (
+                "INIT_PRUNED"
+                | "INIT_AT"
+                | "INVARIANT_NAMES"
+                | "INIT_EVAL_ERROR"
+                | "INIT_CONSTRAINT_ERROR",
+                _,
+            ) => true,
             ("CHECK_DEADLOCK", ConstVal::Bool(b)) => *b != meta.check_deadlock,
             ("CHECK_DEADLOCK", _) => true,
             ("INV_EVAL_ERROR", ConstVal::Int(v)) => *v != i128::from(meta.inv_eval_error),
@@ -2275,6 +2283,18 @@ impl LiveBuilder<'_> {
         if self.defined_live.contains(&name)
             || self.func_sigs.contains_key(&name)
             || self.mapped_live.contains(mapped)
+            || matches!(
+                mapped,
+                "ON" | "STATE_ATOMS"
+                    | "STEP_ATOMS"
+                    | "ATOM_NAMES"
+                    | "FAIR"
+                    | "INIT"
+                    | "ACTION"
+                    | "CHECKS"
+                    | "SOLUTIONS"
+                    | "TABLEAU_ATOMS"
+            )
         {
             return Err(BuildError::DuplicateFunc(name));
         }

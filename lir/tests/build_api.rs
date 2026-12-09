@@ -1358,7 +1358,20 @@ fn builder_rejects_all_malformed_constructs() {
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT_AT"
     ));
 
-    // LiveBuilder rejects colliding mapped names (`live_state` + `state`).
+    for reserved_meta_const in [
+        "INVARIANT_NAMES",
+        "INIT_EVAL_ERROR",
+        "INIT_CONSTRAINT_ERROR",
+    ] {
+        let mut mb_res = ModuleBuilder::new();
+        mb_res.add_u32_const(reserved_meta_const, 0).unwrap();
+        assert!(matches!(
+            mb_res.finish(),
+            Err(BuildError::InvalidConstVal { ref name, .. }) if name == reserved_meta_const
+        ));
+    }
+
+    // LiveBuilder rejects colliding mapped names (`live_state` + `state`) and live constant names (`ON`).
     let mut mb_live_col = ModuleBuilder::new();
     let mut empty_tables = BTreeMap::new();
     empty_tables.insert("atom_names".into(), Table::List(vec![]));
@@ -1368,11 +1381,19 @@ fn builder_rejects_all_malformed_constructs() {
     empty_tables.insert("checks".into(), Table::List(vec![]));
     empty_tables.insert("solutions".into(), Table::List(vec![]));
     assert!(matches!(
-        mb_live_col.build_live(0, 0, empty_tables, |lb| {
+        mb_live_col.build_live(0, 0, empty_tables.clone(), |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })?;
             lb.func("state", Ty::Int(Int::U32), |fb| {
+                fb.body().ret(TypedVal::lit(0u32))
+            })
+        }),
+        Err(BuildError::DuplicateFunc(_))
+    ));
+    assert!(matches!(
+        mb_live_col.build_live(0, 0, empty_tables, |lb| {
+            lb.func("ON", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })
         }),

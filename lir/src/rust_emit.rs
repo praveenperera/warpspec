@@ -608,15 +608,6 @@ fn emit_live_module(
 ) -> R<()> {
     let lm = live.meta()?;
     let live_names: HashSet<&str> = live.funcs.iter().map(|f| f.name.as_str()).collect();
-    let mut live_mapped_names: HashSet<&str> = HashSet::with_capacity(live.funcs.len());
-    for f in &live.funcs {
-        let mapped = live_fn_name(&f.name);
-        if !live_mapped_names.insert(mapped) {
-            return Err(format!(
-                "duplicate emitted liveness function name `live::{mapped}`"
-            ));
-        }
-    }
     let live_const_names: HashSet<&str> = HashSet::from([
         "ON",
         "STATE_ATOMS",
@@ -629,6 +620,24 @@ fn emit_live_module(
         "SOLUTIONS",
         "TABLEAU_ATOMS",
     ]);
+    let mut live_mapped_names: HashSet<&str> = HashSet::with_capacity(live.funcs.len());
+    for f in &live.funcs {
+        let mapped = live_fn_name(&f.name);
+        if live_const_names.contains(mapped) {
+            return Err(format!(
+                "liveness function `live::{mapped}` collides with liveness constant `{mapped}`"
+            ));
+        }
+        if !live_mapped_names.insert(mapped) {
+            return Err(format!(
+                "duplicate emitted liveness function name `live::{mapped}`"
+            ));
+        }
+    }
+    let mut live_reserved = reserved_globals.clone();
+    for &cn in &live_const_names {
+        live_reserved.insert(cn.to_string());
+    }
 
     writeln!(out, "pub mod live {{").unwrap();
     writeln!(out, "    #[allow(unused_imports)]").unwrap();
@@ -762,7 +771,7 @@ fn emit_live_module(
             },
             fn_passes,
             const_names,
-            reserved_globals,
+            &live_reserved,
             opts,
             features,
         )?;
@@ -1621,6 +1630,14 @@ impl<'a> FnEmitter<'a> {
                                         "{func}: reading `{name}` in an argument index while mutably borrowed by an earlier argument is not valid safe Rust"
                                     ));
                                 }
+                                if !prev_mut
+                                    && place_indices_mutably_borrow(p, prev, self.fn_passes)
+                                {
+                                    let name = self.local_name(prev.root())?;
+                                    return Err(format!(
+                                        "{func}: mutably borrowing `{name}` in an argument index while borrowed by an earlier argument is not valid safe Rust"
+                                    ));
+                                }
                             }
                             active_borrows.push((p, is_mut));
                         }
@@ -1633,6 +1650,14 @@ impl<'a> FnEmitter<'a> {
                                     let name = self.local_name(prev.root())?;
                                     return Err(format!(
                                         "{func}: reading `{name}` while mutably borrowed by an earlier argument is not valid safe Rust"
+                                    ));
+                                }
+                                if !prev_mut
+                                    && place_indices_mutably_borrow(p, prev, self.fn_passes)
+                                {
+                                    let name = self.local_name(prev.root())?;
+                                    return Err(format!(
+                                        "{func}: mutably borrowing `{name}` in an argument index while borrowed by an earlier argument is not valid safe Rust"
                                     ));
                                 }
                             }
