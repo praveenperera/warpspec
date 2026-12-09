@@ -3380,9 +3380,9 @@ fn direct_ptx_alone_on_an_old_gpu_says_to_unset_the_backend() {
     assert!(!cache.path().join("nvrtc").exists());
 }
 
-/// A liveness check on a GPU older than sm_70 offers no NVRTC download: CUDA runs the
-/// liveness pass only with the direct PTX backend's kernels, so `--install-nvrtc` downloads
-/// nothing and no hint names it
+/// A liveness check on a GPU older than sm_70 offers no NVRTC download and no backend change:
+/// CUDA runs the liveness pass only with the direct PTX backend's kernels, so `--install-nvrtc`
+/// downloads nothing and no hint names it
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn a_liveness_check_on_an_old_gpu_offers_no_nvrtc() {
@@ -3414,11 +3414,12 @@ fn a_liveness_check_on_an_old_gpu_offers_no_nvrtc() {
         "check on the CPU, as CUDA runs the liveness pass only with the direct PTX backend's kernels, which no NVRTC replaces; or set WARPSPEC_ARCH if the GPU is not sm_61",
         "{v}"
     );
-    assert!(
-        blockers.iter().all(|b| !b["hint"]
-            .as_str()
-            .unwrap_or_default()
-            .contains("--install-nvrtc")),
+    // WARPSPEC_CUDA_BACKEND is unset and direct PTX has refused, so only skipping helps
+    assert_eq!(blockers.len(), 2, "{v}");
+    assert_eq!(blockers[1]["kind"], "liveness", "{v}");
+    assert_eq!(
+        blockers[1]["hint"],
+        "rerun with --skip-liveness to check safety on the GPU, leaving the liveness PROPERTIES unchecked",
         "{v}"
     );
     assert!(!cache.path().join("nvrtc").exists());

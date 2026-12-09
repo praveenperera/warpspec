@@ -543,7 +543,11 @@ fn nvrtc_instead(
     why: Blocker,
 ) -> Result<Stage, Stop> {
     if cuda_live::needed(opts, &model.meta) {
-        return to_cpu(opts, report, vec![why, cuda_live::no_nvrtc_pass()]);
+        return to_cpu(
+            opts,
+            report,
+            vec![why, cuda_live::no_nvrtc_pass(cuda_live::NvrtcBy::Fallback)],
+        );
     }
     let nvrtc = match fallback.find(&tc.arch) {
         Ok(n) => n,

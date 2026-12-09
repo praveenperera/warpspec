@@ -284,8 +284,13 @@ fn parse_compiler(var: Option<&str>) -> Option<Compiler> {
 /// looks for NVRTC, so it lets none
 #[cfg(not(target_os = "macos"))]
 pub fn nvrtc_route_from_env() -> Route {
-    let var = std::env::var("WARPSPEC_CUDA_BACKEND").ok();
-    match parse_compiler(var.as_deref()) {
+    nvrtc_route(std::env::var("WARPSPEC_CUDA_BACKEND").ok().as_deref())
+}
+
+/// [`nvrtc_route_from_env`] for `WARPSPEC_CUDA_BACKEND` set to `var`
+#[cfg(not(target_os = "macos"))]
+fn nvrtc_route(var: Option<&str>) -> Route {
+    match parse_compiler(var) {
         Some(Compiler::Default | Compiler::Nvrtc) => Route::Nvrtc,
         Some(Compiler::Ptx | Compiler::Oxide) | None => Route::NvrtcOff,
     }
@@ -685,6 +690,19 @@ fn which(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `doctor` offers NVRTC only where the check would compile with it: a value naming no
+    /// backend stops the check first, so it needs unsetting just as ptx and oxide do
+    #[test]
+    #[cfg(not(target_os = "macos"))]
+    fn only_the_default_and_nvrtc_backends_route_to_nvrtc() {
+        for var in [None, Some(""), Some("nvrtc")] {
+            assert_eq!(nvrtc_route(var), Route::Nvrtc, "{var:?}");
+        }
+        for var in [Some("ptx"), Some("oxide"), Some("clang"), Some("nvrct")] {
+            assert_eq!(nvrtc_route(var), Route::NvrtcOff, "{var:?}");
+        }
+    }
 
     #[test]
     fn a_driver_shows_in_proc_or_dev_or_as_wsl_s_gpu_device() {
