@@ -973,16 +973,18 @@ fn main() {{
     rt_tables.insert("solutions".into(), Table::List(vec![]));
     rt_mb
         .build_live(1, 1, rt_tables, |lb| {
+            lb.func("live_helper", Ty::Int(Int::U64), |fb| {
+                let v = fb.param_typed::<u64>("v", Pass::Value)?;
+                fb.body().ret(v.get() + TypedVal::lit(50u64))
+            })?;
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
                 let _init = fb.param_typed::<bool>("init", Pass::Value)?;
                 let out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
                 let mut b = fb.body();
                 let w = s.get().index(StagedVal::u64(0))?;
-                b.assign(
-                    out.place().index(StagedVal::u64(0))?,
-                    w.wrapping_add(StagedVal::u64(50))?,
-                )?;
+                let res = b.call("live_helper", vec![StagedArg::value(w)])?;
+                b.assign(out.place().index(StagedVal::u64(0))?, res)?;
                 b.ret(TypedVal::lit(0u32))
             })?;
             lb.func("live_step", Ty::Int(Int::U32), |fb| {
@@ -1059,10 +1061,19 @@ fn main() {{
     );
     assert_eq!(rt_eb_top[3], Value::Array(vec![Value::Int(Int::U64, 999)]));
 
-    // Confirm `emit_rust` refuses `Meta` / `consts` deadlock mismatch and `Module::intern` by default.
+    // Confirm `emit_rust` refuses `Meta` / `consts` deadlock mismatch, `INIT_GENERATED` mismatch,
+    // `Module::intern` by default, and overlapping array-element mutable borrows (`f(&mut a[0], &mut a[1])`),
+    // while allowing disjoint tuple field mutable borrows (`f(&mut t.0, &mut t.1)`).
     let mut bad_meta = rt_src_mod.clone();
     bad_meta.meta.check_deadlock = true;
     assert!(emit_rust(&bad_meta).is_err());
+    let mut bad_ig = rt_src_mod.clone();
+    bad_ig.consts.push(warpspec_lir::ir::Const {
+        name: "INIT_GENERATED".into(),
+        ty: Ty::Int(Int::U64),
+        value: warpspec_lir::ir::ConstVal::Int(99),
+    });
+    assert!(emit_rust(&bad_ig).is_err());
     let mut with_intern = rt_src_mod.clone();
     with_intern.intern = Some(warpspec_lir::ir::Intern::default());
     assert!(emit_rust(&with_intern).is_err());
@@ -1075,6 +1086,108 @@ fn main() {{
             }
         )
         .is_ok()
+    );
+
+    // Overlapping array mutable borrows rejected cleanly; disjoint tuple borrows accepted & compile.
+    let mut mb_borrow = ModuleBuilder::new();
+    mb_borrow
+        .func("swap2", Ty::Unit, false, |fb| {
+            let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
+            let b = fb.param_typed::<u32>("b", Pass::RefMut)?;
+            let mut body = fb.body();
+            let tmp = body.let_typed("tmp", a.get())?;
+            body.assign_typed(&a, b.get())?;
+            body.assign_typed(&b, tmp.get())?;
+            body.ret_unit()
+        })
+        .unwrap();
+    mb_borrow
+        .func("bad_arr_split", Ty::Unit, false, |fb| {
+            let mut b = fb.body();
+            let arr = b.let_val(
+                "arr",
+                StagedVal::array(
+                    Ty::Int(Int::U32),
+                    vec![StagedVal::u32(1), StagedVal::u32(2)],
+                )?,
+            )?;
+            b.call_stmt(
+                "swap2",
+                vec![
+                    StagedArg::place(arr.place().index(StagedVal::u64(0))?),
+                    StagedArg::place(arr.place().index(StagedVal::u64(1))?),
+                ],
+            )?;
+            b.ret_unit()
+        })
+        .unwrap();
+    assert!(emit_rust(&mb_borrow.finish().unwrap()).is_err());
+
+    let mut mb_tup_split = ModuleBuilder::new();
+    mb_tup_split
+        .func("swap2", Ty::Unit, false, |fb| {
+            let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
+            let b = fb.param_typed::<u32>("b", Pass::RefMut)?;
+            let mut body = fb.body();
+            let tmp = body.let_typed("tmp", a.get())?;
+            body.assign_typed(&a, b.get())?;
+            body.assign_typed(&b, tmp.get())?;
+            body.ret_unit()
+        })
+        .unwrap();
+    mb_tup_split
+        .func("ok_tup_split", Ty::Int(Int::U32), false, |fb| {
+            let mut b = fb.body();
+            let tup = b.let_val(
+                "tup",
+                StagedVal::tuple(vec![StagedVal::u32(1), StagedVal::u32(2)]),
+            )?;
+            b.call_stmt(
+                "swap2",
+                vec![
+                    StagedArg::place(tup.place().field(0)?),
+                    StagedArg::place(tup.place().field(1)?),
+                ],
+            )?;
+            b.ret(tup.get().field(0)?)
+        })
+        .unwrap();
+    let tup_code = emit_rust(&mb_tup_split.finish().unwrap()).expect("disjoint tuple borrows emit");
+    let tup_rs = dir.join("tup_split.rs");
+    let tup_rlib = dir.join("libtup_split.rlib");
+    std::fs::write(&tup_rs, &tup_code).unwrap();
+    compile_lib(&tup_rs, &tup_rlib, &["-C", "overflow-checks=on"])
+        .expect("disjoint tuple compiles");
+
+    // Projected snapshot `&{ x }[0]` lowered through `warpspec_lir::lower` preserves snapshot value.
+    let proj_src = r#"
+pub const W: usize = 1;
+pub type State = [u64; W];
+pub trait Sink { fn generated(&mut self); fn emit(&mut self, s: &State); fn overflow(&mut self); fn pruned(&mut self, c: u32); }
+pub const INIT: [State; 1] = [[0]];
+pub const INIT_GENERATED: u64 = 1;
+pub const CHECK_DEADLOCK: bool = false;
+pub const INVARIANT_NAMES: &[&str] = &[];
+pub const INV_EVAL_ERROR: u32 = 1 << 30;
+pub const INV_OVERFLOW: u32 = 1 << 29;
+pub fn successors<S: Sink>(_s: &State, _sink: &mut S) -> u32 { 0 }
+pub fn invariants_hold(_s: &State) -> u32 { 0 }
+pub fn fingerprint(s: &State) -> u64 { s[0] }
+fn read_after_write(snap: &u32, dst: &mut [u32; 2]) -> u32 {
+    dst[0] = 42;
+    (*snap) * 100 + dst[0]
+}
+pub fn proj_snap() -> u32 {
+    let mut x: [u32; 2] = [7, 9];
+    read_after_write(&{ x }[0], &mut x)
+}
+"#;
+    let proj_mod = lower(proj_src).expect("lower projected snapshot");
+    let proj_it = Interp::new(&proj_mod).expect("interp projected snapshot");
+    assert_eq!(
+        proj_it.call("proj_snap", &mut [], None).unwrap().bits(),
+        Some(742),
+        "&{{ x }}[0] must snapshot x[0] == 7 before dst[0] = 42"
     );
 
     // 3. `Liveness::Unsupported` is refused by default emission, and allowed when

@@ -1593,6 +1593,24 @@ impl<'a> FnEmitter<'a> {
                         args.len()
                     ));
                 }
+                // Reject overlapping place borrows across arguments that Rust's borrow checker
+                // refuses (e.g. `f(&mut a[0], &mut a[1])` or `f(&a[0], &mut a[1])`), while still
+                // permitting disjoint tuple fields (`f(&mut t.0, &mut t.1)`).
+                let mut ref_places: Vec<(&Place, bool)> = Vec::new();
+                for (arg, &pass) in args.iter().zip(passes) {
+                    if let (Arg::Place(p), Pass::Ref | Pass::RefMut) = (arg, pass) {
+                        let is_mut = pass == Pass::RefMut;
+                        for &(prev, prev_mut) in &ref_places {
+                            if (is_mut || prev_mut) && places_conflict_in_rust(prev, p) {
+                                let name = self.local_name(p.root())?;
+                                return Err(format!(
+                                    "{func}: overlapping borrows of `{name}` across call arguments are not valid safe Rust"
+                                ));
+                            }
+                        }
+                        ref_places.push((p, is_mut));
+                    }
+                }
                 let mut rendered = Vec::with_capacity(args.len() + usize::from(*sink));
                 for (k, (arg, &pass)) in args.iter().zip(passes).enumerate() {
                     rendered.push(match (arg, pass) {
@@ -1996,6 +2014,43 @@ fn field_proj(base: &str, idx: usize) -> String {
     } else {
         format!("{base}.{idx}")
     }
+}
+
+/// Whether two borrowed places may conflict under Rust's borrow checker (same root local and
+/// not split by two distinct tuple field projections before any array indexing).
+fn places_conflict_in_rust(a: &Place, b: &Place) -> bool {
+    if a.root() != b.root() {
+        return false;
+    }
+    #[derive(PartialEq, Eq)]
+    enum Step {
+        Field(u32),
+        Index,
+    }
+    fn path(p: &Place, out: &mut Vec<Step>) {
+        match p {
+            Place::Local(_) => {}
+            Place::Field(base, j) => {
+                path(base, out);
+                out.push(Step::Field(*j));
+            }
+            Place::Index(base, _) => {
+                path(base, out);
+                out.push(Step::Index);
+            }
+        }
+    }
+    let (mut pa, mut pb) = (Vec::new(), Vec::new());
+    path(a, &mut pa);
+    path(b, &mut pb);
+    for (sa, sb) in pa.iter().zip(&pb) {
+        match (sa, sb) {
+            (Step::Field(x), Step::Field(y)) if x != y => return false,
+            (Step::Field(_), Step::Field(_)) => continue,
+            _ => return true,
+        }
+    }
+    true
 }
 
 fn sanitize_ident(name: &str) -> String {

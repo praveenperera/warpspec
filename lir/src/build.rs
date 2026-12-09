@@ -243,10 +243,48 @@ pub fn const_val_matches_ty(val: &ConstVal, ty: &Ty) -> bool {
 ///
 /// Returns `Err((const_name, const_ty))` on the first mismatch.
 pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), (String, Ty)> {
+    let words_match_init = |val: &ConstVal| -> bool {
+        let Ok(w) = usize::try_from(meta.words) else {
+            return false;
+        };
+        if w == 0 || !meta.init.len().is_multiple_of(w) {
+            return false;
+        }
+        let ConstVal::Array(states) = val else {
+            return false;
+        };
+        if states.len() != meta.init.len() / w {
+            return false;
+        }
+        states
+            .iter()
+            .zip(meta.init.chunks(w))
+            .all(|(st, want_words)| match st {
+                ConstVal::Array(ws) if ws.len() == w => ws
+                    .iter()
+                    .zip(want_words)
+                    .all(|(v, &want)| matches!(v, ConstVal::Int(x) if *x == i128::from(want))),
+                _ => false,
+            })
+    };
+    let u32_array_matches = |val: &ConstVal, want: &[u32]| -> bool {
+        match val {
+            ConstVal::Array(xs) if xs.len() == want.len() => xs
+                .iter()
+                .zip(want)
+                .all(|(v, &w)| matches!(v, ConstVal::Int(x) if *x == i128::from(w))),
+            _ => false,
+        }
+    };
     for c in consts {
         let mismatch = match (c.name.as_str(), &c.value) {
             ("W", ConstVal::Int(v)) if meta.words > 0 => *v != i128::from(meta.words),
             ("W", _) if meta.words > 0 => true,
+            ("INIT", v) if meta.words > 0 => !words_match_init(v),
+            ("INIT_GENERATED", ConstVal::Int(v)) => *v != i128::from(meta.init_generated),
+            ("INIT_GENERATED", _) => true,
+            ("INIT_PRUNED", v) if meta.pruned_lowered => !u32_array_matches(v, &meta.init_pruned),
+            ("INIT_AT", v) => !u32_array_matches(v, &meta.init_at),
             ("CHECK_DEADLOCK", ConstVal::Bool(b)) => *b != meta.check_deadlock,
             ("CHECK_DEADLOCK", _) => true,
             ("INV_EVAL_ERROR", ConstVal::Int(v)) => *v != i128::from(meta.inv_eval_error),
@@ -3365,6 +3403,7 @@ impl<'a, 'm> SwitchBuilder<'a, 'm> {
             return Err(BuildError::InvalidSwitch("arm has no case values".into()));
         }
         let mut checked = Vec::with_capacity(cases.len());
+        let mut arm_seen = HashSet::with_capacity(cases.len());
         for &c in cases {
             if self.int_ty.wrap(c) != c {
                 return Err(BuildError::IntOutOfRange {
@@ -3372,7 +3411,7 @@ impl<'a, 'm> SwitchBuilder<'a, 'm> {
                     value: c,
                 });
             }
-            if !self.seen.insert(c) {
+            if self.seen.contains(&c) || !arm_seen.insert(c) {
                 return Err(BuildError::InvalidSwitch(format!(
                     "duplicate switch case {c}"
                 )));
@@ -3399,6 +3438,7 @@ impl<'a, 'm> SwitchBuilder<'a, 'm> {
                 "switch arm can fall through; every arm must return, exit, or diverge".into(),
             ));
         }
+        self.seen.extend(arm_seen);
         self.arms.push(Arm {
             cases: checked,
             default: false,

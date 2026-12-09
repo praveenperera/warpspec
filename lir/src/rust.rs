@@ -486,6 +486,24 @@ impl LiveCode {
             let sig = m.sig(&f)?;
             fns.push((f, sig));
         }
+        // any additional helper functions defined inside `mod live` (e.g. from `LiveBuilder`)
+        for it in items {
+            let Item::Fn(f) = it else { continue };
+            let name = f.sig.ident.to_string();
+            if matches!(
+                name.as_str(),
+                "state" | "step" | "step_fault" | "init" | "tableau" | "atom_fault"
+            ) {
+                continue;
+            }
+            if m.fns.contains_key(&name) {
+                return Err(format!(
+                    "live::{name} shares the name of a top-level model function"
+                ));
+            }
+            let sig = m.sig(f)?;
+            fns.push(((*f).clone(), sig));
+        }
         Ok(Self {
             state_atoms,
             step_atoms,
@@ -495,16 +513,22 @@ impl LiveCode {
     }
 
     fn lower(&self, m: &mut ModuleCx) -> R<Live> {
-        // Register `live` module-local function names (`state` -> `live_state`, etc.) while
-        // lowering liveness bodies so intra-`live` calls resolve to `live_*` while `super::`
-        // calls still resolve to top-level model functions.
+        // Register `live` module-local function names (`state` -> `live_state`, plus any helper
+        // functions in `mod live`) while lowering liveness bodies so intra-`live` calls resolve
+        // to `live`'s own definitions while `super::` calls still resolve to top-level functions.
         m.live_fns.clear();
         for (f, sig) in &self.fns {
             let ir_name = f.sig.ident.to_string();
-            let local_name = ir_name
-                .strip_prefix("live_")
-                .unwrap_or(ir_name.as_str())
-                .to_string();
+            let local_name = match ir_name.as_str() {
+                "live_state" => "state",
+                "live_step" => "step",
+                "live_init" => "init",
+                "live_step_fault" => "step_fault",
+                "live_atom_fault" => "atom_fault",
+                "live_tableau" => "tableau",
+                other => other,
+            }
+            .to_string();
             m.live_fns.insert(local_name, (ir_name, sig.clone()));
         }
         let funcs = self
@@ -3164,15 +3188,22 @@ fn to_place(e: Expr) -> R<Place> {
     try_place(&e).ok_or_else(|| "assignment to a non-place".to_string())
 }
 
-/// Whether `e` is a snapshot reference `&{ ... }`, which forces a value copy temporary in
-/// Rust rather than borrowing the inner expression's place.
+/// Whether `e` is a snapshot reference `&expr` whose operand is not a pure Rust place
+/// (e.g. `&{ x }` or `&{ x }[0]`), forcing a temporary copy rather than borrowing the place.
 fn is_snapshot_ref(e: &SynExpr) -> bool {
-    match e {
-        SynExpr::Paren(p) => is_snapshot_ref(&p.expr),
-        SynExpr::Group(g) => is_snapshot_ref(&g.expr),
-        SynExpr::Reference(r) if r.mutability.is_none() => {
-            matches!(strip_parens(&r.expr), SynExpr::Block(_))
-        }
+    match strip_parens(e) {
+        SynExpr::Reference(r) if r.mutability.is_none() => !is_rust_place(&r.expr),
+        _ => false,
+    }
+}
+
+/// Whether `e` is a pure Rust place expression (path, deref, index, or field over a place).
+fn is_rust_place(e: &SynExpr) -> bool {
+    match strip_parens(e) {
+        SynExpr::Path(_) => true,
+        SynExpr::Unary(u) if matches!(u.op, SynUn::Deref(_)) => is_rust_place(&u.expr),
+        SynExpr::Index(ix) => is_rust_place(&ix.expr),
+        SynExpr::Field(f) => is_rust_place(&f.base),
         _ => false,
     }
 }

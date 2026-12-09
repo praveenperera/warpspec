@@ -1211,6 +1211,15 @@ fn builder_rejects_all_malformed_constructs() {
             }),
             Err(BuildError::InvalidSwitch(_))
         ));
+        // A rejected case arm must not reserve its case values for a subsequent retry.
+        b.switch(StagedVal::u32(1), |sw| {
+            assert!(matches!(
+                sw.arm(&[5], |_| Ok(())),
+                Err(BuildError::InvalidSwitch(_))
+            ));
+            sw.arm(&[5], |a| a.ret_unit())?;
+            sw.default(|a| a.ret_unit())
+        })?;
         // Value block that can fall through without exiting is rejected.
         assert!(matches!(
             b.expr_block(Ty::Unit, |_, _| Ok(())),
@@ -1317,6 +1326,28 @@ fn builder_rejects_all_malformed_constructs() {
     assert!(matches!(
         mb_mismatch.finish(),
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "CHECK_DEADLOCK"
+    ));
+
+    let mut mb_init_gen = ModuleBuilder::new();
+    mb_init_gen.set_init(1, vec![0], 5);
+    mb_init_gen.add_u64_const("INIT_GENERATED", 1).unwrap();
+    assert!(matches!(
+        mb_init_gen.finish(),
+        Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT_GENERATED"
+    ));
+
+    let mut mb_init_states = ModuleBuilder::new();
+    mb_init_states.set_init(1, vec![0], 1);
+    mb_init_states
+        .add_const(
+            "INIT",
+            Ty::Array(Box::new(Ty::Array(Box::new(Ty::Int(Int::U64)), 1)), 1),
+            ConstVal::Array(vec![ConstVal::Array(vec![ConstVal::Int(99)])]),
+        )
+        .unwrap();
+    assert!(matches!(
+        mb_init_states.finish(),
+        Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT"
     ));
 
     // Local handles captured from one function cannot be used in another function.
