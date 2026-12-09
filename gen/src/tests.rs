@@ -1,4 +1,3 @@
-
 use super::{
     Args, CodeSize, InitStop, Report, distinct_outputs, emit, refuse_shared_meta,
     refuse_shared_outputs, too_large,
