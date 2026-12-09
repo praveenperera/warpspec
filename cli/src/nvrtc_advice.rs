@@ -11,8 +11,12 @@ pub enum Route {
     /// The default, which takes NVRTC for what direct PTX refuses, or
     /// `WARPSPEC_CUDA_BACKEND=nvrtc`
     Nvrtc,
-    /// `WARPSPEC_CUDA_BACKEND=ptx` or `oxide`, neither of which compiles with NVRTC
+    /// `WARPSPEC_CUDA_BACKEND=ptx` or `oxide`, neither of which compiles with NVRTC, or a value
+    /// naming no backend
     NvrtcOff,
+    /// A check whose liveness pass CUDA runs only with the direct PTX backend's kernels, so no
+    /// NVRTC can run it whatever the backend
+    LivenessNeedsPtx,
 }
 
 /// Who picks the NVRTC a check loads
@@ -59,6 +63,9 @@ impl Situation<'static> {
 impl Situation<'_> {
     /// How to get an NVRTC that compiles for the GPU, as one clause
     pub fn advice(&self) -> String {
+        if self.route == Route::LivenessNeedsPtx {
+            return "check on the CPU, as CUDA runs the liveness pass only with the direct PTX backend's kernels, which no NVRTC replaces".to_string();
+        }
         let get = match (self.picker, self.download) {
             (Picker::Override, Some(_)) => {
                 "point WARPSPEC_NVRTC at an NVRTC that compiles for this GPU, or unset it so the check can find one or download it with --install-nvrtc".to_string()
@@ -76,7 +83,7 @@ impl Situation<'_> {
             }
         };
         match self.route {
-            Route::Nvrtc => get,
+            Route::Nvrtc | Route::LivenessNeedsPtx => get,
             Route::NvrtcOff => format!(
                 "unset WARPSPEC_CUDA_BACKEND (or set it to nvrtc) so the check can compile with NVRTC, and {get}"
             ),
@@ -140,5 +147,15 @@ mod tests {
         let ptx_kepler = advice(Route::NvrtcOff, Picker::Discovery, None);
         assert!(ptx_kepler.ends_with(&kepler), "{ptx_kepler}");
         assert!(!ptx_kepler.contains("--install-nvrtc"), "{ptx_kepler}");
+
+        // a liveness check: NVRTC cannot run its pass, so neither a download nor a backend
+        // change is offered
+        for picker in [Picker::Discovery, Picker::Override] {
+            let live = advice(Route::LivenessNeedsPtx, picker, Some(release));
+            assert_eq!(
+                live,
+                "check on the CPU, as CUDA runs the liveness pass only with the direct PTX backend's kernels, which no NVRTC replaces"
+            );
+        }
     }
 }

@@ -280,13 +280,14 @@ fn parse_compiler(var: Option<&str>) -> Option<Compiler> {
 }
 
 /// Whether `WARPSPEC_CUDA_BACKEND`, as set now, lets a check compile with NVRTC, for reports
-/// made outside a check (`doctor`); a value naming no compiler stops the check before NVRTC
-/// matters, so it counts as the default
+/// made outside a check (`doctor`); a value naming no compiler stops the check before it
+/// looks for NVRTC, so it lets none
+#[cfg(not(target_os = "macos"))]
 pub fn nvrtc_route_from_env() -> Route {
     let var = std::env::var("WARPSPEC_CUDA_BACKEND").ok();
     match parse_compiler(var.as_deref()) {
-        Some(Compiler::Ptx | Compiler::Oxide) => Route::NvrtcOff,
-        _ => Route::Nvrtc,
+        Some(Compiler::Default | Compiler::Nvrtc) => Route::Nvrtc,
+        Some(Compiler::Ptx | Compiler::Oxide) | None => Route::NvrtcOff,
     }
 }
 

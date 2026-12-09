@@ -3380,6 +3380,50 @@ fn direct_ptx_alone_on_an_old_gpu_says_to_unset_the_backend() {
     assert!(!cache.path().join("nvrtc").exists());
 }
 
+/// A liveness check on a GPU older than sm_70 offers no NVRTC download: CUDA runs the
+/// liveness pass only with the direct PTX backend's kernels, so `--install-nvrtc` downloads
+/// nothing and no hint names it
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn a_liveness_check_on_an_old_gpu_offers_no_nvrtc() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check_of(
+        &[
+            "cli/tests/specs/tier0_liveness/Cycle.tla",
+            "cli/tests/specs/tier0_liveness/CycleOften.cfg",
+        ],
+        cache.path(),
+        &["--json", "--install-nvrtc"],
+    )
+    .env("WARPSPEC_ARCH", "sm_61")
+    .env_remove("WARPSPEC_NVRTC")
+    .env_remove("WARPSPEC_CUDA_BACKEND")
+    .output()
+    .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let blockers = v["gpu_ineligible"]["blockers"]
+        .as_array()
+        .expect("blockers");
+    assert_eq!(
+        blockers[0]["reason"], "the direct PTX backend targets sm_70 and newer, not sm_61",
+        "{v}"
+    );
+    assert_eq!(
+        blockers[0]["hint"],
+        "check on the CPU, as CUDA runs the liveness pass only with the direct PTX backend's kernels, which no NVRTC replaces; or set WARPSPEC_ARCH if the GPU is not sm_61",
+        "{v}"
+    );
+    assert!(
+        blockers.iter().all(|b| !b["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("--install-nvrtc")),
+        "{v}"
+    );
+    assert!(!cache.path().join("nvrtc").exists());
+}
+
 /// `WARPSPEC_CUDA_BACKEND=ptx` writes a model with a 124-bit state variable as PTX, its
 /// 128-bit integers in register pairs, on Windows too, whose NVRTC has no 128-bit integers
 #[test]

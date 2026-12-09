@@ -100,7 +100,9 @@ pub fn compile(
     match live::compile_direct_live(model, src, &tc.arch, cache) {
         Ok(k) => Ok(Ok(k)),
         Err(CompileError::Direct(b)) => Ok(Err(b)),
-        Err(e @ CompileError::ArchTooOld { .. }) => Ok(Err(crate::cuda::arch_too_old(&e, tc))),
+        Err(e @ CompileError::ArchTooOld { .. }) => {
+            Ok(Err(crate::cuda::arch_too_old(&e, tc, true)))
+        }
         Err(e) => Err(Stop::new(StopKind::Build, e.to_string())),
     }
 }
