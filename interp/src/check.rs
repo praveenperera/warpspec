@@ -2700,9 +2700,9 @@ type ViewSuccs = Vec<(u64, Label, List<Value>, Option<u32>)>;
 /// for the same step many times
 struct ViewReplay<'s, 'm, 'p> {
     search: &'s Search<'m, 'p>,
-    states: RefCell<Vec<List<Value>>>,
-    /// The states' numbers, by their hash
-    numbers: RefCell<HashMap<u64, Vec<u32>>>,
+    states: RefCell<BudgetedVec<List<Value>>>,
+    /// The states' numbers, keyed by state hash
+    numbers: RefCell<BudgetedTable<u32>>,
     /// Each state's successors in the order Next generates them, or none where generating
     /// them all fails or one fingerprints with an error, which TLC's recovery may never
     /// reach, so each step from it is recovered alone
@@ -2739,39 +2739,53 @@ impl<'s, 'm, 'p> ViewReplay<'s, 'm, 'p> {
 
     /// The successors of the state numbered `from`, all of them, as [`ViewReplay::succs`]
     /// keeps them
-    fn successors(&self, from: u32) -> Option<Rc<[ViewSucc]>> {
+    fn successors(&self, from: u32) -> R<Option<Rc<[ViewSucc]>>> {
         if let Some(hit) = self.succs.borrow().get(&from) {
-            return hit.clone();
+            return Ok(hit.clone());
         }
         let s = live::Replay::state(self, from);
-        let found = self.search.successors_by_view(&s).map(|all| {
-            all.into_iter()
-                .map(|(split, label, t, node)| ViewSucc {
-                    split,
-                    label,
-                    number: live::Replay::number(self, &t),
-                    node,
-                })
-                .collect::<Rc<[ViewSucc]>>()
-        });
+        let found = match self.search.successors_by_view(&s) {
+            Some(all) => {
+                let mut v = Vec::with_capacity(all.len());
+                for (split, label, t, node) in all {
+                    v.push(ViewSucc {
+                        split,
+                        label,
+                        number: live::Replay::number(self, &t)?,
+                        node,
+                    });
+                }
+                Some(Rc::from(v))
+            }
+            None => None,
+        };
         self.succs.borrow_mut().insert(from, found.clone());
-        found
+        Ok(found)
     }
 }
 
 impl live::Replay for ViewReplay<'_, '_, '_> {
-    fn number(&self, s: &List<Value>) -> u32 {
+    fn number(&self, s: &List<Value>) -> R<u32> {
         let h = Value::seq_hash(s.iter());
+        let gate = &self.search.m.memory;
         let states = &mut *self.states.borrow_mut();
         let mut numbers = self.numbers.borrow_mut();
-        let bucket = numbers.entry(h).or_default();
-        if let Some(&n) = bucket.iter().find(|&&n| states[n as usize] == *s) {
-            return n;
+        if let Some(&n) = numbers.find(h, |&n| states[n as usize] == *s) {
+            return Ok(n);
         }
-        let n = states.len() as u32;
-        states.push(s.clone());
-        bucket.push(n);
-        n
+        let n = node_id(states.len())?;
+        let kept = states.len();
+        states.push(s.clone(), Some(gate), || {
+            format!("VIEW replay states ({kept} numbered)")
+        })?;
+        numbers.reserve(
+            1,
+            |&j| Value::seq_hash(states[j as usize].iter()),
+            Some(gate),
+            || format!("VIEW replay states ({kept} numbered)"),
+        )?;
+        numbers.insert_unique(h, n, |&j| Value::seq_hash(states[j as usize].iter()));
+        Ok(n)
     }
 
     fn state(&self, n: u32) -> List<Value> {
@@ -2783,13 +2797,13 @@ impl live::Replay for ViewReplay<'_, '_, '_> {
         let kept = &search.nodes[node as usize].state;
         // with no CONSTRAINT Init's first state in a view is the one the search kept for it
         if search.prog.constraints.is_empty() {
-            return Ok(self.number(kept));
+            return self.number(kept);
         }
         if let Some(&hit) = self.initial.borrow().get(&node) {
             return Ok(hit);
         }
         let t = search.first_initial_of_view(node)?;
-        let n = self.number(&t);
+        let n = self.number(&t)?;
         self.initial.borrow_mut().insert(node, n);
         Ok(n)
     }
@@ -2800,7 +2814,7 @@ impl live::Replay for ViewReplay<'_, '_, '_> {
     }
 
     fn first_of_view(&self, from: u32, to: u32) -> R<Option<(Label, u32)>> {
-        if let Some(all) = self.successors(from) {
+        if let Some(all) = self.successors(from)? {
             // TLC generates the actions one after another, each in full, up to the one the
             // match is in, and fails where one of those generates more than -maxSetSize
             let cap = self.search.prog.max_set_size;
@@ -2835,10 +2849,10 @@ impl live::Replay for ViewReplay<'_, '_, '_> {
             return Ok(hit.clone());
         }
         let s = self.state(from);
-        let r = self
-            .search
-            .first_of_view(&s, to)?
-            .map(|(l, t)| (l, self.number(&t)));
+        let r = match self.search.first_of_view(&s, to)? {
+            Some((l, t)) => Some((l, self.number(&t)?)),
+            None => None,
+        };
         self.alone.borrow_mut().insert((from, to), r.clone());
         Ok(r)
     }

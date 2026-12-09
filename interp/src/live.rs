@@ -39,7 +39,7 @@ use product::{Stems, view_refusal};
 /// numbered once met
 pub(crate) trait Replay {
     /// The number of state `s`, which it is given if it has none yet
-    fn number(&self, s: &List<Value>) -> u32;
+    fn number(&self, s: &List<Value>) -> R<u32>;
     /// The state numbered `n`
     fn state(&self, n: u32) -> List<Value>;
     /// The number of the first state Init generates in initial node `node`'s view, as TLC
@@ -166,7 +166,7 @@ struct Replayed<'a, 'g, 'p> {
 
 impl Replayed<'_, '_, '_> {
     /// The number of the state node `s` stands for
-    fn own(&self, s: u32) -> u32 {
+    fn own(&self, s: u32) -> R<u32> {
         self.rp.number(&self.g.states[s as usize])
     }
 
@@ -227,7 +227,7 @@ impl Replayed<'_, '_, '_> {
         let mut entries: Vec<(u32, u32)> = Vec::new();
         for v in &stems.targets {
             let Some((s, cs)) = at.get(v) else { continue };
-            let own = self.own(*s);
+            let own = self.own(*s)?;
             for &c in cs {
                 if c != own {
                     for e in g.edges(*s) {
@@ -311,10 +311,16 @@ impl Walk {
             has_alias |= out.iter().any(|&(_, own)| !own);
             adj.push_within_capacity(out.into_inner());
         }
+        // Fast path before numbering component states: a complete graph with no view-colliding
+        // edges and no entry seeds needs no replay walk.
+        let complete = rp.complete();
+        if complete && !has_alias && entries.is_none() {
+            return Ok(());
+        }
         let mut own: BudgetedVec<u32> =
             BudgetedVec::with_capacity(comp_states.len(), Some(gate), why)?;
         for &s in comp_states {
-            own.push_within_capacity(r.own(s));
+            own.push_within_capacity(r.own(s)?);
         }
         let mut seeds: BudgetedVec<(u32, u32)> = BudgetedVec::new();
         match entries {
@@ -338,7 +344,6 @@ impl Walk {
                 .expect("the walk holds only the component's views")
         };
         // a graph some successors were pruned from says nothing of where a replay steps
-        let complete = rp.complete();
         if complete && !has_alias && seeds.iter().all(|&(s, c)| c == own[place(s)]) {
             return Ok(());
         }

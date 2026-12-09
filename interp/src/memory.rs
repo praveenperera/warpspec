@@ -68,7 +68,6 @@ impl<T> BudgetedTable<T> {
     }
 
     /// Reserves room for `additional` more entries, admitting any growth through `gate`.
-    #[allow(dead_code)]
     pub fn reserve(
         &mut self,
         additional: usize,

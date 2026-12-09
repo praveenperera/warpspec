@@ -178,7 +178,9 @@ impl<'a> SpecProcessor<'a> {
     /// (`I!Op`, `I!J!Op`, `I!\leq`, `I!!!`), resolved strictly from SANY's top-level `EXTENDS`
     /// and `md.decls` `INSTANCE` scope table without inheriting unscoped root overrides.
     pub fn resolve_in_name(&self, module_name: &str, name: &str) -> ResolvedOverride {
-        if let Some((op_name, sym)) = self.scopes.resolve_qualified(module_name, name) {
+        if name.contains('!')
+            && let Some((op_name, sym)) = self.scopes.resolve_qualified(module_name, name)
+        {
             for at in &sym.body_layers {
                 let layer = DeclId {
                     name: op_name.clone(),

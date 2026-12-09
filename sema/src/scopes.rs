@@ -229,6 +229,9 @@ impl<'a> Scopes<'a> {
         if let Some(s) = self.qualified.borrow().get(m) {
             return s.clone();
         }
+        // Sentinel `None` prevents infinite recursion if a nested module shares a bare name with
+        // an outer file that instantiates its carrier.
+        self.qualified.borrow_mut().insert(m.to_string(), None);
         let s = self.build_qualified_scope(m).map(Rc::new);
         self.qualified.borrow_mut().insert(m.to_string(), s.clone());
         s
@@ -272,16 +275,24 @@ impl<'a> Scopes<'a> {
                     }
                 }
             } else {
-                // Named INSTANCE `I == INSTANCE M` exports `I!op` for every non-local
-                // `SymKind::Definition` in `M` and `I!J!op` for every non-local qualified
-                // definition in `M`. `or_insert` keeps the first binding in SANY order (even if
-                // `LOCAL`, preventing a later non-local duplicate from leaking out).
+                // Named INSTANCE `I == INSTANCE M` (or `I(p1, ..) == INSTANCE M`) exports `I!op`
+                // for every non-local `SymKind::Definition` in `M` and `I!J!op` for every
+                // non-local qualified definition in `M`, adding the instance's own parameter
+                // count to each exported operator's arity. `or_insert` keeps the first binding
+                // in SANY order (even if `LOCAL`, preventing a later non-local duplicate from
+                // leaking out).
+                let inst_params = md
+                    .instances
+                    .iter()
+                    .find(|i| i.name == *name && i.module == *module && i.local == *local)
+                    .map_or(0, |i| i.params.len());
                 if let Some(target_scope) = self.scope(module) {
                     for (op, sym) in target_scope.iter() {
                         if sym.local || sym.kind != SymKind::Definition {
                             continue;
                         }
                         let mut copy = sym.clone();
+                        copy.arity = copy.arity.saturating_add(inst_params);
                         copy.local = *local;
                         copy.node = Node::Copied {
                             by: m.to_string(),
@@ -297,6 +308,7 @@ impl<'a> Scopes<'a> {
                             continue;
                         }
                         let mut copy = sym.clone();
+                        copy.arity = copy.arity.saturating_add(inst_params);
                         copy.local = *local;
                         copy.node = Node::Copied {
                             by: m.to_string(),
@@ -317,6 +329,7 @@ impl<'a> Scopes<'a> {
         if let Some(s) = self.scopes.borrow().get(m) {
             return s.clone();
         }
+        self.scopes.borrow_mut().insert(m.to_string(), None);
         let s = self.build_scope(m).map(Rc::new);
         self.scopes.borrow_mut().insert(m.to_string(), s.clone());
         s
