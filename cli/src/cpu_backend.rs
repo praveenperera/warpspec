@@ -73,7 +73,7 @@ impl fmt::Display for CpuBackend {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(match self {
             Self::Jit => "Cranelift JIT",
-            Self::Interp => "tier-0 interpreter",
+            Self::Interp => "interpreter",
             Self::Rustc => "rustc runner",
         })
     }
