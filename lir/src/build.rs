@@ -2443,9 +2443,16 @@ impl ModuleBuilder {
                 "meta.pruned_lowered is true while meta.pruned_checks is false".into(),
             ));
         }
+        let any_pruned_slot = self.funcs.iter().any(|f| {
+            f.name == "pruned"
+                || f.name
+                    .strip_prefix("pruned_")
+                    .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+        });
         if (!self.meta.init_pruned.is_empty()
             || self.meta.pruned_property != 0
             || self.meta.pruned_truncated != 0
+            || any_pruned_slot
             || self
                 .funcs
                 .iter()
@@ -2453,7 +2460,7 @@ impl ModuleBuilder {
             && (!self.meta.pruned_checks || !self.meta.pruned_lowered)
         {
             return Err(BuildError::InvalidMeta(
-                "meta sets init_pruned/pruned_property/pruned_truncated or contains sink.pruned(...) without pruned_checks && pruned_lowered"
+                "meta sets init_pruned/pruned_property/pruned_truncated or contains pruned/pruned_<k>/sink.pruned(...) without pruned_checks && pruned_lowered"
                     .into(),
             ));
         }

@@ -3097,18 +3097,67 @@ fn main() {{
         emit_rust(&no_pv_trace).is_err(),
         "emit_rust must reject PrunedTrace missing pruned_var"
     );
-    // `live_tableau` with `meta.view == false` is refused by `emit_rust` instead of losing liveness on re-lowering.
+    // `live_tableau` with `meta.view == false` is refused by `emit_rust` even when all calls
+    // inside `live_state` target `live_tableau` directly.
     let mut lci_tableau = lci_mod.clone();
     if let Liveness::Lowered(live) = &mut lci_tableau.live {
         for f in &mut live.funcs {
             if f.name == "live_init" {
                 f.name = "live_tableau".into();
+            } else if f.name == "live_state" {
+                for s in &mut f.body.stmts {
+                    if let warpspec_lir::ir::Stmt::Return(Some(warpspec_lir::ir::Expr {
+                        kind: warpspec_lir::ir::ExprKind::Call { func, .. },
+                        ..
+                    })) = s
+                    {
+                        *func = "live_tableau".into();
+                    }
+                }
             }
         }
     }
+    let tab_err = emit_rust(&lci_tableau)
+        .expect_err("emit_rust must reject live_tableau when meta.view is false")
+        .reason;
     assert!(
-        emit_rust(&lci_tableau).is_err(),
-        "emit_rust must reject live_tableau when meta.view is false"
+        tab_err.contains("live_tableau requires meta.view"),
+        "expected live_tableau guard error, got: {tab_err}"
+    );
+
+    // Top-level function calling a liveness helper (`live_init`) is refused by `emit_rust`
+    // instead of emitting an unresolved bare call.
+    let mut top_calls_live = lci_mod.clone();
+    let mut probe_fn = match &top_calls_live.live {
+        Liveness::Lowered(live) => live
+            .funcs
+            .iter()
+            .find(|f| f.name == "live_state")
+            .unwrap()
+            .clone(),
+        _ => unreachable!(),
+    };
+    probe_fn.name = "probe_top_live".into();
+    top_calls_live.funcs.push(probe_fn);
+    assert!(
+        emit_rust(&top_calls_live).is_err(),
+        "emit_rust must reject top-level function calling liveness helper live_init"
+    );
+
+    // Top-level `pruned_0` helper without `pruned_checks && pruned_lowered` is rejected by
+    // `ModuleBuilder::finish` so round-tripping cannot silently flip `meta.pruned_checks`.
+    let mut mb_sneaky_pruned = ModuleBuilder::new();
+    mb_sneaky_pruned
+        .set_init(1, vec![0], 1)
+        .set_check_deadlock(false);
+    mb_sneaky_pruned
+        .func("pruned_0", Ty::Int(Int::U32), false, |fb| {
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    assert!(
+        mb_sneaky_pruned.finish().is_err(),
+        "builder must reject top-level pruned_0 when pruned_checks is false"
     );
 
     // Unit-valued expression block inside `trace::pruned_var` (`let _: () = { v.int(0); v.int(1) };`)

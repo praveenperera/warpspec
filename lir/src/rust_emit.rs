@@ -184,20 +184,21 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         });
     }
     let any_sink_pruned = m.funcs.iter().any(func_has_sink_pruned);
-    if any_sink_pruned && !(m.meta.pruned_checks && m.meta.pruned_lowered) {
+    let any_pruned_slot = m.funcs.iter().any(|f| {
+        f.name == "pruned"
+            || f.name
+                .strip_prefix("pruned_")
+                .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+    });
+    if (any_sink_pruned || any_pruned_slot) && !(m.meta.pruned_checks && m.meta.pruned_lowered) {
         return Err(
-            "module contains sink.pruned(...) calls without meta.pruned_checks && meta.pruned_lowered; emitted Rust would drop pruned checks on re-lowering"
+            "module contains sink.pruned(...) or pruned/pruned_<k> helpers without meta.pruned_checks && meta.pruned_lowered; emitted Rust would flip pruned checks on re-lowering"
                 .into(),
         );
     }
     if m.meta.pruned_checks && m.meta.pruned_lowered {
-        let has_pruned_marker = !m.meta.init_pruned.is_empty()
-            || any_sink_pruned
-            || m.funcs.iter().any(|f| {
-                f.name
-                    .strip_prefix("pruned_")
-                    .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
-            });
+        let has_pruned_marker =
+            !m.meta.init_pruned.is_empty() || any_sink_pruned || any_pruned_slot;
         if !has_pruned_marker {
             return Err(
                 "meta.pruned_checks is true, but the module has no INIT_PRUNED, pruned_<k>, or sink.pruned(...) calls; emitted Rust would lose pruned_checks metadata on re-lowering"
@@ -207,6 +208,9 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     }
 
     // Index function signatures (params' Pass modes) so call sites know & / &mut / value.
+    // Keep top-level functions separate from liveness functions so top-level/trace code cannot
+    // emit unresolved bare calls to helpers emitted inside `mod live`.
+    let mut top_fn_passes: HashMap<&str, Vec<Pass>> = HashMap::new();
     let mut fn_passes: HashMap<&str, Vec<Pass>> = HashMap::new();
     let mut reserved_globals: HashSet<String> = HashSet::new();
     for meta_name in [
@@ -241,6 +245,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
                 f.name
             ));
         }
+        top_fn_passes.insert(f.name.as_str(), f.params.iter().map(|p| p.pass).collect());
     }
     for f in m.all_funcs() {
         if !is_valid_ident(&f.name) {
@@ -327,7 +332,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             f,
             &f.name,
             Scope::TopLevel,
-            &fn_passes,
+            &top_fn_passes,
             &const_names,
             m.meta.words > 0,
             &reserved_globals,
@@ -377,7 +382,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
                 features.widest_int = features.widest_int.max(widest_int_in_funcs(&pt.funcs));
                 emit_pruned_trace_module(
                     pt,
-                    &fn_passes,
+                    &top_fn_passes,
                     &const_names,
                     &reserved_globals,
                     opts,
