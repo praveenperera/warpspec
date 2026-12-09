@@ -1389,15 +1389,32 @@ fn builder_rejects_all_malformed_constructs() {
                 fb.body().ret(TypedVal::lit(0u32))
             })
         }),
-        Err(BuildError::DuplicateFunc(_))
+        Err(BuildError::InvalidIdent(_))
     ));
     assert!(matches!(
-        mb_live_col.build_live(0, 0, empty_tables, |lb| {
+        mb_live_col.build_live(0, 0, empty_tables.clone(), |lb| {
             lb.func("ON", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })
         }),
         Err(BuildError::DuplicateFunc(_))
+    ));
+    // Bare hook spelling `init` is rejected even when `live_init` is absent.
+    assert!(matches!(
+        mb_live_col.build_live(0, 0, empty_tables, |lb| {
+            lb.func("init", Ty::Int(Int::U32), |fb| {
+                fb.body().ret(TypedVal::lit(0u32))
+            })
+        }),
+        Err(BuildError::InvalidIdent(_))
+    ));
+    // Top-level function colliding with reserved metadata item `INVARIANT_NAMES` is rejected.
+    let mut mb_fn_meta = ModuleBuilder::new();
+    assert!(matches!(
+        mb_fn_meta.func("INVARIANT_NAMES", Ty::Unit, false, |fb| fb
+            .body()
+            .ret_unit()),
+        Err(BuildError::InvalidIdent(_))
     ));
 
     // Local handles captured from one function cannot be used in another function.

@@ -13,7 +13,10 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::build::{const_val_matches_ty, is_rust_keyword, is_valid_ident, validate_meta_consts};
+use crate::build::{
+    const_val_matches_ty, is_reserved_meta_item, is_rust_keyword, is_valid_ident,
+    validate_meta_consts,
+};
 use crate::gpu::Blocker;
 use crate::ir::{
     ArenaFn, Arg, Arm, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Label,
@@ -195,6 +198,12 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         if !is_valid_ident(&f.name) {
             return Err(format!("invalid function identifier `{}`", f.name));
         }
+        if is_reserved_meta_item(&f.name) {
+            return Err(format!(
+                "function `{}` collides with a reserved model metadata item",
+                f.name
+            ));
+        }
         if fn_passes
             .insert(f.name.as_str(), f.params.iter().map(|p| p.pass).collect())
             .is_some()
@@ -215,6 +224,12 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     for c in &m.consts {
         if !is_valid_ident(&c.name) {
             return Err(format!("invalid constant identifier `{}`", c.name));
+        }
+        if fn_passes.contains_key(c.name.as_str()) {
+            return Err(format!(
+                "constant `{}` collides with a function of the same name",
+                c.name
+            ));
         }
         if !const_names.insert(c.name.as_str()) {
             return Err(format!("duplicate constant `{}`", c.name));
@@ -1076,6 +1091,8 @@ struct FnEmitter<'a> {
     used_names: HashSet<String>,
     /// Whether each local is owned, `&T`, or `&mut T`.
     kinds: Vec<BindingKind>,
+    /// Target place of each `Stmt::LetRef` local for alias-aware borrow conflict detection.
+    ref_aliases: HashMap<u32, Place>,
     /// Whether each `Owned` local requires `mut`.
     needs_mut: Vec<bool>,
     out: String,
@@ -1132,7 +1149,8 @@ impl<'a> FnEmitter<'a> {
                 Pass::RefMut => BindingKind::RefMut,
             };
         }
-        collect_let_ref_kinds(&f.body, &mut kinds)?;
+        let mut ref_aliases = HashMap::new();
+        collect_let_ref_kinds(&f.body, &mut kinds, &mut ref_aliases)?;
 
         let mut needs_mut = vec![false; n];
         collect_mutability(&f.body, fn_passes, &mut needs_mut);
@@ -1153,6 +1171,7 @@ impl<'a> FnEmitter<'a> {
             names,
             used_names: used,
             kinds,
+            ref_aliases,
             needs_mut,
             out: String::new(),
             ind: 1,
@@ -1618,20 +1637,27 @@ impl<'a> FnEmitter<'a> {
                         (Arg::Place(p), Pass::Ref | Pass::RefMut) => {
                             let is_mut = pass == Pass::RefMut;
                             for &(prev, prev_mut) in &active_borrows {
-                                if (is_mut || prev_mut) && places_conflict_in_rust(prev, p) {
+                                if (is_mut || prev_mut)
+                                    && places_conflict_in_rust(prev, p, &self.ref_aliases)
+                                {
                                     let name = self.local_name(p.root())?;
                                     return Err(format!(
                                         "{func}: overlapping borrows of `{name}` across call arguments are not valid safe Rust"
                                     ));
                                 }
-                                if prev_mut && place_indices_conflict(p, prev) {
+                                if prev_mut && place_indices_conflict(p, prev, &self.ref_aliases) {
                                     let name = self.local_name(prev.root())?;
                                     return Err(format!(
                                         "{func}: reading `{name}` in an argument index while mutably borrowed by an earlier argument is not valid safe Rust"
                                     ));
                                 }
                                 if !prev_mut
-                                    && place_indices_mutably_borrow(p, prev, self.fn_passes)
+                                    && place_indices_mutably_borrow(
+                                        p,
+                                        prev,
+                                        self.fn_passes,
+                                        &self.ref_aliases,
+                                    )
                                 {
                                     let name = self.local_name(prev.root())?;
                                     return Err(format!(
@@ -1644,8 +1670,8 @@ impl<'a> FnEmitter<'a> {
                         (Arg::Place(p), Pass::Value) => {
                             for &(prev, prev_mut) in &active_borrows {
                                 if prev_mut
-                                    && (places_conflict_in_rust(prev, p)
-                                        || place_indices_conflict(p, prev))
+                                    && (places_conflict_in_rust(prev, p, &self.ref_aliases)
+                                        || place_indices_conflict(p, prev, &self.ref_aliases))
                                 {
                                     let name = self.local_name(prev.root())?;
                                     return Err(format!(
@@ -1653,7 +1679,12 @@ impl<'a> FnEmitter<'a> {
                                     ));
                                 }
                                 if !prev_mut
-                                    && place_indices_mutably_borrow(p, prev, self.fn_passes)
+                                    && place_indices_mutably_borrow(
+                                        p,
+                                        prev,
+                                        self.fn_passes,
+                                        &self.ref_aliases,
+                                    )
                                 {
                                     let name = self.local_name(prev.root())?;
                                     return Err(format!(
@@ -1664,14 +1695,21 @@ impl<'a> FnEmitter<'a> {
                         }
                         (Arg::Value(x), Pass::Value | Pass::Ref) => {
                             for &(prev, prev_mut) in &active_borrows {
-                                if prev_mut && expr_reads_conflicting_place(x, prev) {
+                                if prev_mut
+                                    && expr_reads_conflicting_place(x, prev, &self.ref_aliases)
+                                {
                                     let name = self.local_name(prev.root())?;
                                     return Err(format!(
                                         "{func}: evaluating `{name}` while mutably borrowed by an earlier argument is not valid safe Rust"
                                     ));
                                 }
                                 if !prev_mut
-                                    && expr_mutably_borrows_conflict(x, prev, self.fn_passes)
+                                    && expr_mutably_borrows_conflict(
+                                        x,
+                                        prev,
+                                        self.fn_passes,
+                                        &self.ref_aliases,
+                                    )
                                 {
                                     let name = self.local_name(prev.root())?;
                                     return Err(format!(
@@ -2088,34 +2126,50 @@ fn field_proj(base: &str, idx: usize) -> String {
     }
 }
 
-/// Whether two borrowed places may conflict under Rust's MIR borrow checker: same root local
-/// and not separated by two distinct tuple field projections along their shared projection
-/// path (Rust allows `&mut a[i].0` alongside `&mut a[j].1` even for dynamic indices).
-fn places_conflict_in_rust(a: &Place, b: &Place) -> bool {
-    if a.root() != b.root() {
-        return false;
-    }
+/// Whether two borrowed places may conflict under Rust's MIR borrow checker: same resolved
+/// root local (following `LetRef` aliases) and not separated by two distinct tuple field
+/// projections along their shared projection path (Rust allows `&mut a[i].0` alongside
+/// `&mut a[j].1` even for dynamic indices).
+fn places_conflict_in_rust(a: &Place, b: &Place, aliases: &HashMap<u32, Place>) -> bool {
     #[derive(PartialEq, Eq)]
     enum Step {
         Field(u32),
         Index,
     }
-    fn path(p: &Place, out: &mut Vec<Step>) {
+    fn resolve(
+        p: &Place,
+        aliases: &HashMap<u32, Place>,
+        seen: &mut HashSet<u32>,
+        out: &mut Vec<Step>,
+    ) -> Local {
         match p {
-            Place::Local(_) => {}
+            Place::Local(l) => {
+                if let Some(target) = aliases.get(&l.0)
+                    && seen.insert(l.0)
+                {
+                    resolve(target, aliases, seen, out)
+                } else {
+                    *l
+                }
+            }
             Place::Field(base, j) => {
-                path(base, out);
+                let root = resolve(base, aliases, seen, out);
                 out.push(Step::Field(*j));
+                root
             }
             Place::Index(base, _) => {
-                path(base, out);
+                let root = resolve(base, aliases, seen, out);
                 out.push(Step::Index);
+                root
             }
         }
     }
     let (mut pa, mut pb) = (Vec::new(), Vec::new());
-    path(a, &mut pa);
-    path(b, &mut pb);
+    let ra = resolve(a, aliases, &mut HashSet::new(), &mut pa);
+    let rb = resolve(b, aliases, &mut HashSet::new(), &mut pb);
+    if ra != rb {
+        return false;
+    }
     for (sa, sb) in pa.iter().zip(&pb) {
         match (sa, sb) {
             (Step::Field(x), Step::Field(y)) if x != y => return false,
@@ -2126,13 +2180,14 @@ fn places_conflict_in_rust(a: &Place, b: &Place) -> bool {
     true
 }
 
-fn place_indices_conflict(p: &Place, borrowed: &Place) -> bool {
+fn place_indices_conflict(p: &Place, borrowed: &Place, aliases: &HashMap<u32, Place>) -> bool {
     match p {
         Place::Local(_) => false,
         Place::Index(b, i) => {
-            place_indices_conflict(b, borrowed) || expr_reads_conflicting_place(i, borrowed)
+            place_indices_conflict(b, borrowed, aliases)
+                || expr_reads_conflicting_place(i, borrowed, aliases)
         }
-        Place::Field(b, _) => place_indices_conflict(b, borrowed),
+        Place::Field(b, _) => place_indices_conflict(b, borrowed, aliases),
     }
 }
 
@@ -2145,79 +2200,89 @@ fn try_expr_place(e: &Expr) -> Option<Place> {
     }
 }
 
-fn expr_reads_conflicting_place(e: &Expr, borrowed: &Place) -> bool {
+fn expr_reads_conflicting_place(e: &Expr, borrowed: &Place, aliases: &HashMap<u32, Place>) -> bool {
     if let Some(p) = try_expr_place(e) {
-        return places_conflict_in_rust(borrowed, &p) || place_indices_conflict(&p, borrowed);
+        return places_conflict_in_rust(borrowed, &p, aliases)
+            || place_indices_conflict(&p, borrowed, aliases);
     }
     match &e.kind {
         ExprKind::Int(_)
         | ExprKind::Bool(_)
         | ExprKind::Const(_)
         | ExprKind::Sink(SinkCall::Generated | SinkCall::Overflow) => false,
-        ExprKind::Local(l) => places_conflict_in_rust(borrowed, &Place::Local(*l)),
+        ExprKind::Local(l) => places_conflict_in_rust(borrowed, &Place::Local(*l), aliases),
         ExprKind::Unary(_, x)
         | ExprKind::Cast(x)
         | ExprKind::Field(x, _)
         | ExprKind::Fill(x)
         | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
-            expr_reads_conflicting_place(x, borrowed)
+            expr_reads_conflicting_place(x, borrowed, aliases)
         }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            expr_reads_conflicting_place(a, borrowed) || expr_reads_conflicting_place(b, borrowed)
+            expr_reads_conflicting_place(a, borrowed, aliases)
+                || expr_reads_conflicting_place(b, borrowed, aliases)
         }
         ExprKind::Select(c, a, b) => {
-            expr_reads_conflicting_place(c, borrowed)
-                || expr_reads_conflicting_place(a, borrowed)
-                || expr_reads_conflicting_place(b, borrowed)
+            expr_reads_conflicting_place(c, borrowed, aliases)
+                || expr_reads_conflicting_place(a, borrowed, aliases)
+                || expr_reads_conflicting_place(b, borrowed, aliases)
         }
         ExprKind::Intrinsic(_, xs)
         | ExprKind::Array(xs)
         | ExprKind::Tuple(xs)
         | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs.iter().any(|x| expr_reads_conflicting_place(x, borrowed)),
+        | ExprKind::Arena(_, xs) => xs
+            .iter()
+            .any(|x| expr_reads_conflicting_place(x, borrowed, aliases)),
         ExprKind::Call { args, .. } => args.iter().any(|a| match a {
-            Arg::Value(x) => expr_reads_conflicting_place(x, borrowed),
+            Arg::Value(x) => expr_reads_conflicting_place(x, borrowed, aliases),
             Arg::Place(p) => {
-                places_conflict_in_rust(borrowed, p) || place_indices_conflict(p, borrowed)
+                places_conflict_in_rust(borrowed, p, aliases)
+                    || place_indices_conflict(p, borrowed, aliases)
             }
         }),
-        ExprKind::Block { body, .. } => block_reads_conflicting_place(body, borrowed),
+        ExprKind::Block { body, .. } => block_reads_conflicting_place(body, borrowed, aliases),
     }
 }
 
-fn block_reads_conflicting_place(b: &Block, borrowed: &Place) -> bool {
+fn block_reads_conflicting_place(
+    b: &Block,
+    borrowed: &Place,
+    aliases: &HashMap<u32, Place>,
+) -> bool {
     b.stmts.iter().any(|s| match s {
         Stmt::Let { init: e, .. }
         | Stmt::Expr(e)
         | Stmt::Return(Some(e))
-        | Stmt::Exit { value: Some(e), .. } => expr_reads_conflicting_place(e, borrowed),
+        | Stmt::Exit { value: Some(e), .. } => expr_reads_conflicting_place(e, borrowed, aliases),
         Stmt::Assign { place, value } => {
-            places_conflict_in_rust(borrowed, place)
-                || place_indices_conflict(place, borrowed)
-                || expr_reads_conflicting_place(value, borrowed)
+            places_conflict_in_rust(borrowed, place, aliases)
+                || place_indices_conflict(place, borrowed, aliases)
+                || expr_reads_conflicting_place(value, borrowed, aliases)
         }
         Stmt::LetRef { place, .. } => {
-            places_conflict_in_rust(borrowed, place) || place_indices_conflict(place, borrowed)
+            places_conflict_in_rust(borrowed, place, aliases)
+                || place_indices_conflict(place, borrowed, aliases)
         }
         Stmt::If { cond, then, els } => {
-            expr_reads_conflicting_place(cond, borrowed)
-                || block_reads_conflicting_place(then, borrowed)
+            expr_reads_conflicting_place(cond, borrowed, aliases)
+                || block_reads_conflicting_place(then, borrowed, aliases)
                 || els
                     .as_ref()
-                    .is_some_and(|e| block_reads_conflicting_place(e, borrowed))
+                    .is_some_and(|e| block_reads_conflicting_place(e, borrowed, aliases))
         }
         Stmt::While { cond, body } => {
-            expr_reads_conflicting_place(cond, borrowed)
-                || block_reads_conflicting_place(body, borrowed)
+            expr_reads_conflicting_place(cond, borrowed, aliases)
+                || block_reads_conflicting_place(body, borrowed, aliases)
         }
         Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-            block_reads_conflicting_place(body, borrowed)
+            block_reads_conflicting_place(body, borrowed, aliases)
         }
         Stmt::Switch { scrutinee, arms } => {
-            expr_reads_conflicting_place(scrutinee, borrowed)
+            expr_reads_conflicting_place(scrutinee, borrowed, aliases)
                 || arms
                     .iter()
-                    .any(|a| block_reads_conflicting_place(&a.body, borrowed))
+                    .any(|a| block_reads_conflicting_place(&a.body, borrowed, aliases))
         }
         Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => false,
     })
@@ -2227,37 +2292,40 @@ fn expr_mutably_borrows_conflict(
     e: &Expr,
     borrowed: &Place,
     fn_passes: &HashMap<&str, Vec<Pass>>,
+    aliases: &HashMap<u32, Place>,
 ) -> bool {
     match &e.kind {
         ExprKind::Call { func, args, .. } => {
             let passes = fn_passes.get(func.as_str());
             args.iter().enumerate().any(|(k, a)| match a {
-                Arg::Value(x) => expr_mutably_borrows_conflict(x, borrowed, fn_passes),
+                Arg::Value(x) => expr_mutably_borrows_conflict(x, borrowed, fn_passes, aliases),
                 Arg::Place(p) => {
                     let is_mut = passes
                         .and_then(|ps| ps.get(k))
                         .is_none_or(|&pass| pass == Pass::RefMut);
-                    (is_mut && places_conflict_in_rust(borrowed, p))
-                        || place_indices_mutably_borrow(p, borrowed, fn_passes)
+                    (is_mut && places_conflict_in_rust(borrowed, p, aliases))
+                        || place_indices_mutably_borrow(p, borrowed, fn_passes, aliases)
                 }
             })
         }
-        ExprKind::Block { body, .. } => block_mutably_borrows_conflict(body, borrowed, fn_passes),
+        ExprKind::Block { body, .. } => {
+            block_mutably_borrows_conflict(body, borrowed, fn_passes, aliases)
+        }
         ExprKind::Unary(_, x)
         | ExprKind::Cast(x)
         | ExprKind::Field(x, _)
         | ExprKind::Fill(x)
         | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
-            expr_mutably_borrows_conflict(x, borrowed, fn_passes)
+            expr_mutably_borrows_conflict(x, borrowed, fn_passes, aliases)
         }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            expr_mutably_borrows_conflict(a, borrowed, fn_passes)
-                || expr_mutably_borrows_conflict(b, borrowed, fn_passes)
+            expr_mutably_borrows_conflict(a, borrowed, fn_passes, aliases)
+                || expr_mutably_borrows_conflict(b, borrowed, fn_passes, aliases)
         }
         ExprKind::Select(c, a, b) => {
-            expr_mutably_borrows_conflict(c, borrowed, fn_passes)
-                || expr_mutably_borrows_conflict(a, borrowed, fn_passes)
-                || expr_mutably_borrows_conflict(b, borrowed, fn_passes)
+            expr_mutably_borrows_conflict(c, borrowed, fn_passes, aliases)
+                || expr_mutably_borrows_conflict(a, borrowed, fn_passes, aliases)
+                || expr_mutably_borrows_conflict(b, borrowed, fn_passes, aliases)
         }
         ExprKind::Intrinsic(_, xs)
         | ExprKind::Array(xs)
@@ -2265,7 +2333,7 @@ fn expr_mutably_borrows_conflict(
         | ExprKind::Host(_, xs)
         | ExprKind::Arena(_, xs) => xs
             .iter()
-            .any(|x| expr_mutably_borrows_conflict(x, borrowed, fn_passes)),
+            .any(|x| expr_mutably_borrows_conflict(x, borrowed, fn_passes, aliases)),
         _ => false,
     }
 }
@@ -2274,14 +2342,15 @@ fn place_indices_mutably_borrow(
     p: &Place,
     borrowed: &Place,
     fn_passes: &HashMap<&str, Vec<Pass>>,
+    aliases: &HashMap<u32, Place>,
 ) -> bool {
     match p {
         Place::Local(_) => false,
         Place::Index(b, i) => {
-            place_indices_mutably_borrow(b, borrowed, fn_passes)
-                || expr_mutably_borrows_conflict(i, borrowed, fn_passes)
+            place_indices_mutably_borrow(b, borrowed, fn_passes, aliases)
+                || expr_mutably_borrows_conflict(i, borrowed, fn_passes, aliases)
         }
-        Place::Field(b, _) => place_indices_mutably_borrow(b, borrowed, fn_passes),
+        Place::Field(b, _) => place_indices_mutably_borrow(b, borrowed, fn_passes, aliases),
     }
 }
 
@@ -2289,42 +2358,43 @@ fn block_mutably_borrows_conflict(
     b: &Block,
     borrowed: &Place,
     fn_passes: &HashMap<&str, Vec<Pass>>,
+    aliases: &HashMap<u32, Place>,
 ) -> bool {
     b.stmts.iter().any(|s| match s {
         Stmt::Assign { place, value } => {
-            places_conflict_in_rust(borrowed, place)
-                || place_indices_mutably_borrow(place, borrowed, fn_passes)
-                || expr_mutably_borrows_conflict(value, borrowed, fn_passes)
+            places_conflict_in_rust(borrowed, place, aliases)
+                || place_indices_mutably_borrow(place, borrowed, fn_passes, aliases)
+                || expr_mutably_borrows_conflict(value, borrowed, fn_passes, aliases)
         }
         Stmt::LetRef { place, mutable, .. } => {
-            (*mutable && places_conflict_in_rust(borrowed, place))
-                || place_indices_mutably_borrow(place, borrowed, fn_passes)
+            (*mutable && places_conflict_in_rust(borrowed, place, aliases))
+                || place_indices_mutably_borrow(place, borrowed, fn_passes, aliases)
         }
         Stmt::Let { init: e, .. }
         | Stmt::Expr(e)
         | Stmt::Return(Some(e))
         | Stmt::Exit { value: Some(e), .. } => {
-            expr_mutably_borrows_conflict(e, borrowed, fn_passes)
+            expr_mutably_borrows_conflict(e, borrowed, fn_passes, aliases)
         }
         Stmt::If { cond, then, els } => {
-            expr_mutably_borrows_conflict(cond, borrowed, fn_passes)
-                || block_mutably_borrows_conflict(then, borrowed, fn_passes)
-                || els
-                    .as_ref()
-                    .is_some_and(|e| block_mutably_borrows_conflict(e, borrowed, fn_passes))
+            expr_mutably_borrows_conflict(cond, borrowed, fn_passes, aliases)
+                || block_mutably_borrows_conflict(then, borrowed, fn_passes, aliases)
+                || els.as_ref().is_some_and(|e| {
+                    block_mutably_borrows_conflict(e, borrowed, fn_passes, aliases)
+                })
         }
         Stmt::While { cond, body } => {
-            expr_mutably_borrows_conflict(cond, borrowed, fn_passes)
-                || block_mutably_borrows_conflict(body, borrowed, fn_passes)
+            expr_mutably_borrows_conflict(cond, borrowed, fn_passes, aliases)
+                || block_mutably_borrows_conflict(body, borrowed, fn_passes, aliases)
         }
         Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-            block_mutably_borrows_conflict(body, borrowed, fn_passes)
+            block_mutably_borrows_conflict(body, borrowed, fn_passes, aliases)
         }
         Stmt::Switch { scrutinee, arms } => {
-            expr_mutably_borrows_conflict(scrutinee, borrowed, fn_passes)
+            expr_mutably_borrows_conflict(scrutinee, borrowed, fn_passes, aliases)
                 || arms
                     .iter()
-                    .any(|a| block_mutably_borrows_conflict(&a.body, borrowed, fn_passes))
+                    .any(|a| block_mutably_borrows_conflict(&a.body, borrowed, fn_passes, aliases))
         }
         Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => false,
     })
@@ -2360,7 +2430,11 @@ fn sanitize_ident(name: &str) -> String {
     }
 }
 
-fn collect_let_ref_kinds(b: &Block, kinds: &mut [BindingKind]) -> R<()> {
+fn collect_let_ref_kinds(
+    b: &Block,
+    kinds: &mut [BindingKind],
+    aliases: &mut HashMap<u32, Place>,
+) -> R<()> {
     for s in &b.stmts {
         match s {
             Stmt::LetRef {
@@ -2377,34 +2451,35 @@ fn collect_let_ref_kinds(b: &Block, kinds: &mut [BindingKind]) -> R<()> {
                 } else {
                     BindingKind::Ref
                 };
-                collect_let_ref_place(place, kinds)?;
+                aliases.insert(local.0, place.clone());
+                collect_let_ref_place(place, kinds, aliases)?;
             }
             Stmt::Let { init: e, .. }
             | Stmt::Expr(e)
             | Stmt::Return(Some(e))
-            | Stmt::Exit { value: Some(e), .. } => collect_let_ref_expr(e, kinds)?,
+            | Stmt::Exit { value: Some(e), .. } => collect_let_ref_expr(e, kinds, aliases)?,
             Stmt::Assign { place, value } => {
-                collect_let_ref_place(place, kinds)?;
-                collect_let_ref_expr(value, kinds)?;
+                collect_let_ref_place(place, kinds, aliases)?;
+                collect_let_ref_expr(value, kinds, aliases)?;
             }
             Stmt::If { cond, then, els } => {
-                collect_let_ref_expr(cond, kinds)?;
-                collect_let_ref_kinds(then, kinds)?;
+                collect_let_ref_expr(cond, kinds, aliases)?;
+                collect_let_ref_kinds(then, kinds, aliases)?;
                 if let Some(e) = els {
-                    collect_let_ref_kinds(e, kinds)?;
+                    collect_let_ref_kinds(e, kinds, aliases)?;
                 }
             }
             Stmt::While { cond, body } => {
-                collect_let_ref_expr(cond, kinds)?;
-                collect_let_ref_kinds(body, kinds)?;
+                collect_let_ref_expr(cond, kinds, aliases)?;
+                collect_let_ref_kinds(body, kinds, aliases)?;
             }
             Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                collect_let_ref_kinds(body, kinds)?;
+                collect_let_ref_kinds(body, kinds, aliases)?;
             }
             Stmt::Switch { scrutinee, arms } => {
-                collect_let_ref_expr(scrutinee, kinds)?;
+                collect_let_ref_expr(scrutinee, kinds, aliases)?;
                 for a in arms {
-                    collect_let_ref_kinds(&a.body, kinds)?;
+                    collect_let_ref_kinds(&a.body, kinds, aliases)?;
                 }
             }
             Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
@@ -2413,42 +2488,54 @@ fn collect_let_ref_kinds(b: &Block, kinds: &mut [BindingKind]) -> R<()> {
     Ok(())
 }
 
-fn collect_let_ref_place(p: &Place, kinds: &mut [BindingKind]) -> R<()> {
+fn collect_let_ref_place(
+    p: &Place,
+    kinds: &mut [BindingKind],
+    aliases: &mut HashMap<u32, Place>,
+) -> R<()> {
     match p {
         Place::Local(_) => Ok(()),
         Place::Index(b, i) => {
-            collect_let_ref_place(b, kinds)?;
-            collect_let_ref_expr(i, kinds)
+            collect_let_ref_place(b, kinds, aliases)?;
+            collect_let_ref_expr(i, kinds, aliases)
         }
-        Place::Field(b, _) => collect_let_ref_place(b, kinds),
+        Place::Field(b, _) => collect_let_ref_place(b, kinds, aliases),
     }
 }
 
-fn collect_let_ref_expr(e: &Expr, kinds: &mut [BindingKind]) -> R<()> {
+fn collect_let_ref_expr(
+    e: &Expr,
+    kinds: &mut [BindingKind],
+    aliases: &mut HashMap<u32, Place>,
+) -> R<()> {
     match &e.kind {
-        ExprKind::Block { body, .. } => collect_let_ref_kinds(body, kinds),
+        ExprKind::Block { body, .. } => collect_let_ref_kinds(body, kinds, aliases),
         ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Field(x, _) | ExprKind::Fill(x) => {
-            collect_let_ref_expr(x, kinds)
+            collect_let_ref_expr(x, kinds, aliases)
         }
         ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-            collect_let_ref_expr(a, kinds)?;
-            collect_let_ref_expr(b, kinds)
+            collect_let_ref_expr(a, kinds, aliases)?;
+            collect_let_ref_expr(b, kinds, aliases)
         }
         ExprKind::Select(c, a, b) => {
-            collect_let_ref_expr(c, kinds)?;
-            collect_let_ref_expr(a, kinds)?;
-            collect_let_ref_expr(b, kinds)
+            collect_let_ref_expr(c, kinds, aliases)?;
+            collect_let_ref_expr(a, kinds, aliases)?;
+            collect_let_ref_expr(b, kinds, aliases)
         }
         ExprKind::Intrinsic(_, xs)
         | ExprKind::Array(xs)
         | ExprKind::Tuple(xs)
         | ExprKind::Host(_, xs)
-        | ExprKind::Arena(_, xs) => xs.iter().try_for_each(|x| collect_let_ref_expr(x, kinds)),
+        | ExprKind::Arena(_, xs) => xs
+            .iter()
+            .try_for_each(|x| collect_let_ref_expr(x, kinds, aliases)),
         ExprKind::Call { args, .. } => args.iter().try_for_each(|a| match a {
-            Arg::Value(x) => collect_let_ref_expr(x, kinds),
-            Arg::Place(p) => collect_let_ref_place(p, kinds),
+            Arg::Value(x) => collect_let_ref_expr(x, kinds, aliases),
+            Arg::Place(p) => collect_let_ref_place(p, kinds, aliases),
         }),
-        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => collect_let_ref_expr(x, kinds),
+        ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => {
+            collect_let_ref_expr(x, kinds, aliases)
+        }
         _ => Ok(()),
     }
 }

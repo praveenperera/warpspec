@@ -340,11 +340,17 @@ struct LiveCode {
     /// `live_tableau` with `out` given its length, where the model has them
     fns: Vec<(ItemFn, Sig)>,
     tables: BTreeMap<String, Table>,
+    /// All constant names declared inside `mod live` (blocks silent fallback to outer constants).
+    local_consts: Vec<String>,
 }
 
 impl LiveCode {
+    fn install_live_consts(&self, m: &mut ModuleCx) {
+        install_live_consts_map(m, self.state_atoms, self.step_atoms, &self.local_consts);
+    }
+
     /// The `live` module's items: its atom functions, with their signatures, and its tables
-    fn collect(m: &ModuleCx, items: &[&Item]) -> R<Self> {
+    fn collect(m: &mut ModuleCx, items: &[&Item]) -> R<Self> {
         let consts: HashMap<String, &SynExpr> = items
             .iter()
             .filter_map(|it| match it {
@@ -352,6 +358,7 @@ impl LiveCode {
                 _ => None,
             })
             .collect();
+        let local_consts: Vec<String> = consts.keys().cloned().collect();
         let get = |n: &str| {
             consts
                 .get(n)
@@ -386,6 +393,29 @@ impl LiveCode {
                 table(e).map_err(|e| format!("TABLEAU_ATOMS: {e}"))?,
             );
         }
+        // Install `mod live` constants BEFORE parsing function signatures so helper parameter
+        // and return types like `[u64; STATE_ATOMS]` resolve inside `mod live`'s own scope.
+        install_live_consts_map(m, state_atoms, step_atoms, &local_consts);
+        let res = Self::collect_fns(m, items, state_atoms, step_atoms, view, &tables);
+        m.live_consts.clear();
+        let fns = res?;
+        Ok(Self {
+            state_atoms,
+            step_atoms,
+            fns,
+            tables,
+            local_consts,
+        })
+    }
+
+    fn collect_fns(
+        m: &ModuleCx,
+        items: &[&Item],
+        state_atoms: u64,
+        step_atoms: u64,
+        view: bool,
+        tables: &BTreeMap<String, Table>,
+    ) -> R<Vec<(ItemFn, Sig)>> {
         let mut fns = Vec::new();
         let words = |n: u64| n.div_ceil(64).max(1);
         for (name, words) in [("state", words(state_atoms)), ("step", words(step_atoms))] {
@@ -525,12 +555,7 @@ impl LiveCode {
             let sig = m.sig(f)?;
             fns.push(((*f).clone(), sig));
         }
-        Ok(Self {
-            state_atoms,
-            step_atoms,
-            fns,
-            tables,
-        })
+        Ok(fns)
     }
 
     fn lower(&self, m: &mut ModuleCx) -> R<Live> {
@@ -538,7 +563,7 @@ impl LiveCode {
         // liveness bodies so unqualified references resolve to `live`'s own items while `super::`
         // resolves to top-level model items.
         m.live_fns.clear();
-        m.live_consts.clear();
+        self.install_live_consts(m);
         for (f, sig) in &self.fns {
             let ir_name = f.sig.ident.to_string();
             let local_name = match ir_name.as_str() {
@@ -556,51 +581,11 @@ impl LiveCode {
                 .is_some()
             {
                 m.live_fns.clear();
+                m.live_consts.clear();
                 return Err(format!(
                     "live::{local_name} collides with another live function"
                 ));
             }
-        }
-        m.live_consts.insert(
-            "ON",
-            Some((
-                Expr {
-                    kind: ExprKind::Bool(true),
-                    ty: Ty::Bool,
-                },
-                T::Bool,
-            )),
-        );
-        m.live_consts.insert(
-            "STATE_ATOMS",
-            Some((
-                Expr {
-                    kind: ExprKind::Int(i128::from(self.state_atoms)),
-                    ty: Ty::Int(Int::U64),
-                },
-                T::Int(Int::U64),
-            )),
-        );
-        m.live_consts.insert(
-            "STEP_ATOMS",
-            Some((
-                Expr {
-                    kind: ExprKind::Int(i128::from(self.step_atoms)),
-                    ty: Ty::Int(Int::U64),
-                },
-                T::Int(Int::U64),
-            )),
-        );
-        for table_const in [
-            "ATOM_NAMES",
-            "FAIR",
-            "INIT",
-            "ACTION",
-            "CHECKS",
-            "SOLUTIONS",
-            "TABLEAU_ATOMS",
-        ] {
-            m.live_consts.insert(table_const, None);
         }
         let funcs = self
             .fns
@@ -616,6 +601,60 @@ impl LiveCode {
             tables: self.tables.clone(),
         })
     }
+}
+
+fn install_live_consts_map(
+    m: &mut ModuleCx,
+    state_atoms: u64,
+    step_atoms: u64,
+    local_consts: &[String],
+) {
+    m.live_consts.clear();
+    // Every `const` declared inside `mod live` blocks fallback to outer constants of the same name.
+    for name in local_consts {
+        m.live_consts.insert(name.clone(), None);
+    }
+    for table_const in [
+        "ATOM_NAMES",
+        "FAIR",
+        "INIT",
+        "ACTION",
+        "CHECKS",
+        "SOLUTIONS",
+        "TABLEAU_ATOMS",
+    ] {
+        m.live_consts.insert(table_const.to_string(), None);
+    }
+    m.live_consts.insert(
+        "ON".to_string(),
+        Some((
+            Expr {
+                kind: ExprKind::Bool(true),
+                ty: Ty::Bool,
+            },
+            T::Bool,
+        )),
+    );
+    m.live_consts.insert(
+        "STATE_ATOMS".to_string(),
+        Some((
+            Expr {
+                kind: ExprKind::Int(i128::from(state_atoms)),
+                ty: Ty::Int(Int::U64),
+            },
+            T::Int(Int::U64),
+        )),
+    );
+    m.live_consts.insert(
+        "STEP_ATOMS".to_string(),
+        Some((
+            Expr {
+                kind: ExprKind::Int(i128::from(step_atoms)),
+                ty: Ty::Int(Int::U64),
+            },
+            T::Int(Int::U64),
+        )),
+    );
 }
 
 /// A constant table of the `live` module
@@ -770,9 +809,10 @@ struct ModuleCx {
     fns: HashMap<String, Sig>,
     /// While lowering `mod live`, maps local names (`state`, `step`, ...) to `(ir_name, Sig)`.
     live_fns: HashMap<String, (String, Sig)>,
-    /// While lowering `mod live`, shadows `mod live`'s own constants (`ON`, `STATE_ATOMS`,
-    /// `STEP_ATOMS`, and table names as `None`) so they never resolve to outer constants.
-    live_consts: HashMap<&'static str, Option<(Expr, T)>>,
+    /// While lowering `mod live`, shadows every `const` declared inside `mod live`
+    /// (`ON`, `STATE_ATOMS`, `STEP_ATOMS` as `Some`, tables and unsupported local consts as `None`)
+    /// so unqualified references never silently resolve to outer constants.
+    live_consts: HashMap<String, Option<(Expr, T)>>,
     init: Vec<u64>,
     invariant_names: Vec<String>,
     /// `INIT_EVAL_ERROR`, which a model from an older generator leaves out
@@ -1045,7 +1085,14 @@ impl ModuleCx {
                     .map(|s| s.ident.to_string())
                     .collect();
                 match segs.as_slice() {
-                    [n] => self.consts.get(n).map(|c| c.ty.clone()),
+                    [n] => {
+                        if let Some(live_c) = self.live_consts.get(n.as_str()) {
+                            live_c.as_ref().map(|(_, t)| t.clone())
+                        } else {
+                            self.consts.get(n).map(|c| c.ty.clone())
+                        }
+                    }
+                    [s, n] if s == "super" => self.consts.get(n).map(|c| c.ty.clone()),
                     [t, _] => Int::from_rust(t).map(T::Int),
                     _ => None,
                 }

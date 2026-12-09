@@ -224,6 +224,33 @@ pub(crate) fn is_valid_ident(name: &str) -> bool {
     !is_rust_keyword(name)
 }
 
+/// Whether `name` is a reserved top-level model metadata item (`State`, `Sink`, `INIT`,
+/// `INVARIANT_NAMES`, etc.) that a function name may not collide with.
+pub(crate) fn is_reserved_meta_item(name: &str) -> bool {
+    matches!(
+        name,
+        "W" | "State"
+            | "Sink"
+            | "INIT"
+            | "INIT_GENERATED"
+            | "CHECK_DEADLOCK"
+            | "INVARIANT_NAMES"
+            | "INV_EVAL_ERROR"
+            | "INV_OVERFLOW"
+            | "VIEW"
+            | "INIT_ERROR"
+            | "INV_ONE_CODE"
+            | "INIT_EVAL_ERROR"
+            | "INIT_CONSTRAINT_ERROR"
+            | "INIT_PRUNED"
+            | "INIT_AT"
+            | "PRUNED_PROPERTY"
+            | "PRUNED_TRUNCATED"
+            | "RT_ONE_WORKER"
+            | "RT_PRINTS"
+    )
+}
+
 /// Validates that `val` matches `ty` recursively, including integer ranges and aggregate shapes.
 pub fn const_val_matches_ty(val: &ConstVal, ty: &Ty) -> bool {
     match (val, ty) {
@@ -1961,7 +1988,7 @@ impl ModuleBuilder {
         if !is_valid_ident(&name) {
             return Err(BuildError::InvalidIdent(name));
         }
-        if self.const_tys.contains_key(&name) {
+        if self.const_tys.contains_key(&name) || self.func_sigs.contains_key(&name) {
             return Err(BuildError::DuplicateConst(name));
         }
         if !const_val_matches_ty(&value, &ty) {
@@ -2111,10 +2138,10 @@ impl ModuleBuilder {
         sink: bool,
     ) -> BuildResult<()> {
         let name = name.into();
-        if !is_valid_ident(&name) {
+        if !is_valid_ident(&name) || is_reserved_meta_item(&name) {
             return Err(BuildError::InvalidIdent(name));
         }
-        if self.live_funcs.contains(&name) {
+        if self.live_funcs.contains(&name) || self.const_tys.contains_key(&name) {
             return Err(BuildError::DuplicateFunc(name));
         }
         let sig = FuncSig { params, ret, sink };
@@ -2143,10 +2170,13 @@ impl ModuleBuilder {
         F: FnOnce(&mut FnBuilder<'_>) -> BuildResult<()>,
     {
         let name = name.into();
-        if !is_valid_ident(&name) {
+        if !is_valid_ident(&name) || is_reserved_meta_item(&name) {
             return Err(BuildError::InvalidIdent(name));
         }
-        if self.defined_funcs.contains(&name) || self.live_funcs.contains(&name) {
+        if self.defined_funcs.contains(&name)
+            || self.live_funcs.contains(&name)
+            || self.const_tys.contains_key(&name)
+        {
             return Err(BuildError::DuplicateFunc(name));
         }
         let mut fb = FnBuilder::new(name.clone(), ret, sink, &self.const_tys, &self.func_sigs)?;
@@ -2269,6 +2299,12 @@ impl LiveBuilder<'_> {
     {
         let name = name.into();
         if !is_valid_ident(&name) {
+            return Err(BuildError::InvalidIdent(name));
+        }
+        if matches!(
+            name.as_str(),
+            "state" | "step" | "init" | "step_fault" | "atom_fault" | "tableau"
+        ) {
             return Err(BuildError::InvalidIdent(name));
         }
         let mapped = match name.as_str() {

@@ -1279,9 +1279,47 @@ fn main() {{
         .unwrap();
     assert!(emit_rust(&mb_idx_mut.finish().unwrap()).is_err());
 
-    // Helper inside `mod live` reading `ON` AND using `[0u64; STATE_ATOMS].len()` must see
-    // `live::ON` (true) and `live::STATE_ATOMS` (1), NOT outer `ON = false` / `STATE_ATOMS = 2`,
-    // and defining `live::live_state` or `live::live_init` must be refused.
+    // Alias-aware borrow check: `let r = &mut x; take(&x, &mut a[bump(&mut *r)])` must also be rejected.
+    let mut mb_alias_mut = ModuleBuilder::new();
+    mb_alias_mut
+        .func("bump_idx", Ty::Int(Int::U64), false, |fb| {
+            let x = fb.param_typed::<u64>("x", Pass::RefMut)?;
+            let mut b = fb.body();
+            b.assign_typed(&x, x.get() + TypedVal::lit(1u64))?;
+            b.ret(TypedVal::lit(0u64))
+        })
+        .unwrap();
+    mb_alias_mut
+        .func("take_ref_and_mut", Ty::Int(Int::U64), false, |fb| {
+            let x = fb.param_typed::<u64>("x", Pass::Ref)?;
+            let elem = fb.param_typed::<u64>("elem", Pass::RefMut)?;
+            let mut b = fb.body();
+            b.assign_typed(&elem, elem.get() + TypedVal::lit(1u64))?;
+            b.ret(x.get())
+        })
+        .unwrap();
+    mb_alias_mut
+        .func("bad_alias_idx_mut", Ty::Int(Int::U64), false, |fb| {
+            let mut b = fb.body();
+            let x = b.let_typed::<u64>("x", TypedVal::lit(0u64))?;
+            let r = b.let_ref("r", x.place().into_staged(), true)?;
+            let arr = b.let_val("arr", StagedVal::fill(StagedVal::u64(0), 2))?;
+            let idx = b.call("bump_idx", vec![StagedArg::place(r.place())])?;
+            let out = b.call(
+                "take_ref_and_mut",
+                vec![
+                    StagedArg::place(x.place().into_staged()),
+                    StagedArg::place(arr.place().index(idx)?),
+                ],
+            )?;
+            b.ret(out)
+        })
+        .unwrap();
+    assert!(emit_rust(&mb_alias_mut.finish().unwrap()).is_err());
+
+    // Helper inside `mod live` reading `ON`, using `[u64; STATE_ATOMS]` in BOTH signature and body,
+    // and using `(super::BIG_N as usize) >> 32` must resolve every const and type accurately,
+    // while an unsupported local `mod live` const `FLAG` must block silent fallback to outer `FLAG`.
     let live_const_src = r#"
 pub const W: usize = 1;
 pub type State = [u64; W];
@@ -1294,6 +1332,8 @@ pub const INV_EVAL_ERROR: u32 = 1 << 30;
 pub const INV_OVERFLOW: u32 = 1 << 29;
 pub const ON: bool = false;
 pub const STATE_ATOMS: usize = 2;
+pub const BIG_N: u64 = 1u64 << 32;
+pub const FLAG: bool = false;
 pub fn successors<S: Sink>(_s: &State, _sink: &mut S) -> u32 { 0 }
 pub fn invariants_hold(_s: &State) -> u32 { 0 }
 pub fn fingerprint(s: &State) -> u64 { s[0] }
@@ -1308,20 +1348,20 @@ pub mod live {
     pub const ACTION: &[(&str, u32)] = &[];
     pub const CHECKS: &[(&str, &[(bool, &[u32], &[u32])], &[&[u32]])] = &[];
     pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[];
-    pub fn helper() -> u64 {
-        let arr: [u64; STATE_ATOMS] = [0u64; STATE_ATOMS];
-        if ON { arr.len() as u64 } else { 99 }
+    pub fn helper(arr: [u64; STATE_ATOMS]) -> u64 {
+        let wide: [u64; (super::BIG_N as usize) >> 32] = [0u64; (super::BIG_N as usize) >> 32];
+        if ON { (arr.len() + wide.len()) as u64 } else { 99 }
     }
     pub fn state(_s: &State, _init: bool, out: &mut [u64; 1]) -> u32 {
-        out[0] = helper();
+        out[0] = helper([0u64; STATE_ATOMS]);
         0
     }
     pub fn step(_s: &State, _t: &State, _real: bool, out: &mut [u64; 1]) -> u32 { let _ = out; 0 }
 }
 "#;
-    let lc_mod = lower(live_const_src).expect("lower live ON/STATE_ATOMS shadowing");
+    let lc_mod = lower(live_const_src).expect("lower live ON/STATE_ATOMS/BIG_N");
     assert!(matches!(lc_mod.live, Liveness::Lowered(_)));
-    let lc_it = Interp::new(&lc_mod).expect("interp live ON/STATE_ATOMS");
+    let lc_it = Interp::new(&lc_mod).expect("interp live ON/STATE_ATOMS/BIG_N");
     let mut lc_args = [
         Value::Array(vec![Value::Int(Int::U64, 0)]),
         Value::Bool(false),
@@ -1333,8 +1373,24 @@ pub mod live {
     );
     assert_eq!(
         lc_args[2],
-        Value::Array(vec![Value::Int(Int::U64, 1)]),
-        "live::helper must read live::ON (true) and live::STATE_ATOMS (1), not outer consts"
+        Value::Array(vec![Value::Int(Int::U64, 2)]),
+        "live::helper must read live::ON (true), live::STATE_ATOMS (1) in sig & body, and (super::BIG_N as usize) >> 32 == 1"
+    );
+
+    // Local `const FLAG: bool = true` in `mod live` must block silent fallback to outer `FLAG = false`.
+    let live_flag_src = live_const_src
+        .replace(
+            "pub const ON: bool = true;",
+            "pub const ON: bool = true;\n    pub const FLAG: bool = true;",
+        )
+        .replace(
+            "if ON { (arr.len() + wide.len()) as u64 } else { 99 }",
+            "if FLAG { 1 } else { 0 }",
+        );
+    let lf_mod = lower(&live_flag_src).expect("outer lowers");
+    assert!(
+        matches!(lf_mod.live, Liveness::Unsupported(_)),
+        "unsupported local const FLAG inside mod live must block fallback to outer FLAG"
     );
 
     for bad_helper in [
