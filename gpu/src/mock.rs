@@ -1298,6 +1298,11 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             err.to_string().contains("simulated GPU device error"),
             "{err:#}"
         );
+        // Reusing a consumed SpillAdapter is refused rather than silently reading stale hot keys
+        let reuse = run_spill(&mut adapter, &meta, &cfg, 1, false)
+            .err()
+            .expect("reusing SpillAdapter must fail");
+        assert!(reuse.to_string().contains("cannot be reused"), "{reuse:#}");
     }
 }
 

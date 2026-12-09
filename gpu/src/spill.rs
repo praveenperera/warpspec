@@ -100,6 +100,7 @@ pub struct SpillAdapter<D> {
     fill: u64,
     depth: u64,
     last_overflow: Option<Full>,
+    used: bool,
 }
 
 impl<D: SpillDevice> SpillAdapter<D> {
@@ -109,7 +110,17 @@ impl<D: SpillDevice> SpillAdapter<D> {
             fill: 0,
             depth: 0,
             last_overflow: None,
+            used: false,
         }
+    }
+
+    /// Marks this adapter as consumed by one search run, refusing reuse against a dirty hot set.
+    pub(crate) fn claim_run(&mut self) -> Result<()> {
+        if self.used {
+            bail!("SpillAdapter cannot be reused across searches; construct a fresh adapter");
+        }
+        self.used = true;
+        Ok(())
     }
 
     pub fn dev(&self) -> &D {
@@ -312,6 +323,7 @@ pub fn run_spill<D: SpillDevice>(
 ) -> Result<SpillOutcome> {
     meta.refuse_under_view(ViewMode::Compact)
         .map_err(|why| eyre::eyre!(why))?;
+    adapter.claim_run()?;
     let threads = threads.max(1);
     let check = |err: u64, inv: u32| -> Result<()> {
         if err == 0 {

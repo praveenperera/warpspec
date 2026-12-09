@@ -920,6 +920,11 @@ fn lasso<D: LiveDevice>(
     run.over_states(c, Sweep::Start, base)?;
     let start = run.dev.read_pctl(P_START)?;
     let cells = u64::from(run.n) * u64::from(k);
+    if u64::from(start) >= cells {
+        return Err(checker(format!(
+            "the liveness pass reported an out-of-range lasso start cell {start} (cells {cells})"
+        )));
+    }
 
     let mut stem = vec![start];
     let mut v = start;
@@ -930,6 +935,11 @@ fn lasso<D: LiveDevice>(
             ));
         }
         v = run.dev.read_par(v)?;
+        if u64::from(v) >= cells {
+            return Err(checker(format!(
+                "the liveness pass reported an out-of-range parent cell {v} (cells {cells})"
+            )));
+        }
         stem.push(v);
     }
     stem.reverse();
@@ -1031,6 +1041,12 @@ fn seek<D: LiveDevice>(
         return Ok(Vec::new());
     }
     let cells = u64::from(run.n) * u64::from(k);
+    if u64::from(v) >= cells || u64::from(u) >= cells {
+        let label = run.dev.backend_label();
+        return Err(checker(format!(
+            "the {label} liveness pass's seek returned out-of-range cells ({u}, {v}) (cells {cells})"
+        )));
+    }
     let mut path = vec![v];
     let mut x = u;
     while x != cur {
@@ -1042,6 +1058,12 @@ fn seek<D: LiveDevice>(
         }
         path.push(x);
         x = run.dev.read_col(x)?;
+        if u64::from(x) >= cells {
+            let label = run.dev.backend_label();
+            return Err(checker(format!(
+                "the {label} liveness pass's seek parent {x} is out of range (cells {cells})"
+            )));
+        }
     }
     path.reverse();
     Ok(path)
@@ -1123,16 +1145,32 @@ fn validate_lasso<D: LiveDevice>(
             .push(StepReq { idx, q, in_cycle });
     }
 
+    let ring = &cycle[..cycle.len() - 1];
+    // Pre-compute which fairness constraints are already satisfied by the cycle's state bits
+    // so edge streaming skips reading step bits once transitions and remaining constraints hold.
+    let mut fair_ok: Vec<bool> = fair
+        .iter()
+        .map(|f| {
+            let mut enabled = ring
+                .iter()
+                .map(|&v| sbits.get(&split(v).0).is_some_and(|b| bit(b, f.enabled)));
+            if f.strong {
+                !enabled.any(|x| x)
+            } else {
+                enabled.any(|x| !x)
+            }
+        })
+        .collect();
+
     let mut step_matched = vec![false; all_steps.len()];
-    let mut fair_taken = vec![false; fair.len()];
 
     let mut check_edge = |e: u64, s: u32, t: u32| -> Result<(), LiveError> {
         let Some(reqs) = by_pair.get(&(s, t)) else {
             return Ok(());
         };
-        let needs_any = reqs.iter().any(|r| {
-            !step_matched[r.idx] || (r.in_cycle && fair_taken.iter().any(|&taken| !taken))
-        });
+        let needs_any = reqs
+            .iter()
+            .any(|r| !step_matched[r.idx] || (r.in_cycle && fair_ok.iter().any(|&ok| !ok)));
         if !needs_any {
             return Ok(());
         }
@@ -1142,8 +1180,8 @@ fn validate_lasso<D: LiveDevice>(
                 step_matched[r.idx] = true;
                 if r.in_cycle {
                     for (j, f) in fair.iter().enumerate() {
-                        if !fair_taken[j] && bit(&eb, f.step) {
-                            fair_taken[j] = true;
+                        if !fair_ok[j] && bit(&eb, f.step) {
+                            fair_ok[j] = true;
                         }
                     }
                 }
@@ -1184,23 +1222,13 @@ fn validate_lasso<D: LiveDevice>(
         }
     }
 
-    let ring = &cycle[..cycle.len() - 1];
     for (i, set) in chk.accept.iter().enumerate() {
         if !ring.iter().any(|&v| set.contains(&(split(v).1 as u32))) {
             return Ok(Err(format!("the cycle misses acceptance set {i}")));
         }
     }
     for (j, f) in fair.iter().enumerate() {
-        let mut enabled = ring
-            .iter()
-            .map(|&v| sbits.get(&split(v).0).is_some_and(|b| bit(b, f.enabled)));
-        let ok = fair_taken[j]
-            || if f.strong {
-                !enabled.any(|x| x)
-            } else {
-                enabled.any(|x| !x)
-            };
-        if !ok {
+        if !fair_ok[j] {
             return Ok(Err(format!(
                 "the cycle is unfair to constraint {j} ({})",
                 if f.strong { "SF" } else { "WF" }

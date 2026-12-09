@@ -240,6 +240,45 @@ impl MetalLive {
         unsafe { b.slice_mut::<u32>(xs.len()).copy_from_slice(xs) };
         Ok(b)
     }
+
+    fn read_u32_checked(buf: &Buffer, idx: usize, what: &str) -> Result<u32, LiveError> {
+        let end = idx
+            .checked_add(1)
+            .and_then(|n| n.checked_mul(size_of::<u32>()))
+            .ok_or_else(|| {
+                LiveError::Failed(format!("checker error: {what} index {idx} overflows"))
+            })?;
+        if end > buf.bytes {
+            return Err(LiveError::Failed(format!(
+                "checker error: {what} index {idx} exceeds buffer ({} bytes)",
+                buf.bytes
+            )));
+        }
+        // SAFETY: nothing is queued and `end <= buf.bytes`
+        Ok(unsafe { buf.slice::<u32>(idx + 1)[idx] })
+    }
+
+    fn read_vec_checked<T: Copy>(
+        buf: &Buffer,
+        start: usize,
+        len: usize,
+        what: &str,
+    ) -> Result<Vec<T>, LiveError> {
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| LiveError::Failed(format!("checker error: {what} range overflows")))?;
+        let bytes = end
+            .checked_mul(size_of::<T>())
+            .ok_or_else(|| LiveError::Failed(format!("checker error: {what} bytes overflow")))?;
+        if bytes > buf.bytes {
+            return Err(LiveError::Failed(format!(
+                "checker error: {what} range {start}..{end} exceeds buffer ({} bytes)",
+                buf.bytes
+            )));
+        }
+        // SAFETY: nothing is queued and `end * size_of::<T>() <= buf.bytes`
+        Ok(unsafe { buf.slice::<T>(end)[start..end].to_vec() })
+    }
 }
 
 impl LiveDevice for MetalLive {
@@ -430,47 +469,46 @@ impl LiveDevice for MetalLive {
     }
 
     fn read_reach(&self, cell: u32) -> Result<u32, LiveError> {
-        let i = cell as usize;
-        // SAFETY: nothing is queued and `cell` is in bounds
-        Ok(unsafe { self.prod[REACH].slice::<u32>(i + 1)[i] })
+        Self::read_u32_checked(&self.prod[REACH], cell as usize, "liveness reach")
     }
 
     fn read_par(&self, cell: u32) -> Result<u32, LiveError> {
-        let i = cell as usize;
-        // SAFETY: nothing is queued and `cell` is in bounds
-        Ok(unsafe { self.prod[PAR].slice::<u32>(i + 1)[i] })
+        Self::read_u32_checked(&self.prod[PAR], cell as usize, "liveness parent")
     }
 
     fn read_col(&self, cell: u32) -> Result<u32, LiveError> {
-        let i = cell as usize;
-        // SAFETY: nothing is queued and `cell` is in bounds
-        Ok(unsafe { self.prod[COL].slice::<u32>(i + 1)[i] })
+        Self::read_u32_checked(&self.prod[COL], cell as usize, "liveness seek parent")
     }
 
     fn read_flags(&self, root: u32, fw: u32) -> Result<Vec<u32>, LiveError> {
-        let at = root as usize * fw as usize;
-        // SAFETY: nothing is queued and range is in bounds
-        Ok(unsafe {
-            self.prod[FLAGS].slice::<u32>(at + fw as usize)[at..at + fw as usize].to_vec()
-        })
+        let at = (root as usize).checked_mul(fw as usize).ok_or_else(|| {
+            LiveError::Failed("checker error: liveness flags offset overflows".into())
+        })?;
+        Self::read_vec_checked(&self.prod[FLAGS], at, fw as usize, "liveness flags")
     }
 
     fn read_state_words(&self, s: u32, w: usize) -> Result<Vec<u64>, LiveError> {
-        let at = s as usize * w;
-        // SAFETY: nothing is queued and state `s` was recorded
-        Ok(unsafe { self.states.slice::<u64>(at + w)[at..at + w].to_vec() })
+        let at = (s as usize).checked_mul(w).ok_or_else(|| {
+            LiveError::Failed("checker error: liveness state offset overflows".into())
+        })?;
+        Self::read_vec_checked(&self.states, at, w, "liveness state")
     }
 
     fn read_state_bits(&self, s: u32, sw: usize) -> Result<Vec<u64>, LiveError> {
-        let at = s as usize * sw;
-        // SAFETY: nothing is queued and state `s` was recorded
-        Ok(unsafe { self.sbits.slice::<u64>(at + sw)[at..at + sw].to_vec() })
+        let at = (s as usize).checked_mul(sw).ok_or_else(|| {
+            LiveError::Failed("checker error: liveness state-bits offset overflows".into())
+        })?;
+        Self::read_vec_checked(&self.sbits, at, sw, "liveness state bits")
     }
 
     fn read_step_bits(&self, e: u64, ew: usize) -> Result<Vec<u64>, LiveError> {
-        let at = e as usize * ew;
-        // SAFETY: nothing is queued and edge `e` was recorded
-        Ok(unsafe { self.ebits.slice::<u64>(at + ew)[at..at + ew].to_vec() })
+        let at = usize::try_from(e)
+            .ok()
+            .and_then(|e| e.checked_mul(ew))
+            .ok_or_else(|| {
+                LiveError::Failed("checker error: liveness step-bits offset overflows".into())
+            })?;
+        Self::read_vec_checked(&self.ebits, at, ew, "liveness step bits")
     }
 
     fn scan_edges(
@@ -479,11 +517,22 @@ impl LiveDevice for MetalLive {
         hi: u64,
         visit: &mut dyn FnMut(u64, u32, u32) -> Result<(), LiveError>,
     ) -> Result<(), LiveError> {
-        let (lo_i, hi_i) = (lo as usize, hi as usize);
-        if lo_i >= hi_i {
+        if lo >= hi {
             return Ok(());
         }
-        // SAFETY: nothing is queued and edges `lo..hi` were recorded; scan unified memory in place.
+        let lo_i = usize::try_from(lo)
+            .map_err(|_| LiveError::Failed("checker error: liveness edge lo overflows".into()))?;
+        let hi_i = usize::try_from(hi)
+            .map_err(|_| LiveError::Failed("checker error: liveness edge hi overflows".into()))?;
+        let bytes = hi_i.checked_mul(size_of::<u32>()).ok_or_else(|| {
+            LiveError::Failed("checker error: liveness edge range overflows".into())
+        })?;
+        if bytes > self.src.bytes || bytes > self.dst.bytes {
+            return Err(LiveError::Failed(format!(
+                "checker error: liveness edge range {lo}..{hi} exceeds buffers"
+            )));
+        }
+        // SAFETY: nothing is queued and `hi_i * 4` fits inside both `src` and `dst`.
         let (src, dst) = unsafe {
             (
                 &self.src.slice::<u32>(hi_i)[lo_i..hi_i],
