@@ -253,10 +253,15 @@ impl<'a> Budget<'a> {
         self.admit(bytes)?;
         if xs.size_hint() == (n, Some(n)) {
             self.record_growth(bytes);
-            match List::try_from_exact_len(n, xs.by_ref()) {
+            match List::try_from_exact_len(n, xs.by_ref(), |need| {
+                self.admit_items::<T>(need)?;
+                self.record_items::<T>(need);
+                Ok(())
+            }) {
                 Ok(list) => Ok(Items(list)),
-                Err(None) => Err(self.failed::<T>(n)),
-                Err(Some(mut v)) => {
+                Err(crate::list::ExactErr::Alloc) => Err(self.failed::<T>(n)),
+                Err(crate::list::ExactErr::Admit(e)) => Err(e),
+                Err(crate::list::ExactErr::Mismatch(mut v)) => {
                     for x in xs {
                         self.push(&mut v, x)?;
                     }

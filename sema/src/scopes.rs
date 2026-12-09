@@ -184,40 +184,53 @@ impl<'a> Scopes<'a> {
     }
 
     /// Returns every candidate target module for a named `INSTANCE` `instance_name` visible in
-    /// module `module` (declared directly in `module` — `LOCAL` or non-local — or inherited
-    /// non-locally via `EXTENDS` or bare `INSTANCE`). Multiple bare imports can contribute
-    /// disjoint qualified members under the same prefix `I!`, so callers check each candidate
-    /// whose scope defines the requested member.
-    pub fn named_instance_modules(&self, module: &str, instance_name: &str) -> Vec<&str> {
+    /// module `module`, in SANY's declaration order (own declarations first, then `EXTENDS` and
+    /// bare `INSTANCE` imports in declared order). When `include_local` is `true`, `module`'s
+    /// own `LOCAL` named instances are included; inherited `LOCAL` instances are always skipped,
+    /// and when `include_local` is `false` (nested lookup inside an instantiated module), even
+    /// `module`'s own `LOCAL` named instances are skipped.
+    pub fn named_instance_modules(
+        &self,
+        module: &str,
+        instance_name: &str,
+        include_local: bool,
+    ) -> Vec<&str> {
         let mut out = Vec::new();
         let mut seen = HashSet::new();
-        let mut stack = vec![module];
-        while let Some(m) = stack.pop() {
+        let mut queue = std::collections::VecDeque::from([module]);
+        while let Some(m) = queue.pop_front() {
             if !seen.insert(m) {
                 continue;
             }
             let Some((md, _)) = self.module(m) else {
                 continue;
             };
+            let allow_local = include_local && m == module;
             for inst in &md.instances {
                 if !inst.name.is_empty()
                     && inst.name == instance_name
-                    && (!inst.local || m == module)
+                    && (!inst.local || allow_local)
                     && !out.contains(&inst.module.as_str())
                 {
                     out.push(inst.module.as_str());
                 }
             }
             for e in &md.extends {
-                stack.push(e.as_str());
+                queue.push_back(e.as_str());
             }
             for inst in &md.instances {
-                if inst.name.is_empty() && (!inst.local || m == module) {
-                    stack.push(inst.module.as_str());
+                if inst.name.is_empty() && (!inst.local || allow_local) {
+                    queue.push_back(inst.module.as_str());
                 }
             }
         }
         out
+    }
+
+    /// Resolves `name` in module `m`'s scope with operator-spelling normalization (`\leq` -> `<=`).
+    pub fn resolve_symbol(&self, m: &str, name: &str) -> Option<Sym> {
+        let scope = self.scope(m)?;
+        lookup(&scope, name).cloned()
     }
 
     /// The names module `m` sees: its own, then those its EXTENDS and bare INSTANCEs bring in,

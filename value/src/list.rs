@@ -29,6 +29,16 @@ pub struct List<T> {
     _parts: PhantomData<T>,
 }
 
+/// Outcome when [`List::try_from_exact_len`] does not finish with an exact match.
+pub enum ExactErr<T, E> {
+    /// Allocation failed.
+    Alloc,
+    /// Caller's admission check rejected the fallback buffer before allocating it.
+    Admit(E),
+    /// The iterator yielded fewer or more than the promised length; holds items pulled so far.
+    Mismatch(Vec<T>),
+}
+
 /// What a list's allocation starts with; the parts follow at [`List::layout`]'s offset.
 #[repr(C)]
 struct Header {
@@ -131,17 +141,18 @@ impl<T> List<T> {
     where
         T: Clone,
     {
-        Self::try_from_exact_len(xs.len(), xs.iter().cloned()).ok()
+        Self::try_from_exact_len(xs.len(), xs.iter().cloned(), |_| Ok::<(), ()>(())).ok()
     }
 
     /// Fallibly writes up to `len` items from `it` into one allocation. Returns `Ok(list)` if
-    /// `it` yielded exactly `len` items, `Err(None)` on OOM, or `Err(Some(partial_vec))` if `it`
-    /// yielded fewer or more than `len` items (with any pulled items preserved in `partial_vec`
-    /// and the rest still in `it`).
-    pub fn try_from_exact_len(
+    /// `it` yielded exactly `len` items, `Err(ExactErr::Alloc)` on OOM, `Err(ExactErr::Admit(e))`
+    /// if `admit_fallback` rejects the fallback buffer before allocating it, or
+    /// `Err(ExactErr::Mismatch(partial_vec))` if `it` yielded fewer or more than `len` items.
+    pub fn try_from_exact_len<E>(
         len: usize,
         it: impl Iterator<Item = T>,
-    ) -> Result<Self, Option<Vec<T>>> {
+        admit_fallback: impl FnOnce(usize) -> Result<(), E>,
+    ) -> Result<Self, ExactErr<T, E>> {
         let mut it = it;
         struct Partial<T> {
             ptr: NonNull<Header>,
@@ -164,7 +175,7 @@ impl<T> List<T> {
             }
         }
         let Some(ptr) = Self::try_alloc_for(len) else {
-            return Err(None);
+            return Err(ExactErr::Alloc);
         };
         let (_, offset) = Self::layout(len);
         let mut partial = Partial {
@@ -188,11 +199,13 @@ impl<T> List<T> {
                 _parts: PhantomData,
             });
         }
+        let need = partial.written + usize::from(extra.is_some());
+        if let Err(e) = admit_fallback(need) {
+            return Err(ExactErr::Admit(e));
+        }
         let mut v = Vec::new();
-        if v.try_reserve_exact(partial.written + usize::from(extra.is_some()))
-            .is_err()
-        {
-            return Err(None);
+        if v.try_reserve_exact(need).is_err() {
+            return Err(ExactErr::Alloc);
         }
         // SAFETY: the `written` parts are moved out, and `written` is reset so the guard
         // frees the allocation without dropping them again.
@@ -204,7 +217,7 @@ impl<T> List<T> {
         if let Some(x) = extra {
             v.push(x);
         }
-        Err(Some(v))
+        Err(ExactErr::Mismatch(v))
     }
 
     /// A list of the parts of `v`, moved into one allocation.

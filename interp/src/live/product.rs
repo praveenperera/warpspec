@@ -978,10 +978,17 @@ pub(super) fn check(
     } = scc;
     let (parent, start) = zero_one(&p, &inits, &found, &mut clock)?;
     let start = start.expect("an initial pair reaches every node of the product");
-    let mut stem = path_back(&parent, start);
+    let mut stem = path_back(&parent, start, &clock.m.memory)?;
     // the cycle starts at `start`
     stem.pop();
-    let stem = stem.iter().map(|&v| p.st[v as usize]).collect();
+    let mut stem_states: BudgetedVec<u32> =
+        BudgetedVec::with_capacity(stem.len(), Some(&clock.m.memory), || {
+            "a liveness counterexample stem".to_string()
+        })?;
+    for &v in &stem {
+        stem_states.push_within_capacity(p.st[v as usize]);
+    }
+    let stem = stem_states.into_inner();
 
     // the component's nodes in order, each with its place among them in `rindex`
     let cl = label[start as usize];
@@ -1118,11 +1125,12 @@ fn stems_into(p: &Product, inits: &[u32], found: &[bool], clock: &mut Clock) -> 
         }
         hi = lo;
     }
-    let roots = inits
-        .iter()
-        .filter(|&&v| on[v as usize])
-        .map(|&v| (v, p.st[v as usize]))
-        .collect();
+    let mut roots: BudgetedVec<(u32, u32)> = BudgetedVec::new();
+    for &v in inits {
+        if on[v as usize] {
+            roots.push((v, p.st[v as usize]), Some(gate), why)?;
+        }
+    }
     let mut edges: BudgetedVec<(u32, u32, u32, u32)> = BudgetedVec::new();
     for &v in &seq {
         if !on[v as usize] {
@@ -1140,7 +1148,7 @@ fn stems_into(p: &Product, inits: &[u32], found: &[bool], clock: &mut Clock) -> 
     edges.sort_by_key_budgeted(Some(gate), why, |&e| e)?;
     edges.dedup_by_key(|e| *e);
     Ok(Stems {
-        roots,
+        roots: roots.into_inner(),
         edges: edges.into_inner(),
         targets: targets.into_inner(),
     })
@@ -1171,16 +1179,18 @@ fn unique_first_component(
             queue.push_back(v, Some(gate), why)?;
         }
     }
+    // Reuse a single scratch buffer across expanded nodes so bounded runs avoid per-node probes.
+    let mut next: BudgetedVec<u32> = BudgetedVec::new();
     while let Some(v) = queue.pop_front() {
         clock.tick()?;
-        let mut next: BudgetedVec<u32> = BudgetedVec::new();
+        next.clear();
         p.try_each(v, |w, _, _| {
             if !seen[w as usize] {
                 next.push(w, Some(gate), why)?;
             }
             Ok(())
         })?;
-        for w in next {
+        for &w in &next {
             if seen[w as usize] {
                 continue;
             }
@@ -1273,18 +1283,25 @@ fn zero_one(
 
 /// The nodes on the recorded path to `v`, from where the search began through `v`, with
 /// `parent` holding each node's predecessor plus 1 (0 for none) at `at(node)`
-fn path_back_with(parent: &[u32], mut v: u32, at: impl Fn(u32) -> usize) -> Vec<u32> {
-    let mut path = vec![v];
+fn path_back_with(
+    parent: &[u32],
+    mut v: u32,
+    at: impl Fn(u32) -> usize,
+    gate: &Gate,
+) -> R<BudgetedVec<u32>> {
+    let why = || "a liveness counterexample path".to_string();
+    let mut path: BudgetedVec<u32> = BudgetedVec::new();
+    path.push(v, Some(gate), why)?;
     while parent[at(v)] != 0 {
         v = parent[at(v)] - 1;
-        path.push(v);
+        path.push(v, Some(gate), why)?;
     }
     path.reverse();
-    path
+    Ok(path)
 }
 
-fn path_back(parent: &[u32], v: u32) -> Vec<u32> {
-    path_back_with(parent, v, |v| v as usize)
+fn path_back(parent: &[u32], v: u32, gate: &Gate) -> R<BudgetedVec<u32>> {
+    path_back_with(parent, v, |v| v as usize, gate)
 }
 
 /// What a cycle through a component must pass: a node, an edge, or either
@@ -1345,28 +1362,31 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) ->
     // walk to each need in turn, then back to the start, inside the component; the last
     // need is chosen with the way back in view, so the cycle closes as short as it can
     let back = steps_to(p, k, start, clock)?;
-    let mut walk = vec![start];
+    let gate = &clock.m.memory;
+    let why = || "a liveness counterexample lasso".to_string();
+    let mut walk: BudgetedVec<u32> = BudgetedVec::new();
+    walk.push(start, Some(gate), why)?;
     for (i, need) in needs.iter().enumerate() {
         let closing = (i + 1 == needs.len()).then_some(&back[..]);
         let from = *walk.last().expect("the walk starts at start");
-        walk.extend(seek(p, k, from, need, closing, clock)?);
+        let seg = seek(p, k, from, need, closing, clock)?;
+        walk.extend_from_slice(&seg, Some(gate), why)?;
     }
     if walk.len() == 1 {
         // any internal edge, then back
-        walk.extend(seek(
-            p,
-            k,
-            start,
-            &Need::Edge(&|_| true),
-            Some(&back[..]),
-            clock,
-        )?);
+        let seg = seek(p, k, start, &Need::Edge(&|_| true), Some(&back[..]), clock)?;
+        walk.extend_from_slice(&seg, Some(gate), why)?;
     }
     let from = *walk.last().expect("a nonempty walk");
-    walk.extend(seek(p, k, from, &Need::Node(&|v| v == start), None, clock)?);
+    let seg = seek(p, k, from, &Need::Node(&|v| v == start), None, clock)?;
+    walk.extend_from_slice(&seg, Some(gate), why)?;
     // the walk ends where it began, which the cycle's last step returns to
     walk.pop();
-    Ok(walk.iter().map(|&v| p.st[v as usize]).collect())
+    let mut states: BudgetedVec<u32> = BudgetedVec::with_capacity(walk.len(), Some(gate), why)?;
+    for &v in &walk {
+        states.push_within_capacity(p.st[v as usize]);
+    }
+    Ok(states.into_inner())
 }
 
 /// Behavior steps plus 1 from each node of component `k`, by its place, to `to`, through the
@@ -1512,9 +1532,19 @@ fn seek(
     }
     let (_, v, past) =
         best.expect("a strongly connected component reaches every need it was found to meet");
-    let mut path = path_back_with(&parent, v, |v| k.at(v));
+    let path = path_back_with(&parent, v, |v| k.at(v), gate)?;
     // the path starts at `from`, where the walk already is
-    path.remove(0);
-    path.extend(past);
-    Ok(path)
+    let mut out = BudgetedVec::with_capacity(
+        path.len().saturating_sub(1) + usize::from(past.is_some()),
+        Some(gate),
+        why,
+    )?;
+    for &node in path.iter().skip(1) {
+        out.push_within_capacity(node);
+    }
+    if let Some(w) = past {
+        out.push_within_capacity(w);
+    }
+    drop(path);
+    Ok(out.into_inner())
 }

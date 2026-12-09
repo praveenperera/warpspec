@@ -181,7 +181,9 @@ impl<'a> SpecProcessor<'a> {
         // own copy that sees module-scoped body overrides and Java standard bindings, never an
         // unscoped root override on `Op`.
         if let Some((inst_name, rest)) = name.split_once('!') {
-            let targets = self.scopes.named_instance_modules(module_name, inst_name);
+            let targets = self
+                .scopes
+                .named_instance_modules(module_name, inst_name, true);
             if !targets.is_empty() {
                 for target_mod in targets {
                     if let Some(resolved) = self.resolve_named_instance_member(target_mod, rest) {
@@ -242,15 +244,19 @@ impl<'a> SpecProcessor<'a> {
         member: &str,
     ) -> Option<ResolvedOverride> {
         if let Some((inst_name, rest)) = member.split_once('!') {
-            for next_mod in self.scopes.named_instance_modules(target_mod, inst_name) {
+            // Inside an instantiated target module, only exported (non-local) nested instances
+            // are reachable from the caller.
+            for next_mod in self
+                .scopes
+                .named_instance_modules(target_mod, inst_name, false)
+            {
                 if let Some(resolved) = self.resolve_named_instance_member(next_mod, rest) {
                     return Some(resolved);
                 }
             }
             return None;
         }
-        let scope = self.scopes.scope(target_mod)?;
-        let sym = scope.get(member)?;
+        let sym = self.scopes.resolve_symbol(target_mod, member)?;
         if sym.local {
             return None;
         }
