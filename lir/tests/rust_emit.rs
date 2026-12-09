@@ -1618,6 +1618,19 @@ pub mod live {
         lower(&cfg_mod_src).is_err(),
         "conditional #[cfg(any())] on mod live must be rejected"
     );
+    let nvptx_cfg_mod_src = live_const_src.replace(
+        "pub mod live {",
+        "#[cfg(not(target_arch = \"nvptx64\"))]\npub mod live {",
+    );
+    assert!(
+        matches!(
+            lower(&nvptx_cfg_mod_src)
+                .expect("standard host-only cfg on mod live lowers")
+                .live,
+            Liveness::Lowered(_)
+        ),
+        "standard #[cfg(not(target_arch = \"nvptx64\"))] on mod live must remain accepted"
+    );
     let cfg_attr_src = live_const_src.replace(
         "pub const ON: bool = true;",
         "#[cfg_attr(all(), allow(dead_code))]\n    pub const ON: bool = true;",

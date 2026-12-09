@@ -905,6 +905,33 @@ fn has_any_cfg(attrs: &[syn::Attribute]) -> bool {
         .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
 }
 
+/// Whether `attr` is the exact host-only `#[cfg(not(target_arch = "nvptx64"))]`.
+fn is_not_nvptx64_cfg(attr: &syn::Attribute) -> bool {
+    let syn::Meta::List(list) = &attr.meta else {
+        return false;
+    };
+    if !list.path.is_ident("cfg") {
+        return false;
+    }
+    let Ok(inner) = list.parse_args::<syn::MetaList>() else {
+        return false;
+    };
+    if !inner.path.is_ident("not") {
+        return false;
+    }
+    let Ok(nv) = inner.parse_args::<syn::MetaNameValue>() else {
+        return false;
+    };
+    nv.path.is_ident("target_arch")
+        && matches!(
+            &nv.value,
+            SynExpr::Lit(syn::ExprLit {
+                lit: Lit::Str(s),
+                ..
+            }) if s.value() == "nvptx64"
+        )
+}
+
 /// Whether `attrs` on `mod live` contains only unconditionally-active attributes or the standard
 /// host-only `#[cfg(not(target_arch = "nvptx64"))]`.
 fn allowed_live_mod_attrs(attrs: &[syn::Attribute]) -> bool {
@@ -913,8 +940,7 @@ fn allowed_live_mod_attrs(attrs: &[syn::Attribute]) -> bool {
             return false;
         }
         if a.path().is_ident("cfg") {
-            let tokens = quote::ToTokens::to_token_stream(&a.meta).to_string();
-            return tokens == r#"cfg(not(target_arch = "nvptx64"))"#;
+            return is_not_nvptx64_cfg(a);
         }
         true
     })
