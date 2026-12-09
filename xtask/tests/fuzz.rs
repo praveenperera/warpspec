@@ -275,6 +275,75 @@ fn one_module_under_two_cfgs_keeps_both_checks() {
     );
 }
 
+/// Runs `adapter::check_tlc` on a copy of `<dir>/<name>.tla` and its cfg
+fn check_tlc_fixture(dir: &str, name: &str) -> Outcome {
+    let scratch = tempfile::tempdir().unwrap();
+    std::fs::copy(
+        fixtures().join(dir).join(format!("{name}.tla")),
+        scratch.path().join(format!("{name}.tla")),
+    )
+    .unwrap();
+    std::fs::copy(
+        fixtures().join(dir).join(format!("{name}.cfg")),
+        scratch.path().join(format!("{name}.cfg")),
+    )
+    .unwrap();
+    let opts = AdapterOpts {
+        warpspec: WarpspecBin::resolve(warpspec()).unwrap(),
+        cache_dir: xtask::util::cache_dir().unwrap().join("fuzz-test-cache"),
+        timeout: Duration::from_secs(300),
+        archive: None,
+    };
+    let module = scratch.path().join(format!("{name}.tla"));
+    adapter::check_tlc(&opts, &module.with_extension("cfg"), &module).unwrap()
+}
+
+#[test]
+fn tlc_adapter_gives_tlc_verdicts() {
+    assert_eq!(
+        check_tlc_fixture("specs", "Counter"),
+        Outcome::Passed {
+            generated: 4,
+            distinct: 4
+        }
+    );
+    assert!(matches!(
+        check_tlc_fixture("specs", "Safety"),
+        Outcome::Counterexample {
+            exit: TlcViolation::Safety,
+            ref what
+        } if what == "Inv"
+    ));
+    assert!(matches!(
+        check_tlc_fixture("specs", "Liveness"),
+        Outcome::Counterexample {
+            exit: TlcViolation::Liveness,
+            ..
+        }
+    ));
+    assert!(matches!(
+        check_tlc_fixture("specs", "Assume"),
+        Outcome::Counterexample {
+            exit: TlcViolation::Assumption,
+            ..
+        }
+    ));
+    assert!(matches!(
+        check_tlc_fixture("specs", "Refused"),
+        Outcome::Refused {
+            reason: Refusal::Unsupported,
+            ..
+        }
+    ));
+    assert_eq!(
+        check_tlc_fixture("generated", "FuzzInput"),
+        Outcome::Passed {
+            generated: 15,
+            distinct: 7
+        }
+    );
+}
+
 #[test]
 fn corpus_entries_classify_against_tlc() {
     let corpus = Corpus::read(&fixtures().join("entries")).unwrap();

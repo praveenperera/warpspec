@@ -3,6 +3,7 @@
 
 pub mod bundle;
 pub mod compact;
+pub mod conformance;
 pub mod pcal_parity;
 pub mod sanitizers;
 pub mod sany_parity;

@@ -24,6 +24,7 @@ use crate::tlc::{self, TlcCommand};
 use crate::util;
 use crate::verify::bundle::{self, BuildOpts, MaxBytes};
 use crate::verify::compact::{self, CompactOpts, DirectHost, ModelSpec};
+use crate::verify::conformance::{self, ConformanceOpts, SuiteTarget};
 use crate::verify::pcal_parity;
 use crate::verify::sanitizers::{self, SanitizerOpts, Sanitizers};
 use crate::verify::sany_parity::{self, ParityOpts};
@@ -57,6 +58,9 @@ pub enum Cmd {
     /// Checks against TLC on the CPU and the GPU
     #[command(subcommand)]
     Verify(VerifyCmd),
+    /// Run reproducible side-by-side conformance gates (`--pstack` and/or `--tlc-test-model`)
+    /// comparing warpspec against tools/tla2tools.jar and writing structured JSON + Markdown reports
+    VerifyConformance(VerifyConformanceArgs),
     /// Run, time, profile and collect oracle counts from TLC
     #[command(subcommand)]
     Tlc(TlcCommand),
@@ -461,6 +465,59 @@ pub struct SanyParityArgs {
     pub files: Vec<PathBuf>,
 }
 
+/// `cargo xtask verify-conformance`
+#[derive(Debug, Args)]
+pub struct VerifyConformanceArgs {
+    /// Run the `pstack` statechart corpus (default: `_scratch/pstack/skills/statechart/scripts/test/corpus`)
+    #[arg(long)]
+    pub pstack: bool,
+    /// Override the `pstack` checkout or statechart corpus directory (implies `--pstack`)
+    #[arg(long, value_name = "DIR")]
+    pub pstack_dir: Option<PathBuf>,
+    /// Run TLC's `test-model` conformance suite at `<DIR>`
+    #[arg(long, value_name = "DIR")]
+    pub tlc_test_model: Option<PathBuf>,
+    /// Fetch pinned `tlaplus/tlaplus` `test-model` into `third_party/tlaplus` and include it
+    #[arg(long, conflicts_with = "tlc_test_model")]
+    pub fetch_tlc_test_model: bool,
+    /// The warpspec binary (default: `$CARGO_TARGET_DIR/release/warpspec`, else `target/release/warpspec`)
+    #[arg(long, env = "WARPSPEC_BIN")]
+    pub warpspec: Option<PathBuf>,
+    /// warpspec's cache directory (default: its own)
+    #[arg(long)]
+    pub cache_dir: Option<PathBuf>,
+    /// Directory holding `tla2tools.jar` (default: `tools/`, or the main checkout's from a linked worktree)
+    #[arg(long)]
+    pub tools: Option<PathBuf>,
+    /// Models checked concurrently
+    #[arg(long, default_value_t = 4)]
+    pub jobs: usize,
+    /// warpspec CPU threads per model
+    #[arg(long, default_value_t = 1)]
+    pub threads: usize,
+    /// Per-model timeout in seconds for each checker
+    #[arg(long, default_value_t = 120)]
+    pub timeout: u64,
+    /// Keep only models whose name contains one of these substrings
+    #[arg(long)]
+    pub only: Vec<String>,
+    /// Bypass the TLC oracle cache (`target/conformance-tlc-cache`)
+    #[arg(long)]
+    pub no_cache: bool,
+    /// Directory where `summary.json`, `report.md`, and `models.tsv` are written (default: `results/conformance`)
+    #[arg(long)]
+    pub out_dir: Option<PathBuf>,
+    /// Explicit path for the JSON summary (default: `<out-dir>/summary.json`)
+    #[arg(long)]
+    pub json: Option<PathBuf>,
+    /// Explicit path for the Markdown report (default: `<out-dir>/report.md`)
+    #[arg(long)]
+    pub markdown: Option<PathBuf>,
+    /// Exit 0 even if mismatches or harness errors are found
+    #[arg(long)]
+    pub no_fail: bool,
+}
+
 /// `cargo xtask verify tlc-suite`
 #[derive(Debug, Args)]
 pub struct TlcSuiteArgs {
@@ -597,7 +654,11 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
     // FuzzTLA runs the adapter from a copy inside its corpus, with no checkout around it
     if let Cmd::Fuzz(command) = cli.cmd {
         let root = match command {
-            FuzzCommand::Adapter(_) | FuzzCommand::Setup(_) => None,
+            FuzzCommand::Adapter(_)
+            | FuzzCommand::Setup(_)
+            | FuzzCommand::MatrixPlan(_)
+            | FuzzCommand::MatrixShard(_)
+            | FuzzCommand::MatrixAggregate(_) => None,
             _ => Some(util::repo_root(root_arg.as_deref())?),
         };
         return fuzz::run(root.as_deref(), command);
@@ -610,6 +671,61 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::PackageSmoke { work_dir, keep } => package_smoke::run(&root, work_dir, keep)?,
         Cmd::PublishOrder => publish::print_order(&root)?,
         Cmd::Publish { dry_run, allow_new } => publish::publish(&root, dry_run, allow_new)?,
+        Cmd::VerifyConformance(a) => {
+            let mut suites = Vec::new();
+            if a.pstack || a.pstack_dir.is_some() {
+                let pstack_root = conformance::resolve_pstack_dir(&root, a.pstack_dir.as_deref())?;
+                suites.push(SuiteTarget {
+                    name: "pstack".into(),
+                    root: pstack_root,
+                });
+            }
+            if let Some(dir) = &a.tlc_test_model {
+                let tm_root = conformance::resolve_test_model_dir(dir)?;
+                suites.push(SuiteTarget {
+                    name: "tlc-test-model".into(),
+                    root: tm_root,
+                });
+            } else if a.fetch_tlc_test_model {
+                let tm_root = tlc_suite::fetch(&root)?;
+                suites.push(SuiteTarget {
+                    name: "tlc-test-model".into(),
+                    root: tm_root,
+                });
+            }
+            let tools = trace_validate::tools_dir(&root, a.tools)?;
+            let out_dir = match a.out_dir {
+                Some(d) => util::absolute(&d)?,
+                None => root.join("results/conformance"),
+            };
+            let json_out = match a.json {
+                Some(p) => util::absolute(&p)?,
+                None => out_dir.join("summary.json"),
+            };
+            let markdown_out = match a.markdown {
+                Some(p) => util::absolute(&p)?,
+                None => out_dir.join("report.md"),
+            };
+            let cm = util::community_modules(&root);
+            let opts = ConformanceOpts {
+                suites,
+                jar: tools.join("tla2tools.jar"),
+                community_modules_dir: cm.is_dir().then_some(cm),
+                warpspec: trace_validate::warpspec_bin(&root, a.warpspec)?,
+                cache_dir: a.cache_dir.map(|d| util::absolute(&d)).transpose()?,
+                tlc_cache: root.join("target/conformance-tlc-cache"),
+                jobs: a.jobs,
+                threads: a.threads,
+                timeout: Duration::from_secs(a.timeout),
+                only: a.only,
+                no_cache: a.no_cache,
+                out_dir,
+                json_out,
+                markdown_out,
+            };
+            let report = conformance::run(&opts)?;
+            return Ok(code(a.no_fail || report.passed));
+        }
         Cmd::Tlc(command) => {
             let repo = RepoRoot::resolve(Some(root))?;
             tlc::run(&repo, command)?;

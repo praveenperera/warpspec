@@ -9,6 +9,7 @@
 pub mod adapter;
 pub mod corpus;
 pub mod diff;
+pub mod matrix;
 pub mod minimize;
 pub mod oracle;
 pub mod setup;
@@ -53,6 +54,12 @@ pub enum FuzzCommand {
     Diff(diff::DiffArgs),
     /// Shrink a module and cfg on which a `fuzz diff` check fails, keeping that failure
     Minimize(diff::MinimizeArgs),
+    /// Emit a deterministic sharded GitHub Actions matrix plan JSON for stock FuzzTLA
+    MatrixPlan(matrix::PlanArgs),
+    /// Run one deterministic stock FuzzTLA shard comparing `warpspec tlc` against TLC
+    MatrixShard(matrix::ShardArgs),
+    /// Aggregate shard summaries and fail if any disagreement occurred on the TLC-valid subset
+    MatrixAggregate(matrix::AggregateArgs),
 }
 
 /// Where the downloaded tools live
@@ -154,6 +161,9 @@ pub struct AdapterArgs {
     /// Keep each checked module and cfg here, for `fuzz extract`
     #[arg(long)]
     pub archive: Option<PathBuf>,
+    /// Invoke `warpspec tlc -workers 1 -deadlock` instead of `warpspec check --json`
+    #[arg(long)]
+    pub tlc: bool,
     /// The cfg FuzzTLA wrote
     pub cfg: PathBuf,
     /// The module FuzzTLA wrote
@@ -280,7 +290,11 @@ pub fn run(root: Option<&Path>, command: FuzzCommand) -> Result<std::process::Ex
                 timeout: Duration::from_secs(a.timeout),
                 archive: a.archive,
             };
-            let outcome = adapter::check(&opts, &a.cfg, &a.module)?;
+            let outcome = if a.tlc {
+                adapter::check_tlc(&opts, &a.cfg, &a.module)?
+            } else {
+                adapter::check(&opts, &a.cfg, &a.module)?
+            };
             print!("{}", outcome.render());
             return Ok(std::process::ExitCode::from(outcome.exit_code()));
         }
@@ -328,6 +342,42 @@ pub fn run(root: Option<&Path>, command: FuzzCommand) -> Result<std::process::Ex
             let entry = corpus::Corpus::read(&corpus)?.find(&a.hash)?;
             corpus::extract(&tools, &corpus, &entry, &a.out)?;
             util::say(&format!("{} -> {}", entry.hash, a.out.display()));
+        }
+        FuzzCommand::MatrixPlan(a) => {
+            let plan = matrix::plan(a.total_entries, a.shards, a.seed, &a.fuzztla_ref)?;
+            println!("{}", serde_json::to_string(&plan)?);
+        }
+        FuzzCommand::MatrixShard(a) => {
+            let summary = matrix::run_shard(&a)?;
+            util::say(&format!(
+                "shard {}/{}: {} entries ({} TLC-valid: {} agree, {} refused, {} disagree, {} fault)",
+                summary.shard_index,
+                summary.shard_count,
+                summary.entries,
+                summary.tlc_valid_entries,
+                summary.tlc_valid_agree,
+                summary.tlc_valid_refused,
+                summary.tlc_valid_disagree,
+                summary.fault,
+            ));
+        }
+        FuzzCommand::MatrixAggregate(a) => {
+            let agg = matrix::aggregate(&a)?;
+            util::say(&format!(
+                "aggregate: {}/{} shards, {} entries ({} TLC-valid: {} agree, {} refused, {} disagree, {} fault) -> {}",
+                agg.shards_found,
+                agg.shards_expected,
+                agg.total_entries,
+                agg.tlc_valid_entries,
+                agg.tlc_valid_agree,
+                agg.tlc_valid_refused,
+                agg.tlc_valid_disagree,
+                agg.total_fault,
+                if agg.passed { "PASS" } else { "FAIL" },
+            ));
+            if !agg.passed {
+                return Ok(std::process::ExitCode::FAILURE);
+            }
         }
     }
     Ok(std::process::ExitCode::SUCCESS)
@@ -464,7 +514,7 @@ fn generic_table(
 }
 
 /// `text` with `key = value` set in its `[section]` table, replacing a commented or set line
-fn set_key(text: &str, section: &str, key: &str, value: &str) -> Result<String> {
+pub(crate) fn set_key(text: &str, section: &str, key: &str, value: &str) -> Result<String> {
     let header = format!("[{section}]");
     let mut out = Vec::new();
     let mut inside = false;

@@ -11,9 +11,9 @@ use color_eyre::eyre::{Result, bail};
 use super::Tools;
 use crate::util;
 
-/// FuzzTLA's repository and the commit the campaigns ran
+/// FuzzTLA's repository and the pinned stock commit
 pub const FUZZTLA_REPO: &str = "https://github.com/tlaplus/model-checker-hardening";
-pub const FUZZTLA_REV: &str = "5d81e3edd4fe0085f2c4db34809f1b73ae91d77c";
+pub const FUZZTLA_REV: &str = "fba710857834a9edade03bfcbb5a37ab117d78fe";
 
 /// A release archive and the digest its publisher lists for it
 struct Archive {
@@ -69,6 +69,11 @@ pub const TLC_DEPS: [Jar; 2] = [
 
 /// Installs whatever `dir` lacks and builds FuzzTLA at [`FUZZTLA_REV`]
 pub fn setup(dir: &Path) -> Result<()> {
+    setup_ref(dir, FUZZTLA_REV)
+}
+
+/// Installs whatever `dir` lacks and builds FuzzTLA at `rev`
+pub fn setup_ref(dir: &Path, rev: &str) -> Result<()> {
     let tools = Tools {
         dir: dir.to_path_buf(),
     };
@@ -94,19 +99,19 @@ pub fn setup(dir: &Path) -> Result<()> {
             .arg(&src)
             .args(["rev-parse", "HEAD"]),
     )?;
-    if head.stdout.trim() != FUZZTLA_REV {
-        util::run_checked(Command::new("git").arg("-C").arg(&src).args([
-            "fetch",
-            "--quiet",
-            "origin",
-            FUZZTLA_REV,
-        ]))?;
-        util::run_checked(Command::new("git").arg("-C").arg(&src).args([
-            "checkout",
-            "--quiet",
-            "--detach",
-            FUZZTLA_REV,
-        ]))?;
+    if head.stdout.trim() != rev {
+        util::run_checked(
+            Command::new("git")
+                .arg("-C")
+                .arg(&src)
+                .args(["fetch", "--quiet", "origin", rev]),
+        )?;
+        util::run_checked(
+            Command::new("git")
+                .arg("-C")
+                .arg(&src)
+                .args(["checkout", "--quiet", "--detach", rev]),
+        )?;
     }
 
     // the tests take long and need tools of their own; the campaign needs only the JAR
@@ -116,7 +121,7 @@ pub fn setup(dir: &Path) -> Result<()> {
     tools.java_env(&mut mvn);
     util::run_checked(&mut mvn)?;
     Tools::installed(dir.to_path_buf())?;
-    util::say(&format!("FuzzTLA {FUZZTLA_REV} built in {}", src.display()));
+    util::say(&format!("FuzzTLA {rev} built in {}", src.display()));
     Ok(())
 }
 

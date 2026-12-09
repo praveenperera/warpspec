@@ -1,0 +1,310 @@
+# Sharded stock FuzzTLA matrix campaign against TLC, kept out of pull requests and pushes so
+# PR CI (ci.yml) never waits on it.
+#
+#   1. prepare: builds release warpspec and xtask once, builds pinned TLC (tla2tools.jar) from
+#      tlaplus/tlaplus, builds stock FuzzTLA (tlaplus/model-checker-hardening) at the pinned
+#      commit (default fba7108), computes the deterministic shard matrix, and bundles the tools
+#   2. shard: runs each shard's deterministic entry slice and seed in parallel on ubuntu-24.04,
+#      comparing `warpspec tlc` against TLC, and uploads per-shard JSON/TSV/repro artifacts
+#   3. aggregate: merges every shard's summary, publishes totals and reproducers, writes the
+#      Markdown summary to GITHUB_STEP_SUMMARY, and fails if any disagreement > 0 occurred on
+#      the TLC-valid subset (or if warpspec faulted or any shard is missing)
+
+name: FuzzTLA stock matrix
+
+permissions:
+  contents: read
+
+on:
+  schedule:
+    # 3:37 AM CT (CST), offset from fuzztla-nightly.yml
+    - cron: "37 9 * * *"
+  workflow_dispatch:
+    inputs:
+      total_entries:
+        description: Total FuzzTLA entries distributed across all shards
+        default: "1600"
+        required: true
+      shards:
+        description: Number of parallel matrix shards
+        default: "8"
+        required: true
+      fuzztla_ref:
+        description: Stock FuzzTLA commit or ref in tlaplus/model-checker-hardening
+        default: "fba7108"
+        required: true
+      seed:
+        description: Base generator seed (shard i runs with seed + i)
+        default: "1"
+        required: true
+      warpspec_timeout:
+        description: Per-entry timeout for warpspec tlc in seconds
+        default: "120"
+        required: true
+
+concurrency:
+  group: fuzztla-matrix-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+  FUZZTLA_REPO: https://github.com/tlaplus/model-checker-hardening
+  FUZZTLA_PINNED_SHA: fba710857834a9edade03bfcbb5a37ab117d78fe
+  TLAPLUS_REV: faafd1753ce53f89ea378419a697cfd2c905f3b7
+  ANT_URL: https://archive.apache.org/dist/ant/binaries/apache-ant-1.10.15-bin.tar.gz
+  ANT_SHA512: d78427aff207592c024ff1552dc04f7b57065a195c42d398fcffe7a0145e8d00cd46786f5aa52e77ab0fdf81334f065eb8011eecd2b48f7228e97ff4cb20d16c
+  MAVEN_URL: https://archive.apache.org/dist/maven/maven-3/3.9.11/binaries/apache-maven-3.9.11-bin.tar.gz
+  MAVEN_SHA512: bcfe4fe305c962ace56ac7b5fc7a08b87d5abd8b7e89027ab251069faebee516b0ded8961445d6d91ec1985dfe30f8153268843c89aa392733d1a3ec956c9978
+
+jobs:
+  prepare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      shard_count: ${{ steps.plan.outputs.shard_count }}
+      fuzztla_sha: ${{ steps.fuzztla.outputs.sha }}
+      warpspec_timeout: ${{ steps.plan.outputs.warpspec_timeout }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          shared-key: fuzztla-matrix
+
+      - name: Set up Temurin JDK 25 for FuzzTLA
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+          cache: maven
+
+      - name: Build warpspec and xtask (release)
+        run: |
+          cargo build --locked --release -p warpspec
+          cargo build --locked --release --manifest-path xtask/Cargo.toml
+
+      - name: Build pinned TLC (tla2tools.jar)
+        run: |
+          export JAVA_HOME="$JAVA_HOME_21_X64"
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/ant.tar.gz" "$ANT_URL"
+          echo "$ANT_SHA512  $RUNNER_TEMP/ant.tar.gz" | sha512sum -c -
+          tar -xzf "$RUNNER_TEMP/ant.tar.gz" -C "$RUNNER_TEMP"
+          src="$RUNNER_TEMP/tlaplus"
+          git init -q "$src"
+          git -C "$src" fetch -q --depth 1 https://github.com/tlaplus/tlaplus.git "$TLAPLUS_REV"
+          git -C "$src" checkout -q FETCH_HEAD
+          test "$(git -C "$src" rev-parse HEAD)" = "$TLAPLUS_REV"
+          tools="$src/tlatools/org.lamport.tlatools"
+          "$RUNNER_TEMP/apache-ant-1.10.15/bin/ant" -q -f "$tools/customBuild.xml" \
+            compile compile-test dist
+          cp "$tools/dist/tla2tools.jar" "$RUNNER_TEMP/tla2tools.jar"
+
+      - name: Checkout and build stock FuzzTLA
+        id: fuzztla
+        env:
+          REQ_REF: ${{ inputs.fuzztla_ref || 'fba7108' }}
+        run: |
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/maven.tar.gz" "$MAVEN_URL"
+          echo "$MAVEN_SHA512  $RUNNER_TEMP/maven.tar.gz" | sha512sum -c -
+          tar -xzf "$RUNNER_TEMP/maven.tar.gz" -C "$RUNNER_TEMP"
+          mvn_bin="$RUNNER_TEMP/apache-maven-3.9.11/bin/mvn"
+
+          ref="$REQ_REF"
+          if [ "$ref" = "fba7108" ]; then
+            ref="$FUZZTLA_PINNED_SHA"
+          fi
+          src="$RUNNER_TEMP/fuzztla"
+          git init -q "$src"
+          git -C "$src" remote add origin "$FUZZTLA_REPO"
+          if git -C "$src" fetch -q --depth 1 origin "$ref" 2>/dev/null; then
+            git -C "$src" checkout -q FETCH_HEAD
+          else
+            git -C "$src" fetch -q origin
+            git -C "$src" checkout -q --detach "$ref"
+          fi
+          sha="$(git -C "$src" rev-parse HEAD)"
+          echo "Built FuzzTLA ref $REQ_REF -> $sha"
+          (cd "$src" && "$mvn_bin" -B -q -DskipTests package)
+          test -f "$src/target/fuzztla.jar"
+          test -f "$src/target/tla2tools.jar"
+          test -f "$src/target/apalache.jar"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+
+      - name: Compute deterministic shard matrix
+        id: plan
+        env:
+          TOTAL_ENTRIES: ${{ inputs.total_entries || '1600' }}
+          SHARDS: ${{ inputs.shards || '8' }}
+          SEED: ${{ inputs.seed || '1' }}
+          WARPSPEC_TIMEOUT: ${{ inputs.warpspec_timeout || '120' }}
+          FUZZTLA_SHA: ${{ steps.fuzztla.outputs.sha }}
+        run: |
+          plan_json="$(./xtask/target/release/xtask fuzz matrix-plan \
+            --total-entries "$TOTAL_ENTRIES" \
+            --shards "$SHARDS" \
+            --seed "$SEED" \
+            --fuzztla-ref "$FUZZTLA_SHA")"
+          echo "matrix=$plan_json" >> "$GITHUB_OUTPUT"
+          shard_count="$(printf '%s' "$plan_json" | python3 -c 'import json,sys; print(json.load(sys.stdin)["shard_count"])')"
+          echo "shard_count=$shard_count" >> "$GITHUB_OUTPUT"
+          echo "warpspec_timeout=$WARPSPEC_TIMEOUT" >> "$GITHUB_OUTPUT"
+          echo "$plan_json"
+
+      - name: Package shared tools bundle for shards
+        run: |
+          bundle="$RUNNER_TEMP/bundle"
+          mkdir -p "$bundle/fuzztla/bin" "$bundle/fuzztla/target"
+          cp target/release/warpspec "$bundle/warpspec"
+          cp xtask/target/release/xtask "$bundle/xtask"
+          cp "$RUNNER_TEMP/tla2tools.jar" "$bundle/tla2tools.jar"
+          cp "$RUNNER_TEMP/fuzztla/bin/fuzztla" "$bundle/fuzztla/bin/fuzztla"
+          cp "$RUNNER_TEMP/fuzztla/target/fuzztla.jar" "$bundle/fuzztla/target/fuzztla.jar"
+          cp "$RUNNER_TEMP/fuzztla/target/tla2tools.jar" "$bundle/fuzztla/target/tla2tools.jar"
+          cp "$RUNNER_TEMP/fuzztla/target/apalache.jar" "$bundle/fuzztla/target/apalache.jar"
+          if [ -d "$RUNNER_TEMP/fuzztla/signatures" ]; then
+            cp -R "$RUNNER_TEMP/fuzztla/signatures" "$bundle/fuzztla/signatures"
+          fi
+          chmod +x "$bundle/warpspec" "$bundle/xtask" "$bundle/fuzztla/bin/fuzztla"
+          tar -czf "$RUNNER_TEMP/fuzztla-matrix-bundle.tar.gz" -C "$bundle" .
+
+      - name: Upload shared tools bundle
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzztla-matrix-bundle-${{ github.run_id }}
+          path: ${{ runner.temp }}/fuzztla-matrix-bundle.tar.gz
+          retention-days: 1
+
+  shard:
+    needs: prepare
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.prepare.outputs.matrix) }}
+    steps:
+      - name: Install Rust toolchain for rustc runner fallback
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - name: Set up Temurin JDK 25
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: "25"
+
+      - name: Download shared tools bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fuzztla-matrix-bundle-${{ github.run_id }}
+          path: ${{ runner.temp }}/bundle-dl
+
+      - name: Unpack tools bundle
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          tar -xzf "$RUNNER_TEMP/bundle-dl/fuzztla-matrix-bundle.tar.gz" -C "$RUNNER_TEMP/tools"
+
+      - name: Run FuzzTLA shard ${{ matrix.shard_index }} (${{ matrix.start_entry }}..${{ matrix.end_entry }})
+        env:
+          SHARD_INDEX: ${{ matrix.shard_index }}
+          SHARD_COUNT: ${{ matrix.shard_count }}
+          START_ENTRY: ${{ matrix.start_entry }}
+          END_ENTRY: ${{ matrix.end_entry }}
+          SEED: ${{ matrix.seed }}
+          FUZZTLA_SHA: ${{ needs.prepare.outputs.fuzztla_sha }}
+          WARPSPEC_TIMEOUT: ${{ needs.prepare.outputs.warpspec_timeout }}
+        run: |
+          "$RUNNER_TEMP/tools/xtask" fuzz matrix-shard \
+            --fuzztla-dir "$RUNNER_TEMP/tools/fuzztla" \
+            --warpspec "$RUNNER_TEMP/tools/warpspec" \
+            --tla2tools "$RUNNER_TEMP/tools/tla2tools.jar" \
+            --out "$RUNNER_TEMP/shard-out" \
+            --work-dir "$RUNNER_TEMP/shard-work" \
+            --shard-index "$SHARD_INDEX" \
+            --shard-count "$SHARD_COUNT" \
+            --start-entry "$START_ENTRY" \
+            --end-entry "$END_ENTRY" \
+            --seed "$SEED" \
+            --fuzztla-ref "$FUZZTLA_SHA" \
+            --max-cpus 4 \
+            --warpspec-workers 2 \
+            --warpspec-timeout "$WARPSPEC_TIMEOUT"
+
+      - name: Upload shard results and reproducers
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzztla-matrix-shard-${{ github.run_id }}-${{ matrix.shard_index }}
+          path: |
+            ${{ runner.temp }}/shard-out/shard-summary.json
+            ${{ runner.temp }}/shard-out/entries.tsv
+            ${{ runner.temp }}/shard-out/bugs/
+          if-no-files-found: ignore
+          retention-days: 30
+
+  aggregate:
+    needs: [prepare, shard]
+    if: always() && needs.prepare.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Download shared tools bundle
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: fuzztla-matrix-bundle-${{ github.run_id }}
+          path: ${{ runner.temp }}/bundle-dl
+
+      - name: Unpack xtask binary
+        run: |
+          mkdir -p "$RUNNER_TEMP/tools"
+          tar -xzf "$RUNNER_TEMP/bundle-dl/fuzztla-matrix-bundle.tar.gz" -C "$RUNNER_TEMP/tools" ./xtask
+
+      - name: Download all shard artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: fuzztla-matrix-shard-${{ github.run_id }}-*
+          path: ${{ runner.temp }}/shards
+
+      - name: Aggregate shard results and enforce zero TLC-valid disagreements
+        id: agg
+        env:
+          SHARD_COUNT: ${{ needs.prepare.outputs.shard_count }}
+        run: |
+          set +e
+          "$RUNNER_TEMP/tools/xtask" fuzz matrix-aggregate \
+            --shards-dir "$RUNNER_TEMP/shards" \
+            --expected-shards "$SHARD_COUNT" \
+            --out-json "$RUNNER_TEMP/aggregate/summary.json" \
+            --out-markdown "$RUNNER_TEMP/aggregate/summary.md" \
+            --repros-dir "$RUNNER_TEMP/aggregate/repros"
+          rc=$?
+          if [ -f "$RUNNER_TEMP/aggregate/summary.md" ]; then
+            cat "$RUNNER_TEMP/aggregate/summary.md" >> "$GITHUB_STEP_SUMMARY"
+            cat "$RUNNER_TEMP/aggregate/summary.md"
+          fi
+          exit "$rc"
+
+      - name: Upload aggregated report and reproducers
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzztla-matrix-report-${{ github.run_id }}
+          path: |
+            ${{ runner.temp }}/aggregate/summary.json
+            ${{ runner.temp }}/aggregate/summary.md
+            ${{ runner.temp }}/aggregate/repros/
+          if-no-files-found: ignore
+          retention-days: 30

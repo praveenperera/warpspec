@@ -1,0 +1,1274 @@
+//! Sharded stock FuzzTLA (`tlaplus/model-checker-hardening`) campaign planning, shard execution,
+//! and multi-shard aggregation for GitHub Actions and local smoke runs.
+//!
+//! Each shard runs stock FuzzTLA (`checkers = ["tlc", "generic"]`) on a deterministic entry slice
+//! and generator seed, invoking `warpspec tlc` through `xtask fuzz adapter --tlc` with FuzzTLA's
+//! per-slot `{cache}` directory and `max_heap_mb = 0` (for runners without a systemd user manager).
+//! The aggregator merges per-shard summaries, collects reproducer artifacts, renders JSON and
+//! Markdown reports, and fails if any disagreement occurs on the TLC-valid subset or if warpspec
+//! faults or any shard is missing.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt::Write as _;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use clap::Args;
+use color_eyre::eyre::{Context, Result, bail, eyre};
+use serde::{Deserialize, Serialize};
+use serde_json::json;
+
+use super::adapter::{self, Tagged};
+use super::corpus::{self, Class, Corpus, Entry, Failure, StageRecord, Verdict, classify};
+use super::setup::FUZZTLA_REV;
+use super::{Tools, set_key};
+use crate::util;
+
+/// `cargo xtask fuzz matrix-plan`
+#[derive(Debug, Args)]
+pub struct PlanArgs {
+    /// Total entries to distribute across all shards
+    #[arg(long, default_value_t = 1600)]
+    pub total_entries: u64,
+    /// Number of shards in the matrix
+    #[arg(long, default_value_t = 8)]
+    pub shards: u32,
+    /// Base generator seed; shard `i` uses `seed + i`
+    #[arg(long, default_value_t = 1)]
+    pub seed: u64,
+    /// Stock FuzzTLA commit or ref to record in the plan
+    #[arg(long, default_value = FUZZTLA_REV)]
+    pub fuzztla_ref: String,
+}
+
+/// One shard in the GitHub Actions matrix
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardSpec {
+    pub shard_index: u32,
+    pub shard_count: u32,
+    pub start_entry: u64,
+    pub end_entry: u64,
+    pub entries: u64,
+    pub seed: u64,
+    pub fuzztla_ref: String,
+}
+
+/// Matrix JSON accepted by GitHub Actions `strategy.matrix`
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MatrixPlan {
+    pub total_entries: u64,
+    pub shard_count: u32,
+    pub base_seed: u64,
+    pub fuzztla_ref: String,
+    pub include: Vec<ShardSpec>,
+}
+
+/// Partition `total_entries` deterministically across up to `shards` non-empty shards.
+pub fn plan(
+    total_entries: u64,
+    shards: u32,
+    base_seed: u64,
+    fuzztla_ref: &str,
+) -> Result<MatrixPlan> {
+    if total_entries == 0 {
+        bail!("total_entries must be greater than 0");
+    }
+    if shards == 0 {
+        bail!("shards must be greater than 0");
+    }
+    let effective = u32::try_from(u64::from(shards).min(total_entries))
+        .expect("clamped by u32::MAX via shards");
+    let eff64 = u64::from(effective);
+    let mut include = Vec::with_capacity(effective as usize);
+    for i in 0..effective {
+        let idx = u64::from(i);
+        let start_entry = (total_entries * idx) / eff64;
+        let end_entry = (total_entries * (idx + 1)) / eff64;
+        include.push(ShardSpec {
+            shard_index: i,
+            shard_count: effective,
+            start_entry,
+            end_entry,
+            entries: end_entry - start_entry,
+            seed: base_seed.wrapping_add(idx),
+            fuzztla_ref: fuzztla_ref.to_string(),
+        });
+    }
+    Ok(MatrixPlan {
+        total_entries,
+        shard_count: effective,
+        base_seed,
+        fuzztla_ref: fuzztla_ref.to_string(),
+        include,
+    })
+}
+
+/// `cargo xtask fuzz matrix-shard`
+#[derive(Debug, Args)]
+pub struct ShardArgs {
+    /// Directory of the built FuzzTLA checkout (`bin/fuzztla` and `target/fuzztla.jar`)
+    #[arg(long)]
+    pub fuzztla_dir: PathBuf,
+    /// The release `warpspec` binary to run via `warpspec tlc`
+    #[arg(long)]
+    pub warpspec: PathBuf,
+    /// Directory to write `shard-summary.json`, `entries.tsv`, and `bugs/`
+    #[arg(long)]
+    pub out: PathBuf,
+    /// Scratch directory for the FuzzTLA corpus and adapter archive (default `<out>/work`)
+    #[arg(long)]
+    pub work_dir: Option<PathBuf>,
+    /// Zero-based shard index
+    #[arg(long)]
+    pub shard_index: u32,
+    /// Total number of shards in this matrix run
+    #[arg(long)]
+    pub shard_count: u32,
+    /// Inclusive start of this shard's global entry range
+    #[arg(long)]
+    pub start_entry: u64,
+    /// Exclusive end of this shard's global entry range
+    #[arg(long)]
+    pub end_entry: u64,
+    /// Deterministic FuzzTLA generator seed for this shard
+    #[arg(long)]
+    pub seed: u64,
+    /// FuzzTLA revision recorded in the shard summary
+    #[arg(long, default_value = FUZZTLA_REV)]
+    pub fuzztla_ref: String,
+    /// Optional `tla2tools.jar` passed to `fuzztla init --tool tla2tools=<jar>`
+    #[arg(long)]
+    pub tla2tools: Option<PathBuf>,
+    /// Optional JDK 25 directory (defaults to `JAVA_HOME` / `PATH`)
+    #[arg(long)]
+    pub java_home: Option<PathBuf>,
+    /// Maximum concurrent FuzzTLA stage CPUs (`--max-cpus`)
+    #[arg(long, default_value_t = 4)]
+    pub max_cpus: u32,
+    /// Concurrent `warpspec tlc` workers in `[workflow.generic]`
+    #[arg(long, default_value_t = 2)]
+    pub warpspec_workers: u32,
+    /// Per-entry timeout for `warpspec tlc` in seconds
+    #[arg(long, default_value_t = 120)]
+    pub warpspec_timeout: u64,
+    /// Keep the raw FuzzTLA corpus and adapter archive under `--work-dir` after reporting
+    #[arg(long)]
+    pub keep_corpus: bool,
+}
+
+/// `cargo xtask fuzz matrix-aggregate`
+#[derive(Debug, Args)]
+pub struct AggregateArgs {
+    /// Directory containing downloaded shard artifact subdirectories (`shard-summary.json`)
+    #[arg(long)]
+    pub shards_dir: PathBuf,
+    /// Expected number of shards (defaults to `shard_count` recorded by the shards)
+    #[arg(long)]
+    pub expected_shards: Option<u32>,
+    /// Where to write the aggregated JSON report
+    #[arg(long)]
+    pub out_json: PathBuf,
+    /// Where to write the Markdown summary report
+    #[arg(long)]
+    pub out_markdown: PathBuf,
+    /// Optional directory where all shard bug reproducers are copied together
+    #[arg(long)]
+    pub repros_dir: Option<PathBuf>,
+}
+
+/// One disagreement or fault captured with its reproducer location
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BugRecord {
+    pub hash: String,
+    pub shard_index: u32,
+    pub seed: u64,
+    pub tlc_valid: bool,
+    pub class: String,
+    pub triage: String,
+    pub tlc_verdict: String,
+    pub warpspec_verdict: String,
+    pub detail: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub extract_error: Option<String>,
+}
+
+/// Structured summary written by one shard (`shard-summary.json`)
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShardSummary {
+    pub shard_index: u32,
+    pub shard_count: u32,
+    pub start_entry: u64,
+    pub end_entry: u64,
+    pub target_entries: u64,
+    pub seed: u64,
+    pub fuzztla_ref: String,
+    pub entries: usize,
+    pub checked: usize,
+    /// Entries where TLC accepted the spec and produced a verdict (not crashed, not SANY/cfg rejected)
+    pub tlc_valid_entries: usize,
+    pub tlc_valid_agree: usize,
+    pub tlc_valid_refused: usize,
+    pub tlc_valid_encoding_unconfirmed: usize,
+    pub tlc_valid_timeout: usize,
+    pub tlc_valid_disagree: usize,
+    pub tlc_valid_fault: usize,
+    pub tlc_valid_unchecked: usize,
+    pub agree: usize,
+    pub agree_by_basis: BTreeMap<String, usize>,
+    pub refused: BTreeMap<String, usize>,
+    pub encoding_unconfirmed: usize,
+    pub timeout: usize,
+    pub tlc_inconclusive: usize,
+    pub tlc_rejected: usize,
+    pub disagree: usize,
+    pub disagree_by_triage: BTreeMap<String, usize>,
+    pub tlc_valid_disagree_by_triage: BTreeMap<String, usize>,
+    pub fault: usize,
+    pub unchecked: usize,
+    pub candidate_bugs: usize,
+    pub bugs: Vec<BugRecord>,
+}
+
+/// Aggregated summary across all shards (`aggregate-summary.json`)
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AggregateSummary {
+    pub fuzztla_ref: String,
+    pub shards_expected: u32,
+    pub shards_found: u32,
+    pub missing_shards: Vec<u32>,
+    pub total_entries: usize,
+    pub checked_entries: usize,
+    pub tlc_valid_entries: usize,
+    pub tlc_valid_agree: usize,
+    pub tlc_valid_refused: usize,
+    pub tlc_valid_encoding_unconfirmed: usize,
+    pub tlc_valid_timeout: usize,
+    pub tlc_valid_disagree: usize,
+    pub tlc_valid_fault: usize,
+    pub tlc_valid_unchecked: usize,
+    pub total_agree: usize,
+    pub total_refused: usize,
+    pub total_encoding_unconfirmed: usize,
+    pub total_timeout: usize,
+    pub total_tlc_inconclusive: usize,
+    pub total_tlc_rejected: usize,
+    pub total_disagree: usize,
+    pub total_fault: usize,
+    pub total_unchecked: usize,
+    pub agree_by_basis: BTreeMap<String, usize>,
+    pub refused_by_reason: BTreeMap<String, usize>,
+    pub disagree_by_triage: BTreeMap<String, usize>,
+    pub tlc_valid_disagree_by_triage: BTreeMap<String, usize>,
+    pub passed: bool,
+    pub shards: Vec<ShardSummary>,
+    pub tlc_valid_bugs: Vec<BugRecord>,
+    pub all_bugs: Vec<BugRecord>,
+}
+
+/// Whether `entry` belongs to the TLC-valid subset: TLC accepted the spec and produced a
+/// verdict (`Pass`, `Counterexample`, or non-rejected `Fail` such as an evaluation error),
+/// rather than crashing, timing out, or rejecting the spec/cfg before search (codes 150/151).
+pub fn is_tlc_valid(entry: &Entry) -> bool {
+    let Some(tlc) = &entry.tlc else {
+        return false;
+    };
+    match tlc.verdict {
+        Verdict::Pass | Verdict::Counterexample => true,
+        Verdict::Fail => Failure::of(tlc.code) != Failure::Rejected,
+        Verdict::Crashed => false,
+    }
+}
+
+/// Run one deterministic shard of stock FuzzTLA comparing `warpspec tlc` against TLC.
+pub fn run_shard(a: &ShardArgs) -> Result<ShardSummary> {
+    if a.shard_count == 0 || a.shard_index >= a.shard_count {
+        bail!(
+            "invalid shard_index {} for shard_count {}",
+            a.shard_index,
+            a.shard_count
+        );
+    }
+    if a.end_entry <= a.start_entry {
+        bail!(
+            "empty entry range {}..{} for shard {}",
+            a.start_entry,
+            a.end_entry,
+            a.shard_index
+        );
+    }
+    let fuzztla_dir = util::absolute(&a.fuzztla_dir)?;
+    let fuzztla_bin = fuzztla_dir.join("bin/fuzztla");
+    if !fuzztla_bin.is_file() {
+        bail!("{} is missing", fuzztla_bin.display());
+    }
+    let warpspec = util::absolute(&a.warpspec)?;
+    if !warpspec.is_file() {
+        bail!("{} is missing", warpspec.display());
+    }
+    let out = util::absolute(&a.out)?;
+    fs::create_dir_all(&out)?;
+    let work = match &a.work_dir {
+        Some(d) => util::absolute(d)?,
+        None => out.join("work"),
+    };
+    if work.exists() {
+        fs::remove_dir_all(&work).wrap_err_with(|| format!("clear {}", work.display()))?;
+    }
+    fs::create_dir_all(&work)?;
+
+    let corpus = work.join(format!("shard-{}", a.shard_index));
+    let archive = super::archive_dir(&corpus);
+    let cache_root = work.join("warpspec-cache");
+    fs::create_dir_all(&cache_root)?;
+    let xtask = std::env::current_exe()?;
+    let generic_toml = work.join("warpspec-tlc.toml");
+    fs::write(
+        &generic_toml,
+        generic_tlc_table(&xtask, &warpspec, &cache_root, &archive, a.warpspec_timeout),
+    )?;
+
+    let mut init_cmd = fuzztla_command(&fuzztla_bin, a.java_home.as_deref());
+    init_cmd
+        .args(["init", "--how=pbt"])
+        .arg(format!("--corpus={}", corpus.display()))
+        .arg(format!("--generic={}", generic_toml.display()));
+    if let Some(jar) = &a.tla2tools {
+        let jar = util::absolute(jar)?;
+        if !jar.is_file() {
+            bail!("{} is missing", jar.display());
+        }
+        init_cmd.arg(format!("--tool=tla2tools={}", jar.display()));
+    }
+    util::run_checked(&mut init_cmd)?;
+
+    let target_entries = a.end_entry - a.start_entry;
+    let config_path = corpus.join("config.toml");
+    let mut config = fs::read_to_string(&config_path)?;
+    let generation_size = target_entries.clamp(1, 500);
+    let settings = [
+        ("seeds", "generator", a.seed.to_string()),
+        ("workflow", "max_entries", target_entries.to_string()),
+        ("workflow", "checkers", r#"["tlc", "generic"]"#.to_string()),
+        (
+            "workflow.generic",
+            "timeout_sec",
+            (a.warpspec_timeout + 60).to_string(),
+        ),
+        // GitHub Actions runners lack a systemd user manager, so disable systemd memory scope
+        ("workflow.generic", "max_heap_mb", "0".to_string()),
+        (
+            "workflow.generic",
+            "workers",
+            a.warpspec_workers.max(1).to_string(),
+        ),
+        ("mutator", "generation_size", generation_size.to_string()),
+    ];
+    for (section, key, value) in &settings {
+        config = set_key(&config, section, key, value)?;
+    }
+    fs::write(&config_path, config)?;
+
+    let mut run_cmd = fuzztla_command(&fuzztla_bin, a.java_home.as_deref());
+    run_cmd
+        .arg("run")
+        .arg(format!("--corpus={}", corpus.display()))
+        .arg(format!("--max-cpus={}", a.max_cpus.max(1)));
+    util::run_checked(&mut run_cmd)?;
+
+    let entries = Corpus::read(&corpus)?.entries;
+    let mut summary = summarize_entries(
+        &entries,
+        a.shard_index,
+        a.shard_count,
+        a.start_entry,
+        a.end_entry,
+        a.seed,
+        &a.fuzztla_ref,
+    );
+
+    let rows = render_entries_tsv(&entries);
+    util::write_lines(&out.join("entries.tsv"), &rows)?;
+
+    let bugs_dir = out.join("bugs");
+    if bugs_dir.exists() {
+        fs::remove_dir_all(&bugs_dir)?;
+    }
+    let entry_by_hash: BTreeMap<&str, &Entry> =
+        entries.iter().map(|e| (e.hash.as_str(), e)).collect();
+    for bug in &mut summary.bugs {
+        let Some(entry) = entry_by_hash.get(bug.hash.as_str()) else {
+            continue;
+        };
+        let short = &bug.hash[..bug.hash.len().min(12)];
+        let dir = bugs_dir.join(short);
+        match extract_with_bin(&fuzztla_bin, a.java_home.as_deref(), &corpus, entry, &dir) {
+            Ok(()) => {
+                bug.dir = Some(dir.strip_prefix(&out).unwrap_or(&dir).display().to_string());
+                let repro = json!({
+                    "hash": bug.hash,
+                    "shard_index": bug.shard_index,
+                    "seed": bug.seed,
+                    "tlc_valid": bug.tlc_valid,
+                    "class": bug.class,
+                    "triage": bug.triage,
+                    "tlc_verdict": bug.tlc_verdict,
+                    "warpspec_verdict": bug.warpspec_verdict,
+                    "detail": bug.detail,
+                    "repro_command": "warpspec tlc -workers 1 -deadlock -config FuzzInput.cfg FuzzInput.tla",
+                });
+                fs::write(
+                    dir.join("repro.json"),
+                    serde_json::to_string_pretty(&repro)? + "\n",
+                )?;
+            }
+            Err(e) => {
+                bug.extract_error = Some(e.to_string());
+            }
+        }
+    }
+
+    fs::write(
+        out.join("shard-summary.json"),
+        serde_json::to_string_pretty(&summary)? + "\n",
+    )?;
+
+    if !a.keep_corpus {
+        let _ = fs::remove_dir_all(&work);
+    }
+
+    Ok(summary)
+}
+
+/// Build the `[generic]` table that runs `warpspec tlc` through `xtask fuzz adapter --tlc`
+/// with FuzzTLA's per-slot `{cache}` directory.
+pub fn generic_tlc_table(
+    xtask: &Path,
+    warpspec: &Path,
+    cache_root: &Path,
+    archive: &Path,
+    timeout: u64,
+) -> String {
+    let q = |p: &Path| format!("{:?}", p.display().to_string());
+    format!(
+        "# warpspec tlc through `xtask fuzz adapter --tlc`, compared with TLC (FuzzTLA ADR 0033)\n\
+         [generic]\n\
+         name = \"warpspec-tlc\"\n\
+         compatibility = \"tlc\"\n\
+         executable = {}\n\
+         cache_dir = {}\n\
+         arguments = [\"fuzz\", \"adapter\", \"--tlc\", \"--warpspec\", {}, \"--cache-dir\", \"{{cache}}\", \"--timeout\", \"{timeout}\", \"--archive\", {}, \"{{config}}\", \"{{module}}\"]\n\
+         # warpspec does not read the Apalache and Variants modules\n\
+         apalache = false\n",
+        q(xtask),
+        q(cache_root),
+        q(warpspec),
+        q(archive)
+    )
+}
+
+fn fuzztla_command(bin: &Path, java_home: Option<&Path>) -> Command {
+    let mut cmd = Command::new(bin);
+    if let Some(jdk) = java_home {
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut paths = vec![jdk.join("bin")];
+        paths.extend(std::env::split_paths(&path));
+        cmd.env("JAVA_HOME", jdk)
+            .env("PATH", std::env::join_paths(paths).unwrap_or(path));
+    }
+    cmd
+}
+
+fn extract_with_bin(
+    fuzztla_bin: &Path,
+    java_home: Option<&Path>,
+    corpus: &Path,
+    entry: &Entry,
+    out: &Path,
+) -> Result<()> {
+    let mut cmd = fuzztla_command(fuzztla_bin, java_home);
+    cmd.arg("print")
+        .arg(format!("--corpus={}", corpus.display()))
+        .arg("--spec")
+        .arg(&entry.file);
+    let printed = util::capture_now(&mut cmd)?;
+    if !printed.status.success() {
+        bail!("fuzztla print {}: {}", entry.hash, printed.stderr);
+    }
+    let module = super::archive_dir(corpus).join(adapter::archive_key(&printed.stdout));
+    let verdict = entry.warpspec.as_ref().map(|w| w.verdict);
+    let checked = corpus::archived_check(&module, verdict)
+        .wrap_err_with(|| format!("extract {}", entry.hash))?;
+    fs::create_dir_all(out)?;
+    for file in ["FuzzInput.tla", "FuzzInput.cfg"] {
+        fs::copy(checked.join(file), out.join(file))
+            .wrap_err_with(|| format!("copy {}", checked.join(file).display()))?;
+    }
+    Ok(())
+}
+
+/// Classify `entries` into a [`ShardSummary`] tracking both overall and TLC-valid counts.
+pub fn summarize_entries(
+    entries: &[Entry],
+    shard_index: u32,
+    shard_count: u32,
+    start_entry: u64,
+    end_entry: u64,
+    seed: u64,
+    fuzztla_ref: &str,
+) -> ShardSummary {
+    let mut summary = ShardSummary {
+        shard_index,
+        shard_count,
+        start_entry,
+        end_entry,
+        target_entries: end_entry.saturating_sub(start_entry),
+        seed,
+        fuzztla_ref: fuzztla_ref.to_string(),
+        entries: entries.len(),
+        ..ShardSummary::default()
+    };
+
+    for e in entries {
+        let class = classify(e);
+        let tlc_valid = is_tlc_valid(e);
+        let tlc_rejected = e.tlc.as_ref().is_some_and(|t| {
+            t.verdict == Verdict::Fail && Failure::of(t.code) == Failure::Rejected
+        });
+        if tlc_rejected {
+            summary.tlc_rejected += 1;
+        }
+        if tlc_valid {
+            summary.tlc_valid_entries += 1;
+        }
+        if class != Class::Unchecked {
+            summary.checked += 1;
+        }
+        match &class {
+            Class::Unchecked => {
+                summary.unchecked += 1;
+                if tlc_valid {
+                    summary.tlc_valid_unchecked += 1;
+                }
+            }
+            Class::Agree(b) => {
+                summary.agree += 1;
+                *summary.agree_by_basis.entry(b.label().into()).or_default() += 1;
+                if tlc_valid {
+                    summary.tlc_valid_agree += 1;
+                }
+            }
+            Class::Refused(r) => {
+                *summary.refused.entry(r.label().into()).or_default() += 1;
+                if tlc_valid {
+                    summary.tlc_valid_refused += 1;
+                }
+            }
+            Class::EncodingUnconfirmed => {
+                summary.encoding_unconfirmed += 1;
+                if tlc_valid {
+                    summary.tlc_valid_encoding_unconfirmed += 1;
+                }
+            }
+            Class::Timeout => {
+                summary.timeout += 1;
+                if tlc_valid {
+                    summary.tlc_valid_timeout += 1;
+                }
+            }
+            Class::TlcInconclusive => {
+                summary.tlc_inconclusive += 1;
+            }
+            Class::Disagree(m) => {
+                summary.disagree += 1;
+                *summary
+                    .disagree_by_triage
+                    .entry(m.triage().label().into())
+                    .or_default() += 1;
+                if tlc_valid {
+                    summary.tlc_valid_disagree += 1;
+                    *summary
+                        .tlc_valid_disagree_by_triage
+                        .entry(m.triage().label().into())
+                        .or_default() += 1;
+                }
+            }
+            Class::Fault(_) => {
+                summary.fault += 1;
+                if tlc_valid {
+                    summary.tlc_valid_fault += 1;
+                }
+            }
+        }
+        if class.is_bug() {
+            summary.candidate_bugs += 1;
+            summary.bugs.push(BugRecord {
+                hash: e.hash.clone(),
+                shard_index,
+                seed,
+                tlc_valid,
+                class: class.label(),
+                triage: class.triage().to_string(),
+                tlc_verdict: e
+                    .tlc
+                    .as_ref()
+                    .map_or("-".into(), |s| s.verdict.label().into()),
+                warpspec_verdict: e
+                    .warpspec
+                    .as_ref()
+                    .map_or("-".into(), |s| s.verdict.label().into()),
+                detail: match &class {
+                    Class::Disagree(m) => m.to_string(),
+                    Class::Fault(m) => m.clone(),
+                    _ => String::new(),
+                },
+                dir: None,
+                extract_error: None,
+            });
+        }
+    }
+
+    summary
+}
+
+fn render_entries_tsv(entries: &[Entry]) -> Vec<String> {
+    let mut rows = vec![
+        "hash\ttlc_valid\tclass\ttriage\ttlc\twarpspec\ttlc_code\twarpspec_code\ttlc_distinct\twarpspec_distinct\tdetail"
+            .to_string(),
+    ];
+    let verdict = |s: &Option<StageRecord>| s.as_ref().map_or("-", |s| s.verdict.label());
+    let code = |s: &Option<StageRecord>| {
+        s.as_ref()
+            .and_then(|s| s.code)
+            .map_or("-".to_string(), |c| c.to_string())
+    };
+    let distinct = |s: &Option<StageRecord>| {
+        s.as_ref()
+            .and_then(StageRecord::complete_distinct)
+            .map_or("-".to_string(), |d| d.to_string())
+    };
+    for e in entries {
+        let class = classify(e);
+        let detail = match &class {
+            Class::Disagree(m) => m.to_string(),
+            Class::Fault(m) => m.clone(),
+            Class::Agree(b) => format!("same {}", b.label()),
+            Class::Refused(_) => e
+                .warpspec_crash
+                .as_deref()
+                .and_then(adapter::parse_tag)
+                .and_then(|t| match t {
+                    Tagged::Refused(_, m) => Some(m),
+                    _ => None,
+                })
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        rows.push(format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            e.hash,
+            is_tlc_valid(e),
+            class.label(),
+            class.triage(),
+            verdict(&e.tlc),
+            verdict(&e.warpspec),
+            code(&e.tlc),
+            code(&e.warpspec),
+            distinct(&e.tlc),
+            distinct(&e.warpspec),
+            util::first_chars(&detail.replace(['\t', '\n'], " "), 200),
+        ));
+    }
+    rows
+}
+
+/// Merge all `shard-summary.json` files found under `args.shards_dir`, copy reproducers,
+/// and write the aggregated JSON and Markdown reports.
+pub fn aggregate(args: &AggregateArgs) -> Result<AggregateSummary> {
+    let shards_dir = util::absolute(&args.shards_dir)?;
+    let mut summary_files = Vec::new();
+    collect_summary_files(&shards_dir, &mut summary_files)?;
+    summary_files.sort();
+    if summary_files.is_empty() {
+        bail!(
+            "no shard-summary.json files found under {}",
+            shards_dir.display()
+        );
+    }
+
+    let mut by_index: BTreeMap<u32, (PathBuf, ShardSummary)> = BTreeMap::new();
+    for file in summary_files {
+        let text =
+            fs::read_to_string(&file).wrap_err_with(|| format!("read {}", file.display()))?;
+        let summary: ShardSummary =
+            serde_json::from_str(&text).wrap_err_with(|| format!("parse {}", file.display()))?;
+        let shard_dir = file
+            .parent()
+            .ok_or_else(|| eyre!("{} has no parent directory", file.display()))?
+            .to_path_buf();
+        if by_index.contains_key(&summary.shard_index) {
+            bail!("duplicate shard_index {} found", summary.shard_index);
+        }
+        by_index.insert(summary.shard_index, (shard_dir, summary));
+    }
+
+    let inferred_expected = by_index
+        .values()
+        .next()
+        .map(|(_, s)| s.shard_count)
+        .unwrap_or(0);
+    let expected = args.expected_shards.unwrap_or(inferred_expected);
+    let fuzztla_ref = by_index
+        .values()
+        .next()
+        .map(|(_, s)| s.fuzztla_ref.clone())
+        .unwrap_or_default();
+
+    let found_indices: BTreeSet<u32> = by_index.keys().copied().collect();
+    let missing_shards: Vec<u32> = (0..expected)
+        .filter(|i| !found_indices.contains(i))
+        .collect();
+
+    if let Some(repros_dir) = &args.repros_dir {
+        if repros_dir.exists() {
+            fs::remove_dir_all(repros_dir)?;
+        }
+        fs::create_dir_all(repros_dir)?;
+    }
+
+    let mut agg = AggregateSummary {
+        fuzztla_ref,
+        shards_expected: expected,
+        shards_found: by_index.len() as u32,
+        missing_shards,
+        ..AggregateSummary::default()
+    };
+
+    for (shard_dir, mut shard) in by_index.into_values() {
+        agg.total_entries += shard.entries;
+        agg.checked_entries += shard.checked;
+        agg.tlc_valid_entries += shard.tlc_valid_entries;
+        agg.tlc_valid_agree += shard.tlc_valid_agree;
+        agg.tlc_valid_refused += shard.tlc_valid_refused;
+        agg.tlc_valid_encoding_unconfirmed += shard.tlc_valid_encoding_unconfirmed;
+        agg.tlc_valid_timeout += shard.tlc_valid_timeout;
+        agg.tlc_valid_disagree += shard.tlc_valid_disagree;
+        agg.tlc_valid_fault += shard.tlc_valid_fault;
+        agg.tlc_valid_unchecked += shard.tlc_valid_unchecked;
+        agg.total_agree += shard.agree;
+        agg.total_refused += shard.refused.values().sum::<usize>();
+        agg.total_encoding_unconfirmed += shard.encoding_unconfirmed;
+        agg.total_timeout += shard.timeout;
+        agg.total_tlc_inconclusive += shard.tlc_inconclusive;
+        agg.total_tlc_rejected += shard.tlc_rejected;
+        agg.total_disagree += shard.disagree;
+        agg.total_fault += shard.fault;
+        agg.total_unchecked += shard.unchecked;
+
+        for (k, v) in &shard.agree_by_basis {
+            *agg.agree_by_basis.entry(k.clone()).or_default() += v;
+        }
+        for (k, v) in &shard.refused {
+            *agg.refused_by_reason.entry(k.clone()).or_default() += v;
+        }
+        for (k, v) in &shard.disagree_by_triage {
+            *agg.disagree_by_triage.entry(k.clone()).or_default() += v;
+        }
+        for (k, v) in &shard.tlc_valid_disagree_by_triage {
+            *agg.tlc_valid_disagree_by_triage
+                .entry(k.clone())
+                .or_default() += v;
+        }
+
+        for bug in &mut shard.bugs {
+            if let (Some(repros_dir), Some(rel_dir)) = (&args.repros_dir, &bug.dir) {
+                let src = shard_dir.join(rel_dir);
+                if src.is_dir() {
+                    let short = &bug.hash[..bug.hash.len().min(12)];
+                    let dest_name = format!("shard-{}-{short}", shard.shard_index);
+                    let dest = repros_dir.join(&dest_name);
+                    copy_dir_all(&src, &dest)?;
+                    bug.dir = Some(dest_name);
+                }
+            }
+            if bug.tlc_valid {
+                agg.tlc_valid_bugs.push(bug.clone());
+            }
+            agg.all_bugs.push(bug.clone());
+        }
+        agg.shards.push(shard);
+    }
+
+    agg.passed =
+        agg.missing_shards.is_empty() && agg.tlc_valid_disagree == 0 && agg.total_fault == 0;
+
+    if let Some(parent) = args.out_json.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&args.out_json, serde_json::to_string_pretty(&agg)? + "\n")
+        .wrap_err_with(|| format!("write {}", args.out_json.display()))?;
+
+    let md = render_markdown(&agg);
+    if let Some(parent) = args.out_markdown.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(&args.out_markdown, md)
+        .wrap_err_with(|| format!("write {}", args.out_markdown.display()))?;
+
+    Ok(agg)
+}
+
+fn collect_summary_files(dir: &Path, out: &mut Vec<PathBuf>) -> Result<()> {
+    for entry in fs::read_dir(dir).wrap_err_with(|| format!("read {}", dir.display()))? {
+        let path = entry?.path();
+        if path.is_dir() {
+            collect_summary_files(&path, out)?;
+        } else if path.file_name().is_some_and(|n| n == "shard-summary.json") {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn copy_dir_all(src: &Path, dst: &Path) -> Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src).wrap_err_with(|| format!("read {}", src.display()))? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let target = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_all(&entry.path(), &target)?;
+        } else {
+            fs::copy(entry.path(), &target)?;
+        }
+    }
+    Ok(())
+}
+
+/// Render a human-readable Markdown summary for `$GITHUB_STEP_SUMMARY` and workflow artifacts.
+pub fn render_markdown(agg: &AggregateSummary) -> String {
+    let mut md = String::new();
+    let status = if agg.passed { "PASS" } else { "FAIL" };
+    let _ = writeln!(md, "# Stock FuzzTLA Matrix Summary ({status})\n");
+    let _ = writeln!(md, "- **FuzzTLA ref:** `{}`", agg.fuzztla_ref);
+    let _ = writeln!(
+        md,
+        "- **Shards:** {} / {} reported{}",
+        agg.shards_found,
+        agg.shards_expected,
+        if agg.missing_shards.is_empty() {
+            String::new()
+        } else {
+            format!(" (missing: {:?})", agg.missing_shards)
+        }
+    );
+    let _ = writeln!(md, "- **Total entries:** {}", agg.total_entries);
+    let _ = writeln!(md, "- **TLC-valid entries:** {}", agg.tlc_valid_entries);
+    let _ = writeln!(
+        md,
+        "- **TLC-valid exact agreements:** {}",
+        agg.tlc_valid_agree
+    );
+    let _ = writeln!(md, "- **TLC-valid refusals:** {}", agg.tlc_valid_refused);
+    let _ = writeln!(
+        md,
+        "- **TLC-valid disagreements:** {}",
+        agg.tlc_valid_disagree
+    );
+    let _ = writeln!(md, "- **Total warpspec faults:** {}\n", agg.total_fault);
+
+    let _ = writeln!(md, "## Totals\n");
+    let _ = writeln!(md, "| Metric | Overall | TLC-valid subset |");
+    let _ = writeln!(md, "| --- | ---: | ---: |");
+    let _ = writeln!(
+        md,
+        "| Entries | {} | {} |",
+        agg.total_entries, agg.tlc_valid_entries
+    );
+    let _ = writeln!(
+        md,
+        "| Agree | {} | {} |",
+        agg.total_agree, agg.tlc_valid_agree
+    );
+    let _ = writeln!(
+        md,
+        "| Refused | {} | {} |",
+        agg.total_refused, agg.tlc_valid_refused
+    );
+    let _ = writeln!(
+        md,
+        "| Encoding unconfirmed | {} | {} |",
+        agg.total_encoding_unconfirmed, agg.tlc_valid_encoding_unconfirmed
+    );
+    let _ = writeln!(
+        md,
+        "| Timeout | {} | {} |",
+        agg.total_timeout, agg.tlc_valid_timeout
+    );
+    let _ = writeln!(
+        md,
+        "| Disagreements | {} | {} |",
+        agg.total_disagree, agg.tlc_valid_disagree
+    );
+    let _ = writeln!(
+        md,
+        "| Faults | {} | {} |",
+        agg.total_fault, agg.tlc_valid_fault
+    );
+    let _ = writeln!(
+        md,
+        "| TLC inconclusive | {} | - |",
+        agg.total_tlc_inconclusive
+    );
+    let _ = writeln!(
+        md,
+        "| TLC pre-search rejected (150/151) | {} | - |",
+        agg.total_tlc_rejected
+    );
+    let _ = writeln!(
+        md,
+        "| Unchecked | {} | {} |\n",
+        agg.total_unchecked, agg.tlc_valid_unchecked
+    );
+
+    let _ = writeln!(md, "## Per-shard breakdown\n");
+    let _ = writeln!(
+        md,
+        "| Shard | Range | Seed | Entries | TLC-valid | Agree (valid) | Refused (valid) | Disagree (valid) | Faults |"
+    );
+    let _ = writeln!(
+        md,
+        "| ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |"
+    );
+    for s in &agg.shards {
+        let _ = writeln!(
+            md,
+            "| {} | `{}..{}` | {} | {} | {} | {} | {} | {} | {} |",
+            s.shard_index,
+            s.start_entry,
+            s.end_entry,
+            s.seed,
+            s.entries,
+            s.tlc_valid_entries,
+            s.tlc_valid_agree,
+            s.tlc_valid_refused,
+            s.tlc_valid_disagree,
+            s.fault
+        );
+    }
+    md.push('\n');
+
+    if !agg.tlc_valid_bugs.is_empty() {
+        let _ = writeln!(md, "## TLC-valid disagreements and faults\n");
+        let _ = writeln!(
+            md,
+            "| Shard | Hash | Class | Triage | TLC | warpspec | Repro | Detail |"
+        );
+        let _ = writeln!(md, "| ---: | --- | --- | --- | --- | --- | --- | --- |");
+        for b in &agg.tlc_valid_bugs {
+            let short = &b.hash[..b.hash.len().min(12)];
+            let repro = b.dir.as_deref().unwrap_or("-");
+            let detail = b.detail.replace('|', "\\|");
+            let _ = writeln!(
+                md,
+                "| {} | `{short}` | `{}` | `{}` | {} | {} | `{repro}` | {detail} |",
+                b.shard_index, b.class, b.triage, b.tlc_verdict, b.warpspec_verdict
+            );
+        }
+        md.push('\n');
+    }
+
+    md
+}
+
+/// Keeps [`Tools`] referenced so callers inspecting `fuzz::Tools` share one entry point.
+#[allow(dead_code)]
+fn _tools_marker(_: &Tools) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fuzz::corpus::Metrics;
+
+    fn stage(verdict: Verdict, code: Option<i64>, distinct: Option<u64>) -> StageRecord {
+        StageRecord {
+            verdict,
+            code,
+            detail: None,
+            metrics: distinct.map(|d| Metrics {
+                phase: Some("complete".into()),
+                distinct_states: Some(d),
+            }),
+        }
+    }
+
+    fn make_entry(
+        hash: &str,
+        tlc: Option<StageRecord>,
+        warpspec: Option<StageRecord>,
+        crash: Option<&str>,
+    ) -> Entry {
+        Entry {
+            hash: hash.into(),
+            dirs: vec![],
+            tlc,
+            apalache: None,
+            warpspec,
+            warpspec_crash: crash.map(str::to_string),
+            file: PathBuf::new(),
+        }
+    }
+
+    #[test]
+    fn plan_partitions_entries_deterministically() {
+        let p = plan(1600, 8, 1, "fba7108").unwrap();
+        assert_eq!(p.shard_count, 8);
+        assert_eq!(p.include.len(), 8);
+        assert_eq!(p.include[0].start_entry, 0);
+        assert_eq!(p.include[0].end_entry, 200);
+        assert_eq!(p.include[0].entries, 200);
+        assert_eq!(p.include[0].seed, 1);
+        assert_eq!(p.include[7].start_entry, 1400);
+        assert_eq!(p.include[7].end_entry, 1600);
+        assert_eq!(p.include[7].seed, 8);
+
+        // Uneven split sums exactly to total_entries with contiguous ranges
+        let uneven = plan(10, 3, 42, "fba7108").unwrap();
+        assert_eq!(uneven.include.len(), 3);
+        let sum: u64 = uneven.include.iter().map(|s| s.entries).sum();
+        assert_eq!(sum, 10);
+        assert_eq!(uneven.include[0].start_entry, 0);
+        assert_eq!(uneven.include[0].end_entry, uneven.include[1].start_entry);
+        assert_eq!(uneven.include[1].end_entry, uneven.include[2].start_entry);
+        assert_eq!(uneven.include[2].end_entry, 10);
+
+        // More shards than entries clamps to non-empty shards
+        let small = plan(4, 8, 10, "fba7108").unwrap();
+        assert_eq!(small.shard_count, 4);
+        assert_eq!(small.include.len(), 4);
+        assert!(small.include.iter().all(|s| s.entries == 1));
+
+        assert!(plan(0, 8, 1, "fba7108").is_err());
+        assert!(plan(10, 0, 1, "fba7108").is_err());
+    }
+
+    #[test]
+    fn is_tlc_valid_separates_valid_from_rejected_and_crashed() {
+        assert!(is_tlc_valid(&make_entry(
+            "a",
+            Some(stage(Verdict::Pass, Some(0), Some(5))),
+            None,
+            None
+        )));
+        assert!(is_tlc_valid(&make_entry(
+            "b",
+            Some(stage(Verdict::Counterexample, Some(12), None)),
+            None,
+            None
+        )));
+        assert!(is_tlc_valid(&make_entry(
+            "c",
+            Some(stage(Verdict::Fail, Some(75), None)),
+            None,
+            None
+        )));
+        assert!(!is_tlc_valid(&make_entry(
+            "d",
+            Some(stage(Verdict::Fail, Some(150), None)),
+            None,
+            None
+        )));
+        assert!(!is_tlc_valid(&make_entry(
+            "e",
+            Some(stage(Verdict::Fail, Some(151), None)),
+            None,
+            None
+        )));
+        assert!(!is_tlc_valid(&make_entry(
+            "f",
+            Some(stage(Verdict::Crashed, None, None)),
+            None,
+            None
+        )));
+        assert!(!is_tlc_valid(&make_entry("g", None, None, None)));
+    }
+
+    #[test]
+    fn summarize_entries_tracks_tlc_valid_subset_and_disagreements() {
+        let mut rejected_false = stage(Verdict::Fail, Some(150), None);
+        rejected_false.detail = Some("The invariant of Inv is equal to FALSE".into());
+        let entries = vec![
+            // TLC-valid agree
+            make_entry(
+                "111111111111",
+                Some(stage(Verdict::Pass, Some(0), Some(7))),
+                Some(stage(Verdict::Pass, Some(0), Some(7))),
+                None,
+            ),
+            // TLC-valid refused
+            make_entry(
+                "222222222222",
+                Some(stage(Verdict::Pass, Some(0), Some(3))),
+                Some(stage(Verdict::Crashed, None, None)),
+                Some("warpspec-fuzz: refused unsupported: RandomElement\n"),
+            ),
+            // TLC rejected pre-search (not TLC-valid)
+            make_entry(
+                "333333333333",
+                Some(rejected_false),
+                Some(stage(Verdict::Counterexample, Some(12), None)),
+                None,
+            ),
+            // TLC-valid disagreement (state count)
+            make_entry(
+                "444444444444",
+                Some(stage(Verdict::Pass, Some(0), Some(5))),
+                Some(stage(Verdict::Pass, Some(0), Some(6))),
+                None,
+            ),
+        ];
+
+        let s = summarize_entries(&entries, 0, 2, 0, 4, 1, "fba7108");
+        assert_eq!(s.entries, 4);
+        assert_eq!(s.tlc_valid_entries, 3);
+        assert_eq!(s.tlc_valid_agree, 1);
+        assert_eq!(s.tlc_valid_refused, 1);
+        assert_eq!(s.tlc_valid_disagree, 1);
+        assert_eq!(s.tlc_rejected, 1);
+        assert_eq!(s.disagree, 2);
+        assert_eq!(s.bugs.len(), 2);
+        assert_eq!(s.bugs.iter().filter(|b| b.tlc_valid).count(), 1);
+    }
+
+    #[test]
+    fn aggregate_merges_shards_and_gates_on_tlc_valid_disagreements() {
+        let tmp = tempfile::tempdir().unwrap();
+        let shards_dir = tmp.path().join("shards");
+        let s0_dir = shards_dir.join("shard-0");
+        let s1_dir = shards_dir.join("shard-1");
+        fs::create_dir_all(&s0_dir).unwrap();
+        fs::create_dir_all(s1_dir.join("bugs/444444444444")).unwrap();
+        fs::write(
+            s1_dir.join("bugs/444444444444/FuzzInput.tla"),
+            "---- MODULE FuzzInput ----\n====\n",
+        )
+        .unwrap();
+
+        let s0 = ShardSummary {
+            shard_index: 0,
+            shard_count: 2,
+            start_entry: 0,
+            end_entry: 10,
+            target_entries: 10,
+            seed: 1,
+            fuzztla_ref: "fba7108".into(),
+            entries: 10,
+            checked: 10,
+            tlc_valid_entries: 8,
+            tlc_valid_agree: 6,
+            tlc_valid_refused: 2,
+            agree: 7,
+            refused: BTreeMap::from([("unsupported".into(), 2)]),
+            ..ShardSummary::default()
+        };
+        let mut s1 = ShardSummary {
+            shard_index: 1,
+            shard_count: 2,
+            start_entry: 10,
+            end_entry: 20,
+            target_entries: 10,
+            seed: 2,
+            fuzztla_ref: "fba7108".into(),
+            entries: 10,
+            checked: 10,
+            tlc_valid_entries: 9,
+            tlc_valid_agree: 8,
+            tlc_valid_refused: 1,
+            agree: 8,
+            refused: BTreeMap::from([("unsupported".into(), 1)]),
+            ..ShardSummary::default()
+        };
+
+        fs::write(
+            s0_dir.join("shard-summary.json"),
+            serde_json::to_string_pretty(&s0).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            s1_dir.join("shard-summary.json"),
+            serde_json::to_string_pretty(&s1).unwrap(),
+        )
+        .unwrap();
+
+        // Clean run passes
+        let out_json = tmp.path().join("out/summary.json");
+        let out_md = tmp.path().join("out/summary.md");
+        let repros = tmp.path().join("out/repros");
+        let clean = aggregate(&AggregateArgs {
+            shards_dir: shards_dir.clone(),
+            expected_shards: Some(2),
+            out_json: out_json.clone(),
+            out_markdown: out_md.clone(),
+            repros_dir: Some(repros.clone()),
+        })
+        .unwrap();
+        assert!(clean.passed);
+        assert_eq!(clean.total_entries, 20);
+        assert_eq!(clean.tlc_valid_entries, 17);
+        assert_eq!(clean.tlc_valid_agree, 14);
+        assert_eq!(clean.tlc_valid_refused, 3);
+        assert_eq!(clean.tlc_valid_disagree, 0);
+        assert!(fs::read_to_string(&out_md).unwrap().contains("PASS"));
+
+        // Missing shard fails
+        let missing = aggregate(&AggregateArgs {
+            shards_dir: shards_dir.clone(),
+            expected_shards: Some(3),
+            out_json: out_json.clone(),
+            out_markdown: out_md.clone(),
+            repros_dir: None,
+        })
+        .unwrap();
+        assert!(!missing.passed);
+        assert_eq!(missing.missing_shards, vec![2]);
+
+        // TLC-valid disagreement fails and copies reproducer
+        s1.tlc_valid_disagree = 1;
+        s1.disagree = 1;
+        s1.candidate_bugs = 1;
+        s1.bugs.push(BugRecord {
+            hash: "444444444444abcdef".into(),
+            shard_index: 1,
+            seed: 2,
+            tlc_valid: true,
+            class: "disagree".into(),
+            triage: "state_count".into(),
+            tlc_verdict: "pass".into(),
+            warpspec_verdict: "pass".into(),
+            detail: "TLC found 5 distinct states but warpspec 6".into(),
+            dir: Some("bugs/444444444444".into()),
+            extract_error: None,
+        });
+        fs::write(
+            s1_dir.join("shard-summary.json"),
+            serde_json::to_string_pretty(&s1).unwrap(),
+        )
+        .unwrap();
+
+        let failed = aggregate(&AggregateArgs {
+            shards_dir,
+            expected_shards: Some(2),
+            out_json,
+            out_markdown: out_md.clone(),
+            repros_dir: Some(repros.clone()),
+        })
+        .unwrap();
+        assert!(!failed.passed);
+        assert_eq!(failed.tlc_valid_disagree, 1);
+        assert_eq!(failed.tlc_valid_bugs.len(), 1);
+        assert!(repros.join("shard-1-444444444444/FuzzInput.tla").is_file());
+        assert!(fs::read_to_string(&out_md).unwrap().contains("FAIL"));
+    }
+}

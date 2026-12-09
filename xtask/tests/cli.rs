@@ -223,6 +223,43 @@ fn command_lines_parse_into_typed_options() {
     assert!(
         Cli::try_parse_from(["xtask", "verify", "sanitizers", "--sanitizers", "memory"]).is_err()
     );
+
+    let cli = Cli::try_parse_from([
+        "xtask",
+        "verify-conformance",
+        "--pstack",
+        "--tlc-test-model",
+        "/tmp/test-model",
+        "--jobs",
+        "3",
+        "--threads",
+        "2",
+    ])
+    .unwrap();
+    let Cmd::VerifyConformance(a) = cli.cmd else {
+        panic!("not verify-conformance")
+    };
+    assert!(a.pstack);
+    assert_eq!(a.tlc_test_model, Some(PathBuf::from("/tmp/test-model")));
+    assert_eq!((a.jobs, a.threads, a.timeout), (3, 2, 120));
+
+    let cli = Cli::try_parse_from([
+        "xtask",
+        "fuzz",
+        "matrix-plan",
+        "--total-entries",
+        "1600",
+        "--shards",
+        "8",
+        "--fuzztla-ref",
+        "fba7108",
+    ])
+    .unwrap();
+    let Cmd::Fuzz(xtask::fuzz::FuzzCommand::MatrixPlan(p)) = cli.cmd else {
+        panic!("not matrix-plan")
+    };
+    assert_eq!((p.total_entries, p.shards, p.seed), (1600, 8, 1));
+    assert_eq!(p.fuzztla_ref, "fba7108");
 }
 
 const FAKE_GEN: &str = r#"#!/bin/sh
