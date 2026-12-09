@@ -2831,6 +2831,7 @@ fn sanitize_local_hint(hint: &str) -> String {
             .next()
             .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
         || is_rust_keyword(&cleaned)
+        || crate::rust::is_c_reserved(&cleaned)
     {
         format!("v_{cleaned}")
     } else {

@@ -2459,6 +2459,118 @@ pub fn fingerprint(s: &State) -> u64 { s[0] }
         tc_rt.pruned_trace
     );
 
+    // 1) Builder local named `m_FAIL` must NOT shadow global constant `FAIL` (`m_FAIL` in C/CUDA/MSL).
+    // 2) Labeled unit switch in `invariants_hold` followed by `return` must round-trip cleanly.
+    // 3) `sink_pruned(bump(&mut x))` evaluates `bump(&mut x)` BEFORE `if S::PRUNED`, so
+    //    `PRUNED = false` preserves side effects identically to `Interp`.
+    let mut mb_three = ModuleBuilder::new();
+    mb_three.set_init(1, vec![0], 1).set_check_deadlock(false);
+    mb_three.meta_mut().pruned_checks = true;
+    mb_three.meta_mut().pruned_lowered = true;
+    mb_three.add_u64_const("W", 1).unwrap();
+    mb_three.add_bool_const("CHECK_DEADLOCK", false).unwrap();
+    mb_three.add_u32_const("FAIL", 1).unwrap();
+    mb_three
+        .func("bump", Ty::Int(Int::U32), false, |fb| {
+            let p = fb.param_typed::<u32>("p", Pass::RefMut)?;
+            let mut b = fb.body();
+            b.assign_typed(&p, TypedVal::lit(1u32))?;
+            b.ret(TypedVal::lit(1u32))
+        })
+        .unwrap();
+    mb_three
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let mut b = fb.body();
+            let x = b.let_typed("x", TypedVal::lit(0u32))?;
+            let code = b.call("bump", vec![StagedArg::place(x.place().into_staged())])?;
+            b.sink_pruned(code)?;
+            b.ret(x.get())
+        })
+        .unwrap();
+    mb_three
+        .func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let mut b = fb.body();
+            let m_fail = b.let_typed("m_FAIL", TypedVal::lit(0u32))?;
+            let out = b.let_typed("out", TypedVal::lit(0u32))?;
+            let w0 = s.get().index(StagedVal::u64(0))?;
+            b.labeled(|bb, lbl| {
+                bb.switch(w0, |sw| {
+                    sw.arm(&[0], |ab| {
+                        let fail_c = ab.const_typed::<u32>("FAIL")?;
+                        ab.assign_typed(&out, m_fail.get() | fail_c)?;
+                        ab.exit_unit(lbl)
+                    })?;
+                    sw.default(|ab| ab.exit_unit(lbl))
+                })
+            })?;
+            b.ret(out.get())
+        })
+        .unwrap();
+    mb_three
+        .func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let w = s.get().index(StagedVal::u64(0))?;
+            fb.body().ret(w)
+        })
+        .unwrap();
+    let three_mod = mb_three.finish().unwrap();
+    // Verify CUDA C++ output does not shadow `m_FAIL` with local `m_FAIL`.
+    let three_cuda = warpspec_lir::emit(&three_mod, warpspec_lir::Dialect::Cuda)
+        .expect("emit CUDA for m_FAIL local test");
+    assert!(
+        three_cuda.contains("v_m_FAIL"),
+        "local `m_FAIL` must be disambiguated away from C global `m_FAIL`"
+    );
+    // Verify Rust output compiles cleanly, round-trips through `lower_checking_pruned`, AND
+    // evaluates `bump(&mut x)` even when `Sink::PRUNED = false`.
+    let three_emitted = emit_rust_with(&three_mod, &RustOptions::default()).unwrap();
+    let three_rt =
+        lower_checking_pruned(&three_emitted.code).expect("unit switch + sink_pruned round-trips");
+    let three_it = Interp::new(&three_rt).unwrap();
+    assert_eq!(
+        three_it
+            .call(
+                "invariants_hold",
+                &mut [Value::Array(vec![Value::Int(Int::U64, 0)])],
+                None
+            )
+            .unwrap(),
+        Value::Int(Int::U32, 1)
+    );
+    let three_harness = format!(
+        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod m {{
+{code}
+}}
+struct NoPrune;
+impl m::Sink for NoPrune {{
+    const PRUNED: bool = false;
+    fn generated(&mut self) {{}}
+    fn emit(&mut self, _s: &m::State) {{}}
+    fn overflow(&mut self) {{}}
+    fn pruned(&mut self, _code: u32) {{ panic!("PRUNED=false must not call pruned"); }}
+}}
+fn main() {{
+    let mut s = NoPrune;
+    let r = m::successors(&[0u64], &mut s);
+    let inv = m::invariants_hold(&[0u64]);
+    println!("{{r}} {{inv}}");
+}}
+"#,
+        code = three_emitted.code
+    );
+    let three_rs = dir.join("three_check.rs");
+    let three_exe = dir.join("three_check");
+    std::fs::write(&three_rs, &three_harness).unwrap();
+    let three_out = compile_and_run_bin(&three_rs, &three_exe, &["-C", "overflow-checks=on"]);
+    assert_eq!(
+        three_out.trim(),
+        "1 1",
+        "PRUNED=false must still run bump(&mut x) -> 1 and invariants_hold -> 1"
+    );
+
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.
     let mut mb_live_only_inv = ModuleBuilder::new();
     mb_live_only_inv

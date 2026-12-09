@@ -1856,7 +1856,14 @@ impl<'a> FnEmitter<'a> {
                     }
                     SinkCall::Pruned(x) => {
                         let c = self.expr(x)?;
-                        format!("if S::PRUNED {{ {SINK_PARAM}.pruned({c}); }}")
+                        if expr_may_have_effects(x) {
+                            let t = self.fresh_temp("pruned")?;
+                            format!(
+                                "{{ let {t}: u32 = {c}; if S::PRUNED {{ {SINK_PARAM}.pruned({t}); }} }}"
+                            )
+                        } else {
+                            format!("if S::PRUNED {{ {SINK_PARAM}.pruned({c}); }}")
+                        }
                     }
                 };
                 (code, true)

@@ -1961,9 +1961,17 @@ const RESERVED: &[&str] = &[
     "main",
 ];
 
+/// Whether `name` is reserved by a C-family backend (C/C++/CUDA/MSL keyword, `ws_` helper
+/// prefix, or `m_` global-constant prefix).
+pub(crate) fn is_c_reserved(name: &str) -> bool {
+    RESERVED.contains(&name) || name.starts_with("ws_") || name.starts_with("m_")
+}
+
 /// A name for `name` that no backend reserves: helpers start `ws_`, constants `m_`
 fn safe_ident(name: &str) -> String {
-    if RESERVED.contains(&name) || name.starts_with("ws_") || name.starts_with("m_") {
+    if name.starts_with("ws_") || name.starts_with("m_") {
+        format!("v_{name}")
+    } else if RESERVED.contains(&name) {
         format!("{name}_")
     } else {
         name.to_string()
@@ -2274,8 +2282,8 @@ impl<'m> FnCx<'m> {
                 });
                 Ok(())
             }
-            SynExpr::Match(mt) if self.m.in_trace && *ret == T::Unit => {
-                let s = self.unit_switch(mt)?;
+            SynExpr::Match(mt) if *ret == T::Unit => {
+                let s = self.unit_switch(mt, ret)?;
                 out.stmts.push(s);
                 Ok(())
             }
@@ -2302,22 +2310,52 @@ impl<'m> FnCx<'m> {
 
     /// A `match` on an integer that yields nothing, as a switch whose arms each leave the
     /// labeled block around it, so none falls through
-    fn unit_switch(&mut self, mt: &ExprMatch) -> R<Stmt> {
+    fn unit_switch(&mut self, mt: &ExprMatch, fn_ret: &T) -> R<Stmt> {
         let label = self.label();
-        let Stmt::Switch {
-            scrutinee,
-            mut arms,
-        } = self.switch(mt, &T::Unit)?
-        else {
-            unreachable!("switch gives a switch")
-        };
-        for a in &mut arms {
-            a.body.stmts.push(Stmt::Exit { label, value: None });
+        let (c, ct) = self.expr(&mt.expr, None)?;
+        let it = ct.int().ok_or("match on a non-integer")?;
+        let mut arms = Vec::new();
+        let mut has_default = false;
+        let mut taken = std::collections::HashSet::new();
+        for arm in &mt.arms {
+            if has_any_cfg(&arm.attrs) {
+                return Err("conditional cfg attribute on match arm is unsupported".into());
+            }
+            if arm.guard.is_some() {
+                return Err("match guards are unsupported".into());
+            }
+            let mut cases = Vec::new();
+            let mut default = false;
+            arm_cases(&arm.pat, it, &mut cases, &mut default)?;
+            cases.retain(|v| !has_default && taken.insert(*v));
+            let reachable = !has_default && (default || !cases.is_empty());
+            has_default |= default;
+            let mut body = Block::default();
+            self.scopes.push(Vec::new());
+            let r = match &*arm.body {
+                SynExpr::Block(b) if b.label.is_none() => {
+                    self.block_unit(&b.block, fn_ret).map(|inner| body = inner)
+                }
+                e => self.stmt_expr(e, fn_ret, &mut body),
+            };
+            self.scopes.pop();
+            r?;
+            body.stmts.push(Stmt::Exit { label, value: None });
+            if reachable {
+                arms.push(Arm {
+                    cases,
+                    default,
+                    body,
+                });
+            }
+        }
+        if !has_default {
+            return Err("match without a wildcard arm".into());
         }
         Ok(Stmt::Labeled {
             label,
             body: Block {
-                stmts: vec![Stmt::Switch { scrutinee, arms }],
+                stmts: vec![Stmt::Switch { scrutinee: c, arms }],
             },
         })
     }
@@ -2529,9 +2567,9 @@ impl<'m> FnCx<'m> {
 
     fn stmt_expr(&mut self, e: &SynExpr, fn_ret: &T, out: &mut Block) -> R<()> {
         match e {
-            // a trace decoder's `match` picks the visitor calls to make, and yields nothing
-            SynExpr::Match(mt) if self.m.in_trace => {
-                let s = self.unit_switch(mt)?;
+            // a statement-position `match` yields nothing and exits its enclosing switch block
+            SynExpr::Match(mt) => {
+                let s = self.unit_switch(mt, fn_ret)?;
                 out.stmts.push(s);
                 Ok(())
             }
