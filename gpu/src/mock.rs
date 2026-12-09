@@ -1965,6 +1965,47 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
             "spill must stop with SpanLimit, not later deadlock"
         );
     }
+
+    // 10. Under SYMMETRY, if parent A emits an unchecked invariant-violating successor,
+    //     parent B deadlocks, and parent C overflows before the pending batch is checked,
+    //     both host-compact and --spill must return capacity (SpanLimit) rather than
+    //     reporting B's deadlock while A's violation went unchecked
+    {
+        fn inv_then_deadlock_then_overflow(s: u64) -> Range<u64> {
+            match s >> 8 {
+                1 => 0..1,  // emits 1 successor failing Inv (stays unchecked in `out`)
+                2 => 0..0,  // deadlocks
+                _ => 0..10, // overflows cap=2
+            }
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let mut meta = base_meta(vec![1 << 8 | 1, 2 << 8, 3 << 8], vec!["Inv"]);
+        meta.symmetry = true;
+        let cfg = SpillConfig {
+            dir: dir.path().to_path_buf(),
+            ram: 0,
+        };
+
+        let mut mock1 = MockSpill::new(inv_then_deadlock_then_overflow, 2);
+        mock1.chunk_size = 1;
+        let mut a1 = SpillAdapter::new(mock1);
+        let err = run_host_compact(&mut a1, &meta, 1, false)
+            .err()
+            .expect("host-compact must return capacity when unchecked misses precede deadlock");
+        assert_eq!(
+            err.downcast_ref::<Limit>(),
+            Some(&Limit::Span(Full::Candidates))
+        );
+
+        let mut mock2 = MockSpill::new(inv_then_deadlock_then_overflow, 2);
+        mock2.chunk_size = 1;
+        let mut a2 = SpillAdapter::new(mock2);
+        let out = run_spill(&mut a2, &meta, &cfg, 1, false).unwrap();
+        assert!(
+            matches!(out, SpillOutcome::SpanLimit(Limit::Span(Full::Candidates))),
+            "spill must return SpanLimit, not deadlock from B while A's misses went unchecked"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------

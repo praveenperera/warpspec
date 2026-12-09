@@ -2403,21 +2403,30 @@ impl<St> Default for SymChunk<St> {
 }
 
 /// Sink for parallel SYMMETRY chunk expansion: filters out states already in the read-only
-/// visited set `visited` and deduplicates within the chunk in exact `(parent, succ)` order
+/// visited set `visited`, deduplicates within the chunk in exact `(parent, succ)` order, and
+/// caps buffered candidates at `cap` to enforce `--slots` / memory bounds during emission.
 pub(crate) struct SymChunkSink<'a, P: Spec, V> {
     visited: V,
     seen: &'a mut trace::FpSet,
+    cap: usize,
+    pub(crate) overflowed: bool,
     pub(crate) chunk: SymChunk<P::St>,
 }
 
 impl<'a, P: Spec, V: Fn(u64) -> bool> SymChunkSink<'a, P, V> {
     pub(crate) fn new(visited: V, seen: &'a mut trace::FpSet) -> Self {
+        Self::capped(visited, seen, usize::MAX)
+    }
+
+    pub(crate) fn capped(visited: V, seen: &'a mut trace::FpSet, cap: usize) -> Self {
         seen.clear();
-        Self { visited, seen, chunk: SymChunk::default() }
+        Self { visited, seen, cap, overflowed: false, chunk: SymChunk::default() }
     }
 
     pub(crate) fn deadlock(&mut self) {
-        self.chunk.err |= ERR_DEADLOCK;
+        if !self.overflowed {
+            self.chunk.err |= ERR_DEADLOCK;
+        }
     }
 }
 
@@ -2428,20 +2437,35 @@ impl<P: Spec, V: Fn(u64) -> bool> GenSink<P::St> for SymChunkSink<'_, P, V> {
 
     fn emit(&mut self, s: &P::St) {
         self.chunk.gen_in += 1;
+        if self.overflowed {
+            return;
+        }
         let fp = P::fingerprint(s);
         if (self.visited)(fp) {
             return;
         }
-        if self.seen.insert(fp) {
-            self.chunk.cands.push((*s, fp));
+        if self.seen.contains(&fp) {
+            return;
         }
+        if self.chunk.cands.len() >= self.cap {
+            self.overflowed = true;
+            self.chunk.err |= ERR_TABLE_FULL;
+            return;
+        }
+        self.seen.insert(fp);
+        self.chunk.cands.push((*s, fp));
     }
 
     fn overflow(&mut self) {
-        self.chunk.err |= ERR_ENCODING;
+        if !self.overflowed {
+            self.chunk.err |= ERR_ENCODING;
+        }
     }
 
     fn pruned(&mut self, code: u32) {
+        if self.overflowed {
+            return;
+        }
         let mut f = Faults::default();
         PrunedFail::parse::<P>(code).fold_safety(&mut f.err, &mut f.inv);
         if f.err != 0 {
@@ -2829,8 +2853,15 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
                                     let (g, a) = chunks[k];
                                     let seg = &cur[g];
                                     let slice = &seg[a..(a + SYM_CHUNK).min(seg.len())];
-                                    let mut sink = SymChunkSink::<P, _>::new(|fp| v.has(fp), &mut seen);
+                                    let mut sink = SymChunkSink::<P, _>::capped(
+                                        |fp| v.has(fp),
+                                        &mut seen,
+                                        usize::try_from(cand_budget).unwrap_or(usize::MAX),
+                                    );
                                     for s in slice {
+                                        if sink.overflowed {
+                                            break;
+                                        }
                                         if P::successors(s, inline, &mut sink) == 0 && deadlock {
                                             sink.deadlock();
                                         }
@@ -2849,15 +2880,15 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
                 });
                 batch.sort_by_key(|(k, _)| *k);
                 for (k, chunk) in batch {
+                    if found.err & ERR_TABLE_FULL != 0 {
+                        break;
+                    }
                     from = k + 1;
                     tot.gen_all += chunk.gen_all;
                     tot.gen_in += chunk.gen_in;
                     if chunk.err != 0 && Late::of::<P>(found.err, found.late) == Late::Open {
                         found.err |= chunk.err;
                         found.inv = first_failure(found.inv, chunk.inv);
-                    }
-                    if found.err & ERR_TABLE_FULL != 0 {
-                        break;
                     }
                     for (s, fp) in chunk.cands {
                         match level.insert_within::<P>(fp, MAX_PROBE.into()) {

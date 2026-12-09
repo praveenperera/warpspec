@@ -120,9 +120,16 @@ impl<P: Spec> Cpu<P> {
                                     }
                                     let a = k * CHUNK;
                                     let slice = &all[a..(a + CHUNK).min(all.len())];
-                                    let mut sink = SymChunkSink::<P, _>::new(|fp| hot.has(fp), &mut seen);
+                                    let mut sink = SymChunkSink::<P, _>::capped(
+                                        |fp| hot.has(fp),
+                                        &mut seen,
+                                        usize::try_from(cand_budget).unwrap_or(usize::MAX),
+                                    );
                                     let mut x = W::Extra::default();
                                     for s in slice {
+                                        if sink.overflowed {
+                                            break;
+                                        }
                                         work.expand(&mut sink, &mut x, s);
                                     }
                                     held.fetch_add(sink.chunk.cands.len() as u64, Ordering::Relaxed);
@@ -139,15 +146,15 @@ impl<P: Spec> Cpu<P> {
                 });
                 parts.sort_by_key(|(k, _, _)| *k);
                 for (k, chunk, x) in parts {
+                    if full {
+                        break;
+                    }
                     from = k + 1;
                     xs.push(x);
                     c.gen_all += chunk.gen_all;
                     c.gen_in += chunk.gen_in;
                     if chunk.err != 0 && Late::of::<P>(c.expand.err, c.late) == Late::Open {
                         c.expand.add(Faults { err: chunk.err, inv: chunk.inv });
-                    }
-                    if full {
-                        break;
                     }
                     for (s, fp) in chunk.cands {
                         match level.insert_within::<P>(fp, probes.into()) {
@@ -159,6 +166,9 @@ impl<P: Spec> Cpu<P> {
                                 break;
                             }
                         }
+                    }
+                    if chunk.err & ERR_TABLE_FULL != 0 {
+                        full = true;
                     }
                 }
             }

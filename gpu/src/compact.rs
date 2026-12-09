@@ -502,7 +502,7 @@ impl<D: SpillDevice> HostCompact<'_, D> {
             acc.expand.add(self.init_faults);
         }
         while let Some(words) = cur.pop() {
-            if self.blinded() {
+            if self.orbits && self.full.is_some() {
                 break;
             }
             self.expand(&words, seed, &mut misses, &mut acc, &mut next)?;
@@ -514,6 +514,14 @@ impl<D: SpillDevice> HostCompact<'_, D> {
             eprintln!(
                 "warning: a compact insert failed once the level had already failed ({e:#}), so the level's later states went unchecked and TLC may report another of its failures"
             );
+        }
+        // Under SYMMETRY, if a single-state span overflowed and dropped unchecked misses from
+        // this level, never return a spec verdict (such as a deadlock on a parent after an
+        // unchecked invariant-violating successor); return the capacity stop alone.
+        if self.orbits
+            && let Some(l) = self.full.take()
+        {
+            return Err(Halt::Fail(l.into()));
         }
         let mut f = acc.expand;
         f.add(acc.reached);
@@ -558,7 +566,7 @@ impl<D: SpillDevice> HostCompact<'_, D> {
         let n = words.len() / w;
         let mut a = 0;
         while a < n {
-            if self.blinded() {
+            if self.orbits && self.full.is_some() {
                 break;
             }
             let b = (a + self.span).min(n);

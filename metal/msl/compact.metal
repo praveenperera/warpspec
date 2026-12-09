@@ -311,6 +311,11 @@ struct CSymSink {
         if (ord < 0xffffffffu) {
             ord += 1;
         }
+        if ((err & ERR_FRONTIER_FULL) != 0
+            || ulong(atomic_load_explicit(cand_len, memory_order_relaxed)) >= cand_cap) {
+            err |= ERR_FRONTIER_FULL;
+            return;
+        }
         uint at = atomic_fetch_add_explicit(cand_len, 1u, memory_order_relaxed);
         if (ulong(at) < cand_cap) {
             ws_store(cand + ulong(at) * WS_W, s);

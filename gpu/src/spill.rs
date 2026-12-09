@@ -214,11 +214,11 @@ impl<D: SpillDevice> SpillAdapter<D> {
                 return self.expand(words, seed, out);
             }
             if n == 1 {
-                // A single state that cannot run in parts ends the run, and the successors
-                // the buffer kept go to the tier as misses whose failed invariants outrank
-                // the overflow.
+                // A single state that cannot run in parts ends the run. Without SYMMETRY,
+                // keep the successors the buffer fit so a failed invariant still outranks
+                // the overflow; under SYMMETRY, dropped orbits forbid checking partial misses.
                 let keep = res.n_cand.min(cands);
-                if keep > 0 {
+                if keep > 0 && !self.orbits {
                     self.dev.filter_misses(keep, out).map_err(Into::into)?;
                 }
                 let cand_over = res.n_cand > cands || res.err & ERR_FRONTIER_FULL != 0;
@@ -499,7 +499,8 @@ pub fn run_spill<D: SpillDevice>(
         }
         Err(e) => match e.downcast_ref::<SpillStop>() {
             Some(SpillStop { stop: s, .. })
-                if s.err == ERR_TABLE_FULL && adapter.level_faults.err == 0 =>
+                if (s.err == ERR_TABLE_FULL && adapter.level_faults.err == 0)
+                    || (adapter.orbits && adapter.single_overflow_seen) =>
             {
                 let which = adapter.last_overflow().unwrap_or(Full::LevelTable);
                 Ok(SpillOutcome::SpanLimit(Limit::Span(which)))
