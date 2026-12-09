@@ -6,11 +6,8 @@
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use hashbrown::HashTable;
 use serde_json::{Map, Value as Json, json};
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
@@ -21,7 +18,11 @@ use crate::ir::Expr;
 use crate::list::List;
 use crate::live::{self, Plan, Recorder};
 use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, StartupKind};
+use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
+
+pub use crate::memory::MemoryLimit;
+pub use crate::value::Cancel;
 
 /// When the interpreter gives a search up for the compiled pipeline
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -48,44 +49,6 @@ impl Limits {
             )
         }
     }
-}
-
-/// Gives a search up from another thread: once cancelled, the search stops with
-/// [`Stop::Limit`] within a few thousand evaluation steps, as it does past its time limit
-#[derive(Clone, Debug, Default)]
-pub struct Cancel(Arc<AtomicBool>);
-
-impl Cancel {
-    /// Gives the search up
-    pub fn cancel(&self) {
-        self.0.store(true, Ordering::Relaxed);
-    }
-
-    /// Whether the search was given up
-    pub fn cancelled(&self) -> bool {
-        self.0.load(Ordering::Relaxed)
-    }
-}
-
-impl PartialEq for Cancel {
-    fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
-    }
-}
-
-impl Eq for Cancel {}
-
-/// The memory a search may hold, checked against what the process holds as the search keeps
-/// states and as evaluation builds a large value (on Linux; elsewhere the search has no
-/// memory bound), so that a search too large for it stops before an allocation fails and
-/// aborts the process
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub struct MemoryLimit {
-    /// The most address space the process may hold, as an address-space limit (`RLIMIT_AS`,
-    /// `ulimit -v`) caps it
-    pub address_space: Option<u64>,
-    /// The most resident memory the search may add to what the process held as it started
-    pub resident_growth: Option<u64>,
 }
 
 /// States kept between two readings of the memory the process holds; a reading also comes
@@ -574,7 +537,7 @@ impl<'a> State<'a> {
 /// holds unlisted) are never merged, as they behave differently
 #[derive(Default)]
 struct Pool {
-    table: HashTable<Value>,
+    table: BudgetedTable<Value>,
 }
 
 impl Pool {
@@ -609,10 +572,10 @@ enum Admitted {
 /// The kept states, told apart by their keys: a table of their ids, by key hash
 #[derive(Default)]
 struct Seen {
-    table: HashTable<u32>,
+    table: BudgetedTable<u32>,
     /// Each kept state's key, by id, under a VIEW or SYMMETRY; empty when the key is the
     /// state itself
-    keys: Vec<Value>,
+    keys: BudgetedVec<Value>,
 }
 
 impl Seen {
@@ -630,7 +593,7 @@ struct Search<'m, 'p> {
     prog: &'p Program,
     /// The initial predicate
     init: &'p Expr,
-    nodes: Vec<Node>,
+    nodes: BudgetedVec<Node>,
     seen: Seen,
     pool: Pool,
     perms: Vec<HashMap<Atom, Value>>,
@@ -906,7 +869,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         m,
         prog,
         init,
-        nodes: Vec::new(),
+        nodes: BudgetedVec::new(),
         seen: Seen::default(),
         pool: Pool::default(),
         perms,
@@ -966,7 +929,7 @@ fn unreduced_liveness<'p>(
         m,
         prog,
         init,
-        nodes: Vec::new(),
+        nodes: BudgetedVec::new(),
         seen: Seen::default(),
         pool: Pool::default(),
         perms: Vec::new(),
@@ -1036,6 +999,8 @@ fn permutations(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
         }
         // TLC takes a member that merges or leaves its domain as given, and then finds
         // orbits that are not ones, so only a bijection of the domain onto itself is taken
+        // (`Value::Lazy`'s `Listed` cell is excluded from `Eq`/`Hash`)
+        #[allow(clippy::mutable_key_type)]
         let image: HashSet<&Value> = map.values().collect();
         let onto = map.values().all(|v| match v {
             Value::Model(b) => map.contains_key(b),
@@ -1316,7 +1281,7 @@ impl<'m, 'p> Search<'m, 'p> {
             level,
         })?;
         if let Some((k, _)) = derived {
-            self.seen.keys.push(k);
+            self.seen.keys.push_within_capacity(k);
         }
         let Search { nodes, seen, .. } = self;
         let Seen { table, keys } = seen;
@@ -1476,7 +1441,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
         }
         let id = node_id(index)?;
-        self.nodes.push(node);
+        self.nodes.push_within_capacity(node);
         self.stats.distinct = self.nodes.len() as u64;
         Ok(id)
     }
@@ -1496,40 +1461,25 @@ impl<'m, 'p> Search<'m, 'p> {
         }
     }
 
-    /// Makes room to keep one more state in the search's tables and in `queue`, where the
-    /// state is queued, or stops the search where that would pass the memory it may hold: it
-    /// reads what the process holds every [`MEASURE_EVERY`] states and before a table grows,
-    /// leaving an eighth of each limit for what evaluating the states between two readings
-    /// allocates, and stops on an allocation for a table that fails rather than abort
-    fn room(&mut self, mut queue: Option<&mut Vec<u32>>) -> R<()> {
-        let mut growth = 0u64;
-        if self.nodes.len() == self.nodes.capacity() {
-            growth += (self.nodes.capacity().max(4) * 2 * size_of::<Node>()) as u64;
-        }
-        // a hash table's buckets are a power of two, an eighth of them left empty, each an
-        // entry and a control byte
-        let table = |len: usize, cap: usize, add: usize, entry: usize| -> u64 {
-            if len + add <= cap {
-                return 0;
-            }
-            let buckets = (cap.max(len + add) * 2 + 1) * 8 / 7;
-            (buckets.next_power_of_two() * (entry + 1)) as u64
-        };
-        let seen = &self.seen;
-        growth += table(seen.table.len(), seen.table.capacity(), 1, size_of::<u32>());
+    /// Makes room to keep one more state in the search's budgeted tables and in `queue`, where
+    /// the state is queued, or stops the search where that would pass the memory it may hold:
+    /// it reads what the process holds every [`MEASURE_EVERY`] states and before any budgeted
+    /// container grows, leaving an eighth of each limit for what evaluating the states between
+    /// two readings allocates, and stops on an allocation that fails rather than abort
+    fn room(&mut self, mut queue: Option<&mut BudgetedVec<u32>>) -> R<()> {
         let keyed = self.prog.view.is_some() || !self.perms.is_empty();
-        if keyed && seen.keys.len() == seen.keys.capacity() {
-            growth += (seen.keys.capacity().max(4) * 2 * size_of::<Value>()) as u64;
-        }
-        // each of a kept state's values may be held anew in the pool
         let vars = self.prog.vars.len();
-        let pool = &self.pool.table;
-        growth += table(pool.len(), pool.capacity(), vars, size_of::<Value>());
-        if let Some(q) = &queue
-            && q.len() == q.capacity()
-        {
-            growth += (q.capacity().max(8) * 2 * size_of::<u32>()) as u64;
-        }
+        let growth = self
+            .nodes
+            .projected_growth(1)
+            .saturating_add(self.seen.table.projected_growth(1))
+            .saturating_add(if keyed {
+                self.seen.keys.projected_growth(1)
+            } else {
+                0
+            })
+            .saturating_add(self.pool.table.projected_growth(vars))
+            .saturating_add(queue.as_ref().map_or(0, |q| q.projected_growth(1)));
         self.since_measured += 1;
         let kept = self.nodes.len();
         if growth > 0 || self.since_measured >= MEASURE_EVERY {
@@ -1539,18 +1489,28 @@ impl<'m, 'p> Search<'m, 'p> {
                 .admit(growth, || format!("{kept} distinct states kept"))?;
         }
         let Search {
-            nodes, seen, pool, ..
+            nodes,
+            seen,
+            pool,
+            m,
+            ..
         } = self;
         let Seen { table, keys } = seen;
-        if nodes.try_reserve(1).is_err()
+        let gate = &m.memory;
+        if nodes.try_reserve_admitted(1, gate).is_err()
             || table
-                .try_reserve(1, |&j| Seen::hash_of(keys, nodes, j))
+                .try_reserve_admitted(1, |&j| Seen::hash_of(keys, nodes, j), gate)
                 .is_err()
-            || (keyed && keys.try_reserve(1).is_err())
-            || pool.table.try_reserve(vars, Value::hash64).is_err()
-            || queue.as_mut().is_some_and(|q| q.try_reserve(1).is_err())
+            || (keyed && keys.try_reserve_admitted(1, gate).is_err())
+            || pool
+                .table
+                .try_reserve_admitted(vars, Value::hash64, gate)
+                .is_err()
+            || queue
+                .as_mut()
+                .is_some_and(|q| q.try_reserve_admitted(1, gate).is_err())
         {
-            return Err(self.m.memory.refuse(format!(
+            return Err(gate.refuse(format!(
                 "allocating its tables for {} distinct states failed",
                 kept + 1
             )));
@@ -1604,7 +1564,7 @@ impl<'m, 'p> Search<'m, 'p> {
 
     fn levels(&mut self) -> R<(Verdict, Option<Trace>)> {
         let mut found: Option<Failure> = None;
-        let mut level: Vec<u32> = Vec::new();
+        let mut level: BudgetedVec<u32> = BudgetedVec::new();
 
         // Init's states, each checked as it is generated, as TLC's TLCGet and TLCSet see them;
         // TLC counts every state Init gives as generated, a repeat too, runs the CONSTRAINT
@@ -1726,7 +1686,7 @@ impl<'m, 'p> Search<'m, 'p> {
         while !level.is_empty() {
             depth += 1;
             self.stats.widest_level = self.stats.widest_level.max(level.len() as u64);
-            let mut next_level = Vec::new();
+            let mut next_level: BudgetedVec<u32> = BudgetedVec::new();
             for (at, &i) in level.iter().enumerate() {
                 let s = self.nodes[i as usize].state.clone();
                 let mut count = 0u64;
@@ -1814,7 +1774,7 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// Checks initial state `t` as TLC does when Init generates it, keeping it in `level`
     /// unless the CONSTRAINT prunes it or it was seen
-    fn initial(&mut self, t: List<Value>, level: &mut Vec<u32>) -> R<Initial> {
+    fn initial(&mut self, t: List<Value>, level: &mut BudgetedVec<u32>) -> R<Initial> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
         // one computing Init does
         let kept = match self.in_model(None, St::Full(&t), 1, &Known::NONE)? {
@@ -1829,7 +1789,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let Admitted::New(id) = admitted else {
                     return Ok(Initial::Checked(None));
                 };
-                level.push(id);
+                level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {
                     g.state(self.m, id, &self.nodes[id as usize].state, true)?;
                 }
@@ -1868,7 +1828,7 @@ impl<'m, 'p> Search<'m, 'p> {
         act: &crate::action::Act,
         known: &Known,
         depth: u64,
-        next_level: &mut Vec<u32>,
+        next_level: &mut BudgetedVec<u32>,
     ) -> R<Option<Failure>> {
         // TLC traces the successor a constraint failed to evaluate on, and exits by the Java
         // class of the exception as it does in Next: 255 for a standard module's
@@ -1917,7 +1877,7 @@ impl<'m, 'p> Search<'m, 'p> {
             )?;
             let (went, to) = match admitted {
                 Admitted::New(id) => {
-                    next_level.push(id);
+                    next_level.push_within_capacity(id);
                     if let Some(g) = &mut self.live {
                         g.state(self.m, id, &self.nodes[id as usize].state, false)?;
                     }
@@ -1927,7 +1887,7 @@ impl<'m, 'p> Search<'m, 'p> {
             };
             // the liveness graph's edge, the step Next took to a state it keeps
             if let Some(g) = &mut self.live {
-                g.edge(i, to, act.label(), || t.to_list());
+                g.edge(self.m, i, to, act.label(), || t.to_list())?;
             }
             went
         } else {

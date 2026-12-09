@@ -23,6 +23,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Deferral, Effects, Env, Frame, Machine, Memo, St};
 use crate::ir::Expr;
 use crate::list::List;
+use crate::memory::BudgetedVec;
 use crate::value::{self, Value};
 
 use super::formula::{Atom, AtomKind, Plan};
@@ -30,31 +31,31 @@ use super::formula::{Atom, AtomKind, Plan};
 /// The graph as far as the search has gone, and the checks it is for
 pub(crate) struct Recorder<'p> {
     pub plan: Plan<'p>,
-    pub states: Vec<List<Value>>,
+    pub states: BudgetedVec<List<Value>>,
     /// The initial states, in the order the search kept them
-    pub init: Vec<u32>,
+    pub init: BudgetedVec<u32>,
     /// Each state's atom bits, `sw` words a state
-    pub sbits: Vec<u64>,
+    pub sbits: BudgetedVec<u64>,
     pub sw: usize,
     /// State `s`'s edges are `dst[off[s]..off[s + 1]]`, each with `ew` words of step atom bits
     /// and the action of the first step Next generated along it
-    pub off: Vec<usize>,
-    pub dst: Vec<u32>,
-    pub ebits: Vec<u64>,
+    pub off: BudgetedVec<usize>,
+    pub dst: BudgetedVec<u32>,
+    pub ebits: BudgetedVec<u64>,
     pub ew: usize,
-    pub labels: Vec<Option<Label>>,
+    pub labels: BudgetedVec<Option<Label>>,
     /// Whether the graph is one of views
     pub view: bool,
     /// Under a VIEW with a tableau reading a state atom, `dw` words per edge of the atoms of
     /// [`Plan::tableau_atoms`] on the successor the step reached; else 0 and empty
-    pub dbits: Vec<u64>,
+    pub dbits: BudgetedVec<u64>,
     pub dw: usize,
     /// Under a VIEW, whether each edge's step reached the state its target stands for rather
     /// than another of its view; else empty
-    pub own: Vec<bool>,
+    pub own: BudgetedVec<bool>,
     /// The successors of the state being expanded so far, with their actions and, under a
     /// VIEW, the state each reached
-    pending: Vec<(u32, Option<Label>, Option<List<Value>>)>,
+    pending: BudgetedVec<(u32, Option<Label>, Option<List<Value>>)>,
 }
 
 impl<'p> Recorder<'p> {
@@ -68,62 +69,85 @@ impl<'p> Recorder<'p> {
         };
         Recorder {
             plan,
-            states: Vec::new(),
-            init: Vec::new(),
-            sbits: Vec::new(),
+            states: BudgetedVec::new(),
+            init: BudgetedVec::new(),
+            sbits: BudgetedVec::new(),
             sw,
-            off: vec![0],
-            dst: Vec::new(),
-            ebits: Vec::new(),
+            off: BudgetedVec::from_vec(vec![0]),
+            dst: BudgetedVec::new(),
+            ebits: BudgetedVec::new(),
             ew,
-            labels: Vec::new(),
+            labels: BudgetedVec::new(),
             view,
-            dbits: Vec::new(),
+            dbits: BudgetedVec::new(),
             dw,
-            own: Vec::new(),
-            pending: Vec::new(),
+            own: BudgetedVec::new(),
+            pending: BudgetedVec::new(),
         }
     }
 
-    /// Admits against the memory gate the growth of each table about to take `n` more
-    /// entries, as the search admits its own tables' growth
-    fn room(&self, m: &Machine<'p>, states: usize, edges: usize) -> R<()> {
-        fn grows<T>(v: &Vec<T>, n: usize) -> u64 {
-            if v.len() + n <= v.capacity() {
-                return 0;
-            }
-            (v.capacity().max(v.len() + n).max(4) * 2 * size_of::<T>()) as u64
-        }
-        let growth = grows(&self.states, states)
-            + grows(&self.sbits, states * self.sw)
-            + grows(&self.off, states)
-            + grows(&self.dst, edges)
-            + grows(&self.ebits, edges * self.ew)
-            + grows(&self.labels, edges)
-            + grows(&self.dbits, edges * self.dw)
-            + if self.view {
-                grows(&self.own, edges)
+    /// Admits and fallibly reserves room across the recorder's budgeted vectors for `states`
+    /// more states and `edges` more edges
+    fn room(&mut self, m: &Machine<'p>, states: usize, edges: usize) -> R<()> {
+        let growth = self
+            .states
+            .projected_growth(states)
+            .saturating_add(self.init.projected_growth(states))
+            .saturating_add(self.sbits.projected_growth(states * self.sw))
+            .saturating_add(self.off.projected_growth(states))
+            .saturating_add(self.dst.projected_growth(edges))
+            .saturating_add(self.ebits.projected_growth(edges * self.ew))
+            .saturating_add(self.labels.projected_growth(edges))
+            .saturating_add(self.dbits.projected_growth(edges * self.dw))
+            .saturating_add(if self.view {
+                self.own.projected_growth(edges)
             } else {
                 0
-            };
-        if growth == 0 {
-            return Ok(());
-        }
+            });
         let kept = self.states.len();
-        m.memory
-            .admit(growth, || format!("the liveness graph of {kept} states"))
+        if growth > 0 {
+            m.memory
+                .admit(growth, || format!("the liveness graph of {kept} states"))?;
+        }
+        let gate = &m.memory;
+        if self.states.try_reserve_admitted(states, gate).is_err()
+            || self.init.try_reserve_admitted(states, gate).is_err()
+            || self
+                .sbits
+                .try_reserve_admitted(states * self.sw, gate)
+                .is_err()
+            || self.off.try_reserve_admitted(states, gate).is_err()
+            || self.dst.try_reserve_admitted(edges, gate).is_err()
+            || self
+                .ebits
+                .try_reserve_admitted(edges * self.ew, gate)
+                .is_err()
+            || self.labels.try_reserve_admitted(edges, gate).is_err()
+            || self
+                .dbits
+                .try_reserve_admitted(edges * self.dw, gate)
+                .is_err()
+            || (self.view && self.own.try_reserve_admitted(edges, gate).is_err())
+        {
+            return Err(gate.refuse(format!(
+                "allocating the liveness graph for {kept} states failed"
+            )));
+        }
+        Ok(())
     }
 
     /// Records state `id`, the search's newest, and evaluates its atoms
     pub fn state(&mut self, m: &Machine<'p>, id: u32, t: &List<Value>, initial: bool) -> R<()> {
         debug_assert_eq!(id as usize, self.states.len());
         self.room(m, 1, 0)?;
-        self.states.push(t.clone());
+        self.states.push_within_capacity(t.clone());
         if initial {
-            self.init.push(id);
+            self.init.push_within_capacity(id);
         }
         let at = self.sbits.len();
-        self.sbits.resize(at + self.sw, 0);
+        self.sbits.resize(at + self.sw, 0, Some(&m.memory), || {
+            format!("the liveness graph of {} states", self.states.len())
+        })?;
         for &k in &self.plan.used_state {
             if eval_state(m, &self.plan.state[k], t)? {
                 self.sbits[at + k / 64] |= 1 << (k % 64);
@@ -137,14 +161,19 @@ impl<'p> Recorder<'p> {
     /// another of `to`'s view
     pub fn edge(
         &mut self,
+        m: &Machine<'p>,
         from: u32,
         to: u32,
         label: Label,
         reached: impl FnOnce() -> List<Value>,
-    ) {
+    ) -> R<()> {
         debug_assert_eq!(from as usize + 1, self.off.len());
         let reached = self.view.then(reached);
-        self.pending.push((to, Some(label), reached));
+        let kept = self.states.len();
+        self.pending
+            .push((to, Some(label), reached), Some(&m.memory), || {
+                format!("the liveness graph of {kept} states")
+            })
     }
 
     /// Ends the expansion of state `from`, whose successors are all generated: its edges, the
@@ -154,7 +183,7 @@ impl<'p> Recorder<'p> {
         if self.view {
             return self.expanded_views(m, from);
         }
-        let mut out = std::mem::take(&mut self.pending);
+        let mut out = std::mem::take(&mut self.pending).into_inner();
         // a step reached through several actions is one edge, named by the first; the
         // stuttering step is named by none, unless an action leaves the state as it was
         out.push((from, None, None));
@@ -164,17 +193,19 @@ impl<'p> Recorder<'p> {
         let s = self.states[from as usize].clone();
         for (t, label, _) in out {
             let at = self.ebits.len();
-            self.ebits.resize(at + self.ew, 0);
+            self.ebits.resize(at + self.ew, 0, Some(&m.memory), || {
+                format!("the liveness graph of {} states", self.states.len())
+            })?;
             let tv = self.states[t as usize].clone();
             for &k in &self.plan.used_step {
                 if eval_step(m, &self.plan.step[k], &s, &tv)? {
                     self.ebits[at + k / 64] |= 1 << (k % 64);
                 }
             }
-            self.dst.push(t);
-            self.labels.push(label);
+            self.dst.push_within_capacity(t);
+            self.labels.push_within_capacity(label);
         }
-        self.off.push(self.dst.len());
+        self.off.push_within_capacity(self.dst.len());
         Ok(())
     }
 
@@ -183,7 +214,7 @@ impl<'p> Recorder<'p> {
     /// reached, as is each tableau atom. Edges to one node keep that order, and one with an
     /// earlier one's atoms, and successor where a tableau reads it, adds nothing
     fn expanded_views(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
-        let mut out = std::mem::take(&mut self.pending);
+        let mut out = std::mem::take(&mut self.pending).into_inner();
         let s = self.states[from as usize].clone();
         out.push((from, None, Some(s.clone())));
         out.sort_by_key(|&(t, ..)| t);
@@ -223,19 +254,27 @@ impl<'p> Recorder<'p> {
             }
         }
         self.room(m, 1, kept.len())?;
+        let states_len = self.states.len();
         for i in kept {
             let (t, label, reached) = &out[i];
             let reached = reached
                 .as_ref()
                 .expect("under a VIEW each edge keeps its successor");
             let r = row(i);
-            self.ebits.extend_from_slice(&r[..ew]);
-            self.dbits.extend_from_slice(&r[ew..]);
-            self.own.push(*reached == self.states[*t as usize]);
-            self.dst.push(*t);
-            self.labels.push(label.clone());
+            self.ebits
+                .extend_from_slice(&r[..ew], Some(&m.memory), || {
+                    format!("the liveness graph of {states_len} states")
+                })?;
+            self.dbits
+                .extend_from_slice(&r[ew..], Some(&m.memory), || {
+                    format!("the liveness graph of {states_len} states")
+                })?;
+            self.own
+                .push_within_capacity(*reached == self.states[*t as usize]);
+            self.dst.push_within_capacity(*t);
+            self.labels.push_within_capacity(label.clone());
         }
-        self.off.push(self.dst.len());
+        self.off.push_within_capacity(self.dst.len());
         Ok(())
     }
 

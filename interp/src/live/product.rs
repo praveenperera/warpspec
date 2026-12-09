@@ -20,6 +20,7 @@ use warpspec_tableau::{TNode, Tableau};
 
 use crate::error::{Fault, R};
 use crate::eval::Machine;
+use crate::memory::BudgetedVec;
 
 use super::formula::Fair;
 use super::graph::Recorder;
@@ -64,12 +65,12 @@ struct Product<'a, 'p> {
     /// Words of tableau-node bits per state
     kw: usize,
     /// The tableau nodes each state pairs with in the product
-    mask: Vec<u64>,
+    mask: BudgetedVec<u64>,
     /// The first node of each state's pairs, and the count after the last state
-    base: Vec<u32>,
+    base: BudgetedVec<u32>,
     /// Each node's state and tableau node
-    st: Vec<u32>,
-    q: Vec<u16>,
+    st: BudgetedVec<u32>,
+    q: BudgetedVec<u16>,
 }
 
 /// Where a search is in a node's successors: at graph edge `e`, whose step literals hold,
@@ -238,6 +239,11 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
             .map(|node| node.lits.iter().copied().filter(|&l| keep(l)).collect())
             .collect()
     };
+    let gate = &clock.m.memory;
+    let mut mask = BudgetedVec::new();
+    mask.resize(n * kw, 0u64, Some(gate), || {
+        format!("the liveness product of {n} states and {k} tableau nodes")
+    })?;
     let mut p = Product {
         g,
         nodes,
@@ -248,10 +254,10 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
             .iter()
             .any(|node| node.lits.iter().any(|&l| tableau_atom(l))),
         kw,
-        mask: vec![0; n * kw],
-        base: Vec::new(),
-        st: Vec::new(),
-        q: Vec::new(),
+        mask,
+        base: BudgetedVec::new(),
+        st: BudgetedVec::new(),
+        q: BudgetedVec::new(),
     };
 
     // a breadth-first search over the pairs, each marked in its state's mask as reached
@@ -288,7 +294,11 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
         }
     }
 
-    let mut base = vec![0u32; n + 1];
+    let gate = &clock.m.memory;
+    let mut base = BudgetedVec::new();
+    base.resize(n + 1, 0u32, Some(gate), || {
+        format!("the liveness product of {n} states and {k} tableau nodes")
+    })?;
     let mut m = 0u64;
     for (s, b) in base.iter_mut().enumerate().take(n) {
         *b = m as u32;
@@ -303,16 +313,18 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
         }
     }
     base[n] = m as u32;
-    let (mut st, mut qa) = (
-        Vec::with_capacity(m as usize),
-        Vec::with_capacity(m as usize),
-    );
+    let mut st = BudgetedVec::with_capacity(m as usize, Some(gate), || {
+        format!("the liveness product of {m} nodes")
+    })?;
+    let mut qa = BudgetedVec::with_capacity(m as usize, Some(gate), || {
+        format!("the liveness product of {m} nodes")
+    })?;
     for s in 0..n {
         for (wi, &w) in p.mask[s * kw..(s + 1) * kw].iter().enumerate() {
             let mut w = w;
             while w != 0 {
-                st.push(s as u32);
-                qa.push((wi * 64 + w.trailing_zeros() as usize) as u16);
+                st.push_within_capacity(s as u32);
+                qa.push_within_capacity((wi * 64 + w.trailing_zeros() as usize) as u16);
                 w &= w - 1;
             }
         }

@@ -11,6 +11,10 @@ repository.workspace = true
 warpspec-tableau = { workspace = true }
 # the front end: SANY's checks, the lowered expression tree and TLC's cfg
 warpspec-syntax = { workspace = true }
+# shared semantic resolution, UniqueString interning, and module shadowing checks
+warpspec-sema = { workspace = true }
+# canonical TLC value representation, ordering, equality, membership, and lazy sets
+warpspec-value = { workspace = true }
 # the modules TLC builds in, as the generator bundles them
 warpspec-modules = { workspace = true }
 # counterexample traces as the runner's JSON

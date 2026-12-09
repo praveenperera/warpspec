@@ -16,8 +16,13 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use warpspec_sema::cfg::cfg_names;
+use warpspec_sema::scopes::{local_names, sany_levels, unkept_modules, visible_names};
+use warpspec_sema::shadow::{
+    JAVA_DIFFERS, PROOF_OR_REALS as PROOF, STANDARD, modified_bundled_copy, modified_standard_copy,
+};
 use warpspec_syntax::cfg::{self, Config, Constant};
-use warpspec_syntax::lower::{self, Ast, Decl, Def, Module};
+use warpspec_syntax::lower::{self, Ast, Def, Module};
 use warpspec_syntax::{Library, SearchDir, check_file};
 
 use crate::bundled;
@@ -30,47 +35,6 @@ use crate::java::{EffectPolicy, Java, Reach};
 use crate::value::{Atom, Budget, Interner, Items, Value};
 
 mod locals;
-
-/// Modules TLC builds in, whose operators are evaluated natively and never read from source
-const STANDARD: &[&str] = &[
-    "Naturals",
-    "Integers",
-    "Sequences",
-    "FiniteSets",
-    "TLC",
-    "TLAPS",
-    "NaturalsInduction",
-    "WellFoundedInduction",
-    "FiniteSetTheorems",
-    "SequenceTheorems",
-    "SequencesExtTheorems",
-    "FunctionTheorems",
-    "Reals",
-];
-
-/// The standard modules TLC has no Java methods for, whose definitions it evaluates as written
-/// and the interpreter skips
-const PROOF: &[&str] = &[
-    "TLAPS",
-    "NaturalsInduction",
-    "WellFoundedInduction",
-    "FiniteSetTheorems",
-    "SequenceTheorems",
-    "SequencesExtTheorems",
-    "FunctionTheorems",
-    "Reals",
-];
-
-/// Operators TLC overrides in Java whose definitions mean something else for some arguments
-/// or cannot be evaluated, by module
-const JAVA_DIFFERS: &[(&str, &str)] = &[
-    ("Graphs", "AreConnectedIn"),
-    ("Bitwise", "^^"),
-    ("Bitwise", "&"),
-    ("Bitwise", "|"),
-    ("Bitwise", "shiftR"),
-    ("Bitwise", "Not"),
-];
 
 /// A spec and its cfg, ready to check
 pub struct Program {
@@ -381,7 +345,7 @@ enum Part<'a> {
 }
 
 /// TLC's default `-maxSetSize` limit (`TLCGlobals.setBound`) on constructed sets
-pub const DEFAULT_MAX_SET_SIZE: u64 = 1_000_000;
+pub use warpspec_value::DEFAULT_MAX_SET_SIZE;
 
 /// How to load and check a spec, beyond the spec and cfg themselves
 #[derive(Clone, Debug)]
@@ -518,32 +482,28 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
     }
     // the interpreter evaluates a STANDARD module natively or skips it, so a local copy TLC
     // would load in its place is refused unless it is the built-in text up to comments and
-    // layout (`warpspec_syntax::same_module_text`), as the generator refuses one
+    // layout (`warpspec_sema::same_module_text`), as the generator refuses one
     // (`gen/src/shadow.rs`), whose refusal or verdict then stands
-    if let Some(file) = checked.sources().iter().find(|f| {
-        STANDARD.contains(&&*f.name)
-            && !f.standard
-            && !warpspec_syntax::standard_source(&f.name)
-                .or_else(|| bundled::source(&f.name))
-                .is_some_and(|b| warpspec_syntax::same_module_text(b, &f.text))
-    }) {
+    if let Some(name) = checked
+        .sources()
+        .iter()
+        .find_map(|f| modified_standard_copy(f, bundled::source))
+    {
         return Err(unsupported(format!(
-            "the local copy of the standard module {}, which differs from the built-in one the interpreter evaluates in its place",
-            file.name
+            "the local copy of the standard module {name}, which differs from the built-in one the interpreter evaluates in its place",
         )));
     }
     // TLC binds the Java of Bags and the CommunityModules by module and operator name, whatever
     // a local copy defines, and the generator refuses a copy that changes such an operator or
     // what it imports (`gen/src/bundled.rs`), which the interpreter does not tell apart, so it
     // leaves any copy that is not the built-in text to the compiled pipeline
-    if let Some(file) = checked.sources().iter().find(|f| {
-        !STANDARD.contains(&&*f.name)
-            && bundled::source(&f.name)
-                .is_some_and(|b| !warpspec_syntax::same_module_text(b, &f.text))
-    }) {
+    if let Some(name) = checked
+        .sources()
+        .iter()
+        .find_map(|f| modified_bundled_copy(f, bundled::source))
+    {
         return Err(unsupported(format!(
-            "the local copy of the module {}, which differs from the built-in one whose operators TLC computes in Java",
-            file.name
+            "the local copy of the module {name}, which differs from the built-in one whose operators TLC computes in Java",
         )));
     }
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
@@ -607,7 +567,9 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
     let hidden: HashSet<String> = locals.difference(&visible).cloned().collect();
 
     let interner = Interner::with_order(
-        cfg_names(&cfg).chain(warpspec_syntax::tlc_interned_names(spec, &library)),
+        cfg_names(&cfg)
+            .into_iter()
+            .chain(warpspec_syntax::tlc_interned_names(spec, &library)),
     );
     // TLC puts a standard module's Java methods into its cfg table over the root's own
     // definitions of the same names when an INSTANCE loads the module, which the one
@@ -661,154 +623,6 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
     loader.finish(&cfg, opts, &fresh)
 }
 
-/// SANY's level of each zero-argument definition in scope of each loaded module, by the
-/// module and the definition's name there, which stands for the level bound TLC computes to
-/// tell the constant definitions it computes at startup (`SpecProcessor.processConstantDefns`)
-fn sany_levels(checked: &warpspec_syntax::Checked) -> HashMap<(String, String), u8> {
-    use warpspec_syntax::resolved::Level;
-    let Some(spec) = checked.spec() else {
-        return HashMap::new();
-    };
-    let mut out = HashMap::new();
-    for m in spec.modules() {
-        for d in m.definitions().filter(|d| d.arity() == 0) {
-            let Some(level) = d.level() else { continue };
-            let l = match level {
-                Level::Constant => 0,
-                Level::State => 1,
-                Level::Action => 2,
-                Level::Temporal => 3,
-            };
-            out.insert((m.name().to_string(), d.name().to_string()), l);
-        }
-    }
-    out
-}
-
-/// The modules whose definitions TLC computes anew at each use rather than once at startup:
-/// those an INSTANCE instantiates that declare a CONSTANT or VARIABLE
-/// (`ModuleNode.processConstantDefns`), as a module extending them reads their definitions;
-/// the copies an INSTANCE makes of them TLC keeps
-fn unkept_modules(sources: &HashMap<String, Result<Module, String>>) -> HashSet<String> {
-    let instantiated: HashSet<&str> = sources
-        .values()
-        .filter_map(|m| m.as_ref().ok())
-        .flat_map(|m| m.instances.iter().map(|i| i.module.as_str()))
-        .collect();
-    instantiated
-        .into_iter()
-        .filter(|n| {
-            matches!(sources.get(*n), Some(Ok(m)) if !m.constants.is_empty() || !m.variables.is_empty())
-        })
-        .map(str::to_string)
-        .collect()
-}
-
-/// The definitions the root module `root` sees: its own, LOCAL ones too, and what each
-/// module it extends or instantiates without a name exports, which leaves out a LOCAL one
-fn visible_names(sources: &HashMap<String, Result<Module, String>>, root: &str) -> HashSet<String> {
-    // what module `name` exports to a module that extends or instantiates it
-    fn exported(
-        sources: &HashMap<String, Result<Module, String>>,
-        name: &str,
-        seen: &mut HashSet<String>,
-        out: &mut HashSet<String>,
-    ) {
-        if !seen.insert(name.to_string()) {
-            return;
-        }
-        let Some(Ok(m)) = sources.get(name) else {
-            return;
-        };
-        for d in &m.decls {
-            match d {
-                Decl::Sym {
-                    name, local: false, ..
-                } => {
-                    out.insert(name.clone());
-                }
-                Decl::Instance {
-                    name,
-                    module,
-                    local: false,
-                } if name.is_empty() => exported(sources, module, seen, out),
-                _ => {}
-            }
-        }
-        for e in &m.extends {
-            exported(sources, e, seen, out);
-        }
-    }
-    let mut out = HashSet::new();
-    let Some(Ok(m)) = sources.get(root) else {
-        return out;
-    };
-    let mut seen = HashSet::from([root.to_string()]);
-    for d in &m.decls {
-        match d {
-            Decl::Sym { name, .. } => {
-                out.insert(name.clone());
-            }
-            Decl::Instance { name, module, .. } if name.is_empty() => {
-                exported(sources, module, &mut seen, &mut out)
-            }
-            _ => {}
-        }
-    }
-    for e in &m.extends {
-        exported(sources, e, &mut seen, &mut out);
-    }
-    out
-}
-
-/// The names a module other than the root defines LOCALly, itself or by a LOCAL INSTANCE,
-/// which its importers never see. The loaded modules share one namespace, so such a name
-/// would hide a standard operator of the same name from the modules that read that one
-fn local_names(sources: &HashMap<String, Result<Module, String>>, root: &str) -> HashSet<String> {
-    // the definitions module `name` and the modules it extends bring
-    fn defined(
-        sources: &HashMap<String, Result<Module, String>>,
-        name: &str,
-        seen: &mut HashSet<String>,
-        out: &mut HashSet<String>,
-    ) {
-        if !seen.insert(name.to_string()) {
-            return;
-        }
-        if let Some(Ok(m)) = sources.get(name) {
-            out.extend(m.defs.iter().map(|d| d.name.clone()));
-            for e in &m.extends {
-                defined(sources, e, seen, out);
-            }
-        }
-    }
-    let mut names = HashSet::new();
-    for (name, m) in sources {
-        let Ok(m) = m else { continue };
-        if name == root {
-            continue;
-        }
-        for d in &m.decls {
-            match d {
-                Decl::Sym {
-                    name, local: true, ..
-                } => {
-                    names.insert(name.clone());
-                }
-                Decl::Instance {
-                    name,
-                    module,
-                    local: true,
-                } if name.is_empty() => {
-                    defined(sources, module, &mut HashSet::new(), &mut names);
-                }
-                _ => {}
-            }
-        }
-    }
-    names
-}
-
 /// A numeral outside TLC's 32-bit integers, which TLC rejects as it reads the spec or cfg and
 /// the compiled pipeline reports in TLC's words under `--tlc-ints`, else encodes
 fn too_big(numeral: &str) -> Stop {
@@ -836,29 +650,6 @@ fn numeral_past_i32(m: &Module) -> Option<i64> {
         )
         .find_map(walk)
         .or_else(|| m.inner.iter().find_map(numeral_past_i32))
-}
-
-/// The strings and model values of the cfg, which TLC interns before the spec's names
-fn cfg_names(cfg: &Config) -> impl Iterator<Item = String> + '_ {
-    fn values(v: &cfg::Value, out: &mut Vec<String>) {
-        match v {
-            cfg::Value::Str(s) | cfg::Value::Model(s) => out.push(s.clone()),
-            cfg::Value::Set(xs) | cfg::Value::Tuple(xs) => xs.iter().for_each(|x| values(x, out)),
-            cfg::Value::Int(_) | cfg::Value::Bool(_) => {}
-        }
-    }
-    let mut names = Vec::new();
-    for c in &cfg.constants {
-        match c {
-            Constant::Value { value, .. } => values(value, &mut names),
-            Constant::Point { args, value, .. } => {
-                args.iter().for_each(|a| values(a, &mut names));
-                values(value, &mut names);
-            }
-            Constant::Replace { .. } => {}
-        }
-    }
-    names.into_iter()
 }
 
 /// The substituted variables an `ENABLED` stated in a definition an INSTANCE copied primes as

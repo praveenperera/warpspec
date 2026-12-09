@@ -408,11 +408,11 @@ impl Deferral {
 }
 
 /// How many evaluation steps pass between looks at the clock
-pub(crate) const TICKS_PER_CLOCK: u32 = 4096;
+pub(crate) use crate::value::TICKS_PER_CLOCK;
 
 /// How many evaluation steps pass between readings of the memory the process holds, which
 /// bound what many small values built between two readings can hold
-pub(crate) const TICKS_PER_MEMORY: u32 = TICKS_PER_CLOCK * 16;
+pub(crate) use crate::value::TICKS_PER_MEMORY;
 
 /// Looks a slot up: its binding and the frame holding it
 pub(crate) fn lookup<'e, 'p>(env: &'e Env<'p>, s: Slot) -> (&'e Binding<'p>, &'e Rc<Frame<'p>>) {

@@ -1,126 +1,187 @@
-//! The memory the process holds, which a check reads so that one too large for the memory
-//! it may hold stops with [`crate::Stop::Memory`] before an allocation fails and aborts the
-//! process: [`Gate`] admits what the search's tables and the values evaluation builds grow by
+//! Memory admission gate and budgeted heap containers for `warpspec-interp`.
+//!
+//! All unbounded heap containers in the interpreter's search, state pool, and liveness graph
+//! route capacity growth through [`BudgetedVec`], [`BudgetedTable`], and [`BudgetedString`],
+//! admitting growth against [`Gate`] and reserving fallibly so out-of-budget or OOM allocations
+//! stop cleanly with [`crate::Stop::Memory`] rather than aborting the process.
 
-use std::cell::RefCell;
+use hashbrown::HashTable;
 
-use crate::check::MemoryLimit;
 use crate::error::{Fault, R};
 
-/// Growth below which [`Gate::admit`] trusts the eighth of each limit it keeps free, rather
-/// than read what the process holds
-pub(crate) const ADMIT_FROM: u64 = 1 << 20;
+#[cfg(test)]
+pub use warpspec_value::memory::held;
+pub use warpspec_value::memory::{BudgetedVec, Gate, MemoryLimit, ReserveFailed};
 
-/// The one owner of a check's memory admission: what the check may hold, and why it stopped
-/// short of it, which every later admission repeats so evaluation that swallows the fault
-/// still unwinds and the check reports [`crate::Stop::Memory`]
-#[derive(Debug)]
-pub(crate) struct Gate {
-    limit: MemoryLimit,
-    /// What the process held in its resident set as the check started
-    resident_base: u64,
-    stopped: RefCell<Option<String>>,
+/// A `hashbrown::HashTable<T>` wrapper whose every capacity growth is admitted against a
+/// [`Gate`] and reserved fallibly with `try_reserve`, preventing OOM aborts.
+pub struct BudgetedTable<T> {
+    inner: HashTable<T>,
 }
 
-impl Gate {
-    pub fn new(limit: MemoryLimit) -> Self {
-        let resident_base = match limit == MemoryLimit::default() {
-            true => 0,
-            false => held().map_or(0, |h| h.resident),
-        };
-        Gate {
-            limit,
-            resident_base,
-            stopped: RefCell::new(None),
+impl<T> Default for BudgetedTable<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> BudgetedTable<T> {
+    #[inline]
+    pub fn new() -> Self {
+        Self {
+            inner: HashTable::new(),
         }
     }
 
-    /// Why the check stopped short of the memory it may hold, if it did
-    pub fn stopped(&self) -> Option<String> {
-        self.stopped.borrow().clone()
+    #[cfg(test)]
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.inner.len()
     }
 
-    /// Admits `growth` more bytes, or stops where the process, holding them too, would come
-    /// within an eighth of the memory the check may hold; `held_by` says what holds the
-    /// memory, for the message
-    pub fn admit(&self, growth: u64, held_by: impl FnOnce() -> String) -> R<()> {
-        if let Some(why) = &*self.stopped.borrow() {
-            return Err(Fault::Unsupported(why.clone()));
+    #[cfg(test)]
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
+    }
+
+    #[cfg(test)]
+    #[inline]
+    pub fn capacity(&self) -> usize {
+        self.inner.capacity()
+    }
+
+    /// Projected byte growth if `additional` entries are reserved now, or `0` if spare
+    /// capacity already suffices. A hash table's buckets are a power of two (an eighth left
+    /// empty), each bucket holding an entry and a 1-byte control tag.
+    #[inline]
+    pub fn projected_growth(&self, additional: usize) -> u64 {
+        let len = self.inner.len();
+        let cap = self.inner.capacity();
+        if len.saturating_add(additional) <= cap {
+            return 0;
         }
-        if self.limit == MemoryLimit::default() {
+        let buckets = (cap.max(len.saturating_add(additional)).saturating_mul(2) + 1) * 8 / 7;
+        (buckets
+            .next_power_of_two()
+            .saturating_mul(size_of::<T>() + 1)) as u64
+    }
+
+    /// Reserves room for `additional` more entries, admitting any growth through `gate`.
+    #[allow(dead_code)]
+    pub fn reserve(
+        &mut self,
+        additional: usize,
+        hasher: impl Fn(&T) -> u64,
+        gate: Option<&Gate>,
+        label: impl FnOnce() -> String,
+    ) -> R<()> {
+        let growth = self.projected_growth(additional);
+        if growth == 0 {
             return Ok(());
         }
-        let Some(held) = held() else {
-            return Ok(());
-        };
-        let near = |used: u64, max: u64| used.saturating_add(growth) > max - max / 8;
-        let mib = |b: u64| b >> 20;
-        if let Some(max) = self.limit.address_space
-            && near(held.address_space, max)
-        {
-            return Err(self.refuse(format!(
-                "the process held {} MiB of address space, near its limit of {} MiB, with {}",
-                mib(held.address_space),
-                mib(max),
-                held_by()
-            )));
+        if let Some(g) = gate {
+            g.admit(growth, label)?;
         }
-        let grown = held.resident.saturating_sub(self.resident_base);
-        if let Some(max) = self.limit.resident_growth
-            && near(grown, max)
-        {
-            return Err(self.refuse(format!(
-                "the search held {} MiB more resident memory than it started with, near the \
-                 {} MiB it may add, with {}",
-                mib(grown),
-                mib(max),
-                held_by()
-            )));
+        let old_cap = self.inner.capacity();
+        self.inner.try_reserve(additional, hasher).map_err(|_| {
+            let why = format!("allocating {} MiB for a hash table failed", growth >> 20);
+            match gate {
+                Some(g) => g.refuse(why),
+                None => Fault::Unsupported(why),
+            }
+        })?;
+        if let Some(g) = gate {
+            let new_cap = self.inner.capacity();
+            let delta = (new_cap.saturating_sub(old_cap) as u64)
+                .saturating_mul((size_of::<T>() + 1) as u64);
+            g.record_growth(delta);
         }
         Ok(())
     }
 
-    /// Stops the check for `why`, such as an allocation that failed, keeping the first reason
-    pub fn refuse(&self, why: String) -> Fault {
-        let mut stopped = self.stopped.borrow_mut();
-        Fault::Unsupported(stopped.get_or_insert(why).clone())
+    /// Fallibly reserves room for `additional` entries after the caller has already admitted
+    /// combined growth against `gate`.
+    #[inline]
+    pub fn try_reserve_admitted(
+        &mut self,
+        additional: usize,
+        hasher: impl Fn(&T) -> u64,
+        gate: &Gate,
+    ) -> Result<(), ReserveFailed> {
+        let old_cap = self.inner.capacity();
+        self.inner
+            .try_reserve(additional, hasher)
+            .map_err(|_| ReserveFailed)?;
+        let new_cap = self.inner.capacity();
+        if new_cap > old_cap {
+            let delta = ((new_cap - old_cap) as u64).saturating_mul((size_of::<T>() + 1) as u64);
+            gate.record_growth(delta);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn find(&self, hash: u64, eq: impl FnMut(&T) -> bool) -> Option<&T> {
+        self.inner.find(hash, eq)
+    }
+
+    #[inline]
+    pub fn insert_unique(&mut self, hash: u64, value: T, hasher: impl Fn(&T) -> u64) {
+        self.inner.insert_unique(hash, value, hasher);
     }
 }
 
-/// Bytes the process holds now
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Held {
-    /// Its address space, which an address-space limit (`RLIMIT_AS`, `ulimit -v`) caps
-    pub address_space: u64,
-    /// Its resident set
-    pub resident: u64,
-}
-
-/// What the process holds now, from `/proc/self/status`
-#[cfg(target_os = "linux")]
-pub(crate) fn held() -> Option<Held> {
-    let status = std::fs::read_to_string("/proc/self/status").ok()?;
-    let bytes = |key: &str| -> Option<u64> {
-        let line = status.lines().find(|l| l.starts_with(key))?;
-        let kb: u64 = line[key.len()..].split_whitespace().next()?.parse().ok()?;
-        kb.checked_mul(1024)
-    };
-    Some(Held {
-        address_space: bytes("VmSize:")?,
-        resident: bytes("VmRSS:")?,
-    })
-}
-
-/// Unknown on other systems, where a search runs with no memory bound
-#[cfg(not(target_os = "linux"))]
-pub(crate) fn held() -> Option<Held> {
-    None
-}
-
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(test)]
 mod tests {
     use super::*;
 
+    #[test]
+    fn budgeted_table_stops_cleanly_at_byte_cap() {
+        let gate = Gate::with_byte_cap(MemoryLimit::default(), 512);
+        let mut table: BudgetedTable<u64> = BudgetedTable::new();
+        let mut stopped = false;
+        for i in 0..1000u64 {
+            if table
+                .reserve(1, |&x| x, Some(&gate), || format!("{i} entries"))
+                .is_err()
+            {
+                stopped = true;
+                break;
+            }
+            table.insert_unique(i, i, |&x| x);
+        }
+        assert!(
+            stopped,
+            "BudgetedTable must stop once growth passes byte_cap"
+        );
+        assert!(!table.is_empty() && table.len() <= table.capacity());
+        assert!(gate.stopped().is_some());
+    }
+
+    #[test]
+    fn budgeted_vec_and_table_share_one_gate_budget() {
+        let gate = Gate::with_byte_cap(MemoryLimit::default(), 512);
+        let mut vec: BudgetedVec<u64> = BudgetedVec::new();
+        let mut table: BudgetedTable<u64> = BudgetedTable::new();
+        let mut stopped = false;
+        for i in 0..200u64 {
+            if vec
+                .push(i, Some(&gate), || "nodes".into())
+                .and_then(|()| table.reserve(1, |&x| x, Some(&gate), || "seen".into()))
+                .is_err()
+            {
+                stopped = true;
+                break;
+            }
+            table.insert_unique(i, i, |&x| x);
+        }
+        assert!(stopped);
+        let why = gate.stopped().expect("stopped reason recorded");
+        assert!(why.contains("budget"), "{why}");
+    }
+
+    #[cfg(target_os = "linux")]
     #[test]
     fn the_process_reads_what_it_holds() {
         let before = held().expect("/proc/self/status names VmSize and VmRSS");
