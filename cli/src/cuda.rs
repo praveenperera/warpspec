@@ -662,6 +662,7 @@ fn compile_ptx(
             }))
         }
         Ok(Ok(Err(CompileError::Direct(b)))) => Ok(Err(b)),
+        Ok(Ok(Err(e @ CompileError::ArchTooOld { .. }))) => Ok(Err(arch_too_old(&e, tc))),
         Ok(Ok(Err(e))) => Err(Stop::new(StopKind::Build, e.to_string())),
         Ok(Err(_)) => Err(Stop::new(
             StopKind::Build,
@@ -672,6 +673,31 @@ fn compile_ptx(
             format!("start the direct PTX emitter's thread: {e}"),
         )),
     }
+}
+
+/// How to get an NVRTC that compiles for `tc`'s GPU, as far as `tc`'s build lets the check use
+/// one
+fn nvrtc_advice(tc: &GpuToolchain) -> String {
+    crate::nvrtc_advice::Situation::here(
+        tc.build.nvrtc_route(),
+        crate::nvrtc_install::capability(&tc.arch),
+    )
+    .advice()
+}
+
+/// The blocker of a GPU older than the direct PTX emitter's oldest target (`e`,
+/// [`CompileError::ArchTooOld`]), with what compiles for it instead
+pub fn arch_too_old(e: &CompileError, tc: &GpuToolchain) -> Blocker {
+    Blocker::new(
+        Kind::Device,
+        e.to_string(),
+        format!(
+            "{}; or set WARPSPEC_ARCH if the GPU is not {}",
+            nvrtc_advice(tc),
+            tc.arch
+        ),
+    )
+    .about(SubjectKind::Env, "WARPSPEC_ARCH")
 }
 
 /// The model's kernels compiled by `nvrtc`, cached under `cuda/`; or the blocker that sends
@@ -697,21 +723,13 @@ fn compile_nvrtc(
     ) {
         Ok(k) => k,
         Err(e @ CompileError::UnsupportedArch { .. }) => {
-            // the download is worth naming only when a pinned release compiles for the GPU
-            let download = crate::nvrtc_install::capability(&tc.arch)
-                .is_some_and(crate::nvrtc_install::offers)
-                && std::env::var_os("WARPSPEC_NVRTC").is_none_or(|v| v.is_empty());
             let b = Blocker::new(
                 Kind::Device,
                 format!("{e} ({library})"),
                 format!(
-                    "set WARPSPEC_ARCH to a target this NVRTC supports if the GPU is not {}, {}or install a CUDA toolkit whose NVRTC supports it and point CUDA_HOME or WARPSPEC_NVRTC at it",
-                    tc.arch,
-                    if download {
-                        "pass --install-nvrtc (or set WARPSPEC_INSTALL_NVRTC=1) to download an NVRTC that does, "
-                    } else {
-                        ""
-                    }
+                    "{}; or set WARPSPEC_ARCH to a target this NVRTC supports if the GPU is not {}",
+                    nvrtc_advice(tc),
+                    tc.arch
                 ),
             )
             .about(SubjectKind::Env, "WARPSPEC_ARCH");

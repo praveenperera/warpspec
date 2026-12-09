@@ -28,6 +28,7 @@ use warpspec_cuda::nvrtc::{Loaded, NAMES, Nvrtc, NvrtcError};
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
 use crate::download::{ArchiveKind, Consent, Curl, Fetch, Prompt, TempDir, Terminal, sha256_file};
+use crate::nvrtc_advice::{Picker, Route, Situation};
 
 /// NVIDIA's CUDA Toolkit license, which covers the redistributable NVRTC
 pub const EULA: &str = "https://docs.nvidia.com/cuda/eula/index.html";
@@ -223,15 +224,6 @@ pub fn install_dir(cache_root: &Path, release: &NvrtcRelease) -> PathBuf {
         .join(format!("{}-{}", release.version, release.platform))
 }
 
-/// Whether a release pinned for this platform compiles for compute capability `capability`
-pub fn offers(capability: u32) -> bool {
-    this_platform().is_some_and(|p| {
-        RELEASES
-            .iter()
-            .any(|r| r.platform == p && r.compiles_for(capability))
-    })
-}
-
 /// Where an install keeps the libraries: CUDA 13's Windows archives in `bin\x64`, CUDA 12's
 /// in `bin`, every Linux archive in `lib`
 fn library_dirs(install: &Path) -> Vec<PathBuf> {
@@ -288,18 +280,15 @@ pub fn notice(release: &NvrtcRelease, dir: &Path) -> String {
     )
 }
 
-/// What a check without NVRTC is told to do, naming the download it may allow
-fn hint(release: &NvrtcRelease) -> String {
-    format!(
-        "pass --install-nvrtc (or set WARPSPEC_INSTALL_NVRTC=1) to download NVIDIA's NVRTC {} ({} MB) into warpspec's cache; or install the CUDA toolkit (12 or later), or set WARPSPEC_NVRTC to its NVRTC library",
-        release.version,
-        release.megabytes()
-    )
+/// The release a check on this machine's driver would download for a GPU of compute
+/// capability `capability` (None when unknown), as [`find_or_install`] picks it; None when no
+/// pinned release compiles for the GPU here
+pub fn offered(capability: Option<u32>) -> Option<&'static NvrtcRelease> {
+    let driver = warpspec_cuda::driver::Driver::load()
+        .ok()
+        .and_then(|d| d.version().ok());
+    this_platform().and_then(|p| pick(p, driver, capability))
 }
-
-/// The hint when there is no download to offer
-const NO_DOWNLOAD: &str =
-    "install the CUDA toolkit (12 or later), or set WARPSPEC_NVRTC to its NVRTC library";
 
 /// A missing NVRTC, as a GPU blocker
 fn blocker(reason: String, hint: String) -> Blocker {
@@ -358,6 +347,24 @@ impl Setup<'_> {
             Ok(Loaded { nvrtc, fits: false }) => Ok(nvrtc),
             Err(e) => Err(e),
         };
+        let picker = if self.override_path.is_some() {
+            Picker::Override
+        } else {
+            Picker::Discovery
+        };
+        // what a check is told: only this run's NVRTC route is open, as Setup runs only where
+        // a check compiles with NVRTC
+        let advice = |download: Option<&NvrtcRelease>| {
+            Situation {
+                route: Route::Nvrtc,
+                picker,
+                download,
+            }
+            .advice()
+        };
+        let offered = self
+            .release
+            .filter(|r| self.capability.is_none_or(|c| r.compiles_for(c)));
         if let Some(path) = &self.override_path {
             // an override that loads compiles, or fails naming its targets
             return unfit.map(found).map_err(|e| {
@@ -367,7 +374,7 @@ impl Setup<'_> {
                         "WARPSPEC_NVRTC={} does not load as NVRTC, CUDA's runtime compiler: {e}",
                         path.display()
                     ),
-                    "fix or unset WARPSPEC_NVRTC",
+                    advice(offered),
                 )
                 .about(SubjectKind::Env, "WARPSPEC_NVRTC")
             });
@@ -393,14 +400,15 @@ impl Setup<'_> {
                 Some(c) => format!("warpspec downloads no NVRTC that compiles for sm_{c} here"),
                 None => "warpspec pins no NVRTC download for this platform".to_string(),
             };
-            return refuse(unfit, format!("{none}; {NO_DOWNLOAD}"));
+            return refuse(unfit, format!("{none}; {}", advice(None)));
         };
         if let Some(c) = self.capability.filter(|&c| !release.compiles_for(c)) {
             return refuse(
                 unfit,
                 format!(
-                    "NVRTC {}, the release warpspec downloads for this driver, does not compile for sm_{c}; {NO_DOWNLOAD}",
-                    release.version
+                    "NVRTC {}, the release warpspec downloads for this driver, does not compile for sm_{c}; {}",
+                    release.version,
+                    advice(None)
                 ),
             );
         }
@@ -415,7 +423,7 @@ impl Setup<'_> {
             )),
         };
         if !allowed {
-            return refuse(unfit, hint(release));
+            return refuse(unfit, advice(offered));
         }
         // the copy that does not fit goes before another loads
         drop(unfit);
@@ -457,7 +465,7 @@ impl Setup<'_> {
             Ok((nvrtc, installed)) => Ok(Found { nvrtc, installed }),
             Err(why) => Err(blocker(
                 format!("could not install NVRTC {}: {why}", release.version),
-                NO_DOWNLOAD.to_string(),
+                advice(None),
             )),
         }
     }
@@ -699,11 +707,8 @@ pub fn find_or_install(
     consent: Consent,
     progress: bool,
 ) -> Result<Found, Blocker> {
-    let driver = warpspec_cuda::driver::Driver::load()
-        .ok()
-        .and_then(|d| d.version().ok());
     let capability = capability(arch);
-    let release = this_platform().and_then(|p| pick(p, driver, capability));
+    let release = offered(capability);
     Setup {
         cache_root,
         release,
@@ -844,8 +849,9 @@ mod tests {
         // a target neither compiles for gets no release, whatever the driver
         assert_eq!(v(Some((13, 0)), Some(85)), None);
         assert_eq!(v(None, Some(85)), None);
-        assert!(!offers(85));
-        assert_eq!(offers(120), this_platform().is_some());
+        assert!(offered(Some(85)).is_none());
+        assert!(offered(Some(37)).is_none());
+        assert_eq!(offered(Some(120)).is_some(), this_platform().is_some());
         assert_eq!(
             pick("windows-x86_64", Some((13, 1)), None)
                 .unwrap()
@@ -1217,7 +1223,12 @@ mod tests {
         }
         .run()
         .unwrap_err();
-        assert_eq!(b.hint, "fix or unset WARPSPEC_NVRTC");
+        // the override is never replaced by a download, so the hint starts with fixing it
+        assert!(
+            b.hint.starts_with("point WARPSPEC_NVRTC at an NVRTC"),
+            "{b}"
+        );
+        assert!(!b.hint.contains("WARPSPEC_INSTALL_NVRTC"), "{b}");
         assert!(
             b.reason
                 .starts_with("WARPSPEC_NVRTC=/nowhere/libnvrtc.so.13 does not load"),

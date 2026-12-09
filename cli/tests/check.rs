@@ -3185,7 +3185,9 @@ fn a_broken_nvrtc_override_is_never_replaced_by_a_download() {
     assert_eq!(b["kind"], "device", "{v}");
     assert_eq!(b["subject"]["kind"], "env", "{v}");
     assert_eq!(b["subject"]["name"], "WARPSPEC_NVRTC", "{v}");
-    assert_eq!(b["hint"], "fix or unset WARPSPEC_NVRTC", "{v}");
+    let hint = b["hint"].as_str().expect("a hint");
+    assert!(hint.starts_with("point WARPSPEC_NVRTC at an NVRTC"), "{v}");
+    assert!(!hint.contains("WARPSPEC_INSTALL_NVRTC"), "{v}");
     let reason = b["reason"].as_str().expect("a reason");
     assert!(
         reason.starts_with("WARPSPEC_NVRTC=/nowhere/libnvrtc.so.13 does not load"),
@@ -3339,6 +3341,43 @@ fn the_default_cuda_backend_takes_nvrtc_for_what_direct_ptx_refuses() {
         !ptx.exists() || std::fs::read_dir(&ptx).expect("ptx/").next().is_none(),
         "{v}"
     );
+}
+
+/// `WARPSPEC_CUDA_BACKEND=ptx` on a GPU older than sm_70 refuses the model with advice the
+/// check can follow: NVRTC compiles for it only once that setting is unset, so the hint says
+/// that before naming any download
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn direct_ptx_alone_on_an_old_gpu_says_to_unset_the_backend() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = nvrtc_check(cache.path(), &["--json", "--install-nvrtc"])
+        .env("WARPSPEC_CUDA_BACKEND", "ptx")
+        .env("WARPSPEC_ARCH", "sm_61")
+        .env_remove("WARPSPEC_NVRTC")
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let blockers = v["gpu_ineligible"]["blockers"]
+        .as_array()
+        .expect("blockers");
+    assert_eq!(blockers.len(), 1, "{v}");
+    let b = &blockers[0];
+    assert_eq!(
+        b["reason"], "the direct PTX backend targets sm_70 and newer, not sm_61",
+        "{v}"
+    );
+    let hint = b["hint"].as_str().expect("a hint");
+    assert!(
+        hint.starts_with("unset WARPSPEC_CUDA_BACKEND (or set it to nvrtc)"),
+        "{v}"
+    );
+    assert!(
+        hint.ends_with("or set WARPSPEC_ARCH if the GPU is not sm_61"),
+        "{v}"
+    );
+    // the flag never downloads where the backend cannot use NVRTC
+    assert!(!cache.path().join("nvrtc").exists());
 }
 
 /// `WARPSPEC_CUDA_BACKEND=ptx` writes a model with a 124-bit state variable as PTX, its

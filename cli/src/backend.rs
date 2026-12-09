@@ -17,6 +17,7 @@ use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
 use crate::download::Consent;
 use crate::eligibility::Gpu;
+use crate::nvrtc_advice::Route;
 
 /// The cuda-rust revision kernels/ builds against (scripts/env.sh)
 pub const OXIDE_REPO: &str = "https://github.com/NVIDIA/cuda-rust.git";
@@ -72,6 +73,16 @@ pub enum CudaBuild {
     Ptx(DirectPtx),
     /// The model's Rust kernels built by cuda-oxide into a per-spec runner
     Oxide(Oxide),
+}
+
+impl CudaBuild {
+    /// Whether a check of this build may compile with NVRTC
+    pub fn nvrtc_route(&self) -> Route {
+        match self {
+            Self::Ptx(DirectPtx::Chosen) | Self::Oxide(_) => Route::NvrtcOff,
+            Self::Nvrtc(_) | Self::Ptx(DirectPtx::Default(_)) => Route::Nvrtc,
+        }
+    }
 }
 
 /// Why a CUDA check writes its kernels as PTX itself
@@ -257,6 +268,28 @@ pub fn no_gpu_env() -> Option<Blocker> {
         })
 }
 
+/// The compiler `WARPSPEC_CUDA_BACKEND` (`var`) names, None for a value that names none
+fn parse_compiler(var: Option<&str>) -> Option<Compiler> {
+    match var {
+        None | Some("") => Some(Compiler::Default),
+        Some("nvrtc") => Some(Compiler::Nvrtc),
+        Some("ptx") => Some(Compiler::Ptx),
+        Some("oxide") => Some(Compiler::Oxide),
+        Some(_) => None,
+    }
+}
+
+/// Whether `WARPSPEC_CUDA_BACKEND`, as set now, lets a check compile with NVRTC, for reports
+/// made outside a check (`doctor`); a value naming no compiler stops the check before NVRTC
+/// matters, so it counts as the default
+pub fn nvrtc_route_from_env() -> Route {
+    let var = std::env::var("WARPSPEC_CUDA_BACKEND").ok();
+    match parse_compiler(var.as_deref()) {
+        Some(Compiler::Ptx | Compiler::Oxide) => Route::NvrtcOff,
+        _ => Route::Nvrtc,
+    }
+}
+
 /// The compiler `WARPSPEC_CUDA_BACKEND` (`var`) picks, or why the CUDA backend it picks
 /// cannot run the check. A simulation is refused cuda-oxide, which writes no simulation
 /// kernels, before any toolchain is looked for, as installing one would not help; so is a
@@ -268,12 +301,10 @@ fn compiler_choice(
     no_compiler: bool,
     kernels: Result<(), &'static str>,
 ) -> Result<Compiler, Blocker> {
-    let compiler = match var {
-        None | Some("") => Compiler::Default,
-        Some("nvrtc") => Compiler::Nvrtc,
-        Some("ptx") => Compiler::Ptx,
-        Some("oxide") => Compiler::Oxide,
-        Some(other) => {
+    let compiler = match parse_compiler(var) {
+        Some(compiler) => compiler,
+        None => {
+            let other = var.unwrap_or_default();
             return Err(missing(
                 format!("WARPSPEC_CUDA_BACKEND={other} is none of nvrtc, ptx and oxide"),
                 "unset WARPSPEC_CUDA_BACKEND to write the kernels as PTX (with NVRTC for a model the PTX emitter refuses), or set it to nvrtc or ptx to use only that compiler, or to oxide to build with cuda-oxide",

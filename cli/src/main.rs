@@ -41,6 +41,7 @@ mod interp;
 mod java;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
+mod nvrtc_advice;
 mod nvrtc_install;
 mod outcome;
 mod pause;
