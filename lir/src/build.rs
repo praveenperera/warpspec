@@ -268,7 +268,13 @@ fn validate_live_hooks(live: &Live, words: u64) -> BuildResult<()> {
             )));
         }
         for (p, (want_pass, want_ty)) in f.params.iter().zip(expected_params) {
-            let actual_ty = &f.locals[p.local.0 as usize].ty;
+            let Some(decl) = f.locals.get(p.local.0 as usize) else {
+                return Err(BuildError::InvalidLiveness(format!(
+                    "`{name}` parameter local {} is out of range",
+                    p.local.0
+                )));
+            };
+            let actual_ty = &decl.ty;
             if p.pass != want_pass {
                 return Err(BuildError::InvalidLiveness(format!(
                     "`{name}` parameter pass mode does not match the liveness runner signature"
@@ -290,6 +296,17 @@ fn validate_live_hooks(live: &Live, words: u64) -> BuildResult<()> {
         }
         Ok(())
     };
+    for f in &live.funcs {
+        if matches!(
+            f.name.as_str(),
+            "successors" | "invariants_hold" | "fingerprint"
+        ) {
+            return Err(BuildError::InvalidLiveness(format!(
+                "liveness function `{}` may not use a safety entry-point name",
+                f.name
+            )));
+        }
+    }
     check_hook(
         "live_state",
         vec![
@@ -2364,7 +2381,15 @@ impl LiveBuilder<'_> {
         }
         if matches!(
             name.as_str(),
-            "state" | "step" | "init" | "step_fault" | "atom_fault" | "tableau"
+            "state"
+                | "step"
+                | "init"
+                | "step_fault"
+                | "atom_fault"
+                | "tableau"
+                | "successors"
+                | "invariants_hold"
+                | "fingerprint"
         ) {
             return Err(BuildError::InvalidIdent(name));
         }

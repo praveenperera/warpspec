@@ -438,17 +438,8 @@ impl LiveCode {
                 .ok_or_else(|| format!("the live module has no fn {name}"))?;
             let mut f = (*f).clone();
             f.sig.ident = syn::Ident::new(&format!("live_{name}"), f.sig.ident.span());
-            // `out: &mut [u64]` holds the atom bits, one fixed-length array in the IR
-            let out = f
-                .sig
-                .inputs
-                .iter_mut()
-                .find_map(|a| match a {
-                    FnArg::Typed(pt) if matches!(&*pt.pat, Pat::Ident(i) if i.ident == "out") => {
-                        Some(pt)
-                    }
-                    _ => None,
-                })
+            // `out: &mut [u64]` (the last parameter) holds the atom bits, one fixed-length array in the IR
+            let out = find_live_out_param(&mut f)
                 .ok_or_else(|| format!("live::{name} has no out parameter"))?;
             *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {words}]"))
                 .map_err(|e| e.to_string())?;
@@ -487,16 +478,7 @@ impl LiveCode {
             if m.fns.contains_key("live_init") {
                 return Err("live::live_init collides with a top-level model function".into());
             }
-            let out = f
-                .sig
-                .inputs
-                .iter_mut()
-                .find_map(|a| match a {
-                    FnArg::Typed(pt) if matches!(&*pt.pat, Pat::Ident(i) if i.ident == "out") => {
-                        Some(pt)
-                    }
-                    _ => None,
-                })
+            let out = find_live_out_param(&mut f)
                 .ok_or_else(|| "live::init has no out parameter".to_string())?;
             *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {}]", words(state_atoms)))
                 .map_err(|e| e.to_string())?;
@@ -516,16 +498,7 @@ impl LiveCode {
             if m.fns.contains_key("live_tableau") {
                 return Err("live::live_tableau collides with a top-level model function".into());
             }
-            let out = f
-                .sig
-                .inputs
-                .iter_mut()
-                .find_map(|a| match a {
-                    FnArg::Typed(pt) if matches!(&*pt.pat, Pat::Ident(i) if i.ident == "out") => {
-                        Some(pt)
-                    }
-                    _ => None,
-                })
+            let out = find_live_out_param(&mut f)
                 .ok_or_else(|| "live::tableau has no out parameter".to_string())?;
             *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {}]", words(state_atoms)))
                 .map_err(|e| e.to_string())?;
@@ -566,6 +539,9 @@ impl LiveCode {
                     | "live_step_fault"
                     | "live_tableau"
                     | "live_atom_fault"
+                    | "successors"
+                    | "invariants_hold"
+                    | "fingerprint"
                     | "ON"
                     | "STATE_ATOMS"
                     | "STEP_ATOMS"
@@ -889,12 +865,59 @@ fn host_fn(p: &syn::Path) -> Option<HostFn> {
     }
 }
 
+/// Finds the output-buffer parameter of a `mod live` hook (`state`, `step`, `init`, `tableau`):
+/// prefers a parameter literally named `out`, and falls back to the last `&mut [u64]` or
+/// `&mut [u64; N]` parameter so builder-renamed parameters round-trip cleanly.
+fn find_live_out_param(f: &mut ItemFn) -> Option<&mut syn::PatType> {
+    let idx = f
+        .sig
+        .inputs
+        .iter()
+        .position(|a| {
+            matches!(a, FnArg::Typed(pt) if matches!(&*pt.pat, Pat::Ident(i) if i.ident == "out"))
+        })
+        .or_else(|| {
+            f.sig.inputs.len().checked_sub(1).filter(|&i| {
+                matches!(
+                    &f.sig.inputs[i],
+                    FnArg::Typed(pt) if matches!(&*pt.ty, Type::Reference(r) if r.mutability.is_some())
+                )
+            })
+        })?;
+    match &mut f.sig.inputs[idx] {
+        FnArg::Typed(pt) => Some(pt),
+        _ => None,
+    }
+}
+
 /// Whether `u` is `use super::*;` (the only import allowed inside `mod live`).
 fn is_use_super_glob(u: &syn::ItemUse) -> bool {
     matches!(
         &u.tree,
         syn::UseTree::Path(p) if p.ident == "super" && matches!(&*p.tree, syn::UseTree::Glob(_))
     )
+}
+
+/// Whether `attrs` contains any conditional compilation attribute (`#[cfg(...)]` or `#[cfg_attr(...)]`).
+fn has_any_cfg(attrs: &[syn::Attribute]) -> bool {
+    attrs
+        .iter()
+        .any(|a| a.path().is_ident("cfg") || a.path().is_ident("cfg_attr"))
+}
+
+/// Whether `attrs` on `mod live` contains only unconditionally-active attributes or the standard
+/// host-only `#[cfg(not(target_arch = "nvptx64"))]`.
+fn allowed_live_mod_attrs(attrs: &[syn::Attribute]) -> bool {
+    attrs.iter().all(|a| {
+        if a.path().is_ident("cfg_attr") {
+            return false;
+        }
+        if a.path().is_ident("cfg") {
+            let tokens = quote::ToTokens::to_token_stream(&a.meta).to_string();
+            return tokens == r#"cfg(not(target_arch = "nvptx64"))"#;
+        }
+        true
+    })
 }
 
 fn host_only(attrs: &[syn::Attribute]) -> bool {
@@ -1147,24 +1170,32 @@ impl ModuleCx {
 
     /// Reads the constants, signatures and metadata before any code is lowered
     fn collect(&mut self, file: &syn::File) -> R<()> {
+        let mut seen_live_mod = false;
         let mut live_items = None;
         let mut init_pruned = None;
         for item in &file.items {
             match item {
                 Item::Mod(md) if md.ident == "live" => {
+                    if !allowed_live_mod_attrs(&md.attrs) {
+                        return Err("unsupported conditional cfg attribute on mod live".into());
+                    }
+                    if seen_live_mod {
+                        return Err("duplicate mod live declaration".into());
+                    }
+                    seen_live_mod = true;
                     let items: Vec<&Item> =
                         md.content.iter().flat_map(|(_, items)| items).collect();
-                    // Reject unsupported bindings inside `mod live` (`static`, non-`use super::*`
-                    // imports, nested modules, etc.) so they can never shadow `live::ON` or other
-                    // liveness constants and silently disable liveness.
+                    // Reject unsupported or conditional bindings inside `mod live` (`#[cfg]`,
+                    // `#[cfg_attr]`, `static`, non-`use super::*` imports, nested modules, etc.)
+                    // so they can never shadow `live::ON` or liveness tables.
                     self.live_consts.clear();
                     for it in &items {
                         match it {
-                            Item::Const(c) if !host_only(&c.attrs) => {
+                            Item::Const(c) if !has_any_cfg(&c.attrs) => {
                                 self.live_consts.insert(c.ident.to_string(), None);
                             }
-                            Item::Fn(f) if !host_only(&f.attrs) => {}
-                            Item::Use(u) if !host_only(&u.attrs) && is_use_super_glob(u) => {}
+                            Item::Fn(f) if !has_any_cfg(&f.attrs) => {}
+                            Item::Use(u) if !has_any_cfg(&u.attrs) && is_use_super_glob(u) => {}
                             _ => {
                                 self.live_consts.clear();
                                 return Err(
@@ -2060,22 +2091,27 @@ impl<'m> FnCx<'m> {
             Pat::Ident(pi) => {
                 let name = pi.ident.to_string();
                 // `let t = &mut place;` binds a reference; `&` of a temporary binds its value,
-                // as does `&` of a path that names a constant rather than a place
-                if let SynExpr::Reference(r) = &*init.expr
-                    && is_place(&r.expr)
-                    && let (c, t) = self.expr(&r.expr, ann.as_ref().map(|a| a.deref()))?
-                    && let Some(place) = try_place(&c)
-                {
-                    let inner = t.deref().clone();
-                    let local = self.bind(&name, T::Ref(Box::new(inner), r.mutability.is_some()));
-                    out.stmts.push(Stmt::LetRef {
-                        local,
-                        place,
-                        mutable: r.mutability.is_some(),
-                    });
-                    return Ok(());
+                // as does `&` of a path that names a constant rather than a place.
+                if let SynExpr::Reference(r) = strip_parens(&init.expr) {
+                    if r.mutability.is_some() && !is_rust_place(&r.expr) {
+                        return Err("mutable reference to a temporary is unsupported".into());
+                    }
+                    if is_rust_place(&r.expr)
+                        && let (c, t) = self.expr(&r.expr, ann.as_ref().map(|a| a.deref()))?
+                        && let Some(place) = try_place(&c)
+                    {
+                        let inner = t.deref().clone();
+                        let local =
+                            self.bind(&name, T::Ref(Box::new(inner), r.mutability.is_some()));
+                        out.stmts.push(Stmt::LetRef {
+                            local,
+                            place,
+                            mutable: r.mutability.is_some(),
+                        });
+                        return Ok(());
+                    }
                 }
-                let value = match &*init.expr {
+                let value = match strip_parens(&init.expr) {
                     SynExpr::Reference(r) => &*r.expr,
                     e => e,
                 };
@@ -2189,6 +2225,9 @@ impl<'m> FnCx<'m> {
                 Ok(())
             }
             SynExpr::Assign(a) => {
+                if !is_rust_place(&a.left) {
+                    return Err("assignment to a temporary is unsupported".into());
+                }
                 let (l, lt) = self.expr(&a.left, None)?;
                 let (r, rt) = self.expr(&a.right, Some(lt.deref()))?;
                 let r = self.coerce(r, &rt, &lt)?;
@@ -2199,6 +2238,9 @@ impl<'m> FnCx<'m> {
                 Ok(())
             }
             SynExpr::Binary(b) if is_compound(&b.op) => {
+                if !is_rust_place(&b.left) {
+                    return Err("assignment to a temporary is unsupported".into());
+                }
                 let (l, lt) = self.expr(&b.left, None)?;
                 let op = compound_base(&b.op);
                 let (v, _) = self.binop(&op, l.clone(), &lt, &b.right, Some(lt.deref()))?;
@@ -2455,6 +2497,9 @@ impl<'m> FnCx<'m> {
             SynExpr::Path(p) => self.path(&p.path),
             SynExpr::Unary(u) => self.unary(u, want),
             SynExpr::Reference(r) => {
+                if r.mutability.is_some() && !is_rust_place(&r.expr) {
+                    return Err("mutable reference to a temporary value is unsupported".into());
+                }
                 let (c, t) = self.expr(&r.expr, want.map(|w| w.deref()))?;
                 Ok((
                     c,
@@ -3423,11 +3468,12 @@ fn to_place(e: Expr) -> R<Place> {
     try_place(&e).ok_or_else(|| "assignment to a non-place".to_string())
 }
 
-/// Whether `e` is a snapshot reference `&expr` whose operand is not a pure Rust place
-/// (e.g. `&{ x }` or `&{ x }[0]`), forcing a temporary copy rather than borrowing the place.
+/// Whether `e` is a snapshot reference `&expr` (or `&mut expr`) whose operand is not a pure
+/// Rust place (e.g. `&{ x }` or `&{ x }[0]`), forcing a temporary copy rather than borrowing
+/// the place.
 fn is_snapshot_ref(e: &SynExpr) -> bool {
     match strip_parens(e) {
-        SynExpr::Reference(r) if r.mutability.is_none() => !is_rust_place(&r.expr),
+        SynExpr::Reference(r) => !is_rust_place(&r.expr),
         _ => false,
     }
 }
@@ -3554,17 +3600,6 @@ fn arm_cases(p: &Pat, it: Int, out: &mut Vec<i128>, default: &mut bool) -> R<()>
         _ => return Err("unsupported match pattern".into()),
     }
     Ok(())
-}
-
-fn is_place(e: &SynExpr) -> bool {
-    match e {
-        SynExpr::Path(_) => true,
-        SynExpr::Index(i) => is_place(&i.expr),
-        SynExpr::Field(f) => is_place(&f.base),
-        SynExpr::Paren(p) => is_place(&p.expr),
-        SynExpr::Unary(u) => matches!(u.op, SynUn::Deref(_)) && is_place(&u.expr),
-        _ => false,
-    }
 }
 
 fn is_shift(op: &SynBin) -> bool {

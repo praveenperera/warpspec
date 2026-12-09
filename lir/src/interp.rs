@@ -185,9 +185,25 @@ impl<'m> Interp<'m> {
             consts.insert(c.name.as_str(), v);
         }
         let mut funcs = HashMap::new();
-        for f in m.all_funcs() {
+        for f in &m.funcs {
             if funcs.insert(f.name.as_str(), f).is_some() {
                 return malformed(format!("duplicate function {}", f.name));
+            }
+        }
+        if let crate::ir::Liveness::Lowered(live) = &m.live {
+            for f in &live.funcs {
+                if matches!(
+                    f.name.as_str(),
+                    "successors" | "invariants_hold" | "fingerprint"
+                ) {
+                    return malformed(format!(
+                        "liveness function {} may not use a safety entry-point name",
+                        f.name
+                    ));
+                }
+                if funcs.insert(f.name.as_str(), f).is_some() {
+                    return malformed(format!("duplicate function {}", f.name));
+                }
             }
         }
         Ok(Interp {

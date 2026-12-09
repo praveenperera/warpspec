@@ -1313,7 +1313,7 @@ fn builder_rejects_all_malformed_constructs() {
                 let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
                 fb.body().ret(TypedVal::lit(0u32))
             })?;
-            lb.func("invariants_hold", Ty::Int(Int::U32), |fb| {
+            lb.func("live_dup_helper", Ty::Int(Int::U32), |fb| {
                 let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
                 fb.body().ret(TypedVal::lit(0u32))
             })
@@ -1336,7 +1336,7 @@ fn builder_rejects_all_malformed_constructs() {
     let mut mb_bad_sig = ModuleBuilder::new();
     mb_bad_sig.set_init(1, vec![0], 1);
     assert!(matches!(
-        mb_bad_sig.build_live(0, 0, ok_tables, |lb| {
+        mb_bad_sig.build_live(0, 0, ok_tables.clone(), |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
                 fb.body().ret(TypedVal::lit(0u32))
             })?;
@@ -1346,8 +1346,21 @@ fn builder_rejects_all_malformed_constructs() {
         }),
         Err(BuildError::InvalidLiveness(_))
     ));
+    // Out-of-range parameter local in a raw `Live` passed via `set_liveness` returns `Err`, not panic.
+    let mut mb_bad_local = ModuleBuilder::new();
+    mb_bad_local.set_init(1, vec![0], 1);
+    let mut bad_live = match mb_dup_live.clone().finish().unwrap().live {
+        warpspec_lir::ir::Liveness::Lowered(l) => l,
+        _ => unreachable!(),
+    };
+    bad_live.funcs[0].params[0].local = warpspec_lir::ir::Local(999);
+    mb_bad_local.set_liveness(warpspec_lir::ir::Liveness::Lowered(bad_live));
     assert!(matches!(
-        mb_dup_live.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+        mb_bad_local.finish(),
+        Err(BuildError::InvalidLiveness(_))
+    ));
+    assert!(matches!(
+        mb_dup_live.func("live_dup_helper", Ty::Int(Int::U32), false, |fb| {
             fb.body().ret(TypedVal::lit(1u32))
         }),
         Err(BuildError::DuplicateFunc(_))
@@ -1355,10 +1368,10 @@ fn builder_rejects_all_malformed_constructs() {
 
     let mut dup_raw = mb_dup_live.finish().unwrap();
     let mut dup_f = match &dup_raw.live {
-        warpspec_lir::ir::Liveness::Lowered(l) => l.funcs[0].clone(),
+        warpspec_lir::ir::Liveness::Lowered(l) => l.funcs[2].clone(),
         _ => unreachable!(),
     };
-    dup_f.name = "invariants_hold".into();
+    dup_f.name = "live_dup_helper".into();
     dup_raw.funcs.push(dup_f);
     assert!(matches!(
         Interp::new(&dup_raw),

@@ -1610,38 +1610,76 @@ pub mod live {
         lower(&cfg_on_src).is_err(),
         "conditional #[cfg(...)] inside mod live must be rejected instead of reading disabled ON"
     );
+    let cfg_mod_src = live_const_src.replace(
+        "pub mod live {",
+        "#[cfg(any())]\npub mod live { pub const ON: bool = false; }\npub mod live {",
+    );
+    assert!(
+        lower(&cfg_mod_src).is_err(),
+        "conditional #[cfg(any())] on mod live must be rejected"
+    );
+    let cfg_attr_src = live_const_src.replace(
+        "pub const ON: bool = true;",
+        "#[cfg_attr(all(), allow(dead_code))]\n    pub const ON: bool = true;",
+    );
+    assert!(
+        lower(&cfg_attr_src).is_err(),
+        "#[cfg_attr(...)] inside mod live must be rejected"
+    );
 
-    // Mutable reference to a temporary `&mut { y }` must be refused by `lir::rust::lower`
-    // rather than mutating the original local `y`.
-    let mut_tmp_src = r#"
+    // Mutable references and assignments to temporaries (`set42(&mut { y })`,
+    // `*(&mut { y }) = 42`, `combine(&mut { y }, &mut y)`, `let _r = &mut { y }`,
+    // and `{ [y] }[0] = 42`) must all be refused by `lir::rust::lower`.
+    for bad_stmt in [
+        "set42(&mut { y });",
+        "*(&mut { y }) = 42;",
+        "let _ = combine(&mut { y }, &mut y);",
+        "let _r = &mut { y };",
+        "{ [y] }[0] = 42;",
+    ] {
+        let mut_tmp_src = format!(
+            r#"
 pub const W: usize = 1;
 pub type State = [u64; W];
-pub trait Sink { fn generated(&mut self); fn emit(&mut self, s: &State); fn overflow(&mut self); fn pruned(&mut self, c: u32); }
+pub trait Sink {{ fn generated(&mut self); fn emit(&mut self, s: &State); fn overflow(&mut self); fn pruned(&mut self, c: u32); }}
 pub const INIT: [State; 1] = [[0]];
 pub const INIT_GENERATED: u64 = 1;
 pub const CHECK_DEADLOCK: bool = false;
 pub const INVARIANT_NAMES: &[&str] = &[];
 pub const INV_EVAL_ERROR: u32 = 1 << 30;
 pub const INV_OVERFLOW: u32 = 1 << 29;
-pub fn successors<S: Sink>(_s: &State, _sink: &mut S) -> u32 { 0 }
-pub fn invariants_hold(_s: &State) -> u32 { 0 }
-pub fn fingerprint(s: &State) -> u64 { s[0] }
-fn set42(p: &mut u32) { *p = 42; }
-pub fn bad_mut_tmp() -> u32 {
+pub fn successors<S: Sink>(_s: &State, _sink: &mut S) -> u32 {{ 0 }}
+pub fn invariants_hold(_s: &State) -> u32 {{ 0 }}
+pub fn fingerprint(s: &State) -> u64 {{ s[0] }}
+fn set42(p: &mut u32) {{ *p = 42; }}
+fn combine(a: &u32, b: &mut u32) -> u32 {{ *b = 42; *a }}
+pub fn bad_mut_tmp() -> u32 {{
     let mut y: u32 = 7;
-    set42(&mut { y });
+    {bad_stmt}
     y
-}
-"#;
-    let mut_tmp_err = lower(mut_tmp_src)
-        .expect_err("&mut { y } must be rejected instead of mutating y")
-        .reason;
-    assert!(
-        mut_tmp_err.contains("mutable reference to a temporary"),
-        "{mut_tmp_err}"
-    );
+}}
+"#
+        );
+        let mut_tmp_err = lower(&mut_tmp_src)
+            .expect_err(&format!("{bad_stmt} must be rejected"))
+            .reason;
+        assert!(
+            mut_tmp_err.contains("mutable reference to a temporary")
+                || mut_tmp_err.contains("assignment to a temporary"),
+            "{bad_stmt}: {mut_tmp_err}"
+        );
+    }
 
-    // `lir::c::emit` must NOT bind a live-only `invariants_hold` as the GPU safety check.
+    // Output buffer parameter named `bits` (instead of `out`) in `live_state`/`live_step`
+    // round-trips cleanly through `emit_rust -> lower`.
+    let renamed_out_src = live_const_src.replace(
+        "pub fn state(_s: &State, _init: bool, out: &mut [u64; 1]) -> u32 {\n        out[0] = helper([0u64; STATE_ATOMS]);\n        0\n    }",
+        "pub fn state(_s: &State, _init: bool, bits: &mut [u64; 1]) -> u32 {\n        bits[0] = helper([0u64; STATE_ATOMS]);\n        0\n    }",
+    );
+    let ro_mod = lower(&renamed_out_src).expect("lower with renamed out param `bits`");
+    assert!(matches!(ro_mod.live, Liveness::Lowered(_)));
+
+    // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.
     let mut mb_live_only_inv = ModuleBuilder::new();
     mb_live_only_inv
         .set_init(1, vec![0], 1)
@@ -1685,16 +1723,23 @@ pub fn bad_mut_tmp() -> u32 {
                 let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
                 fb.body().ret(TypedVal::lit(0u32))
             })?;
-            lb.func("invariants_hold", Ty::Int(Int::U32), |fb| {
+            lb.func("live_helper", Ty::Int(Int::U32), |fb| {
                 let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
                 fb.body().ret(TypedVal::lit(0u32))
             })
         })
         .unwrap();
-    let loi_mod = mb_live_only_inv.finish().unwrap();
+    let mut loi_mod = mb_live_only_inv.finish().unwrap();
+    if let Liveness::Lowered(live) = &mut loi_mod.live {
+        live.funcs[2].name = "invariants_hold".into();
+    }
     assert!(
         warpspec_lir::emit(&loi_mod, warpspec_lir::Dialect::Cuda).is_err(),
         "live-only invariants_hold must not satisfy GPU safety entry points"
+    );
+    assert!(
+        Interp::new(&loi_mod).is_err(),
+        "live-only invariants_hold must be rejected by Interp::new"
     );
 
     // Top-level `fn live_step_fault` colliding with `mod live { fn step_fault }` must be refused.
