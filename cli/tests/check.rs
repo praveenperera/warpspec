@@ -10732,7 +10732,7 @@ fn cpu_backends_agree_on_liveness() {
         // initial state, where TLC exits 255
         (r, "InternEnabled", "InternEnabledBad", &[], "error", 255),
         // ENABLED <<A>>_v of an A that leaves a variable of v unassigned is TLC's error, on the
-        // initial state where TLC exits 255, and at x = 1 for the CASE with no arm there
+        // initial state, and at x = 1 for the CASE with no arm there, where TLC exits 255 too
         (
             r,
             "EnabledUnassigned",
@@ -10763,7 +10763,7 @@ fn cpu_backends_agree_on_liveness() {
             "EnabledUnassignedCase",
             &[],
             "error",
-            76,
+            255,
         ),
         (
             r,
