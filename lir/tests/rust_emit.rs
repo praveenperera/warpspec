@@ -2811,17 +2811,59 @@ fn main() {{
             b.ret_unit()
         })
         .unwrap();
+    mb_nested_sink
+        .func("bound_unit_block", Ty::Unit, false, |fb| {
+            let mut b = fb.body();
+            let u = b.expr_block(Ty::Unit, |bb, lbl| {
+                let c = bb.call("unit_ret_switch", vec![])?;
+                bb.exit_val(lbl, c)
+            })?;
+            let _bound = b.let_val("u", u)?;
+            b.ret_unit()
+        })
+        .unwrap();
     let ns_mod = mb_nested_sink.finish().unwrap();
     let ns_emitted = emit_rust_with(&ns_mod, &RustOptions::default()).unwrap();
     let ns_rs = dir.join("nested_sink.rs");
     let ns_rlib = dir.join("libnested_sink.rlib");
     std::fs::write(&ns_rs, &ns_emitted.code).unwrap();
     compile_lib(&ns_rs, &ns_rlib, &["-C", "overflow-checks=on"])
-        .expect("nested sink_emit(make_state()), unit ret switch, and unit expr block compile");
+        .expect("nested sink_emit(make_state()), unit ret switch, and unit expr blocks compile");
     let ns_rt =
-        lower(&ns_emitted.code).expect("unit returning switch and discarded unit block round-trip");
+        lower(&ns_emitted.code).expect("unit returning switch and unit expr blocks round-trip");
     assert!(ns_rt.func("unit_ret_switch").is_some());
-    assert!(ns_rt.func("discarded_unit_block").is_some());
+    let ns_it = Interp::new(&ns_rt).unwrap();
+    assert_eq!(
+        ns_it.call("discarded_unit_block", &mut [], None).unwrap(),
+        Value::Unit
+    );
+    assert_eq!(
+        ns_it.call("bound_unit_block", &mut [], None).unwrap(),
+        Value::Unit
+    );
+
+    // Local `const bit: fn() -> u64 = set_bit;` inside `mod live` must shadow top-level `fn bit()`
+    // instead of silently calling the outer function.
+    let live_const_fn_shadow_src = live_const_src
+        .replace(
+            "pub fn invariants_hold(_s: &State) -> u32 { 0 }",
+            "pub fn invariants_hold(_s: &State) -> u32 { 0 }\npub fn bit() -> u64 { 0 }\npub fn set_bit() -> u64 { 1 }",
+        )
+        .replace(
+            "pub const ON: bool = true;",
+            "pub const ON: bool = true;\n    pub const bit: fn() -> u64 = set_bit;",
+        )
+        .replace(
+            "if ON { (arr.len() + wide.len()) as u64 } else { 99 }",
+            "bit()",
+        );
+    assert!(
+        matches!(
+            lower(&live_const_fn_shadow_src).expect("safety lowers").live,
+            Liveness::Unsupported(ref why) if why.contains("bit")
+        ),
+        "live local const shadowing top-level fn must not silently call top-level fn"
+    );
 
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.
     let mut mb_live_only_inv = ModuleBuilder::new();

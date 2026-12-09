@@ -2019,6 +2019,9 @@ enum Frame {
         label: Label,
         name: Option<String>,
         ret: T,
+        /// `true` for statement-position `Stmt::Labeled` (exits carry `None`),
+        /// `false` for expression-position `ExprKind::Block` (exits carry `Some(expr)`).
+        stmt: bool,
     },
     /// A labeled block whose value is the enclosing function's or expression block's: a
     /// `break` to its label leaves that
@@ -2270,6 +2273,15 @@ impl<'m> FnCx<'m> {
         fn_ret.clone()
     }
 
+    fn yield_is_stmt(&self) -> bool {
+        for f in self.frames.iter().rev() {
+            if let Frame::Value { stmt, .. } = f {
+                return *stmt;
+            }
+        }
+        false
+    }
+
     /// Lowers `b` as a function's or expression block's body whose value has type `ret`
     fn block_tail(&mut self, b: &SynBlock, ret: &T) -> R<Block> {
         self.scopes.push(Vec::new());
@@ -2377,6 +2389,7 @@ impl<'m> FnCx<'m> {
                 label,
                 name: None,
                 ret: T::Unit,
+                stmt: true,
             });
             let r = match &*arm.body {
                 SynExpr::Block(b) if b.label.is_none() => {
@@ -2718,6 +2731,7 @@ impl<'m> FnCx<'m> {
                     label,
                     name: Some(name),
                     ret: T::Unit,
+                    stmt: true,
                 });
                 let body = self.block_tail(&b.block, &T::Unit);
                 self.frames.pop();
@@ -2739,23 +2753,31 @@ impl<'m> FnCx<'m> {
                         let ret = self.yield_ty(fn_ret);
                         let v = match &br.expr {
                             Some(v) if ret == T::Unit => {
-                                if matches!(strip_parens(v), SynExpr::Tuple(t) if t.elems.is_empty())
+                                if !matches!(strip_parens(v), SynExpr::Tuple(t) if t.elems.is_empty())
                                 {
-                                    None
-                                } else {
                                     let (c, t) = self.expr(v, Some(&ret))?;
                                     if t != T::Unit {
                                         return Err(format!("{t:?} where Unit is expected"));
                                     }
                                     out.stmts.push(Stmt::Expr(c));
+                                }
+                                if self.yield_is_stmt() {
                                     None
+                                } else {
+                                    Some(unit())
                                 }
                             }
                             Some(v) => {
                                 let (c, t) = self.expr(v, Some(&ret))?;
                                 Some(self.coerce(c, &t, &ret)?)
                             }
-                            None => None,
+                            None => {
+                                if ret == T::Unit && !self.yield_is_stmt() {
+                                    Some(unit())
+                                } else {
+                                    None
+                                }
+                            }
                         };
                         out.stmts.push(self.yield_(v));
                     }
@@ -2868,6 +2890,7 @@ impl<'m> FnCx<'m> {
             label,
             name,
             ret: ret.clone(),
+            stmt: false,
         });
         self.scopes.push(Vec::new());
         let mut b = Block::default();
@@ -3627,11 +3650,16 @@ impl<'m> FnCx<'m> {
             return self.arena_call(f?, c);
         }
         let (name, sig) = if let Some(ident) = ident_of(&p.path) {
+            if self.lookup(&ident).is_some() {
+                return Err(format!("{ident} is a local variable, not a function"));
+            }
             if let Some(live_f) = self.m.live_fns.get(&ident) {
                 match live_f {
                     Some((ir_name, sig)) => (ir_name.clone(), sig.clone()),
                     None => return Err(format!("live::{ident} was not lowered for this model")),
                 }
+            } else if self.m.live_consts.contains_key(&ident) {
+                return Err(format!("live::{ident} is a constant, not a function"));
             } else if let Some(sig) = self.m.trace_fns.get(&ident) {
                 (ident, sig.clone())
             } else {
