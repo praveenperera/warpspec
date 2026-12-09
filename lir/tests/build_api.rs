@@ -180,8 +180,11 @@ fn build_counter_model() -> (warpspec_lir::ir::Module, warpspec_lir::ModelMeta) 
                     let lut = a.const_val("NEXT_TABLE")?;
                     let next_x = lut.index(x.clone().into_val())?;
                     a.assign(t.place().index(StagedVal::u64(0))?, next_x)?;
-                    let packed =
-                        abi::pack_build(TypedVal::lit(warpspec_abi::BUILT), TypedVal::lit(1u32));
+                    let packed = abi::pack_build(
+                        a,
+                        TypedVal::lit(warpspec_abi::BUILT),
+                        TypedVal::lit(1u32),
+                    )?;
                     a.exit_val(lbl, packed)
                 })?;
                 sw.arm(&[1], |a| {
@@ -190,7 +193,7 @@ fn build_counter_model() -> (warpspec_lir::ir::Module, warpspec_lir::ModelMeta) 
                         .clone()
                         .eq(TypedVal::lit(7u64))
                         .select(TypedVal::lit(2u32), TypedVal::lit(1u32));
-                    let packed = abi::pack_build(TypedVal::lit(warpspec_abi::BUILT), copies);
+                    let packed = abi::pack_build(a, TypedVal::lit(warpspec_abi::BUILT), copies)?;
                     a.exit_val(lbl, packed)
                 })?;
                 sw.default(|a| a.exit_val(lbl, TypedVal::lit(warpspec_abi::OVERFLOW)))
@@ -225,12 +228,13 @@ fn build_counter_model() -> (warpspec_lir::ir::Module, warpspec_lir::ModelMeta) 
             let r = wb.let_typed::<u32>("r", TypedVal::from_val(r_val)?)?;
             let out = abi::build_outcome(r.get());
             let raw_c = abi::build_raw_count(r.get());
-            let fork_ovf = abi::is_fork_overflow(r.get());
+            let fork_ovf = abi::is_fork_overflow(wb, r.get())?;
             let copies = fork_ovf.clone().select(TypedVal::lit(1u32), raw_c);
             wb.if_then(
                 out.clone().ne(TypedVal::lit(warpspec_abi::DISABLED)),
                 |ib| {
-                    ib.assign_typed(&n, abi::saturating_add_u32(n.get(), copies.clone()))?;
+                    let sum = abi::saturating_add_u32(ib, n.get(), copies.clone())?;
+                    ib.assign_typed(&n, sum)?;
                     ib.for_range("c", TypedVal::lit(0u32), copies.clone(), |fb_c, _| {
                         fb_c.sink_generated()?;
                         fb_c.if_then(out.clone().eq(TypedVal::lit(warpspec_abi::BUILT)), |eb| {
@@ -675,9 +679,9 @@ fn direct_built_typed_ops_control_flow_and_abi_match_across_backends() {
         let a = fb.param_typed::<u32>("a", Pass::Value)?;
         let b_in = fb.param_typed::<u32>("b", Pass::Value)?;
         let mut b = fb.body();
-        let packed = abi::pack_build(outcome.get(), count.get());
-        let sat = abi::saturating_add_u32(a.get(), b_in.get());
-        let fork = abi::is_fork_overflow(packed.clone()).cast::<u64>();
+        let packed = abi::pack_build(&mut b, outcome.get(), count.get())?;
+        let sat = abi::saturating_add_u32(&mut b, a.get(), b_in.get())?;
+        let fork = abi::is_fork_overflow(&mut b, packed.clone())?.cast::<u64>();
         let res = (packed.cast::<u64>() << TypedVal::lit(32u32))
             | sat.cast::<u64>() ^ (fork << TypedVal::lit(63u32));
         b.ret(res)
@@ -1037,19 +1041,41 @@ fn builder_rejects_all_malformed_constructs() {
             Err(BuildError::IntOutOfRange { .. })
         ));
         assert!(matches!(
-            b.switch(StagedVal::u32(1), |sw| { sw.arm(&[1, 1], |_| Ok(())) }),
-            Err(BuildError::InvalidSwitch(_))
-        ));
-        assert!(matches!(
             b.switch(StagedVal::u32(1), |sw| {
-                sw.default(|_| Ok(()))?;
-                sw.default(|_| Ok(()))
+                sw.arm(&[1, 1], |a| a.ret_unit())
             }),
             Err(BuildError::InvalidSwitch(_))
         ));
         assert!(matches!(
-            b.switch(StagedVal::u32(1), |sw| sw.arm(&[], |_| Ok(()))),
+            b.switch(StagedVal::u32(1), |sw| {
+                sw.default(|a| a.ret_unit())?;
+                sw.default(|a| a.ret_unit())
+            }),
             Err(BuildError::InvalidSwitch(_))
+        ));
+        assert!(matches!(
+            b.switch(StagedVal::u32(1), |sw| sw.arm(&[], |a| a.ret_unit())),
+            Err(BuildError::InvalidSwitch(_))
+        ));
+        // Fallthrough switch arm and empty switch are rejected.
+        assert!(matches!(
+            b.switch(StagedVal::u32(1), |sw| sw.arm(&[1], |_| Ok(()))),
+            Err(BuildError::InvalidSwitch(_))
+        ));
+        assert!(matches!(
+            b.switch(StagedVal::u32(1), |sw| sw.default(|_| Ok(()))),
+            Err(BuildError::InvalidSwitch(_))
+        ));
+        assert!(matches!(
+            b.switch(StagedVal::u32(1), |_| Ok(())),
+            Err(BuildError::InvalidSwitch(_))
+        ));
+        // Bare `break` leaving a switch arm is rejected.
+        assert!(matches!(
+            b.infinite_loop(|lp| {
+                lp.switch(StagedVal::u32(1), |sw| sw.default(|a| a.break_loop()))
+            }),
+            Err(BuildError::ControlFlowCrossing(_))
         ));
 
         // Exit type mismatch and non-innermost label exit are rejected.
@@ -1092,4 +1118,182 @@ fn builder_rejects_all_malformed_constructs() {
         mb.build_live(2, 0, bad_tables, |_| Ok(())),
         Err(BuildError::InvalidLiveness(_))
     ));
+
+    // Defining a safety function with the same name as a previously defined liveness function
+    // is rejected, and `Interp::new` also refuses duplicate safety/liveness names.
+    let mut mb_dup_live = ModuleBuilder::new();
+    let mut ok_tables = BTreeMap::new();
+    ok_tables.insert("atom_names".into(), Table::List(vec![]));
+    ok_tables.insert("fair".into(), Table::List(vec![]));
+    ok_tables.insert("init".into(), Table::List(vec![]));
+    ok_tables.insert("action".into(), Table::List(vec![]));
+    ok_tables.insert("checks".into(), Table::List(vec![]));
+    ok_tables.insert("solutions".into(), Table::List(vec![]));
+    mb_dup_live
+        .build_live(0, 0, ok_tables, |lb| {
+            lb.func("invariants_hold", Ty::Int(Int::U32), |fb| {
+                fb.body().ret(TypedVal::lit(0u32))
+            })
+        })
+        .unwrap();
+    assert!(matches!(
+        mb_dup_live.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+            fb.body().ret(TypedVal::lit(1u32))
+        }),
+        Err(BuildError::DuplicateFunc(_))
+    ));
+
+    let mut dup_raw = mb_dup_live.finish().unwrap();
+    let mut dup_f = match &dup_raw.live {
+        warpspec_lir::ir::Liveness::Lowered(l) => l.funcs[0].clone(),
+        _ => unreachable!(),
+    };
+    dup_f.name = "invariants_hold".into();
+    dup_raw.funcs.push(dup_f);
+    assert!(matches!(
+        Interp::new(&dup_raw),
+        Err(interp::Error::Malformed(_))
+    ));
+    assert!(emit_rust_with(&dup_raw, &RustOptions::default()).is_err());
+
+    // Local handles captured from one function cannot be used in another function.
+    let mut mb_foreign = ModuleBuilder::new();
+    let mut stolen_local = None;
+    let mut stolen_typed = None;
+    mb_foreign
+        .func("owner_a", Ty::Int(Int::U32), false, |fb| {
+            let x = fb.param_typed::<u32>("x", Pass::Value)?;
+            stolen_local = Some(x.to_staged());
+            stolen_typed = Some(x.clone());
+            fb.body().ret(x.get())
+        })
+        .unwrap();
+    let stolen_local = stolen_local.unwrap();
+    let stolen_typed = stolen_typed.unwrap();
+    mb_foreign
+        .func("owner_b", Ty::Int(Int::U32), false, |fb| {
+            let y = fb.param_typed::<u32>("y", Pass::Value)?;
+            let mut b = fb.body();
+            assert!(matches!(
+                b.assign_local(&stolen_local, StagedVal::u32(5)),
+                Err(BuildError::ForeignLocal(_))
+            ));
+            assert!(matches!(
+                b.assign_typed(&stolen_typed, TypedVal::lit(5u32)),
+                Err(BuildError::ForeignLocal(_))
+            ));
+            assert!(matches!(
+                b.let_val("copy", stolen_local.get()),
+                Err(BuildError::ForeignLocal(_))
+            ));
+            assert!(matches!(
+                b.ret(y.get() + stolen_typed.get()),
+                Err(BuildError::ForeignLocal(_))
+            ));
+            b.ret(y.get())
+        })
+        .unwrap();
+}
+
+#[test]
+fn abi_helpers_evaluate_effectful_operands_once() {
+    let mut mb = ModuleBuilder::new();
+    // Increments `counter` and returns its pre-increment value.
+    mb.func("tick", Ty::Int(Int::U32), false, |fb| {
+        let counter = fb.param_typed::<u32>("counter", Pass::RefMut)?;
+        let mut b = fb.body();
+        let prev = b.let_typed("prev", counter.get())?;
+        b.assign_typed(&counter, prev.get() + TypedVal::lit(1u32))?;
+        b.ret(prev.get())
+    })
+    .unwrap();
+    mb.func(
+        "run_once",
+        Ty::Tuple(vec![Ty::Int(Int::U32); 4]),
+        false,
+        |fb| {
+            let seed = fb.param_typed::<u32>("seed", Pass::Value)?;
+            let mut b = fb.body();
+            let c = b.let_typed("c", seed.get())?;
+            let next_count = TypedVal::<u32>::from_val(
+                b.call("tick", vec![StagedArg::place(c.place().into_staged())])?,
+            )?;
+            // `pack_build` must evaluate `next_count` once: when `seed == MULT_MAX`, the
+            // returned pre-increment count is `MULT_MAX` (valid!), NOT `MULT_MAX + 1` (fork overflow!).
+            let packed = abi::pack_build(&mut b, TypedVal::lit(warpspec_abi::BUILT), next_count)?;
+            let fork = abi::is_fork_overflow(&mut b, packed.clone())?.cast::<u32>();
+            let next_add = TypedVal::<u32>::from_val(
+                b.call("tick", vec![StagedArg::place(c.place().into_staged())])?,
+            )?;
+            let sat = abi::saturating_add_u32(&mut b, TypedVal::lit(10u32), next_add)?;
+            b.ret(StagedVal::tuple(vec![
+                packed.into_val(),
+                fork.into_val(),
+                sat.into_val(),
+                c.get().into_val(),
+            ]))
+        },
+    )
+    .unwrap();
+
+    let m = mb.finish().unwrap();
+    let it = Interp::new(&m).unwrap();
+    let res = it
+        .call(
+            "run_once",
+            &mut [Value::Int(Int::U32, i128::from(warpspec_abi::MULT_MAX))],
+            None,
+        )
+        .unwrap();
+    let expected_packed =
+        warpspec_abi::pack_build(warpspec_abi::BuildOutcome::Built, warpspec_abi::MULT_MAX);
+    // `tick` ran exactly twice: once returning MULT_MAX (c -> MULT_MAX + 1), once returning
+    // MULT_MAX + 1 (c -> MULT_MAX + 2).
+    assert_eq!(
+        res,
+        Value::Tuple(vec![
+            Value::Int(Int::U32, i128::from(expected_packed)),
+            Value::Int(Int::U32, 0),
+            Value::Int(Int::U32, i128::from(10u32 + warpspec_abi::MULT_MAX + 1)),
+            Value::Int(Int::U32, i128::from(warpspec_abi::MULT_MAX + 2)),
+        ])
+    );
+
+    // Confirm emitted Rust produces the exact same tuple under `-D warnings -C overflow-checks=on`.
+    let dir = scratch("abi-once");
+    let emitted = emit_rust_with(
+        &m,
+        &RustOptions {
+            crate_attrs: false,
+            ..RustOptions::default()
+        },
+    )
+    .unwrap();
+    let harness = format!(
+        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod m {{
+{code}
+}}
+fn main() {{
+    let (p, f, s, c) = m::run_once({mm}u32);
+    println!("{{p}} {{f}} {{s}} {{c}}");
+}}
+"#,
+        code = emitted.code,
+        mm = warpspec_abi::MULT_MAX
+    );
+    let rs_path = dir.join("abi_once.rs");
+    let exe_path = dir.join("abi_once");
+    std::fs::write(&rs_path, harness).unwrap();
+    let stdout = compile_and_run_rust(&rs_path, &exe_path);
+    assert_eq!(
+        stdout.trim(),
+        format!(
+            "{} 0 {} {}",
+            expected_packed,
+            10u32 + warpspec_abi::MULT_MAX + 1,
+            warpspec_abi::MULT_MAX + 2
+        )
+    );
+    let _ = std::fs::remove_dir_all(&dir);
 }

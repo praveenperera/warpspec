@@ -679,3 +679,236 @@ fn main() {{
     assert_eq!(got, want);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn emitted_rust_hygiene_wide_nested_arrays_ref_snapshots_live_shadowing_and_pruned_round_trip() {
+    use std::collections::BTreeMap;
+    use warpspec_lir::build::{StagedArg, TypedVal};
+    use warpspec_lir::ir::Table;
+
+    // 1. Wide-tuple comparison with user local literally named `ws_ca0`, plus nested array
+    //    `[[T; 1]; 2]` over a 13-tuple `T` differing only in row 1, plus `Arg::Value` passed
+    //    to `Pass::Ref` alongside `&mut` on the same local (`take(snapshot, bump(&mut x))`).
+    let t13 = Ty::Tuple(vec![Ty::Int(Int::U32); 13]);
+    let row_ty = Ty::Array(Box::new(t13.clone()), 1);
+    let mat_ty = Ty::Array(Box::new(row_ty.clone()), 2);
+
+    let mut mb = ModuleBuilder::new();
+    mb.func("bump", Ty::Int(Int::U32), false, |fb| {
+        let x = fb.param_typed::<u32>("x", Pass::RefMut)?;
+        let mut b = fb.body();
+        b.assign_typed(&x, x.get() + TypedVal::lit(10u32))?;
+        b.ret(x.get())
+    })
+    .unwrap();
+    mb.func("combine_ref", Ty::Int(Int::U32), false, |fb| {
+        let a = fb.param_typed::<u32>("a", Pass::Ref)?;
+        let b_in = fb.param_typed::<u32>("b", Pass::Value)?;
+        fb.body().ret(a.get() * TypedVal::lit(100u32) + b_in.get())
+    })
+    .unwrap();
+    mb.func("hygiene", Ty::Int(Int::U32), false, |fb| {
+        let k = fb.param_typed::<u32>("k", Pass::Value)?;
+        let mut b = fb.body();
+        // RHS local literally named `ws_ca0` must not be captured by the wide-tuple temp!
+        let lhs = b.let_val(
+            "lhs",
+            StagedVal::tuple((0..13u32).map(StagedVal::u32).collect()),
+        )?;
+        let ws_ca0 = b.let_val(
+            "ws_ca0",
+            StagedVal::tuple(
+                (0..13u32)
+                    .map(|i| {
+                        if i == 12 {
+                            k.get().into_val()
+                        } else {
+                            StagedVal::u32(i)
+                        }
+                    })
+                    .collect(),
+            ),
+        )?;
+        let eq_wide = lhs.get().binary(BinOp::Eq, ws_ca0.get())?.cast(Int::U32)?;
+
+        // Nested array `[[T; 1]; 2]` differing ONLY at `[1][0]`.
+        let r0 = StagedVal::array(t13.clone(), vec![lhs.get()])?;
+        let r1_a = StagedVal::array(t13.clone(), vec![lhs.get()])?;
+        let r1_b = StagedVal::array(t13, vec![ws_ca0.get()])?;
+        let m_a = b.let_val(
+            "m_a",
+            StagedVal::array(row_ty.clone(), vec![r0.clone(), r1_a])?,
+        )?;
+        let m_b = b.let_val("m_b", StagedVal::array(row_ty, vec![r0, r1_b])?)?;
+        assert_eq!(m_a.ty(), &mat_ty);
+        let eq_mat = m_a.get().binary(BinOp::Eq, m_b.get())?.cast(Int::U32)?;
+        let lt_mat = m_a.get().binary(BinOp::Lt, m_b.get())?.cast(Int::U32)?;
+
+        // `Arg::Value(x)` passed to `Pass::Ref` while next arg mutably borrows `x`.
+        let x = b.let_typed("x", k.get())?;
+        let snap = TypedVal::<u32>::from_val(b.call(
+            "combine_ref",
+            vec![
+                StagedArg::value(x.get()),
+                StagedArg::value(b.call("bump", vec![StagedArg::place(x.place().into_staged())])?),
+            ],
+        )?)?;
+
+        let out = eq_wide
+            .wrapping_add(eq_mat.shift_left(StagedVal::u32(1))?)?
+            .wrapping_add(lt_mat.shift_left(StagedVal::u32(2))?)?
+            .wrapping_add(snap.into_val().shift_left(StagedVal::u32(4))?)?;
+        b.ret(out)
+    })
+    .unwrap();
+
+    // 2. Top-level helper named `state` alongside `live_state` (emitted as `live::state`):
+    //    `live_step` calls top-level `state`, which must resolve to `super::state`, NOT `live::state`!
+    let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    let bits_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    mb.func("state", Ty::Int(Int::U64), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let w = s.get().index(StagedVal::u64(0))?;
+        fb.body().ret(w.wrapping_add(StagedVal::u64(77))?)
+    })
+    .unwrap();
+    let mut tables = BTreeMap::new();
+    tables.insert(
+        "atom_names".into(),
+        Table::List(vec![Table::Str("a".into()), Table::Str("b".into())]),
+    );
+    tables.insert("fair".into(), Table::List(vec![]));
+    tables.insert("init".into(), Table::List(vec![]));
+    tables.insert("action".into(), Table::List(vec![]));
+    tables.insert("checks".into(), Table::List(vec![]));
+    tables.insert("solutions".into(), Table::List(vec![]));
+    mb.build_live(1, 1, tables, |lb| {
+        lb.func("live_state", Ty::Int(Int::U32), |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let _init = fb.param_typed::<bool>("init", Pass::Value)?;
+            let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })?;
+        lb.func("live_step", Ty::Int(Int::U32), |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let _t = fb.param("t", state_ty.clone(), Pass::Ref)?;
+            let _real = fb.param_typed::<bool>("real", Pass::Value)?;
+            let out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+            let mut b = fb.body();
+            let v = b.call("state", vec![StagedArg::local_ref(&s)])?;
+            b.assign(out.place().index(StagedVal::u64(0))?, v)?;
+            b.ret(TypedVal::lit(0u32))
+        })
+    })
+    .unwrap();
+
+    let m = mb.finish().unwrap();
+    let it = Interp::new(&m).unwrap();
+    let emitted = emit_rust_with(
+        &m,
+        &RustOptions {
+            crate_attrs: false,
+            ..RustOptions::default()
+        },
+    )
+    .expect("emit");
+
+    let dir = scratch("hygiene");
+    let harness = format!(
+        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod m {{
+{code}
+}}
+fn main() {{
+    for &k in &[5u32, 12u32, 20u32] {{
+        println!("h {{}}", m::hygiene(k));
+    }}
+    let mut eb = [0u64; 1];
+    assert_eq!(m::live::step(&[3], &[4], true, &mut eb), 0);
+    println!("live {{}}", eb[0]);
+}}
+"#,
+        code = emitted.code
+    );
+    let rs_path = dir.join("hygiene.rs");
+    let exe_path = dir.join("hygiene");
+    std::fs::write(&rs_path, harness).unwrap();
+    let stdout = compile_and_run_bin(&rs_path, &exe_path, &["-C", "overflow-checks=on"]);
+    let got: Vec<&str> = stdout.lines().map(str::trim).collect();
+
+    let mut want = Vec::new();
+    for k in [5u32, 12u32, 20u32] {
+        let v = it
+            .call("hygiene", &mut [Value::Int(Int::U32, k.into())], None)
+            .unwrap()
+            .bits()
+            .unwrap() as u32;
+        want.push(format!("h {v}"));
+    }
+    let mut eb_args = [
+        Value::Array(vec![Value::Int(Int::U64, 3)]),
+        Value::Array(vec![Value::Int(Int::U64, 4)]),
+        Value::Bool(true),
+        Value::Array(vec![Value::Int(Int::U64, 0)]),
+    ];
+    assert_eq!(
+        it.call("live_step", &mut eb_args, None).unwrap().bits(),
+        Some(0)
+    );
+    let Value::Array(eb_ws) = &eb_args[3] else {
+        unreachable!()
+    };
+    want.push(format!("live {}", eb_ws[0].bits().unwrap()));
+    assert_eq!(got, want);
+
+    // 3. `Liveness::Unsupported` is refused by default emission, and allowed when
+    //    `emit_live_module: false`.
+    let mut unsup = m.clone();
+    unsup.live = Liveness::Unsupported("cannot lower temporal atom".into());
+    assert!(emit_rust(&unsup).is_err());
+    let safety_only = emit_rust_with(
+        &unsup,
+        &RustOptions {
+            emit_live_module: false,
+            ..RustOptions::default()
+        },
+    )
+    .expect("safety-only emission succeeds");
+    assert!(!safety_only.features.uses_live);
+
+    // 4. `lower_checking_pruned -> emit_rust -> lower_checking_pruned` round-trip preserves
+    //    `PrunedTrace` decoders and decodes identical `VisitOp`s!
+    for name in ["trace_pruned", "trace_pruned_init"] {
+        let orig = lower_checking_pruned(&model_src(name)).expect("lower_checking_pruned");
+        let emitted_pt = emit_rust_with(&orig, &RustOptions::default()).expect("emit with trace");
+        assert!(emitted_pt.features.uses_pruned_trace, "{name}");
+
+        let rs_path = dir.join(format!("{name}_pt.rs"));
+        let rlib_path = dir.join(format!("lib{name}_pt.rlib"));
+        std::fs::write(&rs_path, &emitted_pt.code).unwrap();
+        compile_lib(&rs_path, &rlib_path, &["-C", "overflow-checks=on"])
+            .unwrap_or_else(|e| panic!("{name}: emitted pruned trace failed rustc:\n{e}"));
+
+        let rt = lower_checking_pruned(&emitted_pt.code)
+            .unwrap_or_else(|e| panic!("{name}: round-trip lower_checking_pruned failed: {e}"));
+        let d_orig = warpspec_lir::pruned::Decoder::new(&orig).expect("orig decoder");
+        let d_rt = warpspec_lir::pruned::Decoder::new(&rt).expect("rt decoder");
+        assert_eq!(orig.meta.init_pruned, rt.meta.init_pruned, "{name}");
+        for j in 0..orig.meta.init_pruned.len() {
+            assert_eq!(
+                d_orig.init_var(j, 0),
+                d_rt.init_var(j, 0),
+                "{name} init {j}"
+            );
+        }
+        if let Some(first) = orig.meta.init.chunks(orig.meta.words as usize).next() {
+            assert_eq!(
+                d_orig.successor_var(first, 0, &[0], 0),
+                d_rt.successor_var(first, 0, &[0], 0),
+                "{name} succ"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

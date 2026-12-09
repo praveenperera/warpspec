@@ -17,13 +17,16 @@ use crate::build::{const_val_matches_ty, is_rust_keyword, is_valid_ident};
 use crate::gpu::Blocker;
 use crate::ir::{
     ArenaFn, Arg, Arm, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Label,
-    Live, Liveness, Local, Module, Pass, Place, SinkCall, Stmt, Ty, UnOp,
+    Live, Liveness, Local, Module, Pass, Place, PrunedTrace, SinkCall, Stmt, Ty, UnOp, VisitOp,
 };
 
 type R<T> = Result<T, String>;
 
 /// Name of the sink parameter in emitted functions that take a sink.
 const SINK_PARAM: &str = "ws_sink";
+
+/// Name of the visitor parameter in emitted pruned-state trace decoder functions.
+const VISIT_PARAM: &str = "ws_v";
 
 /// Configuration controlling what surrounding module items [`emit_rust_with`] emits.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,16 +38,20 @@ pub struct RustOptions {
     pub emit_meta_consts: bool,
     /// Emit `pub trait Sink` when any emitted function takes a sink.
     pub emit_sink_trait: bool,
-    /// Emit `pub mod live { ... }` when `Module::live` is [`Liveness::Lowered`].
+    /// Emit `pub mod live { ... }` when `Module::live` is [`Liveness::Lowered`], and refuse
+    /// [`Liveness::Unsupported`] unless disabled for intentional safety-only emission.
     pub emit_live_module: bool,
+    /// Emit `pub mod trace { ... }` when `Module::pruned_trace` is `Some(Ok(..))`, and refuse
+    /// `Some(Err(..))` unless disabled.
+    pub emit_pruned_trace: bool,
     /// Emit raw-pointer `load` / `store` and `slot_of` runner helpers when `meta.words > 0`.
     pub emit_abi_helpers: bool,
     /// Module path prefix for runtime [`HostFn`] calls (default `"rt"`).
     pub host_module: String,
     /// Module path prefix for [`ArenaFn`] calls (default `"gm"`).
     pub arena_module: String,
-    /// Optional module path prefix for trace-decoder visitor [`HostFn`] calls (`HostFn::is_visit`).
-    /// When `None`, visitor calls are rejected with an error.
+    /// Optional module path prefix for trace-decoder visitor [`HostFn`] calls (`HostFn::is_visit`)
+    /// outside `pub mod trace`. When `None`, standalone visitor calls are rejected with an error.
     pub visit_module: Option<String>,
 }
 
@@ -55,6 +62,7 @@ impl Default for RustOptions {
             emit_meta_consts: true,
             emit_sink_trait: true,
             emit_live_module: true,
+            emit_pruned_trace: true,
             emit_abi_helpers: false,
             host_module: "rt".into(),
             arena_module: "gm".into(),
@@ -68,6 +76,7 @@ impl Default for RustOptions {
 pub struct EmittedFeatures {
     pub uses_sink: bool,
     pub uses_live: bool,
+    pub uses_pruned_trace: bool,
     pub host_fns: BTreeSet<HostFn>,
     pub arena_fns: BTreeSet<ArenaFn>,
     pub visit_fns: BTreeSet<HostFn>,
@@ -158,7 +167,12 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         if !is_valid_ident(&f.name) {
             return Err(format!("invalid function identifier `{}`", f.name));
         }
-        fn_passes.insert(f.name.as_str(), f.params.iter().map(|p| p.pass).collect());
+        if fn_passes
+            .insert(f.name.as_str(), f.params.iter().map(|p| p.pass).collect())
+            .is_some()
+        {
+            return Err(format!("duplicate function `{}`", f.name));
+        }
         reserved_globals.insert(f.name.clone());
     }
     if let Liveness::Lowered(live) = &m.live {
@@ -214,21 +228,55 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         fns_out.push('\n');
     }
 
-    // Emit liveness module if present and enabled.
+    // Emit liveness module if present and enabled; refuse silently dropping unsupported liveness.
     let mut live_out = String::new();
-    if opts.emit_live_module
-        && let Liveness::Lowered(live) = &m.live
+    if opts.emit_live_module {
+        match &m.live {
+            Liveness::Off => {}
+            Liveness::Lowered(live) => {
+                features.uses_live = true;
+                emit_live_module(
+                    live,
+                    &fn_passes,
+                    &const_names,
+                    &reserved_globals,
+                    opts,
+                    &mut features,
+                    &mut live_out,
+                )?;
+            }
+            Liveness::Unsupported(why) => {
+                return Err(format!(
+                    "cannot emit unsupported liveness module (set emit_live_module=false for safety-only emission): {why}"
+                ));
+            }
+        }
+    }
+
+    // Emit pruned-state trace decoders if present and enabled; refuse silently dropping errors.
+    let mut trace_out = String::new();
+    if opts.emit_pruned_trace
+        && let Some(pt_res) = &m.pruned_trace
     {
-        features.uses_live = true;
-        emit_live_module(
-            live,
-            &fn_passes,
-            &const_names,
-            &reserved_globals,
-            opts,
-            &mut features,
-            &mut live_out,
-        )?;
+        match pt_res {
+            Ok(pt) => {
+                features.uses_pruned_trace = true;
+                emit_pruned_trace_module(
+                    pt,
+                    &fn_passes,
+                    &const_names,
+                    &reserved_globals,
+                    opts,
+                    &mut features,
+                    &mut trace_out,
+                )?;
+            }
+            Err(why) => {
+                return Err(format!(
+                    "cannot emit unsupported pruned trace decoders (set emit_pruned_trace=false to omit them): {why}"
+                ));
+            }
+        }
     }
 
     // Assemble final output.
@@ -280,6 +328,13 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
 
     if !live_out.is_empty() {
         out.push_str(&live_out);
+    }
+
+    if !trace_out.is_empty() {
+        if !live_out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(&trace_out);
     }
 
     Ok(EmittedRust {
@@ -448,7 +503,7 @@ fn emit_meta_consts(m: &Module, existing: &HashSet<&str>, out: &mut String) -> R
         )
         .unwrap();
     }
-    if !meta.init_pruned.is_empty() && !existing.contains("INIT_PRUNED") {
+    if (!meta.init_pruned.is_empty() || meta.pruned_lowered) && !existing.contains("INIT_PRUNED") {
         let codes: Vec<String> = meta.init_pruned.iter().map(|c| format!("{c}u32")).collect();
         writeln!(
             out,
@@ -521,6 +576,20 @@ fn emit_live_module(
 ) -> R<()> {
     let lm = live.meta()?;
     let live_names: HashSet<&str> = live.funcs.iter().map(|f| f.name.as_str()).collect();
+    let live_mapped_names: HashSet<&str> =
+        live.funcs.iter().map(|f| live_fn_name(&f.name)).collect();
+    let live_const_names: HashSet<&str> = HashSet::from([
+        "ON",
+        "STATE_ATOMS",
+        "STEP_ATOMS",
+        "ATOM_NAMES",
+        "FAIR",
+        "INIT",
+        "ACTION",
+        "CHECKS",
+        "SOLUTIONS",
+        "TABLEAU_ATOMS",
+    ]);
 
     writeln!(out, "pub mod live {{").unwrap();
     writeln!(out, "    #[allow(unused_imports)]").unwrap();
@@ -647,7 +716,11 @@ fn emit_live_module(
         let mut fe = FnEmitter::new(
             f,
             emitted_name,
-            Scope::LiveSubmod(&live_names),
+            Scope::LiveSubmod {
+                live_names: &live_names,
+                live_mapped_names: &live_mapped_names,
+                live_const_names: &live_const_names,
+            },
             fn_passes,
             const_names,
             reserved_globals,
@@ -668,6 +741,116 @@ fn emit_live_module(
 
     writeln!(out, "}}").unwrap();
     Ok(())
+}
+
+fn emit_pruned_trace_module(
+    pt: &PrunedTrace,
+    base_fn_passes: &HashMap<&str, Vec<Pass>>,
+    const_names: &HashSet<&str>,
+    reserved_globals: &HashSet<String>,
+    opts: &RustOptions,
+    features: &mut EmittedFeatures,
+    out: &mut String,
+) -> R<()> {
+    let mut fn_passes = base_fn_passes.clone();
+    let mut trace_names: HashSet<&str> = HashSet::new();
+    let mut trace_reserved = reserved_globals.clone();
+    trace_reserved.insert(VISIT_PARAM.to_string());
+    trace_reserved.insert("Kind".to_string());
+    trace_reserved.insert("Visit".to_string());
+    trace_reserved.insert("init_pruned_var".to_string());
+    for f in &pt.funcs {
+        if !is_valid_ident(&f.name) {
+            return Err(format!("invalid trace decoder identifier `{}`", f.name));
+        }
+        if !trace_names.insert(f.name.as_str()) || base_fn_passes.contains_key(f.name.as_str()) {
+            return Err(format!(
+                "trace::{} shares an existing function name",
+                f.name
+            ));
+        }
+        fn_passes.insert(f.name.as_str(), f.params.iter().map(|p| p.pass).collect());
+        trace_reserved.insert(f.name.clone());
+    }
+
+    writeln!(out, "pub mod trace {{").unwrap();
+    writeln!(out, "    #[allow(unused_imports)]").unwrap();
+    writeln!(out, "    use super::*;").unwrap();
+    writeln!(
+        out,
+        "\n    #[derive(Clone, Copy, Debug, PartialEq, Eq)]\n    pub enum Kind {{\n        Set,\n        Seq,\n        Rec,\n        Fun,\n    }}\n"
+    )
+    .unwrap();
+    writeln!(
+        out,
+        "    pub trait Visit {{\n        fn int(&mut self, v: i64);\n        fn boolean(&mut self, v: bool);\n        fn string(&mut self, s: &'static str);\n        fn model_value(&mut self, name: &'static str);\n        fn open(&mut self, k: Kind);\n        fn field(&mut self, name: &'static str);\n        fn close(&mut self);\n        fn handle(&mut self, _h: u32) {{}}\n    }}\n"
+    )
+    .unwrap();
+
+    for f in &pt.funcs {
+        let mut fe = FnEmitter::new(
+            f,
+            &f.name,
+            Scope::TraceSubmod {
+                trace_names: &trace_names,
+                strings: &pt.strings,
+            },
+            &fn_passes,
+            const_names,
+            &trace_reserved,
+            opts,
+            features,
+        )?;
+        let mut buf = String::new();
+        fe.emit(&mut buf)
+            .map_err(|e| format!("trace::{}: {e}", f.name))?;
+        for line in buf.lines() {
+            if line.is_empty() {
+                out.push('\n');
+            } else {
+                writeln!(out, "    {line}").unwrap();
+            }
+        }
+        out.push('\n');
+    }
+
+    writeln!(
+        out,
+        "    pub fn init_pruned_var<V: Visit>(j: usize, i: usize, v: &mut V) {{\n        match (j, i) {{"
+    )
+    .unwrap();
+    for ((j, i), ops) in &pt.init {
+        write!(out, "            ({j}, {i}) => {{").unwrap();
+        for op in ops {
+            match op {
+                VisitOp::Int(n) => write!(out, " v.int({n}i64);").unwrap(),
+                VisitOp::Bool(b) => write!(out, " v.boolean({b});").unwrap(),
+                VisitOp::String(s) => write!(out, " v.string({});", rust_str_lit(s)).unwrap(),
+                VisitOp::ModelValue(s) => {
+                    write!(out, " v.model_value({});", rust_str_lit(s)).unwrap()
+                }
+                VisitOp::Open(k) => {
+                    let kind = visit_kind_ident(*k)?;
+                    write!(out, " v.open(Kind::{kind});").unwrap();
+                }
+                VisitOp::Field(s) => write!(out, " v.field({});", rust_str_lit(s)).unwrap(),
+                VisitOp::Close => write!(out, " v.close();").unwrap(),
+            }
+        }
+        writeln!(out, " }}").unwrap();
+    }
+    writeln!(out, "            _ => {{}}\n        }}\n    }}\n}}").unwrap();
+    Ok(())
+}
+
+fn visit_kind_ident(code: u32) -> R<&'static str> {
+    match code {
+        0 => Ok("Set"),
+        1 => Ok("Seq"),
+        2 => Ok("Rec"),
+        3 => Ok("Fun"),
+        other => Err(format!("unknown VisitOp::Open kind code {other}")),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -756,25 +939,59 @@ enum BindingKind {
 #[derive(Clone, Copy)]
 enum Scope<'a> {
     TopLevel,
-    LiveSubmod(&'a HashSet<&'a str>),
+    LiveSubmod {
+        live_names: &'a HashSet<&'a str>,
+        live_mapped_names: &'a HashSet<&'a str>,
+        live_const_names: &'a HashSet<&'a str>,
+    },
+    TraceSubmod {
+        trace_names: &'a HashSet<&'a str>,
+        strings: &'a [String],
+    },
 }
 
 impl Scope<'_> {
     fn const_path(self, name: &str) -> String {
-        name.to_string()
+        match self {
+            Scope::LiveSubmod {
+                live_const_names, ..
+            } if live_const_names.contains(name) => format!("super::{name}"),
+            _ => name.to_string(),
+        }
     }
 
     fn func_path(self, name: &str) -> String {
         match self {
             Scope::TopLevel => name.to_string(),
-            Scope::LiveSubmod(live_names) => {
+            Scope::LiveSubmod {
+                live_names,
+                live_mapped_names,
+                ..
+            } => {
                 if live_names.contains(name) {
                     live_fn_name(name).to_string()
+                } else if live_mapped_names.contains(name) {
+                    format!("super::{name}")
                 } else {
                     name.to_string()
                 }
             }
+            Scope::TraceSubmod { trace_names, .. } => {
+                if trace_names.contains(name) || name != "init_pruned_var" {
+                    name.to_string()
+                } else {
+                    format!("super::{name}")
+                }
+            }
         }
+    }
+
+    fn is_trace_callee(self, name: &str) -> bool {
+        matches!(self, Scope::TraceSubmod { trace_names, .. } if trace_names.contains(name))
+    }
+
+    fn is_trace(self) -> bool {
+        matches!(self, Scope::TraceSubmod { .. })
     }
 
     fn sink_trait(self) -> &'static str {
@@ -796,6 +1013,8 @@ struct FnEmitter<'a> {
     features: &'a mut EmittedFeatures,
     /// Valid, unique Rust identifier per local slot.
     names: Vec<String>,
+    /// All identifiers already in use in this function (locals, globals, temporaries).
+    used_names: HashSet<String>,
     /// Whether each local is owned, `&T`, or `&mut T`.
     kinds: Vec<BindingKind>,
     /// Whether each `Owned` local requires `mut`.
@@ -873,12 +1092,27 @@ impl<'a> FnEmitter<'a> {
             opts,
             features,
             names,
+            used_names: used,
             kinds,
             needs_mut,
             out: String::new(),
             ind: 1,
             temp_counter: 0,
         })
+    }
+
+    fn fresh_temp(&mut self, prefix: &str) -> R<String> {
+        loop {
+            let id = self.temp_counter;
+            self.temp_counter = self
+                .temp_counter
+                .checked_add(1)
+                .ok_or("temporary counter overflow")?;
+            let cand = format!("{prefix}{id}");
+            if self.used_names.insert(cand.clone()) {
+                return Ok(cand);
+            }
+        }
     }
 
     fn emit(&mut self, dst: &mut String) -> R<()> {
@@ -897,11 +1131,19 @@ impl<'a> FnEmitter<'a> {
             };
             params.push(decl);
         }
-        let generics = if self.f.sink {
+        let mut generic_params = Vec::new();
+        if self.f.sink {
             params.push(format!("{SINK_PARAM}: &mut S"));
-            format!("<S: {}>", self.scope.sink_trait())
-        } else {
+            generic_params.push(format!("S: {}", self.scope.sink_trait()));
+        }
+        if self.scope.is_trace() {
+            params.push(format!("{VISIT_PARAM}: &mut V"));
+            generic_params.push("V: Visit".into());
+        }
+        let generics = if generic_params.is_empty() {
             String::new()
+        } else {
+            format!("<{}>", generic_params.join(", "))
         };
         let ret = if self.f.ret.is_unit() {
             String::new()
@@ -1035,6 +1277,41 @@ impl<'a> FnEmitter<'a> {
                 None => self.line("return;"),
             },
             Stmt::Labeled { label, body } => {
+                // When a labeled block wraps a single `Switch` whose only exits to `label`
+                // are trailing unit exits at the end of each arm (the shape `unit_switch`
+                // produces), emit a plain Rust `match` directly so it stays idiomatic and
+                // round-trips cleanly without nested synthetic labels.
+                if let [Stmt::Switch { scrutinee, arms }] = body.stmts.as_slice()
+                    && arms.iter().all(|a| {
+                        let tail = match a.body.stmts.last() {
+                            Some(Stmt::Exit {
+                                label: l,
+                                value: None,
+                            }) if l == label => &a.body.stmts[..a.body.stmts.len() - 1],
+                            _ => a.body.stmts.as_slice(),
+                        };
+                        !tail.iter().any(|s| label_used_in_stmt(*label, s))
+                    })
+                {
+                    let stripped: Vec<Arm> = arms
+                        .iter()
+                        .map(|a| {
+                            let stmts = match a.body.stmts.last() {
+                                Some(Stmt::Exit {
+                                    label: l,
+                                    value: None,
+                                }) if l == label => a.body.stmts[..a.body.stmts.len() - 1].to_vec(),
+                                _ => a.body.stmts.clone(),
+                            };
+                            Arm {
+                                cases: a.cases.clone(),
+                                default: a.default,
+                                body: Block { stmts },
+                            }
+                        })
+                        .collect();
+                    return self.switch(scrutinee, &stripped);
+                }
                 let open = if label_used_in_block(*label, body) {
                     format!("'l{}: {{", label.0)
                 } else {
@@ -1045,7 +1322,13 @@ impl<'a> FnEmitter<'a> {
             Stmt::Exit { label, value } => match value {
                 Some(e) => {
                     let val = self.expr(e)?;
-                    self.line(&format!("break 'l{} {val};", label.0));
+                    // Wrap block-starting expressions in parens to avoid rustc's
+                    // `break_with_label_and_loop` lint (`break 'l { ... }`).
+                    if val.starts_with('{') || val.starts_with('\'') {
+                        self.line(&format!("break 'l{} ({val});", label.0));
+                    } else {
+                        self.line(&format!("break 'l{} {val};", label.0));
+                    }
                 }
                 None => self.line(&format!("break 'l{};", label.0)),
             },
@@ -1270,8 +1553,10 @@ impl<'a> FnEmitter<'a> {
                     rendered.push(match (arg, pass) {
                         (Arg::Value(x), Pass::Value) => self.expr(x)?,
                         (Arg::Value(x), Pass::Ref) => {
-                            let c = self.expr_atom(x)?;
-                            format!("&{c}")
+                            // Evaluate a snapshot copy into a temporary so passing an `Arg::Value`
+                            // by `&T` never borrows the original local across later arguments.
+                            let c = self.expr(x)?;
+                            format!("&{{ {c} }}")
                         }
                         (Arg::Value(_), Pass::RefMut) => {
                             return Err(format!("{func}: value passed to &mut parameter {k}"));
@@ -1287,6 +1572,9 @@ impl<'a> FnEmitter<'a> {
                     }
                     rendered.push(SINK_PARAM.into());
                 }
+                if self.scope.is_trace_callee(func) {
+                    rendered.push(VISIT_PARAM.into());
+                }
                 let path = self.scope.func_path(func);
                 (format!("{path}({})", rendered.join(", ")), true)
             }
@@ -1298,8 +1586,8 @@ impl<'a> FnEmitter<'a> {
                     SinkCall::Generated => format!("{SINK_PARAM}.generated()"),
                     SinkCall::Overflow => format!("{SINK_PARAM}.overflow()"),
                     SinkCall::Emit(x) => {
-                        let c = self.expr_atom(x)?;
-                        format!("{SINK_PARAM}.emit(&{c})")
+                        let c = self.expr(x)?;
+                        format!("{SINK_PARAM}.emit(&{{ {c} }})")
                     }
                     SinkCall::Pruned(x) => {
                         let c = self.expr(x)?;
@@ -1309,22 +1597,27 @@ impl<'a> FnEmitter<'a> {
                 (code, true)
             }
             ExprKind::Host(f, args) => {
-                let rendered = args.iter().map(|x| self.expr(x)).collect::<R<Vec<_>>>()?;
                 if f.is_visit() {
-                    let Some(vm) = &self.opts.visit_module else {
-                        return Err(format!(
-                            "visitor call {} has no visit_module configured",
-                            f.name()
-                        ));
-                    };
                     self.features.visit_fns.insert(*f);
-                    let path = self.scope.external_mod(vm);
-                    (
-                        format!("{path}::{}({})", f.name(), rendered.join(", ")),
-                        true,
-                    )
+                    if let Scope::TraceSubmod { strings, .. } = self.scope {
+                        (self.emit_trace_visit(*f, args, strings)?, true)
+                    } else {
+                        let Some(vm) = &self.opts.visit_module else {
+                            return Err(format!(
+                                "visitor call {} has no visit_module configured",
+                                f.name()
+                            ));
+                        };
+                        let rendered = args.iter().map(|x| self.expr(x)).collect::<R<Vec<_>>>()?;
+                        let path = self.scope.external_mod(vm);
+                        (
+                            format!("{path}::{}({})", f.name(), rendered.join(", ")),
+                            true,
+                        )
+                    }
                 } else {
                     self.features.host_fns.insert(*f);
+                    let rendered = args.iter().map(|x| self.expr(x)).collect::<R<Vec<_>>>()?;
                     let path = self.scope.external_mod(&self.opts.host_module);
                     (
                         format!("{path}::{}({})", f.name(), rendered.join(", ")),
@@ -1466,21 +1759,152 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
+    fn emit_trace_visit(&mut self, f: HostFn, args: &[Expr], strings: &[String]) -> R<String> {
+        let str_arg = |arg: Option<&Expr>| -> R<String> {
+            let Some(Expr {
+                kind: ExprKind::Int(idx),
+                ..
+            }) = arg
+            else {
+                return Err(format!("{}: expected string index literal", f.name()));
+            };
+            let i = usize::try_from(*idx)
+                .map_err(|_| format!("{}: invalid string index {idx}", f.name()))?;
+            let s = strings
+                .get(i)
+                .ok_or_else(|| format!("{}: string index {i} out of range", f.name()))?;
+            Ok(rust_str_lit(s))
+        };
+        match (f, args) {
+            (HostFn::VisitInt, [x]) => Ok(format!("{VISIT_PARAM}.int({})", self.expr(x)?)),
+            (HostFn::VisitBool, [x]) => Ok(format!("{VISIT_PARAM}.boolean({})", self.expr(x)?)),
+            (HostFn::VisitString, [x]) => {
+                Ok(format!("{VISIT_PARAM}.string({})", str_arg(Some(x))?))
+            }
+            (HostFn::VisitModelValue, [x]) => {
+                Ok(format!("{VISIT_PARAM}.model_value({})", str_arg(Some(x))?))
+            }
+            (HostFn::VisitField, [x]) => Ok(format!("{VISIT_PARAM}.field({})", str_arg(Some(x))?)),
+            (
+                HostFn::VisitOpen,
+                [
+                    Expr {
+                        kind: ExprKind::Int(code),
+                        ..
+                    },
+                ],
+            ) => {
+                let code = u32::try_from(*code)
+                    .map_err(|_| format!("visit_open: invalid kind code {code}"))?;
+                Ok(format!(
+                    "{VISIT_PARAM}.open(Kind::{})",
+                    visit_kind_ident(code)?
+                ))
+            }
+            (HostFn::VisitClose, []) => Ok(format!("{VISIT_PARAM}.close()")),
+            (HostFn::VisitHandle, [x]) => Ok(format!("{VISIT_PARAM}.handle({})", self.expr(x)?)),
+            _ => Err(format!("malformed trace visitor call {}", f.name())),
+        }
+    }
+
     fn wide_tuple_cmp(&mut self, op: BinOp, l: &Expr, r: &Expr) -> R<(String, bool)> {
-        let id = self.temp_counter;
-        self.temp_counter = self
-            .temp_counter
-            .checked_add(1)
-            .ok_or("temporary counter overflow")?;
         let lc = self.expr(l)?;
         let rc = self.expr(r)?;
-        let la = format!("ws_ca{id}");
-        let lb = format!("ws_cb{id}");
-        let cmp = emit_lex_cmp(&l.ty, &la, &lb, op);
+        let la = self.fresh_temp("ws_ca")?;
+        let lb = self.fresh_temp("ws_cb")?;
+        let cmp = self.emit_lex_cmp(&l.ty, &la, &lb, op)?;
+        // Evaluate both operands in a tuple before binding `la`/`lb` so neither binding can
+        // shadow a local referenced by the other operand.
         Ok((
-            format!("{{ let {la} = {lc}; let {lb} = {rc}; {cmp} }}"),
+            format!("{{ let ({la}, {lb}) = ({lc}, {rc}); {cmp} }}"),
             true,
         ))
+    }
+
+    /// Generates a lexicographic comparison expression over two bound identifiers `a` and `b`
+    /// whose type contains a tuple wider than Rust std's 12-tuple trait limit.
+    fn emit_lex_cmp(&mut self, ty: &Ty, a: &str, b: &str, op: BinOp) -> R<String> {
+        if !has_wide_tuple(ty) {
+            let sym = match op {
+                BinOp::Eq => "==",
+                BinOp::Ne => "!=",
+                BinOp::Lt => "<",
+                BinOp::Le => "<=",
+                BinOp::Gt => ">",
+                BinOp::Ge => ">=",
+                _ => unreachable!("not a comparison"),
+            };
+            return Ok(format!("{a} {sym} {b}"));
+        }
+        match ty {
+            Ty::Tuple(ts) => match op {
+                BinOp::Eq => {
+                    let mut checks = Vec::with_capacity(ts.len());
+                    for (i, t) in ts.iter().enumerate() {
+                        let c =
+                            self.emit_lex_cmp(t, &field_proj(a, i), &field_proj(b, i), BinOp::Eq)?;
+                        checks.push(format!("({c})"));
+                    }
+                    if checks.is_empty() {
+                        Ok("true".into())
+                    } else {
+                        Ok(checks.join(" && "))
+                    }
+                }
+                BinOp::Ne => Ok(format!("!({})", self.emit_lex_cmp(ty, a, b, BinOp::Eq)?)),
+                BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                    let strict = if matches!(op, BinOp::Lt | BinOp::Le) {
+                        BinOp::Lt
+                    } else {
+                        BinOp::Gt
+                    };
+                    let mut acc = matches!(op, BinOp::Le | BinOp::Ge).to_string();
+                    for (i, t) in ts.iter().enumerate().rev() {
+                        let ai = field_proj(a, i);
+                        let bi = field_proj(b, i);
+                        let eq = self.emit_lex_cmp(t, &ai, &bi, BinOp::Eq)?;
+                        let st = self.emit_lex_cmp(t, &ai, &bi, strict)?;
+                        acc = format!("if {eq} {{ {acc} }} else {{ {st} }}");
+                    }
+                    Ok(acc)
+                }
+                _ => unreachable!("not a comparison"),
+            },
+            Ty::Array(elem, n) => {
+                // Every nested array level gets its own fresh loop index and block label so
+                // nested arrays over wide tuples (`[[T; M]; N]`) never shadow outer indices.
+                let idx_var = self.fresh_temp("ws_i")?;
+                let lbl = self.fresh_temp("ws_arr")?;
+                let end_val = match op {
+                    BinOp::Eq | BinOp::Le | BinOp::Ge => "true",
+                    BinOp::Ne | BinOp::Lt | BinOp::Gt => "false",
+                    _ => unreachable!("not a comparison"),
+                };
+                let elem_a = format!("{a}[{idx_var}]");
+                let elem_b = format!("{b}[{idx_var}]");
+                let ne_val = match op {
+                    BinOp::Eq => "false".into(),
+                    BinOp::Ne => "true".into(),
+                    BinOp::Lt | BinOp::Le => {
+                        self.emit_lex_cmp(elem, &elem_a, &elem_b, BinOp::Lt)?
+                    }
+                    BinOp::Gt | BinOp::Ge => {
+                        self.emit_lex_cmp(elem, &elem_a, &elem_b, BinOp::Gt)?
+                    }
+                    _ => unreachable!("not a comparison"),
+                };
+                let eq = self.emit_lex_cmp(elem, &elem_a, &elem_b, BinOp::Eq)?;
+                let brk_val = if ne_val.starts_with('{') {
+                    format!("({ne_val})")
+                } else {
+                    ne_val
+                };
+                Ok(format!(
+                    "{{ let mut {idx_var}: usize = 0; '{lbl}: {{ while {idx_var} < {n} {{ if !({eq}) {{ break '{lbl} {brk_val}; }} {idx_var} += 1; }} {end_val} }} }}"
+                ))
+            }
+            _ => unreachable!("has_wide_tuple was true"),
+        }
     }
 
     fn intrinsic(&mut self, k: Intrinsic, args: &[Expr]) -> R<String> {
@@ -1517,98 +1941,6 @@ fn has_wide_tuple(ty: &Ty) -> bool {
         Ty::Tuple(ts) => ts.len() > 12 || ts.iter().any(has_wide_tuple),
         Ty::Array(e, _) => has_wide_tuple(e),
         Ty::Bool | Ty::Int(_) | Ty::Unit => false,
-    }
-}
-
-/// Generates a lexicographic comparison expression over two bound identifiers `a` and `b`
-/// whose type contains a tuple wider than Rust std's 12-tuple trait limit.
-fn emit_lex_cmp(ty: &Ty, a: &str, b: &str, op: BinOp) -> String {
-    if !has_wide_tuple(ty) {
-        let sym = match op {
-            BinOp::Eq => "==",
-            BinOp::Ne => "!=",
-            BinOp::Lt => "<",
-            BinOp::Le => "<=",
-            BinOp::Gt => ">",
-            BinOp::Ge => ">=",
-            _ => unreachable!("not a comparison"),
-        };
-        return format!("{a} {sym} {b}");
-    }
-    match ty {
-        Ty::Tuple(ts) => match op {
-            BinOp::Eq => {
-                let checks: Vec<String> = ts
-                    .iter()
-                    .enumerate()
-                    .map(|(i, t)| {
-                        let c = emit_lex_cmp(t, &field_proj(a, i), &field_proj(b, i), BinOp::Eq);
-                        format!("({c})")
-                    })
-                    .collect();
-                if checks.is_empty() {
-                    "true".into()
-                } else {
-                    checks.join(" && ")
-                }
-            }
-            BinOp::Ne => format!("!({})", emit_lex_cmp(ty, a, b, BinOp::Eq)),
-            BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                let strict = if matches!(op, BinOp::Lt | BinOp::Le) {
-                    BinOp::Lt
-                } else {
-                    BinOp::Gt
-                };
-                let mut acc = matches!(op, BinOp::Le | BinOp::Ge).to_string();
-                for (i, t) in ts.iter().enumerate().rev() {
-                    let ai = field_proj(a, i);
-                    let bi = field_proj(b, i);
-                    let eq = emit_lex_cmp(t, &ai, &bi, BinOp::Eq);
-                    let st = emit_lex_cmp(t, &ai, &bi, strict);
-                    acc = format!("if {eq} {{ {acc} }} else {{ {st} }}");
-                }
-                acc
-            }
-            _ => unreachable!("not a comparison"),
-        },
-        Ty::Array(elem, n) => {
-            let mut body = String::from("{ let mut ws_i: usize = 0; ");
-            let end_val = match op {
-                BinOp::Eq | BinOp::Le | BinOp::Ge => "true",
-                BinOp::Ne | BinOp::Lt | BinOp::Gt => "false",
-                _ => unreachable!("not a comparison"),
-            };
-            let ne_val = match op {
-                BinOp::Eq => "false".into(),
-                BinOp::Ne => "true".into(),
-                BinOp::Lt | BinOp::Le => emit_lex_cmp(
-                    elem,
-                    &format!("{a}[ws_i]"),
-                    &format!("{b}[ws_i]"),
-                    BinOp::Lt,
-                ),
-                BinOp::Gt | BinOp::Ge => emit_lex_cmp(
-                    elem,
-                    &format!("{a}[ws_i]"),
-                    &format!("{b}[ws_i]"),
-                    BinOp::Gt,
-                ),
-                _ => unreachable!("not a comparison"),
-            };
-            let eq = emit_lex_cmp(
-                elem,
-                &format!("{a}[ws_i]"),
-                &format!("{b}[ws_i]"),
-                BinOp::Eq,
-            );
-            write!(
-                body,
-                "'ws_arr: {{ while ws_i < {n} {{ if !({eq}) {{ break 'ws_arr {ne_val}; }} ws_i += 1; }} {end_val} }} }}"
-            )
-            .unwrap();
-            body
-        }
-        _ => unreachable!("has_wide_tuple was true"),
     }
 }
 

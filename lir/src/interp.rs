@@ -184,8 +184,14 @@ impl<'m> Interp<'m> {
             })?;
             consts.insert(c.name.as_str(), v);
         }
+        let mut funcs = HashMap::new();
+        for f in m.all_funcs() {
+            if funcs.insert(f.name.as_str(), f).is_some() {
+                return malformed(format!("duplicate function {}", f.name));
+            }
+        }
         Ok(Interp {
-            funcs: m.all_funcs().map(|f| (f.name.as_str(), f)).collect(),
+            funcs,
             consts,
             fuel: DEFAULT_FUEL,
             stack_budget: STACK_BUDGET,
