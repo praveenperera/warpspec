@@ -2828,17 +2828,37 @@ fn main() {{
             b.ret_unit()
         })
         .unwrap();
+    mb_nested_sink
+        .func("continue_switch", Ty::Int(Int::U32), false, |fb| {
+            let mut b = fb.body();
+            let n = b.let_typed("n", TypedVal::lit(0u32))?;
+            b.while_loop(n.get().lt(TypedVal::lit(2u32)), |lb| {
+                lb.assign_typed(&n, n.get() + TypedVal::lit(1u32))?;
+                lb.switch(StagedVal::u32(0), |sw| {
+                    sw.default(|arm| arm.continue_loop())
+                })
+            })?;
+            b.ret(n.get())
+        })
+        .unwrap();
     let ns_mod = mb_nested_sink.finish().unwrap();
     let ns_emitted = emit_rust_with(&ns_mod, &RustOptions::default()).unwrap();
     let ns_rs = dir.join("nested_sink.rs");
     let ns_rlib = dir.join("libnested_sink.rlib");
-    std::fs::write(&ns_rs, &ns_emitted.code).unwrap();
-    compile_lib(&ns_rs, &ns_rlib, &["-C", "overflow-checks=on"])
-        .expect("nested sink_emit(make_state()), unit ret switch, and unit expr blocks compile");
-    let ns_rt =
-        lower(&ns_emitted.code).expect("unit returning switch and unit expr blocks round-trip");
+    // Verify `const WORDS: usize = model::W;` matches the kernel ABI (`W: usize`).
+    let ns_with_abi = format!("{}\npub const CHECK_WORDS: usize = W;\n", ns_emitted.code);
+    std::fs::write(&ns_rs, &ns_with_abi).unwrap();
+    compile_lib(&ns_rs, &ns_rlib, &["-C", "overflow-checks=on"]).expect(
+        "nested sink_emit, unit ret switch, continue switch, unit blocks, and W: usize compile",
+    );
+    let ns_rt = lower(&ns_emitted.code)
+        .expect("unit returning switch, continue switch, and unit blocks round-trip");
     assert!(ns_rt.func("unit_ret_switch").is_some());
     let ns_it = Interp::new(&ns_rt).unwrap();
+    assert_eq!(
+        ns_it.call("continue_switch", &mut [], None).unwrap(),
+        Value::Int(Int::U32, 2)
+    );
     assert_eq!(
         ns_it.call("discarded_unit_block", &mut [], None).unwrap(),
         Value::Unit

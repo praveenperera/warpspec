@@ -287,12 +287,17 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
                 c.name, c.ty
             ));
         }
-        let ty = fmt_ty(&c.ty);
-        let val = fmt_const_val(&c.value, &c.ty)?;
-        if c.name.bytes().any(|b| b.is_ascii_lowercase()) {
-            writeln!(consts_out, "#[allow(non_upper_case_globals)]").unwrap();
+        if c.name == "W" && m.meta.words > 0 {
+            let w = usize::try_from(m.meta.words).map_err(|_| "meta.words does not fit usize")?;
+            writeln!(consts_out, "pub const W: usize = {w}usize;").unwrap();
+        } else {
+            let ty = fmt_ty(&c.ty);
+            let val = fmt_const_val(&c.value, &c.ty)?;
+            if c.name.bytes().any(|b| b.is_ascii_lowercase()) {
+                writeln!(consts_out, "#[allow(non_upper_case_globals)]").unwrap();
+            }
+            writeln!(consts_out, "pub const {}: {ty} = {val};", c.name).unwrap();
         }
-        writeln!(consts_out, "pub const {}: {ty} = {val};", c.name).unwrap();
     }
 
     if opts.emit_abi_helpers && m.meta.words > 0 {
@@ -322,6 +327,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             Scope::TopLevel,
             &fn_passes,
             &const_names,
+            m.meta.words > 0,
             &reserved_globals,
             opts,
             &mut features,
@@ -342,6 +348,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
                     live,
                     &fn_passes,
                     &const_names,
+                    m.meta.words > 0,
                     &reserved_globals,
                     opts,
                     &mut features,
@@ -519,7 +526,7 @@ fn emit_meta_consts(m: &Module, existing: &HashSet<&str>, out: &mut String) -> R
     let meta = &m.meta;
     let w = usize::try_from(meta.words).map_err(|_| "meta.words does not fit usize")?;
     if !existing.contains("W") {
-        writeln!(out, "pub const W: u64 = {}u64;", meta.words).unwrap();
+        writeln!(out, "pub const W: usize = {w}usize;").unwrap();
     }
     if !existing.contains("INIT") {
         if w == 0 || !meta.init.len().is_multiple_of(w) {
@@ -672,10 +679,12 @@ fn emit_abi_helpers(words: u64, out: &mut String) {
     .unwrap();
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_live_module(
     live: &Live,
     fn_passes: &HashMap<&str, Vec<Pass>>,
     const_names: &HashSet<&str>,
+    w_is_usize: bool,
     reserved_globals: &HashSet<String>,
     opts: &RustOptions,
     features: &mut EmittedFeatures,
@@ -855,6 +864,7 @@ fn emit_live_module(
             },
             fn_passes,
             const_names,
+            w_is_usize,
             &live_reserved,
             opts,
             features,
@@ -919,6 +929,7 @@ fn emit_pruned_trace_module(
             },
             &fn_passes,
             const_names,
+            true,
             &trace_reserved,
             opts,
             features,
@@ -1170,6 +1181,7 @@ struct FnEmitter<'a> {
     scope: Scope<'a>,
     fn_passes: &'a HashMap<&'a str, Vec<Pass>>,
     const_names: &'a HashSet<&'a str>,
+    w_is_usize: bool,
     opts: &'a RustOptions,
     features: &'a mut EmittedFeatures,
     /// Valid, unique Rust identifier per local slot.
@@ -1195,6 +1207,7 @@ impl<'a> FnEmitter<'a> {
         scope: Scope<'a>,
         fn_passes: &'a HashMap<&'a str, Vec<Pass>>,
         const_names: &'a HashSet<&'a str>,
+        w_is_usize: bool,
         reserved_globals: &HashSet<String>,
         opts: &'a RustOptions,
         features: &'a mut EmittedFeatures,
@@ -1253,6 +1266,7 @@ impl<'a> FnEmitter<'a> {
             scope,
             fn_passes,
             const_names,
+            w_is_usize,
             opts,
             features,
             names,
@@ -1649,7 +1663,12 @@ impl<'a> FnEmitter<'a> {
                 if !self.const_names.contains(n.as_str()) {
                     return Err(format!("unknown constant `{n}`"));
                 }
-                (self.scope.const_path(n), true)
+                let path = self.scope.const_path(n);
+                if n == "W" && self.w_is_usize {
+                    (format!("{path} as u64"), false)
+                } else {
+                    (path, true)
+                }
             }
             ExprKind::Unary(op, x) => {
                 let code = match op {

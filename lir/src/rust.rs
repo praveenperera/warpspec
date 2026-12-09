@@ -2350,7 +2350,7 @@ impl<'m> FnCx<'m> {
                 out.stmts.push(s);
                 Ok(())
             }
-            SynExpr::Return(_) => self.stmt_expr(e, ret, out),
+            SynExpr::Return(_) | SynExpr::Continue(_) => self.stmt_expr(e, ret, out),
             SynExpr::Break(br) if br.label.is_some() => self.stmt_expr(e, ret, out),
             // a trace decoder's arm, which yields nothing: its call is a statement
             e if self.m.in_trace && *ret == T::Unit => self.stmt_expr(e, ret, out),
@@ -4071,6 +4071,7 @@ fn match_arms_all_diverge(mt: &ExprMatch, enclosing_label: Option<&str>) -> bool
 fn expr_always_diverges(e: &SynExpr, enclosing_label: Option<&str>) -> bool {
     match strip_parens(e) {
         SynExpr::Return(_) => true,
+        SynExpr::Continue(c) if c.label.is_none() => true,
         SynExpr::Break(br) => {
             matches!(
                 (&br.label, enclosing_label),
