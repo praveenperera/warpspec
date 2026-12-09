@@ -1684,13 +1684,156 @@ pub fn bad_mut_tmp() -> u32 {{
     }
 
     // Output buffer parameter named `bits` (instead of `out`) in `live_state`/`live_step`
-    // round-trips cleanly through `emit_rust -> lower`.
+    // round-trips cleanly through `emit_rust -> lower`, and an earlier parameter named `out`
+    // (`state(out: &State, init: bool, bits: &mut [u64; 1])`) is NOT rewritten to `&mut [u64; 1]`.
     let renamed_out_src = live_const_src.replace(
         "pub fn state(_s: &State, _init: bool, out: &mut [u64; 1]) -> u32 {\n        out[0] = helper([0u64; STATE_ATOMS]);\n        0\n    }",
-        "pub fn state(_s: &State, _init: bool, bits: &mut [u64; 1]) -> u32 {\n        bits[0] = helper([0u64; STATE_ATOMS]);\n        0\n    }",
+        "pub fn state(out: &State, _init: bool, bits: &mut [u64; 1]) -> u32 {\n        let _ = out[0];\n        bits[0] = helper([0u64; STATE_ATOMS]);\n        0\n    }",
     );
-    let ro_mod = lower(&renamed_out_src).expect("lower with renamed out param `bits`");
+    let ro_mod = lower(&renamed_out_src).expect("lower with input named `out` and buffer `bits`");
     assert!(matches!(ro_mod.live, Liveness::Lowered(_)));
+    warpspec_lir::emit(&ro_mod, warpspec_lir::Dialect::Cuda)
+        .expect("C backend accepts lowered live::state with first param named `out`");
+
+    // Unconditional duplicate `mod live` is rejected independently of `#[cfg]`.
+    let dup_live_mod_src =
+        format!("{live_const_src}\npub mod live {{ pub const ON: bool = false; }}\n");
+    assert!(
+        lower(&dup_live_mod_src).is_err(),
+        "unconditional duplicate mod live must be rejected"
+    );
+
+    // Conditional `#[cfg(...)]` on a `let` statement inside a live helper must NOT be lowered
+    // as unconditional (liveness falls back to `Liveness::Unsupported`), and inside a top-level
+    // safety function it fails `lower()` outright.
+    let cfg_let_src = live_const_src.replace(
+        "if ON { (arr.len() + wide.len()) as u64 } else { 99 }",
+        "let bit = 0u64; #[cfg(any())] let bit = 1u64; bit + (arr.len() + wide.len()) as u64",
+    );
+    assert_ne!(cfg_let_src, live_const_src);
+    assert!(
+        matches!(
+            lower(&cfg_let_src).expect("safety lowers").live,
+            Liveness::Unsupported(ref why) if why.contains("conditional cfg attribute")
+        ),
+        "conditional #[cfg(...)] on statement inside live helper must produce Liveness::Unsupported"
+    );
+    let top_cfg_let_src = live_const_src.replace(
+        "pub fn invariants_hold(_s: &State) -> u32 { 0 }",
+        "pub fn invariants_hold(_s: &State) -> u32 { let r = 0u32; #[cfg(any())] let r = 1u32; r }",
+    );
+    assert!(
+        lower(&top_cfg_let_src).is_err(),
+        "conditional #[cfg(...)] on statement inside safety function must be rejected"
+    );
+
+    // Raw identifier `const r#FLAG: bool = true;` inside `mod live` must NOT fall back to an
+    // outer `FLAG = false`.
+    let raw_shadow_src = live_const_src
+        .replace(
+            "pub const ON: bool = true;",
+            "pub const ON: bool = true;\n    pub const r#FLAG: bool = true;",
+        )
+        .replace(
+            "if ON { (arr.len() + wide.len()) as u64 } else { 99 }",
+            "(FLAG as u64) + (arr.len() + wide.len()) as u64",
+        );
+    assert_ne!(raw_shadow_src, live_const_src);
+    assert!(
+        matches!(
+            lower(&raw_shadow_src).expect("safety lowers").live,
+            Liveness::Unsupported(ref why) if why.contains("FLAG")
+        ),
+        "raw-identifier local const r#FLAG in mod live must not fall back to outer FLAG"
+    );
+
+    // Valid write through a mutable reference to a real place (`*(&mut y) = 42;`) must remain
+    // accepted and mutate `y` identically to Rust.
+    let valid_deref_src = r#"
+pub const W: usize = 1;
+pub type State = [u64; W];
+pub trait Sink { fn generated(&mut self); fn emit(&mut self, s: &State); fn overflow(&mut self); fn pruned(&mut self, c: u32); }
+pub const INIT: [State; 1] = [[0]];
+pub const INIT_GENERATED: u64 = 1;
+pub const CHECK_DEADLOCK: bool = false;
+pub const INVARIANT_NAMES: &[&str] = &[];
+pub const INV_EVAL_ERROR: u32 = 1 << 30;
+pub const INV_OVERFLOW: u32 = 1 << 29;
+pub fn successors<S: Sink>(_s: &State, _sink: &mut S) -> u32 { 0 }
+pub fn invariants_hold(_s: &State) -> u32 { 0 }
+pub fn fingerprint(s: &State) -> u64 { s[0] }
+pub fn write_via_ref() -> u32 {
+    let mut y: u32 = 7;
+    *(&mut y) = 42;
+    y
+}
+"#;
+    let vd_mod = lower(valid_deref_src).expect("*(&mut y) = 42 must lower");
+    let vd_it = Interp::new(&vd_mod).unwrap();
+    assert_eq!(
+        vd_it.call("write_via_ref", &mut [], None).unwrap(),
+        Value::Int(Int::U32, 42)
+    );
+
+    // Signed-minimum switch arm (`i32::MIN`, `i64::MIN`) round-trips cleanly through
+    // `ModuleBuilder -> emit_rust -> lower`.
+    let mut mb_min = ModuleBuilder::new();
+    mb_min.set_init(1, vec![0], 1).set_check_deadlock(false);
+    mb_min.add_u64_const("W", 1).unwrap();
+    mb_min.add_bool_const("CHECK_DEADLOCK", false).unwrap();
+    mb_min
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_min
+        .func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_min
+        .func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let w = s.get().index(StagedVal::u64(0))?;
+            fb.body().ret(w)
+        })
+        .unwrap();
+    mb_min
+        .func("switch_min", Ty::Int(Int::U32), false, |fb| {
+            let x = fb.param_typed::<i32>("x", Pass::Value)?;
+            fb.body().switch(x.get(), |sw| {
+                sw.arm(&[i128::from(i32::MIN)], |b| b.ret(TypedVal::lit(1u32)))?;
+                sw.default(|b| b.ret(TypedVal::lit(2u32)))
+            })
+        })
+        .unwrap();
+    let min_mod = mb_min.finish().unwrap();
+    let min_emitted = emit_rust_with(&min_mod, &RustOptions::default()).unwrap();
+    let min_rs = dir.join("switch_min.rs");
+    let min_rlib = dir.join("libswitch_min.rlib");
+    std::fs::write(&min_rs, &min_emitted.code).unwrap();
+    compile_lib(&min_rs, &min_rlib, &["-C", "overflow-checks=on"])
+        .expect("i32::MIN switch arm compiles cleanly");
+    let min_rt = lower(&min_emitted.code).expect("i32::MIN switch arm round-trips through lower");
+    let min_it = Interp::new(&min_rt).unwrap();
+    assert_eq!(
+        min_it
+            .call(
+                "switch_min",
+                &mut [Value::Int(Int::I32, i128::from(i32::MIN))],
+                None
+            )
+            .unwrap(),
+        Value::Int(Int::U32, 1)
+    );
+    assert_eq!(
+        min_it
+            .call("switch_min", &mut [Value::Int(Int::I32, 0)], None)
+            .unwrap(),
+        Value::Int(Int::U32, 2)
+    );
 
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.
     let mut mb_live_only_inv = ModuleBuilder::new();

@@ -52,7 +52,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
     let mut funcs = Vec::new();
     for item in &file.items {
         if let Item::Fn(f) = item
-            && let Some(sig) = m.fns.get(&f.sig.ident.to_string()).cloned()
+            && let Some(sig) = m.fns.get(&ident_str(&f.sig.ident)).cloned()
         {
             funcs.push(FnCx::lower(&m, f, &sig)?);
         }
@@ -65,12 +65,12 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
     let mut consts = Vec::new();
     for item in &file.items {
         if let Item::Const(c) = item
-            && let Some(k) = m.consts.get(&c.ident.to_string())
+            && let Some(k) = m.consts.get(&ident_str(&c.ident))
         {
             let ty = m.lower_ty(&k.ty)?;
             let value = m.const_val(&c.expr, &ty)?;
             consts.push(Const {
-                name: c.ident.to_string(),
+                name: ident_str(&c.ident),
                 ty,
                 value,
             });
@@ -233,6 +233,9 @@ fn init_pruned_ops(f: &ItemFn) -> R<InitOps> {
     };
     let mut out = Vec::new();
     for arm in &mt.arms {
+        if has_any_cfg(&arm.attrs) {
+            return Err("conditional cfg attribute on match arm is unsupported".into());
+        }
         let (j, i) = match &arm.pat {
             Pat::Wild(_) => continue,
             Pat::Tuple(t) if t.elems.len() == 2 => {
@@ -354,7 +357,7 @@ impl LiveCode {
         let consts: HashMap<String, &SynExpr> = items
             .iter()
             .filter_map(|it| match it {
-                Item::Const(c) => Some((c.ident.to_string(), &*c.expr)),
+                Item::Const(c) => Some((ident_str(&c.ident), &*c.expr)),
                 _ => None,
             })
             .collect();
@@ -432,7 +435,7 @@ impl LiveCode {
             let f = items
                 .iter()
                 .find_map(|it| match it {
-                    Item::Fn(f) if f.sig.ident == name => Some(f),
+                    Item::Fn(f) if ident_str(&f.sig.ident) == name => Some(f),
                     _ => None,
                 })
                 .ok_or_else(|| format!("the live module has no fn {name}"))?;
@@ -444,7 +447,7 @@ impl LiveCode {
             *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {words}]"))
                 .map_err(|e| e.to_string())?;
             let sig = m.sig(&f)?;
-            let ir_name = f.sig.ident.to_string();
+            let ir_name = ident_str(&f.sig.ident);
             if m.fns.contains_key(&ir_name) {
                 return Err(format!(
                     "live::{ir_name} collides with a top-level model function"
@@ -454,7 +457,7 @@ impl LiveCode {
         }
         // the [][A]_v conjuncts' checks told apart, which a model generated before it lacks
         if let Some(f) = items.iter().find_map(|it| match it {
-            Item::Fn(f) if f.sig.ident == "step_fault" => Some(f),
+            Item::Fn(f) if ident_str(&f.sig.ident) == "step_fault" => Some(f),
             _ => None,
         }) {
             let mut f = (*f).clone();
@@ -470,7 +473,7 @@ impl LiveCode {
         // the PROPERTIES' initial predicates alone, which the CPU's replay of Init after an
         // error in an initial state's tableau checks and a model generated before it lacks
         if let Some(f) = items.iter().find_map(|it| match it {
-            Item::Fn(f) if f.sig.ident == "init" => Some(f),
+            Item::Fn(f) if ident_str(&f.sig.ident) == "init" => Some(f),
             _ => None,
         }) {
             let mut f = (*f).clone();
@@ -489,7 +492,7 @@ impl LiveCode {
         if view
             && tables.contains_key("tableau_atoms")
             && let Some(f) = items.iter().find_map(|it| match it {
-                Item::Fn(f) if f.sig.ident == "tableau" => Some(f),
+                Item::Fn(f) if ident_str(&f.sig.ident) == "tableau" => Some(f),
                 _ => None,
             })
         {
@@ -508,7 +511,7 @@ impl LiveCode {
         // one atom's checks told apart, which a run reads once an atom raised an error and a
         // model generated before it lacks
         if let Some(f) = items.iter().find_map(|it| match it {
-            Item::Fn(f) if f.sig.ident == "atom_fault" => Some(f),
+            Item::Fn(f) if ident_str(&f.sig.ident) == "atom_fault" => Some(f),
             _ => None,
         }) {
             let mut f = (*f).clone();
@@ -524,7 +527,7 @@ impl LiveCode {
         // any additional helper functions defined inside `mod live` (e.g. from `LiveBuilder`)
         for it in items {
             let Item::Fn(f) = it else { continue };
-            let name = f.sig.ident.to_string();
+            let name = ident_str(&f.sig.ident);
             if matches!(
                 name.as_str(),
                 "state" | "step" | "step_fault" | "init" | "tableau" | "atom_fault"
@@ -556,7 +559,9 @@ impl LiveCode {
                 return Err(format!("live::{name} uses a reserved liveness identifier"));
             }
             if m.fns.contains_key(&name)
-                || fns.iter().any(|(existing, _)| existing.sig.ident == name)
+                || fns
+                    .iter()
+                    .any(|(existing, _)| ident_str(&existing.sig.ident) == name)
             {
                 return Err(format!("live::{name} collides with another function name"));
             }
@@ -573,7 +578,7 @@ impl LiveCode {
         m.live_fns.clear();
         self.install_live_consts(m);
         for (f, sig) in &self.fns {
-            let ir_name = f.sig.ident.to_string();
+            let ir_name = ident_str(&f.sig.ident);
             let local_name = match ir_name.as_str() {
                 "live_state" => "state",
                 "live_step" => "step",
@@ -787,7 +792,7 @@ fn asks_pruned(cond: &SynExpr) -> bool {
                 .path
                 .segments
                 .iter()
-                .map(|s| s.ident.to_string())
+                .map(|s| ident_str(&s.ident))
                 .collect();
             segs == ["S", "PRUNED"]
         }
@@ -866,27 +871,68 @@ fn host_fn(p: &syn::Path) -> Option<HostFn> {
 }
 
 /// Finds the output-buffer parameter of a `mod live` hook (`state`, `step`, `init`, `tableau`):
-/// prefers a parameter literally named `out`, and falls back to the last `&mut [u64]` or
-/// `&mut [u64; N]` parameter so builder-renamed parameters round-trip cleanly.
+/// the final `&mut [u64]` / `&mut [u64; N]` parameter. Never rewrites an earlier parameter even if
+/// it happens to be named `out`.
 fn find_live_out_param(f: &mut ItemFn) -> Option<&mut syn::PatType> {
-    let idx = f
-        .sig
-        .inputs
-        .iter()
-        .position(|a| {
-            matches!(a, FnArg::Typed(pt) if matches!(&*pt.pat, Pat::Ident(i) if i.ident == "out"))
-        })
-        .or_else(|| {
-            f.sig.inputs.len().checked_sub(1).filter(|&i| {
-                matches!(
-                    &f.sig.inputs[i],
-                    FnArg::Typed(pt) if matches!(&*pt.ty, Type::Reference(r) if r.mutability.is_some())
-                )
-            })
-        })?;
-    match &mut f.sig.inputs[idx] {
-        FnArg::Typed(pt) => Some(pt),
+    let last = f.sig.inputs.last_mut()?;
+    match last {
+        FnArg::Typed(pt) if matches!(&*pt.ty, Type::Reference(r) if r.mutability.is_some()) => {
+            Some(pt)
+        }
         _ => None,
+    }
+}
+
+/// Normalizes a Rust identifier by stripping any `r#` raw-identifier prefix, matching Rust's own
+/// name resolution where `r#foo` and `foo` denote the same identifier.
+fn ident_str(id: &syn::Ident) -> String {
+    let s = id.to_string();
+    s.strip_prefix("r#").unwrap_or(&s).to_string()
+}
+
+/// Returns the attributes attached directly to a `syn::Expr`.
+fn expr_attrs(e: &SynExpr) -> &[syn::Attribute] {
+    match e {
+        SynExpr::Array(x) => &x.attrs,
+        SynExpr::Assign(x) => &x.attrs,
+        SynExpr::Async(x) => &x.attrs,
+        SynExpr::Await(x) => &x.attrs,
+        SynExpr::Binary(x) => &x.attrs,
+        SynExpr::Block(x) => &x.attrs,
+        SynExpr::Break(x) => &x.attrs,
+        SynExpr::Call(x) => &x.attrs,
+        SynExpr::Cast(x) => &x.attrs,
+        SynExpr::Closure(x) => &x.attrs,
+        SynExpr::Const(x) => &x.attrs,
+        SynExpr::Continue(x) => &x.attrs,
+        SynExpr::Field(x) => &x.attrs,
+        SynExpr::ForLoop(x) => &x.attrs,
+        SynExpr::Group(x) => &x.attrs,
+        SynExpr::If(x) => &x.attrs,
+        SynExpr::Index(x) => &x.attrs,
+        SynExpr::Infer(x) => &x.attrs,
+        SynExpr::Let(x) => &x.attrs,
+        SynExpr::Lit(x) => &x.attrs,
+        SynExpr::Loop(x) => &x.attrs,
+        SynExpr::Macro(x) => &x.attrs,
+        SynExpr::Match(x) => &x.attrs,
+        SynExpr::MethodCall(x) => &x.attrs,
+        SynExpr::Paren(x) => &x.attrs,
+        SynExpr::Path(x) => &x.attrs,
+        SynExpr::Range(x) => &x.attrs,
+        SynExpr::RawAddr(x) => &x.attrs,
+        SynExpr::Reference(x) => &x.attrs,
+        SynExpr::Repeat(x) => &x.attrs,
+        SynExpr::Return(x) => &x.attrs,
+        SynExpr::Struct(x) => &x.attrs,
+        SynExpr::Try(x) => &x.attrs,
+        SynExpr::TryBlock(x) => &x.attrs,
+        SynExpr::Tuple(x) => &x.attrs,
+        SynExpr::Unary(x) => &x.attrs,
+        SynExpr::Unsafe(x) => &x.attrs,
+        SynExpr::While(x) => &x.attrs,
+        SynExpr::Yield(x) => &x.attrs,
+        _ => &[],
     }
 }
 
@@ -894,7 +940,7 @@ fn find_live_out_param(f: &mut ItemFn) -> Option<&mut syn::PatType> {
 fn is_use_super_glob(u: &syn::ItemUse) -> bool {
     matches!(
         &u.tree,
-        syn::UseTree::Path(p) if p.ident == "super" && matches!(&*p.tree, syn::UseTree::Glob(_))
+        syn::UseTree::Path(p) if ident_str(&p.ident) == "super" && matches!(&*p.tree, syn::UseTree::Glob(_))
     )
 }
 
@@ -951,7 +997,7 @@ fn host_only(attrs: &[syn::Attribute]) -> bool {
 }
 
 fn ident_of(p: &syn::Path) -> Option<String> {
-    p.get_ident().map(|i| i.to_string())
+    p.get_ident().map(ident_str)
 }
 
 /// An integer literal's value: a u128 above i128::MAX as its two's-complement twin
@@ -1056,7 +1102,7 @@ impl ModuleCx {
                     .path
                     .segments
                     .iter()
-                    .map(|s| s.ident.to_string())
+                    .map(|s| ident_str(&s.ident))
                     .collect();
                 match segs.as_slice() {
                     [n] => {
@@ -1171,7 +1217,7 @@ impl ModuleCx {
                     .path
                     .segments
                     .iter()
-                    .map(|s| s.ident.to_string())
+                    .map(|s| ident_str(&s.ident))
                     .collect();
                 match segs.as_slice() {
                     [n] => {
@@ -1201,7 +1247,7 @@ impl ModuleCx {
         let mut init_pruned = None;
         for item in &file.items {
             match item {
-                Item::Mod(md) if md.ident == "live" => {
+                Item::Mod(md) if ident_str(&md.ident) == "live" => {
                     if !allowed_live_mod_attrs(&md.attrs) {
                         return Err("unsupported conditional cfg attribute on mod live".into());
                     }
@@ -1218,7 +1264,7 @@ impl ModuleCx {
                     for it in &items {
                         match it {
                             Item::Const(c) if !has_any_cfg(&c.attrs) => {
-                                self.live_consts.insert(c.ident.to_string(), None);
+                                self.live_consts.insert(ident_str(&c.ident), None);
                             }
                             Item::Fn(f) if !has_any_cfg(&f.attrs) => {}
                             Item::Use(u) if !has_any_cfg(&u.attrs) && is_use_super_glob(u) => {}
@@ -1235,7 +1281,7 @@ impl ModuleCx {
                         let mut found = None;
                         for it in &items {
                             if let Item::Const(c) = it
-                                && c.ident == "ON"
+                                && ident_str(&c.ident) == "ON"
                             {
                                 if found.is_some() {
                                     return Err("duplicate live::ON declaration".into());
@@ -1249,32 +1295,32 @@ impl ModuleCx {
                     let on = on_res?;
                     live_items = on.then_some(items);
                 }
-                Item::Mod(md) if md.ident == "trace" && self.keep_pruned => {
+                Item::Mod(md) if ident_str(&md.ident) == "trace" && self.keep_pruned => {
                     self.trace_items = md.content.as_ref().map(|(_, items)| items.clone());
                 }
-                Item::Const(c) if c.ident == "INIT_PRUNED" => {
+                Item::Const(c) if ident_str(&c.ident) == "INIT_PRUNED" => {
                     self.pruned_checks |= !matches!(&*c.expr, SynExpr::Reference(r) if matches!(&*r.expr, SynExpr::Array(a) if a.elems.is_empty()));
                     init_pruned = Some(&*c.expr);
                 }
-                Item::Fn(f) if pruned_slot(&f.sig.ident.to_string()) => {
+                Item::Fn(f) if pruned_slot(&ident_str(&f.sig.ident)) => {
                     self.pruned_checks = true;
                     if self.keep_pruned {
                         let sig = self.sig(f)?;
-                        self.fns.insert(f.sig.ident.to_string(), sig);
+                        self.fns.insert(ident_str(&f.sig.ident), sig);
                     }
                 }
                 // the slots' dispatcher, which the steps of a model without per-slot steps call
-                Item::Fn(f) if f.sig.ident == "pruned" => {
+                Item::Fn(f) if ident_str(&f.sig.ident) == "pruned" => {
                     if self.keep_pruned {
                         let sig = self.sig(f)?;
-                        self.fns.insert(f.sig.ident.to_string(), sig);
+                        self.fns.insert(ident_str(&f.sig.ident), sig);
                     }
                 }
                 Item::Const(c)
-                    if !pruned_check(&c.ident.to_string())
+                    if !pruned_check(&ident_str(&c.ident))
                         || (self.keep_pruned
                             && matches!(
-                                c.ident.to_string().as_str(),
+                                ident_str(&c.ident).as_str(),
                                 "PRUNED_PROPERTY" | "PRUNED_TRUNCATED"
                             )) =>
                 {
@@ -1282,11 +1328,11 @@ impl ModuleCx {
                 }
                 Item::Fn(f)
                     if !host_only(&f.attrs)
-                        && !SKIP_FNS.contains(&f.sig.ident.to_string().as_str())
-                        && !pruned_check(&f.sig.ident.to_string()) =>
+                        && !SKIP_FNS.contains(&ident_str(&f.sig.ident).as_str())
+                        && !pruned_check(&ident_str(&f.sig.ident)) =>
                 {
                     let sig = self.sig(f)?;
-                    self.fns.insert(f.sig.ident.to_string(), sig);
+                    self.fns.insert(ident_str(&f.sig.ident), sig);
                 }
                 _ => {}
             }
@@ -1316,7 +1362,7 @@ impl ModuleCx {
     }
 
     fn collect_const(&mut self, c: &ItemConst) -> R<()> {
-        let name = c.ident.to_string();
+        let name = ident_str(&c.ident);
         match name.as_str() {
             // Init's states and the names live in the metadata, not the code
             "INIT" => {
@@ -1494,6 +1540,9 @@ impl ModuleCx {
             let FnArg::Typed(pt) = a else {
                 return Err(format!("{}: a method", f.sig.ident));
             };
+            if has_any_cfg(&pt.attrs) {
+                return Err("conditional cfg attribute on parameter is unsupported".into());
+            }
             let t = match &*pt.ty {
                 Type::Reference(r)
                     if visitor
@@ -2058,6 +2107,9 @@ impl<'m> FnCx<'m> {
         let mut has_default = false;
         let mut taken = std::collections::HashSet::new();
         for arm in &mt.arms {
+            if has_any_cfg(&arm.attrs) {
+                return Err("conditional cfg attribute on match arm is unsupported".into());
+            }
             if arm.guard.is_some() {
                 return Err("match guards are unsupported".into());
             }
@@ -2091,8 +2143,18 @@ impl<'m> FnCx<'m> {
 
     fn stmt(&mut self, s: &SynStmt, fn_ret: &T, out: &mut Block) -> R<()> {
         match s {
-            SynStmt::Local(l) => self.local(l, out),
-            SynStmt::Expr(e, _) => self.stmt_expr(e, fn_ret, out),
+            SynStmt::Local(l) => {
+                if has_any_cfg(&l.attrs) {
+                    return Err("conditional cfg attribute on statement is unsupported".into());
+                }
+                self.local(l, out)
+            }
+            SynStmt::Expr(e, _) => {
+                if has_any_cfg(expr_attrs(e)) {
+                    return Err("conditional cfg attribute on statement is unsupported".into());
+                }
+                self.stmt_expr(e, fn_ret, out)
+            }
             SynStmt::Item(_) => Err("items inside a function are unsupported".into()),
             SynStmt::Macro(_) => Err("macros are unsupported".into()),
         }
@@ -2491,6 +2553,9 @@ impl<'m> FnCx<'m> {
     }
 
     fn expr(&mut self, e: &SynExpr, want: Option<&T>) -> R<(Expr, T)> {
+        if has_any_cfg(expr_attrs(e)) {
+            return Err("conditional cfg attribute on expression is unsupported".into());
+        }
         let want = want.map(|w| self.resolve(w.clone()));
         let want = want.as_ref();
         match e {
@@ -2814,7 +2879,7 @@ impl<'m> FnCx<'m> {
     }
 
     fn path(&mut self, p: &syn::Path) -> R<(Expr, T)> {
-        let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
+        let segs: Vec<String> = p.segments.iter().map(|s| ident_str(&s.ident)).collect();
         match segs.as_slice() {
             [n] => {
                 if let Some(b) = self.lookup(n).cloned() {
@@ -3246,7 +3311,7 @@ impl<'m> FnCx<'m> {
                 .path
                 .segments
                 .iter()
-                .map(|s| s.ident.to_string())
+                .map(|s| ident_str(&s.ident))
                 .collect();
             let [s, n] = segs.as_slice() else {
                 return Err("call of a qualified path".into());
@@ -3513,14 +3578,24 @@ fn is_mut_snapshot_ref(e: &SynExpr) -> bool {
     }
 }
 
-/// Whether `e` is a pure Rust place expression (path, deref, index, or field over a place).
+/// Whether `e` is a pure Rust place expression (path, deref of a place or reference to a place,
+/// index, or field over a place).
 fn is_rust_place(e: &SynExpr) -> bool {
     match strip_parens(e) {
         SynExpr::Path(_) => true,
-        SynExpr::Unary(u) if matches!(u.op, SynUn::Deref(_)) => is_rust_place(&u.expr),
+        SynExpr::Unary(u) if matches!(u.op, SynUn::Deref(_)) => is_rust_ref_to_place(&u.expr),
         SynExpr::Index(ix) => is_rust_place(&ix.expr),
         SynExpr::Field(f) => is_rust_place(&f.base),
         _ => false,
+    }
+}
+
+/// Whether `e` evaluates to a reference pointing at a pure Rust place (either a place holding a
+/// reference, or `&place` / `&mut place`, excluding temporaries such as `&mut { y }`).
+fn is_rust_ref_to_place(e: &SynExpr) -> bool {
+    match strip_parens(e) {
+        SynExpr::Reference(r) => is_rust_place(&r.expr),
+        other => is_rust_place(other),
     }
 }
 
@@ -3543,6 +3618,21 @@ fn try_place(e: &Expr) -> Option<Place> {
     })
 }
 
+/// Parses an integer associated constant path (`i32::MIN`, `u64::MAX`, ...).
+fn int_assoc_const(p: &syn::Path) -> Option<(Int, i128)> {
+    let segs: Vec<String> = p.segments.iter().map(|s| ident_str(&s.ident)).collect();
+    let [t, which] = segs.as_slice() else {
+        return None;
+    };
+    let i = Int::from_rust(t)?;
+    let v = match which.as_str() {
+        "MAX" => i.max().unwrap_or(-1),
+        "MIN" => i.min(),
+        _ => return None,
+    };
+    Some((i, v))
+}
+
 /// The integer value of a pattern bound
 fn pat_lit(e: &SynExpr) -> R<i128> {
     match e {
@@ -3559,6 +3649,9 @@ fn pat_lit(e: &SynExpr) -> R<i128> {
             }) => Ok(lit_value(li)?.wrapping_neg()),
             _ => Err("unsupported pattern bound".into()),
         },
+        SynExpr::Path(ep) => int_assoc_const(&ep.path)
+            .map(|(_, v)| v)
+            .ok_or_else(|| "unsupported pattern bound".into()),
         _ => Err("unsupported pattern bound".into()),
     }
 }
@@ -3615,6 +3708,16 @@ fn arm_cases(p: &Pat, it: Int, out: &mut Vec<i128>, default: &mut bool) -> R<()>
                 return Err("non-integer match pattern".into());
             };
             let v = lit_value(li)?;
+            int_lit(it, v)?;
+            out.push(v);
+        }
+        Pat::Path(pp) => {
+            let Some((pi, v)) = int_assoc_const(&pp.path) else {
+                return Err("unsupported match pattern".into());
+            };
+            if pi != it {
+                return Err("mismatched integer type in match pattern".into());
+            }
             int_lit(it, v)?;
             out.push(v);
         }

@@ -79,6 +79,10 @@ pub enum BuildError {
     ForeignLocal(String),
     OutOfScopeLocal(String),
     ControlFlowCrossing(&'static str),
+    MissingReturn {
+        func: String,
+        ret: Ty,
+    },
     CapacityOverflow(&'static str),
     InvalidLiveness(String),
 }
@@ -139,6 +143,10 @@ impl fmt::Display for BuildError {
                 write!(f, "local handle `{name}` is out of lexical scope")
             }
             Self::ControlFlowCrossing(msg) => write!(f, "invalid control flow: {msg}"),
+            Self::MissingReturn { func, ret } => write!(
+                f,
+                "function `{func}` with return type `{ret:?}` may fall through without returning"
+            ),
             Self::CapacityOverflow(what) => write!(f, "IR builder capacity overflow: {what}"),
             Self::InvalidLiveness(msg) => write!(f, "invalid liveness tables: {msg}"),
         }
@@ -2867,6 +2875,13 @@ impl<'m> FnBuilder<'m> {
     }
 
     fn finish(self) -> BuildResult<Func> {
+        let body = Block { stmts: self.stmts };
+        if !self.state.ret.is_unit() && !block_diverges(&body) {
+            return Err(BuildError::MissingReturn {
+                func: self.state.name,
+                ret: self.state.ret,
+            });
+        }
         Ok(Func {
             name: self.state.name,
             params: self.state.params,
@@ -2874,7 +2889,7 @@ impl<'m> FnBuilder<'m> {
             ret: self.state.ret,
             locals: self.state.locals,
             labels: self.state.labels,
-            body: Block { stmts: self.stmts },
+            body,
         })
     }
 }

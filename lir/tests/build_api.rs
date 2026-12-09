@@ -1359,6 +1359,33 @@ fn builder_rejects_all_malformed_constructs() {
         mb_bad_local.finish(),
         Err(BuildError::InvalidLiveness(_))
     ));
+    // Non-unit function that can fall through without returning is rejected at build time.
+    let mut mb_fallthrough = ModuleBuilder::new();
+    assert!(matches!(
+        mb_fallthrough.func("no_ret", Ty::Int(Int::U32), false, |_fb| Ok(())),
+        Err(BuildError::MissingReturn { ref func, .. }) if func == "no_ret"
+    ));
+    // Non-unit function whose `if` lacks an `else` branch may fall through and is rejected.
+    assert!(matches!(
+        mb_fallthrough.func("partial_ret", Ty::Int(Int::U32), false, |fb| {
+            let cond = fb.param_typed::<bool>("cond", Pass::Value)?;
+            fb.body().if_then(cond.get(), |b| b.ret(TypedVal::lit(1u32)))
+        }),
+        Err(BuildError::MissingReturn { ref func, .. }) if func == "partial_ret"
+    ));
+    // Non-unit function whose `loop` breaks without returning is also rejected.
+    assert!(matches!(
+        mb_fallthrough.func("break_ret", Ty::Int(Int::U32), false, |fb| {
+            fb.body().infinite_loop(|b| b.break_loop())
+        }),
+        Err(BuildError::MissingReturn { ref func, .. }) if func == "break_ret"
+    ));
+    // Unit function with an empty body is still accepted.
+    assert!(
+        mb_fallthrough
+            .func("unit_ok", Ty::Unit, false, |_fb| Ok(()))
+            .is_ok()
+    );
     assert!(matches!(
         mb_dup_live.func("live_dup_helper", Ty::Int(Int::U32), false, |fb| {
             fb.body().ret(TypedVal::lit(1u32))
