@@ -97,9 +97,7 @@ impl SpillDevice for CudaSpill<'_> {
         self.stats.zero()?;
         self.cand_len.zero()?;
 
-        if !seed
-            && let Some(sym) = self.sym.as_mut()
-        {
+        if !seed && let Some(sym) = self.sym.as_mut() {
             if sym.in_seed {
                 sym.in_seed = false;
                 sym.seed_seen.clear();
