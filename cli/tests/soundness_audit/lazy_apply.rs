@@ -1138,3 +1138,69 @@ Inv == {inv}
         }
     }
 }
+
+/// Non-lazy `LET` bindings (tuples and `CHOOSE` over Cartesian products) have no lazy vs
+/// normalized `FcnLambdaValue` state in TLC, so applying them in a short-circuited branch
+/// condition and again in an arm must compile cleanly on `jit`, `rustc`, `AUTO_COLD`, and
+/// `conform` (TLC 2026.11.28: exit 0, 2 distinct, 3 generated, depth 2 on all shapes).
+/// Genuinely lazy `LET` function constructors whose normalization differs across branches
+/// still fail closed cleanly rather than guessing TLC's verdict.
+#[test]
+fn let_bound_non_lazy_tuple_and_choose_compile_and_conform() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    let log = dir.path().join("repro.jsonl");
+    std::fs::write(&log, "{\"y\": 0}\n{\"y\": 1}\n").expect("write log");
+
+    let shapes = [
+        (
+            "LetTupleReport",
+            r"IF y = 0 /\ a[1] = 0 THEN y' = 1 ELSE y' = a[1]",
+        ),
+        (
+            "LetTupleSwapped",
+            r"IF a[1] = 0 /\ y = 0 THEN y' = 1 ELSE y' = a[1]",
+        ),
+        ("LetTupleNoCondRead", r"IF y = 0 THEN y' = 1 ELSE y' = a[1]"),
+        (
+            "LetTupleNoElseRead",
+            r"IF y = 0 /\ a[1] = 0 THEN y' = 1 ELSE y' = 0",
+        ),
+        (
+            "LetTupleDisjThen",
+            r"IF y = 1 \/ a[1] = 1 THEN y' = a[1] ELSE y' = 1",
+        ),
+    ];
+
+    for (name, line5) in shapes {
+        let tla = format!(
+            "---- MODULE {name} ----\nVARIABLE y\nInit == y = 0\nNext == LET a == <<0>> IN\n        {line5}\nTypeOK == y \\in {{0, 1}}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (2, 3, 2), "{at}: {v}");
+        });
+        let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
+        let out = run(&["conform", "--json", arg(&spec), arg(&conf), arg(&log)]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{name} conform: {v}");
+        assert_eq!(v["verdict"], "conforms", "{name} conform: {v}");
+        assert_eq!(v["matched"], 2, "{name} conform: {v}");
+        assert_eq!(v["observations"], 2, "{name} conform: {v}");
+    }
+
+    // CHOOSE over a Cartesian product of scalars (same pattern as MultiPaxos_MC)
+    let choose_tla = "---- MODULE LetChooseTuple ----\nEXTENDS Integers\nVARIABLE y\nInit == y = 0\nNext == LET bc == CHOOSE bc \\in ((0..1) \\X (0..1)) : bc[1] = y /\\ bc[2] = 0 IN\n        IF y = 0 /\\ bc[1] = 0 THEN y' = 1 ELSE y' = bc[2]\nTypeOK == y \\in {0, 1}\n====\n";
+    check_all_modes(
+        dir.path(),
+        "LetChooseTuple",
+        choose_tla,
+        cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (2, 3, 2), "{at}: {v}");
+        },
+    );
+}
