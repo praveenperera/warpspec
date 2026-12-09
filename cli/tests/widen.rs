@@ -11,7 +11,7 @@ use std::process::Output;
 
 use serde_json::Value;
 
-use harness::{counts, json, run, stdout};
+use harness::{AUTO_COLD, counts, json, run, stdout};
 
 fn check(spec: &str, extra: &[&str]) -> (Output, Value) {
     let mut args = vec!["check", spec, "--cpu", "--json"];
@@ -83,6 +83,128 @@ fn a_cut_in_an_earlier_action_outranks_a_later_error() {
         assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
         assert_eq!(v["error"]["action"], "Grow", "{backend}: {v}");
         assert_eq!(v["error"]["cause"]["kind"], "cut", "{backend}: {v}");
+    }
+}
+
+#[test]
+fn a_record_with_a_sequence_joins_a_set_of_records() {
+    // `sent \cup {[kind |-> "Log", from |-> n, h |-> hist']}`, sent a bitset over listed
+    // records: the check of TLC's comparison errors before a union ranged over the right
+    // operand's members, and a record with a sequence field has no listing to range over
+    for backend in ["jit", "rustc", AUTO_COLD] {
+        let (out, v) = check(
+            "cli/tests/specs/UnionRecordsBesideBitset.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        // TLC: 81 states generated, 28 distinct, depth 5
+        assert_eq!(counts(&v), (28, 81, 5), "{backend}: {v}");
+        assert_eq!(v["auto_widen"], Value::Null, "{backend}: {v}");
+    }
+}
+
+#[test]
+fn a_literal_too_varied_to_list_unions_with_a_conditional_set() {
+    // `{hello} \cup (IF flag THEN {bye} ELSE {})`, hello a record with a sequence field: the
+    // conditional set's universe holds only bye, and the union used to stop every state
+    // that sent hello with an overflow no wider layout could fix
+    for backend in ["jit", "rustc", AUTO_COLD] {
+        let (out, v) = check(
+            "cli/tests/specs/UnionLiteralBesideBitset.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        // TLC: 8 states generated, 8 distinct, depth 3
+        assert_eq!(counts(&v), (8, 8, 3), "{backend}: {v}");
+        assert_eq!(v["auto_widen"], Value::Null, "{backend}: {v}");
+    }
+}
+
+#[test]
+fn conditional_members_too_varied_to_list_union_with_a_built_set() {
+    // `{Note(b, n) : ...} \cup (IF on THEN {Whole(b) : b \in Nodes} ELSE {})`, Whole a record
+    // with a sequence field: the built set's universe holds only notes, and the union
+    // used to stop every state that sent a Whole
+    for backend in ["jit", "rustc", AUTO_COLD] {
+        let (out, v) = check(
+            "cli/tests/specs/UnionGuardedBesideBitset.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        // TLC: 65 states generated, 28 distinct, depth 7
+        assert_eq!(counts(&v), (28, 65, 7), "{backend}: {v}");
+    }
+}
+
+#[test]
+fn record_set_union_still_catches_incomparable_shared_field() {
+    // `[b |-> 2, a |-> 1]` union `[b |-> "bad", a |-> 3]`: even though field `a` differs
+    // earlier in sorted order, TLC compares `b` first and stops with a comparison error (exit 75)
+    for backend in ["jit", "rustc", AUTO_COLD] {
+        let (out, v) = check(
+            "cli/tests/specs/UnionRecordsBadField.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
+        assert_eq!(trace_of(&v, "step"), [0], "{backend}: {v}");
+    }
+}
+
+#[test]
+fn a_sequence_from_a_listed_set_is_cut_and_grown() {
+    // `log \in Logs`, with Logs a listed set of tuples that is not every sequence over its
+    // elements, is held as an index into that set; SubSeq and Append on it were refused
+    // ("unsupported operator SubSeq") or failed ("Append to a non-sequence")
+    for backend in ["jit", "rustc", AUTO_COLD] {
+        let (out, v) = check(
+            "cli/tests/specs/ListedSeqOps.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        // TLC: 3213 states generated, 1802 distinct, depth 13
+        assert_eq!(counts(&v), (1802, 3213, 13), "{backend}: {v}");
+    }
+}
+
+#[test]
+fn a_listed_sequence_cut_past_its_end_exits_as_tlc_does() {
+    // SubSeq(log, 1, cut) with cut above Len(log) is the Sequences module's error, which TLC
+    // exits 255 on, after the Init and Cut states
+    for backend in ["jit", "rustc", AUTO_COLD] {
+        let (out, v) = check(
+            "cli/tests/specs/ListedSubSeqError.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
+        assert_eq!(trace_of(&v, "cut"), [0, 1], "{backend}: {v}");
+    }
+}
+
+#[test]
+fn listed_subseq_edge_cases_match_tlc() {
+    // m > k out of bounds yields << >>, unreached all-out-of-range SubSeq does not stop or
+    // panic, and wide integer ranges do not overflow
+    for backend in ["jit", "rustc", AUTO_COLD] {
+        let (out, v) = check(
+            "cli/tests/specs/ListedSubSeqEdgeCases.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        // TLC: 44 states generated, 10 distinct, depth 4
+        assert_eq!(counts(&v), (10, 44, 4), "{backend}: {v}");
+    }
+
+    // Reached all-out-of-range SubSeq (every (i, lo, hi) combination invalid) exits 255 as TLC does
+    for backend in ["jit", "rustc", AUTO_COLD] {
+        let (out, v) = check(
+            "cli/tests/specs/ListedSubSeqAlwaysError.tla",
+            &["--cpu-backend", backend],
+        );
+        assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
+        assert_eq!(lens_of(&v, "log"), [Some(0)], "{backend}: {v}");
     }
 }
 

@@ -8842,6 +8842,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 return true;
             }
         }
+        // sets of records: TLC compares two records of different sizes without reading a
+        // field, and two of one size field by field
+        if let (Some(xs), Some(ys)) = (Self::record_members(a), Self::record_members(b))
+            && xs
+                .iter()
+                .all(|x| ys.iter().all(|y| self.vals_compare(x, y)))
+        {
+            return true;
+        }
         // sets whose elements are all sequences/tuples of one non-failing element type
         if let (Some(la), Some(lb)) = (Self::listed_elems(a), Self::listed_elems(b)) {
             let mut seq_elem: Option<Ty> = None;
@@ -8881,6 +8890,198 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             | (Some(Some(_)), Some(Some(Top::Model(None)))) => true,
             (Some(Some(p)), Some(Some(q))) => p == q,
             _ => false,
+        }
+    }
+
+    /// Whether the runtime record `x` can never equal the constant `y`: their field names
+    /// differ, or a constant field of `x` differs from `y`'s (or raises TLC's comparison error
+    /// against it). False for any other pair
+    pub(crate) fn never_equal(&self, x: &V, y: &CV) -> bool {
+        let (V::Rec(fs), CV::Rec(gs)) = (x, y) else {
+            return false;
+        };
+        fs.len() != gs.len()
+            || fs
+                .iter()
+                .any(|(k, f)| match gs.iter().find(|(n, _)| n == k) {
+                    None => true,
+                    Some((_, g)) => matches!(
+                        f,
+                        V::C(c) if match cv_tlc_eq(c, g, &self.order) {
+                            Ok(false) => true,
+                            Err(m) => crate::cv::eval_message(&m).is_some(),
+                            _ => false,
+                        }
+                    ),
+                })
+            || gs.iter().any(|(n, _)| !fs.iter().any(|(k, _)| k == n))
+    }
+
+    /// The members a set of records may hold, whatever holds it: listed, a bitset over its
+    /// universe, or guarded
+    fn record_members(v: &V) -> Option<Vec<V>> {
+        let xs: Vec<V> = match v {
+            V::C(CV::Set(xs)) => xs.iter().cloned().map(V::C).collect(),
+            V::Set(u, _) => u.list.iter().cloned().map(V::C).collect(),
+            V::Elems(xs) => xs.clone(),
+            V::X(sx) => match &**sx {
+                SetX::Guarded(ms) => ms.iter().map(|(x, _)| x.clone()).collect(),
+                SetX::Tagged { set, .. } => return Self::record_members(set),
+                _ => return None,
+            },
+            _ => return None,
+        };
+        xs.iter()
+            .all(|x| matches!(x, V::Rec(_) | V::C(CV::Rec(_))))
+            .then_some(xs)
+    }
+
+    /// Whether TLC compares constants `a` and `b` without error regardless of field order
+    fn cv_compares_cv(a: &CV, b: &CV) -> bool {
+        match (a, b) {
+            (CV::Int(_), CV::Int(_)) | (CV::Bool(_), CV::Bool(_)) | (CV::Str(_), CV::Str(_)) => {
+                true
+            }
+            (CV::Model(m), CV::Model(n)) => {
+                match (crate::cv::model_type(m), crate::cv::model_type(n)) {
+                    (None, _) | (_, None) => true,
+                    (Some(a), Some(b)) => a == b,
+                }
+            }
+            (CV::Model(m), other) | (other, CV::Model(m)) if crate::cv::model_type(m).is_none() => {
+                !SortShape::of(other).bad()
+            }
+            (CV::Tup(xs), CV::Tup(ys)) => {
+                xs.len() != ys.len() || xs.iter().zip(ys).all(|(x, y)| Self::cv_compares_cv(x, y))
+            }
+            (CV::Rec(fs), CV::Rec(gs)) => {
+                fs.len() != gs.len()
+                    || fs.iter().all(|(n, x)| {
+                        gs.iter()
+                            .filter(|(m, _)| m == n)
+                            .all(|(_, y)| Self::cv_compares_cv(x, y))
+                    })
+            }
+            (CV::Set(xs), CV::Set(ys)) => {
+                let has_rec = xs.iter().chain(ys).any(|c| matches!(c, CV::Rec(_)));
+                let has_other_fn = xs
+                    .iter()
+                    .chain(ys)
+                    .any(|c| matches!(c, CV::Tup(_) | CV::Fun(_)));
+                !(has_rec && has_other_fn) && !SortShape::all(xs.iter().chain(ys)).bad()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether TLC compares any two values of packed type `t` without an error
+    fn ty_self_comparable(t: &Ty) -> bool {
+        match t {
+            Ty::Int { .. } | Ty::Bool => true,
+            Ty::Enum(u) => {
+                let has_rec = u.list.iter().any(|c| matches!(c, CV::Rec(_)));
+                let has_other_fn = u.list.iter().any(|c| matches!(c, CV::Tup(_) | CV::Fun(_)));
+                if !(has_rec && has_other_fn) && !SortShape::all(u.list.iter()).bad() {
+                    true
+                } else {
+                    u.list.len() <= 64
+                        && u.list
+                            .iter()
+                            .enumerate()
+                            .all(|(i, a)| u.list[i..].iter().all(|b| Self::cv_compares_cv(a, b)))
+                }
+            }
+            Ty::Set(u) => {
+                let has_rec = u.list.iter().any(|c| matches!(c, CV::Rec(_)));
+                let has_other_fn = u.list.iter().any(|c| matches!(c, CV::Tup(_) | CV::Fun(_)));
+                !(has_rec && has_other_fn) && !SortShape::all(u.list.iter()).bad()
+            }
+            Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => Self::ty_self_comparable(elem),
+            Ty::Rec(fs) => fs.iter().all(|(_, ft)| Self::ty_self_comparable(ft)),
+            Ty::Fun(kv) => {
+                !SortShape::all(kv.iter().map(|(k, _)| k)).bad()
+                    && kv.iter().all(|(_, vt)| Self::ty_self_comparable(vt))
+            }
+            Ty::Map { keys, val } => {
+                !SortShape::all(keys.list.iter()).bad() && Self::ty_self_comparable(val)
+            }
+            Ty::Var { shapes, fields } => {
+                shapes.list.iter().all(|sh| {
+                    matches!(sh, CV::Set(ns) if ns.iter().all(|n| matches!(n, CV::Str(_))))
+                        || matches!(sh, CV::Model(m) if crate::cv::model_type(m).is_none())
+                }) && fields.iter().all(|(_, ft)| Self::ty_self_comparable(ft))
+            }
+            Ty::Dyn => false,
+        }
+    }
+
+    /// Whether TLC compares the constant `c` with every value of type `t` without an error
+    fn cv_compares(t: &Ty, c: &CV) -> bool {
+        match (t, c) {
+            (Ty::Int { .. }, CV::Int(_)) | (Ty::Bool, CV::Bool(_)) => true,
+            (Ty::Enum(u), _) => u.list.iter().all(|m| Self::cv_compares_cv(m, c)),
+            (Ty::Seq { elem, .. }, CV::Tup(xs)) => xs.iter().all(|x| Self::cv_compares(elem, x)),
+            (Ty::Rec(fs), CV::Rec(gs)) => {
+                fs.len() != gs.len()
+                    || fs.iter().all(|(n, ft)| {
+                        gs.iter()
+                            .filter(|(m, _)| m == n)
+                            .all(|(_, x)| Self::cv_compares(ft, x))
+                    })
+            }
+            (Ty::Set(u), CV::Set(xs)) => {
+                let has_rec = u.list.iter().chain(xs).any(|c| matches!(c, CV::Rec(_)));
+                let has_other_fn = u
+                    .list
+                    .iter()
+                    .chain(xs)
+                    .any(|c| matches!(c, CV::Tup(_) | CV::Fun(_)));
+                !(has_rec && has_other_fn) && !SortShape::all(u.list.iter().chain(xs)).bad()
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether TLC compares the values `p` and `q` without an error. Two records compare at
+    /// once where their sizes differ, and otherwise where each field both have compares: TLC
+    /// stops at the first field that differs, in an order of its own, so every shared field
+    /// is asked to compare
+    pub(crate) fn vals_compare(&self, p: &V, q: &V) -> bool {
+        let fields = |v: &V| -> Option<Vec<(String, V)>> {
+            match v {
+                V::Rec(fs) => Some(fs.clone()),
+                V::C(CV::Rec(fs)) => Some(
+                    fs.iter()
+                        .map(|(n, c)| (n.clone(), V::C(c.clone())))
+                        .collect(),
+                ),
+                _ => None,
+            }
+        };
+        if let (Some(fs), Some(gs)) = (fields(p), fields(q)) {
+            return fs.len() != gs.len()
+                || fs.iter().all(|(n, x)| {
+                    gs.iter()
+                        .filter(|(m, _)| m == n)
+                        .all(|(_, y)| self.vals_compare(x, y))
+                });
+        }
+        match (p, q) {
+            (V::C(p), V::C(q)) => Self::cv_compares_cv(p, q),
+            (V::I(_), V::I(_))
+            | (V::I(_), V::C(CV::Int(_)))
+            | (V::C(CV::Int(_)), V::I(_))
+            | (V::B(_), V::B(_))
+            | (V::B(_), V::C(CV::Bool(_)))
+            | (V::C(CV::Bool(_)), V::B(_)) => true,
+            (v, V::C(c)) | (V::C(c), v) => self
+                .ty_of(v)
+                .is_some_and(|t| !Self::ty_may_fail(&t) && Self::cv_compares(&t, c)),
+            _ => self
+                .ty_of(p)
+                .zip(self.ty_of(q))
+                .and_then(|(s, t)| Self::ty_join(&s, &t))
+                .is_some_and(|t| !Self::ty_may_fail(&t) && Self::ty_self_comparable(&t)),
         }
     }
 
@@ -9245,14 +9446,54 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(v)
     }
 
+    /// How many elements of `u` a bitset may hold according to `ws`'s `may` masks
+    fn bitset_may_len(u: &Univ, ws: &[(String, u64)]) -> usize {
+        u.list
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| ws[i / 64].1 >> (i % 64) & 1 != 0)
+            .count()
+    }
+
+    /// The elements a bitset may hold, each under its bit, as members of a guarded set
+    fn bitset_guarded(&self, cx: &mut Cx, u: &Univ, ws: &[(String, u64)]) -> Vec<(V, V)> {
+        let mut ms = Vec::new();
+        for (i, x) in u.list.iter().enumerate() {
+            let (code, may) = &ws[i / 64];
+            if may >> (i % 64) & 1 == 0 {
+                continue;
+            }
+            ms.push((V::C(x.clone()), self.bit(cx, code, (i % 64) as u32)));
+        }
+        ms
+    }
+
     fn set_op_fast(&self, cx: &mut Cx, op: &str, a: V, b: V, build: SetBuild) -> R<V> {
         // TLC merges two operands it holds listed at once, comparing their members
         let eager_cup = build == SetBuild::Listed;
+        // guarded_norm compares the members of a guarded set of mixed shapes pairwise, up
+        // to this many; a wider bitset keeps the check to_mask raises
+        const MAX_GUARDED: usize = 64;
         let guarded = |v: &V| matches!(v, V::X(sx) if matches!(**sx, SetX::Guarded(_)));
         if op == "\\cup" && (guarded(&a) || guarded(&b)) {
             // members with no listing join a bitset in its universe, which files each value
             // they take to widen it, or stay guarded beside listed constants
             match (&a, &b) {
+                // a guarded member too varied to list, of a kind the bitset's universe
+                // cannot hold: the bitset's elements join the guarded set, each under its
+                // bit, as below for a literal
+                (V::Set(u, ws), V::X(sx)) | (V::X(sx), V::Set(u, ws))
+                    if let SetX::Guarded(xs) = &**sx
+                        && xs.len().saturating_add(Self::bitset_may_len(u, ws)) <= MAX_GUARDED
+                        && xs.iter().any(|(x, _)| {
+                            possible(self, x).is_none()
+                                && u.list.iter().all(|y| self.never_equal(x, y))
+                        }) =>
+                {
+                    let mut ms = xs.clone();
+                    ms.extend(self.bitset_guarded(cx, u, ws));
+                    return Ok(V::X(Box::new(SetX::Guarded(ms))));
+                }
                 (V::Set(u, _), _) | (_, V::Set(u, _)) => {
                     let u = u.clone();
                     return self.set_op_in(cx, op, a, b, u, eager_cup);
@@ -9298,6 +9539,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         if matches!(a, V::Sparse(..)) || matches!(b, V::Sparse(..)) {
             return self.sp_set_op(cx, op, a, b);
+        }
+        // a literal with a runtime member too varied to list (a record with a sequence field,
+        // say) beside a bitset of another kind of record: the bitset's universe has no place
+        // for that member, and join_univ cannot add one, so the union stays guarded, each of
+        // the bitset's elements under its bit, until the set it is stored in places them all
+        // (guarded_norm compares the members of a guarded set of mixed shapes pairwise, up
+        // to this many; a wider bitset keeps the check to_mask raises)
+        if op == "\\cup"
+            && let (V::Elems(xs), V::Set(u, ws)) | (V::Set(u, ws), V::Elems(xs)) = (&a, &b)
+            && xs.len().saturating_add(Self::bitset_may_len(u, ws)) <= MAX_GUARDED
+            && xs.iter().any(|x| {
+                possible(self, x).is_none() && u.list.iter().all(|y| self.never_equal(x, y))
+            })
+        {
+            let mut ms: Vec<(V, V)> = xs
+                .iter()
+                .map(|x| (x.clone(), V::C(CV::Bool(true))))
+                .collect();
+            ms.extend(self.bitset_guarded(cx, u, ws));
+            return Ok(V::X(Box::new(SetX::Guarded(ms))));
         }
         // an enum over constant sets beside a runtime bitset becomes a bitset over its
         // elements before the bitset's universe is taken for both, as no universe fits an
@@ -17888,6 +18149,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             return Ok(V::E(w.clone(), self.t(cx, "u64", code)));
         }
+        // SubSeq of such a sequence between integer bounds: the result for each tuple and
+        // valid slice pair, with TLC's bounds check when m <= k
+        if let ("SubSeq", [V::E(u, c), m, k]) = (n, a.as_slice())
+            && let Some(v) = self.listed_subseq(cx, u, c, m, k)?
+        {
+            return Ok(v);
+        }
+        // Append to such a sequence of an element with a listing: the result for each tuple
+        // and value, chosen by the two
+        if let ("Append", [V::E(u, c), x]) = (n, a.as_slice())
+            && let Some(v) = self.listed_append(cx, u, c, x)?
+        {
+            return Ok(v);
+        }
         if a.iter().any(Self::holds_h)
             && let Some(v) = self.h_seq_op(cx, n, &a)?
         {
@@ -20551,6 +20826,191 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         let acc = self.t(cx, &w.ty(), w.or(&body, &w.up(&n)));
         Ok(V::Seq(t.clone(), acc, Repr::Tuple))
+    }
+
+    /// SubSeq(s, m, k) on a sequence held as an index into a listed set of tuples `u`
+    pub(crate) fn listed_subseq(
+        &self,
+        cx: &mut Cx,
+        u: &Rc<Univ>,
+        c: &str,
+        m: &V,
+        k: &V,
+    ) -> R<Option<V>> {
+        if u.list.is_empty()
+            || !u.list.iter().all(|x| matches!(x, CV::Tup(_)))
+            || !matches!(m, V::I(_) | V::C(CV::Int(_)))
+            || !matches!(k, V::I(_) | V::C(CV::Int(_)))
+        {
+            return Ok(None);
+        }
+        let (mlo, mhi) = self.irange(m).unwrap_or((i64::MIN, i64::MAX));
+        let (klo, khi) = self.irange(k).unwrap_or((i64::MIN, i64::MAX));
+        if mlo > mhi || klo > khi {
+            return Ok(None);
+        }
+        // count valid (i, lo, hi) slices with 1 <= lo <= hi <= len in u128 so extreme
+        // integer bounds never overflow i64
+        let mut valid_slices: u128 = 0;
+        for x in &u.list {
+            let CV::Tup(xs) = x else { unreachable!() };
+            let len = xs.len() as i64;
+            let lo_start = mlo.max(1);
+            let lo_end = mhi.min(len);
+            let hi_end = khi.min(len);
+            if lo_start <= lo_end && klo <= hi_end {
+                for lo in lo_start..=lo_end {
+                    let hi_start = klo.max(lo);
+                    if hi_start <= hi_end {
+                        valid_slices = valid_slices
+                            .saturating_add((hi_end as i128 - hi_start as i128 + 1) as u128);
+                        if valid_slices > MAX_POSSIBLE as u128 {
+                            return Ok(None);
+                        }
+                    }
+                }
+            }
+        }
+        let (mc, kc) = (iv(m)?, iv(k)?);
+        let m_const = matches!(m, V::C(CV::Int(_)));
+        let k_const = matches!(k, V::C(CV::Int(_)));
+        let has_empty = mhi > klo;
+        let mut outs = Vec::new();
+        for (i, x) in u.list.iter().enumerate() {
+            let CV::Tup(xs) = x else { unreachable!() };
+            let len = xs.len() as i64;
+            let lo_start = mlo.max(1);
+            let lo_end = mhi.min(len);
+            let hi_end = khi.min(len);
+            if lo_start <= lo_end && klo <= hi_end {
+                for lo in lo_start..=lo_end {
+                    let hi_start = klo.max(lo);
+                    for hi in hi_start..=hi_end {
+                        let mut at = format!("{c} == {i}");
+                        if !m_const {
+                            at.push_str(&format!(" && {mc} == {lo}i64"));
+                        }
+                        if !k_const {
+                            at.push_str(&format!(" && {kc} == {hi}i64"));
+                        }
+                        outs.push((at, CV::Tup(xs[(lo - 1) as usize..hi as usize].to_vec())));
+                    }
+                }
+            }
+        }
+        if outs.is_empty() && !has_empty {
+            // every (i, lo, hi) combination is out of range: raise TLC's Sequences error if
+            // reached, and return <<>> so unreached branches stay well-typed
+            self.check(cx, "false".into(), Kind::Error(Raise::Module));
+            return Ok(Some(V::C(CV::Tup(Vec::new()))));
+        }
+        // TLC's SubSeq is <<>> whenever m > k, and otherwise needs 1 <= m and k <= Len(s),
+        // an error where it is reached
+        let lens: Vec<i64> = u
+            .list
+            .iter()
+            .map(|x| match x {
+                CV::Tup(xs) => xs.len() as i64,
+                _ => unreachable!(),
+            })
+            .collect();
+        let (llo, lhi) = (
+            lens.iter().copied().min().unwrap(),
+            lens.iter().copied().max().unwrap(),
+        );
+        let len_v = if llo == lhi {
+            V::C(CV::Int(llo))
+        } else {
+            let mut lcode = format!("{}i64", lens[lens.len() - 1]);
+            for (i, &l) in lens.iter().enumerate().rev().skip(1) {
+                lcode = format!("if {c} == {i} {{ {l}i64 }} else {{ {lcode} }}");
+            }
+            self.ti(cx, lcode, Some((llo, lhi)))
+        };
+        let nonempty = self.arith(cx, "<=", m.clone(), k.clone())?;
+        let lo_ok = self.arith(cx, "<=", V::C(CV::Int(1)), m.clone())?;
+        let hi_ok = self.arith(cx, "<=", k.clone(), len_v)?;
+        let inside = self.and(cx, lo_ok, hi_ok)?;
+        let bad = self.not(cx, inside)?;
+        let bad = self.and(cx, nonempty, bad)?;
+        let ok = self.not(cx, bad)?;
+        self.check(cx, bv(&ok)?, Kind::Error(Raise::Module));
+        if outs.is_empty() {
+            return Ok(Some(V::C(CV::Tup(Vec::new()))));
+        }
+        let mut vals: Vec<CV> = outs.iter().map(|(_, r)| r.clone()).collect();
+        if has_empty {
+            vals.push(CV::Tup(Vec::new()));
+        }
+        let CV::Set(list) = CV::set(vals) else {
+            unreachable!()
+        };
+        if list.len() == 1 {
+            return Ok(Some(V::C(list.into_iter().next().unwrap())));
+        }
+        let w = Rc::new(Univ::new(list));
+        let mut code = if has_empty {
+            format!("{}u64", w.idx[&CV::Tup(Vec::new())])
+        } else {
+            "0u64".to_string()
+        };
+        for (at, r) in outs.iter().rev() {
+            code = format!("if {at} {{ {}u64 }} else {{ {code} }}", w.idx[r]);
+        }
+        Ok(Some(V::E(w, self.t(cx, "u64", code))))
+    }
+
+    /// Append(s, x) on a sequence held as an index into a listed set of tuples `u`
+    pub(crate) fn listed_append(&self, cx: &mut Cx, u: &Rc<Univ>, c: &str, x: &V) -> R<Option<V>> {
+        if u.list.is_empty() || !u.list.iter().all(|t| matches!(t, CV::Tup(_))) {
+            return Ok(None);
+        }
+        let Some(ps) = possible(self, x) else {
+            return Ok(None);
+        };
+        if ps.is_empty()
+            || !ps
+                .len()
+                .checked_mul(u.len())
+                .is_some_and(|total| total <= MAX_POSSIBLE)
+        {
+            return Ok(None);
+        }
+        let mut outs = Vec::new();
+        for p in &ps {
+            let hit = self.same(cx, x, &V::C(p.clone()))?;
+            let hit = match hit {
+                V::C(CV::Bool(false)) => continue,
+                V::C(CV::Bool(true)) => "true".to_string(),
+                _ => bv(&hit)?,
+            };
+            for (i, t) in u.list.iter().enumerate() {
+                let CV::Tup(xs) = t else { unreachable!() };
+                let mut ys = xs.clone();
+                ys.push(p.clone());
+                let at = if hit == "true" {
+                    format!("{c} == {i}")
+                } else {
+                    format!("{c} == {i} && {hit}")
+                };
+                outs.push((at, CV::Tup(ys)));
+            }
+        }
+        if outs.is_empty() {
+            return Ok(None);
+        }
+        let CV::Set(list) = CV::set(outs.iter().map(|(_, r)| r.clone()).collect()) else {
+            unreachable!()
+        };
+        if list.len() == 1 {
+            return Ok(Some(V::C(list.into_iter().next().unwrap())));
+        }
+        let w = Rc::new(Univ::new(list));
+        let mut code = "0u64".to_string();
+        for (at, r) in outs.iter().rev() {
+            code = format!("if {at} {{ {}u64 }} else {{ {code} }}", w.idx[r]);
+        }
+        Ok(Some(V::E(w, self.t(cx, "u64", code))))
     }
 
     /// SubSeq(s, m, n) on a packed sequence; TLC requires 1 <= m and n <= Len(s) when m <= n

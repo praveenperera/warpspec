@@ -3794,3 +3794,216 @@ fn interval_difference_at_i64_endpoints_is_exact() {
         CV::Set(vec![CV::Int(i64::MAX)])
     );
 }
+
+#[test]
+fn record_union_comparability_and_never_equal_handle_edge_cases() {
+    use crate::cv::{CV, Sym, Univ};
+    use crate::frontend::Uses;
+    use crate::stage::V;
+    use crate::ty::Ty;
+    use crate::{CfgValues, cfg, const_eval, new_gen, stage};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let modules = Vec::new();
+    let mut uses = Uses::default();
+    let cfg = cfg::Base {
+        spec: None,
+        init: None,
+        next: None,
+        constants: Vec::new(),
+        substitutions: Vec::new(),
+        scoped_substitutions: Vec::new(),
+        tables: Vec::new(),
+        invariants: Vec::new(),
+        properties: Vec::new(),
+        constraints: Vec::new(),
+        action_constraints: Vec::new(),
+        symmetry: None,
+        view: None,
+        alias: None,
+        postconditions: Vec::new(),
+        possible: Vec::new(),
+        check_deadlock: true,
+    };
+    let g = new_gen(
+        &modules,
+        &mut uses,
+        &cfg,
+        CfgValues {
+            scoped: &[],
+            tables: &[],
+            java_methods: HashMap::new(),
+            skipped_defs: HashMap::new(),
+        },
+        true,
+        stage::TlcOrder::default(),
+        const_eval::EffectBuiltins::default(),
+    );
+
+    // never_equal: symbolic interval {1, 2} equals listed set {1, 2}, so must NOT claim unequal
+    let rec_sym = V::Rec(vec![
+        ("s".into(), V::C(CV::Sym(Box::new(Sym::Interval(1, 2))))),
+        ("x".into(), V::I("x".into())),
+    ]);
+    let rec_set = CV::rec(vec![
+        ("s".into(), CV::set(vec![CV::Int(1), CV::Int(2)])),
+        ("x".into(), CV::Int(1)),
+    ]);
+    assert!(!g.never_equal(&rec_sym, &rec_set));
+
+    // never_equal: different field counts and missing fields are always unequal
+    let rec_bye = CV::rec(vec![("kind".into(), CV::Str("Bye".into()))]);
+    assert!(g.never_equal(&rec_sym, &rec_bye));
+
+    // vals_compare: constant records with same size and one incomparable shared field must be false
+    // even when another earlier-sorted field differs
+    let r1 = V::C(CV::rec(vec![
+        ("a".into(), CV::Int(1)),
+        ("b".into(), CV::Int(2)),
+    ]));
+    let r2 = V::C(CV::rec(vec![
+        ("a".into(), CV::Int(3)),
+        ("b".into(), CV::Str("bad".into())),
+    ]));
+    assert!(!g.vals_compare(&r1, &r2));
+
+    // vals_compare: runtime enum with mixed int/string values is NOT self-comparable
+    let mixed = Rc::new(Univ::new(vec![CV::Int(1), CV::Str("a".into())]));
+    let e_int = Rc::new(Univ::new(vec![CV::Int(1)]));
+    let e_str = Rc::new(Univ::new(vec![CV::Str("a".into())]));
+    let rm1 = V::Rec(vec![("k".into(), V::E(mixed.clone(), "k1".into()))]);
+    let rm2 = V::Rec(vec![("k".into(), V::E(mixed, "k2".into()))]);
+    assert!(!g.vals_compare(&rm1, &rm2));
+    assert!(!g.vals_compare(
+        &V::Rec(vec![("k".into(), V::E(e_int, "k1".into()))]),
+        &V::Rec(vec![("k".into(), V::E(e_str, "k2".into()))]),
+    ));
+
+    // vals_compare: record with packed int sequence compares cleanly with constant tuple record
+    let seq_ty = Rc::new(Ty::Seq {
+        elem: Box::new(Ty::int_range(0, 2)),
+        cap: Some(2),
+        cap_c: false,
+    });
+    let r_seq = V::Rec(vec![
+        ("kind".into(), V::C(CV::Str("Log".into()))),
+        ("h".into(), V::Seq(seq_ty, "h".into(), stage::Repr::Tuple)),
+    ]);
+    let r_const = V::C(CV::rec(vec![
+        ("kind".into(), CV::Str("Log".into())),
+        ("h".into(), CV::Tup(vec![CV::Int(1)])),
+    ]));
+    assert!(g.vals_compare(&r_seq, &r_const));
+}
+
+#[test]
+fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
+    use crate::cv::{CV, Univ};
+    use crate::frontend::Uses;
+    use crate::stage::{Cx, Kind, Raise, V};
+    use crate::{CfgValues, cfg, const_eval, new_gen, stage};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    let modules = Vec::new();
+    let mut uses = Uses::default();
+    let cfg = cfg::Base {
+        spec: None,
+        init: None,
+        next: None,
+        constants: Vec::new(),
+        substitutions: Vec::new(),
+        scoped_substitutions: Vec::new(),
+        tables: Vec::new(),
+        invariants: Vec::new(),
+        properties: Vec::new(),
+        constraints: Vec::new(),
+        action_constraints: Vec::new(),
+        symmetry: None,
+        view: None,
+        alias: None,
+        postconditions: Vec::new(),
+        possible: Vec::new(),
+        check_deadlock: true,
+    };
+    let g = new_gen(
+        &modules,
+        &mut uses,
+        &cfg,
+        CfgValues {
+            scoped: &[],
+            tables: &[],
+            java_methods: HashMap::new(),
+            skipped_defs: HashMap::new(),
+        },
+        true,
+        stage::TlcOrder::default(),
+        const_eval::EffectBuiltins::default(),
+    );
+
+    let u_empty = Rc::new(Univ::new(vec![]));
+    let u = Rc::new(Univ::new(vec![
+        CV::Tup(vec![]),
+        CV::Tup(vec![CV::Int(1)]),
+        CV::Tup(vec![CV::Int(1), CV::Int(2)]),
+    ]));
+
+    // Empty universe returns None cleanly for both SubSeq and Append
+    let mut cx = Cx::default();
+    assert!(
+        g.listed_subseq(&mut cx, &u_empty, "s", &V::C(CV::Int(1)), &V::C(CV::Int(1)))
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        g.listed_append(&mut cx, &u_empty, "s", &V::C(CV::Int(1)))
+            .unwrap()
+            .is_none()
+    );
+
+    // Extreme i64::MIN..=i64::MAX bounds do not overflow i64 and produce a non-empty Univ
+    let mut cx = Cx::default();
+    let m = g.ti(&mut cx, "m".into(), Some((i64::MIN, i64::MAX)));
+    let k = g.ti(&mut cx, "k".into(), Some((i64::MIN, i64::MAX)));
+    let res = g.listed_subseq(&mut cx, &u, "s", &m, &k).unwrap();
+    match res {
+        Some(V::E(w, _)) => assert!(!w.list.is_empty()),
+        other => panic!("expected non-empty enum for wide SubSeq, got {other:?}"),
+    }
+
+    // All-out-of-range SubSeq (empty outs, !has_empty) emits Raise::Module and returns <<>>
+    let mut cx = Cx::default();
+    let res = g
+        .listed_subseq(&mut cx, &u, "s", &V::C(CV::Int(1)), &V::C(CV::Int(5)))
+        .unwrap();
+    assert!(
+        matches!(res, Some(V::C(CV::Tup(ref xs))) if xs.is_empty()),
+        "expected <<>> for all-out-of-range SubSeq, got {res:?}"
+    );
+    assert!(
+        cx.checks
+            .iter()
+            .any(|(_, k)| *k == Kind::Error(Raise::Module)),
+        "expected Raise::Module check for all-out-of-range SubSeq"
+    );
+
+    // m > k out of bounds yields constant <<>> with no error check
+    let mut cx = Cx::default();
+    let res = g
+        .listed_subseq(&mut cx, &u, "s", &V::C(CV::Int(5)), &V::C(CV::Int(3)))
+        .unwrap();
+    assert!(
+        matches!(res, Some(V::C(CV::Tup(ref xs))) if xs.is_empty()),
+        "expected <<>> for m > k SubSeq, got {res:?}"
+    );
+    assert!(cx.checks.is_empty());
+
+    // Append with empty possible listing (empty enum) returns None cleanly
+    let mut cx = Cx::default();
+    assert!(
+        g.listed_append(&mut cx, &u, "s", &V::E(u_empty, "x".into()))
+            .unwrap()
+            .is_none()
+    );
+}
