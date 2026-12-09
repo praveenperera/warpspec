@@ -442,27 +442,92 @@ impl<T> BudgetedVec<T> {
         self.inner.dedup_by_key(key);
     }
 
-    /// Stably sorts the vector by key, first admitting the worst-case merge-sort scratch buffer
-    /// (`len / 2 * size_of::<T>()`) against `gate`.
+    /// Stably sorts the vector by key using only budgeted, fallible scratch buffers (no
+    /// infallible stdlib sort allocation): small slices sort in-place by insertion sort, and
+    /// larger slices stably merge-sort an index array through [`BudgetedVec`] and apply the
+    /// permutation in place.
     pub fn sort_by_key_budgeted<K, F>(
         &mut self,
         gate: Option<&Gate>,
         label: impl FnOnce() -> String,
-        f: F,
+        mut f: F,
     ) -> R<()>
     where
         F: FnMut(&T) -> K,
         K: Ord,
     {
-        if self.inner.len() > 1
-            && let Some(g) = gate
-        {
-            let scratch = ((self.inner.len() / 2) as u64).saturating_mul(size_of::<T>() as u64);
-            if scratch > 0 {
-                g.admit(scratch, label)?;
+        let n = self.inner.len();
+        if n <= 1 {
+            return Ok(());
+        }
+        if n <= 16 {
+            for i in 1..n {
+                let mut j = i;
+                while j > 0 && f(&self.inner[j - 1]) > f(&self.inner[j]) {
+                    self.inner.swap(j - 1, j);
+                    j -= 1;
+                }
+            }
+            return Ok(());
+        }
+        // Build index + scratch arrays fallibly through `BudgetedVec`.
+        let label_text = label();
+        let mut idx: BudgetedVec<usize> =
+            BudgetedVec::with_capacity(n, gate, || label_text.clone())?;
+        let mut buf: BudgetedVec<usize> =
+            BudgetedVec::with_capacity(n, gate, || label_text.clone())?;
+        for i in 0..n {
+            idx.push_within_capacity(i);
+            buf.push_within_capacity(i);
+        }
+        // Bottom-up stable merge sort on `idx`, breaking ties by original index.
+        let mut width = 1usize;
+        while width < n {
+            let mut left = 0usize;
+            while left < n {
+                let mid = (left + width).min(n);
+                let right = (mid + width).min(n);
+                let (mut i, mut j, mut k) = (left, mid, left);
+                while i < mid && j < right {
+                    if f(&self.inner[idx[i]]) <= f(&self.inner[idx[j]]) {
+                        buf[k] = idx[i];
+                        i += 1;
+                    } else {
+                        buf[k] = idx[j];
+                        j += 1;
+                    }
+                    k += 1;
+                }
+                while i < mid {
+                    buf[k] = idx[i];
+                    i += 1;
+                    k += 1;
+                }
+                while j < right {
+                    buf[k] = idx[j];
+                    j += 1;
+                    k += 1;
+                }
+                left = right;
+            }
+            idx.as_mut_slice().copy_from_slice(buf.as_slice());
+            width *= 2;
+        }
+        drop(buf);
+        // Apply permutation `idx` in place (pos i receives element originally at idx[i]).
+        for i in 0..n {
+            let mut cur = i;
+            while idx[cur] != cur {
+                let next = idx[cur];
+                if next == i {
+                    idx[cur] = cur;
+                    break;
+                }
+                self.inner.swap(cur, next);
+                idx[cur] = cur;
+                cur = next;
             }
         }
-        self.inner.sort_by_key(f);
         Ok(())
     }
 
@@ -708,6 +773,28 @@ mod tests {
         assert!(s.push_str("hello", Some(&gate), || "str".into()).is_ok());
         assert!(
             s.push_str(&"x".repeat(128), Some(&gate), || "str".into())
+                .is_err()
+        );
+        assert!(gate.stopped().is_some());
+    }
+
+    #[test]
+    fn budgeted_stable_sort_preserves_order_and_respects_cap() {
+        // Stability across >16 elements (exercises the budgeted index merge sort).
+        let mut v: BudgetedVec<(u32, u32)> =
+            BudgetedVec::from_vec((0..64u32).map(|i| ((i * 13) % 7, i)).collect());
+        v.sort_by_key_budgeted(None, || "sort".into(), |&(k, _)| k)
+            .unwrap();
+        assert!(
+            v.windows(2)
+                .all(|w| w[0].0 < w[1].0 || (w[0].0 == w[1].0 && w[0].1 < w[1].1))
+        );
+
+        // Tight byte cap stops cleanly before allocating sort scratch.
+        let gate = Gate::with_byte_cap(MemoryLimit::default(), 64);
+        let mut big: BudgetedVec<u32> = BudgetedVec::from_vec((0..64u32).rev().collect());
+        assert!(
+            big.sort_by_key_budgeted(Some(&gate), || "sort".into(), |&x| x)
                 .is_err()
         );
         assert!(gate.stopped().is_some());

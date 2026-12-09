@@ -557,12 +557,14 @@ impl Scc {
         lbl: u32,
         target: Option<&[bool]>,
         rules: &Rules,
-        work: &mut Vec<u32>,
+        work: &mut BudgetedVec<u32>,
         clock: &mut Clock,
     ) -> R<()> {
-        let mut frames: Vec<Frame> = Vec::new();
-        let mut stack: Vec<u32> = Vec::new();
-        let mut members: Vec<u32> = Vec::new();
+        let gate = &clock.m.memory;
+        let n = p.len();
+        let mut frames: BudgetedVec<Frame> = BudgetedVec::new();
+        let mut stack: BudgetedVec<u32> = BudgetedVec::new();
+        let mut members: BudgetedVec<u32> = BudgetedVec::new();
         // indices count up from 1 and component numbers down from u32::MAX, so a finished
         // node's number is above any index in use
         let mut index = 1u32;
@@ -574,7 +576,7 @@ impl Scc {
             if self.rindex[r as usize] != 0 {
                 continue;
             }
-            self.begin(p, r, &mut index, &mut frames);
+            self.begin(p, r, &mut index, &mut frames, gate)?;
             while let Some(top) = frames.last_mut() {
                 clock.tick()?;
                 let v = top.v;
@@ -592,7 +594,7 @@ impl Scc {
                 (top.cur, top.looped) = (cur, looped);
                 match next {
                     Some(w) if self.rindex[w as usize] == 0 => {
-                        self.begin(p, w, &mut index, &mut frames)
+                        self.begin(p, w, &mut index, &mut frames, gate)?;
                     }
                     Some(w) => self.finish_edge(v, w),
                     None => {
@@ -602,7 +604,9 @@ impl Scc {
                             // above it on the stack
                             index -= 1;
                             members.clear();
-                            members.push(v);
+                            members.push(v, Some(gate), || {
+                                format!("the liveness SCC members of {n} product nodes")
+                            })?;
                             while let Some(&w) = stack.last() {
                                 if self.rindex[v as usize] > self.rindex[w as usize] {
                                     break;
@@ -610,7 +614,9 @@ impl Scc {
                                 stack.pop();
                                 self.rindex[w as usize] = comp;
                                 index -= 1;
-                                members.push(w);
+                                members.push(w, Some(gate), || {
+                                    format!("the liveness SCC members of {n} product nodes")
+                                })?;
                             }
                             self.rindex[v as usize] = comp;
                             comp -= 1;
@@ -637,7 +643,9 @@ impl Scc {
                                 return Ok(());
                             }
                         } else {
-                            stack.push(v);
+                            stack.push(v, Some(gate), || {
+                                format!("the liveness SCC stack of {n} product nodes")
+                            })?;
                         }
                         if let Some(parent) = frames.last() {
                             self.finish_edge(parent.v, v);
@@ -649,16 +657,28 @@ impl Scc {
         Ok(())
     }
 
-    fn begin(&mut self, p: &Product, v: u32, index: &mut u32, frames: &mut Vec<Frame>) {
+    fn begin(
+        &mut self,
+        p: &Product,
+        v: u32,
+        index: &mut u32,
+        frames: &mut BudgetedVec<Frame>,
+        gate: &Gate,
+    ) -> R<()> {
         self.rindex[v as usize] = *index;
         *index += 1;
         self.root[v as usize] = true;
         let cur = p.first(p.st[v as usize], p.q[v as usize] as usize);
-        frames.push(Frame {
-            v,
-            cur,
-            looped: false,
-        });
+        let n = p.len();
+        frames.push(
+            Frame {
+                v,
+                cur,
+                looped: false,
+            },
+            Some(gate),
+            || format!("the liveness SCC DFS stack of {n} product nodes"),
+        )
     }
 
     fn finish_edge(&mut self, v: u32, w: u32) {
@@ -676,7 +696,7 @@ impl Scc {
         members: &[u32],
         looped: bool,
         rules: &Rules,
-        work: &mut Vec<u32>,
+        work: &mut BudgetedVec<u32>,
         clock: &mut Clock,
     ) -> R<()> {
         // a lone node has a cycle only through a step to itself
@@ -766,11 +786,16 @@ impl Scc {
         // strong fairness holds on a cycle that avoids the states where its action is
         // enabled, so what remains without them is searched again; under `first_only` (VIEW)
         // at once, before the components upstream of it, as TLC does
-        let rest: Vec<u32> = members
-            .iter()
-            .copied()
-            .filter(|&u| !prune.iter().any(|&en| p.g.state_bit(p.st[u as usize], en)))
-            .collect();
+        let gate = &clock.m.memory;
+        let n = p.len();
+        let mut rest: BudgetedVec<u32> = BudgetedVec::new();
+        for &u in members {
+            if !prune.iter().any(|&en| p.g.state_bit(p.st[u as usize], en)) {
+                rest.push(u, Some(gate), || {
+                    format!("the liveness SCC pruned nodes of {n} product nodes")
+                })?;
+            }
+        }
         if self.first_only {
             let lbl = self.fresh_label()?;
             for &u in &rest {
@@ -783,8 +808,12 @@ impl Scc {
             return Ok(());
         }
         if !rest.is_empty() {
-            work.extend_from_slice(&rest);
-            work.push(rest.len() as u32);
+            work.extend_from_slice(&rest, Some(gate), || {
+                format!("the liveness SCC work queue of {n} product nodes")
+            })?;
+            work.push(rest.len() as u32, Some(gate), || {
+                format!("the liveness SCC work queue of {n} product nodes")
+            })?;
         }
         Ok(())
     }
@@ -804,27 +833,39 @@ fn search(
     clock: &mut Clock,
 ) -> R<Scc> {
     let n = p.len();
-    let mut scc = Scc::new(n, first_only, collect, target.is_some(), &clock.m.memory)?;
+    let gate = &clock.m.memory;
+    let mut scc = Scc::new(n, first_only, collect, target.is_some(), gate)?;
     // the first pass searches every node, all labeled 0, from the initial pairs on, so the
     // order components complete in is TLC's under a VIEW; each later one, a component strong
     // fairness pruned: its nodes, then their count, on `work`
-    let mut work = Vec::new();
-    let roots: Vec<u32> = if p.g.view {
-        inits.iter().copied().chain(0..n as u32).collect()
-    } else {
-        (0..n as u32).collect()
-    };
+    let mut work: BudgetedVec<u32> = BudgetedVec::new();
+    let roots_cap = if p.g.view { inits.len() + n } else { n };
+    let mut roots: BudgetedVec<u32> = BudgetedVec::with_capacity(roots_cap, Some(gate), || {
+        format!("the liveness SCC roots of {n} product nodes")
+    })?;
+    if p.g.view {
+        for &v in inits {
+            roots.push_within_capacity(v);
+        }
+    }
+    for v in 0..n as u32 {
+        roots.push_within_capacity(v);
+    }
     scc.pass(p, &roots, 0, target, rules, &mut work, clock)?;
+    drop(roots);
     while let Some(len) = work.pop() {
         let lbl = scc.fresh_label()?;
-        let mut set = Vec::with_capacity(len as usize);
+        let mut set: BudgetedVec<u32> =
+            BudgetedVec::with_capacity(len as usize, Some(gate), || {
+                format!("the liveness SCC pruned set of {len} nodes")
+            })?;
         for _ in 0..len {
             let v = work
                 .pop()
                 .expect("a pruned component's nodes are under its count");
             scc.label[v as usize] = lbl;
             scc.rindex[v as usize] = 0;
-            set.push(v);
+            set.push_within_capacity(v);
         }
         scc.pass(p, &set, lbl, None, rules, &mut work, clock)?;
     }

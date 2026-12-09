@@ -225,7 +225,8 @@ impl<'a> Budget<'a> {
     /// `xs` as the entries a value holds, which copies them: the copy is admitted as
     /// [`Budget::push`] admits a growth (including the `List` header).
     pub fn items<T>(&self, xs: Vec<T>) -> R<Items<T>> {
-        let bytes = List::<T>::allocation_bytes(xs.len());
+        let bytes =
+            List::<T>::allocation_bytes(xs.len()).ok_or_else(|| self.failed::<T>(xs.len()))?;
         self.admit(bytes)?;
         self.record_growth(bytes);
         Ok(Items(List::from(xs)))
@@ -234,7 +235,8 @@ impl<'a> Budget<'a> {
     /// A copy of `xs` as the entries a value holds, admitted as [`Budget::items`] admits one,
     /// with no vector between (including the `List` header).
     pub fn items_of<T: Clone>(&self, xs: &[T]) -> R<Items<T>> {
-        let bytes = List::<T>::allocation_bytes(xs.len());
+        let bytes =
+            List::<T>::allocation_bytes(xs.len()).ok_or_else(|| self.failed::<T>(xs.len()))?;
         self.admit(bytes)?;
         self.record_growth(bytes);
         Ok(Items(List::from(xs)))
@@ -242,21 +244,28 @@ impl<'a> Budget<'a> {
 
     /// The `n` entries `xs` yields as the entries a value holds, admitted and charged before
     /// any is made (including the `List` header), so nested allocations see the outer charge:
-    /// built in one allocation where `xs` knows its length exactly.
+    /// built in one allocation where `xs` promises exact length `n`, otherwise collected through
+    /// a budgeted vector so an underestimated `n` never allocates unboundedly before admission.
     pub fn items_from<T>(&self, n: usize, xs: impl Iterator<Item = T>) -> R<Items<T>> {
-        let bytes = List::<T>::allocation_bytes(n);
+        let bytes = List::<T>::allocation_bytes(n).ok_or_else(|| self.failed::<T>(n))?;
         self.admit(bytes)?;
-        self.record_growth(bytes);
-        let list: List<T> = xs.collect();
-        if list.len() > n {
-            let actual = List::<T>::allocation_bytes(list.len());
-            let extra = actual.saturating_sub(bytes);
-            if extra > 0 {
-                self.admit(extra)?;
-                self.record_growth(extra);
+        if xs.size_hint() == (n, Some(n)) {
+            self.record_growth(bytes);
+            let list: List<T> = xs.collect();
+            if list.len() > n {
+                let actual = List::<T>::allocation_bytes(list.len())
+                    .ok_or_else(|| self.failed::<T>(list.len()))?;
+                let extra = actual.saturating_sub(bytes);
+                if extra > 0 {
+                    self.admit(extra)?;
+                    self.record_growth(extra);
+                }
             }
+            Ok(Items(list))
+        } else {
+            let v = self.collect(xs)?;
+            self.items(v)
         }
-        Ok(Items(list))
     }
 
     /// A copy of `xs` as a vector to build a value from, admitted as [`Budget::vec`] admits
@@ -3366,14 +3375,23 @@ mod tests {
         );
         assert!(gate.stopped().is_some());
 
-        // `List` builders charge their header bytes too, even when empty.
-        let header = List::<u8>::allocation_bytes(0);
+        // `List` builders charge their header bytes too, even when empty, and reject
+        // overflowing layouts without panicking.
+        let header = List::<u8>::allocation_bytes(0).unwrap();
         let gate2 = Gate::with_byte_cap(crate::memory::MemoryLimit::default(), header + 16);
         let budget2 = Budget::with_memory(&gate2);
         let _empty = budget2.items::<u8>(Vec::new()).expect("one header fits");
         assert!(
             budget2.items::<u8>(Vec::new()).is_err(),
             "second List header must exceed cap"
+        );
+        let gate3 = Gate::with_byte_cap(crate::memory::MemoryLimit::default(), 128);
+        let budget3 = Budget::with_memory(&gate3);
+        assert!(
+            budget3
+                .items_from(usize::MAX, std::iter::repeat_n(0u64, usize::MAX))
+                .is_err(),
+            "overflowing layout must return Fault, not panic"
         );
     }
 }

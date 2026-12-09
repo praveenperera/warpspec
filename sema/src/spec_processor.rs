@@ -625,4 +625,28 @@ mod tests {
             })
         );
     }
+
+    #[test]
+    fn bare_instance_imports_named_instance_for_override_resolution() {
+        let base = "---- MODULE Base ----\nF == 1\n====\n";
+        let mid = "---- MODULE Mid ----\nI == INSTANCE Base\n====\n";
+        let root = "---- MODULE Root ----\nINSTANCE Mid\nG == I!F\n====\n";
+        let user = load("Root", root, &[("Base", base), ("Mid", mid)]);
+        let std = HashMap::new();
+        let scopes = Scopes::new(&user, &std, "Root");
+
+        let parsed = syntax_cfg::parse("Root.cfg", "CONSTANT F = [Base] 7\nINIT G\n").unwrap();
+        let cfg = from_config(parsed).unwrap();
+        let proc = SpecProcessor::new(&scopes, &cfg.base, &cfg.scoped_values).unwrap();
+
+        assert_eq!(
+            proc.resolve_in_name("Root", "I!F"),
+            ResolvedOverride::Cfg(OverrideEntry {
+                module: Some("Base".into()),
+                name: "F".into(),
+                kind: OverrideKind::Value(Value::Int(7)),
+                order: 0,
+            })
+        );
+    }
 }

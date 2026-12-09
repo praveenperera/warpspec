@@ -52,10 +52,13 @@ enum Flag {
 }
 
 impl<T> List<T> {
-    /// The total bytes allocated for a `List<T>` of `len` parts (header + padded parts).
+    /// The total bytes allocated for a `List<T>` of `len` parts (header + padded parts), or
+    /// `None` if the layout overflows `isize::MAX`.
     #[inline]
-    pub fn allocation_bytes(len: usize) -> u64 {
-        Self::layout(len).0.size() as u64
+    pub fn allocation_bytes(len: usize) -> Option<u64> {
+        let parts = Layout::array::<T>(len).ok()?;
+        let (whole, _) = Layout::new::<Header>().extend(parts).ok()?;
+        Some(whole.pad_to_align().size() as u64)
     }
 
     /// The allocation of a list of `len` parts, and where its parts start in it.
