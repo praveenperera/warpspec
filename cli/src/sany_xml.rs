@@ -624,6 +624,7 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
     // Match each full entry to its RefKey and UID
     let mut full_entries: BTreeMap<u32, (RefKey, String, Vec<SExpr>)> = BTreeMap::new();
     let mut root_module_uid: Option<u32> = None;
+    let mut all_module_uids: Vec<u32> = Vec::new();
 
     for (module_name, entries) in module_entries {
         for expr in entries {
@@ -671,6 +672,9 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
                 loc: Some((module_name.clone(), line, col)),
             };
             let uid = intern(key.clone());
+            if tag == "ModuleNode" && name == module_name && !all_module_uids.contains(&uid) {
+                all_module_uids.push(uid);
+            }
             if module_name == root {
                 root_keys.push(key.clone());
                 if tag == "ModuleNode" && name == root {
@@ -750,10 +754,18 @@ pub fn export_xml(checked: &Checked, library: &Library, restrict: bool, terse: b
     }
 
     w.close("context");
-    if let Some(uid) = root_module_uid {
-        w.open("ModuleNodeRef");
-        w.leaf("UID", &uid.to_string());
-        w.close("ModuleNodeRef");
+    if restrict {
+        if let Some(uid) = root_module_uid {
+            w.open("ModuleNodeRef");
+            w.leaf("UID", &uid.to_string());
+            w.close("ModuleNodeRef");
+        }
+    } else {
+        for uid in all_module_uids {
+            w.open("ModuleNodeRef");
+            w.leaf("UID", &uid.to_string());
+            w.close("ModuleNodeRef");
+        }
     }
     w.close("modules");
     w.finish()
@@ -841,7 +853,11 @@ fn write_sexpr(w: &mut XmlWriter, expr: &SExpr, uid_of: &BTreeMap<RefKey, u32>) 
     match expr {
         SExpr::Leaf { tag, text } => w.leaf(tag, text),
         SExpr::Ref(key) => {
-            let ref_tag = format!("{}Ref", key.tag);
+            // `sany.xsd` names references to `TheoremDefNode` as `TheoremDefRef`
+            let ref_tag = match key.tag.as_str() {
+                "TheoremDefNode" => "TheoremDefRef".to_string(),
+                other => format!("{other}Ref"),
+            };
             let uid = uid_of.get(key).copied().unwrap_or(0);
             w.open(&ref_tag);
             w.leaf("UID", &uid.to_string());

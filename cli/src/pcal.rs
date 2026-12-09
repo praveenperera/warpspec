@@ -290,7 +290,7 @@ pub fn check_stale_translation(module: &str, text: &str) -> Option<String> {
 
     let tla_stale = recorded.tla.as_deref().is_some_and(|want| {
         let actual = warpspec_pcal::checksum::checksum_lines(&lines[begin + 1..end]);
-        !want.eq_ignore_ascii_case(&actual)
+        want != actual
     });
 
     let pcal_stale = match recorded.pcal.as_deref() {
@@ -301,7 +301,7 @@ pub fn check_stale_translation(module: &str, text: &str) -> Option<String> {
                     let tr_begin = find_token_pair(&tr.lines, 0, ("BEGIN", "TRANSLATION"))
                         .and_then(|idx| parse_checksum_line(&tr.lines[idx]))
                         .and_then(|c| c.pcal);
-                    tr_begin.is_some_and(|actual| !want.eq_ignore_ascii_case(&actual))
+                    tr_begin.is_some_and(|actual| want != actual)
                 }
                 // TLC's Validator treats an unparseable PlusCal algorithm with a recorded checksum
                 // as a mismatch so syntax-breaking edits still warn while old TLA+ runs

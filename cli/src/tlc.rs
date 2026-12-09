@@ -627,6 +627,11 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             Some((d, u)) => (d, u),
             None => (runner::Simulate::DEFAULT_DEPTH, false),
         };
+        // TLC applies `-aril` only when `-seed` is explicitly given and `aril > 0`
+        let effective_aril = match (seed, aril) {
+            (Some(_), Some(a)) if a > 0 => a,
+            _ => 0,
+        };
         inv.simulate = Some(
             runner::Simulate::tlc(
                 traces,
@@ -637,7 +642,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                     || runner::SimSeed::Own(check::random_seed()),
                     runner::SimSeed::Tlc,
                 ),
-                aril.unwrap_or(0),
+                effective_aril,
                 sim_file,
             )
             .map_err(|why| {
@@ -774,14 +779,15 @@ fn sim_num(v: &str) -> Result<i64, ArgError> {
     })
 }
 
-/// `-depth N` as TLC parses it, a Java int: positive, or `-1` for unbounded behavior length
+/// `-depth N` as TLC parses it, a Java int: positive, or `-1` (and `i32::MAX`) for unbounded
+/// behavior length
 fn sim_depth(v: &str) -> Result<(u64, bool), ArgError> {
     let n: i32 = v.parse().map_err(|_| {
         ArgError::Tlc(format!(
             "Error: An integer for trace length required. But encountered {v}"
         ))
     })?;
-    if n == -1 {
+    if n == -1 || n == i32::MAX {
         return Ok((runner::Simulate::UNBOUNDED_DEPTH, true));
     }
     u64::try_from(n)
@@ -1818,6 +1824,10 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 bare_end: draft.trace_bare_end,
                 view_error: draft.view_error.as_ref(),
                 rebuild: draft.rebuild.as_ref(),
+                error_state_only: draft
+                    .simulation
+                    .as_ref()
+                    .is_some_and(|s| s.plan.unbounded_depth),
             },
             draft.mode,
             report.overflow_cause(),
@@ -2154,6 +2164,7 @@ fn found_failure(
             bare_end: false,
             view_error: None,
             rebuild: None,
+            error_state_only: false,
         },
         mode,
         cause,
@@ -2180,6 +2191,8 @@ struct Trace<'a> {
     view_error: Option<&'a ViewError>,
     /// The error TLC raises rebuilding its last step, which it prints instead of that state
     rebuild: Option<&'a crate::report::Rebuild>,
+    /// Under `-simulate -depth -1`, TLC emits code 2120 and only the final error state (code 2216)
+    error_state_only: bool,
 }
 
 /// TLC's messages for one failure: what failed, with the layout overflow `cause` behind it,
@@ -2200,6 +2213,7 @@ fn failure(
         bare_end,
         view_error,
         rebuild,
+        error_state_only,
     } = trace;
     let mut steps = trace_text.map(|t| steps(t, bare_end)).unwrap_or_default();
     // the newline that ends a violating initial state's text, unless it prints bare
@@ -2210,6 +2224,17 @@ fn failure(
         .map(|(_, vars)| vars.trim_end());
     let error = |code: u16, text: String| Msg::new(code, Class::Error, text);
     let behavior = || error(2121, "The behavior up to this point is:".into());
+    let emit_error_state = |out: &mut Lines, steps: &[Step]| {
+        out.push(Msg::new(2120, Class::Info, "The error state is:\n"));
+        if let Some(Step::State { vars, .. }) =
+            steps.iter().rev().find(|s| matches!(s, Step::State { .. }))
+        {
+            out.push(Msg {
+                plain: Some(format!("State :\n{vars}\n")),
+                ..Msg::new(2216, Class::State, format!(":\n{vars}\n"))
+            });
+        }
+    };
     match v {
         // TLC prints a violating initial state inside the message
         Verdict::Violated { property } => match initial.or(match steps.as_slice() {
@@ -2223,6 +2248,10 @@ fn failure(
             _ => {
                 out.push(error(2110, format!("Invariant {property} is violated.")));
                 if !steps.is_empty() {
+                    if error_state_only {
+                        emit_error_state(out, &steps);
+                        return;
+                    }
                     out.push(behavior());
                 }
             }
@@ -2230,6 +2259,10 @@ fn failure(
         Verdict::Deadlock => {
             out.push(error(2114, "Deadlock reached.".into()));
             if !steps.is_empty() {
+                if error_state_only {
+                    emit_error_state(out, &steps);
+                    return;
+                }
                 out.push(behavior());
             }
         }
@@ -2926,21 +2959,24 @@ mod tests {
             bare.simulate.map(|s| (s.traces, s.num)),
             Some((runner::Simulate::UNBOUNDED_TRACES, Some(i64::MAX)))
         );
-        // -simulate file=PREFIX,num=N and -depth -1 and -aril N
+        // -simulate file=PREFIX,num=N and -depth -1 and -seed/-aril N
         let with_file = parsed(&[
             "-simulate",
             "file=sim_out,num=3",
             "-depth",
             "-1",
+            "-seed",
+            "9",
             "-aril",
             "42",
             "S",
         ])
-        .expect("simulate with file, depth -1, aril parses");
+        .expect("simulate with file, depth -1, seed, aril parses");
         assert!(with_file.ignored.is_empty(), "{:?}", with_file.ignored);
         let sim = with_file.simulate.expect("simulation");
         assert_eq!(sim.traces, 3);
         assert_eq!(sim.depth, runner::Simulate::UNBOUNDED_DEPTH);
+        assert!(sim.unbounded_depth);
         assert_eq!(sim.aril, 42);
         assert!(
             sim.file.as_ref().is_some_and(|p| p.ends_with("sim_out")),
@@ -2948,6 +2984,12 @@ mod tests {
             sim.file
         );
         assert_ne!(sim.rng_seed(), sim.seed.bits());
+        // TLC ignores -aril without -seed and treats negative aril as 0
+        let aril_no_seed = parsed(&["-simulate", "num=1", "-aril", "7", "S"]).expect("parses");
+        assert_eq!(aril_no_seed.simulate.expect("sim").aril, 0);
+        let neg_aril =
+            parsed(&["-simulate", "num=1", "-seed", "9", "-aril", "-5", "S"]).expect("parses");
+        assert_eq!(neg_aril.simulate.expect("sim").aril, 0);
 
         let inv = parsed(&["-depth", "5", "-seed", "-1", "-dfid", "6", "S"]).expect("parses");
         assert_eq!(inv.dfid, NonZeroU32::new(6));

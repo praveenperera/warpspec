@@ -470,17 +470,6 @@ pub fn run(mut opts: CheckOptions) -> Report {
                 Ran::Settled(v) => (v, false),
                 Ran::Compiled(v) => (v, true),
             };
-        // `-lncheck off` skips only the final exhaustive temporal liveness cycle violation while
-        // keeping all safety, initial-state, action properties, and temporal atom evaluations
-        if opts.lncheck_off
-            && mode == Mode::Exhaustive
-            && let Verdict::LivenessViolated {
-                stats: Some(stats), ..
-            } = verdict
-        {
-            draft.clear_trace();
-            verdict = Verdict::Passed(*stats);
-        }
         // tier 0 declines a SPECIFICATION with no [][Next]_v, so only a compiled verdict
         // reads the model's own stop there
         if compiled {
@@ -568,6 +557,18 @@ pub fn run(mut opts: CheckOptions) -> Report {
                     v
                 }
             };
+        }
+        // `-lncheck off` skips only the final exhaustive temporal liveness cycle violation (for
+        // compiled, cold tier-0, and tier-0 fallback runs alike) while keeping all safety,
+        // initial-state, action properties, and temporal atom evaluations
+        if opts.lncheck_off
+            && mode == Mode::Exhaustive
+            && let Verdict::LivenessViolated {
+                stats: Some(stats), ..
+            } = verdict
+        {
+            draft.clear_trace();
+            verdict = Verdict::Passed(*stats);
         }
         let unsettled = match failed {
             Some(failed) if matches!(verdict, Verdict::EncodingLimit(_)) => {
@@ -716,6 +717,15 @@ fn module_reads_tlc_config(module: &warpspec_syntax::ast::Module) -> bool {
                     }
                 }
             },
+            Unit::Instance { instance: inst, .. } => {
+                if inst.substs.iter().any(|s| match &s.value {
+                    warpspec_syntax::ast::OpOrExpr::Expr(e) => expr_reads_tlc_config(e),
+                    warpspec_syntax::ast::OpOrExpr::Lambda(l) => expr_reads_tlc_config(&l.body),
+                    warpspec_syntax::ast::OpOrExpr::Op(_) => false,
+                }) {
+                    return true;
+                }
+            }
             Unit::Assume { expr, .. } if expr_reads_tlc_config(expr) => return true,
             Unit::Theorem(thm) => match &thm.body {
                 AssumeProveOrExpr::Expr(e) if expr_reads_tlc_config(e) => return true,
@@ -780,7 +790,16 @@ fn expr_reads_tlc_config(expr: &warpspec_syntax::ast::Expr) -> bool {
             fs.iter().any(|(_, e)| expr_reads_tlc_config(e))
         }
         ExprKind::Except(base, specs) => {
-            expr_reads_tlc_config(base) || specs.iter().any(|s| expr_reads_tlc_config(&s.value))
+            expr_reads_tlc_config(base)
+                || specs.iter().any(|s| {
+                    expr_reads_tlc_config(&s.value)
+                        || s.path.iter().any(|c| match c {
+                            warpspec_syntax::ast::ExceptComponent::Index(es) => {
+                                es.iter().any(expr_reads_tlc_config)
+                            }
+                            warpspec_syntax::ast::ExceptComponent::Field(_) => false,
+                        })
+                })
         }
         ExprKind::Action { action, sub, .. } => {
             expr_reads_tlc_config(action) || expr_reads_tlc_config(sub)
@@ -1321,77 +1340,20 @@ fn run_ready(opts: &CheckOptions, report: &mut Draft, mut ready: Ready) -> Resul
         plan.threads = 1;
     }
     crate::progress::search_starts(report);
-    let (output, mut parsed) = if let Search::Simulate(sim) = &plan.search
-        && sim.unbounded
-        && cuda_found.is_none()
-    {
-        // Loop bounded chunks so `host/src/simulate.rs`'s per-block result accumulator stays O(1)
-        let mut total_traces = 0u64;
-        let mut total_generated = 0u64;
-        let mut total_secs = 0.0f64;
-        let mut max_depth = 0u64;
-        let mut chunk_idx = 0u64;
-        loop {
-            let mut chunk_sim = sim.clone();
-            chunk_sim.traces = Simulate::UNBOUNDED_CHUNK;
-            if chunk_idx > 0 {
-                chunk_sim.aril = chunk_sim.aril.wrapping_add(chunk_idx as i64);
-            }
-            let chunk_plan = RunPlan {
-                threads: plan.threads,
-                skip_liveness: plan.skip_liveness,
-                no_deadlock: plan.no_deadlock,
-                no_trace: plan.no_trace,
-                search: Search::Simulate(chunk_sim),
-            };
-            let out = match runner::run(exe, &chunk_plan) {
-                Ok(o) => o,
-                Err(e) => {
-                    report.symmetry_liveness = None;
-                    return without_trace(
-                        opts,
-                        report,
-                        cuda_found.as_ref(),
-                        e,
-                        "the CPU runner that reconstructs it did not run: ",
-                    );
-                }
-            };
-            let mut p = out.parse_outcome();
-            total_secs += out.seconds;
-            if let Some(run) = p.simulation.as_mut() {
-                total_traces = total_traces.saturating_add(run.traces_completed);
-                total_generated = total_generated.saturating_add(run.states_generated);
-                max_depth = max_depth.max(run.max_depth_reached);
-                if !matches!(p.verdict, Verdict::Simulated) {
-                    run.traces_completed = total_traces;
-                    run.states_generated = total_generated;
-                    run.max_depth_reached = max_depth;
-                    run.seconds = total_secs;
-                    break (out, p);
-                }
-            } else {
-                break (out, p);
-            }
-            chunk_idx = chunk_idx.wrapping_add(1);
+    let output = match runner::run(exe, &plan) {
+        Ok(o) => o,
+        Err(e) => {
+            report.symmetry_liveness = None;
+            return without_trace(
+                opts,
+                report,
+                cuda_found.as_ref(),
+                e,
+                "the CPU runner that reconstructs it did not run: ",
+            );
         }
-    } else {
-        let out = match runner::run(exe, &plan) {
-            Ok(o) => o,
-            Err(e) => {
-                report.symmetry_liveness = None;
-                return without_trace(
-                    opts,
-                    report,
-                    cuda_found.as_ref(),
-                    e,
-                    "the CPU runner that reconstructs it did not run: ",
-                );
-            }
-        };
-        let p = out.parse_outcome();
-        (out, p)
     };
+    let mut parsed = output.parse_outcome();
     // the runner names an overflow beside the invariant a level failed in its typed stop record,
     // whose successor may fail an invariant TLC checks first
     let rerun_overflow = parsed.level_overflow;

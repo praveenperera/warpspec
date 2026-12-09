@@ -610,10 +610,7 @@ pub struct Simulate {
     pub aril: i64,
     /// `-simulate file=PREFIX`: write completed behaviors to `PREFIX_<worker>_<n>` as TLA+ modules
     pub file: Option<PathBuf>,
-    /// True when `warpspec tlc -simulate` omitted `num=`, so the CLI loops bounded chunks in O(1)
-    /// memory until an error is found or Ctrl-C terminates the run
-    pub unbounded: bool,
-    /// True when `-depth -1` / `--depth -1` requested unbounded behavior length
+    /// True when `-depth -1` / `--depth -1` (or `-depth 2147483647`) requested unbounded length
     pub unbounded_depth: bool,
     /// TLC worker count, used to name worker-local behavior files `{prefix}_{worker}_{n}`
     pub workers: u32,
@@ -627,16 +624,14 @@ pub struct Simulate {
 impl Simulate {
     /// Unbounded trace count reported for `warpspec tlc -simulate` when `num=` is omitted
     pub const UNBOUNDED_TRACES: u64 = i64::MAX as u64;
-    /// Behaviors walked per chunk in unbounded simulation so host block buffers stay O(1)
-    pub const UNBOUNDED_CHUNK: u64 = 100_000;
     /// Unbounded behavior depth for `-depth -1`
     pub const UNBOUNDED_DEPTH: u64 = i32::MAX as u64;
 
     /// Effective 64-bit seed passed to the simulation RNG, mixing `aril` into `seed` when
-    /// `aril != 0`
+    /// `aril > 0` (matching TLC's `RandomGenerator`, which advances 0 draws for `aril <= 0`)
     pub fn rng_seed(&self) -> u64 {
         let base = self.seed.bits();
-        if self.aril == 0 {
+        if self.aril <= 0 {
             base
         } else {
             let mut z = (self.aril as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
@@ -659,7 +654,6 @@ impl Simulate {
         aril: i64,
         file: Option<PathBuf>,
     ) -> Result<Self, String> {
-        let unbounded = num.is_none();
         let traces = match num {
             // without num TLC walks until an error or Ctrl-C
             None => Self::UNBOUNDED_TRACES,
@@ -680,7 +674,6 @@ impl Simulate {
             seed,
             aril,
             file,
-            unbounded,
             unbounded_depth,
             workers: workers.get(),
             num: Some(num.unwrap_or(i64::MAX)),
@@ -708,7 +701,6 @@ impl Simulate {
             seed,
             aril,
             file: None,
-            unbounded: false,
             unbounded_depth,
             workers: workers.get(),
             num,
@@ -1598,7 +1590,6 @@ mod tests {
                 seed: SimSeed::Own(9),
                 aril: 0,
                 file: None,
-                unbounded: false,
                 unbounded_depth: false,
                 workers: 1,
                 num: Some(500),
@@ -1621,7 +1612,6 @@ mod tests {
                 seed: SimSeed::Tlc(-3),
                 aril: 0,
                 file: None,
-                unbounded: false,
                 unbounded_depth: false,
                 workers: 1,
                 num: Some(1),
@@ -1651,7 +1641,6 @@ mod tests {
                     seed: SimSeed::Own(9),
                     aril: 0,
                     file: None,
-                    unbounded: false,
                     unbounded_depth: false,
                     workers: 1,
                     num: Some(500),

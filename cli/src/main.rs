@@ -1079,7 +1079,6 @@ mod tests {
                 seed: runner::SimSeed::Own(5),
                 aril: 0,
                 file: None,
-                unbounded: false,
                 unbounded_depth: false,
                 workers: 4,
                 num: Some(2_500),

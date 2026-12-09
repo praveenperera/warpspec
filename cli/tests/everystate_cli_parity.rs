@@ -396,7 +396,37 @@ fn simulate_depth_minus_one_walks_past_default_depth() {
             text.contains("Invariant Inv is violated."),
             "{backend}: {text}"
         );
+        // Under `-depth -1`, TLC emits code 2120 ("The error state is:") instead of the full trace
+        assert!(text.contains("The error state is:"), "{backend}: {text}");
+        assert!(text.contains("x = 150"), "{backend}: {text}");
     }
+
+    // `-tool -depth -1` frames message 2120 and 2216
+    let tool_out = tlc_on(
+        "jit",
+        dir.path(),
+        &[
+            "-tool",
+            "-workers",
+            "1",
+            "-simulate",
+            "num=1",
+            "-depth",
+            "-1",
+            "DeepFail",
+        ],
+    );
+    let tool_text = stdout(&tool_out);
+    assert_eq!(tool_out.status.code(), Some(12), "{tool_text}");
+    assert_strict_tool_frames(&tool_text);
+    assert!(
+        tool_text.contains("@!@!@STARTMSG 2120:0 @!@!@"),
+        "{tool_text}"
+    );
+    assert!(
+        tool_text.contains("@!@!@STARTMSG 2216:4 @!@!@"),
+        "{tool_text}"
+    );
 
     // `warpspec check --simulate --depth -1` also reaches x = 150 (exit 12)
     let chk = check_on(
@@ -418,37 +448,40 @@ fn simulate_depth_minus_one_walks_past_default_depth() {
     assert_eq!(report["result"], "violation");
     assert_eq!(report["violation"]["property"], "Inv");
 
-    // `-depth -1` refuses specs reading `TLCGet("config")` rather than silently exposing i32::MAX
+    // `-depth -1` and `-depth 2147483647` refuse specs reading `TLCGet("config")` (including
+    // inside EXCEPT selectors) rather than silently exposing i32::MAX where TLC exposes -1
     write_file(
         dir.path(),
         "DepthCfg.tla",
-        "---- MODULE DepthCfg ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = TLCGet(\"config\").depth\nNext == x' = x\n====\n",
+        "---- MODULE DepthCfg ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = [[k \\in {-1, 0} |-> 0] EXCEPT ![TLCGet(\"config\").depth] = 1]\nNext == x' = x\n====\n",
     );
     write_file(dir.path(), "DepthCfg.cfg", "INIT Init\nNEXT Next\n");
-    let cfg_refused = tlc_on(
-        "jit",
-        dir.path(),
-        &[
-            "-workers",
-            "1",
-            "-simulate",
-            "num=1",
-            "-depth",
-            "-1",
-            "DepthCfg",
-        ],
-    );
-    assert_eq!(
-        cfg_refused.status.code(),
-        Some(1),
-        "{}",
-        stdout(&cfg_refused)
-    );
-    assert!(
-        stdout(&cfg_refused).contains("TLCGet(\"config\").depth"),
-        "{}",
-        stdout(&cfg_refused)
-    );
+    for depth_arg in ["-1", "2147483647"] {
+        let cfg_refused = tlc_on(
+            "jit",
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-simulate",
+                "num=1",
+                "-depth",
+                depth_arg,
+                "DepthCfg",
+            ],
+        );
+        assert_eq!(
+            cfg_refused.status.code(),
+            Some(1),
+            "{depth_arg}: {}",
+            stdout(&cfg_refused)
+        );
+        assert!(
+            stdout(&cfg_refused).contains("TLCGet(\"config\").depth"),
+            "{depth_arg}: {}",
+            stdout(&cfg_refused)
+        );
+    }
 }
 
 #[test]
@@ -496,6 +529,53 @@ fn simulate_aril_is_honored_and_mixes_rng_seed() {
         "{text}"
     );
     assert!(!text.contains("-aril is ignored"), "{text}");
+
+    // TLC ignores `-aril` without `-seed` and treats negative `-aril` as 0
+    let no_seed = tlc_on(
+        "jit",
+        dir.path(),
+        &[
+            "-workers",
+            "1",
+            "-simulate",
+            "num=1",
+            "-depth",
+            "2",
+            "-aril",
+            "7",
+            "DetAril",
+        ],
+    );
+    assert_eq!(no_seed.status.code(), Some(0), "{}", stdout(&no_seed));
+    assert!(
+        stdout(&no_seed).contains("and aril 0"),
+        "{}",
+        stdout(&no_seed)
+    );
+
+    let neg = tlc_on(
+        "jit",
+        dir.path(),
+        &[
+            "-workers",
+            "1",
+            "-simulate",
+            "num=1",
+            "-depth",
+            "2",
+            "-seed",
+            "42",
+            "-aril",
+            "-5",
+            "DetAril",
+        ],
+    );
+    assert_eq!(neg.status.code(), Some(0), "{}", stdout(&neg));
+    assert!(
+        stdout(&neg).contains("Simulation using seed 42 and aril 0"),
+        "{}",
+        stdout(&neg)
+    );
 
     // Mixing different `aril` values into the same base seed alters the random trajectories
     let run_aril = |aril: &str| {
@@ -709,7 +789,37 @@ end algorithm; *)
         stdout(&tlc_broken)
     );
 
-    // 6. Wildcard `\in STRING` suppresses both checksums
+    // 6. Uppercase hex in recorded checksum does not match (TLC compares checksums case-sensitively)
+    let upper_hex: String = fresh
+        .lines()
+        .map(|l| {
+            if l.starts_with("\\* BEGIN TRANSLATION") {
+                l.to_uppercase()
+            } else {
+                l.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n";
+    let upper_hex = upper_hex
+        .replace("CHKSUM(PCAL)", "chksum(pcal)")
+        .replace("CHKSUM(TLA)", "chksum(tla)");
+    if upper_hex != fresh {
+        std::fs::write(&path, &upper_hex).expect("write upper hex");
+        let sany_upper = run_raw(dir.path(), &["sany", "--json", "PcalStale.tla"], &[]);
+        assert_eq!(sany_upper.status.code(), Some(0));
+        assert!(
+            !json(&sany_upper)["specs"][0]["warnings"]
+                .as_array()
+                .expect("warnings")
+                .is_empty(),
+            "uppercase hex checksum should trigger stale warning: {}",
+            stdout(&sany_upper)
+        );
+    }
+
+    // 7. Wildcard `\in STRING` suppresses both checksums
     let suppressed: String = both_edited
         .lines()
         .map(|l| {
@@ -1034,7 +1144,7 @@ fn java_xmlexporter_exports_sany_xml_and_matches_tla2tools() {
     let spec = write_file(
         dir.path(),
         "XmlSample.tla",
-        "---- MODULE XmlSample ----\nEXTENDS Naturals, Helper\nCONSTANT N\nVARIABLE x\nASSUME N > 0\nInc(a) == Double(a) + 1\nInit == x = 0\nNext == x' = Inc(x)\n====\n",
+        "---- MODULE XmlSample ----\nEXTENDS Naturals, Helper\nCONSTANT N\nVARIABLE x\nASSUME N > 0\nInc(a) == Double(a) + 1\nInit == x = 0\nNext == x' = Inc(x)\nTHEOREM T == TRUE\n====\n",
     );
 
     // `-h` prints usage and exits 0
@@ -1080,6 +1190,17 @@ fn java_xmlexporter_exports_sany_xml_and_matches_tla2tools() {
     assert!(xml.contains("<uniquename>Double</uniquename>"), "{xml}");
     assert!(xml.contains("<leibnizparam>"), "{xml}");
     assert!(xml.contains("<ModuleNodeRef>"), "{xml}");
+    assert!(xml.contains("<TheoremDefRef>"), "{xml}");
+    assert!(
+        !xml.contains("<TheoremDefNodeRef>"),
+        "sany.xsd names TheoremDefNode references TheoremDefRef:\n{xml}"
+    );
+    // Without `-r`, `<modules>` lists `<ModuleNodeRef>` for dependencies as well as root
+    let after_ctx = xml.split("</context>").nth(1).unwrap_or("");
+    assert!(
+        after_ctx.matches("<ModuleNodeRef>").count() >= 2,
+        "non-restricted XML should list dependency ModuleNodeRefs:\n{after_ctx}"
+    );
 
     // Every `<...Ref><UID>k</UID>` must resolve to an `<entry><UID>k</UID>` in `<context>`
     let defined_uids: std::collections::HashSet<&str> = xml
