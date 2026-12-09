@@ -36,6 +36,19 @@ use crate::value::{Atom, Budget, Interner, Items, Value};
 
 mod locals;
 
+/// Immutable snapshot of the spec, cfg, and imported module texts captured at load time so
+/// parallel BFS workers never re-read mutable files from disk.
+#[derive(Clone, Debug)]
+pub(crate) struct WorkerSnapshot {
+    pub(crate) root_file: String,
+    pub(crate) cfg_name: String,
+    pub(crate) cfg_text: String,
+    pub(crate) root_text: String,
+    /// Non-standard imported modules `(module_name, source_text)` loaded beside the root.
+    pub(crate) modules: Vec<(String, String)>,
+    pub(crate) opts: Options,
+}
+
 /// A spec and its cfg, ready to check
 pub struct Program {
     pub(crate) interner: Interner,
@@ -99,8 +112,8 @@ pub struct Program {
     pub(crate) model_order: Vec<String>,
     /// Whether any search-phase expression reaches `TLCExt!Trace`
     pub(crate) uses_trace: bool,
-    /// Original inputs used to construct worker-local `Program` clones for parallel BFS
-    pub(crate) worker_seed: Option<(PathBuf, PathBuf, Options)>,
+    /// Immutable snapshot used to construct worker-local `Program` clones for parallel BFS
+    pub(crate) worker_snapshot: Option<WorkerSnapshot>,
     /// How many strings and names were interned when the spec loaded, before evaluation
     /// made any
     pub(crate) interned_at_load: usize,
@@ -472,42 +485,66 @@ fn value_err(f: Fault) -> Stop {
 
 /// Loads the spec `spec` under the cfg `cfg`
 pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
-    load_inner(spec, cfg_path, opts, None)
+    let cfg_name = cfg_path.display().to_string();
+    let cfg_text = std::fs::read_to_string(cfg_path)
+        .map_err(|e| config(format!("cannot read {cfg_name}: {e}")))?;
+    load_inner(spec, &cfg_name, &cfg_text, opts, None, None)
 }
 
-/// Loads `spec` under `cfg` for a parallel worker thread, preserving the coordinator's exact
-/// post-startup interner rank order (`interner_names`) so atom ranks match 1-for-1 across threads.
+/// Loads `snapshot` for a parallel worker thread from an immutable in-memory snapshot (using
+/// `root_spec_path` pointing to a private snapshot copy of the root `.tla` file), preserving
+/// the coordinator's exact post-startup interner rank order (`interner_names`).
 pub(crate) fn load_for_worker(
-    spec: &Path,
-    cfg_path: &Path,
-    opts: &Options,
+    root_spec_path: &Path,
+    snapshot: &WorkerSnapshot,
     interner_names: &[String],
 ) -> L<Program> {
-    load_inner(spec, cfg_path, opts, Some(interner_names))
+    load_inner(
+        root_spec_path,
+        &snapshot.cfg_name,
+        &snapshot.cfg_text,
+        &snapshot.opts,
+        Some(interner_names),
+        Some(&snapshot.modules),
+    )
 }
 
 fn load_inner(
     spec: &Path,
-    cfg_path: &Path,
+    cfg_name: &str,
+    cfg_text: &str,
     opts: &Options,
     interner_names: Option<&[String]>,
+    snapshot_modules: Option<&[(String, String)]>,
 ) -> L<Program> {
-    let cfg =
-        cfg::parse_file(cfg_path).map_err(|d| match cfg::out_of_range_numeral(&d.diagnostic) {
+    let cfg = cfg::parse(cfg_name, cfg_text).map_err(|d| {
+        match cfg::out_of_range_numeral(&d.diagnostic) {
             Some(n) => too_big(n),
             None => config(d.to_string()),
-        })?;
-    let path = opts
-        .lib_first
-        .iter()
-        .cloned()
-        .map(SearchDir::Dir)
-        .chain([SearchDir::RootDir])
-        .chain(opts.libs.iter().cloned().map(SearchDir::Dir))
-        .collect();
-    let library = bundled::all().fold(Library::with_path(path), |lib, (n, src)| {
-        lib.with_module(n, src)
-    });
+        }
+    })?;
+    let library = if let Some(mods) = snapshot_modules {
+        // Worker mode: resolve imports strictly from the coordinator's captured module texts
+        // plus bundled modules, never re-reading user directories on disk.
+        let lib = bundled::all().fold(
+            Library::with_path(vec![SearchDir::RootDir]),
+            |lib, (n, src)| lib.with_module(n, src),
+        );
+        mods.iter()
+            .fold(lib, |lib, (n, src)| lib.with_module(n.clone(), src.clone()))
+    } else {
+        let path = opts
+            .lib_first
+            .iter()
+            .cloned()
+            .map(SearchDir::Dir)
+            .chain([SearchDir::RootDir])
+            .chain(opts.libs.iter().cloned().map(SearchDir::Dir))
+            .collect();
+        bundled::all().fold(Library::with_path(path), |lib, (n, src)| {
+            lib.with_module(n, src)
+        })
+    };
     let checked = check_file(spec, &library);
     if !checked.accepted() {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
@@ -657,8 +694,30 @@ fn load_inner(
     loader.sany_levels = sany_levels(&checked);
     loader.substitutions = substitutions;
     let mut prog = loader.finish(&cfg, opts, &fresh)?;
-    if interner_names.is_none() {
-        prog.worker_seed = Some((spec.to_path_buf(), cfg_path.to_path_buf(), opts.clone()));
+    if interner_names.is_none()
+        && let Some(root_sf) = checked
+            .sources()
+            .iter()
+            .find(|f| f.name.as_ref() == checked.root())
+    {
+        let root_file = spec
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| format!("{}.tla", checked.root()));
+        let modules = checked
+            .sources()
+            .iter()
+            .filter(|f| !f.standard && f.name.as_ref() != checked.root())
+            .map(|f| (f.name.to_string(), f.text.to_string()))
+            .collect();
+        prog.worker_snapshot = Some(WorkerSnapshot {
+            root_file,
+            cfg_name: cfg_name.to_string(),
+            cfg_text: cfg_text.to_string(),
+            root_text: root_sf.text.to_string(),
+            modules,
+            opts: opts.clone(),
+        });
     }
     Ok(prog)
 }
@@ -2514,7 +2573,7 @@ impl<'a> Loader<'a> {
             model_values,
             model_order,
             uses_trace,
-            worker_seed: None,
+            worker_snapshot: None,
             interned_at_load,
             interner,
             vars: var_names,

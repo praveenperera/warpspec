@@ -522,6 +522,7 @@ impl<'p> Machine<'p> {
             Java::TlcDefer => return Ok(Value::TRUE),
             Java::TlcCache => return self.tlc_cache(args, env, cx),
             Java::PickSuccessor => return self.pick_successor(args, env, cx),
+            Java::ToTrace => return self.to_trace_arg(args, env, cx),
             _ => {}
         }
         let vals = args
@@ -731,15 +732,37 @@ impl<'p> Machine<'p> {
                     self.drew.set(true);
                 }
                 let fp64 = crate::fp64::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)));
-                let mv_idx = |name: &str| self.model_index(name);
-                let fp = fp64.fingerprint(v, &mv_idx, budget)?;
+                let fp = fp64.fingerprint(v, budget)?;
                 Ok(Value::Int(i64::from(fp as i32)))
             }
             (Java::TlcTrace, []) => {
-                let prefix = self.trace_prefix.borrow().clone().ok_or_else(|| {
-                    Fault::eval("Trace cannot be evaluated without a current state")
-                })?;
-                Ok(Value::tuple(budget.items(prefix)?))
+                if let Some(prefix) = self.trace_prefix.borrow().clone() {
+                    return Ok(Value::tuple(budget.items(prefix)?));
+                }
+                // Inside Init once all state variables are assigned, TLC exposes the 1-state
+                // prefix `<<[v1 |-> ..., ...]>>`.
+                let current_vals: Option<Vec<Value>> = match cx.cur {
+                    crate::eval::St::Full(s) => Some(s.to_vec()),
+                    crate::eval::St::Partial(p)
+                        if p.len() >= self.prog.vars.len()
+                            && p[..self.prog.vars.len()].iter().all(Option::is_some) =>
+                    {
+                        Some(
+                            p[..self.prog.vars.len()]
+                                .iter()
+                                .map(|o| o.clone().expect("checked all Some"))
+                                .collect(),
+                        )
+                    }
+                    _ => None,
+                };
+                if let Some(vals) = current_vals {
+                    let rec = self.state_record(&vals)?;
+                    return Ok(Value::tuple(budget.items(vec![rec])?));
+                }
+                Err(Fault::eval(
+                    "Trace cannot be evaluated without a current state",
+                ))
             }
             (Java::CounterExample, []) => Value::rec(
                 vec![
@@ -748,7 +771,7 @@ impl<'p> Machine<'p> {
                 ],
                 budget,
             ),
-            (Java::ToTrace, [ce]) => self.to_trace(ce),
+            (Java::ToTrace, _) => unreachable!("handled above"),
             (Java::IoSerialize, [val, Value::Str(path), Value::Bool(compress)]) => {
                 let mv_idx = |name: &str| self.model_index(name);
                 let bytes = crate::tlc_bin::encode(val, &mv_idx, *compress, budget)?;
@@ -2190,15 +2213,16 @@ impl<'p> Machine<'p> {
     /// [`Self::java`], where an operator that reads or acts outside the spec may run: not in
     /// a trace label's arguments, which TLC never evaluates, nor among the entries of a
     /// function built in full, which TLC evaluates only at the entries it applies
-    /// `TLCExt!AssertError(err, exp)`: returns `TRUE` iff evaluating `exp` raises a TLC
-    /// evaluation/module/assert error whose message equals `err`, and `FALSE` otherwise.
+    /// `TLCExt!AssertError(err, exp)`: TLC requires `err` to be a string literal at the call
+    /// site (rejecting computed strings before evaluating `exp`), and returns `TRUE` iff
+    /// evaluating `exp` raises a TLC evaluation/module/assert error whose message equals `err`.
     fn assert_error(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let want = match self.eval(&args[0], env, cx)? {
-            Value::Str(s) => s,
-            v => {
-                return Err(Fault::eval(format!(
-                    "The first argument of AssertError must be a string, got {v}"
-                )));
+        let want = match &args[0] {
+            Expr::Lit(Value::Str(s)) => s,
+            _ => {
+                return Err(Fault::eval(
+                    "In computing AssertError, a non-string literal expression was used as the err of an AssertError(err, exp).",
+                ));
             }
         };
         match self.eval(&args[1], env, cx) {
@@ -2214,84 +2238,78 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// `TLCExt!TLCCache(expr, closure)`: evaluates `expr` once per distinct `(expr_site, closure)`
-    /// pair and reuses the cached value thereafter.
+    /// `TLCExt!TLCCache(expr, delay)`: caches constant-level expressions by `(site, delay)`
+    /// and state-level expressions by `(site, delay, current_state)` so cached values never
+    /// bleed across states; action-level and primed contexts evaluate directly without caching.
     fn tlc_cache(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let key_expr = std::ptr::from_ref(&args[0]) as usize;
         let closure = self.eval(&args[1], env, cx)?.normalized(self.budget())?;
-        if let Some(hit) = self.cache.borrow().get(&(key_expr, closure.clone())) {
+        if cx.primed || !matches!(cx.next, crate::eval::St::None) {
+            return self.eval(&args[0], env, cx);
+        }
+        let state_key: Option<Vec<Option<Value>>> = match cx.cur {
+            crate::eval::St::None => None,
+            crate::eval::St::Full(s) => Some(s.iter().cloned().map(Some).collect()),
+            crate::eval::St::Partial(p) => Some(p.to_vec()),
+        };
+        let key_expr = std::ptr::from_ref(&args[0]) as usize;
+        let cache_key = (key_expr, closure, state_key);
+        if let Some(hit) = self.cache.borrow().get(&cache_key) {
             return Ok(hit.clone());
         }
         let val = self.eval(&args[0], env, cx)?;
-        self.cache
-            .borrow_mut()
-            .insert((key_expr, closure), val.clone());
+        self.cache.borrow_mut().insert(cache_key, val.clone());
         Ok(val)
     }
 
-    /// `TLCExt!PickSuccessor(exp)`: evaluates `exp` in a state/action context and returns `TRUE`;
-    /// raises an error outside any state (matching TLC's non-interactive BFS behavior).
+    /// `TLCExt!PickSuccessor(exp)`: evaluates `exp` in a state/action context; returns `TRUE`
+    /// when `exp` holds, and refuses `FALSE` because interactive successor selection cannot be
+    /// reproduced non-interactively.
     fn pick_successor(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         if matches!(cx.cur, crate::eval::St::None) {
             return Err(Fault::eval(
                 "PickSuccessor cannot be evaluated outside a state",
             ));
         }
-        let _ = self.bool(&args[0], env, cx)?;
+        if !self.bool(&args[0], env, cx)? {
+            return Err(Fault::unsupported(
+                "PickSuccessor with a FALSE guard requires interactive successor selection",
+            ));
+        }
         Ok(Value::TRUE)
     }
 
-    /// `TLCExt!ToTrace(CE)`: converts a counterexample graph record `[state |-> {<<i, s>>, ...},
-    /// action |-> ...]` into the sequence of states `<<s_1, ..., s_n>>`.
-    fn to_trace(&self, ce: &Value) -> R<Value> {
-        let budget = self.budget();
-        let i = &self.prog.interner;
-        let Value::Rec(fs) = ce else {
-            return Err(Fault::eval(format!(
-                "ToTrace of {ce}, which is no counterexample record"
+    /// `TLCExt!ToTrace(CE)`: TLC accepts only a native `CounterExample` value (returning `<<>>`
+    /// during startup/search when no counterexample has been recorded) and rejects ordinary
+    /// user-constructed records.
+    fn to_trace_arg(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let is_ce = self.resolve(&args[0], env.clone(), 0).is_some_and(
+            |(e, _)| matches!(e, Expr::Builtin(Bi::Java(Java::CounterExample), a) if a.is_empty()),
+        );
+        let ce = self.eval(&args[0], env, cx)?;
+        if is_ce {
+            return Ok(Value::empty_seq());
+        }
+        Err(Fault::eval(format!(
+            "ToTrace: {ce} is not a TLC CounterExample"
+        )))
+    }
+
+    /// Ensures Randomization draws only run at startup without `-seed`, matching
+    /// `Bi::RandomElement`'s soundness contract (seeded or per-state BFS draws depend on TLC's
+    /// Java RandomGenerator and predecessor-fingerprint reseeding).
+    fn check_randomization_allowed(&self, op: &str) -> R<()> {
+        if self.stage.get() != Stage::Startup || self.prog.seed.is_some() {
+            return Err(Fault::unsupported(format!(
+                "{op}, which TLC computes from its Java RandomGenerator (seeded or per-state)"
             )));
-        };
-        let state_atom = i.get("state");
-        let states = state_atom
-            .and_then(|sa| fs.iter().find(|(k, _)| *k == sa).map(|(_, v)| v))
-            .ok_or_else(|| {
-                Fault::eval(format!(
-                    "ToTrace of {ce}, which is no counterexample record"
-                ))
-            })?;
-        let members = states.members(budget)?;
-        let mut numbered: Vec<(i64, Value)> = Vec::with_capacity(members.len());
-        for p in members.iter() {
-            match p {
-                Value::Seq(xs, _) if xs.len() == 2 => match &xs[0] {
-                    Value::Int(idx) if *idx >= 1 => numbered.push((*idx, xs[1].clone())),
-                    other => {
-                        return Err(Fault::eval(format!("ToTrace: a state numbered {other}")));
-                    }
-                },
-                other => {
-                    return Err(Fault::eval(format!(
-                        "ToTrace: {other} is no <<i, state>> pair"
-                    )));
-                }
-            }
         }
-        numbered.sort_by_key(|(idx, _)| *idx);
-        for (pos, (idx, _)) in numbered.iter().enumerate() {
-            if *idx != (pos as i64) + 1 {
-                return Err(Fault::eval(format!(
-                    "ToTrace: expected state index {}, found {idx}",
-                    pos + 1
-                )));
-            }
-        }
-        let seq: Vec<Value> = numbered.into_iter().map(|(_, s)| s).collect();
-        Ok(Value::tuple(budget.items(seq)?))
+        Ok(())
     }
 
     /// `Randomization!RandomSubset(k, S)`: draws `k` elements of finite set `S` without
     /// replacement (or all of `S` if `k >= Cardinality(S)`).
     fn random_subset(&self, k: &Value, s: &Value) -> R<Value> {
+        self.check_randomization_allowed("Randomization!RandomSubset")?;
         let Value::Int(k) = k else {
             return Err(Fault::eval(format!(
                 "RandomSubset of {k}, which is no integer"
@@ -2315,6 +2333,7 @@ impl<'p> Machine<'p> {
     /// `Randomization!RandomSetOfSubsets(k, n, S)`: draws `k` subsets of `S`, each including
     /// every element independently with probability `n / Cardinality(S)`.
     fn random_set_of_subsets(&self, op: &str, k: &Value, n: &Value, s: &Value) -> R<Value> {
+        self.check_randomization_allowed(&format!("Randomization!{op}"))?;
         let (Value::Int(k), Value::Int(n)) = (k, n) else {
             return Err(Fault::eval(format!(
                 "{op} of {k} and {n}, which are not integers"
@@ -2357,6 +2376,7 @@ impl<'p> Machine<'p> {
     /// `Randomization!RandomSubsetSet(k, p, S)`: draws `k` subsets of `S`, each including
     /// every element independently with probability `p` (a string double in `[0, 1]`).
     fn random_subset_set(&self, k: &Value, p: &Value, s: &Value) -> R<Value> {
+        self.check_randomization_allowed("Randomization!RandomSubsetSet")?;
         let Value::Int(k) = k else {
             return Err(Fault::eval(format!(
                 "RandomSubsetSet of {k}, which is no integer"

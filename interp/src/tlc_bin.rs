@@ -63,26 +63,39 @@ pub(crate) fn decode(
 }
 
 fn write_nat(out: &mut Vec<u8>, n: usize) -> R<()> {
-    let n = u32::try_from(n).map_err(|_| Fault::eval("IOSerialize: sequence/table too large"))?;
-    if n < 0x8000 {
-        out.extend_from_slice(&(n as u16).to_be_bytes());
+    // TLC's ValueOutputStream.writeNat writes a 16-bit non-negative short for 0..=32767
+    // and a 32-bit negated signed int (-n) for 32768..=i32::MAX.
+    let n =
+        i32::try_from(n).map_err(|_| Fault::eval("IOSerialize: size exceeds TLC's 31-bit nat"))?;
+    if n <= 0x7FFF {
+        out.extend_from_slice(&(n as i16).to_be_bytes());
     } else {
-        if n > 0x7FFF_FFFF {
-            return Err(Fault::eval("IOSerialize: size exceeds TLC's 31-bit nat"));
-        }
-        out.extend_from_slice(&(n | 0x8000_0000).to_be_bytes());
+        out.extend_from_slice(&(-n).to_be_bytes());
     }
     Ok(())
 }
 
 fn write_unique_string(out: &mut Vec<u8>, s: &str, rank: usize) -> R<()> {
+    // TLC's UniqueString.write writes UTF-16 char count and the low byte of each UTF-16 unit
+    // (exact ISO-8859-1 for codepoints <= U+00FF; refuse higher codepoints whose high byte
+    // TLC truncates).
+    let mut latin1 = Vec::with_capacity(s.len());
+    for ch in s.chars() {
+        let cp = ch as u32;
+        if cp > 0xFF {
+            return Err(Fault::unsupported(format!(
+                "IOSerialize of string containing non-Latin-1 character U+{cp:04X}, whose high byte TLC truncates"
+            )));
+        }
+        latin1.push(cp as u8);
+    }
     out.push(STRING_VALUE);
     out.extend_from_slice(&(rank as i32).to_be_bytes());
     out.extend_from_slice(&(-1i32).to_be_bytes());
-    let len = i32::try_from(s.len())
+    let len = i32::try_from(latin1.len())
         .map_err(|_| Fault::eval("IOSerialize: string length exceeds 32 bits"))?;
     out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(s.as_bytes());
+    out.extend_from_slice(&latin1);
     Ok(())
 }
 
@@ -238,13 +251,17 @@ impl<'a> Decoder<'a> {
 
     fn read_nat(&mut self) -> R<usize> {
         let hi = self.read_exact(2)?;
-        let v = u16::from_be_bytes([hi[0], hi[1]]);
-        if v & 0x8000 == 0 {
-            Ok(usize::from(v))
+        let s = i16::from_be_bytes([hi[0], hi[1]]);
+        if s >= 0 {
+            Ok(s as usize)
         } else {
             let lo = self.read_exact(2)?;
-            let full = u32::from_be_bytes([hi[0] & 0x7F, hi[1], lo[0], lo[1]]);
-            Ok(full as usize)
+            let neg = i32::from_be_bytes([hi[0], hi[1], lo[0], lo[1]]);
+            let n = neg
+                .checked_neg()
+                .filter(|&v| v > 0x7FFF)
+                .ok_or_else(|| Fault::eval(format!("IODeserialize: invalid nat {neg}")))?;
+            Ok(n as usize)
         }
     }
 
@@ -256,8 +273,8 @@ impl<'a> Decoder<'a> {
             return Err(Fault::eval("IODeserialize: negative string length"));
         }
         let raw = self.read_exact(len as usize)?;
-        String::from_utf8(raw.to_vec())
-            .map_err(|_| Fault::eval("IODeserialize: invalid UTF-8 in string"))
+        // TLC's UniqueString.write emits one low byte per Java UTF-16 char (Latin-1).
+        Ok(raw.iter().map(|&b| char::from(b)).collect())
     }
 
     fn alloc_handle(&mut self) -> usize {
@@ -321,14 +338,35 @@ impl<'a> Decoder<'a> {
                 let mut fs = self.budget.vec(len)?;
                 for _ in 0..len {
                     let ktag = self.read_u8()?;
-                    if ktag != STRING_VALUE {
-                        return Err(Fault::eval(format!(
-                            "IODeserialize: expected string field key, got tag {ktag}"
-                        )));
-                    }
-                    let name = self.read_unique_string_body()?;
+                    let atom = match ktag {
+                        STRING_VALUE => {
+                            // Record field names register in TLC's stream HandleTable so later
+                            // records with the same field emit DUMMY_VALUE back-references.
+                            let kh = self.alloc_handle();
+                            let name = self.read_unique_string_body()?;
+                            let a = self.interner.atom(&name);
+                            self.handles[kh] = Some(Value::Str(a.clone()));
+                            a
+                        }
+                        DUMMY_VALUE => {
+                            let idx = self.read_nat()?;
+                            match self.handles.get(idx).and_then(Option::as_ref) {
+                                Some(Value::Str(a)) => a.clone(),
+                                _ => {
+                                    return Err(Fault::eval(format!(
+                                        "IODeserialize: invalid field-name back-reference {idx}"
+                                    )));
+                                }
+                            }
+                        }
+                        _ => {
+                            return Err(Fault::eval(format!(
+                                "IODeserialize: expected string field key, got tag {ktag}"
+                            )));
+                        }
+                    };
                     let val = self.read_value(depth + 1)?;
-                    fs.push((self.interner.atom(&name), val));
+                    fs.push((atom, val));
                 }
                 let val = Value::rec(fs, self.budget)?;
                 self.handles[h] = Some(val.clone());
@@ -771,5 +809,61 @@ mod tests {
         let s = Value::set_sorted(Items::small(vec![Value::Int(1), Value::Int(2)]));
         let want = Value::tuple(Items::small(vec![s.clone(), s]));
         assert_eq!(got, want);
+    }
+
+    #[test]
+    fn decodes_tlc_record_field_handles_large_nat_and_latin1() {
+        // Exact bytes produced by TLC for <<[a |-> 1, b |-> 2], [a |-> 3, b |-> 4]>>
+        let recs_hex = "07000204fffffffe030000016effffffff000000016101000000010300000172ffffffff0000000162010000000204fffffffe1a000201000000031a00030100000004";
+        let bytes: Vec<u8> = (0..recs_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&recs_hex[i..i + 2], 16).unwrap())
+            .collect();
+        let interner = Interner::with_order(["a", "b"].map(String::from));
+        let b = Budget::OUTSIDE_EVAL;
+        let got = decode(&bytes, false, &interner, &[], b).unwrap();
+        let r1 = Value::rec(
+            vec![
+                (interner.atom("a"), Value::Int(1)),
+                (interner.atom("b"), Value::Int(2)),
+            ],
+            b,
+        )
+        .unwrap();
+        let r2 = Value::rec(
+            vec![
+                (interner.atom("a"), Value::Int(3)),
+                (interner.atom("b"), Value::Int(4)),
+            ],
+            b,
+        )
+        .unwrap();
+        assert_eq!(got, Value::tuple(Items::small(vec![r1, r2])));
+
+        // Exact bytes produced by TLC for "café" (Latin-1 low byte 0xe9)
+        let lat_hex = "03000002e4ffffffff00000004636166e9";
+        let lat_bytes: Vec<u8> = (0..lat_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&lat_hex[i..i + 2], 16).unwrap())
+            .collect();
+        let lat_val = decode(&lat_bytes, false, &interner, &[], b).unwrap();
+        assert_eq!(lat_val, Value::Str(interner.atom("café")));
+
+        // Large nat encoding matches TLC: 32768 -> ff ff 80 00 (-32768 BE i32)
+        let mut buf = Vec::new();
+        write_nat(&mut buf, 32767).unwrap();
+        assert_eq!(buf, vec![0x7f, 0xff]);
+        buf.clear();
+        write_nat(&mut buf, 32768).unwrap();
+        assert_eq!(buf, vec![0xff, 0xff, 0x80, 0x00]);
+        let mut dec = Decoder {
+            bytes: &buf,
+            pos: 0,
+            interner: &interner,
+            models: &[],
+            handles: Vec::new(),
+            budget: b,
+        };
+        assert_eq!(dec.read_nat().unwrap(), 32768);
     }
 }

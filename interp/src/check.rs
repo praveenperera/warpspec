@@ -1999,12 +1999,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 || r.fault.is_some()
                 || (r.count == 0 && self.prog.check_deadlock)
                 || r.entries.iter().any(|e| match e {
-                    SuccEntry::Kept {
-                        inv_breach,
-                        act_prop,
-                        ..
-                    }
-                    | SuccEntry::Pruned {
+                    SuccEntry::Kept { act_prop, .. } => act_prop.is_some(),
+                    SuccEntry::Pruned {
                         inv_breach,
                         act_prop,
                         ..
@@ -2248,7 +2244,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut live_states_buf: Vec<u8> = Vec::new();
         let mut live_state_ranges: Vec<std::ops::Range<usize>> = Vec::new();
         let mut live_fresh = false;
-        type LiveEdge = (u32, Option<Label>, Vec<u64>);
+        type LiveEdge = (u32, Option<Label>, Result<Vec<u64>, SendFault>);
         let mut live_parents: Vec<(u32, Vec<LiveEdge>)> = Vec::new();
         let mut early_failure: Option<(Failure, u32)> = None;
         let budget = self.m.budget();
@@ -2262,7 +2258,7 @@ impl<'m, 'p> Search<'m, 'p> {
             let pbuf = &pr.buf;
             let parent_state = self.nodes[i as usize].state.clone();
             let mut committed_count = 0u64;
-            let mut parent_pending: Vec<(u32, Option<Label>, Vec<u64>)> = Vec::new();
+            let mut parent_pending: Vec<LiveEdge> = Vec::new();
 
             for (ei, entry) in pr.entries.into_iter().enumerate() {
                 committed_count += 1;
@@ -2386,6 +2382,8 @@ impl<'m, 'p> Search<'m, 'p> {
                                     &mut intern,
                                 )?
                             };
+                            // Restore TLC's `Listed` marker on any filter held inside this kept state.
+                            pooled.iter().for_each(value::fingerprinted);
                             let key_val = match &derived_key {
                                 Some(k_r) => {
                                     let pool_ref = &mut self.pool;
@@ -2700,8 +2698,16 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
             }
             for (from, edges) in live_parents {
+                let mut resolved = Vec::with_capacity(edges.len());
+                for (to, lbl, bits_res) in edges {
+                    let bits = match bits_res {
+                        Ok(b) => b,
+                        Err(sf) => return Err(self.apply_send_fault(sf)),
+                    };
+                    resolved.push((to, lbl, bits));
+                }
                 if let Some(g) = &mut self.live {
-                    g.push_expanded_bits(self.m, from, edges)?;
+                    g.push_expanded_bits(self.m, from, resolved)?;
                 }
             }
         }

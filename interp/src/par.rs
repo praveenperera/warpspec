@@ -30,7 +30,7 @@ use crate::ir::{Bi, Expr};
 use crate::java::Reach;
 use crate::list::List;
 use crate::live::{Plan, Recorder};
-use crate::load::{Program, load_for_worker};
+use crate::load::{Program, WorkerSnapshot, load_for_worker};
 use crate::value::{
     self, Atom, Budget, Cutoff, Dom, Interner, Items, Lazy, Listed, Origin, Value, Walk,
 };
@@ -47,7 +47,7 @@ const WORKER_STACK: usize = 32 << 20;
 
 /// Whether `prog` and `limits` are eligible for multi-threaded parallel BFS.
 pub(crate) fn can_parallelize(prog: &Program, limits: &Limits, has_live: bool) -> bool {
-    if prog.workers <= 1 || prog.worker_seed.is_none() || prog.uses_trace {
+    if prog.workers <= 1 || prog.worker_snapshot.is_none() || prog.uses_trace {
         return false;
     }
     if has_live && prog.view.is_some() {
@@ -801,7 +801,8 @@ impl<'a> WireReader<'a> {
                 Lazy::Interval(lo, hi) => {
                     let wlo = self.i64();
                     let whi = self.i64();
-                    Some(wlo == *lo && whi == *hi)
+                    // All empty intervals (lo > hi) are equal in TLC and share the same hash.
+                    Some((wlo > whi && *lo > *hi) || (wlo == *lo && whi == *hi))
                 }
                 _ => None,
             },
@@ -1099,8 +1100,9 @@ pub(crate) enum SuccEntry {
         action: WireLabel,
         inv_breach: Option<(usize, SendBreach)>,
         act_prop: Option<usize>,
-        /// Precomputed liveness step-atom bits for `(parent, succ)` when `has_live && !has_view`.
-        ebits: Option<Vec<u64>>,
+        /// Precomputed liveness step-atom bits for `(parent, succ)` when `has_live && !has_view`,
+        /// evaluated after parent enumeration completes so step-atom errors never preempt safety.
+        ebits: Option<Result<Vec<u64>, SendFault>>,
     },
     Pruned {
         state: Range<usize>,
@@ -1124,7 +1126,7 @@ pub(crate) struct ParentResult {
     pub count: u64,
     pub entries: Vec<SuccEntry>,
     /// Precomputed liveness step-atom bits for the stuttering edge `(parent, parent)`.
-    pub stutter_ebits: Option<Vec<u64>>,
+    pub stutter_ebits: Option<Result<Vec<u64>, SendFault>>,
     pub next_error: Option<SendBroken>,
     pub fault: Option<SendFault>,
     pub interned_fresh: bool,
@@ -1181,10 +1183,11 @@ pub(crate) fn decode_label(
 // Persistent Worker Pool (panic-safe, flat wire buffers)
 // ---------------------------------------------------------------------------
 
+static SNAPSHOT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 struct WorkerInit {
-    spec: std::path::PathBuf,
-    cfg: std::path::PathBuf,
-    opts: crate::Options,
+    root_spec_path: std::path::PathBuf,
+    snapshot: WorkerSnapshot,
     interner_names: Vec<String>,
     startup_memos_buf: Vec<u8>,
     startup_memos: Vec<Option<Range<usize>>>,
@@ -1283,11 +1286,26 @@ impl ParPool {
         deadline: Option<Instant>,
         has_live: bool,
     ) -> Option<Self> {
-        let (spec, cfg, opts) = prog.worker_seed.as_ref()?.clone();
+        let snapshot = prog.worker_snapshot.as_ref()?.clone();
         let workers = (prog.workers as usize).max(1);
         if workers <= 1 {
             return None;
         }
+        // Write only the captured root `.tla` text to a private temp directory for worker
+        // initialization; imported modules and cfg are loaded strictly from `snapshot` in memory,
+        // and the temp directory is removed as soon as workers finish loading.
+        let seq = SNAPSHOT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let snap_dir =
+            std::env::temp_dir().join(format!("warpspec_interp_snap_{}_{seq}", std::process::id()));
+        if std::fs::create_dir_all(&snap_dir).is_err() {
+            return None;
+        }
+        let root_spec_path = snap_dir.join(&snapshot.root_file);
+        if std::fs::write(&root_spec_path, &snapshot.root_text).is_err() {
+            let _ = std::fs::remove_dir_all(&snap_dir);
+            return None;
+        }
+
         let interner_names = prog.interner.names();
         let base_ranked = interner_names.len();
         let base_atoms: Vec<Atom> = interner_names
@@ -1310,9 +1328,8 @@ impl ParPool {
         let made_models = m.made_models_order.borrow().clone();
 
         let init = Arc::new(WorkerInit {
-            spec,
-            cfg,
-            opts,
+            root_spec_path,
+            snapshot,
             interner_names,
             startup_memos_buf,
             startup_memos,
@@ -1353,6 +1370,7 @@ impl ParPool {
                     for h in handles {
                         let _ = h.join();
                     }
+                    let _ = std::fs::remove_dir_all(&snap_dir);
                     return None;
                 }
             }
@@ -1362,16 +1380,19 @@ impl ParPool {
         while st.init_remaining > 0 {
             st = shared.cv_done.wait(st).expect("pool mutex");
         }
-        if st.init_failed {
+        let failed = st.init_failed;
+        if failed {
             st.shutdown = true;
             shared.cv_workers.notify_all();
-            drop(st);
+        }
+        drop(st);
+        let _ = std::fs::remove_dir_all(&snap_dir);
+        if failed {
             for h in handles {
                 let _ = h.join();
             }
             return None;
         }
-        drop(st);
 
         Some(Self {
             shared,
@@ -1518,7 +1539,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         shared: &shared,
         armed: true,
     };
-    let loaded = load_for_worker(&init.spec, &init.cfg, &init.opts, &init.interner_names);
+    let loaded = load_for_worker(&init.root_spec_path, &init.snapshot, &init.interner_names);
     let prog = match loaded {
         Ok(p) => p,
         Err(_) => {
@@ -1625,7 +1646,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
             }
             drop(job);
             let mut st = shared.mu.lock().expect("pool mutex");
-            st.remaining -= 1;
+            st.remaining = st.remaining.saturating_sub(1);
             if st.remaining == 0 {
                 shared.cv_done.notify_one();
             }
@@ -1638,7 +1659,7 @@ fn mark_init(shared: &Shared, failed: bool) {
     if failed {
         st.init_failed = true;
     }
-    st.init_remaining -= 1;
+    st.init_remaining = st.init_remaining.saturating_sub(1);
     if st.init_remaining == 0 {
         shared.cv_done.notify_one();
     }
@@ -1891,17 +1912,16 @@ fn run_expand_job(
                 job.depth,
                 job.check_invs_on_kept,
             );
+            // Only update `earliest_stop` on unskippable stops (not on an un-deduplicated
+            // `Kept` invariant failure, which may turn out to be a `Seen` duplicate whose
+            // domain-form difference does not fail on the kept state).
             let stopped = pr.next_error.is_some()
                 || pr.fault.is_some()
                 || pr.interned_fresh
                 || (pr.count == 0 && prog.check_deadlock)
                 || pr.entries.iter().any(|e| match e {
-                    SuccEntry::Kept {
-                        inv_breach,
-                        act_prop,
-                        ..
-                    }
-                    | SuccEntry::Pruned {
+                    SuccEntry::Kept { act_prop, .. } => act_prop.is_some(),
+                    SuccEntry::Pruned {
                         inv_breach,
                         act_prop,
                         ..
@@ -1951,16 +1971,39 @@ fn expand_one_parent(
             };
         }
     };
+    // Restore TLC's `Listed` marker on any filter kept inside this already-fingerprinted state.
+    s.iter().for_each(value::fingerprinted);
+
     let mut wbuf = Vec::with_capacity(256);
     let mut count = 0u64;
     let mut entries = Vec::new();
+    let mut kept_for_live: Vec<(usize, List<Value>)> = Vec::new();
     let mut fresh = false;
     let mut stopped_early = false;
+    let mut next_admit_bytes = 1usize << 20;
+    let mut next_admit_entries = 4096usize;
     m.level.set(depth);
 
     let res = {
         let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
             count += 1;
+            // Enforce memory gate and deadline on high-fanout parents before buffering grows.
+            if wbuf.len() >= next_admit_bytes {
+                m.memory.admit(wbuf.len() as u64, || {
+                    format!("buffering {} successors of a state", entries.len())
+                })?;
+                next_admit_bytes = wbuf.len().saturating_add(1 << 20);
+            }
+            if entries.len() >= next_admit_entries {
+                m.memory.admit(
+                    (entries.len().saturating_mul(size_of::<SuccEntry>())) as u64,
+                    || format!("buffering {} successors of a state", entries.len()),
+                )?;
+                if m.past_deadline() {
+                    return Err(Fault::unsupported("evaluation passed the time limit"));
+                }
+                next_admit_entries = entries.len().saturating_add(4096);
+            }
             let kept = match worker_judge(m, prog, &s, t.st(), depth + 1, known) {
                 Ok(WorkerInModel::Kept) => true,
                 Ok(WorkerInModel::Pruned) => false,
@@ -2025,22 +2068,19 @@ fn expand_one_parent(
                 } else {
                     None
                 };
-                let act_prop = if inv_breach.is_none() {
-                    eval_action_props(m, prog, &s, t.st(), depth)?
-                } else {
-                    None
-                };
-                if inv_breach.is_some() || act_prop.is_some() {
+                // Action properties run on every generated step (Seen or New), so always evaluate
+                // them; if an invariant fails on a Kept successor, do NOT abandon enumerating
+                // remaining successors because the coordinator may discard `inv_breach` if the
+                // successor turns out to be an already-Seen duplicate with a different domain form.
+                let act_prop = eval_action_props(m, prog, &s, t.st(), depth)?;
+                if act_prop.is_some() {
                     stop_now = true;
                     stopped_early = true;
                 }
-                let ebits = match (plan, stop_now) {
-                    (Some(p), false) => {
-                        let tv = t.to_list();
-                        Some(Recorder::eval_step_bits(m, p, &s, &tv)?)
-                    }
-                    _ => None,
-                };
+                let entry_idx = entries.len();
+                if plan.is_some() && !stop_now {
+                    kept_for_live.push((entry_idx, t.to_list()));
+                }
                 let state = encode_succ_state(&mut wbuf, &s, t, base_ranked, &mut fresh);
                 let derived_key = derived
                     .as_ref()
@@ -2052,7 +2092,7 @@ fn expand_one_parent(
                     action: action_lbl,
                     inv_breach,
                     act_prop,
-                    ebits,
+                    ebits: None,
                 });
             } else {
                 let inv_breach = eval_invariants(m, prog, t.st(), depth + 1)?;
@@ -2095,25 +2135,25 @@ fn expand_one_parent(
 
     match res {
         Ok(()) => {
+            // Evaluate liveness step atoms AFTER enumeration finishes so a step-atom fault
+            // never preempts a safety violation on a later successor; errors are stored per
+            // edge and surfaced by the coordinator only when the parent reaches `expanded()`.
             let stutter_ebits = if let Some(p) = plan
                 && !stopped_early
                 && !fresh
                 && !(count == 0 && prog.check_deadlock)
             {
-                match Recorder::eval_step_bits(m, p, &s, &s) {
-                    Ok(bits) => Some(bits),
-                    Err(f) => {
-                        return ParentResult {
-                            buf: wbuf,
-                            count,
-                            entries,
-                            stutter_ebits: None,
-                            next_error: None,
-                            fault: Some(fault_to_send(m, f)),
-                            interned_fresh: fresh,
-                        };
+                for (entry_idx, tv) in kept_for_live {
+                    let bits =
+                        Recorder::eval_step_bits(m, p, &s, &tv).map_err(|f| fault_to_send(m, f));
+                    if let SuccEntry::Kept { ebits, .. } = &mut entries[entry_idx] {
+                        *ebits = Some(bits);
                     }
                 }
+                if prog.interner.ranked() > base_ranked {
+                    fresh = true;
+                }
+                Some(Recorder::eval_step_bits(m, p, &s, &s).map_err(|f| fault_to_send(m, f)))
             } else {
                 None
             };
@@ -2209,23 +2249,26 @@ fn run_inv_job(m: &Machine<'_>, prog: &Program, atoms: &[Atom], base_ranked: usi
                 &prog.interner,
                 m.budget(),
             ) {
-                Ok(s) => match eval_invariants(m, prog, St::Full(&s), job.depth) {
-                    Ok(breach) => {
-                        if prog.interner.ranked() > base_ranked {
-                            job.earliest_fail.fetch_min(idx, Ordering::Relaxed);
-                            InvResult::InternedFresh
-                        } else {
-                            if breach.is_some() {
+                Ok(s) => {
+                    s.iter().for_each(value::fingerprinted);
+                    match eval_invariants(m, prog, St::Full(&s), job.depth) {
+                        Ok(breach) => {
+                            if prog.interner.ranked() > base_ranked {
                                 job.earliest_fail.fetch_min(idx, Ordering::Relaxed);
+                                InvResult::InternedFresh
+                            } else {
+                                if breach.is_some() {
+                                    job.earliest_fail.fetch_min(idx, Ordering::Relaxed);
+                                }
+                                InvResult::Ok(breach)
                             }
-                            InvResult::Ok(breach)
+                        }
+                        Err(f) => {
+                            job.earliest_fail.fetch_min(idx, Ordering::Relaxed);
+                            InvResult::Fault(fault_to_send(m, f))
                         }
                     }
-                    Err(f) => {
-                        job.earliest_fail.fetch_min(idx, Ordering::Relaxed);
-                        InvResult::Fault(fault_to_send(m, f))
-                    }
-                },
+                }
                 Err(f) => {
                     job.earliest_fail.fetch_min(idx, Ordering::Relaxed);
                     InvResult::Fault(fault_to_send(m, f))
@@ -2262,7 +2305,10 @@ fn run_live_states_job(
                 &prog.interner,
                 m.budget(),
             )
-            .and_then(|s| Recorder::eval_state_bits(m, plan, &s))
+            .and_then(|s| {
+                s.iter().for_each(value::fingerprinted);
+                Recorder::eval_state_bits(m, plan, &s)
+            })
             .map_err(|f| fault_to_send(m, f));
             if prog.interner.ranked() > base_ranked {
                 job.interned_fresh.store(true, Ordering::Relaxed);

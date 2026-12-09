@@ -358,6 +358,9 @@ fn stack_here() -> usize {
     std::ptr::addr_of!(probe) as usize
 }
 
+/// Cache key for `TLCExt!TLCCache`: expression site, closure value, and current state snapshot.
+pub(crate) type TlcCacheKey = (usize, Value, Option<Vec<Option<Value>>>);
+
 /// Evaluates a program's expressions
 pub(crate) struct Machine<'p> {
     pub prog: &'p Program,
@@ -397,9 +400,9 @@ pub(crate) struct Machine<'p> {
     pub made_models: RefCell<std::collections::HashSet<String>>,
     /// The model values `TLCModelValue` made, in creation order (for TLCFP / IOSerialize)
     pub made_models_order: RefCell<Vec<String>>,
-    /// `TLCExt!TLCCache` memo table keyed by expression pointer and closure value
+    /// `TLCExt!TLCCache` memo table keyed by expression site, closure value, and current state
     #[allow(clippy::mutable_key_type)]
-    pub cache: RefCell<HashMap<(usize, Value), Value>>,
+    pub cache: RefCell<HashMap<TlcCacheKey, Value>>,
     /// The current behavior prefix of state records for `TLCExt!Trace` (`None` outside a state)
     pub trace_prefix: RefCell<Option<Vec<Value>>>,
     /// Whether evaluation read a variable where it has no state since this was last cleared,
@@ -2196,19 +2199,21 @@ pub(crate) enum Members {
     /// `SUBSET` of a listed set, each subset made when it is reached, so a search that stops
     /// at a limit never lists them all
     Subset(Items<Value>, u128),
-    /// `[D -> R]` with non-empty sorted `dom` and `rng`, enumerated lazily without
-    /// materializing all `|R|^|D|` functions (last domain key changes fastest)
+    /// `[D -> R]` with non-empty sorted `dom` and non-empty `rng`, enumerated lazily without
+    /// materializing all `|R|^|D|` functions (last domain key changes fastest). Preserves
+    /// repeats and element order when `rng` is an unreduced union (`!rng.sorted()`).
     FunSet {
         dom: Items<Value>,
         dom_form: Dom,
-        rng: Items<Value>,
+        rng: Box<Members>,
         len: u128,
     },
     /// `[f1 : S1, ...]` with fields sorted by `Atom`, enumerated lazily without materializing
-    /// all records (last field changes fastest)
+    /// all records (last field changes fastest). Preserves repeats when any field set is
+    /// unsorted (`!s.sorted()`).
     RecSet {
         fields: Vec<Atom>,
-        sets: Vec<Items<Value>>,
+        sets: Vec<Members>,
         len: u128,
     },
     /// `S1 \X S2 \X ...` with sorted factors, enumerated lazily without materializing all
@@ -2249,30 +2254,45 @@ impl Members {
                     }
                 }
                 Lazy::FunSet(d, r) => {
+                    // Check empty range without listing an infinite/unlisted domain (`[Nat -> {}]`).
+                    if value::is_empty_reducible(r) {
+                        let known_nonempty = match d {
+                            Value::Set(xs) => !xs.is_empty(),
+                            Value::Lazy(dl) => match &**dl {
+                                Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => true,
+                                Lazy::Interval(a, b) => a <= b,
+                                _ => false,
+                            },
+                            _ => false,
+                        };
+                        if known_nonempty {
+                            return Ok(Self::Listed(Items::small(Vec::new())));
+                        }
+                    }
                     let dom = d.members_for_enum(budget)?;
                     if dom.is_empty() {
                         return Ok(Self::Listed(Items::small(vec![Value::empty_seq()])));
                     }
-                    let rng = r.members_for_enum(budget)?;
-                    if rng.is_empty() {
+                    let rng = Self::of(r, budget)?;
+                    if rng.len() == 0 {
                         return Ok(Self::Listed(Items::small(Vec::new())));
                     }
                     if let Ok(exp) = u32::try_from(dom.len())
-                        && let Some(len) = (rng.len() as u128).checked_pow(exp)
+                        && let Some(len) = rng.len().checked_pow(exp)
                     {
                         return Ok(Self::FunSet {
                             dom,
                             dom_form: Dom::of(d),
-                            rng,
+                            rng: Box::new(rng),
                             len,
                         });
                     }
                 }
                 Lazy::RecSet(fs) => {
-                    let mut pairs: Vec<(Atom, Items<Value>)> = Vec::with_capacity(fs.len());
+                    let mut pairs: Vec<(Atom, Members)> = Vec::with_capacity(fs.len());
                     for (a, s) in fs {
-                        let m = s.members_for_enum(budget)?;
-                        if m.is_empty() {
+                        let m = Self::of(s, budget)?;
+                        if m.len() == 0 {
                             return Ok(Self::Listed(Items::small(Vec::new())));
                         }
                         pairs.push((a.clone(), m));
@@ -2280,7 +2300,7 @@ impl Members {
                     pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
                     let len = pairs
                         .iter()
-                        .try_fold(1u128, |acc, (_, s)| acc.checked_mul(s.len() as u128));
+                        .try_fold(1u128, |acc, (_, s)| acc.checked_mul(s.len()));
                     if let Some(len) = len {
                         let (fields, sets) = pairs.into_iter().unzip();
                         return Ok(Self::RecSet { fields, sets, len });
@@ -2376,10 +2396,15 @@ impl Members {
                 Lazy::Interval(..) | Lazy::Subset(_) => return Self::of(set, budget),
                 Lazy::FunSet(..) | Lazy::RecSet(..) | Lazy::Product(..) => {
                     // TLC's `toSetEnum` enforces `-maxSetSize` before listing; once within
-                    // the bound, stream lazily without allocating the full vector.
+                    // the bound, stream lazily only if the walk is already strictly sorted
+                    // without repeats (otherwise materialize via `set.members` so `CHOOSE`
+                    // and quantifiers observe TLC's exact `Ordering.NORMALIZED`).
                     if let Some(n) = value::lazy_len(l, budget)? {
                         budget.check_set_size(n)?;
-                        return Self::of(set, budget);
+                        let m = Self::of(set, budget)?;
+                        if m.sorted() {
+                            return Ok(m);
+                        }
                     }
                 }
                 _ => {}
@@ -2446,12 +2471,9 @@ impl Members {
     /// Whether the members are in TLC's order without repeats
     fn sorted(&self) -> bool {
         match self {
-            Self::Interval(..)
-            | Self::Subset(..)
-            | Self::FunSet { .. }
-            | Self::RecSet { .. }
-            | Self::Product { .. }
-            | Self::Listed(_) => true,
+            Self::Interval(..) | Self::Subset(..) | Self::Product { .. } | Self::Listed(_) => true,
+            Self::FunSet { rng, .. } => rng.sorted(),
+            Self::RecSet { sets, .. } => sets.iter().all(Self::sorted),
             Self::Pair(..) | Self::Walk(_) => false,
         }
     }
@@ -2476,36 +2498,34 @@ impl Members {
                 dom, dom_form, rng, ..
             } => {
                 let dlen = dom.len();
-                let rlen = rng.len() as u128;
+                let rlen = rng.len();
                 let mut rem = i;
-                let mut indices = vec![0usize; dlen];
+                let mut indices = vec![0u128; dlen];
                 for j in (0..dlen).rev() {
-                    indices[j] = (rem % rlen) as usize;
+                    indices[j] = rem % rlen;
                     rem /= rlen;
                 }
-                let kv = budget.collect(
-                    dom.iter()
-                        .zip(indices)
-                        .map(|(k, ri)| (k.clone(), rng[ri].clone())),
-                )?;
+                let mut kv = budget.vec(dlen)?;
+                for (k, ri) in dom.iter().zip(indices) {
+                    let v = rng.get(ri, budget)?.normalized(budget)?;
+                    kv.push((k.clone(), v));
+                }
                 value::fun_sorted(kv, *dom_form, budget)?
             }
             Self::RecSet { fields, sets, .. } => {
                 let flen = fields.len();
                 let mut rem = i;
-                let mut indices = vec![0usize; flen];
+                let mut indices = vec![0u128; flen];
                 for j in (0..flen).rev() {
-                    let slen = sets[j].len() as u128;
-                    indices[j] = (rem % slen) as usize;
+                    let slen = sets[j].len();
+                    indices[j] = rem % slen;
                     rem /= slen;
                 }
-                let rec = budget.collect(
-                    fields
-                        .iter()
-                        .zip(sets)
-                        .zip(indices)
-                        .map(|((a, s), si)| (a.clone(), s[si].clone())),
-                )?;
+                let mut rec = budget.vec(flen)?;
+                for ((a, s), si) in fields.iter().zip(sets).zip(indices) {
+                    let v = s.get(si, budget)?.normalized(budget)?;
+                    rec.push((a.clone(), v));
+                }
                 Value::Rec(budget.items(rec)?)
             }
             Self::Product { sets, .. } => {

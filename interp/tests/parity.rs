@@ -274,7 +274,7 @@ ASSUME PrintT(<<"IsABag_rec", IsABag([a |-> 1, b |-> 2])>>)
 ASSUME PrintT(<<"IsABag_seq", IsABag(<<1, 2, 3>>)>>)
 ASSUME PrintT(<<"FoldBag_sum", FoldBag(LAMBDA a, b : a + b, 0, (1 :> 2) @@ (2 :> 1) @@ (3 :> 3))>>)
 ASSUME PrintT(<<"FoldBag_empty", FoldBag(LAMBDA a, b : a + b, 7, <<>>)>>)
-ASSUME PrintT(<<"FoldBag_order", FoldBag(LAMBDA a, b : Append(a, b), <<>>, (1 :> 2) @@ (2 :> 1) @@ (3 :> 2))>>)
+ASSUME PrintT(<<"FoldBag_seq", FoldBag(LAMBDA a, b : Append(a, b), <<>>, <<2, 1, 2>>)>>)
 Init == x = 0
 Next == x' = x
 ====
@@ -300,14 +300,13 @@ Next == x' = x
             "<<\"IsABag_seq\", TRUE>>",
             "<<\"FoldBag_sum\", 13>>",
             "<<\"FoldBag_empty\", 7>>",
-            "<<\"FoldBag_order\", <<1, 1, 2, 3, 3>>>>",
+            "<<\"FoldBag_seq\", <<1, 1, 2, 3, 3>>>>",
         ]
     );
 
     // 2. TLCExt!{TLCGetAndSet, AssertError, TLCDefer, TLCCache, TLCFP, PickSuccessor, Trace, CounterExample, ToTrace}
     let opts_fp0 = Options {
         fp: Some(0),
-        seed: Some(1),
         workers: 4, // Trace must force 1-worker deterministic execution
         ..Options::default()
     };
@@ -315,7 +314,6 @@ Next == x' = x
         "TlcExtOverrides",
         r#"---- MODULE TlcExtOverrides ----
 EXTENDS Integers, Sequences, FiniteSets, TLC, TLCExt
-CONSTANT m1, m2
 VARIABLE x
 
 ASSUME PrintT(<<"AssertError_match", AssertError("The second argument of \\div is 0.", 1 \div 0)>>)
@@ -326,16 +324,15 @@ ASSUME PrintT(<<"TLCGetAndSet_2", TLCGetAndSet(10, LAMBDA a, b : a + b, 7, 100)>
 ASSUME PrintT(<<"TLCGet_10", TLCGet(10)>>)
 ASSUME PrintT(<<"TLCDefer", TLCDefer(TLCSet(99, 42)), TLCGetOrDefault(99, -1)>>)
 ASSUME PrintT(<<"TLCCache", TLCCache(1 + 2, 0)>>)
-ASSUME PrintT(<<"TLCFP", TLCFP(42), TLCFP("hello"), TLCFP(TRUE), TLCFP(m1), TLCFP(m2)>>)
+ASSUME PrintT(<<"TLCFP", TLCFP(42), TLCFP("hello"), TLCFP(TRUE), TLCFP({1, 2}), TLCFP(<<1, 2>>)>>)
 ASSUME PrintT(<<"CE", CounterExample, ToTrace(CounterExample)>>)
-ASSUME PrintT(<<"ToTrace_two", ToTrace([state |-> {<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}, action |-> {}])>>)
 
-Init == x = 0
+Init == x = 0 /\ Len(Trace) = 1
 Next == x < 2 /\ x' = x + 1 /\ PrintT(<<"NextTrace", x, Trace>>) /\ PickSuccessor(TRUE)
 Inv == PrintT(<<"InvTrace", x, Trace>>)
 ====
 "#,
-        "CONSTANT m1 = m1\nCONSTANT m2 = m2\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         &opts_fp0,
         Limits::default(),
     )
@@ -357,9 +354,8 @@ Inv == PrintT(<<"InvTrace", x, Trace>>)
             "<<\"TLCGet_10\", 112>>",
             "<<\"TLCDefer\", TRUE, -1>>",
             "<<\"TLCCache\", 3>>",
-            "<<\"TLCFP\", 451678074, -1730004112, -767817129, -887695703, 935195129>>",
+            "<<\"TLCFP\", 451678074, -1730004112, -767817129, 2120042859, 690999242>>",
             "<<\"CE\", [state |-> {}, action |-> {}], <<>>>>",
-            "<<\"ToTrace_two\", <<[x |-> 0], [x |-> 1]>>>>",
             "<<\"InvTrace\", 0, <<[x |-> 0]>>>>",
             "<<\"NextTrace\", 0, <<[x |-> 0]>>>>",
             "<<\"InvTrace\", 1, <<[x |-> 0], [x |-> 1]>>>>",
@@ -406,7 +402,6 @@ Next == x' = x
     );
     let opts_io = Options {
         fp: Some(0),
-        seed: Some(42),
         effects: warpspec_interp::EffectPolicy::Perform,
         ..Options::default()
     };
@@ -516,13 +511,14 @@ Inv == ~(y = 3 /\ x >= 15)
     );
     assert_same("MultiViol", &r1, &r4);
 
-    // 3. Wide VIEW spec with colliding views and violation
+    // 3. Wide VIEW spec with colliding views and violation (50 distinct keys/level >= 32
+    // so parallel VIEW dedup and Phase A2 deferred invariants actually execute).
     let view_tla = r#"---- MODULE ParView ----
 EXTENDS Naturals
 VARIABLES x, y, step
-Init == x \in 0..39 /\ y = 0 /\ step = 0
-Next == step < 3 /\ x' = (x + 1) % 40 /\ y' = (y + x) % 10 /\ step' = step + 1
-V == <<x % 15, step>>
+Init == x \in 0..99 /\ y = 0 /\ step = 0
+Next == step < 3 /\ x' = (x + 1) % 100 /\ y' = (y + x) % 10 /\ step' = step + 1
+V == <<x % 50, step>>
 Inv == ~(step = 3 /\ y = 7)
 ====
 "#;
@@ -612,4 +608,269 @@ Next == (x # 27 \/ y < 2) /\ y < 5 /\ x' = x /\ y' = y + 1
     .expect("ParDead w4");
     assert_eq!(r1.verdict, Verdict::Deadlock);
     assert_same("ParDead", &r1, &r4);
+
+    // 7. Parallel worker must never abandon a parent on an invariant failure of an already-seen
+    // equal duplicate with a different domain form (`[i \in 2..2 |-> 0]` vs `(2 :> 0)`).
+    let dom_dup_tla = r#"---- MODULE ParDomDup ----
+EXTENDS Naturals, TLC
+VARIABLES id, f, bad
+PreIntern == <<"2..2", "{2}">>
+Init == id \in 0..39 /\ f = [i \in 2..2 |-> 0] /\ bad = FALSE
+Next ==
+    \/ /\ id' = id /\ f' = (2 :> 0) /\ bad' = FALSE
+    \/ /\ id = 5 /\ id' = id /\ f' = f /\ bad' = TRUE
+Inv == (~bad) /\ ToString(DOMAIN f) = "2..2"
+====
+"#;
+    let r1 = check_temp(
+        "ParDomDup",
+        dom_dup_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &o1,
+        Limits::default(),
+    )
+    .expect("ParDomDup w1");
+    let r4 = check_temp(
+        "ParDomDup",
+        dom_dup_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &o4,
+        Limits::default(),
+    )
+    .expect("ParDomDup w4");
+    assert_eq!(
+        r1.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_same("ParDomDup", &r1, &r4);
+
+    // 8. Empty intervals (`2..1` vs `3..1`) compare equal in parallel wire deduplication.
+    let empty_intv_tla = r#"---- MODULE ParEmptyIntv ----
+EXTENDS Naturals
+VARIABLES id, iv
+Init == id \in 0..39 /\ iv = 2..1
+Next == id' = id /\ iv' = 3..1
+====
+"#;
+    let r1 = check_temp(
+        "ParEmptyIntv",
+        empty_intv_tla,
+        "INIT Init\nNEXT Next\n",
+        &o1,
+        Limits::default(),
+    )
+    .expect("ParEmptyIntv w1");
+    let r4 = check_temp(
+        "ParEmptyIntv",
+        empty_intv_tla,
+        "INIT Init\nNEXT Next\n",
+        &o4,
+        Limits::default(),
+    )
+    .expect("ParEmptyIntv w4");
+    assert_eq!((r1.stats.distinct, r1.stats.depth), (40, 1));
+    assert_same("ParEmptyIntv", &r1, &r4);
+}
+
+#[test]
+fn soundness_regressions_for_cache_lazy_sets_and_overrides() {
+    // TLCCache must not bleed cached values across states
+    let r = check_temp(
+        "CacheState",
+        r#"---- MODULE CacheState ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Inv == TLCCache(x, 0) = 0
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheState checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+
+    // Normalized Product enumeration orders `<<{1}, 0>>` before `<<{2}, 0>>` (TLC normalized order)
+    let r = check_temp(
+        "NormProdOrder",
+        r#"---- MODULE NormProdOrder ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = CHOOSE p \in ((SUBSET {2}) \cup (SUBSET {1})) \X {0} : p[1] # {}
+Next == x' = x
+Inv == x = <<{1}, 0>>
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("NormProdOrder checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    // Raw FunSet `elements()` preserves repeats in unreduced union range (4 functions in TLC)
+    let r = check_temp(
+        "RawFunSetRepeats",
+        r#"---- MODULE RawFunSetRepeats ----
+EXTENDS Naturals
+VARIABLES done, x
+Init == done = FALSE /\ x = <<>>
+Next == ~done /\ done' = TRUE /\ x' \in [1..1 -> (SUBSET {2}) \cup (SUBSET {1})]
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("RawFunSetRepeats checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (4, 5));
+
+    // `[Nat -> {}]` is empty without listing `Nat`, and `[{} -> Nat]` has 1 element
+    let r = check_temp(
+        "EmptyRngFunSet",
+        r#"---- MODULE EmptyRngFunSet ----
+EXTENDS Naturals
+VARIABLE x
+ASSUME \A f \in [Nat -> {}] : FALSE
+ASSUME \E f \in [{} -> Nat] : TRUE
+Init == x = 0
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("EmptyRngFunSet checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    // TLCGetAndSet reads oldVal before evaluating `val`
+    let r = check_temp(
+        "GetAndSetOrder",
+        r#"---- MODULE GetAndSetOrder ----
+EXTENDS Integers, TLC, TLCExt
+VARIABLE x
+ASSUME TLCSet(5, 10)
+ASSUME PrintT(TLCGetAndSet(5, LAMBDA a, b : a + b, IF TLCSet(5, 999) THEN 1 ELSE 0, -1))
+ASSUME PrintT(TLCGet(5))
+Init == x = 0
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("GetAndSetOrder checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    let prints: Vec<String> = r.prints.into_iter().map(|p| p.join("  ")).collect();
+    assert_eq!(prints, vec!["10", "11"]);
+
+    // AssertError rejects computed (non-literal) error string before evaluating exp
+    let r = check_temp(
+        "AssertNonLit",
+        r#"---- MODULE AssertNonLit ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+S == "The second argument of \\div is 0."
+ASSUME AssertError(S, 1 \div 0)
+Init == x = 0
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("AssertNonLit checks");
+    assert!(
+        matches!(r.verdict, Verdict::Assumption { .. }),
+        "{:?}",
+        r.verdict
+    );
+
+    // PickSuccessor(FALSE) is refused rather than silently returning TRUE
+    let r = check_temp(
+        "PickSuccFalse",
+        r#"---- MODULE PickSuccFalse ----
+EXTENDS TLCExt
+VARIABLE x
+Init == x = 0
+Next == x' = 1 /\ PickSuccessor(FALSE)
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
+
+    // ToTrace rejects ordinary user-constructed records
+    let r = check_temp(
+        "ToTracePlainRec",
+        r#"---- MODULE ToTracePlainRec ----
+EXTENDS TLCExt
+VARIABLE x
+ASSUME ToTrace([state |-> {<<1, [x |-> 0]>>}, action |-> {}]) = <<[x |-> 0]>>
+Init == x = 0
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("ToTracePlainRec checks");
+    assert!(
+        matches!(r.verdict, Verdict::Assumption { .. }),
+        "{:?}",
+        r.verdict
+    );
+
+    // Seeded RandomSubset is refused rather than diverging from TLC's Java RandomGenerator
+    let r = check_temp(
+        "SeededRand",
+        r#"---- MODULE SeededRand ----
+EXTENDS Naturals, Randomization
+VARIABLE x
+ASSUME RandomSubset(2, 1..4) \subseteq 1..4
+Init == x = 0
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options {
+            seed: Some(42),
+            ..Options::default()
+        },
+        Limits::default(),
+    );
+    assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
+
+    // Non-commutative FoldBag on a multi-key function bag is refused rather than guessing order
+    let r = check_temp(
+        "FoldBagOrder",
+        r#"---- MODULE FoldBagOrder ----
+EXTENDS Naturals, Sequences, BagsExt, TLC
+VARIABLE x
+ASSUME FoldBag(LAMBDA a, b : Append(a, b), <<>>, (2 :> 1) @@ (1 :> 1)) = <<2, 1>>
+Init == x = 0
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
 }

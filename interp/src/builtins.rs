@@ -695,10 +695,35 @@ impl<'p> Machine<'p> {
             | Bi::SelectLastInSeq
             | Bi::SelectLastInSubSeq
             | Bi::RemoveFirstMatch
-            | Bi::FoldBag
-            | Bi::TlcGetAndSet => self.java_method(bi, args, env, cx),
+            | Bi::FoldBag => self.java_method(bi, args, env, cx),
+            Bi::TlcGetAndSet => self.tlc_get_and_set(args, env, cx),
             Bi::DotDiGraph => self.dot_di_graph(args, env, cx),
         }
+    }
+
+    /// `TLCExt!TLCGetAndSet(key, Op(_, _), val, defaultVal)`: matches TLC's definition order —
+    /// evaluates `key`, reads the existing register (evaluating `defaultVal` only when unset),
+    /// then evaluates `val`, stores `Op(oldVal, val)`, and returns `oldVal`.
+    fn tlc_get_and_set(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let key = self.eval(&args[0], env, cx)?;
+        let op = self.closure_of(&args[1], env)?;
+        let k = match key {
+            Value::Int(k) if k >= 0 => k,
+            v => {
+                return Err(Fault::eval(format!(
+                    "The first argument of TLCGetAndSet should be a nonnegative integer, but instead it is:\n{v}"
+                )));
+            }
+        };
+        let existing = self.regs.borrow().get(&k).cloned();
+        let old = match existing {
+            Some(v) => v,
+            None => self.eval(&args[3], env, cx)?,
+        };
+        let val = self.eval(&args[2], env, cx)?;
+        let new = self.apply_closure(&op, vec![old.clone(), val], cx)?;
+        self.regs.borrow_mut().insert(k, new);
+        Ok(old)
     }
 
     /// `GraphViz!DotDiGraph(G, VL(_), EL(_))` as TLC's Java override computes it:
@@ -728,13 +753,12 @@ impl<'p> Machine<'p> {
             self.drew.set(true);
         }
         let fp64 = crate::fp64::ValueFp64::new(usize::from(self.prog.fp.unwrap_or(0)));
-        let mv_idx = |name: &str| self.model_index(name);
         let nodes = nodes_val.members(budget)?;
         let edges = edges_val.members(budget)?;
         let mut out = String::from("digraph MyGraph {");
         for n in nodes.iter() {
             budget.tick()?;
-            let id = fp64.fingerprint(n, &mv_idx, budget)?;
+            let id = fp64.fingerprint(n, budget)?;
             let label = self.apply_closure(&vl, vec![n.clone()], cx)?;
             let piece = format!("{id}[label={label}];");
             budget.reserve_str(&mut out, piece.len())?;
@@ -752,8 +776,8 @@ impl<'p> Machine<'p> {
                     "DotDiGraph: edge {e} is not a pair <<from, to>>"
                 )));
             }
-            let u = fp64.fingerprint(&pair[0], &mv_idx, budget)?;
-            let v = fp64.fingerprint(&pair[1], &mv_idx, budget)?;
+            let u = fp64.fingerprint(&pair[0], budget)?;
+            let v = fp64.fingerprint(&pair[1], budget)?;
             let label = self.apply_closure(&el, vec![e.clone()], cx)?;
             let piece = format!("{u}->{v}[label={label}];");
             budget.reserve_str(&mut out, piece.len())?;
@@ -919,6 +943,18 @@ impl<'p> Machine<'p> {
                         return Err(arg_error("third", name, "bag", bag));
                     }
                 }
+                // TLC's FoldBag walks the bag's domain in construction order (e.g. `(2 :> 1) @@ (1 :> 1)`
+                // visits 2 before 1), which the interpreter's sorted function form does not preserve.
+                // Multi-key non-sequence bags are therefore only folded when `op` is commutative &
+                // associative (e.g. `+`, `*`, `\cup`, `\cap`, `/\`, `\/`).
+                if entries.len() > 1
+                    && !matches!(bag, Value::Seq(_, Dom::Interval))
+                    && !is_commutative_fold_op(op, &self.prog.ops)
+                {
+                    return Err(Fault::unsupported(
+                        "BagsExt!FoldBag with a non-commutative operator over a multi-key bag, whose TLC domain construction order is not tracked",
+                    ));
+                }
                 let mut acc = base.clone();
                 for (k, mult) in entries {
                     let Value::Int(count) = mult else {
@@ -931,25 +967,6 @@ impl<'p> Machine<'p> {
                 }
                 Ok(acc)
             }
-            (Bi::TlcGetAndSet, [key, val, default_val]) => match key {
-                Value::Int(k) if *k >= 0 => {
-                    let old = self
-                        .regs
-                        .borrow()
-                        .get(k)
-                        .cloned()
-                        .unwrap_or_else(|| default_val.clone());
-                    let new = self.apply_closure(op, vec![old.clone(), val.clone()], cx)?;
-                    self.regs.borrow_mut().insert(*k, new);
-                    Ok(old)
-                }
-                Value::Int(k) => Err(Fault::eval(format!(
-                    "The first argument of TLCGetAndSet should be a nonnegative integer, but instead it is:\n{k}"
-                ))),
-                v => Err(Fault::eval(format!(
-                    "The first argument of TLCGetAndSet should be a nonnegative integer, but instead it is:\n{v}"
-                ))),
-            },
             (Bi::RemoveFirstMatch, [seq]) => {
                 let xs = java_tuple(seq, "first", name)?;
                 let mut out = budget.vec(xs.len())?;
@@ -1126,6 +1143,38 @@ impl<'p> Machine<'p> {
             }
         }
         Ok(Value::Int(0))
+    }
+}
+
+/// Whether binary closure `op` is syntactically commutative and associative in its two
+/// parameters (so `FoldBag` yields the same value regardless of TLC's bag key order).
+fn is_commutative_fold_op(op: &Closure<'_>, ops: &[crate::ir::OpDef]) -> bool {
+    let body = match op {
+        Closure::Lambda(l, _) if l.params == 2 => &l.body,
+        Closure::Global(id) if ops[*id as usize].params == [0, 0] => &ops[*id as usize].body,
+        Closure::Let(d, _) if d.params == [0, 0] => &d.body,
+        _ => return false,
+    };
+    let is_param_pair = |a: &Expr, b: &Expr| {
+        matches!(
+            (a, b),
+            (
+                Expr::Local(crate::ir::Slot { depth: 0, idx: 0 }),
+                Expr::Local(crate::ir::Slot { depth: 0, idx: 1 }),
+            ) | (
+                Expr::Local(crate::ir::Slot { depth: 0, idx: 1 }),
+                Expr::Local(crate::ir::Slot { depth: 0, idx: 0 }),
+            )
+        )
+    };
+    match body {
+        Expr::Builtin(Bi::Plus | Bi::Times | Bi::Union | Bi::Intersect, args)
+            if args.len() == 2 =>
+        {
+            is_param_pair(&args[0], &args[1])
+        }
+        Expr::And(xs) | Expr::Or(xs) if xs.len() == 2 => is_param_pair(&xs[0], &xs[1]),
+        _ => false,
     }
 }
 

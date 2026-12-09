@@ -11,7 +11,6 @@ const INT_VALUE: u8 = 1;
 const STRING_VALUE: u8 = 3;
 const SET_ENUM_VALUE: u8 = 5;
 const FCN_RCD_VALUE: u8 = 9;
-const MODEL_VALUE: u8 = 21;
 
 /// TLC's FP64 fingerprint tables for one polynomial index (`-fp N`).
 #[derive(Clone, Debug)]
@@ -62,22 +61,12 @@ impl ValueFp64 {
     }
 
     /// Computes TLC's 64-bit `Value.fingerPrint(FP64.New())` for `v`.
-    pub(crate) fn fingerprint(
-        &self,
-        v: &Value,
-        model_index: &dyn Fn(&str) -> usize,
-        budget: Budget<'_>,
-    ) -> R<i64> {
-        self.extend(self.poly, v, model_index, budget)
+    /// Refuses model values because TLC hashes their internal SANY `UniqueString` token id.
+    pub(crate) fn fingerprint(&self, v: &Value, budget: Budget<'_>) -> R<i64> {
+        self.extend(self.poly, v, budget)
     }
 
-    fn extend(
-        &self,
-        fp: i64,
-        v: &Value,
-        model_index: &dyn Fn(&str) -> usize,
-        budget: Budget<'_>,
-    ) -> R<i64> {
+    fn extend(&self, fp: i64, v: &Value, budget: Budget<'_>) -> R<i64> {
         budget.tick()?;
         match v {
             Value::Bool(b) => {
@@ -92,16 +81,15 @@ impl ValueFp64 {
                 Ok(self.ext_i32(fp, n))
             }
             Value::Str(a) => Ok(self.ext_str(fp, a.as_str())),
-            Value::Model(a) => {
-                let idx = model_index(a.as_str()) as i32 + 1;
-                let fp = self.ext_byte(fp, MODEL_VALUE);
-                Ok(self.ext_i32(fp, idx))
-            }
+            Value::Model(a) => Err(Fault::unsupported(format!(
+                "fingerprinting model value {}, whose TLC FP64 depends on SANY's internal UniqueString token numbering",
+                a.as_str()
+            ))),
             Value::Set(xs) => {
                 let mut fp = self.ext_byte(fp, SET_ENUM_VALUE);
                 fp = self.ext_i32(fp, xs.len() as i32);
                 for x in xs.iter() {
-                    fp = self.extend(fp, x, model_index, budget)?;
+                    fp = self.extend(fp, x, budget)?;
                 }
                 Ok(fp)
             }
@@ -113,7 +101,7 @@ impl ValueFp64 {
                         .map_err(|_| Fault::overflow("TLCFP: sequence length overflow"))?;
                     fp = self.ext_byte(fp, INT_VALUE);
                     fp = self.ext_i32(fp, k);
-                    fp = self.extend(fp, x, model_index, budget)?;
+                    fp = self.extend(fp, x, budget)?;
                 }
                 Ok(fp)
             }
@@ -122,7 +110,7 @@ impl ValueFp64 {
                 fp = self.ext_i32(fp, fs.len() as i32);
                 for (k, val) in fs.iter() {
                     fp = self.ext_str(fp, k.as_str());
-                    fp = self.extend(fp, val, model_index, budget)?;
+                    fp = self.extend(fp, val, budget)?;
                 }
                 Ok(fp)
             }
@@ -130,8 +118,8 @@ impl ValueFp64 {
                 let mut fp = self.ext_byte(fp, FCN_RCD_VALUE);
                 fp = self.ext_i32(fp, kv.len() as i32);
                 for (k, val) in kv.iter() {
-                    fp = self.extend(fp, k, model_index, budget)?;
-                    fp = self.extend(fp, val, model_index, budget)?;
+                    fp = self.extend(fp, k, budget)?;
+                    fp = self.extend(fp, val, budget)?;
                 }
                 Ok(fp)
             }
@@ -159,7 +147,7 @@ impl ValueFp64 {
                     let mut fp = self.ext_byte(fp, SET_ENUM_VALUE);
                     fp = self.ext_i32(fp, xs.len() as i32);
                     for x in xs.iter() {
-                        fp = self.extend(fp, x, model_index, budget)?;
+                        fp = self.extend(fp, x, budget)?;
                     }
                     Ok(fp)
                 }
@@ -177,29 +165,23 @@ mod tests {
     #[test]
     fn value_fp64_matches_tlc_fp0_exact() {
         let fp = ValueFp64::new(0);
-        let interner =
-            Interner::with_order(["a", "b", "x", "y", "hello", "m1", "m2", "m3"].map(String::from));
-        let models = ["m1", "m2", "m3"];
-        let mv_idx = |name: &str| models.iter().position(|&m| m == name).unwrap_or(0);
+        let interner = Interner::with_order(["a", "b", "x", "y", "hello", "m1"].map(String::from));
         let b = Budget::OUTSIDE_EVAL;
 
         assert_eq!(
-            fp.fingerprint(&Value::Int(42), &mv_idx, b).unwrap() as i32,
+            fp.fingerprint(&Value::Int(42), b).unwrap() as i32,
             451678074
         );
         assert_eq!(
-            fp.fingerprint(&Value::Str(interner.atom("hello")), &mv_idx, b)
+            fp.fingerprint(&Value::Str(interner.atom("hello")), b)
                 .unwrap() as i32,
             -1730004112
         );
-        assert_eq!(
-            fp.fingerprint(&Value::TRUE, &mv_idx, b).unwrap() as i32,
-            -767817129
-        );
+        assert_eq!(fp.fingerprint(&Value::TRUE, b).unwrap() as i32, -767817129);
         let s = Value::set_sorted(Items::small(vec![Value::Int(1), Value::Int(2)]));
-        assert_eq!(fp.fingerprint(&s, &mv_idx, b).unwrap() as i32, 2120042859);
+        assert_eq!(fp.fingerprint(&s, b).unwrap() as i32, 2120042859);
         let seq = Value::tuple(Items::small(vec![Value::Int(1), Value::Int(2)]));
-        assert_eq!(fp.fingerprint(&seq, &mv_idx, b).unwrap() as i32, 690999242);
+        assert_eq!(fp.fingerprint(&seq, b).unwrap() as i32, 690999242);
         let rec = Value::rec(
             vec![
                 (interner.atom("a"), Value::Int(1)),
@@ -208,10 +190,7 @@ mod tests {
             b,
         )
         .unwrap();
-        assert_eq!(
-            fp.fingerprint(&rec, &mv_idx, b).unwrap() as i32,
-            -1753829290
-        );
+        assert_eq!(fp.fingerprint(&rec, b).unwrap() as i32, -1753829290);
         let fun = Value::fun(
             vec![
                 (Value::Int(10), Value::Str(interner.atom("x"))),
@@ -221,43 +200,28 @@ mod tests {
             b,
         )
         .unwrap();
-        assert_eq!(fp.fingerprint(&fun, &mv_idx, b).unwrap() as i32, 1374396000);
+        assert_eq!(fp.fingerprint(&fun, b).unwrap() as i32, 1374396000);
         let intv = Value::Lazy(Rc::new(Lazy::Interval(1, 5)));
+        assert_eq!(fp.fingerprint(&intv, b).unwrap() as i32, 1328395697);
         assert_eq!(
-            fp.fingerprint(&intv, &mv_idx, b).unwrap() as i32,
-            1328395697
-        );
-        assert_eq!(
-            fp.fingerprint(&Value::set_sorted(Items::small(vec![])), &mv_idx, b)
+            fp.fingerprint(&Value::set_sorted(Items::small(vec![])), b)
                 .unwrap() as i32,
             439769674
         );
         assert_eq!(
-            fp.fingerprint(&Value::empty_seq(), &mv_idx, b).unwrap() as i32,
+            fp.fingerprint(&Value::empty_seq(), b).unwrap() as i32,
             1056418748
         );
+        assert!(matches!(
+            fp.fingerprint(&Value::Model(interner.atom("m1")), b),
+            Err(Fault::Unsupported(_))
+        ));
         assert_eq!(
-            fp.fingerprint(&Value::Model(interner.atom("m1")), &mv_idx, b)
-                .unwrap() as i32,
-            -887695703
-        );
-        assert_eq!(
-            fp.fingerprint(&Value::Model(interner.atom("m2")), &mv_idx, b)
-                .unwrap() as i32,
-            935195129
-        );
-        assert_eq!(
-            fp.fingerprint(&Value::Model(interner.atom("m3")), &mv_idx, b)
-                .unwrap() as i32,
-            -1675301687
-        );
-        // DotDiGraph node IDs for Int(1) and Int(2) under -fp 0
-        assert_eq!(
-            fp.fingerprint(&Value::Int(1), &mv_idx, b).unwrap(),
+            fp.fingerprint(&Value::Int(1), b).unwrap(),
             -686636423115914061
         );
         assert_eq!(
-            fp.fingerprint(&Value::Int(2), &mv_idx, b).unwrap(),
+            fp.fingerprint(&Value::Int(2), b).unwrap(),
             -7115858903467826205
         );
     }
