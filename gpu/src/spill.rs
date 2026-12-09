@@ -127,14 +127,6 @@ impl<D: SpillDevice> SpillAdapter<D> {
         &self.dev
     }
 
-    pub fn dev_mut(&mut self) -> &mut D {
-        &mut self.dev
-    }
-
-    pub fn into_inner(self) -> D {
-        self.dev
-    }
-
     pub fn depth(&self) -> u64 {
         self.depth
     }

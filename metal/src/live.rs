@@ -2,6 +2,7 @@
 //! delegating graph recording, Init-order checking, SCC decomposition, fairness verdicts, and
 //! lasso validation to `warpspec-gpu::live`.
 
+use std::borrow::Cow;
 use std::time::Instant;
 
 use eyre::{Result, bail, eyre};
@@ -357,14 +358,42 @@ impl LiveDevice for MetalLive {
         })
     }
 
-    fn read_init_err(&self, n_init: u64) -> Result<Vec<u32>, LiveError> {
-        // SAFETY: nothing is queued
-        Ok(unsafe { self.init_err.slice::<u32>((n_init as usize) * 3) }.to_vec())
+    fn read_init_err(&self, n_init: u64) -> Result<Cow<'_, [u32]>, LiveError> {
+        let len = usize::try_from(n_init)
+            .ok()
+            .and_then(|n| n.checked_mul(3))
+            .ok_or_else(|| LiveError::Failed("checker error: init_err length overflows".into()))?;
+        let bytes = len
+            .checked_mul(size_of::<u32>())
+            .ok_or_else(|| LiveError::Failed("checker error: init_err bytes overflow".into()))?;
+        if bytes > self.init_err.bytes {
+            return Err(LiveError::Failed(format!(
+                "checker error: init_err length {len} exceeds buffer ({} bytes)",
+                self.init_err.bytes
+            )));
+        }
+        // SAFETY: nothing is queued and `bytes <= self.init_err.bytes`; borrow unified memory in place.
+        Ok(Cow::Borrowed(unsafe { self.init_err.slice::<u32>(len) }))
     }
 
-    fn read_init_sbits(&self, n_init: u64, sw: usize) -> Result<Vec<u64>, LiveError> {
-        // SAFETY: nothing is queued
-        Ok(unsafe { self.sbits.slice::<u64>((n_init as usize) * sw) }.to_vec())
+    fn read_init_sbits(&self, n_init: u64, sw: usize) -> Result<Cow<'_, [u64]>, LiveError> {
+        let len = usize::try_from(n_init)
+            .ok()
+            .and_then(|n| n.checked_mul(sw))
+            .ok_or_else(|| {
+                LiveError::Failed("checker error: init sbits length overflows".into())
+            })?;
+        let bytes = len
+            .checked_mul(size_of::<u64>())
+            .ok_or_else(|| LiveError::Failed("checker error: init sbits bytes overflow".into()))?;
+        if bytes > self.sbits.bytes {
+            return Err(LiveError::Failed(format!(
+                "checker error: init sbits length {len} exceeds buffer ({} bytes)",
+                self.sbits.bytes
+            )));
+        }
+        // SAFETY: nothing is queued and `bytes <= self.sbits.bytes`; borrow unified memory in place.
+        Ok(Cow::Borrowed(unsafe { self.sbits.slice::<u64>(len) }))
     }
 
     fn prepare_check(&mut self, _c: usize, chk: &Check) -> Result<(), LiveError> {

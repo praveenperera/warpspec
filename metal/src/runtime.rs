@@ -351,6 +351,8 @@ impl Kernel {
 pub struct Buffer {
     raw: Retained<ProtocolObject<dyn MTLBuffer>>,
     pub bytes: usize,
+    /// Immutable requested byte length (unpadded when created via `GpuDevice::alloc`).
+    logical_bytes: usize,
     owner: u64,
 }
 
@@ -573,6 +575,7 @@ impl Gpu {
         Ok(Buffer {
             raw,
             bytes,
+            logical_bytes: bytes,
             owner: self.queue_id,
         })
     }
@@ -611,7 +614,9 @@ impl warpspec_gpu::GpuDevice for Gpu {
             .checked_mul(8)
             .and_then(|b| usize::try_from(b).ok())
             .ok_or_else(|| eyre!("buffer of {words} words overflows usize"))?;
-        self.buffer(bytes, "GPU buffer")
+        let mut buf = self.buffer(bytes, "GPU buffer")?;
+        buf.logical_bytes = bytes;
+        Ok(buf)
     }
 
     fn try_alloc(&self, words: u64) -> Result<Option<Buffer>> {
@@ -628,9 +633,9 @@ impl warpspec_gpu::GpuDevice for Gpu {
         }
         // Ensure no previously committed async command buffer on this queue is using `buf`.
         self.synchronize()?;
-        let len = buf.raw.length();
+        let len = buf.logical_bytes.min(buf.raw.length());
         // SAFETY: `buf` belongs exclusively to this queue, `self.synchronize()` completed all
-        // queued GPU work on it, and `len` is the actual Metal allocation length.
+        // queued GPU work on it, and `len <= buf.raw.length()`.
         unsafe { std::slice::from_raw_parts_mut(buf.ptr::<u8>(), len).fill(0) };
         Ok(())
     }
@@ -643,13 +648,13 @@ impl warpspec_gpu::GpuDevice for Gpu {
         let end = off
             .checked_add(data.len())
             .ok_or_else(|| eyre!("upload offset overflow"))?;
-        let len = buf.raw.length();
+        let len = buf.logical_bytes.min(buf.raw.length());
         if end.checked_mul(8).is_none_or(|b| b > len) {
             bail!("upload of {} words at {off} exceeds buffer", data.len());
         }
         self.synchronize()?;
         // SAFETY: `buf` belongs exclusively to this queue, `self.synchronize()` completed all
-        // queued GPU work on it, and `end * 8 <= len` (the actual Metal allocation length).
+        // queued GPU work on it, and `end * 8 <= len <= buf.raw.length()`.
         unsafe {
             std::slice::from_raw_parts_mut(buf.ptr::<u64>(), end)[off..end].copy_from_slice(data);
         }
@@ -664,13 +669,13 @@ impl warpspec_gpu::GpuDevice for Gpu {
         let end = off
             .checked_add(out.len())
             .ok_or_else(|| eyre!("download offset overflow"))?;
-        let len = buf.raw.length();
+        let len = buf.logical_bytes.min(buf.raw.length());
         if end.checked_mul(8).is_none_or(|b| b > len) {
             bail!("download of {} words at {off} exceeds buffer", out.len());
         }
         self.synchronize()?;
         // SAFETY: `buf` belongs exclusively to this queue, `self.synchronize()` completed all
-        // queued GPU work on it, and `end * 8 <= len` (the actual Metal allocation length).
+        // queued GPU work on it, and `end * 8 <= len <= buf.raw.length()`.
         out.copy_from_slice(unsafe {
             &std::slice::from_raw_parts(buf.ptr::<u64>(), end)[off..end]
         });
@@ -683,7 +688,9 @@ impl warpspec_gpu::GpuDevice for Gpu {
         }
         let n = usize::try_from(words)?;
         let bytes = n.checked_mul(8).ok_or_else(|| eyre!("copy overflow"))?;
-        if bytes > dst.raw.length() || bytes > src.raw.length() {
+        let dst_len = dst.logical_bytes.min(dst.raw.length());
+        let src_len = src.logical_bytes.min(src.raw.length());
+        if bytes > dst_len || bytes > src_len {
             bail!("copy of {words} words exceeds buffer");
         }
         self.synchronize()?;

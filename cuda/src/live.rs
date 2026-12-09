@@ -2,6 +2,7 @@
 //! Init-order checking, SCC decomposition, fairness verdicts, and lasso validation to
 //! `warpspec-gpu::live`.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::time::Instant;
@@ -551,12 +552,14 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
         })
     }
 
-    fn read_init_err(&self, n_init: u64) -> R<Vec<u32>> {
-        self.u32s(&self.init_err, 0, n_init * 3)
+    fn read_init_err(&self, n_init: u64) -> R<Cow<'_, [u32]>> {
+        self.u32s(&self.init_err, 0, n_init * 3).map(Cow::Owned)
     }
 
-    fn read_init_sbits(&self, n_init: u64, sw: usize) -> R<Vec<u64>> {
-        self.dev.download(&self.sbits, 0, n_init * sw as u64)
+    fn read_init_sbits(&self, n_init: u64, sw: usize) -> R<Cow<'_, [u64]>> {
+        self.dev
+            .download(&self.sbits, 0, n_init * sw as u64)
+            .map(Cow::Owned)
     }
 
     fn prepare_check(&mut self, _c: usize, _chk: &Check) -> R<()> {

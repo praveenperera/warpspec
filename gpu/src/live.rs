@@ -5,6 +5,7 @@
 //! Both `warpspec-cuda` (direct PTX kernels and the host PTX simulator) and `warpspec-metal`
 //! (MSL kernels) implement [`LiveDevice`] and delegate the entire host algorithm to [`run`].
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::time::Instant;
@@ -262,11 +263,13 @@ pub trait LiveDevice {
     /// Reads the recording control words.
     fn read_rec_ctl(&self) -> Result<RecCtl, LiveError>;
 
-    /// Reads `init_err` (`3 * n_init` u32s: `[temp_err, state_err, inv]` per initial state).
-    fn read_init_err(&self, n_init: u64) -> Result<Vec<u32>, LiveError>;
+    /// Reads `init_err` (`3 * n_init` u32s: `[temp_err, state_err, inv]` per initial state),
+    /// borrowing unified memory in place when possible.
+    fn read_init_err(&self, n_init: u64) -> Result<Cow<'_, [u32]>, LiveError>;
 
-    /// Reads initial states' state-atom bits (`n_init * sw` u64 words).
-    fn read_init_sbits(&self, n_init: u64, sw: usize) -> Result<Vec<u64>, LiveError>;
+    /// Reads initial states' state-atom bits (`n_init * sw` u64 words), borrowing unified
+    /// memory in place when possible.
+    fn read_init_sbits(&self, n_init: u64, sw: usize) -> Result<Cow<'_, [u64]>, LiveError>;
 
     /// Prepares product buffers and tableau for check `c`: zeroes product arrays & `pctl`,
     /// sets `P_FOUND = NONE`, and uploads any per-check tableau buffers.
@@ -599,7 +602,7 @@ fn record<D: LiveDevice>(
     let init_bits = if !live.init.is_empty() && n_init > 0 {
         run.dev.read_init_sbits(n_init, sw)?
     } else {
-        Vec::new()
+        Cow::Borrowed(&[][..])
     };
 
     // Walk kept and pruned initial states in Init's generation order (`init_at`), checking

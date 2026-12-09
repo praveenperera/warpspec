@@ -5,6 +5,7 @@
 //! liveness graph recording + SCC fixpoint + lasso validation, random-walk simulation, and
 //! two-pass counterexample trace reconstruction.
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::Range;
@@ -1488,12 +1489,12 @@ impl LiveDevice for MockLiveModel {
         Ok(self.ctl)
     }
 
-    fn read_init_err(&self, n_init: u64) -> Result<Vec<u32>, LiveError> {
-        Ok(self.init_err[..(n_init as usize) * 3].to_vec())
+    fn read_init_err(&self, n_init: u64) -> Result<Cow<'_, [u32]>, LiveError> {
+        Ok(Cow::Borrowed(&self.init_err[..(n_init as usize) * 3]))
     }
 
-    fn read_init_sbits(&self, n_init: u64, _sw: usize) -> Result<Vec<u64>, LiveError> {
-        Ok(self.sbits[..n_init as usize].to_vec())
+    fn read_init_sbits(&self, n_init: u64, _sw: usize) -> Result<Cow<'_, [u64]>, LiveError> {
+        Ok(Cow::Borrowed(&self.sbits[..n_init as usize]))
     }
 
     fn prepare_check(&mut self, _c: usize, chk: &Check) -> Result<(), LiveError> {
