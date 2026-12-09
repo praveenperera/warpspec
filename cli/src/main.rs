@@ -93,10 +93,10 @@ enum Cmd {
     /// Model-check with TLC's command line and exit codes
     #[command(disable_help_flag = true)]
     Tlc(PassedArgs),
-    /// Check a JSON Lines state log against a spec
+    /// Check a JSON Lines or JSON array state log against a spec
     ///
-    /// Exits 0 if the log conforms, 20 if the first line matches no initial state, 21 if a later
-    /// line matches no reachable state, and 22 on an invariant or property violation.
+    /// Exits 0 if the log conforms, 20 if the first observation matches no initial state, 21 if a
+    /// later observation matches no reachable state, and 22 on an invariant or property violation.
     Conform(Box<ConformArgs>),
     /// Parse and check TLA+ modules without Java
     #[command(disable_help_flag = true)]
@@ -456,7 +456,7 @@ struct ConformArgs {
     spec: PathBuf,
     /// TLC config file
     cfg: PathBuf,
-    /// JSON Lines log of observed states and optional action names
+    /// JSON Lines or JSON array log of observed states and optional action names
     log: PathBuf,
     /// Maximum unobserved Next steps allowed before each logged state
     #[arg(long, value_name = "N", default_value_t = 0)]
@@ -473,6 +473,9 @@ struct ConformArgs {
     /// Number of matched and nearest states shown on a mismatch
     #[arg(long, value_name = "N", default_value_t = 3)]
     nearest: usize,
+    /// Print a full-state spec behavior matching the log when it conforms
+    #[arg(long)]
+    behavior: bool,
     /// CPU backend that compiles the model; `interp` means `auto` here [default: $WARPSPEC_CPU_BACKEND or auto]
     #[arg(long, value_name = "BACKEND", value_enum)]
     cpu_backend: Option<CpuBackendChoice>,
@@ -882,6 +885,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
             invariants: !args.no_invariants,
             max_frontier: args.max_frontier,
             nearest: args.nearest,
+            behavior: args.behavior,
             cpu_backend,
             generator: generator::GenFlags {
                 ints: args.generator.ints(),
@@ -1183,5 +1187,29 @@ mod tests {
             assert!(e.to_string().contains("CUDA device number"), "{bad}: {e}");
         }
         assert!(parse(&["--cpu", "--gpu-device", "1"]).is_err());
+    }
+
+    #[test]
+    fn conform_parses_behavior_flag() {
+        let cli = Cli::try_parse_from(["warpspec", "conform", "S.tla", "S.cfg", "log.json"])
+            .expect("conform parses");
+        let Cmd::Conform(args) = cli.cmd else {
+            panic!("conform")
+        };
+        assert!(!args.behavior);
+
+        let cli = Cli::try_parse_from([
+            "warpspec",
+            "conform",
+            "S.tla",
+            "S.cfg",
+            "log.json",
+            "--behavior",
+        ])
+        .expect("conform --behavior parses");
+        let Cmd::Conform(args) = cli.cmd else {
+            panic!("conform")
+        };
+        assert!(args.behavior);
     }
 }

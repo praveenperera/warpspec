@@ -375,24 +375,59 @@ fn action_property_violation_exits_22() {
 }
 
 #[test]
-fn action_property_holds_on_every_step_into_a_matched_state() {
+fn ambiguous_action_property_conforms_with_undecidable_note_until_all_paths_violate() {
     let dir = tempfile::tempdir().expect("temp dir");
-    // both initial states step to x = 2, and the step from x = 1, found second, breaks
-    // NotFromOne
+    // both initial states step to x = 2: 0 -> 2 satisfies NotFromOne while 1 -> 2 violates it
     let either = log(dir.path(), "either.jsonl", &[r#"{}"#, r#"{"x": 2}"#]);
-    let (code, v) = conform_json(MERGE, &either, &[]);
-    assert_eq!(code, Some(22), "{v}");
-    assert_eq!(v["violation"]["name"], "NotFromOne");
-    assert_eq!(v["violation"]["line"], 2);
-    let path: Vec<&Value> = v["violation"]["trace"]
-        .as_array()
-        .expect("a trace")
-        .iter()
-        .map(|s| &s["vars"]["x"])
-        .collect();
-    assert_eq!(path, [1, 2]);
+    let from_one = log(dir.path(), "one.jsonl", &[r#"{"x": 1}"#, r#"{"x": 2}"#]);
     let from_zero = log(dir.path(), "zero.jsonl", &[r#"{"x": 0}"#, r#"{"x": 2}"#]);
-    assert_eq!(conform_json(MERGE, &from_zero, &[]).0, Some(0));
+
+    for backend in ["jit", "rustc"] {
+        // partial observation allows clean path 0 -> 2, so conform reports no false violation
+        let (code, v) = conform_json(MERGE, &either, &["--behavior", "--cpu-backend", backend]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(v["verdict"], "conforms", "{backend}: {v}");
+        assert!(
+            v["notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().any(|n| {
+                    n.as_str().is_some_and(|s| {
+                        s.contains("undecidable check") && s.contains("NotFromOne")
+                    })
+                })),
+            "{backend}: {v}"
+        );
+        let behavior: Vec<&Value> = v["behavior"]
+            .as_array()
+            .expect("matching behavior")
+            .iter()
+            .map(|s| &s["vars"]["x"])
+            .collect();
+        assert_eq!(behavior, [0, 2], "{backend}: {v}");
+
+        // pinning x = 1 leaves only violating path 1 -> 2, so violation exits 22
+        let (code, v) = conform_json(MERGE, &from_one, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(v["violation"]["name"], "NotFromOne", "{backend}: {v}");
+        assert_eq!(v["violation"]["line"], 2, "{backend}: {v}");
+        let path: Vec<&Value> = v["violation"]["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|s| &s["vars"]["x"])
+            .collect();
+        assert_eq!(path, [1, 2], "{backend}: {v}");
+
+        // pinning x = 0 leaves only clean path 0 -> 2, with no undecidable note
+        let (code, v) = conform_json(MERGE, &from_zero, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert!(
+            v["notes"].as_array().is_some_and(|notes| notes
+                .iter()
+                .all(|n| { !n.as_str().is_some_and(|s| s.contains("undecidable check")) })),
+            "{backend}: {v}"
+        );
+    }
 }
 
 #[test]
@@ -604,33 +639,107 @@ P == (x = 1) /\\ []<>(1 \\div x = 1)
 }
 
 #[test]
-fn invariants_hold_on_every_hidden_path_to_a_match() {
+fn ambiguous_hidden_paths_conform_with_undecidable_note_while_forced_violation_exits_22() {
     let dir = tempfile::tempdir().expect("temp dir");
-    // 0 -> 1 -> 3 -> 4 and 0 -> 2 -> 3 -> 4 meet at 3, and the second breaks Inv at 2
+    // 0 -> 1 -> 3 -> 4 satisfies Inv while 0 -> 2 -> 3 -> 4 breaks Inv at 2
     let jump = log(dir.path(), "jump.jsonl", &[r#"{"x": 0}"#, r#"{"x": 4}"#]);
-    let (code, v) = conform_json(HIDDEN, &jump, &["--hidden", "2"]);
-    assert_eq!(code, Some(22), "{v}");
-    assert_eq!(v["violation"]["kind"], "invariant");
-    assert_eq!(v["violation"]["name"], "Inv");
-    assert_eq!(v["violation"]["hidden"], true);
-    assert_eq!(v["violation"]["line"], 2);
-    let path: Vec<&Value> = v["violation"]["trace"]
-        .as_array()
-        .expect("a trace")
-        .iter()
-        .map(|s| &s["vars"]["x"])
-        .collect();
-    assert_eq!(path, [0, 2]);
-    // a log that pins the path through 1 conforms
     let through_one = log(
         dir.path(),
         "one.jsonl",
         &[r#"{"x": 0}"#, r#"{"x": 1}"#, r#"{"x": 4}"#],
     );
-    assert_eq!(
-        conform_json(HIDDEN, &through_one, &["--hidden", "1"]).0,
-        Some(0)
+    let through_two = log(
+        dir.path(),
+        "two.jsonl",
+        &[r#"{"x": 0}"#, r#"{"x": 2}"#, r#"{"x": 4}"#],
     );
+
+    // spec where every hidden path from 0 to 4 passes through 2 (violating Inv)
+    let forced_tla = dir.path().join("ForcedHidden.tla");
+    let forced_cfg = dir.path().join("ForcedHidden.cfg");
+    std::fs::write(
+        &forced_tla,
+        "---- MODULE ForcedHidden ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == (x = 0 /\\ x' = 2) \\/ (x = 2 /\\ x' = 3) \\/ (x = 3 /\\ x' = 4)\n\
+         Inv == x # 2\n\
+         ====\n",
+    )
+    .expect("write spec");
+    std::fs::write(&forced_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
+    let forced = [
+        forced_tla.to_str().expect("UTF-8"),
+        forced_cfg.to_str().expect("UTF-8"),
+    ];
+
+    for backend in ["jit", "rustc"] {
+        // ambiguous hidden paths: clean 0 -> 1 -> 3 -> 4 exists, so conform with undecidable note
+        let (code, v) = conform_json(
+            HIDDEN,
+            &jump,
+            &["--hidden", "2", "--behavior", "--cpu-backend", backend],
+        );
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert!(
+            v["notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().any(|n| {
+                    n.as_str()
+                        .is_some_and(|s| s.contains("undecidable check") && s.contains("Inv"))
+                })),
+            "{backend}: {v}"
+        );
+        let behavior: Vec<&Value> = v["behavior"]
+            .as_array()
+            .expect("matching behavior")
+            .iter()
+            .map(|s| &s["vars"]["x"])
+            .collect();
+        assert_eq!(behavior, [0, 1, 3, 4], "{backend}: {v}");
+
+        // pinning the path through 1 leaves no violating path: no undecidable note
+        let (code, v) = conform_json(
+            HIDDEN,
+            &through_one,
+            &["--hidden", "1", "--cpu-backend", backend],
+        );
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert!(
+            v["notes"].as_array().is_some_and(|notes| notes
+                .iter()
+                .all(|n| { !n.as_str().is_some_and(|s| s.contains("undecidable check")) })),
+            "{backend}: {v}"
+        );
+
+        // pinning the path through 2 exits 22 at line 2
+        let (code, v) = conform_json(
+            HIDDEN,
+            &through_two,
+            &["--hidden", "1", "--cpu-backend", backend],
+        );
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(v["violation"]["kind"], "invariant", "{backend}: {v}");
+        assert_eq!(v["violation"]["name"], "Inv", "{backend}: {v}");
+        assert_eq!(v["violation"]["hidden"], false, "{backend}: {v}");
+        assert_eq!(v["violation"]["line"], 2, "{backend}: {v}");
+
+        // when EVERY hidden path violates Inv, hidden violation still exits 22
+        let (code, v) = conform_json(forced, &jump, &["--hidden", "2", "--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(v["violation"]["kind"], "invariant", "{backend}: {v}");
+        assert_eq!(v["violation"]["name"], "Inv", "{backend}: {v}");
+        assert_eq!(v["violation"]["hidden"], true, "{backend}: {v}");
+        assert_eq!(v["violation"]["line"], 2, "{backend}: {v}");
+        let path: Vec<&Value> = v["violation"]["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|s| &s["vars"]["x"])
+            .collect();
+        assert_eq!(path, [0, 2], "{backend}: {v}");
+    }
 }
 
 #[test]
@@ -777,4 +886,298 @@ fn every_cpu_backend_reports_the_same_verdict() {
             }
         }
     }
+}
+
+#[test]
+fn json_array_logs_and_envelope_metadata_work_end_to_end() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // compact single-line JSON array conforms
+    let compact = dir.path().join("compact.json");
+    std::fs::write(&compact, r#"[{"x": 3}, {"x": 2}, {"x": 1}]"#).expect("write array");
+    let (code, v) = conform_json(COUNTDOWN, &compact, &["--no-stutter"]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["observations"], 3);
+    assert_eq!(v["matched"], 3);
+
+    // pretty-printed JSON array with envelope metadata keys (timestamps, trace IDs, null action)
+    let envelopes = dir.path().join("envelopes.json");
+    std::fs::write(
+        &envelopes,
+        r#"[
+  {
+    "timestamp": "2026-01-01T00:00:00Z",
+    "trace_id": "trace-1",
+    "step": 0,
+    "action": null,
+    "state": {"x": 3}
+  },
+  {
+    "timestamp": "2026-01-01T00:00:01Z",
+    "trace_id": "trace-1",
+    "step": 1,
+    "x": 999,
+    "state": {"x": 2}
+  }
+]"#,
+    )
+    .expect("write envelopes");
+    let (code, v) = conform_json(COUNTDOWN, &envelopes, &["--no-stutter"]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["observations"], 2);
+
+    // JSON array mismatch names 1-based element index and previous element index
+    let bad_step = dir.path().join("bad_step.json");
+    std::fs::write(&bad_step, r#"[{"x": 3}, {"x": 2}, {"x": 0}]"#).expect("write bad array");
+    let (code, v) = conform_json(COUNTDOWN, &bad_step, &[]);
+    assert_eq!(code, Some(21), "{v}");
+    assert_eq!(v["mismatch"]["line"], 3, "{v}");
+    assert_eq!(v["mismatch"]["last_matched"]["line"], 2, "{v}");
+
+    // JSON array violation reports 1-based element index
+    let jugs_array = dir.path().join("jugs.json");
+    std::fs::write(&jugs_array, format!("[{}]", JUGS_SOLVED.join(", "))).expect("write jugs");
+    let (code, v) = conform_json(JUGS, &jugs_array, &[]);
+    assert_eq!(code, Some(22), "{v}");
+    assert_eq!(v["violation"]["name"], "NotSolved", "{v}");
+    assert_eq!(v["violation"]["line"], 7, "{v}");
+
+    // empty JSON array and non-object element fail with usage error before building
+    let empty_arr = dir.path().join("empty.json");
+    std::fs::write(&empty_arr, "[]\n").expect("write empty");
+    let (code, v) = conform_json(COUNTDOWN, &empty_arr, &[]);
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "usage");
+    assert!(v["cache"].is_null(), "{v}");
+
+    let non_obj = dir.path().join("non_obj.json");
+    std::fs::write(&non_obj, r#"[{"x": 3}, 123]"#).expect("write non-obj");
+    let (code, v) = conform_json(COUNTDOWN, &non_obj, &[]);
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("log line 2: expected a JSON object, found a number")),
+        "{v}"
+    );
+
+    // flat observations reject extra non-spec keys (catches typos); envelope validates keys inside `state`
+    let flat_meta = log(
+        dir.path(),
+        "flat_meta.jsonl",
+        &[r#"{"x": 3, "timestamp": 1}"#],
+    );
+    let (code, v) = conform_json(COUNTDOWN, &flat_meta, &[]);
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("unknown variable timestamp")),
+        "{v}"
+    );
+
+    let env_bad_var = log(
+        dir.path(),
+        "env_bad.jsonl",
+        &[r#"{"state": {"y": 3}, "timestamp": 1}"#],
+    );
+    let (code, v) = conform_json(COUNTDOWN, &env_bad_var, &[]);
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("unknown variable y")),
+        "{v}"
+    );
+}
+
+#[test]
+fn behavior_flag_outputs_complete_matching_behavior_in_text_and_json() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let commits = log(
+        dir.path(),
+        "commits.jsonl",
+        &[
+            r#"{"store": {"k1": "NoVal", "k2": "NoVal"}, "tx": []}"#,
+            r#"{"store": {"k1": "v1", "k2": "NoVal"}}"#,
+        ],
+    );
+
+    // without --behavior, JSON omits `behavior` and text omits `Matching behavior:`
+    let (code, plain_json) = conform_json(KVS, &commits, &["--hidden", "2"]);
+    assert_eq!(code, Some(0), "{plain_json}");
+    assert!(plain_json.get("behavior").is_none(), "{plain_json}");
+    let plain_text = conform(KVS, &commits, &["--hidden", "2"]);
+    assert_eq!(plain_text.status.code(), Some(0));
+    assert!(!stdout(&plain_text).contains("Matching behavior:"));
+
+    // with --behavior, both jit and rustc emit the full spec behavior including hidden steps
+    let mut first_behavior: Option<Value> = None;
+    for backend in ["jit", "rustc"] {
+        let (code, v) = conform_json(
+            KVS,
+            &commits,
+            &["--hidden", "2", "--behavior", "--cpu-backend", backend],
+        );
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        let steps = v["behavior"].as_array().expect("behavior array");
+        // Init + OpenTx (hidden) + Add (hidden) + CloseTx (line 2) = 4 states
+        assert_eq!(steps.len(), 4, "{backend}: {v}");
+        assert_eq!(steps[0]["state"], 1);
+        assert_eq!(steps[0]["line"], 1);
+        assert_eq!(steps[0]["action"], "Initial predicate");
+        // all spec variables (including unobserved ones like snapshotStore/written/missed) are present
+        assert!(steps[0]["vars"]["store"].is_object());
+        assert!(steps[0]["vars"]["tx"].is_array());
+        assert!(steps[0]["vars"]["written"].is_object());
+        assert_eq!(steps[1]["line"], Value::Null);
+        assert_eq!(steps[2]["line"], Value::Null);
+        assert_eq!(steps[3]["line"], 2);
+        assert_eq!(steps[3]["vars"]["store"]["k1"], "v1");
+        match &first_behavior {
+            Some(prev) => assert_eq!(&v["behavior"], prev, "{backend}"),
+            None => first_behavior = Some(v["behavior"].clone()),
+        }
+    }
+
+    // human text output prints the matching behavior with observed and hidden labels
+    let human = conform(KVS, &commits, &["--hidden", "2", "--behavior"]);
+    assert_eq!(human.status.code(), Some(0), "{}", stdout(&human));
+    let text = stdout(&human);
+    assert!(text.contains("Matching behavior:"), "{text}");
+    assert!(
+        text.contains("State 1 (log line 1): <Initial predicate>"),
+        "{text}"
+    );
+    assert!(text.contains("State 2 (hidden):"), "{text}");
+    assert!(text.contains("State 4 (log line 2):"), "{text}");
+
+    // on a mismatch or violation, --behavior does not emit a conforming `behavior`
+    let bad = log(dir.path(), "bad.jsonl", &[r#"{"x": 5}"#]);
+    let (code, v) = conform_json(COUNTDOWN, &bad, &["--behavior"]);
+    assert_eq!(code, Some(20), "{v}");
+    assert!(v.get("behavior").is_none(), "{v}");
+}
+
+#[test]
+fn partial_observation_sound_violation_and_delayed_disambiguation() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = dir.path().join("PartialInv.tla");
+    let inv_cfg = dir.path().join("PartialInv.cfg");
+    let prop_cfg = dir.path().join("PartialInitProp.cfg");
+    std::fs::write(
+        &tla,
+        "---- MODULE PartialInv ----\n\
+         EXTENDS Naturals\n\
+         VARIABLES x, y\n\
+         Init == x = 0 /\\ y \\in {0, 1}\n\
+         Next == x < 2 /\\ x' = x + 1 /\\ y' = y\n\
+         Inv == y = 0\n\
+         InitOk == y = 0\n\
+         ====\n",
+    )
+    .expect("write spec");
+    std::fs::write(&inv_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write inv cfg");
+    std::fs::write(&prop_cfg, "INIT Init\nNEXT Next\nPROPERTY InitOk\n").expect("write prop cfg");
+
+    let inv_spec = [
+        tla.to_str().expect("UTF-8"),
+        inv_cfg.to_str().expect("UTF-8"),
+    ];
+    let prop_spec = [
+        tla.to_str().expect("UTF-8"),
+        prop_cfg.to_str().expect("UTF-8"),
+    ];
+
+    let ambiguous = log(dir.path(), "ambig.jsonl", &[r#"{"x": 0}"#]);
+    let forced_bad = log(
+        dir.path(),
+        "forced_bad.jsonl",
+        &[r#"{"x": 0}"#, r#"{"x": 1, "y": 1}"#],
+    );
+    let forced_good = log(
+        dir.path(),
+        "forced_good.jsonl",
+        &[r#"{"x": 0}"#, r#"{"x": 1, "y": 0}"#],
+    );
+    let immediate_bad = log(dir.path(), "imm_bad.jsonl", &[r#"{"x": 0, "y": 1}"#]);
+
+    for backend in ["jit", "rustc"] {
+        // omitted y at Init: y = 0 satisfies Inv while y = 1 violates it -> conforms with undecidable note
+        let (code, v) = conform_json(
+            inv_spec,
+            &ambiguous,
+            &["--behavior", "--cpu-backend", backend],
+        );
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert!(
+            v["notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().any(|n| {
+                    n.as_str()
+                        .is_some_and(|s| s.contains("undecidable check") && s.contains("Inv"))
+                })),
+            "{backend}: {v}"
+        );
+        // --behavior picks the clean candidate (y = 0)
+        assert_eq!(v["behavior"][0]["vars"]["y"], 0, "{backend}: {v}");
+
+        // delayed disambiguation: observation 2 reveals y = 1, proving Inv was violated at line 1
+        let (code, v) = conform_json(inv_spec, &forced_bad, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(v["matched"], 2, "{backend}: {v}");
+        assert_eq!(v["violation"]["kind"], "invariant", "{backend}: {v}");
+        assert_eq!(v["violation"]["name"], "Inv", "{backend}: {v}");
+        assert_eq!(v["violation"]["line"], 1, "{backend}: {v}");
+        assert_eq!(v["violation"]["hidden"], false, "{backend}: {v}");
+        assert_eq!(v["violation"]["trace"][0]["vars"]["y"], 1, "{backend}: {v}");
+
+        // delayed disambiguation: observation 2 reveals y = 0, eliminating violating candidates and the note
+        let (code, v) = conform_json(inv_spec, &forced_good, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert!(
+            v["notes"].as_array().is_some_and(|notes| notes
+                .iter()
+                .all(|n| { !n.as_str().is_some_and(|s| s.contains("undecidable check")) })),
+            "{backend}: {v}"
+        );
+
+        // immediate unambiguous violation still exits 22 at line 1
+        let (code, v) = conform_json(inv_spec, &immediate_bad, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(v["violation"]["name"], "Inv", "{backend}: {v}");
+        assert_eq!(v["violation"]["line"], 1, "{backend}: {v}");
+
+        // initial-state property follows the same sound semantics
+        let (code, v) = conform_json(prop_spec, &ambiguous, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert!(
+            v["notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().any(|n| {
+                    n.as_str().is_some_and(|s| {
+                        s.contains("undecidable check")
+                            && s.contains("initial-state property")
+                            && s.contains("InitOk")
+                    })
+                })),
+            "{backend}: {v}"
+        );
+        let (code, v) = conform_json(prop_spec, &immediate_bad, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(
+            v["violation"]["kind"], "initial-state property",
+            "{backend}: {v}"
+        );
+        assert_eq!(v["violation"]["name"], "InitOk", "{backend}: {v}");
+    }
+
+    // human output prints the undecidable-check note on ambiguous conformance
+    let human = conform(inv_spec, &ambiguous, &[]);
+    assert_eq!(human.status.code(), Some(0), "{}", stdout(&human));
+    assert!(
+        stdout(&human).contains("Note: undecidable check: invariant Inv"),
+        "{}",
+        stdout(&human)
+    );
 }

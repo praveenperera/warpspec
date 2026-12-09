@@ -1,15 +1,20 @@
-//! The observation log `warpspec conform` reads: one JSON object per line, each a full or
-//! partial assignment of the spec's variables with an optional action name
+//! The observation log `warpspec conform` reads: either JSON Lines (one JSON object per line)
+//! or a single top-level JSON array of JSON objects (`[{...}, {...}]`), each a full or partial
+//! assignment of the spec's variables with an optional action name
 //!
 //! Parsing is in two steps. [`RawLog::parse`] reads the JSON alone, so a malformed log stops
-//! before any model is built. [`RawLog::resolve`] then reads each line against the spec's
+//! before any model is built. [`RawLog::resolve`] then reads each observation against the spec's
 //! variable and action names into a [`Log`], whose observations name variables by index and
 //! actions by the slots that build them, so matching never looks at a name again
 //!
-//! A line is either flat, `{"x": 1, "msgs": [...], "action": "Send"}`, or an envelope,
-//! `{"state": {"x": 1}, "action": "Send"}`. It is an envelope when its keys are `state` and
-//! at most `action`, `state` holds an object, and the spec has no variable named `state`. In
-//! a flat line, `action` names the action unless the spec has a variable of that name
+//! An observation is either flat, `{"x": 1, "msgs": [...], "action": "Send"}`, or an envelope,
+//! `{"state": {"x": 1}, "action": "Send", "timestamp": 123, "trace_id": "t1"}`. It is an
+//! envelope when `"state"` holds a JSON object and the spec has no variable named `state`: its
+//! variable assignments come from `"state"` (where unknown variable names are rejected), its
+//! optional action from `"action"`, and any extra top-level keys (timestamps, trace IDs, etc.)
+//! are ignored as metadata. In a flat observation, `"action"` names the action unless the spec
+//! has a variable of that name, and every other key must name a variable of the spec so typos
+//! are rejected instead of silently turning into wildcard observations
 
 use std::fmt;
 
@@ -40,23 +45,48 @@ fn at(line: usize, message: impl Into<String>) -> LogError {
     LogError { line: Some(line), message: message.into() }
 }
 
-/// One non-blank line of the log as JSON gave it, before the spec's names resolve it
+/// One observation of the log as JSON gave it, before the spec's names resolve it
 #[derive(Debug, Clone)]
 pub struct RawLine {
-    /// The 1-based line of the log file
+    /// The 1-based line of a JSON Lines log, or 1-based element number in a JSON array log
     pub line: usize,
     pub fields: serde_json::Map<String, Value>,
 }
 
-/// The log's lines as JSON objects; blank lines are skipped but keep the numbering
+/// The log's observations as JSON objects; blank lines in JSON Lines are skipped while keeping
+/// the file's line numbering
 #[derive(Debug, Clone)]
 pub struct RawLog {
     pub lines: Vec<RawLine>,
 }
 
 impl RawLog {
-    /// Reads `text` as JSON Lines: each non-blank line one JSON object
+    /// Reads `text` as either a single top-level JSON array of JSON objects (`[{...}, ...]`)
+    /// or JSON Lines (each non-blank line one JSON object)
     pub fn parse(text: &str) -> Result<Self, LogError> {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return Err(LogError { line: None, message: "the log holds no observations".to_string() });
+        }
+        if trimmed.starts_with('[') {
+            let items = match serde_json::from_str::<Value>(text) {
+                Ok(Value::Array(items)) => items,
+                Ok(other) => return Err(at(1, format!("expected a JSON array, found {}", kind_of(&other)))),
+                Err(e) => return Err(at(e.line().max(1), format!("malformed JSON: {e}"))),
+            };
+            if items.is_empty() {
+                return Err(LogError { line: None, message: "the log holds no observations".to_string() });
+            }
+            let mut lines = Vec::with_capacity(items.len());
+            for (i, item) in items.into_iter().enumerate() {
+                let pos = i + 1;
+                match item {
+                    Value::Object(fields) => lines.push(RawLine { line: pos, fields }),
+                    other => return Err(at(pos, format!("expected a JSON object, found {}", kind_of(&other)))),
+                }
+            }
+            return Ok(Self { lines });
+        }
         let mut lines = Vec::new();
         for (i, l) in text.lines().enumerate() {
             let line = i + 1;
@@ -134,9 +164,7 @@ impl Observation {
     fn resolve(raw: &RawLine, vars: &[&str], slots: &[&str]) -> Result<Self, LogError> {
         let line = raw.line;
         let has_var = |n: &str| vars.contains(&n);
-        let envelope = !has_var("state")
-            && matches!(raw.fields.get("state"), Some(Value::Object(_)))
-            && raw.fields.keys().all(|k| k == "state" || k == "action");
+        let envelope = !has_var("state") && matches!(raw.fields.get("state"), Some(Value::Object(_)));
         let (assigned, action) = if envelope {
             let Some(Value::Object(state)) = raw.fields.get("state") else { unreachable!("checked above") };
             (state.iter().collect::<Vec<_>>(), raw.fields.get("action"))
@@ -156,7 +184,7 @@ impl Observation {
         obs.sort_by_key(|o| o.var);
 
         let action = match action {
-            None => None,
+            None | Some(Value::Null) => None,
             Some(Value::String(name)) => {
                 let matching: Vec<u32> = slots.iter().enumerate().filter(|(_, s)| **s == name || op_name(s) == name).map(|(k, _)| k as u32).collect();
                 if matching.is_empty() {
@@ -494,5 +522,95 @@ mod tests {
         assert_eq!(RawLog::parse("{\"x\": 1}\n[1]\n").expect_err("not an object").line, Some(2));
         assert_eq!(RawLog::parse("{\"x\": 1}\n\n{\"x\": \n").expect_err("malformed").line, Some(3));
         assert_eq!(RawLog::parse("\n\n").expect_err("empty").line, None);
+    }
+
+    #[test]
+    fn json_array_logs_parse_compact_and_multiline() {
+        let vars = &["x", "msgs"];
+        let compact = RawLog::parse(r#"[{"x": 1, "action": "Send"}, {"state": {"x": 2}, "action": "Recv"}]"#)
+            .expect("compact array parses");
+        let log = compact.resolve(vars, SLOTS).expect("resolves");
+        assert_eq!(log.steps.len(), 2);
+        assert_eq!(log.steps[0].line, 1);
+        assert_eq!(log.steps[0].vars[0].var, 0);
+        assert_eq!(log.steps[0].action.as_ref().map(|a| a.slots.clone()), Some(vec![0, 1]));
+        assert_eq!(log.steps[1].line, 2);
+        assert_eq!(log.steps[1].vars[0].var, 0);
+        assert_eq!(log.steps[1].action.as_ref().map(|a| a.slots.clone()), Some(vec![2]));
+
+        let pretty = RawLog::parse(
+            "  [\n  {\n    \"x\": 0\n  },\n  {\n    \"x\": 1,\n    \"msgs\": []\n  }\n]\n",
+        )
+        .expect("multiline array parses");
+        let log = pretty.resolve(vars, SLOTS).expect("resolves");
+        assert_eq!(log.steps.len(), 2);
+        assert_eq!(log.steps[0].line, 1);
+        assert_eq!(log.steps[1].line, 2);
+        assert_eq!(log.steps[1].vars.len(), 2);
+
+        // empty array, non-object element, and malformed array all report clear errors
+        assert_eq!(RawLog::parse("[]").expect_err("empty array").line, None);
+        assert_eq!(RawLog::parse("  [  \n ] ").expect_err("empty whitespace array").line, None);
+        let non_obj = RawLog::parse(r#"[{"x": 1}, 42]"#).expect_err("non-object element");
+        assert_eq!(non_obj.line, Some(2));
+        assert!(non_obj.message.contains("expected a JSON object, found a number"), "{non_obj}");
+        let bad_syntax = RawLog::parse("[\n  {\"x\": 1},\n  {\"x\": }\n]").expect_err("malformed array");
+        assert_eq!(bad_syntax.line, Some(3));
+        assert!(bad_syntax.message.contains("malformed JSON"), "{bad_syntax}");
+    }
+
+    #[test]
+    fn envelope_ignores_extra_metadata_while_flat_rejects_unknown_keys() {
+        let vars = &["x", "msgs"];
+        // envelope allows timestamps, trace IDs, step numbers, and null action
+        let raw = RawLog::parse(
+            r#"[
+                {"state": {"x": 1}, "timestamp": "2026-01-01T00:00:00Z", "trace_id": "abc", "action": null},
+                {"state": {"x": 2, "msgs": []}, "action": "Send", "step": 1, "x": 999}
+            ]"#,
+        )
+        .expect("parses");
+        let log = raw.resolve(vars, SLOTS).expect("envelope metadata ignored");
+        assert_eq!(log.steps.len(), 2);
+        assert!(log.steps[0].action.is_none());
+        assert!(log.steps[0].vars[0].value.matches(&Val::Int(1)));
+        assert_eq!(log.steps[1].action.as_ref().map(|a| a.name.as_str()), Some("Send"));
+        assert!(log.steps[1].vars[0].value.matches(&Val::Int(2)));
+
+        // unknown variable inside envelope's `state` is still rejected
+        let bad_env = RawLog::parse(r#"{"state": {"y": 1}, "timestamp": 123}"#)
+            .expect("parses")
+            .resolve(vars, SLOTS)
+            .expect_err("y is unknown inside state");
+        assert!(bad_env.message.contains("unknown variable y"), "{bad_env}");
+
+        // non-object `state` when spec has no variable `state` is rejected as flat
+        let bad_state = RawLog::parse(r#"{"state": 1, "x": 2}"#)
+            .expect("parses")
+            .resolve(vars, SLOTS)
+            .expect_err("non-object state is not an envelope");
+        assert!(bad_state.message.contains("unknown variable state"), "{bad_state}");
+
+        // flat observation rejects extra non-spec keys (catches typos)
+        let bad_flat = RawLog::parse(r#"{"x": 1, "timestamp": 123}"#)
+            .expect("parses")
+            .resolve(vars, SLOTS)
+            .expect_err("flat rejects unknown keys");
+        assert!(bad_flat.message.contains("unknown variable timestamp"), "{bad_flat}");
+
+        // flat observation accepts `"action": null` when spec has no variable named `action`
+        let null_act = RawLog::parse(r#"{"x": 1, "action": null}"#)
+            .expect("parses")
+            .resolve(vars, SLOTS)
+            .expect("null action is ignored");
+        assert!(null_act.steps[0].action.is_none());
+
+        // when spec has a variable named `action`, `"action": null` is still rejected as a variable value
+        let vars_with_action = &["x", "action"];
+        let err = RawLog::parse(r#"{"x": 1, "action": null}"#)
+            .expect("parses")
+            .resolve(vars_with_action, SLOTS)
+            .expect_err("null is not a TLA+ value for variable action");
+        assert!(err.message.contains("variable action: null is no TLA+ value"), "{err}");
     }
 }

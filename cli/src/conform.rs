@@ -36,6 +36,7 @@ pub struct ConformOptions {
     pub invariants: bool,
     pub max_frontier: u64,
     pub nearest: usize,
+    pub behavior: bool,
     pub cpu_backend: CpuBackendChoice,
     pub generator: GenFlags,
     pub cache_dir: Option<PathBuf>,
@@ -187,6 +188,9 @@ pub struct Run {
     /// Temporal PROPERTIES, which no finite log violates
     pub unchecked_properties: Vec<String>,
     pub notes: Vec<String>,
+    /// A full-state spec behavior matching the log, when `--behavior` was requested and it conforms
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub behavior: Option<Vec<Step>>,
     #[serde(flatten)]
     pub verdict: Verdict,
 }
@@ -281,7 +285,9 @@ fn run_into(opts: &ConformOptions, draft: &mut Draft) -> Result<Box<Run>, Stop> 
         threads: 1,
         skip_liveness: opts.generator.skip_liveness,
         no_deadlock: true,
-        no_trace: false,
+        // `gen-cpu-conform` omits the conforming behavior trace when `--no-trace` is set;
+        // mismatch and violation traces are always reported
+        no_trace: !opts.behavior,
         search: Search::Conform(runner::Conform {
             log,
             hidden: opts.hidden,
@@ -456,6 +462,10 @@ impl Report {
                     "Spec states matching the last observation: {}; most matching one observation: {}; successors computed: {}.",
                     run.frontier, run.frontier_max, run.explored
                 );
+                if let Some(behavior) = &run.behavior {
+                    println!("Matching behavior:");
+                    print_trace(behavior);
+                }
             }
             Verdict::InitMismatch { mismatch: m } => {
                 println!(
@@ -652,5 +662,38 @@ mod tests {
             crashed.map(|s| (s.kind, s.message)),
             Some((StopKind::Runner, "model library failed".to_string()))
         );
+
+        let with_behavior = r#"{"status":"ok","conform":{"observations":1,"matched":1,"hidden":0,"stutter":true,"explored":0,"frontier_max":1,"frontier":1,"seconds":0.01,"checked":{"invariants":[],"properties":[]},"unchecked_properties":[],"notes":[],"behavior":[{"state":1,"line":1,"action":"Initial predicate","vars":{"x":0},"tla":{"x":"0"}}],"verdict":"conforms"}}"#;
+        let run = parse_output(with_behavior, "").expect("conforms with behavior");
+        assert_eq!(run.verdict.exit_code(), EXIT_CONFORMS);
+        assert_eq!(run.behavior.as_ref().map(Vec::len), Some(1));
+    }
+
+    #[test]
+    fn observe_accepts_json_arrays_and_envelope_metadata() {
+        let vars = &["x", "msgs"];
+        let slots = &["Send(p1,0)", "Recv"];
+        let raw = RawLog::parse(
+            r#"[
+                {"state": {"x": 1}, "timestamp": 100, "trace_id": "t1", "action": null},
+                {"state": {"x": 2, "msgs": []}, "action": "Send", "extra": true}
+            ]"#,
+        )
+        .expect("array parses");
+        let log = raw.resolve(vars, slots).expect("resolves");
+        assert_eq!(log.steps.len(), 2);
+        assert_eq!(log.steps[0].line, 1);
+        assert!(log.steps[0].action.is_none());
+        assert_eq!(log.steps[1].line, 2);
+        assert_eq!(
+            log.steps[1].action.as_ref().map(|a| a.name.as_str()),
+            Some("Send")
+        );
+
+        let flat_err = RawLog::parse(r#"{"x": 1, "timestamp": 100}"#)
+            .expect("parses")
+            .resolve(vars, slots)
+            .expect_err("flat rejects unknown keys");
+        assert!(flat_err.message.contains("unknown variable timestamp"));
     }
 }
