@@ -93,7 +93,9 @@ fn rev_bits(b: u64, n: u32) -> u64 {
     b.reverse_bits() >> (64 - n)
 }
 
-impl Gen<'_> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// The order key of the packed code `code` of type `t`, as a Rust expression; `code`
     /// must be a temp or literal, as it may be read once per leaf
     pub(super) fn key_expr(t: &Ty, code: &str) -> R<String> {
@@ -1548,7 +1550,9 @@ impl Gen<'_> {
     }
 }
 
-impl Gen<'_> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// Whether TLC stops comparing `x`, which `clashes` with type `t`, with `m`, a value of
     /// `t`: it compares a record's fields by name and a tuple's elements in order, stopping
     /// at the first that differ, so a clash counts only where every field before it is equal
@@ -1798,7 +1802,7 @@ fn clash_in(t: &Ty, x: &V, all: bool) -> bool {
     if nested_clash(t, x) {
         return !all;
     }
-    Gen::class_clash(t, x)
+    <Gen>::class_clash(t, x)
         || cmp_fields(t, x).is_some_and(|xf| xf.iter().any(|(_, v, ft)| clash_in(ft, v, all)))
 }
 

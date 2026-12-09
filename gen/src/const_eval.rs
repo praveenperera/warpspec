@@ -17,11 +17,12 @@
 use crate::cbor;
 use crate::cv::{CV, R, Sym};
 use crate::stage::TlcOrder;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
 use warpspec_sema::{model_type, name_cmp};
 use warpspec_trace::gen_meta::Effect;
 use warpspec_value::{EVAL_ERROR, module_error as eval_error};
@@ -630,26 +631,213 @@ fn on_disk_now(p: &Path) -> FileWas {
     }
 }
 
+/// Marker error returned when a pure/probe/speculative evaluation encounters an effectful
+/// builtin (`Print`, `PrintT`, `TLCSet`, `IOExec`, file I/O, RNG draw, or startup string
+/// interning). Callers such as `builds` distinguish this from unbuildable sets without ever
+/// executing the effect.
+pub(crate) const PURE_EFFECT_REFUSAL: &str = "!pure-effect";
+
+/// Read-only capability for pure, probe, and speculative evaluation contexts.
+///
+/// Wraps only an immutable shared reference (`&'b Builtins`): `&mut Builtins` is statically
+/// unreachable, so no `Print`, `PrintT`, `TLCSet`, `IOExec`, file write, or RNG draw can ever
+/// execute through this type.
+#[derive(Clone, Copy)]
+pub struct PureBuiltins<'b>(&'b Builtins);
+
+impl<'b> PureBuiltins<'b> {
+    pub fn new(builtins: &'b Builtins) -> Self {
+        Self(builtins)
+    }
+}
+
+/// Effectful capability owning shared mutable access to [`Builtins`].
+///
+/// Only effectful evaluation contexts hold an [`EffectBuiltins`]; entering a pure probe
+/// borrows `&Builtins` immutably for the probe's scope so no mutation is reachable statically
+/// or dynamically.
+#[derive(Clone, Default)]
+pub struct EffectBuiltins(Rc<RefCell<Builtins>>);
+
+impl EffectBuiltins {
+    pub fn new(config: Config, order: TlcOrder) -> Self {
+        Self(Rc::new(RefCell::new(Builtins::new(config, order))))
+    }
+
+    pub fn cdot_disabled(&self) -> Option<String> {
+        self.0.borrow().cdot_disabled()
+    }
+
+    pub fn workers(&self) -> Workers {
+        self.0.borrow().workers()
+    }
+
+    pub fn int_registers(&self) -> Vec<(i64, CV)> {
+        self.0.borrow().int_registers()
+    }
+
+    pub fn named_register(&self, k: &str) -> Option<CV> {
+        self.0.borrow().named_register(k)
+    }
+
+    pub fn skipped_prints(&self) -> u64 {
+        self.0.borrow().skipped_prints()
+    }
+
+    pub fn redrawing(&self) -> bool {
+        self.0.borrow().redrawing()
+    }
+
+    pub fn drew(&self, def: &str) -> bool {
+        self.0.borrow().drew(def)
+    }
+
+    pub fn draws_via(&self, def: &str) -> bool {
+        self.0.borrow().draws_via(def)
+    }
+
+    pub fn enter(&self, kind: FrameKind, name: &str) {
+        self.0.borrow_mut().enter(kind, name);
+    }
+
+    pub fn leave(&self, constant: bool, name: &str) -> R<Leave> {
+        self.0.borrow_mut().leave(constant, name)
+    }
+
+    pub fn redraw(&self, on: bool) -> bool {
+        self.0.borrow_mut().redraw(on)
+    }
+
+    pub fn redraw_name(&self, def: &str) -> String {
+        self.0.borrow_mut().redraw_name(def)
+    }
+
+    pub fn read_def(&self, def: &str) {
+        self.0.borrow_mut().read_def(def);
+    }
+
+    pub fn set_startup(&self, on: bool) {
+        self.0.borrow_mut().set_startup(on);
+    }
+
+    pub fn set_substituting(&self, on: bool) {
+        self.0.borrow_mut().set_substituting(on);
+    }
+
+    pub fn set_finished(&self, run: Finished) {
+        self.0.borrow_mut().set_finished(run);
+    }
+
+    pub fn set_trace(&self, trace: Option<Behavior>) {
+        self.0.borrow_mut().set_trace(trace);
+    }
+
+    pub fn take_failed(&self) -> bool {
+        self.0.borrow_mut().take_failed()
+    }
+
+    pub fn take_missed(&self) -> Option<String> {
+        self.0.borrow_mut().take_missed()
+    }
+
+    pub fn take_io(&self) -> Io {
+        self.0.borrow_mut().take_io()
+    }
+
+    pub fn replace_io(&self, io: Io) -> Io {
+        self.0.borrow_mut().replace_io(io)
+    }
+
+    pub fn take_notes(&self) -> Vec<String> {
+        self.0.borrow_mut().take_notes()
+    }
+
+    pub fn record_print(&self, line: String) {
+        self.0.borrow_mut().record_print(line);
+    }
+
+    pub fn replaying(&self, seen: Option<Record>) -> (Option<Record>, Effects) {
+        self.0.borrow_mut().replaying(seen)
+    }
+
+    pub fn replayed(&self, state: (Option<Record>, Effects)) {
+        self.0.borrow_mut().replayed(state);
+    }
+
+    pub fn dump_trace(
+        &self,
+        path: &str,
+        shown: &str,
+        text: &str,
+        mkdirs: bool,
+    ) -> R<Result<(), Unwritable>> {
+        self.0.borrow_mut().dump_trace(path, shown, text, mkdirs)
+    }
+}
+
+/// Type-level pure-vs-effectful evaluation capability over [`Builtins`].
+///
+/// Implemented by [`EffectBuiltins`] (effectful passes, where `&mut Builtins` is reachable)
+/// and [`PureBuiltins`] (pure/probe/speculative passes, where `&mut Builtins` is statically
+/// unreachable).
+pub trait BuiltinsAccess: Sized {
+    const IS_PURE: bool;
+
+    /// Read-only access to pure configuration, ordering, and formatting queries.
+    fn read_builtins<T>(&self, f: impl FnOnce(&Builtins) -> T) -> T;
+
+    /// Effectful access to `&mut Builtins`. Always returns `None` on [`PureBuiltins`].
+    fn with_effects<T>(&self, f: impl FnOnce(&mut Builtins) -> T) -> Option<T>;
+}
+
+impl BuiltinsAccess for EffectBuiltins {
+    const IS_PURE: bool = false;
+
+    #[inline]
+    fn read_builtins<T>(&self, f: impl FnOnce(&Builtins) -> T) -> T {
+        f(&self.0.borrow())
+    }
+
+    #[inline]
+    fn with_effects<T>(&self, f: impl FnOnce(&mut Builtins) -> T) -> Option<T> {
+        Some(f(&mut self.0.borrow_mut()))
+    }
+}
+
+impl BuiltinsAccess for PureBuiltins<'_> {
+    const IS_PURE: bool = true;
+
+    #[inline]
+    fn read_builtins<T>(&self, f: impl FnOnce(&Builtins) -> T) -> T {
+        f(self.0)
+    }
+
+    #[inline]
+    fn with_effects<T>(&self, _f: impl FnOnce(&mut Builtins) -> T) -> Option<T> {
+        None
+    }
+}
+
 /// Holds a generation round's prints and writes from the constants TLC computes at startup
 /// on, the first thing it evaluates. Dropped on the round's failure, it keeps them for
 /// [`failed_io`], as TLC printed and wrote them before it stopped, wherever the round fails:
 /// an ASSUME, Init, a constant invariant or the generator's own refusal
-pub struct KeepIo<'b>(Option<&'b Builtins>);
+pub struct KeepIo(Option<EffectBuiltins>);
 
-impl<'b> KeepIo<'b> {
-    pub fn new(builtins: &'b Builtins) -> Self {
+impl KeepIo {
+    pub fn new(builtins: &EffectBuiltins) -> Self {
         // a stale round's would stand for this one's
         FAILED_IO.with(|f| f.borrow_mut().take());
-        KeepIo(Some(builtins))
+        KeepIo(Some(builtins.clone()))
     }
 
     /// The round's prints and writes for its report, as the round succeeded
     pub fn done(mut self) -> Io {
-        self.0.take().map(Builtins::take_io).unwrap_or_default()
+        self.0.take().map(|b| b.take_io()).unwrap_or_default()
     }
 }
 
-impl Drop for KeepIo<'_> {
+impl Drop for KeepIo {
     fn drop(&mut self) {
         if let Some(b) = self.0.take() {
             let io = b.take_io();
@@ -663,79 +851,83 @@ pub fn failed_io() -> Option<Io> {
     FAILED_IO.with(|f| f.borrow_mut().take())
 }
 
-/// The generation-time state of the Java-implemented operators
+/// The generation-time state of the Java-implemented operators.
+///
+/// All effectful state is stored without interior mutability so mutating operations (`Print`,
+/// `PrintT`, `TLCSet`, `IOExec`, file writes, RNG draws, frame commits) require `&mut self`,
+/// making them statically unreachable through [`PureBuiltins`].
 #[derive(Default)]
 pub struct Builtins {
     config: Config,
     /// Replay record overriding `config.replay` during startup replay
-    replay: RefCell<Option<Record>>,
+    replay: Option<Record>,
     /// Effect mode overriding `config.effects` during startup replay
-    effects: Cell<Effects>,
+    effects: Effects,
     /// SplitMix64 state
-    rng: Cell<u64>,
-    frames: RefCell<Vec<Frame>>,
+    rng: u64,
+    frames: Vec<Frame>,
     /// TLC's registers as `TLCSet` left them in the ASSUMEs, by index or `"s:"` name
-    registers: RefCell<BTreeMap<CV, CV>>,
+    registers: BTreeMap<CV, CV>,
     /// Lines printed by settled frames, file writes and effects
-    io: RefCell<Io>,
+    io: Io,
     /// Notes for the model's header, such as a print that is not shown
-    notes: RefCell<Vec<String>>,
-    env: RefCell<Option<CV>>,
+    notes: Vec<String>,
+    env: Option<CV>,
     /// Whether the definitions TLC computes before the ASSUMEs are being evaluated, where a
     /// file write happens as in an ASSUME
-    startup: Cell<bool>,
+    startup: bool,
     /// Whether a definition the cfg substitutes for a constant is being evaluated as TLC
     /// computes it while it reads the spec, before its checker exists
-    substituting: Cell<bool>,
+    substituting: bool,
     /// Whether a builtin failed the way TLC's Java fails, since the last `take_failed`
-    failed: Cell<bool>,
+    failed: bool,
     /// How many prints were evaluated where nothing is printed, such as for each state
-    skipped_prints: Cell<u64>,
+    skipped_prints: u64,
     /// Memoized definitions whose value came from a draw, with the operator that drew
-    drawn: RefCell<BTreeMap<String, &'static str>>,
+    drawn: BTreeMap<String, &'static str>,
     /// How many register reads and writes and draws there have been, which TLC performs at
     /// each evaluation, so a value computed while this changed must not be reused
-    uncached: Cell<u64>,
+    uncached: u64,
     /// How many times a substituted definition has been evaluated afresh, which names each
     /// evaluation's random stream
-    fresh: Cell<u64>,
+    fresh: u64,
     /// Whether definitions are being evaluated again rather than read from their values, as
     /// TLC computes a definition the cfg substitutes for a constant
-    redrawing: Cell<bool>,
+    redrawing: bool,
     /// Memoized definitions that read a value another definition drew, with the operator
     /// that drew it
-    via: RefCell<BTreeMap<String, &'static str>>,
+    via: BTreeMap<String, &'static str>,
     /// The finished run a POSTCONDITION reads
-    finished: RefCell<Option<Finished>>,
+    finished: Option<Finished>,
     /// `Trace` where it is known: the states from an initial state to the one an ALIAS is
     /// evaluated on, each a record of the variables, as a range of the states of every trace
     /// so that no state is copied unless `Trace` is read
-    trace: RefCell<Option<Behavior>>,
+    trace: Option<Behavior>,
     /// How many times this round has started each process, which tells a call's run from
     /// an earlier identical one that TLC also performs
-    runs: RefCell<BTreeMap<String, usize>>,
+    runs: BTreeMap<String, usize>,
     /// The last process this round started, after which the files are as it left them
-    last_run: Cell<Option<LastRun>>,
+    last_run: Option<LastRun>,
     /// The model values `TLCModelValue` made, which CBOR's decoder reads back
-    made_models: RefCell<BTreeSet<String>>,
+    made_models: BTreeSet<String>,
     /// The records TLC's Java built, each with its fields in the order the Java lists them
-    java_records: RefCell<Vec<(CV, Vec<String>)>>,
+    java_records: Vec<(CV, Vec<String>)>,
     /// The field names, sorted by their text, of each record the spec or the Java built
     /// with its fields out of TLC's order of names, which TLC holds in that order until it
     /// normalizes the record (`HeldFields`); only grows, a probe's included
-    unsorted: RefCell<BTreeSet<Vec<String>>>,
+    unsorted: BTreeSet<Vec<String>>,
     /// The order TLC prints the members of sets, records and functions in
     order: TlcOrder,
     /// How many times each frame has read `JavaTime`, which keys each read in a record
-    time_reads: RefCell<BTreeMap<String, usize>>,
+    time_reads: BTreeMap<String, usize>,
     /// Whether this evaluation reproduces the check's startup or computes afresh
-    mode: Cell<Replay>,
+    mode: Replay,
     /// How many startup writes were recorded during `Replay::Startup` and are already on disk
     /// from the check's generation, so `Replay::AfterCheck` does not overlay or re-flush them
-    startup_writes: Cell<usize>,
+    startup_writes: usize,
     /// The first read or process a startup replay found no record of, which it did not
     /// perform live
-    missed: RefCell<Option<String>>,
+    missed: Option<String>,
 }
 
 /// Whether an evaluation reproduces what the check's generation did at startup
@@ -752,25 +944,6 @@ pub enum Replay {
     /// `--explain-error`): reads live disk, clock, and processes instead of the stale startup
     /// `--io-replay` snapshot, overlaying only writes made after startup replay ended
     AfterCheck,
-}
-
-/// The effect state `Builtins::speculate` restores after a probe
-struct Saved {
-    rng: u64,
-    frames: Vec<Frame>,
-    registers: BTreeMap<CV, CV>,
-    io: Io,
-    notes: Vec<String>,
-    failed: bool,
-    drawn: BTreeMap<String, &'static str>,
-    fresh: u64,
-    via: BTreeMap<String, &'static str>,
-    runs: BTreeMap<String, usize>,
-    last_run: Option<LastRun>,
-    made_models: BTreeSet<String>,
-    java_records: Vec<(CV, Vec<String>)>,
-    time_reads: BTreeMap<String, usize>,
-    missed: Option<String>,
 }
 
 /// A process a round started, after which a file holds what the disk held then plus the
@@ -798,10 +971,10 @@ pub const TLC_OPS: &[&str] = &[
 
 impl Builtins {
     pub fn new(mut config: Config, order: TlcOrder) -> Self {
-        let replay = RefCell::new(config.replay.take());
-        let effects = Cell::new(config.effects);
+        let replay = config.replay.take();
+        let effects = config.effects;
         Self {
-            rng: Cell::new(config.seed.stream()),
+            rng: config.seed.stream(),
             config,
             replay,
             effects,
@@ -917,12 +1090,10 @@ impl Builtins {
     /// `f` with the order TLC prints values in (`Printer`), and the fields of a record it
     /// printed whose order TLC may hold either way, if any
     fn printer<T>(&self, f: impl FnOnce(&Printer) -> T) -> (T, Option<Vec<String>>) {
-        let java = self.java_records.borrow();
-        let unsorted = self.unsorted.borrow();
         let p = Printer {
             order: &self.order,
-            java: &java,
-            unsorted: &unsorted,
+            java: &self.java_records,
+            unsorted: &self.unsorted,
             unknown: RefCell::new(None),
         };
         let out = f(&p);
@@ -941,7 +1112,7 @@ impl Builtins {
 
     /// Notes a record built with its fields in the order `names`, which TLC holds in that
     /// order until it normalizes it (`HeldFields`), where that is not TLC's order of names
-    pub fn note_built(&self, names: &[&str]) {
+    pub fn note_built(&mut self, names: &[&str]) {
         let sorted = names
             .windows(2)
             .all(|w| name_cmp(w[0], w[1]) == std::cmp::Ordering::Less);
@@ -954,15 +1125,13 @@ impl Builtins {
     /// each `f` and `g` in TLC's order of names, as TLC holds it unnormalized
     /// (`TLC.CombineFcn`), where that order or the order TLC holds `f` or `g` in, as one
     /// such function itself, may not be TLC's order of names
-    pub fn note_combined(&self, f: &[String], g: &[String], both: &[String]) {
+    pub fn note_combined(&mut self, f: &[String], g: &[String], both: &[String]) {
         let key = |ns: &[String]| {
             let mut k = ns.to_vec();
             k.sort();
             k
         };
-        let unsorted = self.unsorted.borrow();
-        let held_unsorted = unsorted.contains(&key(f)) || unsorted.contains(&key(g));
-        drop(unsorted);
+        let held_unsorted = self.unsorted.contains(&key(f)) || self.unsorted.contains(&key(g));
         let names: Vec<&str> = both.iter().map(String::as_str).collect();
         if held_unsorted {
             self.note_unsorted(names);
@@ -973,18 +1142,18 @@ impl Builtins {
 
     /// Notes a record TLC may hold with its fields `names` in some order other than its
     /// order of names
-    pub fn note_unsorted<'n>(&self, names: impl IntoIterator<Item = &'n str>) {
+    pub fn note_unsorted<'n>(&mut self, names: impl IntoIterator<Item = &'n str>) {
         let mut key: Vec<String> = names.into_iter().map(String::from).collect();
         if key.len() < 2 {
             return;
         }
         key.sort();
-        self.unsorted.borrow_mut().insert(key);
+        self.unsorted.insert(key);
     }
 
     /// Notes each record in `v` with two or more fields, which a Java built in an order
     /// the generator does not keep
-    fn note_unsorted_in(&self, v: &CV) {
+    fn note_unsorted_in(&mut self, v: &CV) {
         match v {
             CV::Rec(fs) => {
                 self.note_unsorted(fs.iter().map(|(n, _)| n.as_str()));
@@ -1009,17 +1178,29 @@ impl Builtins {
         Ok(CV::Str(s))
     }
 
+    /// Pure version of [`Builtins::json`] for read-only/probe contexts: refuses if formatting
+    /// would intern a brand-new startup string into `self.order`.
+    fn json_pure(&self, v: &CV, held: &HeldFields, write: JsonWriter) -> R<CV> {
+        let s = self.printed(|p| write(v, Some(p), held))??.0;
+        if matches!(self.made_at(), Some(crate::cv::MadeAt::Startup))
+            && self.order.rank(&s).is_none()
+        {
+            return Err(PURE_EFFECT_REFUSAL.to_string());
+        }
+        Ok(CV::Str(s))
+    }
+
     /// Starts a frame of `kind` evaluating `name`; every `enter` is matched by a `leave`.
     /// Each frame draws from its own stream, seeded by the seed and `name`, so what a
     /// definition draws does not depend on which definition the generator evaluates first
-    pub fn enter(&self, kind: FrameKind, name: &str) {
-        let outer_rng = self.rng.get();
+    pub fn enter(&mut self, kind: FrameKind, name: &str) {
+        let outer_rng = self.rng;
         let mut h = self.config.seed.stream() ^ 0xcbf2_9ce4_8422_2325;
         for b in name.bytes() {
             h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
         }
-        self.rng.set(h);
-        self.frames.borrow_mut().push(Frame {
+        self.rng = h;
+        self.frames.push(Frame {
             kind,
             name: name.to_string(),
             outer_rng,
@@ -1036,20 +1217,19 @@ impl Builtins {
     /// for the whole model; `name` names it for errors and notes. A frame that is not
     /// constant but drew a value TLC computes at each evaluation is refused, as TLC would
     /// draw again for each state
-    pub fn leave(&self, constant: bool, name: &str) -> R<Leave> {
-        let mut frames = self.frames.borrow_mut();
-        let mut f = frames.pop().expect("leave without enter");
+    pub fn leave(&mut self, constant: bool, name: &str) -> R<Leave> {
+        let mut f = self.frames.pop().expect("leave without enter");
         // TLC computed the definition at startup, where its named writes went nowhere, and
         // each use reads the value it computed then
         if f.kind == FrameKind::Def && !f.startup_fails {
             f.writes.clear();
         }
-        self.rng.set(f.outer_rng);
+        self.rng = f.outer_rng;
         let settled = f.kind != FrameKind::Def || (constant && !f.volatile);
         // a constant frame that only read a count, inside an ASSUME, settles with the ASSUME
         if let Some(op) = f.drawn
             && !settled
-            && (!constant || frames.is_empty())
+            && (!constant || self.frames.is_empty())
         {
             // the frame is evaluated again for each state, where TLC draws again
             return Err(per_state(
@@ -1063,15 +1243,15 @@ impl Builtins {
             && settled
             && f.kind == FrameKind::Def
         {
-            self.drawn.borrow_mut().insert(name.to_string(), op);
+            self.drawn.insert(name.to_string(), op);
         }
         if let Some(op) = f.via
             && settled
             && f.kind == FrameKind::Def
         {
-            self.via.borrow_mut().insert(name.to_string(), op);
+            self.via.insert(name.to_string(), op);
         }
-        match frames.last_mut() {
+        match self.frames.last_mut() {
             // an enclosing frame settles or drops these with its own value
             Some(up) if !settled => {
                 up.volatile |= f.volatile;
@@ -1095,8 +1275,8 @@ impl Builtins {
                 if !f.prints.is_empty() {
                     self.effect(Effect::Prints);
                 }
-                self.io.borrow_mut().printed.extend(f.prints);
-                self.registers.borrow_mut().extend(f.writes);
+                self.io.printed.extend(f.prints);
+                self.registers.extend(f.writes);
             }
             None => {
                 if !f.prints.is_empty() {
@@ -1114,7 +1294,6 @@ impl Builtins {
     /// TLC's numbered registers as the ASSUMEs left them, which the search starts from
     pub fn int_registers(&self) -> Vec<(i64, CV)> {
         self.registers
-            .borrow()
             .iter()
             .filter_map(|(k, v)| match k {
                 CV::Int(i) => Some((*i, v.clone())),
@@ -1125,27 +1304,24 @@ impl Builtins {
 
     /// The named register `k` as the ASSUMEs left it, if they set it
     pub fn named_register(&self, k: &str) -> Option<CV> {
-        self.registers.borrow().get(&CV::Str(k.into())).cloned()
+        self.registers.get(&CV::Str(k.into())).cloned()
     }
 
     /// Whether an ASSUME encloses the current evaluation, which TLC evaluates with constant
     /// control
     pub fn in_assume(&self) -> bool {
-        self.frames
-            .borrow()
-            .iter()
-            .any(|f| f.kind == FrameKind::Assume)
+        self.frames.iter().any(|f| f.kind == FrameKind::Assume)
     }
 
     fn in_frame(&self) -> bool {
-        !self.frames.borrow().is_empty()
+        !self.frames.is_empty()
     }
 
     /// Whether the current evaluation is one TLC performs once, in order, before its search:
     /// an ASSUME, a constant definition or a POSTCONDITION, so a string it makes is interned
     /// when TLC interns it
     pub fn evaluates_once(&self) -> bool {
-        self.in_frame() || self.startup.get()
+        self.in_frame() || self.startup
     }
 
     /// When TLC makes, and interns, a string the current evaluation makes, if it is one TLC
@@ -1161,16 +1337,15 @@ impl Builtins {
     /// Whether a POSTCONDITION encloses the current evaluation
     pub fn in_post(&self) -> bool {
         self.frames
-            .borrow()
             .iter()
             .any(|f| f.kind == FrameKind::Postcondition)
     }
 
     /// Sets the finished run the POSTCONDITIONs read
-    pub fn set_finished(&self, run: Finished) {
+    pub fn set_finished(&mut self, run: Finished) {
         // TLC's Java builds CounterExample as [action |-> ..., state |-> ...], and each
         // action's record and location with their fields by name
-        let ce = &run.counter_example;
+        let ce = run.counter_example.clone();
         if let Ok(CV::Set(steps)) = ce.field("action") {
             for step in steps {
                 if let CV::Tup(t) = &step
@@ -1187,58 +1362,61 @@ impl Builtins {
                 }
             }
         }
-        self.java_record(ce.clone(), &["action", "state"]);
-        *self.finished.borrow_mut() = Some(run);
+        self.java_record(ce, &["action", "state"]);
+        self.finished = Some(run);
     }
 
     /// Sets what `Trace` is, or leaves it unknown
-    pub fn set_trace(&self, trace: Option<Behavior>) {
-        *self.trace.borrow_mut() = trace;
+    pub fn set_trace(&mut self, trace: Option<Behavior>) {
+        self.trace = trace;
     }
 
     /// The first read or process the startup replay found no record of, taken
-    pub fn take_missed(&self) -> Option<String> {
-        self.missed.borrow_mut().take()
+    pub fn take_missed(&mut self) -> Option<String> {
+        self.missed.take()
     }
 
     /// Records a line printed before Init stopped with an error, so [`failed_io`] keeps it
-    pub fn record_print(&self, line: String) {
+    pub fn record_print(&mut self, line: String) {
         self.effect(Effect::Prints);
-        self.io.borrow_mut().printed.push(line);
+        self.io.printed.push(line);
     }
 
     /// Notes that a startup replay met `what`, which the record does not hold, and gives
     /// the error the evaluation stops with
-    fn miss(&self, what: String) -> String {
+    fn miss(&mut self, what: String) -> String {
         let m = format!(
             "replaying the check's startup met {what}, which its --io-replay record does not hold, so the evaluation cannot reproduce what TLC computed once"
         );
-        self.missed.borrow_mut().get_or_insert_with(|| m.clone());
+        self.missed.get_or_insert_with(|| m.clone());
         m
     }
 
     /// The time `JavaTime` reads in the innermost frame: the record's, a value an earlier
     /// round read, or the clock now, kept in this round's record
-    fn java_time(&self) -> R<i64> {
-        let frame = self.frames.borrow().last().map(|f| f.name.clone());
-        let frame = frame.unwrap_or_default();
+    fn java_time(&mut self) -> R<i64> {
+        let frame = self
+            .frames
+            .last()
+            .map(|f| f.name.clone())
+            .unwrap_or_default();
         let n = {
-            let mut reads = self.time_reads.borrow_mut();
-            let n = reads.entry(frame.clone()).or_default();
+            let n = self.time_reads.entry(frame.clone()).or_default();
             *n += 1;
             *n
         };
         let key = format!("{frame}#{n}");
-        let known = if self.mode.get() == Replay::AfterCheck {
+        let known = if self.mode == Replay::AfterCheck {
             None
         } else {
-            (self.replay.borrow().as_ref())
+            self.replay
+                .as_ref()
                 .and_then(|r| r.times.get(&key).copied())
                 .or_else(|| TIMES.with(|t| t.borrow().get(&key).copied()))
         };
         let secs = match known {
             Some(t) => t,
-            None if self.mode.get() == Replay::Startup => {
+            None if self.mode == Replay::Startup => {
                 return Err(self.miss(format!("JavaTime in {frame}")));
             }
             None => {
@@ -1248,43 +1426,43 @@ impl Builtins {
                     .unwrap_or(0);
                 // TLC keeps the low 31 bits of a 32-bit int
                 let t = (secs as u32 & 0x7fff_ffff) as i64;
-                if self.mode.get() != Replay::AfterCheck {
+                if self.mode != Replay::AfterCheck {
                     TIMES.with(|m| m.borrow_mut().insert(key.clone(), t));
                 }
                 t
             }
         };
-        self.io.borrow_mut().times.insert(key, secs);
+        self.io.times.insert(key, secs);
         Ok(secs)
     }
 
     /// Marks the evaluation of the definitions TLC computes before the ASSUMEs
-    pub fn set_startup(&self, on: bool) {
-        self.startup.set(on);
+    pub fn set_startup(&mut self, on: bool) {
+        self.startup = on;
     }
 
     /// Marks the evaluation of a definition the cfg substitutes for a constant, which TLC
     /// computes while it reads the spec, before its checker exists
-    pub fn set_substituting(&self, on: bool) {
-        self.substituting.set(on);
+    pub fn set_substituting(&mut self, on: bool) {
+        self.substituting = on;
     }
 
     /// Whether a file write or `TLCSet("exit")` happens here, as TLC performs it once: in an
     /// ASSUME, or in a definition TLC computes before the ASSUMEs
     pub fn performs_effects(&self) -> bool {
-        self.startup.get() || self.in_assume() || self.in_post()
+        self.startup || self.in_assume() || self.in_post()
     }
 
     /// Whether a builtin failed the way TLC's Java fails since the last call, which makes an
     /// ASSUME false rather than unchecked
-    pub fn take_failed(&self) -> bool {
-        self.failed.replace(false)
+    pub fn take_failed(&mut self) -> bool {
+        std::mem::replace(&mut self.failed, false)
     }
 
     /// `m`, recorded as a failure of TLC's evaluation when it is one
-    pub fn fail(&self, m: String) -> String {
+    pub fn fail(&mut self, m: String) -> String {
         if m.starts_with(EVAL_ERROR) {
-            self.failed.set(true);
+            self.failed = true;
         }
         m
     }
@@ -1293,7 +1471,7 @@ impl Builtins {
     /// its value outside an ASSUME: TLC evaluates a substituted definition at each use and
     /// draws again, though it computes `def` itself once
     pub fn substituted(&self, c: &str, def: &str) -> R<()> {
-        match self.drawn.borrow().get(def) {
+        match self.drawn.get(def) {
             Some(op) if !self.in_assume() => Err(per_state(
                 op,
                 &format!(
@@ -1305,44 +1483,44 @@ impl Builtins {
     }
 
     /// Marks the innermost frame as holding a value TLC computes anew at each evaluation
-    fn mark_drawn(&self, op: &'static str) {
-        self.uncached.set(self.uncached.get() + 1);
-        if let Some(f) = self.frames.borrow_mut().last_mut() {
+    fn mark_drawn(&mut self, op: &'static str) {
+        self.uncached += 1;
+        if let Some(f) = self.frames.last_mut() {
             f.drawn = f.drawn.or(Some(op));
         }
     }
 
     /// Sets whether definitions are evaluated again instead of read from their values,
     /// returning what it was
-    pub fn redraw(&self, on: bool) -> bool {
-        self.redrawing.replace(on)
+    pub fn redraw(&mut self, on: bool) -> bool {
+        std::mem::replace(&mut self.redrawing, on)
     }
 
     /// Whether definitions are evaluated again instead of read from their values
     pub fn redrawing(&self) -> bool {
-        self.redrawing.get()
+        self.redrawing
     }
 
     /// The name of one more evaluation of `def`, whose draws come from a stream no other
     /// evaluation uses
-    pub fn redraw_name(&self, def: &str) -> String {
-        let k = self.fresh.get();
-        self.fresh.set(k + 1);
+    pub fn redraw_name(&mut self, def: &str) -> String {
+        let k = self.fresh;
+        self.fresh = k + 1;
         format!("{def} #{k}")
     }
 
     /// Whether `def`'s value read a value another definition drew, so it changes when that
     /// definition draws again
     pub fn draws_via(&self, def: &str) -> bool {
-        self.via.borrow().contains_key(def)
+        self.via.contains_key(def)
     }
 
     /// Notes that the innermost frame read the memoized value of `def`, which may have come
     /// from a draw
-    pub fn read_def(&self, def: &str) {
-        let op = (self.drawn.borrow().get(def).copied()).or(self.via.borrow().get(def).copied());
+    pub fn read_def(&mut self, def: &str) {
+        let op = self.drawn.get(def).copied().or(self.via.get(def).copied());
         if let Some(op) = op
-            && let Some(f) = self.frames.borrow_mut().last_mut()
+            && let Some(f) = self.frames.last_mut()
         {
             f.via = f.via.or(Some(op));
         }
@@ -1352,67 +1530,25 @@ impl Builtins {
     /// cache of a value computed while it changed would hand out a stale register or a draw
     /// TLC makes again
     pub fn uncached(&self) -> u64 {
-        self.uncached.get()
+        self.uncached
     }
 
     /// Whether `def` drew its value, so TLC draws again wherever it evaluates it anew
     pub fn drew(&self, def: &str) -> bool {
-        self.drawn.borrow().contains_key(def)
+        self.drawn.contains_key(def)
     }
 
     /// The name of a fresh evaluation of `def`, substituted for `c`, whose draws come from a
     /// stream no other evaluation uses
-    pub fn fresh_name(&self, c: &str, def: &str) -> String {
-        let k = self.fresh.get();
-        self.fresh.set(k + 1);
+    pub fn fresh_name(&mut self, c: &str, def: &str) -> String {
+        let k = self.fresh;
+        self.fresh = k + 1;
         format!("{c} <- {def} #{k}")
     }
 
-    /// Runs `f` as a probe whose effects TLC never sees: what it prints, sets, writes,
-    /// draws or notes is undone when it returns, so a caller that probes an expression and
-    /// then evaluates it for real performs each effect once
-    pub fn speculate<T>(&self, f: impl FnOnce() -> T) -> T {
-        let saved = Saved {
-            rng: self.rng.get(),
-            frames: self.frames.borrow().clone(),
-            registers: self.registers.borrow().clone(),
-            io: self.io.borrow().clone(),
-            notes: self.notes.borrow().clone(),
-            failed: self.failed.get(),
-            drawn: self.drawn.borrow().clone(),
-            fresh: self.fresh.get(),
-            via: self.via.borrow().clone(),
-            runs: self.runs.borrow().clone(),
-            last_run: self.last_run.get(),
-            made_models: self.made_models.borrow().clone(),
-            java_records: self.java_records.borrow().clone(),
-            time_reads: self.time_reads.borrow().clone(),
-            missed: self.missed.borrow().clone(),
-        };
-        let r = f();
-        self.rng.set(saved.rng);
-        *self.frames.borrow_mut() = saved.frames;
-        *self.registers.borrow_mut() = saved.registers;
-        *self.io.borrow_mut() = saved.io;
-        *self.notes.borrow_mut() = saved.notes;
-        self.failed.set(saved.failed);
-        *self.drawn.borrow_mut() = saved.drawn;
-        self.fresh.set(saved.fresh);
-        *self.via.borrow_mut() = saved.via;
-        *self.runs.borrow_mut() = saved.runs;
-        self.last_run.set(saved.last_run);
-        *self.made_models.borrow_mut() = saved.made_models;
-        *self.java_records.borrow_mut() = saved.java_records;
-        *self.time_reads.borrow_mut() = saved.time_reads;
-        *self.missed.borrow_mut() = saved.missed;
-        // `uncached` only grows, so a value cached across the probe is still never reused
-        r
-    }
-
-    fn note(&self, n: String) {
-        let mut notes = self.notes.borrow_mut();
-        if !notes.contains(&n) {
-            notes.push(n);
+    fn note(&mut self, n: String) {
+        if !self.notes.contains(&n) {
+            self.notes.push(n);
         }
     }
 
@@ -1421,73 +1557,75 @@ impl Builtins {
     /// gives back what [`Builtins::replayed`] restores. TLC read the clock and ran each
     /// process once, before its search, so a read or process the record lacks stops the
     /// replay ([`Builtins::take_missed`])
-    pub fn replaying(&self, seen: Option<Record>) -> (Option<Record>, Effects) {
-        self.runs.borrow_mut().clear();
-        self.last_run.set(None);
-        self.time_reads.borrow_mut().clear();
-        self.missed.borrow_mut().take();
-        self.mode.set(Replay::Startup);
+    pub fn replaying(&mut self, seen: Option<Record>) -> (Option<Record>, Effects) {
+        self.runs.clear();
+        self.last_run = None;
+        self.time_reads.clear();
+        self.missed = None;
+        self.mode = Replay::Startup;
         // a request that carries no record replays the evaluation's own (`--io-replay`)
-        let seen = seen.or_else(|| self.replay.borrow().clone());
-        let replay = std::mem::replace(&mut *self.replay.borrow_mut(), seen);
-        (replay, self.effects.replace(Effects::Withhold))
+        let seen = seen.or_else(|| self.replay.clone());
+        let replay = std::mem::replace(&mut self.replay, seen);
+        (
+            replay,
+            std::mem::replace(&mut self.effects, Effects::Withhold),
+        )
     }
 
     /// Ends [`Builtins::replaying`], restoring the record and effects it gave back. What is
     /// evaluated after the replay reads the disk as the run left it, and runs its processes
     /// again, as TLC does, rather than what the replayed run saw
-    pub fn replayed(&self, (replay, effects): (Option<Record>, Effects)) {
-        self.runs.borrow_mut().clear();
-        self.last_run.set(None);
-        self.time_reads.borrow_mut().clear();
+    pub fn replayed(&mut self, (replay, effects): (Option<Record>, Effects)) {
+        self.runs.clear();
+        self.last_run = None;
+        self.time_reads.clear();
         forget_disk();
-        *self.replay.borrow_mut() = replay;
-        self.effects.set(effects);
-        self.mode.set(Replay::AfterCheck);
-        self.startup_writes.set(self.io.borrow().writes.len());
+        self.replay = replay;
+        self.effects = effects;
+        self.mode = Replay::AfterCheck;
+        self.startup_writes = self.io.writes.len();
     }
 
     /// What the constants printed, wrote and read so far, emptied
-    pub fn take_io(&self) -> Io {
-        std::mem::take(&mut self.io.borrow_mut())
+    pub fn take_io(&mut self) -> Io {
+        std::mem::take(&mut self.io)
     }
 
     /// Puts `io` in place of what has been printed and written, and gives that back
-    pub fn replace_io(&self, io: Io) -> Io {
-        std::mem::replace(&mut self.io.borrow_mut(), io)
+    pub fn replace_io(&mut self, io: Io) -> Io {
+        std::mem::replace(&mut self.io, io)
     }
 
-    fn effect(&self, e: Effect) {
-        self.uncached.set(self.uncached.get() + 1);
-        let mut io = self.io.borrow_mut();
-        if !io.effects.contains(&e) {
-            io.effects.push(e);
+    fn effect(&mut self, e: Effect) {
+        self.uncached += 1;
+        if !self.io.effects.contains(&e) {
+            self.io.effects.push(e);
         }
     }
 
     /// Notes for the model's header, emptied
-    pub fn take_notes(&self) -> Vec<String> {
-        std::mem::take(&mut self.notes.borrow_mut())
+    pub fn take_notes(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.notes)
     }
 
-    fn next_u64(&self) -> u64 {
+    fn next_u64(&mut self) -> u64 {
         // SplitMix64, as the simulator's walks use
-        let s = self.rng.get().wrapping_add(0x9e37_79b9_7f4a_7c15);
-        self.rng.set(s);
+        let s = self.rng.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        self.rng = s;
         let mut z = s;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
         z ^ (z >> 31)
     }
 
-    fn below(&self, n: u64) -> u64 {
+    fn below(&mut self, n: u64) -> u64 {
         self.next_u64() % n
     }
 
     /// Records a print: kept with its frame, or noted as not shown outside every frame
-    fn print(&self, line: String, op: &str) {
-        self.uncached.set(self.uncached.get() + 1);
-        match self.frames.borrow_mut().last_mut() {
+    fn print(&mut self, line: String, op: &str) {
+        self.uncached += 1;
+        match self.frames.last_mut() {
             Some(f) => f.prints.push(line),
             None => self.note(format!(
                 "{op} evaluated for each state is not printed: the generator prints only what the ASSUMEs and constant definitions print"
@@ -1500,7 +1638,7 @@ impl Builtins {
     /// `shown`. `Ok(Err(why))` when Java cannot open the file, with its reason, where TLC's
     /// POSTCONDITION fails and nothing is written
     pub fn dump_trace(
-        &self,
+        &mut self,
         path: &str,
         shown: &str,
         text: &str,
@@ -1515,7 +1653,8 @@ impl Builtins {
         let written = self.write_file(path, text.as_bytes(), false, mkdirs, OP);
         if written.is_ok() {
             let line = CV::Str(format!("CounterExample written: {shown}"));
-            self.print(self.normalized_string(&line), OP);
+            let s = self.normalized_string(&line);
+            self.print(s, OP);
         }
         self.leave(true, &name)?;
         written.map(Ok)
@@ -1525,7 +1664,7 @@ impl Builtins {
     /// `mkdirs` are made, as the disk and this round's writes leave them: a file where a
     /// directory must be, a directory where the file is, or for one it does not make, no
     /// directory
-    fn unwritable(&self, path: &str, mkdirs: bool, op: &str) -> R<Option<Unwritable>> {
+    fn unwritable(&mut self, path: &str, mkdirs: bool, op: &str) -> R<Option<Unwritable>> {
         let p = self.path(path, op)?;
         // what a directory the path names is, once this round's earlier writes are made
         #[derive(PartialEq)]
@@ -1534,51 +1673,55 @@ impl Builtins {
             Nothing,
             File,
         }
-        let at = |a: &Path| match self.view(a) {
+        let at = |this: &mut Self, a: &Path| match this.view(a) {
             FileWas::Dir => At::Dir,
-            FileWas::Missing if self.made_dir(a) => At::Dir,
+            FileWas::Missing if this.made_dir(a) => At::Dir,
             FileWas::Missing => At::Nothing,
             FileWas::Bytes(_) | FileWas::Unreadable(_) => At::File,
         };
-        let mut ancestors = p.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty());
-        let parent = ancestors.next();
-        for a in parent.into_iter().chain(ancestors) {
-            match at(a) {
+        let ancestors: Vec<PathBuf> = p
+            .ancestors()
+            .skip(1)
+            .filter(|a| !a.as_os_str().is_empty())
+            .map(Path::to_path_buf)
+            .collect();
+        let parent = ancestors.first().cloned();
+        for a in &ancestors {
+            match at(self, a) {
                 At::Dir => break,
                 At::Nothing => {}
                 At::File => return Ok(Some(Unwritable::FileOnPath)),
             }
         }
-        if !mkdirs && parent.is_some_and(|d| at(d) == At::Nothing) {
+        if !mkdirs && parent.as_ref().is_some_and(|d| at(self, d) == At::Nothing) {
             return Ok(Some(Unwritable::MissingParent));
         }
         Ok((self.view(&p) == FileWas::Dir).then_some(Unwritable::DirAtPath))
     }
 
     /// `PrintT(v)`, TRUE, printing `v` as TLC's deep-normalized copy of it
-    pub fn print_t(&self, v: &CV) -> CV {
-        self.print(self.normalized_string(v), "PrintT");
+    pub fn print_t(&mut self, v: &CV) -> CV {
+        let s = self.normalized_string(v);
+        self.print(s, "PrintT");
         CV::Bool(true)
     }
 
     /// `Print(out, v)`, which is `v`, printing each as TLC's deep-normalized copy of it
-    pub fn print2(&self, out: &CV, v: &CV) -> CV {
-        self.print(
-            format!(
-                "{}  {}",
-                self.normalized_string(out),
-                self.normalized_string(v)
-            ),
-            "Print",
+    pub fn print2(&mut self, out: &CV, v: &CV) -> CV {
+        let line = format!(
+            "{}  {}",
+            self.normalized_string(out),
+            self.normalized_string(v)
         );
+        self.print(line, "Print");
         v.clone()
     }
 
     /// Notes that a print outside every frame, whose value is known only for each state, is
     /// not shown
-    pub fn print_skipped(&self, op: &str) {
-        self.uncached.set(self.uncached.get() + 1);
-        self.skipped_prints.set(self.skipped_prints.get() + 1);
+    pub fn print_skipped(&mut self, op: &str) {
+        self.uncached += 1;
+        self.skipped_prints += 1;
         if !self.in_frame() {
             self.note(format!(
                 "{op} evaluated for each state is not printed: the generator prints only what the ASSUMEs and constant definitions print"
@@ -1588,7 +1731,7 @@ impl Builtins {
 
     /// How many prints have been evaluated where nothing is printed
     pub fn skipped_prints(&self) -> u64 {
-        self.skipped_prints.get()
+        self.skipped_prints
     }
 
     /// Whether `PrintT` and `Print` should evaluate and print their argument here
@@ -1598,12 +1741,42 @@ impl Builtins {
 
     /// A TLC module operator `op` applied to constant `args`, or `None` when `op` is not one
     /// this evaluates (or takes other arguments)
-    pub fn tlc(&self, op: &str, args: &[CV], held: &[HeldFields]) -> Option<R<CV>> {
+    pub fn tlc(&mut self, op: &str, args: &[CV], held: &[HeldFields]) -> Option<R<CV>> {
         self.tlc_op(op, args, held)
             .map(|r| r.map_err(|m| self.fail(m)))
     }
 
-    fn tlc_op(&self, op: &str, args: &[CV], held: &[HeldFields]) -> Option<R<CV>> {
+    /// Pure subset of [`Builtins::tlc`] callable through [`PureBuiltins`]: refuses any
+    /// effectful or stateful operator (`TLCSet`, `RandomElement`, register-reading `TLCGet`,
+    /// or `ToString` interning a brand-new startup string) with [`PURE_EFFECT_REFUSAL`].
+    pub fn tlc_pure(&self, op: &str, args: &[CV], held: &[HeldFields]) -> Option<R<CV>> {
+        let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
+        Some(match (op, args) {
+            ("ToString", [v]) => self.tlc_string_strict(v, held(0)).and_then(|s| {
+                if matches!(self.made_at(), Some(crate::cv::MadeAt::Startup))
+                    && self.order.rank(&s).is_none()
+                {
+                    return Err(PURE_EFFECT_REFUSAL.to_string());
+                }
+                Ok(CV::Str(s))
+            }),
+            ("TLCEval", [v]) => self
+                .within_listing_bound(v, "TLCEval", false)
+                .map(|()| v.clone()),
+            ("Permutations", [s]) => permutations(s),
+            ("TLCGet", [CV::Str(s)]) if s == "config" && self.get_phase() != GetPhase::Parse => {
+                self.config()
+            }
+            ("TLCGet", [CV::Str(s)]) if s.starts_with("-D") => self.config.jvm.get(s),
+            ("TLCGet", [CV::Str(s)]) if s == "action" && self.in_assume() => Ok(unnamed_action()),
+            ("RandomElement", [_]) | ("TLCGet", [_]) | ("TLCSet", [_, _]) => {
+                Err(PURE_EFFECT_REFUSAL.to_string())
+            }
+            _ => return None,
+        })
+    }
+
+    fn tlc_op(&mut self, op: &str, args: &[CV], held: &[HeldFields]) -> Option<R<CV>> {
         let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
         Some(match (op, args) {
             ("ToString", [v]) => self.tlc_string_strict(v, held(0)).and_then(|s| {
@@ -1623,8 +1796,18 @@ impl Builtins {
         })
     }
 
+    /// Pure zero-arity TLC operator `name`, or `None` (refuses `JavaTime` with
+    /// [`PURE_EFFECT_REFUSAL`]).
+    pub fn tlc_name_pure(&self, name: &str) -> Option<R<CV>> {
+        match name {
+            "Any" => Some(Ok(CV::Sym(Box::new(Sym::Any)))),
+            "JavaTime" => Some(Err(PURE_EFFECT_REFUSAL.to_string())),
+            _ => None,
+        }
+    }
+
     /// The value of zero-arity TLC operator `name`, or `None`
-    pub fn tlc_name(&self, name: &str) -> Option<R<CV>> {
+    pub fn tlc_name(&mut self, name: &str) -> Option<R<CV>> {
         match name {
             "Any" => Some(Ok(CV::Sym(Box::new(Sym::Any)))),
             "JavaTime" => Some(if self.in_frame() {
@@ -1660,7 +1843,7 @@ impl Builtins {
 
     /// Notes that evaluating effect `op` for a state stops the run, as the caller raises a
     /// check there
-    pub fn trap(&self, op: &str) {
+    pub fn trap(&mut self, op: &str) {
         self.note(format!(
             "{op} for a state stops the run with an evaluation error where it is reached: TLC performs it each time, which the generator does only in an ASSUME"
         ));
@@ -1676,7 +1859,7 @@ impl Builtins {
         })
     }
 
-    fn random_element(&self, s: &CV) -> R<CV> {
+    fn random_element(&mut self, s: &CV) -> R<CV> {
         if !self.in_frame() {
             return Err(per_state(
                 "RandomElement",
@@ -1695,7 +1878,7 @@ impl Builtins {
     /// A member of finite set `s` drawn the way TLC's RandomElement draws one: a function,
     /// record or tuple set by drawing each component, `SUBSET b` by each member of `b` with
     /// probability 1/2, and any other set uniformly from its members
-    fn draw(&self, s: &CV) -> R<CV> {
+    fn draw(&mut self, s: &CV) -> R<CV> {
         match s {
             CV::Set(xs) if xs.is_empty() => {
                 Err(eval_error("RandomElement of the empty set".into()))
@@ -1770,14 +1953,14 @@ impl Builtins {
     fn get_phase(&self) -> GetPhase {
         if self.in_post() {
             GetPhase::Post
-        } else if self.substituting.get() && !self.in_assume() {
+        } else if self.substituting && !self.in_assume() {
             GetPhase::Parse
         } else {
             GetPhase::Run
         }
     }
 
-    fn tlc_get(&self, k: &CV) -> R<CV> {
+    fn tlc_get(&mut self, k: &CV) -> R<CV> {
         match self.get_phase() {
             GetPhase::Post => self.post_get(k),
             GetPhase::Parse => self.parse_time_get(k),
@@ -1786,7 +1969,7 @@ impl Builtins {
     }
 
     /// `TLCGet(k)` in an ASSUME, a definition TLC computes before it, or a state's evaluation
-    fn run_get(&self, k: &CV) -> R<CV> {
+    fn run_get(&mut self, k: &CV) -> R<CV> {
         match k {
             CV::Int(i) if *i >= 0 => {
                 if !self.in_assume() {
@@ -1805,9 +1988,9 @@ impl Builtins {
                 "config" => self.config(),
                 // an ALIAS evaluated on a trace's state reads that state's level, its place in
                 // the behavior from its initial state, as TLC numbers the states it prints
-                "level" if self.trace.borrow().is_some() && !self.in_assume() => {
+                "level" if self.trace.is_some() && !self.in_assume() => {
                     self.volatile();
-                    let n = self.trace.borrow().as_ref().map_or(0, |b| b.span.len());
+                    let n = self.trace.as_ref().map_or(0, |b| b.span.len());
                     Ok(CV::Int(n as i64))
                 }
                 "level" | "diameter" | "distinct" | "generated" | "queue" | "duration" => {
@@ -1874,8 +2057,8 @@ impl Builtins {
 
     /// `TLCGet(k)` in a POSTCONDITION, which reads the finished run's counters
     fn post_get(&self, k: &CV) -> R<CV> {
-        let run = self.finished.borrow();
-        let run = run
+        let run = self
+            .finished
             .as_ref()
             .ok_or("TLCGet in a POSTCONDITION evaluated with no finished run")?;
         let CV::Str(s) = k else {
@@ -1897,8 +2080,8 @@ impl Builtins {
                     return Err(unknown(why));
                 }
                 let workers = self.workers().get();
-                let registers = self.registers.borrow();
-                let named_regs: Vec<_> = registers
+                let named_regs: Vec<_> = self
+                    .registers
                     .iter()
                     .filter(|(k, _)| matches!(k, CV::Str(s) if s.starts_with("s:")))
                     .collect();
@@ -1918,7 +2101,6 @@ impl Builtins {
                     .into_iter()
                     .map(|(k, v)| (k.clone(), CV::Tup(vec![v.clone(); workers as usize])))
                     .collect();
-                drop(registers);
                 let counts = match run.possible {
                     Some(_) => run.possible_counts()?,
                     None => CV::Tup(Vec::new()),
@@ -1958,23 +2140,23 @@ impl Builtins {
     }
 
     /// `CounterExample`, `ToTrace` and `Trace` of TLCExt, where TLC knows them
-    fn tlc_ext(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
+    fn tlc_ext(&mut self, op: &str, args: &[CV]) -> Option<R<CV>> {
         // elsewhere, CounterExample and Trace are refused as the other Java overrides are
         Some(match (op, args) {
-            ("TLCExt!CounterExample", []) if self.in_post() => match &*self.finished.borrow() {
+            ("TLCExt!CounterExample", []) if self.in_post() => match &self.finished {
                 Some(run) => Ok(run.counter_example.clone()),
                 None => Err("CounterExample in a POSTCONDITION evaluated with no finished run".into()),
             },
-            ("_Possible!_Counts", []) if self.in_post() => match &*self.finished.borrow() {
+            ("_Possible!_Counts", []) if self.in_post() => match &self.finished {
                 Some(run) => run.possible_counts(),
                 None => Err("_Counts in a POSTCONDITION evaluated with no finished run".into()),
             },
             ("TLCExt!ToTrace", [ce]) => to_trace(ce),
-            ("TLCExt!Trace", []) => match &*self.trace.borrow() {
+            ("TLCExt!Trace", []) => match self.trace.as_ref().map(|b| b.states[b.span.clone()].to_vec()) {
                 // each state's behavior differs, so no enclosing definition is memoized
-                Some(b) => {
+                Some(states) => {
                     self.volatile();
-                    Ok(CV::Tup(b.states[b.span.clone()].to_vec()))
+                    Ok(CV::Tup(states))
                 }
                 // TLC has no current state after the run
                 None if self.in_post() => Err(eval_error(
@@ -1989,33 +2171,32 @@ impl Builtins {
     fn register(&self, k: &CV) -> Option<CV> {
         let pending = self
             .frames
-            .borrow()
             .iter()
             .rev()
             .flat_map(|f| f.writes.iter().rev())
             .find(|(w, _)| w == k)
             .map(|(_, v)| v.clone());
-        pending.or_else(|| self.registers.borrow().get(k).cloned())
+        pending.or_else(|| self.registers.get(k).cloned())
     }
 
     /// Marks the frames enclosing this evaluation as failing when TLC computes them at
     /// startup, which it then computes at each use instead
-    fn fails_at_startup(&self) {
-        for f in self.frames.borrow_mut().iter_mut() {
+    fn fails_at_startup(&mut self) {
+        for f in &mut self.frames {
             f.startup_fails = true;
         }
     }
 
     /// Marks the frames enclosing this evaluation as reading something TLC computes per
     /// evaluation, so none of them is memoized
-    fn volatile(&self) {
-        self.uncached.set(self.uncached.get() + 1);
-        for f in self.frames.borrow_mut().iter_mut() {
+    fn volatile(&mut self) {
+        self.uncached += 1;
+        for f in &mut self.frames {
             f.volatile = true;
         }
     }
 
-    fn tlc_set(&self, k: &CV, v: &CV) -> R<CV> {
+    fn tlc_set(&mut self, k: &CV, v: &CV) -> R<CV> {
         let valid = matches!(k, CV::Int(i) if *i >= 0)
             || matches!(k, CV::Str(s) if s.starts_with("s:") || s == "exit" || s == "pause");
         if !valid {
@@ -2032,11 +2213,7 @@ impl Builtins {
         // computed then, unless that computation fails (see `leave`); an integer register's
         // write fails there, which TLC swallows, computing the definition at each use instead
         let named = matches!(k, CV::Str(s) if s.starts_with("s:"));
-        let in_def = self
-            .frames
-            .borrow()
-            .iter()
-            .any(|f| f.kind == FrameKind::Def);
+        let in_def = self.frames.iter().any(|f| f.kind == FrameKind::Def);
         if matches!(k, CV::Int(_)) {
             self.fails_at_startup();
         }
@@ -2045,12 +2222,11 @@ impl Builtins {
         if !(named && in_def) {
             self.volatile();
         } else {
-            self.uncached.set(self.uncached.get() + 1);
+            self.uncached += 1;
         }
         // TLCSet("exit", TRUE) stops a search, and there is none yet
         if matches!(k, CV::Int(_)) || named {
             self.frames
-                .borrow_mut()
                 .last_mut()
                 .expect("in an ASSUME")
                 .writes
@@ -2075,8 +2251,7 @@ impl Builtins {
         if self.get_phase() != GetPhase::Post {
             return None;
         }
-        let run = self.finished.borrow();
-        run.as_ref()?.stats.as_ref()?.field(name)
+        self.finished.as_ref()?.stats.as_ref()?.field(name)
     }
 
     /// `TLCGet("config").name`, read on its own, so that a field whose value is not known
@@ -2163,12 +2338,113 @@ impl Builtins {
     /// `Module!Op`, applied to constant `args`, where `fcns` tells which of them TLC holds as functions
     /// rather than as the tuples or records they equal; `None` when the generator does not
     /// compute it
-    pub fn java(&self, op: &str, args: &[CV], fcns: &[bool], held: &[HeldFields]) -> Option<R<CV>> {
+    pub fn java(
+        &mut self,
+        op: &str,
+        args: &[CV],
+        fcns: &[bool],
+        held: &[HeldFields],
+    ) -> Option<R<CV>> {
         self.java_op(op, args, fcns, held)
             .map(|r| r.map_err(|m| self.fail(m)))
     }
 
-    fn java_op(&self, op: &str, args: &[CV], fcns: &[bool], held: &[HeldFields]) -> Option<R<CV>> {
+    /// Pure subset of [`Builtins::java`] callable through [`PureBuiltins`]: evaluates only
+    /// side-effect-free Java operators and refuses I/O, process execution, RNG draws, and
+    /// model-value creation with [`PURE_EFFECT_REFUSAL`].
+    pub fn java_pure(
+        &self,
+        op: &str,
+        args: &[CV],
+        fcns: &[bool],
+        held: &[HeldFields],
+    ) -> Option<R<CV>> {
+        let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
+        Some(match (op, args) {
+            ("SequencesExt!SetToSeq", [s]) if !matches!(s, CV::Set(_) | CV::Sym(_)) => {
+                Err(eval_error(format!("SetToSeq of {s}, which is not a set")))
+            }
+            ("SequencesExt!SetToSeq", [s]) => s.elems().and_then(|xs| {
+                if crate::stage::sort_stops(&xs, &self.order) {
+                    return Err(eval_error(format!(
+                        "SetToSeq of {s}, whose members TLC cannot compare"
+                    )));
+                }
+                self.order.sort(&xs).map(CV::Tup).ok_or_else(|| {
+                    format!("SetToSeq of {s}, whose members' TLC order the generator does not know")
+                })
+            }),
+            ("IOUtils!atoi", [CV::Str(s)]) => s
+                .parse::<i32>()
+                .map(|i| CV::Int(i as i64))
+                .map_err(|_| eval_error(format!("atoi of \"{s}\""))),
+            ("IOUtils!atoi", [v]) => Err(eval_error(format!("atoi of a non-string {v}"))),
+            ("Json!ToJson", [v]) => self.json_pure(v, held(0), json_node),
+            ("Json!ToJsonArray", [v]) => self.json_pure(v, held(0), json_array),
+            ("Json!ToJsonObject", [v]) => self.json_pure(v, held(0), json_object),
+            ("CBOR!ToCBOR", [v]) => cbor::encode(v, "ToCBOR").map(bytes_tuple),
+            ("SVG!SVGElemToString", [e]) => {
+                if fcns.first().copied().unwrap_or(false) {
+                    Err(eval_error(format!(
+                        "SVGElemToString of {e}, a function rather than a record"
+                    )))
+                } else {
+                    self.svg_elem(e, held(0)).map(CV::Str)
+                }
+            }
+            ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
+            ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k),
+            ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
+                chi_square(e, a, alpha, &self.order)
+            }
+            ("TLCExt!ToTrace", [ce]) => to_trace(ce),
+            (
+                "IOUtils!IOEnv"
+                | "Json!JsonSerialize"
+                | "Json!ndJsonSerialize"
+                | "Json!JsonDeserialize"
+                | "Json!ndJsonDeserialize"
+                | "CSV!CSVWrite"
+                | "CSV!CSVWriteRecord"
+                | "CSV!CSVRead"
+                | "CSV!CSVRecords"
+                | "CBOR!FromCBOR"
+                | "CBOR!CBORSerialize"
+                | "CBOR!CBORDeserialize"
+                | "IOUtils!IOExec"
+                | "IOUtils!IOEnvExec"
+                | "IOUtils!IOExecTemplate"
+                | "IOUtils!IOEnvExecTemplate"
+                | "IOUtils!Serialize"
+                | "IOUtils!Deserialize"
+                | "Randomization!RandomSubset"
+                | "Randomization!RandomSetOfSubsets"
+                | "Randomization!TestRandomSetOfSubsets"
+                | "TLCExt!TLCModelValue"
+                | "TLCExt!TLCGetOrDefault"
+                | "TLCExt!Trace"
+                | "TLCExt!CounterExample"
+                | "_Possible!_Counts",
+                _,
+            ) => Err(PURE_EFFECT_REFUSAL.to_string()),
+            (op, args) if JAVA_TYPED.contains(&op) => Err(eval_error(format!(
+                "{op} of {}, an argument of a type TLC's Java rejects",
+                args.iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
+            _ => return None,
+        })
+    }
+
+    fn java_op(
+        &mut self,
+        op: &str,
+        args: &[CV],
+        fcns: &[bool],
+        held: &[HeldFields],
+    ) -> Option<R<CV>> {
         let held = |i: usize| held.get(i).unwrap_or(HeldFields::UNKNOWN);
         if let Some(r) = self.java_classes(op, args, fcns) {
             return Some(r);
@@ -2238,7 +2514,7 @@ impl Builtins {
                 .collect::<R<Vec<CV>>>()
                 .map(CV::Tup),
             ("TLCExt!TLCModelValue", [CV::Str(m)]) => {
-                self.made_models.borrow_mut().insert(m.clone());
+                self.made_models.insert(m.clone());
                 Ok(CV::Model(m.clone()))
             }
             ("TLCExt!TLCModelValue", [v]) => {
@@ -2264,10 +2540,10 @@ impl Builtins {
         })
     }
 
-    fn env(&self) -> CV {
+    fn env(&mut self) -> CV {
         self.effect(Effect::Reads("the environment (IOEnv)".into()));
+        let env_overrides = &self.config.env;
         self.env
-            .borrow_mut()
             .get_or_insert_with(|| {
                 let mut vars: BTreeMap<String, String> = std::env::vars_os()
                     .map(|(k, v)| {
@@ -2277,7 +2553,7 @@ impl Builtins {
                         )
                     })
                     .collect();
-                for (k, v) in &self.config.env {
+                for (k, v) in env_overrides {
                     match v {
                         Some(v) => vars.insert(k.clone(), v.clone()),
                         None => vars.remove(k),
@@ -2292,7 +2568,7 @@ impl Builtins {
     /// tuple (a process's command and template arguments) or a record (TXT options, an SVG
     /// element): an evaluation error, or for the options, the error record the Java's cast
     /// gives. A function in any other place passes, as it does in TLC
-    fn java_classes(&self, op: &str, args: &[CV], fcns: &[bool]) -> Option<R<CV>> {
+    fn java_classes(&mut self, op: &str, args: &[CV], fcns: &[bool]) -> Option<R<CV>> {
         let fcn = |i: usize| fcns.get(i).copied().unwrap_or(false);
         let not_seq = |name: &str, i: usize| {
             Some(Err(eval_error(format!(
@@ -2300,7 +2576,7 @@ impl Builtins {
                 args[i]
             ))))
         };
-        let cast = |name: &str| {
+        let mut cast = |name: &str| {
             Some(Ok(self.exec_record(
                 1,
                 String::new(),
@@ -2332,7 +2608,7 @@ impl Builtins {
     /// of what the name before it links to, and fails after a directory that is neither on
     /// disk nor made by a write recorded before. Whatever part exists is spelled canonically,
     /// so two spellings of one file, through `..` or a link, are one file to the writes
-    fn path(&self, p: &str, op: &str) -> R<PathBuf> {
+    fn path(&mut self, p: &str, op: &str) -> R<PathBuf> {
         use std::path::Component;
         let raw = Path::new(p);
         // absolute, so a `..` past the I/O directory's own name, such as `../data.json`
@@ -2351,8 +2627,11 @@ impl Builtins {
                 Component::ParentDir => {
                     if self.is_dir(&cur) {
                         cur = self.canonical(&cur).ok_or_else(missing)?;
-                    } else if !self.made_dir(&self.on_disk(&cur)) {
-                        return Err(missing());
+                    } else {
+                        let on_disk = self.on_disk(&cur);
+                        if !self.made_dir(&on_disk) {
+                            return Err(missing());
+                        }
                     }
                     cur.pop();
                 }
@@ -2363,7 +2642,7 @@ impl Builtins {
     }
 
     /// `p` with the part of it that exists spelled canonically, links followed
-    fn on_disk(&self, p: &Path) -> PathBuf {
+    fn on_disk(&mut self, p: &Path) -> PathBuf {
         let mut base = p.to_path_buf();
         let mut rest = Vec::new();
         loop {
@@ -2386,23 +2665,25 @@ impl Builtins {
     /// What looking up `kind` of `p` found, as the record replayed holds it, as an earlier
     /// round of this generation found it, or as the disk answers now: after the same process
     /// the answer is the same, though a later process may have changed the disk since
-    fn probe(&self, kind: &str, p: &Path, live: impl FnOnce() -> Probe) -> Probe {
-        if self.mode.get() == Replay::AfterCheck {
+    fn probe(&mut self, kind: &str, p: &Path, live: impl FnOnce() -> Probe) -> Probe {
+        if self.mode == Replay::AfterCheck {
             return live();
         }
-        let count = self.last_run.get().map_or(0, |l| l.count);
+        let count = self.last_run.map_or(0, |l| l.count);
         let key = format!("{count}:{kind}:{}", p.display());
-        let found = (self.replay.borrow().as_ref())
+        let found = self
+            .replay
+            .as_ref()
             .and_then(|r| r.probed.get(&key).cloned())
             .or_else(|| PROBED.with(|s| s.borrow().get(&key).cloned()))
             .unwrap_or_else(live);
         PROBED.with(|s| s.borrow_mut().insert(key.clone(), found.clone()));
-        self.io.borrow_mut().probed.insert(key, found.clone());
+        self.io.probed.insert(key, found.clone());
         found
     }
 
     /// Where `p` leads, if it exists
-    fn canonical(&self, p: &Path) -> Option<PathBuf> {
+    fn canonical(&mut self, p: &Path) -> Option<PathBuf> {
         match self.probe("canonical", p, || Probe::Canonical(p.canonicalize().ok())) {
             Probe::Canonical(c) => c,
             _ => p.canonicalize().ok(),
@@ -2410,7 +2691,7 @@ impl Builtins {
     }
 
     /// Whether `p` is a directory
-    fn is_dir(&self, p: &Path) -> bool {
+    fn is_dir(&mut self, p: &Path) -> bool {
         match self.probe("dir", p, || Probe::Dir(p.is_dir())) {
             Probe::Dir(d) => d,
             _ => p.is_dir(),
@@ -2419,7 +2700,7 @@ impl Builtins {
 
     /// Whether `p` is itself a link, which Java's `CREATE_NEW` finds there even when it
     /// leads nowhere
-    fn is_link(&self, p: &Path) -> bool {
+    fn is_link(&mut self, p: &Path) -> bool {
         let live = || {
             p.symlink_metadata()
                 .is_ok_and(|m| m.file_type().is_symlink())
@@ -2431,7 +2712,7 @@ impl Builtins {
     }
 
     /// Whether this user may not open file `p` to write, which Java fails on
-    fn write_denied(&self, p: &Path) -> bool {
+    fn write_denied(&mut self, p: &Path) -> bool {
         let live = || {
             std::fs::OpenOptions::new()
                 .write(true)
@@ -2447,7 +2728,6 @@ impl Builtins {
     /// Whether a recorded write that makes its directories makes `dir`
     fn made_dir(&self, dir: &Path) -> bool {
         self.io
-            .borrow()
             .writes
             .iter()
             .any(|w| w.mkdir && w.path != dir && w.path.starts_with(dir))
@@ -2468,7 +2748,14 @@ impl Builtins {
 
     /// Records a file write, which the generator performs once the model is generated:
     /// `compile` may run several times, and a write must happen once
-    fn write_file(&self, path: &str, data: &[u8], append: bool, mkdir: bool, op: &str) -> R<()> {
+    fn write_file(
+        &mut self,
+        path: &str,
+        data: &[u8],
+        append: bool,
+        mkdir: bool,
+        op: &str,
+    ) -> R<()> {
         self.writes_here(op)?;
         let p = self.path(path, op)?;
         // CSVWrite opens the file where it is, which fails without its directory
@@ -2487,7 +2774,7 @@ impl Builtins {
             return Err(eval_error(format!("{op}: {}: is a directory", p.display())));
         }
         self.effect(Effect::Writes(p.display().to_string()));
-        self.io.borrow_mut().writes.push(Write {
+        self.io.writes.push(Write {
             path: p,
             data: data.to_vec(),
             append,
@@ -2499,40 +2786,43 @@ impl Builtins {
     /// What file `p` held before this round's writes, or since the last process the round
     /// started: what an earlier run over the same inputs saw, when this run replays it, or
     /// else the disk
-    fn base(&self, p: &Path) -> FileWas {
-        if self.mode.get() == Replay::AfterCheck {
+    fn base(&mut self, p: &Path) -> FileWas {
+        if self.mode == Replay::AfterCheck {
             return on_disk_now(p);
         }
         // the key names the process the read follows, as each may change the file, and 0
         // before the first
-        let count = self.last_run.get().map_or(0, |l| l.count);
+        let count = self.last_run.map_or(0, |l| l.count);
         let key = format!("{count}:{}", p.display());
         let before_writes = || {
             // a written file as it was before this run's writes, which the disk no longer
             // holds once a process run performed them
             let flushed = FLUSHED.with(|f| f.borrow().1.get(p).cloned());
-            flushed.or_else(|| self.replay.borrow().as_ref()?.files.get(p).cloned())
+            flushed.or_else(|| self.replay.as_ref()?.files.get(p).cloned())
         };
-        let was = (self.replay.borrow().as_ref())
+        let was = self
+            .replay
+            .as_ref()
             .and_then(|r| r.seen.get(&key).cloned())
             .or_else(|| SEEN.with(|s| s.borrow().get(&key).cloned()))
             .or_else(|| if count == 0 { before_writes() } else { None })
             .unwrap_or_else(|| on_disk_now(p));
         SEEN.with(|s| s.borrow_mut().insert(key.clone(), was.clone()));
-        self.io.borrow_mut().seen.insert(key, was.clone());
+        self.io.seen.insert(key, was.clone());
         was
     }
 
     /// What file `p` holds as this round's writes and processes leave it
-    fn view(&self, p: &Path) -> FileWas {
+    fn view(&mut self, p: &Path) -> FileWas {
         let base = self.base(p);
         let from = self
             .last_run
-            .get()
             .map_or(0, |l| l.writes)
-            .max(self.startup_writes.get());
-        let io = self.io.borrow();
-        let writes: Vec<&Write> = io.writes[from..].iter().filter(|w| w.path == p).collect();
+            .max(self.startup_writes);
+        let writes: Vec<&Write> = self.io.writes[from..]
+            .iter()
+            .filter(|w| w.path == p)
+            .collect();
         let full = writes.iter().rposition(|w| !w.append);
         let mut bytes = match (full, base) {
             (Some(i), _) => writes[i].data.clone(),
@@ -2549,7 +2839,7 @@ impl Builtins {
     }
 
     /// The text of a file, as the writes recorded so far leave it
-    fn read_file(&self, path: &str, op: &str) -> R<String> {
+    fn read_file(&mut self, path: &str, op: &str) -> R<String> {
         let bytes = self.read_bytes(path, op)?;
         String::from_utf8(bytes).map_err(|_| {
             let p = self.path(path, op).map(|p| p.display().to_string());
@@ -2561,7 +2851,7 @@ impl Builtins {
     }
 
     /// The bytes of a file, as the writes recorded so far leave it
-    fn read_bytes(&self, path: &str, op: &str) -> R<Vec<u8>> {
+    fn read_bytes(&mut self, path: &str, op: &str) -> R<Vec<u8>> {
         let p = self.path(path, op)?;
         if is_special(&p) {
             return Err(special_refusal(&p, op));
@@ -2583,7 +2873,7 @@ impl Builtins {
 
     /// Whether file `p` exists as this round's writes and processes leave it, a directory
     /// or a file that cannot be read included
-    fn exists(&self, p: &Path) -> bool {
+    fn exists(&mut self, p: &Path) -> bool {
         self.view(p) != FileWas::Missing
     }
 
@@ -2623,19 +2913,19 @@ impl Builtins {
     /// Whether model value `m` exists for CBOR's decoder: the cfg defines it or a
     /// `TLCModelValue` call made it
     fn has_model(&self, m: &str) -> bool {
-        self.config.models.contains(m) || self.made_models.borrow().contains(m)
+        self.config.models.contains(m) || self.made_models.contains(m)
     }
 
     /// CBORSerialize: writes the value's encoding, encoded whole first, so a value the Java
     /// refuses leaves the file as it was
-    fn cbor_serialize(&self, path: &str, v: &CV) -> R<CV> {
+    fn cbor_serialize(&mut self, path: &str, v: &CV) -> R<CV> {
         let bytes = cbor::encode(v, "CBORSerialize")?;
         self.write_file(path, &bytes, false, true, "CBORSerialize")?;
         Ok(CV::Bool(true))
     }
 
     /// CBORDeserialize: the value a file's bytes encode
-    fn cbor_deserialize(&self, path: &str) -> R<CV> {
+    fn cbor_deserialize(&mut self, path: &str) -> R<CV> {
         let op = format!("CBORDeserialize could not read {path}");
         let p = self.path(path, "CBORDeserialize")?;
         if !self.exists(&p) {
@@ -2664,7 +2954,7 @@ impl Builtins {
         )
     }
 
-    fn json_serialize(&self, path: &str, v: &CV, held: &HeldFields) -> R<CV> {
+    fn json_serialize(&mut self, path: &str, v: &CV, held: &HeldFields) -> R<CV> {
         if !matches!(v, CV::Tup(_) | CV::Rec(_)) {
             return Err(eval_error(format!(
                 "JsonSerialize of {v}, which is not a sequence or record"
@@ -2675,7 +2965,7 @@ impl Builtins {
         Ok(CV::Bool(true))
     }
 
-    fn nd_json_serialize(&self, path: &str, v: &CV, held: &HeldFields) -> R<CV> {
+    fn nd_json_serialize(&mut self, path: &str, v: &CV, held: &HeldFields) -> R<CV> {
         let CV::Tup(xs) = v else {
             return Err(eval_error(format!(
                 "ndJsonSerialize of {v}, which is not a sequence"
@@ -2690,7 +2980,7 @@ impl Builtins {
         Ok(CV::Bool(true))
     }
 
-    fn json_deserialize(&self, path: &str) -> R<CV> {
+    fn json_deserialize(&mut self, path: &str) -> R<CV> {
         let text = self.read_file(path, "JsonDeserialize")?;
         let j: serde_json::Value = serde_json::from_str(&text)
             .map_err(|e| eval_error(format!("JsonDeserialize: {path}: {e}")))?;
@@ -2700,7 +2990,7 @@ impl Builtins {
         Ok(v)
     }
 
-    fn nd_json_deserialize(&self, path: &str) -> R<CV> {
+    fn nd_json_deserialize(&mut self, path: &str) -> R<CV> {
         let text = self.read_file(path, "ndJsonDeserialize")?;
         let mut out = Vec::new();
         for (i, line) in text.lines().enumerate() {
@@ -2722,7 +3012,7 @@ impl Builtins {
     /// CSVWrite: `template` formatted with the values of `v`, each as TLC prints it, appended
     /// as a line. TLC deep-normalizes `v` first (`CSV.write`), so every record in it, also
     /// one built right there, lists its fields in TLC's order of names
-    fn csv_write(&self, template: &str, v: &CV, path: &str) -> R<CV> {
+    fn csv_write(&mut self, template: &str, v: &CV, path: &str) -> R<CV> {
         let CV::Tup(xs) = v else {
             return Err(eval_error(format!(
                 "CSVWrite of {v}, which is not a sequence"
@@ -2739,7 +3029,7 @@ impl Builtins {
     /// each as TLC prints it, joined by `delim`, appended as lines. TLC deep-normalizes the
     /// record first (`CSV.writeRecord`), so its fields and every record in its values are in
     /// TLC's order of names, which `record_fields` keeps
-    fn csv_write_record(&self, r: &CV, delim: &str, headers: bool, path: &str) -> R<CV> {
+    fn csv_write_record(&mut self, r: &CV, delim: &str, headers: bool, path: &str) -> R<CV> {
         let fields = record_fields(r)
             .ok_or_else(|| eval_error(format!("CSVWriteRecord of {r}, which is not a record")))?;
         let nl = if cfg!(windows) { "\r\n" } else { "\n" };
@@ -2761,7 +3051,7 @@ impl Builtins {
 
     /// The text of file `path` as the writes recorded so far leave it, or `None` when it
     /// does not exist
-    fn read_if_exists(&self, path: &str, op: &str) -> R<Option<String>> {
+    fn read_if_exists(&mut self, path: &str, op: &str) -> R<Option<String>> {
         let p = self.path(path, op)?;
         if !self.exists(&p) {
             self.effect(Effect::Reads(p.display().to_string()));
@@ -2772,7 +3062,7 @@ impl Builtins {
 
     /// CSVRead: each line of the file, split where Java's `String.split` splits it on
     /// `delim`, as a record of `columns`; `<<>>` for a file that does not exist
-    fn csv_read(&self, columns: &CV, delim: &str, path: &str) -> R<CV> {
+    fn csv_read(&mut self, columns: &CV, delim: &str, path: &str) -> R<CV> {
         let CV::Tup(cols) = columns else {
             return Err(eval_error(format!(
                 "CSVRead of the columns {columns}, which are not a sequence"
@@ -2815,7 +3105,7 @@ impl Builtins {
     }
 
     /// CSVRecords: how many lines the file has, 0 for one that does not exist
-    fn csv_records(&self, path: &str) -> R<CV> {
+    fn csv_records(&mut self, path: &str) -> R<CV> {
         Ok(CV::Int(match self.read_if_exists(path, "CSVRecords")? {
             Some(text) => java_lines(&text).len() as i64,
             None => 0,
@@ -2826,7 +3116,7 @@ impl Builtins {
     /// with `params` as Java's `String.format` does for the template operators, in the I/O
     /// directory with the environment plus `env`, and gives its exit value and output. TLC
     /// runs it each time it evaluates the call, which the generator does only in an ASSUME
-    fn exec(&self, op: &'static str, env: Option<&CV>, cmd: &CV, params: Option<&CV>) -> R<CV> {
+    fn exec(&mut self, op: &'static str, env: Option<&CV>, cmd: &CV, params: Option<&CV>) -> R<CV> {
         if !self.in_assume() {
             return Err(per_state(
                 op,
@@ -2878,27 +3168,27 @@ impl Builtins {
         // directory, and which run of that call this is
         let call = serde_json::json!([argv, vars, self.config.io_dir]).to_string();
         let n = {
-            let mut runs = self.runs.borrow_mut();
-            let n = runs.entry(call.clone()).or_default();
+            let n = self.runs.entry(call.clone()).or_default();
             *n += 1;
             *n
         };
         let key = format!("{call}#{n}");
         self.volatile();
         self.effect(Effect::Runs(argv.join(" ")));
-        let known = if self.mode.get() == Replay::AfterCheck {
+        let known = if self.mode == Replay::AfterCheck {
             None
         } else {
-            (self.replay.borrow().as_ref())
+            self.replay
+                .as_ref()
                 .and_then(|r| r.ran.get(&key).cloned())
                 .or_else(|| RAN.with(|r| r.borrow().get(&key).cloned()))
         };
         let ran = match known {
             Some(r) => r,
-            None if self.mode.get() == Replay::Startup => {
+            None if self.mode == Replay::Startup => {
                 return Err(self.miss(format!("{op} running {}", argv.join(" "))));
             }
-            None if self.effects.get() == Effects::Withhold => {
+            None if self.effects == Effects::Withhold => {
                 crate::meta::withheld();
                 return Err(format!(
                     "{op} runs {}, which --no-effects forbids and no --io-replay record holds",
@@ -2908,27 +3198,24 @@ impl Builtins {
             None => {
                 self.flush_writes()?;
                 let r = self.run_process(op, &argv, &vars)?;
-                if self.mode.get() != Replay::AfterCheck {
+                if self.mode != Replay::AfterCheck {
                     RAN.with(|m| m.borrow_mut().insert(key.clone(), r.clone()));
                 }
                 r
             }
         };
-        let writes = {
-            let mut io = self.io.borrow_mut();
-            io.ran.insert(key, ran.clone());
-            io.writes.len()
-        };
+        self.io.ran.insert(key, ran.clone());
+        let writes = self.io.writes.len();
         // the process may have changed any file, so later reads look again
-        let count = self.last_run.get().map_or(0, |l| l.count) + 1;
-        self.last_run.set(Some(LastRun { count, writes }));
+        let count = self.last_run.map_or(0, |l| l.count) + 1;
+        self.last_run = Some(LastRun { count, writes });
         let (exit, stdout, stderr) = ran;
         Ok(self.exec_record(exit, stdout, stderr))
     }
 
     /// The record IOUtils' process and serialization operators give, which the Java builds
     /// and TLC prints with its fields as the Java lists them
-    fn exec_record(&self, exit: i64, stdout: String, stderr: String) -> CV {
+    fn exec_record(&mut self, exit: i64, stdout: String, stderr: String) -> CV {
         self.java_record(
             CV::rec(vec![
                 ("exitValue".into(), CV::Int(exit)),
@@ -2941,11 +3228,10 @@ impl Builtins {
 
     /// Notes that TLC's Java built record `v` with its fields in the order `fields`, which
     /// TLC prints it in rather than its order of names
-    fn java_record(&self, v: CV, fields: &[&str]) -> CV {
+    fn java_record(&mut self, v: CV, fields: &[&str]) -> CV {
         let fields: Vec<String> = fields.iter().map(|f| f.to_string()).collect();
-        let mut java = self.java_records.borrow_mut();
-        if !java.iter().any(|(x, _)| *x == v) {
-            java.push((v.clone(), fields));
+        if !self.java_records.iter().any(|(x, _)| *x == v) {
+            self.java_records.push((v.clone(), fields));
         }
         v
     }
@@ -2953,14 +3239,14 @@ impl Builtins {
     /// Performs the file writes recorded so far that no process run has performed, as TLC
     /// has written them before it starts the next process
     fn flush_writes(&self) -> R<()> {
-        if self.effects.get() == Effects::Withhold {
+        if self.effects == Effects::Withhold {
             crate::meta::withheld();
             return Err("a file write before a process, which --no-effects forbids".into());
         }
-        let io = self.io.borrow();
+        let io = &self.io;
         FLUSHED.with(|f| {
             let (done, before) = &mut *f.borrow_mut();
-            let start = (*done).max(self.startup_writes.get());
+            let start = (*done).max(self.startup_writes);
             if start < io.writes.len() {
                 apply_writes(&io.writes[start..], before)?;
                 *done = io.writes.len();
@@ -2994,7 +3280,7 @@ impl Builtins {
     /// IOUtils' Serialize in the TXT format, which writes string `v` to `dest` with the
     /// options' charset and open options and reports how that went; `None` where TLC reports
     /// a Java exception's text the generator does not reproduce
-    fn serialize(&self, v: &CV, dest: &CV, opts: &CV) -> Option<R<CV>> {
+    fn serialize(&mut self, v: &CV, dest: &CV, opts: &CV) -> Option<R<CV>> {
         let txt = match txt_options(opts, "Serialize") {
             Ok(Some(o)) => o,
             Ok(None) => return None,
@@ -3009,8 +3295,8 @@ impl Builtins {
         if !txt.charset_holds(payload) {
             return None;
         }
-        let failed = |m: String| {
-            Ok(self.exec_record(
+        let failed = |this: &mut Self, m: String| {
+            Ok(this.exec_record(
                 1,
                 String::new(),
                 format!("Serialize error writing to the file: {m}"),
@@ -3021,9 +3307,12 @@ impl Builtins {
             match OPEN_OPTIONS.iter().find(|x| **x == o.as_str()) {
                 Some(x) => set.insert(*x, ()),
                 None => {
-                    return Some(failed(format!(
-                        "java.lang.IllegalArgumentException: No enum constant java.nio.file.StandardOpenOption.{o}"
-                    )));
+                    return Some(failed(
+                        self,
+                        format!(
+                            "java.lang.IllegalArgumentException: No enum constant java.nio.file.StandardOpenOption.{o}"
+                        ),
+                    ));
                 }
             };
         }
@@ -3034,11 +3323,13 @@ impl Builtins {
         let has = |o: &str| set.contains_key(o);
         if has("READ") {
             return Some(failed(
+                self,
                 "java.lang.IllegalArgumentException: READ not allowed".into(),
             ));
         }
         if has("APPEND") && has("TRUNCATE_EXISTING") {
             return Some(failed(
+                self,
                 "java.lang.IllegalArgumentException: APPEND + TRUNCATE_EXISTING not allowed".into(),
             ));
         }
@@ -3051,22 +3342,17 @@ impl Builtins {
     }
 
     fn serialize_txt(
-        &self,
+        &mut self,
         payload: &str,
         path: &str,
         has: &dyn Fn(&str) -> bool,
-        failed: impl Fn(String) -> R<CV>,
+        failed: impl Fn(&mut Self, String) -> R<CV>,
     ) -> R<CV> {
-        let ok = || {
-            Ok(self.exec_record(
-                0,
-                "Finish writing to the file with success!".into(),
-                String::new(),
-            ))
-        };
         let p = match self.path(path, "Serialize") {
             Ok(p) => p,
-            Err(_) => return failed(format!("java.nio.file.NoSuchFileException: {path}")),
+            Err(_) => {
+                return failed(self, format!("java.nio.file.NoSuchFileException: {path}"));
+            }
         };
         // Java writes without reading what was there, where reading a pipe would take it
         if is_special(&p) {
@@ -3082,7 +3368,10 @@ impl Builtins {
         let prior = match was {
             FileWas::Missing if has("CREATE_NEW") && self.is_link(&p) => {
                 // CREATE_NEW finds the link itself and makes nothing where it leads
-                return failed(format!("java.nio.file.FileAlreadyExistsException: {path}"));
+                return failed(
+                    self,
+                    format!("java.nio.file.FileAlreadyExistsException: {path}"),
+                );
             }
             FileWas::Missing => None,
             FileWas::Dir => Some(Vec::new()),
@@ -3102,20 +3391,24 @@ impl Builtins {
             .is_some_and(|d| !d.as_os_str().is_empty() && !self.is_dir(d) && !self.made_dir(d));
         match &prior {
             None if missing_dir || !(has("CREATE") || has("CREATE_NEW")) => {
-                return failed(format!("java.nio.file.NoSuchFileException: {path}"));
+                return failed(self, format!("java.nio.file.NoSuchFileException: {path}"));
             }
             Some(_) if has("CREATE_NEW") => {
-                return failed(format!("java.nio.file.FileAlreadyExistsException: {path}"));
+                return failed(
+                    self,
+                    format!("java.nio.file.FileAlreadyExistsException: {path}"),
+                );
             }
             Some(_) if is_dir => {
-                return failed(format!(
-                    "java.nio.file.FileSystemException: {path}: Is a directory"
-                ));
+                return failed(
+                    self,
+                    format!("java.nio.file.FileSystemException: {path}: Is a directory"),
+                );
             }
             // a file this user may not write, which Java opens and fails on; opening it to
             // write without truncating leaves it as it was
             Some(_) if self.write_denied(&p) => {
-                return failed(format!("java.nio.file.AccessDeniedException: {path}"));
+                return failed(self, format!("java.nio.file.AccessDeniedException: {path}"));
             }
             _ => {}
         }
@@ -3130,12 +3423,16 @@ impl Builtins {
             _ => (payload.to_vec(), false),
         };
         self.write_file(path, &data, append, false, "Serialize")?;
-        ok()
+        Ok(self.exec_record(
+            0,
+            "Finish writing to the file with success!".into(),
+            String::new(),
+        ))
     }
 
     /// IOUtils' Deserialize in the TXT format: the file's text as `stdout`, or the error
     /// reading it gave
-    fn deserialize(&self, src: &CV, opts: &CV) -> Option<R<CV>> {
+    fn deserialize(&mut self, src: &CV, opts: &CV) -> Option<R<CV>> {
         let txt = match txt_options(opts, "Deserialize") {
             Ok(Some(o)) => o,
             Ok(None) => return None,
@@ -3144,32 +3441,40 @@ impl Builtins {
         let CV::Str(path) = src else {
             return None;
         };
-        let failed = |m: String| {
-            self.exec_record(
+        let failed = |this: &mut Self, m: String| {
+            this.exec_record(
                 1,
                 String::new(),
                 format!("Deserialize error reading from the file: {m}"),
             )
         };
-        let missing = || failed(format!("java.nio.file.NoSuchFileException: {path}"));
         let p = match self.path(path, "Deserialize") {
             Ok(p) => p,
-            Err(m) if m.starts_with(EVAL_ERROR) => return Some(Ok(missing())),
+            Err(m) if m.starts_with(EVAL_ERROR) => {
+                return Some(Ok(failed(
+                    self,
+                    format!("java.nio.file.NoSuchFileException: {path}"),
+                )));
+            }
             Err(m) => return Some(Err(m)),
         };
         if is_special(&p) {
             return Some(Err(special_refusal(&p, "Deserialize")));
         }
         self.effect(Effect::Reads(p.display().to_string()));
-        Some(Ok(match self.view(&p) {
-            FileWas::Missing => missing(),
-            FileWas::Dir => failed("java.io.IOException: Is a directory".into()),
+        let viewed = self.view(&p);
+        Some(Ok(match viewed {
+            FileWas::Missing => failed(self, format!("java.nio.file.NoSuchFileException: {path}")),
+            FileWas::Dir => failed(self, "java.io.IOException: Is a directory".into()),
             FileWas::Bytes(bytes) => match String::from_utf8(bytes) {
                 Ok(text) if txt.charset_holds(&text) => self.exec_record(0, text, String::new()),
-                Err(e) if !txt.ascii => failed(format!(
-                    "java.nio.charset.MalformedInputException: Input length = {}",
-                    java_malformed_len(e.as_bytes())
-                )),
+                Err(e) if !txt.ascii => failed(
+                    self,
+                    format!(
+                        "java.nio.charset.MalformedInputException: Input length = {}",
+                        java_malformed_len(e.as_bytes())
+                    ),
+                ),
                 // a file with characters outside an ASCII charset fails to decode in Java
                 _ => return None,
             },
@@ -3180,7 +3485,7 @@ impl Builtins {
 
     /// RandomSubset(k, S): `k` members of finite set `S` drawn without replacement, or all
     /// of them when `k` is larger
-    fn random_subset(&self, k: &CV, s: &CV) -> R<CV> {
+    fn random_subset(&mut self, k: &CV, s: &CV) -> R<CV> {
         let CV::Int(k) = k else {
             return Err(eval_error(format!(
                 "RandomSubset of {k}, which is no integer"
@@ -3203,7 +3508,7 @@ impl Builtins {
 
     /// RandomSetOfSubsets(k, n, S): `k` subsets of `S`, each holding each member of `S` with
     /// probability `n / Cardinality(S)`, as a set, so duplicates count once
-    fn random_set_of_subsets(&self, op: &'static str, k: &CV, n: &CV, s: &CV) -> R<CV> {
+    fn random_set_of_subsets(&mut self, op: &'static str, k: &CV, n: &CV, s: &CV) -> R<CV> {
         let (CV::Int(k), CV::Int(n)) = (k, n) else {
             return Err(eval_error(format!(
                 "{op} of {k} and {n}, which are not integers"
@@ -3257,7 +3562,7 @@ impl Builtins {
 
     /// Refuses a draw outside every frame, which TLC makes anew for each state, and marks the
     /// frame as drawing
-    fn drawing(&self, op: &'static str) -> R<()> {
+    fn drawing(&mut self, op: &'static str) -> R<()> {
         if !self.in_frame() {
             return Err(per_state(
                 op,
@@ -3286,7 +3591,7 @@ impl Builtins {
 
     /// TLCGetOrDefault(k, d): register `k` as the ASSUMEs left it, or `d` when it was never
     /// set or `k` names no register, a negative index included
-    fn tlc_get_or_default(&self, k: &CV, d: &CV) -> R<CV> {
+    fn tlc_get_or_default(&mut self, k: &CV, d: &CV) -> R<CV> {
         let register =
             matches!(k, CV::Int(i) if *i >= 0) || matches!(k, CV::Str(s) if s.starts_with("s:"));
         if !register {
@@ -5166,7 +5471,7 @@ mod tests {
     /// default `.` names a file beside the working directory
     #[test]
     fn a_parent_path_from_the_default_directory_resolves() {
-        let b = Builtins::new(Config::default(), TlcOrder::default());
+        let mut b = Builtins::new(Config::default(), TlcOrder::default());
         let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
         let p = b.path("../data.json", "JsonDeserialize").unwrap();
         assert_eq!(p, cwd.parent().unwrap().join("data.json"));
@@ -5326,7 +5631,7 @@ mod tests {
     #[test]
     fn random_element_is_seeded_and_needs_a_frame() {
         let draw = |seed| {
-            let b = Builtins::new(
+            let mut b = Builtins::new(
                 Config {
                     seed,
                     ..Config::default()
@@ -5349,7 +5654,7 @@ mod tests {
         assert_ne!(draw(Seed::Picked(7)), draw(Seed::Picked(8)));
 
         // TLC's draws under a seed the command line gave are its own, so they are refused
-        let b = Builtins::new(
+        let mut b = Builtins::new(
             Config {
                 seed: Seed::Given(7),
                 ..Config::default()
@@ -5367,7 +5672,7 @@ mod tests {
             .unwrap_err();
         assert!(err.contains("RandomElement under -seed 7"), "{err}");
 
-        let b = Builtins::default();
+        let mut b = Builtins::default();
         let err = b
             .tlc("RandomElement", &[CV::set(vec![CV::Int(1)])], &[])
             .unwrap()
@@ -5388,7 +5693,7 @@ mod tests {
 
     #[test]
     fn prints_and_registers_settle_with_their_frame() {
-        let b = Builtins::default();
+        let mut b = Builtins::default();
         b.enter(FrameKind::Assume, "ASSUME");
         b.print_t(&s("hi"));
         assert_eq!(
@@ -5487,7 +5792,7 @@ mod tests {
     /// holds it described, and walk an interval, which TLC lists with no `ValueVec`
     #[test]
     fn tlc_eval_and_to_string_refuse_sets_past_the_configured_bound() {
-        let b = Builtins::new(
+        let mut b = Builtins::new(
             Config {
                 max_set_size: 11,
                 ..Config::default()
@@ -5520,7 +5825,7 @@ mod tests {
         };
         assert!(!e.starts_with(EVAL_ERROR), "{e}");
         // the default bound lists them
-        let b = Builtins::new(Config::default(), TlcOrder::default());
+        let mut b = Builtins::new(Config::default(), TlcOrder::default());
         assert_eq!(b.tlc("TLCEval", &[ints(12)], &[]), Some(Ok(ints(12))));
     }
 
@@ -5607,7 +5912,7 @@ mod tests {
     #[test]
     fn random_element_large_interval_and_tlc_ints() {
         let draw_with = |cfg: Config, lo: i64, hi: i64| {
-            let b = Builtins::new(cfg, TlcOrder::default());
+            let mut b = Builtins::new(cfg, TlcOrder::default());
             b.enter(FrameKind::Assume, "ASSUME");
             let iv = CV::Sym(Box::new(Sym::Interval(lo, hi)));
             let r = b.tlc("RandomElement", &[iv], &[]).unwrap();
@@ -5692,7 +5997,7 @@ mod tests {
 
     #[test]
     fn unseeded_random_element_records_read_effect_and_prints_bump_uncached() {
-        let b = Builtins::new(Config::default(), TlcOrder::default());
+        let mut b = Builtins::new(Config::default(), TlcOrder::default());
         b.enter(FrameKind::Assume, "ASSUME");
         let u0 = b.uncached();
         b.print_t(&s("hi"));
@@ -5720,7 +6025,7 @@ mod tests {
         );
 
         // a picked seed stays cacheable under its seed flag (no extra random read effect)
-        let b_seeded = Builtins::new(
+        let mut b_seeded = Builtins::new(
             Config {
                 seed: Seed::Picked(42),
                 ..Config::default()
@@ -5738,5 +6043,75 @@ mod tests {
             .unwrap();
         b_seeded.leave(true, "ASSUME").unwrap();
         assert!(b_seeded.take_io().effects.is_empty());
+    }
+
+    #[test]
+    fn pure_builtins_forbids_all_effectful_operations() {
+        let mut b = Builtins::new(Config::default(), TlcOrder::default());
+        b.enter(FrameKind::Assume, "ASSUME");
+        let pure = PureBuiltins::new(&b);
+        const { assert!(PureBuiltins::IS_PURE) };
+        const { assert!(!EffectBuiltins::IS_PURE) };
+        assert!(pure.with_effects(|_| ()).is_none());
+
+        // Pure read-only queries work through PureBuiltins (&Builtins).
+        assert_eq!(
+            pure.read_builtins(|b| b.tlc_pure("ToString", &[CV::Int(42)], &[])),
+            Some(Err(PURE_EFFECT_REFUSAL.to_string()))
+        );
+        assert_eq!(
+            pure.read_builtins(|b| b.tlc_pure("TLCEval", &[CV::Int(7)], &[])),
+            Some(Ok(CV::Int(7)))
+        );
+        assert_eq!(
+            pure.read_builtins(|b| b.tlc_name_pure("Any")),
+            Some(Ok(CV::Sym(Box::new(Sym::Any))))
+        );
+
+        // Effectful operations are refused with PURE_EFFECT_REFUSAL and never mutate Builtins.
+        assert_eq!(
+            pure.read_builtins(|b| b.tlc_pure("TLCSet", &[CV::Int(1), CV::Int(2)], &[])),
+            Some(Err(PURE_EFFECT_REFUSAL.to_string()))
+        );
+        assert_eq!(
+            pure.read_builtins(|b| b.tlc_pure(
+                "RandomElement",
+                &[CV::set(vec![CV::Int(1), CV::Int(2)])],
+                &[]
+            )),
+            Some(Err(PURE_EFFECT_REFUSAL.to_string()))
+        );
+        assert_eq!(
+            pure.read_builtins(|b| b.tlc_name_pure("JavaTime")),
+            Some(Err(PURE_EFFECT_REFUSAL.to_string()))
+        );
+        assert_eq!(
+            pure.read_builtins(|b| b.java_pure(
+                "IOUtils!IOExec",
+                &[CV::Tup(vec![CV::Str("echo".into())])],
+                &[false],
+                &[]
+            )),
+            Some(Err(PURE_EFFECT_REFUSAL.to_string()))
+        );
+        assert_eq!(
+            pure.read_builtins(|b| b.java_pure(
+                "CSV!CSVWrite",
+                &[
+                    CV::Str("%s".into()),
+                    CV::Tup(vec![CV::Int(1)]),
+                    CV::Str("out.csv".into())
+                ],
+                &[false, false, false],
+                &[]
+            )),
+            Some(Err(PURE_EFFECT_REFUSAL.to_string()))
+        );
+        assert_eq!(pure.read_builtins(|b| b.uncached()), 0);
+        b.leave(true, "ASSUME").unwrap();
+        let io = b.take_io();
+        assert!(io.printed.is_empty());
+        assert!(io.writes.is_empty());
+        assert!(io.effects.is_empty());
     }
 }

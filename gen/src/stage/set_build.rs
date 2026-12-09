@@ -91,7 +91,9 @@ impl SetBuild {
     }
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// How TLC holds `v`, as its value tells: a set the generator describes rather than lists
     pub(super) fn value_held(v: &V) -> Held {
         match v {

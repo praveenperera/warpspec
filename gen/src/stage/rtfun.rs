@@ -7,7 +7,9 @@
 
 use super::*;
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// `[x \in S |-> e]` for one bound over a set known only at run time, reusing the already
     /// evaluated bound set `sets` and enumerated `combos`; None when the bound's domain is
     /// constant or every member is constant and surely in the domain, which the constant-domain

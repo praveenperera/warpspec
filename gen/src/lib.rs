@@ -519,7 +519,7 @@ const INIT_FAILED: &str = "Evaluating Init failed: ";
 
 /// Records prints collected in `start` into `builtins` before returning an early Init error
 fn flush_init_prints<'s>(
-    builtins: &const_eval::Builtins,
+    builtins: &const_eval::EffectBuiltins,
     start: impl IntoIterator<Item = &'s rt::Start>,
 ) {
     for x in start {
@@ -2375,7 +2375,7 @@ fn check_possible_values(g: &Gen, cfg: &cfg::Base, levels: &HashMap<String, Leve
                     let mut cx = Cx::on("s");
                     matches!(
                         g.ev(&mut cx, &None, &Ast::Ident(op.to_string())),
-                        Ok(V::C(c)) if !Gen::unnormalizable(&c)
+                        Ok(V::C(c)) if !<Gen>::unnormalizable(&c)
                     ) && cx.checks.is_empty()
                 }));
         if constant {
@@ -4833,7 +4833,7 @@ fn new_gen<'a>(
     values: CfgValues<'_>,
     cdot: bool,
     order: stage::TlcOrder,
-    builtins: Rc<const_eval::Builtins>,
+    builtins: const_eval::EffectBuiltins,
 ) -> Gen<'a> {
     let CfgValues {
         scoped: scoped_values,
@@ -4874,101 +4874,103 @@ fn new_gen<'a>(
         })
         .collect();
     let inst_scope = stage::instance_scopes(&defs, &fresh_sets);
-    Gen {
-        defs,
-        action_unroll: stage::FAMILY_ELEMS,
-        unrolled_members: std::cell::Cell::new(false),
-        subset_walk: std::cell::Cell::new(false),
-        branch_cap: std::cell::Cell::new(usize::MAX),
-        branch_stmt_cap: std::cell::Cell::new(stage::MAX_BRANCH_STMTS),
-        branch_work: std::cell::Cell::new(0),
-        over_cap: std::cell::Cell::new(false),
-        unroll_sites: Default::default(),
-        in_family_trial: std::cell::Cell::new(false),
-        natives,
-        evaluated,
-        vars,
-        consts: cfg
-            .constants
-            .iter()
-            .map(|(n, v)| (n.clone(), cfg_cv(v)))
-            .chain(
-                scoped_values
-                    .iter()
-                    .map(|s| (cfg::value_name(&s.module, &s.name), cfg_cv(&s.value))),
-            )
-            .chain(tables.iter().cloned())
-            .collect(),
-        subst: cfg.substitutions.iter().cloned().collect(),
-        cfg_named: cfg.named().map(String::from).collect(),
-        java_methods,
-        skipped_defs,
-        cfg_hidden: HashSet::new(),
-        abstract_vars: std::mem::take(&mut uses.abstract_vars),
-        inst_scope,
-        memo: Default::default(),
-        uses: Default::default(),
-        layout: None,
-        tmp: Default::default(),
-        reads: Default::default(),
-        depth: Default::default(),
-        h_rec: Default::default(),
-        rec_cache: Default::default(),
-        rec: Default::default(),
-        folds: Default::default(),
-        ibounds: Default::default(),
-        card_bounds: Default::default(),
-        intervals: Default::default(),
-        seen: Default::default(),
-        untracked: stage::Repr::Tuple,
-        read_seen: Default::default(),
-        enum_repr: Default::default(),
-        range_spaces: Default::default(),
-        state_reads: Default::default(),
-        guarded_code: Default::default(),
-        resolving: Default::default(),
-        subst_cycle: Default::default(),
-        actions: Default::default(),
-        dead_actions: Default::default(),
-        forked_sets: Default::default(),
-        quiet_sets: Default::default(),
-        enabled_staged: Default::default(),
-        var_doms: Default::default(),
-        var_set_reps: Default::default(),
-        var_nested_reps: Default::default(),
-        memo_lazy: Default::default(),
-        memo_origins: Default::default(),
-        memo_filters: Default::default(),
-        global_fn_norms: Default::default(),
-        global_fn_lazy_used: Default::default(),
-        const_fn_startup: Default::default(),
-        lazy_global_reads: Default::default(),
-        view_norms: None,
-        quiet_mem: Default::default(),
-        cont: Default::default(),
-        enabled_sub: Default::default(),
-        cdot,
-        bits: Default::default(),
-        rt: Default::default(),
-        order,
-        stops: Default::default(),
+    Gen::new(
+        stage::GenCore {
+            defs,
+            action_unroll: stage::FAMILY_ELEMS,
+            unrolled_members: std::cell::Cell::new(false),
+            subset_walk: std::cell::Cell::new(false),
+            branch_cap: std::cell::Cell::new(usize::MAX),
+            branch_stmt_cap: std::cell::Cell::new(stage::MAX_BRANCH_STMTS),
+            branch_work: std::cell::Cell::new(0),
+            over_cap: std::cell::Cell::new(false),
+            unroll_sites: Default::default(),
+            in_family_trial: std::cell::Cell::new(false),
+            natives,
+            evaluated,
+            vars,
+            consts: cfg
+                .constants
+                .iter()
+                .map(|(n, v)| (n.clone(), cfg_cv(v)))
+                .chain(
+                    scoped_values
+                        .iter()
+                        .map(|s| (cfg::value_name(&s.module, &s.name), cfg_cv(&s.value))),
+                )
+                .chain(tables.iter().cloned())
+                .collect(),
+            subst: cfg.substitutions.iter().cloned().collect(),
+            cfg_named: cfg.named().map(String::from).collect(),
+            java_methods,
+            skipped_defs,
+            cfg_hidden: HashSet::new(),
+            abstract_vars: std::mem::take(&mut uses.abstract_vars),
+            inst_scope,
+            memo: Default::default(),
+            uses: Default::default(),
+            layout: None,
+            tmp: Default::default(),
+            reads: Default::default(),
+            depth: Default::default(),
+            h_rec: Default::default(),
+            rec_cache: Default::default(),
+            rec: Default::default(),
+            folds: Default::default(),
+            ibounds: Default::default(),
+            card_bounds: Default::default(),
+            intervals: Default::default(),
+            seen: Default::default(),
+            untracked: stage::Repr::Tuple,
+            read_seen: Default::default(),
+            enum_repr: Default::default(),
+            range_spaces: Default::default(),
+            state_reads: Default::default(),
+            guarded_code: Default::default(),
+            resolving: Default::default(),
+            subst_cycle: Default::default(),
+            actions: Default::default(),
+            dead_actions: Default::default(),
+            forked_sets: Default::default(),
+            quiet_sets: Default::default(),
+            enabled_staged: Default::default(),
+            var_doms: Default::default(),
+            var_set_reps: Default::default(),
+            var_nested_reps: Default::default(),
+            memo_lazy: Default::default(),
+            memo_origins: Default::default(),
+            memo_filters: Default::default(),
+            global_fn_norms: Default::default(),
+            global_fn_lazy_used: Default::default(),
+            const_fn_startup: Default::default(),
+            lazy_global_reads: Default::default(),
+            view_norms: None,
+            quiet_mem: Default::default(),
+            cont: Default::default(),
+            enabled_sub: Default::default(),
+            cdot,
+            bits: Default::default(),
+            rt: Default::default(),
+            order,
+            stops: Default::default(),
+            unbound: Default::default(),
+            seeds,
+            sparse: Default::default(),
+            startup: Vec::new(),
+            startup_done: Default::default(),
+            known: Default::default(),
+            startup_pending: RefCell::default(),
+            tlc_ints: false,
+            has_view: cfg.view.is_some(),
+            view_flat_vars: Default::default(),
+            view_flat_deps: Default::default(),
+            view_flat_flow: Default::default(),
+            assigned_shortcut: true,
+            expr_loc: None,
+            shared_sets: act::shared::SharedSetUses::scan(modules, cfg),
+        },
         builtins,
-        unbound: Default::default(),
-        seeds,
-        sparse: Default::default(),
-        startup: Vec::new(),
-        startup_done: Default::default(),
-        known: Default::default(),
-        startup_pending: RefCell::default(),
-        tlc_ints: false,
-        has_view: cfg.view.is_some(),
-        view_flat_vars: Default::default(),
-        view_flat_deps: Default::default(),
-        view_flat_flow: Default::default(),
-        assigned_shortcut: true,
-        expr_loc: None,
-        shared_sets: act::shared::SharedSetUses::scan(modules, cfg),
-    }
+    )
 }
 
 /// The stager for one external `-postCondition` module's isolated scope: only modules shared
@@ -4980,7 +4982,7 @@ pub(crate) fn new_option_gen<'a>(
     cfg: &cfg::Base,
     values: CfgValues<'_>,
     order: stage::TlcOrder,
-    builtins: Rc<const_eval::Builtins>,
+    builtins: const_eval::EffectBuiltins,
 ) -> Gen<'a> {
     // the root scope's Java-method and skipped-module names are the root's own, which a
     // module loaded beside it does not see
@@ -5091,92 +5093,94 @@ pub(crate) fn new_option_gen<'a>(
         })
         .collect();
     let inst_scope = stage::instance_scopes(&defs, &fresh_sets);
-    Gen {
-        defs,
-        action_unroll: stage::FAMILY_ELEMS,
-        unrolled_members: std::cell::Cell::new(false),
-        subset_walk: std::cell::Cell::new(false),
-        branch_cap: std::cell::Cell::new(usize::MAX),
-        branch_stmt_cap: std::cell::Cell::new(stage::MAX_BRANCH_STMTS),
-        branch_work: std::cell::Cell::new(0),
-        over_cap: std::cell::Cell::new(false),
-        unroll_sites: Default::default(),
-        in_family_trial: std::cell::Cell::new(false),
-        natives,
-        evaluated,
-        vars,
-        consts,
-        subst,
-        cfg_named: cfg.named().map(String::from).collect(),
-        abstract_vars: opt.uses.abstract_vars.clone(),
-        inst_scope,
-        memo: Default::default(),
-        uses: Default::default(),
-        layout: None,
-        tmp: Default::default(),
-        reads: Default::default(),
-        depth: Default::default(),
-        h_rec: Default::default(),
-        rec_cache: Default::default(),
-        rec: Default::default(),
-        folds: Default::default(),
-        ibounds: Default::default(),
-        card_bounds: Default::default(),
-        intervals: Default::default(),
-        range_spaces: Default::default(),
-        state_reads: Default::default(),
-        guarded_code: Default::default(),
-        resolving: Default::default(),
-        subst_cycle: Default::default(),
-        actions: Default::default(),
-        dead_actions: Default::default(),
-        forked_sets: Default::default(),
-        quiet_sets: Default::default(),
-        cont: Default::default(),
-        cdot: opt.cdot,
-        bits: Default::default(),
-        rt: Default::default(),
-        order,
-        stops: Default::default(),
+    Gen::new(
+        stage::GenCore {
+            defs,
+            action_unroll: stage::FAMILY_ELEMS,
+            unrolled_members: std::cell::Cell::new(false),
+            subset_walk: std::cell::Cell::new(false),
+            branch_cap: std::cell::Cell::new(usize::MAX),
+            branch_stmt_cap: std::cell::Cell::new(stage::MAX_BRANCH_STMTS),
+            branch_work: std::cell::Cell::new(0),
+            over_cap: std::cell::Cell::new(false),
+            unroll_sites: Default::default(),
+            in_family_trial: std::cell::Cell::new(false),
+            natives,
+            evaluated,
+            vars,
+            consts,
+            subst,
+            cfg_named: cfg.named().map(String::from).collect(),
+            abstract_vars: opt.uses.abstract_vars.clone(),
+            inst_scope,
+            memo: Default::default(),
+            uses: Default::default(),
+            layout: None,
+            tmp: Default::default(),
+            reads: Default::default(),
+            depth: Default::default(),
+            h_rec: Default::default(),
+            rec_cache: Default::default(),
+            rec: Default::default(),
+            folds: Default::default(),
+            ibounds: Default::default(),
+            card_bounds: Default::default(),
+            intervals: Default::default(),
+            range_spaces: Default::default(),
+            state_reads: Default::default(),
+            guarded_code: Default::default(),
+            resolving: Default::default(),
+            subst_cycle: Default::default(),
+            actions: Default::default(),
+            dead_actions: Default::default(),
+            forked_sets: Default::default(),
+            quiet_sets: Default::default(),
+            cont: Default::default(),
+            cdot: opt.cdot,
+            bits: Default::default(),
+            rt: Default::default(),
+            order,
+            stops: Default::default(),
+            unbound,
+            seeds,
+            sparse: Default::default(),
+            startup: Vec::new(),
+            startup_done: Default::default(),
+            known: Default::default(),
+            startup_pending: RefCell::default(),
+            tlc_ints: false,
+            // the root scope's Java-method and skipped-module names are the root's own
+            java_methods: Default::default(),
+            skipped_defs: Default::default(),
+            cfg_hidden: HashSet::new(),
+            seen: Default::default(),
+            untracked: stage::Repr::Tuple,
+            read_seen: Default::default(),
+            enum_repr: Default::default(),
+            enabled_staged: Default::default(),
+            var_doms: Default::default(),
+            var_set_reps: Default::default(),
+            var_nested_reps: Default::default(),
+            memo_lazy: Default::default(),
+            memo_origins: Default::default(),
+            memo_filters: Default::default(),
+            global_fn_norms: Default::default(),
+            global_fn_lazy_used: Default::default(),
+            const_fn_startup: Default::default(),
+            lazy_global_reads: Default::default(),
+            view_norms: None,
+            quiet_mem: Default::default(),
+            enabled_sub: Default::default(),
+            has_view: cfg.view.is_some(),
+            view_flat_vars: Default::default(),
+            view_flat_deps: Default::default(),
+            view_flat_flow: Default::default(),
+            assigned_shortcut: true,
+            expr_loc: None,
+            shared_sets: act::shared::SharedSetUses::scan(&opt.modules, cfg),
+        },
         builtins,
-        unbound,
-        seeds,
-        sparse: Default::default(),
-        startup: Vec::new(),
-        startup_done: Default::default(),
-        known: Default::default(),
-        startup_pending: RefCell::default(),
-        tlc_ints: false,
-        // the root scope's Java-method and skipped-module names are the root's own
-        java_methods: Default::default(),
-        skipped_defs: Default::default(),
-        cfg_hidden: HashSet::new(),
-        seen: Default::default(),
-        untracked: stage::Repr::Tuple,
-        read_seen: Default::default(),
-        enum_repr: Default::default(),
-        enabled_staged: Default::default(),
-        var_doms: Default::default(),
-        var_set_reps: Default::default(),
-        var_nested_reps: Default::default(),
-        memo_lazy: Default::default(),
-        memo_origins: Default::default(),
-        memo_filters: Default::default(),
-        global_fn_norms: Default::default(),
-        global_fn_lazy_used: Default::default(),
-        const_fn_startup: Default::default(),
-        lazy_global_reads: Default::default(),
-        view_norms: None,
-        quiet_mem: Default::default(),
-        enabled_sub: Default::default(),
-        has_view: cfg.view.is_some(),
-        view_flat_vars: Default::default(),
-        view_flat_deps: Default::default(),
-        view_flat_flow: Default::default(),
-        assigned_shortcut: true,
-        expr_loc: None,
-        shared_sets: act::shared::SharedSetUses::scan(&opt.modules, cfg),
-    }
+    )
 }
 
 /// Evaluates constant definitions of each external `-postCondition` module's non-shared
@@ -5359,10 +5363,10 @@ fn compile_staged(
         .and_then(|s| uses.locals.get(&*s.to_string_lossy()))
         .map(|l| l.own.clone())
         .unwrap_or_default();
-    let builtins = Rc::new(const_eval::Builtins::new(
+    let builtins = const_eval::EffectBuiltins::new(
         builtins_config(args, &cfg, &scoped_values)?,
         order.clone(),
-    ));
+    );
     let mut g = new_gen(
         &modules,
         &mut uses,
@@ -6222,7 +6226,7 @@ fn compile_staged(
             for (n, _) in &lay.vars {
                 match assigns.get(n) {
                     Some(v) if g.const_cv_ref(v).is_some() => {}
-                    Some(v) if g.has_deferred_set(v) && stage::Gen::is_const_or_deferred(v) => {}
+                    Some(v) if g.has_deferred_set(v) && <stage::Gen>::is_const_or_deferred(v) => {}
                     _ => bail!("Init leaves {n} unassigned or not constant"),
                 }
             }
@@ -6930,7 +6934,7 @@ fn compile_staged(
                         g.record_var(n, &v);
                         // a packed variable given a value read from the arena takes values its
                         // inferred type never saw, so it is held in the arena too
-                        if !l.holds_dyn() && stage::Gen::holds_h(&v) {
+                        if !l.holds_dyn() && <stage::Gen>::holds_h(&v) {
                             stage::DYN_WANT.with(|w| {
                                 w.borrow_mut().entry(n.clone()).or_insert_with(|| {
                                     "Next stores values read from the interned arena into it".into()
@@ -8522,10 +8526,10 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         name_order: _name_order,
         ..
     } = front(args)?;
-    let builtins = Rc::new(const_eval::Builtins::new(
+    let builtins = const_eval::EffectBuiltins::new(
         builtins_config(args, &cfg, &scoped_values)?,
         order.clone(),
-    ));
+    );
     let mut g = new_gen(
         &modules,
         &mut uses,
@@ -10547,8 +10551,8 @@ fn view_lazy_norm<'a>(g: &Gen<'a>, env: &Env<'a>, a: &'a Ast, depth: usize) -> V
     };
     let check_lazy_operand = |x: &'a Ast| -> ViewNorm {
         let from_cv = match eval_c(x) {
-            Some(c) if Gen::unnormalizable(&c) => {
-                if Gen::printable(&c) {
+            Some(c) if <Gen>::unnormalizable(&c) => {
+                if <Gen>::printable(&c) {
                     ViewNorm::DeepNormalizeOnly
                 } else {
                     ViewNorm::FailsFingerprint
@@ -10639,8 +10643,8 @@ fn view_code<'a>(
                 && !above_constant(g, body, &mut HashSet::new())
                 && let Some(c) = g.const_cv(&v) =>
         {
-            let norm = if Gen::unnormalizable(&c) {
-                if Gen::printable(&c) {
+            let norm = if <Gen>::unnormalizable(&c) {
+                if <Gen>::printable(&c) {
                     ViewNorm::DeepNormalizeOnly
                 } else {
                     ViewNorm::FailsFingerprint
@@ -10658,14 +10662,14 @@ fn view_code<'a>(
                     return failing_view(n, "TLC cannot normalize its value", notes);
                 }
                 ViewNorm::Normalizes | ViewNorm::DeepNormalizeOnly => {
-                    if !Gen::printable(&c) {
+                    if !<Gen>::printable(&c) {
                         return failing_view(n, "TLC cannot fingerprint its value", notes);
                     }
                     V::C(c)
                 }
             }
         }
-        Ok(v) if Gen::fingerprint_fails(&v) => {
+        Ok(v) if <Gen>::fingerprint_fails(&v) => {
             return failing_view(n, "TLC cannot fingerprint its value", notes);
         }
         Ok(v) => v,
@@ -10678,7 +10682,7 @@ fn view_code<'a>(
         "VIEW {n}: its value has no packed type to fingerprint"
     ))?;
     // TLC raises the error on just the states holding such a set; `view_ok` does not check it
-    if Gen::ty_may_fail(&t) {
+    if <Gen>::ty_may_fail(&t) {
         bail!(
             "VIEW {n}: its value can be a set of values TLC cannot order, such as {{TRUE, 1}}, which TLC fails to fingerprint on the states holding one; such a view is not supported"
         );
@@ -13653,16 +13657,16 @@ TypeOK == x \\in ((SUBSET {Zz(0), Aa(0)}) \\X (0..3000)) /\\ s \\subseteq ((SUBS
                             // codes the key keeps whole, two members of three slots used
                             let mut code = || {
                                 let r = next() & (u64::MAX >> (64 - w.max(1)));
-                                Gen::code_bits(elem, Gen::key_bits(elem, r).unwrap()).unwrap()
+                                <Gen>::code_bits(elem, <Gen>::key_bits(elem, r).unwrap()).unwrap()
                             };
                             let (a, b) = (code(), code());
                             let mut s = vec![0u64; model.layout.words];
                             let mut put = |p: &crate::ty::Pos, v: u64| s[p.w] |= v << p.off;
                             put(n, 2);
-                            put(&ps[0], Gen::key_bits(elem, a).unwrap());
-                            put(&ps[1], Gen::key_bits(elem, b).unwrap());
+                            put(&ps[0], <Gen>::key_bits(elem, a).unwrap());
+                            put(&ps[1], <Gen>::key_bits(elem, b).unwrap());
                             if ps.len() > 2 {
-                                put(&ps[2], Gen::key_bits(elem, a ^ b).unwrap());
+                                put(&ps[2], <Gen>::key_bits(elem, a ^ b).unwrap());
                             }
                             let got = desc.decode(&s);
                             let got = &got.iter().find(|(v, _)| v == var).unwrap().1;
@@ -14531,7 +14535,7 @@ TypeOK == x \\in 0..1
             check_deadlock: true,
         };
         let order = stage::TlcOrder::default();
-        let builtins = Rc::new(const_eval::Builtins::default());
+        let builtins = const_eval::EffectBuiltins::default();
         let g = new_gen(
             &modules,
             &mut uses,

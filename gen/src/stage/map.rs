@@ -354,7 +354,9 @@ fn key_classes(keys: &Univ) -> BTreeMap<Top, Vec<usize>> {
     by
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// Whether a bitset holds any of the members at indices `ix`
     fn holds_any(&self, cx: &mut Cx, ws: &[(String, u64)], ix: &[usize]) -> V {
         let mut sel = vec![0u64; ws.len()];
@@ -2856,7 +2858,9 @@ impl<'a> Gen<'a> {
     }
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// A map as a record (`rec`) or function on the fixed domain `ks`, for storing where the
     /// type fixes the domain; a map whose domain is another one cannot be encoded there, which
     /// is checked. None when its domain is never `ks`
@@ -2917,7 +2921,9 @@ pub(super) fn holds_map(v: &V) -> bool {
     }
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// The key a function constructor's bounds name in `env`: the bound value, or the tuple of
     /// them for several names
     pub(super) fn bound_key(&self, env: &Env<'a>, bounds: &[warpspec_syntax::lower::Bound]) -> CV {

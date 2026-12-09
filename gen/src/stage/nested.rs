@@ -143,7 +143,9 @@ fn is_set_value(v: &V) -> bool {
     )
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// How TLC holds the sets inside the value `v` state variable `var` stores, place by
     /// place; the set `v` itself is `stored_set_rep`'s
     pub(crate) fn nested_set_reps(&self, var: &str, v: &V) -> NestedReps {

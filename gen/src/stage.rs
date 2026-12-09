@@ -2597,7 +2597,14 @@ pub const STANDARD: &str = "!standard!";
 /// A runtime bitset set by its universe's members and its words' codes
 type SetKey = (Vec<CV>, Vec<String>);
 
-pub struct Gen<'a> {
+/// Core state of the generator shared between effectful ([`Gen`]) and pure/probe
+/// ([`PureGen`]) evaluation contexts.
+///
+/// Deliberately excludes [`crate::const_eval::Builtins`]: effectful evaluation holds
+/// [`crate::const_eval::EffectBuiltins`], while pure/probe evaluation holds only
+/// [`crate::const_eval::PureBuiltins`] (`&Builtins`), making `&mut Builtins` statically
+/// unreachable in pure contexts.
+pub struct GenCore<'a> {
     pub defs: HashMap<String, &'a Def>,
     /// An action-level `\E x \in S` over a runtime bitset whose universe holds more members
     /// than this walks them in a loop level of a family slot rather than unrolling:
@@ -2773,9 +2780,6 @@ pub struct Gen<'a> {
     /// branches: TLC builds and checks the successor of each branch before it evaluates the
     /// next, where the slot runs every branch's write before its one successor is checked
     pub forked_sets: Cell<bool>,
-    /// The TLC and CommunityModules operators TLC implements in Java that the generator
-    /// evaluates on constants (`const_eval`), with their seed, registers and prints
-    pub builtins: Rc<crate::const_eval::Builtins>,
     /// Constants declared only by an external `-postCondition` module (outside the spec's
     /// own module graph), which the cfg never binds and whose evaluation fails in TLC
     pub unbound: HashSet<String>,
@@ -2830,6 +2834,93 @@ pub struct Gen<'a> {
     pub expr_loc: Option<ExprLoc<'a>>,
     /// The definitions a use may build in place before a walk enumerates them
     pub shared_sets: crate::act::shared::SharedSetUses,
+}
+
+/// Generator parameterized by its evaluation effect capability `B`
+/// ([`crate::const_eval::EffectBuiltins`] for effectful passes,
+/// [`crate::const_eval::PureBuiltins`] for pure/probe/speculative passes).
+pub struct Gen<
+    'a,
+    B: crate::const_eval::BuiltinsAccess = crate::const_eval::EffectBuiltins,
+    C: std::borrow::Borrow<GenCore<'a>> = GenCore<'a>,
+> {
+    pub(crate) core: C,
+    /// Effectful or pure read-only capability for TLC/CommunityModules Java operators.
+    /// In [`PureGen`], `B = PureBuiltins<'_>`, making `&mut Builtins` statically unreachable.
+    pub builtins: B,
+    pub(crate) _marker: std::marker::PhantomData<&'a ()>,
+}
+
+/// Type-enforced pure/probe generator view: borrows [`GenCore`] immutably and wraps only
+/// [`crate::const_eval::PureBuiltins`] (`&Builtins`), so `&mut Builtins` is statically
+/// unreachable.
+pub type PureGen<'g, 'a> = Gen<'a, crate::const_eval::PureBuiltins<'g>, &'g GenCore<'a>>;
+
+impl<'a> Gen<'a> {
+    pub(crate) fn new(core: GenCore<'a>, builtins: crate::const_eval::EffectBuiltins) -> Self {
+        Self {
+            core,
+            builtins,
+            _marker: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a>>> std::ops::Deref
+    for Gen<'a, B, C>
+{
+    type Target = GenCore<'a>;
+
+    #[inline]
+    fn deref(&self) -> &GenCore<'a> {
+        self.core.borrow()
+    }
+}
+
+impl<'a> std::ops::DerefMut for Gen<'a> {
+    #[inline]
+    fn deref_mut(&mut self) -> &mut GenCore<'a> {
+        &mut self.core
+    }
+}
+
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a>>> Gen<'a, B, C> {
+    /// Runs `f` in a type-enforced pure probe context (`&PureGen`): `&mut Builtins` is
+    /// statically unreachable inside `f`, `rt` runtime-op state is snapshotted and restored,
+    /// and any new `memo` entries added during the probe are discarded.
+    pub(crate) fn pure_probe<T>(&self, f: impl FnOnce(&PureGen<'_, 'a>) -> T) -> (T, bool) {
+        let core = self.core.borrow();
+        let defs: HashSet<String> = core.memo.borrow().keys().cloned().collect();
+        let out = self.builtins.read_builtins(|b| {
+            let pure_g = Gen {
+                core,
+                builtins: crate::const_eval::PureBuiltins::new(b),
+                _marker: std::marker::PhantomData,
+            };
+            core.rt.probe(|| f(&pure_g))
+        });
+        core.memo.borrow_mut().retain(|k, _| defs.contains(k));
+        out
+    }
+
+    /// Read-only query on `&Builtins`, always available in both pure and effectful contexts.
+    #[inline]
+    pub(crate) fn read_builtins<T>(&self, f: impl FnOnce(&crate::const_eval::Builtins) -> T) -> T {
+        self.builtins.read_builtins(f)
+    }
+
+    /// Runs `f` with `&mut Builtins` when this generator is effectful and not inside a
+    /// `Runtime::probe`; statically returns `None` in [`PureGen`].
+    #[inline]
+    pub(crate) fn with_effects<T>(
+        &self,
+        f: impl FnOnce(&mut crate::const_eval::Builtins) -> T,
+    ) -> Option<T> {
+        if B::IS_PURE || self.rt.probing() {
+            return None;
+        }
+        self.builtins.with_effects(f)
+    }
 }
 
 /// On-demand source span resolver for lowered expressions
@@ -3562,7 +3653,7 @@ pub fn shape_tag(path: &str) -> String {
     format!("{path}#shape")
 }
 
-impl Gen<'_> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a>>> Gen<'a, B, C> {
     /// Files the shape of each part of `v`, stored into the type `t` that `Ty::infer` gave the
     /// variable `path`, whose domain differs from the type's: a tuple of another length or a
     /// record with other fields, which Init's values did not show
@@ -3642,7 +3733,10 @@ pub fn want_listed(u: &Univ, x: &CV) {
 
 /// One constant of the same shape as a runtime value, to infer its type from: the least
 /// value a runtime integer can take (or zero when unbounded), and the first of an enum
-fn shape(g: &Gen, v: &V) -> Option<CV> {
+fn shape<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a>>>(
+    g: &Gen<'a, B, C>,
+    v: &V,
+) -> Option<CV> {
     Some(match v {
         V::C(c) => c.clone(),
         V::I(_) => CV::Int(g.irange(v).map_or(0, |(lo, _)| lo)),
@@ -3726,7 +3820,10 @@ fn run_start(u: &Univ, vals: &[CV]) -> Option<usize> {
 /// Every constant a runtime value can take, when that is small and known: enums, Booleans,
 /// integers with known bounds, records or tuples of them, and every subset of the elements a
 /// runtime bitset may hold
-fn possible(g: &Gen, v: &V) -> Option<Vec<CV>> {
+fn possible<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a>>>(
+    g: &Gen<'a, B, C>,
+    v: &V,
+) -> Option<Vec<CV>> {
     const MAX: usize = MAX_POSSIBLE;
     Some(match v {
         V::C(c) => vec![c.clone()],
@@ -4973,7 +5070,7 @@ fn mk_var(u: Rc<Univ>, code: String, fields: Vec<(String, V)>) -> V {
     V::Var(u, code, fields)
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a>>> Gen<'a, B, C> {
     /// The operator the cfg's `n <- m` makes of the name `n`: `m`, whose definition TLC
     /// binds `n` to, or `n` itself
     pub fn resolved<'n>(&'n self, n: &'n str) -> &'n str {
@@ -7987,7 +8084,7 @@ impl<'a> Gen<'a> {
 
     /// TLC's `ValueVec` bound, [`crate::const_eval::Builtins::value_vec_bound`]
     fn value_vec_bound(&self) -> u64 {
-        self.builtins.value_vec_bound()
+        self.read_builtins(|b| b.value_vec_bound())
     }
 
     /// Refuses `TLCEval(x)` where TLC may list a set of more members than its `ValueVec`
@@ -7998,12 +8095,13 @@ impl<'a> Gen<'a> {
     fn tlc_eval_within_bound(&self, x: &V) -> R<()> {
         let bound = self.value_vec_bound() as usize;
         let most = match x {
-            V::C(c) => return self.builtins.within_listing_bound(c, "TLCEval", false),
+            V::C(c) => {
+                return self.read_builtins(|b| b.within_listing_bound(c, "TLCEval", false));
+            }
             V::E(u, _) => {
-                return u
-                    .list
-                    .iter()
-                    .try_for_each(|c| self.builtins.within_listing_bound(c, "TLCEval", false));
+                return u.list.iter().try_for_each(|c| {
+                    self.read_builtins(|b| b.within_listing_bound(c, "TLCEval", false))
+                });
             }
             // TLCEval lists no set inside a function, record or tuple
             V::I(_)
@@ -8025,7 +8123,7 @@ impl<'a> Gen<'a> {
             _ => Err(format!(
                 "TLCEval of a runtime set that may have more than {bound} members, past \
                  -maxSetSize {}, which TLC lists or not depending on how it built the set",
-                self.builtins.max_set_size()
+                self.read_builtins(|b| b.max_set_size())
             )),
         }
     }
@@ -8035,7 +8133,7 @@ impl<'a> Gen<'a> {
         if (n as u64) > self.value_vec_bound() {
             return Err(crate::cv::eval_error(format!(
                 "Attempted to construct a set with too many elements (>{}).",
-                self.builtins.max_set_size()
+                self.read_builtins(|b| b.max_set_size())
             )));
         }
         Ok(())
@@ -8074,7 +8172,7 @@ impl<'a> Gen<'a> {
                 op,
                 &format!(
                     "of {walked} members, past -maxSetSize {}",
-                    self.builtins.max_set_size()
+                    self.read_builtins(|b| b.max_set_size())
                 ),
             )),
             SetBuild::Unknown => Ok(res),
@@ -8095,7 +8193,7 @@ impl<'a> Gen<'a> {
         let over = || {
             eval_error(format!(
                 "Attempted to construct a set with too many elements (>{}).",
-                self.builtins.max_set_size()
+                self.read_builtins(|b| b.max_set_size())
             ))
         };
         match op {
@@ -8112,7 +8210,7 @@ impl<'a> Gen<'a> {
                 Err(format!(
                     "{x} \\cup {y}, past -maxSetSize {}, which TLC lists or keeps described \
                      depending on how it built {y}",
-                    self.builtins.max_set_size()
+                    self.read_builtins(|b| b.max_set_size())
                 ))
             }
             "\\cap" => match (as_iv(x), as_iv(y)) {
@@ -9016,7 +9114,7 @@ impl<'a> Gen<'a> {
                             if n > self.value_vec_bound() as u128 {
                                 return Err(eval_error(format!(
                                     "Attempted to construct a set with too many elements (>{}).",
-                                    self.builtins.max_set_size()
+                                    self.read_builtins(|b| b.max_set_size())
                                 )));
                             }
                             self.listed_bound(
@@ -10624,7 +10722,7 @@ impl<'a> Gen<'a> {
             } else {
                 format!(
                     "of {walked} members, past -maxSetSize {}",
-                    self.builtins.max_set_size()
+                    self.read_builtins(|b| b.max_set_size())
                 )
             };
             return Err(SetBuild::unknown("UNION", &what));
@@ -12589,7 +12687,7 @@ impl<'a> Gen<'a> {
             return Ok(x);
         }
         // TLC evaluates a POSTCONDITION with no state, so a variable there is its error
-        if cx.src.is_none() && self.builtins.in_post() {
+        if cx.src.is_none() && self.read_builtins(|b| b.in_post()) {
             return Err(eval_error(format!(
                 "In evaluation, the identifier {v} is either undefined or not an operator."
             )));
@@ -13760,14 +13858,14 @@ impl<'a> Gen<'a> {
         }
         // probe bound sets first so a huge domain (> MAX_WIDE_KEYS) is not eagerly enumerated
         let mut probe_sets = Cx::default();
-        let (sets_ok, sets_fx) = self.rt.probe(|| {
+        let (sets_ok, sets_fx) = self.pure_probe(|g| {
             let mut total: usize = 1;
             for b in bounds {
-                let s = self.ev(&mut probe_sets, &None, &b.set).ok()?;
-                if self.v_set_rep(&s) == SetRep::Lazy {
+                let s = g.ev(&mut probe_sets, &None, &b.set).ok()?;
+                if g.v_set_rep(&s) == SetRep::Lazy {
                     return None;
                 }
-                let c = self.const_cv(&s)?;
+                let c = g.const_cv(&s)?;
                 let len = usize::try_from(c.count()?).ok()?;
                 let mult = if b.tuple { 1 } else { b.names.len() };
                 for _ in 0..mult {
@@ -13783,15 +13881,15 @@ impl<'a> Gen<'a> {
             return false;
         }
         let reads_before = self.state_reads.get();
-        let uncached_before = self.builtins.uncached();
+        let uncached_before = self.read_builtins(|b| b.uncached());
         let mut probe = Cx::default();
-        let (built, fx) = self.rt.probe(|| self.ev(&mut probe, &None, body));
+        let (built, fx) = self.pure_probe(|g| g.ev(&mut probe, &None, body));
         let materialized = match built {
             Ok(V::C(c))
                 if !fx
                     && probe.checks.is_empty()
                     && self.state_reads.get() == reads_before
-                    && self.builtins.uncached() == uncached_before
+                    && self.read_builtins(|b| b.uncached()) == uncached_before
                     && !matches!(probe.lazy_dom, Some(LazyDom::Lambda { .. })) =>
             {
                 if !self.rt.probing() {
@@ -15236,7 +15334,7 @@ impl<'a> Gen<'a> {
             cx.raised,
             cx.unlogged,
             cx.used_prime,
-            self.builtins.uncached(),
+            self.read_builtins(|b| b.uncached()),
             self.guarded_code.get(),
             self.rt.reads(),
             self.rt.sets(),
@@ -15265,7 +15363,7 @@ impl<'a> Gen<'a> {
         if cx.raised == raised + log.count
             && cx.unlogged == unlogged
             && (cache_rt
-                || (self.builtins.uncached() == uncached
+                || (self.read_builtins(|b| b.uncached()) == uncached
                     && !rt_volatile
                     && cx.memo_len() < MAX_CX_MEMO))
         {
@@ -15333,19 +15431,25 @@ impl<'a> Gen<'a> {
         if let Some(d) = self.defs.get(r).filter(|d| d.params.is_empty()) {
             // a body that draws draws afresh at each use in an ASSUME, and is refused
             // outside one
-            if self.builtins.drew(r) && self.builtins.in_assume() {
-                let name = self.builtins.fresh_name(n, r);
-                let was = self.builtins.redraw(false);
-                self.builtins
-                    .enter(crate::const_eval::FrameKind::Def, &name);
+            if self.read_builtins(|b| b.drew(r) && b.in_assume()) {
+                let Some((name, was)) = self.with_effects(|b| {
+                    let name = b.fresh_name(n, r);
+                    let was = b.redraw(false);
+                    b.enter(crate::const_eval::FrameKind::Def, &name);
+                    (name, was)
+                }) else {
+                    return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                };
                 let v = self.ev(cx, &None, &d.body);
-                self.builtins.redraw(was);
-                self.builtins.leave(true, &name)?;
+                self.with_effects(|b| b.redraw(was));
+                if let Some(res) = self.with_effects(|b| b.leave(true, &name)) {
+                    res?;
+                }
                 return v;
             }
             // one that only reads drawn values has their value at every use, while the
             // definition's own value drew apart from them
-            if !self.builtins.drew(r) && self.builtins.draws_via(r) {
+            if self.read_builtins(|b| !b.drew(r) && b.draws_via(r)) {
                 let key = format!("{n} <- {r}");
                 let cid = CacheId::SubstDef(key.clone());
                 if let Some(c) = self.memo.borrow().get(&key) {
@@ -15360,14 +15464,22 @@ impl<'a> Gen<'a> {
                         .unwrap_or_default();
                     return Ok(V::C(c.clone()));
                 }
-                let was = self.builtins.redraw(false);
-                self.builtins.enter(crate::const_eval::FrameKind::Def, &key);
+                let was = self.with_effects(|b| {
+                    let was = b.redraw(false);
+                    b.enter(crate::const_eval::FrameKind::Def, &key);
+                    was
+                });
                 let v = self.ev(cx, &None, &d.body);
-                self.builtins.redraw(was);
+                if let Some(was) = was {
+                    self.with_effects(|b| b.redraw(was));
+                }
                 let constant = matches!(v, Ok(V::C(_)));
-                let left = self.builtins.leave(constant, &key)?;
+                let memoize = match self.with_effects(|b| b.leave(constant, &key)) {
+                    Some(res) => res?.memoize,
+                    None => false,
+                };
                 if let Ok(V::C(c)) = &v
-                    && left.memoize
+                    && memoize
                 {
                     if let Some(ld) = &cx.lazy_dom {
                         self.memo_lazy.borrow_mut().insert(key.clone(), ld.clone());
@@ -15390,7 +15502,7 @@ impl<'a> Gen<'a> {
                 return v;
             }
         }
-        self.builtins.substituted(n, r)?;
+        self.read_builtins(|b| b.substituted(n, r))?;
         Ok(v)
     }
 
@@ -15483,17 +15595,23 @@ impl<'a> Gen<'a> {
             }
             // TLC computes a definition the cfg substitutes for a constant apart from the
             // others, so what the ones it reads drew is drawn again for it rather than lent
-            if self.builtins.redrawing() && (self.builtins.drew(n) || self.builtins.draws_via(n)) {
-                let name = self.builtins.redraw_name(n);
-                self.builtins
-                    .enter(crate::const_eval::FrameKind::Def, &name);
+            if self.read_builtins(|b| b.redrawing() && (b.drew(n) || b.draws_via(n))) {
+                let Some(name) = self.with_effects(|b| {
+                    let name = b.redraw_name(n);
+                    b.enter(crate::const_eval::FrameKind::Def, &name);
+                    name
+                }) else {
+                    return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                };
                 let v = self.ev(cx, &None, &d.body);
-                self.builtins.leave(matches!(v, Ok(V::C(_))), &name)?;
+                if let Some(res) = self.with_effects(|b| b.leave(matches!(v, Ok(V::C(_))), &name)) {
+                    res?;
+                }
                 return v;
             }
             let cid = CacheId::ConstDef(n.to_string());
             if let Some(c) = self.memo.borrow().get(n) {
-                self.builtins.read_def(n);
+                self.with_effects(|b| b.read_def(n));
                 cx.read_of = None;
                 cx.lazy_dom = self.memo_lazy.borrow().get(n).cloned();
                 self.apply_norm_to_lazy_dom(cx, &cid);
@@ -15511,29 +15629,39 @@ impl<'a> Gen<'a> {
             // print or set is kept only when the value is memoized for the whole model. One
             // its startup has yet to reach is computed again there, drawing again
             let pending = self.startup_pending.borrow().contains(n);
-            let frame = match pending {
-                true => self.builtins.redraw_name(n),
-                false => n.to_string(),
-            };
-            self.builtins
-                .enter(crate::const_eval::FrameKind::Def, &frame);
-            // only a substituted definition's own body draws again, so the value memoized for
-            // any other definition is the one TLC computes for it
-            let was = self.builtins.redraw(self.subst.values().any(|r| r == n));
+            let frame_and_was = self.with_effects(|b| {
+                let frame = match pending {
+                    true => b.redraw_name(n),
+                    false => n.to_string(),
+                };
+                b.enter(crate::const_eval::FrameKind::Def, &frame);
+                // only a substituted definition's own body draws again, so the value memoized for
+                // any other definition is the one TLC computes for it
+                let was = b.redraw(self.subst.values().any(|r| r == n));
+                (frame, was)
+            });
             let v = self.nested(n, || {
                 self.memo_ev(cx, format!("D{n}"), |cx| self.ev(cx, &None, &d.body))
             });
-            self.builtins.redraw(was);
             // a constant that came from reading a constant-valued variable (in Init, or a
             // primed read of an assigned constant) holds only in this branch, and one whose
             // evaluation raised checks must raise them again at each use, under its guards
             let constant = matches!(v, Ok(V::C(_)))
                 && self.state_reads.get() == before
                 && (cx.raised, cx.unlogged) == raised;
-            let left = self.builtins.leave(constant, &frame)?;
+            let memoize = match frame_and_was {
+                Some((frame, was)) => {
+                    self.with_effects(|b| b.redraw(was));
+                    match self.with_effects(|b| b.leave(constant, &frame)) {
+                        Some(res) => res?.memoize,
+                        None => false,
+                    }
+                }
+                None => false,
+            };
             let v = v?;
             if let V::C(c) = &v
-                && left.memoize
+                && memoize
                 && !pending
             {
                 if let Some(ld) = &cx.lazy_dom {
@@ -15582,7 +15710,10 @@ impl<'a> Gen<'a> {
             "Int" => CV::Sym(Box::new(Sym::Int)),
             "STRING" => CV::Sym(Box::new(Sym::Str)),
             "BOOLEAN" => CV::set(vec![CV::Bool(false), CV::Bool(true)]),
-            _ => match self.builtins.tlc_name(n) {
+            _ => match self
+                .with_effects(|b| b.tlc_name(n))
+                .unwrap_or_else(|| self.read_builtins(|b| b.tlc_name_pure(n)))
+            {
                 Some(r) => r?,
                 None => return Err(format!("unknown name {n}")),
             },
@@ -15677,8 +15808,8 @@ impl<'a> Gen<'a> {
 
     /// Whether `e`, or a definition it names, has a subterm that `bad` holds of
     fn reaches(&self, e: &'a Ast, env: &Env<'a>, bad: &dyn Fn(&Ast) -> bool) -> bool {
-        fn walk<'a>(
-            g: &Gen<'a>,
+        fn walk<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a>>>(
+            g: &Gen<'a, B, C>,
             a: &'a Ast,
             env: &Env<'a>,
             bad: &dyn Fn(&Ast) -> bool,
@@ -16797,7 +16928,7 @@ impl<'a> Gen<'a> {
                 ))),
             })
             .collect::<R<Vec<_>>>()?;
-        let fp = self.builtins.fingerprint_index();
+        let fp = self.read_builtins(|b| b.fingerprint_index());
         let order = causal_order(&lines, &keys, fp)
             .map_err(|why| refuse(format!("and the generator does not order it {why}")))?;
         Ok(CV::Tup(order.into_iter().map(|i| xs[i].clone()).collect()))
@@ -16850,8 +16981,8 @@ impl<'a> Gen<'a> {
             }
         };
         match args.as_slice() {
-            [Ast::Str(k)] if builtin && k == "config" => self.builtins.config_field(f),
-            [Ast::Str(k)] if builtin && k == "stats" => self.builtins.stats_field(f),
+            [Ast::Str(k)] if builtin && k == "config" => self.read_builtins(|b| b.config_field(f)),
+            [Ast::Str(k)] if builtin && k == "stats" => self.read_builtins(|b| b.stats_field(f)),
             _ => None,
         }
     }
@@ -16950,8 +17081,12 @@ impl<'a> Gen<'a> {
                 // a file TLC writes for each state stops the run where it is reached, so a
                 // model that never reaches it, such as an export in the disjunct after an
                 // invariant that holds, still checks
-                if crate::const_eval::Builtins::is_effect(op) && !self.builtins.performs_effects() {
-                    self.builtins.trap(op);
+                if crate::const_eval::Builtins::is_effect(op)
+                    && !self.read_builtins(|b| b.performs_effects())
+                {
+                    if self.with_effects(|b| b.trap(op)).is_none() {
+                        return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                    }
                     self.check(cx, "false".into(), Kind::Error(Raise::Core));
                     return Ok(V::C(CV::Bool(true)));
                 }
@@ -17001,7 +17136,10 @@ impl<'a> Gen<'a> {
                         None => return Err(crate::bundled::override_error(op)),
                     }
                 }
-                return match self.builtins.java(op, &vals, &fcns, &held) {
+                return match self
+                    .with_effects(|b| b.java(op, &vals, &fcns, &held))
+                    .unwrap_or_else(|| self.read_builtins(|b| b.java_pure(op, &vals, &fcns, &held)))
+                {
                     Some(r) => r.map(V::C),
                     None => Err(crate::bundled::override_error(op)),
                 };
@@ -17046,9 +17184,15 @@ impl<'a> Gen<'a> {
                                 format!("{lo}..{hi}")
                             }
                         }
-                        _ => self.builtins.tlc_string_strict(c, &held)?,
+                        _ => self.read_builtins(|b| b.tlc_string_strict(c, &held))?,
                     };
-                    if let Some(at) = self.builtins.made_at() {
+                    if let Some(at) = self.read_builtins(|b| b.made_at()) {
+                        if B::IS_PURE
+                            && at == crate::cv::MadeAt::Startup
+                            && self.order.rank(&s).is_none()
+                        {
+                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                        }
                         self.order.intern(&s, at)?;
                     }
                     return Ok(V::C(CV::Str(s)));
@@ -17067,10 +17211,24 @@ impl<'a> Gen<'a> {
                                     .into(),
                             );
                         }
-                        self.builtins
-                            .tlc("ToString", &[c], std::slice::from_ref(&held))
-                            .expect("ToString is a TLC builtin")
-                            .map(V::C)
+                        self.with_effects(|b| {
+                            b.tlc(
+                                "ToString",
+                                std::slice::from_ref(&c),
+                                std::slice::from_ref(&held),
+                            )
+                        })
+                        .unwrap_or_else(|| {
+                            self.read_builtins(|b| {
+                                b.tlc_pure(
+                                    "ToString",
+                                    std::slice::from_ref(&c),
+                                    std::slice::from_ref(&held),
+                                )
+                            })
+                        })
+                        .expect("ToString is a TLC builtin")
+                        .map(V::C)
                     }
                     x if let Some(vals) = self.ty_of(&x).as_ref().and_then(Self::values_of) => {
                         if vals.iter().any(has_contiguous_int_set) {
@@ -17083,7 +17241,9 @@ impl<'a> Gen<'a> {
                         // refused rather than raised
                         let mut graph = Vec::with_capacity(vals.len());
                         for v in vals {
-                            let s = self.builtins.tlc_string_strict(&v, &held).map_err(|e| {
+                            let s = self
+                                .read_builtins(|b| b.tlc_string_strict(&v, &held))
+                                .map_err(|e| {
                                 format!(
                                     "ToString of a runtime value that may be {v}, which TLC fails to write: {}",
                                     e.strip_prefix(crate::cv::EVAL_ERROR).unwrap_or(&e)
@@ -17102,14 +17262,21 @@ impl<'a> Gen<'a> {
                 let v = self.ev(cx, env, &args[0])?;
                 let v_orig = std::mem::take(&mut cx.fn_origins);
                 self.record_print_norm(cx, &v, &v_orig)?;
-                if !self.builtins.prints_here() {
-                    self.builtins.print_skipped("PrintT");
+                if !self.read_builtins(|b| b.prints_here()) {
+                    if self.with_effects(|b| b.print_skipped("PrintT")).is_none() {
+                        return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                    }
                     return Ok(V::C(CV::Bool(true)));
                 }
                 return match self.const_cv(&v) {
-                    Some(v) => Ok(V::C(self.builtins.print_t(&v))),
+                    Some(v) => match self.with_effects(|b| b.print_t(&v)) {
+                        Some(res) => Ok(V::C(res)),
+                        None => Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string()),
+                    },
                     None => {
-                        self.builtins.print_skipped("PrintT");
+                        if self.with_effects(|b| b.print_skipped("PrintT")).is_none() {
+                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                        }
                         Ok(V::C(CV::Bool(true)))
                     }
                 };
@@ -17121,14 +17288,21 @@ impl<'a> Gen<'a> {
                 let v = self.ev(cx, env, &args[1])?;
                 let v_orig = std::mem::take(&mut cx.fn_origins);
                 let v_lazy = cx.lazy_dom.take();
-                let res = if !self.builtins.prints_here() {
-                    self.builtins.print_skipped("Print");
+                let res = if !self.read_builtins(|b| b.prints_here()) {
+                    if self.with_effects(|b| b.print_skipped("Print")).is_none() {
+                        return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                    }
                     v
                 } else {
                     match (self.const_cv(&out), self.const_cv(&v)) {
-                        (Some(out), Some(vc)) => V::C(self.builtins.print2(&out, &vc)),
+                        (Some(out), Some(vc)) => match self.with_effects(|b| b.print2(&out, &vc)) {
+                            Some(res) => V::C(res),
+                            None => return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string()),
+                        },
                         _ => {
-                            self.builtins.print_skipped("Print");
+                            if self.with_effects(|b| b.print_skipped("Print")).is_none() {
+                                return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                            }
                             v
                         }
                     }
@@ -17153,18 +17327,22 @@ impl<'a> Gen<'a> {
                     CV::Tup(xs) => xs.clone(),
                     CV::Fun(kv) if kv.is_empty() => Vec::new(),
                     _ => {
-                        return Err(self.builtins.fail(crate::cv::module_error(format!(
+                        let msg = crate::cv::module_error(format!(
                             "SortSeq of {c}, which is not a sequence"
-                        ))));
+                        ));
+                        return Err(self.with_effects(|b| b.fail(msg.clone())).unwrap_or(msg));
                     }
                 };
                 let sorted = crate::const_eval::sort_seq(xs, |a, b| {
                     match self.call_vals(cx, &op, vec![V::C(a.clone()), V::C(b.clone())])? {
                         V::C(CV::Bool(r)) => Ok(r),
                         // TLC's Java fails on a value it cannot compare by
-                        V::C(v) => Err(self.builtins.fail(crate::cv::module_error(format!(
-                            "SortSeq's operator gave {v}, which is not a Boolean"
-                        )))),
+                        V::C(v) => {
+                            let msg = crate::cv::module_error(format!(
+                                "SortSeq's operator gave {v}, which is not a Boolean"
+                            ));
+                            Err(self.with_effects(|b| b.fail(msg.clone())).unwrap_or(msg))
+                        }
                         v => Err(format!(
                             "SortSeq's operator gave {v:?}, not a constant Boolean"
                         )),
@@ -17583,15 +17761,21 @@ impl<'a> Gen<'a> {
             }
             // TLCSet("exit", TRUE) for a state stops TLC's search, and stops the run here;
             // any other value leaves the search going
-            ("TLCSet", [V::C(CV::Str(k)), v]) if k == "exit" && !self.builtins.in_assume() => {
+            ("TLCSet", [V::C(CV::Str(k)), v])
+                if k == "exit" && !self.read_builtins(|b| b.in_assume()) =>
+            {
                 match v {
                     V::C(CV::Bool(true)) => {
-                        self.builtins.trap("TLCSet(\"exit\")");
+                        if self.with_effects(|b| b.trap("TLCSet(\"exit\")")).is_none() {
+                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                        }
                         self.check(cx, "false".into(), Kind::Error(Raise::Core));
                     }
                     V::C(_) => {}
                     v => {
-                        self.builtins.trap("TLCSet(\"exit\")");
+                        if self.with_effects(|b| b.trap("TLCSet(\"exit\")")).is_none() {
+                            return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                        }
                         let stop = bv(v)?;
                         self.check(cx, format!("!({stop})"), Kind::Error(Raise::Core));
                     }
@@ -17612,7 +17796,10 @@ impl<'a> Gen<'a> {
                             .collect()
                     };
                 let held: Vec<HeldFields> = args.iter().map(|x| self.how_held(env, x)).collect();
-                match consts.and_then(|cs| self.builtins.tlc(n, &cs, &held)) {
+                match consts.and_then(|cs| {
+                    self.with_effects(|b| b.tlc(n, &cs, &held))
+                        .unwrap_or_else(|| self.read_builtins(|b| b.tlc_pure(n, &cs, &held)))
+                }) {
                     Some(Ok(CV::Tup(xs)))
                         if xs.is_empty()
                             && n == "RandomElement"
@@ -18363,7 +18550,7 @@ impl<'a> Gen<'a> {
             let mut probe = cx.clone();
             probe.fn_origins.clear();
             probe.lazy_dom = None;
-            let (r, _) = self.rt.probe(|| self.ev(&mut probe, &senv, x));
+            let (r, _) = self.pure_probe(|g| g.ev(&mut probe, &senv, x));
             let Some(c) = r.ok().and_then(|v| self.const_cv(&v)) else {
                 return unsure();
             };
@@ -19126,7 +19313,7 @@ impl<'a> Gen<'a> {
             return false;
         }
         let mut cx = Cx::default();
-        let (res, used_rt) = self.rt.probe(|| self.materialize(&mut cx, v));
+        let (res, used_rt) = self.pure_probe(|g| g.materialize(&mut cx, v));
         !used_rt && res.is_ok() && cx.checks.is_empty() && cx.err_at.is_empty()
     }
 
@@ -20608,7 +20795,7 @@ impl<'a> Gen<'a> {
         cx.fn_origins.clear();
         let before = self.state_reads.get();
         let raised = (cx.raised, cx.unlogged);
-        let uncached_before = self.builtins.uncached();
+        let uncached_before = self.read_builtins(|b| b.uncached());
         let rt_reads = self.rt.reads();
         let rt_sets = self.rt.sets();
         let rt_uses = self.rt.uses();
@@ -20639,7 +20826,7 @@ impl<'a> Gen<'a> {
         };
         if (matches!(v, V::C(_)) || lazy_filter)
             && rt_clean
-            && self.builtins.uncached() == uncached_before
+            && self.read_builtins(|b| b.uncached()) == uncached_before
             && self.state_reads.get() == before
             && (cx.raised, cx.unlogged) == raised
         {
@@ -20707,7 +20894,7 @@ impl<'a> Gen<'a> {
             return None;
         }
         Some(
-            if r != n && !self.builtins.drew(r) && self.builtins.draws_via(r) {
+            if r != n && self.read_builtins(|b| !b.drew(r) && b.draws_via(r)) {
                 CacheId::SubstDef(format!("{n} <- {r}"))
             } else {
                 CacheId::ConstDef(r.to_string())
@@ -21474,7 +21661,7 @@ impl<'a> Gen<'a> {
                 return Err(format!(
                     "a filter over {n} members, past -maxSetSize {}, keeps a number of them \
                      known only at run time, which TLC bounds where it lists it",
-                    self.builtins.max_set_size()
+                    self.read_builtins(|b| b.max_set_size())
                 ));
             }
             picked.extend(kept.into_iter().map(|x| (x, C(CV::Bool(true)))));
@@ -21802,7 +21989,7 @@ impl<'a> Gen<'a> {
         }
         // TLC holds the record with its fields as written until it normalizes it
         let written: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
-        self.builtins.note_built(&written);
+        self.with_effects(|b| b.note_built(&written));
         crate::cv::sort_fields(&mut out);
         cx.lazy_dom = (!nested.is_empty()).then_some(LazyDom::Nested(nested));
         cx.fn_origins = OriginTree {
@@ -22749,7 +22936,7 @@ impl<'a> Gen<'a> {
         // where the key's parts are tested against the domain sets below, as TLC tests
         // them, the build sorts none of those sets, which TLC never does here
         probe.applied_at_key = lambda_parts(bounds, sets.clone(), &ks).map(|_| bounds.as_ptr());
-        let (built, effects) = self.rt.probe(|| self.ev(&mut probe, fenv, node));
+        let (built, effects) = self.pure_probe(|g| g.ev(&mut probe, fenv, node));
         probe.applied_at_key = None;
         let why = match built {
             Ok(fv) if !effects && !Self::adds_checks(cx, &probe) => {
@@ -23460,7 +23647,7 @@ impl<'a> Gen<'a> {
                 if !d.params.is_empty() {
                     return Ok(None);
                 }
-                let cid = if r != n && !self.builtins.drew(r) && self.builtins.draws_via(r) {
+                let cid = if r != n && self.read_builtins(|b| !b.drew(r) && b.draws_via(r)) {
                     CacheId::SubstDef(format!("{n} <- {r}"))
                 } else {
                     CacheId::ConstDef(r.to_string())
@@ -24624,7 +24811,7 @@ impl<'a> Gen<'a> {
     fn ev_cdot(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast, b: &'a Ast) -> R<V> {
         // TLC refuses a composition it reaches without its property, which a walk of Next
         // stages where reached (`act::Gen::enumerate_cdot_cont`); a Boolean one stops here
-        if let Some(reason) = self.builtins.cdot_disabled() {
+        if let Some(reason) = self.read_builtins(|b| b.cdot_disabled()) {
             return Err(format!(
                 "action composition (\\cdot), which TLC evaluates only with -D{}=true, and {reason}",
                 crate::const_eval::CDOT_PROPERTY
@@ -25440,18 +25627,19 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Whether the generator can evaluate `s` to a value here, found by evaluating it as a
-    /// probe whose checks, memos and effects are all undone, so the caller then evaluates
-    /// `s`, or what it is built from, once for real
+    /// Whether the generator can evaluate `s` to a value here, found by evaluating it in a
+    /// type-enforced pure probe (`PureGen`, where `&mut Builtins` is statically unreachable)
+    /// so the caller then evaluates `s`, or what it is built from, once for real. If the
+    /// probe encounters an effectful builtin (`PURE_EFFECT_REFUSAL`), returns `true` so the
+    /// caller evaluates `s` once in effectful mode rather than splitting it across syntax
+    /// passes that would re-evaluate subterms.
     fn builds(&self, cx: &Cx, env: &Env<'a>, s: &'a Ast) -> bool {
         let mut probe = cx.clone();
-        let defs: HashSet<String> = self.memo.borrow().keys().cloned().collect();
-        let (built, _) = self.rt.probe(|| {
-            self.builtins
-                .speculate(|| self.ev(&mut probe, env, s).is_ok())
+        let (built, _) = self.pure_probe(|g| match g.ev(&mut probe, env, s) {
+            Ok(_) => true,
+            Err(m) if m == crate::const_eval::PURE_EFFECT_REFUSAL => true,
+            Err(_) => false,
         });
-        // a definition first evaluated by the probe is evaluated again, with its effects
-        self.memo.borrow_mut().retain(|k, _| defs.contains(k));
         built
     }
 
@@ -25526,13 +25714,13 @@ impl<'a> Gen<'a> {
     /// the value is one TLC keeps lazy, such as `Nat`, and otherwise whether it has more
     /// members than the bound, or a number the generator cannot tell
     fn past_bound(&self, cx: &Cx, env: &Env<'a>, t: &'a Ast) -> bool {
-        let mut cx = cx.clone();
-        let n = match self.ev(&mut cx, env, t) {
-            Ok(v) if Self::value_held(&v) == set_build::Held::Lazy => return false,
+        let mut probe = cx.clone();
+        let (n, _) = self.pure_probe(|g| match g.ev(&mut probe, env, t) {
+            Ok(v) if Self::value_held(&v) == set_build::Held::Lazy => Some(0),
             Ok(V::C(c)) => c.count(),
-            Ok(v) => self.domain_of(&mut cx, &v).ok().map(|d| d.len() as u128),
+            Ok(v) => g.domain_of(&mut probe, &v).ok().map(|d| d.len() as u128),
             Err(_) => None,
-        };
+        });
         n.is_none_or(|n| n > u128::from(self.value_vec_bound()))
     }
 
@@ -26286,8 +26474,7 @@ impl<'a> Gen<'a> {
                         .ok_or_else(|| "@@ of non-functions".to_string())?;
                     // TLC holds the function with f's domain and then g's in their orders
                     if let Some(fs) = rec_fields(&out) {
-                        self.builtins
-                            .note_unsorted(fs.iter().map(|(n, _)| n.as_str()));
+                        self.with_effects(|b| b.note_unsorted(fs.iter().map(|(n, _)| n.as_str())));
                     }
                     let mut other = x_orig.nested_conditional();
                     merge_origins(&mut other, y_orig.nested_conditional());
@@ -26334,7 +26521,7 @@ impl<'a> Gen<'a> {
                 };
                 if let (Some(f), Some(both)) = (names(&kv[..split]), names(&kv)) {
                     let g = names(&h_kv).unwrap_or_default();
-                    self.builtins.note_combined(&f, &g, &both);
+                    self.with_effects(|b| b.note_combined(&f, &g, &both));
                 }
                 kv.sort_by(|a, b| a.0.cmp(&b.0));
                 cx.fn_origins = OriginTree {
@@ -26388,7 +26575,7 @@ impl<'a> Gen<'a> {
                 let cap = V::X(Box::new(SetX::Cap(Box::new(x), Box::new(y))));
                 let mut probe = cx.clone();
                 let before = (probe.checks.len(), probe.err_at.len());
-                let (res, used_rt) = self.rt.probe(|| self.materialize(&mut probe, &cap));
+                let (res, used_rt) = self.pure_probe(|g| g.materialize(&mut probe, &cap));
                 if !used_rt
                     && let Ok(v) = res
                     && probe.checks.len() == before.0
@@ -26408,7 +26595,7 @@ impl<'a> Gen<'a> {
             let diff = V::X(Box::new(SetX::Diff(Box::new(x), Box::new(y))));
             let mut probe = cx.clone();
             let before = (probe.checks.len(), probe.err_at.len());
-            let (res, used_rt) = self.rt.probe(|| self.materialize(&mut probe, &diff));
+            let (res, used_rt) = self.pure_probe(|g| g.materialize(&mut probe, &diff));
             if !used_rt
                 && let Ok(v) = res
                 && probe.checks.len() == before.0
@@ -26453,7 +26640,10 @@ impl<'a> Gen<'a> {
         // TLC joins two strings too, and interns the string it makes
         if let (V::C(CV::Str(a)), V::C(CV::Str(b))) = (&x, &y) {
             let s = format!("{a}{b}");
-            if let Some(at) = self.builtins.made_at() {
+            if let Some(at) = self.read_builtins(|b| b.made_at()) {
+                if B::IS_PURE && at == crate::cv::MadeAt::Startup && self.order.rank(&s).is_none() {
+                    return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
+                }
                 self.order.intern(&s, at)?;
             }
             return Ok(V::C(CV::Str(s)));
@@ -26740,7 +26930,7 @@ pub fn is_fresh(f: &Fresh, n: &str) -> bool {
     f.as_ref().is_some_and(|s| s.contains(n))
 }
 
-impl Gen<'_> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a>>> Gen<'a, B, C> {
     /// The fresh variables `f` leaves for staging `at`, code an argument or operator closure
     /// carries from where it was written: an instance that encloses the `ENABLED` but not
     /// `at` substitutes into `at` before the `ENABLED` sees it, primes included

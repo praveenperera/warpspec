@@ -97,7 +97,7 @@ fn is_constant_postcondition(g: &stage::Gen, levels: &HashMap<String, Level>, na
     let mut cx = Cx::default();
     matches!(
         g.ev(&mut cx, &None, &Ast::Ident(op.to_string())),
-        Ok(V::C(c)) if !stage::Gen::unnormalizable(&c)
+        Ok(V::C(c)) if !<stage::Gen>::unnormalizable(&c)
     ) && cx.checks.is_empty()
 }
 
@@ -167,7 +167,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     // every evaluation reads the run's settings, the ASSUMEs and _POSSIBLE predicates
     // replayed here included, as TLC evaluated them under the run's
     let config = builtins_config(args, &cfg, &scoped_values)?;
-    let builtins = Rc::new(const_eval::Builtins::new(config, order.clone()));
+    let builtins = const_eval::EffectBuiltins::new(config, order.clone());
     let mut g = new_gen(
         &modules,
         &mut uses,

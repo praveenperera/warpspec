@@ -49,7 +49,9 @@ pub(super) struct Region {
     failed: HashMap<String, String>,
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// Stages a call of recursive operator `op` that no loop computes: the root of a region
     /// of recursion where `args` has a runtime value and no region is in progress
     pub(super) fn call_region(&self, cx: &mut Cx, op: &Bind<'a>, args: Vec<V>) -> R<V> {

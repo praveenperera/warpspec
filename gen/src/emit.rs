@@ -2789,7 +2789,7 @@ fn lay_calls(lay: &Lay, l: usize, us: &mut Univs, o: &mut String) -> usize {
                 unreachable!()
             };
             write!(o, "v.open(Kind::Set); let n{l}: u64 = {}; ", leaf(n)).unwrap();
-            let code = crate::stage::Gen::code_expr(elem, &format!("k{l}"))
+            let code = <crate::stage::Gen>::code_expr(elem, &format!("k{l}"))
                 .expect("a sparse set's members have an order-preserving packing");
             let mut d = 0;
             for (i, p) in ps.iter().enumerate() {

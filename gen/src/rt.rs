@@ -411,7 +411,9 @@ enum Key {
     Reg(i64),
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::stage::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// `TLCGet`, `TLCSet`, `Print` and `PrintT` where TLC evaluates them for a state, or
     /// `None` to leave the call to the rest of the evaluator
     pub fn runtime_op(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> Option<R<V>> {

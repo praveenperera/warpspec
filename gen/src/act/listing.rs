@@ -394,7 +394,9 @@ struct ElemForm {
 /// the set ended the branch at TLC's error
 type Walked<'a> = (Cx, Option<Held<'a>>);
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::stage::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// Records which unprimed state variables' `VIEW` flatness assumptions `v`'s assigned set
     /// relied on, both on the branch (for same-step `v'` reads) and in `Gen::view_flat_flow`
     fn record_view_flow(&self, b: &mut Cx, v: &str, aset: &AssignedSet, deps: &BTreeSet<String>) {

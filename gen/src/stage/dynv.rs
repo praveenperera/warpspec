@@ -215,7 +215,9 @@ pub enum Walk {
     FirstThenReverse,
 }
 
-impl Gen<'_> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// Whether the model holds interned values at all, so no other model pays for the
     /// checks that look for them
     pub fn interned(&self) -> bool {
@@ -1127,7 +1129,9 @@ impl Gen<'_> {
     }
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// A quantifier, CHOOSE, set filter, set map or function constructor with a bound over
     /// a set of interned values, as runtime loops over the members; None when no bound's
     /// set is a handle, the bounds' sets then staged again as usual

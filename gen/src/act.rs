@@ -240,7 +240,9 @@ pub enum CfgBinding<'s, 'a> {
     Undefined,
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::stage::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// Records the action a branch is named for, in the order Next reaches it, so coverage
     /// can list one no slot takes where TLC lists it
     pub(crate) fn note_action(&self, br: &Cx) {
@@ -1222,7 +1224,7 @@ impl<'a> Gen<'a> {
     ) -> R<Walk<'a>> {
         // TLC reads its property only when it reaches a composition, after the ASSUMEs; behind
         // a runtime guard or loop, stage the error so an unreached composition passes as in TLC
-        if let Some(reason) = self.builtins.cdot_disabled() {
+        if let Some(reason) = self.read_builtins(|b| b.cdot_disabled()) {
             let msg = format!(
                 "action composition (\\cdot), which TLC evaluates only with -D{}=true, and {reason}",
                 crate::const_eval::CDOT_PROPERTY
@@ -2897,7 +2899,16 @@ impl<'a> Gen<'a> {
     /// Whether walking `e` as an action may fork, at a disjunction or a quantifier, so
     /// which part of it TLC reaches depends on what follows it
     fn action_forks(&self, e: &'a Ast, env: &Env<'a>) -> bool {
-        fn walk<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, seen: &mut Vec<usize>) -> bool {
+        fn walk<
+            'a,
+            B: crate::const_eval::BuiltinsAccess,
+            C: std::borrow::Borrow<crate::stage::GenCore<'a>>,
+        >(
+            g: &Gen<'a, B, C>,
+            a: &'a Ast,
+            env: &Env<'a>,
+            seen: &mut Vec<usize>,
+        ) -> bool {
             match a {
                 Ast::Or(_) | Ast::Quant(..) => true,
                 Ast::And(xs) => xs.iter().any(|x| walk(g, x, env, seen)),
@@ -2973,7 +2984,9 @@ impl<'a> Gen<'a> {
         let n = self.subst.get(n).map_or(n, String::as_str);
         self.defs.get(n).copied().filter(|d| d.params.is_empty())
     }
+}
 
+impl<'a> Gen<'a> {
     /// What TLC's top-level `defns` table holds for a name in the cfg file: a standard Java
     /// method (even when the cfg gives it an expression-level value, or via `x <- StdOp`), a
     /// spec/substituted definition, a skipped non-Java module definition, or nothing

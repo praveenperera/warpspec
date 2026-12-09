@@ -639,7 +639,9 @@ fn surely_comparable(x: &V, tx: Option<Top>, e: &CV, ord: &TlcOrder) -> bool {
     }
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// `x \in s` without the errors TLC raises testing it, for a case split of the
     /// generator's own, such as which of a universe's members a value is
     pub(crate) fn holds(&self, cx: &mut Cx, x: &V, s: &V) -> R<V> {

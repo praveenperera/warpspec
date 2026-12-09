@@ -395,7 +395,9 @@ fn leak(s: String) -> &'static str {
     Box::leak(s.into_boxed_str())
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// Calls recursive operator `op`, named `n`, on `args`, some known only at run time, as a
     /// loop; None where its body does not recurse as a loop computes or does not stage as one,
     /// for the caller to unroll it as before

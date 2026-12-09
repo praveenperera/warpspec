@@ -44,7 +44,9 @@ struct Fold<'a> {
     step: &'static Ast,
 }
 
-impl<'a> Gen<'a> {
+impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
+    Gen<'a, B, C>
+{
     /// `n(arg)` for a recursive operator `op` whose body folds over its one set parameter,
     /// with `arg` a set known only at run time; None for any other call, which recursion
     /// stages as before

@@ -66,10 +66,10 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         name_order: _name_order,
         ..
     } = front(args)?;
-    let builtins = std::rc::Rc::new(const_eval::Builtins::new(
+    let builtins = const_eval::EffectBuiltins::new(
         builtins_config(args, &cfg, &scoped_values)?,
         order.clone(),
-    ));
+    );
     let mut g = new_gen(
         &modules,
         &mut uses,
