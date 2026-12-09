@@ -108,19 +108,18 @@ glibc_version() {
 
 # the Linux binaries link glibc 2.28 or newer, as the npm package's shim checks
 check_glibc() {
-    from_source="build from source instead: cargo install --locked warpspec"
     glibc=$(glibc_version) \
-        || err "no glibc found (musl, as on Alpine, is not supported); $from_source"
+        || err "no glibc found (musl, as on Alpine, is not supported); build from source instead: $from_source"
     major=${glibc%%.*}
     minor=${glibc#*.}
     minor=${minor%%.*}
     case "$major$minor" in
         *[!0-9]* | "")
-            err "could not read the glibc version from '$glibc'; $from_source"
+            err "could not read the glibc version from '$glibc'; build from source instead: $from_source"
             ;;
     esac
     if [ "$major" -lt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -lt 28 ]; }; then
-        err "glibc $glibc is older than 2.28, the oldest the binaries run on; $from_source"
+        err "glibc $glibc is older than 2.28, the oldest the binaries run on; build from source instead: $from_source"
     fi
 }
 
@@ -228,8 +227,15 @@ if [ -z "${HOME:-}" ]; then
     err "HOME is not set"
 fi
 
+# crates.io holds only the upstream package, so a fork builds from its own repository
+if [ "$git" = "$DEFAULT_GIT" ]; then
+    from_source="cargo install --locked warpspec"
+else
+    from_source="cargo install --locked --git https://github.com/$git warpspec"
+fi
+
 target=$(target_triple) \
-    || err "no release binary for $(uname -s)/$(uname -m); the release covers Linux x86_64 and arm64, and macOS (Apple silicon and Intel). Elsewhere, build with: cargo install --locked warpspec"
+    || err "no release binary for $(uname -s)/$(uname -m); the release covers Linux x86_64 and arm64, and macOS (Apple silicon and Intel). Elsewhere, build with: $from_source"
 case "$target" in
     *-linux-gnu)
         check_glibc
