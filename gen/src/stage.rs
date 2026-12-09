@@ -2907,16 +2907,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.builtins.read_builtins(f)
     }
 
-    /// Runs `f` with `&mut Builtins` when this generator is effectful and not inside a
-    /// `Runtime::probe`; statically returns `None` in [`PureGen`].
+    /// Runs `f` with `&mut Builtins` when this generator is effectful; statically returns
+    /// `None` in [`PureGen`].
     #[inline]
     pub(crate) fn with_effects<T>(
         &self,
         f: impl FnOnce(&mut crate::const_eval::Builtins) -> T,
     ) -> Option<T> {
-        if B::IS_PURE || self.rt.probing() {
-            return None;
-        }
         self.builtins.with_effects(f)
     }
 }
