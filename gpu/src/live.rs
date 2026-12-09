@@ -301,8 +301,14 @@ pub trait LiveDevice {
     fn read_state_bits(&self, s: u32, sw: usize) -> Result<Vec<u64>, LiveError>;
     /// Reads `ew` step-atom words for recorded edge `e`.
     fn read_step_bits(&self, e: u64, ew: usize) -> Result<Vec<u64>, LiveError>;
-    /// Reads `(src, dst)` arrays for edges in `lo..hi`.
-    fn read_edges(&self, lo: u64, hi: u64) -> Result<(Vec<u32>, Vec<u32>), LiveError>;
+    /// Visits every recorded edge `(edge_index, src, dst)` in `lo..hi` without forcing
+    /// unified-memory backends to clone the entire level's edge arrays.
+    fn scan_edges(
+        &self,
+        lo: u64,
+        hi: u64,
+        visit: &mut dyn FnMut(u64, u32, u32) -> Result<(), LiveError>,
+    ) -> Result<(), LiveError>;
 }
 
 /// Parameters for [`run`].
@@ -1099,16 +1105,15 @@ impl Sub {
         for l in levels {
             let band = run.levels[l];
             let (lo, hi) = (n + u64::from(band.edges.0), n + u64::from(band.edges.1));
-            let (src, dst) = run.dev.read_edges(lo, hi)?;
-            for (i, (&s, &t)) in src.iter().zip(&dst).enumerate() {
+            run.dev.scan_edges(lo, hi, &mut |e, s, t| {
                 if wanted_pairs.contains(&(s, t)) {
-                    let e = lo + i as u64;
                     sub.out
                         .entry((s, t))
                         .or_default()
                         .push(run.dev.read_step_bits(e, ew)?);
                 }
-            }
+                Ok(())
+            })?;
         }
         Ok(sub)
     }

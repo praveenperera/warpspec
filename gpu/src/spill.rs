@@ -196,13 +196,13 @@ impl<D: SpillDevice> Engine for SpillAdapter<D> {
                 if keep > 0 {
                     self.dev.filter_misses(keep, out).map_err(Into::into)?;
                 }
+                let which = if res.n_cand > cands {
+                    Full::Candidates
+                } else {
+                    Full::LevelTable
+                };
+                self.last_overflow.get_or_insert(which);
             }
-            let which = if res.n_cand > cands {
-                Full::Candidates
-            } else {
-                Full::LevelTable
-            };
-            self.last_overflow = Some(which);
             return Ok(Expanded::Overflow(Overflowed {
                 before: Faults {
                     err: res.err & SPEC_ERRS,

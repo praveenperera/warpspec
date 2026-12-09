@@ -473,18 +473,27 @@ impl LiveDevice for MetalLive {
         Ok(unsafe { self.ebits.slice::<u64>(at + ew)[at..at + ew].to_vec() })
     }
 
-    fn read_edges(&self, lo: u64, hi: u64) -> Result<(Vec<u32>, Vec<u32>), LiveError> {
-        let (lo, hi) = (lo as usize, hi as usize);
-        if lo >= hi {
-            return Ok((Vec::new(), Vec::new()));
+    fn scan_edges(
+        &self,
+        lo: u64,
+        hi: u64,
+        visit: &mut dyn FnMut(u64, u32, u32) -> Result<(), LiveError>,
+    ) -> Result<(), LiveError> {
+        let (lo_i, hi_i) = (lo as usize, hi as usize);
+        if lo_i >= hi_i {
+            return Ok(());
         }
-        // SAFETY: nothing is queued and edges `lo..hi` were recorded
-        unsafe {
-            Ok((
-                self.src.slice::<u32>(hi)[lo..hi].to_vec(),
-                self.dst.slice::<u32>(hi)[lo..hi].to_vec(),
-            ))
+        // SAFETY: nothing is queued and edges `lo..hi` were recorded; scan unified memory in place.
+        let (src, dst) = unsafe {
+            (
+                &self.src.slice::<u32>(hi_i)[lo_i..hi_i],
+                &self.dst.slice::<u32>(hi_i)[lo_i..hi_i],
+            )
+        };
+        for (i, (&s, &t)) in src.iter().zip(dst).enumerate() {
+            visit(lo + i as u64, s, t)?;
         }
+        Ok(())
     }
 }
 

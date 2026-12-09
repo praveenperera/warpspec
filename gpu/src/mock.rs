@@ -1873,11 +1873,17 @@ impl LiveDevice for MockLiveModel {
         Ok(vec![self.ebits[e as usize]])
     }
 
-    fn read_edges(&self, lo: u64, hi: u64) -> Result<(Vec<u32>, Vec<u32>), LiveError> {
-        Ok((
-            self.src[lo as usize..hi as usize].to_vec(),
-            self.dst[lo as usize..hi as usize].to_vec(),
-        ))
+    fn scan_edges(
+        &self,
+        lo: u64,
+        hi: u64,
+        visit: &mut dyn FnMut(u64, u32, u32) -> Result<(), LiveError>,
+    ) -> Result<(), LiveError> {
+        for e in lo..hi {
+            let i = e as usize;
+            visit(e, self.src[i], self.dst[i])?;
+        }
+        Ok(())
     }
 }
 

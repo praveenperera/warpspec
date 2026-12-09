@@ -655,8 +655,20 @@ impl<D: Device> LiveDevice for CudaLive<'_, D> {
         self.dev.download(&self.ebits, e * ew, ew)
     }
 
-    fn read_edges(&self, lo: u64, hi: u64) -> R<(Vec<u32>, Vec<u32>)> {
-        Ok((self.u32s(&self.src, lo, hi)?, self.u32s(&self.dst, lo, hi)?))
+    fn scan_edges(&self, lo: u64, hi: u64, visit: &mut dyn FnMut(u64, u32, u32) -> R<()>) -> R<()> {
+        // Stream in 1M-edge chunks (4 MiB per array) so wide levels never allocate gigabytes.
+        const CHUNK: u64 = 1 << 20;
+        let mut at = lo;
+        while at < hi {
+            let end = (at + CHUNK).min(hi);
+            let src = self.u32s(&self.src, at, end)?;
+            let dst = self.u32s(&self.dst, at, end)?;
+            for (i, (&s, &t)) in src.iter().zip(&dst).enumerate() {
+                visit(at + i as u64, s, t)?;
+            }
+            at = end;
+        }
+        Ok(())
     }
 }
 
