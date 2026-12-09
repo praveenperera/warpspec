@@ -61,4 +61,10 @@ LazyPlainSpec == Init /\ [][PickNext]_vars /\ WF_vars(\E m \in msgs : LazyPlain(
 Flips == []<>(x = 1) /\ []<>(x = 0)
 Touched == <>(x = 1)
 Merged == <>(Len(q) = 1)
+
+\* y is unassigned only at <<1>>, the first member, where x stays: TLC fails there, before it
+\* reaches <<2, 2>>, which assigns every variable and flips x. A search that took the first
+\* member's step as unchanged and moved on would find ENABLED TRUE and pass
+LazyFirst(m) == IF Len(m) = 2 THEN x' = 1 - x /\ UNCHANGED <<q, y>> ELSE x' = x /\ UNCHANGED q
+LazyFirstSpec == Init /\ [][PickNext]_vars /\ WF_vars(\E m \in msgs : LazyFirst(m))
 ====

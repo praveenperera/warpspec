@@ -6738,6 +6738,10 @@
         {
           "path": "specs/regress/InternEnabledUnassignedPlain.cfg",
           "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/InternEnabledUnassignedFirst.cfg",
+          "result": "evaluation error"
         }
       ]
     },

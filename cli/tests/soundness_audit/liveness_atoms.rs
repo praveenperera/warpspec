@@ -281,22 +281,28 @@ fn a_fairness_witness_over_an_interned_set_compares_the_subscript() {
 enum Enabled {
     /// No error, with TLC's (distinct, generated, depth)
     Ok(u64, u64, u64),
-    /// The PROPERTY violated (exit 13), with TLC's (distinct, generated) and the lasso's stem
-    /// and cycle lengths
-    Violated(&'static str, u64, u64, usize, usize),
+    /// The PROPERTY violated (exit 13), with TLC's (distinct, generated), the lasso's cycle
+    /// as (x, y) in each state from the initial one, and how it returns to its first state
+    Violated(
+        &'static str,
+        u64,
+        u64,
+        &'static [(&'static str, &'static str)],
+        &'static str,
+    ),
     /// TLC's error (exit 255) with its (distinct, generated, left on queue) and x in each
     /// state of the behavior up to the error
     Error(u64, u64, u64, &'static [&'static str]),
 }
 
-/// `specs/regress/InternEnabled.tla` and `EnabledUnassigned.tla`, with TLC 2026.11.28's answers
+/// `specs/regress/InternEnabled.tla` and `EnabledUnassigned.tla`, with TLC's answers
 /// (`-workers 1`, `results/tlc/regress/intern_enabled_*` and `enabled_unassigned_*`)
-const ENABLED_SPECS: [(&str, &str, Enabled); 15] = [
+const ENABLED_SPECS: [(&str, &str, Enabled); 16] = [
     ("InternEnabled", "InternEnabledSome", Enabled::Ok(2, 5, 2)),
     (
         "InternEnabled",
         "InternEnabledNone",
-        Enabled::Violated("Flips", 2, 5, 0, 1),
+        Enabled::Violated("Flips", 2, 5, &[("0", "0")], "Stuttering"),
     ),
     ("InternEnabled", "InternEnabledOr", Enabled::Ok(2, 5, 2)),
     ("InternEnabled", "InternEnabledStay", Enabled::Ok(2, 7, 2)),
@@ -304,7 +310,7 @@ const ENABLED_SPECS: [(&str, &str, Enabled); 15] = [
     (
         "InternEnabled",
         "InternEnabledWeak",
-        Enabled::Violated("Touched", 3, 5, 0, 2),
+        Enabled::Violated("Touched", 3, 5, &[("0", "0"), ("0", "1")], "Toggle"),
     ),
     ("InternEnabled", "InternEnabledMerge", Enabled::Ok(2, 5, 2)),
     (
@@ -325,6 +331,11 @@ const ENABLED_SPECS: [(&str, &str, Enabled); 15] = [
     (
         "InternEnabled",
         "InternEnabledUnassignedPlain",
+        Enabled::Error(2, 3, 1, &["0"]),
+    ),
+    (
+        "InternEnabled",
+        "InternEnabledUnassignedFirst",
         Enabled::Error(2, 3, 1, &["0"]),
     ),
     (
@@ -390,13 +401,25 @@ fn enabled_regress_specs_follow_tlc_on_every_backend() {
                         assert_eq!(v["result"], "ok", "{at}");
                         assert_eq!(counts(&v), (*d, *g, *depth), "{at}");
                     }
-                    Enabled::Violated(property, d, g, stem, cycle) => {
+                    Enabled::Violated(property, d, g, cycle, back) => {
                         assert_eq!(out.status.code(), Some(13), "{at}");
                         assert_eq!(v["violation"]["property"], *property, "{at}");
                         assert_eq!((counts(&v).0, counts(&v).1), (*d, *g), "{at}");
-                        let lasso = &v["violation"]["lasso"];
-                        assert_eq!(lasso["stem"].as_u64(), Some(*stem as u64), "{at}");
-                        assert_eq!(lasso["cycle"].as_u64(), Some(*cycle as u64), "{at}");
+                        // TLC's behavior loops from the initial state with no stem
+                        let lasso = &v["lasso_trace"];
+                        assert_eq!(lasso["stem"].as_array().map(Vec::len), Some(0), "{at}");
+                        let states: Vec<_> = lasso["cycle"]
+                            .as_array()
+                            .expect("a cycle")
+                            .iter()
+                            .map(|s| {
+                                let x = s["tla"]["x"].as_str().expect("x");
+                                (x, s["tla"]["y"].as_str().expect("y"))
+                            })
+                            .collect();
+                        assert_eq!(states, *cycle, "{at}");
+                        assert_eq!(lasso["back_to"]["state"], 1, "{at}");
+                        assert_eq!(lasso["back_to"]["action"], *back, "{at}");
                     }
                     Enabled::Error(d, g, queue, xs) => {
                         assert_eq!(out.status.code(), Some(255), "{at}");
