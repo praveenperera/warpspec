@@ -1741,4 +1741,47 @@ Next == x' = x /\ TLCCache(Before, x')
         matches!(r, Err(warpspec_interp::Stop::Unsupported(_))),
         "expected Unsupported for unscoped `=` override in TLCCache, got {r:?}"
     );
+
+    // Unnamed ASSUME with enclosing LET alias over a folded cfg replacement exercises `!any_op && env.is_some()`
+    let r = check_temp(
+        "CacheAssumeLetAliasReplace",
+        r#"---- MODULE CacheAssumeLetAliasReplace ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Before == FALSE
+ASSUME LET Alias == Before IN TLCCache(Alias, 0)
+Init == x = 0
+Next == UNCHANGED x
+====
+"#,
+        "CONSTANT Before <- TRUE\nINIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(
+        matches!(r, Err(warpspec_interp::Stop::Unsupported(_))),
+        "expected Unsupported for unnamed ASSUME LET alias over cfg replacement, got {r:?}"
+    );
+
+    // Higher-order operator argument overridden by cfg `=` value is refused instead of calling original body
+    let r = check_temp(
+        "CacheHoArgCfgValRefused",
+        r#"---- MODULE CacheHoArgCfgValRefused ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Before(a) == TRUE
+Apply(P(_)) == P(0)
+Init == x = 0
+Next == UNCHANGED x
+Inv == TLCCache(Apply(Before), 0)
+====
+"#,
+        "CONSTANT Before = FALSE\nINIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(
+        matches!(r, Err(warpspec_interp::Stop::Unsupported(_))),
+        "expected Unsupported for cfg-valued higher-order operator argument, got {r:?}"
+    );
 }

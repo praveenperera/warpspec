@@ -463,6 +463,11 @@ impl<'a> Compiler<'a> {
                 if let Some((slot, _)) = self.lookup(n) {
                     return Expr::Local(slot);
                 }
+                if self.g.consts.contains_key(n) {
+                    return unsupported(format!(
+                        "the operator constant {n}, which the cfg gives a value"
+                    ));
+                }
                 match self.global_op(n) {
                     Ok(Some(id)) => {
                         return match self.op_here(id, n) {
@@ -595,6 +600,11 @@ impl<'a> Compiler<'a> {
                 if self.lookup(n).is_none() {
                     match self.global_op(n) {
                         Ok(Some(id)) if !self.g.op_params[id as usize].is_empty() => {
+                            if self.g.consts.contains_key(n) {
+                                return unsupported(format!(
+                                    "the operator constant {n}, which the cfg gives a value"
+                                ));
+                            }
                             return match self.op_here(id, n) {
                                 Ok(h) => Expr::OpRef(h),
                                 Err(refused) => refused,
