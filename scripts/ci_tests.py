@@ -1,24 +1,28 @@
 #!/usr/bin/env python3
-"""The Linux test parts of .github/workflows/ci.yml, which run side by side
+"""The Linux test parts of .github/workflows/ci.yml and soundness-audit.yml
 
 ci.yml's matrix comes from `matrix`, and each of its jobs runs one part with `run`, so the
 parts and the shards are decided here alone:
 
-  crates           cargo test for every workspace crate but warpspec, doc tests included
-  cli              warpspec's unit tests and every integration suite not sharded below
-  xtask            xtask's tests but the ones that need TLC
-  <suite> K/N      the Kth of N shards of a warpspec suite in SHARDED
+  crates             cargo test for every workspace crate but warpspec, doc tests included
+  cli                warpspec's unit tests and every integration suite not listed below
+  <separate suite>   an unsharded warpspec suite in SEPARATE_CLI, run in its own job
+  xtask              xtask's tests but the ones that need TLC
+  <suite> K/N        the Kth of N shards of a warpspec suite in SHARDED or RELEASE_ONLY_SHARDED
 
 A suite is split test by test: its tests, as `--list` names them, are sorted and the Kth
 shard takes every Nth from the Kth, so each test runs in exactly one shard and a new test or
 module joins one by itself. Each shard then checks that libtest ran exactly the tests it was
 given, so a filter that matched more or fewer fails the job, and refuses libtest arguments
-that could change which tests run (filters, `--skip`, `--exact`, `--ignored`). A new suite under cli/tests runs
-in `cli` unless it is added to SHARDED
+that could change which tests run (filters, `--skip`, `--exact`, `--ignored`). A new suite
+under cli/tests runs in `cli` unless it is added to SHARDED, RELEASE_ONLY_SHARDED, or
+SEPARATE_CLI.
 
-  ci_tests.py matrix                      the matrix ci.yml runs, as `matrix=<json>`
-  ci_tests.py run PART [K/N] [-- ARGS]    runs PART, with ARGS for libtest
-  ci_tests.py plan SUITE                  lists SUITE's shards and checks that they cover it
+  ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`
+  ci_tests.py matrix --include-soundness    the PR matrix plus RELEASE_ONLY_SHARDED shards
+  ci_tests.py matrix --soundness-only       only RELEASE_ONLY_SHARDED shards
+  ci_tests.py run PART [K/N] [-- ARGS]      runs PART, with ARGS for libtest
+  ci_tests.py plan SUITE                    lists SUITE's shards and checks that they cover it
 """
 
 import json
@@ -29,9 +33,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 
-# warpspec suites too slow for one job, and how many shards each runs in (soundness_audit
-# reached 38 to 46 minutes per shard on a hosted runner when it ran in 3)
-SHARDED = {"check": 4, "soundness_audit": 6}
+# warpspec suites sharded across PR CI jobs, and how many shards each runs in
+SHARDED = {"check": 4}
+
+# warpspec suites sharded for pre-release checks (release tags and manual runs), kept out of
+# the default PR matrix (soundness_audit reached 38 to 46 minutes per shard on a hosted
+# runner when it ran in 3)
+RELEASE_ONLY_SHARDED = {"soundness_audit": 6}
+
+# all sharded warpspec suites, whether run on PRs or only before release
+ALL_SHARDED = {**SHARDED, **RELEASE_ONLY_SHARDED}
 
 # xtask's suites that run TLC, which needs java and tla2tools.jar (fuzztla-nightly.yml runs
 # fuzz_diff.rs)
@@ -47,8 +58,12 @@ SHARD_OPTIONS = {"--test-threads", "--color", "--format", "--shuffle-seed", "-Z"
 # ran a 16 GB hosted runner out of memory (exit 143), so check runs one test at a time
 SHARD_THREADS = {"check": 1}
 
+# unsharded CLI suites that run in their own parallel matrix job instead of inside `cli`
+# (cache_eviction runs serially and pushed `cli` past 60 minutes on hosted runners)
+SEPARATE_CLI = {"cache_eviction"}
+
 # unsharded CLI suites that spawn multiple concurrent cargo/rustc builds per test and OOM
-# a 16 GB hosted runner (exit 143) at default parallelism; run one test at a time inside `cli`
+# a 16 GB hosted runner (exit 143) at default parallelism; run one test at a time
 SERIAL_CLI = {"cache_eviction"}
 
 SUMMARY = re.compile(
@@ -84,27 +99,61 @@ def test_targets(package, manifest="Cargo.toml"):
     fail(f"no package {package} in {manifest}")
 
 
+def validate_groups():
+    """Refuses overlapping suite groups or non-positive shard counts"""
+    sharded_overlap = set(SHARDED) & set(RELEASE_ONLY_SHARDED)
+    if sharded_overlap:
+        fail("suites in both SHARDED and RELEASE_ONLY_SHARDED: "
+             + ", ".join(sorted(sharded_overlap)))
+    separate_overlap = set(ALL_SHARDED) & SEPARATE_CLI
+    if separate_overlap:
+        fail("suites in both sharded groups and SEPARATE_CLI: "
+             + ", ".join(sorted(separate_overlap)))
+    for suite, n in ALL_SHARDED.items():
+        if n < 1:
+            fail(f"{suite} must have at least 1 shard, not {n}")
+
+
 def cli_suites():
-    """warpspec's integration suites, refusing a SHARDED or SERIAL_CLI suite that no longer exists,
+    """warpspec's integration suites, refusing any configured suite that no longer exists,
     whose tests would otherwise run nowhere"""
+    validate_groups()
     suites = test_targets("warpspec")
-    missing = sorted((set(SHARDED) | SERIAL_CLI) - set(suites))
+    configured = set(ALL_SHARDED) | SEPARATE_CLI | SERIAL_CLI
+    missing = sorted(configured - set(suites))
     if missing:
-        fail(f"SHARDED/SERIAL_CLI names suites warpspec does not have: {', '.join(missing)}")
+        fail("SHARDED/RELEASE_ONLY_SHARDED/SEPARATE_CLI/SERIAL_CLI names suites warpspec "
+             f"does not have: {', '.join(missing)}")
     return suites
 
 
-def matrix():
-    parts = [
-        # each cache key is saved by one job only; the shards build what `cli` builds
-        {"name": "crates", "part": "crates", "shard": "", "cache": "crates", "save": True},
-        {"name": "cli", "part": "cli", "shard": "", "cache": "cli", "save": True},
-        {"name": "xtask", "part": "xtask", "shard": "", "cache": "xtask", "save": True},
-    ]
-    for suite, n in SHARDED.items():
-        for k in range(1, n + 1):
-            parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
+def matrix(include_soundness=False, soundness_only=False):
+    validate_groups()
+    parts = []
+    if not soundness_only:
+        # each cache key is saved by one job only; the shards and separate CLI suites
+        # build what `cli` builds
+        parts.append({"name": "crates", "part": "crates", "shard": "",
+                      "cache": "crates", "save": True})
+        parts.append({"name": "cli", "part": "cli", "shard": "",
+                      "cache": "cli", "save": True})
+        for suite in sorted(SEPARATE_CLI):
+            parts.append({"name": suite, "part": suite, "shard": "",
                           "cache": "cli", "save": False})
+        parts.append({"name": "xtask", "part": "xtask", "shard": "",
+                      "cache": "xtask", "save": True})
+        for suite, n in SHARDED.items():
+            for k in range(1, n + 1):
+                parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
+                              "cache": "cli", "save": False})
+    if include_soundness or soundness_only:
+        saved_cli = not soundness_only
+        for suite, n in RELEASE_ONLY_SHARDED.items():
+            for k in range(1, n + 1):
+                save = not saved_cli
+                saved_cli = True
+                parts.append({"name": f"{suite} {k}/{n}", "part": suite, "shard": f"{k}/{n}",
+                              "cache": "cli", "save": save})
     print("matrix=" + json.dumps({"include": parts}, separators=(",", ":")))
 
 
@@ -128,8 +177,8 @@ def parse_shard(suite, shard):
         k, n = (int(x) for x in shard.split("/"))
     except ValueError:
         fail(f"a shard is K/N, not {shard!r}")
-    if n != SHARDED.get(suite):
-        fail(f"{suite} runs in {SHARDED.get(suite)} shards, not {n}")
+    if n != ALL_SHARDED.get(suite):
+        fail(f"{suite} runs in {ALL_SHARDED.get(suite)} shards, not {n}")
     if not 1 <= k <= n:
         fail(f"no shard {k} of {n}")
     return k, n
@@ -189,9 +238,10 @@ def run_exact(suite, names, total, extra):
 
 
 def run(part, shard, extra):
-    if part in SHARDED:
+    validate_groups()
+    if part in ALL_SHARDED:
         if shard is None:
-            fail(f"{part} runs as shards: run {part} K/{SHARDED[part]}")
+            fail(f"{part} runs as shards: run {part} K/{ALL_SHARDED[part]}")
         run_shard(part, shard, extra)
         return
     if shard is not None:
@@ -200,7 +250,8 @@ def run(part, shard, extra):
     if part == "crates":
         cargo("test", "--locked", "--workspace", "--exclude", "warpspec", *tail)
     elif part == "cli":
-        all_suites = [s for s in cli_suites() if s not in SHARDED]
+        excluded = set(ALL_SHARDED) | SEPARATE_CLI
+        all_suites = [s for s in cli_suites() if s not in excluded]
         parallel_suites = [s for s in all_suites if s not in SERIAL_CLI]
         serial_suites = [s for s in all_suites if s in SERIAL_CLI]
         tests = [arg for s in parallel_suites for arg in ("--test", s)]
@@ -209,6 +260,12 @@ def run(part, shard, extra):
         serial_extra = extra if has_threads else [*extra, "--test-threads=1"]
         for s in serial_suites:
             cargo("test", "--locked", "-p", "warpspec", "--test", s, "--", *serial_extra)
+    elif part in SEPARATE_CLI:
+        cli_suites()
+        if part in SERIAL_CLI and not any(a.split("=", 1)[0] == "--test-threads" for a in extra):
+            extra = [*extra, "--test-threads=1"]
+        suite_tail = ["--", *extra] if extra else []
+        cargo("test", "--locked", "-p", "warpspec", "--test", part, *suite_tail)
     elif part == "xtask":
         suites = [s for s in test_targets("xtask", "xtask/Cargo.toml") if s not in XTASK_NEEDS_TLC]
         tests = [arg for s in suites for arg in ("--test", s)]
@@ -222,10 +279,11 @@ def run(part, shard, extra):
 
 def plan(suite):
     """Prints `suite`'s shards and checks that every test is in exactly one"""
-    if suite not in SHARDED:
-        fail(f"{suite} is not in SHARDED")
+    validate_groups()
+    if suite not in ALL_SHARDED:
+        fail(f"{suite} is not in SHARDED or RELEASE_ONLY_SHARDED")
     names = listed(suite)
-    split = shards(names, SHARDED[suite])
+    split = shards(names, ALL_SHARDED[suite])
     seen = [name for shard in split for name in shard]
     if sorted(seen) != names or len(set(seen)) != len(seen):
         fail(f"{suite}'s shards do not cover its {len(names)} tests exactly once")
@@ -242,13 +300,17 @@ def main(argv):
         i = argv.index("--")
         args, extra = argv[:i], argv[i + 1:]
     match args:
-        case ["matrix"]:
+        case ["matrix"] if not extra:
             matrix()
+        case ["matrix", "--include-soundness"] if not extra:
+            matrix(include_soundness=True)
+        case ["matrix", "--soundness-only"] if not extra:
+            matrix(soundness_only=True)
         case ["run", part]:
             run(part, None, extra)
         case ["run", part, shard]:
             run(part, shard, extra)
-        case ["plan", suite]:
+        case ["plan", suite] if not extra:
             plan(suite)
         case _:
             print(__doc__, file=sys.stderr)

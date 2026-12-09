@@ -7,9 +7,12 @@
 #            corpus, CommunityModules and the TLAPS library the syntax tests parse, pinned to
 #            the commits the checked-in results were made with; xtask's TLC-backed suites
 #            (trace validation and fuzz diff) need java and tla2tools.jar and stay out. It
-#            runs as parts side by side (scripts/ci_tests.py): the crates, warpspec's suites,
-#            xtask, and shards of the slowest warpspec suites, which split them test by test
-#            so each test runs in exactly one; the test check passes once they all have
+#            runs as parts side by side (scripts/ci_tests.py): the crates, warpspec's suites
+#            (with cache_eviction split into its own job so it runs beside cli), xtask, and
+#            shards of check.rs, which split it test by test so each test runs in exactly one;
+#            the test check passes once they all have. soundness_audit stays out of pull
+#            requests and pushes to master and runs before release (release.yml on v* tags,
+#            soundness-audit.yml, or a manual CI run with run_soundness_audit enabled)
 #   host     the host's unit tests and its chaos-sizing suite on Linux: every thread count and
 #            capacity must give the same counts and verdicts
 #   macos    on Apple silicon: the generator's tests, the cache-file crate's tests, warpspec's
@@ -42,6 +45,12 @@ on:
   push:
     branches:
       - master
+  workflow_dispatch:
+    inputs:
+      run_soundness_audit:
+        description: Include the soundness_audit shards in the Linux test matrix
+        type: boolean
+        default: true
 
 # a new push to a pull request supersedes its running checks; master keeps every run
 concurrency:
@@ -137,7 +146,14 @@ jobs:
           persist-credentials: false
 
       - id: plan
-        run: python3 scripts/ci_tests.py matrix >> "$GITHUB_OUTPUT"
+        env:
+          INCLUDE_SOUNDNESS: ${{ github.event_name == 'workflow_dispatch' && inputs.run_soundness_audit }}
+        run: |
+          if [ "$INCLUDE_SOUNDNESS" = true ]; then
+            python3 scripts/ci_tests.py matrix --include-soundness >> "$GITHUB_OUTPUT"
+          else
+            python3 scripts/ci_tests.py matrix >> "$GITHUB_OUTPUT"
+          fi
 
   tests:
     name: test (${{ matrix.name }})

@@ -46,6 +46,10 @@
 # Pull requests that touch the release files, the npm packages or the CLI build and check the
 # archives, then pack and install the npm packages and run warpspec through them, and install
 # warpspec from the packaged crates, without uploading or publishing anything.
+#
+# Tag pushes also run all six soundness_audit shards (.github/workflows/soundness-audit.yml)
+# beside the archive builds and gate publishing the GitHub release, npm and crates.io on them.
+# Pull requests and manual npm/crates republish runs skip soundness_audit.
 
 name: Release
 
@@ -67,6 +71,7 @@ on:
       - master
     paths:
       - .github/workflows/release.yml
+      - .github/workflows/soundness-audit.yml
       - .gitattributes
       - scripts/install.sh
       - scripts/install.ps1
@@ -415,8 +420,13 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: gh release upload "$GITHUB_REF_NAME" scripts/install.sh scripts/install.ps1 --clobber --repo "$GITHUB_REPOSITORY"
 
+  soundness-audit:
+    needs: check-versions
+    if: startsWith(github.ref, 'refs/tags/v') && github.event_name == 'push'
+    uses: ./.github/workflows/soundness-audit.yml
+
   publish-release:
-    needs: [upload-assets, upload-install-script]
+    needs: [upload-assets, upload-install-script, soundness-audit]
     runs-on: ubuntu-24.04
     permissions:
       contents: write

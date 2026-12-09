@@ -1,0 +1,87 @@
+# Pre-release soundness_audit suite, sharded across Linux runners by scripts/ci_tests.py.
+#
+# Kept out of pull requests and pushes to master so PR CI stays fast; called automatically
+# by release.yml on v* tags (gating publish-release, npm and crates.io) and runnable on
+# demand via workflow_dispatch before tagging a release.
+
+name: Soundness audit
+
+permissions:
+  contents: read
+
+on:
+  workflow_call:
+  workflow_dispatch:
+
+concurrency:
+  group: soundness-audit-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: "0"
+  RUST_BACKTRACE: "1"
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - id: plan
+        run: python3 scripts/ci_tests.py matrix --soundness-only >> "$GITHUB_OUTPUT"
+
+  shards:
+    name: test (${{ matrix.name }})
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          toolchain: stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: |
+            . -> target
+            xtask -> target
+          shared-key: test-${{ matrix.cache }}
+          save-if: ${{ matrix.save }}
+
+      - name: Fetch the corpus and libraries the tests parse
+        run: |
+          fetch() {
+            git init -q "$1"
+            git -C "$1" fetch -q --depth 1 "https://github.com/$2" "$3"
+            git -C "$1" checkout -q FETCH_HEAD
+          }
+          fetch corpus/examples tlaplus/Examples 286420be198d38e1b61c5d55b6d7a912b6386642
+          # specs such as CCF's live in submodules of the corpus
+          git -C corpus/examples submodule update -q --init --depth 1
+          fetch third_party/CommunityModules tlaplus/CommunityModules cbf7a667423a3768aa3c87fe622faf7db1baa2e7
+          fetch tools/tlapm-src tlaplus/tlapm 8759f9cb99d3b52d2ba8b7b904b9fd73438f5de0
+          ln -s tlapm-src/library tools/tlapm-lib
+
+      - name: Soundness audit
+        env:
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
+          PART: ${{ matrix.part }}
+          SHARD: ${{ matrix.shard }}
+        run: |
+          rm -rf target/cli-test-cache target/cli-test-cache-build-target
+          # shellcheck disable=SC2086 # an unsharded part has no shard
+          python3 scripts/ci_tests.py run "$PART" $SHARD
