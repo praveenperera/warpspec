@@ -963,13 +963,12 @@ fn lasso<D: LiveDevice>(
     let cur = *cycle.last().expect("nonempty");
     cycle.extend(seek(run, c, k, cur, Need::Cell(start))?);
 
-    let g = Sub::of(run, k, &stem, &cycle)?;
     let label = run.dev.backend_label();
-    validate(&g, chk, &run.live.fair, &stem, &cycle).map_err(|e| {
-        checker(format!(
+    if let Err(e) = validate_lasso(run, chk, &run.live.fair, &stem, &cycle)? {
+        return Err(checker(format!(
             "the {label} liveness pass found an invalid lasso: {e}"
-        ))
-    })?;
+        )));
+    }
     let state = |v: &u32| v / k;
     let (stem, cycle): (Vec<u32>, Vec<u32>) = (
         stem.iter().map(state).collect(),
@@ -1048,168 +1047,165 @@ fn seek<D: LiveDevice>(
     Ok(path)
 }
 
-/// The part of the recorded graph a lasso walks, read back from the GPU: only the states
-/// and state-to-state edge pairs that the lasso's stem and cycle traverse.
-struct Sub {
-    k: u32,
-    n_init: u32,
-    sbits: HashMap<u32, Vec<u64>>,
-    out: HashMap<(u32, u32), Vec<Vec<u64>>>,
+fn state_ok(chk: &Check, sbits: &HashMap<u32, Vec<u64>>, q: usize, s: u32) -> bool {
+    let Some(bits) = sbits.get(&s) else {
+        return false;
+    };
+    chk.nodes[q]
+        .lits
+        .iter()
+        .all(|&l| l & 2 != 0 || bit(bits, l >> 2) == (l & 1 != 0))
 }
 
-impl Sub {
-    fn of<D: LiveDevice>(
-        run: &State<D>,
-        k: u32,
-        stem: &[u32],
-        cycle: &[u32],
-    ) -> Result<Self, LiveError> {
-        let sw = run.live.state_words();
-        let ew = run.live.step_words();
-        let states: HashSet<u32> = stem.iter().chain(cycle).map(|v| v / k).collect();
-        let wanted_pairs: HashSet<(u32, u32)> = stem
-            .windows(2)
-            .chain(cycle.windows(2))
-            .map(|w| (w[0] / k, w[1] / k))
-            .collect();
-        let wanted_sources: HashSet<u32> = wanted_pairs.iter().map(|&(s, _)| s).collect();
-        let mut sub = Sub {
-            k,
-            n_init: run.n_init,
-            sbits: HashMap::with_capacity(states.len()),
-            out: HashMap::with_capacity(wanted_pairs.len()),
-        };
-        let n = u64::from(run.n);
-        let mut levels: Vec<usize> = wanted_sources
-            .iter()
-            .filter_map(|&s| {
-                // `run.levels` partitions recorded state ids into contiguous sorted ranges.
-                let idx = run.levels.partition_point(|l| l.states.1 <= s);
-                run.levels
-                    .get(idx)
-                    .is_some_and(|l| (l.states.0..l.states.1).contains(&s))
-                    .then_some(idx)
-            })
-            .collect();
-        levels.sort_unstable();
-        levels.dedup();
-        for &s in &states {
-            sub.sbits.insert(s, run.dev.read_state_bits(s, sw)?);
-            if wanted_pairs.contains(&(s, s)) {
-                sub.out
-                    .entry((s, s))
-                    .or_default()
-                    .push(run.dev.read_step_bits(u64::from(s), ew)?);
-            }
-        }
-        for l in levels {
-            let band = run.levels[l];
-            let (lo, hi) = (n + u64::from(band.edges.0), n + u64::from(band.edges.1));
-            run.dev.scan_edges(lo, hi, &mut |e, s, t| {
-                if wanted_pairs.contains(&(s, t)) {
-                    sub.out
-                        .entry((s, t))
-                        .or_default()
-                        .push(run.dev.read_step_bits(e, ew)?);
-                }
-                Ok(())
-            })?;
-        }
-        Ok(sub)
-    }
-
-    fn split(&self, v: u32) -> (u32, usize) {
-        (v / self.k, (v % self.k) as usize)
-    }
-
-    fn state_ok(&self, chk: &Check, q: usize, s: u32) -> bool {
-        let Some(bits) = self.sbits.get(&s) else {
-            return false;
-        };
-        chk.nodes[q]
-            .lits
-            .iter()
-            .all(|&l| l & 2 != 0 || bit(bits, l >> 2) == (l & 1 != 0))
-    }
-
-    fn step_ok(chk: &Check, q: usize, ebits: &[u64]) -> bool {
-        chk.nodes[q]
-            .lits
-            .iter()
-            .all(|&l| l & 2 == 0 || bit(ebits, l >> 2) == (l & 1 != 0))
-    }
-
-    fn edges(&self, chk: &Check, a: u32, b: u32) -> Vec<&[u64]> {
-        let ((s, q), (t, q2)) = (self.split(a), self.split(b));
-        if !chk.nodes[q].succ.contains(&(q2 as u32)) || !self.state_ok(chk, q2, t) {
-            return Vec::new();
-        }
-        self.out
-            .get(&(s, t))
-            .into_iter()
-            .flatten()
-            .filter(|eb| Self::step_ok(chk, q, eb))
-            .map(Vec::as_slice)
-            .collect()
-    }
+fn step_ok(chk: &Check, q: usize, ebits: &[u64]) -> bool {
+    chk.nodes[q]
+        .lits
+        .iter()
+        .all(|&l| l & 2 == 0 || bit(ebits, l >> 2) == (l & 1 != 0))
 }
 
-fn validate(
-    g: &Sub,
+/// Validates a lasso of product cells against the recorded graph in a single streaming pass
+/// over the relevant BFS levels with O(|lasso| + |fair|) memory (retaining no edge arrays).
+fn validate_lasso<D: LiveDevice>(
+    run: &State<D>,
     chk: &Check,
     fair: &[Fair],
     stem: &[u32],
     cycle: &[u32],
-) -> Result<(), String> {
+) -> Result<Result<(), String>, LiveError> {
+    let k = chk.nodes.len() as u32;
+    let split = |v: u32| (v / k, (v % k) as usize);
     let Some(&first) = stem.first() else {
-        return Err("the stem is empty".into());
+        return Ok(Err("the stem is empty".into()));
     };
-    let (s0, q0) = g.split(first);
-    if s0 >= g.n_init || !chk.nodes[q0].init || !g.state_ok(chk, q0, s0) {
-        return Err(format!(
-            "the stem starts at cell {first} (state {s0}, node {q0}), not an initial one"
-        ));
-    }
     if stem.last() != cycle.first() || cycle.first() != cycle.last() || cycle.len() < 2 {
-        return Err(format!(
+        return Ok(Err(format!(
             "the cycle does not close at the stem's end: stem {stem:?}, cycle {cycle:?}"
-        ));
+        )));
     }
-    for w in stem.windows(2).chain(cycle.windows(2)) {
-        if g.edges(chk, w[0], w[1]).is_empty() {
-            return Err(format!(
-                "no product edge from cell {} to cell {}",
-                w[0], w[1]
-            ));
+
+    let sw = run.live.state_words();
+    let ew = run.live.step_words();
+    let states: HashSet<u32> = stem.iter().chain(cycle).map(|&v| v / k).collect();
+    let mut sbits: HashMap<u32, Vec<u64>> = HashMap::with_capacity(states.len());
+    for &s in &states {
+        sbits.insert(s, run.dev.read_state_bits(s, sw)?);
+    }
+
+    let (s0, q0) = split(first);
+    if s0 >= run.n_init || !chk.nodes[q0].init || !state_ok(chk, &sbits, q0, s0) {
+        return Ok(Err(format!(
+            "the stem starts at cell {first} (state {s0}, node {q0}), not an initial one"
+        )));
+    }
+
+    // Group each lasso transition `(a -> b)` by `(s, t)` after checking tableau successor and
+    // target-state literals; any step failing those cannot be backed by any graph edge.
+    struct StepReq {
+        idx: usize,
+        q: usize,
+        in_cycle: bool,
+    }
+    let stem_steps = stem.windows(2).map(|w| (w[0], w[1], false));
+    let cycle_steps = cycle.windows(2).map(|w| (w[0], w[1], true));
+    let all_steps: Vec<(u32, u32, bool)> = stem_steps.chain(cycle_steps).collect();
+    let mut by_pair: HashMap<(u32, u32), Vec<StepReq>> = HashMap::with_capacity(all_steps.len());
+    let mut wanted_sources: HashSet<u32> = HashSet::with_capacity(all_steps.len());
+    for (idx, &(a, b, in_cycle)) in all_steps.iter().enumerate() {
+        let ((s, q), (t, q2)) = (split(a), split(b));
+        if !chk.nodes[q].succ.contains(&(q2 as u32)) || !state_ok(chk, &sbits, q2, t) {
+            return Ok(Err(format!("no product edge from cell {a} to cell {b}")));
+        }
+        wanted_sources.insert(s);
+        by_pair
+            .entry((s, t))
+            .or_default()
+            .push(StepReq { idx, q, in_cycle });
+    }
+
+    let mut step_matched = vec![false; all_steps.len()];
+    let mut fair_taken = vec![false; fair.len()];
+
+    let mut check_edge = |e: u64, s: u32, t: u32| -> Result<(), LiveError> {
+        let Some(reqs) = by_pair.get(&(s, t)) else {
+            return Ok(());
+        };
+        let needs_any = reqs.iter().any(|r| {
+            !step_matched[r.idx] || (r.in_cycle && fair_taken.iter().any(|&taken| !taken))
+        });
+        if !needs_any {
+            return Ok(());
+        }
+        let eb = run.dev.read_step_bits(e, ew)?;
+        for r in reqs {
+            if step_ok(chk, r.q, &eb) {
+                step_matched[r.idx] = true;
+                if r.in_cycle {
+                    for (j, f) in fair.iter().enumerate() {
+                        if !fair_taken[j] && bit(&eb, f.step) {
+                            fair_taken[j] = true;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    };
+
+    // Check stuttering edges `(s -> s)` for states on the lasso.
+    for &s in &states {
+        check_edge(u64::from(s), s, s)?;
+    }
+
+    // Stream real edges only from BFS levels containing lasso source states.
+    let n = u64::from(run.n);
+    let mut levels: Vec<usize> = wanted_sources
+        .iter()
+        .filter_map(|&s| {
+            // `run.levels` partitions recorded state ids into contiguous sorted ranges.
+            let idx = run.levels.partition_point(|l| l.states.1 <= s);
+            run.levels
+                .get(idx)
+                .is_some_and(|l| (l.states.0..l.states.1).contains(&s))
+                .then_some(idx)
+        })
+        .collect();
+    levels.sort_unstable();
+    levels.dedup();
+    for l in levels {
+        let band = run.levels[l];
+        let (lo, hi) = (n + u64::from(band.edges.0), n + u64::from(band.edges.1));
+        run.dev.scan_edges(lo, hi, &mut check_edge)?;
+    }
+
+    for (idx, &(a, b, _)) in all_steps.iter().enumerate() {
+        if !step_matched[idx] {
+            return Ok(Err(format!("no product edge from cell {a} to cell {b}")));
         }
     }
+
     let ring = &cycle[..cycle.len() - 1];
     for (i, set) in chk.accept.iter().enumerate() {
-        if !ring.iter().any(|&v| set.contains(&(g.split(v).1 as u32))) {
-            return Err(format!("the cycle misses acceptance set {i}"));
+        if !ring.iter().any(|&v| set.contains(&(split(v).1 as u32))) {
+            return Ok(Err(format!("the cycle misses acceptance set {i}")));
         }
     }
     for (j, f) in fair.iter().enumerate() {
-        let taken = cycle
-            .windows(2)
-            .any(|w| g.edges(chk, w[0], w[1]).iter().any(|eb| bit(eb, f.step)));
-        let mut enabled = ring.iter().map(|&v| {
-            g.sbits
-                .get(&g.split(v).0)
-                .is_some_and(|b| bit(b, f.enabled))
-        });
-        let ok = taken
+        let mut enabled = ring
+            .iter()
+            .map(|&v| sbits.get(&split(v).0).is_some_and(|b| bit(b, f.enabled)));
+        let ok = fair_taken[j]
             || if f.strong {
                 !enabled.any(|x| x)
             } else {
                 enabled.any(|x| !x)
             };
         if !ok {
-            return Err(format!(
+            return Ok(Err(format!(
                 "the cycle is unfair to constraint {j} ({})",
                 if f.strong { "SF" } else { "WF" }
-            ));
+            )));
         }
     }
-    Ok(())
+    Ok(Ok(()))
 }

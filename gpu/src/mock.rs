@@ -940,9 +940,12 @@ fn device_compact_counts_and_set_full_and_symmetry_skip() {
 
 struct MockSpill {
     succ: fn(u64) -> Range<u64>,
+    chunk_size: usize,
     cap: u64,
     level_slots: u64,
+    check_deadlock: bool,
     failing_writes: bool,
+    fail_expand_on_call: Option<usize>,
     room: usize,
     lose_on_overflow: Option<PathBuf>,
     nb: u64,
@@ -953,6 +956,10 @@ struct MockSpill {
     failed: bool,
     inserts: usize,
     flushes: usize,
+    expand_calls: usize,
+    /// Tracks a span that hit ERR_TABLE_FULL on a nonempty table and was immediately retried
+    /// with the exact same words after clearing the level table.
+    last_stale_full_words: Option<Vec<u64>>,
     stale_retries_seen: usize,
 }
 
@@ -964,9 +971,12 @@ impl MockSpill {
     fn new(succ: fn(u64) -> Range<u64>, cap: u64) -> Self {
         Self {
             succ,
+            chunk_size: 256,
             cap,
             level_slots: u64::MAX / 2,
+            check_deadlock: true,
             failing_writes: false,
+            fail_expand_on_call: None,
             room: usize::MAX,
             lose_on_overflow: None,
             nb: 1 << 24,
@@ -977,6 +987,8 @@ impl MockSpill {
             failed: false,
             inserts: 0,
             flushes: 0,
+            expand_calls: 0,
+            last_stale_full_words: None,
             stale_retries_seen: 0,
         }
     }
@@ -990,7 +1002,7 @@ impl SpillDevice for MockSpill {
     }
 
     fn chunk(&self) -> usize {
-        256
+        self.chunk_size
     }
 
     fn cands(&self) -> u64 {
@@ -1010,21 +1022,29 @@ impl SpillDevice for MockSpill {
     }
 
     fn clear_level_table(&mut self) -> Result<()> {
-        if !self.level_table.is_empty() {
-            self.stale_retries_seen += 1;
-        }
         self.level_table.clear();
         Ok(())
     }
 
     fn expand_span(&mut self, words: &[u64], _seed: bool, out: &mut Misses) -> Result<SpanExpand> {
+        self.expand_calls += 1;
+        if self.fail_expand_on_call == Some(self.expand_calls) {
+            bail!("simulated GPU device error mid-level");
+        }
+        if let Some(prev) = self.last_stale_full_words.take()
+            && prev == words
+            && self.level_table.is_empty()
+        {
+            self.stale_retries_seen += 1;
+        }
+        let had_prior_keys = !self.level_table.is_empty();
         self.kept_cands.clear();
         let mut generated = 0u64;
         let mut added = 0u64;
         let mut err = 0u64;
         for &s in words {
             let r = (self.succ)(s);
-            if r.is_empty() {
+            if r.is_empty() && self.check_deadlock {
                 err |= ERR_DEADLOCK;
             }
             for i in r {
@@ -1045,6 +1065,9 @@ impl SpillDevice for MockSpill {
             }
         }
         if added > self.cap || err & ERR_TABLE_FULL != 0 {
+            if had_prior_keys && err & ERR_TABLE_FULL != 0 {
+                self.last_stale_full_words = Some(words.to_vec());
+            }
             if let Some(d) = self.lose_on_overflow.take() {
                 let _ = std::fs::remove_dir_all(d);
             }
@@ -1217,22 +1240,64 @@ fn spill_and_host_compact_overflow_symmetry_and_blind_invariants() {
         }
     }
 
-    // 5. Stale level table hitting ERR_TABLE_FULL clears and retries successfully
+    // 5. Stale level table hitting ERR_TABLE_FULL clears and retries the same span to completion
     {
+        // chunk_size=1, level_slots=5:
+        // - State 1<<8 adds 2 keys (fill=2 <= 5/2=2, so level table stays nonempty).
+        // - State 2<<8 needs 4 keys (2+4=6 > 5 -> ERR_TABLE_FULL on stale table -> clears table
+        //   -> retries state 2<<8 with the exact same span -> all 4 keys fit in 5 slots!).
+        // Depth 1 states have s >> 32 != 0 and emit no successors (check_deadlock=false).
+        fn two_then_four(s: u64) -> Range<u64> {
+            match s {
+                x if x == (1 << 8) => 0..2,
+                x if x == (2 << 8) => 0..4,
+                _ => 0..0,
+            }
+        }
         let dir = tempfile::tempdir().unwrap();
-        let meta = base_meta(vec![1 << 8, 2 << 8], vec![]);
-        let mut mock = MockSpill::new(|_| 0..3, 16);
-        mock.level_slots = 4; // 1st state adds 3 keys, 2nd state needs 3 -> hits stale ERR_TABLE_FULL!
+        let mut meta = base_meta(vec![1 << 8, 2 << 8], vec![]);
+        meta.check_deadlock = false;
+        let mut mock = MockSpill::new(two_then_four, 16);
+        mock.chunk_size = 1;
+        mock.level_slots = 5;
+        mock.check_deadlock = false;
         let mut adapter = SpillAdapter::new(mock);
         let cfg = SpillConfig {
             dir: dir.path().to_path_buf(),
             ram: 0,
         };
-        // Stop after seed level by making depth 1 states have no successors (deadlock off)
-        let mut meta2 = meta;
-        meta2.check_deadlock = false;
-        let _ = run_spill(&mut adapter, &meta2, &cfg, 1, false);
-        assert!(adapter.dev().stale_retries_seen > 0);
+        let out = run_spill(&mut adapter, &meta, &cfg, 1, false).unwrap();
+        match out {
+            SpillOutcome::Done { totals, .. } => {
+                // Seed level emits 2 + 4 = 6 distinct states; depth 1 emits 0.
+                assert_eq!(totals.distinct, 6);
+            }
+            _ => panic!("expected SpillOutcome::Done after stale-table retry"),
+        }
+        assert_eq!(adapter.dev().stale_retries_seen, 1);
+    }
+
+    // 6. A device/IO error after an intermediate fault propagates as Err, never as a spec verdict
+    {
+        let dir = tempfile::tempdir().unwrap();
+        let meta = base_meta(vec![1 << 8 | 1, 2 << 8], vec!["Inv"]);
+        let mut mock = MockSpill::new(|_| 0..MIN_BATCH as u64, MIN_BATCH as u64);
+        mock.chunk_size = 1;
+        // Chunk 1 drains a full batch failing invariant 1 (triggering intermediate `stops()`
+        // check), then chunk 2 fails with a simulated GPU error.
+        mock.fail_expand_on_call = Some(2);
+        let mut adapter = SpillAdapter::new(mock);
+        let cfg = SpillConfig {
+            dir: dir.path().to_path_buf(),
+            ram: 0,
+        };
+        let err = run_spill(&mut adapter, &meta, &cfg, 1, false)
+            .err()
+            .expect("GPU device error must propagate, not turn into a spec verdict");
+        assert!(
+            err.to_string().contains("simulated GPU device error"),
+            "{err:#}"
+        );
     }
 }
 

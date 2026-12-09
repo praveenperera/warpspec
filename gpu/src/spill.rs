@@ -6,7 +6,7 @@
 //! miss extraction, deferred invariant checking, batched hot-tier insertion, and parallel
 //! bucket decoding during flushes.
 
-use std::cell::Cell;
+use std::fmt;
 
 use eyre::{Result, bail};
 use serde_json::Value;
@@ -285,6 +285,23 @@ pub enum SpillOutcome {
     SpanLimit(Limit),
 }
 
+/// Typed verdict error returned by `Shape::check` so `run_spill` classifies the error that
+/// actually ended `tier::search` rather than mistaking a later I/O or GPU failure for an
+/// earlier intermediate check.
+#[derive(Debug)]
+struct SpillStop {
+    stop: Stop,
+    msg: String,
+}
+
+impl fmt::Display for SpillStop {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.msg)
+    }
+}
+
+impl std::error::Error for SpillStop {}
+
 /// Runs the spilling compact search (`--spill`) on `adapter` via `warpspec_store::spill::search`.
 pub fn run_spill<D: SpillDevice>(
     adapter: &mut SpillAdapter<D>,
@@ -296,15 +313,13 @@ pub fn run_spill<D: SpillDevice>(
     meta.refuse_under_view(ViewMode::Compact)
         .map_err(|why| eyre::eyre!(why))?;
     let threads = threads.max(1);
-    let stop = Cell::new(None);
     let check = |err: u64, inv: u32| -> Result<()> {
         if err == 0 {
             return Ok(());
         }
-        let s = Stop::new(err, inv);
-        let msg = meta.stop_message(&s);
-        stop.set(Some(s));
-        bail!("{msg}")
+        let stop = Stop::new(err, inv);
+        let msg = meta.stop_message(&stop);
+        Err(SpillStop { stop, msg }.into())
     };
     let init_pruned = init_pruned_stop(meta);
     let shape = Shape {
@@ -332,18 +347,18 @@ pub fn run_spill<D: SpillDevice>(
             };
             Ok(SpillOutcome::Done { totals, spill })
         }
-        Err(e) => match stop.take() {
-            Some(s) if s.err == ERR_TABLE_FULL => {
+        Err(e) => match e.downcast_ref::<SpillStop>() {
+            Some(SpillStop { stop: s, .. }) if s.err == ERR_TABLE_FULL => {
                 let which = adapter.last_overflow().unwrap_or(Full::LevelTable);
                 Ok(SpillOutcome::SpanLimit(Limit::Span(which)))
             }
-            Some(s) => {
+            Some(SpillStop { stop: s, .. }) => {
                 let s = if adapter.depth() == 0 {
-                    resolve_init_stop(meta, s, |init| {
+                    resolve_init_stop(meta, *s, |init| {
                         adapter.dev().eval_init(init).map_err(Into::into)
                     })?
                 } else {
-                    s
+                    *s
                 };
                 Ok(SpillOutcome::Stopped(s))
             }
