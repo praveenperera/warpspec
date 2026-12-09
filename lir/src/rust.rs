@@ -2236,6 +2236,11 @@ impl<'m> FnCx<'m> {
                 Ok(e)
             }
             (T::Lit | T::Var(_), T::Lit | T::Var(_)) => Ok(e),
+            (T::Tuple(ts), T::Unit) if ts.is_empty() => Ok(unit()),
+            (T::Unit, T::Tuple(ts)) if ts.is_empty() => Ok(Expr {
+                kind: ExprKind::Tuple(Vec::new()),
+                ty: Ty::Tuple(Vec::new()),
+            }),
             _ if self.infer => Ok(e),
             _ => Err(format!("{have:?} where {want:?} is expected")),
         }
@@ -2291,18 +2296,35 @@ impl<'m> FnCx<'m> {
         None
     }
 
+    fn inside_value_block(&self) -> bool {
+        for f in self.frames.iter().rev() {
+            match f {
+                Frame::Value { stmt, .. } => return !*stmt,
+                Frame::Fn => return false,
+                Frame::Tail(_) | Frame::Loop | Frame::Switch => {}
+            }
+        }
+        false
+    }
+
     /// Lowers `b` as a function's or expression block's body whose value has type `ret`
     fn block_tail(&mut self, b: &SynBlock, ret: &T) -> R<Block> {
         self.scopes.push(Vec::new());
         let n = b.stmts.len();
         let mut out = Block::default();
+        let yield_unit = *ret == T::Unit && self.inside_value_block();
+        let mut yielded = false;
         for (i, s) in b.stmts.iter().enumerate() {
             match s {
-                SynStmt::Expr(e, None) if i + 1 == n && *ret != T::Unit => {
-                    self.tail(e, ret, &mut out)?
+                SynStmt::Expr(e, None) if i + 1 == n && (*ret != T::Unit || yield_unit) => {
+                    self.tail(e, ret, &mut out)?;
+                    yielded = true;
                 }
                 s => self.stmt(s, ret, &mut out)?,
             }
+        }
+        if yield_unit && !yielded {
+            out.stmts.push(self.yield_(Some(unit())));
         }
         self.scopes.pop();
         Ok(out)

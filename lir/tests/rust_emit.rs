@@ -2808,6 +2808,8 @@ fn main() {{
             let mut b = fb.body();
             let u = b.expr_block(Ty::Unit, |bb, lbl| bb.exit_val(lbl, StagedVal::unit()))?;
             b.expr_stmt(u)?;
+            let x = b.let_val("x", StagedVal::unit())?;
+            b.expr_stmt(x.get())?;
             b.ret_unit()
         })
         .unwrap();
@@ -2866,11 +2868,10 @@ fn main() {{
     );
 
     // `let _: () = match 0u32 { _ => loop { break; } }; 1u32` and nested unit matches
-    // `let _: () = match 0u32 { _ => match 0u32 { _ => noop() } }; 1u32` both lower cleanly
-    // and return `1` in `Interp`.
+    // (both unbraced `_ => noop()` and braced `_ => { noop() }`) lower cleanly and return `1`.
     let loop_break_match_src = raw_local_src.replace(
         "pub fn invariants_hold(_s: &State) -> u32 { helper() }",
-        "fn noop() {}\npub fn invariants_hold(_s: &State) -> u32 { let _: () = match 0u32 { _ => loop { break; } }; let _: () = match 0u32 { _ => match 0u32 { _ => noop() } }; 1u32 }",
+        "fn noop() {}\npub fn invariants_hold(_s: &State) -> u32 { let _: () = match 0u32 { _ => loop { break; } }; let _: () = match 0u32 { _ => match 0u32 { _ => noop() } }; let _: () = match 0u32 { _ => match 0u32 { _ => { noop() } } }; 1u32 }",
     );
     let lbm_mod =
         lower(&loop_break_match_src).expect("loop { break; } and nested unit match lower");
@@ -2923,6 +2924,20 @@ fn main() {{
     assert!(
         err_msg.contains("sink.emit expects [u64; 1]"),
         "expected sink.emit width error, got: {err_msg}"
+    );
+    // Also exercise `pruned_trace` sink-width validation specifically.
+    let mut bad_trace_emit = ns_mod.clone();
+    bad_trace_emit.pruned_trace = Some(Ok(warpspec_lir::ir::PrunedTrace {
+        funcs: vec![bad_emit_raw.funcs.pop().unwrap()],
+        strings: vec![],
+        init: vec![],
+    }));
+    let trace_err_msg = emit_rust(&bad_trace_emit)
+        .expect_err("emit_rust must refuse sink.emit([u64; 2]) inside pruned_trace when W == 1")
+        .reason;
+    assert!(
+        trace_err_msg.contains("sink.emit expects [u64; 1]"),
+        "expected trace sink.emit width error, got: {trace_err_msg}"
     );
     assert_eq!(
         ns_it.call("discarded_unit_block", &mut [], None).unwrap(),

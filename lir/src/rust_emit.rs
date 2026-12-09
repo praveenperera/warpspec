@@ -1518,10 +1518,14 @@ impl<'a> FnEmitter<'a> {
             }
             Stmt::Expr(e) => {
                 let code = self.expr(e)?;
-                if e.ty.is_unit() {
+                let is_path_or_lit = matches!(
+                    e.kind,
+                    ExprKind::Local(_) | ExprKind::Const(_) | ExprKind::Int(_) | ExprKind::Bool(_)
+                );
+                if e.ty.is_unit() && !is_path_or_lit {
                     self.line(&format!("{code};"));
                 } else {
-                    // `let _ = ...;` avoids `unused_must_use` on wrapping/bit-counting methods
+                    // `let _ = ...;` avoids `unused_must_use` and `path_statements` warnings
                     // while still evaluating side effects and panics.
                     self.line(&format!("let _ = {code};"));
                 }
