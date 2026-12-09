@@ -3712,7 +3712,7 @@ const MAX_POSSIBLE: usize = 4096;
 
 /// The most members a constant interval `a..b` is listed with; the generator holds a constant
 /// set by its members, and one past this would exhaust memory before any bound applies
-const MAX_LISTED_RANGE: usize = 1 << 22;
+const MAX_LISTED_RANGE: usize = warpspec_value::LIST_LIMIT as usize;
 
 /// The index in `u` of the first of `vals` where they lie there in one run, in their order
 fn run_start(u: &Univ, vals: &[CV]) -> Option<usize> {
@@ -4218,40 +4218,39 @@ fn clash_error(a: &V, b: &V) -> String {
 /// ranked name, by its text
 #[derive(Clone, Debug, Default)]
 pub struct TlcOrder {
-    /// The ranks every clone shares, as the generator and its builtins evaluate together,
-    /// and which order every value the generator makes once installed (`install`)
-    ranks: Rc<crate::cv::NameRanks>,
+    /// Shared TLC `UniqueString` interning table owned by `warpspec-sema`
+    inner: warpspec_sema::TlcNameOrder,
 }
 
 impl TlcOrder {
     /// The order of `names`, each ranked by its first occurrence
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
         TlcOrder {
-            ranks: Rc::new(crate::cv::NameRanks::new(names)),
+            inner: warpspec_sema::TlcNameOrder::new(names),
         }
     }
 
     /// Orders every value this thread's generation makes, while the guard lives, by this
     /// order, the strings the startup makes included as it makes them (`crate::cv::name_cmp`)
     pub fn install(&self) -> crate::cv::NameOrder {
-        crate::cv::NameOrder::install(self.ranks.clone())
+        self.inner.install()
     }
 
     /// When TLC interned `name`: among the names it read, or after them all among the
     /// strings its startup made, if either
     pub fn rank(&self, name: &str) -> Option<usize> {
-        self.ranks.rank(name)
+        self.inner.rank(name)
     }
 
     /// Notes string `s`, which TLC made, and so interned, `at`
     pub fn intern(&self, s: &str, at: crate::cv::MadeAt) -> R<()> {
-        self.ranks.make(s, at)
+        self.inner.intern(s, at)
     }
 
     /// Ends TLC's startup: the names ranked so far are the model's whole order, which its
     /// layouts, arena and traces follow, and a string made later stays unranked
     pub fn close(&self) {
-        self.ranks.close();
+        self.inner.close();
     }
 
     /// The positions of record field `names` in TLC's order: the names TLC interned before
@@ -4260,20 +4259,13 @@ impl TlcOrder {
     /// orders by when it first made each. Names TLC's Java interns itself are not in the
     /// table, so only a record the spec built may be ordered this way
     pub fn fields(&self, names: &[&str]) -> Option<Vec<usize>> {
-        let (mut known, late): (Vec<usize>, Vec<usize>) =
-            (0..names.len()).partition(|&i| self.rank(names[i]).is_some());
-        if late.len() > 1 {
-            return None;
-        }
-        known.sort_by_key(|&i| self.rank(names[i]));
-        known.extend(late);
-        Some(known)
+        self.inner.fields(names)
     }
 
     /// The ranked names, first ranked first, which a model's interned arena orders its
     /// strings and model values by (`warpspec_intern::NameOrder`)
     pub fn names(&self) -> Vec<String> {
-        self.ranks.names()
+        self.inner.names()
     }
 
     /// TLC's order on values of one kind (`compareTo`), extended to a total order by

@@ -4507,21 +4507,7 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>, held: &HeldFields) {
         CV::Int(i) => {
             let _ = write!(o, "{i}");
         }
-        CV::Str(s) => {
-            o.push('"');
-            for c in s.chars() {
-                match c {
-                    '"' => o.push_str("\\\""),
-                    '\\' => o.push_str("\\\\"),
-                    '\t' => o.push_str("\\t"),
-                    '\n' => o.push_str("\\n"),
-                    '\u{c}' => o.push_str("\\f"),
-                    '\r' => o.push_str("\\r"),
-                    c => o.push(c),
-                }
-            }
-            o.push('"');
-        }
+        CV::Str(s) => warpspec_value::write_str_lit(o, s),
         CV::Model(m) => o.push_str(m),
         CV::Tup(xs) => {
             o.push_str("<<");

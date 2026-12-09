@@ -55,6 +55,9 @@ use ty::{Edge, Layout, Promotion, Reach, Step, Ty};
 use warpspec_lir::gpu::{Blocker, Kind};
 use warpspec_lir::{Dialect, LiveOff};
 use warpspec_modules::Standard;
+use warpspec_sema::{
+    JAVA_STANDARD, OverrideEntry, OverrideKind, STANDARD, STANDARD_OPS, SpecProcessor,
+};
 use warpspec_syntax::lower::{Assume, Ast, Def, InternalRef, Module};
 use warpspec_syntax::resolved::Level;
 use warpspec_syntax::{Library, SearchDir, check_file};
@@ -283,60 +286,6 @@ const INIT_EVAL_ERROR: &str = "Evaluating the initial states failed";
 
 /// The `--int-bits` an integer with an unbounded side gets when the flag is not given
 pub(crate) const DEFAULT_INT_BITS: u32 = 5;
-
-/// Modules TLC builds in and the TLAPS proof modules, which are never lowered here; a local
-/// copy of one is accepted only where `shadow::Loaded` finds nothing the generator would ignore
-const STANDARD: &[&str] = &[
-    "Naturals",
-    "Integers",
-    "Sequences",
-    "FiniteSets",
-    "TLC",
-    "TLAPS",
-    "NaturalsInduction",
-    "WellFoundedInduction",
-    "FiniteSetTheorems",
-    "SequenceTheorems",
-    "SequencesExtTheorems",
-    "FunctionTheorems",
-    "Reals",
-];
-
-/// Modules of `STANDARD` whose operators TLC overrides with Java methods in `tlc2.module.*`:
-/// TLC loads these methods into its top-level `defns` table even for a named INSTANCE and skips
-/// arity checks when one appears on the right of `<-`. Proof modules (`TLAPS`, etc.) and `Reals`
-/// have no Java module in TLC and behave as ordinary TLA+ definitions
-const JAVA_STANDARD: &[&str] = &["Naturals", "Integers", "Sequences", "FiniteSets", "TLC"];
-
-/// Operators of the modules in `STANDARD`, which the generator evaluates itself rather than
-/// from a module's source
-const STANDARD_OPS: &[&str] = &[
-    "Nat",
-    "Int",
-    "Real",
-    "Infinity",
-    "Seq",
-    "Len",
-    "Head",
-    "Tail",
-    "Append",
-    "SubSeq",
-    "SelectSeq",
-    "Cardinality",
-    "IsFiniteSet",
-    "Print",
-    "PrintT",
-    "Assert",
-    "JavaTime",
-    "TLCGet",
-    "TLCSet",
-    "Permutations",
-    "SortSeq",
-    "RandomElement",
-    "Any",
-    "ToString",
-    "TLCEval",
-];
 
 /// A module `warpspec_syntax::lower` cannot lower, though SANY accepts it; an INSTANCE of it
 /// the model never uses is skipped, unlike any other error loading it
@@ -4450,13 +4399,13 @@ fn front(args: &Args) -> Result<Front> {
         .map(|(x, _)| x.clone())
         .chain(cfg.constants.iter().map(|(x, _)| x.clone()))
         .collect();
-    let reached = body_overrides(&scopes, &scoped_values, &cfg.scoped_substitutions)?;
+    let reached = scoped_override_winners(&scopes, &cfg, &scoped_values)?;
     // the names of the root's scope whose definition a module-scoped override reaches, through
     // any body it reads, and no unscoped one sets, which TLC checks on states rather than at
     // startup
     let root_overridden: HashSet<String> = reached
         .iter()
-        .map(|(_, o)| o.name())
+        .map(|(_, o)| o.name.as_str())
         .filter(|x| !unscoped.contains(*x))
         .filter(|x| {
             let Some(id) = scopes.root_node(x) else {
@@ -4564,7 +4513,7 @@ fn front(args: &Args) -> Result<Front> {
     // above left them: a standard operator's is applied by `resolve_standard_substitutions`,
     // a symbol the spec defines goes by its lowered name, and a built-in right side by the
     // definition installed for it
-    let winners = body_overrides(&scopes, &scoped_values, &cfg.scoped_substitutions)?;
+    let winners = scoped_override_winners(&scopes, &cfg, &scoped_values)?;
     // TLC evaluates a `-postCondition` M!OP's body as M wrote it, past a module-scoped
     // override of OP itself, while every other override reaches the names it reads, so where
     // the cfg overrides OP a copy of the modules takes every override but that one
@@ -9940,82 +9889,21 @@ fn follow_internal_refs(
     Ok(())
 }
 
-/// A module-scoped override of the cfg, which TLC sets on the body of the definition it names
-/// in its module's scope (`SpecProcessor.processSpec`)
-#[derive(Clone, Debug)]
-enum BodyOverride {
-    /// `x = [M]v`, read through the constant `cfg::value_name(M, x)`
-    Value(cfg::ScopedValue),
-    /// `x <-[M] y`
-    Subst {
-        module: String,
-        name: String,
-        by: String,
-    },
-}
-
-impl BodyOverride {
-    fn module(&self) -> &str {
-        match self {
-            Self::Value(v) => &v.module,
-            Self::Subst { module, .. } => module,
-        }
-    }
-
-    fn name(&self) -> &str {
-        match self {
-            Self::Value(v) => &v.name,
-            Self::Subst { name, .. } => name,
-        }
-    }
-}
-
-/// The override each body holds once TLC has applied the cfg's module-scoped ones, in its
-/// order: every value, then every substitution, each kind module by module in SANY's order,
-/// which finishes a module after those it reads, so a later one on the same body replaces an
-/// earlier one whatever the cfg's order. Two on one body from modules neither of which reads
-/// the other are refused, as only SANY's order of unrelated modules decides. The cfg's
-/// entries are one per module and name already (`cfg::last_by`)
-fn body_overrides(
+/// The winning module-scoped override per body via [`warpspec_sema::SpecProcessor`], ordered
+/// deterministically by `.cfg` entry order.
+fn scoped_override_winners(
     scopes: &subst::Scopes,
-    values: &[cfg::ScopedValue],
-    substs: &[(String, String, String)],
-) -> Result<Vec<(subst::DeclId, BodyOverride)>> {
-    let entries = values
+    cfg: &cfg::Base,
+    scoped_values: &[cfg::ScopedValue],
+) -> Result<Vec<(subst::DeclId, OverrideEntry)>> {
+    let processor = SpecProcessor::new(scopes, cfg, scoped_values).map_err(|m| eyre!(m))?;
+    let mut winners: Vec<(subst::DeclId, OverrideEntry)> = processor
+        .scoped_body_winners()
         .iter()
-        .map(|v| BodyOverride::Value(v.clone()))
-        .chain(substs.iter().map(|(m, x, y)| BodyOverride::Subst {
-            module: m.clone(),
-            name: x.clone(),
-            by: y.clone(),
-        }));
-    let mut held: Vec<(subst::DeclId, BodyOverride)> = Vec::new();
-    for o in entries {
-        let (m, x) = (o.module(), o.name());
-        // a name the module's scope does not hold is reported where it is applied
-        let layer = scopes.body(m, x).unwrap_or_else(|| subst::DeclId {
-            name: x.to_string(),
-            at: subst::Node::Written(m.to_string()),
-        });
-        let Some(k) = held.iter().position(|(l, _)| *l == layer) else {
-            held.push((layer, o));
-            continue;
-        };
-        let before = &held[k].1;
-        let replaces = match (before, &o) {
-            (BodyOverride::Value(_), BodyOverride::Subst { .. }) => true,
-            _ if scopes.reads(m, before.module()) => true,
-            _ if scopes.reads(before.module(), m) => false,
-            _ => bail!(
-                "the cfg overrides {x} in {} and in {m}, which reach one definition: TLC applies the one scoped to the module SANY finishes last, which neither module reading the other leaves to SANY's order",
-                before.module()
-            ),
-        };
-        if replaces {
-            held[k].1 = o;
-        }
-    }
-    Ok(held)
+        .map(|(decl, entry)| (decl.clone(), entry.clone()))
+        .collect();
+    winners.sort_by_key(|(_, entry)| entry.order);
+    Ok(winners)
 }
 
 /// The bodies the definition `d` of module `md` reads, outermost first: one a substituting
@@ -10040,7 +9928,7 @@ fn body_layers(md: &Module, d: &Def) -> Vec<subst::DeclId> {
     layers
 }
 
-/// Applies the cfg's module-scoped overrides as TLC holds them (`body_overrides`): each
+/// Applies the cfg's module-scoped overrides as TLC holds them ([`scoped_override_winners`]): each
 /// definition reads the override of the outermost body it reads that holds one, so one
 /// scoped to a module reaches every module and INSTANCE copy sharing that body, a named
 /// instance's `I!Op` included. A body no loaded definition holds, such as a standard
@@ -10050,7 +9938,7 @@ fn body_layers(md: &Module, d: &Def) -> Vec<subst::DeclId> {
 fn apply_body_overrides(
     modules: &mut [Module],
     scopes: &subst::Scopes,
-    winners: &[(subst::DeclId, BodyOverride)],
+    winners: &[(subst::DeclId, OverrideEntry)],
     instance_params: &HashMap<(String, String), usize>,
     unscoped: &HashSet<String>,
 ) -> Result<()> {
@@ -10074,8 +9962,10 @@ fn apply_body_overrides(
                 continue;
             };
             applied[k] = true;
-            let body = match &winners[k].1 {
-                BodyOverride::Value(v) => {
+            let entry = &winners[k].1;
+            let module = entry.module.as_deref().unwrap_or("");
+            let body = match &entry.kind {
+                OverrideKind::Value(_) => {
                     // a definition of a parameterized instance `P(a, b)!X` takes a and b first
                     let leading = instance_params
                         .get(&(md.name.clone(), d.name.clone()))
@@ -10083,18 +9973,18 @@ fn apply_body_overrides(
                         .unwrap_or(0);
                     if d.params.len() != leading {
                         bail!(
-                            "CONSTANT {} = [{}]: {} takes arguments, so it cannot be given a value",
-                            v.name,
-                            v.module,
+                            "CONSTANT {} = [{module}]: {} takes arguments, so it cannot be given a value",
+                            entry.name,
                             d.name
                         );
                     }
-                    Ast::Ident(cfg::value_name(&v.module, &v.name))
+                    Ast::Ident(cfg::value_name(module, &entry.name))
                 }
-                BodyOverride::Subst { module, name, by } => {
+                OverrideKind::Replace(by) => {
                     if d.params.iter().any(|p| p == by) {
                         bail!(
-                            "CONSTANT {name} <-[{module}] {by}: {} binds {by} itself",
+                            "CONSTANT {} <-[{module}] {by}: {} binds {by} itself",
+                            entry.name,
                             d.name
                         );
                     }
@@ -10111,29 +10001,36 @@ fn apply_body_overrides(
             md.defs[j] = replace(&d, body);
         }
     }
-    for ((layer, o), applied) in winners.iter().zip(applied) {
+    for ((layer, entry), applied) in winners.iter().zip(applied) {
         let from = match &layer.at {
             subst::Node::Written(e) | subst::Node::Copied { from: e, .. } => e,
         };
-        match o {
-            BodyOverride::Value(v) if !applied => {
+        let module = entry.module.as_deref().unwrap_or("");
+        match &entry.kind {
+            OverrideKind::Value(_) if !applied => {
                 bail!(
-                    "CONSTANT {} = [{}]: no loaded module {} defines {}",
-                    v.name,
-                    v.module,
-                    v.module,
-                    v.name
+                    "CONSTANT {} = [{module}]: no loaded module {module} defines {}",
+                    entry.name,
+                    entry.name
                 );
             }
-            BodyOverride::Subst { module, name, by } if scopes.standard_module(from) => {
+            OverrideKind::Replace(by) if scopes.standard_module(from) => {
                 // every module whose scope reads this standard body sees the scoped override,
                 // unless its declaration is the root's declaration and an unscoped override
                 // sits on it, which TLC's lookup reads first
                 let shadowed = unscoped
-                    .contains(name)
-                    .then(|| scopes.root_node(name))
+                    .contains(&entry.name)
+                    .then(|| scopes.root_node(&entry.name))
                     .flatten();
-                rename_standard_uses(modules, scopes, layer, shadowed.as_ref(), module, name, by)?;
+                rename_standard_uses(
+                    modules,
+                    scopes,
+                    layer,
+                    shadowed.as_ref(),
+                    module,
+                    &entry.name,
+                    by,
+                )?;
             }
             _ => {}
         }

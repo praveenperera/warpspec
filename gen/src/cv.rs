@@ -71,7 +71,7 @@ pub enum Sym {
 
 pub type R<T> = Result<T, String>;
 
-pub use warpspec_sema::{MadeAt, NameOrder, NameRanks, model_type, name_cmp, sort_fields};
+pub use warpspec_sema::{MadeAt, NameOrder, model_type, name_cmp, sort_fields};
 pub use warpspec_value::{
     Clash, DEFAULT_MAX_SET_SIZE, EVAL_ERROR, EvalErrorKind, LISTED_SUBSET_BASE, MAX_LISTED,
     MAX_SUBSET_BASE, SetRep, Top, clash, eval_error, eval_message, module_error, unmarked,
@@ -91,7 +91,7 @@ impl warpspec_value::HasSetRep for CV {
 
 /// The most members of a constant interval the generator walks one by one, for
 /// `\subseteq` or a quantifier, past which it is refused
-const MAX_INTERVAL_WALK: u128 = 1 << 22;
+const MAX_INTERVAL_WALK: u128 = warpspec_value::LIST_LIMIT as u128;
 
 /// Whether each member of the nonempty interval `lo..hi` is in `s`, told from `s`'s
 /// description where every member's membership test answers without an error, as TLC's
@@ -2444,7 +2444,6 @@ fn tlc_product_size<'a>(
 impl CV {
     /// Converts this constant value to the canonical [`warpspec_value::Value`] representation,
     /// using `interner` for TLC `UniqueString` intern order.
-    #[allow(dead_code)]
     pub fn to_value(
         &self,
         interner: &warpspec_sema::Interner,
