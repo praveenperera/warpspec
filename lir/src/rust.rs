@@ -496,10 +496,10 @@ impl LiveCode {
             ) {
                 continue;
             }
-            if m.fns.contains_key(&name) {
-                return Err(format!(
-                    "live::{name} shares the name of a top-level model function"
-                ));
+            if m.fns.contains_key(&name)
+                || fns.iter().any(|(existing, _)| existing.sig.ident == name)
+            {
+                return Err(format!("live::{name} collides with another function name"));
             }
             let sig = m.sig(f)?;
             fns.push(((*f).clone(), sig));
@@ -513,10 +513,11 @@ impl LiveCode {
     }
 
     fn lower(&self, m: &mut ModuleCx) -> R<Live> {
-        // Register `live` module-local function names (`state` -> `live_state`, plus any helper
-        // functions in `mod live`) while lowering liveness bodies so intra-`live` calls resolve
-        // to `live`'s own definitions while `super::` calls still resolve to top-level functions.
+        // Register `live` module-local function names and module-local constants while lowering
+        // liveness bodies so unqualified references resolve to `live`'s own items while `super::`
+        // resolves to top-level model items.
         m.live_fns.clear();
+        m.live_consts.clear();
         for (f, sig) in &self.fns {
             let ir_name = f.sig.ident.to_string();
             let local_name = match ir_name.as_str() {
@@ -529,7 +530,56 @@ impl LiveCode {
                 other => other,
             }
             .to_string();
-            m.live_fns.insert(local_name, (ir_name, sig.clone()));
+            if m.live_fns
+                .insert(local_name.clone(), (ir_name, sig.clone()))
+                .is_some()
+            {
+                m.live_fns.clear();
+                return Err(format!(
+                    "live::{local_name} collides with another live function"
+                ));
+            }
+        }
+        m.live_consts.insert(
+            "ON",
+            Some((
+                Expr {
+                    kind: ExprKind::Bool(true),
+                    ty: Ty::Bool,
+                },
+                T::Bool,
+            )),
+        );
+        m.live_consts.insert(
+            "STATE_ATOMS",
+            Some((
+                Expr {
+                    kind: ExprKind::Int(i128::from(self.state_atoms)),
+                    ty: Ty::Int(Int::U64),
+                },
+                T::Int(Int::U64),
+            )),
+        );
+        m.live_consts.insert(
+            "STEP_ATOMS",
+            Some((
+                Expr {
+                    kind: ExprKind::Int(i128::from(self.step_atoms)),
+                    ty: Ty::Int(Int::U64),
+                },
+                T::Int(Int::U64),
+            )),
+        );
+        for table_const in [
+            "ATOM_NAMES",
+            "FAIR",
+            "INIT",
+            "ACTION",
+            "CHECKS",
+            "SOLUTIONS",
+            "TABLEAU_ATOMS",
+        ] {
+            m.live_consts.insert(table_const, None);
         }
         let funcs = self
             .fns
@@ -537,6 +587,7 @@ impl LiveCode {
             .map(|(f, sig)| FnCx::lower(m, f, sig))
             .collect::<R<_>>();
         m.live_fns.clear();
+        m.live_consts.clear();
         Ok(Live {
             state_atoms: self.state_atoms,
             step_atoms: self.step_atoms,
@@ -698,6 +749,9 @@ struct ModuleCx {
     fns: HashMap<String, Sig>,
     /// While lowering `mod live`, maps local names (`state`, `step`, ...) to `(ir_name, Sig)`.
     live_fns: HashMap<String, (String, Sig)>,
+    /// While lowering `mod live`, shadows `mod live`'s own constants (`ON`, `STATE_ATOMS`,
+    /// `STEP_ATOMS`, and table names as `None`) so they never resolve to outer constants.
+    live_consts: HashMap<&'static str, Option<(Expr, T)>>,
     init: Vec<u64>,
     invariant_names: Vec<String>,
     /// `INIT_EVAL_ERROR`, which a model from an older generator leaves out
@@ -2539,6 +2593,14 @@ impl<'m> FnCx<'m> {
                         },
                         t,
                     ));
+                }
+                if let Some(live_c) = self.m.live_consts.get(n.as_str()) {
+                    return match live_c {
+                        Some((expr, t)) => Ok((expr.clone(), t.clone())),
+                        None => Err(format!(
+                            "live::{n} is a liveness table, not a scalar constant"
+                        )),
+                    };
                 }
                 if let Some(c) = self.m.consts.get(n) {
                     let ty = self.ir_ty(&c.ty)?;

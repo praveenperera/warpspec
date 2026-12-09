@@ -1349,6 +1349,35 @@ fn builder_rejects_all_malformed_constructs() {
         mb_init_states.finish(),
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT"
     ));
+    let mut mb_init_at = ModuleBuilder::new();
+    mb_init_at.set_init(1, vec![0], 1);
+    mb_init_at.meta_mut().init_at = vec![0];
+    mb_init_at.add_u32_table("INIT_AT", &[0]).unwrap();
+    assert!(matches!(
+        mb_init_at.finish(),
+        Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT_AT"
+    ));
+
+    // LiveBuilder rejects colliding mapped names (`live_state` + `state`).
+    let mut mb_live_col = ModuleBuilder::new();
+    let mut empty_tables = BTreeMap::new();
+    empty_tables.insert("atom_names".into(), Table::List(vec![]));
+    empty_tables.insert("fair".into(), Table::List(vec![]));
+    empty_tables.insert("init".into(), Table::List(vec![]));
+    empty_tables.insert("action".into(), Table::List(vec![]));
+    empty_tables.insert("checks".into(), Table::List(vec![]));
+    empty_tables.insert("solutions".into(), Table::List(vec![]));
+    assert!(matches!(
+        mb_live_col.build_live(0, 0, empty_tables, |lb| {
+            lb.func("live_state", Ty::Int(Int::U32), |fb| {
+                fb.body().ret(TypedVal::lit(0u32))
+            })?;
+            lb.func("state", Ty::Int(Int::U32), |fb| {
+                fb.body().ret(TypedVal::lit(0u32))
+            })
+        }),
+        Err(BuildError::DuplicateFunc(_))
+    ));
 
     // Local handles captured from one function cannot be used in another function.
     let mut mb_foreign = ModuleBuilder::new();

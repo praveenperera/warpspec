@@ -1074,6 +1074,17 @@ fn main() {{
         value: warpspec_lir::ir::ConstVal::Int(99),
     });
     assert!(emit_rust(&bad_ig).is_err());
+    // Disabling `emit_meta_consts` must still validate explicit constants against `Meta`.
+    assert!(
+        emit_rust_with(
+            &bad_ig,
+            &RustOptions {
+                emit_meta_consts: false,
+                ..RustOptions::default()
+            }
+        )
+        .is_err()
+    );
     let mut with_intern = rt_src_mod.clone();
     with_intern.intern = Some(warpspec_lir::ir::Intern::default());
     assert!(emit_rust(&with_intern).is_err());
@@ -1158,6 +1169,140 @@ fn main() {{
     std::fs::write(&tup_rs, &tup_code).unwrap();
     compile_lib(&tup_rs, &tup_rlib, &["-C", "overflow-checks=on"])
         .expect("disjoint tuple compiles");
+
+    // Dynamic-index array-of-tuples disjoint field borrows (`&mut a[i].0, &mut a[j].1`) are
+    // valid Rust and must be accepted, whereas mutable-then-snapshot (`f(&mut x, &{ x })`)
+    // causes E0503 in rustc and must be rejected cleanly.
+    let mut mb_arr_tup = ModuleBuilder::new();
+    mb_arr_tup
+        .func("swap2", Ty::Unit, false, |fb| {
+            let a = fb.param_typed::<u32>("a", Pass::RefMut)?;
+            let b = fb.param_typed::<u32>("b", Pass::RefMut)?;
+            let mut body = fb.body();
+            let tmp = body.let_typed("tmp", a.get())?;
+            body.assign_typed(&a, b.get())?;
+            body.assign_typed(&b, tmp.get())?;
+            body.ret_unit()
+        })
+        .unwrap();
+    mb_arr_tup
+        .func("ok_arr_tup_split", Ty::Int(Int::U32), false, |fb| {
+            let i = fb.param_typed::<u64>("i", Pass::Value)?;
+            let j = fb.param_typed::<u64>("j", Pass::Value)?;
+            let mut b = fb.body();
+            let pair_ty = Ty::Tuple(vec![Ty::Int(Int::U32), Ty::Int(Int::U32)]);
+            let arr = b.let_val(
+                "arr",
+                StagedVal::fill(
+                    StagedVal::tuple(vec![StagedVal::u32(1), StagedVal::u32(2)]),
+                    2,
+                ),
+            )?;
+            assert_eq!(arr.ty(), &Ty::Array(Box::new(pair_ty), 2));
+            b.call_stmt(
+                "swap2",
+                vec![
+                    StagedArg::place(arr.place().index(i.get().into_val())?.field(0)?),
+                    StagedArg::place(arr.place().index(j.get().into_val())?.field(1)?),
+                ],
+            )?;
+            b.ret(arr.get().index(StagedVal::u64(0))?.field(0)?)
+        })
+        .unwrap();
+    let arr_tup_code =
+        emit_rust(&mb_arr_tup.finish().unwrap()).expect("dynamic array-of-tuple disjoint fields");
+    let arr_tup_rs = dir.join("arr_tup_split.rs");
+    let arr_tup_rlib = dir.join("libarr_tup_split.rlib");
+    std::fs::write(&arr_tup_rs, &arr_tup_code).unwrap();
+    compile_lib(&arr_tup_rs, &arr_tup_rlib, &["-C", "overflow-checks=on"])
+        .expect("dynamic array-of-tuple compiles");
+
+    let mut mb_mut_then_snap = ModuleBuilder::new();
+    mb_mut_then_snap
+        .func("mut_then_ref", Ty::Int(Int::U32), false, |fb| {
+            let dst = fb.param_typed::<u32>("dst", Pass::RefMut)?;
+            let snap = fb.param_typed::<u32>("snap", Pass::Ref)?;
+            fb.body().ret(dst.get() + snap.get())
+        })
+        .unwrap();
+    mb_mut_then_snap
+        .func("bad_mut_then_snap", Ty::Int(Int::U32), false, |fb| {
+            let mut b = fb.body();
+            let x = b.let_typed::<u32>("x", TypedVal::lit(5u32))?;
+            let r = b.call(
+                "mut_then_ref",
+                vec![
+                    StagedArg::place(x.place().into_staged()),
+                    StagedArg::value(x.get()),
+                ],
+            )?;
+            b.ret(r)
+        })
+        .unwrap();
+    assert!(emit_rust(&mb_mut_then_snap.finish().unwrap()).is_err());
+
+    // Helper inside `mod live` reading `ON` must see `live::ON` (true), NOT an outer `ON = false`,
+    // and defining both `live::state` and `live::live_state` must be refused.
+    let live_const_src = r#"
+pub const W: usize = 1;
+pub type State = [u64; W];
+pub trait Sink { fn generated(&mut self); fn emit(&mut self, s: &State); fn overflow(&mut self); fn pruned(&mut self, c: u32); }
+pub const INIT: [State; 1] = [[0]];
+pub const INIT_GENERATED: u64 = 1;
+pub const CHECK_DEADLOCK: bool = false;
+pub const INVARIANT_NAMES: &[&str] = &[];
+pub const INV_EVAL_ERROR: u32 = 1 << 30;
+pub const INV_OVERFLOW: u32 = 1 << 29;
+pub const ON: bool = false;
+pub fn successors<S: Sink>(_s: &State, _sink: &mut S) -> u32 { 0 }
+pub fn invariants_hold(_s: &State) -> u32 { 0 }
+pub fn fingerprint(s: &State) -> u64 { s[0] }
+pub mod live {
+    use super::*;
+    pub const ON: bool = true;
+    pub const STATE_ATOMS: usize = 1;
+    pub const STEP_ATOMS: usize = 0;
+    pub const ATOM_NAMES: &[&str] = &["a"];
+    pub const FAIR: &[(bool, u32, u32)] = &[];
+    pub const INIT: &[(&str, u32)] = &[];
+    pub const ACTION: &[(&str, u32)] = &[];
+    pub const CHECKS: &[(&str, &[(bool, &[u32], &[u32])], &[&[u32]])] = &[];
+    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[];
+    pub fn helper() -> u64 { if ON { 1 } else { 0 } }
+    pub fn state(_s: &State, _init: bool, out: &mut [u64; 1]) -> u32 {
+        out[0] = helper();
+        0
+    }
+    pub fn step(_s: &State, _t: &State, _real: bool, out: &mut [u64; 1]) -> u32 { let _ = out; 0 }
+}
+"#;
+    let lc_mod = lower(live_const_src).expect("lower live ON shadowing");
+    assert!(matches!(lc_mod.live, Liveness::Lowered(_)));
+    let lc_it = Interp::new(&lc_mod).expect("interp live ON");
+    let mut lc_args = [
+        Value::Array(vec![Value::Int(Int::U64, 0)]),
+        Value::Bool(false),
+        Value::Array(vec![Value::Int(Int::U64, 0)]),
+    ];
+    assert_eq!(
+        lc_it.call("live_state", &mut lc_args, None).unwrap().bits(),
+        Some(0)
+    );
+    assert_eq!(
+        lc_args[2],
+        Value::Array(vec![Value::Int(Int::U64, 1)]),
+        "live::helper reading ON must resolve to live::ON (true), not outer ON (false)"
+    );
+
+    let live_dup_src = live_const_src.replace(
+        "pub fn helper() -> u64 { if ON { 1 } else { 0 } }",
+        "pub fn helper() -> u64 { 1 }\n    pub fn live_state(_s: &State, _init: bool, _out: &mut [u64; 1]) -> u32 { 0 }",
+    );
+    let ld_mod = lower(&live_dup_src).expect("outer lowers");
+    assert!(
+        matches!(ld_mod.live, Liveness::Unsupported(_)),
+        "live::state + live::live_state collision must be rejected"
+    );
 
     // Projected snapshot `&{ x }[0]` lowered through `warpspec_lir::lower` preserves snapshot value.
     let proj_src = r#"

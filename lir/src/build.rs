@@ -267,15 +267,6 @@ pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), 
                 _ => false,
             })
     };
-    let u32_array_matches = |val: &ConstVal, want: &[u32]| -> bool {
-        match val {
-            ConstVal::Array(xs) if xs.len() == want.len() => xs
-                .iter()
-                .zip(want)
-                .all(|(v, &w)| matches!(v, ConstVal::Int(x) if *x == i128::from(w))),
-            _ => false,
-        }
-    };
     for c in consts {
         let mismatch = match (c.name.as_str(), &c.value) {
             ("W", ConstVal::Int(v)) if meta.words > 0 => *v != i128::from(meta.words),
@@ -283,8 +274,9 @@ pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), 
             ("INIT", v) if meta.words > 0 => !words_match_init(v),
             ("INIT_GENERATED", ConstVal::Int(v)) => *v != i128::from(meta.init_generated),
             ("INIT_GENERATED", _) => true,
-            ("INIT_PRUNED", v) if meta.pruned_lowered => !u32_array_matches(v, &meta.init_pruned),
-            ("INIT_AT", v) => !u32_array_matches(v, &meta.init_at),
+            // `INIT_PRUNED` and `INIT_AT` are slice constants (`&[u32]`) owned by `Meta`, not
+            // fixed-array `Module::consts`.
+            ("INIT_PRUNED" | "INIT_AT", _) => true,
             ("CHECK_DEADLOCK", ConstVal::Bool(b)) => *b != meta.check_deadlock,
             ("CHECK_DEADLOCK", _) => true,
             ("INV_EVAL_ERROR", ConstVal::Int(v)) => *v != i128::from(meta.inv_eval_error),
@@ -2191,6 +2183,7 @@ impl ModuleBuilder {
             const_tys: &self.const_tys,
             func_sigs: self.func_sigs.clone(),
             defined_live: HashSet::new(),
+            mapped_live: HashSet::new(),
             funcs: Vec::new(),
         };
         build(&mut lb)?;
@@ -2256,6 +2249,8 @@ pub struct LiveBuilder<'m> {
     const_tys: &'m HashMap<String, Ty>,
     func_sigs: HashMap<String, FuncSig>,
     defined_live: HashSet<String>,
+    /// Mapped `pub mod live` identifiers (`live_state` -> `state`, etc.) to prevent collisions.
+    mapped_live: HashSet<String>,
     funcs: Vec<Func>,
 }
 
@@ -2268,7 +2263,19 @@ impl LiveBuilder<'_> {
         if !is_valid_ident(&name) {
             return Err(BuildError::InvalidIdent(name));
         }
-        if self.defined_live.contains(&name) || self.func_sigs.contains_key(&name) {
+        let mapped = match name.as_str() {
+            "live_state" => "state",
+            "live_step" => "step",
+            "live_init" => "init",
+            "live_step_fault" => "step_fault",
+            "live_atom_fault" => "atom_fault",
+            "live_tableau" => "tableau",
+            other => other,
+        };
+        if self.defined_live.contains(&name)
+            || self.func_sigs.contains_key(&name)
+            || self.mapped_live.contains(mapped)
+        {
             return Err(BuildError::DuplicateFunc(name));
         }
         let mut fb = FnBuilder::new(name.clone(), ret, false, self.const_tys, &self.func_sigs)?;
@@ -2284,6 +2291,7 @@ impl LiveBuilder<'_> {
             sink: false,
         };
         self.func_sigs.insert(name.clone(), sig);
+        self.mapped_live.insert(mapped.to_string());
         self.defined_live.insert(name);
         self.funcs.push(func);
         Ok(())
