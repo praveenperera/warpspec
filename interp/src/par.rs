@@ -1257,12 +1257,19 @@ fn create_private_snapshot_dir(
             .build_hasher()
             .finish();
         let dir = base.join(format!("warpspec_interp_snap_{pid}_{seq}_{nonce:016x}"));
-        let mut builder = std::fs::DirBuilder::new();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::DirBuilderExt as _;
-            builder.mode(0o700);
-        }
+        let builder = {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt as _;
+                let mut b = std::fs::DirBuilder::new();
+                b.mode(0o700);
+                b
+            }
+            #[cfg(not(unix))]
+            {
+                std::fs::DirBuilder::new()
+            }
+        };
         match builder.create(&dir) {
             Ok(()) => {
                 let root_path = dir.join(&snapshot.root_file);
