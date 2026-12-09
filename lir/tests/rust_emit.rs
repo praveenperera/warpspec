@@ -1884,27 +1884,76 @@ pub fn fingerprint(s: &State) -> u64 { s[0] }
         "#[cfg(any())] inside INIT array must be rejected"
     );
 
-    // Shadowing a primitive integer type (`mod i32 { pub const MIN: ... }`) must be rejected so
-    // `i32::MIN` patterns can never disagree with Rust name resolution.
-    let mod_i32_src = format!(
-        "mod i32 {{ pub const MIN: core::primitive::i32 = 0; }}\n{}",
-        raw_local_src.replace(
-            "pub fn invariants_hold(_s: &State) -> u32 { helper() }",
-            "pub fn invariants_hold(_s: &State) -> u32 { match 0i32 { i32::MIN => 1, _ => 0 } }",
-        )
+    // Shadowing a primitive integer type (`mod i32`, `union i32`, `use aliases::i32::{self};`,
+    // `use aliases::*;`) must be rejected so `i32::MIN` patterns can never disagree with Rust.
+    for shadow_prefix in [
+        "mod i32 { pub const MIN: core::primitive::i32 = 0; }\n",
+        "union i32 { a: u8 }\n",
+        "mod aliases { pub mod i32 { pub const MIN: core::primitive::i32 = 0; } }\nuse aliases::i32::{self};\n",
+        "mod aliases { pub mod i32 { pub const MIN: core::primitive::i32 = 0; } }\nuse aliases::*;\n",
+    ] {
+        let shadow_src = format!(
+            "{shadow_prefix}{}",
+            raw_local_src.replace(
+                "pub fn invariants_hold(_s: &State) -> u32 { helper() }",
+                "pub fn invariants_hold(_s: &State) -> u32 { match 0i32 { i32::MIN => 1, _ => 0 } }",
+            )
+        );
+        assert!(
+            lower(&shadow_src).is_err(),
+            "primitive shadowing `{shadow_prefix}` must be rejected"
+        );
+    }
+
+    // Top-level `#[cfg_attr(all(), cfg(any()))]` on a function must be rejected instead of
+    // silently lowering a function that rustc removes.
+    let cfg_attr_fn_src = raw_local_src.replace(
+        "fn r#helper() -> u32",
+        "#[cfg_attr(all(), cfg(any()))]\nfn r#helper() -> u32",
     );
     assert!(
-        lower(&mod_i32_src).is_err(),
-        "mod i32 shadowing primitive i32 must be rejected"
+        lower(&cfg_attr_fn_src).is_err(),
+        "top-level #[cfg_attr(..., cfg(...))] on function must be rejected"
     );
 
-    // `meta.symmetry = true` without a `canon` function must be refused by `emit_rust` instead
-    // of silently dropping `meta.symmetry` on re-lowering.
+    // Raw trace decoder name `r#pruned_var` still gets the `&[u64]` cursor slice lowering.
+    let raw_pruned_src =
+        model_src("trace_pruned").replace("pub fn pruned_var", "pub fn r#pruned_var");
+    assert_ne!(raw_pruned_src, model_src("trace_pruned"));
+    let rp_mod = lower_checking_pruned(&raw_pruned_src).expect("r#pruned_var lowers");
+    assert!(
+        rp_mod.pruned_trace.as_ref().is_some_and(Result::is_ok),
+        "r#pruned_var trace decoder must lower cleanly"
+    );
+
+    // `meta.symmetry = true` without `canon`, and `meta.runtime = false` with `rt_start`, must
+    // both be refused by `emit_rust` instead of flipping metadata on re-lowering.
     let mut sym_no_canon = min_mod.clone();
     sym_no_canon.meta.symmetry = true;
     assert!(
         emit_rust(&sym_no_canon).is_err(),
         "emit_rust must refuse meta.symmetry=true when no canon function is defined"
+    );
+    let mut rt_mismatch = min_mod.clone();
+    rt_mismatch.funcs.push(warpspec_lir::ir::Func {
+        name: "rt_start".into(),
+        params: vec![],
+        sink: false,
+        ret: Ty::Int(Int::U64),
+        locals: vec![],
+        labels: 0,
+        body: warpspec_lir::ir::Block {
+            stmts: vec![warpspec_lir::ir::Stmt::Return(Some(
+                warpspec_lir::ir::Expr {
+                    kind: warpspec_lir::ir::ExprKind::Int(0),
+                    ty: Ty::Int(Int::U64),
+                },
+            ))],
+        },
+    });
+    assert!(
+        emit_rust(&rt_mismatch).is_err(),
+        "emit_rust must refuse rt_start when meta.runtime=false"
     );
 
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.

@@ -175,6 +175,14 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             "meta.symmetry is false, but the module defines a `canon` function; emitted Rust would enable symmetry metadata on re-lowering".into()
         });
     }
+    let has_rt_start = m.funcs.iter().any(|f| f.name == "rt_start");
+    if m.meta.runtime != has_rt_start {
+        return Err(if m.meta.runtime {
+            "meta.runtime is true, but the module defines no `rt_start` function; emitted Rust would lose runtime metadata on re-lowering".into()
+        } else {
+            "meta.runtime is false, but the module defines an `rt_start` function; emitted Rust would enable runtime metadata on re-lowering".into()
+        });
+    }
 
     // Index function signatures (params' Pass modes) so call sites know & / &mut / value.
     let mut fn_passes: HashMap<&str, Vec<Pass>> = HashMap::new();

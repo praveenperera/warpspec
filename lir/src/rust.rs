@@ -1011,26 +1011,54 @@ fn allowed_live_mod_attrs(attrs: &[syn::Attribute]) -> bool {
     })
 }
 
+/// Whether `attr` is a `#[cfg_attr(<cond>, <hint>, ...)]` where every conditionally-applied
+/// attribute is a pure optimization/lint hint (`inline`, `cold`, `allow`) rather than another
+/// `cfg` or item-removing attribute.
+fn is_inline_only_cfg_attr(attr: &syn::Attribute) -> bool {
+    let syn::Meta::List(list) = &attr.meta else {
+        return false;
+    };
+    let Ok(items) = list.parse_args_with(
+        syn::punctuated::Punctuated::<syn::Meta, syn::Token![,]>::parse_terminated,
+    ) else {
+        return false;
+    };
+    items.len() >= 2
+        && items.iter().skip(1).all(|m| {
+            let name = m.path().segments.last().map(|s| ident_str(&s.ident));
+            matches!(name.as_deref(), Some("inline" | "cold" | "allow"))
+        })
+}
+
 fn host_only(attrs: &[syn::Attribute]) -> bool {
     attrs
         .iter()
         .any(|a| matches!(attr_name(a).as_deref(), Some("cfg")))
 }
 
-/// Checks whether a `use` tree binds any primitive integer type name (e.g. `i32`, `u64`).
-fn use_tree_shadows_int(tree: &syn::UseTree) -> Option<String> {
+/// Checks whether a `use` tree binds any primitive integer type name (e.g. `i32`, `u64`,
+/// including `use aliases::i32::{self};` or a top-level glob `use aliases::*;`).
+fn use_tree_shadows_int(tree: &syn::UseTree, parent: Option<&str>) -> Option<String> {
     match tree {
-        syn::UseTree::Path(p) => use_tree_shadows_int(&p.tree),
+        syn::UseTree::Path(p) => {
+            let seg = ident_str(&p.ident);
+            use_tree_shadows_int(&p.tree, Some(&seg))
+        }
         syn::UseTree::Name(n) => {
             let s = ident_str(&n.ident);
-            Int::from_rust(&s).map(|_| s)
+            let bound = if s == "self" {
+                parent.unwrap_or("")
+            } else {
+                s.as_str()
+            };
+            Int::from_rust(bound).map(|_| bound.to_string())
         }
         syn::UseTree::Rename(r) => {
             let s = ident_str(&r.rename);
             Int::from_rust(&s).map(|_| s)
         }
-        syn::UseTree::Group(g) => g.items.iter().find_map(use_tree_shadows_int),
-        syn::UseTree::Glob(_) => None,
+        syn::UseTree::Group(g) => g.items.iter().find_map(|t| use_tree_shadows_int(t, parent)),
+        syn::UseTree::Glob(_) => Some("*".to_string()),
     }
 }
 
@@ -1045,11 +1073,12 @@ fn item_shadows_int(item: &Item) -> Option<String> {
         Item::Mod(m) => check(&m.ident),
         Item::Struct(s) => check(&s.ident),
         Item::Enum(e) => check(&e.ident),
+        Item::Union(u) => check(&u.ident),
         Item::Type(t) => check(&t.ident),
         Item::Trait(t) => check(&t.ident),
         Item::Const(c) => check(&c.ident),
         Item::Static(s) => check(&s.ident),
-        Item::Use(u) => use_tree_shadows_int(&u.tree),
+        Item::Use(u) => use_tree_shadows_int(&u.tree, None),
         _ => None,
     }
 }
@@ -1316,6 +1345,14 @@ impl ModuleCx {
                 && has_any_cfg(&c.attrs)
             {
                 return Err("conditional cfg attribute on constant is unsupported".into());
+            }
+            if let Item::Fn(f) = item
+                && f.attrs.iter().any(|a| {
+                    matches!(attr_name(a).as_deref(), Some("cfg_attr"))
+                        && !is_inline_only_cfg_attr(a)
+                })
+            {
+                return Err("unsupported conditional cfg_attr attribute on function".into());
             }
             match item {
                 Item::Mod(md) if ident_str(&md.ident) == "live" => {
@@ -1665,9 +1702,12 @@ impl ModuleCx {
                 // their `[u64; FAM]` or as `&[]` for a slot with no families
                 Type::Reference(r)
                     if r.mutability.is_none()
-                        && (f.sig.ident == "pruned"
-                            || pruned_slot(&f.sig.ident.to_string())
-                            || (self.in_trace && f.sig.ident == "pruned_var"))
+                        && {
+                            let fname = ident_str(&f.sig.ident);
+                            fname == "pruned"
+                                || pruned_slot(&fname)
+                                || (self.in_trace && fname == "pruned_var")
+                        }
                         && matches!(&*r.elem, Type::Slice(sl) if matches!(&*sl.elem, Type::Path(p) if p.path.is_ident("u64"))) =>
                 {
                     let fam = match self.consts.get("FAM").and_then(|c| c.value) {
