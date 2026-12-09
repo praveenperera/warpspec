@@ -8944,9 +8944,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// Whether every pair of constants in `xs` compares in TLC without error, distinguishing
-    /// tuples, records, and general functions (unlike `SortShape`, which unifies a tuple's
-    /// integer domain with an explicit function on an untyped model value)
-    fn cvs_compare<'c>(xs: impl Iterator<Item = &'c CV> + Clone) -> bool {
+    /// tuples (by length and position), records (by field-name set), and general functions
+    /// (by domain size, without unifying integer domains with untyped model values)
+    fn cvs_compare<'c>(xs: impl Iterator<Item = &'c CV>) -> bool {
         #[derive(Clone, PartialEq)]
         enum StrictShape {
             Any,
@@ -8954,9 +8954,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Int,
             Str,
             Model(char),
+            /// untyped model value inside a function domain, kept apart from `Int` so an
+            /// interval-domain function (like `2..3`) never unifies with `{M}`
+            DomModel,
             Set(Box<StrictShape>),
-            Seq(Box<StrictShape>),
-            Rec(BTreeMap<String, StrictShape>),
+            Tup(BTreeMap<usize, Vec<StrictShape>>),
+            Rec(BTreeMap<Vec<String>, BTreeMap<String, StrictShape>>),
+            Fun(BTreeMap<usize, (StrictShape, BTreeMap<CV, StrictShape>)>),
             Bad,
         }
         impl StrictShape {
@@ -8966,12 +8970,37 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     CV::Int(_) => Self::Int,
                     CV::Str(_) => Self::Str,
                     CV::Model(m) => crate::cv::model_type(m).map_or(Self::Any, Self::Model),
-                    CV::Tup(xs) => Self::Seq(Box::new(Self::all(xs.iter()))),
+                    CV::Tup(xs) => {
+                        let mut m = BTreeMap::new();
+                        m.insert(xs.len(), xs.iter().map(Self::of).collect());
+                        Self::Tup(m)
+                    }
                     CV::Rec(fs) => {
-                        Self::Rec(fs.iter().map(|(n, x)| (n.clone(), Self::of(x))).collect())
+                        let mut names: Vec<String> = fs.iter().map(|(n, _)| n.clone()).collect();
+                        names.sort();
+                        names.dedup();
+                        let fields = fs.iter().map(|(n, x)| (n.clone(), Self::of(x))).collect();
+                        let mut m = BTreeMap::new();
+                        m.insert(names, fields);
+                        Self::Rec(m)
+                    }
+                    CV::Fun(kv) => {
+                        let dom = kv.iter().fold(Self::Any, |a, (k, _)| {
+                            let ks = match k {
+                                CV::Model(n) if crate::cv::model_type(n).is_none() => {
+                                    Self::DomModel
+                                }
+                                _ => Self::of(k),
+                            };
+                            a.unify(ks)
+                        });
+                        let vals = kv.iter().map(|(k, v)| (k.clone(), Self::of(v))).collect();
+                        let mut m = BTreeMap::new();
+                        m.insert(kv.len(), (dom, vals));
+                        Self::Fun(m)
                     }
                     CV::Set(xs) => Self::Set(Box::new(Self::all(xs.iter()))),
-                    CV::Fun(_) | CV::Sym(_) => Self::Bad,
+                    CV::Sym(_) => Self::Bad,
                 }
             }
             fn all<'d>(xs: impl Iterator<Item = &'d CV>) -> Self {
@@ -8981,16 +9010,60 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 match (self, o) {
                     (Self::Any, x) | (x, Self::Any) => x,
                     (Self::Set(a), Self::Set(b)) => Self::Set(Box::new(a.unify(*b))),
-                    (Self::Seq(a), Self::Seq(b)) => Self::Seq(Box::new(a.unify(*b))),
+                    (Self::Tup(mut m1), Self::Tup(m2)) => {
+                        for (len, v2) in m2 {
+                            match m1.remove(&len) {
+                                Some(v1) => {
+                                    let merged =
+                                        v1.into_iter().zip(v2).map(|(a, b)| a.unify(b)).collect();
+                                    m1.insert(len, merged);
+                                }
+                                None => {
+                                    m1.insert(len, v2);
+                                }
+                            }
+                        }
+                        Self::Tup(m1)
+                    }
                     (Self::Rec(mut m1), Self::Rec(m2)) => {
-                        for (k, x) in m2 {
-                            let y = match m1.remove(&k) {
-                                Some(y) => y.unify(x),
-                                None => x,
-                            };
-                            m1.insert(k, y);
+                        for (names, f2) in m2 {
+                            match m1.remove(&names) {
+                                Some(mut f1) => {
+                                    for (k, x) in f2 {
+                                        let y = match f1.remove(&k) {
+                                            Some(y) => y.unify(x),
+                                            None => x,
+                                        };
+                                        f1.insert(k, y);
+                                    }
+                                    m1.insert(names, f1);
+                                }
+                                None => {
+                                    m1.insert(names, f2);
+                                }
+                            }
                         }
                         Self::Rec(m1)
+                    }
+                    (Self::Fun(mut m1), Self::Fun(m2)) => {
+                        for (len, (d2, v2)) in m2 {
+                            match m1.remove(&len) {
+                                Some((d1, mut v1)) => {
+                                    for (k, x) in v2 {
+                                        let y = match v1.remove(&k) {
+                                            Some(y) => y.unify(x),
+                                            None => x,
+                                        };
+                                        v1.insert(k, y);
+                                    }
+                                    m1.insert(len, (d1.unify(d2), v1));
+                                }
+                                None => {
+                                    m1.insert(len, (d2, v2));
+                                }
+                            }
+                        }
+                        Self::Fun(m1)
                     }
                     (a, b) if a == b && a != Self::Bad => a,
                     _ => Self::Bad,
@@ -8999,52 +9072,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             fn bad(&self) -> bool {
                 match self {
                     Self::Bad => true,
-                    Self::Set(x) | Self::Seq(x) => x.bad(),
-                    Self::Rec(m) => m.values().any(Self::bad),
+                    Self::Set(x) => x.bad(),
+                    Self::Tup(m) => m.values().any(|xs| xs.iter().any(Self::bad)),
+                    Self::Rec(m) => m.values().any(|fs| fs.values().any(Self::bad)),
+                    Self::Fun(m) => m
+                        .values()
+                        .any(|(d, vs)| d.bad() || vs.values().any(Self::bad)),
                     _ => false,
                 }
             }
         }
-        if !StrictShape::all(xs.clone()).bad() {
-            return true;
-        }
-        let all: Vec<&CV> = xs.collect();
-        all.len() <= 64
-            && all
-                .iter()
-                .enumerate()
-                .all(|(i, a)| all[i..].iter().all(|b| Self::cv_compares_cv(a, b)))
+        !StrictShape::all(xs).bad()
     }
 
     /// Whether TLC compares constants `a` and `b` without error regardless of field order
     fn cv_compares_cv(a: &CV, b: &CV) -> bool {
-        match (a, b) {
-            (CV::Int(_), CV::Int(_)) | (CV::Bool(_), CV::Bool(_)) | (CV::Str(_), CV::Str(_)) => {
-                true
-            }
-            (CV::Model(m), CV::Model(n)) => {
-                match (crate::cv::model_type(m), crate::cv::model_type(n)) {
-                    (None, _) | (_, None) => true,
-                    (Some(a), Some(b)) => a == b,
-                }
-            }
-            (CV::Model(m), other) | (other, CV::Model(m)) if crate::cv::model_type(m).is_none() => {
-                Self::cv_compares_cv(other, other)
-            }
-            (CV::Tup(xs), CV::Tup(ys)) => {
-                xs.len() != ys.len() || xs.iter().zip(ys).all(|(x, y)| Self::cv_compares_cv(x, y))
-            }
-            (CV::Rec(fs), CV::Rec(gs)) => {
-                !Self::same_field_names(fs, gs)
-                    || fs.iter().all(|(n, x)| {
-                        gs.iter()
-                            .filter(|(m, _)| m == n)
-                            .all(|(_, y)| Self::cv_compares_cv(x, y))
-                    })
-            }
-            (CV::Set(xs), CV::Set(ys)) => Self::cvs_compare(xs.iter().chain(ys)),
-            _ => false,
-        }
+        Self::cvs_compare([a, b].into_iter())
     }
 
     /// Whether TLC compares any two values of packed type `t` without an error

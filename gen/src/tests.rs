@@ -3926,6 +3926,29 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         ),
     ]);
     assert!(g.vals_compare(&r_shape_a, &r_shape_b));
+
+    // vals_compare: comparable function-valued fields `{[i \in {2} |-> 0]}` compare with
+    // themselves, while same-size integer-domain vs untyped-model-domain functions stay false
+    let f_int = CV::fun(vec![(CV::Int(2), CV::Int(0))]);
+    let r_fun_self = V::C(CV::rec(vec![("items".into(), CV::set(vec![f_int]))]));
+    assert!(g.vals_compare(&r_fun_self, &r_fun_self));
+    let f_int2 = CV::fun(vec![(CV::Int(2), CV::Int(0)), (CV::Int(3), CV::Int(0))]);
+    let f_mod2 = CV::fun(vec![
+        (CV::Model("M".into()), CV::Int(0)),
+        (CV::Model("N".into()), CV::Int(0)),
+    ]);
+    assert!(!g.vals_compare(
+        &V::C(CV::rec(vec![("f".into(), f_int2)])),
+        &V::C(CV::rec(vec![("f".into(), f_mod2)])),
+    ));
+
+    // vals_compare: deeply nested singleton sets wrapping a heterogeneous tuple stay linear
+    let mut nested = CV::Tup(vec![CV::Int(0), CV::Bool(true)]);
+    for _ in 0..25 {
+        nested = CV::set(vec![nested]);
+    }
+    let r_nested = V::C(CV::rec(vec![("s".into(), nested)]));
+    assert!(g.vals_compare(&r_nested, &r_nested));
 }
 
 #[test]
