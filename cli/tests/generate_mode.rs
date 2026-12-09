@@ -915,7 +915,8 @@ fn generate_postcondition_liveness_and_soundness_guards() {
             stdout(&fx_guard)
         );
         assert!(
-            stdout(&fx_guard).contains("cannot isolate TLCSet/Print/PrintT side effects"),
+            stdout(&fx_guard)
+                .contains("cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects"),
             "{backend}: {}",
             stdout(&fx_guard)
         );
@@ -999,6 +1000,218 @@ fn generate_postcondition_liveness_and_soundness_guards() {
             Some(1),
             "DiningPhilosophers_stats: {}",
             stdout(&stats_out)
+        );
+    }
+}
+
+#[test]
+fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Disabled branch writes a register before a single enabled successor reads it
+    write_file(
+        dir.path(),
+        "FalseBranchWrite.tla",
+        "---- MODULE FalseBranchWrite ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nA == TLCSet(1, 7) /\\ FALSE\nB == TLCGet(1) = 7 /\\ x' = 1\nNext == A \\/ B\n====\n",
+    );
+    write_file(dir.path(), "FalseBranchWrite.cfg", "INIT Init\nNEXT Next\n");
+
+    // Single-successor CONSTRAINT with TLCSet alongside an INVARIANT (TLC checks INV before CONSTRAINT)
+    write_file(
+        dir.path(),
+        "SingleConstraintEffect.tla",
+        "---- MODULE SingleConstraintEffect ----\nEXTENDS Naturals, TLC\nVARIABLE x\nASSUME TLCSet(1, 0)\nInit == x = 0\nNext == x' = x + 1\nC == TLCSet(1, x)\nInv == x < 5\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "SingleConstraintEffect.cfg",
+        "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT Inv\n",
+    );
+
+    // Two distinct pruned successors failing the same invariant: trace must report the drawn one
+    write_file(
+        dir.path(),
+        "TwoPrunedFail.tla",
+        "---- MODULE TwoPrunedFail ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 3\nUp1 == x' = x + 1\nUp2 == x' = x + 2\nNext == Up1 \\/ Up2\nC == x <= 3\nInv == x <= 3\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "TwoPrunedFail.cfg",
+        "INIT Init\nNEXT Next\nCONSTRAINT C\nINVARIANT Inv\n",
+    );
+
+    // Constraint prunes one candidate and keeps two others: -generate file=PREFIX must stay aligned
+    write_file(
+        dir.path(),
+        "PruneAndKeepTwo.tla",
+        "---- MODULE PruneAndKeepTwo ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' \\in {1, 2, 9}\nC == x # 9\n====\n",
+    );
+    write_file(
+        dir.path(),
+        "PruneAndKeepTwo.cfg",
+        "INIT Init\nNEXT Next\nCONSTRAINT C\n",
+    );
+
+    // Spec with 2 successors per step for checking inherited env isolation on --simulate
+    write_file(
+        dir.path(),
+        "SimTwo.tla",
+        "---- MODULE SimTwo ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in {0, 1}\nNext == x' \\in {x, (x + 1) % 3}\n====\n",
+    );
+    write_file(dir.path(), "SimTwo.cfg", "INIT Init\nNEXT Next\n");
+
+    for backend in ["jit", "rustc"] {
+        // 1. Disabled-branch register write with only 1 generated successor is refused
+        let fb = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                "num=1",
+                "-depth",
+                "2",
+                "FalseBranchWrite",
+            ],
+        );
+        assert_eq!(fb.status.code(), Some(1), "{backend}: {}", stdout(&fb));
+        assert!(
+            stdout(&fb)
+                .contains("cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects"),
+            "{backend}: {}",
+            stdout(&fb)
+        );
+
+        // 2. Single-successor CONSTRAINT effect alongside INVARIANT is refused
+        let sc = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                "num=1",
+                "-depth",
+                "2",
+                "SingleConstraintEffect",
+            ],
+        );
+        assert_eq!(sc.status.code(), Some(1), "{backend}: {}", stdout(&sc));
+        assert!(
+            stdout(&sc)
+                .contains("cannot reproduce TLC's per-successor TLCSet/Print/PrintT side effects"),
+            "{backend}: {}",
+            stdout(&sc)
+        );
+
+        // 3. Drawn pruned successor (Up1 -> x=4 vs Up2 -> x=5) is reported accurately in trace
+        let (mut saw_4, mut saw_5) = (false, false);
+        for seed in 1..=25 {
+            let s = seed.to_string();
+            let out = check_on(
+                backend,
+                dir.path(),
+                &[
+                    "TwoPrunedFail.tla",
+                    "TwoPrunedFail.cfg",
+                    "--generate",
+                    "--num-traces",
+                    "1",
+                    "--depth",
+                    "1",
+                    "--seed",
+                    &s,
+                    "--json",
+                ],
+            );
+            assert_eq!(out.status.code(), Some(12), "{backend} seed={seed}");
+            let v = json(&out);
+            let last_x = v["trace"]
+                .as_array()
+                .and_then(|a| a.last())
+                .and_then(|st| st["vars"]["x"].as_i64())
+                .expect("final state x");
+            match last_x {
+                4 => saw_4 = true,
+                5 => saw_5 = true,
+                other => panic!("{backend} seed={seed}: unexpected pruned x={other}: {v}"),
+            }
+            if saw_4 && saw_5 {
+                break;
+            }
+        }
+        assert!(
+            saw_4 && saw_5,
+            "{backend}: expected both pruned successors x=4 and x=5, got saw_4={saw_4}, saw_5={saw_5}"
+        );
+
+        // 4. -generate file=PREFIX with pruned + 2 kept candidates matches checked kept sequence
+        let out_dir = tempfile::tempdir().expect("out_dir");
+        let prefix = out_dir.path().join("pk");
+        let opt = format!("num=3,file={}", prefix.display());
+        let pk = tlc_on(
+            backend,
+            dir.path(),
+            &[
+                "-workers",
+                "1",
+                "-generate",
+                &opt,
+                "-depth",
+                "4",
+                "PruneAndKeepTwo",
+            ],
+        );
+        assert_eq!(
+            pk.status.code(),
+            Some(0),
+            "{backend}: {}\n{}",
+            stdout(&pk),
+            stderr(&pk)
+        );
+        for idx in 0..3 {
+            let body = std::fs::read_to_string(out_dir.path().join(format!("pk_0_{idx}")))
+                .expect("behavior file written");
+            assert!(
+                body.contains("STATE_1 ==") && body.contains("x = 0") && !body.contains("x = 9"),
+                "{backend}: {body}"
+            );
+        }
+
+        // 5. Inherited WARPSPEC_SIMULATE_GENERATE=1 must NOT override explicit --simulate
+        let mut env = vec![
+            ("WARPSPEC_SIMULATE_GENERATE", "1"),
+            ("WARPSPEC_TIER0", "off"),
+        ];
+        if backend == "rustc" {
+            env.push(("WARPSPEC_CPU_BACKEND", "rustc"));
+        }
+        let sim = run_raw(
+            dir.path(),
+            &[
+                "check",
+                "--cpu",
+                "--cpu-backend",
+                cpu_backend(backend),
+                "SimTwo.tla",
+                "SimTwo.cfg",
+                "--simulate",
+                "--num-traces",
+                "2",
+                "--depth",
+                "5",
+                "--seed",
+                "42",
+                "--json",
+            ],
+            &env,
+        );
+        assert_eq!(sim.status.code(), Some(0), "{backend}: {}", stdout(&sim));
+        let sv = json(&sim);
+        assert_eq!(
+            sv["simulation"]["states_generated"], 22,
+            "{backend}: inherited WARPSPEC_SIMULATE_GENERATE=1 hijacked --simulate: {sv}"
         );
     }
 }

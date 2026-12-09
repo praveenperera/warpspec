@@ -1327,10 +1327,20 @@ fn run_into(
     ran
 }
 
-/// Spawns the simulation runner in TLC `-generate` probabilistic single-successor mode
-fn run_generate_runner(exe: &Exe, plan: &RunPlan) -> Result<runner::RunOutput, Stop> {
+/// Spawns the simulation runner with explicit `WARPSPEC_SIMULATE_GENERATE` control so
+/// `-generate` enables single-successor mode and an inherited `WARPSPEC_SIMULATE_GENERATE`
+/// variable cannot hijack an explicit `--simulate` / `-simulate` run
+fn run_simulate_runner(
+    exe: &Exe,
+    plan: &RunPlan,
+    generate: bool,
+) -> Result<runner::RunOutput, Stop> {
     let mut cmd = runner::command_for(exe, plan);
-    cmd.env("WARPSPEC_SIMULATE_GENERATE", "1");
+    if generate {
+        cmd.env("WARPSPEC_SIMULATE_GENERATE", "1");
+    } else {
+        cmd.env_remove("WARPSPEC_SIMULATE_GENERATE");
+    }
     let start = Instant::now();
     let runner = PathBuf::from(cmd.get_program());
     let filter: crate::proc::LineFilter = crate::progress::runner_line;
@@ -1416,7 +1426,9 @@ fn run_ready(
     }
     crate::progress::search_starts(report);
     let output = match if generate {
-        run_generate_runner(exe, &plan)
+        run_simulate_runner(exe, &plan, true)
+    } else if opts.simulate.is_some() && std::env::var_os("WARPSPEC_SIMULATE_GENERATE").is_some() {
+        run_simulate_runner(exe, &plan, false)
     } else {
         runner::run(exe, &plan)
     } {
