@@ -2796,21 +2796,32 @@ fn main() {{
                 .switch(StagedVal::u32(0), |sw| sw.default(|arm| arm.ret_unit()))
         })
         .unwrap();
-    let ns_mod = mb_nested_sink.finish().unwrap();
+    let ns_mod = mb_nested_sink.clone().finish().unwrap();
     let ns_cuda = warpspec_lir::emit(&ns_mod, warpspec_lir::Dialect::Cuda)
         .expect("emit CUDA without explicit CHECK_DEADLOCK const");
     assert!(
         !ns_cuda.contains("m_CHECK_DEADLOCK") && ns_cuda.contains("bool CHECK_DEADLOCK = false;"),
         "CUDA must emit CHECK_DEADLOCK from meta without referencing undeclared m_CHECK_DEADLOCK"
     );
+    mb_nested_sink
+        .func("discarded_unit_block", Ty::Unit, false, |fb| {
+            let mut b = fb.body();
+            let u = b.expr_block(Ty::Unit, |bb, lbl| bb.exit_val(lbl, StagedVal::unit()))?;
+            b.expr_stmt(u)?;
+            b.ret_unit()
+        })
+        .unwrap();
+    let ns_mod = mb_nested_sink.finish().unwrap();
     let ns_emitted = emit_rust_with(&ns_mod, &RustOptions::default()).unwrap();
     let ns_rs = dir.join("nested_sink.rs");
     let ns_rlib = dir.join("libnested_sink.rlib");
     std::fs::write(&ns_rs, &ns_emitted.code).unwrap();
     compile_lib(&ns_rs, &ns_rlib, &["-C", "overflow-checks=on"])
-        .expect("nested sink_emit(make_state()) and unit ret switch compile cleanly");
-    let ns_rt = lower(&ns_emitted.code).expect("unit returning switch round-trips through lower");
+        .expect("nested sink_emit(make_state()), unit ret switch, and unit expr block compile");
+    let ns_rt =
+        lower(&ns_emitted.code).expect("unit returning switch and discarded unit block round-trip");
     assert!(ns_rt.func("unit_ret_switch").is_some());
+    assert!(ns_rt.func("discarded_unit_block").is_some());
 
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.
     let mut mb_live_only_inv = ModuleBuilder::new();

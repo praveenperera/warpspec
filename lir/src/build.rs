@@ -2035,7 +2035,7 @@ struct FuncSig {
 }
 
 /// Typed builder for constructing a complete [`Module`] and its [`ModelMeta`].
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 pub struct ModuleBuilder {
     mod_id: u64,
     consts: Vec<Const>,
@@ -2048,6 +2048,24 @@ pub struct ModuleBuilder {
     live: Liveness,
     pruned_trace: Option<Result<PrunedTrace, String>>,
     intern: Option<Intern>,
+}
+
+impl Clone for ModuleBuilder {
+    fn clone(&self) -> Self {
+        Self {
+            mod_id: alloc_mod_id(),
+            consts: self.consts.clone(),
+            const_tys: self.const_tys.clone(),
+            funcs: self.funcs.clone(),
+            func_sigs: self.func_sigs.clone(),
+            defined_funcs: self.defined_funcs.clone(),
+            live_funcs: self.live_funcs.clone(),
+            meta: self.meta.clone(),
+            live: self.live.clone(),
+            pruned_trace: self.pruned_trace.clone(),
+            intern: self.intern.clone(),
+        }
+    }
 }
 
 impl Default for ModuleBuilder {
@@ -2824,7 +2842,7 @@ impl<'m> FnState<'m> {
                 kind: ExprKind::Const(name.into()),
                 ty: ty.clone(),
             },
-            owner: ValOwner::NONE,
+            owner: ValOwner::for_mod(self.mod_id),
         })
     }
 

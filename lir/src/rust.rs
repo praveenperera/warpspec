@@ -2738,6 +2738,19 @@ impl<'m> FnCx<'m> {
                         self.label_target(&label)?;
                         let ret = self.yield_ty(fn_ret);
                         let v = match &br.expr {
+                            Some(v) if ret == T::Unit => {
+                                if matches!(strip_parens(v), SynExpr::Tuple(t) if t.elems.is_empty())
+                                {
+                                    None
+                                } else {
+                                    let (c, t) = self.expr(v, Some(&ret))?;
+                                    if t != T::Unit {
+                                        return Err(format!("{t:?} where Unit is expected"));
+                                    }
+                                    out.stmts.push(Stmt::Expr(c));
+                                    None
+                                }
+                            }
                             Some(v) => {
                                 let (c, t) = self.expr(v, Some(&ret))?;
                                 Some(self.coerce(c, &t, &ret)?)

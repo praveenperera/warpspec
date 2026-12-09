@@ -1489,6 +1489,31 @@ fn builder_rejects_all_malformed_constructs() {
         }),
         Err(BuildError::ForeignConst(_))
     ));
+    // Cloned `ModuleBuilder` gets a fresh `mod_id`, and `BlockBuilder::const_val` carries it too.
+    let mut mb_orig = ModuleBuilder::new();
+    let mut mb_cloned = mb_orig.clone();
+    let orig_k = mb_orig.add_u32_const("K", 1).unwrap();
+    mb_cloned.add_u32_const("K", 2).unwrap();
+    assert!(matches!(
+        mb_cloned.func("bad_cloned_const_ref", Ty::Int(Int::U32), false, |fb| {
+            fb.body().ret(orig_k.val())
+        }),
+        Err(BuildError::ForeignConst(_))
+    ));
+    let mut leaked_const_val: Option<StagedVal> = None;
+    mb_orig
+        .func("capture_const", Ty::Int(Int::U32), false, |fb| {
+            let v = fb.body().const_val("K")?;
+            leaked_const_val = Some(v.clone());
+            fb.body().ret(v)
+        })
+        .unwrap();
+    assert!(matches!(
+        mb_cloned.func("bad_leaked_const_val", Ty::Int(Int::U32), false, |fb| {
+            fb.body().ret(leaked_const_val.clone().unwrap())
+        }),
+        Err(BuildError::ForeignConst(_))
+    ));
     // Aliased `&mut` + `&` call arguments (`helper(&mut x, &x)`) are rejected at build time so
     // C++/CUDA/MSL and `Interp` can never disagree on aliasing.
     let mut mb_alias = ModuleBuilder::new();
