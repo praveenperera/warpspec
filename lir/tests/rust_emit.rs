@@ -925,18 +925,21 @@ fn main() {{
     want.push(format!("live {}", eb_ws[0].bits().unwrap()));
     assert_eq!(got, want);
 
-    // Confirm a `super::state` shadowing model ALSO round-trips back through `lower` with
-    // `Liveness::Lowered` intact (not downgraded to `Liveness::Unsupported`) and runs
-    // identically in `Interp` after round-tripping.
+    // Confirm a `super::state` shadowing model AND intra-`live` call (`live_step` calling
+    // `live_state` when a same-signature top-level `state` exists) BOTH round-trip back through
+    // `lower` with `Liveness::Lowered` intact and dispatch to the exact right target in `Interp`.
     let mut rt_mb = ModuleBuilder::new();
     rt_mb.set_init(1, vec![0], 1).set_check_deadlock(false);
     rt_mb.add_u64_const("W", 1).unwrap();
     rt_mb.add_bool_const("CHECK_DEADLOCK", false).unwrap();
     rt_mb
-        .func("state", Ty::Int(Int::U64), false, |fb| {
-            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
-            let w = s.get().index(StagedVal::u64(0))?;
-            fb.body().ret(w.wrapping_add(StagedVal::u64(77))?)
+        .func("state", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let _init = fb.param_typed::<bool>("init", Pass::Value)?;
+            let out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+            let mut b = fb.body();
+            b.assign(out.place().index(StagedVal::u64(0))?, StagedVal::u64(999))?;
+            b.ret(TypedVal::lit(0u32))
         })
         .unwrap();
     rt_mb
@@ -971,43 +974,108 @@ fn main() {{
     rt_mb
         .build_live(1, 1, rt_tables, |lb| {
             lb.func("live_state", Ty::Int(Int::U32), |fb| {
-                let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+                let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
                 let _init = fb.param_typed::<bool>("init", Pass::Value)?;
-                let _out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
-                fb.body().ret(TypedVal::lit(0u32))
+                let out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
+                let mut b = fb.body();
+                let w = s.get().index(StagedVal::u64(0))?;
+                b.assign(
+                    out.place().index(StagedVal::u64(0))?,
+                    w.wrapping_add(StagedVal::u64(50))?,
+                )?;
+                b.ret(TypedVal::lit(0u32))
             })?;
             lb.func("live_step", Ty::Int(Int::U32), |fb| {
                 let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
-                let _t = fb.param("t", state_ty.clone(), Pass::Ref)?;
-                let _real = fb.param_typed::<bool>("real", Pass::Value)?;
+                let t = fb.param("t", state_ty.clone(), Pass::Ref)?;
+                let real = fb.param_typed::<bool>("real", Pass::Value)?;
                 let out = fb.param("out", bits_ty.clone(), Pass::RefMut)?;
                 let mut b = fb.body();
-                let v = b.call("state", vec![StagedArg::local_ref(&s)])?;
-                b.assign(out.place().index(StagedVal::u64(0))?, v)?;
+                // If `real`: call `live_state` (unqualified `state`); else call top-level `state` (`super::state`).
+                b.if_else(
+                    real.get(),
+                    |tb| {
+                        tb.call_stmt(
+                            "live_state",
+                            vec![
+                                StagedArg::local_ref(&s),
+                                StagedArg::value(TypedVal::lit(false)),
+                                StagedArg::local_ref(&out),
+                            ],
+                        )
+                    },
+                    |eb| {
+                        eb.call_stmt(
+                            "state",
+                            vec![
+                                StagedArg::local_ref(&t),
+                                StagedArg::value(TypedVal::lit(false)),
+                                StagedArg::local_ref(&out),
+                            ],
+                        )
+                    },
+                )?;
                 b.ret(TypedVal::lit(0u32))
             })
         })
         .unwrap();
     let rt_src_mod = rt_mb.finish().unwrap();
     let standalone = emit_rust(&rt_src_mod).expect("standalone emit");
-    let rt_live = lower(&standalone).expect("round-trip lower with super::state");
+    let rt_live = lower(&standalone).expect("round-trip lower with live_state + super::state");
     assert!(
         matches!(rt_live.live, Liveness::Lowered(_)),
         "round-trip dropped liveness: {:?}",
         rt_live.live
     );
     let rt_it = Interp::new(&rt_live).expect("interp round-tripped live");
-    let mut rt_eb = [
+    // real = true -> calls `live_state`, producing 3 + 50 = 53
+    let mut rt_eb_live = [
         Value::Array(vec![Value::Int(Int::U64, 3)]),
         Value::Array(vec![Value::Int(Int::U64, 4)]),
         Value::Bool(true),
         Value::Array(vec![Value::Int(Int::U64, 0)]),
     ];
     assert_eq!(
-        rt_it.call("live_step", &mut rt_eb, None).unwrap().bits(),
+        rt_it
+            .call("live_step", &mut rt_eb_live, None)
+            .unwrap()
+            .bits(),
         Some(0)
     );
-    assert_eq!(rt_eb[3], Value::Array(vec![Value::Int(Int::U64, 80)]));
+    assert_eq!(rt_eb_live[3], Value::Array(vec![Value::Int(Int::U64, 53)]));
+    // real = false -> calls top-level `super::state`, producing 999
+    let mut rt_eb_top = [
+        Value::Array(vec![Value::Int(Int::U64, 3)]),
+        Value::Array(vec![Value::Int(Int::U64, 4)]),
+        Value::Bool(false),
+        Value::Array(vec![Value::Int(Int::U64, 0)]),
+    ];
+    assert_eq!(
+        rt_it
+            .call("live_step", &mut rt_eb_top, None)
+            .unwrap()
+            .bits(),
+        Some(0)
+    );
+    assert_eq!(rt_eb_top[3], Value::Array(vec![Value::Int(Int::U64, 999)]));
+
+    // Confirm `emit_rust` refuses `Meta` / `consts` deadlock mismatch and `Module::intern` by default.
+    let mut bad_meta = rt_src_mod.clone();
+    bad_meta.meta.check_deadlock = true;
+    assert!(emit_rust(&bad_meta).is_err());
+    let mut with_intern = rt_src_mod.clone();
+    with_intern.intern = Some(warpspec_lir::ir::Intern::default());
+    assert!(emit_rust(&with_intern).is_err());
+    assert!(
+        emit_rust_with(
+            &with_intern,
+            &RustOptions {
+                allow_omitted_intern: true,
+                ..RustOptions::default()
+            }
+        )
+        .is_ok()
+    );
 
     // 3. `Liveness::Unsupported` is refused by default emission, and allowed when
     //    `emit_live_module: false`.

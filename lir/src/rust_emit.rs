@@ -13,7 +13,7 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 
-use crate::build::{const_val_matches_ty, is_rust_keyword, is_valid_ident};
+use crate::build::{const_val_matches_ty, is_rust_keyword, is_valid_ident, validate_meta_consts};
 use crate::gpu::Blocker;
 use crate::ir::{
     ArenaFn, Arg, Arm, BinOp, Block, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Label,
@@ -48,6 +48,10 @@ pub struct RustOptions {
     /// is false (i.e. pruned-state checks were skipped during lowering). Defaults to `false` so
     /// a pruned-state invariant failure can never silently become a pass.
     pub allow_skipped_pruned_checks: bool,
+    /// Allow emitting a module carrying `Module::intern` seed/lazy/permutation data without
+    /// serializing that arena initializer. Defaults to `false` so interned arena data is never
+    /// silently dropped.
+    pub allow_omitted_intern: bool,
     /// Emit raw-pointer `load` / `store` and `slot_of` runner helpers when `meta.words > 0`.
     pub emit_abi_helpers: bool,
     /// Module path prefix for runtime [`HostFn`] calls (default `"rt"`).
@@ -68,6 +72,7 @@ impl Default for RustOptions {
             emit_live_module: true,
             emit_pruned_trace: true,
             allow_skipped_pruned_checks: false,
+            allow_omitted_intern: false,
             emit_abi_helpers: false,
             host_module: "rt".into(),
             arena_module: "gm".into(),
@@ -141,6 +146,19 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             "model has pruned-state checks that were not lowered (lower with lower_checking_pruned or set allow_skipped_pruned_checks=true for non-verdict emission)"
                 .into(),
         );
+    }
+    if m.intern.is_some() && !opts.allow_omitted_intern {
+        return Err(
+            "module carries interned arena seed data (Module::intern) which rust_emit does not serialize (set allow_omitted_intern=true only when supplying an external gm module)"
+                .into(),
+        );
+    }
+    if opts.emit_meta_consts
+        && let Err((name, _)) = validate_meta_consts(&m.consts, &m.meta)
+    {
+        return Err(format!(
+            "constant `{name}` disagrees with Module::meta; keep constants and Meta in sync"
+        ));
     }
 
     let mut features = EmittedFeatures {

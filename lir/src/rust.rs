@@ -137,10 +137,10 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
     };
     // the atoms only the liveness pass reads: outside the subset, they are left out with the
     // reason, so the safety search still lowers
-    let live = match m.live.as_ref() {
+    let live = match m.live.take() {
         None => Liveness::Off,
-        Some(Err(why)) => Liveness::Unsupported(why.clone()),
-        Some(Ok(code)) => match code.lower(&m) {
+        Some(Err(why)) => Liveness::Unsupported(why),
+        Some(Ok(code)) => match code.lower(&mut m) {
             Ok(live) => Liveness::Lowered(live),
             Err(why) => Liveness::Unsupported(format!("live::{why}")),
         },
@@ -494,15 +494,29 @@ impl LiveCode {
         })
     }
 
-    fn lower(&self, m: &ModuleCx) -> R<Live> {
+    fn lower(&self, m: &mut ModuleCx) -> R<Live> {
+        // Register `live` module-local function names (`state` -> `live_state`, etc.) while
+        // lowering liveness bodies so intra-`live` calls resolve to `live_*` while `super::`
+        // calls still resolve to top-level model functions.
+        m.live_fns.clear();
+        for (f, sig) in &self.fns {
+            let ir_name = f.sig.ident.to_string();
+            let local_name = ir_name
+                .strip_prefix("live_")
+                .unwrap_or(ir_name.as_str())
+                .to_string();
+            m.live_fns.insert(local_name, (ir_name, sig.clone()));
+        }
+        let funcs = self
+            .fns
+            .iter()
+            .map(|(f, sig)| FnCx::lower(m, f, sig))
+            .collect::<R<_>>();
+        m.live_fns.clear();
         Ok(Live {
             state_atoms: self.state_atoms,
             step_atoms: self.step_atoms,
-            funcs: self
-                .fns
-                .iter()
-                .map(|(f, sig)| FnCx::lower(m, f, sig))
-                .collect::<R<_>>()?,
+            funcs: funcs?,
             tables: self.tables.clone(),
         })
     }
@@ -658,6 +672,8 @@ struct ModuleCx {
     strings: RefCell<Vec<String>>,
     consts: HashMap<String, ConstCx>,
     fns: HashMap<String, Sig>,
+    /// While lowering `mod live`, maps local names (`state`, `step`, ...) to `(ir_name, Sig)`.
+    live_fns: HashMap<String, (String, Sig)>,
     init: Vec<u64>,
     invariant_names: Vec<String>,
     /// `INIT_EVAL_ERROR`, which a model from an older generator leaves out
@@ -2850,7 +2866,7 @@ impl<'m> FnCx<'m> {
                 (call(k, vec![rc, c], ty), t)
             }
             // wraps at the most negative value, as Rust's release builds do
-            ("abs", 0) => (call(Intrinsic::Abs, vec![rc], ty), t),
+            ("abs" | "wrapping_abs", 0) => (call(Intrinsic::Abs, vec![rc], ty), t),
             ("div_euclid", 1) => {
                 let a = arg(self, 0)?;
                 (call(Intrinsic::DivEuclid, vec![rc, a], ty), t)
@@ -2890,26 +2906,39 @@ impl<'m> FnCx<'m> {
         if let Some(f) = arena_fn(&p.path) {
             return self.arena_call(f?, c);
         }
-        let name = ident_of(&p.path)
-            .or_else(|| {
-                let segs: Vec<String> = p
-                    .path
-                    .segments
-                    .iter()
-                    .map(|s| s.ident.to_string())
-                    .collect();
-                match segs.as_slice() {
-                    [s, n] if s == "super" => Some(n.clone()),
-                    _ => None,
-                }
-            })
-            .ok_or("call of a qualified path")?;
-        let sig = self
-            .m
-            .fns
-            .get(&name)
-            .cloned()
-            .ok_or_else(|| format!("call of unknown function {name}"))?;
+        let (name, sig) = if let Some(ident) = ident_of(&p.path) {
+            if let Some((ir_name, sig)) = self.m.live_fns.get(&ident) {
+                (ir_name.clone(), sig.clone())
+            } else {
+                let sig = self
+                    .m
+                    .fns
+                    .get(&ident)
+                    .cloned()
+                    .ok_or_else(|| format!("call of unknown function {ident}"))?;
+                (ident, sig)
+            }
+        } else {
+            let segs: Vec<String> = p
+                .path
+                .segments
+                .iter()
+                .map(|s| s.ident.to_string())
+                .collect();
+            let [s, n] = segs.as_slice() else {
+                return Err("call of a qualified path".into());
+            };
+            if s != "super" {
+                return Err("call of a qualified path".into());
+            }
+            let sig = self
+                .m
+                .fns
+                .get(n)
+                .cloned()
+                .ok_or_else(|| format!("call of unknown function super::{n}"))?;
+            (n.clone(), sig)
+        };
         if sig.params.len() != c.args.len() {
             return Err(format!("{name}: argument count"));
         }
@@ -2924,8 +2953,8 @@ impl<'m> FnCx<'m> {
             args.push(match pt {
                 T::Ref(_, true) => Arg::Place(to_place(code)?),
                 T::Ref(_, false) => match try_place(&code) {
-                    Some(p) => Arg::Place(p),
-                    None => Arg::Value(code),
+                    Some(p) if !is_snapshot_ref(a) => Arg::Place(p),
+                    _ => Arg::Value(code),
                 },
                 _ => Arg::Value(code),
             });
@@ -3133,6 +3162,29 @@ fn retype(e: Expr, t: Int) -> R<Expr> {
 /// The place an expression names, or an error when it names none
 fn to_place(e: Expr) -> R<Place> {
     try_place(&e).ok_or_else(|| "assignment to a non-place".to_string())
+}
+
+/// Whether `e` is a snapshot reference `&{ ... }`, which forces a value copy temporary in
+/// Rust rather than borrowing the inner expression's place.
+fn is_snapshot_ref(e: &SynExpr) -> bool {
+    match e {
+        SynExpr::Paren(p) => is_snapshot_ref(&p.expr),
+        SynExpr::Group(g) => is_snapshot_ref(&g.expr),
+        SynExpr::Reference(r) if r.mutability.is_none() => {
+            matches!(strip_parens(&r.expr), SynExpr::Block(_))
+        }
+        _ => false,
+    }
+}
+
+fn strip_parens(mut e: &SynExpr) -> &SynExpr {
+    loop {
+        match e {
+            SynExpr::Paren(p) => e = &p.expr,
+            SynExpr::Group(g) => e = &g.expr,
+            _ => return e,
+        }
+    }
 }
 
 fn try_place(e: &Expr) -> Option<Place> {

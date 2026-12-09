@@ -239,6 +239,47 @@ pub fn const_val_matches_ty(val: &ConstVal, ty: &Ty) -> bool {
     }
 }
 
+/// Validates that any explicit module constant mirroring a [`Meta`] field agrees with `meta`.
+///
+/// Returns `Err((const_name, const_ty))` on the first mismatch.
+pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), (String, Ty)> {
+    for c in consts {
+        let mismatch = match (c.name.as_str(), &c.value) {
+            ("W", ConstVal::Int(v)) if meta.words > 0 => *v != i128::from(meta.words),
+            ("W", _) if meta.words > 0 => true,
+            ("CHECK_DEADLOCK", ConstVal::Bool(b)) => *b != meta.check_deadlock,
+            ("CHECK_DEADLOCK", _) => true,
+            ("INV_EVAL_ERROR", ConstVal::Int(v)) => *v != i128::from(meta.inv_eval_error),
+            ("INV_EVAL_ERROR", _) => true,
+            ("INV_OVERFLOW", ConstVal::Int(v)) => *v != i128::from(meta.inv_overflow),
+            ("INV_OVERFLOW", _) => true,
+            ("VIEW", ConstVal::Bool(b)) => *b != meta.view,
+            ("VIEW", _) => true,
+            ("INIT_ERROR", ConstVal::Bool(b)) => *b != meta.view_init_error,
+            ("INIT_ERROR", _) => true,
+            ("INV_ONE_CODE", ConstVal::Bool(b)) => *b != meta.inv_one_code,
+            ("INV_ONE_CODE", _) => true,
+            ("PRUNED_PROPERTY", ConstVal::Int(v)) if meta.pruned_lowered => {
+                *v != i128::from(meta.pruned_property)
+            }
+            ("PRUNED_PROPERTY", _) if meta.pruned_lowered => true,
+            ("PRUNED_TRUNCATED", ConstVal::Int(v)) if meta.pruned_lowered => {
+                *v != i128::from(meta.pruned_truncated)
+            }
+            ("PRUNED_TRUNCATED", _) if meta.pruned_lowered => true,
+            ("RT_ONE_WORKER", ConstVal::Bool(b)) => *b != meta.one_worker,
+            ("RT_ONE_WORKER", _) => true,
+            ("RT_PRINTS", ConstVal::Bool(b)) => *b != meta.prints,
+            ("RT_PRINTS", _) => true,
+            _ => false,
+        };
+        if mismatch {
+            return Err((c.name.clone(), c.ty.clone()));
+        }
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Compile-time scalar type markers
 // ---------------------------------------------------------------------------
@@ -2127,8 +2168,9 @@ impl ModuleBuilder {
         Ok(())
     }
 
-    /// Validates that every forward-declared function was defined and no liveness function
-    /// collides with any safety function, then returns the built [`Module`].
+    /// Validates that every forward-declared function was defined, no liveness function
+    /// collides with any safety function, and explicit metadata constants agree with `Meta`,
+    /// then returns the built [`Module`].
     pub fn finish(self) -> BuildResult<Module> {
         for name in self.func_sigs.keys() {
             if !self.defined_funcs.contains(name) {
@@ -2142,6 +2184,9 @@ impl ModuleBuilder {
                     return Err(BuildError::DuplicateFunc(f.name.clone()));
                 }
             }
+        }
+        if let Err((name, ty)) = validate_meta_consts(&self.consts, &self.meta) {
+            return Err(BuildError::InvalidConstVal { name, ty });
         }
         Ok(Module {
             consts: self.consts,
@@ -3372,7 +3417,6 @@ impl<'a, 'm> SwitchBuilder<'a, 'm> {
                 "switch has more than one default arm".into(),
             ));
         }
-        self.has_default = true;
         let mut stmts = Vec::new();
         let depth = self.state.loop_depth;
         self.state.switch_loop_depths.push(depth);
@@ -3394,6 +3438,7 @@ impl<'a, 'm> SwitchBuilder<'a, 'm> {
                     .into(),
             ));
         }
+        self.has_default = true;
         self.arms.push(Arm {
             cases: Vec::new(),
             default: true,

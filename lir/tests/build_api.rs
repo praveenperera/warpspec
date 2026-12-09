@@ -712,6 +712,29 @@ fn direct_built_typed_ops_control_flow_and_abi_match_across_backends() {
         b.ret(r)
     })
     .unwrap();
+    // Select(cond, x, y) is a C++ lvalue when both branches are locals; passing it as
+    // `Arg::Value` to `Pass::Ref` must still snapshot `x` before `dst` mutates it.
+    mb.func(
+        "ref_select_snapshot_alias",
+        Ty::Int(Int::U32),
+        false,
+        |fb| {
+            let seed = fb.param_typed::<u32>("seed", Pass::Value)?;
+            let mut b = fb.body();
+            let x = b.let_typed("x", seed.get())?;
+            let y = b.let_typed("y", TypedVal::lit(99u32))?;
+            let sel = TypedVal::lit(true).select(x.get(), y.get());
+            let r = b.call(
+                "mut_before_read",
+                vec![
+                    StagedArg::value(sel),
+                    StagedArg::place(x.place().into_staged()),
+                ],
+            )?;
+            b.ret(r)
+        },
+    )
+    .unwrap();
 
     // Dummy entry points so `c::emit` accepts the module too.
     let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
@@ -853,6 +876,63 @@ fn direct_built_typed_ops_control_flow_and_abi_match_across_backends() {
         .unwrap() as u32;
     assert_eq!(snap_val, 7 * 1000 + 107);
     want_lines.push(format!("snap {snap_val:08x}"));
+    let sel_snap_val = it_raw
+        .call(
+            "ref_select_snapshot_alias",
+            &mut [Value::Int(Int::U32, 7)],
+            None,
+        )
+        .unwrap()
+        .bits()
+        .unwrap() as u32;
+    assert_eq!(sel_snap_val, 7 * 1000 + 107);
+    want_lines.push(format!("selsnap {sel_snap_val:08x}"));
+
+    // Confirm `emit_rust -> lower -> Interp` preserves snapshot semantics AND `wrapping_abs()`.
+    let standalone_rs = warpspec_lir::emit_rust(&m).expect("standalone emit");
+    let rt_mod = warpspec_lir::lower(&standalone_rs).expect("round-trip lower");
+    let it_rt = Interp::new(&rt_mod).expect("round-trip interp");
+    assert_eq!(
+        it_rt
+            .call("ref_snapshot_alias", &mut [Value::Int(Int::U32, 7)], None)
+            .unwrap()
+            .bits(),
+        Some(u128::from(snap_val))
+    );
+    assert_eq!(
+        it_rt
+            .call(
+                "ref_select_snapshot_alias",
+                &mut [Value::Int(Int::U32, 7)],
+                None,
+            )
+            .unwrap()
+            .bits(),
+        Some(u128::from(sel_snap_val))
+    );
+    for &(a, b) in &arith_inputs {
+        let orig = it_raw
+            .call(
+                "arith_all",
+                &mut [
+                    Value::Int(Int::I64, a.into()),
+                    Value::Int(Int::I64, b.into()),
+                ],
+                None,
+            )
+            .unwrap();
+        let rt = it_rt
+            .call(
+                "arith_all",
+                &mut [
+                    Value::Int(Int::I64, a.into()),
+                    Value::Int(Int::I64, b.into()),
+                ],
+                None,
+            )
+            .unwrap();
+        assert_eq!(orig, rt, "round-trip arith_all mismatch for ({a}, {b})");
+    }
 
     // Verify `lir::rust_emit` matches every single line under `-D warnings -C overflow-checks=on`.
     let dir = scratch("ops-abi");
@@ -880,6 +960,7 @@ fn main() {{
         println!("abi {{:016x}}", m::abi_check(o, c, a, b));
     }}
     println!("snap {{:08x}}", m::ref_snapshot_alias(7u32));
+    println!("selsnap {{:08x}}", m::ref_select_snapshot_alias(7u32));
 }}
 "#,
         code = emitted.code,
@@ -929,6 +1010,9 @@ fn main() {{
             ));
         }
         cpp.push_str("    printf(\"snap %08x\\n\", (unsigned)m_ref_snapshot_alias(7u));\n");
+        cpp.push_str(
+            "    printf(\"selsnap %08x\\n\", (unsigned)m_ref_select_snapshot_alias(7u));\n",
+        );
         cpp.push_str("    return 0;\n}\n");
         let cpp_path = dir.join("ops.cpp");
         let cpp_exe = dir.join("ops-cpp");
@@ -1111,9 +1195,20 @@ fn builder_rejects_all_malformed_constructs() {
             }),
             Err(BuildError::ControlFlowCrossing(_))
         ));
-        // Switch without a default arm is rejected so C/MSL cannot fall through.
+        // Switch without a default arm is rejected so C/MSL cannot fall through, even if a
+        // rejected default arm was attempted and its error swallowed by the callback.
         assert!(matches!(
             b.switch(StagedVal::u32(1), |sw| sw.arm(&[0], |a| a.ret_unit())),
+            Err(BuildError::InvalidSwitch(_))
+        ));
+        assert!(matches!(
+            b.switch(StagedVal::u32(1), |sw| {
+                assert!(matches!(
+                    sw.default(|_| Ok(())),
+                    Err(BuildError::InvalidSwitch(_))
+                ));
+                sw.arm(&[0], |a| a.ret_unit())
+            }),
             Err(BuildError::InvalidSwitch(_))
         ));
         // Value block that can fall through without exiting is rejected.
@@ -1215,6 +1310,14 @@ fn builder_rejects_all_malformed_constructs() {
         Err(interp::Error::Malformed(_))
     ));
     assert!(emit_rust_with(&dup_raw, &RustOptions::default()).is_err());
+
+    let mut mb_mismatch = ModuleBuilder::new();
+    mb_mismatch.set_check_deadlock(true);
+    mb_mismatch.add_bool_const("CHECK_DEADLOCK", false).unwrap();
+    assert!(matches!(
+        mb_mismatch.finish(),
+        Err(BuildError::InvalidConstVal { ref name, .. }) if name == "CHECK_DEADLOCK"
+    ));
 
     // Local handles captured from one function cannot be used in another function.
     let mut mb_foreign = ModuleBuilder::new();
