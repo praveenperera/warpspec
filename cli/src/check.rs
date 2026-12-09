@@ -702,8 +702,15 @@ fn module_reads_tlc_config(module: &warpspec_syntax::ast::Module) -> bool {
     for unit in &module.units {
         match unit {
             Unit::Def(def) => match &def.kind {
-                DefKind::Op { body, .. } | DefKind::Fcn { body, .. } => {
+                DefKind::Op { body, .. } => {
                     if expr_reads_tlc_config(body) {
+                        return true;
+                    }
+                }
+                DefKind::Fcn { bounds, body } => {
+                    if bounds.iter().any(|b| expr_reads_tlc_config(&b.set))
+                        || expr_reads_tlc_config(body)
+                    {
                         return true;
                     }
                 }
@@ -826,11 +833,20 @@ fn expr_reads_tlc_config(expr: &warpspec_syntax::ast::Expr) -> bool {
             expr_reads_tlc_config(body)
                 || items.iter().any(|item| match item {
                     LetItem::Def(d) => match &d.kind {
-                        warpspec_syntax::ast::DefKind::Op { body, .. }
-                        | warpspec_syntax::ast::DefKind::Fcn { body, .. } => {
+                        warpspec_syntax::ast::DefKind::Op { body, .. } => {
                             expr_reads_tlc_config(body)
                         }
-                        warpspec_syntax::ast::DefKind::Instance { .. } => false,
+                        warpspec_syntax::ast::DefKind::Fcn { bounds, body } => {
+                            bounds.iter().any(|b| expr_reads_tlc_config(&b.set))
+                                || expr_reads_tlc_config(body)
+                        }
+                        warpspec_syntax::ast::DefKind::Instance { instance: inst, .. } => {
+                            inst.substs.iter().any(|s| match &s.value {
+                                OpOrExpr::Expr(e) => expr_reads_tlc_config(e),
+                                OpOrExpr::Lambda(l) => expr_reads_tlc_config(&l.body),
+                                OpOrExpr::Op(_) => false,
+                            })
+                        }
                     },
                     LetItem::Recursive(_) => false,
                 })

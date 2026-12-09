@@ -212,7 +212,8 @@ pub fn main(args: &[OsString], module_path: &ModulePath) -> ExitCode {
         }
         Err(e) => {
             eprintln!("ERROR: {e}");
-            ExitCode::from(2)
+            // TLC's `XMLExporter` exits 7 on XML serialization / character errors (2 is parse failure)
+            ExitCode::from(7)
         }
     }
 }
@@ -447,6 +448,45 @@ fn original_operator_ref(children: &[SExpr]) -> Option<&RefKey> {
     })
 }
 
+/// Returns the `(line, col)` of `(definition <TheoremDefNode|AssumeDef>:...@line:col)` when
+/// present inside a named `TheoremNode` or `AssumeNode`
+fn definition_ref_loc(children: &[SExpr], module_name: &str) -> Option<(u32, u32)> {
+    children.iter().find_map(|c| match c {
+        SExpr::Element { tag, children } if tag == "definition" => {
+            children.iter().find_map(|k| match k {
+                SExpr::Ref(r) => r
+                    .loc
+                    .as_ref()
+                    .filter(|(m, _, _)| m == module_name)
+                    .map(|(_, line, col)| (*line, *col)),
+                _ => None,
+            })
+        }
+        _ => None,
+    })
+}
+
+/// Returns the child `TheoremNode` `(line, col)` locations referenced inside a `(steps ...)` proof
+fn step_child_locs(children: &[SExpr], module_name: &str) -> Vec<(u32, u32)> {
+    let mut out = Vec::new();
+    for c in children {
+        if let SExpr::Element { tag, children } = c
+            && tag == "steps"
+        {
+            for s in children {
+                if let SExpr::Ref(r) = s
+                    && r.tag == "TheoremNode"
+                    && let Some((m, l, col)) = &r.loc
+                    && m == module_name
+                {
+                    out.push((*l, *col));
+                }
+            }
+        }
+    }
+    out
+}
+
 /// Reorders `ModuleNode` children into the exact sequence required by `sany.xsd`:
 /// `uniquename`, then `extends`, then declarations/definitions/assumes/theorems/instances
 fn order_module_children(mut children: Vec<SExpr>) -> Vec<SExpr> {
@@ -639,7 +679,24 @@ pub fn export_xml(
     let mut root_module_uid: Option<u32> = None;
     let mut all_module_uids: Vec<u32> = Vec::new();
 
-    for (module_name, entries) in module_entries {
+    for (module_name, mut entries) in module_entries {
+        // Match entries with an explicit self-location (`originalOperator` or `definition`) before
+        // unnamed entries so named theorems/assumptions never lose their location to proof steps
+        entries.sort_by_key(|expr| match expr {
+            SExpr::Element { tag, children }
+                if (tag == "UserDefinedOpKind" && original_operator_ref(children).is_some())
+                    || (matches!(tag.as_str(), "TheoremNode" | "AssumeNode")
+                        && definition_ref_loc(children, &module_name).is_some()) =>
+            {
+                0u8
+            }
+            SExpr::Element { tag, children }
+                if tag == "TheoremNode" && !step_child_locs(children, &module_name).is_empty() =>
+            {
+                1u8
+            }
+            _ => 2u8,
+        });
         for expr in entries {
             let SExpr::Element { tag, children } = expr else {
                 continue;
@@ -668,6 +725,28 @@ pub fn export_xml(
                     q.remove(pos);
                 }
                 lc
+            } else if matches!(tag.as_str(), "TheoremNode" | "AssumeNode")
+                && let Some((def_line, def_col)) = definition_ref_loc(&children, &module_name)
+                && let Some(q) =
+                    locs_by_target.get_mut(&(module_name.clone(), tag.clone(), name.clone()))
+                && let Some(pos) = q
+                    .iter()
+                    .position(|&(l, c)| l == def_line && c <= def_col)
+                    .or_else(|| q.iter().position(|&(l, _)| l == def_line))
+            {
+                q.remove(pos).expect("valid index")
+            } else if tag == "TheoremNode"
+                && let step_locs = step_child_locs(&children, &module_name)
+                && !step_locs.is_empty()
+                && let Some(q) =
+                    locs_by_target.get_mut(&(module_name.clone(), tag.clone(), name.clone()))
+                && let Some(min_step_line) = step_locs.iter().map(|&(l, _)| l).min()
+                && let Some(pos) = q
+                    .iter()
+                    .position(|&lc| !step_locs.contains(&lc) && lc.0 < min_step_line)
+                    .or_else(|| q.iter().position(|&lc| !step_locs.contains(&lc)))
+            {
+                q.remove(pos).expect("valid index")
             } else if let Some(q) =
                 locs_by_target.get_mut(&(module_name.clone(), tag.clone(), name.clone()))
                 && let Some(lc) = q.pop_front()
@@ -1043,6 +1122,8 @@ fn write_escaped(out: &mut String, text: &str) -> Result<(), String> {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
+            // XML 1.0 parsers normalize literal `\r` to `\n`; character reference preserves it
+            '\r' => out.push_str("&#13;"),
             _ => out.push(ch),
         }
     }

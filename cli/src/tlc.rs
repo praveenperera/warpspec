@@ -2547,6 +2547,10 @@ fn failure(
                     EvalError::InitIncomplete(_) | EvalError::InitInvariant(_)
                 )
             {
+                if error_state_only {
+                    emit_error_state(out, &steps);
+                    return;
+                }
                 out.push(behavior());
             }
         }

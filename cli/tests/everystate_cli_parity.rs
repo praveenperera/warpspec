@@ -490,6 +490,33 @@ fn simulate_depth_minus_one_walks_past_default_depth() {
             stdout(&cfg_refused)
         );
     }
+
+    // Function-domain bounds reading `TLCGet("config")` are caught too
+    write_file(
+        dir.path(),
+        "DepthFcn.tla",
+        "---- MODULE DepthFcn ----\nEXTENDS Naturals, TLC\nVARIABLE x\nD[i \\in {TLCGet(\"config\").depth}] == i\nInit == x \\in DOMAIN D\nNext == x' = x\n====\n",
+    );
+    write_file(dir.path(), "DepthFcn.cfg", "INIT Init\nNEXT Next\n");
+    let fcn_refused = tlc_on(
+        "jit",
+        dir.path(),
+        &[
+            "-workers",
+            "1",
+            "-simulate",
+            "num=1",
+            "-depth",
+            "-1",
+            "DepthFcn",
+        ],
+    );
+    assert_eq!(
+        fcn_refused.status.code(),
+        Some(1),
+        "{}",
+        stdout(&fcn_refused)
+    );
 }
 
 #[test]
@@ -1271,7 +1298,7 @@ fn java_xmlexporter_exports_sany_xml_and_matches_tla2tools() {
     );
     assert_eq!(bad_out.status.code(), Some(2));
 
-    // XML 1.0-forbidden control characters (such as `\f`) are rejected with exit 2
+    // XML 1.0-forbidden control characters (such as `\f`) are rejected with exit 7 (matching TLC)
     let ff = write_file(
         dir.path(),
         "FormFeed.tla",
@@ -1286,7 +1313,65 @@ fn java_xmlexporter_exports_sany_xml_and_matches_tla2tools() {
         ],
         &[],
     );
-    assert_eq!(ff_out.status.code(), Some(2), "{}", stderr(&ff_out));
+    assert_eq!(ff_out.status.code(), Some(7), "{}", stderr(&ff_out));
+
+    // Literal `\r` in TLA+ strings is escaped as `&#13;` so XML 1.0 parsers preserve it
+    let cr = write_file(
+        dir.path(),
+        "Carriage.tla",
+        "---- MODULE Carriage ----\nS == \"a\\rb\"\n====\n",
+    );
+    let cr_out = run_raw(
+        dir.path(),
+        &[
+            "java",
+            "tla2sany.xml.XMLExporter",
+            "-r",
+            cr.to_str().expect("utf-8"),
+        ],
+        &[],
+    );
+    assert_eq!(cr_out.status.code(), Some(0), "{}", stderr(&cr_out));
+    assert!(
+        stdout(&cr_out).contains("<StringValue>a&#13;b</StringValue>"),
+        "{}",
+        stdout(&cr_out)
+    );
+
+    // Proof steps: ModuleNode's TheoremNodeRef must point to theorem `T`, not proof step `<1>1`
+    let ps = write_file(
+        dir.path(),
+        "ProofSteps.tla",
+        "---- MODULE ProofSteps ----\nTHEOREM T == TRUE\n<1>1. TRUE\n  OBVIOUS\n<1>2. QED\n  BY <1>1\n====\n",
+    );
+    let ps_out = run_raw(
+        dir.path(),
+        &[
+            "java",
+            "tla2sany.xml.XMLExporter",
+            "-r",
+            ps.to_str().expect("utf-8"),
+        ],
+        &[],
+    );
+    let ps_xml = stdout(&ps_out);
+    assert_eq!(ps_out.status.code(), Some(0), "{}", stderr(&ps_out));
+    let mod_section = ps_xml.split("<ModuleNode>").nth(1).expect("ModuleNode");
+    let mod_thm_uid = mod_section
+        .split("<TheoremNodeRef>")
+        .nth(1)
+        .and_then(|s| s.split("<UID>").nth(1))
+        .and_then(|s| s.split("</UID>").next())
+        .expect("ModuleNode TheoremNodeRef")
+        .trim();
+    let thm_entry = ps_xml
+        .split("<entry>")
+        .find(|e| e.contains(&format!("<UID>{mod_thm_uid}</UID>")))
+        .expect("TheoremNode entry");
+    assert!(
+        thm_entry.contains("<steps>"),
+        "ModuleNode's TheoremNodeRef should target top-level theorem T (with <steps>), got:\n{thm_entry}"
+    );
 
     // Every `<ModuleNodeRef><UID>k</UID>` in `<context>` must resolve to a `<ModuleNode>` entry
     let entry_tag_by_uid: HashMap<&str, &str> = xml
