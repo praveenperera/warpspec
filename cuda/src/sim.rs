@@ -395,4 +395,18 @@ mod tests {
         );
         assert!(walkable(1, SearchError::Stopped).is_ok());
     }
+
+    #[test]
+    fn sim_kernels_match_abi_error_bits() {
+        for (name, v) in [
+            ("WS_SIM_ERR_INVARIANT", ERR_INVARIANT),
+            ("WS_SIM_ERR_ENCODING", ERR_ENCODING),
+            ("WS_SIM_ERR_DEADLOCK", ERR_DEADLOCK),
+        ] {
+            assert!(
+                crate::SIM_KERNELS.contains(&format!("#define {name} {v}u\n")),
+                "{name}"
+            );
+        }
+    }
 }

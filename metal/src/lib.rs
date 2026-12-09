@@ -125,3 +125,42 @@ impl Model {
         s
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn metal_kernels_match_warpspec_abi_constants() {
+        for (name, v) in [
+            ("ERR_INVARIANT", warpspec_abi::ERR_INVARIANT),
+            ("ERR_FRONTIER_FULL", warpspec_abi::ERR_FRONTIER_FULL),
+            ("ERR_ENCODING", warpspec_abi::ERR_ENCODING),
+            ("ERR_TABLE_FULL", warpspec_abi::ERR_TABLE_FULL),
+            ("ERR_DEADLOCK", warpspec_abi::ERR_DEADLOCK),
+        ] {
+            assert!(
+                KERNELS.contains(&format!("constant uint {name} = {v};")),
+                "bfs.metal missing {name} = {v}"
+            );
+        }
+        for (name, v) in [
+            ("SIM_ERR_INVARIANT", warpspec_abi::ERR_INVARIANT),
+            ("SIM_ERR_ENCODING", warpspec_abi::ERR_ENCODING),
+            ("SIM_ERR_DEADLOCK", warpspec_abi::ERR_DEADLOCK),
+        ] {
+            assert!(
+                SIM_KERNELS.contains(&format!("constant uint {name} = {v};")),
+                "sim.metal missing {name} = {v}"
+            );
+        }
+        assert!(
+            LIVE_KERNELS.contains(&format!(
+                "constant uint NEED_DISABLED = {};",
+                warpspec_abi::NEED_DISABLED
+            )),
+            "live.metal missing NEED_DISABLED = {}",
+            warpspec_abi::NEED_DISABLED
+        );
+    }
+}

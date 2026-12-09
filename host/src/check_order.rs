@@ -164,8 +164,14 @@ impl PrunedCheck {
                 fatal: code & (meta.inv_eval_error | meta.inv_overflow) != 0,
             };
         }
-        let index =
-            (code & !(meta.pruned_property | meta.inv_eval_error | meta.inv_overflow)) as usize - 1;
+        let raw_idx =
+            code & !(meta.pruned_property | meta.inv_eval_error | meta.inv_overflow);
+        assert!(
+            raw_idx > 0
+                && (!meta.pruned_truncated.is_power_of_two() || code & meta.pruned_truncated == 0),
+            "invalid pruned property code {code:#x}"
+        );
+        let index = (raw_idx - 1) as usize;
         // INV_EVAL_ERROR marks an error TLC raises, a false Assert with INV_OVERFLOW too, and
         // INV_OVERFLOW alone a value outside the encoding.
         let error = match (

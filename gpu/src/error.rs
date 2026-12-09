@@ -122,7 +122,8 @@ impl Limit {
     /// Typed capacity kind for this compact/spill buffer limit.
     pub const fn capacity_kind(self) -> CapacityKind {
         match self {
-            Limit::Span(_) => CapacityKind::TableFull,
+            Limit::Span(Full::LevelTable) => CapacityKind::TableFull,
+            Limit::Span(Full::Candidates) => CapacityKind::FrontierFull,
             Limit::SetFull { .. } => CapacityKind::CompactSetFull,
         }
     }

@@ -1886,13 +1886,19 @@ pub fn gpu_stop_value(
     if stop.err & ERR_INVARIANT != 0 {
         let level_overflow = (stop.err & ERR_ENCODING) != 0;
         let other_errors = capacity | (stop.err & ERR_ENCODING);
-        let cause = match meta.inv_failure(stop.inv) {
-            Some(InvFailure::Violated(name)) => serde_json::json!({
+        let Some(inv) = meta.inv_failure(stop.inv) else {
+            return serde_json::json!({
+                "kind": StopReason::RunnerError.as_wire(),
+                "message": format!("undecodable GPU invariant failure code {:#x}", stop.inv),
+            });
+        };
+        let cause = match inv {
+            InvFailure::Violated(name) => serde_json::json!({
                 "kind": CheckerCauseKind::Invariant.as_wire(),
                 "invariant_kind": InvFailureKind::Violated.as_wire(),
                 "name": name,
             }),
-            Some(InvFailure::EvalError(name)) => serde_json::json!({
+            InvFailure::EvalError(name) => serde_json::json!({
                 "kind": CheckerCauseKind::Invariant.as_wire(),
                 "invariant_kind": InvFailureKind::EvalError.as_wire(),
                 "name": name,
@@ -1902,15 +1908,10 @@ pub fn gpu_stop_value(
                     RaisedOn::Kept.as_wire()
                 },
             }),
-            Some(InvFailure::Overflow(name)) => serde_json::json!({
+            InvFailure::Overflow(name) => serde_json::json!({
                 "kind": CheckerCauseKind::Invariant.as_wire(),
                 "invariant_kind": InvFailureKind::Overflow.as_wire(),
                 "name": name,
-            }),
-            None => serde_json::json!({
-                "kind": CheckerCauseKind::Invariant.as_wire(),
-                "invariant_kind": InvFailureKind::Violated.as_wire(),
-                "name": "invariant violated",
             }),
         };
         return serde_json::json!({
@@ -1974,20 +1975,19 @@ pub fn gpu_level_failures(
     use warpspec_lir::meta::{ERR_INIT_VIEW, InvFailure};
 
     let mut out = Vec::new();
-    if stop.err & ERR_INVARIANT != 0 {
-        match meta.inv_failure(stop.inv) {
-            Some(InvFailure::Violated(property)) => out.push(Verdict::Violated { property }),
-            Some(InvFailure::EvalError(name)) => out.push(Verdict::Error(if stop.init.is_some() {
+    if stop.err & ERR_INVARIANT != 0
+        && let Some(inv) = meta.inv_failure(stop.inv)
+    {
+        match inv {
+            InvFailure::Violated(property) => out.push(Verdict::Violated { property }),
+            InvFailure::EvalError(name) => out.push(Verdict::Error(if stop.init.is_some() {
                 EvalError::InitInvariant(name)
             } else {
                 EvalError::Invariant(name)
             })),
-            Some(InvFailure::Overflow(name)) => {
+            InvFailure::Overflow(name) => {
                 out.push(Verdict::EncodingLimit(OverflowSite::Invariant(name)))
             }
-            None => out.push(Verdict::Violated {
-                property: "invariant violated".to_string(),
-            }),
         }
     }
     if stop.err & ERR_ENCODING != 0 {
@@ -2993,6 +2993,19 @@ mod tests {
         .collect();
         assert_eq!(got, want);
         assert!(gpu_level_failures(&meta, &warpspec_lir::meta::Stop::new(0, 0)).is_empty());
+        // Undecodable GPU invariant codes fail closed as Runner errors and never fabricate a violation
+        for bad_code in [0u32, 99] {
+            let bad = warpspec_lir::meta::Stop::new(warpspec_abi::ERR_INVARIANT, bad_code);
+            assert!(gpu_level_failures(&meta, &bad).is_empty());
+            let parsed = parse_runner(false, &gpu_stop_record(&meta, &bad).to_string(), "");
+            assert!(matches!(
+                parsed.verdict,
+                Verdict::Stopped(Stop {
+                    kind: StopKind::Runner,
+                    ..
+                })
+            ));
+        }
     }
 
     #[test]
