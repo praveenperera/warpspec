@@ -262,7 +262,10 @@ pub fn ran(
     let (success, cause, stop, bad_err) = match ended {
         Ended::Passed => (true, None, None, None),
         Ended::Failed { err, code, .. } => {
-            if err == 0 || (err & !SIM_KNOWN_ERRORS) != 0 {
+            if err == 0
+                || (err & !SIM_KNOWN_ERRORS) != 0
+                || (err & ERR_INVARIANT != 0 && meta.inv_failure(code).is_none())
+            {
                 (false, None, None, Some(err))
             } else {
                 let c = Cause::of(err, code);
@@ -466,8 +469,13 @@ mod tests {
         assert!(matches!(p.verdict, Verdict::Simulated), "{:?}", p.verdict);
         assert_eq!(p.simulation.map(|s| s.failing_trace), Some(None));
 
-        // Zero or unknown simulation error bits never report success
-        for bad_err in [0u64, 1 << 60, ERR_DEADLOCK | (1 << 60)] {
+        // Zero, unknown, or undecodable-invariant simulation error bits never report a TLC verdict
+        for (bad_err, bad_code) in [
+            (0u64, 0u32),
+            (1 << 60, 0),
+            (ERR_DEADLOCK | (1 << 60), 0),
+            (ERR_DEADLOCK | ERR_INVARIANT, 0),
+        ] {
             let bad = ran(
                 &meta(),
                 &plan(),
@@ -476,7 +484,7 @@ mod tests {
                     id: 1,
                     steps: 1,
                     err: bad_err,
-                    code: 0,
+                    code: bad_code,
                 },
                 0.5,
                 json!({}),
