@@ -183,6 +183,21 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             "meta.runtime is false, but the module defines an `rt_start` function; emitted Rust would enable runtime metadata on re-lowering".into()
         });
     }
+    if m.meta.pruned_checks && m.meta.pruned_lowered {
+        let has_pruned_marker = !m.meta.init_pruned.is_empty()
+            || m.funcs.iter().any(|f| {
+                f.name
+                    .strip_prefix("pruned_")
+                    .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()))
+                    || func_has_sink_pruned(f)
+            });
+        if !has_pruned_marker {
+            return Err(
+                "meta.pruned_checks is true, but the module has no INIT_PRUNED, pruned_<k>, or sink.pruned(...) calls; emitted Rust would lose pruned_checks metadata on re-lowering"
+                    .into(),
+            );
+        }
+    }
 
     // Index function signatures (params' Pass modes) so call sites know & / &mut / value.
     let mut fn_passes: HashMap<&str, Vec<Pass>> = HashMap::new();
@@ -985,7 +1000,8 @@ fn fmt_ty(t: &Ty) -> String {
     }
 }
 
-/// Formats an integer constant for use inside a `match` arm pattern (never parenthesized).
+/// Formats an integer literal for use inside a `match` arm pattern (always a literal, never
+/// a path like `i32::MIN`, so pattern matching never depends on path name resolution).
 fn fmt_int_pat(i: Int, v: i128) -> R<String> {
     if i.wrap(v) != v {
         return Err(format!("literal {v} is out of range for {i:?}"));
@@ -993,8 +1009,6 @@ fn fmt_int_pat(i: Int, v: i128) -> R<String> {
     let suffix = i.rust_name();
     Ok(if i == Int::U128 {
         format!("{}u128", v as u128)
-    } else if i.signed() && v == i.min() {
-        format!("{suffix}::MIN")
     } else {
         format!("{v}{suffix}")
     })
@@ -1004,14 +1018,24 @@ fn fmt_int_pat(i: Int, v: i128) -> R<String> {
 /// as a method receiver or operand; negative literals are not tight because `.` binds tighter
 /// than unary `-`).
 fn fmt_int_expr(i: Int, v: i128) -> R<(String, bool)> {
-    let pat = fmt_int_pat(i, v)?;
-    let tight = !pat.starts_with('-');
-    Ok((pat, tight))
+    if i.wrap(v) != v {
+        return Err(format!("literal {v} is out of range for {i:?}"));
+    }
+    let suffix = i.rust_name();
+    let lit = if i == Int::U128 {
+        format!("{}u128", v as u128)
+    } else if i.signed() && v == i.min() {
+        format!("{suffix}::MIN")
+    } else {
+        format!("{v}{suffix}")
+    };
+    let tight = !lit.starts_with('-');
+    Ok((lit, tight))
 }
 
 fn fmt_const_val(v: &ConstVal, t: &Ty) -> R<String> {
     Ok(match (v, t) {
-        (ConstVal::Int(x), Ty::Int(i)) => fmt_int_pat(*i, *x)?,
+        (ConstVal::Int(x), Ty::Int(i)) => fmt_int_expr(*i, *x)?.0,
         (ConstVal::Bool(b), Ty::Bool) => b.to_string(),
         (ConstVal::Array(vs), Ty::Array(elem, _)) => {
             let parts = vs
@@ -2947,4 +2971,62 @@ fn expr_may_have_effects(e: &Expr) -> bool {
         }
         ExprKind::Bool(_) | ExprKind::Int(_) | ExprKind::Local(_) | ExprKind::Const(_) => false,
     }
+}
+
+fn func_has_sink_pruned(f: &Func) -> bool {
+    fn in_block(b: &Block) -> bool {
+        b.stmts.iter().any(in_stmt)
+    }
+    fn in_stmt(s: &Stmt) -> bool {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::Exit { value: Some(e), .. } => in_expr(e),
+            Stmt::Assign { place, value } => in_place(place) || in_expr(value),
+            Stmt::LetRef { place, .. } => in_place(place),
+            Stmt::If { cond, then, els } => {
+                in_expr(cond) || in_block(then) || els.as_ref().is_some_and(in_block)
+            }
+            Stmt::While { cond, body } => in_expr(cond) || in_block(body),
+            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => in_block(body),
+            Stmt::Switch { scrutinee, arms } => {
+                in_expr(scrutinee) || arms.iter().any(|a| in_block(&a.body))
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {
+                false
+            }
+        }
+    }
+    fn in_place(p: &Place) -> bool {
+        match p {
+            Place::Local(_) => false,
+            Place::Index(b, i) => in_place(b) || in_expr(i),
+            Place::Field(b, _) => in_place(b),
+        }
+    }
+    fn in_expr(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Sink(SinkCall::Pruned(_)) => true,
+            ExprKind::Block { body, .. } => in_block(body),
+            ExprKind::Unary(_, x)
+            | ExprKind::Cast(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Fill(x)
+            | ExprKind::Sink(SinkCall::Emit(x)) => in_expr(x),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => in_expr(a) || in_expr(b),
+            ExprKind::Select(c, a, b) => in_expr(c) || in_expr(a) || in_expr(b),
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => xs.iter().any(in_expr),
+            ExprKind::Call { args, .. } => args.iter().any(|a| match a {
+                Arg::Value(x) => in_expr(x),
+                Arg::Place(p) => in_place(p),
+            }),
+            _ => false,
+        }
+    }
+    in_block(&f.body)
 }

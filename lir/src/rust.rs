@@ -98,7 +98,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         view_init_error: m.consts.contains_key("INIT_ERROR") && m.int_const("INIT_ERROR")? != 0,
         // a generator that predates it writes none, and its models settle every failure
         inv_one_code: m.consts.contains_key("INV_ONE_CODE") && m.int_const("INV_ONE_CODE")? != 0,
-        pruned_checks: m.pruned_checks,
+        pruned_checks: m.pruned_checks || funcs.iter().any(func_has_sink_pruned),
         pruned_lowered: keep_pruned,
         init_pruned: m.init_pruned.clone(),
         // the places of the pruned entries go with their codes, which a lowering that leaves
@@ -373,6 +373,7 @@ impl LiveCode {
         };
         // Block silent fallback to outer constants for any local `const` declared in `mod live`
         // while evaluating `STATE_ATOMS` and `STEP_ATOMS`.
+        m.in_live = true;
         m.live_consts.clear();
         for name in &local_consts {
             m.live_consts.insert(name.clone(), None);
@@ -385,6 +386,7 @@ impl LiveCode {
             Ok((sa, ea))
         })();
         m.live_consts.clear();
+        m.in_live = false;
         let (state_atoms, step_atoms) = atoms_res?;
         let mut tables = BTreeMap::new();
         for (key, n) in [
@@ -411,9 +413,11 @@ impl LiveCode {
         }
         // Install `mod live` constants BEFORE parsing function signatures so helper parameter
         // and return types like `[u64; STATE_ATOMS]` resolve inside `mod live`'s own scope.
+        m.in_live = true;
         install_live_consts_map(m, state_atoms, step_atoms, &local_consts);
         let res = Self::collect_fns(m, items, state_atoms, step_atoms, view, &tables);
         m.live_consts.clear();
+        m.in_live = false;
         let fns = res?;
         Ok(Self {
             state_atoms,
@@ -578,6 +582,7 @@ impl LiveCode {
         // Register `live` module-local function names and module-local constants while lowering
         // liveness bodies so unqualified references resolve to `live`'s own items while `super::`
         // resolves to top-level model items.
+        m.in_live = true;
         m.live_fns.clear();
         self.install_live_consts(m);
         for (f, sig) in &self.fns {
@@ -598,6 +603,7 @@ impl LiveCode {
             {
                 m.live_fns.clear();
                 m.live_consts.clear();
+                m.in_live = false;
                 return Err(format!(
                     "live::{local_name} collides with another live function"
                 ));
@@ -610,6 +616,7 @@ impl LiveCode {
             .collect::<R<_>>();
         m.live_fns.clear();
         m.live_consts.clear();
+        m.in_live = false;
         Ok(Live {
             state_atoms: self.state_atoms,
             step_atoms: self.step_atoms,
@@ -841,6 +848,9 @@ struct ModuleCx {
     /// The `live` module when the PROPERTIES need the liveness pass, or why it is outside the
     /// subset
     live: Option<R<LiveCode>>,
+    /// Whether we are currently resolving items inside `mod live` (only there does `super::`
+    /// refer to the enclosing model file's top-level items).
+    in_live: bool,
 }
 
 /// The arena operation a path `gm::name` names, or why it names none
@@ -1085,6 +1095,7 @@ fn item_shadows_int(item: &Item) -> Option<String> {
         Item::Const(c) => check(&c.ident),
         Item::Static(s) => check(&s.ident),
         Item::Use(u) => use_tree_shadows_int(&u.tree, None),
+        Item::Macro(_) => Some("<macro>".to_string()),
         _ => None,
     }
 }
@@ -1231,7 +1242,7 @@ impl ModuleCx {
                                 .ok_or_else(|| format!("unknown constant {n}"))?
                         }
                     }
-                    [s, n] if s == "super" => self
+                    [s, n] if s == "super" && self.in_live => self
                         .consts
                         .get(n)
                         .and_then(|c| c.value)
@@ -1323,7 +1334,9 @@ impl ModuleCx {
                             self.consts.get(n).map(|c| c.ty.clone())
                         }
                     }
-                    [s, n] if s == "super" => self.consts.get(n).map(|c| c.ty.clone()),
+                    [s, n] if s == "super" && self.in_live => {
+                        self.consts.get(n).map(|c| c.ty.clone())
+                    }
                     [t, _] => Int::from_rust(t).map(T::Int),
                     _ => None,
                 }
@@ -1391,6 +1404,7 @@ impl ModuleCx {
                             }
                         }
                     }
+                    self.in_live = true;
                     let on_res = (|| -> R<bool> {
                         let mut found = None;
                         for it in &items {
@@ -1406,6 +1420,7 @@ impl ModuleCx {
                         Ok(found.unwrap_or(false))
                     })();
                     self.live_consts.clear();
+                    self.in_live = false;
                     let on = on_res?;
                     live_items = on.then_some(items);
                 }
@@ -3072,7 +3087,7 @@ impl<'m> FnCx<'m> {
                 }
                 Err(format!("unknown name {n}"))
             }
-            [s, n] if s == "super" => {
+            [s, n] if s == "super" && self.m.in_live => {
                 if let Some(c) = self.m.consts.get(n) {
                     let ty = self.ir_ty(&c.ty)?;
                     return Ok((
@@ -3472,7 +3487,7 @@ impl<'m> FnCx<'m> {
             let [s, n] = segs.as_slice() else {
                 return Err("call of a qualified path".into());
             };
-            if s != "super" {
+            if s != "super" || !self.m.in_live {
                 return Err("call of a qualified path".into());
             }
             let sig = self
@@ -3774,21 +3789,6 @@ fn try_place(e: &Expr) -> Option<Place> {
     })
 }
 
-/// Parses an integer associated constant path (`i32::MIN`, `u64::MAX`, ...).
-fn int_assoc_const(p: &syn::Path) -> Option<(Int, i128)> {
-    let segs: Vec<String> = p.segments.iter().map(|s| ident_str(&s.ident)).collect();
-    let [t, which] = segs.as_slice() else {
-        return None;
-    };
-    let i = Int::from_rust(t)?;
-    let v = match which.as_str() {
-        "MAX" => i.max().unwrap_or(-1),
-        "MIN" => i.min(),
-        _ => return None,
-    };
-    Some((i, v))
-}
-
 /// The integer value of a pattern bound
 fn pat_lit(e: &SynExpr) -> R<i128> {
     match e {
@@ -3805,9 +3805,6 @@ fn pat_lit(e: &SynExpr) -> R<i128> {
             }) => Ok(lit_value(li)?.wrapping_neg()),
             _ => Err("unsupported pattern bound".into()),
         },
-        SynExpr::Path(ep) => int_assoc_const(&ep.path)
-            .map(|(_, v)| v)
-            .ok_or_else(|| "unsupported pattern bound".into()),
         _ => Err("unsupported pattern bound".into()),
     }
 }
@@ -3867,16 +3864,6 @@ fn arm_cases(p: &Pat, it: Int, out: &mut Vec<i128>, default: &mut bool) -> R<()>
             int_lit(it, v)?;
             out.push(v);
         }
-        Pat::Path(pp) => {
-            let Some((pi, v)) = int_assoc_const(&pp.path) else {
-                return Err("unsupported match pattern".into());
-            };
-            if pi != it {
-                return Err("mismatched integer type in match pattern".into());
-            }
-            int_lit(it, v)?;
-            out.push(v);
-        }
         Pat::Or(o) => {
             for c in &o.cases {
                 arm_cases(c, it, out, default)?;
@@ -3885,6 +3872,65 @@ fn arm_cases(p: &Pat, it: Int, out: &mut Vec<i128>, default: &mut bool) -> R<()>
         _ => return Err("unsupported match pattern".into()),
     }
     Ok(())
+}
+
+/// Whether `f` contains any inline `sink.pruned(...)` call.
+fn func_has_sink_pruned(f: &Func) -> bool {
+    fn in_block(b: &Block) -> bool {
+        b.stmts.iter().any(in_stmt)
+    }
+    fn in_stmt(s: &Stmt) -> bool {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::Exit { value: Some(e), .. } => in_expr(e),
+            Stmt::Assign { place, value } => in_place(place) || in_expr(value),
+            Stmt::LetRef { place, .. } => in_place(place),
+            Stmt::If { cond, then, els } => {
+                in_expr(cond) || in_block(then) || els.as_ref().is_some_and(in_block)
+            }
+            Stmt::While { cond, body } => in_expr(cond) || in_block(body),
+            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => in_block(body),
+            Stmt::Switch { scrutinee, arms } => {
+                in_expr(scrutinee) || arms.iter().any(|a| in_block(&a.body))
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {
+                false
+            }
+        }
+    }
+    fn in_place(p: &Place) -> bool {
+        match p {
+            Place::Local(_) => false,
+            Place::Index(b, i) => in_place(b) || in_expr(i),
+            Place::Field(b, _) => in_place(b),
+        }
+    }
+    fn in_expr(e: &Expr) -> bool {
+        match &e.kind {
+            ExprKind::Sink(SinkCall::Pruned(_)) => true,
+            ExprKind::Block { body, .. } => in_block(body),
+            ExprKind::Unary(_, x)
+            | ExprKind::Cast(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Fill(x)
+            | ExprKind::Sink(SinkCall::Emit(x)) => in_expr(x),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => in_expr(a) || in_expr(b),
+            ExprKind::Select(c, a, b) => in_expr(c) || in_expr(a) || in_expr(b),
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => xs.iter().any(in_expr),
+            ExprKind::Call { args, .. } => args.iter().any(|a| match a {
+                Arg::Value(x) => in_expr(x),
+                Arg::Place(p) => in_place(p),
+            }),
+            _ => false,
+        }
+    }
+    in_block(&f.body)
 }
 
 fn is_shift(op: &SynBin) -> bool {

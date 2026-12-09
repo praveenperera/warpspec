@@ -1885,14 +1885,15 @@ pub fn fingerprint(s: &State) -> u64 { s[0] }
     );
 
     // Shadowing a primitive integer type (`mod i32`, `union i32`, `extern crate self as i32`,
-    // `use aliases::i32::{self};`, `use aliases::*;`) must be rejected so `i32::MIN` patterns
-    // can never disagree with Rust.
+    // `use aliases::i32::{self};`, `use aliases::*;`, or top-level `macro_rules!`) must be
+    // rejected so `i32::MIN` can never disagree with Rust.
     for shadow_prefix in [
         "mod i32 { pub const MIN: core::primitive::i32 = 0; }\n",
         "union i32 { a: u8 }\n",
         "extern crate self as i32;\npub const MIN: core::primitive::i32 = 0;\n",
         "mod aliases { pub mod i32 { pub const MIN: core::primitive::i32 = 0; } }\nuse aliases::i32::{self};\n",
         "mod aliases { pub mod i32 { pub const MIN: core::primitive::i32 = 0; } }\nuse aliases::*;\n",
+        "macro_rules! mk { () => { mod i32 { pub const MIN: core::primitive::i32 = 0; } }; }\nmk!();\n",
     ] {
         let shadow_src = format!(
             "{shadow_prefix}{}",
@@ -2022,6 +2023,66 @@ pub fn fingerprint(s: &State) -> u64 { s[0] }
     assert_eq!(
         agg_rt_it.call("cmp_mut_rhs", &mut [], None).unwrap(),
         Value::Bool(false)
+    );
+
+    // `super::` paths outside `mod live` (e.g. top-level `super::helper()` or `super::W`) must
+    // be rejected instead of misresolving to the model's own items.
+    let super_fn_src = raw_local_src.replace(
+        "pub fn invariants_hold(_s: &State) -> u32 { helper() }",
+        "pub fn invariants_hold(_s: &State) -> u32 { super::helper() }",
+    );
+    assert!(
+        lower(&super_fn_src).is_err(),
+        "super::helper() in top-level safety function must be rejected"
+    );
+    let super_const_src = raw_local_src.replace(
+        "pub fn invariants_hold(_s: &State) -> u32 { helper() }",
+        "pub fn invariants_hold(_s: &State) -> u32 { super::W as u32 }",
+    );
+    assert!(
+        lower(&super_const_src).is_err(),
+        "super::W in top-level safety function must be rejected"
+    );
+
+    // Inline `sink.pruned(1u32)` without `INIT_PRUNED` or `pruned_<k>` preserves
+    // `meta.pruned_checks = true` across `emit_rust -> lower_checking_pruned`.
+    let mut mb_inline_pruned = ModuleBuilder::new();
+    mb_inline_pruned
+        .set_init(1, vec![0], 1)
+        .set_check_deadlock(false);
+    mb_inline_pruned.meta_mut().pruned_checks = true;
+    mb_inline_pruned.meta_mut().pruned_lowered = true;
+    mb_inline_pruned.add_u64_const("W", 1).unwrap();
+    mb_inline_pruned
+        .add_bool_const("CHECK_DEADLOCK", false)
+        .unwrap();
+    mb_inline_pruned
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let mut b = fb.body();
+            b.sink_pruned(TypedVal::lit(1u32))?;
+            b.ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_inline_pruned
+        .func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_inline_pruned
+        .func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let w = s.get().index(StagedVal::u64(0))?;
+            fb.body().ret(w)
+        })
+        .unwrap();
+    let ip_mod = mb_inline_pruned.finish().unwrap();
+    let ip_emitted = emit_rust_with(&ip_mod, &RustOptions::default()).unwrap();
+    let ip_rt = lower_checking_pruned(&ip_emitted.code).expect("inline sink.pruned round-trips");
+    assert!(
+        ip_rt.meta.pruned_checks,
+        "inline sink.pruned(...) must preserve meta.pruned_checks = true on re-lowering"
     );
 
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.
