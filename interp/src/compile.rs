@@ -21,6 +21,8 @@ pub(crate) struct Globals<'a> {
     pub consts: &'a HashMap<String, Value>,
     /// The cfg's `X <- Y` replacements
     pub replace: &'a HashMap<String, String>,
+    /// Names whose cfg `X <- literal/const` replacement was folded into `consts`
+    pub replaced_consts: &'a std::collections::HashSet<String>,
     pub ops: &'a HashMap<String, OpId>,
     /// Each operator's parameter arities
     pub op_params: &'a [Vec<u32>],
@@ -407,6 +409,9 @@ impl<'a> Compiler<'a> {
             return Expr::Var(i);
         }
         if let Some(v) = self.g.consts.get(name) {
+            if self.g.replaced_consts.contains(name) {
+                self.hit_replace.set(true);
+            }
             return Expr::Lit(v.clone());
         }
         let target = match self.target(name) {

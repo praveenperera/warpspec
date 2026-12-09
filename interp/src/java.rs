@@ -2255,7 +2255,7 @@ impl<'p> Machine<'p> {
             let mut cached = self.tlc_cache_levels.borrow_mut();
             let (levels, weights) =
                 cached.get_or_insert_with(|| sany_op_levels_and_weights(&self.prog.ops));
-            let mut seen_lets = Vec::new();
+            let mut seen_lets = std::collections::HashSet::new();
             let mut let_memo = HashMap::new();
             let mut hit_cycle = false;
             expr_semantic_level(
@@ -2604,8 +2604,18 @@ fn expr_reaches_cfg_replace<'p>(e: &'p Expr, env: &Env<'p>, ops: &[crate::ir::Op
             break;
         }
     }
-    let mut seen_lets = Vec::new();
-    expr_mentions_op_with_env(e, env, 0, &op_hit, &mut seen_lets)
+    let mut seen_lets = std::collections::HashSet::new();
+    let mut memo = HashMap::new();
+    let mut hit_cycle = false;
+    expr_mentions_op_with_env(
+        e,
+        env,
+        0,
+        &op_hit,
+        &mut seen_lets,
+        &mut memo,
+        &mut hit_cycle,
+    )
 }
 
 fn expr_mentions_op(e: &Expr, op_hit: &[bool]) -> bool {
@@ -2631,14 +2641,16 @@ fn expr_mentions_op_with_env<'p>(
     env: &Env<'p>,
     inner: u32,
     op_hit: &[bool],
-    seen_lets: &mut Vec<*const crate::ir::LetDef>,
+    seen_lets: &mut std::collections::HashSet<*const crate::ir::LetDef>,
+    memo: &mut HashMap<(*const crate::ir::LetDef, usize), bool>,
+    hit_cycle: &mut bool,
 ) -> bool {
     match e {
         Expr::Call(id, args) => {
             op_hit[*id as usize]
-                || args
-                    .iter()
-                    .any(|a| expr_mentions_op_with_env(a, env, inner, op_hit, seen_lets))
+                || args.iter().any(|a| {
+                    expr_mentions_op_with_env(a, env, inner, op_hit, seen_lets, memo, hit_cycle)
+                })
         }
         Expr::OpRef(id) => op_hit[*id as usize],
         Expr::Local(s) | Expr::CallLocal(s, _) => {
@@ -2651,24 +2663,36 @@ fn expr_mentions_op_with_env<'p>(
                 let (b, frame) = lookup(env, outer);
                 if let Binding::Let(d, ..) = b {
                     let ptr = std::ptr::from_ref(*d);
-                    if !seen_lets.contains(&ptr) {
-                        seen_lets.push(ptr);
+                    let key = (ptr, std::rc::Rc::as_ptr(frame) as usize);
+                    if let Some(&cached) = memo.get(&key) {
+                        hit = cached;
+                    } else if seen_lets.insert(ptr) {
                         let ps = u32::from(!d.params.is_empty());
+                        let mut local_cycle = false;
                         hit = expr_mentions_op_with_env(
                             &d.body,
                             &Some(frame.clone()),
                             ps,
                             op_hit,
                             seen_lets,
+                            memo,
+                            &mut local_cycle,
                         );
-                        seen_lets.pop();
+                        seen_lets.remove(&ptr);
+                        if local_cycle {
+                            *hit_cycle = true;
+                        } else {
+                            memo.insert(key, hit);
+                        }
+                    } else {
+                        *hit_cycle = true;
                     }
                 }
             }
             if !hit && let Expr::CallLocal(_, args) = e {
-                hit = args
-                    .iter()
-                    .any(|a| expr_mentions_op_with_env(a, env, inner, op_hit, seen_lets));
+                hit = args.iter().any(|a| {
+                    expr_mentions_op_with_env(a, env, inner, op_hit, seen_lets, memo, hit_cycle)
+                });
             }
             hit
         }
@@ -2680,36 +2704,80 @@ fn expr_mentions_op_with_env<'p>(
                     inner + 1 + u32::from(!d.params.is_empty()),
                     op_hit,
                     seen_lets,
+                    memo,
+                    hit_cycle,
                 )
-            }) || expr_mentions_op_with_env(body, env, inner + 1, op_hit, seen_lets)
+            }) || expr_mentions_op_with_env(
+                body,
+                env,
+                inner + 1,
+                op_hit,
+                seen_lets,
+                memo,
+                hit_cycle,
+            )
         }
-        Expr::Lambda(lam) => {
-            expr_mentions_op_with_env(&lam.body, env, inner + 1, op_hit, seen_lets)
-        }
+        Expr::Lambda(lam) => expr_mentions_op_with_env(
+            &lam.body,
+            env,
+            inner + 1,
+            op_hit,
+            seen_lets,
+            memo,
+            hit_cycle,
+        ),
         Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
-            bs.iter()
-                .any(|b| expr_mentions_op_with_env(&b.set, env, inner, op_hit, seen_lets))
-                || expr_mentions_op_with_env(body, env, inner + bs.len() as u32, op_hit, seen_lets)
+            bs.iter().any(|b| {
+                expr_mentions_op_with_env(&b.set, env, inner, op_hit, seen_lets, memo, hit_cycle)
+            }) || expr_mentions_op_with_env(
+                body,
+                env,
+                inner + bs.len() as u32,
+                op_hit,
+                seen_lets,
+                memo,
+                hit_cycle,
+            )
         }
         Expr::Choose(b, body) | Expr::SetFilter(b, body) => {
-            expr_mentions_op_with_env(&b.set, env, inner, op_hit, seen_lets)
-                || expr_mentions_op_with_env(body, env, inner + 1, op_hit, seen_lets)
+            expr_mentions_op_with_env(&b.set, env, inner, op_hit, seen_lets, memo, hit_cycle)
+                || expr_mentions_op_with_env(
+                    body,
+                    env,
+                    inner + 1,
+                    op_hit,
+                    seen_lets,
+                    memo,
+                    hit_cycle,
+                )
         }
         Expr::Except(g, ups) => {
-            expr_mentions_op_with_env(g, env, inner, op_hit, seen_lets)
+            expr_mentions_op_with_env(g, env, inner, op_hit, seen_lets, memo, hit_cycle)
                 || ups.iter().any(|(path, x)| {
                     path.iter().any(|el| match el {
-                        PathEl::Idx(ix) => ix
-                            .iter()
-                            .any(|i| expr_mentions_op_with_env(i, env, inner, op_hit, seen_lets)),
+                        PathEl::Idx(ix) => ix.iter().any(|i| {
+                            expr_mentions_op_with_env(
+                                i, env, inner, op_hit, seen_lets, memo, hit_cycle,
+                            )
+                        }),
                         PathEl::Field(_) => false,
-                    }) || expr_mentions_op_with_env(x, env, inner + 1, op_hit, seen_lets)
+                    }) || expr_mentions_op_with_env(
+                        x,
+                        env,
+                        inner + 1,
+                        op_hit,
+                        seen_lets,
+                        memo,
+                        hit_cycle,
+                    )
                 })
         }
         _ => {
             let mut hit = false;
             e.each_child(&mut |c| {
-                if !hit && expr_mentions_op_with_env(c, env, inner, op_hit, seen_lets) {
+                if !hit
+                    && expr_mentions_op_with_env(c, env, inner, op_hit, seen_lets, memo, hit_cycle)
+                {
                     hit = true;
                 }
             });
@@ -2730,7 +2798,7 @@ type LetMemo = HashMap<(*const crate::ir::LetDef, usize), LetMemoEntry>;
 fn sany_op_levels_and_weights(ops: &[crate::ir::OpDef]) -> (Vec<u8>, Vec<Vec<bool>>) {
     let mut levels: Vec<u8> = ops.iter().map(|op| op.least_level).collect();
     let mut weights: Vec<Vec<bool>> = ops.iter().map(|op| vec![false; op.params.len()]).collect();
-    let mut seen_lets = Vec::new();
+    let mut seen_lets = std::collections::HashSet::new();
     let mut let_memo: LetMemo = HashMap::new();
     loop {
         let mut changed = false;
@@ -2797,13 +2865,13 @@ fn expr_semantic_level<'p>(
     op_levels: &[u8],
     op_weights: &[Vec<bool>],
     tracks: &mut [(usize, &mut [bool])],
-    seen_lets: &mut Vec<*const crate::ir::LetDef>,
+    seen_lets: &mut std::collections::HashSet<*const crate::ir::LetDef>,
     let_memo: &mut LetMemo,
     hit_cycle: &mut bool,
 ) -> u8 {
     let resolve_let_def = |s: crate::ir::Slot,
                            trs: &mut [(usize, &mut [bool])],
-                           seen: &mut Vec<*const crate::ir::LetDef>,
+                           seen: &mut std::collections::HashSet<*const crate::ir::LetDef>,
                            memo: &mut LetMemo,
                            cycled: &mut bool|
      -> (u8, Option<Vec<bool>>) {
@@ -2837,11 +2905,10 @@ fn expr_semantic_level<'p>(
                         }
                         return (*lvl, pw.clone());
                     }
-                    if seen.contains(&ptr) {
+                    if !seen.insert(ptr) {
                         *cycled = true;
                         return (0, None);
                     }
-                    seen.push(ptr);
                     // Only tracks for frames still in scope (`*ti <= frame_idx`) survive frame
                     // truncation; tracks for sibling/inner frames (`*ti > frame_idx`) are dropped
                     // so sibling LET parameter frames never alias one another.
@@ -2892,7 +2959,7 @@ fn expr_semantic_level<'p>(
                         );
                         (l, Some(d_used))
                     };
-                    seen.pop();
+                    seen.remove(&ptr);
                     for (ti, local_bits) in &outer_bufs {
                         if let Some((_, dst)) = trs.iter_mut().find(|(k, _)| k == ti) {
                             for (a, &b) in dst.iter_mut().zip(local_bits) {
@@ -2924,11 +2991,10 @@ fn expr_semantic_level<'p>(
                 if let Some((lvl, pw, _)) = memo.get(&(ptr, env_key)) {
                     return (*lvl, pw.clone());
                 }
-                if seen.contains(&ptr) {
+                if !seen.insert(ptr) {
                     *cycled = true;
                     return (0, None);
                 }
-                seen.push(ptr);
                 let mut local_cycle = false;
                 let (l, pw) = if d.params.is_empty() {
                     let l = expr_semantic_level(
@@ -2959,7 +3025,7 @@ fn expr_semantic_level<'p>(
                     );
                     (l, Some(d_used))
                 };
-                seen.pop();
+                seen.remove(&ptr);
                 if local_cycle {
                     *cycled = true;
                 } else {

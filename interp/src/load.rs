@@ -1068,6 +1068,8 @@ struct Loader<'a> {
     /// Nullary definition copies created for cfg `CONSTANT X <- Y` replacements (whose
     /// `self.replace` entry is removed once copied)
     replaced_defs: HashSet<OpId>,
+    /// Names whose cfg `CONSTANT X <- literal/const` replacement was folded into `self.consts`
+    replaced_consts: HashSet<String>,
 }
 
 /// What a cfg replacement of a standard operator, `Seq <- LimitedSeq`, may reach
@@ -1114,6 +1116,7 @@ impl<'a> Loader<'a> {
             sany_levels: HashMap::new(),
             renamed,
             replaced_defs: HashSet::new(),
+            replaced_consts: HashSet::new(),
         };
         for (mi, m) in modules.iter().enumerate() {
             // an INSTANCE copies a definition apart from the one a module extending the
@@ -1369,9 +1372,11 @@ impl<'a> Loader<'a> {
             self.consts.remove(&n);
             if let Some(v) = literal(&by) {
                 self.replace.remove(&n);
+                self.replaced_consts.insert(n.clone());
                 self.consts.insert(n, v.map_err(value_err)?);
             } else if let Some(v) = self.consts.get(&by).cloned() {
                 self.replace.remove(&n);
+                self.replaced_consts.insert(n.clone());
                 self.consts.insert(n, v);
             } else if !self.index.contains_key(&by) && !is_standard_op(&by) {
                 return Err(config(format!(
@@ -1922,6 +1927,7 @@ impl<'a> Loader<'a> {
             vars: &self.vars,
             consts: &self.consts,
             replace: &self.replace,
+            replaced_consts: &self.replaced_consts,
             ops: &self.index,
             op_params: &op_params,
             ambiguous: &self.ambiguous,
