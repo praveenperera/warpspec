@@ -15637,24 +15637,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// Whether container expression `ast` in `env` can hold an unnormalized TLC
-    /// `FcnLambdaValue` inside a tuple slot, record field, or function image.
+    /// `FcnLambdaValue` inside a tuple slot, record field, or function image (at any nesting
+    /// depth, such as a tuple returned by a function constructor).
     fn ast_may_hold_lazy_fn(&self, env: &Env<'a>, ast: &'a Ast, depth: usize) -> bool {
         if depth > 64 {
             return true;
         }
+        let item_has = |this: &Self, e: &Env<'a>, x: &'a Ast| {
+            this.ast_may_be_lazy_fn(e, x, depth + 1) || this.ast_may_hold_lazy_fn(e, x, depth + 1)
+        };
         match ast {
-            Ast::FuncCons(_, body) => self.ast_may_be_lazy_fn(env, body, depth + 1),
-            Ast::Tuple(xs) => xs
-                .iter()
-                .any(|x| self.ast_may_be_lazy_fn(env, x, depth + 1)),
-            Ast::Record(fs) => fs
-                .iter()
-                .any(|(_, x)| self.ast_may_be_lazy_fn(env, x, depth + 1)),
+            Ast::FuncCons(_, body) => item_has(self, env, body),
+            Ast::Tuple(xs) => xs.iter().any(|x| item_has(self, env, x)),
+            Ast::Record(fs) => fs.iter().any(|(_, x)| item_has(self, env, x)),
+            Ast::Bin(":>" | "@@", a, b) => item_has(self, env, a) || item_has(self, env, b),
             Ast::Except(base, ups) => {
                 self.ast_may_hold_lazy_fn(env, base, depth + 1)
-                    || ups
-                        .iter()
-                        .any(|(_, rhs)| self.ast_may_be_lazy_fn(env, rhs, depth + 1))
+                    || ups.iter().any(|(_, rhs)| item_has(self, env, rhs))
+            }
+            Ast::Choose(b, _) => {
+                matches!(&b.set, Ast::SetEnum(xs) if xs.iter().any(|x| item_has(self, env, x)))
             }
             Ast::If(_, a, b) => {
                 self.ast_may_hold_lazy_fn(env, a, depth + 1)
@@ -15696,6 +15698,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ast::Apply(n, args) => {
                 if n == "Print" && args.len() == 2 {
                     return self.ast_may_hold_lazy_fn(env, &args[1], depth + 1);
+                }
+                if matches!(n.as_str(), "Head" | "Tail" | "SubSeq" | "Append") {
+                    return args.iter().any(|a| item_has(self, env, a));
                 }
                 if let Some(Bind::Op(_, _, body, _)) = self.op_named(env, n)
                     && self.is_recursive(n, body)
@@ -23163,6 +23168,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 "applying a function at one key, whose other keys may add checks or effects"
                     .to_string()
+            }
+            Err(m) if m == crate::const_eval::PURE_EFFECT_REFUSAL => {
+                if !global_ids.is_empty() {
+                    self.record_global_lazy_use(global_ids)?;
+                }
+                "applying a function at one key, whose other keys may run effects".to_string()
             }
             Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
                 if !global_ids.is_empty() {

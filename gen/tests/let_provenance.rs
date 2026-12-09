@@ -105,3 +105,45 @@ fn ambiguous_lazy_let_function_still_refuses_fail_closed() {
         "expected conditional normalization refusal, got:\n{stderr}"
     );
 }
+
+#[test]
+fn nested_projection_lazy_function_and_wide_key_effect_fallback_generate_cleanly() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // Nested projection through a constructor returning a tuple of a lazy function:
+    // TLC evaluates only key 0 and never visits i = 1 (which divides by zero).
+    let tla = dir.path().join("NestedProjLazy.tla");
+    let cfg = dir.path().join("NestedProjLazy.cfg");
+    let out = dir.path().join("NestedProjLazy.rs");
+    std::fs::write(
+        &tla,
+        "---- MODULE NestedProjLazy ----\nEXTENDS Integers\nVARIABLE v\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == [k \\in {1} |-> <<[i \\in {0, 1} |-> 1 \\div (1 - i)]>>][1][1] IN f[0] = 1\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res = generate(&tla, &cfg, &out);
+    assert!(
+        res.status.success(),
+        "NestedProjLazy should stay lazy and generate cleanly:\n{}",
+        String::from_utf8_lossy(&res.stderr)
+    );
+
+    // Wide key (65 values, past the first 64-key build threshold) where unvisited key 65
+    // invokes an effectful Java builtin (FromCBOR): the whole-function pure probe refuses
+    // key 65 and must fall through to the wider key-only fallback covering v \in 0..64.
+    let tla2 = dir.path().join("WideKeyPureEffectFallback.tla");
+    let cfg2 = dir.path().join("WideKeyPureEffectFallback.cfg");
+    let out2 = dir.path().join("WideKeyPureEffectFallback.rs");
+    std::fs::write(
+        &tla2,
+        "---- MODULE WideKeyPureEffectFallback ----\nEXTENDS Integers, CBOR\nVARIABLE v\nInit == v \\in 0..64\nNext == UNCHANGED v\nInv == [i \\in 0..65 |-> IF i = 65 THEN FromCBOR(<<0>>) ELSE i][v] = v\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg2, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res2 = generate(&tla2, &cfg2, &out2);
+    assert!(
+        res2.status.success(),
+        "WideKeyPureEffectFallback should fall through past !pure-effect:\n{}",
+        String::from_utf8_lossy(&res2.stderr)
+    );
+}

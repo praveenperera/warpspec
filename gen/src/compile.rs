@@ -1539,18 +1539,18 @@ fn compile_staged(
         .iter()
         .map(|(_, body, env)| {
             prunes
-                && g.rt
-                    .probe(|| {
-                        let mut cx = Cx::on("s");
-                        cx.when = rt::When::Successor;
-                        let _ = g.ev(&mut cx, env, body);
-                    })
-                    .1
+                && g.pure_probe(|pg| {
+                    let mut cx = Cx::on("s");
+                    cx.when = rt::When::Successor;
+                    let _ = pg.ev(&mut cx, env, body);
+                })
+                .1
         })
         .collect();
     let rt_checks = !residual.is_empty()
         && (inv_rt.iter().any(|&x| x)
-            || g.rt.probe(|| stage_rt_constraint(&g, &residual, false)).1);
+            || g.pure_probe(|pg| stage_rt_constraint(pg, &residual, false))
+                .1);
     if rt_checks && !action_constraints.is_empty() {
         bail!(
             "an ACTION_CONSTRAINT with a CONSTRAINT or invariant that runs TLC's TLCGet, TLCSet, \
@@ -2654,8 +2654,12 @@ fn stage_constraint<'a>(
 /// The residual CONSTRAINT on the packed successor `t`, where TLC's operators it runs see the
 /// registers as the successor's slot left them; with `short`, a conjunct's effects run only
 /// where the conjuncts before it hold, as TLC stops at the first false one
-fn stage_rt_constraint<'a>(
-    g: &Gen<'a>,
+fn stage_rt_constraint<
+    'a,
+    B: const_eval::BuiltinsAccess,
+    C: std::borrow::Borrow<stage::GenCore<'a>>,
+>(
+    g: &Gen<'a, B, C>,
     residual: &[(&'a Ast, Env<'a>)],
     short: bool,
 ) -> Result<(Cx, Vec<String>)> {
