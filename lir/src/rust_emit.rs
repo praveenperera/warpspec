@@ -438,7 +438,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     }
 
     if opts.emit_abi_helpers && m.meta.words > 0 {
-        emit_abi_helpers(m.meta.words, &mut out);
+        emit_abi_helpers(m.meta.words, &reserved_globals, &mut out);
         out.push('\n');
     }
 
@@ -763,26 +763,49 @@ fn emit_meta_consts(m: &Module, existing: &HashSet<&str>, out: &mut String) -> R
     Ok(())
 }
 
-fn emit_abi_helpers(words: u64, out: &mut String) {
-    let loads: Vec<String> = (0..words).map(|i| format!("*p.add({i})")).collect();
+fn fresh_param(base: &str, reserved: &HashSet<String>, used: &mut HashSet<String>) -> String {
+    if !reserved.contains(base) && used.insert(base.to_string()) {
+        return base.to_string();
+    }
+    let sep = if base.ends_with('_') { "" } else { "_" };
+    let mut k: u64 = 1;
+    loop {
+        let cand = format!("{base}{sep}{k}");
+        if !reserved.contains(&cand) && used.insert(cand.clone()) {
+            return cand;
+        }
+        k += 1;
+    }
+}
+
+fn emit_abi_helpers(words: u64, reserved_globals: &HashSet<String>, out: &mut String) {
+    let mut load_used = HashSet::new();
+    let lp = fresh_param("ws_p", reserved_globals, &mut load_used);
+    let loads: Vec<String> = (0..words).map(|i| format!("*{lp}.add({i})")).collect();
     writeln!(
         out,
-        "/// # Safety\n/// `p` must point to {words} readable `u64` words.\n#[inline(always)]\npub unsafe fn load(p: *const u64) -> State {{\n    unsafe {{ [{}] }}\n}}\n",
+        "/// # Safety\n/// `{lp}` must point to {words} readable `u64` words.\n#[inline(always)]\npub unsafe fn load({lp}: *const u64) -> State {{\n    unsafe {{ [{}] }}\n}}\n",
         loads.join(", ")
     )
     .unwrap();
+    let mut store_used = HashSet::new();
+    let sp = fresh_param("ws_p", reserved_globals, &mut store_used);
+    let ss = fresh_param("ws_s", reserved_globals, &mut store_used);
     writeln!(
         out,
-        "/// # Safety\n/// `p` must point to {words} writable `u64` words.\n#[inline(always)]\npub unsafe fn store(p: *mut u64, s: &State) {{\n    unsafe {{"
+        "/// # Safety\n/// `{sp}` must point to {words} writable `u64` words.\n#[inline(always)]\npub unsafe fn store({sp}: *mut u64, {ss}: &State) {{\n    unsafe {{"
     )
     .unwrap();
     for i in 0..words {
-        writeln!(out, "        *p.add({i}) = s[{i}];").unwrap();
+        writeln!(out, "        *{sp}.add({i}) = {ss}[{i}];").unwrap();
     }
     writeln!(out, "    }}\n}}\n").unwrap();
+    let mut slot_used = HashSet::new();
+    let fp = fresh_param("ws_fp", reserved_globals, &mut slot_used);
+    let cap = fresh_param("ws_cap", reserved_globals, &mut slot_used);
     writeln!(
         out,
-        "#[inline(always)]\npub fn slot_of(fp: u64, cap: u64) -> u64 {{\n    ((fp >> 32) * cap) >> 32\n}}"
+        "#[inline(always)]\npub fn slot_of({fp}: u64, {cap}: u64) -> u64 {{\n    (({fp} >> 32) * {cap}) >> 32\n}}"
     )
     .unwrap();
 }
@@ -1009,8 +1032,15 @@ fn emit_pruned_trace_module(
     trace_reserved.insert("Visit".to_string());
     trace_reserved.insert("init_pruned_var".to_string());
     for f in &pt.funcs {
-        if !is_valid_ident(&f.name) {
-            return Err(format!("invalid trace decoder identifier `{}`", f.name));
+        let valid_decoder = f.name == "pruned_var"
+            || f.name
+                .strip_prefix('u')
+                .is_some_and(|k| !k.is_empty() && k.bytes().all(|b| b.is_ascii_digit()));
+        if !valid_decoder {
+            return Err(format!(
+                "trace decoder `{}` must be named `pruned_var` or `u<digits>` to round-trip",
+                f.name
+            ));
         }
         if !trace_names.insert(f.name.as_str()) || base_fn_passes.contains_key(f.name.as_str()) {
             return Err(format!(
@@ -1075,27 +1105,31 @@ fn emit_pruned_trace_module(
     .unwrap();
     out.push_str(&decoders_out);
 
+    let mut init_used = HashSet::new();
+    let pj = fresh_param("ws_j", &trace_reserved, &mut init_used);
+    let pi = fresh_param("ws_i", &trace_reserved, &mut init_used);
+    let pv = fresh_param("ws_v", &trace_reserved, &mut init_used);
     writeln!(
         out,
-        "    pub fn init_pruned_var<V: Visit>(j: usize, i: usize, v: &mut V) {{\n        match (j, i) {{"
+        "    pub fn init_pruned_var<V: Visit>({pj}: usize, {pi}: usize, {pv}: &mut V) {{\n        match ({pj}, {pi}) {{"
     )
     .unwrap();
     for ((j, i), ops) in &pt.init {
         write!(out, "            ({j}, {i}) => {{").unwrap();
         for op in ops {
             match op {
-                VisitOp::Int(n) => write!(out, " v.int({n}i64);").unwrap(),
-                VisitOp::Bool(b) => write!(out, " v.boolean({b});").unwrap(),
-                VisitOp::String(s) => write!(out, " v.string({});", rust_str_lit(s)).unwrap(),
+                VisitOp::Int(n) => write!(out, " {pv}.int({n}i64);").unwrap(),
+                VisitOp::Bool(b) => write!(out, " {pv}.boolean({b});").unwrap(),
+                VisitOp::String(s) => write!(out, " {pv}.string({});", rust_str_lit(s)).unwrap(),
                 VisitOp::ModelValue(s) => {
-                    write!(out, " v.model_value({});", rust_str_lit(s)).unwrap()
+                    write!(out, " {pv}.model_value({});", rust_str_lit(s)).unwrap()
                 }
                 VisitOp::Open(k) => {
                     let kind = visit_kind_ident(*k)?;
-                    write!(out, " v.open(Kind::{kind});").unwrap();
+                    write!(out, " {pv}.open(Kind::{kind});").unwrap();
                 }
-                VisitOp::Field(s) => write!(out, " v.field({});", rust_str_lit(s)).unwrap(),
-                VisitOp::Close => write!(out, " v.close();").unwrap(),
+                VisitOp::Field(s) => write!(out, " {pv}.field({});", rust_str_lit(s)).unwrap(),
+                VisitOp::Close => write!(out, " {pv}.close();").unwrap(),
             }
         }
         writeln!(out, " }}").unwrap();

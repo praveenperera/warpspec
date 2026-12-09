@@ -203,6 +203,91 @@ const CPU_TRACE_FNS: &[&str] = &[
     "live_tableau",
 ];
 
+fn collect_calls_block<'a>(b: &'a Block, out: &mut Vec<&'a str>) {
+    fn in_expr<'a>(e: &'a Expr, out: &mut Vec<&'a str>) {
+        match &e.kind {
+            ExprKind::Call { func, args, .. } => {
+                out.push(func.as_str());
+                for a in args {
+                    match a {
+                        Arg::Value(x) => in_expr(x, out),
+                        Arg::Place(p) => in_place(p, out),
+                    }
+                }
+            }
+            ExprKind::Block { body, .. } => collect_calls_block(body, out),
+            ExprKind::Unary(_, x)
+            | ExprKind::Cast(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Fill(x)
+            | ExprKind::Sink(SinkCall::Emit(x) | SinkCall::Pruned(x)) => in_expr(x, out),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                in_expr(a, out);
+                in_expr(b, out);
+            }
+            ExprKind::Select(c, a, b) => {
+                in_expr(c, out);
+                in_expr(a, out);
+                in_expr(b, out);
+            }
+            ExprKind::Intrinsic(_, xs)
+            | ExprKind::Array(xs)
+            | ExprKind::Tuple(xs)
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => {
+                for x in xs {
+                    in_expr(x, out);
+                }
+            }
+            _ => {}
+        }
+    }
+    fn in_place<'a>(p: &'a Place, out: &mut Vec<&'a str>) {
+        match p {
+            Place::Local(_) => {}
+            Place::Index(b, i) => {
+                in_place(b, out);
+                in_expr(i, out);
+            }
+            Place::Field(b, _) => in_place(b, out),
+        }
+    }
+    for s in &b.stmts {
+        match s {
+            Stmt::Let { init: e, .. }
+            | Stmt::Expr(e)
+            | Stmt::Return(Some(e))
+            | Stmt::Exit { value: Some(e), .. } => in_expr(e, out),
+            Stmt::Assign { place, value } => {
+                in_place(place, out);
+                in_expr(value, out);
+            }
+            Stmt::LetRef { place, .. } => in_place(place, out),
+            Stmt::If { cond, then, els } => {
+                in_expr(cond, out);
+                collect_calls_block(then, out);
+                if let Some(els) = els {
+                    collect_calls_block(els, out);
+                }
+            }
+            Stmt::While { cond, body } => {
+                in_expr(cond, out);
+                collect_calls_block(body, out);
+            }
+            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+                collect_calls_block(body, out);
+            }
+            Stmt::Switch { scrutinee, arms } => {
+                in_expr(scrutinee, out);
+                for a in arms {
+                    collect_calls_block(&a.body, out);
+                }
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
+        }
+    }
+}
+
 fn emit_text(m: &Module, d: Cxx) -> R<String> {
     let mut e = Emitter {
         d,
@@ -215,10 +300,34 @@ fn emit_text(m: &Module, d: Cxx) -> R<String> {
     }
     let mut protos = String::new();
     let mut fns = String::new();
-    // the faults a counterexample trace on the CPU tells apart, which no kernel calls
-    for f in m
+    // Skip CPU-only trace/fault helpers unless an emitted GPU function actually calls them
+    // (e.g. `live_state` delegating to `live_init`).
+    let mut by_name: std::collections::HashMap<&str, &Func> = std::collections::HashMap::new();
+    for f in m.all_funcs() {
+        by_name.insert(f.name.as_str(), f);
+    }
+    let mut reachable: std::collections::HashSet<&str> = std::collections::HashSet::new();
+    let mut stack: Vec<&Func> = m
         .all_funcs()
         .filter(|f| !CPU_TRACE_FNS.contains(&f.name.as_str()))
+        .collect();
+    for f in &stack {
+        reachable.insert(f.name.as_str());
+    }
+    while let Some(cur) = stack.pop() {
+        let mut called = Vec::new();
+        collect_calls_block(&cur.body, &mut called);
+        for callee in called {
+            if let Some(&target) = by_name.get(callee)
+                && reachable.insert(target.name.as_str())
+            {
+                stack.push(target);
+            }
+        }
+    }
+    for f in m
+        .all_funcs()
+        .filter(|f| reachable.contains(f.name.as_str()))
     {
         let head = e.head(f).map_err(|err| format!("{}: {err}", f.name))?;
         writeln!(protos, "{head};").unwrap();

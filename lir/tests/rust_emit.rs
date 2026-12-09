@@ -2936,8 +2936,10 @@ fn main() {{
     );
     // Also exercise `pruned_trace` sink-width validation specifically.
     let mut bad_trace_emit = ns_mod.clone();
+    let mut bad_trace_fn = bad_emit_raw.funcs.pop().unwrap();
+    bad_trace_fn.name = "pruned_var".into();
     bad_trace_emit.pruned_trace = Some(Ok(warpspec_lir::ir::PrunedTrace {
-        funcs: vec![bad_emit_raw.funcs.pop().unwrap()],
+        funcs: vec![bad_trace_fn],
         strings: vec![],
         init: vec![],
     }));
@@ -2974,15 +2976,20 @@ fn main() {{
         .expect("sink width inferred from assignment index expression");
     assert!(ais_emitted.contains("pub type State = [u64; 1];"));
 
-    // Top-level constants named `ws_sink` and `ws_v` must not collide with the generated sink or
-    // trace visitor parameter bindings.
+    // Top-level constants named `ws_sink`, `ws_v`, `p`, and `j` must not collide with
+    // generated sink, trace visitor, ABI helper, or `init_pruned_var` parameter bindings.
     let mut mb_ws_const = ModuleBuilder::new();
     mb_ws_const
         .set_init(1, vec![0], 1)
         .set_check_deadlock(false);
+    mb_ws_const.meta_mut().pruned_checks = true;
+    mb_ws_const.meta_mut().pruned_lowered = true;
+    mb_ws_const.meta_mut().init_pruned = vec![1];
     mb_ws_const.add_u64_const("W", 1).unwrap();
     mb_ws_const.add_u32_const("ws_sink", 0).unwrap();
     mb_ws_const.add_u32_const("ws_v", 0).unwrap();
+    mb_ws_const.add_u64_const("p", 0).unwrap();
+    mb_ws_const.add_u64_const("j", 0).unwrap();
     mb_ws_const
         .func("successors", Ty::Int(Int::U32), true, |fb| {
             let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
@@ -3005,13 +3012,60 @@ fn main() {{
             fb.body().ret(w)
         })
         .unwrap();
-    let ws_c_emitted = emit_rust_with(&mb_ws_const.finish().unwrap(), &RustOptions::default())
-        .expect("emit with ws_sink/ws_v constants");
+    let mut ws_c_mod = mb_ws_const.finish().unwrap();
+    ws_c_mod.pruned_trace = ts_mod.pruned_trace.clone();
+    if let Some(Ok(pt)) = &mut ws_c_mod.pruned_trace {
+        pt.funcs[0].body.stmts = vec![warpspec_lir::ir::Stmt::Expr(warpspec_lir::ir::Expr {
+            kind: warpspec_lir::ir::ExprKind::Host(
+                warpspec_lir::ir::HostFn::VisitInt,
+                vec![warpspec_lir::ir::Expr {
+                    kind: warpspec_lir::ir::ExprKind::Int(1),
+                    ty: Ty::Int(Int::I64),
+                }],
+            ),
+            ty: Ty::Unit,
+        })];
+        pt.init = vec![((0, 0), vec![warpspec_lir::ir::VisitOp::Int(7)])];
+    }
+    let ws_c_emitted = emit_rust_with(
+        &ws_c_mod,
+        &RustOptions {
+            emit_abi_helpers: true,
+            ..RustOptions::default()
+        },
+    )
+    .expect("emit with ws_sink/ws_v/p/j constants, ABI helpers, and trace");
     let ws_c_rs = dir.join("ws_param_const.rs");
     let ws_c_rlib = dir.join("libws_param_const.rlib");
     std::fs::write(&ws_c_rs, &ws_c_emitted.code).unwrap();
     compile_lib(&ws_c_rs, &ws_c_rlib, &["-C", "overflow-checks=on"])
-        .expect("ws_sink/ws_v constants do not collide with sink/visit parameter bindings");
+        .expect("ws_sink/ws_v/p/j constants do not collide with any generated parameter bindings");
+
+    // Non-canonical trace decoder helper name (`decode_helper`) must be rejected by `emit_rust`
+    // so emitted trace modules always round-trip through `lower_checking_pruned`.
+    let mut bad_trace_name = ws_c_mod.clone();
+    if let Some(Ok(pt)) = &mut bad_trace_name.pruned_trace {
+        let mut extra = pt.funcs[0].clone();
+        extra.name = "decode_helper".into();
+        pt.funcs.push(extra);
+    }
+    assert!(
+        emit_rust(&bad_trace_name).is_err(),
+        "emit_rust must reject non-canonical trace decoder names"
+    );
+
+    // `live::state` delegating to `live::init` emits a defined `m_live_init` in CUDA C++.
+    let live_call_init_src = live_const_src.replace(
+        "pub fn state(_s: &State, _init: bool, out: &mut [u64; 1]) -> u32 {\n        out[0] = helper([0u64; STATE_ATOMS]);\n        0\n    }",
+        "pub fn init(_s: &State, out: &mut [u64; 1]) -> u32 {\n        out[0] = helper([0u64; STATE_ATOMS]);\n        0\n    }\n    pub fn state(s: &State, _init: bool, out: &mut [u64; 1]) -> u32 {\n        init(s, out)\n    }",
+    );
+    let lci_mod = lower(&live_call_init_src).expect("live::state calling live::init lowers");
+    let lci_cuda = warpspec_lir::emit(&lci_mod, warpspec_lir::Dialect::Cuda)
+        .expect("emit CUDA with live_init");
+    assert!(
+        lci_cuda.matches("m_live_init(").count() >= 3,
+        "CUDA must declare, define, and call m_live_init when called by live_state:\n{lci_cuda}"
+    );
 
     // Unit-valued expression block inside `trace::pruned_var` (`let _: () = { v.int(0); v.int(1) };`)
     // yields `()` cleanly and visits all values without aborting replay.

@@ -1572,6 +1572,21 @@ fn builder_rejects_all_malformed_constructs() {
         mb_bad_init_ty.finish(),
         Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT"
     ));
+    // Even an explicit `INIT` constant whose type and values match `meta.init` is rejected
+    // because `INIT` is owned exclusively by `Meta`.
+    let mut mb_matching_init = ModuleBuilder::new();
+    mb_matching_init.set_init(1, vec![0], 1);
+    mb_matching_init
+        .add_const(
+            "INIT",
+            Ty::Array(Box::new(Ty::Array(Box::new(Ty::Int(Int::U64)), 1)), 1),
+            ConstVal::Array(vec![ConstVal::Array(vec![ConstVal::Int(0)])]),
+        )
+        .unwrap();
+    assert!(matches!(
+        mb_matching_init.finish(),
+        Err(BuildError::InvalidConstVal { ref name, .. }) if name == "INIT"
+    ));
     // `sink_emit` with the wrong word count (`[u64; 1]` when `W = 2`) is rejected.
     let mut mb_bad_emit_w = ModuleBuilder::new();
     mb_bad_emit_w.set_init(2, vec![0, 0], 1);
