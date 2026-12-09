@@ -214,16 +214,18 @@ impl Product<'_, '_> {
     }
 
     /// The initial pairs' nodes, in the order of the initial states, then of the tableau
-    fn inits(&self) -> Vec<u32> {
-        let mut out = Vec::new();
+    fn inits(&self, gate: &Gate) -> R<BudgetedVec<u32>> {
+        let mut out: BudgetedVec<u32> = BudgetedVec::new();
         for &s in &self.g.init {
             for (q, node) in self.nodes.iter().enumerate() {
                 if node.init && self.state_ok(q, s) {
-                    out.push(self.id(s, q));
+                    out.push(self.id(s, q), Some(gate), || {
+                        format!("the liveness initial pairs of {} states", self.g.init.len())
+                    })?;
                 }
             }
         }
-        out
+        Ok(out)
     }
 }
 
@@ -370,7 +372,7 @@ fn late_pairs_reach_their_views(p: &Product, clock: &mut Clock) -> R<bool> {
     let set = |m: &mut [u64], at: usize| m[at / 64] |= 1 << (at % 64);
     let bit = |m: &[u64], at: usize| m[at / 64] >> (at % 64) & 1 != 0;
     let mut queue: BudgetedDeque<u32> = BudgetedDeque::new();
-    for v in p.inits() {
+    for v in p.inits(gate)? {
         let (s, q) = (p.st[v as usize], p.q[v as usize]);
         set(&mut timely, s as usize * kw * 64 + usize::from(q));
         queue.push_back(v, Some(gate), || {
@@ -380,17 +382,24 @@ fn late_pairs_reach_their_views(p: &Product, clock: &mut Clock) -> R<bool> {
             )
         })?;
     }
+    let mut next: BudgetedVec<(u32, usize)> = BudgetedVec::new();
     while let Some(v) = queue.pop_front() {
         clock.tick()?;
         let s = p.st[v as usize];
-        let mut next = Vec::new();
-        p.each(v, |w, _, t| {
+        next.clear();
+        p.try_each(v, |w, _, t| {
             let at = t as usize * kw * 64 + usize::from(p.q[w as usize]);
             if t > s && !bit(&timely, at) {
-                next.push((w, at));
+                next.push((w, at), Some(gate), || {
+                    format!(
+                        "the liveness VIEW timeliness queue of {} states",
+                        g.states.len()
+                    )
+                })?;
             }
-        });
-        for (w, at) in next {
+            Ok(())
+        })?;
+        for &(w, at) in &next {
             if !bit(&timely, at) {
                 set(&mut timely, at);
                 queue.push_back(w, Some(gate), || {
@@ -489,7 +498,7 @@ struct Scc {
     found_any: bool,
     first_only: bool,
     /// When collecting, the distinct graph states of each fair accepting component found
-    comps: Option<Vec<Vec<u32>>>,
+    comps: Option<BudgetedVec<Vec<u32>>>,
     /// When a target is given, the nodes from which the outer pass found it reachable
     reaches_target: Option<BudgetedVec<bool>>,
 }
@@ -535,7 +544,7 @@ impl Scc {
             next_label: 1,
             found_any: false,
             first_only,
-            comps: collect.then(Vec::new),
+            comps: collect.then(BudgetedVec::new),
             reaches_target,
         })
     }
@@ -783,10 +792,20 @@ impl Scc {
                 self.found[u as usize] = true;
             }
             if let Some(comps) = self.comps.as_mut() {
-                let mut st: Vec<u32> = members.iter().map(|&u| p.st[u as usize]).collect();
+                let gate = &clock.m.memory;
+                let n = p.len();
+                let mut st: BudgetedVec<u32> =
+                    BudgetedVec::with_capacity(members.len(), Some(gate), || {
+                        format!("the liveness accepting components of {n} product nodes")
+                    })?;
+                for &u in members {
+                    st.push_within_capacity(p.st[u as usize]);
+                }
                 st.sort_unstable();
-                st.dedup();
-                comps.push(st);
+                st.dedup_by_key(|s| *s);
+                comps.push(st.into_inner(), Some(gate), || {
+                    format!("the liveness accepting components of {n} product nodes")
+                })?;
             }
             return Ok(());
         }
@@ -961,7 +980,7 @@ pub(super) fn check(
             .collect(),
         fair,
     };
-    let inits = p.inits();
+    let inits = p.inits(&clock.m.memory)?;
     let scc = search(&p, &rules, &inits, g.view, false, None, &mut clock)?;
     if !scc.found_any {
         return Ok(None);
@@ -1025,17 +1044,13 @@ pub(super) fn check(
         for &v in &comp {
             comp_states.push_within_capacity(p.st[v as usize]);
         }
-        comp_states.sort_by_key_budgeted(
-            Some(&clock.m.memory),
-            || format!("the liveness component states of {} nodes", comp.len()),
-            |&s| s,
-        )?;
+        comp_states.sort_unstable();
         comp_states.dedup_by_key(|s| *s);
         out.comp_states = comp_states.into_inner();
         // the search stopped at the first component; another finds them all, recording
         // which nodes reach the selected one
         let all = search(&p, &rules, &inits, false, true, Some(&found), &mut clock)?;
-        out.accepting = all.comps.unwrap_or_default();
+        out.accepting = all.comps.map(BudgetedVec::into_inner).unwrap_or_default();
         if out.accepting.len() > 1 {
             let reaches = all.reaches_target.as_deref().expect("a target was given");
             out.ambiguous = !unique_first_component(&p, &found, &all.found, reaches, &mut clock)?;
@@ -1158,7 +1173,7 @@ fn stems_into(p: &Product, inits: &[u32], found: &[bool], clock: &mut Clock) -> 
             Ok(())
         })?;
     }
-    edges.sort_by_key_budgeted(Some(gate), why, |&e| e)?;
+    edges.sort_unstable();
     edges.dedup_by_key(|e| *e);
     Ok(Stems {
         roots: roots.into_inner(),

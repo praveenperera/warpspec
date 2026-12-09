@@ -184,80 +184,62 @@ impl<'a> Scopes<'a> {
     }
 
     /// Returns every candidate target module for a named `INSTANCE` `instance_name` visible in
-    /// module `module`, in SANY's declaration order (own declarations first, then depth-first
-    /// through `EXTENDS` and bare `INSTANCE` imports in declared order so an earlier import's
-    /// full transitive context precedes a later import). When `include_local` is `true`,
-    /// `module`'s own `LOCAL` named instances are included; inherited `LOCAL` instances are
-    /// always skipped, and when `include_local` is `false` (nested lookup inside an
-    /// instantiated module), even `module`'s own `LOCAL` named instances are skipped.
+    /// module `module`, in SANY's declaration order: `EXTENDS` (depth-first, in declared order)
+    /// before the module's own `INSTANCE` units (in declared order, with bare `INSTANCE`s
+    /// traversed depth-first). Uses an explicit stack so deep acyclic import graphs cannot
+    /// overflow the call stack. When `include_local` is `true`, `module`'s own `LOCAL`
+    /// instances are included; inherited `LOCAL` instances are always skipped, and when
+    /// `include_local` is `false` (nested lookup inside an instantiated module), even
+    /// `module`'s own `LOCAL` instances are skipped.
     pub fn named_instance_modules(
         &self,
         module: &str,
         instance_name: &str,
         include_local: bool,
     ) -> Vec<&str> {
-        fn visit<'a>(
-            scopes: &'a Scopes<'a>,
-            root: &str,
-            m: &'a str,
-            instance_name: &str,
-            include_local: bool,
-            seen: &mut HashSet<&'a str>,
-            out: &mut Vec<&'a str>,
-        ) {
-            if !seen.insert(m) {
-                return;
-            }
-            let Some((md, _)) = scopes.module(m) else {
-                return;
-            };
-            let allow_local = include_local && m == root;
-            for inst in &md.instances {
-                if !inst.name.is_empty()
-                    && inst.name == instance_name
-                    && (!inst.local || allow_local)
-                    && !out.contains(&inst.module.as_str())
-                {
-                    out.push(inst.module.as_str());
-                }
-            }
-            for e in &md.extends {
-                visit(
-                    scopes,
-                    root,
-                    e.as_str(),
-                    instance_name,
-                    include_local,
-                    seen,
-                    out,
-                );
-            }
-            for inst in &md.instances {
-                if inst.name.is_empty() && (!inst.local || allow_local) {
-                    visit(
-                        scopes,
-                        root,
-                        inst.module.as_str(),
-                        instance_name,
-                        include_local,
-                        seen,
-                        out,
-                    );
-                }
-            }
+        enum Work<'a> {
+            Visit(&'a str),
+            Emit(&'a str),
         }
-        let mut out = Vec::new();
-        let mut seen = HashSet::new();
-        if let Some((root_md, _)) = self.module(module) {
-            visit(
-                self,
-                module,
-                root_md.name.as_str(),
-                instance_name,
-                include_local,
-                &mut seen,
-                &mut out,
-            );
+        let mut out: Vec<&str> = Vec::new();
+        let mut seen: HashSet<&str> = HashSet::new();
+        let Some((root_md, _)) = self.module(module) else {
+            return out;
+        };
+        let root_name = root_md.name.as_str();
+        let mut stack: Vec<Work<'_>> = vec![Work::Visit(root_name)];
+        while let Some(item) = stack.pop() {
+            match item {
+                Work::Emit(target) => {
+                    if !out.contains(&target) {
+                        out.push(target);
+                    }
+                }
+                Work::Visit(m) => {
+                    if !seen.insert(m) {
+                        continue;
+                    }
+                    let Some((md, _)) = self.module(m) else {
+                        continue;
+                    };
+                    let allow_local = include_local && m == root_name;
+                    // Push in reverse order so the LIFO stack pops `EXTENDS` first (in order),
+                    // followed by `md.instances` in declared order.
+                    for inst in md.instances.iter().rev() {
+                        if inst.local && !allow_local {
+                            continue;
+                        }
+                        if inst.name.is_empty() {
+                            stack.push(Work::Visit(inst.module.as_str()));
+                        } else if inst.name == instance_name {
+                            stack.push(Work::Emit(inst.module.as_str()));
+                        }
+                    }
+                    for e in md.extends.iter().rev() {
+                        stack.push(Work::Visit(e.as_str()));
+                    }
+                }
+            }
         }
         out
     }
