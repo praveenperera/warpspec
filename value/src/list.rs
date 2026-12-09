@@ -81,14 +81,15 @@ impl<T> List<T> {
         unsafe { self.ptr.as_ptr().cast::<u8>().add(offset).cast::<T>() }
     }
 
-    /// An allocation for a list of `len` parts, its header written and its parts not.
-    fn alloc_for(len: usize) -> NonNull<Header> {
-        let (layout, _) = Self::layout(len);
+    /// Fallible allocation for a list of `len` parts, returning `None` on layout overflow or
+    /// allocation failure rather than aborting.
+    fn try_alloc_for(len: usize) -> Option<NonNull<Header>> {
+        let parts = Layout::array::<T>(len).ok()?;
+        let (whole, _) = Layout::new::<Header>().extend(parts).ok()?;
+        let layout = whole.pad_to_align();
         // SAFETY: the layout is nonzero in size, as it holds the header.
         let raw = unsafe { alloc(layout) };
-        let Some(ptr) = NonNull::new(raw.cast::<Header>()) else {
-            handle_alloc_error(layout)
-        };
+        let ptr = NonNull::new(raw.cast::<Header>())?;
         // SAFETY: `raw` is a fresh allocation of `layout`, which holds a header at 0.
         unsafe {
             ptr.as_ptr().write(Header {
@@ -98,13 +99,19 @@ impl<T> List<T> {
                 model: Cell::new(Flag::Unknown),
             });
         }
-        ptr
+        Some(ptr)
     }
 
-    /// A list of the parts of `v`, moved into one allocation.
-    fn from_vec(mut v: Vec<T>) -> Self {
+    /// An allocation for a list of `len` parts, its header written and its parts not.
+    fn alloc_for(len: usize) -> NonNull<Header> {
+        let (layout, _) = Self::layout(len);
+        Self::try_alloc_for(len).unwrap_or_else(|| handle_alloc_error(layout))
+    }
+
+    /// Fallibly moves the parts of `v` into one allocation, returning `None` on OOM.
+    pub fn try_from_vec(mut v: Vec<T>) -> Option<Self> {
         let len = v.len();
-        let ptr = Self::alloc_for(len);
+        let ptr = Self::try_alloc_for(len)?;
         let (_, offset) = Self::layout(len);
         // SAFETY: the allocation holds `len` parts at `offset`; the parts are moved out of
         // `v`, which then forgets them.
@@ -113,10 +120,98 @@ impl<T> List<T> {
             std::ptr::copy_nonoverlapping(v.as_ptr(), parts, len);
             v.set_len(0);
         }
-        List {
+        Some(List {
             ptr,
             _parts: PhantomData,
+        })
+    }
+
+    /// Fallibly clones `xs` into one allocation, returning `None` on OOM.
+    pub fn try_from_slice(xs: &[T]) -> Option<Self>
+    where
+        T: Clone,
+    {
+        Self::try_from_exact_len(xs.len(), xs.iter().cloned()).ok()
+    }
+
+    /// Fallibly writes up to `len` items from `it` into one allocation. Returns `Ok(list)` if
+    /// `it` yielded exactly `len` items, `Err(None)` on OOM, or `Err(Some(partial_vec))` if `it`
+    /// yielded fewer or more than `len` items (with any pulled items preserved in `partial_vec`
+    /// and the rest still in `it`).
+    pub fn try_from_exact_len(
+        len: usize,
+        it: impl Iterator<Item = T>,
+    ) -> Result<Self, Option<Vec<T>>> {
+        let mut it = it;
+        struct Partial<T> {
+            ptr: NonNull<Header>,
+            parts: *mut T,
+            written: usize,
+            _parts: PhantomData<T>,
         }
+        impl<T> Drop for Partial<T> {
+            fn drop(&mut self) {
+                // SAFETY: `written` parts were written at `parts`, and the allocation was
+                // made by `try_alloc_for` with the length its header holds.
+                unsafe {
+                    std::ptr::drop_in_place(std::ptr::slice_from_raw_parts_mut(
+                        self.parts,
+                        self.written,
+                    ));
+                    let (layout, _) = List::<T>::layout(self.ptr.as_ref().len);
+                    dealloc(self.ptr.as_ptr().cast::<u8>(), layout);
+                }
+            }
+        }
+        let Some(ptr) = Self::try_alloc_for(len) else {
+            return Err(None);
+        };
+        let (_, offset) = Self::layout(len);
+        let mut partial = Partial {
+            ptr,
+            // SAFETY: the parts start `offset` bytes into the allocation.
+            parts: unsafe { ptr.as_ptr().cast::<u8>().add(offset).cast::<T>() },
+            written: 0,
+            _parts: PhantomData::<T>,
+        };
+        while partial.written < len {
+            let Some(x) = it.next() else { break };
+            // SAFETY: slot `written` is below `len`, so inside the allocation, and unwritten.
+            unsafe { partial.parts.add(partial.written).write(x) };
+            partial.written += 1;
+        }
+        let extra = it.next();
+        if partial.written == len && extra.is_none() {
+            std::mem::forget(partial);
+            return Ok(List {
+                ptr,
+                _parts: PhantomData,
+            });
+        }
+        let mut v = Vec::new();
+        if v.try_reserve_exact(partial.written + usize::from(extra.is_some()))
+            .is_err()
+        {
+            return Err(None);
+        }
+        // SAFETY: the `written` parts are moved out, and `written` is reset so the guard
+        // frees the allocation without dropping them again.
+        unsafe {
+            v.extend((0..partial.written).map(|i| partial.parts.add(i).read()));
+        }
+        partial.written = 0;
+        drop(partial);
+        if let Some(x) = extra {
+            v.push(x);
+        }
+        Err(Some(v))
+    }
+
+    /// A list of the parts of `v`, moved into one allocation.
+    fn from_vec(v: Vec<T>) -> Self {
+        let len = v.len();
+        let (layout, _) = Self::layout(len);
+        Self::try_from_vec(v).unwrap_or_else(|| handle_alloc_error(layout))
     }
 
     /// A list of the `len` parts `it` yields, written straight into one allocation, as

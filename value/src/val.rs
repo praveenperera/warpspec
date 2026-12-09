@@ -223,45 +223,46 @@ impl<'a> Budget<'a> {
     }
 
     /// `xs` as the entries a value holds, which copies them: the copy is admitted as
-    /// [`Budget::push`] admits a growth (including the `List` header).
+    /// [`Budget::push`] admits a growth (including the `List` header) and fails cleanly on OOM.
     pub fn items<T>(&self, xs: Vec<T>) -> R<Items<T>> {
-        let bytes =
-            List::<T>::allocation_bytes(xs.len()).ok_or_else(|| self.failed::<T>(xs.len()))?;
+        let len = xs.len();
+        let bytes = List::<T>::allocation_bytes(len).ok_or_else(|| self.failed::<T>(len))?;
         self.admit(bytes)?;
+        let list = List::try_from_vec(xs).ok_or_else(|| self.failed::<T>(len))?;
         self.record_growth(bytes);
-        Ok(Items(List::from(xs)))
+        Ok(Items(list))
     }
 
     /// A copy of `xs` as the entries a value holds, admitted as [`Budget::items`] admits one,
-    /// with no vector between (including the `List` header).
+    /// with no vector between (including the `List` header) and fails cleanly on OOM.
     pub fn items_of<T: Clone>(&self, xs: &[T]) -> R<Items<T>> {
-        let bytes =
-            List::<T>::allocation_bytes(xs.len()).ok_or_else(|| self.failed::<T>(xs.len()))?;
+        let len = xs.len();
+        let bytes = List::<T>::allocation_bytes(len).ok_or_else(|| self.failed::<T>(len))?;
         self.admit(bytes)?;
+        let list = List::try_from_slice(xs).ok_or_else(|| self.failed::<T>(len))?;
         self.record_growth(bytes);
-        Ok(Items(List::from(xs)))
+        Ok(Items(list))
     }
 
     /// The `n` entries `xs` yields as the entries a value holds, admitted and charged before
     /// any is made (including the `List` header), so nested allocations see the outer charge:
-    /// built in one allocation where `xs` promises exact length `n`, otherwise collected through
-    /// a budgeted vector so an underestimated `n` never allocates unboundedly before admission.
-    pub fn items_from<T>(&self, n: usize, xs: impl Iterator<Item = T>) -> R<Items<T>> {
+    /// built in one fallible allocation where `xs` yields exactly `n` items; if `xs` yields
+    /// more or fewer, remaining items are collected through budgeted [`Budget::push`].
+    pub fn items_from<T>(&self, n: usize, mut xs: impl Iterator<Item = T>) -> R<Items<T>> {
         let bytes = List::<T>::allocation_bytes(n).ok_or_else(|| self.failed::<T>(n))?;
         self.admit(bytes)?;
         if xs.size_hint() == (n, Some(n)) {
             self.record_growth(bytes);
-            let list: List<T> = xs.collect();
-            if list.len() > n {
-                let actual = List::<T>::allocation_bytes(list.len())
-                    .ok_or_else(|| self.failed::<T>(list.len()))?;
-                let extra = actual.saturating_sub(bytes);
-                if extra > 0 {
-                    self.admit(extra)?;
-                    self.record_growth(extra);
+            match List::try_from_exact_len(n, xs.by_ref()) {
+                Ok(list) => Ok(Items(list)),
+                Err(None) => Err(self.failed::<T>(n)),
+                Err(Some(mut v)) => {
+                    for x in xs {
+                        self.push(&mut v, x)?;
+                    }
+                    self.items(v)
                 }
             }
-            Ok(Items(list))
         } else {
             let v = self.collect(xs)?;
             self.items(v)

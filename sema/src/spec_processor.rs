@@ -180,10 +180,16 @@ impl<'a> SpecProcessor<'a> {
         // Handle named instance paths such as `I!Op` or `I!J!Op`: a named instance creates its
         // own copy that sees module-scoped body overrides and Java standard bindings, never an
         // unscoped root override on `Op`.
-        if let Some((inst_name, rest)) = name.split_once('!')
-            && let Some(target_mod) = self.scopes.named_instance_module(module_name, inst_name)
-        {
-            return self.resolve_named_instance_member(target_mod, rest);
+        if let Some((inst_name, rest)) = name.split_once('!') {
+            let targets = self.scopes.named_instance_modules(module_name, inst_name);
+            if !targets.is_empty() {
+                for target_mod in targets {
+                    if let Some(resolved) = self.resolve_named_instance_member(target_mod, rest) {
+                        return resolved;
+                    }
+                }
+                return ResolvedOverride::SpecBody;
+            }
         }
 
         // 1. Check unscoped override on this exact declaration (takes precedence over body
@@ -226,29 +232,40 @@ impl<'a> SpecProcessor<'a> {
     }
 
     /// Resolves a member accessed through a named `INSTANCE` (`I!Op` or `I!J!Op`) inside
-    /// `target_mod`: checks module-scoped body overrides along the full body-layer chain and
-    /// standard-module Java bindings, without applying unscoped root overrides on `Op`.
-    fn resolve_named_instance_member(&self, target_mod: &str, member: &str) -> ResolvedOverride {
-        if let Some((inst_name, rest)) = member.split_once('!')
-            && let Some(next_mod) = self.scopes.named_instance_module(target_mod, inst_name)
-        {
-            return self.resolve_named_instance_member(next_mod, rest);
+    /// `target_mod`: returns `None` if `target_mod` does not declare `member` (allowing sibling
+    /// bare imports with the same prefix to be searched); otherwise checks module-scoped body
+    /// overrides along the full body-layer chain and standard-module Java bindings, without
+    /// applying unscoped root overrides on `Op`.
+    fn resolve_named_instance_member(
+        &self,
+        target_mod: &str,
+        member: &str,
+    ) -> Option<ResolvedOverride> {
+        if let Some((inst_name, rest)) = member.split_once('!') {
+            for next_mod in self.scopes.named_instance_modules(target_mod, inst_name) {
+                if let Some(resolved) = self.resolve_named_instance_member(next_mod, rest) {
+                    return Some(resolved);
+                }
+            }
+            return None;
+        }
+        let scope = self.scopes.scope(target_mod)?;
+        let sym = scope.get(member)?;
+        if sym.local {
+            return None;
         }
         for layer in self.scopes.body_layers(target_mod, member) {
             if let Some(entry) = self.scoped_by_body.get(&layer) {
-                return ResolvedOverride::Cfg(entry.clone());
+                return Some(ResolvedOverride::Cfg(entry.clone()));
             }
         }
-        if let Some(scope) = self.scopes.scope(target_mod)
-            && let Some(sym) = scope.get(member)
-            && sym.standard
-        {
-            return ResolvedOverride::JavaStandard {
+        if sym.standard {
+            return Some(ResolvedOverride::JavaStandard {
                 module: sym.node.origin_module().to_string(),
                 name: member.to_string(),
-            };
+            });
         }
-        ResolvedOverride::SpecBody
+        Some(ResolvedOverride::SpecBody)
     }
 
     /// Returns the winning module-scoped overrides indexed by body [`DeclId`].
@@ -646,6 +663,54 @@ mod tests {
                 name: "F".into(),
                 kind: OverrideKind::Value(Value::Int(7)),
                 order: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn disjoint_named_instances_with_shared_prefix_resolve_each_member() {
+        let base_a = "---- MODULE BaseA ----\nF == 1\n====\n";
+        let base_b = "---- MODULE BaseB ----\nG == 2\n====\n";
+        let mid_a = "---- MODULE MidA ----\nI == INSTANCE BaseA\n====\n";
+        let mid_b = "---- MODULE MidB ----\nI == INSTANCE BaseB\n====\n";
+        let root = "---- MODULE Root ----\nINSTANCE MidB\nINSTANCE MidA\nH == {I!F, I!G}\n====\n";
+        let user = load(
+            "Root",
+            root,
+            &[
+                ("BaseA", base_a),
+                ("BaseB", base_b),
+                ("MidA", mid_a),
+                ("MidB", mid_b),
+            ],
+        );
+        let std = HashMap::new();
+        let scopes = Scopes::new(&user, &std, "Root");
+
+        let parsed = syntax_cfg::parse(
+            "Root.cfg",
+            "CONSTANTS\n  F = [BaseA] 11\n  G = [BaseB] 22\nINIT H\n",
+        )
+        .unwrap();
+        let cfg = from_config(parsed).unwrap();
+        let proc = SpecProcessor::new(&scopes, &cfg.base, &cfg.scoped_values).unwrap();
+
+        assert_eq!(
+            proc.resolve_in_name("Root", "I!F"),
+            ResolvedOverride::Cfg(OverrideEntry {
+                module: Some("BaseA".into()),
+                name: "F".into(),
+                kind: OverrideKind::Value(Value::Int(11)),
+                order: 0,
+            })
+        );
+        assert_eq!(
+            proc.resolve_in_name("Root", "I!G"),
+            ResolvedOverride::Cfg(OverrideEntry {
+                module: Some("BaseB".into()),
+                name: "G".into(),
+                kind: OverrideKind::Value(Value::Int(22)),
+                order: 1,
             })
         );
     }

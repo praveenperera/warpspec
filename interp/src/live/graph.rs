@@ -183,22 +183,23 @@ impl<'p> Recorder<'p> {
         if self.view {
             return self.expanded_views(m, from);
         }
-        let mut out = std::mem::take(&mut self.pending);
         let kept_states = self.states.len();
-        // a step reached through several actions is one edge, named by the first; the
-        // stuttering step is named by none, unless an action leaves the state as it was
-        out.push((from, None, None), Some(&m.memory), || {
+        // Reuse `self.pending`'s allocation across states so bounded runs do not re-grow and
+        // re-read `/proc/self/status` on every expanded state.
+        self.pending.push((from, None, None), Some(&m.memory), || {
             format!("the liveness graph of {kept_states} states")
         })?;
-        out.sort_by_key_budgeted(
+        self.pending.sort_by_key_budgeted(
             Some(&m.memory),
             || format!("the liveness graph of {kept_states} states"),
             |&(t, ..)| t,
         )?;
-        out.dedup_by_key(|&mut (t, ..)| t);
-        self.room(m, 1, out.len())?;
+        self.pending.dedup_by_key(|&mut (t, ..)| t);
+        let edge_count = self.pending.len();
+        self.room(m, 1, edge_count)?;
         let s = self.states[from as usize].clone();
-        for (t, label, _) in out {
+        for i in 0..edge_count {
+            let (t, label) = (self.pending[i].0, self.pending[i].1.take());
             let at = self.ebits.len();
             self.ebits.resize(at + self.ew, 0, Some(&m.memory), || {
                 format!("the liveness graph of {} states", self.states.len())
@@ -212,6 +213,7 @@ impl<'p> Recorder<'p> {
             self.dst.push_within_capacity(t);
             self.labels.push_within_capacity(label);
         }
+        self.pending.clear();
         self.off.push_within_capacity(self.dst.len());
         Ok(())
     }
@@ -221,27 +223,28 @@ impl<'p> Recorder<'p> {
     /// reached, as is each tableau atom. Edges to one node keep that order, and one with an
     /// earlier one's atoms, and successor where a tableau reads it, adds nothing
     fn expanded_views(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
-        let mut out = std::mem::take(&mut self.pending);
         let kept_states = self.states.len();
         let s = self.states[from as usize].clone();
-        out.push((from, None, Some(s.clone())), Some(&m.memory), || {
-            format!("the liveness graph of {kept_states} states")
-        })?;
-        out.sort_by_key_budgeted(
+        self.pending
+            .push((from, None, Some(s.clone())), Some(&m.memory), || {
+                format!("the liveness graph of {kept_states} states")
+            })?;
+        self.pending.sort_by_key_budgeted(
             Some(&m.memory),
             || format!("the liveness graph of {kept_states} states"),
             |&(t, ..)| t,
         )?;
+        let out_len = self.pending.len();
         let (ew, dw) = (self.ew, self.dw);
         // each successor's step and tableau atoms, every one evaluated as TLC evaluates them
         let mut bits = BudgetedVec::new();
         bits.resize(
-            out.len().saturating_mul(ew + dw),
+            out_len.saturating_mul(ew + dw),
             0u64,
             Some(&m.memory),
             || format!("the liveness graph of {kept_states} states"),
         )?;
-        for (i, (_, _, reached)) in out.iter().enumerate() {
+        for (i, (_, _, reached)) in self.pending.iter().enumerate() {
             let t = reached
                 .as_ref()
                 .expect("under a VIEW each edge keeps its successor");
@@ -261,17 +264,20 @@ impl<'p> Recorder<'p> {
         }
         let row = |i: usize| &bits[i * (ew + dw)..(i + 1) * (ew + dw)];
         let mut kept: BudgetedVec<usize> =
-            BudgetedVec::with_capacity(out.len(), Some(&m.memory), || {
+            BudgetedVec::with_capacity(out_len, Some(&m.memory), || {
                 format!("the liveness graph of {kept_states} states")
             })?;
         let mut group = 0;
-        for i in 0..out.len() {
-            if kept.last().is_some_and(|&j| out[j].0 != out[i].0) {
+        for i in 0..out_len {
+            if kept
+                .last()
+                .is_some_and(|&j| self.pending[j].0 != self.pending[i].0)
+            {
                 group = kept.len();
             }
             let repeats = kept[group..]
                 .iter()
-                .any(|&j| row(j) == row(i) && (dw == 0 || out[j].2 == out[i].2));
+                .any(|&j| row(j) == row(i) && (dw == 0 || self.pending[j].2 == self.pending[i].2));
             if !repeats {
                 kept.push_within_capacity(i);
             }
@@ -279,7 +285,7 @@ impl<'p> Recorder<'p> {
         self.room(m, 1, kept.len())?;
         let states_len = self.states.len();
         for i in kept {
-            let (t, label, reached) = &out[i];
+            let (t, label, reached) = &self.pending[i];
             let reached = reached
                 .as_ref()
                 .expect("under a VIEW each edge keeps its successor");
@@ -297,6 +303,7 @@ impl<'p> Recorder<'p> {
             self.dst.push_within_capacity(*t);
             self.labels.push_within_capacity(label.clone());
         }
+        self.pending.clear();
         self.off.push_within_capacity(self.dst.len());
         Ok(())
     }

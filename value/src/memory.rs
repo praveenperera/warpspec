@@ -457,7 +457,7 @@ impl<T> BudgetedVec<T> {
         K: Ord,
     {
         let n = self.inner.len();
-        if n <= 1 {
+        if n <= 1 || self.inner.windows(2).all(|w| f(&w[0]) <= f(&w[1])) {
             return Ok(());
         }
         if n <= 16 {
@@ -630,6 +630,20 @@ impl<T> BudgetedDeque<T> {
             self.grow_one(gate, label)?;
         }
         self.inner.push_back(value);
+        Ok(())
+    }
+
+    #[inline]
+    pub fn push_front(
+        &mut self,
+        value: T,
+        gate: Option<&Gate>,
+        label: impl FnOnce() -> String,
+    ) -> R<()> {
+        if self.inner.len() == self.inner.capacity() {
+            self.grow_one(gate, label)?;
+        }
+        self.inner.push_front(value);
         Ok(())
     }
 

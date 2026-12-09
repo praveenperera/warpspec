@@ -183,10 +183,13 @@ impl<'a> Scopes<'a> {
         }
     }
 
-    /// Returns the target module name of a named `INSTANCE` `instance_name` visible in module
-    /// `module` (declared directly in `module` — `LOCAL` or non-local — or inherited non-locally
-    /// via `EXTENDS` or bare `INSTANCE`).
-    pub fn named_instance_module(&self, module: &str, instance_name: &str) -> Option<&str> {
+    /// Returns every candidate target module for a named `INSTANCE` `instance_name` visible in
+    /// module `module` (declared directly in `module` — `LOCAL` or non-local — or inherited
+    /// non-locally via `EXTENDS` or bare `INSTANCE`). Multiple bare imports can contribute
+    /// disjoint qualified members under the same prefix `I!`, so callers check each candidate
+    /// whose scope defines the requested member.
+    pub fn named_instance_modules(&self, module: &str, instance_name: &str) -> Vec<&str> {
+        let mut out = Vec::new();
         let mut seen = HashSet::new();
         let mut stack = vec![module];
         while let Some(m) = stack.pop() {
@@ -196,10 +199,14 @@ impl<'a> Scopes<'a> {
             let Some((md, _)) = self.module(m) else {
                 continue;
             };
-            if let Some(inst) = md.instances.iter().find(|i| {
-                !i.name.is_empty() && i.name == instance_name && (!i.local || m == module)
-            }) {
-                return Some(inst.module.as_str());
+            for inst in &md.instances {
+                if !inst.name.is_empty()
+                    && inst.name == instance_name
+                    && (!inst.local || m == module)
+                    && !out.contains(&inst.module.as_str())
+                {
+                    out.push(inst.module.as_str());
+                }
             }
             for e in &md.extends {
                 stack.push(e.as_str());
@@ -210,7 +217,7 @@ impl<'a> Scopes<'a> {
                 }
             }
         }
-        None
+        out
     }
 
     /// The names module `m` sees: its own, then those its EXTENDS and bare INSTANCEs bring in,
