@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.3.2] - 2026-12-09
+
+- Removed the top-level `warpspec install-nvrtc` subcommand. On-demand NVRTC downloads still run through `warpspec check --install-nvrtc`, `WARPSPEC_INSTALL_NVRTC=1`, or the interactive prompt when direct PTX declines a model or on GPUs older than `sm_70`, and NVRTC hints now follow the selected backend and GPU architecture.
+- Included `README.md` in the `warpspec` crates.io package, and updated `install.ps1`, `install.sh`, and the npm wrapper to install from crates.io (`cargo install --locked warpspec`) unless a custom `--git` fork is specified.
+- Cleaned up CLI output and documentation: simplified interpreter wording in CLI output, dropped the redundant built-in generator line and hid `cuda-oxide` in `warpspec doctor` unless `WARPSPEC_CUDA_BACKEND=oxide` is set, fixed `warpspec gen --help` and `POSTCONDITION` / `conform` / benchmark docs, and tightened `README.md` and `skills/warpspec/SKILL.md`.
+- Fixed `cargo xtask install-oxide` to invoke `rustup run` ([#151](https://github.com/praveenperera/warpspec/pull/151)) and added TLC-checked regression specs and cross-backend audits for `ENABLED <<A>>_v` subscripts ([#161](https://github.com/praveenperera/warpspec/pull/161)).
+
 ## [0.3.1] - 2026-12-08
 
 - Published to crates.io: `cargo install --locked warpspec` builds from source with embedded runtime sources, and `cargo binstall warpspec` installs the prebuilt release binary. `warpspec upgrade` and `install.sh` now point cargo installs to crates.io, while `warpspec upgrade --version` still falls back to git tags for releases before 0.3.1.
