@@ -15,14 +15,16 @@
 //! exploring, printing a state's value) is refused here with the operator's name
 
 use crate::cbor;
-use crate::cv::{CV, EVAL_ERROR, R, Sym, module_error as eval_error};
+use crate::cv::{CV, R, Sym};
 use crate::stage::TlcOrder;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
+use warpspec_sema::{model_type, name_cmp};
 use warpspec_trace::gen_meta::Effect;
+use warpspec_value::{EVAL_ERROR, module_error as eval_error};
 
 /// What `TLCGet("config")` reports and where file operators resolve relative paths
 #[derive(Clone, Debug)]
@@ -942,7 +944,7 @@ impl Builtins {
     pub fn note_built(&self, names: &[&str]) {
         let sorted = names
             .windows(2)
-            .all(|w| crate::cv::name_cmp(w[0], w[1]) == std::cmp::Ordering::Less);
+            .all(|w| name_cmp(w[0], w[1]) == std::cmp::Ordering::Less);
         if !sorted {
             self.note_unsorted(names.iter().copied());
         }
@@ -4025,7 +4027,7 @@ impl ScalarKind {
             CV::Int(_) => ScalarKind::Int,
             CV::Bool(_) => ScalarKind::Bool,
             CV::Str(_) => ScalarKind::Str,
-            CV::Model(m) => ScalarKind::Model(crate::cv::model_type(m)),
+            CV::Model(m) => ScalarKind::Model(model_type(m)),
             _ => return None,
         })
     }

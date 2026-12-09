@@ -16,6 +16,10 @@ path = "src/main.rs"
 
 [dependencies]
 warpspec-syntax = { workspace = true }
+# shared semantic resolution, cfg override precedence, UniqueString interning, and shadowing
+warpspec-sema = { workspace = true }
+# canonical TLC value representation, ordering, equality, membership, and lazy sets
+warpspec-value = { workspace = true }
 # the built-in modules, which the spec resolves through
 warpspec-modules = { workspace = true }
 color-eyre = "0.6"

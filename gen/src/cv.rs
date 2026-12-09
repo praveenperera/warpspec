@@ -16,9 +16,8 @@
 
 use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::BTreeMap;
 use std::fmt;
-use std::rc::Rc;
 
 use crate::stage::{Forms, TlcOrder, unknown_form};
 
@@ -72,32 +71,15 @@ pub enum Sym {
 
 pub type R<T> = Result<T, String>;
 
-/// TLC's default `-maxSetSize` bound (`TLCGlobals.setBound`) on constructed enumerated sets
-pub const DEFAULT_MAX_SET_SIZE: u64 = 1_000_000;
+pub use warpspec_sema::{MadeAt, NameOrder, NameRanks, model_type, name_cmp, sort_fields};
+pub use warpspec_value::{
+    Clash, DEFAULT_MAX_SET_SIZE, EVAL_ERROR, EvalErrorKind, LISTED_SUBSET_BASE, MAX_LISTED,
+    MAX_SUBSET_BASE, SetRep, Top, clash, eval_error, eval_message, module_error, unmarked,
+};
 
-/// How TLC holds a set, which the value alone does not show: a listed set may be a
-/// `SetEnumValue`, an `IntervalValue`, or a set TLC keeps lazily and the generator lists,
-/// such as a small SUBSET. It decides how `\cup` joins two sets (`OPCODE_cup`) and how a
-/// function built on the set looks a key up (`FcnRcdValue` on an interval or listed)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SetRep {
-    /// `a..b`, an `IntervalValue`
-    Interval,
-    /// A literal, a set map, a filter or a `\cap` or `\` of a reducible set, or a union
-    /// of two reducible sets: a `SetEnumValue`
-    Enum,
-    /// Either a `SetEnumValue` or an `IntervalValue`, both of which are reducible
-    EnumOrInterval,
-    /// Any other set, such as SUBSET, a product, a function or record set or a union with
-    /// a lazy part, which TLC tests with the set's own membership test
-    Lazy,
-}
-
-impl SetRep {
-    /// The representation a constant's form gives it where the expression that built it
-    /// is not known: a listed set as a literal, a described one lazy
-    pub fn of(c: &CV) -> SetRep {
-        match c {
+impl warpspec_value::HasSetRep for CV {
+    fn set_rep(&self) -> SetRep {
+        match self {
             CV::Sym(s) if matches!(**s, Sym::Perms(_)) => SetRep::Enum,
             // an interval past -maxSetSize the generator describes rather than lists
             CV::Sym(s) if matches!(**s, Sym::Interval(..)) => SetRep::Interval,
@@ -105,48 +87,7 @@ impl SetRep {
             _ => SetRep::Enum,
         }
     }
-
-    /// Whether TLC merges this set with another reducible one in a union (`Reducible`)
-    pub fn reducible(self) -> bool {
-        matches!(
-            self,
-            SetRep::Interval | SetRep::Enum | SetRep::EnumOrInterval
-        )
-    }
-
-    /// Joins two set representations when a branch may take either; None if one may be lazy
-    /// while the other is reducible
-    pub fn join(self, other: SetRep) -> Option<SetRep> {
-        match (self, other) {
-            (a, b) if a == b => Some(a),
-            (a, b) if a.reducible() && b.reducible() => Some(SetRep::EnumOrInterval),
-            _ => None,
-        }
-    }
-
-    /// The representation of `a \cup b`: TLC merges two reducible sets into a literal,
-    /// unless the left one is empty, which gives the right one itself, and holds a union
-    /// with a lazy operand lazily (an empty reducible operand gives the lazy one itself).
-    /// None where an operand's representation is not known
-    pub fn cup(a: Option<SetRep>, a_empty: Option<bool>, b: Option<SetRep>) -> Option<SetRep> {
-        match (a?, b?) {
-            (a, SetRep::Enum) if a.reducible() => Some(SetRep::Enum),
-            (a, b) if a.reducible() && b.reducible() => Some(match a_empty {
-                Some(true) => b,
-                Some(false) => SetRep::Enum,
-                None => SetRep::EnumOrInterval,
-            }),
-            _ => Some(SetRep::Lazy),
-        }
-    }
 }
-
-/// The most elements a set may have for its SUBSET to be listed
-pub const MAX_SUBSET_BASE: usize = 20;
-
-/// The most elements a set may have for its SUBSET to be held listed rather than as `SUBSET b`:
-/// each powerset then has one form, so equal sets compare, dedup and test membership as equal
-pub const LISTED_SUBSET_BASE: usize = 12;
 
 /// The most members of a constant interval the generator walks one by one, for
 /// `\subseteq` or a quantifier, past which it is refused
@@ -174,264 +115,12 @@ fn interval_within(lo: i64, hi: i64, s: &CV) -> Option<bool> {
 /// The most members a described finite set may have for a SUBSET of it to list it as its base
 const MAX_LISTED_BASE: u128 = 1 << 16;
 
-/// The most members a function, record or tuple set described rather than listed may have to
-/// be listed: past this its members would not fit in memory, so it is refused before any is
-/// built rather than exhausting memory building them
-pub const MAX_LISTED: u128 = 1 << 24;
-
-/// The start of a message for an error TLC's evaluation reports too, such as applying a
-/// function outside its domain, as opposed to something the generator cannot lower
-pub const EVAL_ERROR: &str = "evaluation error: ";
-
-/// Follows [`EVAL_ERROR`] in the message of an error a standard module's operator raised,
-/// such as `\div` by zero or `Head(<<>>)`, which TLC exits 255 on where its core evaluator's
-/// errors exit 75; [`eval_message`] leaves it out of every message shown
-const MODULE_MARK: char = '\u{1f}';
-
-/// Which TLC exception class an evaluation error corresponds to, for `warpspec-gen --explain-error`
-/// when classifying a pruned-successor invariant error in BFS: TLC's call-stack replay catches
-/// `EvalException` separately from `FingerprintException`/`Throwable`, giving exit 14 for a
-/// false `Assert`, exit 255 for module `EvalException`s (such as `\div`, integer overflow,
-/// `Head`/`Tail`), and exit 75 for core `Tool`/`Value` errors
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum EvalErrorKind {
-    /// Core `Tool`/`Value` error (`FingerprintException` / `TLCRuntimeException`, exit 75)
-    Core,
-    /// Java module override `EvalException` (`Integers`, `Sequences`, `FiniteSets`, etc., exit 255)
-    Module,
-    /// `TLC!Assert(FALSE, _)` (`EvalException(2132)`, exit 14)
-    Assert,
-}
-
-impl EvalErrorKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            Self::Core => "core",
-            Self::Module => "module",
-            Self::Assert => "assert",
-        }
-    }
-
-    /// The class of the error message `m` reports, which is never a false Assert's
-    pub fn of(m: &str) -> Self {
-        match raise_of(m) {
-            crate::stage::Raise::Core => Self::Core,
-            crate::stage::Raise::Module => Self::Module,
-        }
-    }
-}
-
-/// When TLC makes a string the generator computes once
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MadeAt {
-    /// As its startup computes the constant definitions and the ASSUMEs
-    Startup,
-    /// After its search, evaluating a POSTCONDITION
-    AfterSearch,
-}
-
-/// When TLC interned each string, model value and record field name, which is the order it
-/// compares them in (`UniqueString.compareTo`): the names it reads before evaluating
-/// anything, by when it read each, then the strings its startup makes (evaluating the
-/// constant definitions and the ASSUMEs), by when each was made. A string made after the
-/// startup closes, as TLC's search makes it, is ranked by neither and comes after them all
-#[derive(Debug, Default)]
-pub struct NameRanks {
-    read: HashMap<String, usize>,
-    made: RefCell<HashMap<String, usize>>,
-    /// Whether the startup is over, after which no string is ranked
-    closed: Cell<bool>,
-    /// The unranked names compared with one another, whose order a later rank could
-    /// contradict
-    placed: RefCell<HashSet<String>>,
-}
-
-impl NameRanks {
-    /// The ranks of `names`, the names TLC reads, each by its first occurrence
-    pub fn new(names: impl IntoIterator<Item = String>) -> Self {
-        let mut read = HashMap::new();
-        for n in names {
-            let next = read.len();
-            read.entry(n).or_insert(next);
-        }
-        NameRanks {
-            read,
-            ..NameRanks::default()
-        }
-    }
-
-    /// When TLC interned `name`: among the names it read, or after them all among the
-    /// strings its startup made, if either
-    pub fn rank(&self, name: &str) -> Option<usize> {
-        self.read
-            .get(name)
-            .copied()
-            .or_else(|| self.made.borrow().get(name).map(|m| self.read.len() + m))
-    }
-
-    /// Notes string `s`, which TLC made, and so interned, `at`. A string made after the
-    /// startup is left unranked, as TLC interns it after every string its search makes. A
-    /// string the generator met only after the startup closed, or one some comparison already
-    /// placed among the unranked names, cannot take its rank without reordering what was
-    /// ordered then, so it stops the generation
-    pub fn make(&self, s: &str, at: MadeAt) -> Result<(), String> {
-        if self.rank(s).is_some() || at == MadeAt::AfterSearch {
-            return Ok(());
-        }
-        if self.closed.get() {
-            return Err(format!(
-                "the string {s:?}, which TLC interns as its startup makes it, was made only after the generator ordered the model's names, so its values may not follow TLC's order"
-            ));
-        }
-        if self.placed.borrow().contains(s) {
-            return Err(format!(
-                "the string {s:?}, which TLC interns as its startup makes it, was ordered before the generator made it, so its values may not follow TLC's order"
-            ));
-        }
-        let mut made = self.made.borrow_mut();
-        let next = made.len();
-        made.insert(s.to_string(), next);
-        Ok(())
-    }
-
-    /// Ends TLC's startup: every name ranked so far keeps its rank, and no other is ranked
-    pub fn close(&self) {
-        self.closed.set(true);
-        self.placed.borrow_mut().clear();
-    }
-
-    /// The ranked names, first ranked first
-    pub fn names(&self) -> Vec<String> {
-        let made = self.made.borrow();
-        let mut ns: Vec<(&str, usize)> = self
-            .read
-            .iter()
-            .map(|(n, &r)| (n.as_str(), r))
-            .chain(made.iter().map(|(n, &m)| (n.as_str(), self.read.len() + m)))
-            .collect();
-        ns.sort_by_key(|&(_, r)| r);
-        ns.into_iter().map(|(n, _)| n.to_string()).collect()
-    }
-
-    fn cmp(&self, a: &str, b: &str) -> Ordering {
-        match (self.rank(a), self.rank(b)) {
-            (Some(x), Some(y)) => x.cmp(&y),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            // a rank either takes later puts it after every name ranked now but before the
-            // other, which its text may not
-            (None, None) => {
-                if !self.closed.get() {
-                    let mut placed = self.placed.borrow_mut();
-                    for n in [a, b] {
-                        if !placed.contains(n) {
-                            placed.insert(n.to_string());
-                        }
-                    }
-                }
-                a.cmp(b)
-            }
-        }
-    }
-}
-
-thread_local! {
-    /// The ranks each live `NameOrder` on this thread installed, in the order installed, the
-    /// last of which orders names (`name_cmp`)
-    static NAME_RANKS: RefCell<Vec<(u64, Rc<NameRanks>)>> = const { RefCell::new(Vec::new()) };
-    static NEXT_ORDER: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Orders the strings, model values and record field names of the generation under way on
-/// this thread by its ranks (`name_cmp`) while it lives: the generator installs it from the
-/// spec and cfg before it makes any value, and the model it makes keeps it, so every value it
-/// sorts, lists, packs or emits follows it. Dropped, on return or unwinding alike, it
-/// gives the order back to the one installed before it that still lives, whatever order the
-/// two are dropped in
-#[must_use = "the order holds only while the guard lives"]
-pub struct NameOrder {
-    id: u64,
-}
-
-impl NameOrder {
-    pub fn install(ranks: Rc<NameRanks>) -> Self {
-        let id = NEXT_ORDER.with(|n| {
-            let id = n.get();
-            n.set(id + 1);
-            id
-        });
-        NAME_RANKS.with(|r| r.borrow_mut().push((id, ranks)));
-        NameOrder { id }
-    }
-}
-
-impl Drop for NameOrder {
-    fn drop(&mut self) {
-        NAME_RANKS.with(|r| r.borrow_mut().retain(|(id, _)| *id != self.id));
-    }
-}
-
-/// TLC's order on two strings, model values or record field names (`UniqueString.compareTo`),
-/// which is when it interned each (`NameRanks`): a name the generation under way does not
-/// rank comes after every ranked one, and then by its text
-pub fn name_cmp(a: &str, b: &str) -> Ordering {
-    if a == b {
-        return Ordering::Equal;
-    }
-    NAME_RANKS.with(|r| match r.borrow().last() {
-        Some((_, ranks)) => ranks.cmp(a, b),
-        None => a.cmp(b),
-    })
-}
-
-/// Sorts a record's fields in TLC's order of their names (`name_cmp`), the one order every
-/// record the generator holds keeps them in
-pub fn sort_fields<T>(fs: &mut [(String, T)]) {
-    fs.sort_by(|a, b| name_cmp(&a.0, &b.0));
-}
-
-/// An error TLC's core evaluator raises, such as a function applied outside its domain
-pub fn eval_error(m: String) -> String {
-    format!("{EVAL_ERROR}{m}")
-}
-
-/// An error an operator of a standard module raises, such as `\div` by zero
-pub fn module_error(m: String) -> String {
-    format!("{EVAL_ERROR}{MODULE_MARK}{m}")
-}
-
-/// The words of an error TLC raises, without the marks that tell its kind, or `None` for a
-/// message that is no such error
-pub fn eval_message(m: &str) -> Option<&str> {
-    m.strip_prefix(EVAL_ERROR)
-        .map(|m| m.strip_prefix(MODULE_MARK).unwrap_or(m))
-}
-
-/// The message `m` as shown, without the mark that tells a standard module's error apart
-pub fn unmarked(m: &str) -> String {
-    m.replace(MODULE_MARK, "")
-}
-
 /// Which evaluator raised the error `m` reports
 pub fn raise_of(m: &str) -> crate::stage::Raise {
-    match m.strip_prefix(EVAL_ERROR) {
-        Some(m) if m.starts_with(MODULE_MARK) => crate::stage::Raise::Module,
-        _ => crate::stage::Raise::Core,
+    match EvalErrorKind::of(m) {
+        EvalErrorKind::Module => crate::stage::Raise::Module,
+        EvalErrorKind::Core | EvalErrorKind::Assert => crate::stage::Raise::Core,
     }
-}
-
-/// A value's kind, as TLC's equality tells kinds apart: tuples, records and functions are all
-/// functions to it, and a model value is typed by `model_type`
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub enum Top {
-    Int,
-    Bool,
-    Str,
-    Model(Option<char>),
-    Fcn,
-    Set,
-    /// TLC's `Any`, which compares with no value but a model value
-    Any,
 }
 
 /// The kind of the constant `c`
@@ -444,41 +133,6 @@ pub fn top_cv(c: &CV) -> Top {
         CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Top::Fcn,
         CV::Sym(s) if matches!(**s, Sym::Any) => Top::Any,
         CV::Set(_) | CV::Sym(_) => Top::Set,
-    }
-}
-
-/// What TLC's `=` makes of two values that it does not compare by value
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Clash {
-    /// an untyped model value is unequal to any value of another kind
-    Unequal,
-    /// TLC stops on comparing any other two kinds, or two differently typed model values
-    Error,
-}
-
-/// What TLC's comparison makes of values of kinds `a` and `b`; None when it compares them by
-/// value
-pub fn clash(a: Top, b: Top) -> Option<Clash> {
-    match (a, b) {
-        // `Any = m` is false for any model value and so is `m = Any` for an untyped one,
-        // where `a_X = Any` stops on a typed one, and Any stops on itself
-        (Top::Any, Top::Model(_)) | (Top::Model(None), Top::Any) => Some(Clash::Unequal),
-        (Top::Any, _) | (_, Top::Any) => Some(Clash::Error),
-        (Top::Model(None), Top::Model(_)) | (Top::Model(_), Top::Model(None)) => None,
-        (Top::Model(Some(x)), Top::Model(Some(y))) => (x != y).then_some(Clash::Error),
-        (Top::Model(None), _) | (_, Top::Model(None)) => Some(Clash::Unequal),
-        (x, y) => (x != y).then_some(Clash::Error),
-    }
-}
-
-/// The type of a typed model value: TLC types a model value whose name is longer than two
-/// characters with `_` second, such as `a_1`, by its first character, and stops when it
-/// compares one with a value of another type
-pub fn model_type(m: &str) -> Option<char> {
-    let mut cs = m.chars();
-    match (cs.next(), cs.next(), cs.next()) {
-        (Some(c), Some('_'), Some(_)) => Some(c),
-        _ => None,
     }
 }
 
@@ -2787,9 +2441,180 @@ fn tlc_product_size<'a>(
     Ok(n)
 }
 
+impl CV {
+    /// Converts this constant value to the canonical [`warpspec_value::Value`] representation,
+    /// using `interner` for TLC `UniqueString` intern order.
+    #[allow(dead_code)]
+    pub fn to_value(
+        &self,
+        interner: &warpspec_sema::Interner,
+        budget: warpspec_value::Budget<'_>,
+    ) -> warpspec_value::R<warpspec_value::Value> {
+        use std::rc::Rc;
+        use warpspec_value::{Dom, Lazy, Value};
+        match self {
+            CV::Bool(b) => Ok(Value::Bool(*b)),
+            CV::Int(i) => Ok(Value::Int(*i)),
+            CV::Str(s) => Ok(Value::Str(interner.atom(s))),
+            CV::Model(m) => Ok(Value::Model(interner.atom(m))),
+            CV::Tup(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(x.to_value(interner, budget)?);
+                }
+                Value::seq(out, budget)
+            }
+            CV::Rec(fs) => {
+                let mut out = Vec::with_capacity(fs.len());
+                for (k, v) in fs {
+                    out.push((interner.atom(k), v.to_value(interner, budget)?));
+                }
+                Value::rec(out, budget)
+            }
+            CV::Fun(kv) => {
+                let mut out = Vec::with_capacity(kv.len());
+                for (k, v) in kv {
+                    out.push((k.to_value(interner, budget)?, v.to_value(interner, budget)?));
+                }
+                Value::fun(out, Dom::Listed, budget)
+            }
+            CV::Set(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(x.to_value(interner, budget)?);
+                }
+                Value::set(out, budget, false)
+            }
+            CV::Sym(sym) => match &**sym {
+                Sym::Nat => Ok(Value::Lazy(Rc::new(Lazy::Nat))),
+                Sym::Int => Ok(Value::Lazy(Rc::new(Lazy::Int))),
+                Sym::Str => Ok(Value::Lazy(Rc::new(Lazy::Strings))),
+                Sym::Interval(lo, hi) => Ok(Value::Lazy(Rc::new(Lazy::Interval(*lo, *hi)))),
+                Sym::Seq(s) => Ok(Value::Lazy(Rc::new(Lazy::Seq(
+                    s.to_value(interner, budget)?,
+                )))),
+                Sym::FuncSet(d, r) => Ok(Value::Lazy(Rc::new(Lazy::FunSet(
+                    d.to_value(interner, budget)?,
+                    r.to_value(interner, budget)?,
+                )))),
+                Sym::Subset(b) => Ok(Value::Lazy(Rc::new(Lazy::Subset(
+                    b.to_value(interner, budget)?,
+                )))),
+                Sym::RecSet(fs) => {
+                    let mut out = Vec::with_capacity(fs.len());
+                    for (k, v) in fs {
+                        out.push((interner.atom(k), v.to_value(interner, budget)?));
+                    }
+                    out.sort_by(|a, b| a.0.cmp(&b.0));
+                    Ok(Value::Lazy(Rc::new(Lazy::RecSet(out))))
+                }
+                Sym::Product(ps) => {
+                    let mut out = Vec::with_capacity(ps.len());
+                    for p in ps {
+                        out.push(p.to_value(interner, budget)?);
+                    }
+                    Ok(Value::Lazy(Rc::new(Lazy::Product(out))))
+                }
+                Sym::Cup(parts) => {
+                    let mut it = parts.iter();
+                    let Some(first) = it.next() else {
+                        return Ok(Value::empty_set());
+                    };
+                    let mut acc = first.to_value(interner, budget)?;
+                    for p in it {
+                        let rhs = p.to_value(interner, budget)?;
+                        acc = Value::Lazy(Rc::new(Lazy::Cup(acc, rhs)));
+                    }
+                    Ok(acc)
+                }
+                Sym::Diff(a, b) => Ok(Value::Lazy(Rc::new(Lazy::Diff(
+                    a.to_value(interner, budget)?,
+                    b.to_value(interner, budget)?,
+                )))),
+                Sym::Unlisted(inner) => inner.to_value(interner, budget),
+                Sym::Any | Sym::Perms(_) => Err(warpspec_value::Fault::unsupported(format!(
+                    "converting {self} to dynamic warpspec-value"
+                ))),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{CV, FcnDomain, FcnRepr, Sym, TlcOrder, domains_stop, eq_stops};
+
+    #[test]
+    fn cv_and_warpspec_value_agree_on_ordering_equality_and_lazy_membership() {
+        let names = vec![
+            "z".to_string(),
+            "a".to_string(),
+            "m1".to_string(),
+            "a_1".to_string(),
+        ];
+        let ord = TlcOrder::new(names.clone());
+        let _guard = ord.install();
+        let interner = warpspec_sema::Interner::with_order(names);
+        let budget = warpspec_value::Budget::OUTSIDE_EVAL;
+
+        // Strings and records sort by UniqueString intern order (z before a).
+        let cv_set = CV::set(vec![CV::Str("a".into()), CV::Str("z".into())]);
+        let val_set = cv_set.to_value(&interner, budget).unwrap();
+        assert_eq!(val_set.to_string(), "{\"z\", \"a\"}");
+
+        let cv_rec = CV::rec(vec![("a".into(), CV::Int(1)), ("z".into(), CV::Int(2))]);
+        let val_rec = cv_rec.to_value(&interner, budget).unwrap();
+        assert_eq!(val_rec.to_string(), "[z |-> 2, a |-> 1]");
+
+        // Lazy SUBSET and FunSet membership agree between CV and warpspec_value::Value.
+        let base = CV::set(vec![CV::Int(1), CV::Int(2)]);
+        let subset = CV::Sym(Box::new(Sym::Subset(base.clone())));
+        let fset = CV::Sym(Box::new(Sym::FuncSet(base.clone(), base.clone())));
+        let sub_member = CV::set(vec![CV::Int(2)]);
+        let fcn_member = CV::Tup(vec![CV::Int(2), CV::Int(1)]);
+
+        assert_eq!(
+            sub_member.member(&subset, &ord).unwrap(),
+            warpspec_value::member(
+                &sub_member.to_value(&interner, budget).unwrap(),
+                &subset.to_value(&interner, budget).unwrap(),
+                budget
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            fcn_member.member(&fset, &ord).unwrap(),
+            warpspec_value::member(
+                &fcn_member.to_value(&interner, budget).unwrap(),
+                &fset.to_value(&interner, budget).unwrap(),
+                budget
+            )
+            .unwrap()
+        );
+
+        // Untyped vs typed model value comparison agrees with warpspec-value.
+        let untyped = CV::Model("m1".into());
+        let typed = CV::Model("a_1".into());
+        let int1 = CV::Int(1);
+        assert!(
+            !warpspec_value::eq(
+                &untyped.to_value(&interner, budget).unwrap(),
+                &int1.to_value(&interner, budget).unwrap(),
+                budget
+            )
+            .unwrap()
+        );
+        assert!(
+            warpspec_value::eq(
+                &typed.to_value(&interner, budget).unwrap(),
+                &int1.to_value(&interner, budget).unwrap(),
+                budget
+            )
+            .is_err()
+        );
+        assert!(eq_stops(&typed, &int1, &ord).unwrap());
+        assert!(!eq_stops(&untyped, &int1, &ord).unwrap());
+    }
 
     #[test]
     fn empty_interval_function_fails_to_rcd_but_accepts_to_tuple() {
