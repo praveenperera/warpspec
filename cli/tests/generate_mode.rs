@@ -951,12 +951,18 @@ fn generate_postcondition_liveness_and_soundness_guards() {
 
     // DiningPhilosophers without TLCGet("config") / TLCSet: verify 1 + 10 * 20 = 201 states
     // generated under -generate, matching TLC's DiningPhilosophers_stats state count
-    let dp_dir =
-        Path::new("/home/praveen/code/warpspec/corpus/examples/specifications/DiningPhilosophers");
-    if dp_dir.join("DiningPhilosophers.tla").is_file() {
+    let dp_dir = [
+        repo().join("corpus/examples/specifications/DiningPhilosophers"),
+        PathBuf::from(
+            "/home/praveen/code/warpspec/corpus/examples/specifications/DiningPhilosophers",
+        ),
+    ]
+    .into_iter()
+    .find(|p| p.join("DiningPhilosophers.tla").is_file());
+    if let Some(dp_dir) = dp_dir {
         let out = tlc_on(
             "jit",
-            dp_dir,
+            &dp_dir,
             &[
                 "-workers",
                 "1",
@@ -984,7 +990,7 @@ fn generate_postcondition_liveness_and_soundness_guards() {
         // Real DiningPhilosophers_stats.tla reads TLCGet("config").mode = "generate" -> exit 1 refusal
         let stats_out = tlc_on(
             "jit",
-            dp_dir,
+            &dp_dir,
             &[
                 "-workers",
                 "1",
@@ -1044,7 +1050,7 @@ fn generate_regression_effects_pruned_trace_file_and_env_isolation() {
     write_file(
         dir.path(),
         "PruneAndKeepTwo.tla",
-        "---- MODULE PruneAndKeepTwo ----\nEXTENDS Naturals, Sequences\nVARIABLES x, h\nInit == x = 0 /\\ h = <<>>\nNext == \\E v \\in {1, 2, 9} : x' = v /\\ h' = Append(h, v)\nC == x # 9\nStopAt4 == Len(h) < 4\n====\n",
+        "---- MODULE PruneAndKeepTwo ----\nEXTENDS Naturals, Sequences\nVARIABLES x, h\nInit == x = 0 /\\ h = <<>>\nNext == \\E v \\in {1, 2, 9} : x' = v /\\ h' = Append(h, v)\nC == x # 9\nStopAt4 == Len(h) < 4 \\/ x = 9\n====\n",
     );
     write_file(
         dir.path(),

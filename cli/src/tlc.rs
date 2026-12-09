@@ -2013,8 +2013,8 @@ fn coverage(out: &mut Lines, draft: &Draft, clock: &Clock) {
         .finished
         .duration_since(clock.started)
         .unwrap_or_default();
-    // TLC's CostModelCreator emits EC.TLC_COVERAGE_END_OVERHEAD (2777) iff elapsed > 300_000ms
-    if elapsed > Duration::from_secs(300) {
+    // TLC's CostModelCreator emits EC.TLC_COVERAGE_END_OVERHEAD (2777) iff elapsed_ms > 300_000
+    if elapsed.as_millis() > 300_000 {
         out.push(Msg::new(
             2777,
             Class::Info,
@@ -3381,7 +3381,7 @@ mod tests {
 
         let short_clock = Clock {
             started: SystemTime::UNIX_EPOCH,
-            finished: SystemTime::UNIX_EPOCH + Duration::from_secs(300),
+            finished: SystemTime::UNIX_EPOCH + Duration::from_micros(300_000_999),
         };
         let mut short_out = Lines(Vec::new());
         coverage(&mut short_out, &draft, &short_clock);
