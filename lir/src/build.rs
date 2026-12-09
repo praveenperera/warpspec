@@ -263,6 +263,10 @@ pub(crate) fn is_reserved_meta_item(name: &str) -> bool {
             | "PRUNED_TRUNCATED"
             | "RT_ONE_WORKER"
             | "RT_PRINTS"
+            | "load"
+            | "store"
+            | "slot_of"
+            | "successors_inline"
     )
 }
 

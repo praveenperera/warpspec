@@ -234,15 +234,17 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
     ] {
         reserved_globals.insert(meta_name.to_string());
     }
-    for f in m.all_funcs() {
-        if !is_valid_ident(&f.name) {
-            return Err(format!("invalid function identifier `{}`", f.name));
-        }
+    for f in &m.funcs {
         if is_reserved_meta_item(&f.name) {
             return Err(format!(
                 "function `{}` collides with a reserved model metadata item",
                 f.name
             ));
+        }
+    }
+    for f in m.all_funcs() {
+        if !is_valid_ident(&f.name) {
+            return Err(format!("invalid function identifier `{}`", f.name));
         }
         if fn_passes
             .insert(f.name.as_str(), f.params.iter().map(|p| p.pass).collect())
@@ -349,6 +351,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
                     &fn_passes,
                     &const_names,
                     m.meta.words > 0,
+                    m.meta.view,
                     &reserved_globals,
                     opts,
                     &mut features,
@@ -816,11 +819,20 @@ fn emit_live_module(
     fn_passes: &HashMap<&str, Vec<Pass>>,
     const_names: &HashSet<&str>,
     w_is_usize: bool,
+    has_view: bool,
     reserved_globals: &HashSet<String>,
     opts: &RustOptions,
     features: &mut EmittedFeatures,
     out: &mut String,
 ) -> R<()> {
+    if live.funcs.iter().any(|f| f.name == "live_tableau")
+        && (!has_view || !live.tables.contains_key("tableau_atoms"))
+    {
+        return Err(
+            "live_tableau requires meta.view = true and TABLEAU_ATOMS so re-lowering retains it"
+                .into(),
+        );
+    }
     let lm = live.meta()?;
     let live_names: HashSet<&str> = live.funcs.iter().map(|f| f.name.as_str()).collect();
     let live_const_names: HashSet<&str> = HashSet::from([
@@ -1050,6 +1062,9 @@ fn emit_pruned_trace_module(
         }
         fn_passes.insert(f.name.as_str(), f.params.iter().map(|p| p.pass).collect());
         trace_reserved.insert(f.name.clone());
+    }
+    if !trace_names.contains("pruned_var") {
+        return Err("pruned trace module has no `pruned_var` decoder".into());
     }
 
     // Emit the body of each trace decoder first so we know whether `VisitHandle` is required

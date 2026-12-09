@@ -325,10 +325,18 @@ fn emit_text(m: &Module, d: Cxx) -> R<String> {
             }
         }
     }
+    let const_names: std::collections::HashSet<&str> =
+        m.consts.iter().map(|c| c.name.as_str()).collect();
     for f in m
         .all_funcs()
         .filter(|f| reachable.contains(f.name.as_str()))
     {
+        if const_names.contains(f.name.as_str()) {
+            return Err(format!(
+                "function `{}` collides with a constant of the same name",
+                f.name
+            ));
+        }
         let head = e.head(f).map_err(|err| format!("{}: {err}", f.name))?;
         writeln!(protos, "{head};").unwrap();
         let body = FnEmitter::new(&mut e, m, f)

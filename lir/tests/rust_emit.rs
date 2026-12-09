@@ -1534,24 +1534,35 @@ pub mod live {
     }
     assert!(emit_rust(&raw_bare_live).is_err());
 
-    // `emit_abi_helpers: true` rejects collision with user-defined `slot_of`.
+    // Reserved ABI helper names (`slot_of`, `load`, `store`, `successors_inline`) are rejected by
+    // both `ModuleBuilder::func` and `emit_rust` because `lir::rust::lower` skips them.
     let mut mb_slot = ModuleBuilder::new();
     mb_slot.set_init(1, vec![0], 1).set_check_deadlock(false);
-    mb_slot
-        .func("slot_of", Ty::Int(Int::U64), false, |fb| {
-            fb.body().ret(TypedVal::lit(0u64))
-        })
-        .unwrap();
     assert!(
-        emit_rust_with(
-            &mb_slot.finish().unwrap(),
-            &RustOptions {
-                emit_abi_helpers: true,
-                ..RustOptions::default()
-            }
-        )
-        .is_err()
+        mb_slot
+            .func("slot_of", Ty::Int(Int::U64), false, |fb| {
+                fb.body().ret(TypedVal::lit(0u64))
+            })
+            .is_err()
     );
+    let mut raw_slot_mod = mb_slot.finish().unwrap();
+    raw_slot_mod.funcs.push(warpspec_lir::ir::Func {
+        name: "slot_of".into(),
+        params: vec![],
+        sink: false,
+        ret: Ty::Int(Int::U64),
+        locals: vec![],
+        labels: 0,
+        body: warpspec_lir::ir::Block {
+            stmts: vec![warpspec_lir::ir::Stmt::Return(Some(
+                warpspec_lir::ir::Expr {
+                    kind: warpspec_lir::ir::ExprKind::Int(0),
+                    ty: Ty::Int(Int::U64),
+                },
+            ))],
+        },
+    });
+    assert!(emit_rust(&raw_slot_mod).is_err());
 
     // Alias parent borrow conflict: `let r = &mut x; swap2(&mut x.0, &mut r.1)` must be rejected.
     let mut mb_parent_alias = ModuleBuilder::new();
@@ -3065,6 +3076,39 @@ fn main() {{
     assert!(
         lci_cuda.matches("m_live_init(").count() >= 3,
         "CUDA must declare, define, and call m_live_init when called by live_state:\n{lci_cuda}"
+    );
+    // Top-level constant named `live_init` colliding with reachable `live_init` is refused by CUDA.
+    let mut lci_const_clash = lci_mod.clone();
+    lci_const_clash.consts.push(warpspec_lir::ir::Const {
+        name: "live_init".into(),
+        ty: Ty::Int(Int::U64),
+        value: warpspec_lir::ir::ConstVal::Int(7),
+    });
+    assert!(
+        warpspec_lir::emit(&lci_const_clash, warpspec_lir::Dialect::Cuda).is_err(),
+        "CUDA must reject constant `live_init` colliding with reachable `live_init` function"
+    );
+    // `PrunedTrace` with only `u0` and no `pruned_var` is refused by `emit_rust`.
+    let mut no_pv_trace = ws_c_mod.clone();
+    if let Some(Ok(pt)) = &mut no_pv_trace.pruned_trace {
+        pt.funcs[0].name = "u0".into();
+    }
+    assert!(
+        emit_rust(&no_pv_trace).is_err(),
+        "emit_rust must reject PrunedTrace missing pruned_var"
+    );
+    // `live_tableau` with `meta.view == false` is refused by `emit_rust` instead of losing liveness on re-lowering.
+    let mut lci_tableau = lci_mod.clone();
+    if let Liveness::Lowered(live) = &mut lci_tableau.live {
+        for f in &mut live.funcs {
+            if f.name == "live_init" {
+                f.name = "live_tableau".into();
+            }
+        }
+    }
+    assert!(
+        emit_rust(&lci_tableau).is_err(),
+        "emit_rust must reject live_tableau when meta.view is false"
     );
 
     // Unit-valued expression block inside `trace::pruned_var` (`let _: () = { v.int(0); v.int(1) };`)
