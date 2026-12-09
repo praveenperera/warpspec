@@ -176,18 +176,18 @@ each). It caches pcal.trans's results under `target/pcal-oracle-cache` (`--no-ca
 reruns it), writes `results/pcal/parity.tsv` and exits 1 when a module has no byte parity, unless
 SANY accepted both translations and TLC checked both to the same result (both failing to
 parse or to check never counts), or `--no-fail` is given. `--manifest FILE`
-rewrites the SHA-256 manifest `pcal/tests/corpus.rs` checks. See
+rewrites the SHA-256 manifest `crates/pcal/tests/corpus.rs` checks. See
 [docs/pcal.md](../docs/pcal.md#parity-with-pcaltrans).
 
 ## Stress, sanitizers and the GPU sanitizer gates
 
 `cargo xtask verify stress [--reps N] [--threads 1,4,24]` runs the chaos-sizing suite
-(`host/tests/chaos.rs`) and the metamorphic suite (`cli/tests/metamorphic.rs`) in release
+(`crates/host/tests/chaos.rs`) and the metamorphic suite (`tests/metamorphic.rs`) in release
 builds at full depth: the same test files `cargo test` runs on a small matrix, with
 `WARPSPEC_STRESS_DEEP=1` adding EWD998 N=3, PaxosCommit and LamportMutex and every spill
 budget and width, `WARPSPEC_STRESS_REPS` (`--reps`, default 3) repeating every run, and
 `WARPSPEC_STRESS_THREADS` (`--threads`, default 1, 4 and every core, at least 8) setting
-the thread counts. The forced-spill suite (`host/tests/spill.rs`) runs once beside them,
+the thread counts. The forced-spill suite (`crates/host/tests/spill.rs`) runs once beside them,
 with its own fixed settings. Each run must give the
 same counts, or the same verdict with a counterexample of the same length, whatever its
 threads, table, compact set, spill budget or integer width. It prints a PASS or FAIL line
@@ -196,7 +196,7 @@ run part of the matrix.
 
 `cargo xtask verify sanitizers [--sanitizers address,thread] [--toolchain nightly]` builds
 std and the host with `-Zsanitizer=address` and then `-Zsanitizer=thread` (each in
-`sanitize-<name>` under `--target-dir`, `$CARGO_TARGET_DIR` or `host/target`) and runs the
+`sanitize-<name>` under `--target-dir`, `$CARGO_TARGET_DIR` or `crates/host/target`) and runs the
 host's unit tests and its chaos and forced-spill suites, whose host runs are instrumented
 too; `--threads` (default `1,4,8`) keeps the instrumented chaos matrix small. It needs a
 nightly toolchain with `rust-src` and says how to install whichever is missing.

@@ -1,18 +1,60 @@
-# The stable-Rust workspace: the `warpspec` CLI, the `warpspec-gen` generator, the
+# The stable-Rust workspace: the root `warpspec` CLI, the `warpspec-gen` generator, the
 # `warpspec-syntax` front end, the `warpspec-modules` built-in TLA+ modules, the
 # `warpspec-intern` value arena, the `warpspec-store` visited-set storage the CPU and GPU
 # searches share, the `warpspec-lir` IR the Metal and CUDA backends lower models
 # through, the `warpspec-metal` and `warpspec-cuda` backends, the `warpspec-trace`
 # counterexample decoder, the `warpspec-cranelift` CPU JIT, the `warpspec-ptx` direct PTX
 # emitter, the `warpspec-pcal` PlusCal translator, the `warpspec-interp` tier-0 interpreter
-# and the `warpspec-tableau` liveness tableaux the interpreter builds as the generator does. host/
-# stays standalone because `warpspec check` builds it against each generated model, and
-# kernels/ needs cuda-oxide's pinned nightly toolchain. Every crate here but kernels/ and xtask/
-# is published to crates.io; `cargo xtask publish-order` prints the order
+# and the `warpspec-tableau` liveness tableaux the interpreter builds as the generator does.
+# crates/host stays standalone because `warpspec check` builds it against each generated model,
+# and crates/kernels needs cuda-oxide's pinned nightly toolchain. Every crate here but
+# crates/kernels and xtask/ is published to crates.io; `cargo xtask publish-order` prints the order
 [workspace]
 resolver = "3"
-members = ["abi", "cachefile", "cli", "cranelift", "cuda", "gen", "gen/modules", "gpu", "intern", "interp", "lir", "metal", "pcal", "ptx", "sema", "store", "syntax", "tableau", "trace", "value"]
-exclude = ["host", "kernels"]
+members = [
+    "crates/abi",
+    "crates/cachefile",
+    "crates/cranelift",
+    "crates/cuda",
+    "crates/gen",
+    "crates/gpu",
+    "crates/intern",
+    "crates/interp",
+    "crates/lir",
+    "crates/metal",
+    "crates/modules",
+    "crates/pcal",
+    "crates/ptx",
+    "crates/sema",
+    "crates/store",
+    "crates/syntax",
+    "crates/tableau",
+    "crates/trace",
+    "crates/value",
+]
+default-members = [
+    ".",
+    "crates/abi",
+    "crates/cachefile",
+    "crates/cranelift",
+    "crates/cuda",
+    "crates/gen",
+    "crates/gpu",
+    "crates/intern",
+    "crates/interp",
+    "crates/lir",
+    "crates/metal",
+    "crates/modules",
+    "crates/pcal",
+    "crates/ptx",
+    "crates/sema",
+    "crates/store",
+    "crates/syntax",
+    "crates/tableau",
+    "crates/trace",
+    "crates/value",
+]
+exclude = ["crates/host", "crates/kernels"]
 
 [workspace.package]
 version = "0.3.1"
@@ -25,23 +67,129 @@ repository = "https://github.com/praveenperera/warpspec"
 # and with the crates that spell out their own version because `warpspec check` builds them
 # outside this workspace (warpspec-abi, warpspec-host, warpspec-intern and warpspec-store)
 [workspace.dependencies]
-warpspec-abi = { path = "abi", version = "=0.3.1" }
-warpspec-cachefile = { path = "cachefile", version = "=0.3.1" }
-warpspec-cranelift = { path = "cranelift", version = "=0.3.1" }
-warpspec-cuda = { path = "cuda", version = "=0.3.1" }
-warpspec-gen = { path = "gen", version = "=0.3.1" }
-warpspec-gpu = { path = "gpu", version = "=0.3.1" }
-warpspec-host = { path = "host", version = "=0.3.1" }
-warpspec-intern = { path = "intern", version = "=0.3.1" }
-warpspec-interp = { path = "interp", version = "=0.3.1" }
-warpspec-lir = { path = "lir", version = "=0.3.1" }
-warpspec-metal = { path = "metal", version = "=0.3.1" }
-warpspec-modules = { path = "gen/modules", version = "=0.3.1" }
-warpspec-pcal = { path = "pcal", version = "=0.3.1" }
-warpspec-ptx = { path = "ptx", version = "=0.3.1" }
-warpspec-sema = { path = "sema", version = "=0.3.1" }
-warpspec-store = { path = "store", version = "=0.3.1" }
-warpspec-syntax = { path = "syntax", version = "=0.3.1" }
-warpspec-tableau = { path = "tableau", version = "=0.3.1" }
-warpspec-trace = { path = "trace", version = "=0.3.1" }
-warpspec-value = { path = "value", version = "=0.3.1" }
+warpspec-abi = { path = "crates/abi", version = "=0.3.1" }
+warpspec-cachefile = { path = "crates/cachefile", version = "=0.3.1" }
+warpspec-cranelift = { path = "crates/cranelift", version = "=0.3.1" }
+warpspec-cuda = { path = "crates/cuda", version = "=0.3.1" }
+warpspec-gen = { path = "crates/gen", version = "=0.3.1" }
+warpspec-gpu = { path = "crates/gpu", version = "=0.3.1" }
+warpspec-host = { path = "crates/host", version = "=0.3.1" }
+warpspec-intern = { path = "crates/intern", version = "=0.3.1" }
+warpspec-interp = { path = "crates/interp", version = "=0.3.1" }
+warpspec-lir = { path = "crates/lir", version = "=0.3.1" }
+warpspec-metal = { path = "crates/metal", version = "=0.3.1" }
+warpspec-modules = { path = "crates/modules", version = "=0.3.1" }
+warpspec-pcal = { path = "crates/pcal", version = "=0.3.1" }
+warpspec-ptx = { path = "crates/ptx", version = "=0.3.1" }
+warpspec-sema = { path = "crates/sema", version = "=0.3.1" }
+warpspec-store = { path = "crates/store", version = "=0.3.1" }
+warpspec-syntax = { path = "crates/syntax", version = "=0.3.1" }
+warpspec-tableau = { path = "crates/tableau", version = "=0.3.1" }
+warpspec-trace = { path = "crates/trace", version = "=0.3.1" }
+warpspec-value = { path = "crates/value", version = "=0.3.1" }
+
+[package]
+name = "warpspec"
+description = "Check a TLA+ spec with one command: generate, compile and run the GPU or CPU model checker"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "README.md"
+# this package lives at the repository root, so keep crates/, corpus/, specs/, results/, docs/
+# and the repository-only integration tests out of the published tarball
+include = [
+    "/Cargo.toml",
+    "/Cargo.lock",
+    "/LICENSE",
+    "/THIRD_PARTY_LICENSES.md",
+    "/README.md",
+    "/build.rs",
+    "/src/**/*.rs",
+]
+
+# `cargo binstall warpspec` installs the binary from the GitHub release archive
+# (.github/workflows/release.yml), which holds it at its root
+[package.metadata.binstall]
+pkg-url = "{ repo }/releases/download/v{ version }/warpspec-v{ version }-{ target }.tar.gz"
+bin-dir = "{ bin }{ binary-ext }"
+pkg-fmt = "tgz"
+
+# Windows ships a .zip, which holds warpspec.exe
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/warpspec-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
+[[bin]]
+name = "warpspec"
+path = "src/main.rs"
+
+[features]
+default = ["metal"]
+# the Metal backend, used on macOS only; other targets build without it either way
+metal = ["dep:warpspec-metal"]
+
+[dependencies]
+clap = { version = "4", features = ["derive"] }
+color-eyre = "0.6"
+serde = { version = "1", features = ["derive"] }
+serde_json = { version = "1", features = ["preserve_order"] }
+sha2 = "0.10"
+# reads the files a cargo config includes, whose flags key the runner cache
+toml = "1"
+# the CPU drivers, run in-process over models compiled without rustc (src/zero_rustc.rs); the
+# sweep feature keeps the repository's own models out, and lean the ablation drivers
+warpspec-abi = { workspace = true }
+warpspec-host = { workspace = true, features = ["dynamic", "sweep", "lean"] }
+warpspec-cranelift = { workspace = true }
+warpspec-cachefile = { workspace = true }
+warpspec-gen = { workspace = true }
+warpspec-gpu = { workspace = true }
+warpspec-cuda = { workspace = true }
+warpspec-lir = { workspace = true }
+# reads the cfg's ALIAS, which the traces are printed through, and the cfg's syntax before
+# the spec, as TLC does, when the spec is missing
+warpspec-syntax = { workspace = true }
+# the built-in CommunityModules, TLC and TLAPS modules `warpspec sany` resolves, as the
+# generator does
+warpspec-modules = { workspace = true }
+# tier 0: cold and refused specs checked in process by the interpreter (src/interp.rs)
+warpspec-interp = { workspace = true }
+warpspec-trace = { workspace = true }
+warpspec-intern = { workspace = true }
+# the memory probe, and the compact set and spill tier the runners build against, which
+# build.rs embeds from this direct dependency's sources (DEP_WARPSPEC_STORE_ROOT)
+warpspec-store = { workspace = true }
+# `warpspec pcal`: the PlusCal translator
+warpspec-pcal = { workspace = true }
+
+# passing Ctrl-C and SIGTERM to a checkpointing runner, which pauses on them
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_JobObjects",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
+
+# the Metal backend exists only on macOS
+[target.'cfg(target_os = "macos")'.dependencies]
+warpspec-metal = { workspace = true, optional = true }
+
+# names the embedded runtime by its hash at build time (build.rs)
+[build-dependencies]
+sha2 = "0.10"
+# reads the runtime packages' manifests and host's Cargo.lock when it embeds them from
+# packaged crates
+toml = "1"
+
+[dev-dependencies]
+tempfile = "3"
+# validates the --json reports against docs/schema/check-v1.json, offline
+jsonschema = { version = "0.56", default-features = false }

@@ -10,7 +10,7 @@
 # anything is built.
 #
 # Asset names match scripts/install.sh, scripts/install.ps1 and the [package.metadata.binstall]
-# section of cli/Cargo.toml, each archive with a .sha256 beside it:
+# section of Cargo.toml, each archive with a .sha256 beside it:
 #   warpspec-<tag>-x86_64-unknown-linux-gnu.tar.gz
 #   warpspec-<tag>-aarch64-unknown-linux-gnu.tar.gz
 #   warpspec-<tag>-aarch64-apple-darwin.tar.gz
@@ -76,30 +76,11 @@ on:
       - scripts/install.sh
       - scripts/install.ps1
       - npm/**
-      - cli/**
-      # the sources warpspec embeds or runs, so a pull request that breaks a check of the
-      # skill's example fails here rather than on the tag
-      - abi/**
-      - gen/**
-      - host/**
-      - syntax/**
-      - cranelift/**
-      - cuda/**
-      - gpu/**
-      - intern/**
-      - lir/**
-      - metal/**
-      - ptx/**
-      - trace/**
-      - store/**
-      - kernels/**
-      # the rest of the published crates and the xtasks that package and publish them
-      - cachefile/**
-      - interp/**
-      - pcal/**
-      - sema/**
-      - tableau/**
-      - value/**
+      - src/**
+      - tests/**
+      - build.rs
+      # the sources warpspec embeds or runs, and the rest of the published crates and xtasks
+      - crates/**
       - xtask/src/package_smoke.rs
       - xtask/src/publish.rs
       - Cargo.toml
@@ -346,7 +327,7 @@ jobs:
           work="$RUNNER_TEMP/specs"
           mkdir -p "$work"
           cp skills/warpspec/examples/Lock.tla skills/warpspec/examples/Lock.cfg \
-            cli/tests/specs/Jugs.tla cli/tests/specs/Jugs.cfg "$work/"
+            tests/specs/Jugs.tla tests/specs/Jugs.cfg "$work/"
           cd "$work"
           "$bin" --version
           for backend in interp jit; do

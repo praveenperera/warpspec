@@ -296,7 +296,7 @@ pub fn oxide_setup(root: &Path) -> Result<()> {
     let mut setup = ox.cargo()?;
     setup
         .args(["oxide", "setup"])
-        .current_dir(root.join("kernels"));
+        .current_dir(root.join("crates/kernels"));
     let (status, text) = merged_now(&mut setup)?;
     print!("{}", tail_lines(&text, 15));
     if !status.success() {
@@ -342,9 +342,9 @@ impl PtxJob {
     /// The standard build of `root/kernels`: `kernels/ptx/tla_gpu.<arch>.ptx` with its
     /// `ptxas.<arch>.txt` and `tools.txt`, in `<target>/<arch>`
     pub fn kernels(root: &Path, arch: &Arch, target: &Path) -> Self {
-        let out = root.join("kernels/ptx");
+        let out = root.join("crates/kernels/ptx");
         Self {
-            crate_dir: root.join("kernels"),
+            crate_dir: root.join("crates/kernels"),
             arch: arch.clone(),
             target_dir: target.join(arch.to_string()),
             build_dir: None,
@@ -536,7 +536,7 @@ pub fn gpu(root: &Path) -> Result<()> {
     ptx(root, &Arch::host_default())?;
     let mut host = util::cargo();
     host.args(["build", "--release", "--features", "gpu"])
-        .current_dir(root.join("host"))
+        .current_dir(root.join("crates/host"))
         .env(
             "CARGO_TARGET_DIR",
             util::cache_dir()?.join("target-host-gpu"),

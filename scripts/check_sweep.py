@@ -61,7 +61,7 @@ bin, extra = sys.argv[1], sys.argv[2:]
 rows, bad, kinds, cpu_backends = [], [], Counter(), Counter()
 for mod in json.load(open("specs/regress/manifest.json"))["modules"]:
     for m in mod["models"]:
-        p = subprocess.run([bin, "check", mod["path"], m["path"], "--json", "--lib", "gen/modules", *extra], capture_output=True, text=True, timeout=600)
+        p = subprocess.run([bin, "check", mod["path"], m["path"], "--json", "--lib", "crates/modules", *extra], capture_output=True, text=True, timeout=600)
         try:
             v = json.loads(p.stdout.strip().splitlines()[-1])
         except Exception:

@@ -15,7 +15,7 @@ shard takes every Nth from the Kth, so each test runs in exactly one shard and a
 module joins one by itself. Each shard then checks that libtest ran exactly the tests it was
 given, so a filter that matched more or fewer fails the job, and refuses libtest arguments
 that could change which tests run (filters, `--skip`, `--exact`, `--ignored`). A new suite
-under cli/tests runs in `cli` unless it is added to SHARDED, RELEASE_ONLY_SHARDED, or
+under tests/ runs in `cli` unless it is added to SHARDED, RELEASE_ONLY_SHARDED, or
 SEPARATE_CLI.
 
   ci_tests.py matrix                        the PR matrix ci.yml runs, as `matrix=<json>`

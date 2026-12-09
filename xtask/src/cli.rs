@@ -1024,7 +1024,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     None => std::env::var_os("CARGO_TARGET_DIR")
                         .filter(|t| !t.is_empty())
                         .map(PathBuf::from)
-                        .unwrap_or_else(|| root.join("host/target")),
+                        .unwrap_or_else(|| root.join("crates/host/target")),
                 };
                 let opts = SanitizerOpts {
                     toolchain: a.toolchain,

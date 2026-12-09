@@ -41,7 +41,7 @@ pub fn repo_root(explicit: Option<&Path>) -> Result<PathBuf> {
 }
 
 fn is_repo_root(dir: &Path) -> bool {
-    dir.join("xtask/Cargo.toml").is_file() && dir.join("host/Cargo.toml").is_file()
+    dir.join("xtask/Cargo.toml").is_file() && dir.join("crates/host/Cargo.toml").is_file()
 }
 
 /// `path` made absolute against the working directory, without resolving symlinks

@@ -636,148 +636,148 @@ specs/sym/Paxos/Paxos.tla	accept	accept	agree	same
 specs/sym/Paxos/Voting.tla	accept	accept	agree	same	
 specs/sym/SimplifiedFastPaxos/FastPaxos.tla	accept	accept	agree	same	
 specs/sym/SimplifiedFastPaxos/Paxos.tla	accept	accept	agree	same	
-syntax/stdlib/Bags.tla	accept	accept	agree	same	
-syntax/stdlib/FiniteSets.tla	accept	accept	agree	same	
-syntax/stdlib/Integers.tla	accept	accept	agree	same	
-syntax/stdlib/Json.tla	accept	accept	agree	same	
-syntax/stdlib/Naturals.tla	accept	accept	agree	same	
-syntax/stdlib/Randomization.tla	accept	accept	agree	same	
-syntax/stdlib/RealTime.tla	accept	accept	agree	same	
-syntax/stdlib/Reals.tla	accept	accept	agree	same	
-syntax/stdlib/Sequences.tla	accept	accept	agree	same	
-syntax/stdlib/TLC.tla	accept	accept	agree	same	
-syntax/stdlib/TLCExt.tla	accept	accept	agree	same	
-syntax/stdlib/Toolbox.tla	accept	accept	agree	same	
-syntax/stdlib/_CBORTrace.tla	accept	accept	agree	same	
-syntax/stdlib/_DotTrace.tla	accept	accept	agree	same	
-syntax/stdlib/_JsonTrace.tla	accept	accept	agree	same	
-syntax/stdlib/_Possible.tla	accept	accept	agree	same	
-syntax/stdlib/_TLAPlusCounterExample.tla	accept	accept	agree	same	
-syntax/stdlib/_TLCActionTrace.tla	accept	accept	agree	same	
-syntax/stdlib/_TLCTESpec.tla	accept	accept	agree	same	
-syntax/stdlib/_TLCTrace.tla	accept	accept	agree	same	
-syntax/stdlib/_TLCTracePlain.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/ArrowSetOfFcns.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/AssumeNamed.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/AssumeProve.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/BoxAction.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/BulletInsideParens.tla	reject	reject	agree	-	sany: Encountered "/\" at line 3, column 4 and token "1" | Residual stack trace follows: || rust: parse error in module BulletInsideParens at line 3, col 4 to line 3, col 5: was expecting ), encountered "/\"
-syntax/tests/fixtures/parse/CaseOther.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/ChooseTuple.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/DecimalNum.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/ExceptAt.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/FairnessAlone.tla	reject	reject	agree	-	sany: Ill-structured fairness expression at line 3, column 6 | Residual stack trace follows: || rust: parse error in module FairnessAlone at line 3, col 6 to line 3, col 8: ill-structured fairness expression
-syntax/tests/fixtures/parse/FairnessOk.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/IfInsideConj.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/InfixUserDef.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/InstanceSubst.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/JunctionElseLeft.tla	reject	reject	agree	-	sany: Item at line 4, col 4 to line 4, col 7 of module JunctionElseLeft is not properly indented inside conjunction or  disjunction list item at line 2, col 6 to line 4, col 9 of module JunctionElseLeft | Residual stack trace follows: || rust: parse error in module JunctionElseLeft at line 2, col 6 to line 2, col 7: item is not properly indented inside conjunction or disjunction list item
-syntax/tests/fixtures/parse/JunctionInlineAnd.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/JunctionMisaligned.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/JunctionOk.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/LabelNoName.tla	reject	reject	agree	-	sany: `::' at line 2, col 8 to line 2, col 9 of module LabelNoName does not follow a label. | Residual stack trace follows: || rust: parse error in module LabelNoName at line 2, col 8 to line 2, col 9: `::` does not follow a label
-syntax/tests/fixtures/parse/LabelOk.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/LambdaArg.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/LetMany.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/MinusPrefixDecl.tla	reject	reject	agree	-	sany: Was expecting "==== or more Module body" | Encountered "1" at line 4, column 9 and token "-." || rust: parse error in module MinusPrefixDecl at line 4, col 9 to line 4, col 9: was expecting ==== or more module body, encountered "1"
-syntax/tests/fixtures/parse/MissingEnd.tla	reject	reject	agree	-	sany: Was expecting "==== or more Module body" | Encountered "<EOF>" at line 2, column 7 and token "1" || rust: parse error in module MissingEnd at line 3, col 1 to line 3, col 1: was expecting ==== or more module body, encountered end of file
-syntax/tests/fixtures/parse/NestedModule.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/NotFollowedByMinus.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 8 of module NotFollowedByMinus | Could not find declaration or definition of symbol '-.'. || rust: semantic error in module NotFollowedByMinus at line 3, col 8 to line 3, col 8: Could not find declaration or definition of symbol '-.'.
-syntax/tests/fixtures/parse/OpArgBare.tla	reject	reject	agree	-	sany: Encountered "====" at line 5, column 1 and token "(+)" | Residual stack trace follows: || rust: parse error in module OpArgBare at line 5, col 1 to line 5, col 4: was expecting an expression, encountered "===="
-syntax/tests/fixtures/parse/PostfixUserDef.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/PrecAndOr.tla	reject	reject	agree	-	sany: Precedence conflict between ops \land in block line 2, col 11 to line 2, col 12 of module PrecAndOr and \lor. | Residual stack trace follows: || rust: parse error in module PrecAndOr at line 2, col 11 to line 2, col 12: precedence conflict between ops \land and \lor
-syntax/tests/fixtures/parse/PrecArith.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/PrecCdot.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/PrecDomainApp.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/PrecEqChain.tla	reject	reject	agree	-	sany: Precedence conflict between ops = in block line 2, col 8 to line 2, col 8 of module PrecEqChain and =. | Residual stack trace follows: || rust: parse error in module PrecEqChain at line 2, col 8 to line 2, col 8: precedence conflict between ops = and =
-syntax/tests/fixtures/parse/PrecImplies.tla	reject	reject	agree	-	sany: Precedence conflict between ops => in block line 2, col 11 to line 2, col 12 of module PrecImplies and =>. | Residual stack trace follows: || rust: parse error in module PrecImplies at line 2, col 11 to line 2, col 12: precedence conflict between ops => and =>
-syntax/tests/fixtures/parse/PrecInIn.tla	reject	reject	agree	-	sany: Precedence conflict between ops \in in block line 2, col 8 to line 2, col 10 of module PrecInIn and \in. | Residual stack trace follows: || rust: parse error in module PrecInIn at line 2, col 8 to line 2, col 10: precedence conflict between ops \in and \in
-syntax/tests/fixtures/parse/PrecNegNeg.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 6 of module PrecNegNeg | Could not find declaration or definition of symbol '-.'. || rust: semantic error in module PrecNegNeg at line 3, col 6 to line 3, col 6: Could not find declaration or definition of symbol '-.'.
-syntax/tests/fixtures/parse/PrecNotNot.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/PrecPrefixAfterExpr.tla	reject	reject	agree	-	sany: Was expecting "==== or more Module body" | Encountered "~" at line 2, column 8 and token "1" || rust: parse error in module PrecPrefixAfterExpr at line 2, col 8 to line 2, col 8: was expecting ==== or more module body, encountered "~"
-syntax/tests/fixtures/parse/PrecPrimePrime.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 8 of module PrecPrimePrime | Level error in applying operator ': || rust: level error in module PrecPrimePrime at line 3, col 6 to line 3, col 8: Level error in applying operator ': The level of argument 1 exceeds the maximum level allowed by the operator.
-syntax/tests/fixtures/parse/PrecSubsetBackslash.tla	reject	reject	agree	-	sany: Precedence conflict between ops SUBSET in block line 3, col 6 to line 3, col 11 of module PrecSubsetBackslash and \. | Residual stack trace follows: || rust: parse error in module PrecSubsetBackslash at line 3, col 6 to line 3, col 11: precedence conflict between ops SUBSET and \
-syntax/tests/fixtures/parse/PrecTimes.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/PrecTimesNeg.tla	reject	reject	agree	-	sany: Precedence conflict between ops * in block line 3, col 8 to line 3, col 8 of module PrecTimesNeg and -.. | Residual stack trace follows: || rust: parse error in module PrecTimesNeg at line 3, col 8 to line 3, col 8: precedence conflict between ops * and -.
-syntax/tests/fixtures/parse/PrecUnionMinus.tla	reject	reject	agree	-	sany: Precedence conflict between ops \union in block line 3, col 10 to line 3, col 13 of module PrecUnionMinus and \. | Residual stack trace follows: || rust: parse error in module PrecUnionMinus at line 3, col 10 to line 3, col 13: precedence conflict between ops \union and \
-syntax/tests/fixtures/parse/PrimeAfterParen.tla	reject	reject	agree	-	sany: line 3, col 9 to line 3, col 9 of module PrimeAfterParen | Could not find declaration or definition of symbol '+'. || rust: semantic error in module PrimeAfterParen at line 3, col 9 to line 3, col 9: Could not find declaration or definition of symbol '+'.
-syntax/tests/fixtures/parse/ProofBadLevel.tla	reject	reject	agree	-	sany: Was expecting "Step number" | Encountered "====" at line 5, column 1 and token "QED" || rust: parse error in module ProofBadLevel at line 5, col 1 to line 5, col 4: was expecting a proof step, encountered "===="
-syntax/tests/fixtures/parse/ProofSteps.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/QuantMixed.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/RecordKeywordFields.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/RecursiveDecl.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/SelectChains.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/SetEnumIn.tla	reject	reject	agree	-	sany: line 2, col 7 to line 2, col 7 of module SetEnumIn | Unknown operator: `x'. || rust: semantic error in module SetEnumIn at line 2, col 7 to line 2, col 7: Unknown operator: `x'.
-syntax/tests/fixtures/parse/SetFilterBadForm.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/SetFilterOk.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/SetMapOk.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/StepOutsideProof.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 9 of module StepOutsideProof: Step number used outside proof. | Residual stack trace follows: || rust: parse error in module StepOutsideProof at line 2, col 6 to line 2, col 9: step number used outside proof
-syntax/tests/fixtures/parse/StringBadEscape.tla	reject	reject	agree	-	sany: Lexical error at line 2, column 9.  Encountered: "q" (113), after : "\"a\\" | Fatal errors while parsing TLA+ spec in file StringBadEscape.tla || rust: parse error in module StringBadEscape at line 2, col 9 to line 2, col 9: malformed or unterminated string
-syntax/tests/fixtures/parse/TabsColumns.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/TimesAsArg.tla	reject	reject	agree	-	sany: Encountered "====" at line 4, column 1 and token "(\\X)" | Residual stack trace follows: || rust: parse error in module TimesAsArg at line 4, col 1 to line 4, col 4: was expecting an expression, encountered "===="
-syntax/tests/fixtures/parse/TrailingOp.tla	reject	reject	agree	-	sany: Encountered "====" at line 3, column 1 and token "+" | Residual stack trace follows: || rust: parse error in module TrailingOp at line 3, col 1 to line 3, col 4: was expecting an expression, encountered "===="
-syntax/tests/fixtures/parse/TupleEmpty.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/TwoExprs.tla	reject	reject	agree	-	sany: Was expecting "==== or more Module body" | Encountered "2" at line 2, column 8 and token "1" || rust: parse error in module TwoExprs at line 2, col 8 to line 2, col 8: was expecting ==== or more module body, encountered "2"
-syntax/tests/fixtures/parse/UnicodeOps.tla	accept	accept	agree	same	
-syntax/tests/fixtures/parse/UnterminatedComment.tla	reject	reject	agree	-	sany: In module UnterminatedComment | Could not parse module UnterminatedComment from file UnterminatedComment.tla || rust: parse error in module UnterminatedComment at line 2, col 8 to line 2, col 8: EOF reached, possibly open comment
-syntax/tests/fixtures/sema/AssumeProveAsExpr.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 6 of module AssumeProveAsExpr | ASSUME/PROVE used where an expression is required. || rust: semantic error in module AssumeProveAsExpr at line 3, col 6 to line 3, col 6: ASSUME/PROVE used where an expression is required.
-syntax/tests/fixtures/sema/AtOutside.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 6 of module AtOutside | @ used where its meaning is not defined. || rust: semantic error in module AtOutside at line 2, col 6 to line 2, col 6: @ used where its meaning is not defined.
-syntax/tests/fixtures/sema/BoxAssume.tla	reject	reject	agree	-	sany: line 2, col 9 to line 2, col 16 of module BoxAssume | []ASSUME matched by PROVE instead of []PROVE || rust: semantic error in module BoxAssume at line 2, col 9 to line 2, col 16: []ASSUME matched by PROVE instead of []PROVE
-syntax/tests/fixtures/sema/ConstantArity.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 6 of module ConstantArity | The operator C requires 1 arguments. || rust: semantic error in module ConstantArity at line 3, col 6 to line 3, col 6: The operator C requires 1 arguments.
-syntax/tests/fixtures/sema/DefNotOperator.tla	reject	reject	agree	-	sany: line 3, col 9 to line 3, col 9 of module DefNotOperator | DEF clause entry should describe a defined operator. || rust: semantic error in module DefNotOperator at line 3, col 9 to line 3, col 9: DEF clause entry should describe a defined operator.
-syntax/tests/fixtures/sema/ExprForOperator.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 8 of module ExprForOperator | An expression appears as argument number 1 (counting from 1) to operator 'F', in a position an operator is required. || rust: semantic error in module ExprForOperator at line 3, col 8 to line 3, col 8: An expression appears as argument number 1 (counting from 1) to operator 'F', in a position an operator is required.
-syntax/tests/fixtures/sema/FunctionArgs.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 15 of module FunctionArgs | Function 'f' is defined with 2 parameters, but is applied to 3 arguments. || rust: semantic error in module FunctionArgs at line 3, col 6 to line 3, col 15: Function 'f' is defined with 2 parameters, but is applied to 3 arguments.
-syntax/tests/fixtures/sema/FunctionRedefined.tla	reject	reject	agree	-	sany: line 3, col 1 to line 3, col 17 of module FunctionRedefined | Function name `G' already defined or declared. || rust: semantic error in module FunctionRedefined at line 3, col 1 to line 3, col 17: Function name `G' already defined or declared.
-syntax/tests/fixtures/sema/HideExpression.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 10 of module HideExpression | The only expression allowed as a fact in a HIDE is || rust: semantic error in module HideExpression at line 2, col 6 to line 2, col 10: The only expression allowed as a fact in a HIDE is  the name of a theorem, assumption, or step.
-syntax/tests/fixtures/sema/HigherOrder.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/HigherOrderArity.tla	reject	reject	agree	-	sany: line 4, col 8 to line 4, col 8 of module HigherOrderArity | Expected arity 1 but found operator of arity 2. || rust: semantic error in module HigherOrderArity at line 4, col 8 to line 4, col 8: Expected arity 1 but found operator of arity 2.
-syntax/tests/fixtures/sema/InstanceBadTarget.tla	reject	reject	agree	-	sany: line 5, col 26 to line 5, col 28 of module InstanceBadTarget | Identifier 'Foo' is not a legal target of a substitution. || rust: semantic error in module InstanceBadTarget at line 5, col 26 to line 5, col 28: Identifier 'Foo' is not a legal target of a substitution.  A legal target must be a declared CONSTANT or VARIABLE in the module being instantiated.  (Also, check for warnings about multiple declarations of this same identifier.)
-syntax/tests/fixtures/sema/InstanceIncomplete.tla	reject	reject	agree	-	sany: line 6, col 6 to line 6, col 6 of module InstanceIncomplete | Operator name I is incomplete. || rust: semantic error in module InstanceIncomplete at line 6, col 6 to line 6, col 6: Operator name I is incomplete.
-syntax/tests/fixtures/sema/InstanceMissing.tla	reject	reject	agree	-	sany: line 6, col 1 to line 6, col 19 of module InstanceMissing | Substitution missing for symbol N declared at line 3, col 10 to line 3, col 10 of module InstanceMissing || rust: semantic error in module InstanceMissing at line 6, col 1 to line 6, col 19: Substitution missing for symbol N declared at line 3, col 10 to line 3, col 10 of module InstanceMissing  and instantiated in module InstanceMissing.
-syntax/tests/fixtures/sema/InstanceOpArity.tla	reject	reject	agree	-	sany: line 6, col 32 to line 6, col 32 of module InstanceOpArity | Arity 1 operator (not an expression) is expected || rust: semantic error in module InstanceOpArity at line 6, col 32 to line 6, col 32: Arity 1 operator (not an expression) is expected  to substitute for CONSTANT 'Op'.
-syntax/tests/fixtures/sema/InstanceTwice.tla	reject	reject	agree	-	sany: line 6, col 39 to line 6, col 39 of module InstanceTwice | Multiple substitutions for symbol 'N' in substitution. || rust: semantic error in module InstanceTwice at line 6, col 39 to line 6, col 39: Multiple substitutions for symbol 'N' in substitution.
-syntax/tests/fixtures/sema/Instances.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/LabelDuplicate.tla	reject	reject	agree	-	sany: line 3, col 9 to line 3, col 19 of module LabelDuplicate | Duplicate label `l1'. || rust: semantic error in module LabelDuplicate at line 3, col 9 to line 3, col 19: Duplicate label `l1'.
-syntax/tests/fixtures/sema/LabelInExcept.tla	reject	reject	agree	-	sany: line 2, col 30 to line 2, col 35 of module LabelInExcept | Labels inside EXCEPT clauses are not yet implemented. || rust: semantic error in module LabelInExcept at line 2, col 30 to line 2, col 35: Labels inside EXCEPT clauses are not yet implemented.
-syntax/tests/fixtures/sema/LabelOutside.tla	reject	reject	agree	-	sany: line 2, col 8 to line 2, col 18 of module LabelOutside | Label not in definition or proof step. || rust: semantic error in module LabelOutside at line 2, col 8 to line 2, col 18: Label not in definition or proof step.
-syntax/tests/fixtures/sema/LabelParamMissing.tla	reject	reject	agree	-	sany: line 2, col 21 to line 2, col 30 of module LabelParamMissing | Label l must contain formal parameter `x'. || rust: semantic error in module LabelParamMissing at line 2, col 21 to line 2, col 30: Label l must contain formal parameter `x'.
-syntax/tests/fixtures/sema/LambdaArity.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 6 of module LambdaArity | Lambda expression with arity 2 used as argument 1 of operator `F', || rust: semantic error in module LambdaArity at line 3, col 6 to line 3, col 6: Lambda expression with arity 2 used as argument 1 of operator `F',  but an operator of arity 1 is required.
-syntax/tests/fixtures/sema/LambdaAsExpr.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 19 of module LambdaAsExpr | LAMBDA expression used where an expression is required. || rust: semantic error in module LambdaAsExpr at line 3, col 8 to line 3, col 19: LAMBDA expression used where an expression is required.
-syntax/tests/fixtures/sema/LetInstanceOrder.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/LocalInstance.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/ModuleNotExtended.tla	reject	reject	agree	-	sany: line 2, col 12 to line 2, col 14 of module ModuleNotExtended | Module `Foo' used without being extended or instantiated. || rust: semantic error in module ModuleNotExtended at line 2, col 12 to line 2, col 14: Module `Foo' used without being extended or instantiated.
-syntax/tests/fixtures/sema/ModuleRedefined.tla	reject	reject	agree	-	sany: line 4, col 1 to line 5, col 4 of module ModuleRedefined | Multiply-defined module 'A': this definition or declaration conflicts || rust: semantic error in module ModuleRedefined at line 4, col 1 to line 5, col 4: Multiply-defined module 'A': this definition or declaration conflicts  with the one at line 2, col 1 to line 3, col 4 of module ModuleRedefined.
-syntax/tests/fixtures/sema/Monolith.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/MonolithHeader.tla	reject	reject	agree	-	sany: In module MonolithHeader | Cannot find source file for module Hidden imported in module MonolithHeader. || rust: load error in module MonolithHeader: cannot find source file for module Hidden imported in module MonolithHeader
-syntax/tests/fixtures/sema/NamedImplicitStep.tla	reject	reject	agree	-	sany: line 3, col 1 to line 3, col 5 of module NamedImplicitStep | <*> and <+> cannot be used for a named step. || rust: semantic error in module NamedImplicitStep at line 3, col 1 to line 3, col 5: <*> and <+> cannot be used for a named step.
-syntax/tests/fixtures/sema/OpArgToBuiltin.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/ParamRedefined.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 6 of module ParamRedefined | Multiply-defined symbol 'x': this definition or declaration conflicts || rust: semantic error in module ParamRedefined at line 2, col 6 to line 2, col 6: Multiply-defined symbol 'x': this definition or declaration conflicts  with the one at line 2, col 3 to line 2, col 3 of module ParamRedefined.
-syntax/tests/fixtures/sema/Proofs.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/RecordFields.tla	reject	reject	agree	-	sany: line 2, col 16 to line 2, col 16 of module RecordFields | Non-unique fields in constructor. || rust: semantic error in module RecordFields at line 2, col 16 to line 2, col 16: Non-unique fields in constructor.
-syntax/tests/fixtures/sema/RecursiveArity.tla	reject	reject	agree	-	sany: line 3, col 1 to line 3, col 12 of module RecursiveArity | Definition of F has different arity than its RECURSIVE declaration. || rust: semantic error in module RecursiveArity at line 3, col 1 to line 3, col 12: Definition of F has different arity than its RECURSIVE declaration.
-syntax/tests/fixtures/sema/RecursiveOps.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/RecursiveSectionVariable.tla	reject	reject	agree	-	sany: line 3, col 1 to line 3, col 10 of module RecursiveSectionVariable | A VARIABLE declaration may not appear within a recursive definition section. || rust: semantic error in module RecursiveSectionVariable at line 3, col 1 to line 3, col 10: A VARIABLE declaration may not appear within a recursive definition section.
-syntax/tests/fixtures/sema/RecursiveUndefined.tla	reject	reject	agree	-	sany: line 2, col 11 to line 2, col 14 of module RecursiveUndefined | Symbol F declared in RECURSIVE statement but not defined. || rust: semantic error in module RecursiveUndefined at line 2, col 11 to line 2, col 14: Symbol F declared in RECURSIVE statement but not defined.
-syntax/tests/fixtures/sema/RecursiveWrongLevel.tla	reject	reject	agree	-	sany: line 3, col 10 to line 3, col 18 of module RecursiveWrongLevel | Recursive operator F defined at wrong LET/IN level. || rust: semantic error in module RecursiveWrongLevel at line 3, col 10 to line 3, col 18: Recursive operator F defined at wrong LET/IN level.
-syntax/tests/fixtures/sema/Redefined.tla	reject	reject	agree	-	sany: line 3, col 1 to line 3, col 6 of module Redefined | Operator F already defined or declared. || rust: semantic error in module Redefined at line 3, col 1 to line 3, col 6: Operator F already defined or declared.
-syntax/tests/fixtures/sema/SameNames.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/SelectorLabel.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 14 of module SelectorLabel | Cannot find label `nolabel'. || rust: semantic error in module SelectorLabel at line 3, col 8 to line 3, col 14: Cannot find label `nolabel'.
-syntax/tests/fixtures/sema/SelectorOperand.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 8 of module SelectorOperand | Nonexistent operand specified by `argument selector 3'. || rust: semantic error in module SelectorOperand at line 3, col 8 to line 3, col 8: Nonexistent operand specified by `argument selector 3'.
-syntax/tests/fixtures/sema/Selectors.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/StepAsExpression.tla	reject	reject	agree	-	sany: line 4, col 7 to line 4, col 10 of module StepAsExpression | Step number of non-expression step used as an expression. || rust: semantic error in module StepAsExpression at line 4, col 7 to line 4, col 10: Step number of non-expression step used as an expression.
-syntax/tests/fixtures/sema/UnknownSymbol.tla	reject	reject	agree	-	sany: line 2, col 7 to line 2, col 7 of module UnknownSymbol | Unknown operator: `y'. || rust: semantic error in module UnknownSymbol at line 2, col 7 to line 2, col 7: Unknown operator: `y'.
-syntax/tests/fixtures/sema/WrongArity.tla	reject	reject	agree	-	sany: line 3, col 7 to line 3, col 12 of module WrongArity | The operator F requires 1 arguments. || rust: semantic error in module WrongArity at line 3, col 7 to line 3, col 12: The operator F requires 1 arguments.
-syntax/tests/fixtures/sema/load/BadByte/M.tla	reject	reject	agree	-	sany: Lexical error at line 2, column 6.  Encountered: "\ufffd" (65533), after : "" | Fatal errors while parsing TLA+ spec in file M.tla || rust: parse error in module Naturals at line 2, col 6 to line 2, col 6: lexical error: unexpected character '�'
-syntax/tests/fixtures/sema/load/BadByte/Naturals.tla	reject	reject	agree	-	sany: Lexical error at line 2, column 6.  Encountered: "\ufffd" (65533), after : "" | Fatal errors while parsing TLA+ spec in file Naturals.tla || rust: parse error in module Naturals at line 2, col 6 to line 2, col 6: lexical error: unexpected character '�'
-syntax/tests/fixtures/sema/load/BracketAfterError/M.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 14 of module M | Unknown operator: `Undefined'. || rust: semantic error in module M at line 2, col 6 to line 2, col 14: Unknown operator: `Undefined'.
-syntax/tests/fixtures/sema/load/EveryModule/BadOne.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 7 of module BadOne | Unknown operator: `U1'. || rust: semantic error in module BadOne at line 2, col 6 to line 2, col 7: Unknown operator: `U1'.
-syntax/tests/fixtures/sema/load/EveryModule/BadTwo.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 7 of module BadTwo | Unknown operator: `U2'. || rust: semantic error in module BadTwo at line 2, col 6 to line 2, col 7: Unknown operator: `U2'.
-syntax/tests/fixtures/sema/load/EveryModule/M.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 7 of module BadOne | Unknown operator: `U1'. || rust: semantic error in module BadOne at line 2, col 6 to line 2, col 7: Unknown operator: `U1'.
-syntax/tests/fixtures/sema/load/InheritedInner/M.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/load/InheritedInner/Outer.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/load/MissingBeforeBracket/M.tla	reject	reject	agree	-	sany: In module M | Cannot find source file for module NoSuchModule imported in module M. || rust: load error in module M: cannot find source file for module NoSuchModule imported in module M
-syntax/tests/fixtures/sema/load/OtherParams/M.tla	accept	accept	agree	same	
-syntax/tests/fixtures/sema/load/OtherParams/Other.tla	accept	accept	agree	same	
+crates/syntax/stdlib/Bags.tla	accept	accept	agree	same	
+crates/syntax/stdlib/FiniteSets.tla	accept	accept	agree	same	
+crates/syntax/stdlib/Integers.tla	accept	accept	agree	same	
+crates/syntax/stdlib/Json.tla	accept	accept	agree	same	
+crates/syntax/stdlib/Naturals.tla	accept	accept	agree	same	
+crates/syntax/stdlib/Randomization.tla	accept	accept	agree	same	
+crates/syntax/stdlib/RealTime.tla	accept	accept	agree	same	
+crates/syntax/stdlib/Reals.tla	accept	accept	agree	same	
+crates/syntax/stdlib/Sequences.tla	accept	accept	agree	same	
+crates/syntax/stdlib/TLC.tla	accept	accept	agree	same	
+crates/syntax/stdlib/TLCExt.tla	accept	accept	agree	same	
+crates/syntax/stdlib/Toolbox.tla	accept	accept	agree	same	
+crates/syntax/stdlib/_CBORTrace.tla	accept	accept	agree	same	
+crates/syntax/stdlib/_DotTrace.tla	accept	accept	agree	same	
+crates/syntax/stdlib/_JsonTrace.tla	accept	accept	agree	same	
+crates/syntax/stdlib/_Possible.tla	accept	accept	agree	same	
+crates/syntax/stdlib/_TLAPlusCounterExample.tla	accept	accept	agree	same	
+crates/syntax/stdlib/_TLCActionTrace.tla	accept	accept	agree	same	
+crates/syntax/stdlib/_TLCTESpec.tla	accept	accept	agree	same	
+crates/syntax/stdlib/_TLCTrace.tla	accept	accept	agree	same	
+crates/syntax/stdlib/_TLCTracePlain.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/ArrowSetOfFcns.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/AssumeNamed.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/AssumeProve.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/BoxAction.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/BulletInsideParens.tla	reject	reject	agree	-	sany: Encountered "/\" at line 3, column 4 and token "1" | Residual stack trace follows: || rust: parse error in module BulletInsideParens at line 3, col 4 to line 3, col 5: was expecting ), encountered "/\"
+crates/syntax/tests/fixtures/parse/CaseOther.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/ChooseTuple.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/DecimalNum.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/ExceptAt.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/FairnessAlone.tla	reject	reject	agree	-	sany: Ill-structured fairness expression at line 3, column 6 | Residual stack trace follows: || rust: parse error in module FairnessAlone at line 3, col 6 to line 3, col 8: ill-structured fairness expression
+crates/syntax/tests/fixtures/parse/FairnessOk.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/IfInsideConj.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/InfixUserDef.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/InstanceSubst.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/JunctionElseLeft.tla	reject	reject	agree	-	sany: Item at line 4, col 4 to line 4, col 7 of module JunctionElseLeft is not properly indented inside conjunction or  disjunction list item at line 2, col 6 to line 4, col 9 of module JunctionElseLeft | Residual stack trace follows: || rust: parse error in module JunctionElseLeft at line 2, col 6 to line 2, col 7: item is not properly indented inside conjunction or disjunction list item
+crates/syntax/tests/fixtures/parse/JunctionInlineAnd.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/JunctionMisaligned.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/JunctionOk.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/LabelNoName.tla	reject	reject	agree	-	sany: `::' at line 2, col 8 to line 2, col 9 of module LabelNoName does not follow a label. | Residual stack trace follows: || rust: parse error in module LabelNoName at line 2, col 8 to line 2, col 9: `::` does not follow a label
+crates/syntax/tests/fixtures/parse/LabelOk.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/LambdaArg.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/LetMany.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/MinusPrefixDecl.tla	reject	reject	agree	-	sany: Was expecting "==== or more Module body" | Encountered "1" at line 4, column 9 and token "-." || rust: parse error in module MinusPrefixDecl at line 4, col 9 to line 4, col 9: was expecting ==== or more module body, encountered "1"
+crates/syntax/tests/fixtures/parse/MissingEnd.tla	reject	reject	agree	-	sany: Was expecting "==== or more Module body" | Encountered "<EOF>" at line 2, column 7 and token "1" || rust: parse error in module MissingEnd at line 3, col 1 to line 3, col 1: was expecting ==== or more module body, encountered end of file
+crates/syntax/tests/fixtures/parse/NestedModule.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/NotFollowedByMinus.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 8 of module NotFollowedByMinus | Could not find declaration or definition of symbol '-.'. || rust: semantic error in module NotFollowedByMinus at line 3, col 8 to line 3, col 8: Could not find declaration or definition of symbol '-.'.
+crates/syntax/tests/fixtures/parse/OpArgBare.tla	reject	reject	agree	-	sany: Encountered "====" at line 5, column 1 and token "(+)" | Residual stack trace follows: || rust: parse error in module OpArgBare at line 5, col 1 to line 5, col 4: was expecting an expression, encountered "===="
+crates/syntax/tests/fixtures/parse/PostfixUserDef.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/PrecAndOr.tla	reject	reject	agree	-	sany: Precedence conflict between ops \land in block line 2, col 11 to line 2, col 12 of module PrecAndOr and \lor. | Residual stack trace follows: || rust: parse error in module PrecAndOr at line 2, col 11 to line 2, col 12: precedence conflict between ops \land and \lor
+crates/syntax/tests/fixtures/parse/PrecArith.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/PrecCdot.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/PrecDomainApp.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/PrecEqChain.tla	reject	reject	agree	-	sany: Precedence conflict between ops = in block line 2, col 8 to line 2, col 8 of module PrecEqChain and =. | Residual stack trace follows: || rust: parse error in module PrecEqChain at line 2, col 8 to line 2, col 8: precedence conflict between ops = and =
+crates/syntax/tests/fixtures/parse/PrecImplies.tla	reject	reject	agree	-	sany: Precedence conflict between ops => in block line 2, col 11 to line 2, col 12 of module PrecImplies and =>. | Residual stack trace follows: || rust: parse error in module PrecImplies at line 2, col 11 to line 2, col 12: precedence conflict between ops => and =>
+crates/syntax/tests/fixtures/parse/PrecInIn.tla	reject	reject	agree	-	sany: Precedence conflict between ops \in in block line 2, col 8 to line 2, col 10 of module PrecInIn and \in. | Residual stack trace follows: || rust: parse error in module PrecInIn at line 2, col 8 to line 2, col 10: precedence conflict between ops \in and \in
+crates/syntax/tests/fixtures/parse/PrecNegNeg.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 6 of module PrecNegNeg | Could not find declaration or definition of symbol '-.'. || rust: semantic error in module PrecNegNeg at line 3, col 6 to line 3, col 6: Could not find declaration or definition of symbol '-.'.
+crates/syntax/tests/fixtures/parse/PrecNotNot.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/PrecPrefixAfterExpr.tla	reject	reject	agree	-	sany: Was expecting "==== or more Module body" | Encountered "~" at line 2, column 8 and token "1" || rust: parse error in module PrecPrefixAfterExpr at line 2, col 8 to line 2, col 8: was expecting ==== or more module body, encountered "~"
+crates/syntax/tests/fixtures/parse/PrecPrimePrime.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 8 of module PrecPrimePrime | Level error in applying operator ': || rust: level error in module PrecPrimePrime at line 3, col 6 to line 3, col 8: Level error in applying operator ': The level of argument 1 exceeds the maximum level allowed by the operator.
+crates/syntax/tests/fixtures/parse/PrecSubsetBackslash.tla	reject	reject	agree	-	sany: Precedence conflict between ops SUBSET in block line 3, col 6 to line 3, col 11 of module PrecSubsetBackslash and \. | Residual stack trace follows: || rust: parse error in module PrecSubsetBackslash at line 3, col 6 to line 3, col 11: precedence conflict between ops SUBSET and \
+crates/syntax/tests/fixtures/parse/PrecTimes.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/PrecTimesNeg.tla	reject	reject	agree	-	sany: Precedence conflict between ops * in block line 3, col 8 to line 3, col 8 of module PrecTimesNeg and -.. | Residual stack trace follows: || rust: parse error in module PrecTimesNeg at line 3, col 8 to line 3, col 8: precedence conflict between ops * and -.
+crates/syntax/tests/fixtures/parse/PrecUnionMinus.tla	reject	reject	agree	-	sany: Precedence conflict between ops \union in block line 3, col 10 to line 3, col 13 of module PrecUnionMinus and \. | Residual stack trace follows: || rust: parse error in module PrecUnionMinus at line 3, col 10 to line 3, col 13: precedence conflict between ops \union and \
+crates/syntax/tests/fixtures/parse/PrimeAfterParen.tla	reject	reject	agree	-	sany: line 3, col 9 to line 3, col 9 of module PrimeAfterParen | Could not find declaration or definition of symbol '+'. || rust: semantic error in module PrimeAfterParen at line 3, col 9 to line 3, col 9: Could not find declaration or definition of symbol '+'.
+crates/syntax/tests/fixtures/parse/ProofBadLevel.tla	reject	reject	agree	-	sany: Was expecting "Step number" | Encountered "====" at line 5, column 1 and token "QED" || rust: parse error in module ProofBadLevel at line 5, col 1 to line 5, col 4: was expecting a proof step, encountered "===="
+crates/syntax/tests/fixtures/parse/ProofSteps.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/QuantMixed.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/RecordKeywordFields.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/RecursiveDecl.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/SelectChains.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/SetEnumIn.tla	reject	reject	agree	-	sany: line 2, col 7 to line 2, col 7 of module SetEnumIn | Unknown operator: `x'. || rust: semantic error in module SetEnumIn at line 2, col 7 to line 2, col 7: Unknown operator: `x'.
+crates/syntax/tests/fixtures/parse/SetFilterBadForm.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/SetFilterOk.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/SetMapOk.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/StepOutsideProof.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 9 of module StepOutsideProof: Step number used outside proof. | Residual stack trace follows: || rust: parse error in module StepOutsideProof at line 2, col 6 to line 2, col 9: step number used outside proof
+crates/syntax/tests/fixtures/parse/StringBadEscape.tla	reject	reject	agree	-	sany: Lexical error at line 2, column 9.  Encountered: "q" (113), after : "\"a\\" | Fatal errors while parsing TLA+ spec in file StringBadEscape.tla || rust: parse error in module StringBadEscape at line 2, col 9 to line 2, col 9: malformed or unterminated string
+crates/syntax/tests/fixtures/parse/TabsColumns.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/TimesAsArg.tla	reject	reject	agree	-	sany: Encountered "====" at line 4, column 1 and token "(\\X)" | Residual stack trace follows: || rust: parse error in module TimesAsArg at line 4, col 1 to line 4, col 4: was expecting an expression, encountered "===="
+crates/syntax/tests/fixtures/parse/TrailingOp.tla	reject	reject	agree	-	sany: Encountered "====" at line 3, column 1 and token "+" | Residual stack trace follows: || rust: parse error in module TrailingOp at line 3, col 1 to line 3, col 4: was expecting an expression, encountered "===="
+crates/syntax/tests/fixtures/parse/TupleEmpty.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/TwoExprs.tla	reject	reject	agree	-	sany: Was expecting "==== or more Module body" | Encountered "2" at line 2, column 8 and token "1" || rust: parse error in module TwoExprs at line 2, col 8 to line 2, col 8: was expecting ==== or more module body, encountered "2"
+crates/syntax/tests/fixtures/parse/UnicodeOps.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/parse/UnterminatedComment.tla	reject	reject	agree	-	sany: In module UnterminatedComment | Could not parse module UnterminatedComment from file UnterminatedComment.tla || rust: parse error in module UnterminatedComment at line 2, col 8 to line 2, col 8: EOF reached, possibly open comment
+crates/syntax/tests/fixtures/sema/AssumeProveAsExpr.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 6 of module AssumeProveAsExpr | ASSUME/PROVE used where an expression is required. || rust: semantic error in module AssumeProveAsExpr at line 3, col 6 to line 3, col 6: ASSUME/PROVE used where an expression is required.
+crates/syntax/tests/fixtures/sema/AtOutside.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 6 of module AtOutside | @ used where its meaning is not defined. || rust: semantic error in module AtOutside at line 2, col 6 to line 2, col 6: @ used where its meaning is not defined.
+crates/syntax/tests/fixtures/sema/BoxAssume.tla	reject	reject	agree	-	sany: line 2, col 9 to line 2, col 16 of module BoxAssume | []ASSUME matched by PROVE instead of []PROVE || rust: semantic error in module BoxAssume at line 2, col 9 to line 2, col 16: []ASSUME matched by PROVE instead of []PROVE
+crates/syntax/tests/fixtures/sema/ConstantArity.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 6 of module ConstantArity | The operator C requires 1 arguments. || rust: semantic error in module ConstantArity at line 3, col 6 to line 3, col 6: The operator C requires 1 arguments.
+crates/syntax/tests/fixtures/sema/DefNotOperator.tla	reject	reject	agree	-	sany: line 3, col 9 to line 3, col 9 of module DefNotOperator | DEF clause entry should describe a defined operator. || rust: semantic error in module DefNotOperator at line 3, col 9 to line 3, col 9: DEF clause entry should describe a defined operator.
+crates/syntax/tests/fixtures/sema/ExprForOperator.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 8 of module ExprForOperator | An expression appears as argument number 1 (counting from 1) to operator 'F', in a position an operator is required. || rust: semantic error in module ExprForOperator at line 3, col 8 to line 3, col 8: An expression appears as argument number 1 (counting from 1) to operator 'F', in a position an operator is required.
+crates/syntax/tests/fixtures/sema/FunctionArgs.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 15 of module FunctionArgs | Function 'f' is defined with 2 parameters, but is applied to 3 arguments. || rust: semantic error in module FunctionArgs at line 3, col 6 to line 3, col 15: Function 'f' is defined with 2 parameters, but is applied to 3 arguments.
+crates/syntax/tests/fixtures/sema/FunctionRedefined.tla	reject	reject	agree	-	sany: line 3, col 1 to line 3, col 17 of module FunctionRedefined | Function name `G' already defined or declared. || rust: semantic error in module FunctionRedefined at line 3, col 1 to line 3, col 17: Function name `G' already defined or declared.
+crates/syntax/tests/fixtures/sema/HideExpression.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 10 of module HideExpression | The only expression allowed as a fact in a HIDE is || rust: semantic error in module HideExpression at line 2, col 6 to line 2, col 10: The only expression allowed as a fact in a HIDE is  the name of a theorem, assumption, or step.
+crates/syntax/tests/fixtures/sema/HigherOrder.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/HigherOrderArity.tla	reject	reject	agree	-	sany: line 4, col 8 to line 4, col 8 of module HigherOrderArity | Expected arity 1 but found operator of arity 2. || rust: semantic error in module HigherOrderArity at line 4, col 8 to line 4, col 8: Expected arity 1 but found operator of arity 2.
+crates/syntax/tests/fixtures/sema/InstanceBadTarget.tla	reject	reject	agree	-	sany: line 5, col 26 to line 5, col 28 of module InstanceBadTarget | Identifier 'Foo' is not a legal target of a substitution. || rust: semantic error in module InstanceBadTarget at line 5, col 26 to line 5, col 28: Identifier 'Foo' is not a legal target of a substitution.  A legal target must be a declared CONSTANT or VARIABLE in the module being instantiated.  (Also, check for warnings about multiple declarations of this same identifier.)
+crates/syntax/tests/fixtures/sema/InstanceIncomplete.tla	reject	reject	agree	-	sany: line 6, col 6 to line 6, col 6 of module InstanceIncomplete | Operator name I is incomplete. || rust: semantic error in module InstanceIncomplete at line 6, col 6 to line 6, col 6: Operator name I is incomplete.
+crates/syntax/tests/fixtures/sema/InstanceMissing.tla	reject	reject	agree	-	sany: line 6, col 1 to line 6, col 19 of module InstanceMissing | Substitution missing for symbol N declared at line 3, col 10 to line 3, col 10 of module InstanceMissing || rust: semantic error in module InstanceMissing at line 6, col 1 to line 6, col 19: Substitution missing for symbol N declared at line 3, col 10 to line 3, col 10 of module InstanceMissing  and instantiated in module InstanceMissing.
+crates/syntax/tests/fixtures/sema/InstanceOpArity.tla	reject	reject	agree	-	sany: line 6, col 32 to line 6, col 32 of module InstanceOpArity | Arity 1 operator (not an expression) is expected || rust: semantic error in module InstanceOpArity at line 6, col 32 to line 6, col 32: Arity 1 operator (not an expression) is expected  to substitute for CONSTANT 'Op'.
+crates/syntax/tests/fixtures/sema/InstanceTwice.tla	reject	reject	agree	-	sany: line 6, col 39 to line 6, col 39 of module InstanceTwice | Multiple substitutions for symbol 'N' in substitution. || rust: semantic error in module InstanceTwice at line 6, col 39 to line 6, col 39: Multiple substitutions for symbol 'N' in substitution.
+crates/syntax/tests/fixtures/sema/Instances.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/LabelDuplicate.tla	reject	reject	agree	-	sany: line 3, col 9 to line 3, col 19 of module LabelDuplicate | Duplicate label `l1'. || rust: semantic error in module LabelDuplicate at line 3, col 9 to line 3, col 19: Duplicate label `l1'.
+crates/syntax/tests/fixtures/sema/LabelInExcept.tla	reject	reject	agree	-	sany: line 2, col 30 to line 2, col 35 of module LabelInExcept | Labels inside EXCEPT clauses are not yet implemented. || rust: semantic error in module LabelInExcept at line 2, col 30 to line 2, col 35: Labels inside EXCEPT clauses are not yet implemented.
+crates/syntax/tests/fixtures/sema/LabelOutside.tla	reject	reject	agree	-	sany: line 2, col 8 to line 2, col 18 of module LabelOutside | Label not in definition or proof step. || rust: semantic error in module LabelOutside at line 2, col 8 to line 2, col 18: Label not in definition or proof step.
+crates/syntax/tests/fixtures/sema/LabelParamMissing.tla	reject	reject	agree	-	sany: line 2, col 21 to line 2, col 30 of module LabelParamMissing | Label l must contain formal parameter `x'. || rust: semantic error in module LabelParamMissing at line 2, col 21 to line 2, col 30: Label l must contain formal parameter `x'.
+crates/syntax/tests/fixtures/sema/LambdaArity.tla	reject	reject	agree	-	sany: line 3, col 6 to line 3, col 6 of module LambdaArity | Lambda expression with arity 2 used as argument 1 of operator `F', || rust: semantic error in module LambdaArity at line 3, col 6 to line 3, col 6: Lambda expression with arity 2 used as argument 1 of operator `F',  but an operator of arity 1 is required.
+crates/syntax/tests/fixtures/sema/LambdaAsExpr.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 19 of module LambdaAsExpr | LAMBDA expression used where an expression is required. || rust: semantic error in module LambdaAsExpr at line 3, col 8 to line 3, col 19: LAMBDA expression used where an expression is required.
+crates/syntax/tests/fixtures/sema/LetInstanceOrder.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/LocalInstance.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/ModuleNotExtended.tla	reject	reject	agree	-	sany: line 2, col 12 to line 2, col 14 of module ModuleNotExtended | Module `Foo' used without being extended or instantiated. || rust: semantic error in module ModuleNotExtended at line 2, col 12 to line 2, col 14: Module `Foo' used without being extended or instantiated.
+crates/syntax/tests/fixtures/sema/ModuleRedefined.tla	reject	reject	agree	-	sany: line 4, col 1 to line 5, col 4 of module ModuleRedefined | Multiply-defined module 'A': this definition or declaration conflicts || rust: semantic error in module ModuleRedefined at line 4, col 1 to line 5, col 4: Multiply-defined module 'A': this definition or declaration conflicts  with the one at line 2, col 1 to line 3, col 4 of module ModuleRedefined.
+crates/syntax/tests/fixtures/sema/Monolith.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/MonolithHeader.tla	reject	reject	agree	-	sany: In module MonolithHeader | Cannot find source file for module Hidden imported in module MonolithHeader. || rust: load error in module MonolithHeader: cannot find source file for module Hidden imported in module MonolithHeader
+crates/syntax/tests/fixtures/sema/NamedImplicitStep.tla	reject	reject	agree	-	sany: line 3, col 1 to line 3, col 5 of module NamedImplicitStep | <*> and <+> cannot be used for a named step. || rust: semantic error in module NamedImplicitStep at line 3, col 1 to line 3, col 5: <*> and <+> cannot be used for a named step.
+crates/syntax/tests/fixtures/sema/OpArgToBuiltin.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/ParamRedefined.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 6 of module ParamRedefined | Multiply-defined symbol 'x': this definition or declaration conflicts || rust: semantic error in module ParamRedefined at line 2, col 6 to line 2, col 6: Multiply-defined symbol 'x': this definition or declaration conflicts  with the one at line 2, col 3 to line 2, col 3 of module ParamRedefined.
+crates/syntax/tests/fixtures/sema/Proofs.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/RecordFields.tla	reject	reject	agree	-	sany: line 2, col 16 to line 2, col 16 of module RecordFields | Non-unique fields in constructor. || rust: semantic error in module RecordFields at line 2, col 16 to line 2, col 16: Non-unique fields in constructor.
+crates/syntax/tests/fixtures/sema/RecursiveArity.tla	reject	reject	agree	-	sany: line 3, col 1 to line 3, col 12 of module RecursiveArity | Definition of F has different arity than its RECURSIVE declaration. || rust: semantic error in module RecursiveArity at line 3, col 1 to line 3, col 12: Definition of F has different arity than its RECURSIVE declaration.
+crates/syntax/tests/fixtures/sema/RecursiveOps.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/RecursiveSectionVariable.tla	reject	reject	agree	-	sany: line 3, col 1 to line 3, col 10 of module RecursiveSectionVariable | A VARIABLE declaration may not appear within a recursive definition section. || rust: semantic error in module RecursiveSectionVariable at line 3, col 1 to line 3, col 10: A VARIABLE declaration may not appear within a recursive definition section.
+crates/syntax/tests/fixtures/sema/RecursiveUndefined.tla	reject	reject	agree	-	sany: line 2, col 11 to line 2, col 14 of module RecursiveUndefined | Symbol F declared in RECURSIVE statement but not defined. || rust: semantic error in module RecursiveUndefined at line 2, col 11 to line 2, col 14: Symbol F declared in RECURSIVE statement but not defined.
+crates/syntax/tests/fixtures/sema/RecursiveWrongLevel.tla	reject	reject	agree	-	sany: line 3, col 10 to line 3, col 18 of module RecursiveWrongLevel | Recursive operator F defined at wrong LET/IN level. || rust: semantic error in module RecursiveWrongLevel at line 3, col 10 to line 3, col 18: Recursive operator F defined at wrong LET/IN level.
+crates/syntax/tests/fixtures/sema/Redefined.tla	reject	reject	agree	-	sany: line 3, col 1 to line 3, col 6 of module Redefined | Operator F already defined or declared. || rust: semantic error in module Redefined at line 3, col 1 to line 3, col 6: Operator F already defined or declared.
+crates/syntax/tests/fixtures/sema/SameNames.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/SelectorLabel.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 14 of module SelectorLabel | Cannot find label `nolabel'. || rust: semantic error in module SelectorLabel at line 3, col 8 to line 3, col 14: Cannot find label `nolabel'.
+crates/syntax/tests/fixtures/sema/SelectorOperand.tla	reject	reject	agree	-	sany: line 3, col 8 to line 3, col 8 of module SelectorOperand | Nonexistent operand specified by `argument selector 3'. || rust: semantic error in module SelectorOperand at line 3, col 8 to line 3, col 8: Nonexistent operand specified by `argument selector 3'.
+crates/syntax/tests/fixtures/sema/Selectors.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/StepAsExpression.tla	reject	reject	agree	-	sany: line 4, col 7 to line 4, col 10 of module StepAsExpression | Step number of non-expression step used as an expression. || rust: semantic error in module StepAsExpression at line 4, col 7 to line 4, col 10: Step number of non-expression step used as an expression.
+crates/syntax/tests/fixtures/sema/UnknownSymbol.tla	reject	reject	agree	-	sany: line 2, col 7 to line 2, col 7 of module UnknownSymbol | Unknown operator: `y'. || rust: semantic error in module UnknownSymbol at line 2, col 7 to line 2, col 7: Unknown operator: `y'.
+crates/syntax/tests/fixtures/sema/WrongArity.tla	reject	reject	agree	-	sany: line 3, col 7 to line 3, col 12 of module WrongArity | The operator F requires 1 arguments. || rust: semantic error in module WrongArity at line 3, col 7 to line 3, col 12: The operator F requires 1 arguments.
+crates/syntax/tests/fixtures/sema/load/BadByte/M.tla	reject	reject	agree	-	sany: Lexical error at line 2, column 6.  Encountered: "\ufffd" (65533), after : "" | Fatal errors while parsing TLA+ spec in file M.tla || rust: parse error in module Naturals at line 2, col 6 to line 2, col 6: lexical error: unexpected character '�'
+crates/syntax/tests/fixtures/sema/load/BadByte/Naturals.tla	reject	reject	agree	-	sany: Lexical error at line 2, column 6.  Encountered: "\ufffd" (65533), after : "" | Fatal errors while parsing TLA+ spec in file Naturals.tla || rust: parse error in module Naturals at line 2, col 6 to line 2, col 6: lexical error: unexpected character '�'
+crates/syntax/tests/fixtures/sema/load/BracketAfterError/M.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 14 of module M | Unknown operator: `Undefined'. || rust: semantic error in module M at line 2, col 6 to line 2, col 14: Unknown operator: `Undefined'.
+crates/syntax/tests/fixtures/sema/load/EveryModule/BadOne.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 7 of module BadOne | Unknown operator: `U1'. || rust: semantic error in module BadOne at line 2, col 6 to line 2, col 7: Unknown operator: `U1'.
+crates/syntax/tests/fixtures/sema/load/EveryModule/BadTwo.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 7 of module BadTwo | Unknown operator: `U2'. || rust: semantic error in module BadTwo at line 2, col 6 to line 2, col 7: Unknown operator: `U2'.
+crates/syntax/tests/fixtures/sema/load/EveryModule/M.tla	reject	reject	agree	-	sany: line 2, col 6 to line 2, col 7 of module BadOne | Unknown operator: `U1'. || rust: semantic error in module BadOne at line 2, col 6 to line 2, col 7: Unknown operator: `U1'.
+crates/syntax/tests/fixtures/sema/load/InheritedInner/M.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/load/InheritedInner/Outer.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/load/MissingBeforeBracket/M.tla	reject	reject	agree	-	sany: In module M | Cannot find source file for module NoSuchModule imported in module M. || rust: load error in module M: cannot find source file for module NoSuchModule imported in module M
+crates/syntax/tests/fixtures/sema/load/OtherParams/M.tla	accept	accept	agree	same	
+crates/syntax/tests/fixtures/sema/load/OtherParams/Other.tla	accept	accept	agree	same	
 third_party/CommunityModules/.smoke/SmokeBagsExt.tla	reject	reject	agree	-	sany: In module SmokeBagsExt | Cannot find source file for module BagsExtTests imported in module SmokeBagsExt. || rust: load error in module SmokeBagsExt: cannot find source file for module BagsExtTests imported in module SmokeBagsExt
 third_party/CommunityModules/.smoke/SmokeBagsExtTests.tla	reject	reject	agree	-	sany: In module SmokeBagsExtTests | Cannot find source file for module BagsExtTests imported in module SmokeBagsExtTests. || rust: load error in module SmokeBagsExtTests: cannot find source file for module BagsExtTests imported in module SmokeBagsExtTests
 third_party/CommunityModules/.smoke/SmokeBitwise.tla	reject	reject	agree	-	sany: In module SmokeBitwise | Cannot find source file for module BitwiseTests imported in module SmokeBitwise. || rust: load error in module SmokeBitwise: cannot find source file for module BitwiseTests imported in module SmokeBitwise

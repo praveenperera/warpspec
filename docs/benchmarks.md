@@ -211,13 +211,13 @@ Benchmark models on the CPU, and their regeneration:
 
 ```bash
 cargo xtask gen models --check
-cargo run --release --manifest-path host/Cargo.toml -- gen-cpu-bfs --model pc_r3 --slots 1800000000 --threads 24
+cargo run --release --manifest-path crates/host/Cargo.toml -- gen-cpu-bfs --model pc_r3 --slots 1800000000 --threads 24
 ```
 
 The tlaplus/Examples sweep, which needs `corpus/examples` and, for new TLC references, `tla2tools.jar` and CommunityModules (the generator has its own copy of CommunityModules):
 
 ```bash
-cargo build --release --manifest-path gen/Cargo.toml
+cargo build --release --manifest-path crates/gen/Cargo.toml
 cargo xtask gen sweep                       # results/gen/sweep.tsv
 cargo xtask tlc examples-oracle             # optional: single-worker TLC logs
 cargo xtask verify sweep-check              # results/gen/sweep-check.tsv

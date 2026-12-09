@@ -92,7 +92,7 @@ pub fn plan(root: &Path, opts: &StressOpts) -> Vec<Step> {
     };
     let mut host = util::cargo();
     host.args(["test", "--release", "--manifest-path"])
-        .arg(root.join("host/Cargo.toml"))
+        .arg(root.join("crates/host/Cargo.toml"))
         .args(["--test", "chaos", "--test", "spill"]);
     env(&mut host);
     let mut cli = util::cargo();
@@ -188,7 +188,7 @@ mod tests {
                 "test",
                 "--release",
                 "--manifest-path",
-                "/repo/host/Cargo.toml",
+                "/repo/crates/host/Cargo.toml",
                 "--test",
                 "chaos",
                 "--test",

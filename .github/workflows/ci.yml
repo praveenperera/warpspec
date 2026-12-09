@@ -61,7 +61,7 @@ env:
   CARGO_TERM_COLOR: always
   CARGO_INCREMENTAL: "0"
   RUST_BACKTRACE: "1"
-  # warpspec's integration suites that read only cli/tests/specs and specs/, not the corpus,
+  # warpspec's integration suites that read only tests/specs and specs/, not the corpus,
   # the cache suites among them; tlc.rs skips its TLC comparisons without tla2tools.jar and
   # runs in its own parallel macOS and Windows job
   CLI_TESTS_CORE: --test alias --test cache_doctor --test cache_eviction --test code_cache --test conform --test dfid --test metamorphic --test progress --test schema --test seq_errors --test single_binary --test upgrade
@@ -119,7 +119,7 @@ jobs:
         run: |
           cargo metadata --locked --format-version 1 > /dev/null
           cargo metadata --locked --format-version 1 --manifest-path xtask/Cargo.toml > /dev/null
-          cargo metadata --locked --format-version 1 --manifest-path host/Cargo.toml > /dev/null
+          cargo metadata --locked --format-version 1 --manifest-path crates/host/Cargo.toml > /dev/null
 
       - name: Formatting
         run: |
@@ -238,11 +238,11 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: host -> target
+          workspaces: crates/host -> target
           shared-key: host
 
       - name: Host unit tests and chaos sizing
-        run: cargo test --locked --release --manifest-path host/Cargo.toml --lib --bins --test chaos
+        run: cargo test --locked --release --manifest-path crates/host/Cargo.toml --lib --bins --test chaos
 
   macos:
     name: macos (${{ matrix.part }})
@@ -271,7 +271,7 @@ jobs:
           shared-key: macos
           save-if: ${{ matrix.save }}
 
-      # the conditions Gpu::new (metal/src/runtime.rs) checks: macOS 15 or later and a GPU in
+      # the conditions Gpu::new (crates/metal/src/runtime.rs) checks: macOS 15 or later and a GPU in
       # the Apple7 family. A hosted runner's virtual GPU may fall short, and then the tests
       # that need Metal are skipped rather than failed
       - name: Probe the Metal device

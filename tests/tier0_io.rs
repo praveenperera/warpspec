@@ -1,0 +1,508 @@
+//! Tier 0 and the CommunityModules operators TLC computes in Java, end to end: a cold check
+//! declines the first write or process, so the compiled pipeline makes each once; the
+//! interpreter alone makes each once, as TLC does; a fallback redoes nothing the generator
+//! did; and the Java fixtures reach TLC's exit code under `--cpu-backend auto`, and TLC's
+//! exit code or a named refusal under `--cpu-backend interp`
+//!
+//! Each check runs in a directory of its own, as the specs write and read files relative to
+//! it. The counts and files are TLC 1.8.0's with CommunityModules (2026.12.04)
+//!
+//! The fixtures make links, file modes and named pipes, start programs found on `PATH`, and
+//! compare against TLC's output on Unix, whose line separator the CSV operators write, so the
+//! suite runs on Unix alone; elsewhere tier 0 refuses the process operators outright
+
+#![cfg(unix)]
+
+#[path = "support/harness.rs"]
+mod harness;
+
+use std::path::Path;
+use std::process::Output;
+
+use serde_json::Value;
+use tempfile::TempDir;
+
+use harness::{counts, json, repo, stdout, tier0};
+
+/// A directory holding `spec`'s module and cfg from `dir`, after `setup` made its files
+fn workdir(dir: &str, spec: &str, setup: impl FnOnce(&Path)) -> TempDir {
+    let d = tempfile::tempdir().expect("a temporary directory");
+    for ext in ["tla", "cfg"] {
+        std::fs::copy(
+            repo().join(format!("{dir}/{spec}.{ext}")),
+            d.path().join(format!("{spec}.{ext}")),
+        )
+        .expect("copy the fixture");
+    }
+    setup(d.path());
+    d
+}
+
+/// `warpspec check spec.tla --cpu --no-cache` in `d` with tier 0 on, the environment `env`
+/// and `more` flags
+fn check(d: &Path, spec: &str, env: &[(&str, &str)], more: &[&str]) -> Output {
+    let file = format!("{spec}.tla");
+    let mut args = vec!["check", file.as_str(), "--cpu", "--no-cache"];
+    args.extend(more);
+    let mut cmd = tier0(&args);
+    cmd.current_dir(d).envs(env.iter().copied());
+    cmd.output().expect("run warpspec")
+}
+
+fn outcome(v: &Value) -> &str {
+    v["tier0"]["outcome"].as_str().unwrap_or("none")
+}
+
+fn reason(v: &Value) -> &str {
+    v["tier0"]["reason"].as_str().unwrap_or("")
+}
+
+fn read(d: &Path, f: &str) -> String {
+    std::fs::read_to_string(d.join(f)).unwrap_or_else(|e| panic!("{f}: {e}"))
+}
+
+const TIER0: &str = "tests/specs/tier0";
+
+#[test]
+fn a_cold_check_declines_writes_and_the_compiled_check_makes_each_once() {
+    let d = workdir(TIER0, "IoWrites", |_| {});
+    let out = check(d.path(), "IoWrites", &[], &["--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(outcome(&v), "declined", "{v}");
+    assert!(
+        reason(&v).contains("CSV!CSVWrite writes log.csv, an effect this speculative"),
+        "{v}"
+    );
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
+    assert_eq!(counts(&v), (3, 4, 3));
+    assert_eq!(v["prints"], serde_json::json!(["\"ran\\n\""]), "{v}");
+    // one row and one run: tier 0 made neither
+    assert_eq!(read(d.path(), "log.csv"), "1#\"a\"\n");
+    assert_eq!(read(d.path(), "runs.txt"), "ran\n");
+}
+
+#[test]
+fn the_interpreter_alone_makes_each_write_once() {
+    let d = workdir(TIER0, "IoWrites", |_| {});
+    let out = check(
+        d.path(),
+        "IoWrites",
+        &[],
+        &["--json", "--cpu-backend", "interp"],
+    );
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert_eq!(counts(&v), (3, 4, 3));
+    assert_eq!(v["prints"], serde_json::json!(["\"ran\\n\""]), "{v}");
+    assert_eq!(read(d.path(), "log.csv"), "1#\"a\"\n");
+    assert_eq!(read(d.path(), "runs.txt"), "ran\n");
+}
+
+#[test]
+fn a_fallback_redoes_nothing_the_generator_did() {
+    // the generator writes out.csv and then refuses the sets of no bound, so the fallback
+    // declines rather than write it again, and the generator's refusal stands
+    let d = workdir(TIER0, "FallbackWrite", |_| {});
+    let out = check(d.path(), "FallbackWrite", &[], &["--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
+    assert_eq!(outcome(&v), "refused", "{v}");
+    assert!(
+        reason(&v).contains("the compiled pipeline did already"),
+        "{v}"
+    );
+    assert_eq!(read(d.path(), "out.csv"), "1\n");
+
+    // a read and a print change nothing, so the fallback after a promoted cold check
+    // performs them and prints once
+    let d = workdir(TIER0, "FallbackRead", |p| {
+        std::fs::write(p.join("in.csv"), "a\nb\n").expect("write in.csv")
+    });
+    let promote = [("WARPSPEC_TIER0_MAX_STATES", "1")];
+    let out = check(d.path(), "FallbackRead", &promote, &["--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(outcome(&v), "fallback", "{v}");
+    assert_eq!(counts(&v), (6, 7, 6));
+    assert_eq!(v["prints"], serde_json::json!(["2"]), "{v}");
+}
+
+#[test]
+fn the_interpreter_computes_each_startup_definition_once_as_tlc_does() {
+    // only the interpreter: the generator writes out.csv twice and looks for echo on the
+    // child's PATH
+    let d = workdir(TIER0, "StartupCached", |_| {});
+    let out = check(
+        d.path(),
+        "StartupCached",
+        &[],
+        &["--json", "--cpu-backend", "interp"],
+    );
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (1, 2, 1));
+    assert_eq!(v["prints"], serde_json::json!(["\"ok\\n\""]), "{v}");
+    assert_eq!(read(d.path(), "out.csv"), "1\n");
+
+    // TLC writes out.csv for the cfg's substitution, then again for each definition in
+    // module order, and so does the interpreter: TLC leaves the lines 2, 1 and 2
+    let d = workdir(TIER0, "StartupSubstituted", |_| {});
+    let out = check(
+        d.path(),
+        "StartupSubstituted",
+        &[],
+        &["--json", "--cpu-backend", "interp"],
+    );
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (1, 2, 1));
+    assert_eq!(read(d.path(), "out.csv"), "2\n1\n2\n");
+}
+
+/// What `--cpu-backend interp` gives for a fixture: TLC's exit code, or a refusal naming why
+#[derive(Clone, Copy, Debug)]
+enum Interp {
+    Exits(i32),
+    Refuses(&'static str),
+}
+
+/// The fixtures of the generator's Java operators, each with TLC's exit code and what the
+/// interpreter gives
+const FIXTURES: &[(&str, &str, i32, Interp)] = &[
+    // Randomization draws at startup (cached as constant definitions, matching TLC)
+    ("tests/specs", "CommunityIO", 0, Interp::Exits(0)),
+    ("tests/specs", "CommunityViz", 0, Interp::Exits(0)),
+    ("tests/specs", "CommunityCBOR", 0, Interp::Exits(0)),
+    // attributes from @@, which TLC lists with the left side's first
+    (
+        "tests/specs",
+        "CommunityIOEdges",
+        0,
+        Interp::Refuses("this spec has @@"),
+    ),
+    (
+        "tests/specs/review",
+        "AnyPrints",
+        10,
+        Interp::Refuses("Any"),
+    ),
+    ("tests/specs/review", "CborDeep", 0, Interp::Exits(0)),
+    (
+        "tests/specs/review",
+        "CborSetUnordered",
+        10,
+        Interp::Exits(10),
+    ),
+    ("tests/specs/review", "CborSetOrdered", 0, Interp::Exits(0)),
+    ("tests/specs/review", "ChiSquareZero", 10, Interp::Exits(10)),
+    // IOExec's record printed whole by ToString, in the Java's order of its fields
+    (
+        "tests/specs/review",
+        "ExecShapeBuilt",
+        0,
+        Interp::Refuses("result record taken whole"),
+    ),
+    (
+        "tests/specs/review",
+        "ExecShapeLiteral",
+        10,
+        Interp::Refuses("ToString of a value holding a record of several fields"),
+    ),
+    (
+        "tests/specs/review",
+        "CounterExampleLiteral",
+        10,
+        Interp::Refuses("ToString of a value holding a record of several fields"),
+    ),
+    // {1, "a"}, which TLC sorts only once SetToSeq compares its members
+    (
+        "tests/specs/review",
+        "SetToSeqMixed",
+        10,
+        Interp::Refuses("sorting a set"),
+    ),
+    (
+        "tests/specs/review",
+        "SetToSeqInterned",
+        0,
+        Interp::Exits(0),
+    ),
+    ("tests/specs/review", "SetToSeqSparse", 0, Interp::Exits(0)),
+    (
+        "tests/specs/review",
+        "SvgComputedNames",
+        0,
+        Interp::Exits(0),
+    ),
+    ("tests/specs/review", "TextErrors", 0, Interp::Exits(0)),
+    (
+        "tests/specs/review",
+        "JavaParity",
+        0,
+        Interp::Refuses("Any, which TLC computes from the clock or randomness"),
+    ),
+    ("tests/specs/review", "StartupEffects", 0, Interp::Exits(0)),
+    ("tests/specs/review", "TextLinks", 0, Interp::Exits(0)),
+];
+
+/// The files `spec`'s check reads, as `tests/check.rs` makes them; false where this
+/// user can write a read-only file, as root can, so TLC too would write it
+fn setup(spec: &str, d: &Path) -> bool {
+    let write = |f: &str, b: &[u8]| std::fs::write(d.join(f), b).expect("write a file");
+    match spec {
+        "CommunityIOEdges" => {
+            std::fs::create_dir(d.join("adir")).expect("make adir");
+            write("bad.txt", b"a\xff");
+            write("over.txt", b"ab\xffcd");
+        }
+        "StartupEffects" => {
+            write("t.txt", b"old");
+            write("r.csv", b"y\n");
+            write("c.cbor", &[1]);
+        }
+        "TextLinks" => {
+            std::os::unix::fs::symlink("target.txt", d.join("dangling")).expect("link");
+            write("writeonly.txt", b"old");
+            set_mode(&d.join("writeonly.txt"), 0o200);
+        }
+        "TextErrors" => {
+            for (f, b) in [
+                ("f1", &b"a\xe2A"[..]),
+                ("f2", b"a\xf0\x9f\x98Az"),
+                ("f3", b"a\xf0\x9f"),
+                ("f4", b"a\xf5A"),
+                ("f5", b"a\xc3A"),
+                ("f6", b"a\xed\xa0\x80z"),
+                ("f7", b"a\xe0\x80\x80z"),
+                ("f8", b"a\xf0\x9fA"),
+                ("f9", b"a\xe0\x80"),
+                ("f10", b"a\xf4\x90\x80\x80z"),
+                ("f11", b"a\xc0\x80"),
+                ("f12", b"a\xf0\x80"),
+                ("trunc", b"a\xe2\x82"),
+                ("mid", b"ab\xe2\x82cd"),
+            ] {
+                write(&format!("{f}.txt"), b);
+            }
+            write("ro.txt", b"old");
+            set_mode(&d.join("ro.txt"), 0o444);
+            if std::fs::OpenOptions::new()
+                .write(true)
+                .open(d.join("ro.txt"))
+                .is_ok()
+            {
+                return false;
+            }
+        }
+        _ => {}
+    }
+    true
+}
+
+fn set_mode(f: &Path, mode: u32) {
+    let mut perm = std::fs::metadata(f).expect("a file").permissions();
+    std::os::unix::fs::PermissionsExt::set_mode(&mut perm, mode);
+    std::fs::set_permissions(f, perm).expect("set the mode");
+}
+
+/// What the fixtures leave on disk, as TLC leaves it
+fn files_as_tlc_leaves_them(spec: &str, d: &Path) {
+    match spec {
+        "StartupEffects" => {
+            assert!(d.join("frame003.svg").exists());
+            // the process sits in a definition TLC computes only where it is used
+            assert!(!d.join("e.txt").exists());
+        }
+        "TextErrors" => assert_eq!(read(d, "ro.txt"), "old"),
+        "TextLinks" => {
+            assert!(!d.join("target.txt").exists());
+            set_mode(&d.join("writeonly.txt"), 0o600);
+            assert_eq!(read(d, "writeonly.txt"), "b");
+        }
+        "CommunityCBOR" => assert_eq!(
+            std::fs::read(d.join("out.cbor")).expect("out.cbor"),
+            [
+                163, 97, 97, 131, 1, 98, 195, 169, 217, 1, 2, 130, 216, 39, 97, 109, 216, 39, 97,
+                110, 97, 98, 217, 128, 232, 130, 130, 2, 245, 130, 5, 217, 1, 2, 128, 97, 99, 57,
+                1, 43
+            ]
+        ),
+        _ => {}
+    }
+}
+
+#[test]
+fn java_fixtures_reach_tlcs_exit_code_under_auto() {
+    for &(dir, spec, tlc, _) in FIXTURES {
+        let mut writable = true;
+        let d = workdir(dir, spec, |p| writable = setup(spec, p));
+        if !writable {
+            continue;
+        }
+        let out = check(d.path(), spec, &[], &["--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(tlc), "{spec}: {v}");
+        // tier 0 never makes a write or starts a process the compiled check then repeats
+        if spec == "StartupEffects" {
+            assert_eq!(outcome(&v), "declined", "{spec}: {v}");
+            assert!(reason(&v).contains("speculative"), "{spec}: {v}");
+        }
+        if tlc == 0 {
+            files_as_tlc_leaves_them(spec, d.path());
+        }
+    }
+}
+
+#[test]
+fn java_fixtures_reach_tlcs_exit_code_or_a_named_refusal_under_interp() {
+    for &(dir, spec, tlc, interp) in FIXTURES {
+        let mut writable = true;
+        let d = workdir(dir, spec, |p| writable = setup(spec, p));
+        if !writable {
+            continue;
+        }
+        let out = check(d.path(), spec, &[], &["--cpu-backend", "interp"]);
+        let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+        match interp {
+            Interp::Exits(code) => {
+                assert_eq!(code, tlc, "{spec}: the table holds TLC's code");
+                assert_eq!(out.status.code(), Some(code), "{spec}: {text}");
+                if code == 0 {
+                    files_as_tlc_leaves_them(spec, d.path());
+                }
+            }
+            Interp::Refuses(why) => {
+                assert_eq!(out.status.code(), Some(1), "{spec}: {text}");
+                assert!(
+                    text.contains("unsupported by the interpreter"),
+                    "{spec}: {text}"
+                );
+                assert!(text.contains(why), "{spec}: {text}");
+            }
+        }
+    }
+}
+
+/// `name \in DOMAIN IOEnv` asks whether one variable is set, without the whole record TLC
+/// interns in a Java hash map's order: TLC finds 1 state with `WARPSPEC_ENV_K` unset and 3
+/// with it set to 3 (2026.12.07), and tier 0 alone does too
+#[test]
+fn membership_in_the_environment_s_names_reads_one_variable() {
+    for (k, want) in [(None, (1, 2, 1)), (Some("3"), (3, 4, 3))] {
+        let d = workdir(TIER0, "EnvDomain", |_| {});
+        let mut cmd = tier0(&[
+            "check",
+            "EnvDomain.tla",
+            "--cpu-backend",
+            "interp",
+            "--no-cache",
+            "--json",
+        ]);
+        cmd.current_dir(d.path()).env_remove("WARPSPEC_ENV_UNSET");
+        match k {
+            Some(k) => cmd.env("WARPSPEC_ENV_K", k),
+            None => cmd.env_remove("WARPSPEC_ENV_K"),
+        };
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "K={k:?}: {v}");
+        assert_eq!(counts(&v), want, "K={k:?}");
+    }
+}
+
+/// A named pipe gives what it holds to one reader, and TLC opens one again each time it
+/// evaluates a read of it (fed once, TLC 1.8.0 blocks on `FifoRead`; fed three times, it
+/// counts 4 records), so no engine reproduces its verdict: a cold check, the interpreter
+/// alone and the compiled check each refuse the spec, and none opens the pipe first, which
+/// would take what TLC or the engine after it reads
+#[test]
+fn a_named_pipe_is_refused_before_any_engine_reads_it() {
+    for more in [
+        &["--json"][..],
+        &["--json", "--cpu-backend", "interp"],
+        &["--json", "--cpu-backend", "jit"],
+    ] {
+        let d = workdir(TIER0, "FifoRead", |d| {
+            let made = std::process::Command::new("mkfifo")
+                .arg(d.join("in.fifo"))
+                .status()
+                .expect("run mkfifo");
+            assert!(made.success(), "mkfifo");
+        });
+        // the writer blocks until a reader opens the pipe, so it is still running after the
+        // check exactly when no engine opened it
+        let mut writer = std::process::Command::new("sh")
+            .args(["-c", "printf 'a\\nb\\n' > in.fifo"])
+            .current_dir(d.path())
+            .spawn()
+            .expect("start the pipe's writer");
+        let out = check(d.path(), "FifoRead", &[], more);
+        let v = json(&out);
+        let unread = writer.try_wait().expect("the writer's state").is_none();
+        // drain the pipe so the writer ends, whatever the check did
+        let left = if unread {
+            read(d.path(), "in.fifo")
+        } else {
+            String::new()
+        };
+        writer.wait().expect("the writer ends");
+        assert!(unread, "{more:?} opened the pipe: {v}");
+        assert_eq!(left, "a\nb\n", "{more:?}");
+        assert_eq!(out.status.code(), Some(1), "{more:?}: {v}");
+        let message = v["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("CSVRecords reading") && message.contains("which is no regular file"),
+            "{more:?}: {v}"
+        );
+    }
+}
+
+/// TLC 1.8.0 on `AliasAfterWrite`, with `log.csv` empty: the ASSUME appends one row, and the
+/// ALIAS, which counts the file's records, shows `count = 0` in both states of the trace to
+/// the violated `Inv` (exit 12), as TLC evaluates it over what its startup read. A cold check
+/// and the compiled check write the row once and show TLC's trace; the interpreter alone,
+/// which keeps no record of what its startup read for the generator's ALIAS after it,
+/// refuses before it writes anything
+#[test]
+fn an_alias_after_a_startup_write_sees_what_tlc_read() {
+    for more in [&["--json"][..], &["--json", "--cpu-backend", "jit"]] {
+        let d = workdir(TIER0, "AliasAfterWrite", |d| {
+            std::fs::write(d.join("log.csv"), "").expect("an empty log")
+        });
+        let out = check(d.path(), "AliasAfterWrite", &[], more);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{more:?}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{more:?}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{more:?}: {v}");
+        for (i, x) in ["0", "1"].into_iter().enumerate() {
+            assert_eq!(trace[i]["tla"]["x"], x, "{more:?}: {v}");
+            assert_eq!(trace[i]["tla"]["count"], "0", "{more:?}: {v}");
+        }
+        assert_eq!(read(d.path(), "log.csv"), "1\n", "{more:?}");
+    }
+    let d = workdir(TIER0, "AliasAfterWrite", |d| {
+        std::fs::write(d.join("log.csv"), "").expect("an empty log")
+    });
+    let out = check(
+        d.path(),
+        "AliasAfterWrite",
+        &[],
+        &["--json", "--cpu-backend", "interp"],
+    );
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let message = v["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        message.contains("CSV!CSVWrite writes log.csv, which an ALIAS, VIEW or POSTCONDITION"),
+        "{v}"
+    );
+    assert_eq!(
+        read(d.path(), "log.csv"),
+        "",
+        "the interpreter wrote nothing"
+    );
+}

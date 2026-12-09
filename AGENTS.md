@@ -10,18 +10,18 @@ place left open somewhere else.
   each: the CPU search (exact, `--compact`, `--spill`), the Cranelift JIT, the rustc
   runner, the LIR interpreter, Metal, and CUDA (direct PTX and NVRTC).
 - Anything that reads a value the generated model packs (`build`'s `(count << 2) | outcome`,
-  fault codes, invariant codes) has a reader in each of `gen/src/emit.rs` (`successors`,
-  the inline ablation, the `trace` module), `cranelift/src/traced.rs`, `lir/src/traced.rs`
-  and `ptx/src/trace.rs`. Change all of them together, and add a fixture
-  (`ptx/fixtures/`) so the trace-kernel parity test covers the new case.
+  fault codes, invariant codes) has a reader in each of `crates/gen/src/emit.rs` (`successors`,
+  the inline ablation, the `trace` module), `crates/cranelift/src/traced.rs`, `crates/lir/src/traced.rs`
+  and `crates/ptx/src/trace.rs`. Change all of them together, and add a fixture
+  (`crates/ptx/fixtures/`) so the trace-kernel parity test covers the new case.
 - `SYMMETRY` with an asymmetric invariant must agree under `--compact` and `--spill` too.
 
 ## Typed codegen ownership
 
 - Never scan emitted Rust, MSL, CUDA or PTX text to find which helpers, features or names
   it uses. Record them in typed sets when the call is emitted (see
-  `SparseHelpers` in `gen/src/stage/sparse.rs`). Spec text reaches generated code only through
-  `gen/src/text.rs`.
+  `SparseHelpers` in `crates/gen/src/stage/sparse.rs`). Spec text reaches generated code only through
+  `crates/gen/src/text.rs`.
 - Counters and packed fields saturate or have a sentinel: no silent `u32` wrap, no
   `as u32` of a product that can pass the field's width.
 
@@ -31,14 +31,14 @@ place left open somewhere else.
   runs with no effects. Its output is reused only when it skipped no print or write.
 - The loader (`warpspec-syntax`) and the evaluator (`warpspec-gen`) must agree on every
   module. A local copy of a standard or proof module is either the built-in text or
-  refused (`gen/src/shadow.rs`). It is never silently replaced by the built-in. "The
+  refused (`crates/gen/src/shadow.rs`). It is never silently replaced by the built-in. "The
   built-in text" means `warpspec_syntax::same_module_text`: only comments and layout that
   moves no token may differ, and every engine compares through it.
 
 ## Tests
 
-- Keep `cli/tests/soundness_audit.rs` (one module per bug class) and
-  `gen/tests/hostile_text.rs` green. Its `BACKENDS` include a cold default check with tier 0
+- Keep `tests/soundness_audit.rs` (one module per bug class) and
+  `crates/gen/tests/hostile_text.rs` green. Its `BACKENDS` include a cold default check with tier 0
   on (`AUTO_COLD`), since tier 0's verdict is final there: never turn tier 0 off for it. A new soundness bug gets a case there on both CPU
   backends, with TLC's verdict, confirmed with a TLC jar where one is available.
 - Assert exit codes, counts and traces, not just "no error".
@@ -51,7 +51,7 @@ place left open somewhere else.
   values, under exact, `--compact` and `--spill`, with `SYMMETRY`, `VIEW`, `CONSTRAINT`,
   liveness and `--tlc-ints` (`cargo test --test cross_product`, whose TLC answers
   `CROSS_PRODUCT_BLESS=1` rewrites from a TLC jar).
-- Run differential fuzzing (`cargo xtask fuzz`, `lir/tests/diff_fuzz`). Check that a GPU
+- Run differential fuzzing (`cargo xtask fuzz`, `crates/lir/tests/diff_fuzz`). Check that a GPU
   run filling its fingerprint table stops with `ERR_TABLE_FULL` in under 15 s.
 - Check performance and peak RSS on fixed hardware against the previous release. Send
   GPU work through the homebased queue.

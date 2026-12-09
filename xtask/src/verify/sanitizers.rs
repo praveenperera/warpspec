@@ -165,7 +165,7 @@ pub fn plan(root: &Path, opts: &SanitizerOpts, tc: &Toolchain) -> Vec<Step> {
             cmd.arg(format!("+{}", opts.toolchain))
                 .args(["test", "-Zbuild-std", "--release", "--target", &tc.host])
                 .arg("--manifest-path")
-                .arg(root.join("host/Cargo.toml"))
+                .arg(root.join("crates/host/Cargo.toml"))
                 .args(["--lib", "--bins", "--test", "chaos", "--test", "spill"])
                 .current_dir(root)
                 // cargo prefers the encoded form, which would drop the sanitizer flag
@@ -247,7 +247,7 @@ mod tests {
                     "--target",
                     "x86_64-unknown-linux-gnu",
                     "--manifest-path",
-                    "/repo/host/Cargo.toml",
+                    "/repo/crates/host/Cargo.toml",
                     "--lib",
                     "--bins",
                     "--test",

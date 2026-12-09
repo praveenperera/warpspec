@@ -1,0 +1,1927 @@
+//! Specs on which the interpreter once departed from TLC, each with what TLC 2026.11.28
+//! reports for it: a verdict, TLC's counts, or the cfg error TLC stops with
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use serde_json::{Value as Json, json};
+
+use warpspec_interp::{
+    AfterAssigned, Cancel, InitCount, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause,
+    Options, PropertyKind, Pruner, Replay, Report, Stop, Verdict, check,
+};
+
+fn spec(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/specs/{name}.tla"))
+}
+
+fn cfg(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/specs/{name}.cfg"))
+}
+
+/// Checks `module` under `config` with no limits
+fn run_with(module: &str, config: &str, opts: &Options) -> Result<Report, Stop> {
+    check(&spec(module), &cfg(config), opts, Limits::default())
+}
+
+fn run(name: &str) -> Result<Report, Stop> {
+    run_with(name, name, &Options::default())
+}
+
+fn violated(r: Result<Report, Stop>) -> String {
+    match r {
+        Ok(Report {
+            verdict: Verdict::Violated { invariant },
+            ..
+        }) => invariant,
+        other => panic!("expected a violation, got {other:?}"),
+    }
+}
+
+fn config_error(r: Result<Report, Stop>) -> String {
+    match r {
+        Err(Stop::Config(m)) => m,
+        other => panic!("expected a cfg error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_cfg_replacement_outranks_a_value_in_either_order() {
+    // `N = 0` and `N <- Replacement`, written in both orders: TLC takes x = 1
+    assert_eq!(violated(run("SubstOverValue")), "Inv");
+    assert_eq!(
+        violated(run_with(
+            "SubstOverValue",
+            "SubstOverValueRev",
+            &Options::default()
+        )),
+        "Inv"
+    );
+}
+
+#[test]
+fn a_selector_of_the_whole_definition_ignores_its_replacement() {
+    // D!: is D's own body, 1, though the cfg replaces D by 2
+    assert_eq!(violated(run("SelectorReplaced")), "Inv");
+}
+
+#[test]
+fn arguments_and_function_values_are_evaluated_only_where_used() {
+    // Ignore's argument never runs its TLCSet, and F[1] builds only F's first value
+    assert_eq!(violated(run("LazyArgs")), "Inv");
+    assert_eq!(violated(run("LazyFcn")), "Inv");
+}
+
+#[test]
+fn a_boxed_property_is_named_as_tlc_names_it() {
+    // `Prop == []Safe` reports Safe, `Prop == [](x = 0)` reports Prop
+    assert_eq!(violated(run("PropBox")), "Safe");
+    assert_eq!(violated(run("PropInline")), "Prop");
+}
+
+#[test]
+fn skipping_liveness_keeps_the_boxed_conjuncts_of_a_mixed_property() {
+    // with liveness on, `[]Safe` fails before the temporal conjunct's verdict, as TLC
+    // reports it (exit 12)
+    assert_eq!(violated(run("MixedProp")), "Safe");
+    let opts = Options {
+        skip_liveness: true,
+        ..Options::default()
+    };
+    let r = run_with("MixedProp", "MixedProp", &opts);
+    let notes = r.as_ref().map(|r| r.notes.clone()).unwrap_or_default();
+    assert_eq!(violated(r), "Safe");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("PROPERTY Prop not checked")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn assert_evaluates_its_message_on_an_initial_state() {
+    // `Assert(TRUE, 1 \div x)` at x = 0: TLC fails computing the initial states (exit 75)
+    match run("AssertMsg") {
+        Ok(Report {
+            verdict:
+                Verdict::InvariantError {
+                    invariant,
+                    message,
+                    at,
+                    ..
+                },
+            ..
+        }) => {
+            assert_eq!(invariant, "Inv");
+            assert!(matches!(at, InvariantErrorAt::Initial(_)), "{at:?}");
+            assert!(message.contains("\\div"), "{message}");
+        }
+        other => panic!("expected an invariant error, got {other:?}"),
+    }
+}
+
+#[test]
+fn unchanged_evaluates_its_operands_in_order() {
+    // `UNCHANGED <<x + y, x, y>>` reads x' before it is set
+    match run("UnchangedOrder") {
+        Ok(Report {
+            verdict: Verdict::NextError { message, .. },
+            ..
+        }) => assert!(message.contains("x'"), "{message}"),
+        other => panic!("expected an error in Next, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_constant_init_next_or_false_invariant_is_a_cfg_error() {
+    assert_eq!(
+        config_error(run("ConstInit")),
+        "The initial predicate Init cannot be a constant."
+    );
+    assert_eq!(
+        config_error(run("ConstNext")),
+        "The next state action Next cannot be a constant."
+    );
+    assert_eq!(
+        config_error(run("ConstInvBad")),
+        "The invariant of Inv is equal to FALSE"
+    );
+}
+
+#[test]
+fn substitution_chains_and_recursion_stop_cleanly() {
+    assert_eq!(
+        config_error(run("SubstChain")),
+        "In the configuration file, the identifier B appears\non the right-hand side of a <- after already appearing on the\nleft-hand side of one."
+    );
+    // TLC overflows its stack on `A <- B` with `B == A + 1`; the interpreter declines at its
+    // depth limit, in a debug build too, rather than overflow
+    match run("SubstRec") {
+        Err(Stop::Unsupported(m)) => assert!(m.contains("deeper"), "{m}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn real_is_declined_and_empty_products_are_finite() {
+    match run("RealSet") {
+        Err(Stop::Unsupported(m)) => assert!(m.contains("Real"), "{m}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // `~IsFiniteSet(Seq(1..0))` and `~IsFiniteSet({} \X Nat)` are false
+    let empty = |c: &str| violated(run_with("FiniteEmpty", c, &Options::default()));
+    assert_eq!(empty("SeqEmptyInterval"), "SeqEmpty");
+    assert_eq!(empty("ProductEmpty"), "ProductEmpty");
+}
+
+#[test]
+fn repeated_initial_states_count_as_generated() {
+    // `x \in 0..1 \/ x \in 0..2`: TLC generates 5 initial states, 3 distinct, then 3 more
+    let r = run("InitDup").expect("InitDup checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (
+            r.stats.init,
+            r.stats.generated,
+            r.stats.distinct,
+            r.stats.depth,
+            r.stats.queue
+        ),
+        (
+            Some(InitCount {
+                generated: 5,
+                distinct: 3
+            }),
+            8,
+            3,
+            1,
+            0
+        )
+    );
+}
+
+#[test]
+fn a_parameter_bound_to_a_primed_variable_assigns_it() {
+    // `Set(x')` assigns x' = 1, under ENABLED too, so the invariant fails at x = 1
+    assert_eq!(violated(run("ParamPrimed")), "Inv");
+}
+
+#[test]
+fn the_limits_hold_inside_init_and_a_wide_fanout() {
+    let limits = Limits {
+        max_distinct: Some(2),
+        max_elapsed: Some(Duration::from_secs(1)),
+        ..Limits::default()
+    };
+    for name in ["InitFan", "NextFan"] {
+        let start = Instant::now();
+        let r = check(&spec(name), &cfg(name), &Options::default(), limits.clone());
+        assert!(matches!(r, Err(Stop::Limit(_))), "{name}: {r:?}");
+        // a debug build stops within a few seconds rather than finishing the search
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{name}: {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn a_search_its_caller_gives_up_stops_with_its_limit() {
+    // with no state or time limit, InitFan's billion initial states run on until the caller
+    // gives the search up, from another thread or before it starts
+    for (name, early) in [("InitFan", false), ("InitFan", true)] {
+        let cancel = Cancel::default();
+        let limits = Limits {
+            cancel: Some(cancel.clone()),
+            ..Limits::default()
+        };
+        if early {
+            cancel.cancel();
+        }
+        let giver = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.cancel();
+        });
+        let start = Instant::now();
+        let r = check(&spec(name), &cfg(name), &Options::default(), limits);
+        giver.join().expect("the thread giving the search up");
+        match r {
+            Err(Stop::Limit(why)) => assert_eq!(why, "given up by its caller", "{name}"),
+            r => panic!("{name}: {r:?}"),
+        }
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{name}: {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_search_stops_short_of_the_memory_it_may_hold() {
+    use warpspec_interp::MemoryLimit;
+    // InitFan's billion initial states pass the 64 MiB the search may add to its resident set
+    let limits = Limits {
+        memory: MemoryLimit {
+            address_space: None,
+            resident_growth: Some(64 << 20),
+        },
+        ..Limits::default()
+    };
+    let r = check(
+        &spec("InitFan"),
+        &cfg("InitFan"),
+        &Options::default(),
+        limits,
+    );
+    match r {
+        Err(Stop::Memory(why)) => assert!(why.contains("near the 64 MiB it may add"), "{why}"),
+        r => panic!("{r:?}"),
+    }
+}
+
+#[test]
+fn a_function_keeps_the_form_of_the_domain_it_was_built_on() {
+    // TLC 2026.11.28: `[i \in {1, 2} |-> 0]` equals <<0, 0>>, but its domain prints as
+    // {1, 2}, so `ToString(DOMAIN x) = "1..2"` fails on the initial state
+    assert_eq!(violated(run("DomainFalsePass")), "Inv");
+    assert_eq!(passed("DomainStyle"), (1, 2, 1));
+    assert_eq!(passed("DomainForms"), (4, 5, 4));
+}
+
+#[test]
+fn an_init_error_says_whether_init_or_a_state_check_raised_it() {
+    // only an error evaluating Init itself leaves TLC's totals with the search
+    let at = |name: &str| match run(name).map(|r| r.verdict) {
+        Ok(Verdict::InitError { at, .. }) => at,
+        r => panic!("{name}: {r:?}"),
+    };
+    assert_eq!(at("InitPredicateListed"), InitStep::Predicate);
+    // TLC's second pass raises membership in `{"a"}`, which Init writes in place, as a
+    // `FingerprintException`, which it counts past, every one of the 3 initial states
+    assert_eq!(
+        at("InitConstraintListed"),
+        InitStep::State(InitTotals::Replayed(3))
+    );
+    // `x \div 0` in an initial state's invariant is a standard module's error, which keeps
+    // TLC's totals
+    assert!(matches!(
+        run("InitInvErr").map(|r| r.verdict),
+        Ok(Verdict::InvariantError {
+            at: InvariantErrorAt::Initial(InitTotals::SoFar),
+            ..
+        })
+    ));
+}
+
+#[test]
+fn a_cfg_replacement_of_a_native_operator_is_called() {
+    // `MapThenFoldSet <- Replacement`: TLC calls Replacement, 42, rather than Folds' 3
+    assert_eq!(violated(run("NativeOverride")), "Inv");
+}
+
+#[test]
+fn an_unused_action_argument_is_never_evaluated() {
+    // A(TLCSet(0, 1)) never uses its argument, so TLC never sets the register to 1
+    assert_eq!(violated(run("LabelUnusedPass")), "Inv");
+}
+
+/// `name`'s distinct, generated and depth under `after`, which must pass
+fn passed_after(name: &str, after: AfterAssigned) -> (u64, u64, u64) {
+    let opts = Options {
+        after_assigned: after,
+        ..Options::default()
+    };
+    let r = run_with(name, name, &opts).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+    assert_eq!(r.verdict, Verdict::Passed, "{name} under {after:?}");
+    (r.stats.distinct, r.stats.generated, r.stats.depth)
+}
+
+/// The values of `x` along a report's trace
+fn trace_xs(r: &Report) -> Vec<Json> {
+    let trace = r.trace.as_ref().expect("a trace");
+    trace.json["trace"]
+        .as_array()
+        .expect("trace states")
+        .iter()
+        .map(|t| t["vars"]["x"].clone())
+        .collect()
+}
+
+#[test]
+fn next_tests_the_rest_as_a_boolean_once_every_variable_is_assigned() {
+    use AfterAssigned::{Test, Walk};
+    // by default TLC evaluates what is left of Next as a Boolean once x' is assigned, and
+    // under -nowarning keeps walking it (TLC 2026.11.28: default, then -nowarning, each
+    // distinct, generated and depth)
+    for (name, test, walk) in [
+        ("NextAfterPlain", (1, 2, 1), (1, 3, 1)),
+        ("PlainOr", (1, 2, 1), (1, 3, 1)),
+        // the \A instances after the first are conjuncts too
+        ("CompletesForAll", (1, 2, 1), (1, 7, 1)),
+    ] {
+        assert_eq!(passed_after(name, Test), test, "{name}");
+        assert_eq!(passed_after(name, Walk), walk, "{name} under -nowarning");
+    }
+    // a disjunct after one that holds is never evaluated, so the Assert in it never fails
+    // (TLC: exit 0, 2 generated); walked, the second disjunct raises it (exit 14)
+    assert_eq!(passed_after("UniversalErr", Test), (1, 2, 1));
+    let walked = run_with(
+        "UniversalErr",
+        "UniversalErr",
+        &Options {
+            after_assigned: Walk,
+            ..Options::default()
+        },
+    );
+    assert!(
+        matches!(&walked, Ok(r) if matches!(
+            r.verdict,
+            Verdict::NextError {
+                cause: NextCause::Assert,
+                ..
+            }
+        )),
+        "{walked:?}"
+    );
+    // only the first TLCSet disjunct runs, so x = 1 steps back to x = 1 (TLC: exit 0, 3
+    // generated, 2 distinct); walked, the second leaves the register at 2 and x = 1 steps to
+    // x = 2 (exit 12 on 0 -> 1 -> 2)
+    assert_eq!(passed_after("NextEffectsPass", Test), (2, 3, 2));
+    let walk = Options {
+        after_assigned: Walk,
+        ..Options::default()
+    };
+    let r = run_with("NextEffectsPass", "NextEffectsPass", &walk).expect("NextEffectsPass checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(trace_xs(&r), [json!(0), json!(1), json!(2)]);
+    // one TLCSet per step leaves the register at 2 at x = 2 (TLC: exit 12 on 0 -> 1 -> 2);
+    // walked, each runs and Inv reads 3 at the first x = 2 (exit 0, 5 generated, 3 distinct)
+    let r = run("AfterAssigned").expect("AfterAssigned checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(trace_xs(&r), [json!(0), json!(1), json!(2)]);
+    assert_eq!(passed_after("AfterAssigned", Walk), (3, 5, 3));
+}
+
+#[test]
+fn the_finiteness_of_a_difference_of_infinite_sets_is_tlcs_error() {
+    // TLC cannot tell whether Nat \ Nat is finite and stops with exit 75
+    match run("InfiniteDiff") {
+        Ok(Report {
+            verdict:
+                Verdict::InvariantError {
+                    invariant,
+                    message,
+                    at: InvariantErrorAt::Initial(_),
+                    ..
+                },
+            ..
+        }) => {
+            assert_eq!(invariant, "Inv");
+            assert!(message.contains("is finite"), "{message}");
+        }
+        other => panic!("expected TLC's error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_false_assert_in_next_is_told_apart() {
+    // TLC exits 14 for it, rather than its 75 for another error computing a successor
+    match run("AssertNext") {
+        Ok(Report {
+            verdict: Verdict::NextError { action, cause, .. },
+            ..
+        }) => {
+            assert_eq!(cause, NextCause::Assert);
+            assert_eq!(action.as_deref(), Some("Next"));
+        }
+        other => panic!("expected Assert's error, got {other:?}"),
+    }
+}
+
+#[test]
+fn except_at_a_key_of_the_wrong_type_is_refused() {
+    // TLC fails `[<<0>> EXCEPT ![A] = @]` on the tuple, but leaves a function over {1} as
+    // it is, and the interpreter holds the two alike
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../specs/regress");
+    let r = check(
+        &dir.join("RuntimeTupleModelKey.tla"),
+        &dir.join("RuntimeTupleModelKey.cfg"),
+        &Options::default(),
+        Limits::default(),
+    );
+    match r {
+        Err(Stop::Unsupported(why)) => assert!(why.contains("EXCEPT at the key"), "{why}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// `x \in SUBSET (1..22)` makes each of its 4,194,304 subsets as Init assigns it, so a limit
+/// of one state stops the search at once rather than after listing them all
+#[test]
+fn a_limit_stops_init_before_it_lists_a_powerset() {
+    let limits = Limits {
+        max_distinct: Some(1),
+        max_elapsed: None,
+        ..Limits::default()
+    };
+    let start = Instant::now();
+    let r = check(
+        &spec("PowerInit"),
+        &cfg("PowerInit"),
+        &Options::default(),
+        limits,
+    );
+    assert!(matches!(r, Err(Stop::Limit(_))), "{r:?}");
+    // listing them takes over a second in a debug build, and one state a few milliseconds
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn a_symmetry_over_every_permutation_is_not_closed_again() {
+    // Permutations of eight model values is a group of 40,320 already; TLC finds 1 distinct
+    // state of 16 generated, 8 of them initial
+    let start = Instant::now();
+    let r = run("SymWide").expect("SymWide checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 16, 1)
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+/// The refusal the interpreter stops `name` with
+fn refused(name: &str) -> String {
+    match run(name) {
+        Err(Stop::Unsupported(m)) => m,
+        other => panic!("expected {name} refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_local_copy_of_a_proof_module_is_refused() {
+    // TLC loads the local TLAPS beside the spec and fails on its ASSUME (exit 10), where
+    // the interpreter would skip it as it skips the built-in TLAPS
+    let m = refused("ShadowTlaps/ShadowTlaps");
+    assert!(m.contains("standard module TLAPS"), "{m}");
+}
+
+#[test]
+fn a_local_definition_never_reaches_an_importer() {
+    // TLC reads Sequences' Len outside the helper that defines its own LOCAL Len, as the
+    // helper's own extends, instance or LOCAL INSTANCE brings it (exit 12 at x = 1)
+    for name in ["LocalLen", "LocalLenInst", "LocalInstLen"] {
+        let m = refused(name);
+        assert!(
+            m.contains("Len, which a module defines LOCALly"),
+            "{name}: {m}"
+        );
+    }
+}
+
+#[test]
+fn a_function_built_in_full_runs_no_effect() {
+    // TLC applies F only at 1 through `Id(F)[1]`, so F[2]'s TLCSet never runs: TLCGet(0)
+    // is 1, Inv fails where it asks for 2 (exit 12) and holds where it asks for 1 (exit 0)
+    for name in ["LazyFalsePass", "LazyFalseFail"] {
+        let m = refused(name);
+        assert!(
+            m.contains("TlcSet in the entries of a function built in full"),
+            "{name}: {m}"
+        );
+    }
+}
+
+#[test]
+fn an_unlisted_set_is_compared_only_as_tlc_compares_it() {
+    // TLC fails to list Nat \ Nat to compare it with {} (exit 75)
+    let m = match run("InfiniteEq") {
+        Err(Stop::MaybeEval(m)) => m,
+        other => panic!("expected InfiniteEq MaybeEval, got {other:?}"),
+    };
+    assert!(m.contains("which TLC fails to compare or list"), "{m}");
+}
+
+#[test]
+fn init_without_variables_is_a_constant() {
+    assert_eq!(
+        config_error(run("NoVars")),
+        "The initial predicate Init cannot be a constant."
+    );
+}
+
+/// The verdict and distinct, generated states and depth of a check that passed
+fn passed(name: &str) -> (u64, u64, u64) {
+    let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+    assert_eq!(r.verdict, Verdict::Passed, "{name}");
+    (r.stats.distinct, r.stats.generated, r.stats.depth)
+}
+
+#[test]
+fn a_let_keeps_its_values_only_where_tlc_reads_it_as_an_expression() {
+    // read as an expression (an invariant, a CONSTRAINT, an ASSUME, a LET inside x' = ..),
+    // TLC evaluates `A == TLCSet(..)` once per LET, so `A /\ A` counts 1; walked as an action
+    // in Init or Next it evaluates A at each use and counts 2, even where A sits inside an
+    // expression; the violations stop at x = 2 or where x = 1 needs a count of 2
+    for name in ["LetTrace", "LetGlobal", "LetAct", "LetInit", "LetActExpr"] {
+        assert_eq!(violated(run(name)), "Inv", "{name}");
+    }
+    assert_eq!(passed("LetActIn"), (2, 2, 2));
+    assert_eq!(passed("LetConstraint"), (4, 4, 4));
+    assert_eq!(passed("LetAssume"), (1, 2, 1));
+    // an action-level LET re-evaluates `x' = x'` as a test of the x' already assigned
+    assert_eq!(passed("LetPrimed"), (2, 2, 2));
+    let r = run("LetPrint").expect("LetPrint checks");
+    assert_eq!(r.prints, vec![vec!["\"once\"".to_string()]]);
+}
+
+#[test]
+fn an_instance_substitution_kept_in_one_state_reaches_no_other() {
+    // `C <- x + 1`, read unprimed and primed in Next and twice in Inv: TLC 2026.11.28 finds 3
+    // distinct states, 4 generated, depth 3
+    assert_eq!(passed("SubstKept"), (3, 4, 3));
+}
+
+#[test]
+fn an_argument_is_evaluated_as_often_as_tlc_evaluates_it() {
+    // an argument read once, twice, in a quantifier's body, through a LET or by a nested
+    // call prints once a state in TLC 2026.11.28, as does one an action reads twice
+    let r = run("ReadOnce").expect("ReadOnce checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    let mut want = Vec::new();
+    for x in 0..2 {
+        for what in ["once", "twice", "loop", "let", "nested"] {
+            want.push(vec![format!("<<\"{what}\", {x}>>")]);
+        }
+        if x == 0 {
+            want.push(vec!["<<\"next\", 0>>".to_string()]);
+            want.push(vec!["<<\"next2\", 0>>".to_string()]);
+        }
+    }
+    assert_eq!(r.prints, want);
+}
+
+#[test]
+fn a_string_cut_inside_a_character_outside_the_bmp_is_refused() {
+    // TLC keeps the lone UTF-16 surrogates of `Tail("😀")` and `SubSeq("😀", 1, 1)`, which
+    // a Rust string cannot hold (TLC: exit 12 on both)
+    for name in ["TailSurrogate", "SubSeqSurrEq"] {
+        let m = refused(name);
+        assert!(m.contains("lone UTF-16 surrogate"), "{name}: {m}");
+    }
+}
+
+#[test]
+fn a_constant_false_property_and_a_replacement_of_another_arity_are_cfg_errors() {
+    for name in ["PropFalse", "PropFalseEmpty"] {
+        assert_eq!(
+            config_error(run(name)),
+            "The property of Prop is equal to FALSE",
+            "{name}"
+        );
+    }
+    // whether or not the replaced operator is used, and for a constant replaced by an
+    // operator with parameters
+    for (name, what) in [
+        ("ArityOverride", "F with G"),
+        ("ArityUnused", "F with G"),
+        ("ArityConst", "C with G"),
+    ] {
+        assert_eq!(
+            config_error(run(name)),
+            format!(
+                "The configuration file substitutes for {what} of different number of arguments."
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_recursive_specification_or_property_is_refused_without_overflow() {
+    // TLC overflows its stack on each (exit 255); `R == R` in a SPECIFICATION holds no
+    // temporal operator, so it is an initial predicate the evaluator's depth limit stops
+    for (name, why) in [
+        ("RecSpec", "recursed deeper than the interpreter allows"),
+        (
+            "RecSpecBox",
+            "a SPECIFICATION whose definitions name each other more than 64 deep",
+        ),
+        (
+            "RecProp",
+            "a PROPERTY whose definitions name each other more than 64 deep",
+        ),
+    ] {
+        let m = refused(name);
+        assert!(m.contains(why), "{name}: {m}");
+    }
+}
+
+#[test]
+fn a_boxed_property_is_an_invariant_only_one_box_deep() {
+    // TLC checks `[][](x = 0)` through its tableau as it expands each state, so the deadlock
+    // at x = 1 comes first (exit 11); the interpreter leaves it to the compiled tier, which
+    // refuses it
+    let m = refused("BoxBox");
+    assert!(m.contains("PROPERTY Prop"), "{m}");
+    // TLC names `[]P` by P whenever P is a bare name, TRUE and FALSE among them
+    assert_eq!(violated(run("BoxFalse")), "FALSE");
+    assert_eq!(violated(run("BoxVar")), "b");
+    assert_eq!(violated(run("BoxConst")), "C");
+}
+
+#[test]
+fn an_operator_argument_named_in_two_modules_reads_each_module_s_own() {
+    // `Apply(F, x)` in the root passes its own F, `Helper(x)` the helper's LOCAL F, which is
+    // renamed apart in the helper (TLC: exit 12 on Safe at x = 1, and exit 12 on Bad at x = 0)
+    let r = run("HigherScope");
+    let trace = r.as_ref().ok().map(trace_xs);
+    assert_eq!(violated(r), "Safe");
+    assert_eq!(trace, Some(vec![json!(0), json!(1)]));
+    let r = run("HigherScopeOwn");
+    let trace = r.as_ref().ok().map(trace_xs);
+    assert_eq!(violated(r), "Bad");
+    assert_eq!(trace, Some(vec![json!(0)]));
+}
+
+#[test]
+fn the_constraint_runs_on_every_initial_state_a_repeat_too() {
+    // the second `x = 0` passes `Allow` once the first raised the register to 1, so x = 1
+    // is reached (TLC: exit 12; Init 2 generated, 1 distinct; then 3 generated, 2 distinct,
+    // 0 left on queue, depth 2)
+    let r = run("DupInitSwallow");
+    let stats = r.as_ref().map(|r| r.stats.clone()).unwrap_or_default();
+    assert_eq!(violated(r), "Safe");
+    assert_eq!(
+        (
+            stats.init,
+            stats.generated,
+            stats.distinct,
+            stats.queue,
+            stats.depth
+        ),
+        (
+            Some(InitCount {
+                generated: 2,
+                distinct: 1
+            }),
+            3,
+            2,
+            0,
+            2
+        )
+    );
+}
+
+#[test]
+fn a_step_is_checked_at_the_level_of_the_state_it_leaves() {
+    // `[][x' = TLCGet("level")]_x` fails on 0 -> 2 at level 1 (TLC: exit 13), and an
+    // ACTION_CONSTRAINT `TLCGet("level") = 1` keeps 0 -> 1 (TLC: exit 12 at x = 2)
+    match run("ActionLevelMiss") {
+        Ok(Report {
+            verdict: Verdict::PropertyViolated { kind, property },
+            ..
+        }) => assert_eq!((kind, property.as_str()), (PropertyKind::Action, "Safe")),
+        other => panic!("expected an action property violated, got {other:?}"),
+    }
+    assert_eq!(violated(run("ActionConstraintLevel")), "Safe");
+}
+
+#[test]
+fn skipping_liveness_keeps_a_boxed_conjunct_beside_one_it_cannot_check() {
+    // `[]Safe /\ [][]Other`: TLC checks []Safe as an invariant (exit 12 at x = 1)
+    assert!(matches!(
+        run("MixedSafetySkipped"),
+        Err(Stop::Unsupported(_))
+    ));
+    let opts = Options {
+        skip_liveness: true,
+        ..Options::default()
+    };
+    let r = run_with("MixedSafetySkipped", "MixedSafetySkipped", &opts);
+    assert_eq!(violated(r), "Safe");
+}
+
+#[test]
+fn a_function_set_into_an_empty_range_is_empty() {
+    // `[Nat -> {}] = {}`, and `[{} -> R] = {<<>>}` whatever R (TLC: exit 12 at x = 1)
+    assert_eq!(violated(run("FuncSubset")), "Safe");
+    assert_eq!(violated(run("FuncSubsetMore")), "Safe");
+}
+
+#[test]
+fn a_symmetry_set_of_fewer_than_two_is_ignored() {
+    // TLC warns that the set "contains less than two elements" and checks every state,
+    // though its one member swaps A and B (TLC: exit 12 at x = B; 2 distinct, 4 generated)
+    assert_eq!(violated(run("SingleSwap")), "Safe");
+    assert_eq!(passed("SymmetricSingleton"), (2, 4, 1));
+}
+
+#[test]
+fn slots_fill_where_the_compiled_checkers_table_does() {
+    // x = 5 fails Inv as the sixth distinct state, which five slots cannot hold, but its
+    // level is checked to the end, so the failure is TLC's with TLC's totals
+    let with = |slots| Options {
+        slots: Some(slots),
+        ..Options::default()
+    };
+    let r = run_with("SlotsFull", "SlotsFull", &with(5)).expect("a report");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (6, 6, 6)
+    );
+    assert_eq!(
+        violated(run_with("SlotsFull", "SlotsFull", &with(6))),
+        "Inv"
+    );
+    // x = 3 has no slot and passes Inv, so the table is full at its level's end
+    assert_eq!(
+        run_with("SlotsFull", "SlotsFull", &with(3)),
+        Err(Stop::TableFull)
+    );
+}
+
+#[test]
+fn skipping_liveness_refuses_a_box_it_cannot_split() {
+    // TLC checks `\A k \in {0, 1}: [](x # k)`, `Check(0)` and `LET P == x # 0 IN []P` as
+    // invariants, all false at x = 0 (TLC: exit 12), where dropping them would pass
+    let opts = Options {
+        skip_liveness: true,
+        ..Options::default()
+    };
+    for name in ["SkipForall", "SkipParam", "SkipLet"] {
+        match run_with(name, name, &opts) {
+            Err(Stop::Unsupported(m)) => {
+                assert!(m.contains("under a quantifier"), "{name}: {m}")
+            }
+            other => panic!("expected {name} refused, got {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn a_view_reads_the_level_of_the_state_it_fingerprints() {
+    // `<<x, min(TLCGet("level"), 3)>>` tells the self-loop's states apart up to level 3,
+    // with or without an ACTION_CONSTRAINT (TLC: 3 distinct, 4 generated, depth 3)
+    assert_eq!(passed("FiniteViewLevel"), (3, 4, 3));
+    assert_eq!(passed("FiniteViewLevelAC"), (3, 4, 3));
+}
+
+#[test]
+fn a_constant_conjunct_of_the_specification_is_read_as_tlc_reads_it() {
+    // `FALSE /\ Init /\ [][Next]_x` and `CF /\ ..` with `CF == FALSE` are trivially false,
+    // and `TRUE /\ [][Next]_x` has no initial predicate (TLC: exit 151 for each)
+    assert_eq!(
+        config_error(run("InitSpecFalse")),
+        "The spec is trivially false because FALSE is false."
+    );
+    assert_eq!(
+        config_error(run("SpecFalseDef")),
+        "The spec is trivially false because CF is false."
+    );
+    assert_eq!(
+        config_error(run("SpecConstant")),
+        "The configuration file did not specify the initial state predicate."
+    );
+    // with no variables a FALSE conjunct is still trivially false, but a missing initial
+    // predicate finds no state (TLC: exit 151, then exit 0 with 0 states)
+    assert_eq!(
+        config_error(run("NoVarFalse")),
+        "The spec is trivially false because FALSE is false."
+    );
+    assert_eq!(passed("NoVarNoInit"), (0, 0, 0));
+    // TLC reads a constant invariant's value, the SPECIFICATION, a constant property's value,
+    // then wants an initial predicate (TLC: exit 151 for each)
+    assert_eq!(
+        config_error(run("SpecOrderInv")),
+        "The invariant of Inv is equal to FALSE"
+    );
+    assert_eq!(
+        config_error(run("SpecOrderProp")),
+        "The spec is trivially false because FALSE is false."
+    );
+    assert_eq!(
+        config_error(run("NoInitProp")),
+        "The property of P is equal to FALSE"
+    );
+}
+
+#[test]
+fn the_cfg_never_names_another_modules_local_definition() {
+    // the helper's `LOCAL Hidden == x = 0` is no invariant the root's cfg can name (TLC:
+    // exit 151, "The invariant Hidden specified in the configuration file is not defined")
+    assert_eq!(
+        config_error(run("LocalCfg")),
+        "the INVARIANT Hidden named in the cfg is not defined in the spec"
+    );
+}
+
+#[test]
+fn a_cardinality_past_tlcs_integers_is_tlcs_overflow() {
+    // the product of seven intervals holds 2^64 - 1 tuples, which TLC fails to count at
+    // x = 0 (exit 75) rather than wrap to -1 and pass
+    match run("CardWrap") {
+        Ok(Report {
+            verdict:
+                Verdict::InvariantError {
+                    invariant,
+                    message,
+                    at: InvariantErrorAt::Initial(InitTotals::SoFar),
+                    ..
+                },
+            ..
+        }) => {
+            assert_eq!(invariant, "Inv");
+            assert!(message.contains("Overflow"), "{message}");
+        }
+        other => panic!("expected TLC's overflow, got {other:?}"),
+    }
+}
+
+/// The states of a check's trace, each as `x=v` joined by spaces, `null` for a variable
+/// Next left unassigned
+fn trace_states(r: &Report) -> Vec<String> {
+    let t = r.trace.as_ref().expect("a trace");
+    t.json["trace"]
+        .as_array()
+        .expect("trace states")
+        .iter()
+        .map(|s| {
+            let tla = s["tla"].as_object().expect("the state's values");
+            tla.iter()
+                .map(|(k, v)| format!("{k}={}", v.as_str().expect("TLA+ text")))
+                .collect::<Vec<_>>()
+                .join(" ")
+        })
+        .collect()
+}
+
+#[test]
+fn a_successor_error_traces_the_successor_tlc_traces() {
+    // `\div` by 0 in a CONSTRAINT on x = 1 (TLC 2026.11.28: exit 255, standard-module
+    // EvalException), a CONSTRAINT that is no Boolean on x = 1 (exit 75), a false Assert in
+    // one (exit 14), each tracing 0 -> 1
+    for (name, cause, last) in [
+        (
+            "ConstraintError",
+            NextCause::ConstraintModule(Pruner::Constraint),
+            "x=1",
+        ),
+        (
+            "ConstraintFlag",
+            NextCause::ConstraintNotBoolean(Pruner::Constraint),
+            "x=1",
+        ),
+        (
+            "ConstraintAssert",
+            NextCause::ConstraintAssert(Pruner::Constraint),
+            "x=1 y=0",
+        ),
+    ] {
+        let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+        match &r.verdict {
+            Verdict::NextError { cause: c, .. } => assert_eq!(*c, cause, "{name}"),
+            other => panic!("expected {name}'s error, got {other:?}"),
+        }
+        assert_eq!(
+            trace_states(&r).last().map(String::as_str),
+            Some(last),
+            "{name}"
+        );
+        assert_eq!(trace_states(&r).len(), 2, "{name}");
+    }
+    // `x < 2 => x' = x + 1` leaves x unassigned at x = 2 (TLC: exit 75, 0 -> 1 -> 2 -> null),
+    // and `TRUE /\ (x < 1 => x' = x + 1)` leaves y and z unassigned at once
+    for (name, want) in [
+        ("ImpliedAssign", vec!["x=0", "x=1", "x=2", "x=null"]),
+        ("ImpliedTwo", vec!["x=0 y=0 z=0", "x=1 y=null z=null"]),
+    ] {
+        let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+        match &r.verdict {
+            Verdict::NextError { cause, message, .. } => {
+                assert_eq!(*cause, NextCause::Incomplete, "{name}");
+                assert!(
+                    message.starts_with(
+                        "Successor state is not completely specified by the next-state action."
+                    ),
+                    "{name}: {message}"
+                );
+            }
+            other => panic!("expected {name}'s error, got {other:?}"),
+        }
+        assert_eq!(trace_states(&r), want, "{name}");
+    }
+    let r = run("ImpliedTwo").expect("ImpliedTwo checks");
+    match r.verdict {
+        Verdict::NextError { message, .. } => assert!(
+            message.ends_with("The following variables are not defined: y, z."),
+            "{message}"
+        ),
+        other => panic!("expected an error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_cfg_value_outranks_the_invariant_it_names() {
+    // `CONSTANT Inv = TRUE` for a defined `Inv == x = 1` checks nothing (TLC: exit 0, 2
+    // generated, 1 distinct), and `CONSTANT Inv = 5` is TLC's cfg error
+    assert_eq!(passed("CfgValuedDef"), (1, 2, 1));
+    assert_eq!(
+        config_error(run("CfgValuedFive")),
+        "The invariant of Inv is equal to 5"
+    );
+}
+
+#[test]
+fn properties_are_checked_in_the_cfgs_order() {
+    // `PROPERTIES P Q` with `P == []A /\ x = 0` and `Q == []B`, both false at x = 0: TLC
+    // reports A, and P for the inline `[](x = 1)` (exit 12)
+    assert_eq!(violated(run("PropOrderNamed")), "A");
+    assert_eq!(violated(run("PropOrder")), "P");
+}
+
+#[test]
+fn a_square_action_keeps_the_name_of_the_action_holding_it() {
+    // TLC's split into actions stops at `[A]_x`, so the step is Next's, not A's (TLC: exit 12,
+    // State 2 <Next ...>)
+    let r = run("SquareLabel").expect("SquareLabel checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Safe".into()
+        }
+    );
+    assert_eq!(trace_xs(&r), [json!(0), json!(1)]);
+    let trace = r.trace.expect("a trace");
+    assert_eq!(trace.json["trace"][1]["action"], "Next");
+}
+
+#[test]
+fn a_cyclic_definition_under_unchanged_is_refused() {
+    // `C <- Ref` with `Ref == C` reaches itself under UNCHANGED, which TLC overflows its stack
+    // on (exit 255); the interpreter stops at its depth limit rather than abort
+    assert!(
+        matches!(run("RecursiveUnchanged"), Err(Stop::Unsupported(ref m)) if m.contains("recursed")),
+        "{:?}",
+        run("RecursiveUnchanged")
+    );
+}
+
+#[test]
+fn non_enumerable_subseteq_left_operands_are_refused() {
+    // TLC exits 75 ("Attempted to evaluate an expression of form S \subseteq T, but S was not
+    // enumerable") on `Nat \subseteq Int`, `Nat \subseteq Nat`, and `Int \subseteq Int`;
+    // the interpreter refuses rather than answering TRUE
+    for name in ["NatSubsetInt", "NatSubsetNat", "IntSubsetInt"] {
+        let got = run(name);
+        assert!(
+            matches!(got, Err(Stop::Unsupported(_))),
+            "{name}: expected Unsupported, got {got:?}"
+        );
+    }
+}
+
+#[test]
+fn seq_empty_stays_non_enumerable_while_keeping_membership_and_finiteness() {
+    // TLC exits 75 on enumerating `Seq({})`, `Cardinality(Seq({}))`, and `Seq({}) = {<<>>}`,
+    // while accepting `\in`, `IsFiniteSet`, `Seq(S) = Seq(T)`, and finite interval `\subseteq`
+    assert!(
+        matches!(run("SeqEmptyInit"), Err(Stop::Unsupported(_))),
+        "SeqEmptyInit: expected Unsupported"
+    );
+    let got = run("SeqEmptyEq");
+    assert!(
+        matches!(got, Err(Stop::MaybeEval(_))),
+        "SeqEmptyEq: expected MaybeEval, got {got:?}"
+    );
+    // Cardinality is TLC's size(), which fails on Seq({}) whatever its members
+    let message = inv_error_on_init("SeqEmptyCard");
+    assert!(message.contains("Seq({})"), "{message}");
+    assert_eq!(passed("SeqEmptyCompat"), (1, 2, 1));
+}
+
+/// A report's totals where the search stopped: Init's generated and distinct states once it
+/// finished, then generated, distinct, left on the queue and depth
+type Totals = (Option<(u64, u64)>, u64, u64, u64, u64);
+
+fn totals(r: &Report) -> Totals {
+    let s = &r.stats;
+    (
+        s.init.map(|i| (i.generated, i.distinct)),
+        s.generated,
+        s.distinct,
+        s.queue,
+        s.depth,
+    )
+}
+
+#[test]
+fn a_kept_argument_or_let_value_is_never_read_in_another_successor_or_witness() {
+    // Test(x') with `(p = 0) /\ ENABLED (x' = 1 /\ p = 1)` and its LET forms: p is 0 in the
+    // step and 1 in ENABLED's witness, so Test holds, ~Test fails and x = 0 deadlocks; a
+    // witness that tries x' = 1 then x' = 2 reads p again in the second (TLC: exit 11, 1
+    // generated, 1 distinct, 0 left, depth 1, trace x = 0)
+    for name in [
+        "NestedEnabledArg",
+        "NestedEnabledLet",
+        "NestedEnabledLetDirect",
+        "NestedEnabledParamThunk",
+        "NestedEnabledPartial",
+        "NestedEnabledLetPartial",
+    ] {
+        let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Deadlock, "{name}");
+        assert_eq!(trace_xs(&r), vec![json!(0)], "{name}");
+        assert_eq!(totals(&r), (Some((1, 1)), 1, 1, 0, 1), "{name}");
+    }
+    // a value is reused in a witness that only assigned more variables since, as TLC's cache
+    // is, so the argument's PrintT runs once (TLC: exit 0, one print)
+    let r = run("NestedEnabledReuse").expect("NestedEnabledReuse checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(r.prints, vec![vec!["<<\"p\", 1>>".to_string()]]);
+}
+
+#[test]
+fn tlc_eval_lists_an_interval_and_keeps_what_tlc_keeps() {
+    // ToString(TLCEval(1..2)) is "{1, 2}" (TLC: exit 12 at x = 0)
+    assert_eq!(violated(run("ForceInterval")), "Inv");
+    // only the top set is listed: <<1..2>>, {1..2}, Nat and Seq({1}) stay (TLC: exit 0)
+    let r = run("TlcEvalKeeps").expect("TlcEvalKeeps checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    // TLC fails to list Nat \cup {-1} (exit 75 on the initial state)
+    let r = run("TlcEvalUnlisted").expect("TlcEvalUnlisted checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), .. } if invariant == "Inv"),
+        "{:?}",
+        r.verdict
+    );
+}
+
+#[test]
+fn a_state_keeps_an_interval_as_written_and_identifies_it_by_its_members() {
+    // x = 1..2 prints as 1..2 (TLC: exit 12 at x = 1..2)
+    let r = run("KeepInterval");
+    let t = trace_states(r.as_ref().expect("KeepInterval checks"));
+    assert_eq!(violated(r), "Inv");
+    assert_eq!(t, ["x=1..2"]);
+    // TLC traces 1..2 then 1..3
+    let r = run("IntervalTrace");
+    let t = trace_states(r.as_ref().expect("IntervalTrace checks"));
+    assert_eq!(violated(r), "Inv");
+    assert_eq!(t, ["x=1..2", "x=1..3"]);
+    // inside a tuple and a record too
+    let r = run("IntervalTuple");
+    let t = trace_states(r.as_ref().expect("IntervalTuple checks"));
+    assert_eq!(violated(r), "Inv");
+    assert_eq!(t, ["x=<<1..2, [a |-> 2..3]>>"]);
+    // every lazy set but an interval is listed, wherever it is (TLC: exit 12)
+    let r = run("Kinds");
+    let t = trace_states(r.as_ref().expect("Kinds checks"));
+    assert_eq!(violated(r), "Inv");
+    assert_eq!(
+        t,
+        [
+            "a=1..2 b={<<2>>} c={[f1 |-> 1]} d={<<1, 2>>} e={{}, {1}} f=<<1..2>> \
+             g=[r |-> 1..2] h={1..2, 3..4} i=<<1..1, 1..2>>"
+        ]
+    );
+    // {1, 2} after 1..2 is a new state only for n, and keeps its own form (TLC: exit 12,
+    // 2 generated, 2 distinct)
+    let r = run("IntervalSame");
+    let (t, n) = {
+        let r = r.as_ref().expect("IntervalSame checks");
+        (trace_states(r), totals(r))
+    };
+    assert_eq!(violated(r), "Inv");
+    assert_eq!(t, ["n=0 x=1..2", "n=1 x={1, 2}"]);
+    assert_eq!(n, (Some((1, 1)), 2, 2, 0, 2));
+    // x' = 1..2 from x = {1, 2} is the state seen, which keeps {1, 2} (TLC: exit 0, 2
+    // generated, 1 distinct)
+    let r = run("SetSame").expect("SetSame checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(totals(&r), (Some((1, 1)), 2, 1, 0, 1));
+}
+
+#[test]
+fn a_failure_stops_with_tlcs_totals_where_it_stopped() {
+    // (module, TLC's Init generated and distinct when Init finished, then generated,
+    // distinct, left on the queue and depth), TLC 2026.11.28 with one worker
+    let cases: &[(&str, Totals)] = &[
+        // a successor violates the invariant: it is distinct, and never queued
+        ("ViolationCounts", (Some((1, 1)), 2, 2, 0, 2)),
+        // two initial states still queued
+        ("QueueViol", (Some((3, 3)), 4, 4, 2, 2)),
+        // a deadlock at level 2, a level-3 state queued
+        ("DeadL2", (Some((2, 2)), 5, 5, 1, 3)),
+        // a repeated initial state is generated, not distinct
+        ("DeadInitDup", (Some((3, 2)), 3, 2, 1, 1)),
+        // a pruned successor that violates the invariant counts as generated only
+        ("PrunedViol", (Some((2, 1)), 3, 1, 0, 1)),
+        // an error computing x = 1's successors, after x = 0's
+        ("NextErr", (Some((3, 3)), 4, 4, 2, 2)),
+        // errors before Init finished: the states kept so far are all queued
+        ("InitInvErr", (None, 2, 2, 2, 1)),
+        ("InitErr", (None, 1, 1, 1, 1)),
+        // the CONSTRAINT prunes every initial state: depth 1, as one was generated
+        ("NoInitCounts", (Some((1, 0)), 1, 0, 0, 1)),
+        // VIEW 0 makes both initial states one
+        ("ViewCounts", (Some((2, 1)), 3, 1, 0, 1)),
+    ];
+    for &(name, want) in cases {
+        let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+        assert_eq!(totals(&r), want, "{name}: {:?}", r.verdict);
+    }
+    // an initial state that violates the invariant stops Init before it finishes
+    let r = run("InitViol").expect("InitViol checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(r.stats.init, None);
+}
+
+#[test]
+fn membership_in_a_set_written_out_compares_its_members_in_order() {
+    // `0 \notin {1, TRUE}` compares 0 with 1, then TRUE, which TLC cannot (exit 75 on the
+    // initial state), where sorting the set first would refuse it
+    let r = run("TypedSetTail").expect("TypedSetTail checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), .. } if invariant == "Inv"),
+        "{:?}",
+        r.verdict
+    );
+}
+
+#[test]
+fn enabled_primed_level_uses_current_state_level() {
+    // inside ENABLED, TLCGet("level")' reads the current state's level (1 at Init), not 2
+    let r = run("EnabledPrimedLevel");
+    assert_eq!(violated(r), "Inv");
+    assert_eq!(passed("EnabledNestedLevel"), (1, 2, 1));
+    // outside ENABLED, ordinary priming in Next still reads level + 1 (= 2)
+    let r = run("NextPrimedLevel").expect("NextPrimedLevel checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(trace_states(&r), ["x=0", "x=1"]);
+    assert_eq!(totals(&r), (Some((1, 1)), 2, 2, 0, 2));
+}
+
+#[test]
+fn function_set_finiteness_and_cardinality_handle_singleton_ranges() {
+    // [Nat -> {1}] is finite with cardinality 1; [Nat -> {1, 2}] is infinite
+    assert_eq!(violated(run("FiniteSingletonRange")), "Inv");
+    assert_eq!(passed("FiniteSingletonRangeCard"), (1, 2, 1));
+}
+
+#[test]
+fn set_construction_enforces_max_set_size_and_mixed_kind_unions() {
+    // default 1,000,000 bound rejects (1..500001) \cup (500002..1000001), matching TLC exit 75
+    let r = run("UnionLimitOutput").expect("UnionLimitOutput checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), .. } if invariant == "Inv"),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(totals(&r), (None, 1, 1, 1, 1));
+    // raising max_set_size lets it pass, and standalone Cardinality(1..1000001) passes by default
+    let raised = check(
+        &spec("UnionLimitOutput"),
+        &cfg("UnionLimitOutput"),
+        &Options {
+            max_set_size: 1_100_000,
+            ..Options::default()
+        },
+        Limits::default(),
+    )
+    .expect("raised max_set_size passes");
+    assert_eq!(raised.verdict, Verdict::Passed);
+    assert_eq!(passed("IntervalCardOverLimit"), (1, 2, 1));
+    // (1..4000000) \cup (5000000..9000000) stops immediately without allocating millions
+    let start = Instant::now();
+    let r = run("UnionLeftLarge").expect("UnionLeftLarge checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), .. } if invariant == "Inv"),
+        "{:?}",
+        r.verdict
+    );
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "UnionLeftLarge took {:?}",
+        start.elapsed()
+    );
+    // 1 \in ({1} \cup {TRUE}) raises TLC's mixed-kind comparison error (exit 75)
+    let r = run("UnionMixedHit").expect("UnionMixedHit checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), .. } if invariant == "Inv"),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(totals(&r), (None, 1, 1, 1, 1));
+}
+
+#[test]
+fn lazy_set_constructors_defer_operand_checks_like_tlc() {
+    for name in [
+        "FinitenessUnknownEmpty",
+        "ProductBadSide",
+        "RecordBadField",
+        "FuncSetBadRange",
+        "SeqInBadBase",
+    ] {
+        assert_eq!(passed(name), (1, 2, 1), "{name}");
+    }
+    // matching nonempty and reversed-order controls still raise TLC's evaluation error
+    let dir = std::env::temp_dir().join(format!("warpspec-interp-r13-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let controls = [
+        ("ProdBadFirst", "Cardinality(7 \\X {}) = 0"),
+        ("ProdNonEmptyBad", "Cardinality({1} \\X 7) = 0"),
+        ("RecBadFirst", "Cardinality([b : 7, a : {}]) = 0"),
+        ("RecNonEmptyBad", "Cardinality([a : {1}, b : 7]) = 0"),
+        ("FuncBadDom", "Cardinality([7 -> {}]) = 0"),
+        ("FuncNonEmptyBad", "Cardinality([{1} -> 7]) = 1"),
+        ("SeqNonEmptyBad", "<<1>> \\in Seq(1)"),
+        ("FinDiffSingleton", "IsFiniteSet([(Nat \\ Nat) -> {1}])"),
+    ];
+    for (name, expr) in controls {
+        let p = dir.join(format!("{name}.tla"));
+        let c = dir.join(format!("{name}.cfg"));
+        std::fs::write(
+            &p,
+            format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, Sequences, FiniteSets\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == ({expr})\n====\n"
+            ),
+        )
+        .expect("write spec");
+        std::fs::write(&c, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
+        let r = check(&p, &c, &Options::default(), Limits::default())
+            .unwrap_or_else(|e| panic!("{name}: unexpected stop {e:?}"));
+        assert!(
+            matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), .. } if invariant == "Inv"),
+            "{name}: {:?}",
+            r.verdict
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn promotion_deadline_bounds_large_set_construction() {
+    let limits = Limits {
+        max_distinct: None,
+        max_elapsed: Some(Duration::from_millis(5)),
+        ..Limits::default()
+    };
+    let start = Instant::now();
+    let r = check(
+        &spec("BenchInterrupt"),
+        &cfg("BenchInterrupt"),
+        &Options::default(),
+        limits,
+    );
+    assert!(matches!(r, Err(Stop::Limit(_))), "{r:?}");
+    assert!(
+        start.elapsed() < Duration::from_millis(100),
+        "5 ms budget ran for {:?}",
+        start.elapsed()
+    );
+}
+
+/// Asserts `name`'s invariant `Inv` fails to evaluate on an initial state, which is TLC's
+/// exit 75, returning the error's message
+fn inv_error_on_init(name: &str) -> String {
+    match run(name) {
+        Ok(Report {
+            verdict:
+                Verdict::InvariantError {
+                    invariant,
+                    message,
+                    at: InvariantErrorAt::Initial(_),
+                    ..
+                },
+            ..
+        }) if invariant == "Inv" => message,
+        other => panic!("{name}: expected Inv to fail on an initial state, got {other:?}"),
+    }
+}
+
+#[test]
+fn to_string_fails_where_tlc_cannot_list_the_set_and_writes_large_sets_as_tlc_does() {
+    // TLC's ToString lists a set it holds described, failing where listing or counting it
+    // fails (TLC 2026.11.28: exit 75), where a message writes such a set as an expression
+    for name in [
+        "ToStringDynamic",
+        "ToStringCupNat",
+        "ToStringSubsetNat",
+        "ToStringFunSetNat",
+        "ToStringRecSetNat",
+        "ToStringProductNat",
+        "ToStringSeqDiff",
+        "ToStringFunSetNonSet",
+    ] {
+        let message = inv_error_on_init(name);
+        assert!(!message.is_empty(), "{name}");
+    }
+    // past TLC's enumBound, or SUBSET of 7 or more, TLC writes the expression in its own form
+    assert_eq!(passed("ToStringAsWritten"), (1, 2, 1));
+}
+
+#[test]
+fn cardinality_asks_each_part_its_size_as_tlc_does() {
+    // [0..2147483647 -> {0}] has one member, but TLC asks the domain its size first, which
+    // overflows its 32 bits; a product asks each factor whether it is empty, in order
+    for name in [
+        "FunSetDomainOverflow",
+        "FunSetDomainOverflowWide",
+        "FunSetRangeOverflow",
+        "ProductOverflowFirst",
+    ] {
+        let message = inv_error_on_init(name);
+        assert!(message.contains("2147483647"), "{name}: {message}");
+    }
+    assert_eq!(passed("ProductEmptyFirst"), (1, 2, 1));
+}
+
+#[test]
+fn membership_of_a_value_of_another_kind_is_tlcs_error() {
+    // TLC tests a value against Nat, STRING, an interval or a listed set only when it can
+    // compare it with their members
+    for name in [
+        "IntervalKind",
+        "NatKind",
+        "StringKind",
+        "EnumIntervalKind",
+        "ListedKindBool",
+        "ListedKindInt",
+    ] {
+        inv_error_on_init(name);
+    }
+    // IntervalValue.member answers FALSE for an empty interval before it asks what the
+    // value is (TLC 2026.11.28: 2 distinct, 4 generated, depth 1)
+    assert_eq!(passed("EmptyIntervalKind"), (2, 4, 1));
+}
+
+#[test]
+fn a_failure_closes_with_tlcs_totals_at_the_failure() {
+    // TLC 2026.11.28: x = 2 violates Inv after A(1) and A(2) are generated from x = 0, so
+    // 3 generated, 3 distinct, x = 1 left on the queue, depth 2
+    let r = run("TraceOrder").expect("TraceOrder checks");
+    assert_eq!(violated(Ok(r.clone())), "Inv");
+    assert_eq!(trace_states(&r), ["x=0", "x=2"]);
+    assert_eq!(totals(&r), (Some((1, 1)), 3, 3, 1, 2));
+}
+
+#[test]
+fn mixed_kind_unions_empty_set_ops_max_set_size_and_successor_faults_match_tlc() {
+    // TLC dispatches \cup on the Reducible operand (`{"hello"}` before `Nat`), so
+    // `0 \in (Nat \cup {"hello"})` and `(Nat \cup {"hello"}) \cap {0} = {0}` raise TLC's
+    // comparison error (exit 75), while `"hello" \in (Nat \cup {"hello"})` and
+    // `0 \in (Nat \cup STRING)` pass (2 generated, 1 distinct)
+    for name in ["UnionBlocks", "UnionBlocksIn"] {
+        inv_error_on_init(name);
+    }
+    assert_eq!(passed("UnionBlocksHi"), (1, 2, 1));
+    assert_eq!(passed("UnionBlocksNatStr"), (1, 2, 1));
+
+    // TLC visits the empty operand before checking whether the other operand is a set
+    for name in [
+        "SetCompareSub",
+        "SetCompareIvSub",
+        "SetCompareDiff",
+        "SetCompareCap",
+    ] {
+        assert_eq!(passed(name), (1, 2, 1), "{name}");
+    }
+
+    // TLC's ValueVec starts at capacity 10 and checks -maxSetSize only on growth past
+    // its capacity, so -maxSetSize 2 allows up to 10 elements and rejects 11
+    let cap2 = Options {
+        max_set_size: 2,
+        ..Options::default()
+    };
+    let r = check(
+        &spec("WideSetsMap8"),
+        &cfg("WideSetsMap8"),
+        &cap2,
+        Limits::default(),
+    )
+    .expect("WideSetsMap8 checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (8, 16, 1)
+    );
+    let r = check(
+        &spec("WideSetsCup4"),
+        &cfg("WideSetsCup4"),
+        &cap2,
+        Limits::default(),
+    )
+    .expect("WideSetsCup4 checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
+    );
+    let r = check(
+        &spec("WideSetsMap11"),
+        &cfg("WideSetsMap11"),
+        &cap2,
+        Limits::default(),
+    )
+    .expect("WideSetsMap11 checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InitError { message, .. } if message.contains("(>2)")),
+        "{:?}",
+        r.verdict
+    );
+
+    // \div by 0 in Next and in VIEW on a successor raise TLC's module EvalException
+    // (exit 255), tracing State 1 (`x = 0`), with 1 and 2 generated states respectively
+    for (name, generated) in [("DivNext", 1), ("DivInView", 2)] {
+        let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+        assert!(
+            matches!(
+                &r.verdict,
+                Verdict::NextError {
+                    cause: NextCause::Module,
+                    ..
+                }
+            ),
+            "{name}: {:?}",
+            r.verdict
+        );
+        assert_eq!(trace_states(&r), ["x=0"], "{name}");
+        assert_eq!(totals(&r), (Some((1, 1)), generated, 1, 0, 1), "{name}");
+    }
+
+    // TLC's Worker.addElement counts an incomplete successor in generated (2, 1, 0)
+    // without inserting it into distinct states or the queue
+    let r = run("IncompleteNext").expect("IncompleteNext checks");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::NextError {
+                cause: NextCause::Incomplete,
+                ..
+            }
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(trace_states(&r), ["x=0", "x=null"]);
+    assert_eq!(totals(&r), (Some((1, 1)), 2, 1, 0, 1));
+}
+
+#[test]
+fn the_configured_set_bound_reaches_every_listing_and_intervals_stay_walkable() {
+    let bound11 = Options {
+        max_set_size: 11,
+        ..Options::default()
+    };
+    // TLCEval and ToString list (1..4) \X (1..4), 16 members past -maxSetSize 11: TLC stops
+    // on the initial state x = 0 with 1 generated, 1 distinct, 1 queued, depth 1 (exit 75)
+    for name in ["EvalProductBound", "StringProductBound"] {
+        let r = run_with(name, name, &bound11).expect("checks");
+        assert!(
+            matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), message, .. }
+                if invariant == "Inv" && message.contains("too many elements (>11)")),
+            "{name}: {:?}",
+            r.verdict
+        );
+        assert_eq!(trace_states(&r), ["x=0"], "{name}");
+        assert_eq!(totals(&r), (None, 1, 1, 1, 1), "{name}");
+        // the default bound lists it
+        assert_eq!(
+            run(name).expect("checks").verdict,
+            Verdict::Passed,
+            "{name}"
+        );
+    }
+    // TLC keeps the product in the state unlisted and fails to fingerprint it, with
+    // 1 generated and 0 distinct, which the interpreter does not reproduce, so it declines
+    match run_with("StateProductBound", "StateProductBound", &bound11) {
+        Err(Stop::MaybeEval(why)) => assert!(why.contains("too many elements (>11)"), "{why}"),
+        other => panic!("StateProductBound: expected MaybeEval, got {other:?}"),
+    }
+    // TLC walks an interval past the bound without listing it: (1..12) \subseteq Nat passes
+    let r = run_with("RangeBound", "RangeBound", &bound11).expect("RangeBound checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(totals(&r), (Some((1, 1)), 2, 1, 0, 1));
+    assert_eq!(passed("LargeSubset"), (1, 2, 1));
+    // (0..2147483647) \subseteq (Nat \cup STRING) holds on Nat, the union's first operand,
+    // without testing each member
+    let start = Instant::now();
+    assert_eq!(passed("SubsetDeadline"), (1, 2, 1));
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn a_deadline_stops_an_interval_subset_test_as_it_runs() {
+    // (0..2147483647) \subseteq ((Nat \ {5}) \cup Nat) tests the difference first, member
+    // by member, so only the evaluation's deadline stops it
+    let start = Instant::now();
+    let r = check(
+        &spec("SubsetWalk"),
+        &cfg("SubsetWalk"),
+        &Options::default(),
+        Limits {
+            max_distinct: None,
+            max_elapsed: Some(Duration::from_millis(1)),
+            ..Limits::default()
+        },
+    );
+    assert!(matches!(r, Err(Stop::Limit(_))), "{r:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn let_aliases_resolve_as_assignment_targets_in_init_next_unchanged_and_enabled() {
+    // Next, Init, chained LETs, and LHS LET wrappers assign through zero-arg LET aliases in
+    // their captured frames, matching TLC's violation and two-state trace x = 0 -> x = 1
+    for name in [
+        "LetAssign",
+        "LetInitAssign",
+        "LetChainedAssign",
+        "LetLhsAssign",
+    ] {
+        let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+        assert_eq!(
+            r.verdict,
+            Verdict::Violated {
+                invariant: "Inv".into()
+            },
+            "{name}"
+        );
+        assert_eq!(trace_states(&r), ["x=0", "x=1"], "{name}");
+        assert_eq!(totals(&r), (Some((1, 1)), 2, 2, 0, 2), "{name}");
+    }
+    // ENABLED (LET y == x IN y' = 1) holds on both states (2 distinct, 3 generated, depth 2)
+    assert_eq!(passed("EnabledLet"), (2, 3, 2));
+    // LET shadowed inside a called operator preserves each alias's captured frame
+    let r = run("LetArgShadow").expect("LetArgShadow checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(trace_states(&r), ["x=0 y=0", "x=1 y=2"]);
+    assert_eq!(totals(&r), (Some((1, 1)), 2, 2, 0, 2));
+    // y' \in {1, 2} assigns each member through the LET alias
+    let r = run("LetInAssign").expect("LetInAssign checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(trace_states(&r), ["x=0", "x=2"]);
+    assert_eq!(totals(&r), (Some((1, 1)), 3, 3, 1, 2));
+    // UNCHANGED a, UNCHANGED <<a, b>>, and UNCHANGED (LET a == x IN a) assign variables
+    assert_eq!(passed("LetUnchangedAssign"), (1, 3, 1));
+    assert_eq!(passed("LetLhsUnchanged"), (1, 2, 1));
+    // TLC does not assign through a parameterized LET call `f(x)' = 1` (exit 75 in Next)
+    let r = run("LetParamAssign").expect("LetParamAssign checks");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::NextError {
+                cause: NextCause::Eval,
+                ..
+            }
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(trace_states(&r), ["x=0"]);
+    // a cyclic alias target hits the depth limit as Unsupported, never a false TLC eval error
+    assert!(
+        matches!(run("CyclicAssignTarget"), Err(Stop::Unsupported(_))),
+        "{:?}",
+        run("CyclicAssignTarget")
+    );
+    // RejectedTrace fails Inv on the initial state x = 0 with TLC's error and totals 1/1/1/1
+    let r = run("RejectedTrace").expect("RejectedTrace checks");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::InvariantError {
+                invariant,
+                at: InvariantErrorAt::Initial(_),
+                ..
+            } if invariant == "Inv"
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(trace_states(&r), ["x=0"]);
+    assert_eq!(totals(&r), (None, 1, 1, 1, 1));
+}
+
+#[test]
+fn quantifiers_walk_a_union_normalized_and_subseteq_assigns() {
+    // TLC 2026.12.01: CHOOSE and \E walk `(SUBSET {2}) \cup (SUBSET {1})` sorted, without
+    // the repeated {}, so CHOOSE takes {1} and Next generates 10 states; `x' \in S` walks
+    // the sides in turn, {} twice, and generates 13
+    let r = run("ChooseUnion").expect("ChooseUnion checks");
+    assert_eq!(violated(Ok(r.clone())), "Inv");
+    assert_eq!(trace_states(&r), ["x={1}"]);
+    let r = run("QuantUnionTrace").expect("QuantUnionTrace checks");
+    assert_eq!(violated(Ok(r.clone())), "Inv");
+    assert_eq!(trace_states(&r), ["x={}", "x={1}"]);
+    assert_eq!(passed("QuantUnion"), (3, 10, 2));
+    assert_eq!(passed("NextInUnion"), (3, 13, 2));
+    // \cap, \ and {x \in S : P} of the union hold {} once
+    assert_eq!(passed("UnionSetOps"), (1, 2, 1));
+    // an unassigned `x \subseteq {1, 2}` takes each subset in Init, Next and ENABLED
+    assert_eq!(passed("InitSubset"), (4, 8, 1));
+    assert_eq!(passed("NextSubset"), (4, 17, 2));
+    assert_eq!(passed("EnabledSubset"), (1, 2, 1));
+}
+
+#[test]
+fn a_quantifier_lists_its_set_under_the_set_bound() {
+    // TLC lists [1..4 -> BOOLEAN] for `\E f \in ...`: 16 functions, past -maxSetSize 10,
+    // stop x = 0 with 1 generated, 1 distinct, 1 queued, depth 1 (exit 75)
+    let bound10 = Options {
+        max_set_size: 10,
+        ..Options::default()
+    };
+    let r = run_with("QuantSetCapSmall", "QuantSetCapSmall", &bound10).expect("checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, at: InvariantErrorAt::Initial(_), message, .. }
+            if invariant == "Inv" && message.contains("too many elements (>10)")),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(trace_states(&r), ["x=0"]);
+    assert_eq!(totals(&r), (None, 1, 1, 1, 1));
+    // the default bound lists its 16 functions
+    assert_eq!(passed("QuantSetCapSmall"), (1, 2, 1));
+}
+
+#[test]
+fn a_non_boolean_constraint_on_an_initial_state_stops_with_totals_so_far() {
+    // TLC stops at x = 1, the first initial state, with 1 generated and none kept
+    let r = run("ConstraintNonBoolCounts").expect("checks");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::InitError {
+                at: InitStep::State(InitTotals::SoFar),
+                ..
+            }
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(
+        (r.stats.generated, r.stats.distinct, r.stats.queue),
+        (1, 0, 0)
+    );
+}
+
+#[test]
+fn a_lazy_set_operation_is_bounded_only_when_listed() {
+    // TLC keeps `UNION {1..600000, 600001..1200000}`, `((1..1100) \X (1..1000)) \ {<<2, 2>>}`
+    // and the `\cap` of two such products lazy, so membership in each passes under the
+    // default bound of 1,000,000, with 3 generated and 2 distinct, before listing anything
+    for name in ["LazyUnionDefault", "LazyDiffDefault", "LazyCapDefault"] {
+        let start = Instant::now();
+        assert_eq!(passed(name), (2, 3, 2), "{name}");
+        assert!(
+            start.elapsed() < Duration::from_secs(5),
+            "{name} took {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn a_specification_conjunct_is_read_through_let_and_application() {
+    // TLC 2026.11.28 follows a LET to its body and an operator to its body with the
+    // arguments in place, and stops on the FALSE or the constant it reaches
+    for (module, name) in [
+        ("SpecLetFalse", "FALSE"),
+        ("SpecIdFalse", "FALSE"),
+        ("SpecLetSplitFalse", "FALSE"),
+        ("SpecLetConstFalse", "C"),
+    ] {
+        assert_eq!(
+            config_error(run(module)),
+            format!("The spec is trivially false because {name} is false."),
+            "{module}"
+        );
+    }
+    // a LET of state level is an initial predicate whole, so its FALSE leaves no state
+    let r = run("SpecLetStateFalse").expect("a pass with no states");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (0, 0));
+    // the TRUE part is dropped and the state part joins Init
+    let r = run("SpecLetSplitTrue").expect("a pass");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+}
+
+#[test]
+fn an_invariant_error_on_a_successor_follows_tlcs_replay_of_the_step() {
+    // TLC 2026.11.28 generates x = 0's successors again to place the error, keeping the
+    // ones it had not seen: Inv fails to evaluate on the next one (exit 75), or holds and
+    // the state is queued (exit 76)
+    for (module, replay, queue) in [
+        ("ReplaySubset", Replay::Raised, 0),
+        ("ReplayDomain", Replay::Raised, 0),
+        ("ReplayQuiet", Replay::Quiet, 1),
+    ] {
+        let r = run(module).expect("an invariant error");
+        assert!(
+            matches!(
+                &r.verdict,
+                Verdict::InvariantError { invariant, at: InvariantErrorAt::Successor(at), .. }
+                    if invariant == "Inv" && *at == replay
+            ),
+            "{module}: {:?}",
+            r.verdict
+        );
+        assert_eq!(
+            (r.stats.generated, r.stats.distinct, r.stats.queue),
+            (2, 3, queue),
+            "{module}"
+        );
+    }
+}
+
+/// The verdict, distinct and generated states and trace text of `LazyCup` under `config`
+fn lazy_cup(config: &str) -> (Verdict, u64, u64, String) {
+    let r = run_with("LazyCup", config, &Options::default())
+        .unwrap_or_else(|e| panic!("{config}: {e:?}"));
+    let trace = r.trace.map(|t| t.text).unwrap_or_default();
+    (r.verdict, r.stats.distinct, r.stats.generated, trace)
+}
+
+#[test]
+fn a_union_tlc_keeps_unbuilt_is_assigned_operand_by_operand() {
+    // <<1, 1>> is in both operands and assigned twice from each state
+    let (v, d, g, _) = lazy_cup("LazyCupL");
+    assert_eq!((v, d, g), (Verdict::Passed, 4, 17));
+    let (v, d, g, _) = lazy_cup("LazyCupP");
+    assert_eq!((v, d, g), (Verdict::Passed, 4, 17));
+    // an empty set written out gives the product alone
+    let (v, d, g, _) = lazy_cup("LazyCupE");
+    assert_eq!((v, d, g), (Verdict::Passed, 3, 7));
+    // <<2, 1>> comes after <<1, 1>>, <<3, 3>> and <<1, 1>> again
+    let (v, d, g, trace) = lazy_cup("LazyCupTwo");
+    assert_eq!(
+        v,
+        Verdict::Violated {
+            invariant: "NoTwoOne".into()
+        }
+    );
+    assert_eq!((d, g), (4, 5));
+    assert!(
+        trace.ends_with("/\\ x = <<2, 1>>\n/\\ s = {<<5, 5>>}"),
+        "{trace}"
+    );
+    // the set written out comes first though the product is written first
+    let (v, d, g, _) = lazy_cup("LazyCupSwap");
+    assert_eq!(
+        v,
+        Verdict::Violated {
+            invariant: "NoThree".into()
+        }
+    );
+    assert_eq!((d, g), (3, 3));
+    // Init assigns in the same order
+    let (v, _, _, trace) = lazy_cup("LazyCupInitTwo");
+    assert_eq!(
+        v,
+        Verdict::Violated {
+            invariant: "NoTwoOne".into()
+        }
+    );
+    assert!(trace.contains("/\\ x = <<2, 1>>"), "{trace}");
+    // and so does ENABLED's search for a witness, which meets <<3, 3>> first
+    let (v, d, g, _) = lazy_cup("LazyCupWitness");
+    assert_eq!((v, d, g), (Verdict::Passed, 4, 17));
+    // a union a LET or a kept definition names, and one with a variable, as TLC 2026.11.28
+    // walks them
+    for (config, d, g) in [
+        ("LazyCupLet", 3, 10),
+        ("LazyCupKept", 3, 10),
+        ("LazyCupVar", 3, 7),
+    ] {
+        let (v, dd, gg, _) = lazy_cup(config);
+        assert_eq!((v, dd, gg), (Verdict::Passed, d, g), "{config}");
+    }
+}
+
+#[test]
+fn a_definition_a_module_sees_alone_keeps_its_module() {
+    // ScopeClashHelper's LOCAL `Sum` and the `Twice` and Java `SetToSeqs` its LOCAL INSTANCEs
+    // bring stay its own beside the root's definitions of those names (TLC 2026.11.28: exit 0,
+    // 3 distinct, 3 generated, depth 3)
+    let r = run("ScopeClash").unwrap_or_else(|e| panic!("ScopeClash checks: {e:?}"));
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (3, 3, 3)
+    );
+}
+
+#[test]
+fn startup_computes_operators_and_parameterized_instances_but_no_theorem() {
+    // TLC 2026.11.28 never computes the THEOREM's print and unbounded `\A`, prints `Plain`'s
+    // once, and passes (1 distinct, 2 generated)
+    let r = run("ScopeTheorem").unwrap_or_else(|e| panic!("ScopeTheorem checks: {e:?}"));
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(r.prints, vec![vec!["\"plain\"".to_string()]]);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    // the ASSUME applies the parameterized instance P(c) for each c (TLC: 1 distinct, 2
+    // generated)
+    let r = run("ScopeParam").unwrap_or_else(|e| panic!("ScopeParam checks: {e:?}"));
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+}

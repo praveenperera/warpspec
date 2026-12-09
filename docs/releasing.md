@@ -4,13 +4,13 @@ A version tag runs `.github/workflows/release.yml`. It builds the release archiv
 
 ## What goes to crates.io
 
-`cargo install warpspec` builds the `warpspec` crate (`cli/`) from crates.io, so every crate it depends on is published too, at the same version. `cargo xtask publish-order` lists them in the order they go up, each after the crates it depends on, which it derives from the manifests:
+`cargo install warpspec` builds the root `warpspec` crate from crates.io, so every crate it depends on is published too, at the same version. `cargo xtask publish-order` lists them in the order they go up, each after the crates it depends on, which it derives from the manifests:
 
 ```bash
 cargo xtask publish-order
 ```
 
-That includes `warpspec-host` (`host/`), which stays outside the workspace but is published like the rest: `warpspec` embeds its sources and builds each model's runner from them. `xtask` and the cuda-oxide `kernels/` crate aren't published, so a `warpspec` built from crates.io can't use `WARPSPEC_CUDA_BACKEND=oxide` (`warpspec doctor` says so).
+That includes `warpspec-host` (`crates/host/`), which stays outside the workspace but is published like the rest: `warpspec` embeds its sources and builds each model's runner from them. `xtask` and the cuda-oxide `crates/kernels/` crate aren't published, so a `warpspec` built from crates.io can't use `WARPSPEC_CUDA_BACKEND=oxide` (`warpspec doctor` says so).
 
 Internal dependencies are pinned to the exact version (`=X.Y.Z`) through `[workspace.dependencies]` in the root `Cargo.toml`, and `node npm/scripts/npm.mjs version X.Y.Z` rewrites every pin together with the versions, both lockfiles and the npm packages.
 

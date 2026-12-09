@@ -42,30 +42,30 @@ WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE SOFTWARE.
 
 ### Committed PTX (Apache-2.0)
 
-`kernels/ptx/tla_gpu.sm_120.ptx` is compiler output built from `kernels/` together with the `cuda-device` crate of [NVIDIA/cuda-rust](https://github.com/NVIDIA/cuda-rust) at `8d82548`, which is licensed under Apache-2.0 (full text under [Apache License 2.0](#apache-license-20)). It is not built into the binaries.
+`crates/kernels/ptx/tla_gpu.sm_120.ptx` is compiler output built from `crates/kernels/` together with the `cuda-device` crate of [NVIDIA/cuda-rust](https://github.com/NVIDIA/cuda-rust) at `8d82548`, which is licensed under Apache-2.0 (full text under [Apache License 2.0](#apache-license-20)). It is not built into the binaries.
 
 ## Built into the binaries
 
 ### TLA+ modules and the SANY port (MIT, BSD-2-Clause)
 
-The `warpspec-modules` crate (`gen/modules/lib.rs`) compiles these module sources into the generator and into `warpspec`, which resolves them for `warpspec sany`, so specs that extend them need no `--lib`. Their licenses and copyright notices are in [`gen/modules/NOTICE.md`](gen/modules/NOTICE.md), [`gen/modules/CommunityModules/LICENSE`](gen/modules/CommunityModules/LICENSE) and [`gen/modules/tlapm/LICENSE`](gen/modules/tlapm/LICENSE), and are reproduced in full below.
+The `warpspec-modules` crate (`crates/modules/lib.rs`) compiles these module sources into the generator and into `warpspec`, which resolves them for `warpspec sany`, so specs that extend them need no `--lib`. Their licenses and copyright notices are in [`crates/modules/NOTICE.md`](crates/modules/NOTICE.md), [`crates/modules/CommunityModules/LICENSE`](crates/modules/CommunityModules/LICENSE) and [`crates/modules/tlapm/LICENSE`](crates/modules/tlapm/LICENSE), and are reproduced in full below.
 
-- `gen/modules/Bags.tla` is the standard module from the [TLA+ tools](https://github.com/tlaplus/tlaplus), with `EXTENDS TLC` added, as vendored by tla-mc 0.2.2.
-- `gen/modules/tla2tools/{TLCExt,Randomization}.tla` are unmodified copies of the standard modules in `tla2tools.jar` v1.8.0 (rev `40a7882`) from the TLA+ tools.
-- `gen/modules/CommunityModules/*.tla` are unmodified copies of the non-theorem modules of [CommunityModules](https://github.com/tlaplus/CommunityModules), and of its theorem modules `SequencesExtTheorems` and `FunctionTheorems`, at commit `cbf7a66`, MIT licensed, Copyright (c) 2019 TLA+.
-- `gen/modules/tlapm/*.tla` are unmodified copies of the proof modules `TLAPS`, `NaturalsInduction`, `WellFoundedInduction`, `FiniteSetTheorems` and `SequenceTheorems` from the `library/` directory of [tlapm](https://github.com/tlaplus/tlapm) at commit `8759f9c`, BSD-2-Clause licensed, Copyright (c) 2008 INRIA and Microsoft Corporation, Copyright (c) 2023 Linux Foundation.
+- `crates/modules/Bags.tla` is the standard module from the [TLA+ tools](https://github.com/tlaplus/tlaplus), with `EXTENDS TLC` added, as vendored by tla-mc 0.2.2.
+- `crates/modules/tla2tools/{TLCExt,Randomization}.tla` are unmodified copies of the standard modules in `tla2tools.jar` v1.8.0 (rev `40a7882`) from the TLA+ tools.
+- `crates/modules/CommunityModules/*.tla` are unmodified copies of the non-theorem modules of [CommunityModules](https://github.com/tlaplus/CommunityModules), and of its theorem modules `SequencesExtTheorems` and `FunctionTheorems`, at commit `cbf7a66`, MIT licensed, Copyright (c) 2019 TLA+.
+- `crates/modules/tlapm/*.tla` are unmodified copies of the proof modules `TLAPS`, `NaturalsInduction`, `WellFoundedInduction`, `FiniteSetTheorems` and `SequenceTheorems` from the `library/` directory of [tlapm](https://github.com/tlaplus/tlapm) at commit `8759f9c`, BSD-2-Clause licensed, Copyright (c) 2008 INRIA and Microsoft Corporation, Copyright (c) 2023 Linux Foundation.
 
-`syntax/` (the `warpspec-syntax` crate) ports SANY's grammar (`javacc/tla+.jj`) and operator tables from the [TLA+ tools](https://github.com/tlaplus/tlaplus) (rev `40a7882`) to Rust in `syntax/src/lexer.rs`, `syntax/src/ops.rs` and `syntax/src/parser/`, and `syntax/stdlib/*.tla` are unmodified copies of the standard modules in `tla2tools.jar` v1.8.0 (rev `40a7882`), which the crate embeds (`syntax/src/sema/load.rs`). The license and copyright notices are in [`syntax/NOTICE.md`](syntax/NOTICE.md), and are reproduced in full below.
+`crates/syntax/` (the `warpspec-syntax` crate) ports SANY's grammar (`javacc/tla+.jj`) and operator tables from the [TLA+ tools](https://github.com/tlaplus/tlaplus) (rev `40a7882`) to Rust in `crates/syntax/src/lexer.rs`, `crates/syntax/src/ops.rs` and `crates/syntax/src/parser/`, and `crates/syntax/stdlib/*.tla` are unmodified copies of the standard modules in `tla2tools.jar` v1.8.0 (rev `40a7882`), which the crate embeds (`crates/syntax/src/sema/load.rs`). The license and copyright notices are in [`crates/syntax/NOTICE.md`](crates/syntax/NOTICE.md), and are reproduced in full below.
 
 Which binary carries what:
 
 | Material | `warpspec` |
 | --- | --- |
-| SANY port (`syntax/src`) and `syntax/stdlib/*.tla` | Embedded |
-| `gen/modules/Bags.tla` | Embedded (for `warpspec sany`, the built-in generator, and the runtime sources) |
-| `gen/modules/tla2tools/*.tla` | Embedded (for `warpspec sany` and the built-in generator) |
-| `gen/modules/CommunityModules/*.tla` | Embedded (for `warpspec sany` and the built-in generator) |
-| `gen/modules/tlapm/*.tla` | Embedded (for `warpspec sany` and the built-in generator) |
+| SANY port (`crates/syntax/src`) and `crates/syntax/stdlib/*.tla` | Embedded |
+| `crates/modules/Bags.tla` | Embedded (for `warpspec sany`, the built-in generator, and the runtime sources) |
+| `crates/modules/tla2tools/*.tla` | Embedded (for `warpspec sany` and the built-in generator) |
+| `crates/modules/CommunityModules/*.tla` | Embedded (for `warpspec sany` and the built-in generator) |
+| `crates/modules/tlapm/*.tla` | Embedded (for `warpspec sany` and the built-in generator) |
 
 #### TLA+ tools (MIT)
 

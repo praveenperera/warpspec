@@ -238,6 +238,7 @@ fn package_patched(
         .arg(target_dir)
         .arg("--manifest-path")
         .arg(&krate.manifest)
+        .args(["-p", &krate.name])
         .args(patch_args(all, |c| c.dir().to_path_buf()));
     if offline {
         cmd.arg("--offline");
@@ -362,6 +363,7 @@ pub fn publish(root: &Path, dry_run: bool, allow_new: bool) -> Result<()> {
         let output = util::cargo()
             .args(["publish", "--locked", "--manifest-path"])
             .arg(&krate.manifest)
+            .args(["-p", &krate.name])
             .current_dir(root)
             .status()
             .wrap_err_with(|| format!("running cargo publish for {id}"))?;

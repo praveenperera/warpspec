@@ -1,0 +1,204 @@
+//! Cranelift's `traced_successors` and `first_failure` against the generated Rust model's
+//! `trace::successors` and `trace::overflows` on every reachable state: the same slots and
+//! successors, in the same order, and the same first failing build, its fault and its site
+
+use std::collections::{HashSet, VecDeque};
+
+use warpspec_cranelift::{FirstFailure, TracedModel};
+
+#[rustfmt::skip]
+#[path = "../../../model/gen/ewd998_n3.rs"]
+mod ewd998_n3;
+#[rustfmt::skip]
+#[path = "../../../model/gen/trace_missionaries.rs"]
+mod trace_missionaries;
+#[rustfmt::skip]
+#[path = "../../../model/gen/trace_hanoi.rs"]
+mod trace_hanoi;
+#[rustfmt::skip]
+#[path = "../../../model/gen/trace_overflow.rs"]
+mod trace_overflow;
+#[rustfmt::skip]
+#[path = "../../../model/gen/trace_constraint_fault.rs"]
+mod trace_constraint_fault;
+#[rustfmt::skip]
+#[path = "../../ptx/fixtures/pruning_fault.rs"]
+mod pruning_fault;
+
+type Edges = Vec<(u32, Vec<u64>)>;
+
+/// The site a model names for an error TLC raises on a successor it has already counted as
+/// generated, such as one a CONSTRAINT raises; the generator's and the host's `GENERATED_SITE`
+const GENERATED_SITE: u64 = u64::MAX - 5;
+
+/// Walks the states `rust` reaches from `init` (up to `limit`), comparing each state's
+/// traced successors and first overflowing slot under both builds; returns the states
+/// compared
+fn compare(
+    name: &str,
+    init: &[Vec<u64>],
+    limit: usize,
+    rust: impl Fn(&[u64]) -> (Edges, Option<(u32, u32, u64, Vec<u64>)>),
+) -> usize {
+    let src = std::fs::read_to_string(format!(
+        "{}/../../model/gen/{name}.rs",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .expect("read the model");
+    let m = warpspec_lir::lower(&src).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let traced = TracedModel::compile(&m).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let mut seen: HashSet<Vec<u64>> = init.iter().cloned().collect();
+    let mut queue: VecDeque<Vec<u64>> = init.iter().cloned().collect();
+    let mut compared = 0;
+    while let Some(s) = queue.pop_front() {
+        let (want, overflow) = rust(&s);
+        let mut got = Edges::new();
+        traced.traced_successors(&s, &mut |k, t| got.push((k, t.to_vec())));
+        assert_eq!(got, want, "{name}: state {s:x?}");
+        // these models check no pruned state, so only a build that overflows fails
+        let first = traced.first_failure(&s, None).map(|f| match f {
+            FirstFailure::Overflow {
+                slot,
+                fault,
+                site,
+                it,
+            } => (slot, fault, site, it),
+            FirstFailure::Pruned { .. } => panic!("{name}: asked for no pruned code"),
+        });
+        assert_eq!(
+            first,
+            overflow.map(|(k, f, site, it)| (k, Some(f), site, it)),
+            "{name}: state {s:x?}"
+        );
+        compared += 1;
+        for (_, t) in want {
+            if seen.len() < limit && seen.insert(t.clone()) {
+                queue.push_back(t);
+            }
+        }
+    }
+    compared
+}
+
+macro_rules! rust_edges {
+    ($m:ident) => {
+        |s: &[u64]| -> (Edges, Option<(u32, u32, u64, Vec<u64>)>) {
+            let st: $m::State = s.try_into().expect("a state");
+            let mut out = Edges::new();
+            $m::trace::successors(&st, |k, t| out.push((k, t.to_vec())));
+            let mut first = None;
+            $m::trace::overflows(&st, false, |k, f, site, it| {
+                first.get_or_insert_with(|| (k, f, site, it.to_vec()));
+            });
+            (out, first)
+        }
+    };
+}
+
+#[test]
+fn plain_slots_match_rustc() {
+    let init: Vec<Vec<u64>> = ewd998_n3::INIT.iter().map(|s| s.to_vec()).collect();
+    let n = compare("ewd998_n3", &init, 5000, rust_edges!(ewd998_n3));
+    assert!(n >= 5000, "compared {n} states");
+    let init: Vec<Vec<u64>> = trace_hanoi::INIT.iter().map(|s| s.to_vec()).collect();
+    let n = compare("trace_hanoi", &init, 5000, rust_edges!(trace_hanoi));
+    assert!(n > 10, "compared {n} states");
+}
+
+#[test]
+fn cursor_slots_match_rustc() {
+    let init: Vec<Vec<u64>> = trace_missionaries::INIT
+        .iter()
+        .map(|s| s.to_vec())
+        .collect();
+    let n = compare(
+        "trace_missionaries",
+        &init,
+        5000,
+        rust_edges!(trace_missionaries),
+    );
+    assert!(n > 10, "compared {n} states");
+}
+
+/// TraceOverflow's Div divides by zero once x = 2, the overflow whose action the trace names
+#[test]
+fn overflow_slot_matches_rustc() {
+    let init: Vec<Vec<u64>> = trace_overflow::INIT.iter().map(|s| s.to_vec()).collect();
+    let n = compare("trace_overflow", &init, 100, rust_edges!(trace_overflow));
+    assert_eq!(n, 4, "x = 0 to 3");
+    let m =
+        warpspec_lir::lower(include_str!("../../../model/gen/trace_overflow.rs")).expect("lower");
+    let traced = TracedModel::compile(&m).expect("compile");
+    let names = trace_overflow::SLOT_NAMES;
+    let at = |x: u64| {
+        traced
+            .first_failure(&[x], None)
+            .map(|f| names[f.slot() as usize])
+    };
+    assert_eq!((at(0), at(1), at(2)), (None, None, Some("Div")));
+    // a division by zero is an error the Integers module raises, not a value outside the
+    // encoding, and `build` leaves it as site 0
+    let Some(FirstFailure::Overflow { fault, site, .. }) = traced.first_failure(&[2], None) else {
+        panic!("Div fails from x = 2");
+    };
+    assert_eq!(
+        (fault, site),
+        (
+            Some(trace_overflow::FAULT_EVAL | trace_overflow::FAULT_MODULE),
+            0
+        )
+    );
+}
+
+/// Pruning faults carry FAULT_CONSTRAINT / FAULT_ACTION_CONSTRAINT and GENERATED_SITE in
+/// `first_failure`, and `first_failure_skipping(..., FAULT_PRUNING)` skips them so trace
+/// rebuild ignores pruning checks
+#[test]
+fn pruning_fault_matches_rustc() {
+    let init: Vec<Vec<u64>> = trace_constraint_fault::INIT
+        .iter()
+        .map(|s| s.to_vec())
+        .collect();
+    let n = compare(
+        "trace_constraint_fault",
+        &init,
+        100,
+        rust_edges!(trace_constraint_fault),
+    );
+    assert!(n >= 4, "compared {n} states");
+    let m =
+        warpspec_lir::lower(include_str!("../../ptx/fixtures/pruning_fault.rs")).expect("lower");
+    let traced = TracedModel::compile(&m).expect("compile");
+    let Some(FirstFailure::Overflow { fault, site, .. }) = traced.first_failure(&[0], None) else {
+        panic!("state constraint fails from x = 0");
+    };
+    assert_eq!(
+        (fault, site),
+        (
+            Some(pruning_fault::FAULT_ASSERT | pruning_fault::FAULT_CONSTRAINT),
+            GENERATED_SITE
+        )
+    );
+    assert_eq!(
+        traced.first_failure_skipping(&[0], None, pruning_fault::FAULT_PRUNING),
+        None
+    );
+    let Some(FirstFailure::Overflow { fault, site, .. }) = traced.first_failure(&[1], None) else {
+        panic!("action constraint fails from x = 1");
+    };
+    assert_eq!(
+        (fault, site),
+        (
+            Some(
+                pruning_fault::FAULT_EVAL
+                    | pruning_fault::FAULT_ACTION_CONSTRAINT
+                    | pruning_fault::FAULT_MODULE
+            ),
+            GENERATED_SITE
+        )
+    );
+    assert_eq!(
+        traced.first_failure_skipping(&[1], None, pruning_fault::FAULT_PRUNING),
+        None
+    );
+}

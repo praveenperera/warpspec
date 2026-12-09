@@ -25,7 +25,7 @@ node npm/scripts/npm.mjs stage x86_64-unknown-linux-gnu target/release   # x86_6
 node npm/scripts/npm.mjs smoke                       # pack, install, run Lock.tla and Jugs.tla
 ```
 
-`smoke` packs `warpspec` and this machine's platform package, installs them into a temporary project and a temporary global prefix with `--ignore-scripts`, and runs the skill's `Lock.tla` (exit 0, 20 distinct states) and `cli/tests/specs/Jugs.tla` (exit 12, `NotSolved`) through `npx`, the shim and the global `warpspec`. It also checks that the shim explains a missing platform package. `--cache-dir DIR` reuses a warpspec cache, so the runner's dependencies don't recompile. The release workflow runs `stage` and `smoke` on every target, for pull requests too.
+`smoke` packs `warpspec` and this machine's platform package, installs them into a temporary project and a temporary global prefix with `--ignore-scripts`, and runs the skill's `Lock.tla` (exit 0, 20 distinct states) and `tests/specs/Jugs.tla` (exit 12, `NotSolved`) through `npx`, the shim and the global `warpspec`. It also checks that the shim explains a missing platform package. `--cache-dir DIR` reuses a warpspec cache, so the runner's dependencies don't recompile. The release workflow runs `stage` and `smoke` on every target, for pull requests too.
 
 ## Releasing
 

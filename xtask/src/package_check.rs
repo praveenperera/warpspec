@@ -520,7 +520,7 @@ fn check_crate(
     lock: &Path,
 ) -> Result<CrateReport> {
     let dir = krate.dir();
-    let listed = list_files(&krate.manifest)?;
+    let listed = list_files(&krate.manifest, &krate.name)?;
     let crate_manifest = read_toml(&package.manifest_path);
 
     let mut blockers = dependency_blockers(
@@ -663,12 +663,13 @@ fn is_rust(file: &Path) -> bool {
     file.extension().is_some_and(|e| e == "rs")
 }
 
-/// The files `cargo package` would put in the tarball of the crate at `manifest`, relative to
-/// its root
-fn list_files(manifest: &Path) -> Result<BTreeSet<PathBuf>> {
+/// The files `cargo package` would put in the tarball of the crate `name` at `manifest`, relative
+/// to its root
+fn list_files(manifest: &Path, name: &str) -> Result<BTreeSet<PathBuf>> {
     let output = util::cargo()
         .args(["package", "--list", "--allow-dirty", "--manifest-path"])
         .arg(manifest)
+        .args(["-p", name])
         .output()
         .wrap_err_with(|| format!("running cargo package --list for {}", manifest.display()))?;
     if !output.status.success() {

@@ -198,7 +198,7 @@ def run_self_test() -> None:
     assert not should_scan_path("results/run.json")
     assert not should_scan_path("Cargo.lock")
     assert not should_scan_path("scripts/check_internal_ids.py")
-    assert should_scan_path("cli/src/main.rs")
+    assert should_scan_path("src/main.rs")
     assert should_scan_path("AGENTS.md")
 
 

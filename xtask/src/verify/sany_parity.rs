@@ -25,8 +25,8 @@ pub const ROOTS: &[&str] = &[
     "specs",
     "third_party/CommunityModules",
     "tools/tlapm-lib",
-    "syntax/stdlib",
-    "syntax/tests/fixtures",
+    "crates/syntax/stdlib",
+    "crates/syntax/tests/fixtures",
 ];
 
 /// The module search path both front ends get, after the root module's directory
@@ -355,7 +355,7 @@ fn relative(root: &Path, file: &Path) -> String {
 /// `known` only when its SANY verdict, Rust verdict and structure all equal the listed ones and
 /// its detail contains the listed text. A missing file lists nothing
 fn known_mismatches(root: &Path) -> Result<BTreeMap<String, Known>> {
-    let path = root.join("syntax/parity-known.tsv");
+    let path = root.join("crates/syntax/parity-known.tsv");
     let Ok(text) = fs::read_to_string(&path) else {
         return Ok(BTreeMap::new());
     };

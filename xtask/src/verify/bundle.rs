@@ -272,8 +272,8 @@ pub fn gen_kernels_block(models: &[String], dir: &Path, comment: &str) -> String
 /// same), listing the shard's models in `src/models.rs` and built without the
 /// `builtin-models` the base PTX holds, and returns its directory
 fn write_shard_crate(src: &Path, k: usize, shard: &Shard, vdir: &Path) -> Result<PathBuf> {
-    let base = src.join("kernels");
-    let dir = src.join(format!("kernels-shard-{k}"));
+    let base = src.join("crates/kernels");
+    let dir = src.join(format!("crates/kernels-shard-{k}"));
     fs::create_dir_all(dir.join("src"))?;
     for f in [
         "Cargo.toml",
@@ -495,13 +495,13 @@ pub fn gpu_build(root: &Path, opts: &BuildOpts) -> Result<()> {
                 start.elapsed().as_secs_f64()
             ));
             if arch.to_string() != "sm_120" {
-                // the host embeds kernels/ptx/tla_gpu.sm_120.ptx; PTX built for an older arch
+                // the host embeds crates/kernels/ptx/tla_gpu.sm_120.ptx; PTX built for an older arch
                 // also JITs forward onto newer GPUs
-                util::copy(&job.ptx, &src.join("kernels/ptx/tla_gpu.sm_120.ptx"))?;
+                util::copy(&job.ptx, &src.join("crates/kernels/ptx/tla_gpu.sm_120.ptx"))?;
             }
 
             let start = Instant::now();
-            let host = host_build(&src.join("host"), &host_target, &models_path)?;
+            let host = host_build(&src.join("crates/host"), &host_target, &models_path)?;
             say(&format!("host in {:.0} s", start.elapsed().as_secs_f64()));
             Ok(host)
         });
@@ -623,7 +623,11 @@ fn bundle_host(bundle: &Path) -> Result<PathBuf> {
         &models,
         text.replace(&old, &bundle.join("src").to_string_lossy()),
     )?;
-    host_build(&bundle.join("src/host"), &bundle.join("target"), &models)
+    host_build(
+        &bundle.join("src/crates/host"),
+        &bundle.join("target"),
+        &models,
+    )
 }
 
 /// The header of the bundle's `results/verify.tsv`

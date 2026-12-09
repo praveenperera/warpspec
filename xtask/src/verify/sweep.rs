@@ -332,7 +332,7 @@ impl Sweep<'_> {
         // a build-dir set in cargo's config is shared by every target dir and would serialize
         // the batches on its lock, so each slot gets its own
         cmd.args(["build", "-q", "--release", "--features", "sweep"])
-            .current_dir(self.root.join("host"))
+            .current_dir(self.root.join("crates/host"))
             .env("CARGO_TARGET_DIR", &tdir)
             .env("CARGO_BUILD_BUILD_DIR", tdir.join("build"))
             .env("CARGO_PROFILE_RELEASE_DEBUG", "0")

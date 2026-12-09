@@ -68,7 +68,7 @@ fn shard_models_list_skips_the_inline_ablation() {
 
 #[test]
 fn the_repo_kernels_crate_gates_its_builtin_models() {
-    let kernels = Path::new(env!("CARGO_MANIFEST_DIR")).join("../kernels");
+    let kernels = Path::new(env!("CARGO_MANIFEST_DIR")).join("../crates/kernels");
     let lib = std::fs::read_to_string(kernels.join("src/lib.rs")).unwrap();
     // the model/gen list is behind the feature a shard leaves off, and a shard's list goes in
     // the models.rs the crate includes

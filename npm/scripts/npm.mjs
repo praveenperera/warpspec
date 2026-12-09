@@ -1039,7 +1039,7 @@ function smoke(args) {
     fs.mkdirSync(project);
     writeJson(path.join(project, "package.json"), { private: true });
     run("npm", ["install", ...install, main.file, platform.file], { cwd: project, env });
-    for (const f of ["skills/warpspec/examples/Lock.tla", "skills/warpspec/examples/Lock.cfg", "cli/tests/specs/Jugs.tla", "cli/tests/specs/Jugs.cfg"]) {
+    for (const f of ["skills/warpspec/examples/Lock.tla", "skills/warpspec/examples/Lock.cfg", "tests/specs/Jugs.tla", "tests/specs/Jugs.cfg"]) {
       fs.copyFileSync(path.join(ROOT, f), path.join(project, path.basename(f)));
     }
 
