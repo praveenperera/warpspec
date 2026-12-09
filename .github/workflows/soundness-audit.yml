@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
 
 concurrency:
-  group: soundness-audit-${{ github.ref }}
+  group: soundness-audit-${{ github.event_name }}-${{ github.ref }}
   cancel-in-progress: false
 
 env:

@@ -52,9 +52,9 @@ on:
         type: boolean
         default: true
 
-# a new push to a pull request supersedes its running checks; master keeps every run
+# a new push to a pull request supersedes its running checks; master and manual runs keep every run
 concurrency:
-  group: ci-${{ github.event.pull_request.number || github.sha }}
+  group: ci-${{ github.event.pull_request.number || (github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id)) || github.sha }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
