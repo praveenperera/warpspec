@@ -1297,30 +1297,6 @@ impl<'m, 'p> Search<'m, 'p> {
         })
     }
 
-    /// Checks whether state `t` is already present in `self.seen` (used by `PickSuccessor`
-    /// in `ACTION_CONSTRAINT`, where TLC skips the guard for already-seen successors).
-    fn is_already_seen(&self, t: State<'_>, level: u64) -> bool {
-        let Ok(derived) = self.derived_key(t, level) else {
-            return false;
-        };
-        let hash = match &derived {
-            Some((k, _)) => k.hash64(),
-            None => t.hash64(),
-        };
-        match &derived {
-            Some((k, _)) => self
-                .seen
-                .table
-                .find(hash, |&j| self.seen.keys[j as usize] == *k)
-                .is_some(),
-            None => self
-                .seen
-                .table
-                .find(hash, |&j| t.same_as(&self.nodes[j as usize].state))
-                .is_some(),
-        }
-    }
-
     /// Keeps state `t` at TLC level `level`, keyed by `derived` ([`Self::derived_key`]),
     /// reached from `parent` by the action `action` gives, unless a state with its key is
     /// kept already. [`Self::room`] has made room for it
@@ -1362,6 +1338,18 @@ impl<'m, 'p> Search<'m, 'p> {
         let Search { nodes, seen, .. } = self;
         let Seen { table, keys } = seen;
         table.insert_unique(hash, id, |&j| Seen::hash_of(keys, nodes, j));
+        if self.prog.uses_pick_successor && self.prog.view.is_none() && self.prog.symmetry.is_none()
+        {
+            let n = self.nodes[id as usize].state.len();
+            let bytes = n
+                .saturating_mul(std::mem::size_of::<Value>())
+                .saturating_add(64) as u64;
+            self.m
+                .memory
+                .admit(bytes, || "PickSuccessor seen-state set".into())?;
+            let vals: Vec<Value> = self.nodes[id as usize].state.iter().cloned().collect();
+            self.m.seen_states.borrow_mut().insert(vals);
+        }
         Ok(Admitted::New(id))
     }
 
@@ -1482,32 +1470,7 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         if let Some(s) = s {
             // TLC evaluates a step's ACTION_CONSTRAINT at the level of the state it leaves,
-            // as it evaluates Next, and with `Trace` ending at the source state `s`.
-            // When `PickSuccessor` is used in ACTION_CONSTRAINT, TLC checks whether the
-            // successor is already in the fingerprint set before evaluating PickSuccessor's guard.
-            let was_seen =
-                if self.prog.uses_pick_successor && !self.prog.action_constraints.is_empty() {
-                    let already = match t {
-                        St::Full(vals) => {
-                            let list: List<Value> = vals.iter().cloned().collect();
-                            self.is_already_seen(State::Built(&list), level)
-                        }
-                        St::Partial(vals)
-                            if vals.len() >= self.prog.vars.len()
-                                && vals[..self.prog.vars.len()].iter().all(Option::is_some) =>
-                        {
-                            let list: List<Value> = vals[..self.prog.vars.len()]
-                                .iter()
-                                .map(|o| o.clone().expect("checked all Some"))
-                                .collect();
-                            self.is_already_seen(State::Built(&list), level)
-                        }
-                        _ => false,
-                    };
-                    self.m.next_seen.replace(already)
-                } else {
-                    false
-                };
+            // as it evaluates Next, and with `Trace` ending at the source state `s`
             let popped = if self.prog.uses_trace {
                 self.m.trace_prefix.borrow_mut().as_mut().and_then(Vec::pop)
             } else {
@@ -1528,9 +1491,6 @@ impl<'m, 'p> Search<'m, 'p> {
                         break;
                     }
                 }
-            }
-            if self.prog.uses_pick_successor {
-                self.m.next_seen.set(was_seen);
             }
             if let Some(rec) = popped
                 && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()

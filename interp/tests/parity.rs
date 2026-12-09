@@ -1208,4 +1208,217 @@ Next == UNCHANGED x
     )
     .expect("FoldBagIntervalDiag checks");
     assert_eq!(r.verdict, Verdict::Passed);
+
+    // Nested primed TLCCache does not corrupt enclosing state's cache
+    let r = check_temp(
+        "NestedPrimeTlcCache",
+        r#"---- MODULE NestedPrimeTlcCache ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Cached(p) == TLCCache(x + p, 0)
+B == TLCCache(10 * x, 0)
+Init == x = 0
+Next == x = 0 /\ x' = 1 /\ Cached(B') = 10 /\ Cached(0)' = 1
+Inv == x = 0
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("NestedPrimeTlcCache checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(r.stats.distinct, 2);
+
+    // Higher-order formal operator param has SANY lexical level 0, while referenced LET def keeps its body's level
+    let r = check_temp(
+        "CacheHoParamLexical",
+        r#"---- MODULE CacheHoParamLexical ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Cached(Op(_)) == TLCCache(Op(0), 0)
+Read(p) == x + p
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Inv == Cached(Read) = x
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheHoParamLexical checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+
+    let r = check_temp(
+        "CacheLetRefLevel",
+        r#"---- MODULE CacheLetRefLevel ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Read == TLCCache(LET R == x IN R, 0)
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Inv == Read = x
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheLetRefLevel checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    // Constant-level TLCCache closure sees caller's full state/next context
+    let r = check_temp(
+        "CacheConstCallerState",
+        r#"---- MODULE CacheConstCallerState ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Cached(p) == TLCCache(p, x)
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Inv == Cached(x) = x
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheConstCallerState checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    // PickSuccessor in Next skips guard on seen self-loop, and ACTION_CONSTRAINT does not eagerly fingerprint x'
+    let r = check_temp(
+        "PickSuccInNext",
+        r#"---- MODULE PickSuccInNext ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x' = x /\ PickSuccessor(1 \div 0 = 0)
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("PickSuccInNext checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    // Without eager fingerprinting in ACTION_CONSTRAINT, `x'` remains an unlisted filter when
+    // `0 \notin x'` is evaluated (matching TLC instead of passing as if already fingerprinted)
+    let r = check_temp(
+        "PickSuccNoEagerFp",
+        r#"---- MODULE PickSuccNoEagerFp ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x' = {s \in SUBSET {1} : FALSE}
+AC == 0 \notin x' \/ PickSuccessor(TRUE)
+====
+"#,
+        "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(
+        matches!(
+            r,
+            Err(warpspec_interp::Stop::Unsupported(_))
+                | Ok(warpspec_interp::Report {
+                    verdict: Verdict::NextError { .. },
+                    ..
+                })
+        ),
+        "{r:?}"
+    );
+
+    // Cartesian product validates left-to-right (`1 \X {}` errors) and skips infinite left factor when right is `[f : {}]`
+    let r = check_temp(
+        "ProductBadLeftFactor",
+        r#"---- MODULE ProductBadLeftFactor ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' \in (1 \X {})
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("ProductBadLeftFactor checks");
+    assert!(
+        matches!(r.verdict, Verdict::NextError { .. }),
+        "{:?}",
+        r.verdict
+    );
+
+    let r = check_temp(
+        "ProductEmptyRecSetRight",
+        r#"---- MODULE ProductEmptyRecSetRight ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' \in (Nat \X [f : {}])
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("ProductEmptyRecSetRight checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 1));
+
+    // Seeded TLCFP falls back to serial so shared constant filter caching agrees between 1T and 4T
+    let seeded_1 = Options {
+        fp: Some(0),
+        workers: 1,
+        ..Default::default()
+    };
+    let seeded_4 = Options {
+        fp: Some(0),
+        workers: 4,
+        ..Default::default()
+    };
+    let seeded_spec = r#"---- MODULE SeededTlcFpSharedFilter ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+F == {s \in SUBSET {1} : FALSE}
+Init == x \in 0..31
+Next == IF x = 0 THEN x' = (IF TLCFP(F) = TLCFP({}) THEN 100 ELSE 101)
+        ELSE IF x \in 1..31 THEN x' = (IF 0 \notin F THEN 200 ELSE 201)
+        ELSE UNCHANGED x
+====
+"#;
+    let r1 = check_temp(
+        "SeededTlcFpSharedFilter",
+        seeded_spec,
+        "INIT Init\nNEXT Next\n",
+        &seeded_1,
+        Limits::default(),
+    )
+    .expect("1T SeededTlcFpSharedFilter");
+    let r4 = check_temp(
+        "SeededTlcFpSharedFilter",
+        seeded_spec,
+        "INIT Init\nNEXT Next\n",
+        &seeded_4,
+        Limits::default(),
+    )
+    .expect("4T SeededTlcFpSharedFilter");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!(r4.verdict, Verdict::Passed);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (34, 66));
+    assert_eq!((r4.stats.distinct, r4.stats.generated), (34, 66));
 }

@@ -152,8 +152,14 @@ fn encode_val(
         }
         // A function on `1..n` built with listed keys (e.g. `1 :> 0`) is held by TLC as a
         // FcnRcdValue, not a TupleValue, so its `DOMAIN` stays `{1}` rather than `1..1`.
-        // Flag 1 = normalized (sorted) listed keys in TLC's ValueOutputStream.
+        // TLC tracks key construction order and normalization flag (`1` vs `2`) for multi-key
+        // listed functions, which the interpreter's sorted function form does not preserve.
         Value::Seq(xs, Dom::Listed | Dom::Unbuilt) => {
+            if xs.len() > 1 {
+                return Err(Fault::unsupported(
+                    "IOSerialize of a multi-key non-interval function, whose TLC domain normalization and key order are not tracked",
+                ));
+            }
             out.push(FCN_RCD_VALUE);
             write_nat(out, xs.len())?;
             out.push(1);
@@ -174,13 +180,13 @@ fn encode_val(
             }
         }
         Value::Fun(kv, dom) => {
-            out.push(FCN_RCD_VALUE);
-            write_nat(out, kv.len())?;
             if *dom == Dom::Interval
                 && let (Some((Value::Int(lo), _)), Some((Value::Int(hi), _))) =
                     (kv.first(), kv.last())
                 && let (Ok(lo32), Ok(hi32)) = (i32::try_from(*lo), i32::try_from(*hi))
             {
+                out.push(FCN_RCD_VALUE);
+                write_nat(out, kv.len())?;
                 out.push(0);
                 out.extend_from_slice(&lo32.to_be_bytes());
                 out.extend_from_slice(&hi32.to_be_bytes());
@@ -188,7 +194,13 @@ fn encode_val(
                     encode_val(val, model_index, budget, depth + 1, out)?;
                 }
             } else {
-                // Flag 1 = normalized (sorted) (key, value) pairs in TLC's ValueOutputStream.
+                if kv.len() > 1 {
+                    return Err(Fault::unsupported(
+                        "IOSerialize of a multi-key non-interval function, whose TLC domain normalization and key order are not tracked",
+                    ));
+                }
+                out.push(FCN_RCD_VALUE);
+                write_nat(out, kv.len())?;
                 out.push(1);
                 for (k, val) in kv.iter() {
                     encode_val(k, model_index, budget, depth + 1, out)?;

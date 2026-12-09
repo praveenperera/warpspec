@@ -77,7 +77,7 @@ pub(crate) fn inv_uses_level(prog: &Program) -> bool {
         .any(|(_, e)| expr_reaches_pred(e, &op_hit, &|e| matches!(e, Expr::Builtin(Bi::TlcGet, _))))
 }
 
-fn is_impure_expr(e: &Expr, unseeded_fp: bool) -> bool {
+fn is_impure_expr(e: &Expr) -> bool {
     match e {
         Expr::Builtin(
             Bi::Print
@@ -85,23 +85,22 @@ fn is_impure_expr(e: &Expr, unseeded_fp: bool) -> bool {
             | Bi::TlcSet
             | Bi::TlcGetAndSet
             | Bi::RandomElement
-            | Bi::JavaTime,
+            | Bi::JavaTime
+            | Bi::DotDiGraph,
             _,
         ) => true,
-        Expr::Builtin(Bi::DotDiGraph, _) => unseeded_fp,
         Expr::Builtin(Bi::TlcGet, args) => !matches!(
             args.as_slice(),
             [Expr::Lit(Value::Str(s))] if matches!(s.as_str(), "level" | "config")
         ),
-        Expr::Builtin(Bi::Java(crate::java::Java::TlcFp), _) => unseeded_fp,
+        Expr::Builtin(Bi::Java(crate::java::Java::TlcFp), _) => true,
         Expr::Builtin(Bi::Java(j), _) => j.reach() != Reach::Pure,
         _ => false,
     }
 }
 
 fn search_uses_impure(prog: &Program) -> bool {
-    let unseeded_fp = prog.fp.is_none();
-    let pred = |e: &Expr| is_impure_expr(e, unseeded_fp);
+    let pred = is_impure_expr;
     let op_hit = ops_reaching_pred(&prog.ops, &pred);
     let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, &pred);
     check_expr(&prog.next)

@@ -2240,33 +2240,33 @@ impl<'p> Machine<'p> {
 
     /// `TLCExt!TLCCache(expr, delay)`: dispatches on the SANY lexical level of `expr` as TLC does:
     /// - action/temporal level: evaluates `expr` directly without evaluating `delay` or caching;
-    /// - constant level: evaluates `delay` in constant context and caches across states (admitted
-    ///   against the memory gate);
+    /// - constant level: evaluates `delay` in the caller's full context `cx` and caches across
+    ///   states, admitting each entry against the memory gate;
     /// - state level: evaluates `delay` against the current state only (rejecting `x'`) and
-    ///   caches strictly for the current state (evicting previous state's entries on state change
-    ///   and admitting growth against the memory gate).
+    ///   caches strictly per state in a small bounded LRU (preventing nested primed calls from
+    ///   overwriting the enclosing state's cache and admitting every allocation against `Gate`).
     fn tlc_cache(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         let levels = crate::load::op_levels(&self.prog.ops);
-        let expr_lvl = expr_semantic_level(&args[0], env, 0, &levels, 0);
+        let expr_lvl = expr_semantic_level(&args[0], env, &[], &levels, 0);
         if expr_lvl >= 2 {
             return self.eval(&args[0], env, cx);
         }
         let key_expr = std::ptr::from_ref(&args[0]) as usize;
         if expr_lvl == 0 {
-            let closure = self
-                .eval(&args[1], env, &Ctx::CONSTANT)?
-                .normalized(self.budget())?;
+            let closure = self.eval(&args[1], env, cx)?.normalized(self.budget())?;
             let cache_key = (key_expr, closure);
             if let Some(hit) = self.cache.borrow().get(&cache_key) {
                 return Ok(hit.clone());
             }
             let val = self.eval(&args[0], env, cx)?;
-            let len = self.cache.borrow().len();
-            if len >= 256 && len.is_power_of_two() {
-                self.memory.admit((len.saturating_mul(64)) as u64, || {
-                    format!("TLCCache holding {len} constant entries")
-                })?;
-            }
+            let entry_bytes =
+                (std::mem::size_of::<(crate::eval::TlcCacheKey, Value)>() + 32) as u64;
+            self.memory.admit(entry_bytes, || {
+                format!(
+                    "TLCCache holding {} constant entries",
+                    self.cache.borrow().len() + 1
+                )
+            })?;
             self.cache.borrow_mut().insert(cache_key, val.clone());
             return Ok(val);
         }
@@ -2280,58 +2280,117 @@ impl<'p> Machine<'p> {
         let closure = self
             .eval(&args[1], env, &state_cx)?
             .normalized(self.budget())?;
-        let state_key: Option<Vec<Option<Value>>> = match cx.cur {
-            crate::eval::St::None => None,
-            crate::eval::St::Full(s) => Some(s.iter().cloned().map(Some).collect()),
-            crate::eval::St::Partial(p) => Some(p.to_vec()),
-        };
         let cache_key = (key_expr, closure);
-        {
-            let mut sc = self.state_cache.borrow_mut();
-            if sc.state != state_key {
-                sc.entries.clear();
-                sc.state = state_key;
-            } else if let Some(hit) = sc.entries.get(&cache_key) {
-                return Ok(hit.clone());
+        let same_state = |slot: &Option<Vec<Option<Value>>>, cur: crate::eval::St<'_>| -> bool {
+            match (slot, cur) {
+                (None, crate::eval::St::None) => true,
+                (Some(v), crate::eval::St::Full(s)) => {
+                    v.len() == s.len() && v.iter().zip(s.iter()).all(|(a, b)| a.as_ref() == Some(b))
+                }
+                (Some(v), crate::eval::St::Partial(p)) => v.as_slice() == p,
+                _ => false,
             }
+        };
+        if let Some(hit) = self.state_cache.borrow().slots.iter().find_map(|(st, m)| {
+            same_state(st, cx.cur)
+                .then(|| m.get(&cache_key).cloned())
+                .flatten()
+        }) {
+            return Ok(hit);
         }
         let val = self.eval(&args[0], env, cx)?;
-        let len = self.state_cache.borrow().entries.len();
-        if len >= 256 && len.is_power_of_two() {
-            self.memory.admit((len.saturating_mul(64)) as u64, || {
-                format!("TLCCache holding {len} state entries")
-            })?;
+        let entry_bytes = (std::mem::size_of::<(crate::eval::TlcCacheKey, Value)>() + 32) as u64;
+        let existing_idx = self
+            .state_cache
+            .borrow()
+            .slots
+            .iter()
+            .position(|(st, _)| same_state(st, cx.cur));
+        if let Some(idx) = existing_idx {
+            self.memory
+                .admit(entry_bytes, || "TLCCache per-state cache entry".into())?;
+            let mut sc = self.state_cache.borrow_mut();
+            sc.slots[idx].1.insert(cache_key, val.clone());
+            let last = sc.slots.len() - 1;
+            if idx != last {
+                let slot = sc.slots.remove(idx);
+                sc.slots.push(slot);
+            }
+        } else {
+            let state_slots = match cx.cur {
+                crate::eval::St::None => 0,
+                crate::eval::St::Full(s) => s.len(),
+                crate::eval::St::Partial(p) => p.len(),
+            };
+            let snap_bytes = state_slots
+                .saturating_mul(std::mem::size_of::<Option<Value>>())
+                .saturating_add(std::mem::size_of::<Option<Vec<Option<Value>>>>())
+                .saturating_add(64) as u64;
+            self.memory
+                .admit(snap_bytes.saturating_add(entry_bytes), || {
+                    "TLCCache per-state snapshot and entry".into()
+                })?;
+            let state_key: Option<Vec<Option<Value>>> = match cx.cur {
+                crate::eval::St::None => None,
+                crate::eval::St::Full(s) => Some(s.iter().cloned().map(Some).collect()),
+                crate::eval::St::Partial(p) => Some(p.to_vec()),
+            };
+            #[allow(clippy::mutable_key_type)]
+            let mut map = HashMap::new();
+            map.insert(cache_key, val.clone());
+            let mut sc = self.state_cache.borrow_mut();
+            if sc.slots.len() >= crate::eval::STATE_CACHE_MAX_STATES {
+                sc.slots.remove(0);
+            }
+            sc.slots.push((state_key, map));
         }
-        self.state_cache
-            .borrow_mut()
-            .entries
-            .insert(cache_key, val.clone());
         Ok(val)
     }
 
     /// `TLCExt!PickSuccessor(exp)`: returns `TRUE` immediately when evaluating an already-seen
-    /// complete successor (matching TLC's fingerprint-set shortcut before evaluating `exp`),
-    /// otherwise evaluates and type-checks `exp` and returns `TRUE` when `exp` holds or when no
-    /// complete successor state is present; refuses `FALSE` on an unseen complete successor.
+    /// complete successor (matching TLC's lazy `theFPSet.contains(s1.fingerPrint())` shortcut
+    /// before evaluating `exp`), otherwise evaluates and type-checks `exp` and returns `TRUE`
+    /// when `exp` holds or when no complete successor state is present; refuses `FALSE` on an
+    /// unseen complete successor.
     fn pick_successor(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         if matches!(cx.cur, crate::eval::St::None) {
             return Err(Fault::eval(
                 "PickSuccessor cannot be evaluated outside a state",
             ));
         }
-        let next_complete = match cx.next {
-            crate::eval::St::None => false,
-            crate::eval::St::Full(_) => true,
-            crate::eval::St::Partial(p) => {
-                p.len() >= self.prog.vars.len()
-                    && p[..self.prog.vars.len()].iter().all(Option::is_some)
+        let next_vals: Option<Vec<Value>> = match cx.next {
+            crate::eval::St::None => None,
+            crate::eval::St::Full(s) => Some(s.to_vec()),
+            crate::eval::St::Partial(p)
+                if p.len() >= self.prog.vars.len()
+                    && p[..self.prog.vars.len()].iter().all(Option::is_some) =>
+            {
+                Some(
+                    p[..self.prog.vars.len()]
+                        .iter()
+                        .map(|o| o.clone().expect("checked all Some"))
+                        .collect(),
+                )
             }
+            crate::eval::St::Partial(_) => None,
         };
-        if next_complete && self.next_seen.get() {
-            return Ok(Value::TRUE);
+        if let Some(ref s1) = next_vals {
+            if self.prog.view.is_some() || self.prog.symmetry.is_some() {
+                return Err(Fault::unsupported(
+                    "TLCExt!PickSuccessor with VIEW or SYMMETRY",
+                ));
+            }
+            // TLC calls `s1.fingerPrint()` before checking `theFPSet.contains(...)`, which
+            // caches lazy filter enumerations inside `s1` only when PickSuccessor actually runs.
+            for v in s1 {
+                crate::value::fingerprinted(v);
+            }
+            if self.seen_states.borrow().contains(s1) {
+                return Ok(Value::TRUE);
+            }
         }
         let guard = self.bool(&args[0], env, cx)?;
-        if guard || !next_complete {
+        if guard || next_vals.is_none() {
             return Ok(Value::TRUE);
         }
         Err(Fault::unsupported(
@@ -2527,12 +2586,14 @@ impl<'p> Machine<'p> {
     }
 }
 
-/// Semantic level of an IR expression (0 = constant, 1 = state, 2 = action, 3 = temporal),
-/// resolving local LET definitions, operator arguments, and thunks through `env`.
+/// SANY lexical level of an IR expression (0 = constant, 1 = state, 2 = action, 3 = temporal).
+/// Formal operator/value parameters and bound variables have lexical level 0; local `LET`
+/// definitions inherit the lexical level of their bodies (and unused `LET` definitions do not
+/// raise the enclosing `LET`'s level).
 fn expr_semantic_level<'p>(
     e: &'p Expr,
     env: &Env<'p>,
-    inner: u32,
+    local_frames: &[Option<&'p [crate::ir::LetDef]>],
     op_levels: &[u8],
     fuel: u32,
 ) -> u8 {
@@ -2541,31 +2602,46 @@ fn expr_semantic_level<'p>(
     }
     let f = fuel + 1;
     let binding_level = |s: crate::ir::Slot| -> u8 {
-        if s.depth < inner {
-            return 0;
+        let depth = s.depth as usize;
+        if depth < local_frames.len() {
+            let frame_idx = local_frames.len() - 1 - depth;
+            return match local_frames[frame_idx] {
+                None => 0,
+                Some(defs) => {
+                    let Some(d) = defs.get(s.idx as usize) else {
+                        return 0;
+                    };
+                    let mut prefix = local_frames[..=frame_idx].to_vec();
+                    if !d.params.is_empty() {
+                        prefix.push(None);
+                    }
+                    expr_semantic_level(&d.body, env, &prefix, op_levels, f)
+                }
+            };
         }
         let outer = crate::ir::Slot {
-            depth: s.depth - inner,
+            depth: (depth - local_frames.len()) as u32,
             idx: s.idx,
         };
         let (b, frame) = lookup(env, outer);
         match b {
-            // SANY assigns formal operator parameters lexical level 0 (constant), so
-            // `Cached(p) == TLCCache(p, 0)` is constant-level in TLC regardless of caller arg.
-            Binding::Val(_) | Binding::Thunk(..) | Binding::Arg(..) => 0,
+            // SANY assigns formal value and higher-order operator parameters lexical level 0
+            // (constant), regardless of the caller's actual argument.
+            Binding::Val(_) | Binding::Thunk(..) | Binding::Arg(..) | Binding::Op(..) => 0,
             Binding::Let(d, ..) => {
-                let ps = u32::from(!d.params.is_empty());
-                expr_semantic_level(&d.body, &Some(frame.clone()), ps, op_levels, f)
-            }
-            Binding::Op(Closure::Global(id)) => op_levels[*id as usize],
-            Binding::Op(Closure::Lambda(l, lenv)) => {
-                expr_semantic_level(&l.body, lenv, 1, op_levels, f)
-            }
-            Binding::Op(Closure::Let(d, f2)) => {
-                let ps = u32::from(!d.params.is_empty());
-                expr_semantic_level(&d.body, &Some(f2.clone()), ps, op_levels, f)
+                let locals: &[Option<&'p [crate::ir::LetDef]>] =
+                    if d.params.is_empty() { &[] } else { &[None] };
+                expr_semantic_level(&d.body, &Some(frame.clone()), locals, op_levels, f)
             }
         }
+    };
+    let with_local = |extra: Option<&'p [crate::ir::LetDef]>, count: usize| {
+        let mut next = Vec::with_capacity(local_frames.len() + count);
+        next.extend_from_slice(local_frames);
+        for _ in 0..count {
+            next.push(extra);
+        }
+        next
     };
     match e {
         Expr::Var(_) | Expr::Enabled(_) => 1,
@@ -2575,50 +2651,59 @@ fn expr_semantic_level<'p>(
         Expr::CallLocal(s, args) => {
             let mut l = binding_level(*s);
             for a in args {
-                l = l.max(expr_semantic_level(a, env, inner, op_levels, f));
+                l = l.max(expr_semantic_level(a, env, local_frames, op_levels, f));
             }
             l
         }
         Expr::Call(id, args) => {
             let mut l = op_levels[*id as usize];
             for a in args {
-                l = l.max(expr_semantic_level(a, env, inner, op_levels, f));
+                l = l.max(expr_semantic_level(a, env, local_frames, op_levels, f));
             }
             l
         }
         Expr::OpRef(id) => op_levels[*id as usize],
-        // SANY defines a LET's level solely by its body (unused definitions do not raise it).
-        Expr::Let(_, body) => expr_semantic_level(body, env, inner + 1, op_levels, f),
-        Expr::Lambda(lam) => expr_semantic_level(&lam.body, env, inner + 1, op_levels, f),
+        // SANY defines a LET's level solely by its body while resolving referenced LET defs.
+        Expr::Let(g, body) => {
+            let next = with_local(Some(&g.defs), 1);
+            expr_semantic_level(body, env, &next, op_levels, f)
+        }
+        Expr::Lambda(lam) => {
+            let next = with_local(None, 1);
+            expr_semantic_level(&lam.body, env, &next, op_levels, f)
+        }
         Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
-            let mut l = expr_semantic_level(body, env, inner + bs.len() as u32, op_levels, f);
+            let next = with_local(None, bs.len());
+            let mut l = expr_semantic_level(body, env, &next, op_levels, f);
             for b in bs {
-                l = l.max(expr_semantic_level(&b.set, env, inner, op_levels, f));
+                l = l.max(expr_semantic_level(&b.set, env, local_frames, op_levels, f));
             }
             l
         }
-        Expr::Choose(b, body) | Expr::SetFilter(b, body) => expr_semantic_level(
-            &b.set, env, inner, op_levels, f,
-        )
-        .max(expr_semantic_level(body, env, inner + 1, op_levels, f)),
+        Expr::Choose(b, body) | Expr::SetFilter(b, body) => {
+            let next = with_local(None, 1);
+            expr_semantic_level(&b.set, env, local_frames, op_levels, f)
+                .max(expr_semantic_level(body, env, &next, op_levels, f))
+        }
         Expr::Except(g, ups) => {
-            let mut l = expr_semantic_level(g, env, inner, op_levels, f);
+            let mut l = expr_semantic_level(g, env, local_frames, op_levels, f);
+            let next = with_local(None, 1);
             for (path, x) in ups {
                 for el in path {
                     if let PathEl::Idx(ix) = el {
                         for i in ix {
-                            l = l.max(expr_semantic_level(i, env, inner, op_levels, f));
+                            l = l.max(expr_semantic_level(i, env, local_frames, op_levels, f));
                         }
                     }
                 }
-                l = l.max(expr_semantic_level(x, env, inner + 1, op_levels, f));
+                l = l.max(expr_semantic_level(x, env, &next, op_levels, f));
             }
             l
         }
         _ => {
             let mut l = 0;
             e.each_child(&mut |c| {
-                l = l.max(expr_semantic_level(c, env, inner, op_levels, f));
+                l = l.max(expr_semantic_level(c, env, local_frames, op_levels, f));
             });
             l
         }

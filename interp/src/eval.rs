@@ -361,13 +361,18 @@ fn stack_here() -> usize {
 /// Cache key for `TLCExt!TLCCache` constant-level or per-state entries: `(expr_site, closure_val)`.
 pub(crate) type TlcCacheKey = (usize, Value);
 
-/// Per-state cache for state-level `TLCExt!TLCCache`: retains entries only for the current state
-/// snapshot so state-level entries never accumulate across BFS states.
+/// Bounded per-state LRU cache for state-level `TLCExt!TLCCache`: retains entries for at most
+/// a handful of active states (e.g. parent + successor + ENABLED witness) so nested primed
+/// `TLCCache` evaluations never overwrite the enclosing state's cache, while preventing
+/// unbounded retention across the entire BFS search.
+pub(crate) const STATE_CACHE_MAX_STATES: usize = 8;
+
+#[allow(clippy::mutable_key_type)]
+pub(crate) type TlcStateSlot = (Option<Vec<Option<Value>>>, HashMap<TlcCacheKey, Value>);
+
 #[derive(Default)]
 pub(crate) struct TlcStateCache {
-    pub(crate) state: Option<Vec<Option<Value>>>,
-    #[allow(clippy::mutable_key_type)]
-    pub(crate) entries: HashMap<TlcCacheKey, Value>,
+    pub(crate) slots: Vec<TlcStateSlot>,
 }
 
 /// Evaluates a program's expressions
@@ -414,9 +419,11 @@ pub(crate) struct Machine<'p> {
     pub cache: RefCell<HashMap<TlcCacheKey, Value>>,
     /// `TLCExt!TLCCache` state-level memo table scoped to the current state
     pub state_cache: RefCell<TlcStateCache>,
-    /// Whether the successor currently being judged by ACTION_CONSTRAINT is already in `seen`
-    /// (TLC's `PickSuccessor` returns `TRUE` immediately for seen successors without evaluating its guard)
-    pub next_seen: Cell<bool>,
+    /// Admitted states tracked for `TLCExt!PickSuccessor` (populated only when
+    /// `prog.uses_pick_successor` is true so TLC's fingerprint-set shortcut runs lazily
+    /// only when `PickSuccessor` itself is evaluated, in both `Next` and `ACTION_CONSTRAINT`).
+    #[allow(clippy::mutable_key_type)]
+    pub seen_states: RefCell<std::collections::HashSet<Vec<Value>>>,
     /// The current behavior prefix of state records for `TLCExt!Trace` (`None` outside a state)
     pub trace_prefix: RefCell<Option<Vec<Value>>>,
     /// Whether evaluation read a variable where it has no state since this was last cleared,
@@ -544,7 +551,7 @@ impl<'p> Machine<'p> {
             made_models_order: RefCell::new(Vec::new()),
             cache: RefCell::new(HashMap::new()),
             state_cache: RefCell::new(TlcStateCache::default()),
-            next_seen: Cell::new(false),
+            seen_states: RefCell::new(std::collections::HashSet::new()),
             trace_prefix: RefCell::new(None),
             read_stateless: Cell::new(false),
             changed_world: Cell::new(false),
@@ -2226,6 +2233,45 @@ pub(crate) enum Members {
     Walk(Items<Value>),
 }
 
+/// Mirrors TLC's `Value.isEmpty()` (`Value.java:150-245`): checks factors left-to-right
+/// (so `1 \X {}` raises an error on `1` while `Nat \X [f : {}]` and `{} \X Nat` return `true`
+/// without enumerating `Nat`).
+fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> R<bool> {
+    match v {
+        Value::Set(xs) => Ok(xs.is_empty()),
+        Value::Lazy(l) => match &**l {
+            Lazy::Interval(a, b) => Ok(b < a),
+            Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Subset(_) => Ok(false),
+            Lazy::FunSet(d, r) => Ok(!value_is_empty(d, budget)? && value_is_empty(r, budget)?),
+            Lazy::RecSet(fs) => {
+                for (_, s) in fs {
+                    if value_is_empty(s, budget)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Lazy::Product(ss) => {
+                for s in ss {
+                    if value_is_empty(s, budget)? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => Ok(xs.is_empty()),
+            Lazy::Cup(a, b) => {
+                Ok(Members::of(a, budget)?.len() == 0 && Members::of(b, budget)?.len() == 0)
+            }
+            Lazy::Diff(..) => Ok(v.members_for_enum(budget)?.is_empty()),
+        },
+        _ => Err(Fault::eval(format!(
+            "Attempted to enumerate {} {v}, which is not a set",
+            v.describe()
+        ))),
+    }
+}
+
 impl Members {
     /// The members in TLC's `elements()` order: a lazy union's sides one after the other,
     /// a member of both met twice, and huge `SUBSET` / `[D -> R]` / `[f : S]` / `S \X T`
@@ -2306,11 +2352,12 @@ impl Members {
                     let mb = Self::of(b, budget)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
                 }
-                // `SetOfTuplesValue`'s enumerator walks each factor's `elements()`, preserving
-                // raw repeats and order lazily without building all tuples up front. Short-circuit
-                // immediately on any empty factor so `{} \X Nat` never enumerates `Nat`.
+                // `SetOfTuplesValue.elements()` first calls `this.isEmpty()` (checking factors
+                // left-to-right so `1 \X {}` errors on `1` while `{} \X Nat` and `Nat \X [f : {}]`
+                // return empty without enumerating `Nat`), then lazily walks each factor's
+                // `elements()` preserving raw repeats and order.
                 Lazy::Product(ss) => {
-                    if ss.iter().any(value::is_empty_reducible) {
+                    if value_is_empty(set, budget)? {
                         return Ok(Self::Listed(Items::small(Vec::new())));
                     }
                     let mut factors = Vec::with_capacity(ss.len());

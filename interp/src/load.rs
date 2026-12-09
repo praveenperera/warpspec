@@ -2560,8 +2560,16 @@ impl<'a> Loader<'a> {
         let uses_pick_successor = {
             let leaf = |bi: &Bi| matches!(bi, Bi::Java(Java::PickSuccessor));
             let hit = ops_reaching(&ops, leaf);
-            action_constraints
-                .iter()
+            init.iter()
+                .chain([&next])
+                .chain(invariants.iter().map(|(_, e)| e))
+                .chain(init_props.iter().map(|(_, e)| e))
+                .chain(action_props.iter().map(|(_, e)| e))
+                .chain(&constraints)
+                .chain(&action_constraints)
+                .chain(&view)
+                .chain(&fairness)
+                .chain(temporal.iter().map(|t| &t.expr))
                 .any(|e| expr_reaches(e, &hit, leaf))
         };
         let on_full = match runtime || view.is_some() || symmetry.is_some() {
