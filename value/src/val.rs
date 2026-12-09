@@ -223,32 +223,39 @@ impl<'a> Budget<'a> {
     }
 
     /// `xs` as the entries a value holds, which copies them: the copy is admitted as
-    /// [`Budget::push`] admits a growth
+    /// [`Budget::push`] admits a growth (including the `List` header).
     pub fn items<T>(&self, xs: Vec<T>) -> R<Items<T>> {
-        let len = xs.len();
-        self.admit_items::<T>(len)?;
-        let out = Items(List::from(xs));
-        self.record_items::<T>(len);
-        Ok(out)
+        let bytes = List::<T>::allocation_bytes(xs.len());
+        self.admit(bytes)?;
+        self.record_growth(bytes);
+        Ok(Items(List::from(xs)))
     }
 
     /// A copy of `xs` as the entries a value holds, admitted as [`Budget::items`] admits one,
-    /// with no vector between
+    /// with no vector between (including the `List` header).
     pub fn items_of<T: Clone>(&self, xs: &[T]) -> R<Items<T>> {
-        let len = xs.len();
-        self.admit_items::<T>(len)?;
-        let out = Items(List::from(xs));
-        self.record_items::<T>(len);
-        Ok(out)
+        let bytes = List::<T>::allocation_bytes(xs.len());
+        self.admit(bytes)?;
+        self.record_growth(bytes);
+        Ok(Items(List::from(xs)))
     }
 
-    /// The `n` entries `xs` yields as the entries a value holds, admitted before any is
-    /// made: built in one allocation where `xs` knows its length exactly, as a chain or a map
-    /// over slices does
+    /// The `n` entries `xs` yields as the entries a value holds, admitted and charged before
+    /// any is made (including the `List` header), so nested allocations see the outer charge:
+    /// built in one allocation where `xs` knows its length exactly.
     pub fn items_from<T>(&self, n: usize, xs: impl Iterator<Item = T>) -> R<Items<T>> {
-        self.admit_items::<T>(n)?;
+        let bytes = List::<T>::allocation_bytes(n);
+        self.admit(bytes)?;
+        self.record_growth(bytes);
         let list: List<T> = xs.collect();
-        self.record_items::<T>(list.len());
+        if list.len() > n {
+            let actual = List::<T>::allocation_bytes(list.len());
+            let extra = actual.saturating_sub(bytes);
+            if extra > 0 {
+                self.admit(extra)?;
+                self.record_growth(extra);
+            }
+        }
         Ok(Items(list))
     }
 
@@ -3358,5 +3365,15 @@ mod tests {
             "second 64-byte vec must exceed 100-byte aggregate budget"
         );
         assert!(gate.stopped().is_some());
+
+        // `List` builders charge their header bytes too, even when empty.
+        let header = List::<u8>::allocation_bytes(0);
+        let gate2 = Gate::with_byte_cap(crate::memory::MemoryLimit::default(), header + 16);
+        let budget2 = Budget::with_memory(&gate2);
+        let _empty = budget2.items::<u8>(Vec::new()).expect("one header fits");
+        assert!(
+            budget2.items::<u8>(Vec::new()).is_err(),
+            "second List header must exceed cap"
+        );
     }
 }

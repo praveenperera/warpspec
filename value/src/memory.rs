@@ -6,6 +6,7 @@
 //! (`Fault::Unsupported`, reported as `Stop::Memory`) before an allocation fails and aborts.
 
 use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
 use std::fmt;
 use std::ops::{Deref, DerefMut, Index, IndexMut};
 
@@ -441,6 +442,30 @@ impl<T> BudgetedVec<T> {
         self.inner.dedup_by_key(key);
     }
 
+    /// Stably sorts the vector by key, first admitting the worst-case merge-sort scratch buffer
+    /// (`len / 2 * size_of::<T>()`) against `gate`.
+    pub fn sort_by_key_budgeted<K, F>(
+        &mut self,
+        gate: Option<&Gate>,
+        label: impl FnOnce() -> String,
+        f: F,
+    ) -> R<()>
+    where
+        F: FnMut(&T) -> K,
+        K: Ord,
+    {
+        if self.inner.len() > 1
+            && let Some(g) = gate
+        {
+            let scratch = ((self.inner.len() / 2) as u64).saturating_mul(size_of::<T>() as u64);
+            if scratch > 0 {
+                g.admit(scratch, label)?;
+            }
+        }
+        self.inner.sort_by_key(f);
+        Ok(())
+    }
+
     #[inline]
     pub fn into_inner(self) -> Vec<T> {
         self.inner
@@ -506,6 +531,80 @@ impl<T> IntoIterator for BudgetedVec<T> {
     #[inline]
     fn into_iter(self) -> Self::IntoIter {
         self.inner.into_iter()
+    }
+}
+
+/// A `VecDeque<T>` wrapper whose capacity growths go through a memory [`Gate`] and fallible
+/// `try_reserve`, keeping frontier memory bounded without retaining popped items.
+pub struct BudgetedDeque<T> {
+    inner: VecDeque<T>,
+}
+
+impl<T> Default for BudgetedDeque<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> BudgetedDeque<T> {
+    #[inline]
+    pub const fn new() -> Self {
+        Self {
+            inner: VecDeque::new(),
+        }
+    }
+
+    #[inline]
+    pub fn push_back(
+        &mut self,
+        value: T,
+        gate: Option<&Gate>,
+        label: impl FnOnce() -> String,
+    ) -> R<()> {
+        if self.inner.len() == self.inner.capacity() {
+            self.grow_one(gate, label)?;
+        }
+        self.inner.push_back(value);
+        Ok(())
+    }
+
+    #[cold]
+    fn grow_one(&mut self, gate: Option<&Gate>, label: impl FnOnce() -> String) -> R<()> {
+        let old_cap = self.inner.capacity();
+        let want = old_cap.saturating_mul(2).max(8);
+        let growth = (want as u64).saturating_mul(size_of::<T>() as u64);
+        if let Some(g) = gate {
+            g.admit(growth, label)?;
+        }
+        self.inner.try_reserve(1).map_err(|_| {
+            let why = format!("allocating {} MiB for a queue failed", growth >> 20);
+            match gate {
+                Some(g) => g.refuse(why),
+                None => Fault::Unsupported(why),
+            }
+        })?;
+        if let Some(g) = gate {
+            let new_cap = self.inner.capacity();
+            let delta =
+                (new_cap.saturating_sub(old_cap) as u64).saturating_mul(size_of::<T>() as u64);
+            g.record_growth(delta);
+        }
+        Ok(())
+    }
+
+    #[inline]
+    pub fn pop_front(&mut self) -> Option<T> {
+        self.inner.pop_front()
+    }
+
+    #[inline]
+    pub fn len(&self) -> usize {
+        self.inner.len()
+    }
+
+    #[inline]
+    pub fn is_empty(&self) -> bool {
+        self.inner.is_empty()
     }
 }
 

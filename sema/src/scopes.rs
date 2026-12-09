@@ -85,6 +85,9 @@ pub struct Sym {
     /// The body the declaration has, which a scoped override sets: its own where it is written
     /// or a substituting bare INSTANCE wrapped it, else the body it copied.
     pub body: Node,
+    /// Full body-wrapper chain from outermost [`Node`] (equal to `body`) down to the inner
+    /// written body, preserving every intermediate substituting bare `INSTANCE` wrapper.
+    pub body_layers: Vec<Node>,
 }
 
 /// The names a module sees, by name.
@@ -181,7 +184,8 @@ impl<'a> Scopes<'a> {
     }
 
     /// Returns the target module name of a named `INSTANCE` `instance_name` visible in module
-    /// `module` (declared directly in `module` or inherited via `EXTENDS`).
+    /// `module` (declared directly in `module` — `LOCAL` or non-local — or inherited non-locally
+    /// via `EXTENDS`).
     pub fn named_instance_module(&self, module: &str, instance_name: &str) -> Option<&str> {
         let mut seen = HashSet::new();
         let mut stack = vec![module];
@@ -192,11 +196,9 @@ impl<'a> Scopes<'a> {
             let Some((md, _)) = self.module(m) else {
                 continue;
             };
-            if let Some(inst) = md
-                .instances
-                .iter()
-                .find(|i| !i.name.is_empty() && i.name == instance_name)
-            {
+            if let Some(inst) = md.instances.iter().find(|i| {
+                !i.name.is_empty() && i.name == instance_name && (!i.local || m == module)
+            }) {
                 return Some(inst.module.as_str());
             }
             for e in &md.extends {
@@ -254,6 +256,7 @@ impl<'a> Scopes<'a> {
                     }
                     if wraps {
                         sym.body = sym.node.clone();
+                        sym.body_layers.insert(0, sym.body.clone());
                     }
                     sym.local = local;
                 }
@@ -285,6 +288,7 @@ impl<'a> Scopes<'a> {
                     local: local.contains(n),
                     node: Node::Written(m.to_string()),
                     body: Node::Written(m.to_string()),
+                    body_layers: vec![Node::Written(m.to_string())],
                 },
             );
         };
@@ -462,6 +466,26 @@ impl<'a> Scopes<'a> {
                 name: n.clone(),
                 at: s.body.clone(),
             })
+    }
+
+    /// Every body layer of definition `x` in module `m`'s scope, outermost substituting bare
+    /// `INSTANCE` wrapper first down to the inner written body.
+    pub fn body_layers(&self, m: &str, x: &str) -> Vec<DeclId> {
+        let Some(scope) = self.scope(m) else {
+            return Vec::new();
+        };
+        entry(&scope, x)
+            .filter(|(_, s)| s.kind == SymKind::Definition)
+            .map(|(n, s)| {
+                s.body_layers
+                    .iter()
+                    .map(|at| DeclId {
+                        name: n.clone(),
+                        at: at.clone(),
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
     }
 
     /// Whether module `a` reads module `b`, through EXTENDS and INSTANCE at any depth: SANY

@@ -190,7 +190,11 @@ impl<'p> Recorder<'p> {
         out.push((from, None, None), Some(&m.memory), || {
             format!("the liveness graph of {kept_states} states")
         })?;
-        out.sort_by_key(|&(t, ..)| t);
+        out.sort_by_key_budgeted(
+            Some(&m.memory),
+            || format!("the liveness graph of {kept_states} states"),
+            |&(t, ..)| t,
+        )?;
         out.dedup_by_key(|&mut (t, ..)| t);
         self.room(m, 1, out.len())?;
         let s = self.states[from as usize].clone();
@@ -223,7 +227,11 @@ impl<'p> Recorder<'p> {
         out.push((from, None, Some(s.clone())), Some(&m.memory), || {
             format!("the liveness graph of {kept_states} states")
         })?;
-        out.sort_by_key(|&(t, ..)| t);
+        out.sort_by_key_budgeted(
+            Some(&m.memory),
+            || format!("the liveness graph of {kept_states} states"),
+            |&(t, ..)| t,
+        )?;
         let (ew, dw) = (self.ew, self.dw);
         // each successor's step and tableau atoms, every one evaluated as TLC evaluates them
         let mut bits = BudgetedVec::new();

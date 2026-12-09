@@ -20,7 +20,7 @@ use warpspec_tableau::{TNode, Tableau};
 
 use crate::error::{Fault, R};
 use crate::eval::Machine;
-use crate::memory::BudgetedVec;
+use crate::memory::{BudgetedDeque, BudgetedVec, Gate};
 
 use super::formula::Fair;
 use super::graph::Recorder;
@@ -261,22 +261,19 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
     };
 
     // a breadth-first search over the pairs, each marked in its state's mask as reached
-    let mut queue: BudgetedVec<(u32, usize)> = BudgetedVec::new();
+    let mut queue: BudgetedDeque<(u32, usize)> = BudgetedDeque::new();
     for &s in &g.init {
         for (q, node) in nodes.iter().enumerate() {
             let at = s as usize * kw * 64 + q;
             if node.init && p.state_ok(q, s) && p.mask[at / 64] >> (at % 64) & 1 == 0 {
                 p.mask[at / 64] |= 1 << (at % 64);
-                queue.push((s, q), Some(&clock.m.memory), || {
+                queue.push_back((s, q), Some(&clock.m.memory), || {
                     format!("the liveness product BFS queue of {n} states")
                 })?;
             }
         }
     }
-    let mut head = 0usize;
-    while head < queue.len() {
-        let (s, q) = queue[head];
-        head += 1;
+    while let Some((s, q)) = queue.pop_front() {
         clock.tick()?;
         for e in g.edges(s) {
             if !p.step_ok(q, e) {
@@ -293,13 +290,14 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
                     })
                 {
                     p.mask[at / 64] |= 1 << (at % 64);
-                    queue.push((t, q2), Some(&clock.m.memory), || {
+                    queue.push_back((t, q2), Some(&clock.m.memory), || {
                         format!("the liveness product BFS queue of {n} states")
                     })?;
                 }
             }
         }
     }
+    drop(queue);
 
     let gate = &clock.m.memory;
     let mut base = BudgetedVec::new();
@@ -353,14 +351,26 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
 fn late_pairs_reach_their_views(p: &Product, clock: &mut Clock) -> R<bool> {
     let g = p.g;
     let kw = p.kw;
-    let mut timely = vec![0u64; g.states.len() * kw];
+    let gate = &clock.m.memory;
+    let mut timely: BudgetedVec<u64> = BudgetedVec::new();
+    timely.resize(g.states.len() * kw, 0u64, Some(gate), || {
+        format!(
+            "the liveness VIEW timeliness mask of {} states",
+            g.states.len()
+        )
+    })?;
     let set = |m: &mut [u64], at: usize| m[at / 64] |= 1 << (at % 64);
     let bit = |m: &[u64], at: usize| m[at / 64] >> (at % 64) & 1 != 0;
-    let mut queue = VecDeque::new();
+    let mut queue: BudgetedDeque<u32> = BudgetedDeque::new();
     for v in p.inits() {
         let (s, q) = (p.st[v as usize], p.q[v as usize]);
         set(&mut timely, s as usize * kw * 64 + usize::from(q));
-        queue.push_back(v);
+        queue.push_back(v, Some(gate), || {
+            format!(
+                "the liveness VIEW timeliness queue of {} states",
+                g.states.len()
+            )
+        })?;
     }
     while let Some(v) = queue.pop_front() {
         clock.tick()?;
@@ -375,7 +385,12 @@ fn late_pairs_reach_their_views(p: &Product, clock: &mut Clock) -> R<bool> {
         for (w, at) in next {
             if !bit(&timely, at) {
                 set(&mut timely, at);
-                queue.push_back(w);
+                queue.push_back(w, Some(gate), || {
+                    format!(
+                        "the liveness VIEW timeliness queue of {} states",
+                        g.states.len()
+                    )
+                })?;
             }
         }
     }
@@ -458,17 +473,17 @@ fn view_edges_agree(p: &Product, fair: &[Fair]) -> bool {
 /// search stops at the first fair accepting component in Tarjan's completion order, as TLC's
 /// does, searching a pruned component at once
 struct Scc {
-    label: Vec<u32>,
-    rindex: Vec<u32>,
-    root: Vec<bool>,
-    found: Vec<bool>,
+    label: BudgetedVec<u32>,
+    rindex: BudgetedVec<u32>,
+    root: BudgetedVec<bool>,
+    found: BudgetedVec<bool>,
     next_label: u32,
     found_any: bool,
     first_only: bool,
     /// When collecting, the distinct graph states of each fair accepting component found
     comps: Option<Vec<Vec<u32>>>,
     /// When a target is given, the nodes from which the outer pass found it reachable
-    reaches_target: Option<Vec<bool>>,
+    reaches_target: Option<BudgetedVec<bool>>,
 }
 
 /// What a component must meet: the tableau's acceptance sets, by tableau node, and the
@@ -487,18 +502,34 @@ struct Frame {
 }
 
 impl Scc {
-    fn new(n: usize, first_only: bool, collect: bool, target: bool) -> Self {
-        Scc {
-            label: vec![0; n],
-            rindex: vec![0; n],
-            root: vec![false; n],
-            found: vec![false; n],
+    fn new(n: usize, first_only: bool, collect: bool, target: bool, gate: &Gate) -> R<Self> {
+        let mut label = BudgetedVec::new();
+        let mut rindex = BudgetedVec::new();
+        let mut root = BudgetedVec::new();
+        let mut found = BudgetedVec::new();
+        let why = || format!("the liveness SCC tables of {n} product nodes");
+        label.resize(n, 0, Some(gate), why)?;
+        rindex.resize(n, 0, Some(gate), why)?;
+        root.resize(n, false, Some(gate), why)?;
+        found.resize(n, false, Some(gate), why)?;
+        let reaches_target = if target {
+            let mut rt = BudgetedVec::new();
+            rt.resize(n, false, Some(gate), why)?;
+            Some(rt)
+        } else {
+            None
+        };
+        Ok(Scc {
+            label,
+            rindex,
+            root,
+            found,
             next_label: 1,
             found_any: false,
             first_only,
             comps: collect.then(Vec::new),
-            reaches_target: target.then(|| vec![false; n]),
-        }
+            reaches_target,
+        })
     }
 
     fn fresh_label(&mut self) -> R<u32> {
@@ -773,7 +804,7 @@ fn search(
     clock: &mut Clock,
 ) -> R<Scc> {
     let n = p.len();
-    let mut scc = Scc::new(n, first_only, collect, target.is_some());
+    let mut scc = Scc::new(n, first_only, collect, target.is_some(), &clock.m.memory)?;
     // the first pass searches every node, all labeled 0, from the initial pairs on, so the
     // order components complete in is TLC's under a VIEW; each later one, a component strong
     // fairness pruned: its nodes, then their count, on `work`

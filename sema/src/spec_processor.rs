@@ -173,15 +173,17 @@ impl<'a> SpecProcessor<'a> {
 
     /// Resolves which override or Java binding governs symbol `name` in module `module_name`.
     ///
-    /// Supports both direct names (following `Node::Copied` body chains back to their inner
-    /// written bodies) and named instance paths (`I!Op` or nested `I!J!Op`).
+    /// Supports both direct names (following every intermediate substituting bare `INSTANCE`
+    /// body layer down to the inner written body) and named instance paths (`I!Op` or nested
+    /// `I!J!Op`, which do not inherit root's unscoped overrides on `Op`).
     pub fn resolve_in_name(&self, module_name: &str, name: &str) -> ResolvedOverride {
-        // Handle named instance paths such as `I!Op` or `I!J!Op` by stepping into the
-        // instantiated module's scope.
+        // Handle named instance paths such as `I!Op` or `I!J!Op`: a named instance creates its
+        // own copy that sees module-scoped body overrides and Java standard bindings, never an
+        // unscoped root override on `Op`.
         if let Some((inst_name, rest)) = name.split_once('!')
             && let Some(target_mod) = self.scopes.named_instance_module(module_name, inst_name)
         {
-            return self.resolve_in_name(target_mod, rest);
+            return self.resolve_named_instance_member(target_mod, rest);
         }
 
         // 1. Check unscoped override on this exact declaration (takes precedence over body
@@ -192,30 +194,12 @@ impl<'a> SpecProcessor<'a> {
             return ResolvedOverride::Cfg(entry.clone());
         }
 
-        // 2. Check module-scoped override along this declaration's body chain (outermost
-        //    SubstInNode wrapper down to the inner written body).
-        if let Some(mut body) = self.scopes.body(module_name, name) {
-            let mut visited = std::collections::HashSet::new();
-            loop {
-                if let Some(entry) = self.scoped_by_body.get(&body) {
-                    return ResolvedOverride::Cfg(entry.clone());
-                }
-                if !visited.insert(body.clone()) {
-                    break;
-                }
-                match &body.at {
-                    Node::Copied { from, .. } => {
-                        let next = self
-                            .scopes
-                            .body(from, &body.name)
-                            .unwrap_or_else(|| DeclId {
-                                name: body.name.clone(),
-                                at: Node::Written(from.clone()),
-                            });
-                        body = next;
-                    }
-                    Node::Written(_) => break,
-                }
+        // 2. Check module-scoped override along this declaration's full body-layer chain
+        //    (outermost SubstInNode wrapper through intermediate wrappers down to the inner
+        //    written body).
+        for layer in self.scopes.body_layers(module_name, name) {
+            if let Some(entry) = self.scoped_by_body.get(&layer) {
+                return ResolvedOverride::Cfg(entry.clone());
             }
         }
 
@@ -238,6 +222,32 @@ impl<'a> SpecProcessor<'a> {
             }
         }
 
+        ResolvedOverride::SpecBody
+    }
+
+    /// Resolves a member accessed through a named `INSTANCE` (`I!Op` or `I!J!Op`) inside
+    /// `target_mod`: checks module-scoped body overrides along the full body-layer chain and
+    /// standard-module Java bindings, without applying unscoped root overrides on `Op`.
+    fn resolve_named_instance_member(&self, target_mod: &str, member: &str) -> ResolvedOverride {
+        if let Some((inst_name, rest)) = member.split_once('!')
+            && let Some(next_mod) = self.scopes.named_instance_module(target_mod, inst_name)
+        {
+            return self.resolve_named_instance_member(next_mod, rest);
+        }
+        for layer in self.scopes.body_layers(target_mod, member) {
+            if let Some(entry) = self.scoped_by_body.get(&layer) {
+                return ResolvedOverride::Cfg(entry.clone());
+            }
+        }
+        if let Some(scope) = self.scopes.scope(target_mod)
+            && let Some(sym) = scope.get(member)
+            && sym.standard
+        {
+            return ResolvedOverride::JavaStandard {
+                module: sym.node.origin_module().to_string(),
+                name: member.to_string(),
+            };
+        }
         ResolvedOverride::SpecBody
     }
 
@@ -290,31 +300,26 @@ fn select_topological_winner(
         }
     }
 
-    // Find the unique maximal element under `reads`: module `a` dominates `b` if `reads(a, b)`.
-    let mut best_idx = 0usize;
-    for i in 1..per_mod.len() {
-        let a = &per_mod[i].0;
-        let b = &per_mod[best_idx].0;
-        if scopes.reads(a, b) {
-            best_idx = i;
-        } else if !scopes.reads(b, a) {
-            return Err(format!(
-                "ambiguous scoped cfg overrides for {} in unrelated modules {a} and {b} sharing body {:?}",
-                body.name, body.at
-            ));
+    // Find the unique maximal element under `reads`: module `winner` dominates every other
+    // module in `per_mod` (handles diamonds such as B, C extending A and Root extending both
+    // regardless of entry order).
+    let winner_idx = per_mod.iter().enumerate().find_map(|(i, (m, _))| {
+        per_mod
+            .iter()
+            .enumerate()
+            .all(|(j, (other, _))| i == j || scopes.reads(m, other))
+            .then_some(i)
+    });
+    match winner_idx {
+        Some(idx) => Ok(per_mod.swap_remove(idx).1),
+        None => {
+            let names: Vec<&str> = per_mod.iter().map(|(m, _)| m.as_str()).collect();
+            Err(format!(
+                "ambiguous scoped cfg overrides for {} across unrelated modules {:?} sharing body {:?}",
+                body.name, names, body.at
+            ))
         }
     }
-    // Verify the chosen winner dominates every other module in `per_mod`.
-    let winner_mod = &per_mod[best_idx].0;
-    for (i, (other_mod, _)) in per_mod.iter().enumerate() {
-        if i != best_idx && !scopes.reads(winner_mod, other_mod) {
-            return Err(format!(
-                "ambiguous scoped cfg overrides for {} in unrelated modules {winner_mod} and {other_mod} sharing body {:?}",
-                body.name, body.at
-            ));
-        }
-    }
-    Ok(per_mod.swap_remove(best_idx).1)
 }
 
 #[cfg(test)]
@@ -521,6 +526,102 @@ mod tests {
                 name: "F".into(),
                 kind: OverrideKind::Value(Value::Int(10)),
                 order: 1,
+            })
+        );
+    }
+
+    #[test]
+    fn named_instance_ignores_root_unscoped_override_and_inherited_local_instance() {
+        let base = "---- MODULE Base ----\nF == 1\n====\n";
+        let other = "---- MODULE Other ----\nF == 2\n====\n";
+        let mid = "---- MODULE Mid ----\nLOCAL I == INSTANCE Other\nM == I!F\n====\n";
+        let root =
+            "---- MODULE Root ----\nEXTENDS Base, Mid\nI == INSTANCE Base\nG == {F, I!F}\n====\n";
+        let user = load(
+            "Root",
+            root,
+            &[("Base", base), ("Other", other), ("Mid", mid)],
+        );
+        let std = HashMap::new();
+        let scopes = Scopes::new(&user, &std, "Root");
+
+        // Unscoped `F = 99` overrides Root's F (from Base), NOT I!F.
+        // Scoped `F = [Other] 7` would only hit if Mid's LOCAL I masked Root's I.
+        let parsed =
+            syntax_cfg::parse("Root.cfg", "CONSTANTS\n  F = 99\n  F = [Other] 7\nINIT G\n")
+                .unwrap();
+        let cfg = from_config(parsed).unwrap();
+        let proc = SpecProcessor::new(&scopes, &cfg.base, &cfg.scoped_values).unwrap();
+
+        assert!(matches!(
+            proc.resolve_in_name("Root", "F"),
+            ResolvedOverride::Cfg(OverrideEntry {
+                module: None,
+                kind: OverrideKind::Value(Value::Int(99)),
+                ..
+            })
+        ));
+        assert_eq!(
+            proc.resolve_in_name("Root", "I!F"),
+            ResolvedOverride::SpecBody
+        );
+    }
+
+    #[test]
+    fn chained_bare_instance_sees_intermediate_wrapper_override() {
+        let a = "---- MODULE A ----\nCONSTANT C\nF == C\n====\n";
+        let b = "---- MODULE B ----\nCONSTANT D\nINSTANCE A WITH C <- D\n====\n";
+        let root = "---- MODULE Root ----\nCONSTANT X\nINSTANCE B WITH D <- X\nG == F\n====\n";
+        let user = load("Root", root, &[("A", a), ("B", b)]);
+        let std = HashMap::new();
+        let scopes = Scopes::new(&user, &std, "Root");
+
+        // Root wraps B which wraps A; override on B's intermediate wrapper must beat A's body.
+        let parsed = syntax_cfg::parse(
+            "Root.cfg",
+            "CONSTANTS\n  X = 1\n  F = [A] 10\n  F = [B] 20\nINIT G\n",
+        )
+        .unwrap();
+        let cfg = from_config(parsed).unwrap();
+        let proc = SpecProcessor::new(&scopes, &cfg.base, &cfg.scoped_values).unwrap();
+
+        assert_eq!(
+            proc.resolve_in_name("Root", "F"),
+            ResolvedOverride::Cfg(OverrideEntry {
+                module: Some("B".into()),
+                name: "F".into(),
+                kind: OverrideKind::Value(Value::Int(20)),
+                order: 2,
+            })
+        );
+    }
+
+    #[test]
+    fn diamond_override_picks_unique_dominator_regardless_of_entry_order() {
+        let a = "---- MODULE A ----\nF == 1\n====\n";
+        let b = "---- MODULE B ----\nEXTENDS A\n====\n";
+        let c = "---- MODULE C ----\nEXTENDS A\n====\n";
+        let root = "---- MODULE Root ----\nEXTENDS B, C\nG == F\n====\n";
+        let user = load("Root", root, &[("A", a), ("B", b), ("C", c)]);
+        let std = HashMap::new();
+        let scopes = Scopes::new(&user, &std, "Root");
+
+        // B and C are incomparable, but Root dominates both -> Root's override uniquely wins.
+        let parsed = syntax_cfg::parse(
+            "Root.cfg",
+            "CONSTANTS\n  F = [B] 10\n  F = [C] 20\n  F = [Root] 30\nINIT G\n",
+        )
+        .unwrap();
+        let cfg = from_config(parsed).unwrap();
+        let proc = SpecProcessor::new(&scopes, &cfg.base, &cfg.scoped_values).unwrap();
+
+        assert_eq!(
+            proc.resolve_in_name("Root", "F"),
+            ResolvedOverride::Cfg(OverrideEntry {
+                module: Some("Root".into()),
+                name: "F".into(),
+                kind: OverrideKind::Value(Value::Int(30)),
+                order: 2,
             })
         );
     }

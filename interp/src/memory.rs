@@ -11,7 +11,7 @@ use crate::error::{Fault, R};
 
 #[cfg(test)]
 pub use warpspec_value::memory::held;
-pub use warpspec_value::memory::{BudgetedVec, Gate, MemoryLimit, ReserveFailed};
+pub use warpspec_value::memory::{BudgetedDeque, BudgetedVec, Gate, MemoryLimit, ReserveFailed};
 
 /// A `hashbrown::HashTable<T>` wrapper whose every capacity growth is admitted against a
 /// [`Gate`] and reserved fallibly with `try_reserve`, preventing OOM aborts.

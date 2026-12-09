@@ -342,12 +342,16 @@ impl fmt::Display for Ignored {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
     use warpspec_syntax::{Library, check_file};
+
+    static SEQ: AtomicUsize = AtomicUsize::new(0);
 
     fn checked_file(name: &str, text: &str) -> SourceFile {
         let dir = std::env::temp_dir().join(format!(
-            "warpspec-sema-shadow-{}-{name}",
-            std::process::id()
+            "warpspec-sema-shadow-{}-{}-{name}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
         ));
         let _ = std::fs::create_dir_all(&dir);
         let path = dir.join(format!("{name}.tla"));

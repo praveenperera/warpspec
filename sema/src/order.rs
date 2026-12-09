@@ -392,9 +392,11 @@ impl Interner {
         if let Some(a) = map.get(s) {
             return a.clone();
         }
+        let rank = u32::try_from(map.len())
+            .expect("UniqueString interner exceeded u32::MAX distinct atoms");
         let a = Atom(Rc::new(AtomData {
             interner_id: self.id,
-            rank: map.len() as u32,
+            rank,
             text: s.into(),
             model_type: model_type(s),
         }));

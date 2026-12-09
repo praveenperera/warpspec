@@ -52,6 +52,12 @@ enum Flag {
 }
 
 impl<T> List<T> {
+    /// The total bytes allocated for a `List<T>` of `len` parts (header + padded parts).
+    #[inline]
+    pub fn allocation_bytes(len: usize) -> u64 {
+        Self::layout(len).0.size() as u64
+    }
+
     /// The allocation of a list of `len` parts, and where its parts start in it.
     fn layout(len: usize) -> (Layout, usize) {
         let parts = Layout::array::<T>(len).expect("a list's parts fit in memory");

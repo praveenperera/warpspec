@@ -28,7 +28,9 @@ pub use kind::{
     MAX_SUBSET_BASE, SetRep, Top, clash,
 };
 pub use list::{List, Part, Prehashed, hash_part_hashes, hash_parts, mix};
-pub use memory::{ADMIT_FROM, BudgetedString, BudgetedVec, Gate, Held, MemoryLimit, held};
+pub use memory::{
+    ADMIT_FROM, BudgetedDeque, BudgetedString, BudgetedVec, Gate, Held, MemoryLimit, held,
+};
 pub use val::{
     Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, Listed, Origin, TICKS_PER_CLOCK,
     TICKS_PER_MEMORY, Value, Walk, cmp, eq, fingerprinted, finite, finite_val, fun_sorted,
