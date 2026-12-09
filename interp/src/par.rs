@@ -103,7 +103,8 @@ fn search_uses_impure(prog: &Program) -> bool {
     let pred = is_impure_expr;
     let op_hit = ops_reaching_pred(&prog.ops, &pred);
     let check_expr = |e: &Expr| expr_reaches_pred(e, &op_hit, &pred);
-    check_expr(&prog.next)
+    prog.init.iter().any(check_expr)
+        || check_expr(&prog.next)
         || prog.invariants.iter().any(|(_, e)| check_expr(e))
         || prog.init_props.iter().any(|(_, e)| check_expr(e))
         || prog.action_props.iter().any(|(_, e)| check_expr(e))

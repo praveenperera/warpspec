@@ -2246,7 +2246,7 @@ impl<'p> Machine<'p> {
     ///   caches strictly per state in a small bounded LRU (preventing nested primed calls from
     ///   overwriting the enclosing state's cache and admitting every allocation against `Gate`).
     fn tlc_cache(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        let levels = crate::load::op_levels(&self.prog.ops);
+        let levels = sany_op_levels(&self.prog.ops);
         let expr_lvl = expr_semantic_level(&args[0], env, &[], &levels, 0);
         if expr_lvl >= 2 {
             return self.eval(&args[0], env, cx);
@@ -2259,15 +2259,11 @@ impl<'p> Machine<'p> {
                 return Ok(hit.clone());
             }
             let val = self.eval(&args[0], env, cx)?;
-            let entry_bytes =
-                (std::mem::size_of::<(crate::eval::TlcCacheKey, Value)>() + 32) as u64;
-            self.memory.admit(entry_bytes, || {
-                format!(
-                    "TLCCache holding {} constant entries",
-                    self.cache.borrow().len() + 1
-                )
+            let mut cache = self.cache.borrow_mut();
+            let next_len = cache.len() + 1;
+            admit_hashmap_insert(&mut cache, cache_key, val.clone(), &self.memory, || {
+                format!("TLCCache holding {next_len} constant entries")
             })?;
-            self.cache.borrow_mut().insert(cache_key, val.clone());
             return Ok(val);
         }
         // State-level: TLC evaluates the closure against the current state only (no next state).
@@ -2281,8 +2277,16 @@ impl<'p> Machine<'p> {
             .eval(&args[1], env, &state_cx)?
             .normalized(self.budget())?;
         let cache_key = (key_expr, closure);
-        let same_state = |slot: &Option<Vec<Option<Value>>>, cur: crate::eval::St<'_>| -> bool {
-            match (slot, cur) {
+        let cur_ptr = match cx.cur {
+            crate::eval::St::None => 0,
+            crate::eval::St::Full(s) => s.as_ptr() as usize,
+            crate::eval::St::Partial(p) => p.as_ptr() as usize,
+        };
+        let same_state = |id: &crate::eval::StateCacheId| -> bool {
+            if id.ptr != cur_ptr || id.primed != cx.primed || id.enabled != cx.enabled {
+                return false;
+            }
+            match (&id.vals, cx.cur) {
                 (None, crate::eval::St::None) => true,
                 (Some(v), crate::eval::St::Full(s)) => {
                     v.len() == s.len() && v.iter().zip(s.iter()).all(|(a, b)| a.as_ref() == Some(b))
@@ -2291,26 +2295,35 @@ impl<'p> Machine<'p> {
                 _ => false,
             }
         };
-        if let Some(hit) = self.state_cache.borrow().slots.iter().find_map(|(st, m)| {
-            same_state(st, cx.cur)
-                .then(|| m.get(&cache_key).cloned())
-                .flatten()
-        }) {
-            return Ok(hit);
+        {
+            let mut sc = self.state_cache.borrow_mut();
+            if let Some(idx) = sc.slots.iter().position(|(id, _)| same_state(id)) {
+                let last = sc.slots.len() - 1;
+                if idx != last {
+                    let slot = sc.slots.remove(idx);
+                    sc.slots.push(slot);
+                }
+                if let Some(hit) = sc.slots[last].1.get(&cache_key) {
+                    return Ok(hit.clone());
+                }
+            }
         }
         let val = self.eval(&args[0], env, cx)?;
-        let entry_bytes = (std::mem::size_of::<(crate::eval::TlcCacheKey, Value)>() + 32) as u64;
         let existing_idx = self
             .state_cache
             .borrow()
             .slots
             .iter()
-            .position(|(st, _)| same_state(st, cx.cur));
+            .position(|(id, _)| same_state(id));
         if let Some(idx) = existing_idx {
-            self.memory
-                .admit(entry_bytes, || "TLCCache per-state cache entry".into())?;
             let mut sc = self.state_cache.borrow_mut();
-            sc.slots[idx].1.insert(cache_key, val.clone());
+            admit_hashmap_insert(
+                &mut sc.slots[idx].1,
+                cache_key,
+                val.clone(),
+                &self.memory,
+                || "TLCCache per-state cache entry".into(),
+            )?;
             let last = sc.slots.len() - 1;
             if idx != last {
                 let slot = sc.slots.remove(idx);
@@ -2324,73 +2337,88 @@ impl<'p> Machine<'p> {
             };
             let snap_bytes = state_slots
                 .saturating_mul(std::mem::size_of::<Option<Value>>())
-                .saturating_add(std::mem::size_of::<Option<Vec<Option<Value>>>>())
+                .saturating_add(std::mem::size_of::<crate::eval::StateCacheId>())
                 .saturating_add(64) as u64;
             self.memory
-                .admit(snap_bytes.saturating_add(entry_bytes), || {
-                    "TLCCache per-state snapshot and entry".into()
-                })?;
-            let state_key: Option<Vec<Option<Value>>> = match cx.cur {
-                crate::eval::St::None => None,
-                crate::eval::St::Full(s) => Some(s.iter().cloned().map(Some).collect()),
-                crate::eval::St::Partial(p) => Some(p.to_vec()),
+                .admit(snap_bytes, || "TLCCache per-state snapshot".into())?;
+            let state_id = crate::eval::StateCacheId {
+                ptr: cur_ptr,
+                primed: cx.primed,
+                enabled: cx.enabled,
+                vals: match cx.cur {
+                    crate::eval::St::None => None,
+                    crate::eval::St::Full(s) => Some(s.iter().cloned().map(Some).collect()),
+                    crate::eval::St::Partial(p) => Some(p.to_vec()),
+                },
             };
             #[allow(clippy::mutable_key_type)]
             let mut map = HashMap::new();
-            map.insert(cache_key, val.clone());
+            admit_hashmap_insert(&mut map, cache_key, val.clone(), &self.memory, || {
+                "TLCCache per-state cache entry".into()
+            })?;
             let mut sc = self.state_cache.borrow_mut();
             if sc.slots.len() >= crate::eval::STATE_CACHE_MAX_STATES {
                 sc.slots.remove(0);
             }
-            sc.slots.push((state_key, map));
+            sc.slots.push((state_id, map));
         }
         Ok(val)
     }
 
-    /// `TLCExt!PickSuccessor(exp)`: returns `TRUE` immediately when evaluating an already-seen
-    /// complete successor (matching TLC's lazy `theFPSet.contains(s1.fingerPrint())` shortcut
-    /// before evaluating `exp`), otherwise evaluates and type-checks `exp` and returns `TRUE`
-    /// when `exp` holds or when no complete successor state is present; refuses `FALSE` on an
-    /// unseen complete successor.
+    /// `TLCExt!PickSuccessor(exp)`: mirrors `TLCExt.pickSuccessor`:
+    /// - inside `ENABLED`, TLC's `TLCStateFun.fingerPrint()` fails before evaluating `exp`;
+    /// - with any unassigned variable in `s1` (when `vars` is non-empty), `TLCStateMut.fingerPrint()`
+    ///   fails before evaluating `exp`;
+    /// - for a complete successor `s1`, fingerprints `s1` (marking lazy filters listed) and
+    ///   returns `TRUE` immediately if already seen; otherwise evaluates `exp` and returns
+    ///   `TRUE` if `exp` holds or refuses interactive prompting if `FALSE`.
     fn pick_successor(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
         if matches!(cx.cur, crate::eval::St::None) {
             return Err(Fault::eval(
                 "PickSuccessor cannot be evaluated outside a state",
             ));
         }
-        let next_vals: Option<Vec<Value>> = match cx.next {
-            crate::eval::St::None => None,
-            crate::eval::St::Full(s) => Some(s.to_vec()),
-            crate::eval::St::Partial(p)
-                if p.len() >= self.prog.vars.len()
-                    && p[..self.prog.vars.len()].iter().all(Option::is_some) =>
-            {
-                Some(
+        if cx.enabled {
+            return Err(Fault::eval(
+                "TLCStateFun.fingerPrint: PickSuccessor cannot fingerprint an ENABLED witness state",
+            ));
+        }
+        let next_vals: Vec<Value> = if self.prog.vars.is_empty() {
+            Vec::new()
+        } else {
+            match cx.next {
+                crate::eval::St::Full(s) => s.to_vec(),
+                crate::eval::St::Partial(p)
+                    if p.len() >= self.prog.vars.len()
+                        && p[..self.prog.vars.len()].iter().all(Option::is_some) =>
+                {
                     p[..self.prog.vars.len()]
                         .iter()
                         .map(|o| o.clone().expect("checked all Some"))
-                        .collect(),
-                )
+                        .collect()
+                }
+                crate::eval::St::None | crate::eval::St::Partial(_) => {
+                    return Err(Fault::eval(
+                        "PickSuccessor: successor state is not completely specified",
+                    ));
+                }
             }
-            crate::eval::St::Partial(_) => None,
         };
-        if let Some(ref s1) = next_vals {
-            if self.prog.view.is_some() || self.prog.symmetry.is_some() {
-                return Err(Fault::unsupported(
-                    "TLCExt!PickSuccessor with VIEW or SYMMETRY",
-                ));
-            }
-            // TLC calls `s1.fingerPrint()` before checking `theFPSet.contains(...)`, which
-            // caches lazy filter enumerations inside `s1` only when PickSuccessor actually runs.
-            for v in s1 {
-                crate::value::fingerprinted(v);
-            }
-            if self.seen_states.borrow().contains(s1) {
-                return Ok(Value::TRUE);
-            }
+        if self.prog.view.is_some() || self.prog.symmetry.is_some() {
+            return Err(Fault::unsupported(
+                "TLCExt!PickSuccessor with VIEW or SYMMETRY",
+            ));
+        }
+        // TLC calls `s1.fingerPrint()` before checking `theFPSet.contains(...)`, which
+        // caches lazy filter enumerations inside `s1` only when PickSuccessor actually runs.
+        for v in &next_vals {
+            crate::value::fingerprinted(v);
+        }
+        if self.seen_states.borrow().contains(&next_vals) {
+            return Ok(Value::TRUE);
         }
         let guard = self.bool(&args[0], env, cx)?;
-        if guard || next_vals.is_none() {
+        if guard {
             return Ok(Value::TRUE);
         }
         Err(Fault::unsupported(
@@ -2586,6 +2614,53 @@ impl<'p> Machine<'p> {
     }
 }
 
+/// Inserts `(key, val)` into `map`, charging worst-case bucket-table resize growth through
+/// `memory` before calling fallible `try_reserve(1)`.
+fn admit_hashmap_insert<K, V>(
+    map: &mut HashMap<K, V>,
+    key: K,
+    val: V,
+    memory: &crate::memory::Gate,
+    what: impl FnOnce() -> String,
+) -> R<()>
+where
+    K: Eq + std::hash::Hash,
+{
+    let old_cap = map.capacity();
+    if map.len() >= old_cap {
+        let next_cap = old_cap.saturating_mul(2).max(4);
+        let delta = next_cap
+            .saturating_sub(old_cap)
+            .saturating_mul(std::mem::size_of::<(K, V)>() + 8) as u64;
+        memory.admit(delta, what)?;
+    }
+    map.try_reserve(1)
+        .map_err(|_| Fault::unsupported("TLCCache allocation failed"))?;
+    map.insert(key, val);
+    Ok(())
+}
+
+/// Computes SANY lexical operator levels (where unused `LET` definitions do not raise an
+/// operator's level and formal parameters are constant-level 0), matching TLC's `expr.getLevel()`.
+fn sany_op_levels(ops: &[crate::ir::OpDef]) -> Vec<u8> {
+    let mut levels: Vec<u8> = ops.iter().map(|op| op.least_level).collect();
+    loop {
+        let mut changed = false;
+        for (i, op) in ops.iter().enumerate() {
+            let locals: &[Option<&[crate::ir::LetDef]>] =
+                if op.params.is_empty() { &[] } else { &[None] };
+            let l = expr_semantic_level(&op.body, &None, locals, &levels, 0);
+            if l > levels[i] {
+                levels[i] = l;
+                changed = true;
+            }
+        }
+        if !changed {
+            return levels;
+        }
+    }
+}
+
 /// SANY lexical level of an IR expression (0 = constant, 1 = state, 2 = action, 3 = temporal).
 /// Formal operator/value parameters and bound variables have lexical level 0; local `LET`
 /// definitions inherit the lexical level of their bodies (and unused `LET` definitions do not
@@ -2644,9 +2719,14 @@ fn expr_semantic_level<'p>(
         next
     };
     match e {
-        Expr::Var(_) | Expr::Enabled(_) => 1,
-        Expr::Primed(_) | Expr::Prime(_) | Expr::Unchanged(_) => 2,
-        Expr::SquareAct(..) | Expr::AngleAct(..) | Expr::Temporal(..) => 3,
+        Expr::Var(_) | Expr::Fresh(_) | Expr::Enabled(_) => 1,
+        Expr::Builtin(Bi::Java(j), _) if j.reach() == Reach::Runs => 1,
+        Expr::Primed(_)
+        | Expr::Prime(_)
+        | Expr::Unchanged(_)
+        | Expr::SquareAct(..)
+        | Expr::AngleAct(..) => 2,
+        Expr::Temporal(..) => 3,
         Expr::Local(s) => binding_level(*s),
         Expr::CallLocal(s, args) => {
             let mut l = binding_level(*s);

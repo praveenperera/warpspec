@@ -367,8 +367,19 @@ pub(crate) type TlcCacheKey = (usize, Value);
 /// unbounded retention across the entire BFS search.
 pub(crate) const STATE_CACHE_MAX_STATES: usize = 8;
 
+/// Identity key for a state-level `TLCExt!TLCCache` slot. Including `(ptr, primed, enabled)`
+/// alongside the state values prevents an equal-valued successor `t` or `ENABLED` witness from
+/// colliding with the parent state `s` (matching TLC's per-`TLCState` object cache).
+#[derive(Clone, PartialEq, Eq)]
+pub(crate) struct StateCacheId {
+    pub(crate) ptr: usize,
+    pub(crate) primed: bool,
+    pub(crate) enabled: bool,
+    pub(crate) vals: Option<Vec<Option<Value>>>,
+}
+
 #[allow(clippy::mutable_key_type)]
-pub(crate) type TlcStateSlot = (Option<Vec<Option<Value>>>, HashMap<TlcCacheKey, Value>);
+pub(crate) type TlcStateSlot = (StateCacheId, HashMap<TlcCacheKey, Value>);
 
 #[derive(Default)]
 pub(crate) struct TlcStateCache {
@@ -562,6 +573,16 @@ impl<'p> Machine<'p> {
                     .finish()
             })),
             drew: Cell::new(false),
+        }
+    }
+
+    /// Drops primed state-level `TLCCache` slots when backtracking a candidate successor in `Next`.
+    pub(crate) fn clear_primed_state_cache(&self) {
+        if !self.state_cache.borrow().slots.is_empty() {
+            self.state_cache
+                .borrow_mut()
+                .slots
+                .retain(|(id, _)| !id.primed);
         }
     }
 
@@ -2244,8 +2265,12 @@ fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> R<bool> {
             Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Subset(_) => Ok(false),
             Lazy::FunSet(d, r) => Ok(!value_is_empty(d, budget)? && value_is_empty(r, budget)?),
             Lazy::RecSet(fs) => {
-                for (_, s) in fs {
-                    if value_is_empty(s, budget)? {
+                // TLC's `SetOfRcdsValue` sorts fields by `UniqueString` intern order (`Atom::rank`)
+                // on construction, so `isEmpty()` inspects fields in interned order, not written order.
+                let mut order: Vec<usize> = (0..fs.len()).collect();
+                order.sort_by_key(|&i| fs[i].0.rank());
+                for i in order {
+                    if value_is_empty(&fs[i].1, budget)? {
                         return Ok(true);
                     }
                 }

@@ -1019,14 +1019,16 @@ Next == x' = x
         r.verdict
     );
 
-    // PickSuccessor(FALSE) returns TRUE in state-level invariant and incomplete Next contexts
+    // In BFS mode (`mainChecker != null`), TLC's PickSuccessor calls `s1.fingerPrint()` before
+    // checking its guard, so calling PickSuccessor in an invariant (where `s1` is TLCState.Empty)
+    // raises an InvariantError just as TLC does
     let r = check_temp(
-        "PickSuccNonInteractive",
-        r#"---- MODULE PickSuccNonInteractive ----
+        "PickSuccInInvariant",
+        r#"---- MODULE PickSuccInInvariant ----
 EXTENDS Naturals, TLCExt
 VARIABLE x
 Init == x = 0
-Next == PickSuccessor(FALSE) /\ x' = 1
+Next == x' = 1
 Inv == PickSuccessor(FALSE)
 ====
 "#,
@@ -1034,8 +1036,12 @@ Inv == PickSuccessor(FALSE)
         &Options::default(),
         Limits::default(),
     )
-    .expect("PickSuccNonInteractive checks");
-    assert_eq!(r.verdict, Verdict::Passed);
+    .expect("PickSuccInInvariant checks");
+    assert!(
+        matches!(&r.verdict, Verdict::InvariantError { invariant, .. } if invariant == "Inv"),
+        "{:?}",
+        r.verdict
+    );
 
     // Parallel liveness evaluates step atoms on the retained target state (not generated duplicate's Dom)
     let live_dom_tla = r#"---- MODULE ParLiveDom ----
@@ -1421,4 +1427,112 @@ Next == IF x = 0 THEN x' = (IF TLCFP(F) = TLCFP({}) THEN 100 ELSE 101)
     assert_eq!(r4.verdict, Verdict::Passed);
     assert_eq!((r1.stats.distinct, r1.stats.generated), (34, 66));
     assert_eq!((r4.stats.distinct, r4.stats.generated), (34, 66));
+
+    // State-level TLCCache distinguishes current state `s` from equal-valued successor `t`
+    let r = check_temp(
+        "CacheEqualSelfLoop",
+        r#"---- MODULE CacheEqualSelfLoop ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Cached(p) == TLCCache(x + p, 0)
+Init == x = 0
+Next == Cached(0) = 0 /\ x' = x /\ Cached(1)' = 1
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheEqualSelfLoop checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // Global op with unused state-level LET stays lexical level 0 in TLCCache
+    let r = check_temp(
+        "CacheGlobalUnusedLet",
+        r#"---- MODULE CacheGlobalUnusedLet ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+F(p) == LET Unused == x IN p
+C(p) == TLCCache(F(p), 0)
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Inv == C(x) = x
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheGlobalUnusedLet checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+
+    // PickSuccessor errors before guard on incomplete successor and inside ENABLED
+    let r = check_temp(
+        "PickSuccIncomplete",
+        r#"---- MODULE PickSuccIncomplete ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Next == PickSuccessor(TRUE) /\ x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("PickSuccIncomplete checks");
+    assert!(
+        matches!(r.verdict, Verdict::NextError { .. }),
+        "{:?}",
+        r.verdict
+    );
+
+    let r = check_temp(
+        "PickSuccEnabled",
+        r#"---- MODULE PickSuccEnabled ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Init == x = 0
+Act == x' = x /\ PickSuccessor(TRUE)
+Next == ENABLED Act /\ x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("PickSuccEnabled checks");
+    assert!(
+        matches!(r.verdict, Verdict::NextError { .. }),
+        "{:?}",
+        r.verdict
+    );
+
+    // Product emptiness walks record-set fields in interned field order (`a` before `z`)
+    let r = check_temp(
+        "ProductRecSetInternOrder",
+        r#"---- MODULE ProductRecSetInternOrder ----
+EXTENDS Naturals
+VARIABLE x
+Dummy == [a |-> 0, z |-> 0]
+Init == x = 0
+Next == x' \in ([z : {}, a : 1] \X {0})
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("ProductRecSetInternOrder checks");
+    assert!(
+        matches!(r.verdict, Verdict::NextError { .. }),
+        "{:?}",
+        r.verdict
+    );
 }
