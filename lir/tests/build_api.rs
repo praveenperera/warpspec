@@ -1400,17 +1400,40 @@ fn builder_rejects_all_malformed_constructs() {
     ));
 
     let mut dup_raw = mb_dup_live.finish().unwrap();
+    // Splicing identical `live.funcs` into `funcs` (as `cuda/tests/live.rs` does) is accepted by `Interp::new`.
+    let mut spliced_same = dup_raw.clone();
+    if let warpspec_lir::ir::Liveness::Lowered(l) = &dup_raw.live {
+        spliced_same.funcs.extend(l.funcs.iter().cloned());
+    }
+    assert!(Interp::new(&spliced_same).is_ok());
+
+    // Conflicting duplicate between `funcs` and `live.funcs` is rejected by both `Interp` and `emit_rust`.
     let mut dup_f = match &dup_raw.live {
         warpspec_lir::ir::Liveness::Lowered(l) => l.funcs[2].clone(),
         _ => unreachable!(),
     };
     dup_f.name = "live_dup_helper".into();
+    dup_f.body.stmts = vec![warpspec_lir::ir::Stmt::Return(Some(
+        warpspec_lir::ir::Expr {
+            kind: warpspec_lir::ir::ExprKind::Int(99),
+            ty: Ty::Int(Int::U32),
+        },
+    ))];
     dup_raw.funcs.push(dup_f);
     assert!(matches!(
         Interp::new(&dup_raw),
         Err(interp::Error::Malformed(_))
     ));
     assert!(emit_rust_with(&dup_raw, &RustOptions::default()).is_err());
+
+    // `meta.init_pruned` without `pruned_checks && pruned_lowered` is rejected by `finish`.
+    let mut mb_bad_pruned = ModuleBuilder::new();
+    mb_bad_pruned.set_init(1, vec![0], 1);
+    mb_bad_pruned.meta_mut().init_pruned = vec![1];
+    assert!(matches!(
+        mb_bad_pruned.finish(),
+        Err(BuildError::InvalidMeta(_))
+    ));
 
     let mut mb_mismatch = ModuleBuilder::new();
     mb_mismatch.set_check_deadlock(true);

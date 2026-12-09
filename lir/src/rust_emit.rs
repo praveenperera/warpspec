@@ -219,6 +219,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         "INIT_CONSTRAINT_ERROR",
         "INIT_PRUNED",
         "INIT_AT",
+        "HAS_PRUNED_CHECKS",
         "PRUNED_PROPERTY",
         "PRUNED_TRUNCATED",
         "RT_ONE_WORKER",
@@ -395,7 +396,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
             return Err("a function takes a sink, but no State width is defined".into());
         }
         out.push_str(
-            "\npub trait Sink {\n    fn generated(&mut self);\n    fn emit(&mut self, s: &State);\n    fn overflow(&mut self);\n    fn pruned(&mut self, code: u32);\n}\n\n",
+            "\npub trait Sink {\n    const PRUNED: bool = true;\n    fn generated(&mut self);\n    fn emit(&mut self, s: &State);\n    fn overflow(&mut self);\n    fn pruned(&mut self, code: u32);\n}\n\n",
         );
     }
 
@@ -567,6 +568,9 @@ fn emit_meta_consts(m: &Module, existing: &HashSet<&str>, out: &mut String) -> R
             meta.inv_overflow
         )
         .unwrap();
+    }
+    if meta.pruned_checks && !existing.contains("HAS_PRUNED_CHECKS") {
+        writeln!(out, "pub const HAS_PRUNED_CHECKS: bool = true;").unwrap();
     }
     if meta.view && !existing.contains("VIEW") {
         writeln!(out, "pub const VIEW: bool = true;").unwrap();
@@ -1834,7 +1838,7 @@ impl<'a> FnEmitter<'a> {
                     }
                     SinkCall::Pruned(x) => {
                         let c = self.expr(x)?;
-                        format!("{SINK_PARAM}.pruned({c})")
+                        format!("if S::PRUNED {{ {SINK_PARAM}.pruned({c}); }}")
                     }
                 };
                 (code, true)

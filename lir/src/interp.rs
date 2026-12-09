@@ -201,7 +201,9 @@ impl<'m> Interp<'m> {
                         f.name
                     ));
                 }
-                if funcs.insert(f.name.as_str(), f).is_some() {
+                if let Some(existing) = funcs.insert(f.name.as_str(), f)
+                    && existing != f
+                {
                     return malformed(format!("duplicate function {}", f.name));
                 }
             }

@@ -2077,12 +2077,170 @@ pub fn fingerprint(s: &State) -> u64 { s[0] }
             fb.body().ret(w)
         })
         .unwrap();
+    mb_inline_pruned
+        .func("enabled", Ty::Int(Int::U64), false, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u64))
+        })
+        .unwrap();
+    mb_inline_pruned
+        .func("build", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let _slot = fb.param_typed::<u32>("slot", Pass::Value)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
     let ip_mod = mb_inline_pruned.finish().unwrap();
     let ip_emitted = emit_rust_with(&ip_mod, &RustOptions::default()).unwrap();
     let ip_rt = lower_checking_pruned(&ip_emitted.code).expect("inline sink.pruned round-trips");
     assert!(
         ip_rt.meta.pruned_checks,
         "inline sink.pruned(...) must preserve meta.pruned_checks = true on re-lowering"
+    );
+    // Also passes through `lower_model` (which runs `lower()` first, sees `HAS_PRUNED_CHECKS`,
+    // and retries with `lower_checking_pruned()`).
+    let ip_lowered = warpspec_lir::lower_model(
+        &ip_emitted.code,
+        "inline_pruned",
+        warpspec_lir::Dialect::Cuda,
+    )
+    .expect("inline sink.pruned passes lower_model");
+    assert!(ip_lowered.module.meta.pruned_checks && ip_lowered.module.meta.pruned_lowered);
+
+    // Unlowered `live::tableau` (when VIEW is off) must shadow top-level `fn tableau` instead of
+    // silently calling the outer function.
+    let tableau_shadow_src = live_const_src
+        .replace(
+            "pub fn invariants_hold(_s: &State) -> u32 { 0 }",
+            "pub fn invariants_hold(_s: &State) -> u32 { 0 }\npub fn tableau() -> u64 { 0 }",
+        )
+        .replace(
+            "pub fn helper(arr: [u64; STATE_ATOMS]) -> u64 {",
+            "pub fn tableau() -> u64 { 1 }\n    pub fn helper(arr: [u64; STATE_ATOMS]) -> u64 {",
+        )
+        .replace(
+            "if ON { (arr.len() + wide.len()) as u64 } else { 99 }",
+            "tableau() + (arr.len() + wide.len()) as u64",
+        );
+    assert!(
+        matches!(
+            lower(&tableau_shadow_src).expect("safety lowers").live,
+            Liveness::Unsupported(ref why) if why.contains("tableau")
+        ),
+        "unlowered live::tableau must not silently fall back to top-level fn tableau"
+    );
+
+    // `mod trace` calling a top-level helper named `init_pruned_var` via `super::init_pruned_var()`
+    // round-trips cleanly through `emit_rust -> lower_checking_pruned`.
+    let mut mb_trace_super = ModuleBuilder::new();
+    mb_trace_super
+        .set_init(1, vec![0], 1)
+        .set_check_deadlock(false);
+    mb_trace_super.meta_mut().pruned_checks = true;
+    mb_trace_super.meta_mut().pruned_lowered = true;
+    mb_trace_super.meta_mut().init_pruned = vec![1];
+    mb_trace_super.add_u64_const("W", 1).unwrap();
+    mb_trace_super
+        .add_bool_const("CHECK_DEADLOCK", false)
+        .unwrap();
+    mb_trace_super
+        .func("init_pruned_var", Ty::Int(Int::I64), false, |fb| {
+            fb.body().ret(TypedVal::lit(42i64))
+        })
+        .unwrap();
+    mb_trace_super
+        .func("successors", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_trace_super
+        .func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+    mb_trace_super
+        .func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let w = s.get().index(StagedVal::u64(0))?;
+            fb.body().ret(w)
+        })
+        .unwrap();
+    let mut ts_mod = mb_trace_super.finish().unwrap();
+    ts_mod.pruned_trace = Some(Ok(warpspec_lir::ir::PrunedTrace {
+        funcs: vec![warpspec_lir::ir::Func {
+            name: "pruned_var".into(),
+            params: vec![
+                warpspec_lir::ir::Param {
+                    local: warpspec_lir::ir::Local(0),
+                    pass: Pass::Ref,
+                },
+                warpspec_lir::ir::Param {
+                    local: warpspec_lir::ir::Local(1),
+                    pass: Pass::Value,
+                },
+                warpspec_lir::ir::Param {
+                    local: warpspec_lir::ir::Local(2),
+                    pass: Pass::Ref,
+                },
+                warpspec_lir::ir::Param {
+                    local: warpspec_lir::ir::Local(3),
+                    pass: Pass::Value,
+                },
+            ],
+            sink: false,
+            ret: Ty::Unit,
+            locals: vec![
+                warpspec_lir::ir::LocalDecl {
+                    name: "s".into(),
+                    ty: state_ty.clone(),
+                },
+                warpspec_lir::ir::LocalDecl {
+                    name: "slot".into(),
+                    ty: Ty::Int(Int::U32),
+                },
+                warpspec_lir::ir::LocalDecl {
+                    name: "cur".into(),
+                    ty: Ty::Array(Box::new(Ty::Int(Int::U64)), 1),
+                },
+                warpspec_lir::ir::LocalDecl {
+                    name: "var".into(),
+                    ty: Ty::Int(Int::U32),
+                },
+            ],
+            labels: 0,
+            body: warpspec_lir::ir::Block {
+                stmts: vec![warpspec_lir::ir::Stmt::Expr(warpspec_lir::ir::Expr {
+                    kind: warpspec_lir::ir::ExprKind::Host(
+                        warpspec_lir::ir::HostFn::VisitInt,
+                        vec![warpspec_lir::ir::Expr {
+                            kind: warpspec_lir::ir::ExprKind::Call {
+                                func: "init_pruned_var".into(),
+                                args: vec![],
+                                sink: false,
+                            },
+                            ty: Ty::Int(Int::I64),
+                        }],
+                    ),
+                    ty: Ty::Unit,
+                })],
+            },
+        }],
+        strings: vec![],
+        init: vec![],
+    }));
+    let ts_emitted = emit_rust_with(&ts_mod, &RustOptions::default()).unwrap();
+    assert!(
+        ts_emitted.code.contains("super::init_pruned_var()"),
+        "expected super::init_pruned_var() inside mod trace"
+    );
+    let ts_rt = lower_checking_pruned(&ts_emitted.code)
+        .expect("mod trace super::init_pruned_var() round-trips");
+    assert!(
+        ts_rt.pruned_trace.as_ref().is_some_and(Result::is_ok),
+        "mod trace super::init_pruned_var() must lower cleanly: {:?}",
+        ts_rt.pruned_trace
     );
 
     // Neither `lir::c::emit` nor `Interp::new` may bind a live-only `invariants_hold` as the safety check.

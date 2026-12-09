@@ -85,6 +85,7 @@ pub enum BuildError {
     },
     CapacityOverflow(&'static str),
     InvalidLiveness(String),
+    InvalidMeta(String),
 }
 
 impl fmt::Display for BuildError {
@@ -149,6 +150,7 @@ impl fmt::Display for BuildError {
             ),
             Self::CapacityOverflow(what) => write!(f, "IR builder capacity overflow: {what}"),
             Self::InvalidLiveness(msg) => write!(f, "invalid liveness tables: {msg}"),
+            Self::InvalidMeta(msg) => write!(f, "inconsistent module metadata: {msg}"),
         }
     }
 }
@@ -2342,6 +2344,21 @@ impl ModuleBuilder {
         }
         if let Err((name, ty)) = validate_meta_consts(&self.consts, &self.meta) {
             return Err(BuildError::InvalidConstVal { name, ty });
+        }
+        if self.meta.pruned_lowered && !self.meta.pruned_checks {
+            return Err(BuildError::InvalidMeta(
+                "meta.pruned_lowered is true while meta.pruned_checks is false".into(),
+            ));
+        }
+        if (!self.meta.init_pruned.is_empty()
+            || self.meta.pruned_property != 0
+            || self.meta.pruned_truncated != 0)
+            && (!self.meta.pruned_checks || !self.meta.pruned_lowered)
+        {
+            return Err(BuildError::InvalidMeta(
+                "meta sets init_pruned/pruned_property/pruned_truncated without pruned_checks && pruned_lowered"
+                    .into(),
+            ));
         }
         Ok(Module {
             consts: self.consts,

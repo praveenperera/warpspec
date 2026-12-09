@@ -348,6 +348,9 @@ struct LiveCode {
     tables: BTreeMap<String, Table>,
     /// All constant names declared inside `mod live` (blocks silent fallback to outer constants).
     local_consts: Vec<String>,
+    /// All function names declared inside `mod live` (blocks silent fallback to outer functions
+    /// such as top-level `fn tableau` when `live::tableau` is omitted).
+    local_fns: Vec<String>,
 }
 
 impl LiveCode {
@@ -365,6 +368,13 @@ impl LiveCode {
             })
             .collect();
         let local_consts: Vec<String> = consts.keys().cloned().collect();
+        let local_fns: Vec<String> = items
+            .iter()
+            .filter_map(|it| match it {
+                Item::Fn(f) => Some(ident_str(&f.sig.ident)),
+                _ => None,
+            })
+            .collect();
         let get = |n: &str| {
             consts
                 .get(n)
@@ -425,6 +435,7 @@ impl LiveCode {
             fns,
             tables,
             local_consts,
+            local_fns,
         })
     }
 
@@ -584,6 +595,9 @@ impl LiveCode {
         // resolves to top-level model items.
         m.in_live = true;
         m.live_fns.clear();
+        for name in &self.local_fns {
+            m.live_fns.insert(name.clone(), None);
+        }
         self.install_live_consts(m);
         for (f, sig) in &self.fns {
             let ir_name = ident_str(&f.sig.ident);
@@ -597,10 +611,11 @@ impl LiveCode {
                 other => other,
             }
             .to_string();
-            if m.live_fns
-                .insert(local_name.clone(), (ir_name, sig.clone()))
-                .is_some()
-            {
+            if matches!(
+                m.live_fns
+                    .insert(local_name.clone(), Some((ir_name, sig.clone()))),
+                Some(Some(_))
+            ) {
                 m.live_fns.clear();
                 m.live_consts.clear();
                 m.in_live = false;
@@ -833,8 +848,10 @@ struct ModuleCx {
     strings: RefCell<Vec<String>>,
     consts: HashMap<String, ConstCx>,
     fns: HashMap<String, Sig>,
-    /// While lowering `mod live`, maps local names (`state`, `step`, ...) to `(ir_name, Sig)`.
-    live_fns: HashMap<String, (String, Sig)>,
+    /// While lowering `mod live`, shadows every `fn` declared inside `mod live` (`Some` for
+    /// lowered functions, `None` for unlowered ones such as `tableau` when `VIEW` is off) so
+    /// unqualified calls never silently fall back to top-level functions.
+    live_fns: HashMap<String, Option<(String, Sig)>>,
     /// While lowering `mod live`, shadows every `const` declared inside `mod live`
     /// (`ON`, `STATE_ATOMS`, `STEP_ATOMS` as `Some`, tables and unsupported local consts as `None`)
     /// so unqualified references never silently resolve to outer constants.
@@ -1242,7 +1259,7 @@ impl ModuleCx {
                                 .ok_or_else(|| format!("unknown constant {n}"))?
                         }
                     }
-                    [s, n] if s == "super" && self.in_live => self
+                    [s, n] if s == "super" && (self.in_live || self.in_trace) => self
                         .consts
                         .get(n)
                         .and_then(|c| c.value)
@@ -1334,7 +1351,7 @@ impl ModuleCx {
                             self.consts.get(n).map(|c| c.ty.clone())
                         }
                     }
-                    [s, n] if s == "super" && self.in_live => {
+                    [s, n] if s == "super" && (self.in_live || self.in_trace) => {
                         self.consts.get(n).map(|c| c.ty.clone())
                     }
                     [t, _] => Int::from_rust(t).map(T::Int),
@@ -1430,6 +1447,9 @@ impl ModuleCx {
                 Item::Const(c) if ident_str(&c.ident) == "INIT_PRUNED" => {
                     self.pruned_checks |= !matches!(&*c.expr, SynExpr::Reference(r) if matches!(&*r.expr, SynExpr::Array(a) if a.elems.is_empty()));
                     init_pruned = Some(&*c.expr);
+                }
+                Item::Const(c) if ident_str(&c.ident) == "HAS_PRUNED_CHECKS" => {
+                    self.pruned_checks |= self.eval(&c.expr, &T::Bool)? != 0;
                 }
                 Item::Fn(f) if pruned_slot(&ident_str(&f.sig.ident)) => {
                     self.pruned_checks = true;
@@ -3087,7 +3107,7 @@ impl<'m> FnCx<'m> {
                 }
                 Err(format!("unknown name {n}"))
             }
-            [s, n] if s == "super" && self.m.in_live => {
+            [s, n] if s == "super" && (self.m.in_live || self.m.in_trace) => {
                 if let Some(c) = self.m.consts.get(n) {
                     let ty = self.ir_ty(&c.ty)?;
                     return Ok((
@@ -3466,8 +3486,11 @@ impl<'m> FnCx<'m> {
             return self.arena_call(f?, c);
         }
         let (name, sig) = if let Some(ident) = ident_of(&p.path) {
-            if let Some((ir_name, sig)) = self.m.live_fns.get(&ident) {
-                (ir_name.clone(), sig.clone())
+            if let Some(live_f) = self.m.live_fns.get(&ident) {
+                match live_f {
+                    Some((ir_name, sig)) => (ir_name.clone(), sig.clone()),
+                    None => return Err(format!("live::{ident} was not lowered for this model")),
+                }
             } else {
                 let sig = self
                     .m
@@ -3487,7 +3510,7 @@ impl<'m> FnCx<'m> {
             let [s, n] = segs.as_slice() else {
                 return Err("call of a qualified path".into());
             };
-            if s != "super" || !self.m.in_live {
+            if s != "super" || !(self.m.in_live || self.m.in_trace) {
                 return Err("call of a qualified path".into());
             }
             let sig = self
