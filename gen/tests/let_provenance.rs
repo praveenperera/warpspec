@@ -318,22 +318,64 @@ fn combine_non_lazy_image_deep_projections_and_effectful_let_domain() {
         "expected cached LET setup guard diagnostic, got:\n{cap_err}"
     );
 
-    // Unselected sibling function whose body reads TLCGet(99) is never applied when constructing
-    // the tuple, so `<<[i \in {0} |-> i], [j \in {0} |-> TLCGet(99)]>>[1]` must generate cleanly.
-    let tla_unsel = dir.path().join("UnselectedSiblingFnBody.tla");
-    let cfg_unsel = dir.path().join("UnselectedSiblingFnBody.cfg");
-    let out_unsel = dir.path().join("UnselectedSiblingFnBody.rs");
+    // Compound cached LET expressions holding runtime TLC operators (such as an unselected
+    // sibling with TLCGet, an EXCEPT base with TLCGet read via `@`, or a `.field` sibling with
+    // PrintT) fail closed conservatively rather than duplicating effects or re-reading registers.
+    let tla_except_at = dir.path().join("ExceptBaseVolatileAt.tla");
+    let cfg_except_at = dir.path().join("ExceptBaseVolatileAt.cfg");
+    let out_except_at = dir.path().join("ExceptBaseVolatileAt.rs");
     std::fs::write(
-        &tla_unsel,
-        "---- MODULE UnselectedSiblingFnBody ----\nEXTENDS Integers, TLC\nVARIABLE v\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == <<[i \\in {0} |-> i], [j \\in {0} |-> TLCGet(99)]>>[1] IN f[0] = 0\n====\n",
+        &tla_except_at,
+        "---- MODULE ExceptBaseVolatileAt ----\nEXTENDS Integers, TLC\nVARIABLE v\nASSUME TLCSet(1, 0)\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == [[i \\in {0, 1} |-> TLCGet(1)] EXCEPT ![1] = @ + 1] IN f[1] = 1 /\\ TLCSet(1, 1) /\\ f[1] = 1\n====\n",
     )
     .unwrap();
-    std::fs::write(&cfg_unsel, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
-    let res_unsel = generate(&tla_unsel, &cfg_unsel, &out_unsel);
+    std::fs::write(&cfg_except_at, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_except_at = generate(&tla_except_at, &cfg_except_at, &out_except_at);
     assert!(
-        res_unsel.status.success(),
-        "UnselectedSiblingFnBody should generate cleanly:\n{}",
-        String::from_utf8_lossy(&res_unsel.stderr)
+        !res_except_at.status.success(),
+        "ExceptBaseVolatileAt must fail closed rather than re-reading TLCGet(1) via @"
+    );
+    let except_at_err = String::from_utf8_lossy(&res_except_at.stderr);
+    assert!(
+        except_at_err.contains("cached LET function with effectful domain or projection"),
+        "expected cached LET setup guard diagnostic, got:\n{except_at_err}"
+    );
+
+    let tla_field_sib = dir.path().join("FieldSiblingPrintLet.tla");
+    let cfg_field_sib = dir.path().join("FieldSiblingPrintLet.cfg");
+    let out_field_sib = dir.path().join("FieldSiblingPrintLet.rs");
+    std::fs::write(
+        &tla_field_sib,
+        "---- MODULE FieldSiblingPrintLet ----\nEXTENDS Integers, TLC\nVARIABLE v\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == <<[i \\in {0} |-> [j \\in {0} |-> 0]], [keep |-> 0, hidden |-> <<[k \\in {0} |-> PrintT(k)]>>].keep>>[1][0] IN f[0] = 0 /\\ f[0] = 0\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_field_sib, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_field_sib = generate(&tla_field_sib, &cfg_field_sib, &out_field_sib);
+    assert!(
+        !res_field_sib.status.success(),
+        "FieldSiblingPrintLet must fail closed rather than replaying sibling PrintT"
+    );
+    let field_sib_err = String::from_utf8_lossy(&res_field_sib.stderr);
+    assert!(
+        field_sib_err.contains("cached LET function with effectful domain or projection"),
+        "expected cached LET setup guard diagnostic, got:\n{field_sib_err}"
+    );
+
+    // Pure recursive selector F(n) in a cached LET must not hit the reaches_rt_ops visit cap.
+    let tla_rec = dir.path().join("PureRecursiveSelector.tla");
+    let cfg_rec = dir.path().join("PureRecursiveSelector.cfg");
+    let out_rec = dir.path().join("PureRecursiveSelector.rs");
+    std::fs::write(
+        &tla_rec,
+        "---- MODULE PureRecursiveSelector ----\nEXTENDS Integers\nVARIABLE v\nRECURSIVE F(_)\nF(n) == IF n = 0 THEN 0 ELSE F(n - 1)\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == IF F(0) = 0 THEN [i \\in {0, 1} |-> 1 \\div (1 - i)] ELSE [i \\in {0} |-> 0] IN f[0] = 1\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_rec, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_rec = generate(&tla_rec, &cfg_rec, &out_rec);
+    assert!(
+        res_rec.status.success(),
+        "PureRecursiveSelector should generate cleanly:\n{}",
+        String::from_utf8_lossy(&res_rec.stderr)
     );
 
     // Pure local `TLCGet(k) == k` without EXTENDS TLC must NOT be treated as TLC's runtime op.
