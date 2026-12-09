@@ -1580,4 +1580,68 @@ Inv == C(x) = x
             invariant: "Inv".into()
         }
     );
+
+    // State-level TLCCache evaluates expr twice under default BFS TLC (TLCStateMut.setCached -> null)
+    let r = check_temp(
+        "CacheStateEvalTwice",
+        r#"---- MODULE CacheStateEvalTwice ----
+EXTENDS Naturals, TLC, TLCExt
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == TLCCache(x = 0 /\ PrintT(x), 0)
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheStateEvalTwice checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        r.prints.len(),
+        2,
+        "TLC evaluates state-level TLCCache expr twice: {:?}",
+        r.prints
+    );
+
+    // Recursive parameterized LET inside a spec with TLCCache terminates in O(AST size)
+    let r = check_temp(
+        "CacheRecLetFast",
+        r#"---- MODULE CacheRecLetFast ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+RecOp(n) == LET RECURSIVE F(_) F(k) == IF k = 0 THEN 0 ELSE F(k - 1) IN F(n)
+Init == x = 0
+Next == UNCHANGED x
+Inv == TLCCache(RecOp(3), 0) = 0
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheRecLetFast checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    // TLCCache over a cfg-replaced operator refuses cleanly rather than using replacement's SANY level
+    let r = check_temp(
+        "CacheCfgReplacedRefused",
+        r#"---- MODULE CacheCfgReplacedRefused ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+F(p) == p
+Ignore(p) == 0
+Init == x = 0
+Next == x' = x /\ TLCCache(F(x), x') = 0
+====
+"#,
+        "CONSTANT F <- Ignore\nINIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(
+        matches!(r, Err(warpspec_interp::Stop::Unsupported(_))),
+        "expected Unsupported for TLCCache over cfg-replaced operator, got {r:?}"
+    );
 }

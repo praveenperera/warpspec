@@ -1936,6 +1936,7 @@ impl<'a> Loader<'a> {
                 let (d, (om, on), params) = (&self.defs[id], &self.origins[id], &op_params[id]);
                 let java = bundled::refused(om, on)
                     || JAVA_DIFFERS.iter().any(|(m, o)| m == om && o == on);
+                let mut uses_cfg_replace = false;
                 let body = match crate::compile::java_override(om, on) {
                     // an operator computed natively runs where it is applied; its definition,
                     // which says something else, is never evaluated, even passed as an argument
@@ -1954,8 +1955,18 @@ impl<'a> Loader<'a> {
                         "{om}!{on}, which TLC computes in Java, defined with other parameters"
                     ))),
                     None => match apart {
-                        Some(f) => Compiler::primed_apart(&g, f).def(d),
-                        None => Compiler::new(&g).def(d),
+                        Some(f) => {
+                            let mut c = Compiler::primed_apart(&g, f);
+                            let e = c.def(d);
+                            uses_cfg_replace = c.used_replace();
+                            e
+                        }
+                        None => {
+                            let mut c = Compiler::new(&g);
+                            let e = c.def(d);
+                            uses_cfg_replace = c.used_replace();
+                            e
+                        }
                     },
                 };
                 let read_once = crate::compile::read_once(&body, params);
@@ -1970,6 +1981,7 @@ impl<'a> Loader<'a> {
                     least_level: 0,
                     subst: None,
                     state_memo: None,
+                    uses_cfg_replace,
                 }
             })
             .collect();

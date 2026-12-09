@@ -162,6 +162,8 @@ pub struct OpDef {
     pub(crate) state_memo: Option<crate::eval::StateMemo>,
     /// For each parameter, whether evaluating the body reads it at most once
     pub read_once: Vec<bool>,
+    /// Whether compiling this operator's body resolved any cfg `CONSTANT X <- Y` replacement
+    pub uses_cfg_replace: bool,
 }
 
 /// A variable of an instantiated module that an `ENABLED` the module states primes as a
