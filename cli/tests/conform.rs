@@ -1181,3 +1181,124 @@ fn partial_observation_sound_violation_and_delayed_disambiguation() {
         stdout(&human)
     );
 }
+
+#[test]
+fn dead_end_hidden_invariants_do_not_run_and_mixed_violations_distinguish_witness() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // dead-end hidden state `x = 2` sets register 1 to 1 in its invariant; only `0 -> 1 -> 3`
+    // matches the log, and the invariant on `x = 3` requires register 1 to remain 0
+    let rt_tla = dir.path().join("HiddenNoSpeculate.tla");
+    let rt_cfg = dir.path().join("HiddenNoSpeculate.cfg");
+    std::fs::write(
+        &rt_tla,
+        "---- MODULE HiddenNoSpeculate ----\n\
+         EXTENDS Naturals, TLC\n\
+         VARIABLE x\n\
+         Init == x = 0 /\\ TLCSet(1, 0)\n\
+         Next == (x = 0 /\\ x' \\in {1, 2}) \\/ (x = 1 /\\ x' = 3)\n\
+         Inv == IF x = 2 THEN TLCSet(1, 1) ELSE IF x = 3 THEN TLCGet(1) = 0 ELSE TRUE\n\
+         ====\n",
+    )
+    .expect("write spec");
+    std::fs::write(&rt_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
+    let rt_spec = [
+        rt_tla.to_str().expect("UTF-8"),
+        rt_cfg.to_str().expect("UTF-8"),
+    ];
+    let jump = log(dir.path(), "jump.jsonl", &[r#"{"x": 0}"#, r#"{"x": 3}"#]);
+    for backend in ["jit", "rustc"] {
+        let (code, v) = conform_json(
+            rt_spec,
+            &jump,
+            &["--hidden", "1", "--behavior", "--cpu-backend", backend],
+        );
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        let xs: Vec<&Value> = v["behavior"]
+            .as_array()
+            .expect("behavior")
+            .iter()
+            .map(|s| &s["vars"]["x"])
+            .collect();
+        assert_eq!(xs, [0, 1, 3], "{backend}: {v}");
+    }
+
+    // mixed-cause violation: every consistent behavior fails some invariant, but `x = 0` fails B
+    // while `x = 1` fails A
+    let mix_tla = dir.path().join("MixedFail.tla");
+    let mix_cfg = dir.path().join("MixedFail.cfg");
+    std::fs::write(
+        &mix_tla,
+        "---- MODULE MixedFail ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE x\n\
+         Init == x \\in {0, 1}\n\
+         Next == UNCHANGED x\n\
+         A == x = 0\n\
+         B == x = 1\n\
+         C == x < 2\n\
+         ====\n",
+    )
+    .expect("write spec");
+    std::fs::write(&mix_cfg, "INIT Init\nNEXT Next\nINVARIANTS A B\n").expect("write cfg");
+    let mix_spec = [
+        mix_tla.to_str().expect("UTF-8"),
+        mix_cfg.to_str().expect("UTF-8"),
+    ];
+    let empty_obs = log(dir.path(), "empty_obs.jsonl", &[r#"{}"#]);
+    let zero_obs = log(dir.path(), "zero_obs.jsonl", &[r#"{"x": 0}"#]);
+
+    for backend in ["jit", "rustc"] {
+        let (code, v) = conform_json(mix_spec, &empty_obs, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert!(
+            v["notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().any(|n| {
+                    n.as_str().is_some_and(|s| {
+                        s.contains("different consistent behaviors fail different checks")
+                            && s.contains("invariant A")
+                            && s.contains("invariant B")
+                            && s.contains("one witness")
+                    })
+                })),
+            "{backend}: {v}"
+        );
+
+        // when only x = 0 matches, only B fails so no mixed-cause note is emitted
+        let (code, v) = conform_json(mix_spec, &zero_obs, &["--cpu-backend", backend]);
+        assert_eq!(code, Some(22), "{backend}: {v}");
+        assert_eq!(v["violation"]["name"], "B", "{backend}: {v}");
+        assert!(
+            v["notes"]
+                .as_array()
+                .is_some_and(|notes| notes.iter().all(|n| {
+                    !n.as_str().is_some_and(|s| {
+                        s.contains("different consistent behaviors fail different checks")
+                    })
+                })),
+            "{backend}: {v}"
+        );
+    }
+
+    // multiple checked invariants with one undecidable check explicitly notes first-failure scope
+    let multi_cfg = dir.path().join("MultiCheck.cfg");
+    std::fs::write(&multi_cfg, "INIT Init\nNEXT Next\nINVARIANTS A C\n").expect("write cfg");
+    let multi_spec = [
+        mix_tla.to_str().expect("UTF-8"),
+        multi_cfg.to_str().expect("UTF-8"),
+    ];
+    let (code, v) = conform_json(multi_spec, &empty_obs, &[]);
+    assert_eq!(code, Some(0), "{v}");
+    assert!(
+        v["notes"]
+            .as_array()
+            .is_some_and(|notes| notes.iter().any(|n| {
+                n.as_str().is_some_and(|s| {
+                    s.contains("undecidable check: invariant A")
+                        && s.contains("stops at its first failure")
+                })
+            })),
+        "{v}"
+    );
+}

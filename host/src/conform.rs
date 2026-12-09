@@ -9,14 +9,15 @@
 //! the frontier the next observation starts from; each keeps a clean (non-violating) path and,
 //! when one exists, a violating witness path, each with the fewest hidden steps
 //!
-//! Along the way the invariants are checked on matched states and hidden states, initial-state
-//! PROPERTIES on the first observation's matches, and `[][A]_v` PROPERTIES on every step of
-//! Next. Under partial observations or hidden steps, a violation is reported only when every
-//! spec behavior consistent with the log up to that observation fails a check; if at least one
-//! consistent behavior satisfies all checks while another fails, exploration continues along
-//! both and a conforming run reports an undecidable-check note when the log ends. Temporal
-//! PROPERTIES go unchecked, as no finite log violates them, though an evaluation error in one
-//! counts as a failure too
+//! Along the way the invariants are checked on matched states and useful hidden states (only
+//! states lying on a path to a match, evaluated after the walk finds the matches),
+//! initial-state PROPERTIES on the first observation's matches, and `[][A]_v` PROPERTIES on
+//! every useful step of Next. Under partial observations or hidden steps, a violation is
+//! reported only when every spec behavior consistent with the log up to that observation fails
+//! a check; if at least one consistent behavior satisfies all checks while another fails,
+//! exploration continues along both and a conforming run reports an undecidable-check note when
+//! the log ends. Temporal PROPERTIES go unchecked, as no finite log violates them, though an
+//! evaluation error in one counts as a failure too
 //!
 //! A model that calls TLC's runtime operators runs as the search runs it: the ASSUMEs' and
 //! Init's register writes happen first (with their prints muted), and `TLCGet("level")` is the
@@ -31,8 +32,8 @@
 
 pub mod observe;
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -122,7 +123,8 @@ struct Failed {
 struct FrontierState {
     clean: Option<usize>,
     violated: Option<(usize, Failed)>,
-    /// Distinct `(kind, name)` checks that failed on any consistent behavior ending here
+    /// Distinct `(kind, name)` checks that appear as the first failure on some consistent
+    /// violating behavior ending here
     failures: Vec<(&'static str, String)>,
 }
 
@@ -134,21 +136,56 @@ impl FrontierState {
     }
 }
 
-/// A clean reference during `advance`: an existing clean frontier node, or the clean half of `tmp[i]`
+/// A source node in Phase 1's pure walk DAG: a frontier index or a hidden state `walk_tmp[i]`
+#[derive(Clone, Copy, Debug)]
+enum WalkRef {
+    Frontier(usize),
+    Tmp(usize),
+}
+
+/// An incoming step `(from, slot)` into a hidden state in Phase 1
+#[derive(Clone, Copy, Debug)]
+struct WalkEdge {
+    from: WalkRef,
+    slot: u32,
+}
+
+/// A hidden state reached in Phase 1 (before any invariants or action properties run)
+struct WalkTmp<St> {
+    state: St,
+    level: u64,
+    edges: Vec<WalkEdge>,
+}
+
+/// An incoming step `(from, via)` into a state matching observation `o` in Phase 1
+#[derive(Clone, Copy, Debug)]
+struct MatchEdge {
+    from: WalkRef,
+    via: Via,
+}
+
+/// A state matching observation `o` collected in Phase 1
+struct WalkMatch<St> {
+    state: St,
+    level: u64,
+    edges: Vec<MatchEdge>,
+}
+
+/// A clean reference during Phase 2: an existing clean frontier node, or the clean half of `tmp[i]`
 #[derive(Clone, Copy, Debug)]
 enum CleanRef {
     Node(usize),
     Tmp(usize),
 }
 
-/// A violating reference during `advance`: an existing violated frontier node, or the violated half of `tmp[i]`
+/// A violating reference during Phase 2: an existing violated frontier node, or the violated half of `tmp[i]`
 #[derive(Clone, Debug)]
 enum ViolRef {
     Node { id: usize, fail: Failed },
     Tmp(usize),
 }
 
-/// How the violated half of hidden state `tmp[i]` was reached
+/// How the violated half of useful hidden state `tmp[i]` was reached
 #[derive(Clone, Debug)]
 enum TmpViol {
     /// Came from a clean parent and failed `fail` on this step
@@ -157,7 +194,7 @@ enum TmpViol {
     Inherited { parent: ViolRef, slot: u32 },
 }
 
-/// A hidden state reached in one layer of `advance`, tracking both clean and violating reachability
+/// Checked reachability for a useful hidden state in Phase 2
 struct Tmp<St> {
     state: St,
     level: u64,
@@ -166,29 +203,13 @@ struct Tmp<St> {
     failures: Vec<(&'static str, String)>,
 }
 
-/// How the violated half of a matched state was reached in `advance`
+/// How the violated half of a matched state was reached in Phase 2
 #[derive(Clone, Debug)]
 enum FoundViol {
     /// Came from a clean parent and failed `fail` on the step into this matched state
     Here { parent: CleanRef, via: Via, fail: CheckFail },
     /// Came from an already-violated parent (via a step of Next or stuttering)
     Inherited { parent: ViolRef, via: Via },
-}
-
-/// A state matching observation `o` in `advance`
-struct FoundMatch<St> {
-    state: St,
-    level: u64,
-    clean: Option<(CleanRef, Via)>,
-    violated: Option<FoundViol>,
-    failures: Vec<(&'static str, String)>,
-}
-
-/// Source state in the current BFS layer of `advance`
-#[derive(Clone, Copy, Debug)]
-enum LayerRef {
-    Frontier(usize),
-    Tmp(usize),
 }
 
 /// A state a diagnosis walk reached: a node already kept, or a hidden state the walk holds
@@ -261,15 +282,35 @@ fn inv_kind(f: InvFailure) -> (&'static str, &'static str) {
     }
 }
 
-fn undecidable_note(kind: &str, name: &str) -> String {
+fn format_failure_label(kind: &str, name: &str) -> String {
+    match kind {
+        "invariant" | "action property" | "initial-state property" => format!("{kind} {name}"),
+        other => format!("{other} in {name}"),
+    }
+}
+
+fn undecidable_note(kind: &str, name: &str, multiple_checks: bool) -> String {
+    let caveat = if multiple_checks {
+        " (each violating path stops at its first failure, so later checks along those paths are not separately evaluated)"
+    } else {
+        ""
+    };
     match kind {
         "invariant" | "action property" | "initial-state property" => format!(
-            "undecidable check: {kind} {name} holds on some spec behaviors consistent with the log and is violated on others; observe more variables or lower --hidden to decide it"
+            "undecidable check: {kind} {name} holds on some spec behaviors consistent with the log and is violated on others{caveat}; observe more variables or lower --hidden to decide it"
         ),
         other => format!(
-            "undecidable check: {other} in {name} occurs on some spec behaviors consistent with the log while other consistent behaviors satisfy all checks; observe more variables or lower --hidden to decide it"
+            "undecidable check: {other} in {name} occurs on some spec behaviors consistent with the log while other consistent behaviors satisfy all checks{caveat}; observe more variables or lower --hidden to decide it"
         ),
     }
+}
+
+fn mixed_violation_note(obs_line: usize, failures: &[(&'static str, String)]) -> String {
+    let names: Vec<String> = failures.iter().map(|(k, n)| format_failure_label(k, n)).collect();
+    format!(
+        "every spec behavior consistent with the log up to log line {obs_line} fails a check, though different consistent behaviors fail different checks ({}); the reported violation is one witness",
+        names.join(", ")
+    )
 }
 
 /// The indices into `o.vars` of the variables `s` disagrees with, all of them when `all`,
@@ -456,16 +497,19 @@ impl<P: Spec> Engine<'_, P> {
     }
 
     /// Materializes a clean hidden path into `self.nodes`
-    fn keep_clean(&mut self, r: CleanRef, tmp: &[Tmp<P::St>], kept_clean: &mut HashMap<usize, usize>) -> usize {
+    fn keep_clean(&mut self, r: CleanRef, tmp: &[Option<Tmp<P::St>>], kept_clean: &mut HashMap<usize, usize>) -> usize {
         match r {
             CleanRef::Node(id) => id,
             CleanRef::Tmp(i) => {
                 if let Some(&id) = kept_clean.get(&i) {
                     return id;
                 }
-                let (parent_ref, slot) = tmp[i].clean.expect("CleanRef::Tmp always has a clean step");
+                let t = tmp[i].as_ref().expect("CleanRef::Tmp always points to a useful hidden state");
+                let (parent_ref, slot) = t.clean.expect("CleanRef::Tmp always has a clean step");
+                let state = t.state;
+                let level = t.level;
                 let parent = self.keep_clean(parent_ref, tmp, kept_clean);
-                self.nodes.push(Node { state: tmp[i].state, parent: Some(parent), via: Via::Slot(slot), line: None, level: tmp[i].level });
+                self.nodes.push(Node { state, parent: Some(parent), via: Via::Slot(slot), line: None, level });
                 let id = self.nodes.len() - 1;
                 kept_clean.insert(i, id);
                 id
@@ -478,7 +522,7 @@ impl<P: Spec> Engine<'_, P> {
         &mut self,
         r: &ViolRef,
         obs_line: usize,
-        tmp: &[Tmp<P::St>],
+        tmp: &[Option<Tmp<P::St>>],
         kept_clean: &mut HashMap<usize, usize>,
         kept_viol: &mut HashMap<usize, (usize, Failed)>,
     ) -> (usize, Failed) {
@@ -488,7 +532,10 @@ impl<P: Spec> Engine<'_, P> {
                 if let Some(res) = kept_viol.get(i) {
                     return res.clone();
                 }
-                let viol = tmp[*i].violated.as_ref().expect("ViolRef::Tmp always has a violated step");
+                let t = tmp[*i].as_ref().expect("ViolRef::Tmp always points to a useful hidden state");
+                let viol = t.violated.as_ref().expect("ViolRef::Tmp always has a violated step");
+                let state = t.state;
+                let level = t.level;
                 let (parent, slot, fail_here) = match viol {
                     TmpViol::Here { parent, slot, fail } => (self.keep_clean(*parent, tmp, kept_clean), *slot, Err(fail.clone())),
                     TmpViol::Inherited { parent, slot } => {
@@ -496,7 +543,7 @@ impl<P: Spec> Engine<'_, P> {
                         (p, *slot, Ok(f))
                     }
                 };
-                self.nodes.push(Node { state: tmp[*i].state, parent: Some(parent), via: Via::Slot(slot), line: None, level: tmp[*i].level });
+                self.nodes.push(Node { state, parent: Some(parent), via: Via::Slot(slot), line: None, level });
                 let id = self.nodes.len() - 1;
                 let fail = match fail_here {
                     Ok(f) => f,
@@ -509,64 +556,135 @@ impl<P: Spec> Engine<'_, P> {
     }
 
     /// Advances `frontier` to the spec states matching observation `o` (via stuttering unless
-    /// `--no-stutter`, or via `Next` after up to `--hidden` hidden steps), tracking clean and
-    /// violating reachability separately per state so a violation is reported only when every
-    /// consistent behavior violates a check
+    /// `--no-stutter`, or via `Next` after up to `--hidden` hidden steps) in two phases:
+    ///
+    /// 1. Pure walk collecting all matching states and the layered hidden-state DAG without
+    ///    running invariants or action properties, so dead-end hidden states never trigger
+    ///    speculative checks or register side effects before successors are enumerated.
+    /// 2. Backward reachability marking only hidden states that lead to a match, followed by
+    ///    a forward two-color (clean / violating) pass over that useful subgraph so a
+    ///    violation is reported only when every consistent behavior fails a check.
     fn advance(&mut self, frontier: &[FrontierState], o: &Observation, step_bits: &mut [u64]) -> Result<Vec<FrontierState>> {
         let hidden = self.c.hidden;
         let max = self.max();
-        let mut found: Vec<FoundMatch<P::St>> = Vec::new();
-        let mut found_at: HashMap<(Vec<u64>, u64), usize> = HashMap::new();
+        let mut matches: Vec<WalkMatch<P::St>> = Vec::new();
+        let mut match_at: HashMap<(Vec<u64>, u64), usize> = HashMap::new();
 
-        let ensure_found = |found: &mut Vec<FoundMatch<P::St>>, found_at: &mut HashMap<(Vec<u64>, u64), usize>, state: P::St, level: u64| -> Result<usize> {
+        let ensure_match = |matches: &mut Vec<WalkMatch<P::St>>, match_at: &mut HashMap<(Vec<u64>, u64), usize>, state: P::St, level: u64| -> Result<usize> {
             let k = key::<P>(&state, level);
-            if let Some(&idx) = found_at.get(&k) {
+            if let Some(&idx) = match_at.get(&k) {
                 return Ok(idx);
             }
-            let idx = found.len();
-            found.push(FoundMatch { state, level, clean: None, violated: None, failures: Vec::new() });
-            if found.len() > max {
+            if matches.len() >= max {
                 bail!("more than --max-frontier {max} spec states match log line {}; observe more variables, or raise --max-frontier", o.line);
             }
-            found_at.insert(k, idx);
+            let idx = matches.len();
+            matches.push(WalkMatch { state, level, edges: Vec::new() });
+            match_at.insert(k, idx);
             Ok(idx)
         };
 
+        // Phase 1: pure walk (stuttering, then 0..=hidden steps of Next)
         if !self.c.no_stutter && allowed(o, Via::Stutter) {
-            for fs in frontier {
+            for (fi, fs) in frontier.iter().enumerate() {
                 let rep = fs.rep_node();
                 let (state, level) = (self.nodes[rep].state, self.nodes[rep].level);
-                if !wrong::<P>(o, &state, false)?.is_empty() {
-                    continue;
-                }
-                let idx = ensure_found(&mut found, &mut found_at, state, level)?;
-                if let Some(cid) = fs.clean
-                    && found[idx].clean.is_none()
-                {
-                    found[idx].clean = Some((CleanRef::Node(cid), Via::Stutter));
-                }
-                if let Some((vid, ref fail)) = fs.violated {
-                    merge_failures(&mut found[idx].failures, &fs.failures);
-                    if found[idx].violated.is_none() {
-                        found[idx].violated = Some(FoundViol::Inherited {
-                            parent: ViolRef::Node { id: vid, fail: fail.clone() },
-                            via: Via::Stutter,
-                        });
-                    }
+                if wrong::<P>(o, &state, false)?.is_empty() {
+                    let idx = ensure_match(&mut matches, &mut match_at, state, level)?;
+                    matches[idx].edges.push(MatchEdge { from: WalkRef::Frontier(fi), via: Via::Stutter });
                 }
             }
         }
 
-        let mut tmp: Vec<Tmp<P::St>> = Vec::new();
-        let mut layer: Vec<LayerRef> = (0..frontier.len()).map(LayerRef::Frontier).collect();
+        let mut walk_tmp: Vec<WalkTmp<P::St>> = Vec::new();
+        let mut layer: Vec<WalkRef> = (0..frontier.len()).map(WalkRef::Frontier).collect();
         let mut succ: Vec<(u32, P::St)> = Vec::new();
 
         for depth in 0..=hidden {
             let mut seen: HashMap<(Vec<u64>, u64), usize> = HashMap::new();
-            let mut next: Vec<LayerRef> = Vec::new();
-            for lr in layer {
-                let (s, level, clean_ref, viol_src) = match lr {
-                    LayerRef::Frontier(fi) => {
+            let mut next: Vec<WalkRef> = Vec::new();
+            for wr in layer {
+                let (s, level) = match wr {
+                    WalkRef::Frontier(fi) => {
+                        let rep = frontier[fi].rep_node();
+                        (self.nodes[rep].state, self.nodes[rep].level)
+                    }
+                    WalkRef::Tmp(ti) => (walk_tmp[ti].state, walk_tmp[ti].level),
+                };
+                succ.clear();
+                at_level(level);
+                P::traced_successors(&s, &mut |k, t| succ.push((k, *t)));
+                self.explored += succ.len() as u64;
+                for &(k, t) in &succ {
+                    let next_level = level + 1;
+                    if allowed(o, Via::Slot(k)) && wrong::<P>(o, &t, false)?.is_empty() {
+                        let idx = ensure_match(&mut matches, &mut match_at, t, next_level)?;
+                        matches[idx].edges.push(MatchEdge { from: wr, via: Via::Slot(k) });
+                    }
+                    if depth < hidden {
+                        let tk = key::<P>(&t, next_level);
+                        match seen.entry(tk) {
+                            Entry::Occupied(e) => {
+                                walk_tmp[*e.get()].edges.push(WalkEdge { from: wr, slot: k });
+                            }
+                            Entry::Vacant(e) => {
+                                if next.len() >= max {
+                                    bail!(
+                                        "more than --max-frontier {} states lie {} hidden step(s) past the states matched before log line {}; observe more variables, lower --hidden, or raise --max-frontier",
+                                        self.c.max_frontier,
+                                        depth + 1,
+                                        o.line
+                                    );
+                                }
+                                let ti = walk_tmp.len();
+                                e.insert(ti);
+                                walk_tmp.push(WalkTmp { state: t, level: next_level, edges: vec![WalkEdge { from: wr, slot: k }] });
+                                next.push(WalkRef::Tmp(ti));
+                            }
+                        }
+                    }
+                }
+            }
+            layer = next;
+        }
+
+        if matches.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Phase 2a: mark only hidden states that lie on at least one path to a match
+        let mut useful = vec![false; walk_tmp.len()];
+        let mut stack: Vec<usize> = matches
+            .iter()
+            .flat_map(|m| m.edges.iter())
+            .filter_map(|e| match e.from {
+                WalkRef::Tmp(ti) => Some(ti),
+                WalkRef::Frontier(_) => None,
+            })
+            .collect();
+        while let Some(ti) = stack.pop() {
+            if std::mem::replace(&mut useful[ti], true) {
+                continue;
+            }
+            for e in &walk_tmp[ti].edges {
+                if let WalkRef::Tmp(p) = e.from {
+                    stack.push(p);
+                }
+            }
+        }
+
+        // Phase 2b: forward two-color check pass over useful hidden states (already in layer order)
+        let mut tmp: Vec<Option<Tmp<P::St>>> = (0..walk_tmp.len()).map(|_| None).collect();
+        for (ti, wt) in walk_tmp.iter().enumerate() {
+            if !useful[ti] {
+                continue;
+            }
+            let mut clean: Option<(CleanRef, u32)> = None;
+            let mut violated: Option<TmpViol> = None;
+            let mut failures: Vec<(&'static str, String)> = Vec::new();
+            for edge in &wt.edges {
+                let (src_state, src_level, clean_ref, viol_src) = match edge.from {
+                    WalkRef::Frontier(fi) => {
                         let fs = &frontier[fi];
                         let rep = fs.rep_node();
                         (
@@ -578,123 +696,130 @@ impl<P: Spec> Engine<'_, P> {
                                 .map(|(id, f)| (ViolRef::Node { id: *id, fail: f.clone() }, fs.failures.clone())),
                         )
                     }
-                    LayerRef::Tmp(ti) => {
-                        let t = &tmp[ti];
+                    WalkRef::Tmp(p) => {
+                        let pt = tmp[p].as_ref().expect("parent hidden state in earlier layer is already checked");
                         (
-                            t.state,
-                            t.level,
-                            t.clean.as_ref().map(|_| CleanRef::Tmp(ti)),
-                            t.violated.as_ref().map(|_| (ViolRef::Tmp(ti), t.failures.clone())),
+                            pt.state,
+                            pt.level,
+                            pt.clean.as_ref().map(|_| CleanRef::Tmp(p)),
+                            pt.violated.as_ref().map(|_| (ViolRef::Tmp(p), pt.failures.clone())),
                         )
                     }
                 };
-                succ.clear();
-                at_level(level);
-                P::traced_successors(&s, &mut |k, t| succ.push((k, *t)));
-                self.explored += succ.len() as u64;
-                for &(k, t) in &succ {
-                    let next_level = level + 1;
-                    let matches_obs = allowed(o, Via::Slot(k)) && wrong::<P>(o, &t, false)?.is_empty();
-                    let need_hidden = depth < hidden;
-                    if !matches_obs && !need_hidden {
-                        continue;
-                    }
-                    let step_fail = if clean_ref.is_some() { self.check_step(&s, &t, level, step_bits)? } else { None };
-                    if matches_obs {
-                        let idx = ensure_found(&mut found, &mut found_at, t, next_level)?;
-                        if let Some(c_ref) = clean_ref {
-                            match &step_fail {
-                                None => {
-                                    if found[idx].clean.is_none() {
-                                        found[idx].clean = Some((c_ref, Via::Slot(k)));
-                                    }
-                                }
-                                Some(cf) => {
-                                    push_failure(&mut found[idx].failures, cf.kind, &cf.name);
-                                    if found[idx].violated.is_none() {
-                                        found[idx].violated = Some(FoundViol::Here { parent: c_ref, via: Via::Slot(k), fail: cf.clone() });
-                                    }
-                                }
+                if let Some(c_ref) = clean_ref {
+                    match self.check_step(&src_state, &wt.state, src_level, step_bits)? {
+                        None => {
+                            if clean.is_none() {
+                                clean = Some((c_ref, edge.slot));
                             }
                         }
-                        if let Some((ref v_ref, ref v_fails)) = viol_src {
-                            merge_failures(&mut found[idx].failures, v_fails);
-                            if found[idx].violated.is_none() {
-                                found[idx].violated = Some(FoundViol::Inherited { parent: v_ref.clone(), via: Via::Slot(k) });
-                            }
-                        }
-                    }
-                    if need_hidden {
-                        let tk = key::<P>(&t, next_level);
-                        let ti = match seen.get(&tk) {
-                            Some(&i) => i,
-                            None => {
-                                let i = tmp.len();
-                                tmp.push(Tmp { state: t, level: next_level, clean: None, violated: None, failures: Vec::new() });
-                                next.push(LayerRef::Tmp(i));
-                                if next.len() > max {
-                                    bail!(
-                                        "more than --max-frontier {} states lie {} hidden step(s) past the states matched before log line {}; observe more variables, lower --hidden, or raise --max-frontier",
-                                        self.c.max_frontier,
-                                        depth + 1,
-                                        o.line
-                                    );
-                                }
-                                seen.insert(tk, i);
-                                i
-                            }
-                        };
-                        if let Some(c_ref) = clean_ref {
-                            match step_fail {
-                                None => {
-                                    if tmp[ti].clean.is_none() {
-                                        tmp[ti].clean = Some((c_ref, k));
-                                    }
-                                }
-                                Some(cf) => {
-                                    push_failure(&mut tmp[ti].failures, cf.kind, &cf.name);
-                                    if tmp[ti].violated.is_none() {
-                                        tmp[ti].violated = Some(TmpViol::Here { parent: c_ref, slot: k, fail: cf });
-                                    }
-                                }
-                            }
-                        }
-                        if let Some((ref v_ref, ref v_fails)) = viol_src {
-                            merge_failures(&mut tmp[ti].failures, v_fails);
-                            if tmp[ti].violated.is_none() {
-                                tmp[ti].violated = Some(TmpViol::Inherited { parent: v_ref.clone(), slot: k });
+                        Some(cf) => {
+                            push_failure(&mut failures, cf.kind, &cf.name);
+                            if violated.is_none() {
+                                violated = Some(TmpViol::Here { parent: c_ref, slot: edge.slot, fail: cf });
                             }
                         }
                     }
                 }
+                if let Some((v_ref, v_fails)) = viol_src {
+                    merge_failures(&mut failures, &v_fails);
+                    if violated.is_none() {
+                        violated = Some(TmpViol::Inherited { parent: v_ref, slot: edge.slot });
+                    }
+                }
             }
-            layer = next;
+            tmp[ti] = Some(Tmp { state: wt.state, level: wt.level, clean, violated, failures });
         }
 
+        // Phase 2c: check incoming edges into each matched state and materialize frontier nodes
         let mut kept_clean: HashMap<usize, usize> = HashMap::new();
         let mut kept_viol: HashMap<usize, (usize, Failed)> = HashMap::new();
-        let mut matched = Vec::with_capacity(found.len());
-        for m in found {
-            let clean = m.clean.map(|(c_ref, via)| {
+        let mut matched = Vec::with_capacity(matches.len());
+        for wm in matches {
+            let mut clean: Option<(CleanRef, Via)> = None;
+            let mut violated: Option<FoundViol> = None;
+            let mut failures: Vec<(&'static str, String)> = Vec::new();
+            for edge in wm.edges {
+                let (src_state, src_level, clean_ref, viol_src) = match edge.from {
+                    WalkRef::Frontier(fi) => {
+                        let fs = &frontier[fi];
+                        let rep = fs.rep_node();
+                        (
+                            self.nodes[rep].state,
+                            self.nodes[rep].level,
+                            fs.clean.map(CleanRef::Node),
+                            fs.violated
+                                .as_ref()
+                                .map(|(id, f)| (ViolRef::Node { id: *id, fail: f.clone() }, fs.failures.clone())),
+                        )
+                    }
+                    WalkRef::Tmp(p) => {
+                        let pt = tmp[p].as_ref().expect("useful hidden state is already checked");
+                        (
+                            pt.state,
+                            pt.level,
+                            pt.clean.as_ref().map(|_| CleanRef::Tmp(p)),
+                            pt.violated.as_ref().map(|_| (ViolRef::Tmp(p), pt.failures.clone())),
+                        )
+                    }
+                };
+                if matches!(edge.via, Via::Stutter) {
+                    // a stuttering step repeats a state already checked
+                    if let Some(c_ref) = clean_ref
+                        && clean.is_none()
+                    {
+                        clean = Some((c_ref, Via::Stutter));
+                    }
+                    if let Some((v_ref, v_fails)) = viol_src {
+                        merge_failures(&mut failures, &v_fails);
+                        if violated.is_none() {
+                            violated = Some(FoundViol::Inherited { parent: v_ref, via: Via::Stutter });
+                        }
+                    }
+                } else {
+                    if let Some(c_ref) = clean_ref {
+                        match self.check_step(&src_state, &wm.state, src_level, step_bits)? {
+                            None => {
+                                if clean.is_none() {
+                                    clean = Some((c_ref, edge.via));
+                                }
+                            }
+                            Some(cf) => {
+                                push_failure(&mut failures, cf.kind, &cf.name);
+                                if violated.is_none() {
+                                    violated = Some(FoundViol::Here { parent: c_ref, via: edge.via, fail: cf });
+                                }
+                            }
+                        }
+                    }
+                    if let Some((v_ref, v_fails)) = viol_src {
+                        merge_failures(&mut failures, &v_fails);
+                        if violated.is_none() {
+                            violated = Some(FoundViol::Inherited { parent: v_ref, via: edge.via });
+                        }
+                    }
+                }
+            }
+            let clean_node = clean.map(|(c_ref, via)| {
                 let parent = self.keep_clean(c_ref, &tmp, &mut kept_clean);
-                self.nodes.push(Node { state: m.state, parent: Some(parent), via, line: Some(o.line), level: m.level });
+                self.nodes.push(Node { state: wm.state, parent: Some(parent), via, line: Some(o.line), level: wm.level });
                 self.nodes.len() - 1
             });
-            let violated = m.violated.map(|fv| match fv {
+            let viol_node = violated.map(|fv| match fv {
                 FoundViol::Here { parent, via, fail } => {
                     let parent = self.keep_clean(parent, &tmp, &mut kept_clean);
-                    self.nodes.push(Node { state: m.state, parent: Some(parent), via, line: Some(o.line), level: m.level });
+                    self.nodes.push(Node { state: wm.state, parent: Some(parent), via, line: Some(o.line), level: wm.level });
                     let id = self.nodes.len() - 1;
                     (id, Failed { node: id, obs_line: o.line, kind: fail.kind, name: fail.name })
                 }
                 FoundViol::Inherited { parent, via } => {
                     let (parent, fail) = self.keep_violated(&parent, o.line, &tmp, &mut kept_clean, &mut kept_viol);
-                    self.nodes.push(Node { state: m.state, parent: Some(parent), via, line: Some(o.line), level: m.level });
+                    self.nodes.push(Node { state: wm.state, parent: Some(parent), via, line: Some(o.line), level: wm.level });
                     let id = self.nodes.len() - 1;
                     (id, fail)
                 }
             });
-            matched.push(FrontierState { clean, violated, failures: m.failures });
+            matched.push(FrontierState { clean: clean_node, violated: viol_node, failures });
         }
         Ok(matched)
     }
@@ -943,6 +1068,7 @@ pub fn run<P: Spec>(args: &GenArgs, c: &ConformArgs) -> Result<Value> {
         notes.push("the model writes TLC's registers with TLCSet as it steps, so a register it reads holds what conform's own order of steps left there, which need not be the order of the system's or of TLC's search".to_string());
     }
     let checked_props: Vec<&str> = checks.init.iter().chain(checks.action).map(|(p, _)| *p).collect();
+    let total_checked = (if checks.invariants { meta.invariant_names.len() } else { 0 }) + checked_props.len();
     let mut e = Engine::<P> { c, nodes: Vec::new(), checks, explored: 0, frontier_max: 0 };
 
     let live = &meta.live;
@@ -989,6 +1115,13 @@ pub fn run<P: Spec>(args: &GenArgs, c: &ConformArgs) -> Result<Value> {
         e.frontier_max = e.frontier_max.max(frontier.len());
         // report a violation only when every consistent behavior up to this observation fails
         if frontier.iter().all(|fs| fs.clean.is_none()) {
+            let mut all_failures: Vec<(&'static str, String)> = Vec::new();
+            for fs in &frontier {
+                merge_failures(&mut all_failures, &fs.failures);
+            }
+            if all_failures.len() > 1 {
+                notes.push(mixed_violation_note(o.line, &all_failures));
+            }
             let (_, fail) = frontier.iter().find_map(|fs| fs.violated.as_ref()).expect("non-empty frontier without clean paths has a violation");
             outcome = json!({"verdict": "violation", "violation": e.violation(fail)?});
             break;
@@ -1002,7 +1135,7 @@ pub fn run<P: Spec>(args: &GenArgs, c: &ConformArgs) -> Result<Value> {
             merge_failures(&mut undecidable, &fs.failures);
         }
         for (kind, name) in &undecidable {
-            notes.push(undecidable_note(kind, name));
+            notes.push(undecidable_note(kind, name, total_checked > 1));
         }
     }
     // `warpspec conform` passes `--no-trace` unless `--behavior` is requested; `--behavior`
@@ -1021,7 +1154,8 @@ pub fn run<P: Spec>(args: &GenArgs, c: &ConformArgs) -> Result<Value> {
         "unchecked_properties": unchecked,
         "notes": notes,
     });
-    if conforms && want_behavior
+    if conforms
+        && want_behavior
         && let Some(clean_id) = frontier.iter().find_map(|fs| fs.clean)
     {
         report["behavior"] = e.trace(clean_id)?;
