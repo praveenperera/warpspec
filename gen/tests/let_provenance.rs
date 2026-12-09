@@ -378,6 +378,28 @@ fn combine_non_lazy_image_deep_projections_and_effectful_let_domain() {
         String::from_utf8_lossy(&res_rec.stderr)
     );
 
+    // Local recursive closure capturing different operators (`Run(Pure, 0)` before
+    // `Run(Read, 0)`) must NOT conflate the two closures in `reaches_rt_ops`.
+    let tla_rec_cap = dir.path().join("RecursiveClosureCapturedOp.tla");
+    let cfg_rec_cap = dir.path().join("RecursiveClosureCapturedOp.cfg");
+    let out_rec_cap = dir.path().join("RecursiveClosureCapturedOp.rs");
+    std::fs::write(
+        &tla_rec_cap,
+        "---- MODULE RecursiveClosureCapturedOp ----\nEXTENDS Integers, TLC\nVARIABLE v\nASSUME TLCSet(1, 0)\nPure(k) == 0\nRead(k) == TLCGet(k)\nRun(Op(_), n) == LET RECURSIVE F(_) F(m) == IF m = 0 THEN Op(1) ELSE F(m - 1) IN F(n)\nInit == v = 0\nNext == UNCHANGED v\nInv == LET f == IF Run(Pure, 0) = 0 /\\ Run(Read, 0) = 0 THEN [i \\in {0} |-> 0] ELSE [i \\in {0} |-> 1] IN f[0] = 0 /\\ TLCSet(1, 1) /\\ f[0] = 0\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg_rec_cap, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let res_rec_cap = generate(&tla_rec_cap, &cfg_rec_cap, &out_rec_cap);
+    assert!(
+        !res_rec_cap.status.success(),
+        "RecursiveClosureCapturedOp must fail closed when second closure captures Read/TLCGet"
+    );
+    let rec_cap_err = String::from_utf8_lossy(&res_rec_cap.stderr);
+    assert!(
+        rec_cap_err.contains("cached LET function with effectful domain or projection"),
+        "expected cached LET setup guard diagnostic, got:\n{rec_cap_err}"
+    );
+
     // Pure local `TLCGet(k) == k` without EXTENDS TLC must NOT be treated as TLC's runtime op.
     let tla_pure_get = dir.path().join("PureLocalTlcGet.tla");
     let cfg_pure_get = dir.path().join("PureLocalTlcGet.cfg");

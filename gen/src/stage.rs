@@ -16128,7 +16128,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             env: &Env<'a>,
             visits: &mut usize,
             seen: &mut HashSet<(usize, u64)>,
-            rec_bodies: &mut HashSet<usize>,
+            rec_bodies: &mut HashSet<(usize, u64)>,
         ) -> bool {
             if *visits >= MAX_VISITS {
                 return true;
@@ -16176,19 +16176,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         return matches!(std_name, "Print" | "PrintT" | "TLCSet" | "TLCGet");
                     }
                     // Break cycles on pure value-parameter recursive definitions (whose args
-                    // were already walked above) so `F(n) == IF n = 0 THEN 0 ELSE F(n - 1)`
-                    // terminates immediately instead of hitting `MAX_VISITS`.
-                    let value_only_rec = match lookup_frame(env, n).map(|f| &f.b) {
-                        Some(Bind::Op(_, ar, body, _)) => {
-                            g.is_recursive(n, body) && ar.is_none_or(|a| a.iter().all(|&k| k == 0))
-                        }
-                        Some(_) => false,
+                    // were already walked above), keyed on `(body_ptr, captured_env_id)` so
+                    // distinct closures capturing different operators (e.g. `Run(Pure, 0)` vs
+                    // `Run(Read, 0)`) are never conflated.
+                    let rec_key: Option<(usize, u64)> = match lookup_frame(env, n).map(|f| &f.b) {
+                        Some(Bind::Op(_, ar, body, captured)) => (g.is_recursive(n, body)
+                            && ar.is_none_or(|a| a.iter().all(|&k| k == 0)))
+                        .then_some((*body as *const Ast as usize, frame_id(captured))),
+                        Some(_) => None,
                         None => {
                             let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
-                            g.defs.get(r).is_some_and(|d| {
-                                !g.evaluated.contains(r)
+                            g.defs.get(r).and_then(|d| {
+                                (!g.evaluated.contains(r)
                                     && g.is_recursive(r, &d.body)
-                                    && d.op_arity.iter().all(|&k| k == 0)
+                                    && d.op_arity.iter().all(|&k| k == 0))
+                                .then_some((&d.body as *const Ast as usize, 0))
                             })
                         }
                     };
@@ -16196,7 +16198,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     // LAMBDAs, local operators, and `.cfg` substitutions bind accurately.
                     match g.user_call(env, n, args) {
                         Ok(Some((body, call_env))) => {
-                            if value_only_rec && !rec_bodies.insert(body as *const Ast as usize) {
+                            if let Some(rk) = rec_key
+                                && !rec_bodies.insert(rk)
+                            {
                                 return false;
                             }
                             walk(g, body, &call_env, visits, seen, rec_bodies)
