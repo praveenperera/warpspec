@@ -2414,10 +2414,6 @@ pub(crate) struct SymChunkSink<'a, P: Spec, V> {
 }
 
 impl<'a, P: Spec, V: Fn(u64) -> bool> SymChunkSink<'a, P, V> {
-    pub(crate) fn new(visited: V, seen: &'a mut trace::FpSet) -> Self {
-        Self::capped(visited, seen, usize::MAX)
-    }
-
     pub(crate) fn capped(visited: V, seen: &'a mut trace::FpSet, cap: usize) -> Self {
         seen.clear();
         Self { visited, seen, cap, overflowed: false, chunk: SymChunk::default() }
@@ -2825,7 +2821,8 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             let chunks = chunks_of_len(&cur, SYM_CHUNK);
             let max_chunks = (threads * 4).max(16);
             let cand_bytes = std::mem::size_of::<(P::St, u64)>().max(1) as u64;
-            let cand_budget = (level.0.len() as u64).min((64 << 20) / cand_bytes).max(1);
+            let slot_cap = level.0.len();
+            let cand_budget = (slot_cap as u64).min((64 << 20) / cand_bytes).max(1);
             let mut ordered = Chunks::<(P::St, u64, usize)>::new();
             let mut from = 0usize;
             while from < chunks.len() {
@@ -2856,7 +2853,7 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
                                     let mut sink = SymChunkSink::<P, _>::capped(
                                         |fp| v.has(fp),
                                         &mut seen,
-                                        usize::try_from(cand_budget).unwrap_or(usize::MAX),
+                                        slot_cap,
                                     );
                                     for s in slice {
                                         if sink.overflowed {
@@ -4679,6 +4676,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 // read-only table, then commit them in exact frontier order so earlier parents
                 // always win shared orbits and the next frontier preserves 1-worker BFS order.
                 let probes = room.probes(&table);
+                let fixed_cap = if auto.is_none() { table.0.len() } else { usize::MAX };
                 let max_chunks = (threads * 4).max(16);
                 let batch_end = (from + max_chunks).min(chunks.len());
                 let cand_bytes = std::mem::size_of::<(P::St, u64)>().max(1) as u64;
@@ -4705,11 +4703,15 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                                     let (g, a) = chunks[k];
                                     let seg = &cur[g];
                                     let slice = &seg[a..(a + SYM_CHUNK).min(seg.len())];
-                                    let mut sink = SymChunkSink::<P, _>::new(
+                                    let mut sink = SymChunkSink::<P, _>::capped(
                                         |fp| table.contains_within::<P>(fp, probes),
                                         &mut seen,
+                                        fixed_cap,
                                     );
                                     for s in slice {
+                                        if sink.overflowed {
+                                            break;
+                                        }
                                         let n = match props {
                                             Props::Off => P::successors(s, inline, &mut sink),
                                             Props::Checked => {
@@ -4764,14 +4766,18 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     }
                     sink.gen_all += chunk.gen_all;
                     sink.gen_in += chunk.gen_in;
-                    if chunk.err != 0 {
-                        sink.record(Faults { err: chunk.err, inv: chunk.inv }, Site::Counted);
+                    let pre_err = chunk.err & !ERR_TABLE_FULL;
+                    if pre_err != 0 {
+                        sink.record(Faults { err: pre_err, inv: chunk.inv }, Site::Counted);
                     }
                     for (t, fp) in chunk.cands {
                         sink.admit_fp(&t, fp, Admit::Check);
                         if sink.table.failed() || sink.done() {
                             break;
                         }
+                    }
+                    if chunk.err & ERR_TABLE_FULL != 0 && !sink.table.failed() {
+                        sink.fail(ERR_TABLE_FULL);
                     }
                     from = k + 1;
                     if sink.table.failed() {

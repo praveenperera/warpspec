@@ -1050,9 +1050,8 @@ fn run_plain_symmetry<D: BfsDevice>(
 
                 gen_all += exp.gen_all;
                 gen_in += exp.gen_in;
-                level_err |= exp.err;
-                level_inv = min_nonzero(level_inv, exp.inv);
 
+                let mut terminal_table_full = false;
                 if exp.n_cand > 0 {
                     let (fps, keys) = dev.sym_read_candidates(&state, exp.n_cand)?;
                     let winners = crate::symmetry::select_winners(&fps, &keys);
@@ -1123,13 +1122,15 @@ fn run_plain_symmetry<D: BfsDevice>(
                                 max_slots = slots;
                             }
                             level_err |= cm.err;
+                            terminal_table_full = cm.err & ERR_TABLE_FULL != 0;
                             break;
                         }
 
                         next_offset += n_win;
-                        // On a fixed table that filled under SYMMETRY, stop before checking any
-                        // later span that might contain a copy of a dropped orbit.
-                        if level_err & ERR_TABLE_FULL != 0 {
+                        // On a fixed table that filled under SYMMETRY, stop before merging this
+                        // span's expansion faults (e.g. a later parent's deadlock) or checking
+                        // any later span that might contain a copy of a dropped orbit.
+                        if terminal_table_full {
                             break;
                         }
                         if next_offset > frontier {
@@ -1137,10 +1138,16 @@ fn run_plain_symmetry<D: BfsDevice>(
                             if frontier < max_frontier
                                 && level_err & !(ERR_FRONTIER_FULL | ERR_TABLE_FULL) == 0
                             {
+                                level_err |= exp.err;
+                                level_inv = min_nonzero(level_inv, exp.inv);
                                 break;
                             }
                         }
                     }
+                }
+                if !terminal_table_full {
+                    level_err |= exp.err;
+                    level_inv = min_nonzero(level_inv, exp.inv);
                 }
                 a = b;
             }

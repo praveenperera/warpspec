@@ -778,11 +778,14 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                     gen_all: u64,
                     gen_in: u64,
                     found: Found<St>,
+                    overflowed: bool,
                 }
                 struct SymContSink<'a, P: Spec> {
                     table: &'a FpTable,
                     probes: u64,
                     seen: &'a mut FpSet,
+                    cap: usize,
+                    overflowed: bool,
                     at: Met,
                     cands: Vec<(P::St, u64, Met)>,
                     gen_all: u64,
@@ -794,13 +797,22 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                     }
                     fn emit(&mut self, s: &P::St) {
                         self.gen_in += 1;
+                        if self.overflowed {
+                            return;
+                        }
                         let fp = P::fingerprint(s);
                         if self.table.contains_within::<P>(fp, self.probes) {
                             return;
                         }
-                        if self.seen.insert(fp) {
-                            self.cands.push((*s, fp, self.at));
+                        if self.seen.contains(&fp) {
+                            return;
                         }
+                        if self.cands.len() >= self.cap {
+                            self.overflowed = true;
+                            return;
+                        }
+                        self.seen.insert(fp);
+                        self.cands.push((*s, fp, self.at));
                     }
                     fn overflow(&mut self) {}
                     fn pruned(&mut self, _: u32) {}
@@ -809,6 +821,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                     }
                 }
                 let probes = room.probes(&table);
+                let fixed_cap = if auto.is_none() { table.0.len() } else { usize::MAX };
                 let max_chunks = (threads * 4).max(16);
                 let batch_end = (from + max_chunks).min(chunks.len());
                 let cand_bytes = std::mem::size_of::<(P::St, u64, Met)>().max(1) as u64;
@@ -839,6 +852,8 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                                         table,
                                         probes,
                                         seen: &mut seen,
+                                        cap: fixed_cap,
+                                        overflowed: false,
                                         at: Met::somewhere(depth),
                                         cands: Vec::new(),
                                         gen_all: 0,
@@ -846,6 +861,9 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                                     };
                                     let mut local_found = Found::default();
                                     for (j, s) in slice.iter().enumerate() {
+                                        if sink.overflowed {
+                                            break;
+                                        }
                                         let at = Met::at(depth, (seg_base[g] + a + j) as u64);
                                         sink.at = at;
                                         let notes = expand_noting::<P, _>(s, inline, deadlock, depth, at, &mut sink);
@@ -859,6 +877,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                                             gen_all: sink.gen_all,
                                             gen_in: sink.gen_in,
                                             found: local_found,
+                                            overflowed: sink.overflowed,
                                         },
                                     ));
                                 }
@@ -886,6 +905,9 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         if sink.table.failed() || sink.full {
                             break;
                         }
+                    }
+                    if chunk.overflowed {
+                        sink.full = true;
                     }
                     from = k + 1;
                     if sink.table.failed()

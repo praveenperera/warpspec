@@ -99,7 +99,8 @@ impl<P: Spec> Cpu<P> {
             let n_chunks = states[0].len().div_ceil(CHUNK);
             let max_chunks = (self.threads * 4).max(16);
             let cand_bytes = std::mem::size_of::<(P::St, u64)>().max(1) as u64;
-            let cand_budget = (level.0.len() as u64).min((64 << 20) / cand_bytes).max(1);
+            let slot_cap = level.0.len();
+            let cand_budget = (slot_cap as u64).min((64 << 20) / cand_bytes).max(1);
             let mut from = 0usize;
             while from < n_chunks && !full {
                 let batch_end = (from + max_chunks).min(n_chunks);
@@ -123,7 +124,7 @@ impl<P: Spec> Cpu<P> {
                                     let mut sink = SymChunkSink::<P, _>::capped(
                                         |fp| hot.has(fp),
                                         &mut seen,
-                                        usize::try_from(cand_budget).unwrap_or(usize::MAX),
+                                        slot_cap,
                                     );
                                     let mut x = W::Extra::default();
                                     for s in slice {

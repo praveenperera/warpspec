@@ -1428,6 +1428,51 @@ fn plain_symmetry_fixed_frontier_one_handles_duplicate_orbit_from_single_parent(
     assert_eq!(out.totals.depth, 2); // depth 1 = Init (state 0), depth 2 = state 10
 }
 
+#[test]
+fn plain_symmetry_terminal_table_full_never_masks_with_later_parent_deadlock() {
+    // Fixed table of 2 slots holds Init {10, 20} (2 distinct states, 0 slots left).
+    // At level 1: Parent 0 (state 10) emits winner 100 (violates Inv, dropped by ERR_TABLE_FULL);
+    // Parent 1 (state 20) deadlocks. Because Parent 0's winner could not be checked, the search
+    // must report ERR_TABLE_FULL alone, NEVER ERR_DEADLOCK!
+    let dev = MockBfsModel {
+        succ: |s| match s {
+            10 => vec![100],
+            20 => vec![],
+            _ => vec![s],
+        },
+        fp: |s| s + 1,
+        inv: |s| if s == 100 { 1 } else { 0 },
+        deadlock: true,
+        mem_words: 0,
+    };
+    let mut meta = base_meta(vec![10, 20], vec!["Inv"]);
+    meta.symmetry = true;
+    let cfg = PlainConfig {
+        slots: 2,
+        max_slots: 2,
+        frontier: 8,
+        max_frontier: 8,
+        batch: 4,
+        grow_load: 0.5,
+        fourfold_below: 1 << 26,
+        max_in_flight: 1,
+        progress_every: Duration::ZERO,
+        levels: false,
+        progress: None,
+        log2_grows: false,
+        log_post_level: false,
+    };
+    let out = run_plain(&dev, &meta, &cfg, Instant::now()).unwrap();
+    let stop = out
+        .stop
+        .expect("fixed 2-slot table stops on ERR_TABLE_FULL");
+    assert_eq!(
+        stop.err, ERR_TABLE_FULL,
+        "must report capacity alone, not later parent's deadlock: {stop:?}"
+    );
+    assert_eq!(stop.inv, 0);
+}
+
 // ---------------------------------------------------------------------------
 // 3. Shared SpillDevice mock + host-compact & --spill tests
 // ---------------------------------------------------------------------------
