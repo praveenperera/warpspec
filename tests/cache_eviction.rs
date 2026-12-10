@@ -2515,7 +2515,8 @@ fn an_interrupted_rustc_build_leaves_a_build_directory_the_next_check_reuses() {
         );
         assert_eq!(refused.status.code(), Some(1), "{rel}: {said}");
         assert!(
-            said.contains("refusing to build into contaminated or symlinked build directory"),
+            said.contains("refusing to build into contaminated or symlinked build directory")
+                && said.contains("remove the directory to let warpspec rebuild it"),
             "{rel}: {said}"
         );
         run_ok(bare(&["cache", "clean", "--all", "--json", "--cache-dir"]).arg(&cache));
@@ -3871,7 +3872,8 @@ fn rustc_runner_builds_ignore_the_callers_rustc_wrapper() {
     let a = spec(t.path(), "WrappedA", 3);
     let b = spec(t.path(), "WrappedB", 4);
 
-    for (tla, n) in [(&a, 3), (&b, 4)] {
+    // the first build sees the wrapper only in the cargo config, the second in both
+    for (tla, n, in_env) in [(&a, 3, false), (&b, 4, true)] {
         let mut cmd = bare(&[
             "check",
             "--cpu",
@@ -3887,7 +3889,11 @@ fn rustc_runner_builds_ignore_the_callers_rustc_wrapper() {
             "RUSTC_WORKSPACE_WRAPPER",
             "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
         ] {
-            cmd.env(var, &wrapper);
+            if in_env {
+                cmd.env(var, &wrapper);
+            } else {
+                cmd.env_remove(var);
+            }
         }
         let out = json(&run_ok(&mut cmd));
         assert_eq!(counts(&out).0, n, "{out}");
