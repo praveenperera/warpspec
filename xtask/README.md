@@ -123,7 +123,7 @@ invariant or property, and an invariant's trace of the same length), `refused`
 mismatch or harness error unless `--no-fail`. TLC and warpspec both run with their environment cleared but for
 `PATH`, `HOME`, `TMPDIR`, `LANG`, `JAVA_HOME`, the JVM option variables, `CARGO_HOME`,
 `RUSTUP_HOME`, `WARPSPEC_NO_GPU=1` and the suite's own, so a spec that reads its environment
-(`IOEnv`) sees the same one under both checkers and on every machine. TLC's finished runs are
+(`IOEnv`) sees the same one under both checkers in a run. TLC's finished runs are
 cached under `target/conformance-tlc-cache`, keyed by that environment among the model's
 inputs, as TLC's exit code and output, which are parsed again on each run. The suites, each fetched at a pinned upstream revision into
 the gitignored `third_party/suites/` (shallow and sparse) and turned into models under
