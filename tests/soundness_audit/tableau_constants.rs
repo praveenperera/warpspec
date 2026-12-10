@@ -9,7 +9,12 @@
 //! TLC translates an IF whose guard it computes, a LET and a quantifier over no values as
 //! what they hold, so `(IF TRUE THEN TRUE ELSE x = 0) \/ <>Bad` is `TRUE \/ <>Bad`, which
 //! folds to TRUE and never reads Bad, while a call or a disjunction stays one predicate.
-//! TLC's answers and counts are from TLC 2026.11.28
+//! TLC computes an IF guard on the empty state whatever its level, catching any failure, and
+//! computes every domain of a quantifier before it enumerates any: `TRUE \/ x = 0` picks the
+//! THEN branch, so a failing ELSE branch is never evaluated, while `\A i \in {}, j \in {x} :
+//! P` reads a variable and leaves both branches. The compiled backends once read such guards
+//! by level or past the empty domain, stopping with 255 where TLC reports a violation or
+//! passing where TLC stops with 255. TLC's answers and counts are from TLC 2026.11.28
 
 use crate::support::{BACKENDS, check, write_spec};
 
@@ -263,11 +268,134 @@ const CASES: &[Case] = &[
         tier0: 1,
         counts: (0, 0, 0),
     },
+    // TLC evaluates an IF guard on the empty state and catches any exception: it builds the
+    // one branch a Boolean picks, else the guard and both branches. It computes every domain
+    // of a quantifier before it enumerates any, so a guard reading a variable in a domain
+    // past an empty one cannot be computed
+    Case {
+        name: "an IF guard reading a variable in a domain past an empty one, beside an eventually",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((IF \\A i \\in {}, j \\in {x} : x = i THEN TRUE ELSE x = 0) \\/ <>Bad)",
+        exit: 255,
+        tier0: 1,
+        counts: (2, 2, 1),
+    },
+    Case {
+        name: "an IF guard \\E reading a variable in a domain past an empty one",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((IF \\E i \\in {}, j \\in {x} : x = i THEN x = 0 ELSE TRUE) \\/ <>Bad)",
+        exit: 255,
+        tier0: 1,
+        counts: (2, 2, 1),
+    },
+    Case {
+        name: "a call of a guard reading a variable in a domain past an empty one",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((IF Q THEN TRUE ELSE x = 0) \\/ <>Bad)",
+        exit: 255,
+        tier0: 1,
+        counts: (2, 2, 1),
+    },
+    Case {
+        name: "a set-builder guard reading a variable in a domain past an empty one",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((IF {i : i \\in {}, j \\in {x}} = {} THEN TRUE ELSE x = 0) \\/ <>Bad)",
+        exit: 255,
+        tier0: 1,
+        counts: (2, 2, 1),
+    },
+    Case {
+        name: "an IF guard TLC cannot compute between temporal branches",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "IF \\A i \\in {}, j \\in {x} : x = i THEN <>TRUE ELSE <>Bad",
+        exit: 255,
+        tier0: 1,
+        counts: (2, 2, 1),
+    },
+    Case {
+        name: "an IF guard TLC cannot compute, picking no constant, beside an eventually",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "(IF \\A i \\in {}, j \\in {x} : x = i THEN TRUE ELSE x = 0) \\/ <>(x = 1)",
+        exit: 0,
+        tier0: 0,
+        counts: (4, 3, 0),
+    },
+    // a guard TLC computes on the empty state picks its branch whatever its level, so a
+    // constant part of the other branch that fails is never evaluated
+    Case {
+        name: "a state-level guard TLC computes to TRUE, with a failing ELSE branch",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "IF TRUE \\/ x = 0 THEN <>(x = 1) ELSE <>(1 \\div 0 = 0)",
+        exit: 13,
+        tier0: 13,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a state-level guard TLC computes to TRUE, with a failing ELSE branch, passing",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "IF TRUE \\/ x = 0 THEN <>TRUE ELSE <>(1 \\div 0 = 0)",
+        exit: 0,
+        tier0: 0,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a state-level guard TLC computes to FALSE, with a failing THEN branch",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "IF FALSE /\\ x = 0 THEN <>(1 \\div 0 = 0) ELSE <>(x = 1)",
+        exit: 13,
+        tier0: 13,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a state-level guard TLC computes, below an always",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((IF TRUE \\/ x = 0 THEN x = 0 ELSE 1 \\div 0 = 0) \\/ <>(x = 1))",
+        exit: 13,
+        tier0: 13,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a guard \\A over no values TLC computes, with a failing ELSE branch",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "IF \\A i \\in {} : x = i THEN <>(x = 1) ELSE <>(1 \\div 0 = 0)",
+        exit: 13,
+        tier0: 13,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a guard LET with a state definition TLC computes, with a failing ELSE branch",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "IF (LET a == x IN TRUE) THEN <>(x = 1) ELSE <>(1 \\div 0 = 0)",
+        exit: 13,
+        tier0: 13,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a call of a state-level guard TLC computes, with a failing ELSE branch",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "IF G THEN <>(x = 1) ELSE <>(1 \\div 0 = 0)",
+        exit: 13,
+        tier0: 13,
+        counts: (4, 3, 0),
+    },
 ];
 
 fn spec(c: &Case) -> String {
     format!(
-        "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLES x\nInit == x = 0\nNext == {}\nSpec == Init /\\ [][Next]_<<x>>\nInv == {}\nBad == <<x>>[2] = 1\nT == IF TRUE THEN TRUE ELSE x = 0\nT2 == TRUE \\/ <>(x = 1)\nProp == {}\n====\n",
+        "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLES x\nInit == x = 0\nNext == {}\nSpec == Init /\\ [][Next]_<<x>>\nInv == {}\nBad == <<x>>[2] = 1\nT == IF TRUE THEN TRUE ELSE x = 0\nT2 == TRUE \\/ <>(x = 1)\nG == TRUE \\/ x = 0\nQ == \\A i \\in {{}}, j \\in {{x}} : TRUE\nProp == {}\n====\n",
         c.next, c.inv, c.prop
     )
 }
@@ -360,13 +488,19 @@ const REFUSED: &[(&str, &str, &str, i32)] = &[
         "<>(x = 1)",
         255,
     ),
+    (
+        "an IF guard that runs TLCSet, which TLC runs as it builds the tableau",
+        "",
+        "IF TLCSet(1, 2) THEN <>(x = 1) ELSE <>(x = 2)",
+        255,
+    ),
 ];
 
 #[test]
 fn a_part_tlc_wraps_as_an_action_or_a_false_assumption_is_refused() {
     for &(name, assume, prop, tlc) in REFUSED {
         let tla = format!(
-            "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLES x\nInit == x = 0\nNext == {CYCLE}\nSpec == Init /\\ [][Next]_x{assume}\nBad == <<x>>[2] = 1\nT == IF TRUE THEN (IF TRUE THEN TRUE ELSE x = 0) ELSE <>(x = 1)\nP(a) == a \\/ <>(x = 2)\nProp == {prop}\n====\n"
+            "---- MODULE M ----\nEXTENDS Naturals, Sequences, TLC\nVARIABLES x\nInit == x = 0\nNext == {CYCLE}\nSpec == Init /\\ [][Next]_x{assume}\nBad == <<x>>[2] = 1\nT == IF TRUE THEN (IF TRUE THEN TRUE ELSE x = 0) ELSE <>(x = 1)\nP(a) == a \\/ <>(x = 2)\nProp == {prop}\n====\n"
         );
         for backend in std::iter::once("interp").chain(BACKENDS.iter().copied()) {
             let dir = tempfile::tempdir().expect("temp dir");

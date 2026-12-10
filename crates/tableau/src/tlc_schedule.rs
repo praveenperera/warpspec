@@ -63,16 +63,18 @@ pub struct Schedule {
 
 /// DNF expansion of `f` (`LNConj.toDNF` / `LNDisj.toDNF`), keeping operand order, the first
 /// conjunct's disjuncts varying slowest, with a cap so pathological formulas fail cleanly
-/// instead of exhausting memory
-pub fn to_dnf(f: &Tf) -> R<Vec<Vec<Tf>>> {
+/// instead of exhausting memory. `tick` is called at each node and each disjunct it builds,
+/// which a caller with a deadline stops the expansion through by returning its error
+pub fn to_dnf(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Vec<Vec<Tf>>> {
     let too_many = || format!("liveness DNF has more than {MAX_NODES} disjuncts");
+    tick()?;
     match f {
         Tf::Bool(false) => Ok(Vec::new()),
         Tf::Bool(true) => Ok(vec![Vec::new()]),
         Tf::Or(xs) => {
             let mut out = Vec::new();
             for x in xs {
-                out.extend(to_dnf(x)?);
+                out.extend(to_dnf(x, tick)?);
                 if out.len() > MAX_NODES {
                     return Err(too_many());
                 }
@@ -82,7 +84,7 @@ pub fn to_dnf(f: &Tf) -> R<Vec<Vec<Tf>>> {
         Tf::And(xs) => {
             let mut acc: Vec<Vec<Tf>> = vec![Vec::new()];
             for x in xs {
-                let rhs = to_dnf(x)?;
+                let rhs = to_dnf(x, tick)?;
                 if rhs.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -90,6 +92,7 @@ pub fn to_dnf(f: &Tf) -> R<Vec<Vec<Tf>>> {
                     Vec::with_capacity(acc.len().saturating_mul(rhs.len()).min(MAX_NODES + 1));
                 for a in &acc {
                     for b in &rhs {
+                        tick()?;
                         let mut c = a.clone();
                         for t in b {
                             push_uniq(&mut c, t.clone());
@@ -174,8 +177,19 @@ enum NodePred {
 }
 
 /// TLC's particle tableau (`TBGraph.java`, `TBPar.java`, `TBGraphNode.java`) for `tf`: the
-/// number of initial particles and each particle's state predicates in particle order
-fn tb_graph(tf: &Tf) -> R<(usize, Vec<Vec<NodePred>>)> {
+/// number of initial particles and each particle's state predicates in particle order. `tick`
+/// is called at each step of each particle's closure and of each search for an equal particle
+fn tb_graph(tf: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<(usize, Vec<Vec<NodePred>>)> {
+    /// Whether `pars` holds a particle equal to `par`, calling `tick` at each comparison
+    fn known(pars: &[Vec<PForm>], par: &[PForm], tick: &mut dyn FnMut() -> R<()>) -> R<bool> {
+        for p in pars {
+            tick()?;
+            if par_eq(p, par) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
     fn par_eq(a: &[PForm], b: &[PForm]) -> bool {
         a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
     }
@@ -223,7 +237,9 @@ fn tb_graph(tf: &Tf) -> R<(usize, Vec<Vec<NodePred>>)> {
         alphas: &[Triple],
         betas: &[Triple],
         out: &mut Vec<Vec<PForm>>,
+        tick: &mut dyn FnMut() -> R<()>,
     ) -> R<()> {
+        tick()?;
         if !locally_consistent(&terms) {
             return Ok(());
         }
@@ -276,10 +292,10 @@ fn tb_graph(tf: &Tf) -> R<(usize, Vec<Vec<NodePred>>)> {
             {
                 let mut t1 = t.clone();
                 t1.push(k1);
-                closure(t1, alphas, betas, out)?;
+                closure(t1, alphas, betas, out, tick)?;
                 let mut t2 = t;
                 t2.push(k2);
-                closure(t2, alphas, betas, out)?;
+                closure(t2, alphas, betas, out, tick)?;
                 return Ok(());
             }
         }
@@ -287,10 +303,10 @@ fn tb_graph(tf: &Tf) -> R<(usize, Vec<Vec<NodePred>>)> {
         for (a, b, c) in betas {
             if (t.contains(b) || t.contains(c)) && !t.contains(a) {
                 t.push(a.clone());
-                return closure(t, alphas, betas, out);
+                return closure(t, alphas, betas, out, tick);
             }
         }
-        if !out.iter().any(|p| par_eq(p, &t)) {
+        if !known(out, &t, tick)? {
             if out.len() >= MAX_NODES {
                 return Err(format!(
                     "the tableau of a liveness check has more than {MAX_NODES} nodes"
@@ -300,7 +316,7 @@ fn tb_graph(tf: &Tf) -> R<(usize, Vec<Vec<NodePred>>)> {
         }
         Ok(())
     }
-    fn particle_closure(init: Vec<PForm>) -> R<Vec<Vec<PForm>>> {
+    fn particle_closure(init: Vec<PForm>, tick: &mut dyn FnMut() -> R<()>) -> R<Vec<Vec<PForm>>> {
         let pos = positive_closure(&init);
         let mut alphas = Vec::new();
         let mut betas = Vec::new();
@@ -326,12 +342,12 @@ fn tb_graph(tf: &Tf) -> R<(usize, Vec<Vec<NodePred>>)> {
             }
         }
         let mut out = Vec::new();
-        closure(init, &alphas, &betas, &mut out)?;
+        closure(init, &alphas, &betas, &mut out, tick)?;
         Ok(out)
     }
 
     let root = PForm::make_binary(tf);
-    let mut pars = particle_closure(vec![root])?;
+    let mut pars = particle_closure(vec![root], tick)?;
     let init_cnt = pars.len();
     let mut i = 0;
     while i < pars.len() {
@@ -342,8 +358,8 @@ fn tb_graph(tf: &Tf) -> R<(usize, Vec<Vec<NodePred>>)> {
                 _ => None,
             })
             .collect();
-        for s in particle_closure(imps)? {
-            if !pars.iter().any(|p| par_eq(p, &s)) {
+        for s in particle_closure(imps, tick)? {
+            if !known(&pars, &s, tick)? {
                 if pars.len() >= MAX_NODES {
                     return Err(format!(
                         "the tableau of a liveness check has more than {MAX_NODES} nodes"
@@ -403,8 +419,15 @@ impl Compounds {
 
 /// Builds TLC's `OrderOfSolution[]` schedule (`Liveness.processLiveness`) for the checks
 /// `checks_tf` over `state_atoms` state atoms, grouping DNF disjuncts by their tableau
-/// formula; the SPECIFICATION's `fair` constraints precede each solution's own atoms
-pub fn build_solutions(fair: &[Fair], checks_tf: &[Tf], state_atoms: usize) -> R<Schedule> {
+/// formula; the SPECIFICATION's `fair` constraints precede each solution's own atoms. `tick` is
+/// called through each DNF expansion and each particle tableau, which a caller with a deadline
+/// stops the build through by returning its error
+pub fn build_solutions(
+    fair: &[Fair],
+    checks_tf: &[Tf],
+    state_atoms: usize,
+    tick: &mut dyn FnMut() -> R<()>,
+) -> R<Schedule> {
     #[derive(Default)]
     struct Pem {
         ae_action: Vec<u32>,
@@ -415,7 +438,7 @@ pub fn build_solutions(fair: &[Fair], checks_tf: &[Tf], state_atoms: usize) -> R
     let mut tfbin: Vec<Option<Tf>> = Vec::new();
     let mut pembin: Vec<Vec<Pem>> = Vec::new();
     for f in checks_tf {
-        for conj in to_dnf(f)? {
+        for conj in to_dnf(f, tick)? {
             let mut pem = Pem::default();
             for c in conj {
                 match &c {
@@ -479,7 +502,7 @@ pub fn build_solutions(fair: &[Fair], checks_tf: &[Tf], state_atoms: usize) -> R
                 .for_each(|a| push_uniq(&mut action, a));
         }
         let (init_nodes, nodes) = match tf {
-            Some(tf) => node_lits(&tf, &mut compounds)?,
+            Some(tf) => node_lits(&tf, &mut compounds, tick)?,
             None => (0, Vec::new()),
         };
         solutions.push(Solution {
@@ -500,8 +523,12 @@ pub fn build_solutions(fair: &[Fair], checks_tf: &[Tf], state_atoms: usize) -> R
 /// order, a constant TRUE dropped and the list cut at the first constant FALSE, past which
 /// TLC reads nothing; a node that reads nothing, or the same literals as an earlier one, is
 /// left out, as evaluating it again raises nothing new. The initial nodes come first
-fn node_lits(tf: &Tf, compounds: &mut Compounds) -> R<(usize, Vec<Vec<u32>>)> {
-    let (init_cnt, pars) = tb_graph(tf)?;
+fn node_lits(
+    tf: &Tf,
+    compounds: &mut Compounds,
+    tick: &mut dyn FnMut() -> R<()>,
+) -> R<(usize, Vec<Vec<u32>>)> {
+    let (init_cnt, pars) = tb_graph(tf, tick)?;
     let mut nodes: Vec<Vec<u32>> = Vec::new();
     let mut init_nodes = 0usize;
     for (idx, preds) in pars.into_iter().enumerate() {
@@ -530,7 +557,7 @@ mod tests {
     use super::*;
 
     fn solutions(checks: &[Tf]) -> Vec<Solution> {
-        let s = build_solutions(&[], checks, 4).unwrap();
+        let s = build_solutions(&[], checks, 4, &mut || Ok(())).unwrap();
         assert!(s.compounds.is_empty(), "{:?}", s.compounds);
         s.solutions
     }
@@ -635,6 +662,49 @@ mod tests {
     }
 
     #[test]
+    fn a_failing_tick_stops_the_schedule_build_at_once() {
+        // (<>P0 \/ []P1) /\ (<>P2 \/ []P3) /\ ...: a DNF of 2^5 disjuncts, each with its tableau
+        let f = Tf::and(
+            (0..5)
+                .map(|i| {
+                    Tf::or(vec![
+                        Tf::eventually(Tf::State(2 * i, true)),
+                        Tf::always(Tf::State(2 * i + 1, true)),
+                    ])
+                })
+                .collect(),
+        );
+        let mut calls = 0usize;
+        let full = build_solutions(&[], std::slice::from_ref(&f), 10, &mut || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(full.solutions.len(), 32, "{full:?}");
+        assert!(calls > 1000, "the whole build ticks {calls} times");
+
+        // each budget stops the build on the tick that exceeds it, in the DNF, in a particle's
+        // closure or in a search for an equal particle, with the tick's own error
+        for budget in [0, 1, 40, calls / 2, calls - 1] {
+            let mut ticks = 0usize;
+            let r = build_solutions(&[], std::slice::from_ref(&f), 10, &mut || {
+                ticks += 1;
+                if ticks > budget {
+                    Err("the deadline passed".to_string())
+                } else {
+                    Ok(())
+                }
+            });
+            assert_eq!(r, Err("the deadline passed".to_string()), "budget {budget}");
+            assert_eq!(
+                ticks,
+                budget + 1,
+                "budget {budget}: ticks after the first failure"
+            );
+        }
+    }
+
+    #[test]
     fn a_state_level_junction_in_a_particle_is_one_compound_predicate() {
         let (c, p, q) = (Tf::State(0, true), Tf::State(1, true), Tf::State(2, true));
         // (c \/ ~q) under <> beside [](~p): TLC's particles hold the disjunction whole, which
@@ -643,7 +713,7 @@ mod tests {
             Tf::or(vec![c.clone(), q.neg()]),
             Tf::always(p.neg()),
         ]));
-        let s = build_solutions(&[], &[f], 3).unwrap();
+        let s = build_solutions(&[], &[f], 3, &mut || Ok(())).unwrap();
         assert_eq!(
             s.compounds,
             vec![Compound {

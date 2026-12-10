@@ -873,7 +873,8 @@ pub struct PropertyPlan {
 /// with the SPECIFICATION's assumptions, becomes a check with its tableau, except one that
 /// reads no atom and whose tableau has no node, which no behavior can satisfy, without a
 /// fairness constraint whose atoms TLC would read for it. `tick` is called through each
-/// tableau's expansion, which a caller with a deadline stops through its error
+/// tableau's expansion and TLC's evaluation schedule ([`build_solutions`]), which a caller
+/// with a deadline stops through its error
 pub fn assemble(input: &PlanInput<'_>, tick: &mut dyn FnMut() -> R<()>) -> R<PropertyPlan> {
     let mut checks_tf: Vec<(String, Tf)> = Vec::new();
     let mut tautology = !input.temporal.is_empty();
@@ -961,7 +962,7 @@ pub fn assemble(input: &PlanInput<'_>, tick: &mut dyn FnMut() -> R<()>) -> R<Pro
         });
         formulas.push(f);
     }
-    let schedule = build_solutions(&fair, &formulas, state_order.len())?;
+    let schedule = build_solutions(&fair, &formulas, state_order.len(), tick)?;
     // the compounds are read by the tableau nodes alone
     tableau_atoms.extend((0..schedule.compounds.len()).map(|i| schedule.first_compound + i));
     Ok(PropertyPlan {

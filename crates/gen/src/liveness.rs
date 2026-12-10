@@ -157,11 +157,11 @@ impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
     }
 
     fn guard(&self, c: &'a Ast, env: &Env<'a>) -> R<Option<bool>> {
-        let mut cx = Cx::default();
-        Ok(match self.g.ev(&mut cx, env, c) {
-            Ok(V::C(CV::Bool(b))) if cx.checks.is_empty() => Some(b),
-            _ => None,
-        })
+        match TlcGuard::of(self.g, c, env) {
+            TlcGuard::Picks(b) => Ok(Some(b)),
+            TlcGuard::Both => Ok(None),
+            TlcGuard::Runs => Err(TlcGuard::RUNS.to_string()),
+        }
     }
 
     fn scope_id(&self, env: &Env<'a>) -> usize {
@@ -685,11 +685,12 @@ fn action<'a>(
 /// constant being one it evaluated once at setup
 type SetupLevel = crate::level::Level;
 
-/// TLC's `Liveness.astToLive` over `a`, part of the PROPERTY or SPECIFICATION `name`: the level of what it makes of `a`,
-/// having evaluated each part of constant level it reaches. It translates the boolean and
-/// temporal connectives, a quantifier over a constant domain, the branch of an IF a constant
-/// guard picks, and the body of a call; anything else, and a connective whose translation is
-/// not temporal, it takes whole at its level
+/// TLC's `Liveness.astToLive` over `a`, part of the PROPERTY or SPECIFICATION `name`: the level
+/// of what it makes of `a`, having evaluated each part of constant level it reaches. It
+/// translates the boolean and temporal connectives, a quantifier over a constant domain, the
+/// branch of an IF whose guard it computes on the empty state ([`TlcGuard`]) or else the guard
+/// and both branches, and the body of a call; anything else, and a connective whose
+/// translation is not temporal, it takes whole at its level
 fn setup_walk<'a>(
     g: &Gen<'a>,
     name: &str,
@@ -723,14 +724,18 @@ fn setup_walk<'a>(
             let l = walk(p, env)?;
             whole(l.max(walk(q, env)?))
         }
-        Ast::If(c, x, y) => {
-            if let Some(b) = setup_guard(g, c, env) {
-                return walk(if b { x } else { y }, env);
+        Ast::If(c, x, y) => match TlcGuard::of(g, c, env) {
+            TlcGuard::Picks(b) => walk(if b { x } else { y }, env),
+            TlcGuard::Runs => Err(SetupStop::Unsupported(format!(
+                "PROPERTY {name}: {}",
+                TlcGuard::RUNS
+            ))),
+            TlcGuard::Both => {
+                let l = walk(c, env)?;
+                let l = l.max(walk(x, env)?);
+                whole(l.max(walk(y, env)?))
             }
-            let l = walk(c, env)?;
-            let l = l.max(walk(x, env)?);
-            whole(l.max(walk(y, env)?))
-        }
+        },
         Ast::Quant(_, bounds, body) => {
             // a domain TLC cannot enumerate as a constant takes the quantifier whole
             let Ok(all) = Live::instances(g, env, bounds) else {
@@ -857,22 +862,49 @@ fn setup_leaf<'a>(
     }
 }
 
-/// The branch of an IF whose guard `c` TLC's liveness setup evaluates to a constant boolean
-fn setup_guard<'a>(g: &Gen<'a>, c: &'a Ast, env: &Env<'a>) -> Option<bool> {
-    if !bound_constant(g, c, env) {
-        return None;
-    }
-    let mut cx = Cx::default();
-    let (v, runs) = g.rt.probe(|| g.ev(&mut cx, env, c));
-    match v {
-        Ok(V::C(CV::Bool(b))) if !runs && cx.checks.is_empty() && cx.stmts.is_empty() => Some(b),
-        _ => None,
-    }
+/// What TLC makes of the guard of an IF in a temporal formula as it builds the tableau
+/// (`Liveness.astToLiveAppl` on `IF`): it evaluates the guard on the empty state, whatever its
+/// level, catches any exception, and translates only the branch a Boolean picks, else the
+/// guard and both branches. Every walk of the generator that models that translation reads a
+/// guard through this one rule
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TlcGuard {
+    /// The guard computes to this Boolean without reading a variable, as `TRUE \/ x = 0` and
+    /// `\A i \in {} : x = i` do
+    Picks(bool),
+    /// The guard reads a variable, even in a quantifier's domain past an empty one, which TLC
+    /// computes before it enumerates any, or it fails or is no Boolean: TLC's evaluation
+    /// throws, so it translates the guard, which raises any error of a constant guard there
+    Both,
+    /// The guard runs TLCGet, TLCSet, Print or PrintT as the generator stages it, an effect
+    /// TLC has as it builds the tableau and the generator cannot have there
+    Runs,
 }
 
-/// Whether TLC's bound on the level of `a` (`getLevelBound`) is constant
-fn bound_constant<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> bool {
-    crate::level::Levels(g).bound(a, env) == SetupLevel::Constant
+impl TlcGuard {
+    /// TLC's reading of the guard `c` in `env`, staged with no effect kept
+    fn of<'a>(g: &Gen<'a>, c: &'a Ast, env: &Env<'a>) -> Self {
+        if Live::level(g, c, env) == Level::Temporal {
+            return Self::Both;
+        }
+        let before = g.state_reads.get();
+        let mut cx = Cx::default();
+        let (r, runs) = g.rt.probe(|| g.ev(&mut cx, env, c));
+        if runs {
+            return Self::Runs;
+        }
+        if g.state_reads.get() != before || !cx.checks.is_empty() || !cx.stmts.is_empty() {
+            return Self::Both;
+        }
+        match r {
+            Ok(V::C(CV::Bool(b))) => Self::Picks(b),
+            _ => Self::Both,
+        }
+    }
+
+    /// Why a guard that runs an operator is refused
+    const RUNS: &str = "an IF guard in a temporal formula runs TLCGet, TLCSet, Print or PrintT, \
+                        which TLC runs as it builds the tableau";
 }
 
 /// The code of a staged boolean, a constant or a runtime one
@@ -1500,11 +1532,15 @@ impl<'a> Live<'a> {
                 }
                 Ok((None, Level::Temporal, Tf::State(0, true)))
             }
-            Ast::If(c, t, e) => match Self::tlc_guard(g, c, env)? {
-                Some(b) => live(if b { t } else { e }, env),
-                // TLC builds both branches of one whose guard reads the state, and stops on a
-                // constant part of either that fails, as `IF x = 0 THEN TRUE ELSE 1 \div 0 = 0`
-                None => {
+            Ast::If(c, t, e) => match TlcGuard::of(g, c, env) {
+                TlcGuard::Picks(b) => live(if b { t } else { e }, env),
+                // the translation refuses a guard that runs an operator, so the walk takes no
+                // branch here and raises nothing TLC may not
+                TlcGuard::Runs => Ok((None, Level::Temporal, Tf::State(0, true))),
+                // TLC builds the guard and both branches where it cannot compute the guard, and
+                // stops on a constant part of any that fails, as `IF x = 0 THEN TRUE ELSE 1 \div
+                // 0 = 0`, or on a constant guard that fails or is no Boolean
+                TlcGuard::Both => {
                     let (c, t, e) = (live(c, env)?, live(t, env)?, live(e, env)?);
                     let level = c.1.max(t.1).max(e.1);
                     if level < Level::Temporal {
@@ -1557,31 +1593,6 @@ impl<'a> Live<'a> {
                 _ => atom(a, env),
             },
             _ => atom(a, env),
-        }
-    }
-
-    /// The value of an IF's guard as TLC computes it on no state, which short-circuits as
-    /// evaluation does, so `TRUE \/ x = 0` is TRUE; None where it reads a variable, and
-    /// TLC's error where it fails or is no Boolean without reading one
-    fn tlc_guard(g: &Gen<'a>, c: &'a Ast, env: &Env<'a>) -> TR<Option<bool>> {
-        if Self::level(g, c, env) == Level::Temporal {
-            return Ok(None);
-        }
-        let before = g.state_reads.get();
-        let mut cx = Cx::default();
-        let r = g.ev(&mut cx, env, c);
-        if g.state_reads.get() == before {
-            raised(&cx).map_err(eval_error)?;
-        }
-        if g.state_reads.get() != before || !cx.checks.is_empty() || !cx.stmts.is_empty() {
-            return Ok(None);
-        }
-        match r {
-            Ok(V::C(CV::Bool(b))) => Ok(Some(b)),
-            // TLC builds a guard that is no Boolean as an atom, and stops on it there
-            Ok(V::C(v)) => Err(not_boolean(g, c, &v)),
-            Err(m) if m.starts_with(EVAL_ERROR) => Err(eval_error(m)),
-            _ => Ok(None),
         }
     }
 
