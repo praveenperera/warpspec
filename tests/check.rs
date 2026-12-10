@@ -457,7 +457,8 @@ fn a_view_run_stops_at_the_budget_rather_than_spill() {
 fn a_printing_model_stops_at_the_budget_rather_than_spill_out_of_order() {
     // spilling expands a batch before checking its new states' invariants, which would print
     // Next's PrintT calls ahead of Inv's PrintT calls; both plain and --continue auto-spill
-    // must stop at the budget instead
+    // must stop at the budget instead. The table asked for takes the whole budget at its
+    // smallest, where the model's one-word dense bitmap would fit beside the frontier
     let dir = target().join("print-spill");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("spill dir");
@@ -472,6 +473,7 @@ fn a_printing_model_stops_at_the_budget_rather_than_spill_out_of_order() {
             "128",
             "--auto-spill-dir",
             spill,
+            "--no-dense-bitmap",
         ];
         args.extend_from_slice(mode);
         let out = runner_bfs_output("tests/specs/SpillPrint.tla", &args);
@@ -1235,9 +1237,19 @@ fn a_deeply_nested_model_checks_and_traces_on_a_small_main_stack() {
 #[test]
 fn a_level_waiting_on_a_full_table_ends_promptly() {
     // most of the level waits for room in the table, and the states that wait are checked
-    // in one pass over it, where probing the nearly full table for each took seconds
+    // in one pass over it, where probing the nearly full table for each took seconds; the
+    // model's word fits a dense bitmap, which never fills, so the table is asked for
     let spec = "tests/specs/FanFill.tla";
-    let (ok, v) = runner_bfs(spec, &["--threads", "4", "--auto-start", "131072"]);
+    let (ok, v) = runner_bfs(
+        spec,
+        &[
+            "--threads",
+            "4",
+            "--auto-start",
+            "131072",
+            "--no-dense-bitmap",
+        ],
+    );
     assert!(ok, "{v}");
     assert_eq!(runner_counts(&v), (308_224, 615_424, 2));
     assert!(v["extra"]["auto"]["grows"].as_u64() >= Some(1), "{v}");
