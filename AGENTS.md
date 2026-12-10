@@ -41,6 +41,10 @@ place left open somewhere else.
   `crates/gen/tests/hostile_text.rs` green. Its `BACKENDS` include a cold default check with tier 0
   on (`AUTO_COLD`), since tier 0's verdict is final there: never turn tier 0 off for it. A new soundness bug gets a case there on both CPU
   backends, with TLC's verdict, confirmed with a TLC jar where one is available.
+- During a PR, run only the `soundness_audit` modules the change touches, with a filter
+  (`cargo test --test soundness_audit <module>`). Never run the unfiltered suite per PR: it
+  takes 40+ minutes and belongs to the release gate. The harness refuses an unfiltered run
+  unless `WARPSPEC_FULL_SOUNDNESS_AUDIT=1` is set.
 - Assert exit codes, counts and traces, not just "no error".
 - When a fuzz finding or soundness bug exposes a TLC execution-phase, classification, or
   evaluation-order divergence (such as `[][]P`, labeled `[]P`, or folded atoms in temporal
@@ -52,6 +56,8 @@ place left open somewhere else.
 
 ## Before a release
 
+- Run the full sharded `soundness_audit` (`scripts/ci_tests.py run soundness_audit K/6` for
+  each shard K, or one run with `WARPSPEC_FULL_SOUNDNESS_AUDIT=1`).
 - Compare against the previous release on the corpus under both the default backend and
   `--cpu-backend jit`. No verdict, count or trace may get worse.
 - Run the representation × storage × feature cross-product: packed, interned and sparse

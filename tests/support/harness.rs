@@ -3,8 +3,10 @@
 //! this file and uses only part of it
 #![allow(dead_code)]
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::OnceLock;
 
 use serde_json::Value;
 
@@ -22,6 +24,7 @@ pub fn target() -> PathBuf {
 
 /// Runs the built-in generator as a subprocess via `warpspec __gen`
 pub fn gen_cmd() -> Command {
+    guard_unfiltered_audit();
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     cmd.arg("__gen");
     cmd
@@ -32,10 +35,80 @@ pub fn gen_cmd() -> Command {
 /// CI sets `WARPSPEC_TEST_CACHE_DIR` outside `target/` so `Swatinem/rust-cache`'s target cleanup
 /// never strips warpspec's markers and embedded modules while leaving empty directories behind
 pub fn cache_dir() -> PathBuf {
+    guard_unfiltered_audit();
     std::env::var_os("WARPSPEC_TEST_CACHE_DIR")
         .filter(|v| !v.is_empty())
         .map(PathBuf::from)
         .unwrap_or_else(|| target().join("cli-test-cache"))
+}
+
+/// The variable that lets `soundness_audit` run every test at once, as a release does
+pub const FULL_SOUNDNESS_AUDIT: &str = "WARPSPEC_FULL_SOUNDNESS_AUDIT";
+
+/// The libtest options that take their value from the next argument
+const LIBTEST_VALUE_OPTIONS: &[&str] = &[
+    "--skip",
+    "--color",
+    "--format",
+    "--logfile",
+    "--test-threads",
+    "--shuffle-seed",
+    "-Z",
+];
+
+/// Whether libtest `args` (without `argv[0]`) name at least one test filter, so the run is
+/// not the whole suite; `--skip` only narrows the suite, so it is no filter
+pub fn has_test_filter<S: AsRef<str>>(args: &[S]) -> bool {
+    let mut args = args.iter().map(AsRef::as_ref);
+    while let Some(arg) = args.next() {
+        if arg == "--" {
+            return args.next().is_some();
+        }
+        if LIBTEST_VALUE_OPTIONS.contains(&arg) {
+            args.next();
+        } else if !arg.starts_with('-') {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether a test binary whose `argv[0]` is `argv0` may run with `args`, given
+/// [`FULL_SOUNDNESS_AUDIT`]'s value `full`: only `soundness_audit` refuses a run with no test
+/// filter, since its whole suite takes 40 minutes or more and runs only before a release
+pub fn audit_run_allowed<S: AsRef<str>>(argv0: &str, args: &[S], full: Option<&str>) -> bool {
+    let stem = Path::new(argv0)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let audit = stem == "soundness_audit" || stem.starts_with("soundness_audit-");
+    !audit || full == Some("1") || has_test_filter(args)
+}
+
+/// Stops an unfiltered `soundness_audit` run before any test does work: a panic would fail
+/// only the tests that reach the harness while the rest run on, so the process exits
+fn guard_unfiltered_audit() {
+    static REFUSAL: OnceLock<Option<String>> = OnceLock::new();
+    let refusal = REFUSAL.get_or_init(|| {
+        let mut argv = std::env::args();
+        let argv0 = argv.next().unwrap_or_default();
+        let args: Vec<String> = argv.collect();
+        let full = std::env::var(FULL_SOUNDNESS_AUDIT).ok();
+        (!audit_run_allowed(&argv0, &args, full.as_deref())).then(|| {
+            format!(
+                "refusing to run the whole soundness_audit suite: it takes 40 minutes or more \
+                 and runs only before a release. Pass a module or test filter \
+                 (`cargo test --test soundness_audit <module>`), run one shard \
+                 (`scripts/ci_tests.py run soundness_audit K/6`), or set \
+                 {FULL_SOUNDNESS_AUDIT}=1 for an intentional full run"
+            )
+        })
+    });
+    if let Some(refusal) = refusal {
+        // libtest captures `eprintln!` and would drop it on exit, so write past the capture
+        let _ = writeln!(std::io::stderr(), "error: {refusal}");
+        std::process::exit(101);
+    }
 }
 
 /// The backend a test names for the default backend checked cold with tier 0 on, as a user's
@@ -53,6 +126,7 @@ pub fn cpu_backend(backend: &str) -> &str {
 }
 
 pub fn warpspec(args: &[&str]) -> Command {
+    guard_unfiltered_audit();
     let cold = args
         .windows(2)
         .any(|w| w[0] == "--cpu-backend" && w[1] == AUTO_COLD);

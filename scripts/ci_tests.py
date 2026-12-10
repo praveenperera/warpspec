@@ -26,6 +26,7 @@ SEPARATE_CLI.
 """
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -218,7 +219,12 @@ def run_exact(suite, names, total, extra):
                *names, *extra]
     print(f"+ cargo test --locked -p warpspec --test {suite} -- --exact <{len(names)} tests> "
           + " ".join(extra), file=sys.stderr, flush=True)
-    proc = subprocess.Popen(command, cwd=ROOT, stdout=subprocess.PIPE, text=True, bufsize=1)
+    env = dict(os.environ)
+    if suite == "soundness_audit":
+        # the harness refuses an unfiltered audit run; this one is a deliberate shard
+        env["WARPSPEC_FULL_SOUNDNESS_AUDIT"] = "1"
+    proc = subprocess.Popen(command, cwd=ROOT, env=env, stdout=subprocess.PIPE, text=True,
+                            bufsize=1)
     summaries = []
     for line in proc.stdout:
         sys.stdout.write(line)
