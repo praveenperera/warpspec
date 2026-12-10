@@ -135,14 +135,6 @@ impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
     }
 
     fn instances(&self, binds: &'a [Bound], env: &Env<'a>) -> R<Vec<Env<'a>>> {
-        // TLC computes every domain on no state before it enumerates any, so one that reads
-        // a variable fails even past an empty one
-        if binds
-            .iter()
-            .any(|b| !frontend::is_constant(self, &b.set, env))
-        {
-            return Err("a quantifier over a domain that is not constant".into());
-        }
         Live::instances(self.g, env, binds)
     }
 
@@ -963,6 +955,15 @@ impl<'a> Live<'a> {
         env: &Env<'a>,
         bounds: &'a [warpspec_syntax::lower::Bound],
     ) -> R<Vec<Env<'a>>> {
+        // TLC computes every domain on no state before it enumerates any, so one that reads
+        // a variable fails even past an empty one
+        let host = GenHost::new(g, []);
+        if bounds
+            .iter()
+            .any(|b| !frontend::is_constant(&host, &b.set, env))
+        {
+            return Err("a quantifier over a domain that is not constant".into());
+        }
         let mut cx = Cx::default();
         let combos = g.bindings(&mut cx, env, bounds)?;
         let mut out = Vec::new();
@@ -1844,6 +1845,22 @@ impl<'a> Live<'a> {
             },
             &mut || Ok(()),
         )?;
+        // TLC stops on these as it builds the tableau, as tier 0 refuses them: an assumption
+        // holding an action outside []<> or <>[], and assumptions that leave every check FALSE,
+        // its tautology, which a count of the PROPERTYs folding to TRUE does not see
+        if assume.iter().any(Tf::has_illegal_step) {
+            return Err(
+                "SPECIFICATION: temporal formulas containing actions must be of forms <>[]A or []<>A"
+                    .into(),
+            );
+        }
+        if plan.tautology && !self.tautology() {
+            return Err(
+                "PROPERTYs whose liveness formula folds to FALSE with the SPECIFICATION's \
+                 assumptions, which TLC refuses as a tautology"
+                    .into(),
+            );
+        }
         let st_map: HashMap<usize, usize> = plan
             .state_order
             .iter()

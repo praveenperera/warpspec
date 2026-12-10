@@ -236,6 +236,33 @@ const CASES: &[Case] = &[
         tier0: 0,
         counts: (4, 3, 0),
     },
+    Case {
+        name: "a call whose argument is a LET with a state definition stays one predicate",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((LET F(a) == TRUE IN F(LET A == x = 0 IN TRUE)) \\/ <>Bad)",
+        exit: 255,
+        tier0: 1,
+        counts: (2, 2, 1),
+    },
+    Case {
+        name: "a call whose argument is a LET with a state definition beside an eventually",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "(LET F(a) == TRUE IN F(LET A == x = 0 IN TRUE)) \\/ <>(x = 1)",
+        exit: 0,
+        tier0: 0,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a nested quantifier over an empty domain, a tautology",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "\\A i \\in {1} : \\A j \\in {} : <>(x = i + j)",
+        exit: 77,
+        tier0: 1,
+        counts: (0, 0, 0),
+    },
 ];
 
 fn spec(c: &Case) -> String {
@@ -309,13 +336,37 @@ const REFUSED: &[(&str, &str, &str, i32)] = &[
         "<>(x = 1)",
         77,
     ),
+    (
+        "a conjunction whose parts fold to TRUE but whose level bound is temporal",
+        "",
+        "(TRUE /\\ (IF TRUE THEN TRUE ELSE <>(x = 1))) \\/ <>(x = 1)",
+        255,
+    ),
+    (
+        "a temporal formula passed to an operator as an argument",
+        "",
+        "P(<>TRUE)",
+        255,
+    ),
+    (
+        "an assumption that is a quantifier over no values",
+        " /\\ (\\E i \\in {} : WF_x(Next))",
+        "<>(x = 1)",
+        77,
+    ),
+    (
+        "an assumption holding an action outside an always eventually",
+        " /\\ (([][Next]_x) => WF_x(Next))",
+        "<>(x = 1)",
+        255,
+    ),
 ];
 
 #[test]
 fn a_part_tlc_wraps_as_an_action_or_a_false_assumption_is_refused() {
     for &(name, assume, prop, tlc) in REFUSED {
         let tla = format!(
-            "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLES x\nInit == x = 0\nNext == {CYCLE}\nSpec == Init /\\ [][Next]_x{assume}\nBad == <<x>>[2] = 1\nT == IF TRUE THEN (IF TRUE THEN TRUE ELSE x = 0) ELSE <>(x = 1)\nProp == {prop}\n====\n"
+            "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLES x\nInit == x = 0\nNext == {CYCLE}\nSpec == Init /\\ [][Next]_x{assume}\nBad == <<x>>[2] = 1\nT == IF TRUE THEN (IF TRUE THEN TRUE ELSE x = 0) ELSE <>(x = 1)\nP(a) == a \\/ <>(x = 2)\nProp == {prop}\n====\n"
         );
         for backend in std::iter::once("interp").chain(BACKENDS.iter().copied()) {
             let dir = tempfile::tempdir().expect("temp dir");

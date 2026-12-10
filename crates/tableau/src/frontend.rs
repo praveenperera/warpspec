@@ -327,12 +327,8 @@ pub fn reads_state<'p, H: PropertyHost<'p>>(
     env: &H::Env,
     seen: &mut Vec<usize>,
 ) -> bool {
+    // a LET counts every definition, used or not, as TLC's bound does
     match h.shape(e, env) {
-        Shape::Let => {
-            if let Ok(Some((b, en))) = h.unfold(e, env) {
-                return reads_state(h, b, &en, seen);
-            }
-        }
         Shape::Local(_) | Shape::Param => {
             if let Shape::Local(args) = h.shape(e, env)
                 && args.iter().any(|x| reads_state(h, x, env, seen))
@@ -372,14 +368,15 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
         }
     }
 
-    /// The level of the node TLC translates `e` into, which SANY levels at most a state
-    /// level (`Liveness.astToLive`): TLC translates `/\`, `\/`, `~`, `=>`, an IF whose guard it
-    /// cannot compute, a bounded quantifier over a constant domain and every definition
-    /// through their parts, whatever their level, and the node is as high as its highest
-    /// part (`LNConj.getLevel`). Each other part is a leaf at SANY's level of it with the
-    /// arguments in place of the parameters (`Specs.getLevel`), and a constant leaf, or a
-    /// definition whose body is constant, is at TLC's bound on it (`getLevelBound`), which
-    /// counts every argument, so `Ignore(x')` with `Ignore(a) == TRUE` is an action
+    /// The level of the node TLC translates `e` into (`Liveness.astToLive`): TLC translates
+    /// `/\`, `\/`, `~`, `=>`, IF, LET, a bounded quantifier over a constant domain and every
+    /// definition through their parts, whatever their level, and the node is as high as its
+    /// highest part (`LNConj.getLevel`). Where that is below temporal level it wraps the node
+    /// itself, except an IF whose guard it computes, a LET and a quantifier over no values:
+    /// where its parts are constant, at TLC's bound on the node (`getLevelBound`), which counts
+    /// every argument and LET definition, so `Ignore(x')` with `Ignore(a) == TRUE` is an
+    /// action, and at most an action. Each other part is a leaf at SANY's level of it with
+    /// the arguments in place of the parameters (`Specs.getLevel`)
     fn tlc_level(&mut self, e: &'p H::Node, env: &H::Env, depth: u32) -> Level {
         if depth > MAX_UNFOLD_DEPTH {
             return Level::Temporal;
@@ -396,27 +393,55 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                 l
             }
         };
+        // TLC wraps what it translates below temporal level for `/\`, `\/`, `~`, `=>`, an IF it
+        // builds both branches of, a quantifier over values and a call as the node itself: at
+        // TLC's bound on the node where its parts are constant, and an action above a state
+        let wrapped = |s: &Self, l: Level| {
+            if l == Level::Constant {
+                bounded(s, l).min(Level::Action)
+            } else {
+                l
+            }
+        };
         let level = match self.host.shape(e, env) {
-            Shape::Label(x) | Shape::Not(x) => self.tlc_level(x, env, d),
-            Shape::And(xs) | Shape::Or(xs) => xs
-                .iter()
-                .map(|x| self.tlc_level(x, env, d))
-                .max()
-                .unwrap_or(Level::Constant),
-            Shape::Implies(p, q) => self.tlc_level(p, env, d).max(self.tlc_level(q, env, d)),
+            Shape::Label(x) => self.tlc_level(x, env, d),
+            Shape::Not(x) => {
+                let l = self.tlc_level(x, env, d);
+                wrapped(self, l)
+            }
+            Shape::And(xs) | Shape::Or(xs) => {
+                let l = xs
+                    .iter()
+                    .map(|x| self.tlc_level(x, env, d))
+                    .max()
+                    .unwrap_or(Level::Constant);
+                wrapped(self, l)
+            }
+            Shape::Implies(p, q) => {
+                let l = self.tlc_level(p, env, d).max(self.tlc_level(q, env, d));
+                wrapped(self, l)
+            }
             Shape::If(c, x, y) => match self.host.guard(c, env).ok().flatten() {
                 Some(b) => self.tlc_level(if b { x } else { y }, env, d),
-                None => self
-                    .tlc_level(c, env, d)
-                    .max(self.tlc_level(x, env, d))
-                    .max(self.tlc_level(y, env, d)),
+                None => {
+                    let l = self
+                        .tlc_level(c, env, d)
+                        .max(self.tlc_level(x, env, d))
+                        .max(self.tlc_level(y, env, d));
+                    wrapped(self, l)
+                }
             },
             Shape::Quant(_, binds, body) => match self.host.instances(binds, env) {
-                Ok(all) => all
-                    .iter()
-                    .map(|en| self.tlc_level(body, en, d))
-                    .max()
-                    .unwrap_or(Level::Constant),
+                // TLC's conjunction or disjunction of no parts is its Boolean, unwrapped
+                Ok(all) if all.is_empty() => Level::Constant,
+                Ok(all) => {
+                    let l = all
+                        .iter()
+                        .map(|en| self.tlc_level(body, en, d))
+                        .max()
+                        .unwrap_or(Level::Constant);
+                    wrapped(self, l)
+                }
                 Err(_) => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
             },
             Shape::Let => match self.host.unfold(e, env) {
@@ -425,12 +450,10 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             },
             Shape::Param => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
             _ => match self.host.unfold(e, env) {
-                // TLC wraps a body it translates below temporal level as the call: at TLC's
-                // bound on the call where the body is constant, and an action above a state
-                Ok(Some((b, en))) => match self.tlc_level(b, &en, d) {
-                    Level::Constant => bounded(self, Level::Constant).min(Level::Action),
-                    l => l,
-                },
+                Ok(Some((b, en))) => {
+                    let l = self.tlc_level(b, &en, d);
+                    wrapped(self, l)
+                }
                 _ => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
             },
         };
@@ -652,6 +675,13 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                         Tf::or(vec![Tf::and(vec![c.clone(), x]), Tf::and(vec![c.neg(), y])])
                     }
                 }
+            }
+            // TLC reads an argument by its level and cannot translate a temporal one
+            Shape::Param => {
+                return Err(self.host.refuse(format!(
+                    "PROPERTY {name}: a temporal formula passed to an operator as an argument, \
+                     which TLC cannot handle"
+                )));
             }
             _ => match self.host.unfold(e, env)? {
                 Some((b, en)) => self.tr(name, b, &en, d)?,

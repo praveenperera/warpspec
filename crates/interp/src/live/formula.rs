@@ -563,9 +563,13 @@ impl<'m, 'p> Build<'m, 'p> {
             }
             Expr::Quant(true, binds, body) if level == Level::Temporal => {
                 let all = self.host.instances(binds, env)?;
-                if whole && all.is_empty() {
+                // TLC refuses the PROPERTY as a tautology where such a part leaves it TRUE, which
+                // the compiled pipeline tells apart
+                if all.is_empty() {
+                    let what = if whole { "is" } else { "holds" };
                     return Err(refuse(format!(
-                        "PROPERTY {name} is a \\A over an empty domain, a tautology TLC refuses"
+                        "PROPERTY {name} {what} a \\A over an empty domain, which TLC may refuse \
+                         as a tautology"
                     )));
                 }
                 for en in all {
