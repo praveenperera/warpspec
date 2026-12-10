@@ -6,7 +6,7 @@
 use serde_json::Value;
 use tempfile::tempdir;
 
-use crate::harness::{json, run};
+use crate::harness::{AUTO_COLD, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// `Con` divides by zero at x = 1
@@ -167,8 +167,11 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
 /// Init's and the CONSTRAINT's prints in Init's order, in each breadth-first mode here (exact,
 /// `--compact`, `--spill` and `--continue`). TLC's `-dfid` and `-simulate` compute all of
 /// Init first: TLC 2026.11 stops on LateError's Init Assert (exit 75 and 255) and prints
-/// LateCut's third Init line before the CONSTRAINT's, which the model leaves out, so those
-/// modes refuse
+/// LateCut's third Init line before the CONSTRAINT's, which the model leaves out, so the
+/// compiled engines refuse those modes. A cold default `--simulate` falls back to the
+/// interpreter, whose simulation computes all of Init first as TLC's simulator does, so it
+/// gives TLC's answers: exit 255 on LateError's Init Assert with nothing printed, and exit
+/// 255 on LateCut's CONSTRAINT after all three Init lines and the first two CONSTRAINT lines
 #[test]
 fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
     let late_error = "---- MODULE LateError ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == (x = 0) \\/ (x = 1) \\/ (x = 2 /\\ Assert(FALSE, \"late init\"))\nNext == UNCHANGED x\nKeep == x = 1 => Assert(FALSE, \"constraint\")\nInv == x # 0\n====\n";
@@ -204,6 +207,13 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
         "<<\"init\", 1>>",
         "<<\"keep\", 1>>"
     ]);
+    let simulated_cut_prints = serde_json::json!([
+        "<<\"init\", 0>>",
+        "<<\"init\", 1>>",
+        "<<\"init\", 2>>",
+        "<<\"keep\", 0>>",
+        "<<\"keep\", 1>>"
+    ]);
     for b in BACKENDS {
         for (name, tla, cfg) in [
             ("LateError", late_error, error_cfg),
@@ -229,6 +239,18 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                 let v = json(&out);
                 let at = format!("{name} on {b} {label}");
                 match (name, label) {
+                    (_, "simulate") if b == AUTO_COLD => {
+                        assert_eq!(out.status.code(), Some(255), "{at}: {v}");
+                        assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+                        assert_eq!(v["tier0"]["outcome"], "fallback", "{at}: {v}");
+                        let message = v["error"]["message"].as_str().expect("a message");
+                        let (raised, prints) = match name {
+                            "LateError" => ("\"late init\"", serde_json::json!([])),
+                            _ => ("\"constraint\"", simulated_cut_prints.clone()),
+                        };
+                        assert!(message.contains(raised), "{at}: {message}");
+                        assert_eq!(v["prints"], prints, "{at}: {v}");
+                    }
                     (_, "dfid" | "simulate") => {
                         assert_eq!(out.status.code(), Some(1), "{at}: {v}");
                         assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
