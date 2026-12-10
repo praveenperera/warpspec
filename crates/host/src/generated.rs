@@ -5212,8 +5212,11 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     bail!("the checkpoint's {} states and frontier reach the {} memory budget, and a run under the cfg's VIEW cannot move to the compact set and spill; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", l.tot.distinct, human_bytes(a.ram));
                 }
 
-                if let Some(order) = spill_order::<P>(threads) {
+                if let Some(order) = in_order::<P>(threads) {
                     bail!("the checkpoint's {} states and frontier reach the {} memory budget; {order}, which the compact set and spilling do not; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", l.tot.distinct, human_bytes(a.ram));
+                }
+                if let Some(order) = spill_order::<P>(threads) {
+                    bail!("the checkpoint's {} states and frontier reach the {} memory budget; {order}; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", l.tot.distinct, human_bytes(a.ram));
                 }
 
                 // the spill tier holds 64-bit keys
@@ -5453,6 +5456,11 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                                 if code != 0 {
                                     part.err |= ERR_INVARIANT;
                                     part.inv = first_failure(part.inv, code);
+                                    // TLC stops at the first waiting state that fails, so a model
+                                    // with runtime operators prints nothing after it
+                                    if P::meta().runtime.is_some() {
+                                        crate::rt::halt();
+                                    }
                                 }
                             }
                             if part.err != 0 {

@@ -532,3 +532,40 @@ fn a_symmetric_copy_stops_no_compact_print() {
         assert_eq!(prints(&v), ["<<\"after\", a>>"], "{backend}: {v}");
     }
 }
+
+/// A search under a memory budget too small for `Budget`'s 512 waiting successors, which a
+/// printing model cannot spill, checks them in order once its level ends, and stops at
+/// `x = 130` as TLC 2026.11.28 does on four workers (exit 12), printing `0` to `130`
+#[test]
+fn a_failing_waiting_state_stops_the_prints() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (budget_tla, budget_cfg) = write_spec(
+        dir.path(),
+        "Budget",
+        "---- MODULE Budget ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x = 0 /\\ x' \\in 1..512\nInv == PrintT(x) /\\ x # 130\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    let tlc: Vec<String> = (0..=130).map(|i| i.to_string()).collect();
+    for backend in ["jit", "rustc"] {
+        let out = run(&[
+            "check",
+            arg(&budget_tla),
+            arg(&budget_cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "4",
+            "--auto-ram",
+            "2048",
+            "--no-dense-bitmap",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "Budget {backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "Budget {backend}: {v}");
+        let mut lines = prints(&v);
+        lines.sort_by_key(|l| l.parse::<u32>().expect("a number"));
+        assert_eq!(lines, tlc, "Budget {backend}: {v}");
+    }
+}

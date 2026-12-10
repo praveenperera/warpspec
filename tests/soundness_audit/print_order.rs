@@ -217,9 +217,8 @@ fn run_bfs_direct(
 /// table outgrows `--auto-ram` instead of falling back to the compact set and spill tier,
 /// which check a chunk's successors after expanding its states and could flip the first
 /// violation (`Late` at x = 600, y = 1 instead of TLC's `Inv` at x = 499, y = 3). A printing
-/// model on two workers, where TLC's own order is unfixed, moves to the compact set but stops
-/// before it spills, as the spill tier runs a span again when it overflows and cannot stop the
-/// prints at TLC's failure
+/// model on two workers, where TLC's own order is unfixed, stops at the budget too, as the
+/// spill tier runs a span again when it overflows and cannot stop the prints at TLC's failure
 #[test]
 fn an_ordered_run_stops_at_the_memory_budget_instead_of_spilling() {
     let dir = tempfile::tempdir().expect("temp dir");
