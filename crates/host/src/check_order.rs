@@ -437,6 +437,7 @@ impl ActionFail {
                     Some(Fault::Assert) => "assert",
                     Some(Fault::Eval) => "error",
                     Some(Fault::Module) => "module",
+                    Some(Fault::Undefined) => "undefined",
                     Some(Fault::Overflow) => {
                         return Err(atom_overflow::<P>(
                             P::meta().live.state_atoms,
@@ -542,6 +543,7 @@ pub(crate) fn raised_name(fault: Option<Fault>) -> Option<&'static str> {
         Some(Fault::Assert) => Some("assert"),
         Some(Fault::Eval) => Some("error"),
         Some(Fault::Module) => Some("module"),
+        Some(Fault::Undefined) => Some("undefined"),
         Some(Fault::Overflow) | None => None,
     }
 }
@@ -601,19 +603,26 @@ pub(crate) fn state_fp(words: &[u64]) -> u64 {
         .fold(0x243f_6a88_85a3_08d3, |h, &w| fmix(h ^ w))
 }
 
-/// The first liveness atom error TLC's `LiveCheck.addNextState` raises while expanding `s0`
-/// into `next_states` (its distinct kept successors in generation order, then `s0` if not
-/// already among them): each solution's `checkAction` across `next_states`, its `checkState`
-/// on `s0`, and its tableau's nodes across `next_states`, before moving on to the next
-/// solution.
-pub(crate) fn first_next_state_atom_err<P: Spec>(
+/// Outcome of walking `LiveCheck.addNextState` across `live.solutions` in order.
+pub(crate) enum NextStateOutcome<St, T> {
+    Ok,
+    Atom(AtomRaised<St>),
+    Early(T),
+}
+
+/// Walks TLC's `LiveCheck.addNextState` solution loop (`for i in 0..checker.length`) for
+/// parent `s0` and `next_states` (its distinct kept successors in generation order, plus `s0`
+/// if not already among them): for each solution `si`, checks `checkAction`, `checkState`, and
+/// tableau node consistency, then invokes `after_solution(si)` before advancing to `si + 1`.
+pub(crate) fn walk_next_state_solutions<P: Spec, T>(
     s0: &P::St,
     s0_init: bool,
     next_states: &[P::St],
-) -> Option<AtomRaised<P::St>> {
+    mut after_solution: impl FnMut(usize) -> Result<Option<T>>,
+) -> Result<NextStateOutcome<P::St, T>> {
     let live = &P::meta().live;
     if live.solutions.is_empty() {
-        return None;
+        return Ok(NextStateOutcome::Ok);
     }
     let sw = live.state_atoms.div_ceil(64).max(1);
     let ew = live.step_atoms.div_ceil(64).max(1);
@@ -627,7 +636,7 @@ pub(crate) fn first_next_state_atom_err<P: Spec>(
     }
     let mut st_evals: Vec<Option<(u32, Vec<u64>)>> = vec![None; next_states.len()];
 
-    for &(action, state, _, nodes) in live.solutions {
+    for (si, &(action, state, _, nodes)) in live.solutions.iter().enumerate() {
         // 1. oos.checkAction across each s1 in next_states
         if !action.is_empty() {
             for (s1, &step_err) in next_states.iter().zip(&step_errs) {
@@ -635,16 +644,16 @@ pub(crate) fn first_next_state_atom_err<P: Spec>(
                     let atom = entry >> 1;
                     if entry & 1 == 0 {
                         if s0_err == atom + 1 {
-                            return Some(AtomRaised {
+                            return Ok(NextStateOutcome::Atom(AtomRaised {
                                 code: s0_err,
                                 on: AtomOn::State(*s0),
-                            });
+                            }));
                         }
                     } else if step_err == atom + 1 {
-                        return Some(AtomRaised {
+                        return Ok(NextStateOutcome::Atom(AtomRaised {
                             code: step_err,
                             on: AtomOn::Step(*s0, *s1),
-                        });
+                        }));
                     }
                 }
             }
@@ -652,10 +661,10 @@ pub(crate) fn first_next_state_atom_err<P: Spec>(
         // 2. oos.checkState on s0
         for &atom in state {
             if s0_err == atom + 1 {
-                return Some(AtomRaised {
+                return Ok(NextStateOutcome::Atom(AtomRaised {
                     code: s0_err,
                     on: AtomOn::State(*s0),
-                });
+                }));
             }
         }
         // 3. TableauLiveChecker.addNextState: every tableau node across every s1 in
@@ -674,16 +683,35 @@ pub(crate) fn first_next_state_atom_err<P: Spec>(
                 if *e != 0 {
                     let bit = |a: u32| (bits[a as usize / 64] >> (a % 64)) & 1 != 0;
                     if node_reaches(node, *e - 1, &bit) {
-                        return Some(AtomRaised {
+                        return Ok(NextStateOutcome::Atom(AtomRaised {
                             code: *e,
                             on: AtomOn::State(next_states[sidx]),
-                        });
+                        }));
                     }
                 }
             }
         }
+        if let Some(early) = after_solution(si)? {
+            return Ok(NextStateOutcome::Early(early));
+        }
     }
-    None
+    Ok(NextStateOutcome::Ok)
+}
+
+/// The first liveness atom error TLC's `LiveCheck.addNextState` raises while expanding `s0`
+/// into `next_states` (its distinct kept successors in generation order, then `s0` if not
+/// already among them): each solution's `checkAction` across `next_states`, its `checkState`
+/// on `s0`, and its tableau's nodes across `next_states`, before moving on to the next
+/// solution.
+pub(crate) fn first_next_state_atom_err<P: Spec>(
+    s0: &P::St,
+    s0_init: bool,
+    next_states: &[P::St],
+) -> Option<AtomRaised<P::St>> {
+    match walk_next_state_solutions::<P, ()>(s0, s0_init, next_states, |_| Ok(None)) {
+        Ok(NextStateOutcome::Atom(err)) => Some(err),
+        _ => None,
+    }
 }
 
 /// Failure found checking an initial state in `conform` in TLC's order: temporal tableau atoms
@@ -2154,17 +2182,24 @@ where
         }
     }
 
+    /// Distinct kept successors of the current parent in generation order, with stuttering
+    /// `s` appended if not already present.
+    pub(crate) fn next_states_with_stutter(&mut self, s: &P::St) -> &[P::St] {
+        let fp0 = (self.fp_of)(s);
+        let nfp0 = (self.next_fp_of)(s, fp0);
+        if self.cur_next_fps.insert(nfp0) {
+            self.cur_next.push(*s);
+        }
+        &self.cur_next
+    }
+
     /// Runs TLC's `LiveCheck.addNextState` temporal atom evaluation after expanding `s` (only
     /// if no safety or action failure stopped the state).
     pub(crate) fn check_next_state_atoms(&mut self, s: &P::St, s_is_init: bool) {
         if self.stop.is_some() {
             return;
         }
-        let fp0 = (self.fp_of)(s);
-        let nfp0 = (self.next_fp_of)(s, fp0);
-        if self.cur_next_fps.insert(nfp0) {
-            self.cur_next.push(*s);
-        }
+        self.next_states_with_stutter(s);
         if let Some(raised) = first_next_state_atom_err::<P>(s, s_is_init, &self.cur_next) {
             self.stop = Some(OrderedStop::Atom {
                 raised,
@@ -2378,6 +2413,7 @@ mod tests {
                     checks: &[],
                     tableau: None,
                     solutions: &[],
+                    safety_sinks: &[],
                 },
                 intern: None,
                 runtime: None,
@@ -3022,6 +3058,7 @@ mod tests {
                         checks: &[],
                         tableau: None,
                         solutions: &[],
+                        safety_sinks: &[],
                     },
                     intern: None,
                     runtime: None,

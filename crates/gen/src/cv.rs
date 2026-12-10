@@ -117,6 +117,9 @@ const MAX_LISTED_BASE: u128 = 1 << 16;
 
 /// Which evaluator raised the error `m` reports
 pub fn raise_of(m: &str) -> crate::stage::Raise {
+    if crate::stage::is_unassigned_prime(m) {
+        return crate::stage::Raise::Undefined;
+    }
     match EvalErrorKind::of(m) {
         EvalErrorKind::Module => crate::stage::Raise::Module,
         EvalErrorKind::Core | EvalErrorKind::Assert => crate::stage::Raise::Core,

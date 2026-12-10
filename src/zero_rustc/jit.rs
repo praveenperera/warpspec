@@ -655,6 +655,10 @@ fn install_ready(ready: Ready) -> Result<()> {
         init_constraint_error: leak_str(&image_meta.init_constraint_error),
         decode_overflow_var: Some(decode_overflow_var),
         overflow_next: Some(overflow_next),
+        live_safety_sinks: match &meta.liveness {
+            Some(Liveness::Lowered(tables)) => leak_u32s(&tables.safety_sinks),
+            _ => leak_u32s(&[]),
+        },
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(src.as_bytes());

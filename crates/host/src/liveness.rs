@@ -34,7 +34,8 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::check_order::{
-    LevelTotals, OrderedStep, OrderedStop, PrunedCheck, StepConfig,
+    LevelTotals, NextStateOutcome, OrderedStep, OrderedStop, PrunedCheck, StepConfig,
+    walk_next_state_solutions,
 };
 pub(crate) use crate::check_order::{
     ActionFail, AtomRaised, InitFailure, StepTo, atom_error, atom_name, atom_overflow,
@@ -45,7 +46,7 @@ use crate::generated::{
     init_error, summary,
 };
 use crate::init_order::{Cutoff, Live, LiveFail, LiveInit};
-use crate::trace::{self, Lasso, PrunedChecks, PropertyKind, render_initial_property, render_lasso, render_step_failure};
+use crate::trace::{self, Lasso, PrunedChecks, PropertyKind, render_initial_property, render_lasso, render_safety_temporal, render_step_failure};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
 use index::{FpMap, FpSet, Index};
 use store::{Arr, Column, Mem};
@@ -397,6 +398,7 @@ impl<P: Spec> GenSink<P::St> for EdgeSink<'_, P> {
 /// A level replayed in order up to its first failure, with the counts up to and including it
 struct Replayed<St> {
     stop: Option<OrderedStop<St>>,
+    safety_temporal: Option<(&'static str, Vec<u32>)>,
     gen_all: u64,
     gen_in: u64,
     /// New states met, the one that fails included, as TLC adds a state before it checks it
@@ -409,10 +411,390 @@ struct Replayed<St> {
     unqueued: u64,
 }
 
+/// Tracks one safety-temporal check's product with the explored state graph during BFS,
+/// matching TLC's `TableauLiveChecker` accepting-sink detection (`LiveCheck.java:638-980`).
+struct SafetyTracker {
+    property: &'static str,
+    solution: usize,
+    sink: usize,
+    init_nodes: Vec<usize>,
+    lits: Vec<&'static [u32]>,
+    succs: Vec<&'static [u32]>,
+    done: Vec<bool>,
+    recorded_for: Vec<Vec<usize>>,
+    parent: HashMap<(u32, usize), Option<(u32, usize)>>,
+}
+
+impl SafetyTracker {
+    fn new(
+        property: &'static str,
+        solution: usize,
+        nodes: &'static [(bool, &'static [u32], &'static [u32])],
+        sink: usize,
+    ) -> Self {
+        let mut init_nodes = Vec::new();
+        let mut lits = Vec::with_capacity(nodes.len());
+        let mut succs = Vec::with_capacity(nodes.len());
+        for (idx, &(init, ls, ss)) in nodes.iter().enumerate() {
+            if init {
+                init_nodes.push(idx);
+            }
+            lits.push(ls);
+            succs.push(ss);
+        }
+        Self {
+            property,
+            solution,
+            sink,
+            init_nodes,
+            lits,
+            succs,
+            done: Vec::new(),
+            recorded_for: Vec::new(),
+            parent: HashMap::new(),
+        }
+    }
+
+    fn ensure(&mut self, state: u32) {
+        let need = state as usize + 1;
+        if self.done.len() < need {
+            self.done.resize(need, false);
+            self.recorded_for.resize_with(need, Vec::new);
+        }
+    }
+
+    fn consistent(&self, tidx: usize, atom_holds: impl Fn(u32) -> Result<bool>) -> Result<bool> {
+        for &l in self.lits[tidx] {
+            debug_assert_eq!(l & 2, 0);
+            if atom_holds(l >> 2)? != (l & 1 != 0) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn is_recorded(&self, state: u32, tidx: usize) -> bool {
+        self.parent.contains_key(&(state, tidx))
+    }
+
+    fn record(&mut self, state: u32, tidx: usize, from: Option<(u32, usize)>) {
+        self.ensure(state);
+        self.parent.insert((state, tidx), from);
+        self.recorded_for[state as usize].push(tidx);
+    }
+
+    fn add_init(&mut self, state: u32, atom_holds: impl Fn(u32) -> Result<bool>) -> Result<()> {
+        self.ensure(state);
+        for i in 0..self.init_nodes.len() {
+            let tidx = self.init_nodes[i];
+            if self.consistent(tidx, &atom_holds)? && !self.is_recorded(state, tidx) {
+                self.record(state, tidx, None);
+            }
+        }
+        Ok(())
+    }
+
+    fn add_next(
+        &mut self,
+        s0: u32,
+        gen_adj: &[Vec<u32>],
+        state_bit: impl Fn(u32, u32) -> Result<bool>,
+    ) -> Result<Option<Vec<u32>>> {
+        self.ensure(s0);
+        self.done[s0 as usize] = true;
+        let succs = gen_adj.get(s0 as usize).map(Vec::as_slice).unwrap_or(&[]);
+        let mut next_states: Vec<u32> = Vec::with_capacity(succs.len() + 1);
+        for &s1 in succs {
+            self.ensure(s1);
+            next_states.push(s1);
+        }
+        if !next_states.contains(&s0) {
+            next_states.push(s0);
+        }
+        let tidxs = self.recorded_for[s0 as usize].clone();
+        for tidx0 in tidxs {
+            for &s1 in &next_states {
+                let s1_done = self.done[s1 as usize];
+                let n_succ = self.succs[tidx0].len();
+                for k in 0..n_succ {
+                    let tidx1 = self.succs[tidx0][k] as usize;
+                    if self.consistent(tidx1, |a| state_bit(s1, a))? && !self.is_recorded(s1, tidx1) {
+                        self.record(s1, tidx1, Some((s0, tidx0)));
+                        if s1_done
+                            && let Some(err) = self.expand_done(s1, tidx1, gen_adj, &state_bit)?
+                        {
+                            return Ok(Some(self.trace(err)));
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn expand_done(
+        &mut self,
+        start_s: u32,
+        start_t: usize,
+        gen_adj: &[Vec<u32>],
+        state_bit: &impl Fn(u32, u32) -> Result<bool>,
+    ) -> Result<Option<(u32, usize)>> {
+        enum Frame {
+            SelfLoop { s: u32, t: usize, k: usize },
+            Succs { s: u32, t: usize, si: usize, k: usize },
+        }
+        let mut stack = vec![Frame::SelfLoop { s: start_s, t: start_t, k: 0 }];
+        while let Some(top) = stack.last_mut() {
+            match top {
+                Frame::SelfLoop { s, t, k } => {
+                    let (s, t, idx) = (*s, *t, *k);
+                    if idx >= self.succs[t].len() {
+                        *top = Frame::Succs { s, t, si: 0, k: 0 };
+                        continue;
+                    }
+                    *k += 1;
+                    let t1 = self.succs[t][idx] as usize;
+                    if self.consistent(t1, |a| state_bit(s, a))? {
+                        if t1 == self.sink {
+                            return Ok(Some((s, t)));
+                        }
+                        if !self.is_recorded(s, t1) {
+                            self.record(s, t1, Some((s, t)));
+                            stack.push(Frame::SelfLoop { s, t: t1, k: 0 });
+                        }
+                    }
+                }
+                Frame::Succs { s, t, si, k } => {
+                    let (s, t, s_idx, k_idx) = (*s, *t, *si, *k);
+                    let adj = gen_adj.get(s as usize).map(Vec::as_slice).unwrap_or(&[]);
+                    if s_idx >= adj.len() {
+                        stack.pop();
+                        continue;
+                    }
+                    if k_idx >= self.succs[t].len() {
+                        *si += 1;
+                        *k = 0;
+                        continue;
+                    }
+                    *k += 1;
+                    let s1 = adj[s_idx];
+                    if s1 == s {
+                        continue;
+                    }
+                    let t1 = self.succs[t][k_idx] as usize;
+                    if self.consistent(t1, |a| state_bit(s1, a))? && !self.is_recorded(s1, t1) {
+                        self.record(s1, t1, Some((s, t)));
+                        if self.done.get(s1 as usize).copied().unwrap_or(false) {
+                            stack.push(Frame::SelfLoop { s: s1, t: t1, k: 0 });
+                        }
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn trace(&self, err_node: (u32, usize)) -> Vec<u32> {
+        let mut states = Vec::new();
+        let mut cur = Some(err_node);
+        while let Some(node) = cur {
+            states.push(node.0);
+            cur = self.parent.get(&node).copied().flatten();
+        }
+        states.reverse();
+        states.dedup();
+        states
+    }
+}
+
+/// Active safety-temporal trackers for a BFS run (empty when the spec has fairness or no
+/// check has an accepting sink). Reads state-atom bits directly from `g.sb` (no unbounded RAM
+/// mirror cache) and shares one generation-order adjacency table across trackers.
+struct SafetyCheckers {
+    trackers: Vec<SafetyTracker>,
+    /// Shared distinct kept successors per expanded state in exact generation order (matching
+    /// TLC's `nextStates` iteration order).
+    gen_adj: Vec<Vec<u32>>,
+}
+
+impl SafetyCheckers {
+    fn empty() -> Self {
+        Self { trackers: Vec::new(), gen_adj: Vec::new() }
+    }
+
+    fn active(&self) -> bool {
+        !self.trackers.is_empty()
+    }
+
+    fn new<P: Spec>(g: &Rec) -> Result<Self> {
+        let live = &P::meta().live;
+        if !live.has_safety_temporal() {
+            return Ok(Self::empty());
+        }
+        let mut trackers = Vec::new();
+        // Match each safety-temporal check to its `live.solutions` index in order so
+        // `walk_next_state_solutions` checks atoms and advances trackers per solution,
+        // matching TLC's `LiveCheck.addNextState` loop.
+        let sol_atoms: Vec<Vec<u32>> = live
+            .solutions
+            .iter()
+            .map(|&(_, _, _, nodes)| {
+                let mut a: Vec<u32> = nodes.iter().flat_map(|n| n.iter().map(|&l| l >> 1)).collect();
+                a.sort_unstable();
+                a.dedup();
+                a
+            })
+            .collect();
+        let mut next_sol = 0usize;
+        for (k, &sink) in live.safety_sinks.iter().enumerate() {
+            if sink != u32::MAX {
+                let (property, nodes, _) = live.checks[k];
+                let mut chk_atoms: Vec<u32> = nodes.iter().flat_map(|(_, ls, _)| ls.iter().map(|&l| l >> 2)).collect();
+                chk_atoms.sort_unstable();
+                chk_atoms.dedup();
+                let is_pure = |si: usize| {
+                    let (act, st, ..) = live.solutions[si];
+                    act.is_empty() && st.is_empty()
+                };
+                let subset = |si: usize| {
+                    !sol_atoms[si].is_empty() && sol_atoms[si].iter().all(|a| chk_atoms.contains(a))
+                };
+                let sol_idx = (next_sol..live.solutions.len())
+                    .find(|&si| is_pure(si) && sol_atoms[si] == chk_atoms)
+                    .or_else(|| (next_sol..live.solutions.len()).find(|&si| is_pure(si) && subset(si)))
+                    .or_else(|| (next_sol..live.solutions.len()).find(|&si| subset(si)))
+                    .or_else(|| (0..next_sol).find(|&si| is_pure(si) && sol_atoms[si] == chk_atoms))
+                    .or_else(|| (0..next_sol).find(|&si| is_pure(si) && subset(si)))
+                    .or_else(|| (0..next_sol).find(|&si| subset(si)))
+                    .unwrap_or_else(|| live.solutions.len().saturating_sub(1));
+                next_sol = (sol_idx + 1).min(live.solutions.len());
+                trackers.push(SafetyTracker::new(property, sol_idx, nodes, sink as usize));
+            }
+        }
+        let mut this = Self { trackers, gen_adj: Vec::new() };
+        for &id in &g.init {
+            for tr in &mut this.trackers {
+                tr.add_init(id, |a| Self::sb_bit(g, id, a))?;
+            }
+        }
+        Ok(this)
+    }
+
+    fn sb_bit(g: &Rec, s: u32, a: u32) -> Result<bool> {
+        let row = g.sb.range(s as usize * g.sbw, (s as usize + 1) * g.sbw)?;
+        Ok((row[a as usize / 8] >> (a % 8)) & 1 != 0)
+    }
+
+    /// Records the distinct kept successors of `src` in exact generation order (before `run`
+    /// is sorted by destination id for the liveness graph).
+    fn record_gen_succs(&mut self, src: u32, succs: &[(u32, usize)]) {
+        if self.trackers.is_empty() {
+            return;
+        }
+        let need = src as usize + 1;
+        if self.gen_adj.len() < need {
+            self.gen_adj.resize_with(need, Vec::new);
+        }
+        let adj = &mut self.gen_adj[src as usize];
+        adj.clear();
+        if succs.len() <= 8 {
+            for &(id, _) in succs {
+                if !adj.contains(&id) {
+                    adj.push(id);
+                }
+            }
+        } else {
+            let mut seen = std::collections::HashSet::with_capacity(succs.len());
+            for &(id, _) in succs {
+                if seen.insert(id) {
+                    adj.push(id);
+                }
+            }
+        }
+    }
+
+    /// Advances trackers attached to solution `sol_idx` for completed parent `src`.
+    fn step_solution(&mut self, g: &Rec, src: u32, sol_idx: usize) -> Result<Option<(&'static str, Vec<u32>)>> {
+        for tr in &mut self.trackers {
+            if tr.solution == sol_idx
+                && let Some(trace) = tr.add_next(src, &self.gen_adj, |s, a| Self::sb_bit(g, s, a))?
+            {
+                return Ok(Some((tr.property, trace)));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Advances every tracker for completed parent `src` in solution order (used when no atom
+    /// error occurred on the level).
+    fn step_parent(&mut self, g: &Rec, src: u32) -> Result<Option<(&'static str, Vec<u32>)>> {
+        if self.trackers.is_empty() {
+            return Ok(None);
+        }
+        for tr in &mut self.trackers {
+            if let Some(trace) = tr.add_next(src, &self.gen_adj, |s, a| Self::sb_bit(g, s, a))? {
+                return Ok(Some((tr.property, trace)));
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// Counts TLC's exact generated/distinct/queue totals when stopping at parent `stop_at` on
+/// level `lo..hi` without any earlier safety/action/atom error. Effects are muted so replaying
+/// `Next` for counts never repeats prints or register writes.
+fn count_up_to<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, stop_at: usize) -> Result<(u64, u64, u64, u64)> {
+    const CHUNK: usize = 1 << 16;
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    let res = (|| -> Result<(u64, u64, u64, u64)> {
+        let mut new = FpSet::default();
+        let mut a = hi;
+        while a < g.states() {
+            let b = (a + CHUNK).min(g.states());
+            let words = g.states.range(a * P::W, b * P::W)?;
+            new.extend(words.chunks_exact(P::W).map(|w| nodes.fp::<P>(&P::load(w))));
+            a = b;
+        }
+        let words = g.states.range(lo * P::W, (lo + 1) * P::W)?;
+        let mut met = FpSet::default();
+        let mut step = OrderedStep::<P, _, _, _>::new(
+            StepConfig::tarjan_replay(false),
+            P::load(&words),
+            |fp| new.contains(&fp) && met.insert(fp),
+            |s| nodes.fp::<P>(s),
+            |s, fp| if P::meta().view { state_fp(s.as_ref()) } else { fp },
+        );
+        let mut a = lo;
+        while a <= stop_at {
+            let b = (a + CHUNK).min(stop_at + 1);
+            let words = g.states.range(a * P::W, b * P::W)?;
+            for (i, w) in words.chunks_exact(P::W).enumerate() {
+                let s = P::load(w);
+                step.begin_state(s, (a + i) as u32);
+                let from = crate::generated::ExpandFrom::now::<P>();
+                let n = P::successors(&s, false, &mut step);
+                step.finish_state(&s, n, &from);
+            }
+            a = b;
+        }
+        let queue = (hi - 1 - stop_at) as u64 + step.added;
+        Ok((step.gen_all, step.gen_in, step.added, queue))
+    })();
+    crate::rt::mute(was);
+    res
+}
+
 /// Replays the expansions of states `lo..hi`, the level the graph's states from `hi` on were
 /// found from, in id order on one thread through [`OrderedStep`], up to the first failure TLC
 /// meets. The model has no TLC runtime operator, so the replay has no effect
-fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: bool) -> Result<Replayed<P::St>> {
+fn replay_level<P: Spec>(
+    g: &Rec,
+    nodes: Nodes,
+    lo: usize,
+    hi: usize,
+    deadlock: bool,
+    safety_trackers: &mut SafetyCheckers,
+) -> Result<Replayed<P::St>> {
     const CHUNK: usize = 1 << 16;
     let mut new = FpSet::default();
     let mut a = hi;
@@ -432,26 +814,52 @@ fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: 
         |s, fp| if P::meta().view { state_fp(s.as_ref()) } else { fp },
     );
     let mut queue = 0u64;
+    let mut safety_temporal = None;
     let mut a = lo;
-    while a < hi && !step.stopped() {
+    while a < hi && !step.stopped() && safety_temporal.is_none() {
         let b = (a + CHUNK).min(hi);
         let words = g.states.range(a * P::W, b * P::W)?;
         for (i, w) in words.chunks_exact(P::W).enumerate() {
             let s = P::load(w);
-            step.begin_state(s, (a + i) as u32);
+            let id = (a + i) as u32;
+            step.begin_state(s, id);
             let from = crate::generated::ExpandFrom::now::<P>();
             let n = P::successors(&s, false, &mut step);
             step.finish_state(&s, n, &from);
-            step.check_next_state_atoms(&s, lo == 0);
             if step.stopped() {
                 queue = (hi - 1 - (a + i)) as u64 + step.added;
                 break;
+            }
+            if safety_trackers.active() {
+                let next_states = step.next_states_with_stutter(&s);
+                match walk_next_state_solutions::<P, _>(&s, lo == 0, next_states, |si| {
+                    safety_trackers.step_solution(g, id, si)
+                })? {
+                    NextStateOutcome::Ok => {}
+                    NextStateOutcome::Atom(raised) => {
+                        step.stop = Some(OrderedStop::Atom { raised, src_id: id });
+                        queue = (hi - 1 - (a + i)) as u64 + step.added;
+                        break;
+                    }
+                    NextStateOutcome::Early(hit) => {
+                        safety_temporal = Some(hit);
+                        queue = (hi - 1 - (a + i)) as u64 + step.added;
+                        break;
+                    }
+                }
+            } else {
+                step.check_next_state_atoms(&s, lo == 0);
+                if step.stopped() {
+                    queue = (hi - 1 - (a + i)) as u64 + step.added;
+                    break;
+                }
             }
         }
         a = b;
     }
     Ok(Replayed {
         stop: step.stop,
+        safety_temporal,
         gen_all: step.gen_all,
         gen_in: step.gen_in,
         distinct: step.added,
@@ -770,6 +1178,13 @@ pub(crate) fn init_end<P: Spec>(end: LiveInit, text: Option<&mut Option<String>>
             init_atom_overflow::<P>(atom.item, atom.fail)?;
             let name = live.atom_names.get(atom.fail as usize - 1).copied().unwrap_or("?");
             let mut status = json!({"status": "init_atom_error", "atom": name, "stopped_bfs": cutoff.stopped_bfs()});
+            if let crate::init_order::Item::Kept(i) = atom.item
+                && let Some(s) = P::init().get(i)
+                && let Some(k) = atom.fail.checked_sub(1)
+                && let Some(r) = raised_name(Fault::from_code(P::atom_fault(s, s, k)))
+            {
+                status["raised"] = json!(r);
+            }
             let mut rendered = None;
             // TLC prints the atom's error once, then computes Init again with every check
             // forced: a false check there it reports with its state, and an error raised there
@@ -1009,6 +1424,11 @@ fn explore<P: Spec>(
     mem: &Mem,
 ) -> Result<Value> {
     let start = Instant::now();
+    if checks != Checks::Safety && P::meta().view && P::meta().live.has_safety_temporal() {
+        return Err(color_eyre::Report::new(crate::HostStop::need_skip_liveness(
+            "liveness under the cfg's VIEW: safety-temporal PROPERTIES are checked on concrete successors in TLC's tableau and may disagree under aliased views (--skip-liveness checks safety only)",
+        )));
+    }
     let sw = P::meta().live.state_atoms.div_ceil(64).max(1);
     let ew = P::meta().live.step_atoms.div_ceil(64).max(1);
     let (sbw, ebw) = (P::meta().live.state_atoms.div_ceil(8).max(1), P::meta().live.step_atoms.div_ceil(8).max(1));
@@ -1082,6 +1502,11 @@ fn explore<P: Spec>(
     }
     // Init's walk found no failure, which admit's own checks of the kept states agree with
     check::<P>(got.err, got.inv)?;
+    let mut safety_trackers = if checks != Checks::Safety && P::meta().live.has_safety_temporal() {
+        SafetyCheckers::new::<P>(&g)?
+    } else {
+        SafetyCheckers::empty()
+    };
     // where TLC stops computing the initial states, once their invariants and properties are
     // checked, before it evaluates any other atom on them
     init_error::<P>()?;
@@ -1119,9 +1544,18 @@ fn explore<P: Spec>(
         let mut succ_err = 0;
         let (mut ierr, mut iinv, mut iaerr) = (0, 0, 0);
         let mut a = lo;
+        let ordered_safety = ordered && safety_trackers.active();
+        let mut ordered_safety_hit: Option<(&'static str, Vec<u32>, usize)> = None;
         while a < hi {
-            // a spilled level goes a chunk at a time, of about a fifth of the budget
-            let b = if mem.spilling() { (a + (budget / 5 / per_state.max(64)).max(16)).min(hi) } else { hi };
+            // In ordered mode with safety-temporal checks (e.g. specs with Print/TLCSet),
+            // expand one parent at a time so effects never run past a mid-level violation.
+            let b = if ordered_safety {
+                a + 1
+            } else if mem.spilling() {
+                (a + (budget / 5 / per_state.max(64)).max(16)).min(hi)
+            } else {
+                hi
+            };
             let checked = Mutex::new(FpSet::default());
             let mut parts = {
                 let words = g.states.range(a * P::W, b * P::W)?;
@@ -1183,7 +1617,7 @@ fn explore<P: Spec>(
                                     }
                                 }
                             }
-                            if sink.out.atom_err != 0 || sink.out.succ_err != 0 || src_here.is_some() || fresh_found {
+                            if !ordered_safety && (sink.out.atom_err != 0 || sink.out.succ_err != 0 || src_here.is_some() || fresh_found) {
                                 let fp0 = if P::meta().view { state_fp(s.as_ref()) } else { nodes.fp::<P>(&s) };
                                 if sink.ordered_next_fps.insert(fp0) {
                                     sink.ordered_next.push(s);
@@ -1264,6 +1698,11 @@ fn explore<P: Spec>(
                         run.push((id, e));
                     }
 
+                    // Record distinct kept successors in generation order (`run[0]` is stutter).
+                    if safety_trackers.active() && !run.is_empty() {
+                        safety_trackers.record_gen_succs(src, &run[1..]);
+                    }
+
                     if nodes == Nodes::Orbits {
                         // a node stands for an orbit, and steps to different states of it can
                         // differ in their atoms. TLC keeps each such transition to a state it
@@ -1327,6 +1766,41 @@ fn explore<P: Spec>(
             if mem.spilling() {
                 g.flush_if_full(mem)?;
             }
+            if ordered_safety {
+                if halt.is_some() || err | ierr != 0 || action.is_some() {
+                    break;
+                }
+                let src = a as u32;
+                let s_words = g.states.range(a * P::W, (a + 1) * P::W)?;
+                let s0 = P::load(&s_words);
+                let mut next_states: Vec<P::St> = Vec::new();
+                if let Some(adj) = safety_trackers.gen_adj.get(a) {
+                    for &sid in adj {
+                        let w = g.states.range(sid as usize * P::W, (sid as usize + 1) * P::W)?;
+                        next_states.push(P::load(&w));
+                    }
+                    if !adj.contains(&src) {
+                        next_states.push(s0);
+                    }
+                } else {
+                    next_states.push(s0);
+                }
+                match walk_next_state_solutions::<P, _>(&s0, lo == 0, &next_states, |si| {
+                    safety_trackers.step_solution(&g, src, si)
+                })? {
+                    NextStateOutcome::Ok => {}
+                    NextStateOutcome::Atom(raised) => {
+                        ordered_atom = Some((raised, src));
+                        halt = Some(Halt { src, new: false });
+                        crate::rt::halt();
+                        break;
+                    }
+                    NextStateOutcome::Early((prop, trace_ids)) => {
+                        ordered_safety_hit = Some((prop, trace_ids, a));
+                        break;
+                    }
+                }
+            }
             a = b;
         }
 
@@ -1335,11 +1809,41 @@ fn explore<P: Spec>(
         let mut action_depth = None;
         // the depth an ordered search that halted reports, TLC's state-graph depth there
         let mut halt_depth = None;
+        let report_safety_temporal = |prop: &'static str, trace_ids: Vec<u32>, reported: &Totals, stop_json: Option<Value>, g: Rec, text: Option<&mut Option<String>>| -> Result<Value> {
+            let counts = (g.states(), g.edges());
+            let g = g.finish(mem)?;
+            let v = Violation { status: "safety_temporal_violated", kind: "safety_temporal", property: prop, lasso: None };
+            let mut out = report::<P>(reported, counts, start, v.json(), None, mem);
+            if let Some(at) = stop_json {
+                out["stopped_bfs"] = at;
+            }
+            if let Some(text) = text {
+                let states: Vec<P::St> = trace_ids.into_iter().map(|id| g.state::<P>(id)).collect();
+                match render_safety_temporal::<P>(prop, &states) {
+                    Ok(r) => {
+                        *text = Some(r.text);
+                        out["trace"] = r.json;
+                    }
+                    Err(e) => eprintln!("no counterexample trace: {e}"),
+                }
+            }
+            Ok(out)
+        };
+        if let Some((prop, trace_ids, src_idx)) = ordered_safety_hit {
+            let added = (g.states() - hi) as u64;
+            let queue = (hi - 1 - src_idx) as u64 + added;
+            let depth = tot.depth + u64::from(added > 0);
+            let at = crate::progress::Stop { start: (tot.depth, gen_all0, hi as u64), depth, generated: tot.gen_all, distinct: tot.distinct, queue };
+            crate::progress::stopped(Some(at));
+            let stop_json = crate::progress::last_level();
+            let reported = Totals { depth, ..*tot };
+            return report_safety_temporal(prop, trace_ids, &reported, stop_json, g, text);
+        }
         if safety && !ordered && (err | ierr != 0 || action.is_some() || atom_err != 0 || iaerr != 0 || succ_err != 0 || src_here.is_some()) {
             // TLC stops at the first failure it meets, in the order one worker generates the
             // level, finishing each source state's temporal graph checks before expanding the
             // next source state, and counts the states up to it
-            let r = replay_level::<P>(&g, nodes, lo, hi, deadlock)?;
+            let r = replay_level::<P>(&g, nodes, lo, hi, deadlock, &mut safety_trackers)?;
             tot.gen_all = gen_all0 + r.gen_all;
             tot.gen_in = gen_in0 + r.gen_in;
             tot.distinct = (hi as u64) + r.distinct;
@@ -1351,6 +1855,12 @@ fn explore<P: Spec>(
                 distinct: tot.distinct,
                 queue: r.queue - r.unqueued,
             };
+            if let Some((prop, trace_ids)) = r.safety_temporal {
+                crate::progress::stopped(Some(at));
+                let stop_json = crate::progress::last_level();
+                let reported = Totals { depth, ..*tot };
+                return report_safety_temporal(prop, trace_ids, &reported, stop_json, g, text);
+            }
             match r.stop {
                 Some(OrderedStop::Safety(stop)) => {
                     crate::progress::stopped(Some(at));
@@ -1373,6 +1883,24 @@ fn explore<P: Spec>(
             // an ordered search halted at its first failure, the level's only one, having
             // counted up to it: TLC's totals there, recorded before any failure stops the run
             if let Some(h) = halt {
+                // Any parent strictly before `h.src` completed all safety and atom checks;
+                // advance safety-temporal checkers up to `h.src` first.
+                if safety_trackers.active() && !ordered_safety {
+                    for src in lo..(h.src as usize).min(hi) {
+                        if let Some((prop, trace_ids)) = safety_trackers.step_parent(&g, src as u32)? {
+                            let (ga, gi, dd, q) = count_up_to::<P>(&g, nodes, lo, hi, src)?;
+                            tot.gen_all = gen_all0 + ga;
+                            tot.gen_in = gen_in0 + gi;
+                            tot.distinct = (hi as u64) + dd;
+                            let depth = tot.depth + u64::from(dd > 0);
+                            let at = crate::progress::Stop { start: (tot.depth, gen_all0, hi as u64), depth, generated: tot.gen_all, distinct: tot.distinct, queue: q };
+                            crate::progress::stopped(Some(at));
+                            let stop_json = crate::progress::last_level();
+                            let reported = Totals { depth, ..*tot };
+                            return report_safety_temporal(prop, trace_ids, &reported, stop_json, g, text);
+                        }
+                    }
+                }
                 let at = h.at(tot.depth, gen_all0, hi, tot);
                 crate::progress::stopped(Some(at));
                 halt_depth = Some(at.depth);
@@ -1430,6 +1958,32 @@ fn explore<P: Spec>(
         // TLC tests the tableau on a level's successors after it evaluates the atoms of the
         // states it expands
         atom_error::<P>(0, succ_err, false)?;
+
+        // No safety/action/atom error on this level: advance safety-temporal checkers across
+        // `lo..hi` in parent order (`LiveCheck.TableauLiveChecker.addNextState`).
+        if safety_trackers.active() && !ordered_safety {
+            for src in lo..hi {
+                if let Some((prop, trace_ids)) = safety_trackers.step_parent(&g, src as u32)? {
+                    let (reported, stop_json) = if src + 1 == hi {
+                        let dd = (g.states() - hi) as u64;
+                        let depth = tot.depth + u64::from(dd > 0);
+                        let at = crate::progress::Stop { start: (tot.depth, gen_all0, hi as u64), depth, generated: tot.gen_all, distinct: tot.distinct, queue: dd };
+                        crate::progress::stopped(Some(at));
+                        (Totals { depth, ..*tot }, crate::progress::last_level())
+                    } else {
+                        let (ga, gi, dd, q) = count_up_to::<P>(&g, nodes, lo, hi, src)?;
+                        tot.gen_all = gen_all0 + ga;
+                        tot.gen_in = gen_in0 + gi;
+                        tot.distinct = (hi as u64) + dd;
+                        let depth = tot.depth + u64::from(dd > 0);
+                        let at = crate::progress::Stop { start: (tot.depth, gen_all0, hi as u64), depth, generated: tot.gen_all, distinct: tot.distinct, queue: q };
+                        crate::progress::stopped(Some(at));
+                        (Totals { depth, ..*tot }, crate::progress::last_level())
+                    };
+                    return report_safety_temporal(prop, trace_ids, &reported, stop_json, g, text);
+                }
+            }
+        }
 
         lo = hi;
     }

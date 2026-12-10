@@ -153,6 +153,7 @@ impl Rewrite {
                 };
                 Ast::Apply(renamed.unwrap_or_else(|| n.clone()), self.all(args, bound))
             }
+            Ast::Label(x) => Ast::Label(b(self.ast(x, bound))),
             Ast::Prime(x) => Ast::Prime(b(self.ast(x, bound))),
             Ast::Unchanged(x) => Ast::Unchanged(b(self.ast(x, bound))),
             Ast::Not(x) => Ast::Not(b(self.ast(x, bound))),

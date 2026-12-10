@@ -688,6 +688,7 @@ impl<'a> Compiler<'a> {
                 Some((slot, _)) => Expr::Local(slot),
                 None => unsupported("@ outside an EXCEPT"),
             },
+            Ast::Label(x) => self.expr(x),
             Ast::Prime(x) => match &**x {
                 Ast::Ident(n) if self.lookup(n).is_none() && self.g.vars.contains_key(n) => {
                     Expr::Primed(self.g.vars[n])

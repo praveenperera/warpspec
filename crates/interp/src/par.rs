@@ -1462,9 +1462,17 @@ struct InvJob {
 
 type LiveStateSlot = Mutex<Option<Result<Vec<u64>, SendFault>>>;
 
+/// Which subset of state atoms a parallel `eval_live_states` batch evaluates.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LiveAtomSet {
+    /// `Plan::tableau_atoms` (`TableauLiveChecker`), evaluated on newly discovered successors.
+    Tableau,
+}
+
 struct LiveStatesJob {
     states_buf: Vec<u8>,
     state_ranges: Vec<Range<usize>>,
+    atoms: LiveAtomSet,
     cursor: AtomicUsize,
     results: Vec<LiveStateSlot>,
     interned_fresh: AtomicBool,
@@ -1714,12 +1722,14 @@ impl ParPool {
         &self,
         states_buf: Vec<u8>,
         state_ranges: Vec<Range<usize>>,
+        atoms: LiveAtomSet,
     ) -> R<LiveStateResult> {
         let n = state_ranges.len();
         let results = (0..n).map(|_| Mutex::new(None)).collect();
         let job = Arc::new(Job::EvalLiveStates(LiveStatesJob {
             states_buf,
             state_ranges,
+            atoms,
             cursor: AtomicUsize::new(0),
             results,
             interned_fresh: AtomicBool::new(false),
@@ -2806,7 +2816,10 @@ fn run_live_states_job(
                 if prog.view.is_none() {
                     s.iter().for_each(value::fingerprinted);
                 }
-                Recorder::eval_state_bits(m, plan, &s)
+                let subset = match job.atoms {
+                    LiveAtomSet::Tableau => &plan.tableau_atoms,
+                };
+                Recorder::eval_state_atoms(m, plan, subset, &s)
             })
             .map_err(|f| fault_to_send(m, f));
             if prog.interner.ranked() > base_ranked {

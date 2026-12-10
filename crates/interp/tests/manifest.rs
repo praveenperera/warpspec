@@ -64,6 +64,9 @@ fn agrees(v: &Verdict, result: &str) -> bool {
                 result == format!("initial property failure: {property}")
                     || result == "initial property failure"
             }
+            PropertyKind::SafetyTemporal => {
+                result == format!("liveness failure: {property}") || result == "liveness failure"
+            }
         },
         Verdict::InvariantError { invariant, .. } => {
             result == format!("evaluation error: {invariant}") || result == "evaluation error"

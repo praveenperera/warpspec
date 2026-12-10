@@ -156,10 +156,11 @@ const INV_ONE_CODE_LINES: [&[u8]; 2] = [b"pub const INV_ONE_CODE: bool = false;"
 /// TLC's liveness solutions: an initial-predicate check and an atom fault that both give 0, and
 /// no solutions. `source_hash` leaves each out, with the blank line after it, so that a model
 /// whose items are these keeps the identity it had before them and its checkpoints still resume
-const EMPTY_LIVE_ITEMS: [&[&[u8]]; 3] = [
+const EMPTY_LIVE_ITEMS: [&[&[u8]]; 4] = [
     &[b"    pub fn init(s: &State, out: &mut [u64]) -> u32 {", b"        0", b"    }"],
     &[b"    pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {", b"        0", b"    }"],
     &[b"    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[", b"    ];"],
+    &[b"    pub const SAFETY_SINKS: &[u32] = &[];"],
 ];
 
 /// The fault-stage flags every model declares since the generator told a CONSTRAINT's or an
@@ -167,32 +168,37 @@ const EMPTY_LIVE_ITEMS: [&[&[u8]]; 3] = [
 /// it declares since it told a module's error from its evaluator's (generator contract 9),
 /// which `source_hash` leaves out so that a model that raises none keeps the identity it had
 /// before them
-const FAULT_STAGE_LINES: [&[u8]; 4] = [
+const FAULT_STAGE_LINES: [&[u8]; 5] = [
     b"pub const FAULT_CONSTRAINT: u32 = 4;",
     b"pub const FAULT_ACTION_CONSTRAINT: u32 = 8;",
     b"pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;",
     b"#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;",
+    b"#[allow(dead_code)] pub const FAULT_UNDEFINED: u32 = 32;",
 ];
 
-/// The flag a `fault` code carries beside a standard module's evaluation error (generator
-/// contract 9), which `source_hash` leaves out: it says how a fault is reported, never which
-/// states the search explores, and a search saves a checkpoint only at a level no fault
-/// stopped, so a model that differs from an older one only in it resumes that one's
+/// The flags a `fault` code carries beside a standard module's or undefined-identifier
+/// evaluation error, which `source_hash` leaves out: they say how a fault is reported, never
+/// which states the search explores, and a search saves a checkpoint only at a level no fault
+/// stopped, so a model that differs from an older one only in them resumes that one's
 /// checkpoints
-const FAULT_MODULE_FLAG: &[u8] = b" | FAULT_MODULE";
+const FAULT_EXTRA_FLAGS: [&[u8]; 2] = [b" | FAULT_MODULE", b" | FAULT_UNDEFINED"];
 
-/// `line` without any [`FAULT_MODULE_FLAG`]
+/// `line` without any [`FAULT_EXTRA_FLAGS`]
 fn without_module_flag(line: &[u8]) -> std::borrow::Cow<'_, [u8]> {
-    let f = FAULT_MODULE_FLAG;
-    if !line.windows(f.len()).any(|w| w == f) {
+    if !FAULT_EXTRA_FLAGS
+        .iter()
+        .any(|f| line.windows(f.len()).any(|w| w == *f))
+    {
         return std::borrow::Cow::Borrowed(line);
     }
     let mut out = Vec::with_capacity(line.len());
     let mut rest = line;
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix(f) {
-            rest = after;
-            continue;
+    'outer: while !rest.is_empty() {
+        for f in FAULT_EXTRA_FLAGS {
+            if let Some(after) = rest.strip_prefix(f) {
+                rest = after;
+                continue 'outer;
+            }
         }
         out.push(rest[0]);
         rest = &rest[1..];
@@ -1335,7 +1341,7 @@ mod tests {
                 }
             }
         }
-        assert_eq!(found, 3, "init, atom_fault and SOLUTIONS, each empty");
+        assert_eq!(found, 4, "init, atom_fault, SOLUTIONS and SAFETY_SINKS, each empty");
         assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.join("\n").as_bytes(), &[]));
         let checks = src.replacen("    pub fn init(s: &State, out: &mut [u64]) -> u32 {\n        0\n", "    pub fn init(s: &State, out: &mut [u64]) -> u32 {\n        1\n", 1);
         assert_ne!(checks, src, "the empty init");

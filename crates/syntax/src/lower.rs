@@ -91,6 +91,9 @@ pub enum Ast {
     Apply(String, Vec<Ast>),
     /// `@` in an EXCEPT
     At,
+    /// `L :: e`, preserved so `SpecProcessor.processConfigProps` does not hoist labeled `[]P`
+    /// into an invariant or split labeled conjunctions
+    Label(Box<Ast>),
     /// `e'`
     Prime(Box<Ast>),
     /// `UNCHANGED e`
@@ -371,7 +374,8 @@ pub fn children(a: &Ast) -> Vec<&Ast> {
         | Ast::SetEnum(v)
         | Ast::Tuple(v)
         | Ast::Temporal(_, v) => v.iter().collect(),
-        Ast::Prime(x)
+        Ast::Label(x)
+        | Ast::Prime(x)
         | Ast::Unchanged(x)
         | Ast::Not(x)
         | Ast::Neg(x)
@@ -450,6 +454,7 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
         Ast::SetEnum(v) => Ast::SetEnum(all(v, f)),
         Ast::Tuple(v) => Ast::Tuple(all(v, f)),
         Ast::Temporal(k, v) => Ast::Temporal(k, all(v, f)),
+        Ast::Label(x) => Ast::Label(b(f(x))),
         Ast::Prime(x) => Ast::Prime(b(f(x))),
         Ast::Unchanged(x) => Ast::Unchanged(b(f(x))),
         Ast::Not(x) => Ast::Not(b(f(x))),

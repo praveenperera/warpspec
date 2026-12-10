@@ -487,6 +487,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         primed: bool,
     ) -> Option<String> {
         match lhs {
+            Ast::Label(x) => self.target_at(init, fresh, env, x, primed),
             Ast::Prime(x) if !init && !primed => self.target_at(init, fresh, env, x, true),
             Ast::Ident(v) if primed && self.is_var(v) && lookup(env, v).is_none() => {
                 Some(v.clone())
@@ -1155,6 +1156,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             return self.run_cont_all(brs, cont);
         }
         match e {
+            Ast::Label(x) => self.enumerate_cont(x, env, br, cont),
             Ast::And(xs) => self.enumerate_and(xs, env, br, cont),
             // on a step whose successor is known, the composition is a Boolean
             Ast::Bin(op, ..) if *op == CDOT && self.cdot && br.step => {
@@ -3370,6 +3372,7 @@ impl<'a> Gen<'a> {
                 xs.as_slice(),
                 [Ast::Temporal("[]", ys)] if matches!(ys.as_slice(), [Ast::BoxAction(..)])
             ),
+            Ast::Label(x) => self.spec_fairness(x, env, depth + 1),
             Ast::And(xs) => xs.iter().all(|x| self.spec_fairness(x, env, depth + 1)),
             Ast::Quant(_, _, body) => self.spec_fairness(body, env, depth + 1),
             // `c => WF_v(A)`, fairness under a condition on the quantifier's bound names
@@ -3398,6 +3401,7 @@ impl<'a> Gen<'a> {
             return false;
         }
         match a {
+            Ast::Label(x) => self.spec_temporal(x, env, depth + 1),
             Ast::Temporal(..) => true,
             Ast::And(xs) => xs.iter().any(|x| self.spec_temporal(x, env, depth + 1)),
             Ast::Let(defs, body) => self.spec_temporal(body, &self.bind_let(env, defs), depth + 1),
@@ -3426,6 +3430,7 @@ impl<'a> Gen<'a> {
     /// expanding operators; each conjunct comes with the scope it evaluates in
     pub fn conjuncts(&self, e: &'a Ast, env: &Env<'a>, out: &mut Vec<(&'a Ast, Env<'a>)>) -> R<()> {
         match e {
+            Ast::Label(x) => self.conjuncts(x, env, out),
             Ast::And(xs) => xs.iter().try_for_each(|x| self.conjuncts(x, env, out)),
             Ast::Quant(true, bounds, body) => {
                 let mut cx = Cx::default();

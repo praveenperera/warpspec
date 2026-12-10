@@ -2341,6 +2341,23 @@ fn failure(
                 None => format!("Property {property} is violated by the initial state."),
             },
         )),
+        Verdict::PropertyViolated { kind, property, .. } if kind == "safety_temporal" => {
+            out.push(error(
+                2116,
+                format!("Temporal property {property} was violated.\n"),
+            ));
+            if !steps.is_empty() {
+                if error_state_only {
+                    emit_error_state(out, &steps);
+                    return;
+                }
+                out.push(error(
+                    2264,
+                    "The following behavior constitutes a counter-example:\n".into(),
+                ));
+                out.push(behavior());
+            }
+        }
         Verdict::PropertyViolated { property, .. } => {
             out.push(error(
                 2112,
@@ -2367,11 +2384,18 @@ fn failure(
         }
         // TLC prints the atom's error as it fails to add the initial state to its liveness
         // graph, then the false check its second pass over Init met, with the state
-        Verdict::Error(EvalError::InitTemporal { reported, .. }) => {
+        Verdict::Error(EvalError::InitTemporal {
+            reported, raised, ..
+        }) => {
             let text = report::describe(v);
             let text = text.split_once(';').map_or(text.as_str(), |(atom, _)| atom);
+            let code = if *raised == Some(Raised::Undefined) {
+                2280
+            } else {
+                CODE_GENERAL
+            };
             out.push(error(
-                CODE_GENERAL,
+                code,
                 format!(
                     "{}.",
                     text.strip_prefix("Error: ")
@@ -2544,7 +2568,7 @@ fn failure(
                 ),
                 EvalError::ActionProperty {
                     property,
-                    raised: Raised::Error | Raised::Module,
+                    raised: Raised::Error | Raised::Module | Raised::Undefined,
                 } => error(
                     2113,
                     format!("Evaluating action property {property} failed."),

@@ -1147,6 +1147,7 @@ fn finish<P: Spec>(f: Failure<P::St>, initial: bool, traced: bool, mut summary: 
                 Raised::Assert => "assert",
                 Raised::Module => "module",
                 Raised::Error => "error",
+                Raised::Undefined => "undefined",
             });
             summary["violation"] = json!({"kind": "action property error", "name": property});
             if traced {

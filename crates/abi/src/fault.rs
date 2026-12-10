@@ -22,8 +22,12 @@ pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
 /// exit 255 rather than core evaluator exit 75).
 pub const FAULT_MODULE: u32 = 16;
 
+/// Flag set beside [`FAULT_EVAL`] when evaluating an unassigned primed variable raised
+/// `EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR` (exit 151 on an initial state's liveness atom).
+pub const FAULT_UNDEFINED: u32 = 32;
+
 /// Mask of every defined bit in a wire `fault` code.
-pub const FAULT_VALID_MASK: u32 = FAULT_KIND_MASK | FAULT_PRUNING | FAULT_MODULE;
+pub const FAULT_VALID_MASK: u32 = FAULT_KIND_MASK | FAULT_PRUNING | FAULT_MODULE | FAULT_UNDEFINED;
 
 /// Underlying cause of a fault, independent of which check stage raised it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -36,6 +40,9 @@ pub enum FaultCause {
     AssertFalse,
     /// Standard module operator error, e.g. `\div` by zero (BFS exit 255).
     ModuleError,
+    /// Unassigned identifier/prime error (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`, exit 151
+    /// on an initial state's liveness atom, exit 75 in `Next`, exit 255 in non-initial liveness).
+    UndefinedIdent,
 }
 
 impl FaultCause {
@@ -47,21 +54,28 @@ impl FaultCause {
             Self::EvalError => FAULT_EVAL,
             Self::AssertFalse => FAULT_ASSERT,
             Self::ModuleError => FAULT_EVAL | FAULT_MODULE,
+            Self::UndefinedIdent => FAULT_EVAL | FAULT_UNDEFINED,
         }
     }
 
     /// Parses the cause from a wire `fault` code, ignoring stage flags but rejecting unknown
-    /// bits or invalid bit combinations (such as `FAULT_MODULE` without `FAULT_EVAL`).
+    /// bits or invalid bit combinations (such as `FAULT_MODULE` or `FAULT_UNDEFINED` without
+    /// `FAULT_EVAL`, or both set together).
     #[inline]
     pub const fn from_code(code: u32) -> Option<Self> {
         if code & !FAULT_VALID_MASK != 0 {
             return None;
         }
-        match (code & FAULT_KIND_MASK, code & FAULT_MODULE != 0) {
-            (FAULT_OVERFLOW, false) => Some(Self::EncodingLimit),
-            (FAULT_EVAL, false) => Some(Self::EvalError),
-            (FAULT_EVAL, true) => Some(Self::ModuleError),
-            (FAULT_ASSERT, false) => Some(Self::AssertFalse),
+        match (
+            code & FAULT_KIND_MASK,
+            code & FAULT_MODULE != 0,
+            code & FAULT_UNDEFINED != 0,
+        ) {
+            (FAULT_OVERFLOW, false, false) => Some(Self::EncodingLimit),
+            (FAULT_EVAL, false, false) => Some(Self::EvalError),
+            (FAULT_EVAL, true, false) => Some(Self::ModuleError),
+            (FAULT_EVAL, false, true) => Some(Self::UndefinedIdent),
+            (FAULT_ASSERT, false, false) => Some(Self::AssertFalse),
             _ => None,
         }
     }
@@ -74,6 +88,7 @@ impl FaultCause {
             Self::EvalError => Some(RaisedKind::Core),
             Self::AssertFalse => Some(RaisedKind::Assert),
             Self::ModuleError => Some(RaisedKind::Module),
+            Self::UndefinedIdent => Some(RaisedKind::Undefined),
         }
     }
 
@@ -82,7 +97,7 @@ impl FaultCause {
     pub const fn violation_kind(self) -> &'static str {
         match self {
             Self::EncodingLimit => "encoding overflow",
-            Self::EvalError | Self::ModuleError => "evaluation error",
+            Self::EvalError | Self::ModuleError | Self::UndefinedIdent => "evaluation error",
             Self::AssertFalse => "assert",
         }
     }
@@ -153,6 +168,8 @@ pub enum RaisedKind {
     Core,
     /// Standard module operator error (exit 255).
     Module,
+    /// Unassigned identifier/prime error (exit 151 on initial liveness atom).
+    Undefined,
 }
 
 impl RaisedKind {
@@ -162,6 +179,7 @@ impl RaisedKind {
             Self::Assert => "assert",
             Self::Core => "error",
             Self::Module => "module",
+            Self::Undefined => "undefined",
         }
     }
 
@@ -170,6 +188,7 @@ impl RaisedKind {
             "assert" => Some(Self::Assert),
             "error" => Some(Self::Core),
             "module" => Some(Self::Module),
+            "undefined" => Some(Self::Undefined),
             _ => None,
         }
     }
@@ -188,6 +207,8 @@ pub enum FaultKind {
     AssertFalse,
     /// Standard module error while evaluating `Next`.
     ModuleError,
+    /// Unassigned identifier/prime error while evaluating `Next`.
+    UndefinedIdent,
     /// Fault raised while evaluating a state `CONSTRAINT` on a built successor.
     ConstraintError(FaultCause),
     /// Fault raised while evaluating an `ACTION_CONSTRAINT` on `(source, successor)`.
@@ -204,6 +225,7 @@ impl FaultKind {
                 FaultCause::EvalError => Self::EvalError,
                 FaultCause::AssertFalse => Self::AssertFalse,
                 FaultCause::ModuleError => Self::ModuleError,
+                FaultCause::UndefinedIdent => Self::UndefinedIdent,
             },
             FaultStage::Constraint => Self::ConstraintError(cause),
             FaultStage::ActionConstraint => Self::ActionConstraintError(cause),
@@ -212,7 +234,8 @@ impl FaultKind {
 
     /// Decodes a wire `fault` code (`FAULT_*` bitmask) into a typed [`FaultKind`].
     /// Returns `None` for `0`, unknown bits, or contradictory flags (`FAULT_CONSTRAINT` and
-    /// `FAULT_ACTION_CONSTRAINT` set together, or `FAULT_MODULE` without `FAULT_EVAL`).
+    /// `FAULT_ACTION_CONSTRAINT` set together, or `FAULT_MODULE`/`FAULT_UNDEFINED` without
+    /// `FAULT_EVAL`).
     #[inline]
     pub const fn from_code(code: u32) -> Option<Self> {
         if code & FAULT_PRUNING == FAULT_PRUNING {
@@ -238,6 +261,7 @@ impl FaultKind {
             Self::EvalError => FaultCause::EvalError,
             Self::AssertFalse => FaultCause::AssertFalse,
             Self::ModuleError => FaultCause::ModuleError,
+            Self::UndefinedIdent => FaultCause::UndefinedIdent,
             Self::ConstraintError(c) | Self::ActionConstraintError(c) => c,
         }
     }
@@ -246,9 +270,11 @@ impl FaultKind {
     #[inline]
     pub const fn stage(self) -> FaultStage {
         match self {
-            Self::EncodingLimit | Self::EvalError | Self::AssertFalse | Self::ModuleError => {
-                FaultStage::Next
-            }
+            Self::EncodingLimit
+            | Self::EvalError
+            | Self::AssertFalse
+            | Self::ModuleError
+            | Self::UndefinedIdent => FaultStage::Next,
             Self::ConstraintError(_) => FaultStage::Constraint,
             Self::ActionConstraintError(_) => FaultStage::ActionConstraint,
         }

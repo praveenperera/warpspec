@@ -124,6 +124,7 @@ fn fault_code(kind: Kind) -> &'static str {
         Kind::Assert => "FAULT_ASSERT",
         Kind::Error(Raise::Core) => "FAULT_EVAL",
         Kind::Error(Raise::Module) => "FAULT_EVAL | FAULT_MODULE",
+        Kind::Error(Raise::Undefined) => "FAULT_EVAL | FAULT_UNDEFINED",
         Kind::Overflow(_) | Kind::Incomplete | Kind::Truncated | Kind::Constrained => {
             "FAULT_OVERFLOW"
         }
@@ -2363,7 +2364,24 @@ pub mod live {{
         )
         .unwrap();
     }
-    writeln!(o, "    ];\n}}").unwrap();
+    writeln!(o, "    ];").unwrap();
+    let sinks: Vec<u32> = l
+        .checks
+        .iter()
+        .map(|(_, t)| t.safety_sink.map_or(u32::MAX, |s| s as u32))
+        .collect();
+    if sinks.iter().any(|&s| s != u32::MAX) {
+        writeln!(
+            o,
+            "    /// Per-check safety-temporal accepting sink node index (`u32::MAX` for none)
+    pub const SAFETY_SINKS: &[u32] = &[{}];",
+            nums(&sinks)
+        )
+        .unwrap();
+    } else {
+        writeln!(o, "    pub const SAFETY_SINKS: &[u32] = &[];").unwrap();
+    }
+    writeln!(o, "}}").unwrap();
 }
 
 /// The constants of the enum and set universes a decoder reads, each emitted once as a

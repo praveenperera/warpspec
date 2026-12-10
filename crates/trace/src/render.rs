@@ -43,6 +43,8 @@ pub enum Raised {
     Error,
     /// An error a standard module's operator raises, such as `\div` by zero
     Module,
+    /// An unassigned identifier/prime error (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`)
+    Undefined,
 }
 
 impl Raised {
@@ -52,12 +54,14 @@ impl Raised {
             warpspec_abi::RaisedKind::Assert => Some(Self::Assert),
             warpspec_abi::RaisedKind::Core => Some(Self::Error),
             warpspec_abi::RaisedKind::Module => Some(Self::Module),
+            warpspec_abi::RaisedKind::Undefined => Some(Self::Undefined),
         }
     }
 }
 
 /// The bits of a model's `fault` code that name its kind; the bits above flag the check stage
-/// that raised it (`FAULT_CONSTRAINT`, `FAULT_ACTION_CONSTRAINT`) and by what (`FAULT_MODULE`)
+/// that raised it (`FAULT_CONSTRAINT`, `FAULT_ACTION_CONSTRAINT`) and by what (`FAULT_MODULE`,
+/// `FAULT_UNDEFINED`)
 pub const FAULT_KIND: u32 = warpspec_abi::FAULT_KIND_MASK;
 
 /// The model's `FAULT_EVAL`: a check of an error TLC raises failed
@@ -68,6 +72,9 @@ pub const FAULT_ASSERT: u32 = warpspec_abi::FAULT_ASSERT;
 
 /// The model's `FAULT_MODULE`: flags a `FAULT_EVAL` a standard module's operator raised
 pub const FAULT_MODULE: u32 = warpspec_abi::FAULT_MODULE;
+
+/// The model's `FAULT_UNDEFINED`: flags a `FAULT_EVAL` an unassigned primed variable raised
+pub const FAULT_UNDEFINED: u32 = warpspec_abi::FAULT_UNDEFINED;
 
 impl Failure {
     /// The state the trace search looks for
@@ -140,7 +147,7 @@ pub fn render(
                         "Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"
                     ),
                 ),
-                Raised::Error | Raised::Module => (
+                Raised::Error | Raised::Module | Raised::Undefined => (
                     warpspec_abi::FaultCause::EvalError.violation_kind(),
                     Some(a),
                     format!(

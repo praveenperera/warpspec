@@ -11498,6 +11498,44 @@ fn cpu_backends_agree_on_liveness() {
         (r, "FairScope", "FairScopeOwn", &[], "violation", 13),
         // its atom raises on the initial state, where TLC exits 255 (TLC 2026.11.28)
         (r, "SearchOrder", "SearchOrderLiveFails", &[], "error", 255),
+        // a step atom raises only the errors TLC's evaluation of A reaches
+        (r, "LiveStepEval", "LiveStepEvalOr", &[], "ok", 0),
+        (r, "LiveStepEval", "LiveStepEvalExists", &[], "ok", 0),
+        (
+            r,
+            "LiveStepEval",
+            "LiveStepEvalForall",
+            &[],
+            "violation",
+            13,
+        ),
+        (r, "LiveStepEval", "LiveStepEvalFork", &[], "ok", 0),
+        (r, "LiveStepEval", "LiveStepEvalReached", &[], "error", 255),
+        (r, "LiveStepEval", "LiveStepEvalAction", &[], "ok", 0),
+        (r, "LiveStepEval", "LiveStepEvalBox", &[], "ok", 0),
+        (r, "LiveStepEvalArena", "LiveStepEvalArena", &[], "ok", 0),
+        (
+            r,
+            "LiveStepEvalArena",
+            "LiveStepEvalArenaAction",
+            &[],
+            "ok",
+            0,
+        ),
+        (
+            r,
+            "LiveStepEvalArena",
+            "LiveStepEvalArenaBox",
+            &[],
+            "error",
+            255,
+        ),
+        // [A]_v in a temporal formula evaluates A first, on every edge, then v where A is false
+        (r, "LiveBoxOrder", "LiveBoxOrderStutter", &[], "error", 255),
+        (r, "LiveBoxOrder", "LiveBoxOrderSame", &[], "error", 255),
+        (r, "LiveBoxOrder", "LiveBoxOrderConst", &[], "error", 255),
+        (r, "LiveBoxOrder", "LiveBoxOrderLet", &[], "error", 255),
+        (r, "LiveBoxOrder", "LiveBoxOrderSub", &[], "ok", 0),
         // ENABLED <<A>>_v over an interned set reaches an error past a stuttering member on the
         // initial state, where TLC exits 255
         (r, "InternEnabled", "InternEnabledBad", &[], "error", 255),

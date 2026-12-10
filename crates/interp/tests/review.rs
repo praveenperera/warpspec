@@ -682,10 +682,10 @@ fn a_recursive_specification_or_property_is_refused_without_overflow() {
 #[test]
 fn a_boxed_property_is_an_invariant_only_one_box_deep() {
     // TLC checks `[][](x = 0)` through its tableau as it expands each state, so the deadlock
-    // at x = 1 comes first (exit 11); the interpreter leaves it to the compiled tier, which
-    // refuses it
-    let m = refused("BoxBox");
-    assert!(m.contains("PROPERTY Prop"), "{m}");
+    // at x = 1 comes first (exit 11)
+    let r = run("BoxBox").expect("BoxBox");
+    assert_eq!(r.verdict, Verdict::Deadlock);
+    assert_eq!(trace_xs(&r), vec![json!(0), json!(1)]);
     // TLC names `[]P` by P whenever P is a bare name, TRUE and FALSE among them
     assert_eq!(violated(run("BoxFalse")), "FALSE");
     assert_eq!(violated(run("BoxVar")), "b");
@@ -751,11 +751,9 @@ fn a_step_is_checked_at_the_level_of_the_state_it_leaves() {
 
 #[test]
 fn skipping_liveness_keeps_a_boxed_conjunct_beside_one_it_cannot_check() {
-    // `[]Safe /\ [][]Other`: TLC checks []Safe as an invariant (exit 12 at x = 1)
-    assert!(matches!(
-        run("MixedSafetySkipped"),
-        Err(Stop::Unsupported(_))
-    ));
+    // `[]Safe /\ [][]Other`: TLC checks []Safe as an invariant (exit 12 at x = 1) both with
+    // liveness on and when liveness is skipped
+    assert_eq!(violated(run("MixedSafetySkipped")), "Safe");
     let opts = Options {
         skip_liveness: true,
         ..Options::default()

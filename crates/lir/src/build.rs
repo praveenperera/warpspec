@@ -2266,6 +2266,7 @@ impl ModuleBuilder {
             ),
             ("FAULT_PRUNING", warpspec_abi::FAULT_PRUNING),
             ("FAULT_MODULE", warpspec_abi::FAULT_MODULE),
+            ("FAULT_UNDEFINED", warpspec_abi::FAULT_UNDEFINED),
             ("INV_EVAL_ERROR", warpspec_abi::INV_EVAL_ERROR),
             ("INV_OVERFLOW", warpspec_abi::INV_OVERFLOW),
             ("PRUNED_PROPERTY", warpspec_abi::PRUNED_PROPERTY),
@@ -2567,6 +2568,7 @@ impl LiveBuilder<'_> {
                     | "CHECKS"
                     | "SOLUTIONS"
                     | "TABLEAU_ATOMS"
+                    | "SAFETY_SINKS"
             )
         {
             return Err(BuildError::DuplicateFunc(name));

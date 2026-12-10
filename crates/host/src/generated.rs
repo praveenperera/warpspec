@@ -170,6 +170,9 @@ pub enum Fault {
     /// `Tail(<<>>)`, which TLC's breadth-first search exits on with its generic code rather
     /// than its evaluation failure's
     Module,
+    /// An unassigned identifier/prime error (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`, exit
+    /// 151 on an initial state's liveness atom)
+    Undefined,
     /// An Assert whose first argument is FALSE, which TLC reports apart
     Assert,
 }
@@ -188,6 +191,9 @@ pub const FAULT_PRUNING: u32 = warpspec_abi::FAULT_PRUNING;
 /// Set beside an evaluation error's code where a standard module's operator raised it
 /// ([`Fault::Module`]), from ABI version 15
 pub const FAULT_MODULE: u32 = warpspec_abi::FAULT_MODULE;
+/// Set beside an evaluation error's code where an unassigned primed variable raised
+/// `EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR` ([`Fault::Undefined`])
+pub const FAULT_UNDEFINED: u32 = warpspec_abi::FAULT_UNDEFINED;
 
 /// Where the check that stopped a slot ran, which decides what TLC generated before it stopped
 /// and which predicate explains a `--tlc-ints` overflow
@@ -256,6 +262,7 @@ impl Fault {
             warpspec_abi::FaultCause::EncodingLimit => Some(Self::Overflow),
             warpspec_abi::FaultCause::EvalError => Some(Self::Eval),
             warpspec_abi::FaultCause::ModuleError => Some(Self::Module),
+            warpspec_abi::FaultCause::UndefinedIdent => Some(Self::Undefined),
             warpspec_abi::FaultCause::AssertFalse => Some(Self::Assert),
         }
     }
@@ -266,6 +273,7 @@ impl Fault {
             Self::Overflow => warpspec_abi::FaultCause::EncodingLimit.to_base_code(),
             Self::Eval => warpspec_abi::FaultCause::EvalError.to_base_code(),
             Self::Module => warpspec_abi::FaultCause::ModuleError.to_base_code(),
+            Self::Undefined => warpspec_abi::FaultCause::UndefinedIdent.to_base_code(),
             Self::Assert => warpspec_abi::FaultCause::AssertFalse.to_base_code(),
         }
     }
@@ -277,19 +285,21 @@ impl Fault {
             Self::Overflow => warpspec_abi::FaultCause::EncodingLimit.violation_kind(),
             Self::Eval => warpspec_abi::FaultCause::EvalError.violation_kind(),
             Self::Module => warpspec_abi::FaultCause::ModuleError.violation_kind(),
+            Self::Undefined => warpspec_abi::FaultCause::UndefinedIdent.violation_kind(),
             Self::Assert => warpspec_abi::FaultCause::AssertFalse.violation_kind(),
         }
     }
 }
 
 /// An error TLC raises too, which it tells apart by its exit code: a false Assert, a standard
-/// module's error, which TLC's breadth-first search exits on with its generic code, or any
-/// other, such as a function applied outside its domain
+/// module's error, which TLC's breadth-first search exits on with its generic code, an
+/// unassigned identifier/prime error, or any other, such as a function applied outside its domain
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Raised {
     Assert,
     Error,
     Module,
+    Undefined,
 }
 
 impl Raised {
@@ -299,6 +309,7 @@ impl Raised {
             Fault::Assert => Some(Self::Assert),
             Fault::Eval => Some(Self::Error),
             Fault::Module => Some(Self::Module),
+            Fault::Undefined => Some(Self::Undefined),
             Fault::Overflow => None,
         }
     }
@@ -309,6 +320,7 @@ impl Raised {
             Self::Assert => "assert",
             Self::Error => "error",
             Self::Module => "module",
+            Self::Undefined => "undefined",
         }
     }
 }
@@ -628,6 +640,9 @@ pub struct LiveMeta {
     /// TLC's liveness solutions, in evaluation order, giving each solution's `checkAction`,
     /// `checkState`, and ordered particle-tableau predicates
     pub solutions: &'static [LiveSolution],
+    /// Per-check safety-temporal accepting sink node index (`u32::MAX` for none), parallel to
+    /// [`Self::checks`]; empty when no check has a safety sink or on older generated models
+    pub safety_sinks: &'static [u32],
 }
 
 /// One TLC liveness solution as a generated model lists it: `(check_action, check_state,
@@ -667,6 +682,12 @@ pub fn node_reaches(node: &[u32], atom: u32, bit: &impl Fn(u32) -> bool) -> bool
 }
 
 impl LiveMeta {
+    /// Whether this model has any safety-temporal check (`fair` empty and at least one check
+    /// has an accepting sink node) that TLC checks mid-BFS in `LiveCheck.addNextState`
+    pub fn has_safety_temporal(&self) -> bool {
+        self.fair.is_empty() && self.safety_sinks.iter().any(|&s| s != u32::MAX)
+    }
+
     /// When TLC first evaluates the state atom of `code`, a live function's 1-based error
     /// code, on an initial state (`initial`) or another, given `bit` reading the atoms
     /// evaluated before it; `None` for no error
@@ -1715,6 +1736,7 @@ macro_rules! models {
                             checks: $name::live::CHECKS,
                             tableau: Some($name::live::TABLEAU_ATOMS),
                             solutions: $name::live::SOLUTIONS,
+                            safety_sinks: $name::live::SAFETY_SINKS,
                         },
                         intern: $crate::intern_of!($name),
                         runtime: $crate::__runtime_meta!($name $($rt)?),
@@ -4268,6 +4290,7 @@ fn cpu_live<P: Spec>(args: &GenArgs, threads: usize, slots: u64, live: &dyn Fn()
             _ if P::meta().symmetry => Err(eyre!("the coloring pass does not check liveness under SYMMETRY; use --liveness-engine tarjan")),
             // its graph's nodes are states, where TLC's under a VIEW are views
             _ if P::meta().view => Err(eyre!("the coloring pass does not check liveness under a VIEW; use --liveness-engine tarjan")),
+            _ if P::meta().live.has_safety_temporal() => Err(eyre!("the coloring pass does not check safety-temporal PROPERTIES mid-BFS; use --liveness-engine tarjan")),
             LiveEngine::Coloring => crate::fair::cpu::<P>(inline, threads, slots, caps, decode, deadlock),
             LiveEngine::Cross => live().and_then(|l| crate::fair::cross::<P>(inline, threads, slots, caps, decode, deadlock, &l)),
         })
@@ -4307,6 +4330,9 @@ impl WithModel for GpuLiveness<'_> {
             ))),
             _ if P::meta().view => Err(Report::new(crate::HostStop::need_skip_liveness(
                 "the coloring pass does not check liveness under a VIEW; run gen-cpu-bfs, or pass --skip-liveness",
+            ))),
+            _ if P::meta().live.has_safety_temporal() => Err(Report::new(crate::HostStop::need_skip_liveness(
+                "the coloring pass does not check safety-temporal PROPERTIES mid-BFS; run gen-cpu-bfs, or pass --skip-liveness",
             ))),
             // the pass would miss a failure only a pruned state shows, and report ok
             _ if P::meta().pruned_checks && checks == trace::PrunedChecks::Unchecked => Err(Report::new(crate::HostStop::need_skip_liveness(format!(
@@ -5757,6 +5783,7 @@ mod tests {
                         checks: &[],
                         tableau: None,
                         solutions: &[],
+                        safety_sinks: &[],
                     },
                     intern: None,
                     runtime: None,

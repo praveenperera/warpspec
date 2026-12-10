@@ -149,6 +149,7 @@ pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
 /// breadth-first search exits on with its generic code. One line, as the host's checkpoint
 /// identity leaves exactly this line out, so a model that never sets it keeps its identity
 #[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;
+#[allow(dead_code)] pub const FAULT_UNDEFINED: u32 = 32;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -4073,4 +4074,6 @@ pub mod live {
         ("Corr_Ltl", &[(true, &[9, 12], &[1]), (false, &[12], &[1])], &[]),
         ("Agreement_Ltl", &[(true, &[], &[0, 1]), (true, &[17, 20], &[2]), (false, &[20], &[2])], &[&[1, 2]]),
     ];
+    /// Per-check safety-temporal accepting sink node index (`u32::MAX` for none)
+    pub const SAFETY_SINKS: &[u32] = &[3, 4294967295, 4294967295];
 }

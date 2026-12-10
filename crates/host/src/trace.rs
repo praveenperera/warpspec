@@ -1645,7 +1645,7 @@ fn overflow_and_successor<P: Spec>(last: &P::St, n: usize, checks: PrunedChecks,
     crate::rt::set_level(n as u64);
     crate::rt::expand_begin();
     let action = P::overflow_action(last, checks);
-    let raised_in_pruning = matches!(action, Some(OverflowAction::Slot { fault: Fault::Assert | Fault::Eval | Fault::Module, stage, .. }) if stage.is_pruning());
+    let raised_in_pruning = matches!(action, Some(OverflowAction::Slot { fault: Fault::Assert | Fault::Eval | Fault::Module | Fault::Undefined, stage, .. }) if stage.is_pruning());
     let vals = (successor && raised_in_pruning).then(|| {
         (0..P::meta().var_names.len())
             .map(|i| {
@@ -1744,11 +1744,11 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
                         (Fault::Overflow, _) => format!("Error: Encoding overflow computing a successor of state {n} with action {a}"),
                         // TLC's words, without the message, which the model does not keep
                         (Fault::Assert, Stage::Next) => format!("Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"),
-                        (Fault::Eval | Fault::Module, Stage::Next) => format!("Error: Evaluating action {a} failed computing a successor of state {n}"),
+                        (Fault::Eval | Fault::Module | Fault::Undefined, Stage::Next) => format!("Error: Evaluating action {a} failed computing a successor of state {n}"),
                         (Fault::Assert, Stage::Constraint) => format!("Error: The first argument of Assert evaluated to FALSE evaluating the CONSTRAINT on the successor of state {n} that action {a} built"),
-                        (Fault::Eval | Fault::Module, Stage::Constraint) => format!("Error: Evaluating the CONSTRAINT failed on the successor of state {n} that action {a} built"),
+                        (Fault::Eval | Fault::Module | Fault::Undefined, Stage::Constraint) => format!("Error: Evaluating the CONSTRAINT failed on the successor of state {n} that action {a} built"),
                         (Fault::Assert, Stage::ActionConstraint) => format!("Error: The first argument of Assert evaluated to FALSE evaluating the ACTION_CONSTRAINT on the successor of state {n} that action {a} built"),
-                        (Fault::Eval | Fault::Module, Stage::ActionConstraint) => format!("Error: Evaluating the ACTION_CONSTRAINT failed on the successor of state {n} that action {a} built"),
+                        (Fault::Eval | Fault::Module | Fault::Undefined, Stage::ActionConstraint) => format!("Error: Evaluating the ACTION_CONSTRAINT failed on the successor of state {n} that action {a} built"),
                     };
                     (fault.kind(), Some(a), head)
                 }
@@ -1984,6 +1984,33 @@ pub fn render_lasso<P: Spec>(property: &str, lasso: &Lasso<P::St>) -> Result<Ren
     };
 
     Ok(Rendered { text, json: json!({"stem": stem, "cycle": cycle, "back_to": back_to}) })
+}
+
+/// `states`, a finite behavior from an initial state that violates safety-temporal PROPERTY
+/// `property` (`LiveCheck.TableauLiveChecker.printErrorTrace`, exit 12), as TLC prints it and
+/// as a safety trace's JSON
+pub fn render_safety_temporal<P: Spec>(property: &str, states: &[P::St]) -> Result<Rendered> {
+    crate::progress::pause();
+    let mut text = format!("Error: Temporal property {property} was violated.\n\nError: The following behavior constitutes a counter-example:\n\n");
+    let mut steps = Vec::with_capacity(states.len());
+    let mut shown_states: Vec<P::St> = Vec::with_capacity(states.len());
+    for (i, s) in states.iter().enumerate() {
+        let (slot, s) = match i {
+            0 => (None, *s),
+            _ => {
+                let (k, t) = lasso_step::<P>(&shown_states[i - 1], s).ok_or_else(|| eyre!("no slot builds safety-temporal state {} from state {i}", i + 1))?;
+                (Some(k), t)
+            }
+        };
+        shown_states.push(s);
+        let action = slot.map_or("Initial predicate", slot_name::<P>);
+        text.push_str(&format!("State {}: <{}>\n", i + 1, op_name(action)));
+        let shown = Shown::Kept(&s);
+        text.push_str(&shown.text::<P>()?);
+        text.push_str("\n\n");
+        steps.push(step_json::<P>(&shown, i + 1, action, slot)?);
+    }
+    Ok(Rendered { text, json: Value::Array(steps) })
 }
 
 /// `path`, a behavior from an initial state whose last step violates the `[][A]_v` PROPERTY

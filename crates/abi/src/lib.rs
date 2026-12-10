@@ -18,8 +18,8 @@ pub mod stop;
 
 pub use fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
-    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_VALID_MASK, FaultCause, FaultKind,
-    FaultStage, RaisedKind,
+    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_VALID_MASK, FaultCause,
+    FaultKind, FaultStage, RaisedKind,
 };
 pub use hash::{ABI_SCHEMA_HASH, ConstHasher, derive_contract_hash};
 pub use packed::{
@@ -40,7 +40,7 @@ pub use stop::{
 };
 
 /// Current C model ABI table version (`ModelVTable::abi_version` and `host/include/model_abi.h`).
-pub const ABI_VERSION: u32 = 15;
+pub const ABI_VERSION: u32 = 16;
 
 /// Oldest C model ABI table version the host runner still loads.
 pub const MIN_ABI_VERSION: u32 = 1;
@@ -125,6 +125,7 @@ mod tests {
             FaultCause::EvalError,
             FaultCause::AssertFalse,
             FaultCause::ModuleError,
+            FaultCause::UndefinedIdent,
         ];
         let all_stages = [
             FaultStage::Next,
@@ -144,7 +145,7 @@ mod tests {
                 valid_codes.insert(code);
             }
         }
-        assert_eq!(valid_codes.len(), 12);
+        assert_eq!(valid_codes.len(), 15);
         for code in 0u32..128 {
             if valid_codes.contains(&code) {
                 assert!(

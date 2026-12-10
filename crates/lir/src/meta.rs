@@ -218,6 +218,10 @@ pub struct LiveMeta {
     /// Next generates it (`live_tableau`); empty otherwise
     #[serde(default)]
     pub tableau_atoms: Vec<u32>,
+    /// Per-check safety-temporal accepting sink node index (`u32::MAX` for none), parallel to
+    /// [`Self::checks`]; empty when no check has a safety sink or on older generated models
+    #[serde(default)]
+    pub safety_sinks: Vec<u32>,
 }
 
 /// One TLC liveness solution: its `checkAction` entries (`atom << 1 | step`), its `checkState`
@@ -315,6 +319,46 @@ impl LiveMeta {
                 nd.succ.iter().try_for_each(node)?;
             }
             c.accept.iter().flatten().try_for_each(node)?;
+        }
+        if !self.safety_sinks.is_empty() {
+            if self.safety_sinks.len() != self.checks.len() {
+                return Err(format!(
+                    "{} safety_sinks for {} checks",
+                    self.safety_sinks.len(),
+                    self.checks.len()
+                ));
+            }
+            for (k, &sink) in self.safety_sinks.iter().enumerate() {
+                if sink != u32::MAX {
+                    let nodes = &self.checks[k].nodes;
+                    if (sink as usize) >= nodes.len() {
+                        return Err(format!(
+                            "{} safety_sink {sink} past {} nodes",
+                            self.checks[k].property,
+                            nodes.len()
+                        ));
+                    }
+                    let nd = &nodes[sink as usize];
+                    if !nd.lits.is_empty() || nd.succ != [sink] {
+                        return Err(format!(
+                            "{} safety_sink node {sink} is not a literal-free self-loop",
+                            self.checks[k].property
+                        ));
+                    }
+                    if !self.checks[k].accept.iter().all(|acc| acc.contains(&sink)) {
+                        return Err(format!(
+                            "{} safety_sink node {sink} is not accepting",
+                            self.checks[k].property
+                        ));
+                    }
+                    if nodes.iter().any(|n| n.lits.iter().any(|&l| l & 2 != 0)) {
+                        return Err(format!(
+                            "{} safety_sink tableau contains a step literal",
+                            self.checks[k].property
+                        ));
+                    }
+                }
+            }
         }
         for &a in &self.tableau_atoms {
             atom(a, false, "the tableaux's atoms")?;
@@ -950,6 +994,7 @@ mod tests {
                 nodes: vec![vec![0]],
             }],
             tableau_atoms: vec![1],
+            safety_sinks: vec![u32::MAX],
         };
         assert_eq!(good.check(), Ok(()));
         let bad = |edit: fn(&mut LiveMeta)| {
@@ -1119,6 +1164,7 @@ mod tests {
             checks: Vec::new(),
             solutions: Vec::new(),
             tableau_atoms: Vec::new(),
+            safety_sinks: Vec::new(),
         };
         // PropOrder: atom 0 false, atom 1 errored -> Violated(0) beats Error(2)
         assert_eq!(live.check_init_props(&[0], 2), InitPropCheck::Violated(0));

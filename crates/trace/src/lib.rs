@@ -25,7 +25,8 @@ pub mod value;
 pub use lasso::{Lasso, render_initial, render_lasso};
 pub use layout::Layout;
 pub use render::{
-    FAULT_ASSERT, FAULT_EVAL, FAULT_KIND, FAULT_MODULE, Failure, InvKind, Raised, Rendered, render,
+    FAULT_ASSERT, FAULT_EVAL, FAULT_KIND, FAULT_MODULE, FAULT_UNDEFINED, Failure, InvKind, Raised,
+    Rendered, render,
 };
 pub use search::{
     DEFAULT_LIMIT, End, Expand, Expansion, FirstInvariant, Path, PrunedEnd, PrunedKid, States,

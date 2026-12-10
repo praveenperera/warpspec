@@ -435,6 +435,12 @@ impl LiveCode {
                 table(&c.expr).map_err(|e| format!("TABLEAU_ATOMS: {e}"))?,
             );
         }
+        if let Some(c) = consts.get("SAFETY_SINKS") {
+            tables.insert(
+                "safety_sinks".to_string(),
+                table(&c.expr).map_err(|e| format!("SAFETY_SINKS: {e}"))?,
+            );
+        }
         // Install `mod live` constants BEFORE parsing function signatures so helper parameter
         // and return types like `[u64; STATE_ATOMS]` resolve inside `mod live`'s own scope.
         m.in_live = true;
@@ -584,6 +590,7 @@ impl LiveCode {
                     | "CHECKS"
                     | "SOLUTIONS"
                     | "TABLEAU_ATOMS"
+                    | "SAFETY_SINKS"
             ) || crate::build::is_non_live_model_hook(&name)
             {
                 return Err(format!("live::{name} uses a reserved liveness identifier"));

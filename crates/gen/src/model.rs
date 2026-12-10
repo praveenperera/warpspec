@@ -969,6 +969,7 @@ pub(crate) fn bounded_rec_subset<'a>(
         // an infix chain nests to the left, so collect the conjuncts at every depth
         fn conjuncts<'b>(a: &'b Ast, out: &mut Vec<&'b Ast>) {
             match a {
+                Ast::Label(x) => conjuncts(x, out),
                 Ast::And(xs) => xs.iter().for_each(|x| conjuncts(x, out)),
                 e => out.push(e),
             }

@@ -2132,27 +2132,8 @@ fn exit_as_tlc_does(cases: &[Case]) {
 }
 
 #[test]
-fn a_box_of_a_box_is_refused_where_tlc_checks_it_through_its_tableau() {
-    for c in TABLEAU_CASES {
-        let out = tlc(c.args);
-        assert_eq!(
-            out.status.code(),
-            Some(1),
-            "warpspec tlc {:?}: {}",
-            c.args,
-            stdout(&out)
-        );
-        let out = check(c.args);
-        let v = json(&out);
-        assert_eq!(
-            out.status.code(),
-            Some(1),
-            "warpspec check {:?}: {v}",
-            c.args
-        );
-        let m = v["error"]["message"].as_str().unwrap_or_default();
-        assert!(m.contains("[]Q with Q a [] formula"), "{:?}: {m}", c.args);
-    }
+fn a_box_of_a_box_is_checked_through_its_tableau() {
+    exit_as_tlc_does(TABLEAU_CASES);
 }
 
 /// The text between `Computing initial states...` and `Finished in`, without the line that

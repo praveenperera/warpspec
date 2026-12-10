@@ -306,6 +306,10 @@ pub(crate) struct TemporalPart {
     /// Whether it is the PROPERTY's whole formula, through definitions without parameters,
     /// rather than one of the conjuncts a conjunction holds
     pub(crate) whole: bool,
+    /// Whether the formula was wrapped in an `Ast::Label` (`L :: e`), which TLC's
+    /// `SpecProcessor.processConfigProps` routes directly to `impliedTemporalVec` without
+    /// hoisting `[]P` or splitting conjunctions
+    pub(crate) labeled: bool,
     pub(crate) expr: Expr,
 }
 
@@ -369,9 +373,9 @@ enum Part<'a> {
     Init(&'a str, &'a Ast),
     /// `[A]_v` of a `[][A]_v`, which TLC checks on every step it generates
     Action(&'a str, &'a Ast),
-    /// A temporal conjunct beyond these, which only a liveness check decides, and whether it
-    /// is the PROPERTY's whole formula
-    Live(bool, &'a Ast),
+    /// A temporal conjunct beyond these, which only a liveness check decides, whether it
+    /// is the PROPERTY's whole formula, and whether it was wrapped in `Ast::Label`
+    Live(bool, bool, &'a Ast),
     /// A conjunct under a quantifier, an operator's application, a LET or another form the
     /// split does not see through, which may hold a `[]P` TLC checks as an invariant even
     /// with liveness skipped; with liveness on, the liveness pass reads it, and refuses a
@@ -2612,10 +2616,21 @@ impl<'a> Loader<'a> {
                     Part::Always(name, p) => (name, top(p), 1, &mut always),
                     Part::Init(name, p) => (name, top(p), 1, &mut inits),
                     Part::Action(name, a) => (name, top(a), 2, &mut actions),
-                    Part::Live(whole, a) | Part::Opaque(whole, a) => {
+                    Part::Live(whole, labeled, a) => {
                         temporal.push(TemporalPart {
                             property: n.name.clone(),
                             whole,
+                            labeled,
+                            expr: top(a),
+                        });
+                        temporal_here += 1;
+                        continue;
+                    }
+                    Part::Opaque(whole, a) => {
+                        temporal.push(TemporalPart {
+                            property: n.name.clone(),
+                            whole,
+                            labeled: false,
                             expr: top(a),
                         });
                         temporal_here += 1;
@@ -3353,6 +3368,20 @@ impl<'a> Loader<'a> {
             return Err(cyclic("PROPERTY"));
         }
         match a {
+            // `L :: e` is a `LabelNode`, not an `OpApplNode`, so TLC's `processConfigProps`
+            // does not hoist `[]P` into an invariant or split conjunctions: route state-level
+            // labeled formulas (including `L :: ENABLED A`) to initial properties, temporal
+            // labeled formulas directly to liveness (`Part::Live(_, true, _)`), and action-level
+            // ones to `Part::Opaque`
+            Ast::Label(inner) => {
+                if self.state_level(inner) {
+                    out.push(Part::Init(name, inner));
+                } else if self.has_temporal(inner, 0) {
+                    out.push(Part::Live(whole, true, inner));
+                } else {
+                    out.push(Part::Opaque(whole, a));
+                }
+            }
             Ast::And(xs) => xs
                 .iter()
                 .try_for_each(|x| self.safety_parts(name, x, false, out, depth + 1))?,
@@ -3362,7 +3391,7 @@ impl<'a> Loader<'a> {
                 match x {
                     // TLC checks `[][]P` through its tableau as it expands each state, so a
                     // deadlock or an error there comes first; it is not the invariant `[]P`
-                    Ast::Temporal("[]", _) => out.push(Part::Live(whole, a)),
+                    Ast::Temporal("[]", _) => out.push(Part::Live(whole, false, a)),
                     Ast::BoxAction(..) => out.push(Part::Action(inner, x)),
                     // TLC checks `[]P` as an invariant wherever P is of state level, an
                     // ENABLED in it too (`Spec.getLevel` below 2)
@@ -3378,14 +3407,14 @@ impl<'a> Loader<'a> {
                         };
                         out.push(Part::Always(by, &xs[0]));
                     }
-                    _ => out.push(Part::Live(whole, a)),
+                    _ => out.push(Part::Live(whole, false, a)),
                 }
             }
             Ast::Ident(_) if !std::ptr::eq(self.unfold(a), a) => {
                 let (inner, x) = self.unfold_named(name, a);
                 self.safety_parts(inner, x, whole, out, depth + 1)?
             }
-            Ast::Temporal(..) | Ast::BoxAction(..) => out.push(Part::Live(whole, a)),
+            Ast::Temporal(..) | Ast::BoxAction(..) => out.push(Part::Live(whole, false, a)),
             // TLC splits a conjunction an applied operator holds into conjuncts, through its
             // arguments, and stops on one it holds as FALSE ("The spec is trivially false"),
             // which checking the application as one predicate would not

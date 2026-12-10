@@ -22,6 +22,11 @@ pub enum NoPass<'a> {
     /// successor as Next generates it, which only the CPU runners do (the model ABI's
     /// `live_tableau`)
     View(&'a str, &'a str),
+    /// A GPU lowering, for the backend given, of a model with a safety-temporal PROPERTY
+    /// (`L :: []P`, `[]~<>P`, `~<>P`, `[][]P`, `[](P => []Q)`, etc.) whose violation TLC
+    /// detects mid-BFS during `LiveCheck.addNextState` (exit 12 with a finite trace), which
+    /// only the CPU runners perform
+    SafetyTemporal(&'a str),
 }
 
 /// One blocker for each PROPERTY whose liveness checks survived simplification, which the
@@ -69,6 +74,12 @@ pub fn liveness(model: &Model, src: Option<&Source>, off: NoPass) -> Vec<Blocker
                  keeps every state, not one per symmetry class"
             ),
             format!("{skip}, or drop SYMMETRY from the cfg"),
+        ),
+        NoPass::SafetyTemporal(backend) => (
+            format!(
+                "which the {backend} backend does not run for safety-temporal PROPERTIES: only the CPU detects accepting sinks mid-BFS as TLC does"
+            ),
+            skip.to_string(),
         ),
     };
     names
@@ -133,6 +144,25 @@ pub fn interned(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
 pub(crate) fn view_properties(model: &Model, src: Option<&Source>, target: Target) -> Vec<Blocker> {
     match (&model.view, target) {
         (Some(v), Target::Gpu(d)) => liveness(model, src, NoPass::View(d.backend(), &v.name)),
+        _ => Vec::new(),
+    }
+}
+
+/// The blockers for a GPU target when the model has a safety-temporal PROPERTY that TLC checks
+/// mid-BFS during `LiveCheck.addNextState` (exit 12 with a finite trace)
+pub(crate) fn safety_temporal_properties(
+    model: &Model,
+    src: Option<&Source>,
+    target: Target,
+) -> Vec<Blocker> {
+    let has_safety_temporal = model.live.fair.is_empty()
+        && model
+            .live
+            .checks
+            .iter()
+            .any(|(_, t)| t.safety_sink.is_some());
+    match (has_safety_temporal, target) {
+        (true, Target::Gpu(d)) => liveness(model, src, NoPass::SafetyTemporal(d.backend())),
         _ => Vec::new(),
     }
 }

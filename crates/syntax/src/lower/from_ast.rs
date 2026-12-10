@@ -170,7 +170,7 @@ fn walk_op_or_expr(arg: &OpOrExpr, path: &[AstStep]) -> Option<Range> {
 }
 
 fn walk_expr(mut e: &ast::Expr, path: &[AstStep]) -> Option<Range> {
-    while let ExprKind::Paren(inner) | ExprKind::Label { body: inner, .. } = &e.kind {
+    while let ExprKind::Paren(inner) = &e.kind {
         e = inner;
     }
     let Some((first, rest)) = path.split_first() else {
@@ -199,9 +199,10 @@ fn walk_expr(mut e: &ast::Expr, path: &[AstStep]) -> Option<Range> {
                     .flat_map(|a| a.items.iter());
                 walk_op_or_expr(args.nth(idx)?, rest)
             }
-            ExprKind::Prefix(_, x) | ExprKind::Postfix(_, x) | ExprKind::Select(x, _) => {
-                (idx == 0).then(|| walk_expr(x, rest)).flatten()
-            }
+            ExprKind::Prefix(_, x)
+            | ExprKind::Postfix(_, x)
+            | ExprKind::Select(x, _)
+            | ExprKind::Label { body: x, .. } => (idx == 0).then(|| walk_expr(x, rest)).flatten(),
             ExprKind::Infix(_, l, r) | ExprKind::SetOfFcns(l, r) => {
                 walk_expr([l, r].get(idx)?, rest)
             }
@@ -280,8 +281,7 @@ fn walk_expr(mut e: &ast::Expr, path: &[AstStep]) -> Option<Range> {
             | ExprKind::Str(_)
             | ExprKind::BareBracket { .. }
             | ExprKind::Let(..)
-            | ExprKind::Paren(_)
-            | ExprKind::Label { .. } => None,
+            | ExprKind::Paren(_) => None,
         },
         _ => None,
     }
@@ -877,7 +877,7 @@ impl Lowerer<'_> {
             }
             ExprKind::Conj(v) => Ast::And(self.all(v)?),
             ExprKind::Disj(v) => Ast::Or(self.all(v)?),
-            ExprKind::Label { body, .. } => self.expr(body)?,
+            ExprKind::Label { body, .. } => Ast::Label(self.boxed(body)?),
         })
     }
 

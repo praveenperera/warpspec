@@ -6,7 +6,7 @@ use core::fmt::{self, Write};
 
 use crate::fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
-    FAULT_MODULE, FAULT_OVERFLOW,
+    FAULT_MODULE, FAULT_OVERFLOW, FAULT_UNDEFINED,
 };
 use crate::packed::{
     BUILT, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, ERR_DEADLOCK, ERR_ENCODING,
@@ -120,6 +120,10 @@ pub fn emit_rust_model_consts(out: &mut impl Write) -> fmt::Result {
     writeln!(
         out,
         "#[allow(dead_code)] pub const FAULT_MODULE: u32 = {FAULT_MODULE};"
+    )?;
+    writeln!(
+        out,
+        "#[allow(dead_code)] pub const FAULT_UNDEFINED: u32 = {FAULT_UNDEFINED};"
     )?;
     writeln!(out)
 }

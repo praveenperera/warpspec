@@ -405,7 +405,7 @@ Lab == lab :: x = 1
         *body(&m, "Nums"),
         bin("+", bin("+", bin("+", num(5), num(15)), num(31)), decimal)
     );
-    assert_eq!(*body(&m, "Lab"), x_is(1));
+    assert_eq!(*body(&m, "Lab"), Ast::Label(Box::new(x_is(1))));
 }
 
 #[test]

@@ -40,7 +40,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 15u
+#define WS_ABI_VERSION 16u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -55,6 +55,10 @@
    module's code (TLC's exit 255 computing a successor) rather than its evaluator's runtime
    error (exit 75); a library that leaves it out reports every such error as the latter */
 #define WS_FAULT_MODULE 16u
+/* version 16: beside an evaluation error (2) in live_atom_fault / overflow_fault: an unassigned
+   primed variable raised EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR (exit 151 on initial liveness
+   atoms) */
+#define WS_FAULT_UNDEFINED 32u
 
 /* flags in a pruned state's code, beside an invariants_hold code or 1 + a property's index */
 #define WS_PRUNED_PROPERTY (1u << 28)
@@ -324,6 +328,9 @@ typedef struct {
        init emits, which stops the run once those states are checked; empty (len 0) when none
        does */
     ws_str init_constraint_error;
+    /* version 16: per-check safety-temporal accepting sink node index (UINT32_MAX for none),
+       parallel to liveness->checks; empty (len 0) when no check has a safety sink */
+    ws_u32_slice live_safety_sinks;
 } ws_model_vtable;
 
 #endif

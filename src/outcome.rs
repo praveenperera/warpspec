@@ -263,6 +263,7 @@ pub enum EvalError {
     InitTemporal {
         atom: String,
         reported: Option<InitReported>,
+        raised: Option<Raised>,
     },
     /// Computing the initial states raised an error TLC raises there too, such as
     /// `Tail(<<>>)` or a false Assert in Init, before any initial state (TLC's exit 75)
@@ -340,18 +341,18 @@ impl EvalError {
             Self::Tautology => 77,
             Self::Next { raised, .. } => match (bfs, raised) {
                 (true, Raised::Assert) => 14,
-                (true, Raised::Error) => 75,
+                (true, Raised::Error | Raised::Undefined) => 75,
                 (true, Raised::Module) | (false, _) => 255,
             },
             Self::ActionProperty { raised, .. } => match (bfs, raised) {
                 (true, Raised::Assert) => 14,
-                (true, Raised::Error) => 75,
+                (true, Raised::Error | Raised::Undefined) => 75,
                 (true, Raised::Module) => 255,
                 (false, _) => 13,
             },
             Self::LivenessAtom { raised, .. } => match raised {
                 Some(Raised::Assert) => 14,
-                Some(Raised::Error | Raised::Module) | None => 255,
+                Some(Raised::Error | Raised::Module | Raised::Undefined) | None => 255,
             },
             Self::PrunedInvariant { cause, .. } => match cause {
                 PrunedCause::Eval => 75,
@@ -379,6 +380,10 @@ impl EvalError {
                 // TLC raises it as a general error while it computes a successor
                 OverflowAt::Next { .. } => 255,
             },
+            Self::InitTemporal {
+                raised: Some(Raised::Undefined),
+                ..
+            } => 151,
             Self::NumberTooBig { .. }
             | Self::Composed { .. }
             | Self::Temporal { .. }
@@ -521,6 +526,9 @@ pub enum Raised {
     Error,
     /// An error a standard module's operator raises, such as `\div` by zero or `Head(<<>>)`
     Module,
+    /// An unassigned identifier/prime error (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`, exit 151
+    /// on an initial state's liveness atom)
+    Undefined,
 }
 
 impl Raised {
@@ -530,6 +538,7 @@ impl Raised {
             "assert" => Some(Self::Assert),
             "error" => Some(Self::Error),
             "module" => Some(Self::Module),
+            "undefined" => Some(Self::Undefined),
             _ => None,
         }
     }
@@ -711,7 +720,7 @@ impl Failure {
                 ..
             } => "assert",
             Self::Next {
-                raised: Raised::Error | Raised::Module,
+                raised: Raised::Error | Raised::Module | Raised::Undefined,
                 ..
             } => "next_evaluation",
             Self::Composed { .. } => "composed_evaluation",
@@ -1088,6 +1097,7 @@ impl Verdict {
             Self::PostconditionFailed { .. } => 10,
             Self::Deadlock => 11,
             Self::Violated { .. } => 12,
+            Self::PropertyViolated { kind, .. } if kind == "safety_temporal" => 12,
             // TLC files a violated initial-state or action property with liveness
             Self::PropertyViolated { .. } | Self::LivenessViolated { .. } => 13,
             Self::Error(e) => e.exit_code(mode),
@@ -2188,6 +2198,11 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                 )
                 .into(),
             },
+            "safety_temporal_violated" => Verdict::PropertyViolated {
+                kind: "safety_temporal".to_string(),
+                property: prop,
+                stats: stats.map(Box::new),
+            },
             "property_violated" => Verdict::PropertyViolated {
                 kind: v
                     .get("kind")
@@ -2210,6 +2225,10 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                     Some("initial") => Some(InitReported::Property(prop)),
                     _ => None,
                 },
+                raised: v
+                    .get("raised")
+                    .and_then(Value::as_str)
+                    .and_then(Raised::parse),
             }),
             // evaluating a [][A]_v conjunct, or a liveness atom as the search expanded a
             // state, raised an error, which TLC stops on with the behavior up to the step or
@@ -2401,7 +2420,7 @@ fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
             field("kind")
                 == Some(match raised {
                     Raised::Assert => ASSERT_KIND,
-                    Raised::Error | Raised::Module => EVAL_KIND,
+                    Raised::Error | Raised::Module | Raised::Undefined => EVAL_KIND,
                 })
         }
         EvalError::ActionProperty { property, .. } => {

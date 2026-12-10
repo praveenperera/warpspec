@@ -68,15 +68,21 @@ pub(crate) struct Check {
     /// Whether TLC checks it without a tableau ([`Tf::tableau_free`]), over the graph's own
     /// nodes
     pub tableau_free: bool,
+    /// State atoms read by this check's tableau (`f.tableau_atoms()`)
+    pub tableau_atoms: Vec<usize>,
+    /// Source-state atoms read by this check (non-tableau `checkState`)
+    pub source_atoms: Vec<usize>,
+    /// Step atoms read by this check (`checkAction`)
+    pub step_atoms: Vec<usize>,
 }
 
 /// The liveness checks of a program, ready for the search to record its graph for
 pub(crate) struct Plan<'p> {
     pub state: Vec<Atom<'p>>,
     pub step: Vec<Atom<'p>>,
-    /// The state atoms the checks and the fairness read, in order; the rest are never
-    /// evaluated, as the generator never stages them
-    pub used_state: Vec<usize>,
+    /// The state atoms the checks and the fairness read, split between [`Self::tableau_atoms`]
+    /// (tested on initial states and newly discovered successors) and [`Self::source_atoms`]
+    /// (tested when a state is expanded)
     pub used_step: Vec<usize>,
     pub fair: Vec<Fair>,
     /// Each check, in the order they are checked
@@ -84,9 +90,13 @@ pub(crate) struct Plan<'p> {
     /// The PROPERTIES with a check that needs a tableau, in the cfg's order, as the generator
     /// lists them for a SYMMETRY (`UnderSymmetry`)
     pub tableau_props: Vec<String>,
-    /// The state atoms the checks' tableaux read, ascending, which under a VIEW TLC tests on
-    /// each successor Next generates rather than on the state its view stands for
+    /// The state atoms the checks' tableaux read, ascending, which TLC tests on initial
+    /// states (`LiveCheck.addInitState`) and on newly kept successors (`TableauLiveChecker`)
     pub tableau_atoms: Vec<usize>,
+    /// The state atoms evaluated ONLY when a state is expanded (`OrderOfSolution.checkState`
+    /// and fairness `ENABLED`), i.e. `used_state` minus `tableau_atoms`, matching TLC's
+    /// `LiveCheck.addNextState` order
+    pub source_atoms: Vec<usize>,
 }
 
 /// The refusal of PROPERTYs whose temporal conjuncts all fold to TRUE
@@ -171,7 +181,12 @@ impl<'m, 'p> Build<'m, 'p> {
     fn plan(mut self) -> R<Option<Plan<'p>>> {
         let prog = self.m.prog;
         for part in &prog.temporal {
-            self.conjunct(&part.property, part.whole, &part.expr, &None, 0)?;
+            if part.labeled {
+                let f = self.tr(&part.property, &part.expr, &None, 0)?;
+                self.temporal.push((part.property.clone(), f));
+            } else {
+                self.conjunct(&part.property, part.whole, &part.expr, &None, 0)?;
+            }
         }
         // every temporal conjunct was a \A over no values, TRUE to TLC
         if self.temporal.is_empty() {
@@ -189,13 +204,49 @@ impl<'m, 'p> Build<'m, 'p> {
         let sp: Vec<Result<usize, bool>> = (0..self.step.len())
             .map(|k| self.constant(&self.step[k]).map(|c| c.map_or(Ok(k), Err)))
             .collect::<R<_>>()?;
+        let st_pred: Vec<Result<usize, bool>> = (0..self.state.len())
+            .map(|k| {
+                if matches!(self.state[k].kind, AtomKind::Pred(_)) {
+                    st[k]
+                } else {
+                    Ok(k)
+                }
+            })
+            .collect();
+        let sp_keep: Vec<Result<usize, bool>> = (0..self.step.len()).map(Ok).collect();
+        for f in &self.assume {
+            if f.fold(&st_pred, &sp_keep).has_illegal_step() {
+                return Err(refuse(
+                    "SPECIFICATION: temporal formulas containing actions must be of forms <>[]A or []<>A",
+                ));
+            }
+        }
         let assume: Vec<Tf> = self.assume.iter().map(|f| f.fold(&st, &sp)).collect();
         let mut checks_tf = Vec::new();
+        let mut raw_tableau_atoms = BTreeSet::new();
         for (name, f) in &self.temporal {
-            for d in f.fold(&st, &sp).neg().disjuncts() {
+            let neg_unfolded = f.fold(&st_pred, &sp_keep).neg();
+            if neg_unfolded.has_illegal_step() {
+                return Err(refuse(format!(
+                    "PROPERTY {name}: temporal formulas containing actions must be of forms <>[]A or []<>A"
+                )));
+            }
+            let (mut raw_st, mut raw_sp, mut raw_tab) =
+                (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+            f.atoms(&mut raw_st, &mut raw_sp);
+            neg_unfolded.tableau_atoms(&mut raw_tab);
+            raw_tableau_atoms.extend(&raw_tab);
+            let neg = f.fold(&st, &sp).neg();
+            for d in neg.disjuncts() {
                 let mut all = assume.clone();
                 all.push(d);
-                checks_tf.push((name.clone(), Tf::and(all)));
+                checks_tf.push((
+                    name.clone(),
+                    Tf::and(all),
+                    raw_st.clone(),
+                    raw_sp.clone(),
+                    raw_tab.clone(),
+                ));
             }
         }
         // TLC folds less than this does, never through `[]`, `<>` or `~>`, so where this
@@ -205,14 +256,14 @@ impl<'m, 'p> Build<'m, 'p> {
             return Err(tautology());
         }
         let mut tableau_props: Vec<String> = Vec::new();
-        for (name, f) in &checks_tf {
+        for (name, f, ..) in &checks_tf {
             if !f.tableau_free() && !tableau_props.contains(name) {
                 tableau_props.push(name.clone());
             }
         }
         let (mut used_st, mut used_sp) = (BTreeSet::new(), BTreeSet::new());
         let mut tableau_atoms = BTreeSet::new();
-        for (_, f) in &checks_tf {
+        for (_, f, ..) in &checks_tf {
             f.atoms(&mut used_st, &mut used_sp);
             f.tableau_atoms(&mut tableau_atoms);
         }
@@ -224,36 +275,88 @@ impl<'m, 'p> Build<'m, 'p> {
         // computes, but TLC computes it on every state and step all the same, its action and
         // its subscript, so one that fails there (`[][Bad]_0`, `<<A>>_(1 \div 0)`) is TLC's
         // error; it is still evaluated, to decline the check where it fails
-        let folded = |atoms: &[Atom<'p>], vals: &[Result<usize, bool>]| -> Vec<usize> {
+        let folded = |atoms: &[Atom<'p>], vals: &[Result<usize, bool>]| -> BTreeSet<usize> {
             (0..atoms.len())
                 .filter(|&k| vals[k].is_err() && !matches!(atoms[k].kind, AtomKind::Pred(_)))
                 .collect()
         };
-        used_st.extend(folded(&self.state, &st));
-        used_sp.extend(folded(&self.step, &sp));
+        let folded_st = folded(&self.state, &st);
+        let folded_sp = folded(&self.step, &sp);
+        used_st.extend(&folded_st);
+        used_sp.extend(&folded_sp);
+        for &a in &raw_tableau_atoms {
+            if folded_st.contains(&a) {
+                tableau_atoms.insert(a);
+            }
+        }
         let mut checks = Vec::new();
         // the expansion grows with the formula's disjuncts, so it gives up at the run's
         // deadline as evaluation does, which the check reads as its limit
         let budget = self.m.budget();
         let mut tick = || budget.tick().map_err(|f| f.message().to_string());
-        for (name, f) in checks_tf {
+        for (name, f, raw_st, raw_sp, raw_tab) in checks_tf {
+            let mut c_st = BTreeSet::new();
+            let mut c_sp = BTreeSet::new();
+            let mut c_tab = BTreeSet::new();
+            f.atoms(&mut c_st, &mut c_sp);
+            f.tableau_atoms(&mut c_tab);
+            // Keep folded non-predicate atoms (such as constant-subscript actions and ENABLED)
+            // on this check so `admit_state` and `expanded_with_safety` never drop a fault TLC
+            // raises evaluating them.
+            for a in raw_tab {
+                if folded_st.contains(&a) {
+                    c_tab.insert(a);
+                }
+            }
+            for a in raw_st {
+                if folded_st.contains(&a) {
+                    c_st.insert(a);
+                }
+            }
+            for a in raw_sp {
+                if folded_sp.contains(&a) {
+                    c_sp.insert(a);
+                }
+            }
+            let c_src: Vec<usize> = c_st
+                .iter()
+                .copied()
+                .filter(|a| !c_tab.contains(a))
+                .collect();
             let t =
                 tableau_with(&f, &mut tick).map_err(|m| refuse(format!("PROPERTY {name}: {m}")))?;
             checks.push(Check {
                 tableau_free: f.tableau_free(),
                 property: name,
                 tableau: t,
+                tableau_atoms: c_tab.into_iter().collect(),
+                source_atoms: c_src,
+                step_atoms: c_sp.into_iter().collect(),
             });
         }
+        if prog.view.is_some()
+            && fair.is_empty()
+            && checks.iter().any(|c| c.tableau.safety_sink.is_some())
+        {
+            return Err(refuse(
+                "safety-temporal PROPERTIES under a VIEW, where TLC tests each concrete successor's tableau consistency and expands aliased views separately",
+            ));
+        }
+        let used_state: Vec<usize> = used_st.into_iter().collect();
+        let source_atoms: Vec<usize> = used_state
+            .iter()
+            .copied()
+            .filter(|a| !tableau_atoms.contains(a))
+            .collect();
         Ok(Some(Plan {
             state: self.state,
             step: self.step,
-            used_state: used_st.into_iter().collect(),
             used_step: used_sp.into_iter().collect(),
             fair,
             checks,
             tableau_props,
             tableau_atoms: tableau_atoms.into_iter().collect(),
+            source_atoms,
         }))
     }
 
@@ -490,23 +593,6 @@ impl<'m, 'p> Build<'m, 'p> {
         }))
     }
 
-    /// Whether `e`, through names, is itself `[]Q` for a formula Q
-    fn boxes_a_box(&self, e: &'p Expr, env: &Env<'p>) -> R<bool> {
-        let (mut e, mut env) = (e, env.clone());
-        for _ in 0..MAX_DEPTH {
-            match e {
-                Expr::Temporal(Temporal::Always, xs) => {
-                    return Ok(!matches!(xs.as_slice(), [Expr::SquareAct(..)]));
-                }
-                _ => match self.unfold(e, &env)? {
-                    Some((b, en)) => (e, env) = (b, en),
-                    None => return Ok(false),
-                },
-            }
-        }
-        Ok(false)
-    }
-
     /// The frames of a bounded quantifier over constant domains, the first bound slowest,
     /// as the generator expands it
     fn instances(&self, binds: &'p [crate::ir::Bind], env: &Env<'p>) -> R<Vec<Env<'p>>> {
@@ -590,14 +676,6 @@ impl<'m, 'p> Build<'m, 'p> {
                 "PROPERTY {name} has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v"
             ))),
             Level::Temporal => match e {
-                Expr::Temporal(Temporal::Always, xs)
-                    if xs.len() == 1 && self.boxes_a_box(&xs[0], env)? =>
-                {
-                    Err(refuse(format!(
-                        "PROPERTY {name} has []Q with Q a [] formula, which TLC checks through \
-                         its tableau as it expands each state"
-                    )))
-                }
                 Expr::Temporal(Temporal::Always, xs)
                     if xs.len() == 1
                         && (matches!(xs[0], Expr::SquareAct(..))
@@ -724,10 +802,13 @@ impl<'m, 'p> Build<'m, 'p> {
                 x => Tf::always(self.tr(name, x, env, d)?),
             },
             Expr::Temporal(Temporal::Eventually, xs) if xs.len() == 1 => match &xs[0] {
-                Expr::AngleAct(..) => {
-                    return Err(refuse(format!(
-                        "PROPERTY {name}: TLC takes <><<A>>_v only as []<><<A>>_v"
-                    )));
+                Expr::AngleAct(act, sub) => {
+                    let k = self.step_atom(
+                        AtomKind::Angle { act, sub },
+                        env,
+                        format!("{name}: <<A>>_v"),
+                    );
+                    Tf::eventually(Tf::Step(k, true))
                 }
                 x => Tf::eventually(self.tr(name, x, env, d)?),
             },

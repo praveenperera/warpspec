@@ -136,6 +136,8 @@ pub enum RunSummary {
         violation: Option<String>,
         #[serde(skip_serializing_if = "String::is_empty", default)]
         error: String,
+        #[serde(skip_serializing_if = "std::ops::Not::not", default)]
+        unreduced_symmetry_liveness: bool,
     },
     Timeout,
     NoVerdict {
@@ -217,6 +219,7 @@ pub fn parse_tlc_run(exit: i32, output: &str) -> RunSummary {
                 result,
                 violation,
                 error,
+                unreduced_symmetry_liveness: false,
             }
         }
         Run::Timeout => RunSummary::Timeout,
@@ -238,6 +241,7 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
             result: "no_report".into(),
             violation: None,
             error: "warpspec printed no JSON report".into(),
+            unreduced_symmetry_liveness: false,
         };
     };
     if let Some(reported) = v["exit_code"].as_i64()
@@ -250,6 +254,7 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
             result: "exit_code_mismatch".into(),
             violation: None,
             error: format!("report names exit code {reported}, process exited {exit}"),
+            unreduced_symmetry_liveness: false,
         };
     }
     let result = v["result"].as_str().unwrap_or("no_report");
@@ -262,6 +267,9 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
         .as_str()
         .filter(|s| !s.is_empty())
         .map(str::to_string);
+    let unreduced_symmetry_liveness = v["symmetry_liveness"]["mode"]
+        .as_str()
+        .is_some_and(|m| m == "unreduced");
     RunSummary::Done {
         exit,
         distinct: v["stats"]["distinct"].as_u64(),
@@ -272,6 +280,7 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
         },
         violation,
         error,
+        unreduced_symmetry_liveness,
     }
 }
 
@@ -657,7 +666,47 @@ fn run_suite(
                 let ws = run_warpspec(warpspec, cache_dir, opts.threads, opts.timeout, m)?;
                 let warpspec_s = t1.elapsed().as_secs_f64();
 
-                let (status, detail) = classify(&tlc, &ws);
+                // When warpspec checked temporal PROPERTIES under SYMMETRY soundly over every
+                // state (`symmetry_liveness.mode == "unreduced"`), TLC's orbit-reduced liveness
+                // verdict is documented as unsound; verify the reduced distinct count against
+                // normal TLC and the liveness verdict against TLC with `nosymmetry=true`.
+                // Never fall back silently to the reduced oracle if the unreduced run times out
+                // or fails to produce a verdict.
+                let effective_tlc = if matches!(
+                    ws,
+                    RunSummary::Done {
+                        unreduced_symmetry_liveness: true,
+                        ..
+                    }
+                ) && let RunSummary::Done {
+                    distinct: t_distinct,
+                    generated: t_generated,
+                    ..
+                } = &tlc
+                {
+                    match oracle.run_with_symmetry(m, false)? {
+                        RunSummary::Done {
+                            exit,
+                            result,
+                            violation,
+                            error,
+                            ..
+                        } => RunSummary::Done {
+                            exit,
+                            distinct: *t_distinct,
+                            generated: *t_generated,
+                            result,
+                            violation,
+                            error,
+                            unreduced_symmetry_liveness: false,
+                        },
+                        other => other,
+                    }
+                } else {
+                    tlc.clone()
+                };
+
+                let (status, detail) = classify(&effective_tlc, &ws);
                 println!("  [{:<14}] {:<13} {}", suite.name, status.label(), m.name);
                 Ok(ModelReport {
                     name: m.name.clone(),
@@ -665,7 +714,7 @@ fn run_suite(
                     cfg: m.cfg.clone(),
                     status,
                     detail,
-                    tlc,
+                    tlc: effective_tlc,
                     warpspec: ws,
                     tlc_s,
                     warpspec_s,
@@ -747,7 +796,11 @@ struct TlcOracle<'a> {
 
 impl TlcOracle<'_> {
     fn run(&self, m: &Model) -> Result<RunSummary> {
-        let key = self.key(m)?;
+        self.run_with_symmetry(m, true)
+    }
+
+    fn run_with_symmetry(&self, m: &Model, with_symmetry: bool) -> Result<RunSummary> {
+        let key = self.key(m, with_symmetry)?;
         let cached = self.cache.join(format!("{key}.json"));
         if !self.no_cache
             && let Ok(text) = fs::read_to_string(&cached)
@@ -765,9 +818,16 @@ impl TlcOracle<'_> {
             .wrap_err("a classpath entry holds the path separator")?;
 
         let name_hash = hex(&Sha256::digest(m.name.as_bytes()));
-        let metadir = self.meta.join(&name_hash[..16]);
+        let metadir = self.meta.join(format!(
+            "{}-{}",
+            &name_hash[..16],
+            if with_symmetry { "sym" } else { "nosym" }
+        ));
         let mut cmd = Command::new("java");
         cmd.current_dir(&m.dir).args(JVM);
+        if !with_symmetry {
+            cmd.arg("-Dtlc2.tool.impl.ModelConfig.nosymmetry=true");
+        }
         if let Some(cm) = self.community_modules_dir
             && cm.is_dir()
         {
@@ -795,13 +855,16 @@ impl TlcOracle<'_> {
         Ok(run)
     }
 
-    fn key(&self, m: &Model) -> Result<String> {
+    fn key(&self, m: &Model, with_symmetry: bool) -> Result<String> {
         let mut hash = Sha256::new();
         let mut field = |bytes: &[u8]| {
             hash.update(bytes);
             hash.update([0]);
         };
         field(b"conformance-v2");
+        if !with_symmetry {
+            field(b"nosymmetry");
+        }
         field(self.toolchain.as_bytes());
         for a in JVM {
             field(a.as_bytes());
@@ -1130,6 +1193,7 @@ mod tests {
             result: result.into(),
             violation: violation.map(str::to_string),
             error: error.into(),
+            unreduced_symmetry_liveness: false,
         }
     }
 

@@ -389,6 +389,10 @@ pub struct ModelVTable {
     /// state `init` emits, which stops the run once those states are checked, or empty when
     /// none does
     pub init_constraint_error: StrRef,
+    /// Version 16: per-check safety-temporal accepting sink node index (`u32::MAX` for none),
+    /// parallel to `liveness.checks`; empty (len 0) when no check has a safety sink or on
+    /// older tables
+    pub live_safety_sinks: U32Slice,
 }
 
 /// One TLC liveness solution in the ABI: its `checkAction` entries (`atom << 1 | step`), its
@@ -830,6 +834,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         12 => std::mem::offset_of!(ModelVTable, live_solutions),
         13 => std::mem::offset_of!(ModelVTable, decode_overflow_var),
         14 => std::mem::offset_of!(ModelVTable, init_constraint_error),
+        15 => std::mem::offset_of!(ModelVTable, live_safety_sinks),
         _ => size_of::<ModelVTable>(),
     };
     let mut table = std::mem::MaybeUninit::<ModelVTable>::zeroed();
@@ -877,7 +882,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     let invariant_names = unsafe { names(m.invariant_names, m.n_invariants, "invariant_names")? };
     ensure!(m.n_invariants < INV_OVERFLOW as usize, "{} invariants overlap the invariant code's flags", m.n_invariants);
     let (live, live_fns) = if m.liveness.is_null() {
-        (LiveMeta { on: false, state_atoms: 0, step_atoms: 0, atom_names: &[], fair: &[], init: &[], action: &[], checks: &[], tableau: Some(&[]), solutions: &[] }, None)
+        (LiveMeta { on: false, state_atoms: 0, step_atoms: 0, atom_names: &[], fair: &[], init: &[], action: &[], checks: &[], tableau: Some(&[]), solutions: &[], safety_sinks: &[] }, None)
     } else {
         ensure!(m.liveness.is_aligned(), "the liveness tables' pointer is misaligned");
         // a table before version 11 ends where `tableau_atoms` starts, so only its own bytes are
@@ -890,7 +895,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
             t.assume_init()
         };
         // SAFETY: the caller's contract
-        let live = unsafe { parse_live(&t, version >= 11, vt.live_solutions)? };
+        let live = unsafe { parse_live(&t, version >= 11, vt.live_solutions, vt.live_safety_sinks)? };
         // only a VIEW's graph tests the tableaux's atoms apart from the rest
         let tableau = if m.has_view && live.tableau.is_some_and(|t| !t.is_empty()) { Some(vt.live_tableau.ok_or_else(|| required("live_tableau"))?) } else { None };
         let fns = LiveFns { state: vt.live_state.ok_or_else(|| required("live_state"))?, step: vt.live_step.ok_or_else(|| required("live_step"))?, tableau };
@@ -1020,7 +1025,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
 
 /// # Safety
 /// Every pointer in `t`, and `solutions_ptr` where it is not null, must follow the ABI
-unsafe fn parse_live(t: &LivenessTables, lists_tableau: bool, solutions_ptr: *const LiveSolutions) -> Result<LiveMeta> {
+unsafe fn parse_live(t: &LivenessTables, lists_tableau: bool, solutions_ptr: *const LiveSolutions, safety_sinks_slice: U32Slice) -> Result<LiveMeta> {
     let (sa, ea) = (t.n_state_atoms, t.n_step_atoms);
     ensure!(sa < 1 << 30 && ea < 1 << 30, "{sa} state atoms and {ea} step atoms are too many");
     let atom = |a: u32, step: bool, what: &str| -> Result<()> {
@@ -1123,7 +1128,33 @@ unsafe fn parse_live(t: &LivenessTables, lists_tableau: bool, solutions_ptr: *co
         }
         out
     };
-    Ok(LiveMeta { on: !checks.is_empty() || !init.is_empty() || !action.is_empty(), state_atoms: sa, step_atoms: ea, atom_names, fair: Vec::leak(fair), init, action, checks: Vec::leak(checks), tableau, solutions: Vec::leak(solutions) })
+    let safety_sinks: &'static [u32] = if safety_sinks_slice.len == 0 {
+        &[]
+    } else {
+        let s = unsafe { items(safety_sinks_slice.ptr, safety_sinks_slice.len, "live_safety_sinks")? };
+        ensure!(s.len() == checks.len(), "live_safety_sinks has {} entries for {} checks", s.len(), checks.len());
+        for (k, &sink) in s.iter().enumerate() {
+            if sink != u32::MAX {
+                let (_, nodes, accept) = checks[k];
+                ensure!((sink as usize) < nodes.len(), "live_safety_sinks[{k}] {sink} past {} nodes", nodes.len());
+                let (_, sink_lits, sink_succ) = nodes[sink as usize];
+                ensure!(
+                    sink_lits.is_empty() && sink_succ == [sink],
+                    "live_safety_sinks[{k}] node {sink} is not a literal-free self-loop"
+                );
+                ensure!(
+                    accept.iter().all(|acc| acc.contains(&sink)),
+                    "live_safety_sinks[{k}] node {sink} is not accepting"
+                );
+                ensure!(
+                    nodes.iter().all(|(_, lits, _)| lits.iter().all(|&l| l & 2 == 0)),
+                    "live_safety_sinks[{k}] tableau contains a step literal"
+                );
+            }
+        }
+        Vec::leak(s.to_vec())
+    };
+    Ok(LiveMeta { on: !checks.is_empty() || !init.is_empty() || !action.is_empty(), state_atoms: sa, step_atoms: ea, atom_names, fair: Vec::leak(fair), init, action, checks: Vec::leak(checks), tableau, solutions: Vec::leak(solutions), safety_sinks })
 }
 
 struct InitSink {
@@ -2393,6 +2424,7 @@ mod tests {
                     Some(InitStop::Constraint(m)) => m,
                     Some(InitStop::View | InitStop::Eval(_)) | None => "",
                 }),
+                live_safety_sinks: if l.on { u32s(l.safety_sinks) } else { u32s(&[]) },
             }))
         }
     }
@@ -3027,6 +3059,7 @@ mod tests {
                 decode_overflow_var: Some(decode_overflow),
                 overflow_next: with_next.then_some(overflow_next),
                 init_constraint_error: str_ref(""),
+                live_safety_sinks: u32s(&[]),
             };
             unsafe { install(&vt, None, ModelCode::Library(0)) }.unwrap();
             let diag = crate::explore::DiagArgs { coverage: true, ..Default::default() };

@@ -136,7 +136,9 @@ impl Rebuild {
                 "The first argument of Assert evaluated to FALSE rebuilding the trace's last step.",
             ),
             crate::outcome::TraceRebuild::Raised(
-                crate::outcome::Raised::Error | crate::outcome::Raised::Module,
+                crate::outcome::Raised::Error
+                | crate::outcome::Raised::Module
+                | crate::outcome::Raised::Undefined,
             ) => (
                 "tlc2.tool.EvalException",
                 "Evaluating the action of the trace's last step failed rebuilding that step.",
@@ -382,7 +384,7 @@ impl Report {
                         ..
                     } => ("assert", None),
                     EvalError::Next {
-                        raised: Raised::Error | Raised::Module,
+                        raised: Raised::Error | Raised::Module | Raised::Undefined,
                         ..
                     } => ("next_evaluation", None),
                     EvalError::Composed { .. } => ("composed_evaluation", None),
@@ -392,7 +394,7 @@ impl Report {
                         ..
                     } => ("action_property_assert", None),
                     EvalError::ActionProperty {
-                        raised: Raised::Error | Raised::Module,
+                        raised: Raised::Error | Raised::Module | Raised::Undefined,
                         ..
                     } => ("action_property_evaluation", None),
                     EvalError::Init(_) | EvalError::InitIncomplete(_) => ("init_evaluation", None),
@@ -937,13 +939,16 @@ fn found_line(f: &Found) -> String {
                 (Raised::Assert, CheckStage::ActionConstraint) => format!(
                     "The first argument of Assert evaluated to FALSE evaluating the ACTION_CONSTRAINT on a successor{with} in"
                 ),
-                (Raised::Error | Raised::Module, CheckStage::Next) => {
+                (Raised::Error | Raised::Module | Raised::Undefined, CheckStage::Next) => {
                     format!("Evaluating a successor{with} failed in")
                 }
-                (Raised::Error | Raised::Module, CheckStage::Constraint) => {
+                (Raised::Error | Raised::Module | Raised::Undefined, CheckStage::Constraint) => {
                     format!("Evaluating the CONSTRAINT on a successor{with} failed in")
                 }
-                (Raised::Error | Raised::Module, CheckStage::ActionConstraint) => {
+                (
+                    Raised::Error | Raised::Module | Raised::Undefined,
+                    CheckStage::ActionConstraint,
+                ) => {
                     format!("Evaluating the ACTION_CONSTRAINT on a successor{with} failed in")
                 }
             }
@@ -1177,6 +1182,9 @@ pub fn describe(v: &Verdict) -> String {
             format!("Paused: the search is saved in the checkpoint at {checkpoint}.")
         }
         Verdict::Violated { property } => format!("Error: Invariant {property} is violated."),
+        Verdict::PropertyViolated { kind, property, .. } if kind == "safety_temporal" => {
+            format!("Error: Temporal property {property} was violated.")
+        }
         Verdict::PropertyViolated { kind, property, .. } => {
             format!("Error: Property {property} ({kind}) is violated.")
         }
@@ -1200,7 +1208,7 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::EncodingLimit(OverflowSite::Next { action: None, .. }) => "Encoding overflow: a successor holds a value outside warpspec's state encoding, or evaluating an action or the cfg's VIEW failed where the model cannot tell which.".to_string(),
         Verdict::Error(EvalError::InitView) => "Error: Evaluating the cfg's VIEW on an initial state failed.".to_string(),
         Verdict::Error(EvalError::InitAtom(atom)) => format!("Error: Evaluating the property's predicate {atom} failed on an initial state."),
-        Verdict::Error(EvalError::InitTemporal { atom, reported }) => {
+        Verdict::Error(EvalError::InitTemporal { atom, reported, .. }) => {
             let then = match reported {
                 Some(InitReported::Invariant(n)) => format!("; checking Init again, invariant {n} is violated by an initial state"),
                 Some(InitReported::Property(n)) => format!("; checking Init again, property {n} is violated by an initial state"),
@@ -1227,13 +1235,13 @@ pub fn describe(v: &Verdict) -> String {
                 (Raised::Assert, CheckStage::ActionConstraint) => format!(
                     "Error: The first argument of Assert evaluated to FALSE evaluating the ACTION_CONSTRAINT on a successor{with}."
                 ),
-                (Raised::Error | Raised::Module, CheckStage::Next) => {
+                (Raised::Error | Raised::Module | Raised::Undefined, CheckStage::Next) => {
                     format!("Error: Evaluating Next failed computing a successor{with}.")
                 }
-                (Raised::Error | Raised::Module, CheckStage::Constraint) => {
+                (Raised::Error | Raised::Module | Raised::Undefined, CheckStage::Constraint) => {
                     format!("Error: Evaluating the CONSTRAINT failed on a successor{with}.")
                 }
-                (Raised::Error | Raised::Module, CheckStage::ActionConstraint) => format!(
+                (Raised::Error | Raised::Module | Raised::Undefined, CheckStage::ActionConstraint) => format!(
                     "Error: Evaluating the ACTION_CONSTRAINT failed on a successor{with}."
                 ),
             }
@@ -1245,7 +1253,7 @@ pub fn describe(v: &Verdict) -> String {
         },
         Verdict::Error(EvalError::ActionProperty { property, raised }) => match raised {
             Raised::Assert => format!("Error: Evaluating action property {property} failed: the first argument of Assert evaluated to FALSE."),
-            Raised::Error | Raised::Module => format!("Error: Evaluating action property {property} failed."),
+            Raised::Error | Raised::Module | Raised::Undefined => format!("Error: Evaluating action property {property} failed."),
         },
         Verdict::Error(EvalError::InvariantLevel(n)) => format!("Error: The invariant {n} is not a state predicate (one with no primes or temporal operators)."),
         Verdict::Error(EvalError::Tautology) => "Error: Temporal formula is a tautology (its negation is unsatisfiable).".to_string(),
@@ -1257,7 +1265,7 @@ pub fn describe(v: &Verdict) -> String {
         }
         Verdict::Error(EvalError::LivenessAtom { atom, raised }) => match raised {
             Some(Raised::Assert) => format!("Error: Evaluating the liveness check {atom} failed: the first argument of Assert evaluated to FALSE."),
-            Some(Raised::Error | Raised::Module) | None => format!("Error: Evaluating the liveness check {atom} failed."),
+            Some(Raised::Error | Raised::Module | Raised::Undefined) | None => format!("Error: Evaluating the liveness check {atom} failed."),
         },
         Verdict::Error(EvalError::NoNextAction) => "Error: No next state actions defined to generate successor states from.".to_string(),
         Verdict::EncodingLimit(OverflowSite::Next { action: Some(a), .. }) => format!("Encoding overflow computing a successor with action {a}: a value fell outside warpspec's state encoding, or evaluating the action or the cfg's VIEW failed where the model cannot tell which."),
@@ -1303,7 +1311,7 @@ pub fn eval_hint(e: &EvalError) -> Option<String> {
             "TLC reports an error evaluating this invariant too, then replays the parent state's Next on the pruned successor as it prints the trace".to_string(),
         ),
         EvalError::LivenessAtom {
-            raised: Some(Raised::Error | Raised::Module),
+            raised: Some(Raised::Error | Raised::Module | Raised::Undefined),
             ..
         } => Some(
             "TLC stops with this error too as it checks the temporal PROPERTY or fairness condition on a state or step, such as a division by zero".to_string(),
@@ -1330,12 +1338,12 @@ pub fn eval_hint(e: &EvalError) -> Option<String> {
             "TLC stops with this error too: each branch of the action must assign every variable, such as with `UNCHANGED y`".to_string(),
         ),
         EvalError::Next {
-            raised: Raised::Error | Raised::Module,
+            raised: Raised::Error | Raised::Module | Raised::Undefined,
             ..
         }
         | EvalError::Composed { .. }
         | EvalError::ActionProperty {
-            raised: Raised::Error | Raised::Module,
+            raised: Raised::Error | Raised::Module | Raised::Undefined,
             ..
         } => Some(
             "TLC stops with this error too, such as a function applied outside its domain or a division by zero"

@@ -717,6 +717,10 @@ pub enum Raise {
     /// (`tlc2.module`), such as `\div` by zero, an integer past TLC's 32 bits, `Tail(<<>>)` or
     /// `Len` of a function that is no sequence: exit 255
     Module,
+    /// An unassigned identifier/prime error (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`): exit
+    /// 151 on an initial state's liveness atom, exit 75 in `Next`, exit 255 on non-initial
+    /// liveness atoms
+    Undefined,
 }
 
 /// What decides whether two checks of one condition merge into one: overflow sites of one
@@ -2992,13 +2996,18 @@ pub const NEG_EXPONENT: &str =
 const UNDEFINED_IDENT: &str = "In evaluation, the identifier ";
 const UNDEFINED_IDENT_END: &str = " is either undefined or not an operator.";
 
+/// Whether the bare error message `m` (without the `EVAL_ERROR` prefix) is TLC's
+/// `EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR` error for an unassigned primed variable
+pub fn is_unassigned_prime_msg(m: &str) -> bool {
+    m.strip_prefix(UNDEFINED_IDENT)
+        .and_then(|m| m.strip_suffix(UNDEFINED_IDENT_END))
+        .is_some_and(|v| !v.is_empty() && !v.contains(char::is_whitespace))
+}
+
 /// Whether `m` is TLC's error for a primed variable Next reads before it assigns it, which
 /// the spec raises wherever the read is reached, so it fails the branch with no guard too
 pub fn is_unassigned_prime(m: &str) -> bool {
-    crate::cv::eval_message(m)
-        .and_then(|m| m.strip_prefix(UNDEFINED_IDENT))
-        .and_then(|m| m.strip_suffix(UNDEFINED_IDENT_END))
-        .is_some_and(|v| !v.is_empty() && !v.contains(char::is_whitespace))
+    crate::cv::eval_message(m).is_some_and(is_unassigned_prime_msg)
 }
 
 pub fn is_int_error(m: &str) -> bool {
@@ -22935,6 +22944,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ast::Ident(n) => self.ident(cx, env, n),
             Ast::Apply(n, args) => self.apply_op(cx, env, n, args),
             Ast::At => self.ev_at_sign(cx, env),
+            Ast::Label(x) => self.ev(cx, env, x),
             Ast::Prime(x) => self.ev_prime(cx, env, x),
             Ast::Unchanged(x) => self.ev_unchanged(cx, env, x),
             Ast::Not(x) => self.ev_not(cx, env, x),
@@ -26371,7 +26381,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// where `x` is an operator's argument, which may set it as its parameter
     fn var_sources(&self, e: &'a Ast, x: &str, out: &mut Vec<Option<&'a Ast>>) {
         let is_x = |a: &Ast| match a {
-            Ast::Prime(p) => self.names_var(p, x),
+            Ast::Label(p) | Ast::Prime(p) => self.names_var(p, x),
             a => self.names_var(a, x),
         };
         match e {
@@ -27044,8 +27054,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             oks.push((format!("!({reached}) || ({ok})"), k.stopping()));
         }
         let all = bv(&self.and(out, gd.clone(), open.clone())?)?;
-        if b.failed.is_some() {
-            oks.push((format!("!({all}) || (false)"), Kind::Error(Raise::Core)));
+        if let Some(m) = &b.failed {
+            let raise = if is_unassigned_prime_msg(m) {
+                Raise::Undefined
+            } else {
+                Raise::Core
+            };
+            oks.push((format!("!({all}) || (false)"), Kind::Error(raise)));
         }
         for (ok, k) in &b.checks {
             if matches!(k, Kind::Overflow(_))

@@ -851,6 +851,7 @@ fn emit_live_module(
         "CHECKS",
         "SOLUTIONS",
         "TABLEAU_ATOMS",
+        "SAFETY_SINKS",
     ]);
     let mut live_mapped_names: HashSet<&str> = HashSet::with_capacity(live.funcs.len());
     for f in &live.funcs {
@@ -995,6 +996,14 @@ fn emit_live_module(
             out,
             "    pub const TABLEAU_ATOMS: &[u32] = {};",
             fmt_u32_slice(&lm.tableau_atoms)
+        )
+        .unwrap();
+    }
+    if !lm.safety_sinks.is_empty() || live.tables.contains_key("safety_sinks") {
+        writeln!(
+            out,
+            "    pub const SAFETY_SINKS: &[u32] = {};",
+            fmt_u32_slice(&lm.safety_sinks)
         )
         .unwrap();
     }

@@ -1346,6 +1346,12 @@ fn run(args: &Args) -> Result<()> {
         }
         // only the Rust model checks PROPERTIES on TLC's graph of views
         before.extend(gpu::view_properties(&model, spec_src.as_ref(), *target));
+        // only the CPU runners detect safety-temporal accepting sinks mid-BFS as TLC does
+        before.extend(gpu::safety_temporal_properties(
+            &model,
+            spec_src.as_ref(),
+            *target,
+        ));
         if let Target::Gpu(_) = target {
             before.extend(gpu::init_raises(&model));
             before.extend(gpu::asserts(&model));

@@ -4,10 +4,12 @@
 //! state, the stuttering step to itself included, in the order of their targets. Successors a
 //! CONSTRAINT or ACTION_CONSTRAINT prunes are not in it
 //!
-//! A kept state's atoms are evaluated when it is kept and an expanded state's steps once its
-//! successors are all generated, so no atom TLC evaluates before the search stops goes
-//! unevaluated here; an error in one is TLC's, which it words its own way, so the
-//! interpreter declines the spec rather than word it
+//! An initial state's tableau atoms are evaluated when it is kept (`LiveCheck.addInitState`),
+//! and a parent's outgoing step atoms, source-state atoms (`OrderOfSolution.checkState` and
+//! fairness `ENABLED`), and newly kept successors' tableau atoms (`TableauLiveChecker`) once
+//! all of the parent's successors pass their safety and deadlock checks, matching TLC
+//! (`ModelChecker.addElement` / `ModelChecker.doNext`); an error in one is TLC's, which it
+//! words its own way, so the interpreter declines the spec rather than word it
 //!
 //! Under a VIEW a node stands for every state of its view, the first the search kept, and a
 //! step to a state of a view already kept is an edge to that view's node. TLC keeps an edge
@@ -25,6 +27,8 @@ use crate::ir::Expr;
 use crate::list::List;
 use crate::memory::BudgetedVec;
 use crate::value::{self, Value};
+
+use warpspec_tableau::SafetyTracker;
 
 use super::formula::{Atom, AtomKind, Plan};
 
@@ -56,6 +60,10 @@ pub(crate) struct Recorder<'p> {
     /// The successors of the state being expanded so far, with their actions and, under a
     /// VIEW, the state each reached
     pending: BudgetedVec<(u32, Option<Label>, Option<List<Value>>)>,
+    /// Mid-BFS safety-temporal trackers parallel to `plan.checks` (`Some` when `fair` is empty
+    /// and `check.tableau.safety_sink.is_some()`), matching TLC's `LiveCheck.TableauLiveChecker`
+    safety: Vec<Option<SafetyTracker>>,
+    has_safety: bool,
 }
 
 impl<'p> Recorder<'p> {
@@ -67,6 +75,15 @@ impl<'p> Recorder<'p> {
         } else {
             0
         };
+        let safety: Vec<Option<SafetyTracker>> = if plan.fair.is_empty() && !view {
+            plan.checks
+                .iter()
+                .map(|c| SafetyTracker::from_tableau(&c.tableau))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let has_safety = safety.iter().any(Option::is_some);
         Recorder {
             plan,
             states: BudgetedVec::new(),
@@ -83,7 +100,13 @@ impl<'p> Recorder<'p> {
             dw,
             own: BudgetedVec::new(),
             pending: BudgetedVec::new(),
+            safety,
+            has_safety,
         }
+    }
+
+    pub fn has_safety_temporal(&self) -> bool {
+        self.has_safety
     }
 
     /// Admits and fallibly reserves room across the recorder's budgeted vectors for `states`
@@ -136,11 +159,17 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
-    /// Evaluates the liveness state atoms for `t` under `plan`, returning `sw` bit-words.
-    pub fn eval_state_bits(m: &Machine<'p>, plan: &Plan<'p>, t: &List<Value>) -> R<Vec<u64>> {
+    /// Evaluates the specified subset of liveness state atoms for `t` under `plan`, returning
+    /// `sw` bit-words.
+    pub fn eval_state_atoms(
+        m: &Machine<'p>,
+        plan: &Plan<'p>,
+        atoms: &[usize],
+        t: &List<Value>,
+    ) -> R<Vec<u64>> {
         let sw = plan.state.len().div_ceil(64).max(1);
         let mut bits = vec![0u64; sw];
-        for &k in &plan.used_state {
+        for &k in atoms {
             if eval_state(m, &plan.state[k], t)? {
                 bits[k / 64] |= 1 << (k % 64);
             }
@@ -165,17 +194,15 @@ impl<'p> Recorder<'p> {
         Ok(bits)
     }
 
-    /// Records state `id` using precomputed state-atom bit words (parallel BFS commit).
-    pub fn push_state_bits(
+    /// Admits state `id` into the graph without evaluating any state atoms yet (`sbits` zeroed).
+    pub fn admit_state(
         &mut self,
         m: &Machine<'p>,
         id: u32,
         t: &List<Value>,
         initial: bool,
-        bits: &[u64],
     ) -> R<()> {
         debug_assert_eq!(id as usize, self.states.len());
-        debug_assert_eq!(bits.len(), self.sw);
         self.room(m, 1, 0)?;
         self.states.push_within_capacity(t.clone());
         if initial {
@@ -185,10 +212,211 @@ impl<'p> Recorder<'p> {
         self.sbits.resize(at + self.sw, 0, Some(&m.memory), || {
             format!("the liveness graph of {} states", self.states.len())
         })?;
+        Ok(())
+    }
+
+    /// ORs precomputed atom bits into state `id`'s `sbits` slot.
+    pub fn or_state_bits(&mut self, id: u32, bits: &[u64]) {
+        debug_assert_eq!(bits.len(), self.sw);
+        let at = id as usize * self.sw;
         for (i, &w) in bits.iter().enumerate() {
-            self.sbits[at + i] = w;
+            self.sbits[at + i] |= w;
+        }
+    }
+
+    /// Records initial state `id`, evaluates its tableau atoms (`LiveCheck.addInitState`),
+    /// and initializes any safety-temporal trackers.
+    pub fn init_state(&mut self, m: &Machine<'p>, id: u32, t: &List<Value>) -> R<()> {
+        self.admit_state(m, id, t, true)?;
+        let at = id as usize * self.sw;
+        for &k in &self.plan.tableau_atoms {
+            if eval_state(m, &self.plan.state[k], t)? {
+                self.sbits[at + k / 64] |= 1 << (k % 64);
+            }
+        }
+        let sw = self.sw;
+        let sbits = &self.sbits;
+        for tr in self.safety.iter_mut().flatten() {
+            tr.add_init(id, |a| {
+                (sbits[id as usize * sw + a as usize / 64] >> (a % 64)) & 1 != 0
+            });
         }
         Ok(())
+    }
+
+    /// Evaluates `plan.source_atoms` (`OrderOfSolution.checkState` and fairness `ENABLED`) on
+    /// `from` when `from` is expanded (`LiveCheck.addNextState`).
+    pub fn eval_source_state(&mut self, m: &Machine<'p>, from: u32) -> R<()> {
+        if self.plan.source_atoms.is_empty() {
+            return Ok(());
+        }
+        let s = self.states[from as usize].clone();
+        let at = from as usize * self.sw;
+        for &k in &self.plan.source_atoms {
+            if eval_state(m, &self.plan.state[k], &s)? {
+                self.sbits[at + k / 64] |= 1 << (k % 64);
+            }
+        }
+        Ok(())
+    }
+
+    /// Evaluates `plan.tableau_atoms` on newly kept successor `id` (`TableauLiveChecker`).
+    pub fn eval_tableau_state(&mut self, m: &Machine<'p>, id: u32) -> R<()> {
+        if self.plan.tableau_atoms.is_empty() {
+            return Ok(());
+        }
+        let s = self.states[id as usize].clone();
+        let at = id as usize * self.sw;
+        for &k in &self.plan.tableau_atoms {
+            if eval_state(m, &self.plan.state[k], &s)? {
+                self.sbits[at + k / 64] |= 1 << (k % 64);
+            }
+        }
+        Ok(())
+    }
+
+    /// Ends the expansion of `from` when safety-temporal checks are active, matching TLC's
+    /// per-solution `LiveCheck.addNextState` loop (`for i in 0..checker.length`):
+    /// for each check in order, evaluates that check's step atoms (on `from`'s edges), its
+    /// source-state atoms (on `from`), its tableau atoms (on `new_succs`), and advances its
+    /// safety-temporal tracker using successors in generation order. An earlier check's
+    /// safety-temporal violation therefore returns immediately before any later check's atom
+    /// can raise an error.
+    pub fn expanded_with_safety(
+        &mut self,
+        m: &Machine<'p>,
+        from: u32,
+        new_succs: &[u32],
+    ) -> R<Option<(String, Vec<u32>)>> {
+        debug_assert!(!self.view);
+        debug_assert_eq!(from as usize + 1, self.off.len());
+        let kept_states = self.states.len();
+        // Capture distinct kept successors in exact generation order BEFORE sorting `pending`.
+        let n_pending = self.pending.len();
+        let mut gen_succs: Vec<u32> = Vec::with_capacity(n_pending);
+        if n_pending <= 8 {
+            for i in 0..n_pending {
+                let to = self.pending[i].0;
+                if !gen_succs.contains(&to) {
+                    gen_succs.push(to);
+                }
+            }
+        } else {
+            let mut seen: crate::memory::BudgetedTable<u32> = crate::memory::BudgetedTable::new();
+            let hash_u32 = |&x: &u32| (u64::from(x)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            seen.reserve(n_pending, hash_u32, Some(&m.memory), || {
+                format!("the liveness graph of {kept_states} states")
+            })?;
+            for i in 0..n_pending {
+                let to = self.pending[i].0;
+                let h = hash_u32(&to);
+                if seen.find(h, |&x| x == to).is_none() {
+                    seen.insert_unique(h, to, hash_u32);
+                    gen_succs.push(to);
+                }
+            }
+        }
+        self.pending.push((from, None, None), Some(&m.memory), || {
+            format!("the liveness graph of {kept_states} states")
+        })?;
+        self.pending.sort_by_key_budgeted(
+            Some(&m.memory),
+            || format!("the liveness graph of {kept_states} states"),
+            |&(t, ..)| t,
+        )?;
+        self.pending.dedup_by_key(|&mut (t, ..)| t);
+        let edge_count = self.pending.len();
+        self.room(m, 1, edge_count)?;
+        let edge_start = self.dst.len();
+        for i in 0..edge_count {
+            let (t, label) = (self.pending[i].0, self.pending[i].1.take());
+            let at = self.ebits.len();
+            self.ebits.resize(at + self.ew, 0, Some(&m.memory), || {
+                format!("the liveness graph of {} states", self.states.len())
+            })?;
+            self.dst.push_within_capacity(t);
+            self.labels.push_within_capacity(label);
+        }
+        self.pending.clear();
+        self.off.push_within_capacity(self.dst.len());
+
+        let s = self.states[from as usize].clone();
+        let mut done_step = vec![false; self.plan.step.len()];
+        let mut done_src = vec![false; self.plan.state.len()];
+        let n_checks = self.plan.checks.len();
+        for ci in 0..n_checks {
+            // 1. Check `ci`'s step atoms on `from`'s outgoing edges
+            let step_len = self.plan.checks[ci].step_atoms.len();
+            if step_len > 0 {
+                for ei in 0..edge_count {
+                    let e = edge_start + ei;
+                    let t = self.dst[e];
+                    let tv = self.states[t as usize].clone();
+                    for si in 0..step_len {
+                        let k = self.plan.checks[ci].step_atoms[si];
+                        done_step[k] = true;
+                        if eval_step(m, &self.plan.step[k], &s, &tv)? {
+                            self.ebits[e * self.ew + k / 64] |= 1 << (k % 64);
+                        }
+                    }
+                }
+            }
+            // 2. Check `ci`'s source-state atoms on `from`
+            let src_len = self.plan.checks[ci].source_atoms.len();
+            let from_at = from as usize * self.sw;
+            for si in 0..src_len {
+                let k = self.plan.checks[ci].source_atoms[si];
+                done_src[k] = true;
+                if eval_state(m, &self.plan.state[k], &s)? {
+                    self.sbits[from_at + k / 64] |= 1 << (k % 64);
+                }
+            }
+            // 3. Check `ci`'s tableau atoms on newly discovered successors
+            let tab_len = self.plan.checks[ci].tableau_atoms.len();
+            if tab_len > 0 {
+                for &id in new_succs {
+                    let st = self.states[id as usize].clone();
+                    let at = id as usize * self.sw;
+                    for ti in 0..tab_len {
+                        let k = self.plan.checks[ci].tableau_atoms[ti];
+                        if eval_state(m, &self.plan.state[k], &st)? {
+                            self.sbits[at + k / 64] |= 1 << (k % 64);
+                        }
+                    }
+                }
+            }
+            // 4. Advance check `ci`'s safety-temporal tracker (if any) in generation order
+            if let Some(tr) = &mut self.safety[ci] {
+                let sw = self.sw;
+                let sbits = &self.sbits;
+                if let Some(trace) = tr.add_next(from, &gen_succs, |st, a| {
+                    (sbits[st as usize * sw + a as usize / 64] >> (a % 64)) & 1 != 0
+                }) {
+                    return Ok(Some((self.plan.checks[ci].property.clone(), trace)));
+                }
+            }
+        }
+        // Evaluate any remaining plan-level folded/assumption atoms not attached to a check
+        // (for instance from a property that folded to TRUE with no surviving check).
+        for ei in 0..edge_count {
+            let e = edge_start + ei;
+            let t = self.dst[e];
+            let tv = self.states[t as usize].clone();
+            for si in 0..self.plan.used_step.len() {
+                let k = self.plan.used_step[si];
+                if !done_step[k] && eval_step(m, &self.plan.step[k], &s, &tv)? {
+                    self.ebits[e * self.ew + k / 64] |= 1 << (k % 64);
+                }
+            }
+        }
+        let from_at = from as usize * self.sw;
+        for si in 0..self.plan.source_atoms.len() {
+            let k = self.plan.source_atoms[si];
+            if !done_src[k] && eval_state(m, &self.plan.state[k], &s)? {
+                self.sbits[from_at + k / 64] |= 1 << (k % 64);
+            }
+        }
+        Ok(None)
     }
 
     /// Records state `from`'s deduplicated outgoing edges using precomputed step-atom bits
@@ -216,26 +444,6 @@ impl<'p> Recorder<'p> {
             self.labels.push_within_capacity(label);
         }
         self.off.push_within_capacity(self.dst.len());
-        Ok(())
-    }
-
-    /// Records state `id`, the search's newest, and evaluates its atoms
-    pub fn state(&mut self, m: &Machine<'p>, id: u32, t: &List<Value>, initial: bool) -> R<()> {
-        debug_assert_eq!(id as usize, self.states.len());
-        self.room(m, 1, 0)?;
-        self.states.push_within_capacity(t.clone());
-        if initial {
-            self.init.push_within_capacity(id);
-        }
-        let at = self.sbits.len();
-        self.sbits.resize(at + self.sw, 0, Some(&m.memory), || {
-            format!("the liveness graph of {} states", self.states.len())
-        })?;
-        for &k in &self.plan.used_state {
-            if eval_state(m, &self.plan.state[k], t)? {
-                self.sbits[at + k / 64] |= 1 << (k % 64);
-            }
-        }
         Ok(())
     }
 

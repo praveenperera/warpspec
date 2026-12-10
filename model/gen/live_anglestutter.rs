@@ -85,6 +85,7 @@ pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
 /// breadth-first search exits on with its generic code. One line, as the host's checkpoint
 /// identity leaves exactly this line out, so a model that never sets it keeps its identity
 #[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;
+#[allow(dead_code)] pub const FAULT_UNDEFINED: u32 = 32;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -701,4 +702,5 @@ pub mod live {
     pub const CHECKS: &[(&str, &[(bool, &[u32], &[u32])], &[&[u32]])] = &[
         ("RepeatedAngle", &[(true, &[], &[0, 1]), (true, &[2], &[2]), (false, &[2], &[2])], &[&[1, 2]]),
     ];
+    pub const SAFETY_SINKS: &[u32] = &[];
 }

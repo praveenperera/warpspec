@@ -951,6 +951,105 @@
       ]
     },
     {
+      "path": "specs/regress/LiveStepEval.tla",
+      "models": [
+        {
+          "path": "specs/regress/LiveStepEvalOr.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 3,
+          "stateDepth": 3
+        },
+        {
+          "path": "specs/regress/LiveStepEvalExists.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 3,
+          "stateDepth": 3
+        },
+        {
+          "path": "specs/regress/LiveStepEvalForall.cfg",
+          "result": "liveness failure: Reach"
+        },
+        {
+          "path": "specs/regress/LiveStepEvalFork.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 3,
+          "stateDepth": 3
+        },
+        {
+          "path": "specs/regress/LiveStepEvalReached.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/LiveStepEvalAction.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 3,
+          "stateDepth": 3
+        },
+        {
+          "path": "specs/regress/LiveStepEvalBox.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 3,
+          "stateDepth": 3
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/LiveStepEvalArena.tla",
+      "models": [
+        {
+          "path": "specs/regress/LiveStepEvalArena.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 3,
+          "stateDepth": 3
+        },
+        {
+          "path": "specs/regress/LiveStepEvalArenaAction.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 2,
+          "stateDepth": 2
+        },
+        {
+          "path": "specs/regress/LiveStepEvalArenaBox.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/LiveBoxOrder.tla",
+      "models": [
+        {
+          "path": "specs/regress/LiveBoxOrderStutter.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/LiveBoxOrderSame.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/LiveBoxOrderConst.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/LiveBoxOrderLet.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/LiveBoxOrderSub.cfg",
+          "result": "success",
+          "distinctStates": 4,
+          "totalStates": 4,
+          "stateDepth": 4
+        }
+      ]
+    },
+    {
       "path": "specs/regress/HostileText.tla",
       "models": [
         {

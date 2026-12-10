@@ -2804,6 +2804,7 @@ fn liveness_fixpoint_weak_vs_strong_fairness_and_lasso_validation() {
         }],
         solutions: vec![],
         tableau_atoms: vec![],
+        safety_sinks: vec![],
     };
     let edges = |s: u64| match s {
         0 => vec![(1, 0b10), (2, 0b01)],
@@ -2919,6 +2920,7 @@ fn liveness_initial_property_violation_respects_init_order() {
         checks: vec![],
         solutions: vec![],
         tableau_atoms: vec![],
+        safety_sinks: vec![],
     };
     let meta = base_meta(vec![0, 1], vec!["Inv"]);
     let (init_d, kept_id) = distinct_init(&meta);
@@ -2983,6 +2985,7 @@ fn liveness_long_multi_level_stem_validates_in_log_time() {
         }],
         solutions: vec![],
         tableau_atoms: vec![],
+        safety_sinks: vec![],
     };
     let meta = base_meta(vec![0], vec![]);
     let (init_d, kept_id) = distinct_init(&meta);

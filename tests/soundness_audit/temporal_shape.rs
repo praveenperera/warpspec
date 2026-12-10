@@ -1,12 +1,15 @@
 //! The shape of a SPECIFICATION or PROPERTY: a recursive definition, on which TLC overflows
-//! its stack (exit 255), is refused rather than overflow warpspec's; `[][]P`, which TLC checks
-//! through its tableau as it expands each state, so a deadlock there comes first (exit 11), is
-//! refused rather than checked as the invariant `[]P`; and a violated `[]P` is named by P
-//! whenever P is a bare name, TRUE and FALSE among them (TLC 2026.11.28)
+//! its stack (exit 255), is refused rather than overflow warpspec's; `[][]P`, `L :: []P`,
+//! `[]~<>P`, `~<>P`, and nested safety-temporal formulas are checked through their tableau
+//! mid-BFS during `LiveCheck.addNextState` (so a deadlock or invariant failure on that state
+//! comes first, and a violation exits 12 with a finite trace); modal constant folding keeps
+//! non-constant atoms evaluated as TLC does; an unassigned prime inside `ENABLED` on an
+//! initial state exits 151; and operator-parameter action properties keep TLC's naming.
 
 use serde_json::json;
 
-use crate::support::{Tlc, assert_tlc};
+use crate::harness::{AUTO_COLD, json, run};
+use crate::support::{BACKENDS, Tlc, arg, assert_tlc, write_spec};
 
 #[test]
 fn a_recursive_specification_or_property_is_refused_on_every_backend() {
@@ -19,12 +22,9 @@ fn a_recursive_specification_or_property_is_refused_on_every_backend() {
 
 #[test]
 fn a_box_of_a_box_is_liveness_and_a_box_of_a_name_is_named_by_it() {
+    let box_deadlock = [json!({ "x": 0 }), json!({ "x": 1 })];
     for backend in ["auto", "interp", "jit"] {
-        let v = assert_tlc("BoxBox", backend, &Tlc::Refused);
-        if backend != "interp" {
-            let m = v["error"]["message"].as_str().unwrap_or_default();
-            assert!(m.contains("[]Q with Q a [] formula"), "{backend}: {m}");
-        }
+        assert_tlc("BoxBox", backend, &Tlc::Deadlock(&box_deadlock));
     }
 
     let x0 = [json!({ "x": 0 })];
@@ -37,6 +37,855 @@ fn a_box_of_a_box_is_liveness_and_a_box_of_a_name_is_named_by_it() {
     for (module, want) in &cases {
         for backend in ["auto", "interp", "jit"] {
             assert_tlc(module, backend, want);
+        }
+    }
+}
+
+#[test]
+fn safety_temporal_properties_match_tlc_phase_and_exit_code_across_backends() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Verified directly against bundled `tools/tla2tools.jar` (`tlc2.TLC -workers 1`):
+    // - `L :: [](x = 0)` with `Inv == TRUE` -> exit 12, 3 generated, 3 distinct, trace [0, 1]
+    // - `L :: [](x = 0)` with `Inv` failing at `x = 2` -> exit 76 BEFORE `addNextState(x = 1)`
+    // - `[][](x = 0)` with `Inv == TRUE` -> exit 12, 3 generated, 3 distinct
+    // - `[][](x = 0)` with `Inv` failing at `x = 2` -> exit 76
+    // - `[](~<>(x = 0))` and `~<>(x = 0)` with `Inv` failing at `x = 2` -> exit 12, 2 generated,
+    //   2 distinct (caught in `addNextState(x = 0)` before expanding `x = 1` to hit `Inv(2)`)
+    // - `[](~<>(x = 1))` with `Inv` failing at `x = 2` -> exit 76
+    // - `AtMost(1)` (`[](x = 1 => [](x = 0 => [](x = 0)))`) -> exit 12 with finite trace
+    let inv_fail = "IF x = 2 THEN <<1>>[2] = 1 ELSE TRUE";
+    struct Case {
+        name: &'static str,
+        prop: &'static str,
+        inv: &'static str,
+        want_exit: i32,
+        want_counts: Option<(u64, u64)>,
+        want_trace: &'static [i64],
+    }
+    let cases = [
+        Case {
+            name: "LblBoxOk",
+            prop: "L :: [](x = 0)",
+            inv: "TRUE",
+            want_exit: 12,
+            want_counts: Some((3, 3)),
+            want_trace: &[0, 1],
+        },
+        Case {
+            name: "LblBoxInv",
+            prop: "L :: [](x = 0)",
+            inv: inv_fail,
+            want_exit: 76,
+            want_counts: None,
+            want_trace: &[],
+        },
+        Case {
+            name: "BoxBoxOk",
+            prop: "[][](x = 0)",
+            inv: "TRUE",
+            want_exit: 12,
+            want_counts: Some((3, 3)),
+            want_trace: &[0, 1],
+        },
+        Case {
+            name: "BoxBoxInv",
+            prop: "[][](x = 0)",
+            inv: inv_fail,
+            want_exit: 76,
+            want_counts: None,
+            want_trace: &[],
+        },
+        Case {
+            name: "BoxNotEven0",
+            prop: "[](~<>(x = 0))",
+            inv: inv_fail,
+            want_exit: 12,
+            want_counts: Some((2, 2)),
+            want_trace: &[0],
+        },
+        Case {
+            name: "NotEven0",
+            prop: "~<>(x = 0)",
+            inv: inv_fail,
+            want_exit: 12,
+            want_counts: Some((2, 2)),
+            want_trace: &[0],
+        },
+        Case {
+            name: "BoxNotEven1",
+            prop: "[](~<>(x = 1))",
+            inv: inv_fail,
+            want_exit: 76,
+            want_counts: None,
+            want_trace: &[],
+        },
+    ];
+
+    for Case {
+        name,
+        prop,
+        inv,
+        want_exit,
+        want_counts,
+        want_trace,
+    } in cases
+    {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == {inv}\nSpec == Init /\\ [][Next]_x\nProp == {prop}\n====\n"
+        );
+        let cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+        let (tla_p, cfg_p) = write_spec(dir.path(), name, &tla, cfg);
+
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let out = run(&[
+                "check",
+                arg(&tla_p),
+                arg(&cfg_p),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(want_exit),
+                "{name} [{backend}]: {v}"
+            );
+            assert_eq!(v["exit_code"], want_exit, "{name} [{backend}]: {v}");
+            if want_exit == 12 {
+                assert_eq!(v["result"], "violation", "{name} [{backend}]: {v}");
+                assert_eq!(
+                    v["violation"]["property"], "Prop",
+                    "{name} [{backend}]: {v}"
+                );
+                let trace: Vec<i64> = v["trace"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{name} [{backend}] finite trace: {v}"))
+                    .iter()
+                    .map(|s| s["vars"]["x"].as_i64().unwrap())
+                    .collect();
+                assert_eq!(trace, want_trace, "{name} [{backend}] trace: {v}");
+                assert!(
+                    v["lasso_trace"].is_null(),
+                    "{name} [{backend}] must not be lasso: {v}"
+                );
+                if let Some((gen_want, dist_want)) = want_counts {
+                    let s = if v["stopped_bfs"].is_object() {
+                        &v["stopped_bfs"]
+                    } else {
+                        &v["stats"]
+                    };
+                    assert_eq!(s["generated"], gen_want, "{name} [{backend}]: {v}");
+                    assert_eq!(s["distinct"], dist_want, "{name} [{backend}]: {v}");
+                }
+            }
+        }
+    }
+
+    // Storage mode parity (`--spill <dir> --spill-ram 0`) on `L :: [](x = 0)`
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "LblBoxStorage",
+        "---- MODULE LblBoxStorage ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nProp == L :: [](x = 0)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    let spill_dir = dir.path().join("spill");
+    let spill = arg(&spill_dir);
+    for backend in ["jit", "rustc"] {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--spill",
+            spill,
+            "--spill-ram",
+            "0",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend} --spill: {v}");
+        assert_eq!(v["violation"]["property"], "Prop", "{backend} --spill: {v}");
+        let trace: Vec<i64> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"]["x"].as_i64().unwrap())
+            .collect();
+        assert_eq!(trace, vec![0, 1], "{backend} --spill trace: {v}");
+        let s = if v["stopped_bfs"].is_object() {
+            &v["stopped_bfs"]
+        } else {
+            &v["stats"]
+        };
+        assert_eq!(s["generated"], 3, "{backend} --spill counts: {v}");
+        assert_eq!(s["distinct"], 3, "{backend} --spill counts: {v}");
+    }
+}
+
+#[test]
+fn safety_temporal_view_order_effects_and_label_edge_cases_match_tlc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // 1. Aliased VIEW + safety-temporal is refused rather than reporting a false violation
+    //    or panicking (`VIEW x \div 10` aliases `0` and `1`).
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "ViewSafetyRefused",
+        "---- MODULE ViewSafetyRefused ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in {0, 10}\nNext == IF x = 10 THEN x' = 1 ELSE x' = x\nV == x \\div 10\nSpec == Init /\\ [][Next]_x\nProp == ~((x = 10) /\\ <>(x = 0))\n====\n",
+        "SPECIFICATION Spec\nVIEW V\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        assert_ne!(
+            out.status.code(),
+            Some(12),
+            "ViewSafetyRefused [{backend}] must never report a false violation"
+        );
+        assert_ne!(
+            out.status.code(),
+            Some(101),
+            "ViewSafetyRefused [{backend}] must not panic"
+        );
+        let v = json(&out);
+        assert_eq!(
+            v["result"], "stopped",
+            "ViewSafetyRefused [{backend}] refused cleanly: {v}"
+        );
+    }
+
+    // 2. Per-solution order: an earlier safety-temporal violation (`P1 == ~<>(x = 0)`) beats
+    //    a later solution's atom evaluation error (`P2 == []<>(1 \div x = 0)`), matching TLC.
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "SolutionOrderSafetyFirst",
+        "---- MODULE SolutionOrderSafetyFirst ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nP1 == ~<>(x = 0)\nP2 == []<>(1 \\div x = 0)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY P1\nPROPERTY P2\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "SolutionOrderSafetyFirst [{backend}]: {v}"
+        );
+        assert_eq!(
+            v["violation"]["property"], "P1",
+            "SolutionOrderSafetyFirst [{backend}]: {v}"
+        );
+        let trace: Vec<i64> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"]["x"].as_i64().unwrap())
+            .collect();
+        assert_eq!(trace, vec![0], "SolutionOrderSafetyFirst [{backend}]: {v}");
+    }
+
+    // 3. Effects stop at the failing parent without running later parents or replaying `Next`.
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "SafetyTemporalPrintOnce",
+        "---- MODULE SafetyTemporalPrintOnce ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in {0, 10}\nNext == PrintT(x) /\\ x' = x\nSpec == Init /\\ [][Next]_x\nProp == ~<>(x = 0)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+        ]);
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "SafetyTemporalPrintOnce [{backend}]: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let printed: Vec<&str> = std::str::from_utf8(&out.stdout)
+            .unwrap()
+            .lines()
+            .map(str::trim)
+            .filter(|l| *l == "0" || *l == "10")
+            .collect();
+        assert_eq!(
+            printed,
+            vec!["0"],
+            "SafetyTemporalPrintOnce [{backend}] printed: stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+    }
+
+    // 4. Labeled `ENABLED` is state-level (initial property -> exit 13), not temporal (12).
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "LabeledEnabledInit",
+        "---- MODULE LabeledEnabledInit ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == L :: ENABLED (x = 1 /\\ x' = x)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(13),
+            "LabeledEnabledInit [{backend}]: {v}"
+        );
+        assert_eq!(v["exit_code"], 13, "LabeledEnabledInit [{backend}]: {v}");
+    }
+
+    // 5. Labeled action property `L :: [][x' = 0]_x` is rejected during setup (exit 255) like TLC.
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "LabeledBoxActionRefused",
+        "---- MODULE LabeledBoxActionRefused ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nSpec == Init /\\ [][Next]_x\nProp == L :: [][x' = 0]_x\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(255),
+            "LabeledBoxActionRefused [{backend}]: {v}"
+        );
+        assert_eq!(
+            v["exit_code"], 255,
+            "LabeledBoxActionRefused [{backend}]: {v}"
+        );
+    }
+    let out = run(&[
+        "check",
+        arg(&tla_p),
+        arg(&cfg_p),
+        "--cpu",
+        "--threads",
+        "1",
+        "--cpu-backend",
+        "interp",
+        "--json",
+    ]);
+    assert_ne!(
+        out.status.code(),
+        Some(13),
+        "LabeledBoxActionRefused [interp] must not report a temporal violation"
+    );
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "LabeledBoxActionRefused [interp] must not pass"
+    );
+
+    // 6. Generation-order successor traversal matches TLC's finite trace (`0 -> 2 -> 1`, not `0 -> 2 -> 0`).
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "SafetyTemporalGenOrder",
+        "---- MODULE SafetyTemporalGenOrder ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in {0, 1}\nNext == (x \\in {0, 1} /\\ x' = 2) \\/ (x = 2 /\\ x' = 1) \\/ (x = 2 /\\ x' = 0)\nSpec == Init /\\ [][Next]_x\nProp == ~<>(x = 2 /\\ <>(x \\in {0, 1}))\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "SafetyTemporalGenOrder [{backend}]: {v}"
+        );
+        let trace: Vec<i64> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"]["x"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            trace,
+            vec![0, 2, 1],
+            "SafetyTemporalGenOrder [{backend}] trace: {v}"
+        );
+    }
+
+    // 7. Multi-DNF safety-temporal check (`P2`) must not fire ahead of an earlier solution's
+    //    atom error (`P1 == []<>(1 \div x = 0)`), matching TLC (exit 255).
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "MultiDnfSolutionOrder",
+        "---- MODULE MultiDnfSolutionOrder ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nP0 == ~<>(x = 3)\nP1 == []<>(1 \\div x = 0)\nP2 == ~(<>(x = 0) /\\ ([]<>(x = 4) \\/ <>(x = 0)))\n====\n",
+        "SPECIFICATION Spec\nPROPERTY P0\nPROPERTY P1\nPROPERTY P2\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(255),
+            "MultiDnfSolutionOrder [{backend}]: {v}"
+        );
+        assert_eq!(
+            v["exit_code"], 255,
+            "MultiDnfSolutionOrder [{backend}]: {v}"
+        );
+    }
+
+    // 8. Folded constant-subscript action atom fault beside a safety-temporal check must not
+    //    be dropped in tier 0 or compiled backends (TLC exits 255).
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "FoldedActionFaultBesideSafety",
+        "---- MODULE FoldedActionFaultBesideSafety ----\nEXTENDS Naturals\nVARIABLE x\nC == 0\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nP0 == ~<>(x = 9)\nP1 == <>[][IF x = 0 THEN 1 \\div x = 0 /\\ x' = x ELSE x' = x]_C\n====\n",
+        "SPECIFICATION Spec\nPROPERTY P0\nPROPERTY P1\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(255),
+            "FoldedActionFaultBesideSafety [{backend}]: {v}"
+        );
+    }
+    let out = run(&[
+        "check",
+        arg(&tla_p),
+        arg(&cfg_p),
+        "--cpu",
+        "--threads",
+        "1",
+        "--cpu-backend",
+        "interp",
+        "--json",
+    ]);
+    assert_ne!(
+        out.status.code(),
+        Some(0),
+        "FoldedActionFaultBesideSafety [interp] must not report ok"
+    );
+
+    // 9. Action-shape validation rejects nested `[]<>A` inside a tableau term (exit 255) while
+    //    allowing formulas that simplify away actions before normalization (exit 12, trace [0]).
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "NestedActionShapeRefused",
+        "---- MODULE NestedActionShapeRefused ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nSpec == Init /\\ [][Next]_x\nProp == L :: <>(x = 0 /\\ []<>(<<x' = 0>>_x))\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(255),
+            "NestedActionShapeRefused [{backend}]: {v}"
+        );
+    }
+    let out = run(&[
+        "check",
+        arg(&tla_p),
+        arg(&cfg_p),
+        "--cpu",
+        "--threads",
+        "1",
+        "--cpu-backend",
+        "interp",
+        "--json",
+    ]);
+    assert_ne!(
+        out.status.code(),
+        Some(13),
+        "NestedActionShapeRefused [interp] must not report a lasso violation"
+    );
+
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "SimplifiedActionPropViolated",
+        "---- MODULE SimplifiedActionPropViolated ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nSpec == Init /\\ [][Next]_x\nProp == L :: <>(<<x' = 0>>_x) /\\ FALSE\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "SimplifiedActionPropViolated [{backend}]: {v}"
+        );
+        let trace: Vec<i64> = v["trace"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|s| s["vars"]["x"].as_i64().unwrap())
+            .collect();
+        assert_eq!(
+            trace,
+            vec![0],
+            "SimplifiedActionPropViolated [{backend}] trace: {v}"
+        );
+    }
+
+    // 10. Constant-subscript `ENABLED <<A>>_C` must neither erase an illegal action shape nor
+    //     lose an initial-state tableau fault ahead of a safety-temporal property or invariant,
+    //     and illegal action shapes inside `SPECIFICATION` must not silently pass in tier 0.
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "FoldedEnabledErasesIllegalStep",
+        "---- MODULE FoldedEnabledErasesIllegalStep ----\nEXTENDS Naturals\nVARIABLE x\nC == 0\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == L :: (<><<x' = 1>>_x /\\ ENABLED <<x' = 1>>_C)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(255),
+            "FoldedEnabledErasesIllegalStep [{backend}]: {v}"
+        );
+    }
+
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "FoldedEnabledLosesInitFault",
+        "---- MODULE FoldedEnabledLosesInitFault ----\nEXTENDS Naturals\nVARIABLE x\nC == 0\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nP0 == ~<>(x = 0)\nP1 == ~<>(ENABLED <<IF x = 0 THEN 1 \\div x = 0 /\\ x' = x ELSE x' = x>>_C)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY P0\nPROPERTY P1\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(255),
+            "FoldedEnabledLosesInitFault [{backend}]: {v}"
+        );
+    }
+
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "InvalidFairnessShape",
+        "---- MODULE InvalidFairnessShape ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\nF == <><<x' = 1>>_x\nSpec == Init /\\ [][Next]_x /\\ F\nProp == <>(x = 0)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        assert_ne!(
+            out.status.code(),
+            Some(0),
+            "InvalidFairnessShape [{backend}] must not pass"
+        );
+    }
+}
+
+#[test]
+fn modal_constant_folding_keeps_non_constant_atoms_evaluated() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // Verified against bundled `tools/tla2tools.jar`: TLC (`LNAll.simplify` / `LNEven.simplify`)
+    // never folds `<>FALSE`/`<>TRUE`/`[]FALSE`/`[]TRUE` to a Boolean, so non-constant atoms
+    // beside them stay evaluated (exit 255), while constant IF guards still short-circuit.
+    let cases: &[(&str, &str, i32)] = &[
+        (
+            "FoldIfEvenFalse",
+            "(IF 1 = x % x THEN <>FALSE ELSE FALSE) ~> FALSE",
+            255,
+        ),
+        (
+            "FoldAndEvenFalse",
+            "((1 = x % x) /\\ <>FALSE) ~> FALSE",
+            255,
+        ),
+        (
+            "FoldIfEvenTrue",
+            "(IF 1 = x % x THEN <>TRUE ELSE TRUE) ~> FALSE",
+            255,
+        ),
+        (
+            "FoldNotIfBoxFalse",
+            "~(IF 1 = x % x THEN []FALSE ELSE <>FALSE)",
+            255,
+        ),
+        (
+            "FoldDeepLeadsTo",
+            "((IF FALSE = (1 /= x % x) THEN [](TRUE ~> FALSE) ELSE FALSE) ~> FALSE) ~> FALSE",
+            255,
+        ),
+        (
+            "FoldConstGuard",
+            "(IF FALSE THEN 1 \\div 0 = 0 ELSE TRUE) ~> TRUE",
+            0,
+        ),
+    ];
+
+    for &(name, prop, want_exit) in cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x\nSpec == Init /\\ [][Next]_x\nProp == {prop}\n====\n"
+        );
+        let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+        let (tla_p, cfg_p) = write_spec(dir.path(), name, &tla, cfg);
+        for backend in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&tla_p),
+                arg(&cfg_p),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(want_exit),
+                "{name} [{backend}]: {v}"
+            );
+            assert_eq!(v["exit_code"], want_exit, "{name} [{backend}]: {v}");
+        }
+    }
+}
+
+#[test]
+fn initial_enabled_unassigned_prime_exits_151_and_op_param_action_keeps_tlc_name() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // InitialLivenessEvaluationError: `<>~ENABLED (x' > x)` on initial state exits 151 in TLC.
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "InitEnabledUndef",
+        "---- MODULE InitEnabledUndef ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == (x = 0 /\\ x' = 1) \\/ UNCHANGED x\nSpec == Init /\\ [][Next]_x\nInv == x = 0\nProp == <>~ENABLED (x' > x)\n====\n",
+        "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n",
+    );
+    for backend in [AUTO_COLD, "jit", "rustc"] {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(151),
+            "InitEnabledUndef [{backend}]: {v}"
+        );
+        assert_eq!(v["exit_code"], 151, "InitEnabledUndef [{backend}]: {v}");
+    }
+
+    // LetDef2Boxedb: operator parameter holding an OpDefNode names violated `[][A]_v` by the
+    // parameter name (`def_arg`), matching TLC `SpecProcessor.processConfigProps`.
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "OpParamBoxAction",
+        "---- MODULE OpParamBoxAction ----\nVARIABLE x\nvars == x\nx0 == x\nInit == x = TRUE\nNext == x' = ~x\nSpec == Init /\\ [][Next]_vars\nx2(def_arg) == def_arg\nx1(def_arg(_)) == def_arg([][x']_x0)\nProp2 == x1(x2)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop2\n",
+    );
+    for backend in [AUTO_COLD, "jit", "rustc"] {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(13),
+            "OpParamBoxAction [{backend}]: {v}"
+        );
+        assert_eq!(
+            v["violation"]["property"], "def_arg",
+            "OpParamBoxAction [{backend}]: {v}"
+        );
+    }
+}
+
+#[test]
+fn tableau_classification_evaluates_constant_prints_once() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    for (name, prop, want_exit) in [
+        (
+            "TautPrintEventually",
+            "PrintT(\"RUN-ONCE\") \\/ <>(x = 3)",
+            77,
+        ),
+        (
+            "TautPrintAction",
+            "PrintT(\"RUN-ONCE\") \\/ <><<x' = x>>_x",
+            77,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nP == {prop}\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY P\n";
+        let (tla_p, cfg_p) = write_spec(dir.path(), name, &tla, cfg);
+        for backend in [AUTO_COLD, "jit", "rustc"] {
+            let out = run(&[
+                "check",
+                arg(&tla_p),
+                arg(&cfg_p),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+            ]);
+            assert_eq!(
+                out.status.code(),
+                Some(want_exit),
+                "{name} [{backend}]: stderr={}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let printed: Vec<&str> = std::str::from_utf8(&out.stdout)
+                .unwrap()
+                .lines()
+                .map(str::trim)
+                .filter(|l| *l == "\"RUN-ONCE\"")
+                .collect();
+            assert_eq!(
+                printed,
+                vec!["\"RUN-ONCE\""],
+                "{name} [{backend}] stdout={}",
+                String::from_utf8_lossy(&out.stdout)
+            );
         }
     }
 }
