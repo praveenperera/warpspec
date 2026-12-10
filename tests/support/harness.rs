@@ -57,20 +57,21 @@ const LIBTEST_VALUE_OPTIONS: &[&str] = &[
 ];
 
 /// Whether libtest `args` (without `argv[0]`) name at least one test filter, so the run is
-/// not the whole suite; `--skip` only narrows the suite, so it is no filter
+/// not the whole suite; `--skip` only narrows the suite, so it is no filter, and an empty
+/// filter matches every test, so any empty one makes the run whole
 pub fn has_test_filter<S: AsRef<str>>(args: &[S]) -> bool {
+    let mut filters = Vec::new();
     let mut args = args.iter().map(AsRef::as_ref);
     while let Some(arg) = args.next() {
         if arg == "--" {
-            return args.next().is_some();
-        }
-        if LIBTEST_VALUE_OPTIONS.contains(&arg) {
+            filters.extend(args.by_ref());
+        } else if LIBTEST_VALUE_OPTIONS.contains(&arg) {
             args.next();
-        } else if !arg.starts_with('-') {
-            return true;
+        } else if arg.is_empty() || !arg.starts_with('-') {
+            filters.push(arg);
         }
     }
-    false
+    !filters.is_empty() && filters.iter().all(|f| !f.is_empty())
 }
 
 /// Whether a test binary whose `argv[0]` is `argv0` may run with `args`, given

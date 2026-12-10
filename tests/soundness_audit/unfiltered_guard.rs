@@ -8,7 +8,7 @@ const AUDIT: &str = "/work/target/debug/deps/soundness_audit-0123456789abcdef";
 
 #[test]
 fn only_a_filtered_or_opted_in_audit_run_is_allowed() {
-    let cases: [(&[&str], Option<&str>, bool); 14] = [
+    let cases: [(&[&str], Option<&str>, bool); 18] = [
         (&[], None, false),
         (&["--test-threads", "4"], None, false),
         (&["--skip", "foo"], None, false),
@@ -35,6 +35,11 @@ fn only_a_filtered_or_opted_in_audit_run_is_allowed() {
         (&["--exact", "foo"], None, true),
         (&["--test-threads", "4", "lazy_union"], None, true),
         (&["--skip", "foo", "--", "--odd-name"], None, true),
+        // an empty filter matches every test, even beside a real one
+        (&[""], None, false),
+        (&["--", ""], None, false),
+        (&["lazy_union", ""], None, false),
+        (&["--", "lazy_union", ""], None, false),
         (&[], Some("1"), true),
         (&["--test-threads", "4"], Some("1"), true),
         (&[], Some("0"), false),
