@@ -79,6 +79,296 @@ fn symmetry_refuses_fields_with_different_encodings() {
     );
 }
 
+/// Compiled SYMMETRY refuses moved fields whose values may be incomparable in TLC (such as
+/// `{u, FALSE, b_1}` or equal-sized functions `(FALSE :> 1)` vs `(0 :> 1)`), while accepting
+/// functions that TLC orders by cardinality first
+#[test]
+fn symmetry_refuses_incomparable_types_and_allows_diff_len_functions() {
+    let scalar_cycle = "\
+EXTENDS TLC
+CONSTANTS b_1, u, p1, p2, p3
+VARIABLE x
+Sym == Permutations({p1, p2, p3})
+TypeOK == x \\in [{p1, p2, p3} -> {u, FALSE, b_1}]
+Init ==
+    \\/ x = (p1 :> u) @@ (p2 :> FALSE) @@ (p3 :> b_1)
+    \\/ x = (p1 :> b_1) @@ (p2 :> u) @@ (p3 :> FALSE)
+    \\/ x = (p1 :> FALSE) @@ (p2 :> b_1) @@ (p3 :> u)
+Next == UNCHANGED x
+";
+    let scalar_cfg = "CONSTANTS b_1 = b_1 u = u p1 = p1 p2 = p2 p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    assert!(
+        compile_main("sym-incomp-scalar", &[("Main", scalar_cycle)], scalar_cfg).is_err(),
+        "incomparable scalar cycle must be refused"
+    );
+    let scalar_typed_cfg = format!("{scalar_cfg}INVARIANT TypeOK\n");
+    assert!(
+        compile_main(
+            "sym-incomp-scalar-typed",
+            &[("Main", scalar_cycle)],
+            &scalar_typed_cfg
+        )
+        .is_err(),
+        "typed incomparable scalar cycle must be refused"
+    );
+
+    let eq_len_fun = "\
+EXTENDS Integers, TLC
+CONSTANTS p1, p2
+VARIABLE x
+Sym == Permutations({p1, p2})
+Init ==
+    \\/ x = (p1 :> (FALSE :> 1)) @@ (p2 :> (0 :> 1))
+    \\/ x = (p1 :> (0 :> 1)) @@ (p2 :> (FALSE :> 1))
+Next == UNCHANGED x
+";
+    let eq_len_cfg =
+        "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let err = compile_main("sym-incomp-fun-eq", &[("Main", eq_len_fun)], eq_len_cfg)
+        .expect_err("equal-sized incomparable function domains must be refused");
+    assert!(format!("{err:?}").contains("incomparable"), "{err:?}");
+
+    let diff_len_fun = "\
+EXTENDS Integers, TLC
+CONSTANTS p1, p2, p3
+VARIABLE x
+F1 == (FALSE :> 1)
+F2 == (0 :> 1 @@ 1 :> 1)
+F3 == (-1 :> 1 @@ 2 :> 1)
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \\/ x = (p1 :> F1) @@ (p2 :> F2) @@ (p3 :> F3)
+    \\/ x = (p1 :> F2) @@ (p2 :> F3) @@ (p3 :> F1)
+    \\/ x = (p1 :> F3) @@ (p2 :> F1) @@ (p3 :> F2)
+Next == UNCHANGED x
+";
+    let diff_len_cfg = "CONSTANTS p1 = p1 p2 = p2 p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let err = compile_main(
+        "sym-map-mixed-keys",
+        &[("Main", diff_len_fun)],
+        diff_len_cfg,
+    )
+    .expect_err("Lay::Map with mixed incomparable domain keys must be refused");
+    assert!(
+        format!("{err:?}").contains("incomparable domain keys"),
+        "{err:?}"
+    );
+
+    let diff_len_tup = "\
+EXTENDS Integers, TLC
+CONSTANTS p1, p2, p3
+VARIABLE x
+T1 == <<FALSE>>
+T2 == <<0, 1>>
+T3 == <<-1, 2>>
+Sym == Permutations({p1, p2, p3})
+TypeOK == x \\in [{p1, p2, p3} -> {T1, T2, T3}]
+Init ==
+    \\/ x = (p1 :> T1) @@ (p2 :> T2) @@ (p3 :> T3)
+    \\/ x = (p1 :> T2) @@ (p2 :> T3) @@ (p3 :> T1)
+    \\/ x = (p1 :> T3) @@ (p2 :> T1) @@ (p3 :> T2)
+Next == UNCHANGED x
+";
+    let diff_len_tup_cfg = format!("{diff_len_cfg}INVARIANT TypeOK\n");
+    let (m, _) = compile_model(
+        "sym-comp-tup-diff",
+        &[("Main", diff_len_tup)],
+        &diff_len_tup_cfg,
+    )
+    .expect("different-length tuples compare by length in TLC");
+    assert!(m.canon.is_some());
+
+    let eq_len_tup = "\
+EXTENDS Integers, TLC
+CONSTANTS p1, p2
+VARIABLE x
+Sym == Permutations({p1, p2})
+TypeOK == x \\in [{p1, p2} -> {<<FALSE>>, <<0>>}]
+Init ==
+    \\/ x = (p1 :> <<FALSE>>) @@ (p2 :> <<0>>)
+    \\/ x = (p1 :> <<0>>) @@ (p2 :> <<FALSE>>)
+Next == UNCHANGED x
+";
+    let eq_len_tup_cfg = format!("{eq_len_cfg}INVARIANT TypeOK\n");
+    let err = compile_main(
+        "sym-incomp-tup-eq",
+        &[("Main", eq_len_tup)],
+        &eq_len_tup_cfg,
+    )
+    .expect_err("equal-length incomparable tuples must be refused");
+    assert!(format!("{err:?}").contains("incomparable types"), "{err:?}");
+
+    // Interned (`Ty::Dyn`) variable whose TypeOK singleton `{F}` becomes incomparable with
+    // its symmetric image `swap(F)` must be refused under SYMMETRY
+    let dyn_incomp = "\
+EXTENDS Naturals, Sequences, TLC
+CONSTANTS p1, p2
+VARIABLE q
+F == (p1 :> 0) @@ (p2 :> FALSE)
+Sym == Permutations({p1, p2})
+Init == q = << >>
+Grow == Len(q) < 2 /\\ q' = Append(q, <<F>>)
+Prune == q # << >> /\\ q' = SelectSeq(Tail(q), LAMBDA s : Len(s) > 0)
+Next == Grow \\/ Prune
+TypeOK == q \\in Seq(Seq({F}))
+";
+    let dyn_incomp_cfg = "CONSTANTS p1 = p1 p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    let dyn_dir =
+        std::env::temp_dir().join(format!("tla-gpu-gen-dyn-incomp-{}", std::process::id()));
+    std::fs::create_dir_all(&dyn_dir).unwrap();
+    std::fs::write(
+        dyn_dir.join("Main.tla"),
+        format!("---- MODULE Main ----\n{dyn_incomp}\n====\n"),
+    )
+    .unwrap();
+    std::fs::write(dyn_dir.join("Main.cfg"), dyn_incomp_cfg).unwrap();
+    let dyn_args = Args::parse_from([
+        "tla-gpu-gen",
+        dyn_dir.join("Main.tla").to_str().unwrap(),
+        dyn_dir.join("Main.cfg").to_str().unwrap(),
+        dyn_dir.join("out.rs").to_str().unwrap(),
+    ]);
+    let err = crate::compile::generate_nullable(&dyn_args)
+        .err()
+        .expect("interned singleton whose symmetric image is incomparable must be refused");
+    let _ = std::fs::remove_dir_all(&dyn_dir);
+    assert!(format!("{err:?}").contains("symmetric images"), "{err:?}");
+}
+
+/// Fixed-variable `VIEW` + `SYMMETRY` lowers cleanly to LIR, Metal (MSL), and CUDA (NVRTC),
+/// executes to TLC's exact counts in the LIR interpreter, and rejects unfingerprintable values
+/// written to variables omitted from `VIEW` (matching TLC's `deepNormalize` pass)
+#[test]
+fn view_with_symmetry_lowers_to_lir_msl_and_cuda_and_checks_omitted_vars() {
+    use warpspec_lir::interp::{Interp, Sink, Value};
+    struct Collector {
+        emitted: Vec<Vec<u64>>,
+        generated: u64,
+        overflows: u64,
+    }
+    impl Sink for Collector {
+        fn generated(&mut self) {
+            self.generated += 1;
+        }
+        fn overflow(&mut self) {
+            self.overflows += 1;
+        }
+        fn pruned(&mut self, _: u32) {}
+        fn emit(&mut self, state: Value) {
+            if let Value::Array(ws) = state {
+                self.emitted.push(
+                    ws.iter()
+                        .map(|v| v.bits().expect("a word") as u64)
+                        .collect(),
+                );
+            }
+        }
+    }
+    let to_val = |s: &[u64]| {
+        Value::Array(
+            s.iter()
+                .map(|&w| Value::Int(warpspec_lir::ir::Int::U64, i128::from(w)))
+                .collect(),
+        )
+    };
+
+    let main = "\
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, y
+Sym == Permutations({s1, s2})
+V == y
+Init == x \\in {s1, s2} /\\ y = 0
+Next == y < 2 /\\ x' \\in {s1, s2} /\\ y' = y + 1
+";
+    let cfg = "CONSTANTS s1 = s1 s2 = s2\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let (model, report) = compile_model("view-sym-lir", &[("Main", main)], cfg)
+        .expect("fixed-variable VIEW + SYMMETRY compiles");
+    let src = emit::file(&model, &report);
+
+    // 1. LIR lowering + execution
+    let lir = warpspec_lir::lower(&src).expect("VIEW + SYMMETRY lowers to LIR");
+    assert!(lir.meta.view && lir.meta.symmetry);
+    let it = Interp::new(&lir).expect("an interpreter");
+    let mut seen = BTreeSet::new();
+    let mut frontier = Vec::new();
+    let mut generated = model.init_generated as u64;
+    for s in &model.init {
+        let fp = it
+            .call("fingerprint", &mut [to_val(s)], None)
+            .expect("fingerprint runs")
+            .bits()
+            .expect("u64 fp") as u64;
+        if seen.insert(fp) {
+            frontier.push(s.clone());
+        }
+    }
+    assert_eq!((model.init.len(), seen.len()), (1, 1));
+    let mut depth = 0u64;
+    while !frontier.is_empty() {
+        depth += 1;
+        let mut next = Vec::new();
+        for s in &frontier {
+            let mut col = Collector {
+                emitted: Vec::new(),
+                generated: 0,
+                overflows: 0,
+            };
+            it.call("successors", &mut [to_val(s)], Some(&mut col))
+                .expect("successors runs");
+            assert_eq!(col.overflows, 0, "unexpected overflow");
+            generated += col.generated;
+            for succ in col.emitted {
+                let fp = it
+                    .call("fingerprint", &mut [to_val(&succ)], None)
+                    .expect("fp")
+                    .bits()
+                    .expect("u64 fp") as u64;
+                if seen.insert(fp) {
+                    next.push(succ);
+                }
+            }
+        }
+        frontier = next;
+    }
+    assert_eq!((seen.len() as u64, generated, depth), (3, 6, 3));
+
+    // 2. Metal (MSL) and CUDA (NVRTC) dialect lowering
+    for d in [crate::Dialect::Msl, crate::Dialect::Cuda] {
+        let low = warpspec_lir::lower_model(&src, "ViewSymFixed", d)
+            .unwrap_or_else(|e| panic!("ViewSymFixed {d:?}: {}", e.reason));
+        assert!(low.code.contains("canon("), "missing canon in {d:?}");
+    }
+
+    // 3. Unfingerprintable successor written to a variable omitted from VIEW is caught
+    // (either refused at compile time or stops with overflow in LIR, never succeeding cleanly)
+    let omitted = "\
+EXTENDS TLC
+CONSTANTS s1, s2
+VARIABLES x, s
+Sym == Permutations({s1, s2})
+V == x
+Init == x = 0 /\\ s = {}
+Next == x' = 1 /\\ s' = {1, TRUE}
+";
+    if let Ok((m2, r2)) = compile_model("view-sym-omitted", &[("Main", omitted)], cfg) {
+        let src2 = emit::file(&m2, &r2);
+        let lir2 = warpspec_lir::lower(&src2).expect("omitted lowers");
+        let it2 = Interp::new(&lir2).expect("an interpreter");
+        let mut col = Collector {
+            emitted: Vec::new(),
+            generated: 0,
+            overflows: 0,
+        };
+        it2.call("successors", &mut [to_val(&m2.init[0])], Some(&mut col))
+            .expect("successors runs");
+        assert!(
+            col.overflows > 0,
+            "omitted unfingerprintable variable must stop with overflow, not succeed"
+        );
+    }
+}
+
 /// With Strict TRUE, the lemma G(Succ)!Grows fails for the graph with no edges, and TLC
 /// stops on the false ASSUME; with Strict FALSE it holds and TLC finds no state
 #[test]
@@ -959,12 +1249,14 @@ fn view_errors_and_substitutions_follow_tlc() {
     assert_eq!(m.init_error, Some(crate::InitStop::View));
 }
 
-/// TLC fingerprints the view of each orbit's least state in its own order, which is
-/// refused, as is a VIEW that names no definition; liveness under a VIEW is checked over
-/// the graph of views, as TLC checks it
+/// TLC fingerprints the view of each orbit's least state in its own order: a VIEW that
+/// reads a variable moved by SYMMETRY, or combines VIEW + SYMMETRY with temporal PROPERTIES,
+/// is refused in compiled mode, while a pure VIEW reading only fixed variables compiles; a
+/// VIEW that names no definition is refused, and liveness under a VIEW without SYMMETRY is
+/// checked over the graph of views, as TLC checks it
 #[test]
 fn view_refusals_name_the_reason() {
-    let main = "EXTENDS Naturals, TLC\nCONSTANT P\nVARIABLES x, n\nInit == x = 0 /\\ n = 0\nNext == x' = 1 - x /\\ n' = (n + 1) % 3\nView == x\nViewOf(a) == a\nSpec == Init /\\ [][Next]_<<x, n>> /\\ WF_<<x, n>>(Next)\nLive == []<>(x = 1)\nSym == Permutations(P)";
+    let main = "EXTENDS Naturals, TLC\nCONSTANT P\nVARIABLES x, n, p\nInit == x = 0 /\\ n = 0 /\\ p \\in P\nNext == x' = 1 - x /\\ n' = (n + 1) % 3 /\\ p' = p\nView == x\nViewMoved == p\nViewOf(a) == a\nSpec == Init /\\ [][Next]_<<x, n, p>> /\\ WF_<<x, n, p>>(Next)\nLive == []<>(x = 1)\nSym == Permutations(P)";
     let (m, report) = compile_model(
         "view-live",
         &[("Main", main)],
@@ -980,10 +1272,22 @@ fn view_refusals_name_the_reason() {
         "{:?}",
         report.notes
     );
+    // Pure VIEW reading only fixed variables compiles soundly alongside SYMMETRY
+    let (m_fixed, _) = compile_model(
+        "view-sym-fixed",
+        &[("Main", main)],
+        "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW View\nSYMMETRY Sym\n",
+    )
+    .expect("fixed-variable VIEW with SYMMETRY generates");
+    assert!(m_fixed.view.is_some() && m_fixed.canon.is_some());
     let cases = [
         (
-            "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW View\nSYMMETRY Sym\n",
-            "VIEW View together with SYMMETRY Sym is not supported",
+            "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW ViewMoved\nSYMMETRY Sym\n",
+            "VIEW ViewMoved together with SYMMETRY Sym is not supported",
+        ),
+        (
+            "SPECIFICATION Spec\nCONSTANT P = {p1, p2}\nVIEW View\nSYMMETRY Sym\nPROPERTY Live\n",
+            "VIEW View together with SYMMETRY Sym and temporal PROPERTIES is not supported",
         ),
         (
             "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW x\n",

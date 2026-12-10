@@ -9395,7 +9395,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Whether every pair of constants in `xs` compares in TLC without error, distinguishing
     /// tuples (by length and position), records (by field-name set), and general functions
     /// (by domain size, without unifying integer domains with untyped model values)
-    fn cvs_compare<'c>(xs: impl Iterator<Item = &'c CV>) -> bool {
+    pub(crate) fn cvs_compare<'c>(xs: impl Iterator<Item = &'c CV>) -> bool {
+        Self::cvs_compare_in(xs, false)
+    }
+
+    /// Like [`Self::cvs_compare`], treating untyped model values as function-domain keys
+    /// (`DomModel`) so they do not unify with integer keys that TLC could hold as an interval
+    pub(crate) fn cvs_compare_dom<'c>(xs: impl Iterator<Item = &'c CV>) -> bool {
+        Self::cvs_compare_in(xs, true)
+    }
+
+    fn cvs_compare_in<'c>(xs: impl Iterator<Item = &'c CV>, domain_keys: bool) -> bool {
         #[derive(Clone, PartialEq)]
         enum StrictShape {
             Any,
@@ -9460,6 +9470,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             fn all<'d>(xs: impl Iterator<Item = &'d CV>) -> Self {
                 xs.fold(Self::Any, |a, x| a.unify(Self::of(x)))
+            }
+            fn all_dom<'d>(xs: impl Iterator<Item = &'d CV>) -> Self {
+                xs.fold(Self::Any, |a, x| {
+                    let s = match x {
+                        CV::Model(n) if crate::cv::model_type(n).is_none() => Self::DomModel,
+                        _ => Self::of(x),
+                    };
+                    a.unify(s)
+                })
             }
             fn unify(self, o: Self) -> Self {
                 match (self, o) {
@@ -9542,7 +9561,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
             }
         }
-        !StrictShape::all(xs).bad()
+        let shape = if domain_keys {
+            StrictShape::all_dom(xs)
+        } else {
+            StrictShape::all(xs)
+        };
+        !shape.bad()
     }
 
     /// Whether TLC compares constants `a` and `b` without error regardless of field order
@@ -9565,25 +9589,87 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// Whether TLC compares any two values of packed type `t` without an error
     fn ty_self_comparable(t: &Ty) -> bool {
+        Self::ty_self_comparable_in(t, false)
+    }
+
+    /// Like [`Self::ty_self_comparable`], optionally accepting `Ty::Dyn` leaves whose
+    /// enclosing variable is verified separately
+    pub(crate) fn ty_self_comparable_in(t: &Ty, dyn_ok: bool) -> bool {
         match t {
             Ty::Int { .. } | Ty::Bool => true,
             Ty::Enum(u) | Ty::Set(u) => Self::cvs_compare(u.list.iter()),
-            Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => Self::ty_self_comparable(elem),
-            Ty::Rec(fs) => fs.iter().all(|(_, ft)| Self::ty_self_comparable(ft)),
+            Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => {
+                Self::ty_self_comparable_in(elem, dyn_ok)
+            }
+            Ty::Rec(fs) => fs
+                .iter()
+                .all(|(_, ft)| Self::ty_self_comparable_in(ft, dyn_ok)),
             Ty::Fun(kv) => {
-                Self::cvs_compare(kv.iter().map(|(k, _)| k))
-                    && kv.iter().all(|(_, vt)| Self::ty_self_comparable(vt))
+                Self::cvs_compare_dom(kv.iter().map(|(k, _)| k))
+                    && kv
+                        .iter()
+                        .all(|(_, vt)| Self::ty_self_comparable_in(vt, dyn_ok))
             }
             Ty::Map { keys, val } => {
-                Self::cvs_compare(keys.list.iter()) && Self::ty_self_comparable(val)
+                Self::cvs_compare_dom(keys.list.iter()) && Self::ty_self_comparable_in(val, dyn_ok)
             }
             Ty::Var { shapes, fields } => {
                 shapes.list.iter().all(|sh| {
                     matches!(sh, CV::Set(ns) if ns.iter().all(|n| matches!(n, CV::Str(_))))
                         || matches!(sh, CV::Model(m) if crate::cv::model_type(m).is_none())
-                }) && fields.iter().all(|(_, ft)| Self::ty_self_comparable(ft))
+                }) && fields
+                    .iter()
+                    .all(|(_, ft)| Self::ty_self_comparable_in(ft, dyn_ok))
             }
-            Ty::Dyn => false,
+            Ty::Dyn => dyn_ok,
+        }
+    }
+
+    /// Whether every two members of constant set `s` and their images under `group` compare
+    /// in TLC without error, used to check `Ty::Dyn` variables whose `TypeOK` describes an
+    /// unbounded set under `SYMMETRY`
+    pub(crate) fn cv_set_comparable_under(s: &CV, group: &[crate::sym::Perm]) -> bool {
+        fn close_under(xs: &[CV], group: &[crate::sym::Perm]) -> Option<Vec<CV>> {
+            const MAX_CLOSURE: usize = 4096;
+            let mut closed: Vec<CV> = xs.to_vec();
+            let mut seen: BTreeSet<CV> = xs.iter().cloned().collect();
+            for x in xs {
+                for p in group {
+                    let y = crate::sym::apply(x, p);
+                    if seen.insert(y.clone()) {
+                        if closed.len() >= MAX_CLOSURE {
+                            return None;
+                        }
+                        closed.push(y);
+                    }
+                }
+            }
+            Some(closed)
+        }
+        match s {
+            CV::Set(xs) => close_under(xs, group).is_some_and(|c| Self::cvs_compare(c.iter())),
+            CV::Sym(sym) => match &**sym {
+                Sym::Nat | Sym::Int | Sym::Str | Sym::Interval(..) => true,
+                Sym::Seq(e) | Sym::Subset(e) | Sym::Perms(e) => {
+                    Self::cv_set_comparable_under(e, group)
+                }
+                Sym::Diff(a, _) => Self::cv_set_comparable_under(a, group),
+                Sym::RecSet(fs) => fs
+                    .iter()
+                    .all(|(_, f)| Self::cv_set_comparable_under(f, group)),
+                Sym::Product(xs) => xs.iter().all(|x| Self::cv_set_comparable_under(x, group)),
+                Sym::FuncSet(d, r) => {
+                    let dom_ok = match d {
+                        CV::Set(xs) => {
+                            close_under(xs, group).is_some_and(|c| Self::cvs_compare_dom(c.iter()))
+                        }
+                        _ => Self::cv_set_comparable_under(d, group),
+                    };
+                    dom_ok && Self::cv_set_comparable_under(r, group)
+                }
+                Sym::Cup(_) | Sym::Unlisted(_) | Sym::Any => false,
+            },
+            _ => false,
         }
     }
 

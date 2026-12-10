@@ -1,0 +1,825 @@
+//! Simultaneous `VIEW` + `SYMMETRY` and TLC-exact `SYMMETRY` value comparison across every
+//! CPU backend and storage mode (`interp`, `AUTO_COLD`, promoted `auto` fallback, `jit`,
+//! `rustc`, `--compact`, `--spill`). Every expected verdict, count, and trace is confirmed
+//! against bundled `tla2tools.jar`.
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::harness::{AUTO_COLD, counts, json, run, tier0};
+use crate::support::{Tlc, arg, assert_report, write_spec};
+
+/// Runs `warpspec check` on `spec`/`cfg` with `args` and optional extra `env`
+fn check_with(
+    spec: &Path,
+    conf: &Path,
+    args: &[&str],
+    env: &[(&str, &str)],
+) -> (Option<i32>, Value) {
+    let mut all = vec!["check", arg(spec), arg(conf), "--cpu", "--json"];
+    all.extend_from_slice(args);
+    if env.is_empty() {
+        let out = run(&all);
+        (out.status.code(), json(&out))
+    } else {
+        let out = tier0(&all)
+            .envs(env.iter().copied())
+            .output()
+            .expect("run warpspec");
+        (out.status.code(), json(&out))
+    }
+}
+
+/// Checks a spec on tier-0 (`interp`, `AUTO_COLD`, and promoted `auto` fallback) where it
+/// must match `tier0_want`, and on compiled backends (`jit`, `rustc`, `--compact`, `--spill`)
+/// where it must match `compiled_want` and `compact_want`.
+fn check_matrix(
+    dir: &Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    tier0_want: &Tlc,
+    compiled_want: &Tlc,
+    compact_want: &Tlc,
+) {
+    let (spec, conf) = write_spec(dir, name, tla, cfg);
+    let spill = dir.join(format!("spill_{name}"));
+
+    // 1. --cpu-backend interp
+    let (code, v) = check_with(
+        &spec,
+        &conf,
+        &["--cpu-backend", "interp", "--no-cache"],
+        &[],
+    );
+    assert_report(&format!("{name} interp"), code, v, tier0_want);
+
+    // 2. AUTO_COLD (default backend, cold check with tier 0 enabled)
+    let (code, v) = check_with(
+        &spec,
+        &conf,
+        &["--cpu-backend", AUTO_COLD, "--no-cache"],
+        &[],
+    );
+    assert_report(&format!("{name} auto-cold"), code, v, tier0_want);
+
+    // 3. Promoted auto (cold tier 0 capped at 0 states, exercising compiled -> tier-0 fallback)
+    let (code, v) = check_with(
+        &spec,
+        &conf,
+        &["--cpu-backend", "auto", "--no-cache"],
+        &[("WARPSPEC_TIER0_MAX_STATES", "0")],
+    );
+    let promoted_want = if matches!(compiled_want, Tlc::Refused) {
+        tier0_want
+    } else {
+        compiled_want
+    };
+    assert_report(&format!("{name} auto-promoted"), code, v, promoted_want);
+
+    // 4. Compiled exact: jit and rustc
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend, "--no-cache"], &[]);
+        assert_report(&format!("{name} {backend}"), code, v, compiled_want);
+    }
+
+    // 5. Compiled compact and spill: jit and rustc
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check_with(
+            &spec,
+            &conf,
+            &["--cpu-backend", backend, "--compact", "1024", "--no-cache"],
+            &[],
+        );
+        assert_report(&format!("{name} {backend} compact"), code, v, compact_want);
+
+        let _ = std::fs::remove_dir_all(&spill);
+        let (code, v) = check_with(
+            &spec,
+            &conf,
+            &[
+                "--cpu-backend",
+                backend,
+                "--compact",
+                "1024",
+                "--spill",
+                arg(&spill),
+                "--spill-ram",
+                "0",
+                "--no-cache",
+            ],
+            &[],
+        );
+        assert_report(&format!("{name} {backend} spill"), code, v, compact_want);
+    }
+}
+
+/// Incomparable scalar and equal-sized function domains under `SYMMETRY` (with and without
+/// `VIEW`) stop with TLC's exit 75 on `interp` / `auto`, and are cleanly refused (never
+/// exiting 0) on `jit`, `rustc`, `--compact`, and `--spill`.
+#[test]
+fn symmetry_incomparable_types_never_exit_zero() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // 1. Incomparable scalar cycle (u, FALSE, b_1): TLC exits 75 (1 generated, 0 distinct)
+    let scalar_tla = r#"---- MODULE SymScalarCycle ----
+EXTENDS TLC
+CONSTANTS b_1, u, p1, p2, p3
+VARIABLE x
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \/ x = (p1 :> u) @@ (p2 :> FALSE) @@ (p3 :> b_1)
+    \/ x = (p1 :> b_1) @@ (p2 :> u) @@ (p3 :> FALSE)
+    \/ x = (p1 :> FALSE) @@ (p2 :> b_1) @@ (p3 :> u)
+Next == UNCHANGED x
+====
+"#;
+    let scalar_cfg = "CONSTANTS b_1 = b_1\n          u = u\n          p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    check_matrix(
+        dir.path(),
+        "SymScalarCycle",
+        scalar_tla,
+        scalar_cfg,
+        &Tlc::InitEvaluation,
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+
+    // 2. Equal-sized incomparable function domains (FALSE :> 1) vs (0 :> 1): TLC exits 75
+    let eq_fun_tla = r#"---- MODULE SymEqLenFun ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2
+VARIABLE x
+Sym == Permutations({p1, p2})
+Init ==
+    \/ x = (p1 :> (FALSE :> 1)) @@ (p2 :> (0 :> 1))
+    \/ x = (p1 :> (0 :> 1)) @@ (p2 :> (FALSE :> 1))
+Next == UNCHANGED x
+====
+"#;
+    let eq_fun_cfg = "CONSTANTS p1 = p1\n          p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    check_matrix(
+        dir.path(),
+        "SymEqLenFun",
+        eq_fun_tla,
+        eq_fun_cfg,
+        &Tlc::InitEvaluation,
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+
+    // 3. Equal-sized incomparable function domains under VIEW + SYMMETRY: TLC exits 75
+    let view_eq_fun_tla = r#"---- MODULE ViewSymEqLenFun ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2
+VARIABLES x, y
+Sym == Permutations({p1, p2})
+V == y
+Init ==
+    \/ (x = (p1 :> (FALSE :> 1)) @@ (p2 :> (0 :> 1)) /\ y = 0)
+    \/ (x = (p1 :> (0 :> 1)) @@ (p2 :> (FALSE :> 1)) /\ y = 0)
+Next == UNCHANGED <<x, y>>
+====
+"#;
+    let view_eq_fun_cfg = "CONSTANTS p1 = p1\n          p2 = p2\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    check_matrix(
+        dir.path(),
+        "ViewSymEqLenFun",
+        view_eq_fun_tla,
+        view_eq_fun_cfg,
+        &Tlc::InitEvaluation,
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+
+    // 4. Interned (`Ty::Dyn`) sequence whose TypeOK singleton `{F}` is incomparable with its
+    // symmetric image `swap(F)`: TLC exits 75 on `Grow` successor; compiled must refuse
+    let dyn_incomp_tla = r#"---- MODULE SymDynIncompImg ----
+EXTENDS Naturals, Sequences, TLC
+CONSTANTS p1, p2
+VARIABLE q
+F == (p1 :> 0) @@ (p2 :> FALSE)
+Sym == Permutations({p1, p2})
+Init == q = << >>
+Grow == Len(q) < 2 /\ q' = Append(q, <<F>>)
+Prune == q # << >> /\ q' = SelectSeq(Tail(q), LAMBDA s : Len(s) > 0)
+Next == Grow \/ Prune
+TypeOK == q \in Seq(Seq({F}))
+====
+"#;
+    let dyn_incomp_cfg = "CONSTANTS p1 = p1\n          p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    let (spec_d, conf_d) = write_spec(
+        dir.path(),
+        "SymDynIncompImg",
+        dyn_incomp_tla,
+        dyn_incomp_cfg,
+    );
+    for (tag, args, env) in [
+        (
+            "interp",
+            &["--cpu-backend", "interp", "--no-cache"][..],
+            &[][..],
+        ),
+        (
+            "auto-cold",
+            &["--cpu-backend", AUTO_COLD, "--no-cache"][..],
+            &[][..],
+        ),
+        (
+            "auto-promoted",
+            &["--cpu-backend", "auto", "--no-cache"][..],
+            &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
+        ),
+    ] {
+        let (code, v) = check_with(&spec_d, &conf_d, args, env);
+        assert_eq!(code, Some(75), "{tag}: {v}");
+    }
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check_with(
+            &spec_d,
+            &conf_d,
+            &["--cpu-backend", backend, "--no-cache"],
+            &[],
+        );
+        assert_report(
+            &format!("SymDynIncompImg {backend}"),
+            code,
+            v,
+            &Tlc::Refused,
+        );
+    }
+}
+
+/// TLC's `FcnRcdValue.compareTo` compares function cardinality before domains, so functions
+/// of different sizes with incomparable domains collapse cleanly on `interp` and `auto`
+/// (TLC: exit 0, 1 distinct, 4 generated, depth 1; compiled `Lay::Map` conservatively refuses
+/// mixed domain keys so `auto` falls back to tier-0), while different-length tuples typed as
+/// an enum pass across every compiled backend and storage mode too.
+#[test]
+fn symmetry_diff_len_functions_and_tuples_match_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = r#"---- MODULE SymFunCycleDiffLen ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2, p3
+VARIABLE x
+F1 == (FALSE :> 1)
+F2 == (0 :> 1 @@ 1 :> 1)
+F3 == (-1 :> 1 @@ 2 :> 1)
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \/ x = (p1 :> F1) @@ (p2 :> F2) @@ (p3 :> F3)
+    \/ x = (p1 :> F2) @@ (p2 :> F3) @@ (p3 :> F1)
+    \/ x = (p1 :> F3) @@ (p2 :> F1) @@ (p3 :> F2)
+Next == UNCHANGED x
+====
+"#;
+    let cfg = "CONSTANTS p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    check_matrix(
+        dir.path(),
+        "SymFunCycleDiffLen",
+        tla,
+        cfg,
+        &Tlc::Passed((1, 4, 1)),
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+
+    let tup_tla = r#"---- MODULE SymTupCycleDiffLen ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2, p3
+VARIABLE x
+T1 == <<FALSE>>
+T2 == <<0, 1>>
+T3 == <<-1, 2>>
+Sym == Permutations({p1, p2, p3})
+TypeOK == x \in [{p1, p2, p3} -> {T1, T2, T3}]
+Init ==
+    \/ x = (p1 :> T1) @@ (p2 :> T2) @@ (p3 :> T3)
+    \/ x = (p1 :> T2) @@ (p2 :> T3) @@ (p3 :> T1)
+    \/ x = (p1 :> T3) @@ (p2 :> T1) @@ (p3 :> T2)
+Next == UNCHANGED x
+====
+"#;
+    let tup_cfg = format!("{cfg}INVARIANT TypeOK\n");
+    check_matrix(
+        dir.path(),
+        "SymTupCycleDiffLen",
+        tup_tla,
+        &tup_cfg,
+        &Tlc::Passed((1, 4, 1)),
+        &Tlc::Passed((1, 4, 1)),
+        &Tlc::Passed((1, 4, 1)),
+    );
+}
+
+/// Simultaneous `VIEW` + `SYMMETRY` matches TLC's `VIEW(min_orbit(s))` semantics across
+/// symmetric fixed-variable views (compiled + tier-0) and asymmetric / moved-variable views
+/// (tier-0 + `auto` fallback; compiled-only refuses cleanly).
+#[test]
+fn view_with_symmetry_symmetric_and_asymmetric() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+
+    // 1. Symmetric fixed-variable VIEW + SYMMETRY: TLC exits 0, (3 distinct, 6 generated, depth 3)
+    let fixed_tla = r#"---- MODULE ViewSymFixed ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, y
+Sym == Permutations({s1, s2})
+V == y
+Init == x \in {s1, s2} /\ y = 0
+Next == y < 2 /\ x' \in {s1, s2} /\ y' = y + 1
+====
+"#;
+    check_matrix(
+        dir.path(),
+        "ViewSymFixed",
+        fixed_tla,
+        cfg,
+        &Tlc::Passed((3, 6, 3)),
+        &Tlc::Passed((3, 6, 3)),
+        &Tlc::Stopped("runner"),
+    );
+
+    // 2. Asymmetric VIEW on a single orbit: TLC evaluates VIEW(min_orbit(s)) -> (1, 3, 1)
+    let asym1_tla = r#"---- MODULE ViewSymAsym1 ----
+EXTENDS TLC
+CONSTANTS s1, s2
+VARIABLE x
+Sym == Permutations({s1, s2})
+V == IF x = s1 THEN 1 ELSE 2
+Init == x \in {s1, s2}
+Next == UNCHANGED x
+====
+"#;
+    check_matrix(
+        dir.path(),
+        "ViewSymAsym1",
+        asym1_tla,
+        cfg,
+        &Tlc::Passed((1, 3, 1)),
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+
+    // 3. Discriminating VIEW(min_orbit(s)) vs min_orbit(VIEW(s)) in one variable: TLC gives (2, 4, 1)
+    let asym2_tla = r#"---- MODULE ViewSymAsym2 ----
+EXTENDS TLC
+CONSTANTS s1, s2
+VARIABLE st
+Sym == Permutations({s1, s2})
+V == st[2]
+Init == st = <<s1, s2>> \/ st = <<s2, s2>>
+Next == UNCHANGED st
+====
+"#;
+    check_matrix(
+        dir.path(),
+        "ViewSymAsym2",
+        asym2_tla,
+        cfg,
+        &Tlc::Passed((2, 4, 1)),
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+
+    // 4. Multi-variable VIEW reading a moved variable depends on SANY's Hashtable order -> refused
+    let multi_var_tla = r#"---- MODULE ViewSymMultiVar ----
+EXTENDS TLC
+CONSTANTS s1, s2
+VARIABLES b, a
+Sym == Permutations({s1, s2})
+V == a
+Init == (b = s1 /\ a = s2) \/ (b = s2 /\ a = s2)
+Next == UNCHANGED <<b, a>>
+====
+"#;
+    check_matrix(
+        dir.path(),
+        "ViewSymMultiVar",
+        multi_var_tla,
+        cfg,
+        &Tlc::Refused,
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+
+    // 5. Unfingerprintable successor omitted from VIEW under VIEW + SYMMETRY:
+    // TLC deep-normalizes all state variables and exits 75; compiled must never exit 0
+    let norm_tla = r#"---- MODULE ViewSymOmittedNorm ----
+EXTENDS TLC
+CONSTANTS s1, s2
+VARIABLES x, s
+Sym == Permutations({s1, s2})
+V == x
+Init == x = 0 /\ s = {}
+Next == x' = 1 /\ s' = {1, TRUE}
+====
+"#;
+    let (spec, conf) = write_spec(dir.path(), "ViewSymOmittedNorm", norm_tla, cfg);
+    for (tag, args, env) in [
+        (
+            "interp",
+            &["--cpu-backend", "interp", "--no-cache"][..],
+            &[][..],
+        ),
+        (
+            "auto-cold",
+            &["--cpu-backend", AUTO_COLD, "--no-cache"][..],
+            &[][..],
+        ),
+        (
+            "auto-promoted",
+            &["--cpu-backend", "auto", "--no-cache"][..],
+            &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
+        ),
+    ] {
+        let (code, v) = check_with(&spec, &conf, args, env);
+        assert!(
+            matches!(code, Some(1) | Some(75)) && v["result"] != "ok",
+            "{tag} must refuse or fail with TLC exit 75, never pass: {v}"
+        );
+    }
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check_with(&spec, &conf, &["--cpu-backend", backend, "--no-cache"], &[]);
+        assert!(
+            matches!(code, Some(1) | Some(75)) && v["result"] != "ok",
+            "{backend} must never exit 0: {v}"
+        );
+    }
+
+    // 6. Lazy filter beside a permuted variable under VIEW + SYMMETRY -> refused rather than
+    // eagerly marking the filter listed and passing an invariant TLC fails on
+    let filter_tla = r#"---- MODULE ViewSymFilter ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES a, b
+Sym == Permutations({s1, s2})
+V == a
+Init == a = s1 /\ b = {t \in ((1..2) \X (1..2)) : t[1] = 2}
+Next == UNCHANGED <<a, b>>
+Inv == ~(<<1, "a">> \in b)
+====
+"#;
+    let filter_cfg = format!("{cfg}INVARIANT Inv\n");
+    check_matrix(
+        dir.path(),
+        "ViewSymFilter",
+        filter_tla,
+        &filter_cfg,
+        &Tlc::Refused,
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+}
+
+/// Simultaneous `VIEW` + `SYMMETRY` with asymmetric invariants (both pass when the violating
+/// copy shares an already-seen view, and violation with TLC's exact trace when unseen), plus
+/// `CONSTRAINT`, `ACTION_CONSTRAINT`, `TLCGet("level")`, and liveness `PROPERTIES`.
+#[test]
+fn view_with_symmetry_invariants_constraints_level_and_liveness() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // 1. Asymmetric invariant pass (violating copy aliases already-seen view y = 0): TLC (2, 5, 2)
+    let inv_pass_tla = r#"---- MODULE ViewSymAsymInvPass ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, y
+Sym == Permutations({s1, s2})
+V == y
+Inv == x /= s2
+Init == x = s1 /\ y = 0
+Next == (x' = s2 /\ y' = 0) \/ (x' = s1 /\ y' = 1)
+====
+"#;
+    let inv_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    check_matrix(
+        dir.path(),
+        "ViewSymAsymInvPass",
+        inv_pass_tla,
+        inv_cfg,
+        &Tlc::Passed((2, 5, 2)),
+        &Tlc::Passed((2, 5, 2)),
+        &Tlc::Stopped("runner"),
+    );
+
+    // 2. Asymmetric invariant violation on unseen view y = 1: TLC exits 12 with 2-state trace
+    let inv_fail_tla = r#"---- MODULE ViewSymAsymInvFail ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, y
+Sym == Permutations({s1, s2})
+V == y
+Inv == x /= s2
+Init == x = s1 /\ y = 0
+Next == x' = s2 /\ y' = 1
+====
+"#;
+    let inv_trace = [
+        serde_json::json!({"x": "s1", "y": 0}),
+        serde_json::json!({"x": "s2", "y": 1}),
+    ];
+    check_matrix(
+        dir.path(),
+        "ViewSymAsymInvFail",
+        inv_fail_tla,
+        inv_cfg,
+        &Tlc::Violated("Inv", &inv_trace),
+        &Tlc::Violated("Inv", &inv_trace),
+        &Tlc::Stopped("runner"),
+    );
+
+    // 3. CONSTRAINT + ACTION_CONSTRAINT under VIEW + SYMMETRY: TLC (3, 8, 3)
+    let con_tla = r#"---- MODULE ViewSymConstraint ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, y
+Sym == Permutations({s1, s2})
+V == y
+C == x = s1
+AC == x /= x' \/ y < 2
+Init == x \in {s1, s2} /\ y = 0
+Next == y < 3 /\ x' \in {s1, s2} /\ y' = y + 1
+====
+"#;
+    let con_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nCONSTRAINT C\nACTION_CONSTRAINT AC\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    check_matrix(
+        dir.path(),
+        "ViewSymConstraint",
+        con_tla,
+        con_cfg,
+        &Tlc::Passed((3, 8, 3)),
+        &Tlc::Passed((3, 8, 3)),
+        &Tlc::Stopped("runner"),
+    );
+
+    // 4. TLCGet("level") inside VIEW with SYMMETRY: TLC (2, 4, 2)
+    let lvl_tla = r#"---- MODULE ViewSymLevelBoth ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, step
+Sym == Permutations({s1, s2})
+V == <<x, TLCGet("level")>>
+Init == step = 0 /\ x = s1
+Next ==
+    \/ (step = 0 /\ step' = 1 /\ x' = s2)
+    \/ (step = 0 /\ step' = 1 /\ x' = s1)
+    \/ (step = 1 /\ step' = 2 /\ x' = s2)
+====
+"#;
+    let lvl_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    check_matrix(
+        dir.path(),
+        "ViewSymLevelBoth",
+        lvl_tla,
+        lvl_cfg,
+        &Tlc::Passed((2, 4, 2)),
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+
+    // 4b. TLCExt!Trace inside VIEW with SYMMETRY: TLC gives (1, 2, 1) because the fresh
+    // level-1 representative has a singleton Trace
+    let trace_tla = r#"---- MODULE ViewSymTrace ----
+EXTENDS Sequences, TLC, TLCExt
+CONSTANTS s1, s2
+VARIABLE x
+Sym == Permutations({s1, s2})
+V == Len(Trace)
+Init == x = s1
+Next == x = s1 /\ x' = s2
+====
+"#;
+    check_matrix(
+        dir.path(),
+        "ViewSymTrace",
+        trace_tla,
+        lvl_cfg,
+        &Tlc::Passed((1, 2, 1)),
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+
+    // 5. Liveness PROPERTIES under VIEW + SYMMETRY:
+    // Default unreduced mode refuses cleanly; `--unsafe-symmetry-liveness` checks TLC's
+    // exact VIEW(min_orbit(s)) graph (pass, violation with lasso, and aliased-orbit pass)
+    let live_pass_tla = r#"---- MODULE ViewSymLivePass ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, step
+Sym == Permutations({s1, s2})
+V == <<x, step>>
+Init == x = s1 /\ step = 0
+Next == (step = 0 /\ x' = s2 /\ step' = 1)
+     \/ (step = 1 /\ x' = s2 /\ step' = 2)
+     \/ (step = 2 /\ x' = s1 /\ step' = 1)
+Spec == Init /\ [][Next]_<<x, step>> /\ WF_<<x, step>>(Next)
+PropPass == <>[](step \in {1, 2})
+====
+"#;
+    let live_pass_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES PropPass\n";
+    check_matrix(
+        dir.path(),
+        "ViewSymLivePass",
+        live_pass_tla,
+        live_pass_cfg,
+        &Tlc::Refused,
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+    let (spec_p, conf_p) = write_spec(
+        dir.path(),
+        "ViewSymLivePassOrbits",
+        &live_pass_tla.replace("ViewSymLivePass", "ViewSymLivePassOrbits"),
+        live_pass_cfg,
+    );
+    for (tag, args, env) in [
+        (
+            "interp",
+            &[
+                "--cpu-backend",
+                "interp",
+                "--unsafe-symmetry-liveness",
+                "--no-cache",
+            ][..],
+            &[][..],
+        ),
+        (
+            "auto-cold",
+            &[
+                "--cpu-backend",
+                AUTO_COLD,
+                "--unsafe-symmetry-liveness",
+                "--no-cache",
+            ][..],
+            &[][..],
+        ),
+        (
+            "auto-promoted",
+            &[
+                "--cpu-backend",
+                "auto",
+                "--unsafe-symmetry-liveness",
+                "--no-cache",
+            ][..],
+            &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
+        ),
+    ] {
+        let (code, v) = check_with(&spec_p, &conf_p, args, env);
+        assert_report(
+            &format!("ViewSymLivePass orbits {tag}"),
+            code,
+            v,
+            &Tlc::Passed((3, 4, 3)),
+        );
+    }
+
+    let live_fail_tla = r#"---- MODULE ViewSymLiveFail ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, step
+Sym == Permutations({s1, s2})
+V == <<x, step>>
+Init == x = s1 /\ step = 0
+Next == (step = 0 /\ x' = s2 /\ step' = 1)
+     \/ (step = 1 /\ x' = s2 /\ step' = 2)
+     \/ (step = 2 /\ x' = s1 /\ step' = 1)
+Spec == Init /\ [][Next]_<<x, step>> /\ WF_<<x, step>>(Next)
+PropFail == <>(step = 3)
+====
+"#;
+    let live_fail_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES PropFail\n";
+    let (spec, conf) = write_spec(dir.path(), "ViewSymLiveFail", live_fail_tla, live_fail_cfg);
+    for (tag, args, env) in [
+        (
+            "interp",
+            &[
+                "--cpu-backend",
+                "interp",
+                "--unsafe-symmetry-liveness",
+                "--no-cache",
+            ][..],
+            &[][..],
+        ),
+        (
+            "auto-cold",
+            &[
+                "--cpu-backend",
+                AUTO_COLD,
+                "--unsafe-symmetry-liveness",
+                "--no-cache",
+            ][..],
+            &[][..],
+        ),
+        (
+            "auto-promoted",
+            &[
+                "--cpu-backend",
+                "auto",
+                "--unsafe-symmetry-liveness",
+                "--no-cache",
+            ][..],
+            &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
+        ),
+    ] {
+        let (code, v) = check_with(&spec, &conf, args, env);
+        assert_eq!(code, Some(13), "{tag}: {v}");
+        assert_eq!(v["result"], "violation", "{tag}: {v}");
+        assert_eq!(v["violation"]["property"], "PropFail", "{tag}: {v}");
+        assert_eq!(counts(&v), (3, 4, 3), "{tag}: {v}");
+        let stem: Vec<Value> = v["lasso_trace"]["stem"]
+            .as_array()
+            .unwrap_or_else(|| panic!("lasso stem: {v}"))
+            .iter()
+            .map(|s| s["vars"].clone())
+            .collect();
+        let cycle: Vec<Value> = v["lasso_trace"]["cycle"]
+            .as_array()
+            .unwrap_or_else(|| panic!("lasso cycle: {v}"))
+            .iter()
+            .map(|s| s["vars"].clone())
+            .collect();
+        assert_eq!(
+            stem,
+            vec![serde_json::json!({"step": 0, "x": "s1"})],
+            "{tag}: unexpected lasso stem {v}"
+        );
+        assert_eq!(
+            cycle,
+            vec![
+                serde_json::json!({"step": 1, "x": "s2"}),
+                serde_json::json!({"step": 2, "x": "s2"}),
+            ],
+            "{tag}: unexpected lasso cycle {v}"
+        );
+    }
+    for backend in ["jit", "rustc"] {
+        let (code, v) = check_with(
+            &spec,
+            &conf,
+            &[
+                "--cpu-backend",
+                backend,
+                "--unsafe-symmetry-liveness",
+                "--no-cache",
+            ],
+            &[],
+        );
+        assert_report(
+            &format!("ViewSymLiveFail {backend}"),
+            code,
+            v,
+            &Tlc::Refused,
+        );
+    }
+
+    // 5b. Asymmetric Next where TLC's VIEW+SYMMETRY graph aliases (s2, 0) to (s1, 0) and passes
+    let alias_live_tla = r#"---- MODULE ViewSymLiveAlias ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, phase
+Sym == Permutations({s1, s2})
+V == <<x, phase>>
+Init == x = s1 /\ phase = 0
+Next == (x = s1 /\ phase = 0 /\ x' = s2 /\ phase' = 0)
+     \/ (x = s2 /\ phase = 0 /\ x' = s2 /\ phase' = 1)
+     \/ (phase = 1 /\ UNCHANGED <<x, phase>>)
+Spec == Init /\ [][Next]_<<x, phase>> /\ WF_<<x, phase>>(Next)
+Prop == <>[](phase = 0)
+====
+"#;
+    let alias_live_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES Prop\n";
+    check_matrix(
+        dir.path(),
+        "ViewSymLiveAlias",
+        alias_live_tla,
+        alias_live_cfg,
+        &Tlc::Refused,
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
+    let (spec_a, conf_a) = write_spec(
+        dir.path(),
+        "ViewSymLiveAliasOrbits",
+        &alias_live_tla.replace("ViewSymLiveAlias", "ViewSymLiveAliasOrbits"),
+        alias_live_cfg,
+    );
+    let (code, v) = check_with(
+        &spec_a,
+        &conf_a,
+        &[
+            "--cpu-backend",
+            AUTO_COLD,
+            "--unsafe-symmetry-liveness",
+            "--no-cache",
+        ],
+        &[],
+    );
+    assert_report(
+        "ViewSymLiveAlias orbits auto-cold",
+        code,
+        v,
+        &Tlc::Passed((1, 2, 1)),
+    );
+}

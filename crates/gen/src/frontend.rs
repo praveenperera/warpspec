@@ -1737,13 +1737,6 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
     for opt in &option_scopes {
         check_one_definition(&opt.modules)?;
     }
-    if let (Some(v), Some(s)) = (&cfg.view, &cfg.symmetry) {
-        // TLC hashes the view of the least state of each orbit in its own value order, while
-        // `canon` takes the least packed image, so the two can collapse different orbits
-        bail!(
-            "VIEW {v} together with SYMMETRY {s} is not supported: TLC fingerprints the view of each orbit's least state in its value order, which the generator's symmetry reduction does not reproduce"
-        );
-    }
 
     let levels = std::mem::take(&mut sources.levels);
     let all_params = std::mem::take(&mut sources.all_params);

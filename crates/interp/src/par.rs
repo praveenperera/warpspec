@@ -22,7 +22,9 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::action::{FannedState, Label, Sink, Succ, Window, WindowEnd, enumerate_named};
-use crate::check::{Limits, NextCause, Pruner, permutations_of, permute_value};
+use crate::check::{
+    Limits, NextCause, Pruner, check_view_symmetry_order, min_orbit, permutations_of,
+};
 use crate::early::{self, Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
@@ -1973,7 +1975,7 @@ fn mark_init(shared: &Shared, failed: bool) {
 
 /// Whether `v` contains an `Origin::Filter` (directly or inside `Lazy::Held` / compounds),
 /// whose `Listed` flag under `VIEW` depends on whether `VIEW` fingerprinted that exact filter.
-fn value_holds_filter(v: &Value) -> bool {
+pub(crate) fn value_holds_filter(v: &Value) -> bool {
     match v {
         Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(value_holds_filter),
@@ -2165,10 +2167,9 @@ fn worker_derived_key(
         }
         Ok(())
     };
-    if let Some(v) = &prog.view {
-        if !perms.is_empty() {
-            return Err(Fault::unsupported("a VIEW together with a SYMMETRY"));
-        }
+    if let Some(v) = &prog.view
+        && perms.is_empty()
+    {
         m.level.set(level);
         let key = m
             .eval(v, &None, &Ctx::succ(None, t.st()))?
@@ -2179,19 +2180,27 @@ fn worker_derived_key(
         return Ok((Some(key), h));
     }
     t.iter().try_for_each(sorts)?;
-    t.iter().for_each(value::fingerprinted);
     if perms.is_empty() {
+        t.iter().for_each(value::fingerprinted);
         return Ok((None, t.hash64()));
     }
     let built = t.to_list();
-    let plain = Value::tuple(Items::small_shared(built));
-    let mut best = plain.clone();
-    for p in perms {
-        let q = permute_value(&plain, p, m.budget())?;
-        if q < best {
-            best = q;
-        }
+    let orbit = min_orbit(&built, perms, m.budget())?;
+    if let Some(v) = &prog.view {
+        check_view_symmetry_order(prog, &built, &orbit)?;
+        m.level.set(if orbit.changed { 1 } else { level });
+        let key_res = m
+            .eval(v, &None, &Ctx::succ(None, St::Full(&orbit.state)))
+            .and_then(|val| val.normalized(m.budget()));
+        m.level.set(level);
+        let key = key_res?;
+        sorts(&key)?;
+        value::fingerprinted(&key);
+        let h = key.hash64();
+        return Ok((Some(key), h));
     }
+    built.iter().for_each(value::fingerprinted);
+    let best = Value::tuple(Items::small_shared(orbit.state));
     let h = best.hash64();
     Ok((Some(best), h))
 }
@@ -2310,12 +2319,10 @@ fn expand_one_parent(
             };
         }
     };
-    // Restore TLC's `Listed` marker on filters kept inside a state ONLY when no VIEW is in
+    // Restore TLC's `Listed` marker on filters kept inside a state only when no VIEW is in
     // use. Under VIEW, if any state variable holds an unreduced `Origin::Filter`, fall back to
     // sequential execution so the per-filter `Listed` flag set by VIEW fingerprinting is exact.
-    if prog.view.is_none() {
-        s.iter().for_each(value::fingerprinted);
-    } else if s.iter().any(value_holds_filter) {
+    if prog.view.is_some() && s.iter().any(value_holds_filter) {
         return ParentResult {
             buf: Vec::new(),
             count: 0,
@@ -2325,6 +2332,9 @@ fn expand_one_parent(
             fault: None,
             interned_fresh: true,
         };
+    }
+    if prog.view.is_none() {
+        s.iter().for_each(value::fingerprinted);
     }
 
     let mut wbuf = Vec::with_capacity(256);

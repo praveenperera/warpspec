@@ -117,9 +117,11 @@ impl<'p> Plan<'p> {
         if let Some(p) = &plan {
             // over every state the checks are the spec's without SYMMETRY, which the search
             // makes once a search by orbits has given the counts and the safety verdicts;
-            // over the orbits, as TLC checks them, only a check needing no tableau is, and
-            // only the compiled pipeline checks that graph
-            if prog.symmetry.is_some()
+            // over the orbits without a VIEW, only a check needing no tableau is, and only
+            // the compiled pipeline checks that graph (with a VIEW, tier 0 checks TLC's
+            // VIEW(min_orbit(s)) graph directly under `SymmetryLiveness::Orbits`)
+            if prog.view.is_none()
+                && prog.symmetry.is_some()
                 && prog.symmetry_liveness == SymmetryLiveness::Orbits
                 && p.tableau_props.is_empty()
             {

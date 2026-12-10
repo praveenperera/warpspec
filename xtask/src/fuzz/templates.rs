@@ -446,6 +446,16 @@ fn symmetry_spec(rng: &mut Rng) -> TextSpec {
     }
     features.insert("asymmetric_invariant");
     let mut extra = String::from("SYMMETRY Perms\n");
+    if rng.chance(1, 3) {
+        features.insert("view_with_symmetry");
+        let view_expr = match rng.below(3) {
+            0 => "cnt".to_string(),
+            1 => format!("IF owner = {} THEN cnt ELSE cnt + 1", names[0]),
+            _ => "<<owner, cnt>>".to_string(),
+        };
+        let _ = writeln!(body, "View == {view_expr}");
+        extra.push_str("VIEW View\n");
+    }
     if rng.chance(1, 2) {
         features.insert("constraint");
         let text = if rng.chance(1, 2) {
@@ -1334,8 +1344,8 @@ mod tests {
                 for line in c.cfg.lines() {
                     let (key, rest) = line.split_once(' ').expect("a cfg line has a value");
                     let used: Vec<&str> = match key {
-                        "INVARIANT" | "CONSTRAINT" | "ACTION_CONSTRAINT" | "SYMMETRY" | "INIT"
-                        | "NEXT" | "SPECIFICATION" | "PROPERTY" => {
+                        "INVARIANT" | "CONSTRAINT" | "ACTION_CONSTRAINT" | "SYMMETRY" | "VIEW"
+                        | "INIT" | "NEXT" | "SPECIFICATION" | "PROPERTY" => {
                             vec![rest]
                         }
                         // `name = name` pairs: each model value is a declared constant
@@ -1382,6 +1392,7 @@ mod tests {
             "constraint",
             "handoff",
             "asymmetric_invariant",
+            "view_with_symmetry",
         ] {
             assert!(s.contains(f), "symmetry never reaches {f}");
         }

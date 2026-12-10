@@ -1441,6 +1441,9 @@ fn fmix(mut x: u64) -> u64 {
 pub fn fingerprint(s: &State) -> u64 {
 "#,
         );
+        if m.canon.is_some() {
+            o.push_str("    let s = &canon(s);\n    let _ = s;\n");
+        }
         let roots: Vec<&str> = v.writes.iter().map(|w| w.3.as_str()).collect();
         for st in needed(&v.stmts, &roots) {
             writeln!(o, "    {st}").unwrap();

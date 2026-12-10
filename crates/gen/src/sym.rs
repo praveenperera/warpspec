@@ -459,11 +459,36 @@ impl Emit<'_> {
         })
     }
 
+    /// Whether every two values of `t` compare in TLC without an error; refused when
+    /// permuting states under SYMMETRY could compare incomparable types where packed `canon`
+    /// would silently order their bit patterns
+    fn check_comparable_ty(t: &Ty, path: &str) -> R<()> {
+        if !<crate::stage::Gen>::ty_self_comparable_in(t, true) {
+            return Err(format!(
+                "{path}: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
+            ));
+        }
+        Ok(())
+    }
+
     /// Moves the image of the value of type `t` packed at `a` into `b`, inside one leaf;
-    /// `conds` say when the value is present at all
-    fn leaf(&mut self, t: &Ty, a: &Span, b: &Span, conds: &[Cond], path: &str) -> R<()> {
+    /// `conds` say when the value is present at all, and `moved` whether an enclosing
+    /// container already moves this value to a different slot under `self.p`
+    fn leaf(
+        &mut self,
+        t: &Ty,
+        a: &Span,
+        b: &Span,
+        conds: &[Cond],
+        moved: bool,
+        path: &str,
+    ) -> R<()> {
         // a zero-width value has no bits to move, but its type must still hold its image
-        if self.fixed(t, path)? || a.width() == 0 {
+        let fixed = self.fixed(t, path)?;
+        if moved {
+            Self::check_comparable_ty(t, path)?;
+        }
+        if fixed || a.width() == 0 {
             self.copy(a, b);
             return Ok(());
         }
@@ -482,6 +507,7 @@ impl Emit<'_> {
                 });
             }
             Ty::Enum(u) => {
+                Self::check_comparable_ty(t, path)?;
                 let m = remap(u, self.p, path)?;
                 let (tab, zero) = self.table(&m, a.width());
                 // absent bits are zero, and a table that keeps 0 keeps them so
@@ -489,6 +515,7 @@ impl Emit<'_> {
                 self.look(a, b, tab, conds);
             }
             Ty::Set(u) => {
+                Self::check_comparable_ty(t, path)?;
                 for (i, j) in remap(u, self.p, path)?.into_iter().enumerate() {
                     self.copy(&sub(a, i as u32, 1), &sub(b, j as u32, 1));
                 }
@@ -498,7 +525,7 @@ impl Emit<'_> {
                 for (n, ft) in fs {
                     let fw = ft.width()?;
                     let (x, y) = (sub(a, off, fw), sub(b, off, fw));
-                    self.leaf(ft, &x, &y, conds, &format!("{path}.{n}"))?;
+                    self.leaf(ft, &x, &y, conds, moved, &format!("{path}.{n}"))?;
                     off += fw;
                 }
             }
@@ -522,7 +549,7 @@ impl Emit<'_> {
                     }
                     let fw = ft.width()?;
                     let (x, y) = (sub(a, offs[i], fw), sub(b, offs[j], fw));
-                    self.leaf(ft, &x, &y, conds, &format!("{path}[{k}]"))?;
+                    self.leaf(ft, &x, &y, conds, moved || i != j, &format!("{path}[{k}]"))?;
                 }
             }
             Ty::Seq {
@@ -558,7 +585,7 @@ impl Emit<'_> {
                     });
                     let off = lw + ew * i;
                     let (x, y) = (sub(a, off, ew), sub(b, off, ew));
-                    self.leaf(elem, &x, &y, &c, &format!("{path}[{}]", i + 1))?;
+                    self.leaf(elem, &x, &y, &c, moved, &format!("{path}[{}]", i + 1))?;
                 }
             }
             Ty::Seq { .. } => return Err(format!("{path}: a sequence without a length bound")),
@@ -577,7 +604,11 @@ impl Emit<'_> {
             Ty::Var { shapes, fields } => {
                 let sw = clog2(shapes.len() as u128);
                 let m = remap(shapes, self.p, path)?;
-                if is_id(&m) {
+                let shape_moved = !is_id(&m);
+                if shape_moved {
+                    Self::check_comparable_ty(t, path)?;
+                }
+                if !shape_moved {
                     self.copy(&sub(a, 0, sw), &sub(b, 0, sw));
                 } else {
                     // a shape that is a symmetric model value takes its image's index, as
@@ -619,7 +650,7 @@ impl Emit<'_> {
                         });
                     }
                     let (x, y) = (sub(a, off, fw), sub(b, off, fw));
-                    self.leaf(ft, &x, &y, &c, &path_n)?;
+                    self.leaf(ft, &x, &y, &c, moved || shape_moved, &path_n)?;
                     off += fw;
                 }
             }
@@ -689,7 +720,7 @@ impl Emit<'_> {
             flat: &mut *self.flat,
             sorts: Vec::new(),
         };
-        e.leaf(t, &code, &code, &[], path)?;
+        e.leaf(t, &code, &code, &[], true, path)?;
         // a handle's image is computed in the arena, whose order keys the slots cannot sort
         if !e.dyns.is_empty() {
             return Err(format!(
@@ -735,7 +766,7 @@ impl Emit<'_> {
     }
 
     /// Moves the image of the value at `src` into `dst`, which has the same type
-    fn mv(&mut self, src: &Lay, dst: &Lay, path: &str) -> R<()> {
+    fn mv(&mut self, src: &Lay, dst: &Lay, moved: bool, path: &str) -> R<()> {
         match (src, dst) {
             // a field and its image can have different encodings (bounds inferred per
             // argument, say 0..2 at f[a] and 1..3 at f[b]); copying bits between them would
@@ -763,7 +794,7 @@ impl Emit<'_> {
                 ));
             }
             (Lay::Leaf(a, t), Lay::Leaf(b, _)) => {
-                self.leaf(t, &Span::one(*a), &Span::one(*b), &[], path)?
+                self.leaf(t, &Span::one(*a), &Span::one(*b), &[], moved, path)?
             }
             (Lay::Wide(ps, t), Lay::Wide(qs, t2)) => {
                 if encoding(t) != encoding(t2) {
@@ -772,10 +803,15 @@ impl Emit<'_> {
                     ));
                 }
                 let (a, b) = (Span { parts: ps.clone() }, Span { parts: qs.clone() });
-                self.leaf(t, &a, &b, &[], path)?;
+                self.leaf(t, &a, &b, &[], moved, path)?;
             }
             (Lay::Set(u, ps), Lay::Set(_, qs)) => {
                 let m = remap(u, self.p, path)?;
+                if (moved || !is_id(&m)) && !<crate::stage::Gen>::cvs_compare(u.list.iter()) {
+                    return Err(format!(
+                        "{path}: SYMMETRY may compare sets with incomparable elements in TLC, which the packed canonicalizer does not reproduce"
+                    ));
+                }
                 for (i, j) in m.iter().enumerate() {
                     let a = at(&ps[i / 64], (i % 64) as u32, 1);
                     let b = at(&qs[j / 64], (j % 64) as u32, 1);
@@ -810,6 +846,14 @@ impl Emit<'_> {
                 // where its key is present, so an absent key's zero bits stay zero
                 let m = remap(keys, self.p, path)?;
                 let fixed = val.width()? == 0 || self.fixed(val, path)?;
+                if moved || !is_id(&m) || !fixed {
+                    if !<crate::stage::Gen>::cvs_compare_dom(keys.list.iter()) {
+                        return Err(format!(
+                            "{path}: SYMMETRY may compare functions with incomparable domain keys in TLC, which the packed canonicalizer does not reproduce"
+                        ));
+                    }
+                    Self::check_comparable_ty(val, path)?;
+                }
                 let tab = match (fixed, val) {
                     (true, _) => None,
                     (false, Ty::Enum(u)) => {
@@ -853,7 +897,11 @@ impl Emit<'_> {
             }
             (Lay::Sparse(t, n, ps), Lay::Sparse(_, m, qs)) => {
                 self.copy_pos(n, m);
-                if self.fixed(t, path)? {
+                let fixed = self.fixed(t, path)?;
+                if moved || !fixed {
+                    Self::check_comparable_ty(t, path)?;
+                }
+                if fixed {
                     for (a, b) in ps.iter().zip(qs) {
                         self.copy_pos(a, b);
                     }
@@ -869,7 +917,7 @@ impl Emit<'_> {
             }
             (Lay::Rec(fs), Lay::Rec(gs)) => {
                 for ((n, a), (_, b)) in fs.iter().zip(gs) {
-                    self.mv(a, b, &format!("{path}.{n}"))?;
+                    self.mv(a, b, moved, &format!("{path}.{n}"))?;
                 }
             }
             (Lay::Fun(kv), Lay::Fun(kv2)) => {
@@ -882,7 +930,7 @@ impl Emit<'_> {
                         .ok_or_else(|| {
                             format!("{path}: domain holds {k} but not its symmetric image {k2}")
                         })?;
-                    self.mv(a, b, &format!("{path}[{k}]"))?;
+                    self.mv(a, b, moved || k2 != *k, &format!("{path}[{k}]"))?;
                 }
             }
             _ => return Err(format!("{path}: layouts differ under SYMMETRY")),
@@ -1037,7 +1085,7 @@ fn images(
             sorts: Vec::new(),
         };
         for (n, l) in &layout.vars {
-            e.mv(l, l, n)?;
+            e.mv(l, l, false, n)?;
         }
         out.push(Image {
             perm: p.clone(),
@@ -1104,6 +1152,79 @@ fn decimal_product(xs: &[usize]) -> String {
         out.push_str(&format!("{l:09}"));
     }
     out
+}
+
+/// State variables whose packed values every generator in `gens` leaves unchanged
+pub fn fixed_vars(layout: &Layout, gens: &[Perm]) -> R<BTreeSet<String>> {
+    fn ty_fixed(t: &Ty, p: &Perm, path: &str) -> R<bool> {
+        Ok(match t {
+            Ty::Dyn => false,
+            Ty::Int { .. } | Ty::Bool => true,
+            Ty::Enum(u) | Ty::Set(u) => is_id(&remap(u, p, path)?),
+            Ty::Var { shapes, fields } => {
+                let mut all = is_id(&remap(shapes, p, path)?);
+                for (n, ft) in fields {
+                    all &= ty_fixed(ft, p, &format!("{path}.{n}"))?;
+                }
+                all
+            }
+            Ty::Rec(fs) => {
+                let mut all = true;
+                for (n, ft) in fs {
+                    all &= ty_fixed(ft, p, &format!("{path}.{n}"))?;
+                }
+                all
+            }
+            Ty::Fun(kv) => {
+                let mut all = true;
+                for (k, ft) in kv {
+                    all &= apply(k, p) == *k;
+                    all &= ty_fixed(ft, p, &format!("{path}[{k}]"))?;
+                }
+                all
+            }
+            Ty::Map { keys, val } => is_id(&remap(keys, p, path)?) && ty_fixed(val, p, path)?,
+            Ty::Seq { cap: Some(0), .. } => true,
+            Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => ty_fixed(elem, p, path)?,
+        })
+    }
+    fn lay_fixed(l: &Lay, p: &Perm, path: &str) -> R<bool> {
+        Ok(match l {
+            Lay::Leaf(_, t) | Lay::Wide(_, t) => ty_fixed(t, p, path)?,
+            Lay::Set(u, _) => is_id(&remap(u, p, path)?),
+            Lay::Map { keys, val, .. } => is_id(&remap(keys, p, path)?) && ty_fixed(val, p, path)?,
+            Lay::Sparse(t, ..) => ty_fixed(t, p, path)?,
+            Lay::Rec(fs) => {
+                let mut all = true;
+                for (n, f) in fs {
+                    all &= lay_fixed(f, p, &format!("{path}.{n}"))?;
+                }
+                all
+            }
+            Lay::Fun(kv) => {
+                let mut all = true;
+                for (k, f) in kv {
+                    all &= apply(k, p) == *k;
+                    all &= lay_fixed(f, p, &format!("{path}[{k}]"))?;
+                }
+                all
+            }
+        })
+    }
+    let mut out = BTreeSet::new();
+    for (n, l) in &layout.vars {
+        let mut is_fixed = true;
+        for p in gens {
+            if !lay_fixed(l, p, n)? {
+                is_fixed = false;
+                break;
+            }
+        }
+        if is_fixed {
+            out.insert(n.clone());
+        }
+    }
+    Ok(out)
 }
 
 /// `canon` for the group the generators `gens` generate: factor by factor when the group is a

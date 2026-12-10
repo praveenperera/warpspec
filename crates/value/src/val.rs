@@ -465,7 +465,9 @@ pub enum Value {
 /// `{a, ..., b}`. A tuple, a sequence operator's result and a function built on an interval
 /// (`[i \in 1..2 |-> e]`, a member of `[1..2 -> S]`) have an interval domain; a function built
 /// on a set listed in any other way (`[i \in {1, 2} |-> e]`, `1 :> e @@ 2 :> e`) has its keys.
-/// `EXCEPT` keeps the form. Equality, order and hashing ignore it, as TLC's do
+/// `EXCEPT` keeps the form. Structural `PartialEq` and hashing ignore it, while TLC's
+/// `cmp` and `eq` enforce `IntervalValue`'s integer-key check when either side is
+/// [`Dom::Interval`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dom {
     /// Built on an interval, so `DOMAIN` is that interval
@@ -1444,17 +1446,35 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                 a.graph(budget)?.unwrap_or_default(),
                 b.graph(budget)?.unwrap_or_default(),
             );
+            // TLC's `FcnRcdValue.compareTo` compares cardinality before inspecting domains
             match g.len().cmp(&h.len()) {
                 Ordering::Equal => {}
                 o => return Ok(o),
             }
+            let a_intv = matches!(
+                a,
+                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
+            );
+            let b_intv = matches!(
+                b,
+                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
+            );
             for ((p, _), (q, _)) in g.iter().zip(&h) {
+                budget.tick()?;
+                // `FcnRcdValue.compareToInterval` / `compareOtherInterval` require every key
+                // of the non-interval side to be an `IntValue`, even untyped model values
+                if (a_intv && !matches!(q, Value::Int(_)))
+                    || (b_intv && !matches!(p, Value::Int(_)))
+                {
+                    return Err(clash("compare", p, q));
+                }
                 match cmp(p, q, budget)? {
                     Ordering::Equal => {}
                     o => return Ok(o),
                 }
             }
             for ((_, p), (_, q)) in g.iter().zip(&h) {
+                budget.tick()?;
                 match cmp(p, q, budget)? {
                     Ordering::Equal => {}
                     o => return Ok(o),
@@ -1466,9 +1486,10 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
     }
 }
 
-/// Refuses to compare a tuple, a record and a function with each other: TLC compares them
-/// through the form its representation of each has, a tuple's indices tested against keys
-/// that may be no integer, so the answer, an error or not, depends on how TLC built them
+/// Refuses to compare a record with a non-empty tuple or non-record function: warpspec
+/// represents both `RecordValue` (`[a |-> 1]`) and string-domain `FcnRcdValue` (`"a" :> 1`)
+/// as `Value::Rec`, whereas TLC's `RecordValue.compareTo` rejects non-records while
+/// `FcnRcdValue.compareTo` converts them
 fn mixed(a: &Value, b: &Value) -> R<()> {
     // TLC finds <<>> unequal to, and before, any other function, whatever it is built as
     let empty = |v: &Value| matches!(v, Value::Seq(xs, _) if xs.is_empty());
@@ -1483,20 +1504,12 @@ fn mixed(a: &Value, b: &Value) -> R<()> {
     if empty(a) || empty(b) {
         return Ok(());
     }
-    if let (Value::Fun(f, _), Value::Fun(g, _)) = (a, b) {
-        // a function on consecutive integers may be one TLC built on an interval, which
-        // tests each key of the other an integer, where one built on a set of them does not
-        let interval = |kv: &[(Value, Value)]| {
-            kv.iter()
-                .enumerate()
-                .all(|(i, (k, _))| matches!((k, &kv[0].0), (Value::Int(n), Value::Int(lo)) if *n == lo + i as i64))
-        };
-        let ints = |kv: &[(Value, Value)]| kv.iter().all(|(k, _)| matches!(k, Value::Int(_)));
-        if (interval(f) && !ints(g)) || (interval(g) && !ints(f)) {
-            return Err(Fault::unsupported(format!(
-                "comparing function {a} with function {b}, which TLC decides by how it built them"
-            )));
-        }
+    if matches!(
+        (a, b),
+        (Value::Fun(..), Value::Fun(..))
+            | (Value::Fun(..), Value::Seq(..))
+            | (Value::Seq(..), Value::Fun(..))
+    ) {
         return Ok(());
     }
     if std::mem::discriminant(a) == std::mem::discriminant(b) {
@@ -1592,8 +1605,21 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             if g.len() != h.len() {
                 return Ok(false);
             }
+            let a_intv = matches!(
+                a,
+                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
+            );
+            let b_intv = matches!(
+                b,
+                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
+            );
             for ((p, _), (q, _)) in g.iter().zip(&h) {
                 budget.tick()?;
+                if (a_intv && !matches!(q, Value::Int(_)))
+                    || (b_intv && !matches!(p, Value::Int(_)))
+                {
+                    return Err(clash("check equality of", p, q));
+                }
                 if !eq(p, q, budget)? {
                     return Ok(false);
                 }
@@ -3399,5 +3425,71 @@ mod tests {
                 .is_err(),
             "overflowing layout must return Fault, not panic"
         );
+    }
+
+    #[test]
+    fn fcn_compare_and_eq_follow_tlc_cardinality_before_domain_order() {
+        let i = Interner::default();
+        let u = Value::Model(i.atom("u"));
+        let b1 = Value::Model(i.atom("b_1"));
+
+        let f_bool = Value::fun(vec![(Value::Bool(false), Value::Int(1))], Dom::Listed, B).unwrap();
+        let f_int1_listed =
+            Value::fun(vec![(Value::Int(0), Value::Int(1))], Dom::Listed, B).unwrap();
+        let f_int1_intv =
+            Value::fun(vec![(Value::Int(0), Value::Int(1))], Dom::Interval, B).unwrap();
+        let f_int2_listed = Value::fun(
+            vec![
+                (Value::Int(0), Value::Int(1)),
+                (Value::Int(1), Value::Int(1)),
+            ],
+            Dom::Listed,
+            B,
+        )
+        .unwrap();
+        let f_int2_intv = Value::fun(
+            vec![
+                (Value::Int(0), Value::Int(1)),
+                (Value::Int(1), Value::Int(1)),
+            ],
+            Dom::Interval,
+            B,
+        )
+        .unwrap();
+        let f_u = Value::fun(vec![(u.clone(), Value::Int(1))], Dom::Listed, B).unwrap();
+        let f_b1 = Value::fun(vec![(b1, Value::Int(1))], Dom::Listed, B).unwrap();
+        let tup1 = Value::seq(vec![Value::Int(1)], B).unwrap();
+
+        // Different cardinalities compare by size first without inspecting domains
+        assert_eq!(cmp(&f_bool, &f_int2_listed, B).unwrap(), Ordering::Less);
+        assert_eq!(cmp(&f_int2_listed, &f_bool, B).unwrap(), Ordering::Greater);
+        assert_eq!(cmp(&f_bool, &f_int2_intv, B).unwrap(), Ordering::Less);
+        assert_eq!(cmp(&tup1, &f_int2_listed, B).unwrap(), Ordering::Less);
+        assert!(!eq(&f_bool, &f_int2_listed, B).unwrap());
+        assert!(!eq(&f_bool, &f_int2_intv, B).unwrap());
+        assert!(!eq(&tup1, &f_int2_listed, B).unwrap());
+
+        // Equal cardinalities with incomparable domains fail with TLC's eval error
+        assert!(matches!(
+            cmp(&f_bool, &f_int1_listed, B),
+            Err(Fault::Eval(_))
+        ));
+        assert!(matches!(cmp(&f_bool, &f_int1_intv, B), Err(Fault::Eval(_))));
+        assert!(matches!(cmp(&f_bool, &tup1, B), Err(Fault::Eval(_))));
+        assert!(matches!(cmp(&f_bool, &f_b1, B), Err(Fault::Eval(_))));
+        assert!(matches!(
+            eq(&f_bool, &f_int1_listed, B),
+            Err(Fault::Eval(_))
+        ));
+        assert!(matches!(eq(&f_bool, &f_int1_intv, B), Err(Fault::Eval(_))));
+
+        // Untyped model key vs interval-domain function fails (`instanceof IntValue`),
+        // while vs listed-domain integer function succeeds (`u < 0`)
+        assert!(matches!(cmp(&f_u, &f_int1_intv, B), Err(Fault::Eval(_))));
+        assert!(matches!(cmp(&f_int1_intv, &f_u, B), Err(Fault::Eval(_))));
+        assert!(matches!(eq(&f_u, &f_int1_intv, B), Err(Fault::Eval(_))));
+        assert_eq!(cmp(&f_u, &f_int1_listed, B).unwrap(), Ordering::Less);
+        assert_eq!(cmp(&f_int1_listed, &f_u, B).unwrap(), Ordering::Greater);
+        assert!(!eq(&f_u, &f_int1_listed, B).unwrap());
     }
 }

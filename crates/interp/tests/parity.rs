@@ -2297,3 +2297,658 @@ fn parallel_init_matches_single_worker() {
         assert_eq!(r1.prints, r4.prints, "{name}: prints");
     }
 }
+
+#[test]
+fn symmetry_incomparable_scalar_cycle_init_raises_eval_error() {
+    let init_tla = r#"---- MODULE SymScalarCycleInit ----
+EXTENDS TLC
+CONSTANTS b_1, u, p1, p2, p3
+VARIABLE x
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \/ x = (p1 :> u) @@ (p2 :> FALSE) @@ (p3 :> b_1)
+    \/ x = (p1 :> b_1) @@ (p2 :> u) @@ (p3 :> FALSE)
+    \/ x = (p1 :> FALSE) @@ (p2 :> b_1) @@ (p3 :> u)
+Next == UNCHANGED x
+====
+"#;
+    let cfg = "CONSTANTS b_1 = b_1\n          u = u\n          p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    let r1 = check_temp("SymScalarCycleInit", init_tla, cfg, &o1, Limits::default())
+        .expect("init eval error returns verdict");
+    let r4 = check_temp("SymScalarCycleInit", init_tla, cfg, &o4, Limits::default())
+        .expect("init eval error returns verdict");
+    assert!(
+        matches!(&r1.verdict, Verdict::InitError { message, .. } if message.contains("compare")),
+        "expected InitError on scalar cycle (w1), got {:?}",
+        r1.verdict
+    );
+    assert_eq!(r1.verdict, r4.verdict);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (0, 1));
+    assert_eq!((r4.stats.distinct, r4.stats.generated), (0, 1));
+}
+
+#[test]
+fn symmetry_incomparable_scalar_cycle_parallel_raises_eval_error() {
+    // >32 initial states so `workers = 4` enters `ParPool` and runs `worker_derived_key`
+    let par_tla = r#"---- MODULE SymScalarCyclePar ----
+EXTENDS Naturals, TLC
+CONSTANTS b_1, u, p1, p2, p3
+VARIABLES id, x
+Sym == Permutations({p1, p2, p3})
+Init == id \in 0..39 /\ x = 0
+Next ==
+    /\ id' = id
+    /\ \/ x' = (p1 :> u) @@ (p2 :> FALSE) @@ (p3 :> b_1)
+       \/ x' = (p1 :> b_1) @@ (p2 :> u) @@ (p3 :> FALSE)
+       \/ x' = (p1 :> FALSE) @@ (p2 :> b_1) @@ (p3 :> u)
+====
+"#;
+    let cfg = "CONSTANTS b_1 = b_1\n          u = u\n          p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    let r1 = check_temp("SymScalarCyclePar", par_tla, cfg, &o1, Limits::default())
+        .expect("next eval error returns verdict");
+    let r4 = check_temp("SymScalarCyclePar", par_tla, cfg, &o4, Limits::default())
+        .expect("next eval error returns verdict");
+    assert!(
+        matches!(
+            &r1.verdict,
+            Verdict::NextError {
+                cause: warpspec_interp::NextCause::Eval,
+                message,
+                ..
+            } if message.contains("compare")
+        ),
+        "expected NextError(Eval) on parallel scalar cycle (w1), got {:?}",
+        r1.verdict
+    );
+    assert_eq!(r1.verdict, r4.verdict);
+}
+
+#[test]
+fn symmetry_diff_len_function_cycle_passes_like_tlc() {
+    // TLC compares function cardinality before domains (`FcnRcdValue.compareTo`), so this
+    // orbit collapses cleanly with 4 generated / 1 distinct
+    let init_tla = r#"---- MODULE SymFunCycleInit ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2, p3
+VARIABLE x
+F1 == (FALSE :> 1)
+F2 == (0 :> 1 @@ 1 :> 1)
+F3 == (-1 :> 1 @@ 2 :> 1)
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \/ x = (p1 :> F1) @@ (p2 :> F2) @@ (p3 :> F3)
+    \/ x = (p1 :> F2) @@ (p2 :> F3) @@ (p3 :> F1)
+    \/ x = (p1 :> F3) @@ (p2 :> F1) @@ (p3 :> F2)
+Next == UNCHANGED x
+====
+"#;
+    let cfg = "CONSTANTS p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    let r1 = check_temp("SymFunCycleInit", init_tla, cfg, &o1, Limits::default()).expect("w1");
+    let r4 = check_temp("SymFunCycleInit", init_tla, cfg, &o4, Limits::default()).expect("w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!(r4.verdict, Verdict::Passed);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (1, 4));
+    assert_eq!((r4.stats.distinct, r4.stats.generated), (1, 4));
+
+    let par_tla = r#"---- MODULE SymFunCyclePar ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2, p3
+VARIABLES id, x
+F1 == (FALSE :> 1)
+F2 == (0 :> 1 @@ 1 :> 1)
+F3 == (-1 :> 1 @@ 2 :> 1)
+Sym == Permutations({p1, p2, p3})
+Init == id \in 0..39 /\ x = 0
+Next ==
+    /\ id' = id
+    /\ \/ x' = (p1 :> F1) @@ (p2 :> F2) @@ (p3 :> F3)
+       \/ x' = (p1 :> F2) @@ (p2 :> F3) @@ (p3 :> F1)
+       \/ x' = (p1 :> F3) @@ (p2 :> F1) @@ (p3 :> F2)
+====
+"#;
+    let r1 = check_temp("SymFunCyclePar", par_tla, cfg, &o1, Limits::default()).expect("par w1");
+    let r4 = check_temp("SymFunCyclePar", par_tla, cfg, &o4, Limits::default()).expect("par w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!(r4.verdict, Verdict::Passed);
+    assert_eq!(r1.stats.distinct, 80);
+    assert_eq!(
+        (r1.stats.distinct, r1.stats.generated, r1.stats.depth),
+        (r4.stats.distinct, r4.stats.generated, r4.stats.depth)
+    );
+}
+
+#[test]
+fn symmetry_equal_len_incomparable_function_domain_raises_eval_error() {
+    let init_tla = r#"---- MODULE SymFunEqLenInit ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2
+VARIABLE x
+Sym == Permutations({p1, p2})
+Init ==
+    \/ x = (p1 :> (FALSE :> 1)) @@ (p2 :> (0 :> 1))
+    \/ x = (p1 :> (0 :> 1)) @@ (p2 :> (FALSE :> 1))
+Next == UNCHANGED x
+====
+"#;
+    let cfg = "CONSTANTS p1 = p1\n          p2 = p2\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    let r1 = check_temp("SymFunEqLenInit", init_tla, cfg, &o1, Limits::default()).expect("w1");
+    let r4 = check_temp("SymFunEqLenInit", init_tla, cfg, &o4, Limits::default()).expect("w4");
+    assert!(
+        matches!(&r1.verdict, Verdict::InitError { message, .. } if message.contains("compare")),
+        "expected InitError on equal-sized incomparable domains (w1), got {:?}",
+        r1.verdict
+    );
+    assert_eq!(r1.verdict, r4.verdict);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (0, 1));
+
+    let par_tla = r#"---- MODULE SymFunEqLenPar ----
+EXTENDS Integers, TLC
+CONSTANTS p1, p2
+VARIABLES id, x
+Sym == Permutations({p1, p2})
+Init == id \in 0..39 /\ x = 0
+Next ==
+    /\ id' = id
+    /\ \/ x' = (p1 :> (FALSE :> 1)) @@ (p2 :> (0 :> 1))
+       \/ x' = (p1 :> (0 :> 1)) @@ (p2 :> (FALSE :> 1))
+====
+"#;
+    let r1 = check_temp("SymFunEqLenPar", par_tla, cfg, &o1, Limits::default()).expect("par w1");
+    let r4 = check_temp("SymFunEqLenPar", par_tla, cfg, &o4, Limits::default()).expect("par w4");
+    assert!(
+        matches!(
+            &r1.verdict,
+            Verdict::NextError {
+                cause: warpspec_interp::NextCause::Eval,
+                message,
+                ..
+            } if message.contains("compare")
+        ),
+        "expected NextError(Eval) on parallel equal-sized incomparable domains, got {:?}",
+        r1.verdict
+    );
+    assert_eq!(r1.verdict, r4.verdict);
+}
+
+#[test]
+fn symmetry_comparable_orbits_preserve_counts_and_representative() {
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    let int_tla = r#"---- MODULE SymCtrlInt ----
+EXTENDS Naturals, TLC
+CONSTANTS p1, p2, p3
+VARIABLE x
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \/ x = (p1 :> 1) @@ (p2 :> 2) @@ (p3 :> 3)
+    \/ x = (p1 :> 2) @@ (p2 :> 3) @@ (p3 :> 1)
+    \/ x = (p1 :> 3) @@ (p2 :> 1) @@ (p3 :> 2)
+Next == UNCHANGED x
+====
+"#;
+    let base_cfg = "CONSTANTS p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let r1 = check_temp("SymCtrlInt", int_tla, base_cfg, &o1, Limits::default()).expect("int w1");
+    let r4 = check_temp("SymCtrlInt", int_tla, base_cfg, &o4, Limits::default()).expect("int w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (1, 4));
+    assert_eq!((r4.stats.distinct, r4.stats.generated), (1, 4));
+
+    let model_tla = r#"---- MODULE SymCtrlModel ----
+EXTENDS TLC
+CONSTANTS a_1, a_2, a_3, p1, p2, p3
+VARIABLE x
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \/ x = (p1 :> a_1) @@ (p2 :> a_2) @@ (p3 :> a_3)
+    \/ x = (p1 :> a_2) @@ (p2 :> a_3) @@ (p3 :> a_1)
+    \/ x = (p1 :> a_3) @@ (p2 :> a_1) @@ (p3 :> a_2)
+Next == UNCHANGED x
+====
+"#;
+    let model_cfg = "CONSTANTS a_1 = a_1\n          a_2 = a_2\n          a_3 = a_3\n          p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let r1 =
+        check_temp("SymCtrlModel", model_tla, model_cfg, &o1, Limits::default()).expect("model w1");
+    let r4 =
+        check_temp("SymCtrlModel", model_tla, model_cfg, &o4, Limits::default()).expect("model w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (1, 4));
+    assert_eq!((r4.stats.distinct, r4.stats.generated), (1, 4));
+
+    let rec_tla = r#"---- MODULE SymCtrlRec ----
+EXTENDS Naturals, TLC
+CONSTANTS p1, p2, p3
+VARIABLE x
+Sym == Permutations({p1, p2, p3})
+Init ==
+    \/ x = (p1 :> [k |-> 1, peer |-> p2]) @@ (p2 :> [k |-> 2, peer |-> p3]) @@ (p3 :> [k |-> 3, peer |-> p1])
+    \/ x = (p1 :> [k |-> 3, peer |-> p2]) @@ (p2 :> [k |-> 1, peer |-> p3]) @@ (p3 :> [k |-> 2, peer |-> p1])
+    \/ x = (p1 :> [k |-> 2, peer |-> p2]) @@ (p2 :> [k |-> 3, peer |-> p3]) @@ (p3 :> [k |-> 1, peer |-> p1])
+Next == UNCHANGED x
+====
+"#;
+    let r1 = check_temp("SymCtrlRec", rec_tla, base_cfg, &o1, Limits::default()).expect("rec w1");
+    let r4 = check_temp("SymCtrlRec", rec_tla, base_cfg, &o4, Limits::default()).expect("rec w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (1, 4));
+    assert_eq!((r4.stats.distinct, r4.stats.generated), (1, 4));
+
+    let par_ctrl_tla = r#"---- MODULE SymCtrlPar ----
+EXTENDS Naturals, TLC
+CONSTANTS p1, p2, p3
+VARIABLES id, x
+Sym == Permutations({p1, p2, p3})
+Init == id \in 0..39 /\ x = [k |-> 0, peer |-> p1]
+Next ==
+    /\ id' = id
+    /\ \/ x' = (p1 :> [k |-> 1, peer |-> p2]) @@ (p2 :> [k |-> 2, peer |-> p3]) @@ (p3 :> [k |-> 3, peer |-> p1])
+       \/ x' = (p1 :> [k |-> 3, peer |-> p2]) @@ (p2 :> [k |-> 1, peer |-> p3]) @@ (p3 :> [k |-> 2, peer |-> p1])
+       \/ x' = (p1 :> [k |-> 2, peer |-> p2]) @@ (p2 :> [k |-> 3, peer |-> p3]) @@ (p3 :> [k |-> 1, peer |-> p1])
+====
+"#;
+    let r1 =
+        check_temp("SymCtrlPar", par_ctrl_tla, base_cfg, &o1, Limits::default()).expect("par w1");
+    let r4 =
+        check_temp("SymCtrlPar", par_ctrl_tla, base_cfg, &o4, Limits::default()).expect("par w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!(r4.verdict, Verdict::Passed);
+    assert_eq!(r1.stats.distinct, 80);
+    assert_eq!(
+        (r1.stats.distinct, r1.stats.generated, r1.stats.depth),
+        (r4.stats.distinct, r4.stats.generated, r4.stats.depth)
+    );
+}
+
+#[test]
+fn view_with_symmetry_matches_tlc_semantics_serial_and_parallel() {
+    let o1 = Options {
+        workers: 1,
+        ..Options::default()
+    };
+    let o4 = Options {
+        workers: 4,
+        ..Options::default()
+    };
+
+    // 1. Asymmetric VIEW on one orbit: TLC evaluates VIEW(min_orbit(s)) -> 1 distinct, 3 generated
+    let asym1 = r#"---- MODULE ViewSymAsym1 ----
+EXTENDS TLC
+CONSTANTS s1, s2
+VARIABLE x
+Sym == Permutations({s1, s2})
+V == IF x = s1 THEN 1 ELSE 2
+Init == x \in {s1, s2}
+Next == UNCHANGED x
+====
+"#;
+    let cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let r1 = check_temp("ViewSymAsym1", asym1, cfg, &o1, Limits::default()).expect("asym1 w1");
+    let r4 = check_temp("ViewSymAsym1", asym1, cfg, &o4, Limits::default()).expect("asym1 w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (1, 3));
+    assert_eq!((r4.stats.distinct, r4.stats.generated), (1, 3));
+
+    // 2. Discriminating VIEW(min_orbit(s)) vs min_orbit(VIEW(s)) in a single tuple variable
+    // (independent of SANY's Hashtable variable order):
+    // <<s1, s2>> -> min_orbit <<s1, s2>> -> V = s2; <<s2, s2>> -> min_orbit <<s1, s1>> -> V = s1
+    let asym2 = r#"---- MODULE ViewSymAsym2 ----
+EXTENDS TLC
+CONSTANTS s1, s2
+VARIABLE st
+Sym == Permutations({s1, s2})
+V == st[2]
+Init == st = <<s1, s2>> \/ st = <<s2, s2>>
+Next == UNCHANGED st
+====
+"#;
+    let r1 = check_temp("ViewSymAsym2", asym2, cfg, &o1, Limits::default()).expect("asym2 w1");
+    let r4 = check_temp("ViewSymAsym2", asym2, cfg, &o4, Limits::default()).expect("asym2 w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (2, 4));
+    assert_eq!((r4.stats.distinct, r4.stats.generated), (2, 4));
+
+    // 2b. Multi-variable VIEW reading a moved variable depends on SANY's Hashtable variable order -> refused
+    let multi_var_view = r#"---- MODULE ViewSymMultiVar ----
+EXTENDS TLC
+CONSTANTS s1, s2
+VARIABLES b, a
+Sym == Permutations({s1, s2})
+V == a
+Init == (b = s1 /\ a = s2) \/ (b = s2 /\ a = s2)
+Next == UNCHANGED <<b, a>>
+====
+"#;
+    let rm1 = check_temp(
+        "ViewSymMultiVar",
+        multi_var_view,
+        cfg,
+        &o1,
+        Limits::default(),
+    );
+    let rm4 = check_temp(
+        "ViewSymMultiVar",
+        multi_var_view,
+        cfg,
+        &o4,
+        Limits::default(),
+    );
+    assert!(
+        matches!(&rm1, Err(Stop::Unsupported(m)) if m.contains("SANY's internal variable order")),
+        "expected Unsupported for multi-variable VIEW+SYMMETRY, got {rm1:?}"
+    );
+    assert!(matches!(&rm4, Err(Stop::Unsupported(_))));
+
+    // 2c. Multi-moving-variable state where another SANY variable order chooses a running
+    // `best` that forces an incomparable pair (b_1 vs FALSE) -> refused rather than passing
+    let multi_incomp = r#"---- MODULE ViewSymMultiIncomp ----
+EXTENDS TLC
+CONSTANTS u, b_1, p1, p2, p3, p4
+VARIABLES y, x, z
+G == (p1 :> p4) @@ (p2 :> p3) @@ (p3 :> p1) @@ (p4 :> p2)
+Sym == Permutations({p1, p2, p3, p4})
+V == z
+Init ==
+    /\ y = (p1 :> u) @@ (p2 :> b_1) @@ (p3 :> FALSE) @@ (p4 :> b_1)
+    /\ x = (p1 :> TRUE) @@ (p2 :> TRUE) @@ (p3 :> FALSE) @@ (p4 :> FALSE)
+    /\ z = FALSE
+Next == UNCHANGED <<x, y, z>>
+====
+"#;
+    let multi_incomp_cfg = "CONSTANTS u = u\n          b_1 = b_1\n          p1 = p1\n          p2 = p2\n          p3 = p3\n          p4 = p4\nSYMMETRY Sym\nVIEW V\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let rmi = check_temp(
+        "ViewSymMultiIncomp",
+        multi_incomp,
+        multi_incomp_cfg,
+        &o1,
+        Limits::default(),
+    );
+    assert!(
+        matches!(&rmi, Err(Stop::Unsupported(m)) if m.contains("another variable or permutation order") || m.contains("SANY's internal variable order")),
+        "expected Unsupported when another SANY variable order exposes an incomparable pair, got {rmi:?}"
+    );
+
+    // 2d. Single moving variable with mixed incomparable cycle under 3-cycle SYMMETRY:
+    // whether running-min hits (a_1 vs 1) depends on permutation order -> must either raise
+    // Eval error or refuse cleanly, never silently exit 0
+    let single_cycle_tla = r#"---- MODULE SymSingleCycle3 ----
+EXTENDS Integers, TLC
+CONSTANTS a_1, u, p1, p2, p3
+VARIABLE x
+G == (p1 :> p2) @@ (p2 :> p3) @@ (p3 :> p1)
+G2 == (p1 :> p3) @@ (p2 :> p1) @@ (p3 :> p2)
+Sym == Permutations({p1, p2, p3})
+Init == x = (p1 :> a_1) @@ (p2 :> u) @@ (p3 :> 1)
+Next == UNCHANGED x
+====
+"#;
+    let single_cycle_cfg = "CONSTANTS a_1 = a_1\n          u = u\n          p1 = p1\n          p2 = p2\n          p3 = p3\nSYMMETRY Sym\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let rsc = check_temp(
+        "SymSingleCycle3",
+        single_cycle_tla,
+        single_cycle_cfg,
+        &o1,
+        Limits::default(),
+    );
+    assert!(
+        matches!(
+            &rsc,
+            Ok(r) if matches!(&r.verdict, Verdict::InitError { .. })
+        ) || matches!(&rsc, Err(Stop::Unsupported(_))),
+        "must raise InitError or refuse on incomparable 3-cycle, never pass: {rsc:?}"
+    );
+
+    // 3. TLCGet("level") inside VIEW with SYMMETRY:
+    // When min_orbit != s, TLC constructs `new TLCStateMut(minvals)` whose level is 1.
+    // When min_orbit == s, TLC passes `this`, keeping `level`.
+    let lvl_both = r#"---- MODULE ViewSymLevelBoth ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, step
+Sym == Permutations({s1, s2})
+V == <<x, TLCGet("level")>>
+Init == step = 0 /\ x = s1
+Next ==
+    \/ (step = 0 /\ step' = 1 /\ x' = s2)
+    \/ (step = 0 /\ step' = 1 /\ x' = s1)
+    \/ (step = 1 /\ step' = 2 /\ x' = s2)
+====
+"#;
+    let r1 = check_temp("ViewSymLevelBoth", lvl_both, cfg, &o1, Limits::default()).expect("lvl w1");
+    let r4 = check_temp("ViewSymLevelBoth", lvl_both, cfg, &o4, Limits::default()).expect("lvl w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!((r1.stats.distinct, r1.stats.generated), (2, 4));
+    assert_eq!((r4.stats.distinct, r4.stats.generated), (2, 4));
+
+    // 3b. TLCExt!Trace inside VIEW with SYMMETRY: fresh level-1 representative has singleton Trace
+    let trace_tla = r#"---- MODULE ViewSymTrace ----
+EXTENDS Sequences, TLC, TLCExt
+CONSTANTS s1, s2
+VARIABLE x
+Sym == Permutations({s1, s2})
+V == Len(Trace)
+Init == x = s1
+Next == x = s1 /\ x' = s2
+====
+"#;
+    let rt = check_temp("ViewSymTrace", trace_tla, cfg, &o1, Limits::default()).expect("trace");
+    assert_eq!(rt.verdict, Verdict::Passed);
+    assert_eq!((rt.stats.distinct, rt.stats.generated), (1, 2));
+
+    // 3c. Lazy filter beside a permuted variable under VIEW + SYMMETRY -> refused rather than
+    // eagerly marking the filter listed
+    let filter_tla = r#"---- MODULE ViewSymFilter ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES a, b
+Sym == Permutations({s1, s2})
+V == a
+Init == a = s1 /\ b = {t \in ((1..2) \X (1..2)) : t[1] = 2}
+Next == UNCHANGED <<a, b>>
+Inv == ~(<<1, "a">> \in b)
+====
+"#;
+    let filter_cfg = format!("{cfg}INVARIANT Inv\n");
+    let rf = check_temp(
+        "ViewSymFilter",
+        filter_tla,
+        &filter_cfg,
+        &o1,
+        Limits::default(),
+    );
+    assert!(
+        matches!(&rf, Err(Stop::Unsupported(m)) if m.contains("lazy filter")),
+        "expected Unsupported for lazy filter beside permuted variable under VIEW+SYMMETRY, got {rf:?}"
+    );
+
+    // 4. CONSTRAINT + ACTION_CONSTRAINT under VIEW + SYMMETRY -> 3 distinct, 8 generated, depth 3
+    let con_tla = r#"---- MODULE ViewSymConstraint ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, y
+Sym == Permutations({s1, s2})
+V == y
+C == x = s1
+AC == x /= x' \/ y < 2
+Init == x \in {s1, s2} /\ y = 0
+Next == y < 3 /\ x' \in {s1, s2} /\ y' = y + 1
+====
+"#;
+    let con_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nCONSTRAINT C\nACTION_CONSTRAINT AC\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let r1 = check_temp(
+        "ViewSymConstraint",
+        con_tla,
+        con_cfg,
+        &o1,
+        Limits::default(),
+    )
+    .expect("con w1");
+    let r4 = check_temp(
+        "ViewSymConstraint",
+        con_tla,
+        con_cfg,
+        &o4,
+        Limits::default(),
+    )
+    .expect("con w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!(
+        (r1.stats.distinct, r1.stats.generated, r1.stats.depth),
+        (3, 8, 3)
+    );
+    assert_eq!(
+        (r4.stats.distinct, r4.stats.generated, r4.stats.depth),
+        (3, 8, 3)
+    );
+
+    // 5. Liveness under VIEW + SYMMETRY:
+    // Unreduced mode refuses cleanly; Orbits mode checks TLC's exact VIEW(min_orbit(s)) graph
+    let live_tla = r#"---- MODULE ViewSymLive ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, step
+Sym == Permutations({s1, s2})
+V == <<x, step>>
+Init == x = s1 /\ step = 0
+Next == (step = 0 /\ x' = s2 /\ step' = 1)
+     \/ (step = 1 /\ x' = s2 /\ step' = 2)
+     \/ (step = 2 /\ x' = s1 /\ step' = 1)
+Spec == Init /\ [][Next]_<<x, step>> /\ WF_<<x, step>>(Next)
+PropPass == <>[](step \in {1, 2})
+PropFail == <>(step = 3)
+====
+"#;
+    let live_pass_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES PropPass\n";
+    let live_fail_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES PropFail\n";
+    let o_orbits = Options {
+        workers: 1,
+        symmetry_liveness: warpspec_interp::SymmetryLiveness::Orbits,
+        ..Options::default()
+    };
+    assert!(matches!(
+        check_temp("ViewSymLive", live_tla, live_pass_cfg, &o1, Limits::default()),
+        Err(Stop::Unsupported(ref m)) if m.contains("VIEW and SYMMETRY")
+    ));
+    let rp = check_temp(
+        "ViewSymLive",
+        live_tla,
+        live_pass_cfg,
+        &o_orbits,
+        Limits::default(),
+    )
+    .expect("live pass");
+    assert_eq!(rp.verdict, Verdict::Passed);
+    assert_eq!(
+        (rp.stats.distinct, rp.stats.generated, rp.stats.depth),
+        (3, 4, 3)
+    );
+    let rf = check_temp(
+        "ViewSymLive",
+        live_tla,
+        live_fail_cfg,
+        &o_orbits,
+        Limits::default(),
+    )
+    .expect("live fail");
+    assert!(
+        matches!(&rf.verdict, Verdict::LivenessViolated { property, .. } if property == "PropFail"),
+        "expected PropFail violation, got {:?}",
+        rf.verdict
+    );
+    assert_eq!(
+        (rf.stats.distinct, rf.stats.generated, rf.stats.depth),
+        (3, 4, 3)
+    );
+
+    // 5b. Asymmetric Next where TLC's VIEW+SYMMETRY graph aliases (s2, 0) to (s1, 0) and passes:
+    let f5_tla = r#"---- MODULE ViewSymLiveAlias ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES x, phase
+Sym == Permutations({s1, s2})
+V == <<x, phase>>
+Init == x = s1 /\ phase = 0
+Next == (x = s1 /\ phase = 0 /\ x' = s2 /\ phase' = 0)
+     \/ (x = s2 /\ phase = 0 /\ x' = s2 /\ phase' = 1)
+     \/ (phase = 1 /\ UNCHANGED <<x, phase>>)
+Spec == Init /\ [][Next]_<<x, phase>> /\ WF_<<x, phase>>(Next)
+Prop == <>[](phase = 0)
+====
+"#;
+    let f5_cfg = "CONSTANTS s1 = s1\n          s2 = s2\nSYMMETRY Sym\nVIEW V\nSPECIFICATION Spec\nPROPERTIES Prop\n";
+    let r_f5 = check_temp(
+        "ViewSymLiveAlias",
+        f5_tla,
+        f5_cfg,
+        &o_orbits,
+        Limits::default(),
+    )
+    .expect("f5 orbits");
+    assert_eq!(r_f5.verdict, Verdict::Passed);
+    assert_eq!((r_f5.stats.distinct, r_f5.stats.generated), (1, 2));
+
+    // 6. Parallel >32 initial states under VIEW + SYMMETRY (single moving tuple variable `st`)
+    let par_tla = r#"---- MODULE ViewSymPar ----
+EXTENDS Naturals, TLC
+CONSTANTS s1, s2
+VARIABLES id, st
+Sym == Permutations({s1, s2})
+V == <<id, st[2]>>
+Init == id \in 0..39 /\ st = <<s1, s2>>
+Next ==
+    /\ id' = id
+    /\ \/ st' = <<s2, s1>>
+       \/ st' = <<s2, s2>>
+====
+"#;
+    let r1 = check_temp("ViewSymPar", par_tla, cfg, &o1, Limits::default()).expect("par w1");
+    let r4 = check_temp("ViewSymPar", par_tla, cfg, &o4, Limits::default()).expect("par w4");
+    assert_eq!(r1.verdict, Verdict::Passed);
+    assert_eq!(r4.verdict, Verdict::Passed);
+    assert_eq!(r1.stats.distinct, 80);
+    assert_eq!(
+        (r1.stats.distinct, r1.stats.generated, r1.stats.depth),
+        (r4.stats.distinct, r4.stats.generated, r4.stats.depth)
+    );
+}

@@ -976,6 +976,25 @@ fn compile_staged(
                 let mut gens = Vec::new();
                 g.sym_gens(&None, &d.body, &mut gens)
                     .map_err(|m| eyre!("SYMMETRY {n}: {m}"))?;
+                // For `Ty::Dyn` variables under non-trivial SYMMETRY, verify their `TypeOK`
+                // set (closed under the symmetry group) is pairwise comparable in TLC so
+                // `canon` never silently orders incomparable arena handles
+                if !args.dyn_vars.is_empty() {
+                    let dyn_group = sym::group(&gens).map_err(e)?;
+                    for v in args.dyn_vars.keys() {
+                        let ok = inv_conj.iter().any(|(a, env)| {
+                            !matches!(a, Ast::Bin("=", ..))
+                                && type_set(&g, env, v, a).is_some_and(|s| {
+                                    <stage::Gen>::cv_set_comparable_under(&s, &dyn_group)
+                                })
+                        });
+                        if !ok {
+                            bail!(
+                                "{v}: SYMMETRY over interned handles whose values (and symmetric images) are not proven pairwise comparable in TLC is not supported"
+                            );
+                        }
+                    }
+                }
                 let c = sym::canon(g.layout.as_ref().unwrap(), &gens).map_err(e)?;
                 notes.push(match c.walk {
                     sym::Walk::Whole { order } => format!(
@@ -992,6 +1011,21 @@ fn compile_staged(
             }
         }
     };
+    if let (Some((vn, body, _)), Some(sn)) = (view_def, &cfg.symmetry)
+        && canon.is_some()
+    {
+        if !live.temporal.is_empty() || !live.inits.is_empty() || !live.actions.is_empty() {
+            bail!(
+                "VIEW {vn} together with SYMMETRY {sn} and temporal PROPERTIES is not supported in compiled mode"
+            );
+        }
+        let fixed = sym::fixed_vars(g.layout.as_ref().unwrap(), &sym_gens).map_err(e)?;
+        if crate::startup::view_uses_unfixed_or_runtime(&g, body, &fixed) {
+            bail!(
+                "VIEW {vn} together with SYMMETRY {sn} is not supported: TLC fingerprints the view of each orbit's least state in its value order, which the generator's symmetry reduction does not reproduce"
+            );
+        }
+    }
 
     // the cfg's INVARIANTs, then its `[]P` PROPERTIES, in the order TLC checks them
     let inv_list: Vec<(String, &Ast, Env)> = cfg
@@ -1368,7 +1402,7 @@ fn compile_staged(
             // TLC fingerprints an initial state the CONSTRAINT keeps, by its view when the cfg
             // has one, and stops on a value it cannot fingerprint with an error whose exit code
             // depends on where its sort fails, which the generator does not reproduce
-            if view_def.is_none() {
+            if view_def.is_none() || canon.is_some() {
                 for (n, _) in &lay.vars {
                     if let Some(v) = assigns.get(n).and_then(|x| g.const_cv_ref(x))
                         && g.unfingerprintable_cv(&v)
@@ -1841,10 +1875,12 @@ fn compile_staged(
                         if let Some(t) = inferred.get(n) {
                             g.want_shape(n, t, l, &v);
                         }
-                        // under a VIEW, TLC fingerprints the view rather than the state
-                        let store = match cfg.view {
-                            None => stage::Store::State,
-                            Some(_) => stage::Store::Scratch,
+                        // under a VIEW alone TLC fingerprints only the view, whereas under
+                        // VIEW + SYMMETRY TLC deep-normalizes every state variable before
+                        // evaluating the view
+                        let store = match (&cfg.view, &canon) {
+                            (None, _) | (_, Some(_)) => stage::Store::State,
+                            (Some(_), None) => stage::Store::Scratch,
                         };
                         stage::STORE.with(|s| *s.borrow_mut() = Some(n.as_str().into()));
                         let wrote = g.write_lay(b, l, &v, store, writes);

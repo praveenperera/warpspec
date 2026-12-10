@@ -2251,6 +2251,82 @@ fn above_constant_in(g: &Gen, a: &Ast, seen: &mut HashSet<usize>, local: &mut Ve
     }
 }
 
+/// Whether `a` reads any state variable outside `fixed`, or any checker-state / runtime
+/// operator (`TLCGet`, `TLCSet`, `Print`, `PrintT`, `RandomElement`, `JavaTime`, etc.) whose
+/// value under `VIEW` + `SYMMETRY` can depend on TLC's orbit representative or level
+pub(crate) fn view_uses_unfixed_or_runtime(g: &Gen, a: &Ast, fixed: &BTreeSet<String>) -> bool {
+    fn walk(
+        g: &Gen,
+        a: &Ast,
+        fixed: &BTreeSet<String>,
+        seen: &mut HashSet<usize>,
+        local: &mut Vec<String>,
+    ) -> bool {
+        const RUNTIME_OPS: &[&str] = &[
+            "TLCGet",
+            "TLCSet",
+            "TLCGetAndSet",
+            "Print",
+            "PrintT",
+            "RandomElement",
+            "JavaTime",
+        ];
+        if above_constant_shallow(a) {
+            return true;
+        }
+        if let Ast::Let(defs, body) = a {
+            let n = local.len();
+            local.extend(defs.iter().map(|d| d.name.clone()));
+            let hit = defs.iter().any(|d| walk(g, &d.body, fixed, seen, local))
+                || walk(g, body, fixed, seen, local);
+            local.truncate(n);
+            return hit;
+        }
+        let shadowed = |local: &[String], n: &str| local.iter().any(|l| l == n);
+        if let Ast::Ident(n) | Ast::Apply(n, _) = a
+            && !shadowed(local, n)
+        {
+            if level::reads_checker_state(g, n) {
+                return true;
+            }
+            let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+            if RUNTIME_OPS.contains(&r)
+                && !g.defs.contains_key(r)
+                && !g.consts.contains_key(r)
+                && !g.vars.iter().any(|v| v == r)
+            {
+                return true;
+            }
+        }
+        if warpspec_syntax::lower::children(a)
+            .into_iter()
+            .any(|c| walk(g, c, fixed, seen, local))
+        {
+            return true;
+        }
+        let (Ast::Ident(n) | Ast::Apply(n, _)) = a else {
+            return false;
+        };
+        if shadowed(local, n) {
+            return false;
+        }
+        let n = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+        if g.consts.contains_key(n) {
+            return false;
+        }
+        if g.vars.iter().any(|v| v == n) {
+            return !fixed.contains(n);
+        }
+        match g.defs.get(n) {
+            Some(d) if seen.insert(&d.body as *const Ast as usize) => {
+                walk(g, &d.body, fixed, seen, &mut Vec::new())
+            }
+            _ => false,
+        }
+    }
+    walk(g, a, fixed, &mut HashSet::new(), &mut Vec::new())
+}
+
 /// Whether `a`'s own form, apart from what it names, is above constant level: a prime,
 /// `UNCHANGED`, `[A]_v`, `\cdot`, `ENABLED` or a temporal operator
 pub(crate) fn above_constant_shallow(a: &Ast) -> bool {

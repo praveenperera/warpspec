@@ -312,6 +312,8 @@ mod trace_validation;
 
 #[path = "soundness_audit/filtered_init.rs"]
 mod filtered_init;
-
 #[path = "soundness_audit/tlcget_keys.rs"]
 mod tlcget_keys;
+
+#[path = "soundness_audit/view_symmetry_cmp.rs"]
+mod view_symmetry_cmp;
