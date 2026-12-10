@@ -32,7 +32,7 @@
 //! | `RtFun`                    | its domain's and each member's, membership's and value's       |
 //! | `X`                        | none: a described set is ranged over or tested, never read whole, so its checks stop the run where it was staged |
 
-use super::{Cut, Cx, Gen, Kind, V, temp::Temp};
+use super::{Cut, CutWhy, Cx, Gen, Kind, V, temp::Temp};
 
 /// One check raised while the innermost [`Gen::ev`] was staging its operator: its index in
 /// `Cx::checks`, its unguarded condition and its kind
@@ -73,6 +73,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         ok: r.ok.clone(),
                         kind: r.kind,
                         ix: r.ix,
+                        why: CutWhy::Witness,
                     });
                 }
             }

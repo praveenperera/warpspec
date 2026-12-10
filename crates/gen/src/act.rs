@@ -1807,6 +1807,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     .any(|(ok, k)| k.raises() && ok == "false");
                 b.checks.truncate(n);
                 b.err_at.truncate(ne);
+                b.forget_checks_from(n);
                 if !raised {
                     // an error that is no TLA+ one is a gap in the staging
                     let Some(e) = crate::cv::eval_message(&m) else {

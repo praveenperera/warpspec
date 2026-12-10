@@ -667,7 +667,17 @@ pub const WITNESS_ELEMS: u32 = 64;
 /// saves, as when S is computed from a set as wide as `PermsOf` of a runtime sequence
 pub const FAMILY_COPY_BYTES: usize = 1 << 20;
 
-/// A value an Append past its room cut short
+/// Why a value holds another than it stands for
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CutWhy {
+    /// An `Append` or `\o` past its carrier's room cut the sequence short
+    Short,
+    /// The value was staged past its encoding, which a check its own operator raised says
+    /// (`narrow`); a loop step's are its own, as the loop raises its checks again past it
+    Witness,
+}
+
+/// A value an Append past its room cut short, or one staged past its encoding
 #[derive(Clone, Debug)]
 pub struct Cut {
     /// The temp holding the cut-short value
@@ -680,6 +690,7 @@ pub struct Cut {
     /// the same condition that cannot merge with it, such as an ACTION_CONSTRAINT's, takes
     /// over the condition's `check_ix` entry, but this check still runs where it was raised
     pub ix: usize,
+    pub why: CutWhy,
 }
 
 /// What a failed check means for a successor
@@ -1296,6 +1307,17 @@ pub(crate) struct BranchSetReps {
 }
 
 impl Cx {
+    /// Forgets everything that names a check from index `n` on, which the caller dropped
+    /// from `checks`: the cuts and witnesses of the values they checked and their merge
+    /// entries, so no check pushed later at the same index inherits them
+    pub(crate) fn forget_checks_from(&mut self, n: usize) {
+        self.cut.retain(|c| c.ix < n);
+        for frame in &mut self.narrowing {
+            frame.retain(|r| r.ix < n);
+        }
+        self.check_ix.retain(|_, (i, _, _)| *i < n);
+    }
+
     pub fn memo_get(&self, key: &str) -> Option<&Memo> {
         self.memo.as_ref().and_then(|m| m.get(key))
     }
@@ -10760,7 +10782,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 cx.checks.truncate(n);
                 cx.err_at.truncate(ne);
                 cx.cut.truncate(nc);
-                cx.check_ix.retain(|_, (i, _, _)| *i < n);
+                cx.forget_checks_from(n);
                 for (_, _, err_ix) in cx.check_ix.values_mut() {
                     if err_ix.is_some_and(|e| e >= ne) {
                         *err_ix = None;
@@ -12412,6 +12434,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 ok,
                 kind,
                 ix,
+                why: CutWhy::Short,
             });
         }
         Ok(V::Seq(t.clone(), v, Repr::Tuple))
@@ -16398,7 +16421,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let added: Vec<(String, Kind)> = cx.checks.drain(n..).collect();
         let added_err_at: Vec<_> = cx.err_at.drain(ne..).collect();
         let added_cuts: Vec<_> = cx.cut.drain(nc..).collect();
-        cx.check_ix.retain(|_, (i, _, _)| *i < n);
+        cx.forget_checks_from(n);
         for (_, _, err_ix) in cx.check_ix.values_mut() {
             if err_ix.is_some_and(|e| e >= ne) {
                 *err_ix = None;
@@ -16532,7 +16555,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let added: Vec<(String, Kind)> = cx.checks.drain(n..).collect();
         let added_err_at: Vec<_> = cx.err_at.drain(ne..).collect();
         let added_cuts: Vec<_> = cx.cut.drain(nc..).collect();
-        cx.check_ix.retain(|_, (i, _, _)| *i < n);
+        cx.forget_checks_from(n);
         for (_, _, err_ix) in cx.check_ix.values_mut() {
             if err_ix.is_some_and(|e| e >= ne) {
                 *err_ix = None;
@@ -21212,6 +21235,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 ok,
                 kind: k,
                 ix,
+                why: CutWhy::Short,
             });
         }
         Ok(V::Seq(t, v, Repr::Tuple))
@@ -21431,6 +21455,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Some(why) => {
                         b.checks.truncate(mark.0);
                         b.err_at.truncate(mark.1);
+                        b.forget_checks_from(mark.0);
                         return Ok(Some(why.to_string()));
                     }
                     None => return Err(m),
@@ -23605,6 +23630,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut sub = cx.clone();
         sub.stmts = Vec::new();
         sub.checks = Vec::new();
+        sub.narrowing = Vec::new();
         sub.check_ix = HashMap::new();
         sub.check_floor = 0;
         sub.err_at = Vec::new();

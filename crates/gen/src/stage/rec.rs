@@ -265,6 +265,7 @@ struct Outer {
     check_ix: HashMap<(String, CheckClass), CheckIx>,
     err_at: Vec<(String, usize, usize, usize, usize, Kind, usize)>,
     cut: Vec<Cut>,
+    narrowing: Vec<Vec<narrow::Raised>>,
     truncs: usize,
     effects: crate::rt::Effects,
     logs: Vec<Log>,
@@ -291,6 +292,9 @@ impl Outer {
             check_ix: std::mem::take(&mut cx.check_ix),
             err_at: std::mem::take(&mut cx.err_at),
             cut: std::mem::take(&mut cx.cut),
+            // a check the body raises names the body's list, not a value an enclosing `ev`
+            // stages, which the checks the loop raises again past it witness
+            narrowing: std::mem::take(&mut cx.narrowing),
             truncs: cx.truncs,
             effects: std::mem::take(&mut cx.effects),
             logs: std::mem::take(&mut cx.logs),
@@ -323,13 +327,14 @@ impl Outer {
             && cx.dead == self.dead
             && cx.mult.len() == self.mult
             && cx.truncs == self.truncs
-            && cx.cut.is_empty()
+            && cx.cut.iter().all(|c| c.why == CutWhy::Witness)
             && cx.effects.run().is_empty()
             && cx.effects.start().is_empty()
             && checks.iter().all(|(_, k)| flags(*k));
         cx.check_ix = self.check_ix;
         cx.err_at = self.err_at;
         cx.cut = self.cut;
+        cx.narrowing = self.narrowing;
         cx.truncs = self.truncs;
         cx.effects = self.effects;
         cx.logs = self.logs;

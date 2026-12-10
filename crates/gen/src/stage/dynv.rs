@@ -973,6 +973,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let mut sub = cx.clone();
         sub.stmts = Vec::new();
         sub.checks = Vec::new();
+        sub.narrowing = Vec::new();
         sub.check_ix = HashMap::new();
         sub.check_floor = 0;
         sub.err_at = Vec::new();

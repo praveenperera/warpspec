@@ -1941,10 +1941,13 @@ fn compile_staged(
             // ahead of Incomplete so an unreachable incomplete branch cannot shadow them
             incomplete.push(format!("{label} ({})", missing.join(", ")));
             b.checks.truncate(action_checks);
+            b.forget_checks_from(action_checks);
+            // a value staged past its encoding that nothing read is no fault TLC meets before
+            // the missing variable
             let keep: BTreeSet<usize> = b
                 .cut
                 .iter()
-                .filter(|c| c.kind.overflows())
+                .filter(|c| c.kind.overflows() && c.why == stage::CutWhy::Short)
                 .map(|c| c.ix)
                 .chain(b.err_at.iter().map(|e| e.6))
                 .collect();
