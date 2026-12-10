@@ -2415,6 +2415,127 @@ fn real_rustc_runners_survive_their_build_directory_and_are_reused_in_turn() {
     assert!(!model_a.exists() && !model_b.exists(), "{pruned}");
 }
 
+/// The file under `dir`, at any depth, whose name `pick` accepts
+fn find_file(dir: &Path, pick: &dyn Fn(&str) -> bool) -> Option<PathBuf> {
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let entry = entry.unwrap();
+        let ft = entry.file_type().unwrap();
+        if ft.is_dir() {
+            if let Some(found) = find_file(&entry.path(), pick) {
+                return Some(found);
+            }
+        } else if ft.is_file() && entry.file_name().to_str().is_some_and(pick) {
+            return Some(entry.path());
+        }
+    }
+    None
+}
+
+/// A `--cpu-backend rustc` build cut short (Ctrl-C, a timeout, a killed check) leaves rustc's,
+/// LLVM's and the linker's scratch where rustc writes the host library: codegen objects, files
+/// written in place of an artifact, and rustc's metadata, linker and archive scratch
+/// directories. The next check builds over them with TLC's counts, `cache status` counts the
+/// build directory as managed `build`, and `cache clean --all` removes it. A foreign file inside
+/// such a scratch directory, or a symlink named like a codegen object, still makes the build
+/// directory foreign: the check refuses it and `cache clean --all` keeps it
+#[test]
+fn an_interrupted_rustc_build_leaves_a_build_directory_the_next_check_reuses() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let a = spec(t.path(), "CutA", 3);
+    let b = spec(t.path(), "CutB", 4);
+    let first = rustc_check(&a, &cache);
+    assert_eq!(counts(&first).0, 3, "{first}");
+    let target_dir = only_file(&v1.join("targets"));
+
+    // where rustc wrote the host library: a unit's `out/` under cargo 1.100, `deps/` before
+    let rlib = find_file(&target_dir.join("release"), &|n| {
+        n.starts_with("libwarpspec_host-") && n.ends_with(".rlib")
+    })
+    .expect("the build wrote the host library");
+    let out = rlib.parent().unwrap().to_path_buf();
+    let name = rlib.file_name().unwrap().to_str().unwrap();
+    let unit = &name["lib".len()..name.len() - ".rlib".len()];
+    let cgu = format!("{unit}.0a1b2c3d4e5f6g7h8i9j0k1l2.1abcdef.rcgu.o");
+    let leftovers = [
+        cgu.clone(),
+        format!("{cgu}.temp-stream-Ab12Cd"),
+        format!("{name}.temp-archive-a1b2c3d.a"),
+        format!("{unit}.tmp0a1b2c3"),
+        format!(".{unit}.123456"),
+        "rmetaAb12Cd/full.rmeta".to_owned(),
+        "rustcXy34Zw/lib.rmeta".to_owned(),
+        "rustcXy34Zw/lib.rmeta-link".to_owned(),
+        "rustcXy34Zw/symbols.o".to_owned(),
+        ".tmpQw56Er.temp-archive/tmp.a".to_owned(),
+    ];
+    for rel in &leftovers {
+        let path = out.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"partial").unwrap();
+    }
+    std::fs::create_dir_all(out.join("rustcXy34Zw/raw-dylibs")).unwrap();
+
+    let second = rustc_check(&b, &cache);
+    assert_eq!(second["result"], "ok", "{second}");
+    assert_eq!(counts(&second).0, 4, "{second}");
+    assert_eq!(second["cache"]["hit"], false, "{second}");
+    let st = status_json(&cache, None);
+    let areas = st["areas"].as_array().unwrap();
+    let build = areas.iter().find(|a| a["name"] == "build");
+    assert_eq!(build.map(|b| &b["entries"]), Some(&Value::from(1)), "{st}");
+    assert!(areas.iter().all(|a| a["name"] != "other"), "{st}");
+
+    // a foreign file in rustc's scratch, or a symlink named like its object, is not rustc's
+    for (rel, link) in [
+        ("rmetaAb12Cd/notes.txt", false),
+        ("x.0a1b2c3d.1abcdef.rcgu.o", true),
+    ] {
+        let path = out.join(rel);
+        if !link {
+            std::fs::write(&path, "mine").unwrap();
+        } else if cfg!(unix) {
+            #[cfg(unix)]
+            std::os::unix::fs::symlink(t.path().join("CutA.tla"), &path).unwrap();
+        } else {
+            // a directory is no codegen object either
+            std::fs::create_dir(&path).unwrap();
+        }
+        let mut cmd = bare(&["check", "--cpu", "--cpu-backend", "rustc", "--cache-dir"]);
+        let refused = cmd
+            .arg(&cache)
+            .arg(spec(t.path(), "CutC", 5))
+            .output()
+            .unwrap();
+        let said = format!(
+            "{}{}",
+            stdout(&refused),
+            String::from_utf8_lossy(&refused.stderr)
+        );
+        assert_eq!(refused.status.code(), Some(1), "{rel}: {said}");
+        assert!(
+            said.contains("refusing to build into contaminated or symlinked build directory"),
+            "{rel}: {said}"
+        );
+        run_ok(bare(&["cache", "clean", "--all", "--json", "--cache-dir"]).arg(&cache));
+        assert!(
+            std::fs::symlink_metadata(&path).is_ok() && target_dir.is_dir(),
+            "{rel}: cache clean removed a foreign build directory"
+        );
+        std::fs::remove_file(&path)
+            .or_else(|_| std::fs::remove_dir(&path))
+            .unwrap();
+    }
+
+    // with only rustc's own scratch left, `cache clean --all` removes the build directory
+    for rel in &leftovers {
+        assert!(out.join(rel).is_file(), "{rel} is gone before the clean");
+    }
+    run_ok(bare(&["cache", "clean", "--all", "--json", "--cache-dir"]).arg(&cache));
+    assert!(!target_dir.exists(), "cache clean kept a build directory");
+}
+
 /// `cache status`, `--json` of `bare` with `args`, on `cache`
 fn cache_json(cache: &Path, args: &[&str]) -> Value {
     let mut cmd = bare(args);

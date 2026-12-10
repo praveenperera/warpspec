@@ -1279,7 +1279,8 @@ pub fn classify_retention(top: &str, name: &str, versions: &ActiveVersions) -> R
 /// - a top-level, target-triple or profile child cargo does not write there, such as `debug/`,
 ///   a user's file, or a module (`Limits.tla`) a check could load with `--lib`
 /// - a non-empty `tmp/`, or a file or directory under `deps/`, `build/`, `.fingerprint/`,
-///   `incremental/` or `examples/` that is not named like a crate's build output
+///   `incremental/` or `examples/` that is neither named like a crate's build output nor
+///   scratch an interrupted compile left there (`BuildLeftover`)
 /// - a TLA+ module (`.tla`) at any depth
 pub fn is_legacy_target(root: &Path, target_dir: &Path) -> bool {
     if !matches!(
@@ -1456,11 +1457,12 @@ fn is_host_profile(release: &Path, host: &mut bool) -> bool {
             }
             kind == FileKind::Dir && is_crate_output(name) && is_incremental_dir(path)
         }),
-        (FileKind::Dir, "deps" | "examples") => each_child(path, |kind, name, _| {
+        (FileKind::Dir, "deps" | "examples") => each_child(path, |kind, name, path| {
             if kind == FileKind::File && is_host_dep_artifact(name) {
                 *host = true;
             }
-            kind == FileKind::File && is_crate_artifact(name)
+            (kind == FileKind::File && is_crate_artifact(name))
+                || is_build_leftover(kind, name, path, is_crate_artifact)
         }),
         _ => false,
     })
@@ -1492,11 +1494,12 @@ fn is_oxide_profile(release: &Path, kernels: &mut bool) -> bool {
             }
             kind == FileKind::Dir && is_crate_output(name) && is_incremental_dir(path)
         }),
-        (FileKind::Dir, "deps" | "examples") => each_child(path, |kind, name, _| {
+        (FileKind::Dir, "deps" | "examples") => each_child(path, |kind, name, path| {
             if kind == FileKind::File && is_oxide_dep_artifact(name) {
                 *kernels = true;
             }
-            kind == FileKind::File && is_oxide_crate_artifact(name)
+            (kind == FileKind::File && is_oxide_crate_artifact(name))
+                || is_build_leftover(kind, name, path, is_oxide_crate_artifact)
         }),
         _ => false,
     })
@@ -1588,10 +1591,141 @@ fn is_build_script_dir(dir: &Path) -> bool {
 /// `.tla` modules
 fn is_build_out_dir(dir: &Path) -> bool {
     each_child(dir, |kind, name, path| match kind {
+        _ if is_build_leftover(kind, name, path, is_build_out_file) => true,
         FileKind::File => is_build_out_file(name),
         FileKind::Dir => is_crate_output(name) && is_build_out_dir(path),
         FileKind::Special => false,
     })
+}
+
+/// Scratch rustc, LLVM or the linker writes beside a crate's output (in a unit's `out/` under
+/// cargo 1.100, in `deps/` before) and removes once the step that made it finishes. A build cut
+/// short (Ctrl-C, a timeout, a killed check) keeps it, and the next build writes its own beside
+/// it, overwriting any of the same name
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BuildLeftover {
+    /// A codegen unit's object, `<crate>[-<hash>].<cgu>.<disambiguator>.rcgu.o`
+    CodegenObject,
+    /// A file written in place of the artifact `<artifact>`: LLVM's
+    /// `<artifact>.temp-stream-XXXXXX` and `<artifact>.temp-archive-XXXXXXX.a`, lld's
+    /// `<artifact>.tmpXXXXXXX`, or mold's `.<artifact>.<pid>`
+    PartialArtifact,
+    /// rustc's metadata scratch directory, `rmetaXXXXXX/`
+    MetadataDir,
+    /// rustc's linker scratch directory, `rustcXXXXXX/`
+    LinkerDir,
+    /// rustc's archive scratch directory, `.tmpXXXXXX.temp-archive/`
+    ArchiveDir,
+}
+
+impl BuildLeftover {
+    /// The leftover named `name` of kind `kind`, where `artifact` tells the artifacts that
+    /// directory holds, which a partial file must be named after
+    fn parse(kind: FileKind, name: &str, artifact: impl Fn(&str) -> bool) -> Option<Self> {
+        match kind {
+            FileKind::File if is_codegen_object(name) => Some(Self::CodegenObject),
+            FileKind::File => partial_artifact(name)
+                .filter(|a| artifact(a) || is_codegen_object(a))
+                .map(|_| Self::PartialArtifact),
+            FileKind::Dir if is_random_suffix(name.strip_prefix("rmeta"), 6) => {
+                Some(Self::MetadataDir)
+            }
+            FileKind::Dir if is_random_suffix(name.strip_prefix("rustc"), 6) => {
+                Some(Self::LinkerDir)
+            }
+            FileKind::Dir => {
+                let random = name
+                    .strip_prefix(".tmp")
+                    .and_then(|n| n.strip_suffix(".temp-archive"));
+                is_random_suffix(random, 6).then_some(Self::ArchiveDir)
+            }
+            FileKind::Special => None,
+        }
+    }
+
+    /// Whether the leftover at `path` holds only what rustc writes in it, with no symlink or
+    /// special file
+    fn holds_only_its_own(self, path: &Path) -> bool {
+        match self {
+            Self::CodegenObject | Self::PartialArtifact => true,
+            Self::MetadataDir => each_child(path, |kind, name, _| {
+                kind == FileKind::File && matches!(name, "full.rmeta" | "lib.rmeta")
+            }),
+            Self::LinkerDir => each_child(path, |kind, name, path| match kind {
+                FileKind::File => is_linker_scratch_file(name),
+                FileKind::Dir => {
+                    name == "raw-dylibs"
+                        && each_child(path, |kind, name, _| {
+                            kind == FileKind::File && is_crate_artifact(name)
+                        })
+                }
+                FileKind::Special => false,
+            }),
+            Self::ArchiveDir => each_child(path, |kind, name, _| {
+                kind == FileKind::File && name == "tmp.a"
+            }),
+        }
+    }
+}
+
+/// Whether `name` of kind `kind` at `path` is a [`BuildLeftover`] of a directory whose
+/// artifacts `artifact` tells
+fn is_build_leftover(
+    kind: FileKind,
+    name: &str,
+    path: &Path,
+    artifact: impl Fn(&str) -> bool,
+) -> bool {
+    BuildLeftover::parse(kind, name, artifact).is_some_and(|l| l.holds_only_its_own(path))
+}
+
+/// `<crate>[-<hash>].<cgu>.<disambiguator>.rcgu.o`, the object rustc writes for one codegen unit
+fn is_codegen_object(name: &str) -> bool {
+    name.strip_suffix(".rcgu.o").is_some_and(|stem| {
+        let mut parts = stem.split('.');
+        parts.clone().count() >= 2 && parts.all(is_crate_output)
+    })
+}
+
+/// The artifact a partially written file stands in for: `<artifact>` of LLVM's
+/// `<artifact>.temp-stream-XXXXXX` and `<artifact>.temp-archive-XXXXXXX.a`, lld's
+/// `<artifact>.tmpXXXXXXX`, or mold's `.<artifact>.<pid>`
+fn partial_artifact(name: &str) -> Option<&str> {
+    if let Some((artifact, random)) = name.rsplit_once(".temp-stream-")
+        && is_random_suffix(Some(random), 6)
+    {
+        return Some(artifact);
+    }
+    if let Some((artifact, random)) = name
+        .strip_suffix(".a")
+        .and_then(|n| n.rsplit_once(".temp-archive-"))
+        && is_random_suffix(Some(random), 7)
+    {
+        return Some(artifact);
+    }
+    if let Some((artifact, random)) = name.rsplit_once(".tmp")
+        && is_random_suffix(Some(random), 7)
+    {
+        return Some(artifact);
+    }
+    let (artifact, pid) = name.strip_prefix('.')?.rsplit_once('.')?;
+    is_digits(pid).then_some(artifact)
+}
+
+/// Whether `random` is the `len` letters and digits a temporary file name template fills in
+fn is_random_suffix(random: Option<&str>, len: usize) -> bool {
+    random.is_some_and(|r| r.len() == len && r.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// A file rustc writes in its linker scratch directory: the rlib's metadata object
+/// (`lib.rmeta`) and its link list (`lib.rmeta-link`), the exported symbols object
+/// (`symbols.o`), or a long command line (`linker-arguments`)
+fn is_linker_scratch_file(name: &str) -> bool {
+    name == "linker-arguments"
+        || name.split_once('.').is_some_and(|(stem, ext)| {
+            is_crate_output(stem)
+                && matches!(ext, "o" | "rmeta" | "rmeta-link" | "def" | "a" | "lib")
+        })
 }
 
 fn is_build_out_file(name: &str) -> bool {

@@ -2,6 +2,7 @@
 
 ## [Unreleased]
 
+- A `--cpu-backend rustc` build cut short (Ctrl-C, a timeout, a killed check) no longer leaves its build directory refused as contaminated. rustc's codegen objects (`*.rcgu.o`), the files LLVM and the linker write in place of an artifact (`*.temp-stream-*`, `*.temp-archive-*.a`, lld's `*.tmpXXXXXXX`, mold's `.<artifact>.<pid>`) and rustc's metadata, linker and archive scratch directories count as the build's own, so the next check builds over them and `cache status`, `cache prune` and `cache clean` manage the directory as before. A foreign file or a symlink anywhere in it still makes it refused and kept.
 - Packed the plain CPU search's frontier (`crates/store/src/packed.rs`) and the spill tier's frontier chunks (in memory and on disk) as XOR-delta blocks of up to 1,024 states, cutting frontier memory and spill traffic by roughly an order of magnitude on large models.
 - Kept the spill tier's runs and frontier chunks in whatever host memory `--auto-ram` leaves beside its tables and working buffers, and exposed `warpspec check --auto-ram BYTES`.
 - Kept a full 2^32-slot auto-sized fingerprint table's keys in memory inside a growable compact hot tier (~6 bytes/state, releasing vacated Linux pages via `madvise`) whenever the budget leaves room, instead of spilling straight to sorted runs on disk.
