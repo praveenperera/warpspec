@@ -392,7 +392,7 @@ Next == Fan \\/ Stay
 /// prunes (or on a kept initial state after a failing pruned one) cannot match both TLC's
 /// stopping run (which stops at First and prints only `<<"later", 0>>`) and `-continue`
 /// (which prints `0, 1, 2` in Init's order), so the generator refuses it instead of printing
-/// out of order
+/// out of order. A cold check answers from the interpreter, which runs both as TLC does
 #[test]
 fn a_pruned_initial_state_with_invariant_effects_is_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -447,24 +447,32 @@ Small == x # 1
                 args.extend_from_slice(extra);
                 let out = run(&args);
                 let v = json(&out);
-                if b == AUTO_COLD && extra.is_empty() {
-                    // tier 0 checks the initial states in Init's order, invariants and effects
-                    // as TLC does, so its stopping run is TLC's (2026.11.28, -workers 1): the
-                    // print on x = 0 and First on the pruned x = 1, or a pass printing each
-                    let (exit, printed): (i32, &[&str]) = if name == "PrunedPrintPass" {
-                        (
-                            0,
-                            &["<<\"later\", 0>>", "<<\"later\", 1>>", "<<\"later\", 2>>"],
-                        )
-                    } else {
-                        (12, &["<<\"later\", 0>>"])
+                if b == AUTO_COLD {
+                    // a cold check answers from the interpreter, which checks the initial states
+                    // in Init's order, invariants and effects as TLC does, so its stopping run is
+                    // TLC's (2026.11.28, -workers 1): the print on x = 0 and First on the pruned
+                    // x = 1, or a pass printing each. Its `--continue` is TLC's `-continue`:
+                    // each initial state's prints, except where First fails before Later on
+                    // KeptPrintAfterPrunedFail's x = 1, with 5 generated, 2 distinct, depth 1,
+                    // and exit 12 where an invariant failed, as `check --continue` reports it
+                    let all: &[&str] =
+                        &["<<\"later\", 0>>", "<<\"later\", 1>>", "<<\"later\", 2>>"];
+                    let (exit, printed): (i32, &[&str]) = match (name, extra.is_empty()) {
+                        ("PrunedPrintPass", _) => (0, all),
+                        (_, true) => (12, &all[..1]),
+                        ("KeptPrintAfterPrunedFail", false) => (12, &[all[0], all[2]]),
+                        (_, false) => (12, all),
                     };
-                    assert_eq!(out.status.code(), Some(exit), "{name} {b}: {v}");
-                    assert_eq!(prints(&v), printed, "{name} {b}: {v}");
-                    if exit == 0 {
-                        assert_eq!(counts(&v), (2, 5, 1), "{name} {b}: {v}");
-                    } else {
-                        assert_eq!(v["violation"]["property"], "First", "{name} {b}: {v}");
+                    assert_eq!(out.status.code(), Some(exit), "{name} {b} {extra:?}: {v}");
+                    assert_eq!(prints(&v), printed, "{name} {b} {extra:?}: {v}");
+                    if exit == 0 || !extra.is_empty() {
+                        assert_eq!(counts(&v), (2, 5, 1), "{name} {b} {extra:?}: {v}");
+                    }
+                    if exit != 0 {
+                        assert_eq!(
+                            v["violation"]["property"], "First",
+                            "{name} {b} {extra:?}: {v}"
+                        );
                     }
                     continue;
                 }
@@ -664,13 +672,17 @@ Inv == x = 0
 
 /// One initial state fans out to 800 successors. On two workers under a 4 KiB budget the
 /// table grows to 256 slots and the search moves to the compact set and the spill tier in
-/// the middle of the level; TLC (2026.11.28) prints each of the 801 states' invariant once
-/// and counts 1601 generated, 801 distinct, depth 2, which the hand-off must keep
+/// the middle of the level; TLC (2026.11.28) counts 1601 generated, 801 distinct, depth 2,
+/// which the hand-off must keep. The same model with an invariant that prints each state,
+/// as TLC prints each of the 801 once, stops at the budget instead, as the spill tier refuses
+/// a model that prints, before it writes anything to the spill directory
 #[test]
 fn a_mid_level_spill_checks_each_waiting_state_once() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
-    let tla = "---- MODULE DuplicatePrint ----
+    let tla = |name: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----
 EXTENDS Naturals, TLC
 VARIABLE x
 TypeOK == x \\in 0..800
@@ -678,51 +690,45 @@ Init == x = 0
 Fan == x = 0 /\\ x' \\in 1..800
 Stay == x # 0 /\\ UNCHANGED x
 Next == Fan \\/ Stay
-Inv == PrintT(<<\"inv\", x>>)
+Inv == {inv}
 ====
-";
+"
+        )
+    };
+    let quiet = tla("MidSpill", "x # 801");
+    let printing = tla("DuplicatePrint", "PrintT(<<\"inv\", x>>)");
     let cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
+    let budget = |spill: &Path| {
+        [
+            "--threads".to_string(),
+            "2".to_string(),
+            "--auto-ram".to_string(),
+            "4096".to_string(),
+            "--auto-spill-dir".to_string(),
+            arg(spill).to_string(),
+            "--no-dense-bitmap".to_string(),
+        ]
+    };
     // the runners alone, as tier 0 has no memory budget to spill past, on the hashed table:
     // a one-word model's dense bitmap would fit these budgets beside the packed frontier
     for b in ["jit", "rustc"] {
         let _ = std::fs::remove_dir_all(&spill);
         std::fs::create_dir_all(&spill).expect("spill dir");
-        let out = run_bfs_direct(
-            dir.path(),
-            "DuplicatePrint",
-            tla,
-            cfg,
-            b,
-            &[
-                "--threads",
-                "2",
-                "--auto-ram",
-                "4096",
-                "--auto-spill-dir",
-                arg(&spill),
-                "--no-dense-bitmap",
-            ],
-        );
+        let args = budget(&spill);
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        let out = run_bfs_direct(dir.path(), "MidSpill", &quiet, cfg, b, &args);
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "{b}: {stderr}");
+        assert!(out.status.success(), "MidSpill {b}: {stderr}");
         assert!(
             stderr.contains("moving to the compact set and spilling"),
-            "{b}: expected a spill:\n{stderr}"
+            "MidSpill {b}: expected a spill:\n{stderr}"
         );
         let text = stdout(&out);
-        let mut got: Vec<&str> = text
-            .lines()
-            .filter_map(|l| l.strip_prefix("print: "))
-            .collect();
-        assert_eq!(got.len(), 801, "{b}: {text}");
-        got.sort_unstable();
-        got.dedup();
-        assert_eq!(got.len(), 801, "{b}: a state's invariant printed twice");
         let summary: Value = text
             .lines()
             .last()
             .and_then(|l| serde_json::from_str(l).ok())
-            .unwrap_or_else(|| panic!("summary JSON for {b}: {text}"));
+            .unwrap_or_else(|| panic!("summary JSON for MidSpill {b}: {text}"));
         assert_eq!(
             (
                 summary["distinct"].as_u64(),
@@ -730,7 +736,31 @@ Inv == PrintT(<<\"inv\", x>>)
                 summary["depth"].as_u64()
             ),
             (Some(801), Some(1601), Some(2)),
-            "{b}: {summary}"
+            "MidSpill {b}: {summary}"
+        );
+
+        let _ = std::fs::remove_dir_all(&spill);
+        std::fs::create_dir_all(&spill).expect("spill dir");
+        let out = run_bfs_direct(dir.path(), "DuplicatePrint", &printing, cfg, b, &args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(
+            !out.status.success(),
+            "DuplicatePrint {b}: expected a stop:\n{stderr}"
+        );
+        assert!(
+            stderr.contains("memory budget")
+                && stderr.contains("prints with Print or PrintT")
+                && stderr.contains("so the search stops here"),
+            "DuplicatePrint {b}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("moving to the compact set and spilling"),
+            "DuplicatePrint {b}: must not spill:\n{stderr}"
+        );
+        assert_eq!(
+            std::fs::read_dir(&spill).expect("spill dir").count(),
+            0,
+            "DuplicatePrint {b}: spill dir must stay empty"
         );
     }
 }
@@ -813,10 +843,11 @@ Inv == TLCGet(\"level\") <= 2
     }
 }
 
-/// On two workers the compact set and the spill tier do Init's invariant prints once: Init's
-/// walk in TLC's order prints them as it checks the initial states, and the seed inserts those
-/// states without checking them again. TLC (2026.11.28, `-workers 2`): 100, 101, 102, with 4
-/// states generated, 3 distinct, depth 3
+/// On two workers the compact set does Init's invariant prints once: Init's walk in TLC's
+/// order prints them as it checks the initial states, and the seed inserts those states
+/// without checking them again. TLC (2026.11.28, `-workers 2`): 100, 101, 102, with 4 states
+/// generated, 3 distinct, depth 3. The invariant prints on every state, so `--spill` refuses
+/// the model before Init runs, printing nothing
 #[test]
 fn compact_and_spill_print_init_invariants_once() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -834,24 +865,34 @@ I == PrintT(100 + x)
     let compact = ["--compact", "1024", "--slots", "1024"];
     let spilled = [&compact[..], &["--spill", arg(&spill), "--spill-ram", "0"]].concat();
     for b in BACKENDS {
-        for extra in [&[][..], &compact[..], &spilled[..]] {
-            let mut args = vec![
-                "check",
-                arg(&spec),
-                arg(&conf),
-                "--cpu",
-                "--cpu-backend",
-                b,
-                "--threads",
-                "2",
-                "--json",
-            ];
-            args.extend_from_slice(extra);
-            let out = run(&args);
+        let base = [
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--threads",
+            "2",
+            "--json",
+        ];
+        for extra in [&[][..], &compact[..]] {
+            let out = run(&[&base[..], extra].concat());
             let v = json(&out);
             assert_eq!(out.status.code(), Some(0), "{b} {extra:?}: {v}");
             assert_eq!(counts(&v), (3, 4, 3), "{b} {extra:?}: {v}");
             assert_eq!(prints(&v), ["100", "101", "102"], "{b} {extra:?}: {v}");
         }
+        let _ = std::fs::remove_dir_all(&spill);
+        let out = run(&[&base[..], &spilled[..]].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{b} spill: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("prints with Print or PrintT")),
+            "{b} spill: {v}"
+        );
+        assert!(prints(&v).is_empty(), "{b} spill: {v}");
     }
 }
