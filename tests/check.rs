@@ -1523,6 +1523,154 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
     }
 }
 
+/// A set member's unbounded integer field, `sv : Nat` in SparseNatFieldOverflow's TypeOK, is
+/// packed in `--int-bits` bits as an unbounded scalar is: TLC counts sv to 40, past the 31 that
+/// 5 bits hold, so without widening the run must stop with an encoding overflow rather than
+/// wrap sv to 0, and widened, by `warpspec check` itself or by `--int-bits 6`, it reaches
+/// TLC's counts
+#[test]
+fn a_set_members_unbounded_field_overflows_rather_than_wraps() {
+    let (spec, cfg, result, want) = regress_verdict("SparseNatFieldOverflow");
+    assert_eq!(result, "success");
+    for backend in ["jit", "rustc"] {
+        let check = |extra: &[&str]| {
+            let mut args = vec![
+                "check",
+                spec.as_str(),
+                cfg.as_str(),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            let out = run(&args);
+            let v = json(&out);
+            (out.status.code(), v)
+        };
+        let (code, v) = check(&["--no-auto-widen"]);
+        assert_eq!(code, Some(1), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{backend}: {v}");
+        assert!(v["stats"].is_null(), "{backend}: {v}");
+        assert_eq!(
+            v["notes"][0], "msgs{_}.sv: no upper bound; encoded up to 31 (overflow is detected)",
+            "{backend}"
+        );
+        for extra in [&[][..], &["--int-bits", "6", "--no-auto-widen"]] {
+            let (code, v) = check(extra);
+            assert_eq!(code, Some(0), "{backend} {extra:?}: {v}");
+            assert_eq!(v["cpu_backend"], backend, "{v}");
+            assert_eq!(Some(counts(&v)), want, "{backend} {extra:?}: {v}");
+        }
+    }
+    // tier 0 default cold check agrees with TLC too
+    let out = run(&["check", &spec, &cfg, "--cpu", "--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "auto: {v}");
+    assert_eq!(Some(counts(&v)), want, "auto: {v}");
+}
+
+/// A union stored into a sparse set of a narrower member type rekeys its operands into the
+/// set's type, and still stops the run as an encoding overflow where TLC finds TypeOK violated:
+/// past the set's slots, or with a record the type cannot hold. A union the variable's type
+/// does not list matches TLC's counts (specs/regress/SparseStoreWide.tla)
+#[test]
+fn sparse_store_of_a_wider_union_matches_tlc_or_overflows() {
+    for backend in ["jit", "rustc"] {
+        let (spec, cfg, result, want) = regress_verdict("SparseStoreWide");
+        let check = |spec: &str, cfg: &str| {
+            let out = run(&[
+                "check",
+                spec,
+                cfg,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            (out, v)
+        };
+        let (out, v) = check(&spec, &cfg);
+        assert!(
+            !v["notes"].to_string().contains("held as handles"),
+            "{backend}: {v}"
+        );
+        assert_tlc_verdict(backend, &out, &v, &result, want);
+        for cfg in ["SparseStoreOverflow", "SparseStoreOutside"] {
+            let (out, v) = check(
+                "tests/specs/SparseStoreOverflow.tla",
+                &format!("tests/specs/{cfg}.cfg"),
+            );
+            assert_eq!(out.status.code(), Some(1), "{cfg} {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "encoding_overflow",
+                "{cfg} {backend}: {v}"
+            );
+        }
+    }
+}
+
+/// Sparse sets of records take the sets an action builds for them as TLC's sets do and stay
+/// sparse, rather than falling back to the interned arena: each fixture's counts are TLC's
+/// (specs/regress/manifest.json) on each CPU backend and storage mode
+#[test]
+fn sparse_fixtures_stay_sparse_and_match_tlc() {
+    // `IF c THEN {[...]} ELSE {}` over records too many to list, in \cup, \, UNION and IF
+    const MODULES: &[&str] = &["SparseGuardedCup", "SparseNatField", "SparseStoreWide"];
+    for name in MODULES {
+        let (spec, cfg, result, want) = regress_verdict(name);
+        for backend in ["auto", "jit", "rustc"] {
+            let out = run(&[
+                "check",
+                &spec,
+                &cfg,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            let tag = format!("{name} {backend}");
+            assert!(
+                !v["notes"].to_string().contains("held as handles"),
+                "{tag}: {v}"
+            );
+            assert_tlc_verdict(&tag, &out, &v, &result, want);
+        }
+        // compact and spill storage modes on JIT agree too
+        let spill = tempfile::tempdir().expect("spill dir");
+        for (mode, extra) in [
+            ("compact", vec!["--compact", "4096"]),
+            (
+                "spill",
+                vec![
+                    "--compact",
+                    "4096",
+                    "--spill",
+                    spill.path().to_str().expect("utf-8"),
+                    "--spill-ram",
+                    "16M",
+                ],
+            ),
+        ] {
+            let mut args = vec![
+                "check",
+                &spec,
+                &cfg,
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--json",
+            ];
+            args.extend_from_slice(&extra);
+            let out = run(&args);
+            let v = json(&out);
+            assert_tlc_verdict(&format!("{name} {mode}"), &out, &v, &result, want);
+        }
+    }
+}
+
 /// A CONSTRAINT bound on a sparse set's size leaves room for one member more; a successor
 /// past even that is checked against the invariants on the values its action built, all its
 /// members kept, and then pruned, as TLC does. The JIT checks those pruned states as the rustc
@@ -1781,8 +1929,13 @@ fn generator_parity_fixtures_match_tlc() {
         "BagSparse",
         "BagVarRecord",
         "VarRecordDomain",
+        "SparseNatField",
+        "NatSubsetKey",
+        "NatSubsetVariant",
         "InvRuntimeNotBoolean",
         "InitPrunedInvError",
+        "SparseBitsetUnion",
+        "SparseUnionNewBitset",
     ];
     let manifest: Value = serde_json::from_str(
         &std::fs::read_to_string(repo().join("specs/regress/manifest.json")).expect("manifest"),
@@ -7634,12 +7787,301 @@ fn assert_tlc_verdict(
     }
 }
 
+/// `--max-code-mb` and `--max-temps` set the generator's limits and key the cached model: a
+/// set over 400 values packs as a bitset under the default limit and matches TLC; under a
+/// 1 MB limit it is held as interned handles, where this model's Recv, which forks at a
+/// member, is refused, so the error names the bitset's size and the limit that lets it
+/// through; and a staging limit stops generation with the flag that raises it
+#[test]
+fn generator_limits_are_flags_that_key_the_model() {
+    let spec = "specs/regress/CodeLimit.tla";
+    let check = |extra: &[&str]| -> (Output, Value) {
+        let out = run(&[
+            &["check", spec, "--cpu", "--cpu-backend", "jit", "--json"][..],
+            extra,
+        ]
+        .concat());
+        let v = json(&out);
+        (out, v)
+    };
+    let message = |v: &Value| v["error"]["message"].as_str().unwrap_or("").to_string();
+
+    // TLC's counts (results/tlc/regress/code_limit-w1.log), on tier 0 and JIT
+    let out_auto = run(&["check", spec, "--cpu", "--json"]);
+    let v_auto = json(&out_auto);
+    assert_eq!(out_auto.status.code(), Some(0), "{v_auto}");
+    assert_eq!(counts(&v_auto), (602, 1002, 3), "{v_auto}");
+
+    let (out, v) = check(&[]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (602, 1002, 3), "{v}");
+    let (out, v) = check(&["--max-code-mb", "0"]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (602, 1002, 3), "{v}");
+
+    // the model the default limit cached is not the one a 1 MB limit gives
+    let (out, v) = check(&["--max-code-mb", "1"]);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    let msg = message(&v);
+    assert!(
+        msg.starts_with("generated code is ")
+            && msg.contains("MB, over the 1 MB limit (--max-code-mb ")
+            && msg.contains("lets it through), and the model does not generate with msgs held as interned handles instead: "),
+        "{v}"
+    );
+    // the limit it names lets the bitset through
+    let through = msg
+        .split("(--max-code-mb ")
+        .nth(1)
+        .and_then(|r| r.split(' ').next())
+        .expect("a limit");
+    let (out, v) = check(&["--max-code-mb", through]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (602, 1002, 3), "{v}");
+
+    let (out, v) = check(&["--max-temps", "1000"]);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert!(
+        message(&v).contains("staged code passed 1000 temporaries")
+            && message(&v).contains("--max-temps raises the limit"),
+        "{v}"
+    );
+}
+
+/// An action's `\E` over a set of interned values that assigns inside walks the members as a
+/// loop level of one slot, beside a second bound or inside another `\E`, with the members'
+/// parts indexing packed functions, through a nested EXCEPT path too, and deciding IFs and
+/// CASEs; an error in the body stops the run at the state and action where TLC stops,
+/// whether a member raises it or every member does. Each verdict and count is TLC's
+/// (specs/regress/manifest.json), on one worker and on four
+#[test]
+fn interned_action_exists_follows_tlc() {
+    for (cfg, action) in [
+        ("InternActionExists", None),
+        ("InternActionNest", None),
+        ("InternActionRecords", None),
+        ("InternActionError", Some("Past")),
+        ("InternActionErrorNone", Some("None")),
+    ] {
+        let (spec, cfg_path, result, want) = regress_verdict(cfg);
+        for threads in ["1", "4"] {
+            let out = run_without_toolchain(&[
+                "check",
+                &spec,
+                &cfg_path,
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--threads",
+                threads,
+                "--json",
+            ]);
+            let v = json(&out);
+            let tag = format!("{cfg} {threads}");
+            assert_eq!(v["cpu_backend"], "jit", "{tag}: {v}");
+            // the loop runs over the arena's members, so the set must be interned; SYMMETRY
+            // keeps InternActionRecords's records packed as a sparse set, which permutes them
+            if cfg != "InternActionRecords" {
+                assert!(
+                    v["notes"].to_string().contains("msgs: held as handles"),
+                    "{tag}: {v}"
+                );
+            }
+            let Some(action) = action else {
+                assert_tlc_verdict(&tag, &out, &v, &result, want);
+                continue;
+            };
+            assert_eq!(result, "evaluation error", "{tag}");
+            // TLC's exit for an error computing a successor, after Init and one Grow
+            assert_eq!(out.status.code(), Some(75), "{tag}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{tag}: {v}");
+            assert_eq!(v["error"]["action"], action, "{tag}: {v}");
+            let steps: Vec<&str> = v["trace"]
+                .as_array()
+                .expect("a trace")
+                .iter()
+                .map(|s| s["action"].as_str().expect("an action"))
+                .collect();
+            assert_eq!(steps, ["Initial predicate", "Grow"], "{tag}: {v}");
+        }
+        // rustc backend agrees too
+        let out = run(&[
+            "check",
+            &spec,
+            &cfg_path,
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        if let Some(action) = action {
+            assert_eq!(out.status.code(), Some(75), "{cfg} rustc: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{cfg} rustc: {v}");
+            assert_eq!(v["error"]["action"], action, "{cfg} rustc: {v}");
+        } else {
+            assert_tlc_verdict(&format!("{cfg} rustc"), &out, &v, &result, want);
+        }
+    }
+    // a body that forks at a member would walk the members out of TLC's order, one arm's loop
+    // before the other's, and a set only the arena lists cannot unroll: it is refused, where
+    // TLC finds 49 distinct states of 80 generated
+    let out = run_without_toolchain(&[
+        "check",
+        "tests/specs/InternActionFork.tla",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("forks inside")),
+        "{v}"
+    );
+}
+
+/// Regression tests for soundness edge cases in interned `\E` loops and sparse-bitset unions:
+/// an empty later bound does not hide a non-set earlier bound (`InternActionBadDom` and
+/// `InternActionBadDomTup`), an earlier member's invariant violation is reported before a
+/// later member's guard error (`InternActionEarlyInv`), a packed record EXCEPT with an
+/// arena-held key succeeds for strings (`InternActionRecKeyGood`) and stops with TLC's exit
+/// 75 for an untyped model value (`InternActionRecKey`), and neither an invariant union nor a
+/// set difference dropping out-of-universe members falsely overflows against a wide bitset
+/// variable's universe (`SparseBitsetTransientUnion`)
+#[test]
+fn interned_action_exists_and_sparse_union_edge_cases_match_tlc() {
+    for backend in ["auto", "jit", "rustc"] {
+        // Non-set first bound (arena int or tuple) before an empty bound -> exit 75
+        for cfg in [
+            "tests/specs/InternActionBadDom.cfg",
+            "tests/specs/InternActionBadDomTup.cfg",
+        ] {
+            let out = run(&[
+                "check",
+                "tests/specs/InternActionBadDom.tla",
+                cfg,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            if backend != "auto" {
+                assert!(
+                    v["notes"].to_string().contains("msgs: held as handles"),
+                    "{cfg} {backend} must exercise arena path: {v}"
+                );
+            }
+            assert_eq!(out.status.code(), Some(75), "{cfg} {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "next_evaluation",
+                "{cfg} {backend}: {v}"
+            );
+        }
+
+        // Earlier member violates Inv before later member raises index error (exit 12)
+        let out = run(&[
+            "check",
+            "tests/specs/InternActionEarlyInv.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        if backend != "auto" {
+            assert!(
+                v["notes"].to_string().contains("msgs: held as handles"),
+                "EarlyInv {backend} must exercise arena path: {v}"
+            );
+        }
+        assert_eq!(out.status.code(), Some(12), "EarlyInv {backend}: {v}");
+        assert_eq!(v["result"], "violation", "EarlyInv {backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "EarlyInv {backend}: {v}");
+
+        // Untyped model value arena key on packed record EXCEPT -> exit 75;
+        // valid string arena key on packed record EXCEPT -> TLC counts (9, 9, 4)
+        let out = run(&[
+            "check",
+            "tests/specs/InternActionRecKey.tla",
+            "tests/specs/InternActionRecKey.cfg",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        if backend != "auto" {
+            assert!(
+                v["notes"].to_string().contains("msgs: held as handles"),
+                "RecKeyBad {backend} must exercise arena path: {v}"
+            );
+        }
+        assert_eq!(out.status.code(), Some(75), "RecKeyBad {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "next_evaluation",
+            "RecKeyBad {backend}: {v}"
+        );
+
+        let out = run(&[
+            "check",
+            "tests/specs/InternActionRecKey.tla",
+            "tests/specs/InternActionRecKeyGood.cfg",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        if backend != "auto" {
+            assert!(
+                v["notes"].to_string().contains("msgs: held as handles"),
+                "RecKeyGood {backend} must exercise arena path: {v}"
+            );
+        }
+        assert_eq!(out.status.code(), Some(0), "RecKeyGood {backend}: {v}");
+        assert_eq!(counts(&v), (34, 34, 6), "RecKeyGood {backend}: {v}");
+
+        // Transient wide-bitset \cup sparse singleton (in Inv and in `\`) succeeds
+        let out = run(&[
+            "check",
+            "tests/specs/SparseBitsetTransientUnion.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "TransientUnion {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "TransientUnion {backend}: {v}");
+    }
+}
+
 /// Every interned regress model checks on the Cranelift JIT with no Rust toolchain, as
 /// `--cpu-backend cranelift` and as the default backend's choice, on one worker and on four
 /// that share the arena: each verdict and count is TLC's (specs/regress/manifest.json)
 #[test]
 fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
     let models = [
+        "InternActionExists",
+        "InternActionNest",
+        "InternActionRecords",
         "InternChooseStrings",
         "InternDomainKinds",
         "InternFunDomain",

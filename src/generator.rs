@@ -133,6 +133,10 @@ pub struct GenFlags {
     /// `--set-cap`: member capacity for an unbounded sparse set (default 16, up to 64)
     pub set_cap: Option<u32>,
     pub skip_liveness: bool,
+    /// The most generated Rust, in MB (`--max-code-mb`), or None for the generator's default
+    pub max_code_mb: Option<u64>,
+    /// The most temporaries staging makes (`--max-temps`), or None for the generator's default
+    pub max_temps: Option<u64>,
     /// Which of the states Init emits the model keeps
     pub init: InitStates,
     /// What Next does with its conjuncts once every variable is assigned: TLC's Boolean test,
@@ -863,6 +867,14 @@ fn run(
     if flags.skip_liveness {
         args.push(OsString::from("--skip-liveness"));
     }
+    if let Some(mb) = flags.max_code_mb {
+        args.push(OsString::from("--max-code-mb"));
+        args.push(OsString::from(mb.to_string()));
+    }
+    if let Some(n) = flags.max_temps {
+        args.push(OsString::from("--max-temps"));
+        args.push(OsString::from(n.to_string()));
+    }
     match flags.init {
         InitStates::Distinct => {}
         InitStates::All => {
@@ -1170,10 +1182,14 @@ impl AfterCheck {
             }),
             input.as_os_str().to_os_string(),
         ];
-        // each evaluates as the generation that checked the model did: with its integers, and
-        // reading files and the environment
+        // each evaluates as the generation that checked the model did: with its integers, its
+        // staging limit, and reading files and the environment
         if self.flags.ints == Ints::Tlc {
             args.push(OsString::from("--tlc-ints"));
+        }
+        if let Some(n) = self.flags.max_temps {
+            args.push(OsString::from("--max-temps"));
+            args.push(OsString::from(n.to_string()));
         }
         push_run_settings(&mut args, &self.flags);
         self.flags.jvm_properties.push_args(&mut args);
@@ -1332,7 +1348,7 @@ pub fn input_key(
         .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE);
     part(
         format!(
-            "{:?} {:?} {} {:?} {} {:?} {:?} {} {:?} {:?} {:?} {:?} {:?} {} {} {:?}",
+            "{:?} {:?} {} {:?} {} {:?} {:?} {} {:?} {:?} {:?} {:?} {:?} {} {} {:?} {:?} {:?}",
             flags.ints,
             flags.seq_words,
             flags.seq_cap_room,
@@ -1348,7 +1364,9 @@ pub fn input_key(
             flags.fp.map(FpIndex::get),
             flags.workers.get(),
             flags.no_deadlock,
-            flags.jvm_properties
+            flags.jvm_properties,
+            flags.max_code_mb,
+            flags.max_temps
         )
         .as_bytes(),
     );

@@ -181,6 +181,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         cdot,
         order.clone(),
         builtins.clone(),
+        args.temps_limit(),
     );
     let mut opt_gens: Vec<stage::Gen<'_>> = option_scopes
         .iter()
@@ -197,6 +198,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
                 },
                 order.clone(),
                 builtins.clone(),
+                args.temps_limit(),
             );
             og.tlc_ints = args.tlc_ints;
             og

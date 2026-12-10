@@ -497,7 +497,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             other => {
                 other.touch_all();
                 let mark = (b.checks.len(), b.err_at.len());
-                match self.held_value(&mut b, &other) {
+                match crate::stage::assigning(ty.as_ref(), || self.held_value(&mut b, &other)) {
                     Ok(val) => (
                         val,
                         AssignedSet::Built(SharedBuilt::new(BuiltOrder::Unknown)),
@@ -541,7 +541,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let ty = self.var_ty(v);
         let mut out = Vec::new();
         let mut walk_deps = BTreeSet::new();
-        let walked = self.held(br, env, rhs, &mut walk_deps)?;
+        let walked =
+            crate::stage::assigning(ty.as_ref(), || self.held(br, env, rhs, &mut walk_deps))?;
         let n = walked.len();
         for (i, (mut b, held)) in walked.into_iter().enumerate() {
             let Some(h) = held else {
@@ -1633,21 +1634,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
         let sa = self.set_shape(&br, env, a);
         let sb = self.set_shape(&br, env, b);
-        let (br, x) = self.held_whole(br, env, a, sa)?;
-        let Some(x) = x else {
-            return Ok((br, None));
-        };
-        let (mut br, y) = self.held_whole(br, env, b, sb)?;
-        let Some(y) = y else {
-            return Ok((br, None));
-        };
-        let mark = (br.checks.len(), br.err_at.len());
-        let r = if op == "\\cap" {
-            self.held_cap(&mut br, x, y)
-        } else {
-            self.held_diff(&mut br, x, y)
-        };
-        self.settle(br, mark, r)
+        // operands of `\cap` or `\` may hold members outside the assigned variable's universe
+        // that the intersection or difference drops before storing
+        crate::stage::without_store_univ(|| {
+            let (br, x) = self.held_whole(br, env, a, sa)?;
+            let Some(x) = x else {
+                return Ok((br, None));
+            };
+            let (mut br, y) = self.held_whole(br, env, b, sb)?;
+            let Some(y) = y else {
+                return Ok((br, None));
+            };
+            let mark = (br.checks.len(), br.err_at.len());
+            let r = if op == "\\cap" {
+                self.held_cap(&mut br, x, y)
+            } else {
+                self.held_diff(&mut br, x, y)
+            };
+            self.settle(br, mark, r)
+        })
     }
 
     /// IF `c` THEN `a` ELSE `b` as a set: evaluates `c` once, then walks the arm(s) taken
@@ -1663,7 +1668,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let mut b0 = br;
         let outer = std::mem::replace(&mut b0.used_prime, false);
         let cut_from = b0.cut.len();
-        let (cv, seen) = self.ev_watching(&mut b0, env, c)?;
+        let (cv, seen) = crate::stage::without_store_univ(|| self.ev_watching(&mut b0, env, c))?;
         let Some(cv) = cv else {
             b0.used_prime |= outer;
             return Ok(vec![(b0, None)]);
@@ -1714,7 +1719,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             let Some(mut b0) = rest.take() else { break };
             let outer = std::mem::replace(&mut b0.used_prime, false);
             let cut_from = b0.cut.len();
-            let (cv, seen) = self.ev_watching(&mut b0, env, c)?;
+            let (cv, seen) =
+                crate::stage::without_store_univ(|| self.ev_watching(&mut b0, env, c))?;
             let Some(cv) = cv else {
                 b0.used_prime |= outer;
                 out.push((b0, None));
@@ -1773,14 +1779,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
                 self.set_op(cx, "\\cup", va, vb)
             }
-            Held::Cap(a, b) => {
+            Held::Cap(a, b) => crate::stage::without_store_univ(|| {
                 let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
                 Ok(V::X(Box::new(SetX::Cap(Box::new(va), Box::new(vb)))))
-            }
-            Held::Diff(a, b) => {
+            }),
+            Held::Diff(a, b) => crate::stage::without_store_univ(|| {
                 let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
                 Ok(V::X(Box::new(SetX::Diff(Box::new(va), Box::new(vb)))))
-            }
+            }),
             Held::Product(ps) => {
                 let mut vs = Vec::with_capacity(ps.len());
                 for p in ps {

@@ -545,6 +545,24 @@ impl CV {
         }
     }
 
+    /// Whether a set is infinite, if at all, only through `Nat` or `Int`: it is one of them,
+    /// finite, or built from such sets as records, tuples, functions on a finite domain and
+    /// unions, as a set of messages with a field `sv : Nat` is. Its members then pack once
+    /// each such integer is given bits
+    pub fn infinite_in_ints(&self) -> bool {
+        let CV::Sym(s) = self else {
+            return true;
+        };
+        match &**s {
+            Sym::Nat | Sym::Int => true,
+            Sym::RecSet(fs) => fs.iter().all(|(_, x)| x.infinite_in_ints()),
+            Sym::Product(xs) | Sym::Cup(xs) => xs.iter().all(CV::infinite_in_ints),
+            Sym::FuncSet(d, c) => d.finite() == Ok(true) && c.infinite_in_ints(),
+            Sym::Unlisted(x) => x.infinite_in_ints(),
+            _ => self.finite() == Ok(true),
+        }
+    }
+
     /// Whether a constant set is known to have at least one member without listing it
     pub fn is_nonempty(&self) -> bool {
         match self {

@@ -1,0 +1,54 @@
+TLC2 Version 2026.11.28.004411 (rev: 40a7882)
+Running breadth-first search Model-Checking with fp 41 and seed -5113161067428921811 with 1 worker on 32 cores with 12565MB heap and 64MB offheap memory [pid: 3321920] (Linux 7.0.0-44-generic amd64, Ubuntu 25.0.5.1 64bit, MSBDiskFPSet, DiskStateQueue).
+Parsing file <repo>/specs/regress/InternActionError.tla
+Parsing file /tmp/tlc-8932066583070242840/Naturals.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Naturals.tla)
+Parsing file /tmp/tlc-8932066583070242840/Sequences.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Sequences.tla)
+Parsing file /tmp/tlc-8932066583070242840/_TLCTrace.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/_TLCTrace.tla)
+Parsing file /tmp/tlc-8932066583070242840/TLC.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLC.tla)
+Parsing file /tmp/tlc-8932066583070242840/TLCExt.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/TLCExt.tla)
+Parsing file /tmp/tlc-8932066583070242840/FiniteSets.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/FiniteSets.tla)
+Parsing file /tmp/tlc-8932066583070242840/Integers.tla (jar:file:/home/praveen/code/warpspec/tools/tla2tools.jar!/tla2sany/StandardModules/Integers.tla)
+Semantic processing of module Naturals
+Semantic processing of module Sequences
+Semantic processing of module FiniteSets
+Semantic processing of module TLC
+Semantic processing of module Integers
+Semantic processing of module TLCExt
+Semantic processing of module _TLCTrace
+Semantic processing of module InternActionError
+Linting of module TLCExt
+Linting of module _TLCTrace
+Linting of module InternActionError
+Starting... (2026-12-09 18:45:20)
+Computing initial states...
+Finished computing initial states: 1 distinct state generated at 2026-12-09 18:45:20.
+Error: TLC threw an unexpected exception.
+This was probably caused by an error in the spec or model.
+See the User Output or TLC Console for clues to what happened.
+The exception was a java.lang.RuntimeException
+: Attempted to compute the value of an expression of form
+CHOOSE x \in S: P, but no element of S satisfied P.
+line 19, col 43 to line 19, col 64 of module InternActionError
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ msgs = {<<1, TRUE>>, <<2, FALSE, 0>>}
+/\ cnt = <<0, 0>>
+
+State 2: <Grow line 9, col 9 to line 12, col 67 of module InternActionError>
+/\ msgs = {<<1, TRUE>>, <<2, FALSE, 0, 0>>}
+/\ cnt = <<0, 1>>
+
+Error: The error occurred when TLC was evaluating the nested
+expressions at the following positions:
+0. Line 17, column 9 to line 20, column 25 in InternActionError
+1. Line 18, column 11 to line 20, column 25 in InternActionError
+2. Line 18, column 14 to line 18, column 23 in InternActionError
+3. Line 19, column 14 to line 19, column 65 in InternActionError
+4. Line 19, column 21 to line 19, column 65 in InternActionError
+5. Line 19, column 43 to line 19, column 64 in InternActionError
+
+
+7 states generated, 7 distinct states found, 4 states left on queue.
+The depth of the complete state graph search is 3.
+Finished in 00s at (2026-12-09 18:45:20)
+Trace exploration spec path: specs/regress/InternActionError_TTrace_1796863520.tla

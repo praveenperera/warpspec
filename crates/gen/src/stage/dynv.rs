@@ -229,6 +229,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// current one, 0 past the last
     pub fn h_level(&self, cx: &mut Cx, h: &str, site: usize) -> (V, Level) {
         let j = cx.family.len();
+        cx.arena_calls += 1;
         // a witness search's loop steps a cursor of its own (`Gen::witness_loop`)
         let it = cx.cursor.clone().unwrap_or_else(|| "it".into());
         let ms = self.t(cx, "(&[u32], bool)", format!("gm::members(arena(), {h})"));
@@ -262,6 +263,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         match v {
             V::H(h) => self.h_bool(cx, &h),
             v => v,
+        }
+    }
+
+    /// `unh_bool` of a condition TLC evaluates only where `reached` holds, as a CASE arm's
+    /// after the ones before it, so it is TLC's error only there where it is no Boolean
+    pub fn unh_bool_reached(&self, cx: &mut Cx, reached: &V, v: V) -> R<V> {
+        match v {
+            V::H(_) => self.test_reached(cx, reached, |cx| Ok(self.unh_bool(cx, v))),
+            v => Ok(v),
         }
     }
 
@@ -363,6 +373,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         args: &str,
         raise: crate::stage::Raise,
     ) -> String {
+        let t = self.h_try(cx, ty, f, args);
+        self.check(cx, format!("{t}.1"), Kind::Error(raise));
+        self.t(cx, ty, format!("{t}.0"))
+    }
+
+    /// `h_call` without the check: the temp of the call's `(value, ok)`, for a caller that
+    /// decides itself where a failure is TLC's error
+    pub fn h_try(&self, cx: &mut Cx, ty: &str, f: &str, args: &str) -> String {
+        cx.arena_calls += 1;
         let call = format!("gm::{f}(arena(), {args})");
         let call = match self.conds_guard(cx) {
             None => call,
@@ -377,9 +396,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 format!("if {g} {{ {call} }} else {{ ({unread}, true) }}")
             }
         };
-        let t = self.t(cx, &format!("({ty}, bool)"), call);
-        self.check(cx, format!("{t}.1"), Kind::Error(raise));
-        self.t(cx, ty, format!("{t}.0"))
+        self.t(cx, &format!("({ty}, bool)"), call)
+    }
+
+    /// `f`, lifting a function's value, staged where its key is in the domain, `held`: its
+    /// arena calls run and its checks are raised only there, and outside it the value's bits
+    /// are not read. The handle built is read only where `held` holds too, so with no conds
+    /// around it the staging is no more guarded than before (`mark_guarded`)
+    fn lift_held<T>(&self, cx: &mut Cx, held: &str, f: impl FnOnce(&mut Cx) -> R<T>) -> R<T> {
+        if held == "true" {
+            return f(cx);
+        }
+        let (outer, guarded) = (cx.conds.is_empty(), self.guarded_code.get());
+        let r = Self::under(cx, held, true, f);
+        if outer {
+            self.guarded_code.set(guarded);
+        }
+        r
     }
 
     /// `v` as a handle expression: a constant's seeded id, or code that interns it
@@ -398,7 +431,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             V::E(u, code) => {
                 let tab = self.h_table(u)?;
-                self.t(cx, "u32", format!("{tab}[({code}) as usize]"))
+                // in an arm TLC may skip the code may be any bits, so it stays in the table
+                if cx.conds.is_empty() {
+                    self.t(cx, "u32", format!("{tab}[({code}) as usize]"))
+                } else {
+                    let last = u.len().saturating_sub(1);
+                    self.t(cx, "u32", format!("{tab}[(({code}) as usize).min({last})]"))
+                }
             }
             V::Tup(xs) => {
                 let hs = xs.iter().map(|x| self.lift(cx, x)).collect::<R<Vec<_>>>()?;
@@ -430,12 +469,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     hs.push(self.lift(cx, &x)?);
                 }
                 let n = iv(&len)?;
-                self.h_call(
-                    cx,
-                    "u32",
-                    "seq_of",
-                    &format!("&[{}][..({n}).max(0) as usize]", hs.join(", ")),
-                )
+                // in an arm TLC may skip the length may be any bits, so it stays in the elements
+                let n = if cx.conds.is_empty() {
+                    format!("({n}).max(0) as usize")
+                } else {
+                    format!("(({n}).max(0) as usize).min({})", hs.len())
+                };
+                self.h_call(cx, "u32", "seq_of", &format!("&[{}][..{n}]", hs.join(", ")))
             }
             V::Set(u, ws) => {
                 let tab = self.h_table(u)?;
@@ -483,15 +523,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         g => bv(g)?,
                     };
                     // a value outside the domain may be any bits, so it is lifted only there
-                    let mut inner = cx.clone();
-                    inner.stmts = Vec::new();
-                    let (kh, xh) = (self.lift(&mut inner, k)?, self.lift(&mut inner, x)?);
-                    if inner.checks != cx.checks {
-                        return Err("interning a function whose values raise errors".into());
-                    }
-                    let body = crate::stage::Stmt::join_rendered(&inner.stmts);
-                    cx.vars_read.extend(inner.vars_read);
-                    pushes.push_str(&format!("if {gc} {{ {body} m.push(({kh}, {xh})); }} "));
+                    let (kh, xh) =
+                        self.lift_held(cx, &gc, |cx| Ok((self.lift(cx, k)?, self.lift(cx, x)?)))?;
+                    pushes.push_str(&format!("if {gc} {{ m.push(({kh}, {xh})); }} "));
                 }
                 self.h_call(
                     cx,
@@ -522,19 +556,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         continue;
                     }
                     let kh = self.h_const(k)?;
+                    let held = self.t(cx, "bool", format!("(({code}) >> {}) & 1 != 0", i % 64));
                     // a value outside the domain may be any bits, so it is lifted only there
-                    let mut inner = cx.clone();
-                    inner.stmts = Vec::new();
-                    let xh = self.lift(&mut inner, x)?;
-                    if inner.checks != cx.checks {
-                        return Err("interning a function whose values raise errors".into());
-                    }
-                    let body = crate::stage::Stmt::join_rendered(&inner.stmts);
-                    cx.vars_read.extend(inner.vars_read);
-                    pushes.push_str(&format!(
-                        "if (({code}) >> {}) & 1 != 0 {{ {body} m.push(({kh}, {xh})); }} ",
-                        i % 64
-                    ));
+                    let xh = self.lift_held(cx, &held, |cx| self.lift(cx, x))?;
+                    pushes.push_str(&format!("if {held} {{ m.push(({kh}, {xh})); }} "));
                 }
                 self.h_call(
                     cx,
@@ -544,6 +569,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 )
             }
             V::Var(u, code, fields) => {
+                cx.arena_calls += 1;
                 // one record per field set, picked by the shape index
                 let mut arms = String::new();
                 for (i, shape) in u.list.iter().enumerate() {
@@ -597,6 +623,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 )
             }
             Ty::Set(u) => {
+                cx.arena_calls += 1;
                 let tab = self.h_table(u)?;
                 let ms = self.t(cx, "(&[u32], bool)", format!("gm::members(arena(), {h})"));
                 self.check(
@@ -839,7 +866,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// A constant set as the model's lazily tested set
-    fn h_lazy(&self, c: &CV) -> R<String> {
+    pub(super) fn h_lazy(&self, c: &CV) -> R<String> {
         if let Some(k) = self.seeds.borrow().lazies.iter().position(|(x, _)| x == c) {
             return Ok(format!("lazy{k}()"));
         }

@@ -135,6 +135,8 @@ Options:
 Warpspec options:
   --sound-symmetry-liveness
                       Check temporal PROPERTIES on the full state graph under SYMMETRY
+  --max-code-mb MB, --max-temps N
+                      Generator code-size (MB) and staged-temporary limits (0 removes either)
 
 Run `warpspec check --help` for warpspec's native options.";
 
@@ -278,6 +280,10 @@ pub struct Invocation {
     /// `--sound-symmetry-liveness`, warpspec's own: check temporal PROPERTIES under a SYMMETRY
     /// over every state rather than over the orbits as TLC does
     pub sound_symmetry_liveness: bool,
+    /// `--max-code-mb` and `--max-temps`, warpspec's own: the generator's limits, None for
+    /// its defaults
+    pub max_code_mb: Option<u64>,
+    pub max_temps: Option<u64>,
     /// `-lncheck off`: skip temporal liveness cycle checking while keeping initial-state and
     /// action properties
     pub lncheck_off: bool,
@@ -370,6 +376,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         lib_first: Vec::new(),
         libs: Vec::new(),
         sound_symmetry_liveness: false,
+        max_code_mb: None,
+        max_temps: None,
         lncheck_off: false,
         jvm_properties: JvmProperties::default(),
     };
@@ -489,6 +497,10 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             "-nowarning" => inv.no_warning = true,
             // double-dashed, as no TLC option is, so it cannot collide with one TLC adds
             "--sound-symmetry-liveness" => inv.sound_symmetry_liveness = true,
+            "--max-code-mb" => {
+                inv.max_code_mb = Some(limit("--max-code-mb", &value("--max-code-mb")?)?)
+            }
+            "--max-temps" => inv.max_temps = Some(limit("--max-temps", &value("--max-temps")?)?),
             "-difftrace" => inv.trace_output.diff = true,
             "-view" => inv.trace_output.view = true,
             "-coverage" => {
@@ -788,6 +800,12 @@ fn bad(flag: &str, value: &str, why: String) -> ArgError {
     }
 }
 
+/// A generator limit, where 0 sets none
+fn limit(flag: &str, v: &str) -> Result<u64, ArgError> {
+    v.parse()
+        .map_err(|_| bad(flag, v, "expected a whole number, 0 for no limit".into()))
+}
+
 /// `-workers N|auto` as TLC parses it: a Java int, of at least 1
 fn workers(v: &str) -> Result<Threads, ArgError> {
     if v == "auto" {
@@ -975,6 +993,8 @@ impl Invocation {
                     .workers
                     .map_or_else(TlcWorkers::default, TlcWorkers::of),
                 jvm_properties: self.jvm_properties.clone(),
+                max_code_mb: self.max_code_mb,
+                max_temps: self.max_temps,
                 ..GenFlags::default()
             },
             dfid: self.dfid,
@@ -2892,6 +2912,19 @@ mod tests {
         assert_eq!(ignored, ["-cleanup", "-fpmem"]);
         assert!(!inv.coverage && inv.dump.is_none());
         assert!(parsed(&["-coverage", "1", "S"]).is_ok_and(|inv| inv.coverage));
+
+        // warpspec's generator limits, where 0 sets none, reach the check's generator flags
+        assert_eq!((inv.max_code_mb, inv.max_temps), (None, None));
+        let limits = parsed(&["--max-code-mb", "32", "--max-temps", "0", "S"])
+            .expect("the generator limits parse");
+        let flags = limits
+            .check_options(CpuBackendChoice::Auto, SystemTime::UNIX_EPOCH)
+            .generator;
+        assert_eq!((flags.max_code_mb, flags.max_temps), (Some(32), Some(0)));
+        assert!(matches!(
+            parsed(&["--max-code-mb", "-1", "S"]),
+            Err(ArgError::BadValue { .. })
+        ));
 
         // TLC adds the dump's extension when the file lacks it, and reads a format only from
         // an argument starting with `dot`

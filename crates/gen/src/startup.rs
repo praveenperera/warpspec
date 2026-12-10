@@ -1698,7 +1698,9 @@ pub(crate) struct CfgValues<'c> {
     pub(crate) skipped_defs: HashMap<String, String>,
 }
 
-/// The stager over `modules`, with the cfg's constants and substitutions
+/// The stager over `modules`, with the cfg's constants and substitutions, which stops
+/// past `max_temps` temporaries
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn new_gen<'a>(
     modules: &'a [Module],
     uses: &mut Uses,
@@ -1707,6 +1709,7 @@ pub(crate) fn new_gen<'a>(
     cdot: bool,
     order: stage::TlcOrder,
     builtins: const_eval::EffectBuiltins,
+    max_temps: usize,
 ) -> Gen<'a> {
     let CfgValues {
         scoped: scoped_values,
@@ -1792,6 +1795,7 @@ pub(crate) fn new_gen<'a>(
             folds: Default::default(),
             ibounds: Default::default(),
             card_bounds: Default::default(),
+            sp_parts: Default::default(),
             intervals: Default::default(),
             seen: Default::default(),
             untracked: stage::Repr::Tuple,
@@ -1841,6 +1845,7 @@ pub(crate) fn new_gen<'a>(
             assigned_shortcut: true,
             expr_loc: None,
             shared_sets: act::shared::SharedSetUses::scan(modules, cfg),
+            max_temps,
         },
         builtins,
     )
@@ -1849,6 +1854,7 @@ pub(crate) fn new_gen<'a>(
 /// The stager for one external `-postCondition` module's isolated scope: only modules shared
 /// with the spec's own module graph inherit the cfg's unscoped constants and substitutions;
 /// constants declared only by external modules remain unbound, matching TLC
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn new_option_gen<'a>(
     opt: &'a OptionScope,
     spec_modules: &'a [Module],
@@ -1856,6 +1862,7 @@ pub(crate) fn new_option_gen<'a>(
     values: CfgValues<'_>,
     order: stage::TlcOrder,
     builtins: const_eval::EffectBuiltins,
+    max_temps: usize,
 ) -> Gen<'a> {
     // the root scope's Java-method and skipped-module names are the root's own, which a
     // module loaded beside it does not see
@@ -1998,6 +2005,7 @@ pub(crate) fn new_option_gen<'a>(
             folds: Default::default(),
             ibounds: Default::default(),
             card_bounds: Default::default(),
+            sp_parts: Default::default(),
             intervals: Default::default(),
             range_spaces: Default::default(),
             state_reads: Default::default(),
@@ -2051,6 +2059,7 @@ pub(crate) fn new_option_gen<'a>(
             assigned_shortcut: true,
             expr_loc: None,
             shared_sets: act::shared::SharedSetUses::scan(&opt.modules, cfg),
+            max_temps,
         },
         builtins,
     )

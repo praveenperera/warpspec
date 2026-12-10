@@ -6765,6 +6765,163 @@
           "result": "evaluation error"
         }
       ]
+    },
+    {
+      "path": "specs/regress/CodeLimit.tla",
+      "models": [
+        {
+          "path": "specs/regress/CodeLimit.cfg",
+          "result": "success",
+          "distinctStates": 602,
+          "totalStates": 1002,
+          "stateDepth": 3
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SparseNatField.tla",
+      "models": [
+        {
+          "path": "specs/regress/SparseNatField.cfg",
+          "result": "success",
+          "distinctStates": 590,
+          "totalStates": 2270,
+          "stateDepth": 15
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SparseNatFieldOverflow.tla",
+      "models": [
+        {
+          "path": "specs/regress/SparseNatFieldOverflow.cfg",
+          "result": "success",
+          "distinctStates": 861,
+          "totalStates": 1661,
+          "stateDepth": 61
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/NatSubsetKey.tla",
+      "models": [
+        {
+          "path": "specs/regress/NatSubsetKey.cfg",
+          "result": "success",
+          "distinctStates": 1764,
+          "totalStates": 144649,
+          "stateDepth": 3
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/NatSubsetVariant.tla",
+      "models": [
+        {
+          "path": "specs/regress/NatSubsetVariant.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 6,
+          "stateDepth": 3
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternActionExists.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternActionExists.cfg",
+          "result": "success",
+          "distinctStates": 49,
+          "totalStates": 80,
+          "stateDepth": 8
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternActionNest.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternActionNest.cfg",
+          "result": "success",
+          "distinctStates": 158,
+          "totalStates": 727,
+          "stateDepth": 8
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternActionError.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternActionError.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/InternActionErrorNone.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternActionRecords.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternActionRecords.cfg",
+          "result": "success",
+          "distinctStates": 8,
+          "totalStates": 13,
+          "stateDepth": 4
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SparseGuardedCup.tla",
+      "models": [
+        {
+          "path": "specs/regress/SparseGuardedCup.cfg",
+          "result": "success",
+          "distinctStates": 25,
+          "totalStates": 100,
+          "stateDepth": 14
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SparseStoreWide.tla",
+      "models": [
+        {
+          "path": "specs/regress/SparseStoreWide.cfg",
+          "result": "success",
+          "distinctStates": 598,
+          "totalStates": 1130,
+          "stateDepth": 8
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SparseBitsetUnion.tla",
+      "models": [
+        {
+          "path": "specs/regress/SparseBitsetUnion.cfg",
+          "result": "success",
+          "distinctStates": 301,
+          "totalStates": 301,
+          "stateDepth": 301
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SparseUnionNewBitset.tla",
+      "models": [
+        {
+          "path": "specs/regress/SparseUnionNewBitset.cfg",
+          "result": "success",
+          "distinctStates": 4,
+          "totalStates": 4,
+          "stateDepth": 4
+        }
+      ]
     }
   ]
 }

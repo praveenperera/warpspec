@@ -190,9 +190,14 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             || cut_at.contains(&i)
             || err_at_ix.contains(&i)
     };
+    let early_ix: BTreeSet<usize> = sl
+        .early_probes
+        .iter()
+        .flat_map(|ep| ep.checks.iter().map(|(_, _, ix)| *ix))
+        .collect();
     let pick_stops = |range: std::ops::Range<usize>| -> Vec<(String, Kind, u64)> {
         range
-            .filter(|&i| stops_at(i))
+            .filter(|&i| stops_at(i) && !early_ix.contains(&i))
             .map(|i| {
                 let (c, k) = &sl.cx.checks[i];
                 (format!("({c})"), *k, check_site(sl, i, *k))
@@ -269,6 +274,10 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         .map(|l| format!("{} {} {}", l.cur, l.has, l.next))
         .collect();
     roots.extend(fam.iter().map(|s| s.as_str()));
+    for ep in &sl.early_probes {
+        roots.extend(ep.guards.iter().map(|s| s.as_str()));
+        roots.extend(ep.checks.iter().map(|(c, _, _)| c.as_str()));
+    }
     let fault = body == Body::Fault;
     // what a block that builds no successor and stops no run yields
     let none = if fault { "0" } else { "DISABLED" };
@@ -304,6 +313,31 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
                 l.next
             )
             .unwrap();
+        }
+        // inline errors inside the loop that precede a later guard or inner level run on this
+        // iteration before the later guard or empty inner level can exit the block
+        let shift = warpspec_abi::COUNT_SHIFT;
+        for ep in &sl.early_probes {
+            let mut conds = vec![format!("fok{}", ep.family_len - 1)];
+            conds.extend(ep.guards.iter().map(|g| format!("({g})")));
+            let reach = conj(&conds);
+            for (c, k, ix) in &ep.checks {
+                if fault {
+                    writeln!(
+                        o,
+                        "{ind}    if ({reach}) && !({c}) {{ break 'b {}; }}",
+                        fault_code(*k)
+                    )
+                    .unwrap();
+                } else {
+                    writeln!(
+                        o,
+                        "{ind}    if ({reach}) && !({c}) {{ t[0] = {}; break 'b (1 << {shift}) | OVERFLOW; }}",
+                        check_site(sl, *ix, *k)
+                    )
+                    .unwrap();
+                }
+            }
         }
         writeln!(o, "{ind}    if !fok{} {{ break 'b {none}; }}", lv.len() - 1).unwrap();
     }

@@ -270,6 +270,7 @@ fn compile_staged(
         cdot,
         order.clone(),
         builtins.clone(),
+        args.temps_limit(),
     );
     g.shared_sets
         .scan_defs(cfg_written.values().chain(&view_written).map(|d| &**d));
@@ -327,6 +328,7 @@ fn compile_staged(
                 },
                 order.clone(),
                 builtins.clone(),
+                args.temps_limit(),
             );
             og.tlc_ints = args.tlc_ints;
             og
@@ -656,6 +658,15 @@ fn compile_staged(
                 continue;
             }
             if let Some(s) = type_set(&g, env, v, a) {
+                // an invariant's bounds on the members' integer fields come before the
+                // `--int-bits` such a field is otherwise given
+                if let Some(t) = bounded_rec_subset(&g, &inv_conj, v, &s).map_err(e)? {
+                    notes.push(format!(
+                        "{v}: SUBSET of a record set bounded by its members' integer fields in an invariant"
+                    ));
+                    found = Some(t);
+                    break;
+                }
                 // a set with no encoding of its own, such as `Int \cup {NULL}`, leaves the
                 // type to Init and Next, and the invariant is still checked as written
                 match Ty::of_set(&s) {
@@ -665,14 +676,6 @@ fn compile_staged(
                     {
                         notes.push(format!(
                             "{v}: SUBSET Seq(...) bounded by its members' lengths in an invariant"
-                        ));
-                        found = Some(t);
-                    }
-                    Err(_)
-                        if let Some(t) = bounded_rec_subset(&g, &inv_conj, v, &s).map_err(e)? =>
-                    {
-                        notes.push(format!(
-                            "{v}: SUBSET of a record set bounded by its members' integer fields in an invariant"
                         ));
                         found = Some(t);
                     }
@@ -1733,8 +1736,25 @@ fn compile_staged(
                 *ck = k.stopping();
             }
         }
+        let mut early_probes = Vec::new();
+        let mut min_pre = b.pre.len();
         for ((np, nq, nf, ne), mut oks) in at {
             oks.sort_by_key(|(_, _, composed, check_ix)| (*composed, *check_ix));
+            // for a live family slot, an error inside a loop level (nf > 0) stays inline on
+            // the slot rather than splitting into a separate probe slot that would scan the
+            // whole domain before earlier members' successors are built and checked
+            if !b.dead && nf > 0 && ne == b.effects.run().len() {
+                min_pre = min_pre.min(np);
+                early_probes.push(crate::model::EarlyProbe {
+                    family_len: nf,
+                    guards: b.pre[..np].iter().chain(&b.post[..nq]).cloned().collect(),
+                    checks: oks
+                        .into_iter()
+                        .map(|(c, k, _, check_ix)| (c, k, check_ix))
+                        .collect(),
+                });
+                continue;
+            }
             let fkey: Vec<(String, String, String)> = b.family[..nf]
                 .iter()
                 .map(|l| (l.cur.clone(), l.has.clone(), l.next.clone()))
@@ -1775,6 +1795,7 @@ fn compile_staged(
                 label: format!("{} (error before a later guard)", b.label.join(" ")),
                 cx: p,
                 writes: Vec::new(),
+                early_probes: Vec::new(),
                 pruned: None,
                 shown: None,
                 constraint: None,
@@ -1796,6 +1817,7 @@ fn compile_staged(
                     label: format!("{} (effects before a false guard)", p.label.join(" ")),
                     cx: p,
                     writes: Vec::new(),
+                    early_probes: Vec::new(),
                     pruned: None,
                     shown: None,
                     constraint: None,
@@ -2052,11 +2074,18 @@ fn compile_staged(
             }
         }
         // a family slot's guards over the subset it is at hold for some subsets only, so
-        // they leave the enabled mask for the builder
+        // they leave the enabled mask for the builder; guards after an inline early probe
+        // leave `enabled` too so the slot enters the loop and runs the probe first
         if !b.family.is_empty() {
-            let (dep, pre): (Vec<String>, Vec<String>) = std::mem::take(&mut b.pre)
-                .into_iter()
-                .partition(|c| b.family.iter().any(|l| emit::reads(&b.stmts, c, &l.cur)));
+            let mut dep = Vec::new();
+            let mut pre = Vec::new();
+            for (i, c) in std::mem::take(&mut b.pre).into_iter().enumerate() {
+                if i >= min_pre || b.family.iter().any(|l| emit::reads(&b.stmts, &c, &l.cur)) {
+                    dep.push(c);
+                } else {
+                    pre.push(c);
+                }
+            }
             b.pre = pre;
             b.post.splice(0..0, dep);
         }
@@ -2075,6 +2104,7 @@ fn compile_staged(
             label,
             cx: b,
             writes,
+            early_probes,
             fp_from,
             fp_to,
             pruned,
@@ -2933,27 +2963,52 @@ pub(crate) const SOFT_MAX_BYTES: usize = 16 << 20;
 /// takes rustc many minutes or more
 pub(crate) const HARD_MAX_BYTES: usize = 64 << 20;
 
-/// Where generated code of some size stands against [`SOFT_MAX_BYTES`] and [`HARD_MAX_BYTES`]
+/// Code size thresholds for one generation: `soft` triggers member-loop and interned retries,
+/// and `hard` refuses code that stays past it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodeLimits {
+    pub(crate) soft: Option<usize>,
+    pub(crate) hard: Option<usize>,
+}
+
+impl Default for CodeLimits {
+    fn default() -> Self {
+        Self {
+            soft: Some(SOFT_MAX_BYTES),
+            hard: Some(HARD_MAX_BYTES),
+        }
+    }
+}
+
+impl CodeLimits {
+    /// Where generated code of `bytes` stands against these limits
+    pub(crate) fn classify(self, bytes: usize) -> CodeSize {
+        if self.hard.is_some_and(|l| bytes > l) {
+            CodeSize::TooLarge
+        } else if self.soft.is_some_and(|l| bytes > l) {
+            CodeSize::Large
+        } else {
+            CodeSize::Small
+        }
+    }
+}
+
+/// Where generated code of some size stands against [`CodeLimits`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum CodeSize {
-    /// At most [`SOFT_MAX_BYTES`]: kept as generated
+    /// Within the soft limit: kept as generated
     Small,
-    /// Past [`SOFT_MAX_BYTES`] and at most [`HARD_MAX_BYTES`]: generated again with loops and
+    /// Past the soft limit and within the hard limit: generated again with loops and
     /// interned variables where those apply, and kept when neither does
     Large,
-    /// Past [`HARD_MAX_BYTES`]: refused
+    /// Past the hard limit: refused
     TooLarge,
 }
 
+#[cfg(test)]
 impl CodeSize {
     pub(crate) fn of(bytes: usize) -> Self {
-        if bytes <= SOFT_MAX_BYTES {
-            Self::Small
-        } else if bytes <= HARD_MAX_BYTES {
-            Self::Large
-        } else {
-            Self::TooLarge
-        }
+        CodeLimits::default().classify(bytes)
     }
 }
 
@@ -2962,8 +3017,18 @@ fn megabytes(bytes: usize) -> usize {
     bytes.div_ceil(1 << 20)
 }
 
-/// The refusal of a model whose generated code is `bytes`, past [`HARD_MAX_BYTES`]
-pub(crate) fn too_large(bytes: usize, live: bool) -> String {
+/// What generated code of `bytes` over a `--max-code-mb` limit of `limit` bytes says: its
+/// size, the limit and the limit that lets it through
+pub(crate) fn over_limit(bytes: usize, limit: usize) -> String {
+    let mb = megabytes(bytes);
+    format!(
+        "generated code is {mb} MB, over the {} MB limit (--max-code-mb {mb} lets it through)",
+        limit >> 20
+    )
+}
+
+/// The refusal of a model whose generated code is `bytes`, past `limit`
+pub(crate) fn too_large(bytes: usize, limit: usize, live: bool) -> String {
     // the liveness atoms restage the actions, so a model may fit without them
     let hint = if live {
         " (--skip-liveness checks safety only)"
@@ -2971,9 +3036,8 @@ pub(crate) fn too_large(bytes: usize, live: bool) -> String {
         ""
     };
     format!(
-        "generated code is {} MB, over the {} MB limit: runtime set operations unroll per element{hint}",
-        megabytes(bytes),
-        HARD_MAX_BYTES >> 20
+        "{}: runtime set operations unroll per element{hint}",
+        over_limit(bytes, limit)
     )
 }
 
@@ -2991,23 +3055,79 @@ pub(crate) fn generate_nullable(args: &Args) -> Result<(Model, Report, String)> 
     ty::NULLABLE_RECORDS.set(ty::Nullable::Enum);
     let out = generate_interned(args);
     ty::NULLABLE_RECORDS.set(ty::Nullable::Variant);
-    let (model, mut report, src) = out?;
+    let (model, mut report, src) = match out {
+        Ok(out) => out,
+        // with variant records the model generated, over the code limit, so raising the limit
+        // is what lets it through, whatever stopped the enums
+        Err(e) => {
+            return Err(match first {
+                Err(over) if over.downcast_ref::<OverLimit>().is_some() => over,
+                _ => e,
+            });
+        }
+    };
     if let Err(e) = first {
         report.notes.push(format!(
-            "variables of NULL or many records are enums, as typed as variant records the model failed to generate: {e}"
+            "variables of NULL or many records are enums, as typed as variant records the model failed to generate: {e:#}"
         ));
     }
     Ok((model, report, src))
 }
 
+/// What `generate_interned` puts around the failure of a model that generated over the code
+/// limit and then failed with its sets interned
+#[derive(Debug)]
+pub(crate) struct OverLimit(String);
+
+impl std::fmt::Display for OverLimit {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+/// The first generation whose code passed the soft code limit: its size, the limit, and the
+/// variables interned to bring it under
+struct Oversize {
+    bytes: usize,
+    limit: usize,
+    vars: Vec<String>,
+}
+
 /// Generates the model and its code, holding a variable as interned handles (`Ty::Dyn`)
 /// where no packed type holds its values: a set over a universe too wide for a bitset, a set
 /// Next stores values with no small listing into, or sets whose unrolled code passes
-/// [`SOFT_MAX_BYTES`]. Each such variable is found by one failed or flagged generation and typed
-/// again, so a model with none generates exactly as before
+/// `--max-code-mb` (16 MB by default). Each such variable is found by one failed or flagged
+/// generation and typed again, so a model with none generates exactly as before. A model that
+/// generated over the limit and then fails to generate with its sets interned says so, with
+/// the limit that lets the first generation through, since that error alone would not say the
+/// model generates
 fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
+    let mut oversize = None;
+    intern_until_generated(args, &mut oversize).map_err(|e| match oversize {
+        Some(Oversize { bytes, limit, vars }) if !vars.is_empty() => {
+            e.wrap_err(OverLimit(format!(
+                "{}, and the model does not generate with {} held as interned handles instead",
+                over_limit(bytes, limit),
+                vars.join(", ")
+            )))
+        }
+        Some(Oversize { bytes, limit, .. }) => e.wrap_err(OverLimit(format!(
+            "{}, and the model does not generate with member loops instead",
+            over_limit(bytes, limit)
+        ))),
+        None => e,
+    })
+}
+
+/// `generate_interned`'s rounds, recording in `oversize` the first generation over the code
+/// limit
+fn intern_until_generated(
+    args: &Args,
+    oversize: &mut Option<Oversize>,
+) -> Result<(Model, Report, String)> {
     /// The most variables typed as interned handles one after another
     const MAX_DYN: usize = 64;
+    let limits = args.code_limits();
     let mut args = args.clone();
     const_eval::begin_generation();
     // the failure that made the sparse variables interned, reported if the model still fails
@@ -3042,10 +3162,15 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                     out.1.notes.push(loops_note(why));
                 }
                 let src = emit::file(&out.0, &out.1);
-                let size = CodeSize::of(src.len());
-                if size == CodeSize::Small {
+                let size = limits.classify(src.len());
+                let Some(limit) = limits.soft.filter(|&l| src.len() > l) else {
                     return Ok((out.0, out.1, src));
-                }
+                };
+                let first = oversize.get_or_insert_with(|| Oversize {
+                    bytes: src.len(),
+                    limit,
+                    vars: Vec::new(),
+                });
                 let unrolled_here = out.0.unrolled_members;
                 let widest = out
                     .0
@@ -3057,7 +3182,7 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                     .map(|(v, l)| (v.clone(), l.set_bits()));
                 let src_len = src.len();
                 let mut keep = Some((out.0, out.1, src));
-                // Remember a valid `Large` (`<= HARD_MAX_BYTES`) build so an interned-handle
+                // Remember a valid `Large` (within the hard limit) build so an interned-handle
                 // size-reduction retry that fails falls back to it instead of refusing the spec
                 if size == CodeSize::Large
                     && best_large.as_ref().is_none_or(|b| src_len < b.2.len())
@@ -3069,17 +3194,21 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                 // large; a packed loop is tried before any variable is interned
                 if !args.member_loops && unrolled_here {
                     args.member_loops = true;
-                    loops_why = Some(format!("is over {} MB", SOFT_MAX_BYTES >> 20));
+                    loops_why = Some(format!(
+                        "is over the {} MB limit (--max-code-mb)",
+                        limit >> 20
+                    ));
                     continue;
                 }
                 // the code unrolls a set operation per element of a wide set: held as a
                 // handle, the set is looped over at run time instead
                 if let Some((v, bits)) = widest {
                     let why = format!(
-                        "its sets range over {bits} values, and the generated code unrolled per value is {} MB, over {} MB",
+                        "its sets range over {bits} values, and the generated code unrolled per value is {} MB, over the {} MB limit (--max-code-mb)",
                         megabytes(src_len),
-                        SOFT_MAX_BYTES >> 20
+                        limit >> 20
                     );
+                    first.vars.push(v.clone());
                     args.dyn_vars.insert(v, why);
                     continue;
                 }
@@ -3089,11 +3218,12 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                 }
                 for v in sparse {
                     let why = format!(
-                        "its sets range over more than {} values, and the generated code unrolled per slot of the sparse set that packs them is {} MB, over {} MB",
+                        "its sets range over more than {} values, and the generated code unrolled per slot of the sparse set that packs them is {} MB, over the {} MB limit (--max-code-mb)",
                         ty::MAX_SET_BITS,
                         megabytes(src_len),
-                        SOFT_MAX_BYTES >> 20
+                        limit >> 20
                     );
+                    first.vars.push(v.clone());
                     args.dyn_vars.insert(v, why);
                 }
                 continue;
@@ -3108,7 +3238,7 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                 // staging an action's `\E` per member can pass the limit where a loop stays
                 // within it
                 args.member_loops = true;
-                loops_why = Some(format!("passes {} temporaries", stage::MAX_TEMPS));
+                loops_why = Some(format!("passes {} temporaries", args.temps_limit()));
             } else if let Some((v, why)) = dyn_candidate(&format!("{e:#}"))
                 && !args.dyn_vars.contains_key(&v)
             {

@@ -799,6 +799,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     out.push((self.sp_key(cx, t, x)?, V::C(CV::Bool(true))));
                 }
             }
+            // each member keyed only where its guard holds, so a value it takes elsewhere
+            // raises no overflow
+            V::X(sx) if let SetX::Guarded(ms) = &**sx => {
+                for (x, g) in ms {
+                    let k = match g {
+                        V::C(CV::Bool(false)) => continue,
+                        V::B(c) => Self::under(cx, c, true, |cx| self.sp_key(cx, t, x))?,
+                        _ => self.sp_key(cx, t, x)?,
+                    };
+                    out.push((k, g.clone()));
+                }
+            }
             V::Set(..) | V::X(_) | V::E(..) => {
                 let dom = self.domain_of(cx, v)?;
                 if dom.len() > MAX_ITEMS * 64 {
@@ -979,7 +991,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             V::Set(u, _) if !u.is_empty() => Some(Ty::elem_of(&u.list)?),
             V::Set(..) => None,
-            V::Elems(xs) => {
+            V::Elems(_) | V::X(_) => {
+                let xs: Vec<&V> = match v {
+                    V::Elems(xs) => xs.iter().collect(),
+                    V::X(sx) if let SetX::Guarded(ms) = &**sx => ms
+                        .iter()
+                        .filter(|(_, g)| !matches!(g, V::C(CV::Bool(false))))
+                        .map(|(x, _)| x)
+                        .collect(),
+                    _ => return Err(format!("{v:?} has no member type for a sparse set")),
+                };
                 let mut acc: Option<Ty> = None;
                 for x in xs {
                     let t = self
@@ -1032,8 +1053,51 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             return Ok(V::Sparse(t.clone(), n.clone(), ks[..cap].to_vec()));
         }
+        // a union of another member type, such as `msgs \cup {[to |-> t]}` whose record
+        // takes values the variable's type does not list: its operands are rekeyed into `t`
+        // and built again, so the variable's own slots keep their keys, and the union's
+        // rekeying and build go unused. A member `t` cannot hold still stops the run as it
+        // would, as do more than `cap` members
+        if let V::Sparse(t2, n, _) = v
+            && t2 != t
+            && self.sp_parts.borrow().contains_key(n)
+        {
+            let items = self.sp_part_items(cx, v, t)?;
+            return self.sp_build(cx, t, items, cap, kind);
+        }
+        // a set of another member type with more slots than `cap`, such as a union built
+        // wider than the variable it is stored into: its members are its first `count`
+        // slots, so once the count fits only the first `cap` are rekeyed. A member `t`
+        // cannot hold still stops the run as it would, as do more than `cap` members
+        if let V::Sparse(t2, n, ks) = v
+            && ks.len() > cap
+        {
+            if lit(n).is_none_or(|c| c as usize > cap) {
+                self.check(cx, format!("{n} <= {cap}"), kind);
+            }
+            let head = V::Sparse(t2.clone(), n.clone(), ks[..cap].to_vec());
+            let items = self.sp_items(cx, &head, t)?;
+            return self.sp_build(cx, t, items, cap, kind);
+        }
         let items = self.sp_items(cx, v, t)?;
         self.sp_build(cx, t, items, cap, kind)
+    }
+
+    /// `sp_items` of `v` in type `t`, through the operands of a union of another member type,
+    /// and of any such union among them
+    fn sp_part_items(&self, cx: &mut Cx, v: &V, t: &Rc<Ty>) -> R<Vec<(String, V)>> {
+        let parts = match v {
+            V::Sparse(t2, n, _) if t2 != t => self.sp_parts.borrow().get(n).cloned(),
+            _ => None,
+        };
+        let Some(parts) = parts else {
+            return self.sp_items(cx, v, t);
+        };
+        let mut items = Vec::new();
+        for p in &parts {
+            items.extend(self.sp_part_items(cx, p, t)?);
+        }
+        Ok(items)
     }
 
     /// How many members `v` may hold, as a sparse operand
@@ -1042,6 +1106,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             V::Sparse(_, _, ks) => ks.len(),
             V::C(c) => c.elems()?.len(),
             V::Elems(xs) => xs.len(),
+            V::X(sx) if let SetX::Guarded(ms) = &**sx => ms.len(),
             V::Set(u, _) => u.len(),
             _ => MAX_ITEMS,
         })
@@ -1070,10 +1135,34 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// `a op b` for \cup, \cap and \ where an operand is a sparse set
-    pub(super) fn sp_set_op(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
+    pub(super) fn sp_set_op(&self, cx: &mut Cx, op: &str, a: V, b: V, eager_cup: bool) -> R<V> {
         match op {
             "\\cup" => {
                 let (a, b) = (self.sp_operand(cx, a)?, self.sp_operand(cx, b)?);
+                // a bitset over the assigned state variable's universe too wide to list beside
+                // the sparse set's slots in one sparse set takes the sparse set's members
+                // instead, each tested against that universe as `to_mask` tests them, so the
+                // union is a bitset over it and a member outside it stops the run as an
+                // overflow, as storing into the variable would anyway. Transient unions (such
+                // as in an invariant) are not forced into an unrelated variable's universe so
+                // a member outside that universe cannot cause a false overflow
+                let wide = |s: &V, other: &V| -> R<Option<Rc<Univ>>> {
+                    Ok(match s {
+                        V::Set(u, _)
+                            if u.len().saturating_add(self.sp_room(other)?) > MAX_ITEMS
+                                && super::assigning_univ(u) =>
+                        {
+                            Some(u.clone())
+                        }
+                        _ => None,
+                    })
+                };
+                if let Some(u) = wide(&a, &b)? {
+                    return self.set_op_in(cx, op, a, b, u, eager_cup);
+                }
+                if let Some(u) = wide(&b, &a)? {
+                    return self.set_op_in(cx, op, b, a, u, eager_cup);
+                }
                 let t = self.sp_join(&[&a, &b])?;
                 let mut items = self.sp_items(cx, &a, &t)?;
                 items.extend(self.sp_items(cx, &b, &t)?);
@@ -1081,9 +1170,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     return Ok(V::C(CV::Set(vec![])));
                 }
                 let cap = items.len().min(MAX_ITEMS);
-                self.sp_build(cx, &t, items, cap, sp_overflow())
+                let u = self.sp_build(cx, &t, items, cap, sp_overflow())?;
+                if let V::Sparse(_, n, _) = &u
+                    && lit(n).is_none()
+                {
+                    self.sp_parts.borrow_mut().insert(n.clone(), vec![a, b]);
+                }
+                Ok(u)
             }
-            "\\cap" if !matches!(a, V::Sparse(..)) => self.sp_set_op(cx, op, b, a),
+            "\\cap" if !matches!(a, V::Sparse(..)) => self.sp_set_op(cx, op, b, a, eager_cup),
             _ if matches!(a, V::Sparse(..)) => {
                 let keep_in = op == "\\cap";
                 let keep = self.sp_slot_keep(cx, &a, |g, cx, x| {
@@ -1095,6 +1190,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                     }
                 })?;
                 self.sp_keep(cx, &a, keep)
+            }
+            // guarded members less a sparse set: each member under its guard and the test
+            // that the sparse set lacks it, which TLC makes only of the members a holds
+            _ if let V::X(sx) = &a
+                && let SetX::Guarded(ms) = &**sx =>
+            {
+                let mut out = Vec::new();
+                for (x, g) in ms {
+                    let inside = match g {
+                        V::C(CV::Bool(false)) => continue,
+                        V::B(c) => Self::under(cx, c, true, |cx| self.sp_mem(cx, x, &b))?,
+                        _ => self.sp_mem(cx, x, &b)?,
+                    };
+                    let lack = self.not(cx, inside)?;
+                    let keep = self.and(cx, g.clone(), lack)?;
+                    if !matches!(keep, V::C(CV::Bool(false))) {
+                        out.push((x.clone(), keep));
+                    }
+                }
+                Ok(V::X(Box::new(SetX::Guarded(out))))
             }
             // a set that is not sparse less a sparse one: a's own kind of set, less each
             // member the sparse one holds. TLC tests only a's members against b, so a value

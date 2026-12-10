@@ -83,6 +83,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         cdot,
         order.clone(),
         builtins.clone(),
+        args.temps_limit(),
     );
     g.tlc_ints = args.tlc_ints;
     let mut opt_gens: Vec<crate::stage::Gen<'_>> = option_scopes
@@ -100,6 +101,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
                 },
                 order.clone(),
                 builtins.clone(),
+                args.temps_limit(),
             );
             og.tlc_ints = args.tlc_ints;
             og

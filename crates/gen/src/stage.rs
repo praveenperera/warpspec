@@ -1099,6 +1099,9 @@ pub struct Cx {
     pub cse: HashMap<String, String>,
     /// conditions of the runtime IF/CASE arms being evaluated, which guard checks
     pub conds: Vec<String>,
+    /// number of arena (`gm::*`) calls staged on this branch, so `fold_family_branches`
+    /// keeps arms with arena calls unfolded without blocking unrelated packed loops
+    pub arena_calls: usize,
     pub used_prime: bool,
     /// inside `e'` for an expression e: variables read their primed values
     pub primed: bool,
@@ -2713,6 +2716,9 @@ pub struct GenCore<'a> {
     /// The most members a runtime bitset can hold, by the codes of its words, where that is
     /// fewer than its universe allows: a set map has no more members than the bindings it maps
     pub card_bounds: RefCell<HashMap<String, i64>>,
+    /// The operands of each sparse union, by the temp holding its member count, so storing
+    /// it into a sparse set of another member type rekeys them rather than its slots
+    pub sp_parts: RefCell<HashMap<String, Vec<V>>>,
     /// The runtime bitsets that always hold a run of consecutive integers, such as `a..b`
     /// with a runtime bound, by the codes of their words, with the bounds of where a run that
     /// is not empty starts
@@ -2864,6 +2870,9 @@ pub struct GenCore<'a> {
     pub expr_loc: Option<ExprLoc<'a>>,
     /// The definitions a use may build in place before a walk enumerates them
     pub shared_sets: crate::act::shared::SharedSetUses,
+    /// The most `let` temporaries staging makes before it stops (`--max-temps`,
+    /// `DEFAULT_MAX_TEMPS` when not given, `usize::MAX` for no limit)
+    pub max_temps: usize,
 }
 
 /// Generator parameterized by its evaluation effect capability `B`
@@ -3020,8 +3029,9 @@ pub const RUNTIME_RECURSION: &str = "RECURSIVE over a runtime value";
 const MAX_H_RECURSION: u32 = 8;
 /// The most constant cases a recursive call's runtime arguments are split into
 const MAX_SPLIT: usize = 256;
-/// The most `let` temporaries one generation stages before it gives up
-pub const MAX_TEMPS: usize = 4_000_000;
+/// The most `let` temporaries one generation stages before it gives up, unless
+/// `--max-temps` says otherwise (`GenCore::max_temps`)
+pub const DEFAULT_MAX_TEMPS: usize = 4_000_000;
 /// The most non-volatile staged memo entries kept on one branch context; volatile
 /// expression-LET entries are always kept for TLC semantics
 const MAX_CX_MEMO: usize = 1024;
@@ -3477,15 +3487,72 @@ thread_local! {
     static STORED: Cell<bool> = const { Cell::new(false) };
     /// Whether the node `Gen::ev` is staging is the value an action stores as is
     static HERE: Cell<bool> = const { Cell::new(false) };
+    /// Fast-path flag: true iff `STORE_UNIV` or `AT_STORE_UNIV` may hold a target universe,
+    /// avoiding RefCell borrows and Rc clones on the hot `Gen::ev` path otherwise
+    static HAS_STORE_UNIV: Cell<bool> = const { Cell::new(false) };
+    /// When `Gen::ev` stages the value an action stores directly into a bitset state variable
+    /// (including through `IF`, `CASE`, `LET`, operator bodies and chained `\cup`), that
+    /// variable's universe; None for any transient expression such as an invariant
+    static STORE_UNIV: RefCell<Option<Rc<Univ>>> = const { RefCell::new(None) };
+    /// The target bitset universe of the node `Gen::ev` is currently staging
+    static AT_STORE_UNIV: RefCell<Option<Rc<Univ>>> = const { RefCell::new(None) };
 }
 
 /// Stages `f`, an expression whose value is the value of the node being staged, such as an
 /// IF's arm, so it is stored as is where that node is
 fn passing<T>(f: impl FnOnce() -> T) -> T {
     let was = STORED.with(|s| s.replace(HERE.with(Cell::get)));
+    if !HAS_STORE_UNIV.with(Cell::get) {
+        let r = f();
+        STORED.with(|s| s.set(was));
+        return r;
+    }
+    let was_u = STORE_UNIV.with(|s| s.replace(AT_STORE_UNIV.with(|a| a.borrow().clone())));
     let r = f();
+    STORE_UNIV.with(|s| s.replace(was_u));
     STORED.with(|s| s.set(was));
     r
+}
+
+/// Propagates only the target bitset universe into an operand of `\cup`, without marking it
+/// `STORED` for sequence truncation
+fn passing_univ<T>(f: impl FnOnce() -> T) -> T {
+    if !HAS_STORE_UNIV.with(Cell::get) {
+        return f();
+    }
+    let was_u = STORE_UNIV.with(|s| s.replace(AT_STORE_UNIV.with(|a| a.borrow().clone())));
+    let r = f();
+    STORE_UNIV.with(|s| s.replace(was_u));
+    r
+}
+
+/// Runs `f` with the assigned target bitset universe cleared, for a condition inside an
+/// assigned set expression (`held_if` / `held_case`)
+pub(crate) fn without_store_univ<T>(f: impl FnOnce() -> T) -> T {
+    if !HAS_STORE_UNIV.with(Cell::get) {
+        return f();
+    }
+    let was_has = HAS_STORE_UNIV.with(|h| h.replace(false));
+    let was_s = STORE_UNIV.with(|s| s.replace(None));
+    let was_a = AT_STORE_UNIV.with(|a| a.replace(None));
+    let r = f();
+    AT_STORE_UNIV.with(|a| a.replace(was_a));
+    STORE_UNIV.with(|s| s.replace(was_s));
+    HAS_STORE_UNIV.with(|h| h.set(was_has));
+    r
+}
+
+/// Whether the expression being staged is stored directly into a bitset variable whose
+/// universe is `u`
+pub(super) fn assigning_univ(u: &Rc<Univ>) -> bool {
+    if !HAS_STORE_UNIV.with(Cell::get) {
+        return false;
+    }
+    let matches = |opt: &Option<Rc<Univ>>| {
+        opt.as_ref()
+            .is_some_and(|v| Rc::ptr_eq(v, u) || v.list == u.list)
+    };
+    AT_STORE_UNIV.with(|a| matches(&a.borrow())) || STORE_UNIV.with(|s| matches(&s.borrow()))
 }
 
 /// The kind of the check on an Append past its operand's CONSTRAINT cap: the successor is
@@ -3512,7 +3579,15 @@ pub fn assigning<T>(ty: Option<&Ty>, f: impl FnOnce() -> T) -> T {
     };
     let was = ASSIGNED.with(|a| a.replace(Some(to)));
     let stored = STORED.with(|s| s.replace(true));
+    let univ = match ty {
+        Some(Ty::Set(u)) => Some(u.clone()),
+        _ => None,
+    };
+    let was_has = HAS_STORE_UNIV.with(|h| h.replace(univ.is_some()));
+    let was_u = STORE_UNIV.with(|s| s.replace(univ));
     let r = f();
+    STORE_UNIV.with(|s| s.replace(was_u));
+    HAS_STORE_UNIV.with(|h| h.set(was_has));
     STORED.with(|s| s.set(stored));
     ASSIGNED.with(|a| a.set(was));
     r
@@ -7641,6 +7716,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// IF c THEN a ELSE b, with c a runtime boolean
     pub fn select(&self, cx: &mut Cx, c: &V, a: V, b: V) -> R<V> {
         use V::*;
+        let c = &self.unh_bool(cx, c.clone());
         let cs = match c {
             C(CV::Bool(true)) => return Ok(a),
             C(CV::Bool(false)) => return Ok(b),
@@ -7681,7 +7757,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             (Var(..), _) | (_, Var(..)) => self.var_select(cx, c, &cs, &a, &b)?,
             (Map { .. }, _) | (_, Map { .. }) => self.map_select(cx, c, a, b)?,
             (Sparse(..), _) | (_, Sparse(..)) => {
-                let (a, b) = (self.materialize(cx, &a)?, self.materialize(cx, &b)?);
+                // guarded members key into the sparse arm's slots as they are
+                let mat = |cx: &mut Cx, v: &V| match untagged(v) {
+                    u @ X(sx) if matches!(**sx, SetX::Guarded(_)) => {
+                        self.materialize_deferred(cx, u.clone())
+                    }
+                    _ => self.materialize(cx, v),
+                };
+                let (a, b) = (mat(cx, &a)?, mat(cx, &b)?);
                 self.sp_select(cx, &cs, &a, &b)?
             }
             (RtFun(..), _) | (_, RtFun(..)) => self.rtfun_select(cx, c, &a, &b)?,
@@ -10039,6 +10122,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // to this many; a wider bitset keeps the check to_mask raises
         const MAX_GUARDED: usize = 64;
         let guarded = |v: &V| matches!(v, V::X(sx) if matches!(**sx, SetX::Guarded(_)));
+        // guarded members meet a sparse set as its own members do, each keyed where its
+        // guard holds, so a message record with runtime fields joins a set of messages
+        if (guarded(&a) || guarded(&b))
+            && (matches!(a, V::Sparse(..)) || matches!(b, V::Sparse(..)))
+        {
+            return self.sp_set_op(cx, op, a, b, eager_cup);
+        }
         if op == "\\cup" && (guarded(&a) || guarded(&b)) {
             // members with no listing join a bitset in its universe, which files each value
             // they take to widen it, or stay guarded beside listed constants
@@ -10102,7 +10192,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             _ => (a, b),
         };
         if matches!(a, V::Sparse(..)) || matches!(b, V::Sparse(..)) {
-            return self.sp_set_op(cx, op, a, b);
+            return self.sp_set_op(cx, op, a, b, eager_cup);
         }
         // a literal with a runtime member too varied to list (a record with a sequence field,
         // say) beside a bitset of another kind of record: the bitset's universe has no place
@@ -11556,6 +11646,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         for (img, g) in sets {
             let inner = match img {
                 V::Elems(xs) => xs.into_iter().map(|y| (y, V::C(CV::Bool(true)))).collect(),
+                // an image such as `IF c THEN {e} ELSE {}` whose members have no listing
+                V::X(sx) if matches!(*sx, SetX::Guarded(_)) => {
+                    let SetX::Guarded(ms) = *sx else {
+                        unreachable!()
+                    };
+                    ms
+                }
                 img => self.domain_vals_of(cx, &img, false)?,
             };
             for (y, h) in inner {
@@ -15433,6 +15530,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let lay = self.layout.as_ref()?;
         match &lay.vars.iter().find(|(n, _)| n == v)?.1 {
             Lay::Leaf(_, t) | Lay::Wide(_, t) => Some(t.clone()),
+            Lay::Set(u, _) => Some(Ty::Set(u.clone())),
             _ => None,
         }
     }
@@ -15692,7 +15790,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         "a set of {elem:?} may hold members TLC cannot fingerprint or compare, which the generator does not check where a state stores it"
                     ));
                 }
-                let v = self.materialize(cx, v)?;
+                // guarded members key straight into the sparse set's slots (`sp_items`),
+                // without listing them into a bitset first
+                let v = match untagged(v) {
+                    u @ V::X(sx) if matches!(**sx, SetX::Guarded(_)) => {
+                        self.materialize_deferred(cx, u.clone())?
+                    }
+                    _ => self.materialize(cx, v)?,
+                };
                 self.write_sparse(cx, lay, &v, out)?
             }
             Lay::Rec(_) | Lay::Fun(_) => {
@@ -15834,6 +15939,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         arm: &dyn Fn(&mut Cx, &'a Ast) -> R<V>,
     ) -> R<V> {
         use V::*;
+        // a condition read from the arena is TLC's error where it is no Boolean
         let cv = self.ev_cond_raising_cuts(cx, env, c)?;
         let cv = self.expect_bool(cx, cv)?;
         Ok(match cv {
@@ -15892,6 +15998,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 none_before = C(CV::Bool(false));
                 break;
             };
+            let cv = self.unh_bool_reached(cx, &none_before, cv)?;
             let here = self.and(cx, none_before.clone(), cv.clone())?;
             taken.push((cv.clone(), here));
             let ncv = self.not(cx, cv)?;
@@ -17276,6 +17383,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ast::If(c, a, b) => {
                 let cv = self.ev_cond_raising_cuts(cx, env, c)?;
+                let cv = self.unh_bool(cx, cv);
                 match cv {
                     C(CV::Bool(true)) => self.mult(cx, env, a)?,
                     C(CV::Bool(false)) => self.mult(cx, env, b)?,
@@ -17293,6 +17401,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let mut taken = Vec::new();
                 for (c, _) in arms {
                     let cv = self.ev_after(cx, env, &none_before, true, c)?;
+                    let cv = self.unh_bool_reached(cx, &none_before, cv)?;
                     let here = self.and(cx, none_before.clone(), cv.clone())?;
                     taken.push((cv.clone(), here));
                     let ncv = self.not(cx, cv)?;
@@ -19318,6 +19427,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             V::C(c) if !matches!(c, CV::Set(_) | CV::Sym(_)) => Err(crate::cv::eval_error(
                 format!("cannot range over {c}, which is not a set"),
             )),
+            V::I(_)
+            | V::B(_)
+            | V::Tup(_)
+            | V::Rec(_)
+            | V::Fun(_)
+            | V::Seq(..)
+            | V::Map { .. }
+            | V::RtFun(..)
+            | V::Var(..) => Err(crate::cv::eval_error(format!(
+                "cannot range over {s:?}, which is not a set"
+            ))),
             V::C(c) => Ok(c
                 .walk()?
                 .into_iter()
@@ -19349,13 +19469,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 self.domain_x(cx, sx)
             }
-            // the arena lists it only at run time, where a quantifier loops over it; an
-            // action that assigns inside would fork per member, which no loop holds
-            V::H(_) => Err(
-                "an action quantifies over a set of interned values and assigns inside: \
-                 one runtime loop cannot fork into a successor per member"
-                    .into(),
-            ),
+            // the arena lists it only at run time, where a quantifier loops over it, and an
+            // action's \E that assigns inside walks it as a loop level of its slot
+            // (`act::family`); elsewhere a fork per member has no slot to run in
+            V::H(_) => Err(format!(
+                "an action quantifies over a set of interned values and assigns inside where \
+                 no loop level of its slot can walk the members: in Init or \\cdot, over a \
+                 tuple or a bound of several names, after a bound over another set, past the \
+                 {FAMILY_LEVELS} levels of an action, or in an \\A"
+            )),
             V::Sparse(..) => {
                 Err("cannot list the members of a sparse set as constants here".into())
             }
@@ -22294,6 +22416,59 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             return Ok(());
         }
+        // a key read from the arena is of a kind known only at run time: query its kind
+        // through the arena without interning any new string, and fail closed on any other
+        // predicate so no invalid key can silently become a no-op
+        if let V::H(h) = key {
+            let kinds = [
+                Top::Int,
+                Top::Bool,
+                Top::Str,
+                Top::Model(None),
+                Top::Model(Some('T')),
+                Top::Fcn,
+                Top::Set,
+            ];
+            if kinds.iter().all(|&t| stops(t) == (t != Top::Int)) {
+                let t = self.h_try(cx, "i64", "get_int", h);
+                self.check(cx, format!("{t}.1"), kind);
+                return Ok(());
+            }
+            if kinds
+                .iter()
+                .all(|&t| stops(t) == (t != Top::Int && t != Top::Model(None)))
+            {
+                let l = self.h_lazy(&CV::Sym(Box::new(Sym::Int)))?;
+                let t = self.h_try(cx, "bool", "mem_lazy", &format!("{h}, {l}"));
+                self.check(cx, format!("{t}.1"), kind);
+                return Ok(());
+            }
+            if kinds.iter().all(|&t| stops(t) == (t != Top::Str)) {
+                let l = self.h_lazy(&CV::Sym(Box::new(Sym::Str)))?;
+                let t = self.h_try(cx, "bool", "mem_lazy", &format!("{h}, {l}"));
+                self.check(cx, format!("{t}.0"), kind);
+                return Ok(());
+            }
+            if kinds
+                .iter()
+                .all(|&t| stops(t) == (t != Top::Str && t != Top::Model(None)))
+            {
+                let l = self.h_lazy(&CV::Sym(Box::new(Sym::Str)))?;
+                let t = self.h_try(cx, "bool", "mem_lazy", &format!("{h}, {l}"));
+                self.check(cx, format!("{t}.1"), kind);
+                return Ok(());
+            }
+            if kinds.iter().all(|&t| stops(t) == (t == Top::Model(None))) {
+                let l = self.h_lazy(&CV::Sym(Box::new(Sym::Int)))?;
+                let t = self.h_try(cx, "bool", "mem_lazy", &format!("{h}, {l}"));
+                self.check(cx, format!("({t}.0 || !{t}.1)"), kind);
+                return Ok(());
+            }
+            return Err(
+                "an EXCEPT key read from the arena on a function whose key kinds are not checked"
+                    .into(),
+            );
+        }
         // a key of several kinds stops TLC where it is one of those
         let Some(ps) = possible(self, key) else {
             return Ok(());
@@ -22312,16 +22487,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     // ---- the evaluator ------------------------------------------------------------
 
-    /// Whether staging has passed `MAX_TEMPS` temporaries, after which every `ev` fails, so
+    /// Whether staging has passed `--max-temps` temporaries, after which every `ev` fails, so
     /// staging a value another way fails too
     pub fn over_temps(&self) -> bool {
-        self.tmp.get() > MAX_TEMPS
+        self.tmp.get() > self.max_temps
     }
 
-    /// The refusal message when staging passes [`MAX_TEMPS`] temporaries
+    /// The refusal message when staging passes `--max-temps` temporaries
     pub fn over_temps_err(&self) -> String {
         format!(
-            "staged code passed {MAX_TEMPS} temporaries: runtime set operations unroll per element"
+            "staged code passed {} temporaries: runtime set operations unroll per element (--max-temps raises the limit, 0 removes it)",
+            self.max_temps
         )
     }
 
@@ -22332,7 +22508,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // what `e` stages reads its value, but where `passing` says otherwise
         let at = STORED.with(|s| s.replace(false));
         let up = HERE.with(|h| h.replace(at));
-        let r = self.ev_at(cx, env, e);
+        let r = if HAS_STORE_UNIV.with(Cell::get) {
+            let at_u = STORE_UNIV.with(|s| s.replace(None));
+            let up_u = AT_STORE_UNIV.with(|a| a.replace(at_u.clone()));
+            let r = self.ev_at(cx, env, e);
+            AT_STORE_UNIV.with(|a| a.replace(up_u));
+            STORE_UNIV.with(|s| s.replace(at_u));
+            r
+        } else {
+            self.ev_at(cx, env, e)
+        };
         HERE.with(|h| h.set(up));
         STORED.with(|s| s.set(at));
         r
@@ -22402,9 +22587,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // staging unrolls quantifiers and set operations, so a spec over large runtime
         // sets can grow without end; stop it with an error instead
         if self.over_temps() {
-            return Err(format!(
-                "staged code passed {MAX_TEMPS} temporaries: runtime set operations unroll per element"
-            ));
+            return Err(self.over_temps_err());
         }
         if !memo_node(e) || !self.closed(env, e) {
             cx.lazy_dom = None;
@@ -24199,6 +24382,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     ) -> R<PickedVal<'a>> {
         use V::*;
         let cv = self.ev_cond_raising_cuts(cx, env, c)?;
+        let cv = self.unh_bool(cx, cv);
         match cv {
             C(CV::Bool(true)) => self.eval_picked(cx, env, a, true, keep_lazy_rhs),
             C(CV::Bool(false)) => self.eval_picked(cx, env, b, true, keep_lazy_rhs),
@@ -24248,6 +24432,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 none_before = C(CV::Bool(false));
                 break;
             };
+            let cv = self.unh_bool_reached(cx, &none_before, cv)?;
             let here = self.and(cx, none_before.clone(), cv.clone())?;
             taken.push((x, here));
             let ncv = self.not(cx, cv)?;
@@ -25091,6 +25276,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let Some(cv) = self.ev_reached(cx, env, reached, true, c)? else {
             return Ok(None);
         };
+        let cv = self.unh_bool_reached(cx, reached, cv)?;
         match cv {
             V::C(CV::Bool(true)) => self.ev_except_val(cx, env, reached, a, true),
             V::C(CV::Bool(false)) => self.ev_except_val(cx, env, reached, b, true),
@@ -25134,6 +25320,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 none_before = C(CV::Bool(false));
                 break;
             };
+            let cv = self.unh_bool_reached(cx, &cond_reach, cv)?;
             let here = self.and(cx, cond_reach, cv.clone())?;
             taken.push((x, here));
             let ncv = self.not(cx, cv)?;
@@ -26244,6 +26431,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         SetRep::Lazy
                     } else {
                         return None;
+                    }
+                }
+                // a set map is a literal of its images (`OPCODE_soa`), which UnionValue.union
+                // lists where the image is a literal and keeps lazily where it is not
+                (Ast::SetMap(x, bounds), mut e) => {
+                    for b in bounds.iter() {
+                        for name in &b.names {
+                            e = bind(&e, name, Bind::Val(V::C(CV::Bool(false))));
+                        }
+                    }
+                    match self.set_rep_at(&e, x, depth)? {
+                        SetRep::Enum => SetRep::Enum,
+                        SetRep::Interval | SetRep::Lazy => SetRep::Lazy,
+                        SetRep::EnumOrInterval => return None,
                     }
                 }
                 _ => return None,
@@ -28132,11 +28333,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let y = self.ev_bool_reached_raising_cuts(cx, env, &x, true, b)?;
             return self.or(cx, nx, y.unwrap_or(C(CV::Bool(true))));
         }
-        let x = self.ev(cx, env, a)?;
-        let x_orig = std::mem::take(&mut cx.fn_origins);
-        let y = self.ev(cx, env, b)?;
-        let y_lazy = cx.lazy_dom.take();
-        let y_orig = std::mem::take(&mut cx.fn_origins);
+        let (x, x_orig, y, y_lazy, y_orig) = if op == "\\cup" {
+            let x = passing_univ(|| self.ev(cx, env, a))?;
+            let x_orig = std::mem::take(&mut cx.fn_origins);
+            let y = passing_univ(|| self.ev(cx, env, b))?;
+            let y_lazy = cx.lazy_dom.take();
+            let y_orig = std::mem::take(&mut cx.fn_origins);
+            (x, x_orig, y, y_lazy, y_orig)
+        } else {
+            let x = self.ev(cx, env, a)?;
+            let x_orig = std::mem::take(&mut cx.fn_origins);
+            let y = self.ev(cx, env, b)?;
+            let y_lazy = cx.lazy_dom.take();
+            let y_orig = std::mem::take(&mut cx.fn_origins);
+            (x, x_orig, y, y_lazy, y_orig)
+        };
         match op {
             "=" => {
                 self.record_eq_norm(cx, &x, &x_orig, &y, &y_orig)?;

@@ -825,3 +825,155 @@ BothFail == x = 0
         );
     }
 }
+
+/// A packed runtime-range family loop (`\E i \in 0..n`) where an earlier member produces a
+/// successor that violates an invariant and a later member hits a division-by-zero error in a
+/// guard before a second guard: keeping the early error inline on the family slot reports TLC's
+/// invariant violation (exit 12) instead of scanning the range and hitting exit 75 first, on
+/// every CPU backend and storage mode (exact, compact, spill), including when nested with an
+/// empty inner range on the failing member
+#[test]
+fn packed_family_early_probe_reports_violation_before_later_member_error() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("PackedEarlyProbe.tla");
+    let cfg_single = dir.path().join("Single.cfg");
+    let cfg_nested = dir.path().join("Nested.cfg");
+    let tla = r"---- MODULE PackedEarlyProbe ----
+EXTENDS Integers
+VARIABLES n, x
+Init == n = 20 /\ x = 0
+Single == \E i \in 0..n :
+            /\ 1 \div (i - 10) /= 0
+            /\ i = 0
+            /\ x' = 1
+            /\ UNCHANGED n
+Nested == \E i \in 0..n :
+            /\ 1 \div (i - 10) /= 0
+            /\ \E j \in 1..(IF i = 0 THEN 1 ELSE 0) :
+                 /\ x' = j
+                 /\ UNCHANGED n
+Inv == x = 0
+====
+";
+    std::fs::write(&spec, tla).unwrap();
+    std::fs::write(
+        &cfg_single,
+        "INIT Init\nNEXT Single\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg_nested,
+        "INIT Init\nNEXT Nested\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+
+    for (name, cfg) in [("single", &cfg_single), ("nested", &cfg_nested)] {
+        for backend in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(cfg),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "1",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{name} {backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{name} {backend}: {v}");
+        }
+        // compact and spill storage modes on JIT agree with TLC too
+        let spill = tempfile::tempdir().unwrap();
+        for (mode, extra) in [
+            ("compact", vec!["--compact", "4096"]),
+            (
+                "spill",
+                vec![
+                    "--compact",
+                    "4096",
+                    "--spill",
+                    spill.path().to_str().unwrap(),
+                    "--spill-ram",
+                    "16M",
+                ],
+            ),
+        ] {
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(cfg),
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--threads",
+                "1",
+                "--json",
+            ];
+            args.extend_from_slice(&extra);
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{name} {mode}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{name} {mode}: {v}");
+        }
+    }
+}
+
+/// An unrelated packed range loop whose body forks (`IF ... THEN y' = ... ELSE y' = ...`)
+/// still folds its arms inside a model that also holds an interned set variable
+#[test]
+fn packed_family_folds_beside_interned_action() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("FoldBesideIntern.tla");
+    let cfg = dir.path().join("FoldBesideIntern.cfg");
+    let tla = r"---- MODULE FoldBesideIntern ----
+EXTENDS Naturals, Sequences
+VARIABLES msgs, cnt, x, y
+Init == /\ msgs = {<<1, TRUE>>, <<2, FALSE, 0>>}
+        /\ cnt = [n \in 1..2 |-> 0]
+        /\ x = 1
+        /\ y = 0
+Recv == /\ \E m \in msgs :
+             /\ cnt' = [cnt EXCEPT ![m[1]] = IF m[2] THEN (@ + 1) % 3 ELSE @]
+             /\ msgs' = (msgs \ {m}) \cup
+                   (IF Len(m) < 5 THEN {Append(m, cnt[1] + cnt[2])} ELSE {})
+        /\ UNCHANGED <<x, y>>
+Step == /\ \E i \in 0..(x * 20) :
+             /\ IF i % 2 = 0 THEN y' = i % 3 ELSE y' = (i + 1) % 3
+             /\ x' = x
+        /\ UNCHANGED <<msgs, cnt>>
+Next == Recv \/ Step
+====
+";
+    std::fs::write(&spec, tla).unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+    // TLC 2026.11.28: 147 distinct states, 6468 generated, depth 9 (Verify against auto + jit)
+    let out_auto = run(&[
+        "check",
+        arg(&spec),
+        arg(&cfg),
+        "--cpu",
+        "--cpu-backend",
+        "auto",
+        "--json",
+    ]);
+    let v_auto = json(&out_auto);
+    assert_eq!(out_auto.status.code(), Some(0), "auto: {v_auto}");
+    let out_jit = run(&[
+        "check",
+        arg(&spec),
+        arg(&cfg),
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ]);
+    let v_jit = json(&out_jit);
+    assert_eq!(out_jit.status.code(), Some(0), "jit: {v_jit}");
+    assert!(
+        v_jit["notes"].to_string().contains("msgs: held as handles"),
+        "jit must keep msgs interned: {v_jit}"
+    );
+    assert_eq!(counts(&v_jit), counts(&v_auto), "jit vs auto: {v_jit}");
+}

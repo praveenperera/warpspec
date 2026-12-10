@@ -804,6 +804,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return self.ordered_clash(cx, V::C(CV::Bool(true)), &pairs);
         }
         match (a, b) {
+            // the arena compares as TLC does, so TLC stops exactly where its equality fails
+            (V::H(h), _) => {
+                let c = self.h_const(b)?;
+                let t = self.h_try(cx, "bool", "eq", &format!("{h}, {c}"));
+                Ok((V::B(self.t(cx, "bool", format!("!{t}.1"))), no()))
+            }
             (V::C(_) | V::E(..), _) => Ok((self.cmp_clash(cx, a, &V::C(b.clone()))?, no())),
             (V::Tup(_) | V::Fun(_), CV::Tup(ys))
                 if super::seq_graph(a).is_some_and(|g| g.len() == ys.len()) =>
@@ -1657,11 +1663,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 self.listed_key_stops(cx, &keys, &dom, key, how == IntDomain::Unknown)?
             }
         }
+        let listed = matches!(how, IntDomain::Listed | IntDomain::Unknown);
         for i in 0..keys.len() {
             if !may(&dom, i) {
                 continue;
             }
-            let hit = self.eq(cx, key, &V::C(keys.list[i].clone()))?;
+            let hit = match key {
+                // a key read from the arena that TLC cannot compare with this one stopped it
+                // above where this one is in the domain, and is no hit elsewhere
+                V::H(h) if listed => {
+                    let c = self.h_const(&keys.list[i])?;
+                    let t = self.h_try(cx, "bool", "eq", &format!("{h}, {c}"));
+                    V::B(self.t(cx, "bool", format!("{t}.0")))
+                }
+                _ => self.eq(cx, key, &V::C(keys.list[i].clone()))?,
+            };
             if matches!(hit, V::C(CV::Bool(false))) {
                 continue;
             }
@@ -1704,6 +1720,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 }
                 by.into_iter().collect()
             }
+            // a key read from the arena is of a kind known only at run time, and all that is
+            // asked of it below is whether it is an integer
+            (None, V::H(_)) => Vec::new(),
             (None, _) => return Err(format!("an EXCEPT key {key:?} of no known kind")),
         };
         let mut other = V::C(CV::Bool(false));
@@ -1711,6 +1730,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             if *c != Top::Int {
                 other = self.or(cx, other, is.clone())?;
             }
+        }
+        if let V::H(h) = key {
+            let t = self.h_try(cx, "i64", "get_int", h);
+            other = V::B(self.t(cx, "bool", format!("!{t}.1")));
         }
         // the domain's keys compare with one another without error, so a key equal to one
         // never clashes with another, and the order TLC looks them up in does not matter

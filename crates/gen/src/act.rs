@@ -22,6 +22,9 @@ use warpspec_syntax::lower::{Ast, Bound, Def};
 pub(crate) mod listing;
 pub(crate) mod shared;
 
+/// Continuation callback for one bound of an action-level `\E`
+type ExistsBody<'f, 'a> = dyn Fn(&Env<'a>, Cx, &Rc<Cont<'a>>) -> R<Walk<'a>> + 'f;
+
 /// Continuation of an action walk (matching TLC's `ActionItemList`), so a lazy filter
 /// enumerates one member, runs the remaining conjuncts (and their register effects), and
 /// only then pulls the next member
@@ -311,6 +314,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 }
                 Some(br)
             }
+            // a guard read from the arena is TLC's error where it is no Boolean
+            V::H(h) => {
+                let b = self.h_bool(&mut br, &h);
+                return self.guard(br, b);
+            }
             _ => return Err(format!("action guard is not a boolean: {v:?}")),
         })
     }
@@ -547,13 +555,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// normalized enumeration does: its cursor is 0 before the empty set and after each
     /// subset holds the next with bit 63 set. A range level's cursor is 0 before `a`, or
     /// one more than the offset from `a`
+    ///
+    /// D may also be a set the arena lists: a set of interned values, `SUBSET` of one, or a
+    /// large constant in a model that has an arena, whose level walks the members in TLC's
+    /// order (`h_level`). The flag returned is whether only the arena lists D, so that no
+    /// unrolling can stand in
     fn family(
         &self,
         br: &Cx,
         env: &Env<'a>,
         bounds: &'a [Bound],
         site: usize,
-    ) -> R<Option<(Cx, Env<'a>)>> {
+    ) -> R<Option<(Cx, Env<'a>, bool)>> {
         if br.init || br.no_family || self.unroll_sites.borrow().contains(&site) {
             return Ok(None);
         }
@@ -577,6 +590,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 .collect(),
             _ => None,
         };
+        let mut only = false;
         let value = if let Some(ranges) = ranges {
             if br.family.len() + ranges.len() > FAMILY_LEVELS {
                 return Ok(None);
@@ -640,7 +654,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let Some((b1, x)) = self.member_level(br, b0, u, ws, it, site)? else {
                     return Ok(None);
                 };
-                return Ok(Some(self.family_branch(br, b1, env, name, x)));
+                let (b1, e2) = self.family_branch(br, b1, env, name, x);
+                return Ok(Some((b1, e2, false)));
             }
             // a set of interned values, or SUBSET of one, which the arena lists: the level
             // walks its members in TLC's order
@@ -673,6 +688,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             if let Some(h) = listed {
                 let (cur, level) = self.h_level(&mut b0, &h, site);
                 b0.family.push(level);
+                only = Self::h_set(&set);
                 cur
             } else {
                 let V::X(sx) = set else {
@@ -753,7 +769,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 V::Set(u, vec![(value, may)])
             }
         };
-        Ok(Some(self.family_branch(br, b0, env, name, value)))
+        let (b0, e2) = self.family_branch(br, b0, env, name, value);
+        Ok(Some((b0, e2, only)))
     }
 
     /// The branch `b0` of `\E name \in D` from `br`, with a new loop level, and its scope
@@ -1811,15 +1828,135 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
         let site = e as *const Ast as usize;
-        // a body the loop cannot stage, or whose forks it would undercount, or that
-        // hits a fatal evaluation error on one iteration, unrolls
+        self.exists_in(site, bounds, env, br, cont, &|e2, b, cont| {
+            self.enumerate_cont(body, e2, b, cont)
+        })
+    }
+
+    /// Whether the bounds' sets begin with one only the arena lists and every such set comes
+    /// before every other, staged on a copy of `br` inside a pure probe; a set that fails to
+    /// stage there, or reaches a runtime effect operator (so staging every domain up front
+    /// would evaluate it more than once), is taken as no interned prefix
+    fn h_prefix(&self, br: &Cx, env: &Env<'a>, bounds: &'a [Bound]) -> bool {
+        let (ok, used_rt) = self.pure_probe(|g| {
+            let mut probe = br.clone();
+            let mut held = Vec::with_capacity(bounds.len());
+            for b in bounds {
+                match g.ev(&mut probe, env, &b.set) {
+                    Ok(v) => held.push(Self::h_set(&v)),
+                    Err(_) => return false,
+                }
+            }
+            !held.is_empty() && held[0] && held.windows(2).all(|w| w[0] || !w[1])
+        });
+        ok && !used_rt
+    }
+
+    /// `enumerate_exists` at `site` with `body` the branches that `then` makes of each
+    /// binding. Over several bounds whose first ones range over sets only the arena lists,
+    /// the bounds nest one by one, the last outermost: the interned ones become loop levels
+    /// of the slot, the first innermost, and the others unroll into slots around them, so the
+    /// first bound varies fastest as TLC enumerates them. TLC evaluates every domain, left to
+    /// right, before it enumerates any, so they are all staged first, and an error in one
+    /// fails the branch even past an empty domain. The bounds' names are new, so a later
+    /// bound's set reads none of the earlier ones' as another
+    fn exists_in(
+        &self,
+        site: usize,
+        bounds: &'a [Bound],
+        env: &Env<'a>,
+        br: Cx,
+        cont: &Rc<Cont<'a>>,
+        then: &ExistsBody<'_, 'a>,
+    ) -> R<Walk<'a>> {
+        if bounds.len() > 1
+            && let Some((last, rest)) = bounds.split_last()
+            && !br.witness
+            && self.interned()
+            && self.h_prefix(&br, env, bounds)
+        {
+            let mut b0 = br;
+            let mark = (b0.checks.len(), b0.err_at.len());
+            for b in bounds {
+                let v = match self.ev(&mut b0, env, &b.set) {
+                    Ok(v) => v,
+                    Err(m) => {
+                        self.fail_branch(&mut b0, mark, m)?;
+                        return Ok(vec![b0].into());
+                    }
+                };
+                // TLC checks that every bound's domain is an enumerable set left to right
+                // before enumerating any, so a later empty bound cannot hide a non-set domain
+                // on an earlier bound
+                match &v {
+                    V::H(h) => {
+                        let ms = self.t(
+                            &mut b0,
+                            "(&[u32], bool)",
+                            format!("gm::members(arena(), {h})"),
+                        );
+                        self.check(&mut b0, format!("{ms}.1"), Kind::Error(Raise::Core));
+                    }
+                    V::X(sx) if let SetX::Subset(V::H(h)) = &**sx => {
+                        let p = self.h_call(&mut b0, "u32", "powerset", h);
+                        let ms = self.t(
+                            &mut b0,
+                            "(&[u32], bool)",
+                            format!("gm::members(arena(), {p})"),
+                        );
+                        self.check(&mut b0, format!("{ms}.1"), Kind::Error(Raise::Core));
+                    }
+                    V::Sparse(..) => {}
+                    V::I(_)
+                    | V::B(_)
+                    | V::Tup(_)
+                    | V::Rec(_)
+                    | V::Fun(_)
+                    | V::Seq(..)
+                    | V::Map { .. }
+                    | V::RtFun(..)
+                    | V::Var(..) => {
+                        self.fail_branch(
+                            &mut b0,
+                            mark,
+                            crate::cv::eval_error(format!(
+                                "cannot range over {v:?}, which is not a set"
+                            )),
+                        )?;
+                        return Ok(vec![b0].into());
+                    }
+                    _ => {
+                        if let Err(m) = self.domain_of(&mut b0, &v) {
+                            if m.starts_with(EVAL_ERROR) {
+                                self.fail_branch(&mut b0, mark, m)?;
+                                return Ok(vec![b0].into());
+                            }
+                            return Err(m);
+                        }
+                    }
+                }
+            }
+            return self.exists_in(
+                site,
+                std::slice::from_ref(last),
+                env,
+                b0,
+                cont,
+                &|e2, b, cont| self.exists_in(site, rest, e2, b, cont, then),
+            );
+        }
+        // a body the loop cannot stage, or whose forks it would undercount, or that hits a
+        // fatal evaluation error on one iteration, unrolls; over a set only the arena lists,
+        // which cannot unroll, the loop raises the error where TLC reaches it, and a body it
+        // cannot stage, or whose forks would each walk the members on their own, is refused
+        // for its own reason
         let fam = match self.family(&br, env, bounds, site) {
             // a domain TLC fails to evaluate fails the branch below
             Err(m) if m.starts_with(EVAL_ERROR) => None,
             r => r?,
         };
         let (outer, witness) = (br.family.len(), br.witness);
-        if let Some((b, e2)) = fam {
+        if let Some((b, e2, listed)) = fam {
             let snap = self.snap_enum();
             let base = (!witness && !br.init).then(|| b.clone());
             let new: Vec<usize> = b.family[outer..].iter().map(|l| l.id).collect();
@@ -1838,29 +1975,48 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     })
             };
             let was_trial = self.in_family_trial.replace(true);
-            let res = self
-                .enumerate_cont(body, &e2, b, cont)
-                .and_then(|w| self.force(w));
+            let res = then(&e2, b, cont).and_then(|w| self.force(w));
             self.in_family_trial.set(was_trial);
-            if let Ok(out) = res
-                && !out.iter().any(|b| b.collapsed || b.failed.is_some())
-            {
-                let kept = if one_slot(&out) {
-                    Some(out)
-                } else if let Some(base) = &base {
-                    self.fold_family_branches(base, outer, site, out)?
-                } else {
-                    None
-                };
-                if let Some(out) = kept {
-                    if !self.cont.get() && !was_trial {
-                        for b in &out {
-                            if !b.dead && b.failed.is_none() && !b.witness && !b.ghost {
-                                b.touch_assigned();
+            let res = match res {
+                Err(m) if listed => return Err(m),
+                r => r,
+            };
+            if let Ok(out) = res {
+                let collapsed = out.iter().any(|b| b.collapsed);
+                if !collapsed && !out.iter().any(|b| b.failed.is_some() && !listed) {
+                    let kept = if one_slot(&out) {
+                        Some(out)
+                    } else if !listed && let Some(base) = &base {
+                        self.fold_family_branches(base, outer, site, out)?
+                    } else {
+                        None
+                    };
+                    if let Some(out) = kept {
+                        if !self.cont.get() && !was_trial {
+                            for b in &out {
+                                if !b.dead && b.failed.is_none() && !b.witness && !b.ghost {
+                                    b.touch_assigned();
+                                }
                             }
                         }
+                        return Ok(out.into());
                     }
-                    return Ok(out.into());
+                }
+                if listed && collapsed {
+                    return Err(
+                        "an action's \\E over a set of interned values forks inside as many \
+                         times as a function or RECURSIVE operator applied to the member \
+                         decides, which one loop over the members does not count"
+                            .into(),
+                    );
+                }
+                if listed {
+                    return Err(
+                        "an action's \\E over a set of interned values forks inside: each fork's \
+                         loop would walk every member before the next fork's, where TLC tries \
+                         every fork at a member before the next member, and the set cannot unroll"
+                            .into(),
+                    );
                 }
             }
             self.restore_enum(&snap);
@@ -1895,7 +2051,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             b.label.extend(lab);
             // a domain known only at run time ends TLC's split of Next
             b.act.fixed |= !constant;
-            let w = self.enumerate_cont(body, &e2, b, cont)?;
+            let w = then(&e2, b, cont)?;
             if i + 1 == n {
                 return Ok(Walk::after(out, w));
             }
@@ -1973,6 +2129,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 || b.pre.len() < base.pre.len()
                 || b.post.len() < base.post.len()
                 || b.err_at.len() < base.err_at.len()
+                // merged branch statements run before arm guards, so arms with arena calls
+                // or arena-held assignments stay unfolded without blocking unrelated packed
+                // range/SUBSET loops in an interned model
+                || b.arena_calls > base.arena_calls
+                || b.assigns.values().any(Self::holds_h)
             {
                 return Ok(None);
             }
@@ -2190,6 +2351,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 out.push(b0);
                 return Ok(out.into());
             };
+            let cv = self.unh_bool(&mut b0, cv);
             if let V::C(CV::Bool(_)) = cv {
                 self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
             }
@@ -2640,6 +2802,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let Some(cv) = cv else {
             return Ok(vec![b0].into());
         };
+        let cv = self.unh_bool(&mut b0, cv);
         if let V::C(CV::Bool(_)) = cv {
             self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
         }

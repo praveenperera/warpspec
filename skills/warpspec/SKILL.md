@@ -126,6 +126,7 @@ warpspec check Spec.tla [Spec.cfg] [--cpu|--gpu] [--cpu-backend auto|jit|interp|
               [--checkpoint DIR [--checkpoint-interval SECS]] [--recover DIR]
               [--skip-liveness] [--no-deadlock] [--no-trace]
               [--trace-limit N] [--continue] [--lib DIR]... [--int-bits N | --tlc-ints]
+              [--max-code-mb MB] [--max-temps N]
               [--simulate [--num-traces N] [--depth N] [--seed N]]
               [--coverage] [--dump-dot PATH]
               [--json] [--cache-dir DIR] [--no-cache] [--build-only]

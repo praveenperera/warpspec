@@ -27,13 +27,45 @@ fn generated_code_retries_past_16_mb_and_stops_past_64_mb() {
         assert_eq!(CodeSize::of(bytes), want, "{bytes} bytes");
     }
     assert_eq!(
-        too_large((64 << 20) + 1, false),
-        "generated code is 65 MB, over the 64 MB limit: runtime set operations unroll per element"
+        too_large((64 << 20) + 1, HARD_MAX_BYTES, false),
+        "generated code is 65 MB, over the 64 MB limit (--max-code-mb 65 lets it through): runtime set operations unroll per element"
     );
     assert_eq!(
-        too_large(91 << 20, true),
-        "generated code is 91 MB, over the 64 MB limit: runtime set operations unroll per element (--skip-liveness checks safety only)"
+        too_large(91 << 20, HARD_MAX_BYTES, true),
+        "generated code is 91 MB, over the 64 MB limit (--max-code-mb 91 lets it through): runtime set operations unroll per element (--skip-liveness checks safety only)"
     );
+    assert_eq!(
+        too_large(1_500_000, 1 << 20, false),
+        "generated code is 2 MB, over the 1 MB limit (--max-code-mb 2 lets it through): runtime set operations unroll per element"
+    );
+    let parsed = |extra: &[&str]| {
+        Args::try_parse_from([&["tla-gpu-gen", "S.tla", "S.cfg", "out.rs"][..], extra].concat())
+            .expect("args")
+    };
+    assert_eq!(
+        parsed(&[]).code_limits(),
+        crate::compile::CodeLimits {
+            soft: Some(SOFT_MAX_BYTES),
+            hard: Some(HARD_MAX_BYTES),
+        }
+    );
+    assert_eq!(
+        parsed(&["--max-code-mb", "0"]).code_limits(),
+        crate::compile::CodeLimits {
+            soft: None,
+            hard: None,
+        }
+    );
+    assert_eq!(
+        parsed(&["--max-code-mb", "32"]).code_limits(),
+        crate::compile::CodeLimits {
+            soft: Some(32 << 20),
+            hard: Some(32 << 20),
+        }
+    );
+    assert_eq!(parsed(&[]).temps_limit(), crate::stage::DEFAULT_MAX_TEMPS);
+    assert_eq!(parsed(&["--max-temps", "0"]).temps_limit(), usize::MAX);
+    assert_eq!(parsed(&["--max-temps", "1000"]).temps_limit(), 1000);
 }
 
 /// --emit-lir takes only a .lir path, where the JIT looks for the IR beside the .json
@@ -2704,6 +2736,32 @@ fn wide_branch_counts_pack_as_zero_on_every_dialect() {
         }
     }
 }
+/// A union of records the variable's type does not list, stored into the sparse set it
+/// extends, rekeys its operands into the variable's type: the variable's slots keep their
+/// keys and no successor builds the wider union, which only the invariant that compares it
+/// still builds (specs/regress/SparseStoreWide.tla)
+#[test]
+fn sparse_stores_rekey_union_operands() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs/regress");
+    let out = std::env::temp_dir().join("tla-gpu-gen-sparse-store-wide.rs");
+    let args = Args::parse_from([
+        "tla-gpu-gen",
+        &format!("{dir}/SparseStoreWide.tla"),
+        &format!("{dir}/SparseStoreWide.cfg"),
+        out.to_str().unwrap(),
+    ]);
+    let (model, report) = generate(&args).expect("SparseStoreWide");
+    let src = crate::emit::file(&model, &report);
+    let build =
+        &src[src.find("fn build(").expect("build")..src.find("pub fn fault(").expect("fault")];
+    // msgs has 6 slots: Send's union holds 7 members and Fan's 7, then 8
+    for wide in ["sp_build_7_7(", "sp_build_8_8("] {
+        assert!(!build.contains(wide), "a successor builds {wide}");
+    }
+    assert!(build.contains("sp_build_6_7(") && build.contains("sp_build_6_8("));
+    assert!(src.contains("= sp_build_7_7("), "Inv builds its union");
+}
+
 /// Sparse sets lower to MSL for Metal and to CUDA C++ for NVRTC: their helpers are spelled
 /// out per size, and a set member's order key reverses its bits
 #[test]
@@ -2793,6 +2851,62 @@ TypeOK == x \\in ((SUBSET {Zz(0), Aa(0)}) \\X (0..3000)) /\\ s \\subseteq ((SUBS
         err.contains("sparse set") && err.contains("TLC order"),
         "{err}"
     );
+}
+
+/// A union of a sparse set with a bitset over a universe too wide to list beside its slots
+/// is a bitset over that universe, so no sparse set of MAX_ITEMS slots lists the bitset's
+/// members and unrolls per slot; the sparse operand stays sparse, and all new sparse forms
+/// lower to MSL and CUDA C++
+#[test]
+fn a_wide_bitset_takes_a_sparse_sets_members_in_a_union() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../../specs/regress");
+    let name = "SparseBitsetUnion";
+    let out = std::env::temp_dir().join(format!("tla-gpu-gen-{name}.rs"));
+    let args = Args::parse_from([
+        "tla-gpu-gen",
+        &format!("{dir}/{name}.tla"),
+        &format!("{dir}/{name}.cfg"),
+        out.to_str().unwrap(),
+    ]);
+    let (model, report) = generate(&args).expect(name);
+    let src = crate::emit::file(&model, &report);
+    assert!(
+        src.contains("fn sp_build_14_14("),
+        "New is a sparse set of 14 slots"
+    );
+    assert!(
+        !src.contains("fn sp_build_260_"),
+        "a union listed msgs' members"
+    );
+    assert!(src.len() < 8 << 20, "{} bytes", src.len());
+    for d in [Dialect::Msl, Dialect::Cuda] {
+        let low = warpspec_lir::lower_model(&src, name, d)
+            .unwrap_or_else(|e| panic!("{name} {d:?}: {}", e.reason));
+        assert!(!low.code.is_empty(), "{name} {d:?}");
+    }
+
+    // verify MSL and CUDA lowering parity across the other new sparse-set fixtures
+    for fixture in [
+        "SparseNatField",
+        "SparseGuardedCup",
+        "SparseStoreWide",
+        "SparseUnionNewBitset",
+    ] {
+        let out = std::env::temp_dir().join(format!("tla-gpu-gen-gpu-{fixture}.rs"));
+        let args = Args::parse_from([
+            "tla-gpu-gen",
+            &format!("{dir}/{fixture}.tla"),
+            &format!("{dir}/{fixture}.cfg"),
+            out.to_str().unwrap(),
+        ]);
+        let (model, report) = generate(&args).unwrap_or_else(|e| panic!("{fixture}: {e:#}"));
+        let src = crate::emit::file(&model, &report);
+        for d in [Dialect::Msl, Dialect::Cuda] {
+            let low = warpspec_lir::lower_model(&src, fixture, d)
+                .unwrap_or_else(|e| panic!("{fixture} {d:?}: {}", e.reason));
+            assert!(!low.code.is_empty(), "{fixture} {d:?}");
+        }
+    }
 }
 
 /// The layout descriptor Metal prints traces with maps a sparse set's order keys back to
@@ -3760,6 +3874,7 @@ fn interval_difference_at_i64_endpoints_is_exact() {
         true,
         order,
         builtins,
+        stage::DEFAULT_MAX_TEMPS,
     );
     let iv = |lo, hi| CV::Sym(Box::new(Sym::Interval(lo, hi)));
 
@@ -3839,6 +3954,7 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         true,
         stage::TlcOrder::default(),
         const_eval::EffectBuiltins::default(),
+        stage::DEFAULT_MAX_TEMPS,
     );
 
     // never_equal: symbolic interval {1, 2} equals listed set {1, 2}, so must NOT claim unequal
@@ -4030,6 +4146,7 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
         true,
         stage::TlcOrder::default(),
         const_eval::EffectBuiltins::default(),
+        stage::DEFAULT_MAX_TEMPS,
     );
 
     let u_empty = Rc::new(Univ::new(vec![]));
@@ -4166,6 +4283,7 @@ fn with_enabled_sub_restores_slot_on_unwind() {
         true,
         stage::TlcOrder::default(),
         const_eval::EffectBuiltins::default(),
+        stage::DEFAULT_MAX_TEMPS,
     );
 
     // Top-level unwind with a shorter-lived AST node must restore `None` before the node drops

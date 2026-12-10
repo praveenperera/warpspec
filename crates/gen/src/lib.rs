@@ -139,6 +139,16 @@ pub(crate) struct Args {
     /// fingerprints none, can match any state Init allows even past one whose VIEW raises
     #[arg(long)]
     pub(crate) all_init: bool,
+    /// The most generated Rust, in MB: past it the widest set variable is held as interned
+    /// handles and the model is generated again, and a model still past it is refused. 0
+    /// sets no limit; omitted retries past 16 MB and refuses past 64 MB. The limit keeps
+    /// rustc's build time down; the default CPU backend's JIT compiles the model without rustc
+    #[arg(long, value_name = "MB")]
+    pub(crate) max_code_mb: Option<u64>,
+    /// The most temporaries staging may make before it stops, as staging unrolls runtime set
+    /// operations per element. 0 sets no limit
+    #[arg(long, value_name = "N", default_value_t = stage::DEFAULT_MAX_TEMPS)]
+    pub(crate) max_temps: usize,
     /// TLC's -maxSetSize bound on constructed enumerated sets (default 1,000,000)
     #[arg(long, default_value_t = cv::DEFAULT_MAX_SET_SIZE, value_name = "N")]
     pub(crate) max_set_size: u64,
@@ -295,6 +305,41 @@ pub(crate) const INIT_EVAL_ERROR: &str = "Evaluating the initial states failed";
 
 /// The `--int-bits` an integer with an unbounded side gets when the flag is not given
 pub(crate) const DEFAULT_INT_BITS: u32 = 5;
+
+impl Args {
+    /// The soft and hard code-size limits, in bytes (`--max-code-mb`): omitted keeps the
+    /// default 16 MB retry and 64 MB refusal thresholds; 0 sets no limit; a positive value
+    /// sets both to that many MB
+    pub(crate) fn code_limits(&self) -> compile::CodeLimits {
+        match self.max_code_mb {
+            None => compile::CodeLimits {
+                soft: Some(compile::SOFT_MAX_BYTES),
+                hard: Some(compile::HARD_MAX_BYTES),
+            },
+            Some(0) => compile::CodeLimits {
+                soft: None,
+                hard: None,
+            },
+            Some(mb) => {
+                let bytes = usize::try_from(mb)
+                    .ok()
+                    .and_then(|n| n.checked_mul(1 << 20));
+                compile::CodeLimits {
+                    soft: bytes,
+                    hard: bytes,
+                }
+            }
+        }
+    }
+
+    /// The most temporaries staging makes (`--max-temps`), `usize::MAX` for no limit
+    pub(crate) fn temps_limit(&self) -> usize {
+        match self.max_temps {
+            0 => usize::MAX,
+            n => n,
+        }
+    }
+}
 
 /// A module `warpspec_syntax::lower` cannot lower, though SANY accepts it; an INSTANCE of it
 /// the model never uses is skipped, unlike any other error loading it
@@ -642,6 +687,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         cdot,
         order.clone(),
         builtins.clone(),
+        args.temps_limit(),
     );
     let mut opt_gens: Vec<Gen<'_>> = option_scopes
         .iter()
@@ -658,6 +704,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
                 },
                 order.clone(),
                 builtins.clone(),
+                args.temps_limit(),
             )
         })
         .collect();
@@ -1233,28 +1280,34 @@ fn run(args: &Args) -> Result<()> {
             }
         }
         report_effects(io.as_ref());
-        // a refusal of an operator TLC evaluates for each state says where the spec calls it
-        let msg = format!("{e}");
-        if let Some(at) =
-            const_eval::refused_call(&msg).and_then(|op| locate::call_site(&args.spec, &op))
-        {
-            return eyre!("{msg} (at {at})");
+        // a refusal of an operator TLC evaluates for each state says where the spec calls it;
+        // preserve typed error wrappers such as `OverLimit`
+        if e.downcast_ref::<compile::OverLimit>().is_none() {
+            let msg = format!("{e:#}");
+            if let Some(at) =
+                const_eval::refused_call(&msg).and_then(|op| locate::call_site(&args.spec, &op))
+            {
+                return eyre!("{msg} (at {at})");
+            }
+            // recursion the generator cannot stage says where the operator is defined
+            if let Some(at) = const_eval::refused_recursion(&msg)
+                .and_then(|op| locate::Source::read(&args.spec)?.definition(&op))
+            {
+                return eyre!("{msg} (defined at {at})");
+            }
         }
-        // recursion the generator cannot stage says where the operator is defined
-        match const_eval::refused_recursion(&msg)
-            .and_then(|op| locate::Source::read(&args.spec)?.definition(&op))
-        {
-            Some(at) => eyre!("{msg} (defined at {at})"),
-            None => e,
-        }
+        e
     })?;
     // before the writes and the size check, either of which may fail the run
     report_effects(Some(&report.io));
     // TLC prints and writes these before its search, once, so only the final round of
     // `generate` does
     perform_effects(args, &report.io)?;
-    if CodeSize::of(src.len()) == CodeSize::TooLarge {
-        let msg = too_large(src.len(), model.live.on());
+    let limits = args.code_limits();
+    if limits.classify(src.len()) == CodeSize::TooLarge
+        && let Some(limit) = limits.hard
+    {
+        let msg = too_large(src.len(), limit, model.live.on());
         if model.live.on() {
             return Err(hinted(GenHint::SkipLiveness, msg));
         }

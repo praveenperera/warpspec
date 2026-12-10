@@ -62,10 +62,10 @@ pub enum Ty {
     Fun(Vec<(CV, Ty)>),
     /// a subset of a finite universe, as a bitset
     Set(Rc<Univ>),
-    /// a subset of a universe too wide for a bitset (over `MAX_SET_BITS` values): at most
-    /// `cap` members, each packed as `elem` and stored as its order key (`key_segments`),
-    /// sorted ascending in the first slots with the rest zero, so equal sets pack the same,
-    /// then the member count
+    /// a subset of a universe too wide for a bitset (over `MAX_SET_BITS` values, or infinite
+    /// in its integers, which `close` gives bits): at most `cap` members, each packed as
+    /// `elem` and stored as its order key (`key_segments`), sorted ascending in the first
+    /// slots with the rest zero, so equal sets pack the same, then the member count
     Sparse {
         elem: Box<Ty>,
         cap: Option<usize>,
@@ -419,6 +419,20 @@ impl Ty {
                         cap: None,
                     }
                 }
+                // a base infinite only in its integers, such as messages with a field
+                // `sv : Nat`, has no universe to list: a sparse set whose members' open
+                // integers `close` gives `--int-bits` bits, as it gives a scalar's, so a
+                // member past them stops the run as an overflow
+                Sym::Subset(b)
+                    if b.finite() == Ok(false)
+                        && b.infinite_in_ints()
+                        && let Ok(elem) = Ty::of_set(b) =>
+                {
+                    Ty::Sparse {
+                        elem: Box::new(elem),
+                        cap: None,
+                    }
+                }
                 Sym::Subset(b) => Ty::Set(Rc::new(Univ::new(b.elems()?))),
                 Sym::RecSet(fs) => {
                     let mut out = Vec::new();
@@ -430,7 +444,9 @@ impl Ty {
                 }
                 // a union of record sets, such as message kinds, holds records of each kind
                 // any other union keeps the error that sends the caller back to inferring
-                // the type from Init, as `{NULL} \cup Int` does
+                // the type from Init, as `{NULL} \cup Int` does, and so does one whose records
+                // hold a SUBSET infinite in its integers, which Init's values typed before
+                // such a SUBSET had a type
                 Sym::Unlisted(x) => return Ty::of_set(x),
                 Sym::Cup(ss) => {
                     let joined = ss.iter().try_fold(None::<Ty>, |acc, x| {
@@ -441,7 +457,9 @@ impl Ty {
                         }))
                     });
                     match joined {
-                        Some(Some(t @ (Ty::Rec(_) | Ty::Var { .. }))) => t,
+                        Some(Some(t @ (Ty::Rec(_) | Ty::Var { .. }))) if !t.holds_open_sparse() => {
+                            t
+                        }
                         _ => {
                             return Err(format!(
                                 "{s} mixes an infinite set with other values and has no encoding of its own"
@@ -1263,7 +1281,16 @@ impl Ty {
                     .collect();
                 widen_univ(u, out, path, "member", notes);
             }
-            Ty::Bool | Ty::Sparse { .. } | Ty::Dyn => {}
+            // a member's open integer side, as a scalar's, moves out to Init's members
+            Ty::Sparse { elem, .. } => {
+                let sub: Vec<CV> = vals
+                    .iter()
+                    .filter_map(|v| v.elems().ok())
+                    .flatten()
+                    .collect();
+                elem.fit_init(slack, &format!("{path}{{_}}"), &refs(&sub), notes);
+            }
+            Ty::Bool | Ty::Dyn => {}
         }
     }
 
@@ -1464,6 +1491,23 @@ impl Ty {
 }
 
 impl Ty {
+    /// Whether a sparse set in this type has members with an integer bound still open, as
+    /// `of_set` leaves a `SUBSET` infinite in its integers for `close` to give bits
+    pub fn holds_open_sparse(&self) -> bool {
+        fn open(t: &Ty, member: bool) -> bool {
+            match t {
+                Ty::Int { lo, hi, .. } => member && (lo.is_none() || hi.is_none()),
+                Ty::Sparse { elem, .. } => open(elem, true),
+                Ty::Rec(fs) | Ty::Var { fields: fs, .. } => fs.iter().any(|(_, t)| open(t, member)),
+                Ty::Fun(kv) => kv.iter().any(|(_, t)| open(t, member)),
+                Ty::Seq { elem, .. } => open(elem, member),
+                Ty::Map { val, .. } => open(val, member),
+                Ty::Bool | Ty::Enum(_) | Ty::Set(_) | Ty::Dyn => false,
+            }
+        }
+        open(self, false)
+    }
+
     /// Whether a sparse set is part of this type
     pub fn holds_sparse(&self) -> bool {
         match self {
