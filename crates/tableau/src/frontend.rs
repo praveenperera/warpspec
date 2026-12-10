@@ -327,11 +327,28 @@ pub fn reads_state<'p, H: PropertyHost<'p>>(
     env: &H::Env,
     seen: &mut Vec<usize>,
 ) -> bool {
-    // a LET counts every definition, used or not, as TLC's bound does
+    reads_state_in(h, e, env, seen, true)
+}
+
+/// [`reads_state`], translating a LET as its body where `translated`, as TLC translates the
+/// formula, and counting every definition, used or not, inside an argument, where TLC takes
+/// its bound on the level (`getLevelBound`)
+fn reads_state_in<'p, H: PropertyHost<'p>>(
+    h: &H,
+    e: &'p H::Node,
+    env: &H::Env,
+    seen: &mut Vec<usize>,
+    translated: bool,
+) -> bool {
     match h.shape(e, env) {
+        Shape::Let if translated => {
+            if let Ok(Some((b, en))) = h.unfold(e, env) {
+                return reads_state_in(h, b, &en, seen, translated);
+            }
+        }
         Shape::Local(_) | Shape::Param => {
             if let Shape::Local(args) = h.shape(e, env)
-                && args.iter().any(|x| reads_state(h, x, env, seen))
+                && args.iter().any(|x| reads_state_in(h, x, env, seen, false))
             {
                 return true;
             }
@@ -341,7 +358,7 @@ pub fn reads_state<'p, H: PropertyHost<'p>>(
                     return false;
                 }
                 seen.push(k);
-                return reads_state(h, b, &en, seen);
+                return reads_state_in(h, b, &en, seen, translated);
             }
         }
         _ => {}
