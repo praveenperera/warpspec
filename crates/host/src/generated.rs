@@ -4469,7 +4469,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             *s
         }
         (Sizing::Auto(a), None) => a.start,
-        (Sizing::Auto(a), Some(l)) => match checkpoint::restore_packed::<P>(l, a.ram)?.and_then(|cur| recover_slots(a, l.tot.distinct, cur.bytes_from(0)).map(|s| (s, cur))) {
+        (Sizing::Auto(a), Some(l)) => match checkpoint::restore_packed::<P>(l, a.ram)?.and_then(|cur| recover_slots(a, l.tot.distinct, cur.live_bytes()).map(|s| (s, cur))) {
             Some((s, cur)) => {
                 resumed = Some(cur);
                 s
@@ -4681,10 +4681,14 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 // the states waiting for room; on one worker, count the next block at its
                 // decoded whole size so this check agrees with the inner `TableRef::holds(whole)`
                 // and cannot ping-pong one state per pass near the budget
-                let cur_bytes = if single && !done {
-                    cur.bytes_from(from + 1).saturating_add(u64::from(cur.block_states(from)).saturating_mul(st_bytes))
+                let cur_bytes = if done {
+                    0
+                } else if single {
+                    cur.live_bytes()
+                        .saturating_sub(cur.block_bytes(from))
+                        .saturating_add(u64::from(cur.block_states(from)).saturating_mul(st_bytes))
                 } else {
-                    cur.bytes_from(from)
+                    cur.live_bytes()
                 };
                 let frontier = cur_bytes.saturating_add(part.next_bytes).saturating_add((part.pending.len() as u64).saturating_mul(st_bytes));
                 peak_front = peak_front.max(frontier);
@@ -4794,7 +4798,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 // table that may grow here weighs it
                 let grow_auto = auto.filter(|_| !stops);
                 let base_bytes = if grow_auto.is_some() {
-                    cur.bytes_from(from).saturating_add(part.next_bytes).saturating_add((part.pending.len() as u64).saturating_mul(st_bytes))
+                    cur.live_bytes().saturating_add(part.next_bytes).saturating_add((part.pending.len() as u64).saturating_mul(st_bytes))
                 } else {
                     0
                 };
@@ -5027,7 +5031,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
 
                 let grow_auto = auto.filter(|_| !stops);
                 let base_bytes = if grow_auto.is_some() {
-                    cur.bytes_from(from).saturating_add(part.next_bytes).saturating_add((part.pending.len() as u64).saturating_mul(st_bytes))
+                    cur.live_bytes().saturating_add(part.next_bytes).saturating_add((part.pending.len() as u64).saturating_mul(st_bytes))
                 } else {
                     0
                 };

@@ -14,7 +14,10 @@
 //! (`crate::spill`) its frontier chunks, each one buffer of blocks (`Packer::into_bytes`) in
 //! host memory or in a file.
 
-use std::sync::Mutex;
+use std::sync::{
+    Mutex,
+    atomic::{AtomicU64, Ordering},
+};
 
 /// States a block holds at most
 pub const BLOCK: usize = 1024;
@@ -275,12 +278,19 @@ pub struct Level {
     pub blocks: Vec<Mutex<Block>>,
     /// States in the level
     pub width: u64,
+    /// Running total of bytes held across all blocks still present in the level
+    live_bytes: AtomicU64,
 }
 
 impl Level {
     pub fn new(blocks: Vec<Block>) -> Self {
         let width = blocks.iter().map(|b| u64::from(b.n)).sum();
-        Self { blocks: blocks.into_iter().map(Mutex::new).collect(), width }
+        let bytes = blocks.iter().map(Block::bytes).fold(0u64, u64::saturating_add);
+        Self {
+            blocks: blocks.into_iter().map(Mutex::new).collect(),
+            width,
+            live_bytes: AtomicU64::new(bytes),
+        }
     }
 
     /// The level of `states`, `w` words each, packed in order
@@ -294,12 +304,24 @@ impl Level {
 
     /// Block `k`, leaving an empty block in its place
     pub fn take(&self, k: usize) -> Block {
-        std::mem::take(&mut *self.blocks[k].lock().unwrap_or_else(|e| e.into_inner()))
+        let old = std::mem::take(&mut *self.blocks[k].lock().unwrap_or_else(|e| e.into_inner()));
+        self.live_bytes.fetch_sub(old.bytes(), Ordering::AcqRel);
+        old
     }
 
     /// States currently held in block `k`
     pub fn block_states(&self, k: usize) -> u32 {
         self.blocks[k].lock().unwrap_or_else(|e| e.into_inner()).n
+    }
+
+    /// Packed bytes currently held in block `k`
+    pub fn block_bytes(&self, k: usize) -> u64 {
+        self.blocks[k].lock().unwrap_or_else(|e| e.into_inner()).bytes()
+    }
+
+    /// Total packed bytes currently held across all blocks in the level (O(1))
+    pub fn live_bytes(&self) -> u64 {
+        self.live_bytes.load(Ordering::Acquire)
     }
 
     /// Calls `f` with each state's words of block `k` without removing the block from the level
@@ -317,7 +339,15 @@ impl Level {
             p.push(s.as_ref());
         }
         let b = p.finish().0.pop().unwrap_or_default();
-        *self.blocks[k].lock().unwrap_or_else(|e| e.into_inner()) = b;
+        let new_bytes = b.bytes();
+        let mut guard = self.blocks[k].lock().unwrap_or_else(|e| e.into_inner());
+        let old_bytes = guard.bytes();
+        *guard = b;
+        if new_bytes >= old_bytes {
+            self.live_bytes.fetch_add(new_bytes - old_bytes, Ordering::AcqRel);
+        } else {
+            self.live_bytes.fetch_sub(old_bytes - new_bytes, Ordering::AcqRel);
+        }
     }
 
     /// Bytes of the blocks from `from` on, the ones not yet expanded
@@ -414,12 +444,20 @@ mod tests {
         lv.each_block(0, w, &mut buf, |s| first.push(s.to_vec()));
         assert_eq!(first, states[..BLOCK]);
         assert_eq!(lv.states_from(0), states.len() as u64);
+        assert_eq!(lv.live_bytes(), lv.bytes_from(0));
         first.clear();
         lv.take(0).each(w, &mut buf, |s| first.push(s.to_vec()));
         assert_eq!((lv.states_from(0), lv.bytes_from(0) == lv.bytes_from(1)), (states.len() as u64 - BLOCK as u64, true));
+        assert_eq!(lv.live_bytes(), lv.bytes_from(0));
         // a worker that stopped after 100 states of the block puts the rest back
         lv.put_back(0, w, &first[100..]);
         assert_eq!(lv.states_from(0), states.len() as u64 - 100);
+        assert_eq!(lv.live_bytes(), lv.bytes_from(0));
+        // replacing an already-occupied block updates live_bytes cleanly in both directions
+        lv.put_back(0, w, &first[500..]);
+        assert_eq!(lv.live_bytes(), lv.bytes_from(0));
+        lv.put_back(0, w, &first[100..]);
+        assert_eq!(lv.live_bytes(), lv.bytes_from(0));
         let mut got = Vec::new();
         for b in lv.into_rest(0) {
             b.each(w, &mut buf, |s| got.push(s.to_vec()));
