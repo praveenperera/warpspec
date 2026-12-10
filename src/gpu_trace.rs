@@ -365,18 +365,35 @@ pub fn finish(
     .map_err(|e| NoTrace::Gpu(format!("{e}, a bug in the GPU trace")))
 }
 
+/// Loads a pre-lowered `.lir` module beside `rs` when it matches `text` and satisfies `ok`.
+fn load_sibling_lir(
+    rs: &Path,
+    text: &str,
+    ok: impl FnOnce(&warpspec_lir::ir::Module) -> bool,
+) -> Option<warpspec_lir::ir::Module> {
+    let lir_text = std::fs::read_to_string(rs.with_extension("lir")).ok()?;
+    let module = warpspec_lir::wire::from_str(&lir_text, text).ok()?;
+    ok(&module).then_some(module)
+}
+
 /// The `FAULT_*` code of what stops the first slot that overflows from `s`, from the model's
-/// Rust at `src` compiled for the CPU, as the kernels leave the model's `fault` out; `None`
-/// when that cannot be had, which leaves the failure an overflow. A build whose pruned
-/// successor has a sequence its slot cut short counts, as the kernels count it, so an error
-/// a later build raises is never taken for the cut
+/// `.lir` (when present beside `src`) or its Rust at `src` compiled for the CPU, as the kernels
+/// leave the model's `fault` out; `None` when that cannot be had, which leaves the failure an
+/// overflow. A build whose pruned successor has a sequence its slot cut short counts, as the
+/// kernels count it, so an error a later build raises is never taken for the cut
 fn cpu_fault(src: &Path, s: &[u64]) -> Option<u32> {
     let text = std::fs::read_to_string(src).ok()?;
-    // with the checks on pruned states, as the kernels ran them, so a cut shows
-    let mut module = warpspec_lir::lower(&text).ok()?;
-    if module.meta.pruned_checks {
-        module = warpspec_lir::rust::lower_checking_pruned(&text).ok()?;
-    }
+    let module = load_sibling_lir(src, &text, |m| {
+        !m.meta.pruned_checks || m.meta.pruned_lowered
+    })
+    .or_else(|| {
+        // with the checks on pruned states, as the kernels ran them, so a cut shows
+        let mut m = warpspec_lir::lower(&text).ok()?;
+        if m.meta.pruned_checks {
+            m = warpspec_lir::rust::lower_checking_pruned(&text).ok()?;
+        }
+        Some(m)
+    })?;
     warpspec_cranelift::TracedModel::compile(&module)
         .ok()?
         .first_failure(s, Some(warpspec_host::model_abi::PRUNED_TRUNCATED))
@@ -391,7 +408,8 @@ fn cpu_fault(src: &Path, s: &[u64]) -> Option<u32> {
 const DECODE_STACK: usize = 256 << 20;
 
 /// The values of the pruned state `end` past `path`'s states, one per variable of `layout`,
-/// from the generated Rust model at `rs`, whose `trace` module decodes it from its parent
+/// from the pre-lowered `.lir` beside `rs` (when present with `pruned_trace`) or the generated
+/// Rust model at `rs`, whose `trace` module decodes it from its parent
 fn pruned_vals(
     layout: &Layout,
     path: &TracePath,
@@ -404,11 +422,12 @@ fn pruned_vals(
             rs.display()
         ))
     })?;
+    let lir = std::fs::read_to_string(rs.with_extension("lir")).ok();
     let names: Vec<&str> = layout.var_names().collect();
     let decoded = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(DECODE_STACK)
-            .spawn_scoped(s, || decode_pruned(&src, &names, path, end))
+            .spawn_scoped(s, || decode_pruned(&src, lir.as_deref(), &names, path, end))
             .map(|h| h.join())
     });
     match decoded {
@@ -424,6 +443,7 @@ fn pruned_vals(
 
 fn decode_pruned(
     src: &str,
+    lir: Option<&str>,
     names: &[&str],
     path: &TracePath,
     end: &PrunedEnd,
@@ -433,8 +453,14 @@ fn decode_pruned(
             "the pruned state it ends in cannot be decoded: {why}"
         ))
     };
-    let module = warpspec_lir::rust::lower_checking_pruned(src)
-        .map_err(|b| undecoded(format!("lower the model: {}", b.reason)))?;
+    let module = lir
+        .and_then(|text| warpspec_lir::wire::from_str(text, src).ok())
+        .filter(|m| m.pruned_trace.is_some())
+        .map(Ok)
+        .unwrap_or_else(|| {
+            warpspec_lir::rust::lower_checking_pruned(src)
+                .map_err(|b| undecoded(format!("lower the model: {}", b.reason)))
+        })?;
     let decoder = warpspec_lir::pruned::Decoder::new(&module).map_err(undecoded)?;
     names
         .iter()
@@ -658,15 +684,22 @@ mod tests {
         let End::Pruned(end) = &path.end else {
             unreachable!()
         };
-        let vals = decode_pruned(&read("trace_pruned"), &["x", "pair", "r"], &path, end).unwrap();
+        let tp_src = read("trace_pruned");
+        let vals = decode_pruned(&tp_src, None, &["x", "pair", "r"], &path, end).unwrap();
         let tla: Vec<String> = vals.iter().map(Val::to_tla).collect();
         assert_eq!(tla, ["2", "{0, 2}", "[a |-> 2, b |-> \"lo\"]"]);
+        // Pre-lowered `.lir` wire text decodes the same pruned successor directly without re-parsing Rust.
+        let tp_mod = warpspec_lir::rust::lower_checking_pruned(&tp_src).expect("lowers");
+        let tp_lir = warpspec_lir::wire::to_string(&tp_mod, &tp_src).expect("serializes");
+        let vals_lir =
+            decode_pruned(&tp_src, Some(&tp_lir), &["x", "pair", "r"], &path, end).unwrap();
+        assert_eq!(vals_lir, vals);
         // the pruned initial state x = 3 of TracePrunedInit
         let init = warpspec_trace::pruned_init(0);
         let End::Pruned(end) = &init.end else {
             unreachable!()
         };
-        let vals = decode_pruned(&read("trace_pruned_init"), &["x"], &init, end).unwrap();
+        let vals = decode_pruned(&read("trace_pruned_init"), None, &["x"], &init, end).unwrap();
         assert_eq!(vals, [Val::Int(3)]);
     }
 

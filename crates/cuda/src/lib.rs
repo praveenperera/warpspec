@@ -26,8 +26,8 @@ pub mod trace;
 use warpspec_store::cset;
 
 pub use compile::{
-    CompileError, Compiler, Kernels, compile, compile_direct, compile_direct_program,
-    compile_program,
+    CompileError, Compiler, Kernels, compile, compile_direct, compile_direct_from_module,
+    compile_direct_program, compile_direct_program_from_module, compile_program,
 };
 pub use warpspec_cachefile::CacheDir;
 pub use warpspec_lir::meta::{ModelMeta, Stop};

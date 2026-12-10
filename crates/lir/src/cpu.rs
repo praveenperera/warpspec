@@ -29,7 +29,12 @@ pub struct CpuLowered {
 /// Lowers the generator's Rust model `src`, named `name` in reports, for the CPU host drivers,
 /// or gives what keeps it off them
 pub fn lower_cpu(src: &str, name: &str) -> Result<CpuLowered, Blocker> {
-    let module = crate::lower(src)?;
+    lower_cpu_module(crate::lower(src)?, name)
+}
+
+/// Validates and packages an already-constructed [`ir::Module`] for the CPU host drivers
+/// without re-parsing Rust source.
+pub fn lower_cpu_module(module: ir::Module, name: &str) -> Result<CpuLowered, Blocker> {
     let liveness = match &module.live {
         ir::Liveness::Off => None,
         ir::Liveness::Unsupported(why) => return Err(no_atoms(why)),

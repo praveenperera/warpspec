@@ -293,6 +293,84 @@ pub fn compile_direct(
     compile_direct_program(model, rs, Program::Search, arch, cache)
 }
 
+/// Direct PTX compilation of [`Program::Search`] directly from an [`warpspec_lir::ir::Module`]
+/// without re-parsing Rust source.
+pub fn compile_direct_from_module(
+    model: &Model,
+    lir: &warpspec_lir::ir::Module,
+    cache_key_source: &str,
+    arch: &str,
+    cache: Option<&CacheDir>,
+) -> Result<Kernels, CompileError> {
+    compile_direct_program_from_module(model, lir, cache_key_source, Program::Search, arch, cache)
+}
+
+/// Direct PTX compilation of `program` from an already-constructed [`warpspec_lir::ir::Module`],
+/// avoiding Rust-source re-parsing when `.lir` or direct IR is already available.
+pub fn compile_direct_program_from_module(
+    model: &Model,
+    lir: &warpspec_lir::ir::Module,
+    cache_key_source: &str,
+    program: Program,
+    arch: &str,
+    cache: Option<&CacheDir>,
+) -> Result<Kernels, CompileError> {
+    let start = Instant::now();
+    let target = target(arch)?;
+    let agreed = format!(
+        "words={} view={} init_error={} symmetry={}",
+        model.meta.words, model.meta.view, model.meta.view_init_error, model.meta.symmetry
+    );
+    let which = match program {
+        Program::Search => "search",
+        Program::Simulate => "simulate",
+    };
+    let key = {
+        let mut h = Sha256::new();
+        for part in [
+            "warpspec-ptx",
+            warpspec_ptx::SOURCES,
+            which,
+            arch,
+            &agreed,
+            cache_key_source,
+        ] {
+            h.update((part.len() as u64).to_le_bytes());
+            h.update(part.as_bytes());
+        }
+        let d = h.finalize();
+        d.iter()
+            .take(10)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let kernels = |ptx: String, cached: bool, cache_written: bool| Kernels {
+        model: model.clone(),
+        program,
+        arch: arch.to_string(),
+        cubin: None,
+        ptx: Some(ptx),
+        key: key.clone(),
+        cached,
+        cache_written,
+        compile_s: start.elapsed().as_secs_f64(),
+        compiler: Compiler::DirectPtx,
+    };
+    if let Some(dir) = cache
+        && let Some((_, Some(ptx))) = read_cached(dir, &key)
+    {
+        return Ok(kernels(ptx, true, false));
+    }
+    agrees(&lir.meta, &model.meta).map_err(CompileError::Direct)?;
+    let ptx = match program {
+        Program::Search => warpspec_ptx::emit(lir, target),
+        Program::Simulate => warpspec_ptx::emit_simulation(lir, target),
+    }
+    .map_err(CompileError::Direct)?;
+    let cache_written = cache.is_some_and(|dir| write_cached(dir, &key, None, Some(&ptx)).is_ok());
+    Ok(kernels(ptx, false, cache_written))
+}
+
 /// The kernels `program` names of `model` for `arch` written as PTX by warpspec-ptx from
 /// `rs`, the generator's Rust model, with no NVRTC; the driver compiles the PTX when the
 /// search or the simulator loads it. A model that checks the states its CONSTRAINT prunes is

@@ -680,21 +680,47 @@ fn compile_ptx(
             format!("read the generated model {}: {e}", rs.display()),
         )
     })?;
+    let sibling_lir = std::fs::read_to_string(rs.with_extension("lir")).ok();
     // lowering and emitting recurse as deeply as the model's expressions nest, which a large
     // model takes past a main thread's stack (1 MiB on Windows)
     let compiled = std::thread::scope(|s| {
         std::thread::Builder::new()
             .stack_size(PTX_STACK)
             .spawn_scoped(s, || {
-                let kernels = warpspec_cuda::compile_direct_program(
-                    model,
-                    &src,
-                    program(opts),
-                    &tc.arch,
-                    cache_dir.as_ref(),
-                )?;
-                let live = cuda_live::needed(opts, &model.meta)
-                    .then(|| cuda_live::compile(model, &src, tc, cache_dir.as_ref()));
+                let prelowered = sibling_lir
+                    .as_deref()
+                    .and_then(|text| warpspec_lir::wire::from_str(text, &src).ok());
+                let kernels = match prelowered
+                    .as_ref()
+                    .filter(|m| !m.meta.pruned_checks || m.meta.pruned_lowered)
+                {
+                    Some(lir) => warpspec_cuda::compile_direct_program_from_module(
+                        model,
+                        lir,
+                        &src,
+                        program(opts),
+                        &tc.arch,
+                        cache_dir.as_ref(),
+                    )?,
+                    None => warpspec_cuda::compile_direct_program(
+                        model,
+                        &src,
+                        program(opts),
+                        &tc.arch,
+                        cache_dir.as_ref(),
+                    )?,
+                };
+                let live = cuda_live::needed(opts, &model.meta).then(|| {
+                    match prelowered
+                        .as_ref()
+                        .filter(|m| matches!(m.live, warpspec_lir::ir::Liveness::Lowered(_)))
+                    {
+                        Some(lir) => {
+                            cuda_live::compile_from_module(model, lir, &src, tc, cache_dir.as_ref())
+                        }
+                        None => cuda_live::compile(model, &src, tc, cache_dir.as_ref()),
+                    }
+                });
                 Ok((kernels, live))
             })
             .map(|h| h.join())

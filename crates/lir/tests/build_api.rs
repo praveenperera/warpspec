@@ -1896,3 +1896,408 @@ fn main() {{
     );
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn c_emitter_hoists_nested_blocks_without_lambdas_for_msl_and_cuda() {
+    let mut mb = ModuleBuilder::new();
+    mb.set_init(1, vec![0u64], 1);
+    mb.set_check_deadlock(false);
+    mb.add_abi_model_consts().unwrap();
+    let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+
+    // Helper using nested ExprKind::Block, Stmt::Labeled with exits from inside Loop/While/Switch,
+    // short-circuiting && / || / Select over blocks with side effects, and a While loop whose
+    // condition is an expression block.
+    mb.func("nested_blocks", Ty::Int(Int::U64), false, |fb| {
+        let x = fb.param_typed::<u64>("x", Pass::Value)?;
+        let mut b = fb.body();
+        let side = b.let_typed::<u64>("side", TypedVal::lit(0u64))?;
+
+        // 1. Expression block with an inner loop exiting the block early (witness/rec pattern).
+        let loop_res = b.expr_block(Ty::Int(Int::U64), |eb, lbl| {
+            let i = eb.let_typed::<u64>("i", TypedVal::lit(0u64))?;
+            let acc = eb.let_typed::<u64>("acc", TypedVal::lit(0u64))?;
+            eb.infinite_loop(|lb| {
+                let cur = lb.let_typed::<u64>("cur", i.get())?;
+                lb.if_then(cur.get().ge(x.get()), |tb| tb.exit_val(lbl, acc.get()))?;
+                lb.assign_typed(&acc, acc.get() + cur.get() * TypedVal::lit(3u64))?;
+                lb.if_then(cur.get().eq(TypedVal::lit(5u64)), |tb| {
+                    tb.exit_val(lbl, acc.get() + TypedVal::lit(100u64))
+                })?;
+                lb.assign_typed(&i, cur.get() + TypedVal::lit(1u64))
+            })?;
+            eb.exit_val(lbl, acc.get())
+        })?;
+        let r1 = b.let_typed::<u64>("r1", TypedVal::from_val(loop_res)?)?;
+
+        // 2. Labeled statement block exiting from inside a switch inside a while loop.
+        let sw_acc = b.let_typed::<u64>("sw_acc", TypedVal::lit(0u64))?;
+        b.labeled(|eb, lbl| {
+            let k = eb.let_typed::<u64>("k", TypedVal::lit(0u64))?;
+            eb.while_loop(k.get().lt(TypedVal::lit(6u64)), |wb| {
+                let rem = wb.let_typed::<u64>("rem", k.get() % TypedVal::lit(4u64))?;
+                wb.switch(rem.get(), |sw| {
+                    sw.arm(&[0, 1], |ab| {
+                        ab.assign_typed(&sw_acc, sw_acc.get() + k.get())?;
+                        ab.if_then(k.get().eq(x.get()), |tb| tb.exit_unit(lbl))?;
+                        ab.assign_typed(&k, k.get() + TypedVal::lit(1u64))?;
+                        ab.continue_loop()
+                    })?;
+                    sw.default(|db| {
+                        db.assign_typed(&sw_acc, sw_acc.get() + TypedVal::lit(10u64))?;
+                        db.assign_typed(&k, k.get() + TypedVal::lit(1u64))?;
+                        db.continue_loop()
+                    })
+                })
+            })
+        })?;
+
+        // 3. Short-circuiting && and || whose RHS is an expression block mutating `side`.
+        let sc_and_rhs = b.expr_block(Ty::Bool, |eb, lbl| {
+            eb.assign_typed(&side, side.get() + TypedVal::lit(1u64))?;
+            eb.exit_val(lbl, TypedVal::lit(true))
+        })?;
+        let sc_and = b.let_typed::<bool>(
+            "sc_and",
+            x.get()
+                .gt(TypedVal::lit(2u64))
+                .and(TypedVal::<bool>::from_val(sc_and_rhs)?),
+        )?;
+
+        let sc_or_rhs = b.expr_block(Ty::Bool, |eb, lbl| {
+            eb.assign_typed(&side, side.get() + TypedVal::lit(10u64))?;
+            eb.exit_val(lbl, TypedVal::lit(false))
+        })?;
+        let sc_or = b.let_typed::<bool>(
+            "sc_or",
+            x.get()
+                .eq(TypedVal::lit(0u64))
+                .or(TypedVal::<bool>::from_val(sc_or_rhs)?),
+        )?;
+
+        // 4. Select whose branches are expression blocks mutating `side`.
+        let sel_t = b.expr_block(Ty::Int(Int::U64), |eb, lbl| {
+            eb.assign_typed(&side, side.get() + TypedVal::lit(100u64))?;
+            eb.exit_val(lbl, TypedVal::lit(7u64))
+        })?;
+        let sel_f = b.expr_block(Ty::Int(Int::U64), |eb, lbl| {
+            eb.assign_typed(&side, side.get() + TypedVal::lit(1000u64))?;
+            eb.exit_val(lbl, TypedVal::lit(9u64))
+        })?;
+        let sel_val = b.let_typed::<u64>(
+            "sel_val",
+            sc_and.get().select(
+                TypedVal::<u64>::from_val(sel_t)?,
+                TypedVal::<u64>::from_val(sel_f)?,
+            ),
+        )?;
+
+        // 5. While loop whose condition is an expression block.
+        let w_cnt = b.let_typed::<u64>("w_cnt", TypedVal::lit(0u64))?;
+        let w_cond = b.expr_block(Ty::Bool, |eb, lbl| {
+            let ok = w_cnt.get().lt(x.get() % TypedVal::lit(4u64));
+            eb.if_then(ok, |tb| {
+                tb.assign_typed(&side, side.get() + TypedVal::lit(10000u64))?;
+                tb.exit_val(lbl, TypedVal::lit(true))
+            })?;
+            eb.exit_val(lbl, TypedVal::lit(false))
+        })?;
+        b.while_loop(TypedVal::<bool>::from_val(w_cond)?, |wb| {
+            wb.assign_typed(&w_cnt, w_cnt.get() + TypedVal::lit(1u64))
+        })?;
+
+        // Combine all results (including an expression block in binary RHS with non-trivial LHS).
+        let bonus = b.expr_block(Ty::Int(Int::U64), |eb, lbl| {
+            eb.exit_val(lbl, sc_or.get().cast::<u64>())
+        })?;
+        let out = r1.get()
+            + sw_acc.get()
+            + sel_val.get()
+            + side.get()
+            + w_cnt.get()
+            + TypedVal::<u64>::from_val(bonus)?;
+        b.ret(out)
+    })
+    .unwrap();
+
+    // Minimal BFS entry points that exercise `nested_blocks` on every state.
+    mb.func(
+        "enabled",
+        Ty::Array(Box::new(Ty::Int(Int::U64)), 1),
+        false,
+        |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let mut b = fb.body();
+            let cur = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+            let bit = cur.lt(TypedVal::lit(8u64)).cast::<u64>();
+            b.ret(StagedVal::array(Ty::Int(Int::U64), vec![bit.into_val()])?)
+        },
+    )
+    .unwrap();
+    mb.func("build", Ty::Int(Int::U32), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let t = fb.param("t", state_ty.clone(), Pass::RefMut)?;
+        let _k = fb.param_typed::<u32>("k", Pass::Value)?;
+        let mut b = fb.body();
+        let cur = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+        let next = cur.clone() + TypedVal::lit(1u64);
+        let _chk = b.let_val("chk", b.call("nested_blocks", vec![StagedArg::value(cur)])?)?;
+        b.assign(t.place().index(StagedVal::u64(0))?, next)?;
+        let packed = abi::pack_build(
+            &mut b,
+            TypedVal::lit(warpspec_abi::BUILT),
+            TypedVal::lit(1u32),
+        )?;
+        b.ret(packed)
+    })
+    .unwrap();
+    mb.func("successors", Ty::Int(Int::U32), true, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let mut b = fb.body();
+        let cur = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+        b.if_then(cur.lt(TypedVal::lit(8u64)), |tb| {
+            let t = tb.let_val("t", s.get())?;
+            let _r = tb.let_val(
+                "r",
+                tb.call(
+                    "build",
+                    vec![
+                        StagedArg::local_ref(&s),
+                        StagedArg::local_ref(&t),
+                        StagedArg::value(TypedVal::lit(0u32)),
+                    ],
+                )?,
+            )?;
+            tb.sink_generated()?;
+            tb.sink_emit(t.get())?;
+            tb.ret(TypedVal::lit(1u32))
+        })?;
+        b.ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let mut b = fb.body();
+        let cur = s.get().index(StagedVal::u64(0))?;
+        let _v = b.let_val("v", b.call("nested_blocks", vec![StagedArg::value(cur)])?)?;
+        b.ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb.func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let mut b = fb.body();
+        let cur = TypedVal::<u64>::from_val(s.get().index(StagedVal::u64(0))?)?;
+        let h = TypedVal::<u64>::from_val(
+            b.call("nested_blocks", vec![StagedArg::value(cur.clone())])?,
+        )?;
+        b.ret(cur ^ h)
+    })
+    .unwrap();
+
+    let m = mb.finish().unwrap();
+
+    // Verify neither MSL nor CUDA C++ emits C++ lambdas, GNU statement expressions, or goto.
+    for dialect in [Dialect::Msl, Dialect::Cuda] {
+        let code = emit(&m, dialect).expect("emit succeeds");
+        assert!(
+            !code.contains("[&]"),
+            "{dialect:?} emitted a C++ lambda:\n{code}"
+        );
+        assert!(
+            !code.contains("({"),
+            "{dialect:?} emitted a GNU statement expression:\n{code}"
+        );
+        assert!(
+            !code.contains("goto "),
+            "{dialect:?} emitted a goto statement:\n{code}"
+        );
+    }
+
+    // Verify exact parity between interp, opt + interp, emitted Rust, and compiled MSL/CUDA C++.
+    let it = Interp::new(&m).unwrap();
+    let opt_m = optimize(&m);
+    let opt_it = Interp::new(&opt_m).unwrap();
+    let mut expected = Vec::new();
+    for x in 0u64..10 {
+        let a = it
+            .call(
+                "nested_blocks",
+                &mut [Value::Int(Int::U64, i128::from(x))],
+                None,
+            )
+            .unwrap();
+        let b = opt_it
+            .call(
+                "nested_blocks",
+                &mut [Value::Int(Int::U64, i128::from(x))],
+                None,
+            )
+            .unwrap();
+        assert_eq!(a, b, "opt mismatch at x={x}");
+        let Value::Int(Int::U64, v) = a else {
+            panic!("expected u64");
+        };
+        expected.push(v as u64);
+    }
+
+    // Compare against emitted Rust compiled with rustc.
+    let dir = scratch("hoisted-blocks");
+    let emitted = emit_rust_with(
+        &m,
+        &RustOptions {
+            crate_attrs: false,
+            ..RustOptions::default()
+        },
+    )
+    .unwrap();
+    let harness = format!(
+        r#"#![allow(dead_code, unused_variables, unused_assignments, unreachable_code, unused_comparisons)]
+mod m {{
+{code}
+}}
+fn main() {{
+    let vals: Vec<String> = (0u64..10).map(|x| m::nested_blocks(x).to_string()).collect();
+    println!("{{}}", vals.join(","));
+}}
+"#,
+        code = emitted.code
+    );
+    let rs_path = dir.join("nested.rs");
+    let exe_path = dir.join("nested");
+    std::fs::write(&rs_path, harness).unwrap();
+    let rs_out = compile_and_run_rust(&rs_path, &exe_path);
+    let want_line = expected
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    assert_eq!(rs_out.trim(), want_line, "rust_emit parity");
+
+    #[cfg(unix)]
+    {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let host = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/host");
+        let prelude: String = std::fs::read_to_string(root.join("crates/metal/msl/prelude.metal"))
+            .expect("prelude")
+            .lines()
+            .filter(|l| {
+                !l.starts_with("#include <metal_stdlib>") && !l.starts_with("using namespace")
+            })
+            .map(|l| format!("{l}\n"))
+            .collect();
+        let msl = emit(&m, Dialect::Msl).unwrap();
+        let tu = format!(
+            "#include <cstdio>\n#include \"{shim}\"\n#define WS_W 1\n{prelude}\n{msl}\n\
+             int main() {{\n\
+                 for (ulong x = 0; x < 10; x++) {{\n\
+                     if (x > 0) std::printf(\",\");\n\
+                     std::printf(\"%llu\", (unsigned long long)m_nested_blocks(x));\n\
+                 }}\n\
+                 std::printf(\"\\n\");\n\
+                 return 0;\n\
+             }}\n",
+            shim = host.join("msl_shim.h").display(),
+        );
+        let cpp = dir.join("nested.cpp");
+        let bin = dir.join("nested_msl");
+        std::fs::write(&cpp, tu).unwrap();
+        let cc = Command::new("c++")
+            .args(["-std=c++17", "-O1", "-o"])
+            .arg(&bin)
+            .arg(&cpp)
+            .output()
+            .expect("spawn c++");
+        assert!(
+            cc.status.success(),
+            "c++ failed:\n{}",
+            String::from_utf8_lossy(&cc.stderr)
+        );
+        let run = Command::new(&bin).output().expect("run nested_msl");
+        assert!(run.status.success());
+        assert_eq!(
+            String::from_utf8(run.stdout).unwrap().trim(),
+            want_line,
+            "MSL host parity"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
+    use warpspec_lir::gpu::Kind;
+    use warpspec_lir::{lower_cpu_module, lower_module};
+
+    let build_base = |pruned_checks: bool, pruned_lowered: bool| {
+        let mut mb = ModuleBuilder::new();
+        mb.set_init(1, vec![0u64], 1);
+        mb.set_check_deadlock(false);
+        mb.add_abi_model_consts().unwrap();
+        let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+        mb.func(
+            "enabled",
+            Ty::Array(Box::new(Ty::Int(Int::U64)), 1),
+            false,
+            |fb| {
+                let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+                fb.body().ret(StagedVal::array(
+                    Ty::Int(Int::U64),
+                    vec![StagedVal::u64(0)],
+                )?)
+            },
+        )
+        .unwrap();
+        mb.func("build", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let _t = fb.param("t", state_ty.clone(), Pass::RefMut)?;
+            let _k = fb.param_typed::<u32>("k", Pass::Value)?;
+            fb.body().ret(TypedVal::lit(warpspec_abi::DISABLED))
+        })
+        .unwrap();
+        mb.func("successors", Ty::Int(Int::U32), true, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+        mb.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+            let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            fb.body().ret(TypedVal::lit(0u32))
+        })
+        .unwrap();
+        mb.func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+            let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+            let cur = s.get().index(StagedVal::u64(0))?;
+            fb.body().ret(cur)
+        })
+        .unwrap();
+        let mut m = mb.finish().unwrap();
+        m.meta.pruned_checks = pruned_checks;
+        m.meta.pruned_lowered = pruned_lowered;
+        m
+    };
+
+    // Valid module lowers directly to Metal, CUDA, and CPU without Rust re-parsing.
+    let ok_mod = build_base(false, false);
+    for d in [Dialect::Msl, Dialect::Cuda] {
+        let low = lower_module(ok_mod.clone(), "direct_ok", d).expect("direct GPU lower");
+        assert_eq!(low.meta.name, "direct_ok");
+        assert!(low.code.contains("traced_successors"));
+    }
+    let cpu = lower_cpu_module(ok_mod, "direct_ok").expect("direct CPU lower");
+    assert_eq!(cpu.meta.name, "direct_ok");
+    assert_eq!(cpu.meta.words, 1);
+
+    // Soundness guard: direct GPU lowering must refuse omitted pruned checks.
+    let skipped = build_base(true, false);
+    for d in [Dialect::Msl, Dialect::Cuda] {
+        let err = lower_module(skipped.clone(), "direct_skipped", d).unwrap_err();
+        assert_eq!(err.kind, Kind::PrunedChecks);
+    }
+
+    // Soundness guard: direct CPU lowering refuses states wider than MAX_WORDS.
+    let mut wide = build_base(false, false);
+    wide.meta.words = (warpspec_lir::cpu::MAX_WORDS as u64) + 1;
+    let err = lower_cpu_module(wide, "too_wide").unwrap_err();
+    assert_eq!(err.kind, Kind::Capacity);
+}

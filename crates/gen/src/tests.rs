@@ -4196,3 +4196,56 @@ fn with_enabled_sub_restores_slot_on_unwind() {
     });
     assert!(g.enabled_sub.borrow().is_none());
 }
+
+/// A TLA+ `RECURSIVE` operator staged as a runtime loop (the pattern used by `AtomicLog.tla`)
+/// must lower to MSL and CUDA C++ without C++ lambdas, GNU statement expressions, or `goto`.
+#[test]
+fn recursive_operator_lowers_to_lambda_free_msl_and_cuda() {
+    let spec = r#"
+EXTENDS Integers
+VARIABLE n
+
+RECURSIVE SumTo(_, _)
+SumTo(k, acc) == IF k = 0 THEN acc ELSE SumTo(k - 1, acc + k)
+
+Init == n = 0
+Next == n' = IF n >= 993 THEN n - 993 ELSE n + 7
+TypeOK == n \in 0..999
+Inv == SumTo(n, 0) >= 0
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+    let src = std::thread::Builder::new()
+        .stack_size(crate::GEN_STACK)
+        .spawn(move || {
+            let (m, r) = compile_model("RecMsl", &[("Main", spec)], cfg)?;
+            Ok::<_, color_eyre::Report>(emit::file(&m, &r))
+        })
+        .unwrap()
+        .join()
+        .unwrap()
+        .expect("RecMsl compiles");
+    for d in [Dialect::Msl, Dialect::Cuda] {
+        let low = warpspec_lir::lower_model(&src, "RecMsl", d)
+            .unwrap_or_else(|e| panic!("RecMsl {d:?}: {}", e.reason));
+        assert!(
+            low.code.contains("ws_blk"),
+            "RecMsl {d:?} should exercise hoisted expression block lowering:\n{}",
+            low.code
+        );
+        assert!(
+            !low.code.contains("[&]"),
+            "RecMsl {d:?} emitted an invalid C++ lambda:\n{}",
+            low.code
+        );
+        assert!(
+            !low.code.contains("({"),
+            "RecMsl {d:?} emitted a GNU statement expression:\n{}",
+            low.code
+        );
+        assert!(
+            !low.code.contains("goto "),
+            "RecMsl {d:?} emitted a goto statement:\n{}",
+            low.code
+        );
+    }
+}

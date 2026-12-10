@@ -30,7 +30,7 @@ mod traced;
 pub mod wire;
 
 pub use c::{Dialect, emit};
-pub use cpu::{CpuLowered, lower_cpu};
+pub use cpu::{CpuLowered, lower_cpu, lower_cpu_module};
 pub use gpu::Blocker;
 pub use meta::ModelMeta;
 pub use rust::lower;
@@ -93,12 +93,25 @@ pub fn lower_model(src: &str, name: &str, dialect: Dialect) -> Result<Lowered, B
     let mut module = lower(src)?;
     if module.meta.pruned_checks {
         module = rust::lower_checking_pruned(src)?;
+    }
+    lower_module(module, name, dialect)
+}
+
+/// Lowers a typed [`ir::Module`] directly to `dialect` without re-parsing Rust source, enforcing
+/// the same soundness rules as [`lower_model`]: a model with pruned-state checks whose checks were
+/// omitted (`pruned_checks && !pruned_lowered`) is refused, and Metal/CUDA liveness passes refuse
+/// models with pruned-state checks.
+pub fn lower_module(module: ir::Module, name: &str, dialect: Dialect) -> Result<Lowered, Blocker> {
+    if module.meta.pruned_checks {
+        if !module.meta.pruned_lowered {
+            return Err(Blocker::pruned_checks(dialect.backend()));
+        }
         // the liveness kernels record the graph of the kept states only
         if has_liveness_pass(dialect) && matches!(module.live, ir::Liveness::Lowered(_)) {
             return Err(Blocker::pruned_checks_in_liveness(dialect.backend()));
         }
     }
-    lower_module(module, name, dialect)
+    lower_module_unchecked(module, name, dialect)
 }
 
 /// [`lower_model`] for a model that may check pruned states, leaving those checks out: for a
@@ -109,10 +122,14 @@ pub fn lower_model_skipping_pruned_checks(
     name: &str,
     dialect: Dialect,
 ) -> Result<Lowered, Blocker> {
-    lower_module(lower(src)?, name, dialect)
+    lower_module_unchecked(lower(src)?, name, dialect)
 }
 
-fn lower_module(mut module: ir::Module, name: &str, dialect: Dialect) -> Result<Lowered, Blocker> {
+fn lower_module_unchecked(
+    mut module: ir::Module,
+    name: &str,
+    dialect: Dialect,
+) -> Result<Lowered, Blocker> {
     let has_pass = has_liveness_pass(dialect);
     let emit = |m: &ir::Module| emit(m, dialect);
     if !has_pass && module.live != ir::Liveness::Off {

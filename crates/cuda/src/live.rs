@@ -106,6 +106,81 @@ pub struct LiveKernels {
     pub compile_s: f64,
 }
 
+/// The liveness kernels of `model` for `arch` compiled directly from a [`warpspec_lir::ir::Module`]
+/// without re-parsing Rust source.
+pub fn compile_direct_live_from_module(
+    model: &Model,
+    lir: &warpspec_lir::ir::Module,
+    cache_key_source: &str,
+    arch: &str,
+    cache: Option<&CacheDir>,
+) -> Result<LiveKernels, CompileError> {
+    let start = Instant::now();
+    let target = crate::compile::target(arch)?;
+    let refuse = |why: String| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why));
+    let Some(live) = model.live_meta() else {
+        return Err(refuse(
+            "the model's metadata has no lowered liveness pass".into(),
+        ));
+    };
+    let words = model.meta.words.to_string();
+    let tables = serde_json::to_string(live).expect("liveness tables serialize");
+    let key = {
+        let mut h = Sha256::new();
+        for part in [
+            "warpspec-ptx-live",
+            warpspec_ptx::SOURCES,
+            arch,
+            &words,
+            &tables,
+            cache_key_source,
+        ] {
+            h.update((part.len() as u64).to_le_bytes());
+            h.update(part.as_bytes());
+        }
+        let d = h.finalize();
+        d.iter()
+            .take(10)
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>()
+    };
+    let header = live_header(&key);
+    let kernels = |ptx: String, cached: bool, cache_written: bool| LiveKernels {
+        model: model.clone(),
+        ptx,
+        arch: arch.to_string(),
+        key: key.clone(),
+        cached,
+        cache_written,
+        compile_s: start.elapsed().as_secs_f64(),
+    };
+    if let Some(dir) = cache
+        && let Some((_, Some(ptx))) = read_cached_with_prefix(dir, &key, Some(&header))
+    {
+        return Ok(kernels(ptx, true, false));
+    }
+    if lir.meta.words != model.meta.words as u64 {
+        return Err(refuse(format!(
+            "the IR has {} words per state and the metadata {}",
+            lir.meta.words, model.meta.words
+        )));
+    }
+    match &lir.live {
+        warpspec_lir::ir::Liveness::Lowered(l) if l.meta().as_ref() == Ok(live) => {}
+        _ => {
+            return Err(refuse(
+                "the IR's liveness tables are not the ones in the model's metadata".into(),
+            ));
+        }
+    }
+    let ptx = format!(
+        "{header}{}",
+        warpspec_ptx::emit_live(lir, target).map_err(CompileError::Direct)?
+    );
+    let cache_written = cache.is_some_and(|dir| write_cached(dir, &key, None, Some(&ptx)).is_ok());
+    Ok(kernels(ptx, false, cache_written))
+}
+
 /// The liveness kernels of `model` for `arch`, from `rs`, the generator's Rust model, cached
 /// in `cache` as [`crate::compile_direct`] caches the search's; a model the liveness kernels
 /// do not cover fails with the [`CompileError::Direct`] blocker that says why.

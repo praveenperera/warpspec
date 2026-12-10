@@ -12,8 +12,10 @@
 //! negation wrap through helpers, a shift by an amount not known to be in range goes through
 //! a helper that masks it, every binary expression is parenthesized (Rust ranks `&` above
 //! `==`, C++ below), and an 8- or 16-bit result is cast back to its type, since C++ promotes
-//! those operands to int. An expression block becomes an immediately invoked lambda whose
-//! `return` is its [`Stmt::Exit`]
+//! those operands to int. Labeled and expression blocks are hoisted into structured C/MSL
+//! control flow (`do { ... } while (false);` plus an exit flag when an exit leaves a nested
+//! loop or switch) with no lambdas, GNU statement expressions, or `goto`, so both CUDA/NVRTC
+//! and Apple Metal MSL compile them identically
 
 use std::cell::RefCell;
 use std::collections::{BTreeSet, HashMap};
@@ -585,6 +587,113 @@ impl Emitter {
 /// The name of a function's sink parameter
 const SINK: &str = "ws_sink";
 
+/// Active labeled block context on [`FnEmitter::labels`].
+struct LabelFrame {
+    label: Label,
+    /// Hoisted result variable (`ws_blk<n>`) for a value-producing `ExprKind::Block`, or
+    /// `None` for a `Stmt::Labeled` / unit block.
+    result: Option<String>,
+    /// Exit flag (`ws_ex<n>`) when an `Exit` targeting `label` occurs inside a nested loop
+    /// or native C++ `switch` within this block.
+    exit_flag: Option<String>,
+    /// Enclosing C++ `break`-capturing constructs (`while`, `loop`, native `switch`) inside
+    /// this labeled block.
+    break_depth: usize,
+    /// Enclosing loops (`while`, `loop`) inside this labeled block.
+    loop_depth: usize,
+}
+
+/// Whether `e` contains any `ExprKind::Block` subexpression.
+fn contains_block(e: &Expr) -> bool {
+    e.any(&|x| matches!(x.kind, ExprKind::Block { .. }))
+}
+
+/// Whether `p` has any index subexpression containing an `ExprKind::Block`.
+fn place_contains_block(p: &Place) -> bool {
+    p.any(&|x| matches!(x.kind, ExprKind::Block { .. }))
+}
+
+/// Whether `a` contains any `ExprKind::Block`.
+fn arg_contains_block(a: &Arg) -> bool {
+    match a {
+        Arg::Value(x) => contains_block(x),
+        Arg::Place(p) => place_contains_block(p),
+    }
+}
+
+/// Whether `e` is a side-effect-free constant expression whose value cannot change across
+/// subsequent hoisted statements.
+fn is_trivial(e: &Expr) -> bool {
+    matches!(
+        e.kind,
+        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Const(_)
+    )
+}
+
+/// Whether `b` contains a `Stmt::Exit` targeting `target` inside a nested loop or native C++
+/// `switch` (not descending into inner labeled/expression blocks, which cannot be crossed).
+fn has_nested_exit(target: Label, b: &Block, d: Cxx, in_break_scope: bool) -> bool {
+    b.stmts
+        .iter()
+        .any(|s| stmt_has_nested_exit(target, s, d, in_break_scope))
+}
+
+fn stmt_has_nested_exit(target: Label, s: &Stmt, d: Cxx, in_break_scope: bool) -> bool {
+    match s {
+        Stmt::Exit { label, .. } => *label == target && in_break_scope,
+        Stmt::If { then, els, .. } => {
+            has_nested_exit(target, then, d, in_break_scope)
+                || els
+                    .as_ref()
+                    .is_some_and(|e| has_nested_exit(target, e, d, in_break_scope))
+        }
+        Stmt::While { body, .. } | Stmt::Loop { body } => has_nested_exit(target, body, d, true),
+        Stmt::Block(b) => has_nested_exit(target, b, d, in_break_scope),
+        Stmt::Switch { scrutinee, arms } => {
+            let is_wide = d == Cxx::Msl && scrutinee.ty.int().is_some_and(|i| i.bits() == 128);
+            let inner = in_break_scope || !is_wide;
+            arms.iter()
+                .any(|a| has_nested_exit(target, &a.body, d, inner))
+        }
+        // Inner labeled/expression blocks own their own exits and cannot be crossed.
+        Stmt::Labeled { .. }
+        | Stmt::Let { .. }
+        | Stmt::LetRef { .. }
+        | Stmt::Assign { .. }
+        | Stmt::Expr(_)
+        | Stmt::Break
+        | Stmt::Continue
+        | Stmt::Return(_) => false,
+    }
+}
+
+/// Whether `b` directly contains any `Stmt::Exit` targeting `target` (outside inner labeled blocks).
+fn block_exits_label(target: Label, b: &Block) -> bool {
+    b.stmts.iter().any(|s| stmt_exits_label(target, s))
+}
+
+fn stmt_exits_label(target: Label, s: &Stmt) -> bool {
+    match s {
+        Stmt::Exit { label, .. } => *label == target,
+        Stmt::If { then, els, .. } => {
+            block_exits_label(target, then)
+                || els.as_ref().is_some_and(|e| block_exits_label(target, e))
+        }
+        Stmt::While { body, .. } | Stmt::Loop { body } | Stmt::Block(body) => {
+            block_exits_label(target, body)
+        }
+        Stmt::Switch { arms, .. } => arms.iter().any(|a| block_exits_label(target, &a.body)),
+        Stmt::Labeled { .. }
+        | Stmt::Let { .. }
+        | Stmt::LetRef { .. }
+        | Stmt::Assign { .. }
+        | Stmt::Expr(_)
+        | Stmt::Break
+        | Stmt::Continue
+        | Stmt::Return(_) => false,
+    }
+}
+
 /// Emits one function's body
 struct FnEmitter<'a> {
     e: &'a mut Emitter,
@@ -595,8 +704,10 @@ struct FnEmitter<'a> {
     d: Cxx,
     out: String,
     ind: usize,
-    /// The labels of the lambdas the code is inside, innermost last
-    lambdas: Vec<Label>,
+    /// Active labeled blocks, innermost last.
+    labels: Vec<LabelFrame>,
+    /// Counter for unique hoisted temporary and exit-flag names.
+    tmp: u32,
 }
 
 impl<'a> FnEmitter<'a> {
@@ -610,8 +721,15 @@ impl<'a> FnEmitter<'a> {
             d,
             out: String::new(),
             ind: 1,
-            lambdas: Vec::new(),
+            labels: Vec::new(),
+            tmp: 0,
         }
+    }
+
+    fn fresh(&mut self, prefix: &str) -> String {
+        let id = self.tmp;
+        self.tmp += 1;
+        format!("{prefix}{id}")
     }
 
     fn run(mut self) -> R<String> {
@@ -656,16 +774,66 @@ impl<'a> FnEmitter<'a> {
         Ok(())
     }
 
-    /// The body of a lambda for labeled block `label`, at one indent deeper
-    fn lambda_body(&mut self, label: Label, b: &Block) -> R<String> {
-        let saved = std::mem::take(&mut self.out);
-        self.ind += 1;
-        self.lambdas.push(label);
-        let r = self.block(b);
-        self.lambdas.pop();
-        self.ind -= 1;
-        let body = std::mem::replace(&mut self.out, saved);
-        r.map(|_| body)
+    /// Emits a labeled block (statement or value-producing expression block) as structured
+    /// `do { ... } while (false);` control flow, introducing a `bool` exit flag when an exit
+    /// originates inside a nested loop or native `switch`.
+    fn labeled_block(&mut self, label: Label, result: Option<String>, body: &Block) -> R<()> {
+        let exit_flag = if has_nested_exit(label, body, self.d, false) {
+            let flag = self.fresh("ws_ex");
+            self.line(&format!("bool {flag} = false;"));
+            Some(flag)
+        } else {
+            None
+        };
+        self.labels.push(LabelFrame {
+            label,
+            result,
+            exit_flag,
+            break_depth: 0,
+            loop_depth: 0,
+        });
+        let res = self.nested("do {", body, "} while (false);");
+        self.labels.pop();
+        res
+    }
+
+    /// If inside a labeled block with an exit flag and `body_exits` is true, propagates the
+    /// exit out of the enclosing loop or `do { ... } while (false);` block.
+    fn maybe_propagate_exit(&mut self, body_exits: bool) {
+        if body_exits && let Some(flag) = self.labels.last().and_then(|f| f.exit_flag.clone()) {
+            self.line(&format!("if ({flag}) {{ break; }}"));
+        }
+    }
+
+    /// Evaluates a unit-typed expression statement without producing a `(void)(...)` wrapper.
+    fn unit_expr_stmt(&mut self, e: &Expr) -> R<()> {
+        match &e.kind {
+            ExprKind::Block { label, body } => self.labeled_block(*label, None, body),
+            ExprKind::Select(c, x, y) if contains_block(x) || contains_block(y) => {
+                let cc = self.expr(c)?;
+                self.line(&format!("if ({cc}) {{"));
+                self.ind += 1;
+                self.unit_expr_stmt(x)?;
+                self.ind -= 1;
+                self.line("} else {");
+                self.ind += 1;
+                self.unit_expr_stmt(y)?;
+                self.ind -= 1;
+                self.line("}");
+                Ok(())
+            }
+            ExprKind::Call { .. } | ExprKind::Sink(_) => {
+                let c = self.expr(e)?;
+                self.line(&format!("{c};"));
+                Ok(())
+            }
+            ExprKind::Tuple(parts) if parts.is_empty() => Ok(()),
+            _ => {
+                let c = self.expr(e)?;
+                self.line(&format!("(void)({c});"));
+                Ok(())
+            }
+        }
     }
 
     fn stmt(&mut self, s: &Stmt) -> R<()> {
@@ -693,16 +861,27 @@ impl<'a> FnEmitter<'a> {
                     at.indices(self.m, place);
                     self.ordered(&[Touch::of(self.m, value), at])?;
                 }
+                // Rust evaluates the RHS before the LHS place indices.
+                let mut v = self.expr(value)?;
+                if place_contains_block(place) && !is_trivial(value) {
+                    let t = self.e.ty(&value.ty)?;
+                    let tmp = self.fresh("ws_val");
+                    self.line(&format!("{t} {tmp} = {v};"));
+                    v = tmp;
+                }
                 let p = self.place(place)?;
-                let v = self.expr(value)?;
                 self.line(&format!("{p} = {v};"));
             }
             Stmt::Expr(e) => {
-                let c = self.expr(e)?;
-                if matches!(e.kind, ExprKind::Call { .. } | ExprKind::Sink(_)) {
-                    self.line(&format!("{c};"));
+                if e.ty == Ty::Unit {
+                    self.unit_expr_stmt(e)?;
                 } else {
-                    self.line(&format!("(void)({c});"));
+                    let c = self.expr(e)?;
+                    if matches!(e.kind, ExprKind::Call { .. } | ExprKind::Sink(_)) {
+                        self.line(&format!("{c};"));
+                    } else {
+                        self.line(&format!("(void)({c});"));
+                    }
                 }
             }
             Stmt::If { cond, then, els } => {
@@ -719,14 +898,73 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             Stmt::While { cond, body } => {
-                let c = self.expr(cond)?;
-                self.nested(&format!("while ({c}) {{"), body, "}")?;
+                let exits = self
+                    .labels
+                    .last()
+                    .is_some_and(|f| block_exits_label(f.label, body));
+                if contains_block(cond) {
+                    self.line("while (true) {");
+                    self.ind += 1;
+                    let c = self.expr(cond)?;
+                    self.line(&format!("if (!({c})) {{ break; }}"));
+                    if let Some(f) = self.labels.last_mut() {
+                        f.break_depth += 1;
+                        f.loop_depth += 1;
+                    }
+                    let res = self.block(body);
+                    if let Some(f) = self.labels.last_mut() {
+                        f.break_depth -= 1;
+                        f.loop_depth -= 1;
+                    }
+                    res?;
+                    self.ind -= 1;
+                    self.line("}");
+                } else {
+                    let c = self.expr(cond)?;
+                    if let Some(f) = self.labels.last_mut() {
+                        f.break_depth += 1;
+                        f.loop_depth += 1;
+                    }
+                    let res = self.nested(&format!("while ({c}) {{"), body, "}");
+                    if let Some(f) = self.labels.last_mut() {
+                        f.break_depth -= 1;
+                        f.loop_depth -= 1;
+                    }
+                    res?;
+                }
+                self.maybe_propagate_exit(exits);
             }
-            Stmt::Loop { body } => self.nested("while (true) {", body, "}")?,
-            Stmt::Break => self.line("break;"),
-            Stmt::Continue => self.line("continue;"),
+            Stmt::Loop { body } => {
+                let exits = self
+                    .labels
+                    .last()
+                    .is_some_and(|f| block_exits_label(f.label, body));
+                if let Some(f) = self.labels.last_mut() {
+                    f.break_depth += 1;
+                    f.loop_depth += 1;
+                }
+                let res = self.nested("while (true) {", body, "}");
+                if let Some(f) = self.labels.last_mut() {
+                    f.break_depth -= 1;
+                    f.loop_depth -= 1;
+                }
+                res?;
+                self.maybe_propagate_exit(exits);
+            }
+            Stmt::Break => {
+                if self.labels.last().is_some_and(|f| f.loop_depth == 0) {
+                    return Err("a break or continue crosses a labeled block".into());
+                }
+                self.line("break;");
+            }
+            Stmt::Continue => {
+                if self.labels.last().is_some_and(|f| f.loop_depth == 0) {
+                    return Err("a break or continue crosses a labeled block".into());
+                }
+                self.line("continue;");
+            }
             Stmt::Return(v) => {
-                if !self.lambdas.is_empty() {
+                if !self.labels.is_empty() {
                     return Err("a return inside an expression block".into());
                 }
                 match v {
@@ -738,23 +976,34 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             Stmt::Labeled { label, body } => {
-                // a void lambda whose `return` is the exit
-                let body = self.lambda_body(*label, body)?;
-                let pad = "    ".repeat(self.ind);
-                self.line(&format!("[&]() {{\n{body}{pad}}}();"));
+                self.labeled_block(*label, None, body)?;
             }
             Stmt::Exit { label, value } => {
-                // a lambda's `return` leaves only the innermost one
-                if self.lambdas.last() != Some(label) {
-                    return Err("an exit past the innermost labeled block".into());
-                }
-                match value {
-                    Some(v) => {
-                        let c = self.expr(v)?;
-                        self.line(&format!("return {c};"));
+                let (result, exit_flag, break_depth) = match self.labels.last() {
+                    Some(f) if f.label == *label => {
+                        (f.result.clone(), f.exit_flag.clone(), f.break_depth)
                     }
-                    None => self.line("return;"),
+                    _ => return Err("an exit past the innermost labeled block".into()),
+                };
+                match (result, value) {
+                    (Some(res), Some(v)) => {
+                        let c = self.expr(v)?;
+                        self.line(&format!("{res} = {c};"));
+                    }
+                    (None, None) => {}
+                    (Some(_), None) => {
+                        return Err("an exit without a value from a value block".into());
+                    }
+                    (None, Some(_)) => {
+                        return Err("an exit with a value from a statement block".into());
+                    }
                 }
+                if let Some(flag) = exit_flag
+                    && break_depth > 0
+                {
+                    self.line(&format!("{flag} = true;"));
+                }
+                self.line("break;");
             }
             Stmt::Block(b) => self.nested("{", b, "}")?,
             Stmt::Switch { scrutinee, arms } => {
@@ -763,20 +1012,35 @@ impl<'a> FnEmitter<'a> {
                 if self.d == Cxx::Msl && it.bits() == 128 {
                     return self.wide_switch(it, c, arms);
                 }
-                self.line(&format!("switch ({c}) {{"));
-                for arm in arms {
-                    for v in &arm.cases {
-                        let l = self.d.lit(it, *v)?;
-                        self.line(&format!("case {l}:"));
-                    }
-                    if arm.default {
-                        self.line("default:");
-                    }
-                    self.ind += 1;
-                    self.nested("{", &arm.body, "}")?;
-                    self.ind -= 1;
+                let exits = self
+                    .labels
+                    .last()
+                    .is_some_and(|f| arms.iter().any(|a| block_exits_label(f.label, &a.body)));
+                if let Some(f) = self.labels.last_mut() {
+                    f.break_depth += 1;
                 }
-                self.line("}");
+                let res = (|| -> R<()> {
+                    self.line(&format!("switch ({c}) {{"));
+                    for arm in arms {
+                        for v in &arm.cases {
+                            let l = self.d.lit(it, *v)?;
+                            self.line(&format!("case {l}:"));
+                        }
+                        if arm.default {
+                            self.line("default:");
+                        }
+                        self.ind += 1;
+                        self.nested("{", &arm.body, "}")?;
+                        self.ind -= 1;
+                    }
+                    self.line("}");
+                    Ok(())
+                })();
+                if let Some(f) = self.labels.last_mut() {
+                    f.break_depth -= 1;
+                }
+                res?;
+                self.maybe_propagate_exit(exits);
             }
         }
         Ok(())
@@ -819,7 +1083,37 @@ impl<'a> FnEmitter<'a> {
         Ok(())
     }
 
+    /// Evaluates `e`, materializing it into a local temporary when `need_temp` is true and
+    /// `e` is not a compile-time trivial constant, so subsequent hoisted block statements
+    /// cannot observe or perturb earlier operands.
+    fn expr_maybe_temp(&mut self, e: &Expr, need_temp: bool) -> R<String> {
+        let val = self.expr(e)?;
+        if need_temp && !is_trivial(e) {
+            let t = self.e.ty(&e.ty)?;
+            let tmp = self.fresh("ws_op");
+            self.line(&format!("{t} {tmp} = {val};"));
+            Ok(tmp)
+        } else {
+            Ok(val)
+        }
+    }
+
+    /// Evaluates a slice of expressions left-to-right, materializing any expression before a
+    /// later expression containing a hoisted block.
+    fn expr_list(&mut self, xs: &[Expr]) -> R<Vec<String>> {
+        let mut cs = Vec::with_capacity(xs.len());
+        for (k, x) in xs.iter().enumerate() {
+            let later_block = xs[k + 1..].iter().any(contains_block);
+            cs.push(self.expr_maybe_temp(x, later_block)?);
+        }
+        Ok(cs)
+    }
+
     fn place(&mut self, p: &Place) -> R<String> {
+        self.place_with(p, false)
+    }
+
+    fn place_with(&mut self, p: &Place, materialize_indices: bool) -> R<String> {
         Ok(match p {
             Place::Local(l) => self.name(*l)?.to_string(),
             Place::Index(b, i) => {
@@ -828,9 +1122,11 @@ impl<'a> FnEmitter<'a> {
                     t.indices(self.m, b);
                     self.ordered(&[t, Touch::of(self.m, i)])?;
                 }
-                format!("{}[{}]", self.place(b)?, self.expr(i)?)
+                let base = self.place_with(b, materialize_indices || contains_block(i))?;
+                let idx = self.expr_maybe_temp(i, materialize_indices)?;
+                format!("{base}[{idx}]")
             }
-            Place::Field(b, j) => format!("{}.f{j}", self.place(b)?),
+            Place::Field(b, j) => format!("{}.f{j}", self.place_with(b, materialize_indices)?),
         })
     }
 
@@ -844,7 +1140,7 @@ impl<'a> FnEmitter<'a> {
 
     /// A shift of `l` (type `i`) by `n`, masked to the width as Rust's release builds do
     fn shift(&mut self, right: bool, i: Int, l: &Expr, n: &Expr) -> R<String> {
-        let lc = self.expr(l)?;
+        let lc = self.expr_maybe_temp(l, contains_block(n))?;
         let in_range = matches!(n.kind, ExprKind::Int(a) if (0..i128::from(i.bits())).contains(&a));
         // a constant amount in range shifts directly, except a signed value left, whose
         // overflow C++ leaves undefined
@@ -931,7 +1227,19 @@ impl<'a> FnEmitter<'a> {
             }
             ExprKind::Index(a, i) => {
                 self.operands(&[a, i])?;
-                format!("{}[{}]", self.indexed(a)?, self.expr(i)?)
+                let base = if contains_block(i)
+                    && !matches!(a.kind, ExprKind::Local(_) | ExprKind::Const(_))
+                    && !const_rooted(a)
+                {
+                    let v = self.indexed(a)?;
+                    let t = self.e.ty(&a.ty)?;
+                    let tmp = self.fresh("ws_op");
+                    self.line(&format!("{t} {tmp} = {v};"));
+                    tmp
+                } else {
+                    self.indexed(a)?
+                };
+                format!("{base}[{}]", self.expr(i)?)
             }
             ExprKind::Field(b, j) => format!("{}.f{j}", self.expr(b)?),
             ExprKind::Call { func, args, sink } => {
@@ -960,6 +1268,7 @@ impl<'a> FnEmitter<'a> {
                     .unwrap_or(&[]);
                 let mut cs = Vec::new();
                 for (k, a) in args.iter().enumerate() {
+                    let later_block = args[k + 1..].iter().any(arg_contains_block);
                     let pass = params.get(k).map(|p| p.pass).unwrap_or(Pass::Value);
                     cs.push(match a {
                         // `Arg::Value` passed to `Pass::Ref` (`const T&`) must bind to a snapshot
@@ -967,11 +1276,11 @@ impl<'a> FnEmitter<'a> {
                         // if another argument mutates it.
                         Arg::Value(x) if pass == Pass::Ref => {
                             let ty = self.e.ty(&x.ty)?;
-                            let val = self.expr(x)?;
+                            let val = self.expr_maybe_temp(x, later_block)?;
                             format!("{ty}({val})")
                         }
-                        Arg::Value(x) => self.expr(x)?,
-                        Arg::Place(p) => self.place(p)?,
+                        Arg::Value(x) => self.expr_maybe_temp(x, later_block)?,
+                        Arg::Place(p) => self.place_with(p, later_block)?,
                     });
                 }
                 if *sink {
@@ -1008,16 +1317,38 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             ExprKind::Select(c, x, y) => {
-                format!(
-                    "({} ? {} : {})",
-                    self.expr(c)?,
-                    self.expr(x)?,
-                    self.expr(y)?
-                )
+                if contains_block(x) || contains_block(y) {
+                    if e.ty == Ty::Unit {
+                        return Err("a unit value".into());
+                    }
+                    let cc = self.expr(c)?;
+                    let t = self.e.ty(&e.ty)?;
+                    let tmp = self.fresh("ws_sel");
+                    self.line(&format!("{t} {tmp};"));
+                    self.line(&format!("if ({cc}) {{"));
+                    self.ind += 1;
+                    let xc = self.expr(x)?;
+                    self.line(&format!("{tmp} = {xc};"));
+                    self.ind -= 1;
+                    self.line("} else {");
+                    self.ind += 1;
+                    let yc = self.expr(y)?;
+                    self.line(&format!("{tmp} = {yc};"));
+                    self.ind -= 1;
+                    self.line("}");
+                    tmp
+                } else {
+                    format!(
+                        "({} ? {} : {})",
+                        self.expr(c)?,
+                        self.expr(x)?,
+                        self.expr(y)?
+                    )
+                }
             }
             ExprKind::Array(parts) => {
                 let t = self.e.ty(&e.ty)?;
-                let cs = parts.iter().map(|x| self.expr(x)).collect::<R<Vec<_>>>()?;
+                let cs = self.expr_list(parts)?;
                 self.d.array_lit(&t, &cs)
             }
             ExprKind::Fill(v) => {
@@ -1030,14 +1361,18 @@ impl<'a> FnEmitter<'a> {
                     return Err("a unit value".into());
                 }
                 let t = self.e.ty(&e.ty)?;
-                let cs = parts.iter().map(|x| self.expr(x)).collect::<R<Vec<_>>>()?;
+                let cs = self.expr_list(parts)?;
                 format!("{t}{{{}}}", cs.join(", "))
             }
             ExprKind::Block { label, body } => {
+                if e.ty == Ty::Unit {
+                    return Err("a unit value".into());
+                }
                 let t = self.e.ty(&e.ty)?;
-                let body = self.lambda_body(*label, body)?;
-                let pad = "    ".repeat(self.ind);
-                format!("[&]() -> {t} {{\n{body}{pad}}}()")
+                let tmp = self.fresh("ws_blk");
+                self.line(&format!("{t} {tmp};"));
+                self.labeled_block(*label, Some(tmp.clone()), body)?;
+                tmp
             }
         })
     }
@@ -1123,6 +1458,23 @@ impl<'a> FnEmitter<'a> {
 
     fn binary(&mut self, op: BinOp, l: &Expr, r: &Expr, e: &Expr) -> R<String> {
         let int = e.ty.int();
+        if matches!(op, BinOp::And | BinOp::Or) && contains_block(r) {
+            let lc = self.expr(l)?;
+            let tmp = self.fresh("ws_sc");
+            self.line(&format!("bool {tmp} = {lc};"));
+            let cond = if op == BinOp::And {
+                tmp.clone()
+            } else {
+                format!("(!{tmp})")
+            };
+            self.line(&format!("if ({cond}) {{"));
+            self.ind += 1;
+            let rc = self.expr(r)?;
+            self.line(&format!("{tmp} = {rc};"));
+            self.ind -= 1;
+            self.line("}");
+            return Ok(tmp);
+        }
         if !matches!(op, BinOp::And | BinOp::Or) {
             self.operands(&[l, r])?;
         }
@@ -1137,7 +1489,8 @@ impl<'a> FnEmitter<'a> {
                 return Err(format!("unsupported comparison of {:?}", l.ty));
             }
         }
-        let (lc, rc) = (self.expr(l)?, self.expr(r)?);
+        let lc = self.expr_maybe_temp(l, contains_block(r))?;
+        let rc = self.expr(r)?;
         if op.is_cmp() && l.ty.array().is_some() {
             // arrays compare lexicographically, as Rust's do
             return Ok(match op {
@@ -1258,7 +1611,7 @@ impl<'a> FnEmitter<'a> {
             }
             _ => {}
         }
-        let cs = args.iter().map(|x| self.expr(x)).collect::<R<Vec<_>>>()?;
+        let cs = self.expr_list(args)?;
         let call = |h: &str| format!("{h}({})", cs.join(", "));
         match k {
             Intrinsic::DivEuclid => self.narrow(int, call("ws_div_euclid")),
