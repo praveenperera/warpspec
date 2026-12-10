@@ -135,6 +135,14 @@ impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
     }
 
     fn instances(&self, binds: &'a [Bound], env: &Env<'a>) -> R<Vec<Env<'a>>> {
+        // TLC computes every domain on no state before it enumerates any, so one that reads
+        // a variable fails even past an empty one
+        if binds
+            .iter()
+            .any(|b| !frontend::is_constant(self, &b.set, env))
+        {
+            return Err("a quantifier over a domain that is not constant".into());
+        }
         Live::instances(self.g, env, binds)
     }
 

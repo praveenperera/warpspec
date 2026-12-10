@@ -425,10 +425,12 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             },
             Shape::Param => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
             _ => match self.host.unfold(e, env) {
-                Ok(Some((b, en))) => {
-                    let l = self.tlc_level(b, &en, d);
-                    bounded(self, l)
-                }
+                // TLC wraps a body it translates below temporal level as the call: at TLC's
+                // bound on the call where the body is constant, and an action above a state
+                Ok(Some((b, en))) => match self.tlc_level(b, &en, d) {
+                    Level::Constant => bounded(self, Level::Constant).min(Level::Action),
+                    l => l,
+                },
                 _ => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
             },
         };
@@ -544,19 +546,18 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             );
             return Ok(Tf::State(k, true));
         }
-        match self.level(e, env) {
-            // TLC translates a part SANY levels a state predicate through its own parts,
-            // whose highest may be an action
-            LiveLevel::State if self.tlc_level(e, env, depth) <= Level::State => {
-                return self.state_part(name, e, env, depth);
-            }
-            LiveLevel::State | LiveLevel::Action => {
+        // TLC translates every part through its own parts, so one SANY levels a state predicate
+        // may reach an action, and an IF, LET or call SANY levels temporal may leave a state
+        // predicate or an action
+        match (self.level(e, env), self.tlc_level(e, env, depth)) {
+            (_, l) if l <= Level::State => return self.state_part(name, e, env, depth),
+            (LiveLevel::State | LiveLevel::Action, _) | (_, Level::Action) => {
                 return Err(self.host.refuse(format!(
                     "PROPERTY {name}: an action where a temporal formula is expected; write \
                      [][A]_v or <><<A>>_v"
                 )));
             }
-            LiveLevel::Temporal => {}
+            (LiveLevel::Temporal, _) => {}
         }
         let d = depth + 1;
         Ok(match self.host.shape(e, env) {
@@ -816,8 +817,8 @@ pub struct PropertyPlan {
     /// TLC's evaluation schedule, whose compounds are state atoms numbered after
     /// `state_order`
     pub schedule: Schedule,
-    /// Whether every temporal conjunct's negation is FALSE, so no behavior can violate it:
-    /// TLC's tautology (exit 77)
+    /// Whether every temporal conjunct's negation with the assumptions is FALSE, so no behavior
+    /// can violate it: TLC's tautology (exit 77)
     pub tautology: bool,
 }
 
@@ -830,12 +831,13 @@ pub fn assemble(input: &PlanInput<'_>, tick: &mut dyn FnMut() -> R<()>) -> R<Pro
     let mut checks_tf: Vec<(String, Tf)> = Vec::new();
     let mut tautology = !input.temporal.is_empty();
     for (name, f) in input.temporal {
-        let disjuncts = f.neg().disjuncts();
-        tautology &= disjuncts.is_empty();
-        for d in disjuncts {
+        // TLC refuses the PROPERTYs as a tautology where its whole liveness formula, the
+        // assumptions with the negations, folds to FALSE
+        for d in f.neg().disjuncts() {
             let mut all = input.assume.to_vec();
             all.push(d);
             let conj = Tf::and(all);
+            tautology &= conj == Tf::Bool(false);
             if input.fair.is_empty() {
                 let (mut ds, mut dp) = (BTreeSet::new(), BTreeSet::new());
                 conj.atoms(&mut ds, &mut dp);

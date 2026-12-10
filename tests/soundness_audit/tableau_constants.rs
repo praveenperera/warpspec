@@ -209,11 +209,38 @@ const CASES: &[Case] = &[
         tier0: 1,
         counts: (2, 2, 1),
     },
+    Case {
+        name: "a quantifier over an empty domain beside one TLC cannot compute stays one predicate",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((\\A i \\in {}, j \\in {x} : x = i) \\/ <>Bad)",
+        exit: 255,
+        tier0: 1,
+        counts: (2, 2, 1),
+    },
+    Case {
+        name: "a quantifier over an empty domain holding one over a variable folds",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((\\A i \\in {} : \\A j \\in {x} : x = i) \\/ <>Bad)",
+        exit: 0,
+        tier0: 0,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a call of a temporal disjunction with TRUE stays temporal",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[](T2 \\/ <>Bad)",
+        exit: 0,
+        tier0: 0,
+        counts: (4, 3, 0),
+    },
 ];
 
 fn spec(c: &Case) -> String {
     format!(
-        "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLES x\nInit == x = 0\nNext == {}\nSpec == Init /\\ [][Next]_<<x>>\nInv == {}\nBad == <<x>>[2] = 1\nT == IF TRUE THEN TRUE ELSE x = 0\nProp == {}\n====\n",
+        "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLES x\nInit == x = 0\nNext == {}\nSpec == Init /\\ [][Next]_<<x>>\nInv == {}\nBad == <<x>>[2] = 1\nT == IF TRUE THEN TRUE ELSE x = 0\nT2 == TRUE \\/ <>(x = 1)\nProp == {}\n====\n",
         c.next, c.inv, c.prop
     )
 }
@@ -257,6 +284,51 @@ fn a_boolean_constant_beside_a_predicate_keeps_tlc_s_tableau_nodes() {
             if want == 255 {
                 assert_eq!(stats["queue"], queue, "{at}: {v}");
             }
+        }
+    }
+}
+
+/// Where TLC's answer comes from a part it wraps as an action, or from assumptions that fold
+/// to FALSE, every engine refuses rather than pass: the PROPERTY and TLC's exit
+const REFUSED: &[(&str, &str, &str, i32)] = &[
+    (
+        "a call whose body folds to TRUE but whose level bound is temporal",
+        "",
+        "[](T \\/ <>Bad)",
+        255,
+    ),
+    (
+        "an eventually TRUE beside an assumption that folds to FALSE",
+        " /\\ ~(TRUE \\/ <>(x = 0))",
+        "<>TRUE",
+        77,
+    ),
+    (
+        "an eventually beside an assumption that folds to FALSE",
+        " /\\ ~(TRUE \\/ <>(x = 0))",
+        "<>(x = 1)",
+        77,
+    ),
+];
+
+#[test]
+fn a_part_tlc_wraps_as_an_action_or_a_false_assumption_is_refused() {
+    for &(name, assume, prop, tlc) in REFUSED {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLES x\nInit == x = 0\nNext == {CYCLE}\nSpec == Init /\\ [][Next]_x{assume}\nBad == <<x>>[2] = 1\nT == IF TRUE THEN (IF TRUE THEN TRUE ELSE x = 0) ELSE <>(x = 1)\nProp == {prop}\n====\n"
+        );
+        for backend in std::iter::once("interp").chain(BACKENDS.iter().copied()) {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (p, cfg) = write_spec(
+                dir.path(),
+                "M",
+                &tla,
+                "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+            );
+            let (code, v) = check(&p, &cfg, backend, &["--no-cache".to_string()]);
+            let at = format!("{name} on {backend}, where TLC exits {tlc}");
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
         }
     }
 }
