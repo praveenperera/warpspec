@@ -10,7 +10,7 @@ use std::process::Command;
 
 use crate::backend::{GpuToolchain, OXIDE_TOOLCHAIN, Oxide};
 use crate::outcome::{Stop, StopKind};
-use crate::runner::{BuildError, BuildPlan, MODEL_NAME, run_build};
+use crate::runner::{BuildError, BuildPlan, MODEL_NAME, RUSTC_WRAPPER_VARS, run_build};
 use crate::runtime::{self, Tree};
 
 /// A copy of the runtime tree for one GPU model, with kernels/ listing only that model and
@@ -134,13 +134,6 @@ fn oxide_build(
         // otherwise rebuild them for each model's fresh gpu-src
         .env("CARGO_TARGET_DIR", target)
         .env("CARGO_BUILD_BUILD_DIR", target)
-        // a rustc wrapper such as sccache answers a rebuild of the same model from its cache,
-        // skipping the cuda-oxide backend, so no PTX is written; empty values override the
-        // wrapper (or workspace-member wrapper) a cargo config names
-        .env("RUSTC_WRAPPER", "")
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
-        .env("RUSTC_WORKSPACE_WRAPPER", "")
-        .env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "")
         .env("CUDA_OXIDE_PTX_DIR", ptx_dir)
         .env("CUDA_OXIDE_LLC", &tc.llc)
         .env("CUDA_OXIDE_OPT", llvm("opt"))
@@ -152,6 +145,12 @@ fn oxide_build(
         .env("CUDA_HOME", &tc.cuda_home);
     for var in ["RUSTUP_TOOLCHAIN", "CARGO", "RUSTC"] {
         cmd.env_remove(var);
+    }
+    // a rustc wrapper such as sccache answers a rebuild of the same model from its cache,
+    // skipping the cuda-oxide backend, so no PTX is written; empty values override the
+    // wrapper (or workspace-member wrapper) a cargo config names
+    for var in RUSTC_WRAPPER_VARS {
+        cmd.env(var, "");
     }
     if std::env::var_os("LIBCLANG_PATH").is_none() {
         cmd.env("LIBCLANG_PATH", "/usr/lib/llvm-21/lib");
