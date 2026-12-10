@@ -2154,10 +2154,11 @@ fn a_sequence_doubled_past_the_memory_it_may_hold_stops_with_a_report() {
     passes_or_stops_under_a_memory_limit("ConcatBig");
 }
 
-/// Tier 0 raises an interval TLC cannot size, an unset or negative `TLCGet` register and an
-/// `Assert` of a non-Boolean value as TLC does: its exit code (75 for the first three, as TLC
-/// raises them as runtime exceptions, 14 for the assertion), its message, and its totals
-/// where it stopped, with or without a trace
+/// Tier 0 raises an interval TLC cannot size, an unset or negative `TLCGet` register, a
+/// `TLCGet` argument that is no integer or string, and an `Assert` of a non-Boolean value as
+/// TLC does: its exit code (75 for all but the assertion, as TLC raises them as runtime
+/// exceptions, 14 for the assertion), its message, and its totals where it stopped, with or
+/// without a trace
 #[test]
 fn tier0_raises_tlcs_value_errors_with_tlcs_exit_and_message() {
     const SIZE: &str =
@@ -2170,6 +2171,16 @@ fn tier0_raises_tlcs_value_errors_with_tlcs_exit_and_message() {
             "GetNegative",
             75,
             "The argument of TLCGet should be a nonnegative integer, but instead it is:\n-1",
+        ),
+        (
+            "GetBool",
+            75,
+            "The argument of TLCGet should be a nonnegative integer, but instead it is:\nTRUE",
+        ),
+        (
+            "GetSet",
+            75,
+            "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{0}",
         ),
         (
             "BadAssert",

@@ -533,11 +533,10 @@ impl<'p> Machine<'p> {
                 )))
             }
             // TLC raises both errors from its TLCGetEval override, which reach it as a runtime
-            // exception (exit 75 in Next) rather than a module EvalException
+            // exception (exit 75 in Next) rather than a module EvalException: an argument that
+            // is no string or nonnegative integer, and a register never set
             Bi::TlcGet => match ev(0)? {
-                Value::Int(i) if i < 0 => Err(Fault::eval(format!(
-                    "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{i}"
-                ))),
+                v @ Value::Int(i) if i < 0 => Err(invalid_get_key(&v)),
                 Value::Int(i) => self
                     .regs
                     .borrow()
@@ -550,7 +549,8 @@ impl<'p> Machine<'p> {
                     (self.level.get() + u64::from(cx.primed && !cx.enabled)) as i64,
                     "TLCGet(\"level\")",
                 ),
-                v => Err(Fault::unsupported(format!("TLCGet({v})"))),
+                v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
+                v => Err(invalid_get_key(&v)),
             },
             Bi::TlcSet => {
                 // TLC evaluates both arguments left-to-right before validating the register key
@@ -1244,6 +1244,14 @@ fn is_order_independent_fold(
 fn arg_error(which: &str, name: &str, kind: &str, v: &Value) -> Fault {
     Fault::module(format!(
         "The {which} argument of {name} should be a {kind}, but instead it is:\n{v}"
+    ))
+}
+
+/// TLC's error for a `TLCGet` argument that is no string or nonnegative integer, which its
+/// `TLCGetEval` override throws as the core `EvalException` rather than a module's
+fn invalid_get_key(v: &Value) -> Fault {
+    Fault::eval(format!(
+        "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{v}"
     ))
 }
 

@@ -18672,6 +18672,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 Ok(V::C(CV::Bool(true)))
             }
+            // a key that is never an integer or a string is TLC's error whatever value the
+            // state gives it, before it reads anything the checker keeps
+            ("TLCGet", [k]) if !matches!(k, V::C(_)) && !may_be_get_key(k) => {
+                Err(crate::const_eval::invalid_get_key(NEVER_GET_KEY))
+            }
             // the TLC module's other Java operators, on constants
             _ => {
                 let consts: Option<Vec<CV>> =
@@ -27975,6 +27980,21 @@ pub fn may_be_bool(v: &V) -> bool {
         V::E(u, _) => u.list.iter().any(|x| matches!(x, CV::Bool(_))),
         // an arena handle holds any value
         V::H(_) => true,
+        _ => false,
+    }
+}
+
+/// What a `TLCGet` error says of a runtime argument that is never an integer or a string
+pub(crate) const NEVER_GET_KEY: &str = "a value that is no integer or string";
+
+/// Whether a staged value may be one `TLCGet` reads by, a nonnegative integer or a string:
+/// one that cannot, such as a Boolean, a set or a function, is TLC's error as its argument
+pub fn may_be_get_key(v: &V) -> bool {
+    use crate::const_eval::GetKey;
+    match v {
+        V::C(c) => GetKey::of(c) != GetKey::Invalid,
+        V::I(_) | V::H(_) => true,
+        V::E(u, _) => u.list.iter().any(|x| GetKey::of(x) != GetKey::Invalid),
         _ => false,
     }
 }

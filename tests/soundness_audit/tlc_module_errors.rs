@@ -1,6 +1,7 @@
 //! The TLC module's own errors computing a successor (TLC 2026.11.28). `TLCGet` of a register
-//! no `TLCSet` set, or of a negative one, fails in TLC's `TLCGetEval` override, which TLC
-//! reports as a runtime exception (exit 75), not a standard-module exception (exit 255);
+//! no `TLCSet` set, of a negative one, or of an argument that is no integer or string, fails
+//! in TLC's `TLCGetEval` override, which TLC reports as a runtime exception (exit 75), not a
+//! standard-module exception (exit 255);
 //! `Assert` holds only on TRUE, so any other first argument, a non-Boolean one included,
 //! fails it (exit 14), after both arguments are evaluated. Tier 0 once exited 255 for the
 //! register and 75 for `Assert(1, "bad")`, and the compiled tiers refused the latter
@@ -29,7 +30,11 @@ fn register_reads_and_asserts_exit_as_tlc_exits() {
         compiled: Tlc::Refused,
         compact: Tlc::Refused,
     };
-    assert_every_run("GetNegative", &[], &folded(75));
+    // a Boolean argument and a runtime set are TLC's error too, which tier 0 raised as
+    // unsupported, so a cold check fell back to the generator's refusal
+    for module in ["GetNegative", "GetBool", "GetSet"] {
+        assert_every_run(module, &[], &folded(75));
+    }
     // Assert's message is evaluated even where the assertion holds
     assert_every_run("AssertMsgFirst", &[], &folded(255));
     // TLCSet evaluates both arguments left-to-right before validating the register key

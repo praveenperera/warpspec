@@ -25,6 +25,9 @@
 //!   labeled vs unlabeled `[]P`, nested `[][](P)`, `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`,
 //!   `<>[]P`, `[]<>P`, `P ~> Q`, `IF` and boolean absorption with undefined atoms and
 //!   constant-folding temporal branches, beside `Next` and `Inv` evaluation errors
+//! - `tlcget-key`: `TLCGet` of an argument that is no string or nonnegative integer, constant
+//!   or drawn from the state, in an invariant on a kept or a pruned successor, a CONSTRAINT,
+//!   an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on
 //!
 //! Each case is one module named [`MODULE`] and its cfg; a seed names one case on every platform
 
@@ -53,6 +56,7 @@ pub enum Template {
     InfiniteCompare,
     Subseq,
     Temporal,
+    TlcgetKey,
 }
 
 /// Why a template skips a check before running it
@@ -64,7 +68,7 @@ pub struct SkipReason {
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 9] = [
+    pub const ADVERSARIAL: [Template; 10] = [
         Template::Override,
         Template::Symmetry,
         Template::HostileText,
@@ -74,6 +78,7 @@ impl Template {
         Template::InfiniteCompare,
         Template::Subseq,
         Template::Temporal,
+        Template::TlcgetKey,
     ];
 
     pub fn label(self) -> &'static str {
@@ -88,6 +93,7 @@ impl Template {
             Template::InfiniteCompare => "infinite-compare",
             Template::Subseq => "subseq",
             Template::Temporal => "temporal",
+            Template::TlcgetKey => "tlcget-key",
         }
     }
 
@@ -107,7 +113,8 @@ impl Template {
             | Template::LazyFunction
             | Template::InfiniteCompare
             | Template::Subseq
-            | Template::Temporal => &[],
+            | Template::Temporal
+            | Template::TlcgetKey => &[],
         }
     }
 
@@ -153,6 +160,7 @@ impl Template {
             Template::InfiniteCompare => infinite_compare_spec(&mut rng),
             Template::Subseq => subseq_spec(&mut rng),
             Template::Temporal => temporal_spec(&mut rng),
+            Template::TlcgetKey => tlcget_key_spec(&mut rng),
         })
     }
 }
@@ -1089,6 +1097,71 @@ fn subseq_spec(rng: &mut Rng) -> TextSpec {
     }
 }
 
+/// `TLCGet` of an argument that is no string or nonnegative integer, a constant or a value
+/// drawn from the state, read where the state reaches `x = at`: in an invariant on a kept or
+/// a pruned successor, a CONSTRAINT, an ACTION_CONSTRAINT or `Init`. TLC's `TLCGetEval` fails
+/// on it with its core EvalException before it reads any register
+fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::from(["tlcget_key"]);
+    let m = rng.range(2, 4);
+    let at = rng.range(1, m - 1);
+    let (key, key_feature) = match rng.below(7) {
+        0 => ("TRUE".to_string(), "key_bool"),
+        1 => ("<<1>>".to_string(), "key_tuple"),
+        2 => ("-1".to_string(), "key_negative"),
+        3 => ("{}".to_string(), "key_set"),
+        4 => (format!("(x = {at})"), "key_state_bool"),
+        5 => ("{x}".to_string(), "key_state_set"),
+        _ => ("[a |-> x]".to_string(), "key_state_record"),
+    };
+    features.insert(key_feature);
+    let read = format!("x # {at} \\/ TLCGet({key}) = 0");
+    let next = format!("x' = (x + 1) % {m}");
+    let mut body = String::from("VARIABLE x\n");
+    let mut invariants = Vec::new();
+    let mut extra = String::new();
+    let site = match rng.below(5) {
+        0 => {
+            let _ = writeln!(body, "Init == x = 0\nNext == {next}\nInv == {read}");
+            invariants.push("Inv".to_string());
+            "inv_kept"
+        }
+        1 => {
+            let _ = writeln!(
+                body,
+                "Init == x = 0\nNext == {next}\nKeep == x < {at}\nInv == {read}"
+            );
+            invariants.push("Inv".to_string());
+            extra.push_str("CONSTRAINT Keep\n");
+            "inv_pruned"
+        }
+        2 => {
+            let _ = writeln!(body, "Init == x = 0\nNext == {next}\nKeep == {read}");
+            extra.push_str("CONSTRAINT Keep\n");
+            "constraint"
+        }
+        3 => {
+            let _ = writeln!(body, "Init == x = 0\nNext == {next}\nAct == {read}");
+            extra.push_str("ACTION_CONSTRAINT Act\n");
+            "action_constraint"
+        }
+        _ => {
+            let _ = writeln!(
+                body,
+                "Init == x \\in 0..{} /\\ ({read})\nNext == {next}",
+                m - 1
+            );
+            "init"
+        }
+    };
+    features.insert(site);
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(&[], &invariants, &extra, false),
+        features,
+    }
+}
+
 /// Temporal properties covering phase/classification parity (`L :: []P` vs `[]P`, `[][](P)`,
 /// `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`, `<>[]P`, `[]<>P`, `P ~> Q`), constant-folding
 /// `IF` branches and boolean absorption with undefined atoms, beside `Next` and `Inv`
@@ -1261,8 +1334,8 @@ mod tests {
                 for line in c.cfg.lines() {
                     let (key, rest) = line.split_once(' ').expect("a cfg line has a value");
                     let used: Vec<&str> = match key {
-                        "INVARIANT" | "CONSTRAINT" | "SYMMETRY" | "INIT" | "NEXT"
-                        | "SPECIFICATION" | "PROPERTY" => {
+                        "INVARIANT" | "CONSTRAINT" | "ACTION_CONSTRAINT" | "SYMMETRY" | "INIT"
+                        | "NEXT" | "SPECIFICATION" | "PROPERTY" => {
                             vec![rest]
                         }
                         // `name = name` pairs: each model value is a declared constant
@@ -1394,6 +1467,23 @@ mod tests {
                     "next_case_err",
                     "next_mod0_err",
                     "inv_seq_oob",
+                ][..],
+            ),
+            (
+                Template::TlcgetKey,
+                &[
+                    "key_bool",
+                    "key_tuple",
+                    "key_negative",
+                    "key_set",
+                    "key_state_bool",
+                    "key_state_set",
+                    "key_state_record",
+                    "inv_kept",
+                    "inv_pruned",
+                    "constraint",
+                    "action_constraint",
+                    "init",
                 ][..],
             ),
         ];

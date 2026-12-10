@@ -134,7 +134,7 @@ cargo xtask fuzz diff --seed 7 --only 123 --keep-work --out /tmp/diff-7-123
 cargo xtask fuzz diff --count 500 --checks jit --out /tmp/diff-backends
 
 # 100 specs from one adversarial family (override, symmetry, hostile-text, multiplicity,
-# runtime-set-tuple, lazy-function, infinite-compare, subseq)
+# runtime-set-tuple, lazy-function, infinite-compare, subseq, temporal, tlcget-key)
 cargo xtask fuzz diff --template symmetry --count 100 --seed 7 --out /tmp/diff-sym
 ```
 
@@ -157,7 +157,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 
 ### Adversarial templates
 
-`--template` swaps the generator for one of eight hand-shaped families (`xtask/src/fuzz/templates.rs`), each aimed at a bug class in AGENTS.md. They render straight to text, since they use syntax the typed generator never draws, and their mismatches shrink as text (see [Minimization](#minimization)).
+`--template` swaps the generator for one of the hand-shaped families (`xtask/src/fuzz/templates.rs`), each aimed at a bug class in AGENTS.md. They render straight to text, since they use syntax the typed generator never draws, and their mismatches shrink as text (see [Minimization](#minimization)).
 
 | Template | What it draws |
 |---|---|
@@ -169,6 +169,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `lazy-function` | `[t \in S \|-> body]` whose body fails, held in a tuple, a record, `DOMAIN` or an operator argument that TLC never forces, or applied only where it is safe, beside a record `.a` read and a late `IF` that do force it, in actions and invariants |
 | `infinite-compare` | runtime sets of integers or sequences compared with `Nat`, `Int` or `Seq(Nat)` by `=`, `#`, `\in` and `\notin` an enumerated set holding the infinite set first or last, which TLC fails on unless it decides first, sometimes under a guard, a `TypeOK` or in `Next` |
 | `subseq` | `SubSeq(q, m, n)` with bounds drawn from the state (`0`, `Len(q) + 1`, `x`), which TLC's Sequences module fails on outside the sequence, in `Init`, actions and invariants |
+| `tlcget-key` | `TLCGet` of an argument that is no string or nonnegative integer, a constant (`TRUE`, `<<1>>`, `-1`, `{}`) or a value drawn from the state (`x = 1`, `{x}`, `[a \|-> x]`), read in an invariant on a kept or a pruned successor, a CONSTRAINT, an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on with its core error |
 
 `--template random`, the default, is the typed generator above. Each template's spec `i` comes from the seed and `i` alone, like the random generator's.
 

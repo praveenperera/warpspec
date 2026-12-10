@@ -10,9 +10,9 @@
 #      and EXCEPT, CHOOSE, LOCAL definitions, quantifiers, div and % on negative values,
 #      CONSTRAINT and ACTION_CONSTRAINT) plus every adversarial template family (override,
 #      symmetry, hostile-text, multiplicity, runtime-set-tuple, lazy-function,
-#      infinite-compare, subseq, temporal), each checked by TLC and by warpspec's CPU search
-#      modes and Cranelift JIT backend against its rustc runner. Every mismatch is minimized
-#      into a reproducer (module, cfg and repro.json)
+#      infinite-compare, subseq, temporal, tlcget-key), each checked by TLC and by
+#      warpspec's CPU search modes and Cranelift JIT backend against its rustc runner. Every
+#      mismatch is minimized into a reproducer (module, cfg and repro.json)
 #
 # The summary, the per-spec table and every reproducer are uploaded as an artifact, and the
 # job fails when any mismatch was found. See docs/fuzzing.md.
@@ -160,6 +160,7 @@ jobs:
           - infinite-compare
           - subseq
           - temporal
+          - tlcget-key
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:

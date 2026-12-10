@@ -175,6 +175,39 @@ enum GetPhase {
     Run,
 }
 
+/// A constant `TLCGet` argument as `TLCGetSet.TLCGetEval` tells it apart: a register's
+/// index, a name, or anything else, which TLC refuses before it reads anything the checker
+/// keeps, in every phase alike
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum GetKey<'k> {
+    /// A nonnegative integer, the index of a register
+    Register(i64),
+    /// A string, a named register, counter or setting
+    Name(&'k str),
+    /// Any other value, a negative integer included
+    Invalid,
+}
+
+impl<'k> GetKey<'k> {
+    /// What `k` names as `TLCGet`'s argument
+    pub(crate) fn of(k: &'k CV) -> Self {
+        match k {
+            CV::Int(i) if *i >= 0 => Self::Register(*i),
+            CV::Str(s) => Self::Name(s),
+            _ => Self::Invalid,
+        }
+    }
+}
+
+/// TLC's error for a `TLCGet` argument that is no string or nonnegative integer
+/// (`EC.TLC_MODULE_ARGUMENT_ERROR`), the core EvalException `TLCGetEval` throws, which a
+/// search exits 75 on
+pub(crate) fn invalid_get_key(k: impl std::fmt::Display) -> String {
+    crate::cv::eval_error(format!(
+        "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{k}"
+    ))
+}
+
 /// A field of `TLCGet("config")` whose value TLC reports but warpspec does not know
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Unknown {
@@ -1769,6 +1802,13 @@ impl Builtins {
             }
             ("TLCGet", [CV::Str(s)]) if s.starts_with("-D") => self.config.jvm.get(s),
             ("TLCGet", [CV::Str(s)]) if s == "action" && self.in_assume() => Ok(unnamed_action()),
+            // a key TLC refuses reads nothing the checker keeps, so it raises here as it does
+            // wherever TLC evaluates it outside a POSTCONDITION
+            ("TLCGet", [k])
+                if GetKey::of(k) == GetKey::Invalid && self.get_phase() != GetPhase::Post =>
+            {
+                Err(invalid_get_key(k))
+            }
             ("RandomElement", [_]) if !self.in_frame() => Err(per_state(
                 "RandomElement",
                 "a new value each time TLC evaluates it, for each state",
@@ -1982,8 +2022,8 @@ impl Builtins {
 
     /// `TLCGet(k)` in an ASSUME, a definition TLC computes before it, or a state's evaluation
     fn run_get(&mut self, k: &CV) -> R<CV> {
-        match k {
-            CV::Int(i) if *i >= 0 => {
+        match GetKey::of(k) {
+            GetKey::Register(i) => {
                 if !self.in_assume() {
                     return Err(per_state(
                         "TLCGet",
@@ -1996,7 +2036,7 @@ impl Builtins {
                     crate::cv::module_error(format!("TLCGet({i}) of a register never set"))
                 })
             }
-            CV::Str(s) => match s.as_str() {
+            GetKey::Name(s) => match s {
                 "config" => self.config(),
                 // an ALIAS evaluated on a trace's state reads that state's level, its place in
                 // the behavior from its initial state, as TLC numbers the states it prints
@@ -2033,11 +2073,7 @@ impl Builtins {
                 "action" if self.in_assume() => Ok(unnamed_action()),
                 _ => Err(format!("TLCGet(\"{s}\") is not supported")),
             },
-            // TLC's EvalException, not a module's, for a key that is no string or
-            // nonnegative integer
-            _ => Err(crate::cv::eval_error(format!(
-                "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{k}"
-            ))),
+            GetKey::Invalid => Err(invalid_get_key(k)),
         }
     }
 
@@ -2046,9 +2082,9 @@ impl Builtins {
     /// undefined (`TLCGetSet.TLCGetEval`), while the level and the duration are not
     fn parse_time_get(&self, k: &CV) -> R<CV> {
         let undefined = |k: &str| Err(eval_error(format!("TLCGet({k}) was undefined.")));
-        match k {
-            CV::Int(i) if *i >= 0 => undefined(&i.to_string()),
-            CV::Str(s) => match s.as_str() {
+        match GetKey::of(k) {
+            GetKey::Register(i) => undefined(&i.to_string()),
+            GetKey::Name(s) => match s {
                 "level" | "duration" => Ok(CV::Int(0)),
                 // the JVM's properties are set before TLC reads the spec
                 _ if s.starts_with("-D") => self.config.jvm.get(s),
@@ -2059,11 +2095,7 @@ impl Builtins {
                 // a counter, the run's records, a register or a key TLC does not know
                 _ => undefined(s),
             },
-            // TLC's EvalException, not a module's, for a key that is no string or
-            // nonnegative integer
-            _ => Err(crate::cv::eval_error(format!(
-                "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{k}"
-            ))),
+            GetKey::Invalid => Err(invalid_get_key(k)),
         }
     }
 

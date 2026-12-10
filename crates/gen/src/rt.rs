@@ -504,6 +504,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 V::C(CV::Int(i)) => Some(Key::Reg(i)),
                 V::C(CV::Str(s)) => named(&s),
                 V::C(_) => None,
+                // a key that is never an integer or a string is TLC's error on any state
+                v if !crate::stage::may_be_get_key(&v) => {
+                    return Err(crate::const_eval::invalid_get_key(
+                        crate::stage::NEVER_GET_KEY,
+                    ));
+                }
                 v => {
                     return Err(format!(
                         "TLCGet of a register known only at run time ({v:?}) is not supported"
@@ -567,9 +573,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     fn reg_get(&self, cx: &mut Cx, i: i64) -> R<V> {
         self.volatile();
         if i < 0 {
-            return Err(eval_error(format!(
-                "The argument of TLCGet should be a nonnegative integer, but instead it is:\n{i}"
-            )));
+            return Err(crate::const_eval::invalid_get_key(i));
         }
         self.rt.reads.set(self.rt.reads.get() + 1);
         if let Some(v) = self.rt.opaque.borrow().get(&i) {

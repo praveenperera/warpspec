@@ -118,8 +118,8 @@ FuzzTLA: it generates its own specs (records, variant records, sequences, functi
 `EXCEPT`, `CHOOSE`, `LOCAL` definitions, quantifiers, `\div` and `%` on negative values,
 CONSTRAINT and ACTION_CONSTRAINT), or with `--template` draws from an adversarial family
 (`override`, `symmetry`, `hostile-text`, `multiplicity`, `runtime-set-tuple`,
-`lazy-function`, `infinite-compare`, `subseq`), and checks each with TLC and with
-warpspec's BFS, `--threads`, `--compact`, `--compact` with `--spill`, `--continue` and
+`lazy-function`, `infinite-compare`, `subseq`, `temporal`, `tlcget-key`), and checks each
+with TLC and with warpspec's BFS, `--threads`, `--compact`, `--compact` with `--spill`, `--continue` and
 `--dfid`, and checks its Cranelift JIT and C CPU backends against its rustc runner. Every mismatch is minimized into a module, cfg and `repro.json` under
 `<out>/mismatches/`, and the command exits 1 when there is any. `cargo xtask fuzz minimize`
 shrinks any module and cfg on which a check fails. It needs `java`, `tla2tools.jar`
