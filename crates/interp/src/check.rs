@@ -21,6 +21,7 @@ use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, Star
 use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::par::{self, InvResult, ParPool, SendBreach, SendFault, SendRaised, SuccEntry};
 use crate::value::{self, Atom, Budget, Cutoff, Items, Lazy, Value};
+use warpspec_abi::{Checkpoints, LivenessCheck};
 
 pub use crate::memory::MemoryLimit;
 pub use crate::value::Cancel;
@@ -1775,6 +1776,13 @@ impl<'m, 'p> Search<'m, 'p> {
         let check_invs_on_kept =
             self.prog.view.is_none() && self.perms.is_empty() && !par::inv_uses_level(self.prog);
         let mut pool: Option<ParPool> = None;
+        // the checkpoints of TLC's default -lncheck, for a search making every check over a
+        // graph of states: the graph of a VIEW is checked once complete, as the compiled
+        // pipeline's liveness pass checks it
+        let mut periodic = (self.prog.liveness == LivenessCheck::Periodic
+            && self.checks == Checks::All
+            && self.live.as_ref().is_some_and(|g| !g.view))
+        .then(Checkpoints::new);
 
         while !level.is_empty() {
             depth += 1;
@@ -1863,6 +1871,19 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             self.end_of_level()?;
             level = next_level;
+            // TLC's default -lncheck also checks the graph as it grows, skipping the states it
+            // has not expanded; this search does so where a level ends, at its checkpoints,
+            // while states are left to expand, as the final check covers a complete graph. A
+            // one-worker TLC paused here has expanded the level and queued the next one
+            if !level.is_empty()
+                && let Some(cps) = periodic.as_mut()
+                && cps.due(self.stats.distinct)
+                && let Some(g) = self.live.as_ref()
+                && let Some((property, lasso)) = live::check(self.m, g, None)?
+            {
+                self.stats.queue = level.len() as u64;
+                return Ok((Verdict::LivenessViolated { property, lasso }, None));
+            }
         }
         self.stats.queue = 0;
         Ok((Verdict::Passed, None))

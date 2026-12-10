@@ -241,10 +241,35 @@ pub struct CheckOptions {
     /// `--unsafe-symmetry-liveness`, or `warpspec tlc`'s default and `--sound-symmetry-liveness`;
     /// None for a run that never checks them over the state graph (`warpspec conform`)
     pub symmetry_liveness: Option<crate::symmetry_liveness::SymmetryRequest>,
-    /// `warpspec tlc -lncheck off` in exhaustive BFS mode: still evaluates all safety,
-    /// initial-state, action properties and temporal atoms on every reachable state/edge, and
-    /// skips only the final temporal liveness cycle violation
-    pub lncheck_off: bool,
+    /// When an exhaustive breadth-first search checks the temporal PROPERTIES, from
+    /// `warpspec tlc -lncheck`; any other search checks them as [`LivenessSchedule::Final`]
+    pub liveness: LivenessSchedule,
+}
+
+/// When a check searches the state graph for a temporal PROPERTY's violation, from
+/// `warpspec tlc -lncheck`
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum LivenessSchedule {
+    /// Once, on the complete state graph: `-lncheck final` or `seqfinal`
+    #[default]
+    Final,
+    /// As the graph grows too, at each of [`warpspec_abi::Checkpoints`]' level boundaries,
+    /// over the states expanded so far: TLC's default strategy, paced by states, not time
+    Periodic,
+    /// Never: `-lncheck off` still evaluates every safety check, initial-state and action
+    /// PROPERTY and temporal atom, and reports no violation of a temporal PROPERTY's cycle
+    Off,
+}
+
+impl LivenessSchedule {
+    /// What the runner's liveness pass and tier 0 run: `Off` checks as `Final` does, and the
+    /// check drops a violation it finds afterwards
+    pub fn check(self) -> warpspec_abi::LivenessCheck {
+        match self {
+            Self::Periodic => warpspec_abi::LivenessCheck::Periodic,
+            Self::Final | Self::Off => warpspec_abi::LivenessCheck::Final,
+        }
+    }
 }
 
 impl CheckOptions {
@@ -580,7 +605,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         // `-lncheck off` skips only the final exhaustive temporal liveness cycle violation (for
         // compiled, cold tier-0, and tier-0 fallback runs alike) while keeping all safety,
         // initial-state, action properties, and temporal atom evaluations
-        if opts.lncheck_off
+        if opts.liveness == LivenessSchedule::Off
             && mode == Mode::Exhaustive
             && let Verdict::LivenessViolated {
                 stats: Some(stats), ..
@@ -2810,6 +2835,17 @@ fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoi
         }
         return Ok(BackendChoice::Cpu);
     }
+    // only the CPU's liveness passes check the state graph as it grows; the GPU's check it
+    // once complete, which would report other counts and counterexamples
+    if opts.liveness == LivenessSchedule::Periodic {
+        if opts.backend == BackendChoice::Gpu {
+            return usage(
+                "--gpu with periodic liveness checking is not supported: the GPU liveness passes check the complete state graph only",
+                "drop --gpu to check on the CPU, or check liveness once the graph is complete",
+            );
+        }
+        return Ok(BackendChoice::Cpu);
+    }
     if !opts.continue_search {
         return Ok(opts.backend);
     }
@@ -3016,6 +3052,7 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
             continue_search: opts.continue_search,
             diagnostics: opts.diagnostics.clone(),
             symmetry_liveness: SymmetryLiveness::default(),
+            liveness_check: opts.liveness.check(),
         })),
     };
     RunPlan {

@@ -16,6 +16,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use warpspec_abi::LivenessCheck;
 use warpspec_sema::cfg::cfg_names;
 use warpspec_sema::scopes::{local_names, sany_levels, unkept_modules, visible_names};
 use warpspec_sema::shadow::{
@@ -94,6 +95,8 @@ pub struct Program {
     pub(crate) symmetry: Option<Expr>,
     /// How the temporal PROPERTIES are checked under `symmetry`
     pub(crate) symmetry_liveness: SymmetryLiveness,
+    /// When the temporal PROPERTIES are checked
+    pub(crate) liveness: LivenessCheck,
     /// Each ASSUME, with where it is (`line l, col c to ... of module M`)
     pub(crate) assumes: Vec<(String, Expr)>,
     /// TLC's startup, the definitions it computes before the cfg's checks in its order
@@ -400,6 +403,11 @@ pub struct Options {
     pub effects: EffectPolicy,
     /// How the temporal PROPERTIES are checked under the cfg's SYMMETRY
     pub symmetry_liveness: SymmetryLiveness,
+    /// When the temporal PROPERTIES are checked: once the search is complete, or, as TLC's
+    /// default `-lncheck` checks them, also as it grows, where a level ends at each of
+    /// [`warpspec_abi::Checkpoints`], over the states expanded so far. The graph of a VIEW
+    /// and the search over every state under a SYMMETRY are checked once complete
+    pub liveness: LivenessCheck,
     /// TLC's `-fp`, the fingerprint polynomial whose hash codes order TLC's Java hash maps
     /// and `TLCGet("config").fingerprint` reports, at random where it is not given
     pub fp: Option<u8>,
@@ -435,6 +443,7 @@ impl Default for Options {
             max_set_size: DEFAULT_MAX_SET_SIZE,
             effects: EffectPolicy::default(),
             symmetry_liveness: SymmetryLiveness::default(),
+            liveness: LivenessCheck::Final,
             fp: None,
             seed: None,
             workers: 1,
@@ -2655,6 +2664,7 @@ impl<'a> Loader<'a> {
             live_runtime,
             symmetry,
             symmetry_liveness: opts.symmetry_liveness,
+            liveness: opts.liveness,
             assumes,
             startup,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,

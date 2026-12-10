@@ -691,11 +691,17 @@ fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verd
         // a --continue search runs to its end, so its counts are TLC's too, and so does a
         // breadth-first search whose liveness check, run once it ended, failed
         (_, Verdict::Passed(s) | Verdict::Violations { stats: s, .. }) => {
-            let (counters, stats) = bfs_counts(s);
+            let (counters, stats) = bfs_counts(s, 0);
             (counters, stats, None)
         }
+        // a periodic check's violation leaves the next level queued
         (Mode::Exhaustive, Verdict::LivenessViolated { stats: Some(s), .. }) => {
-            let (counters, stats) = bfs_counts(s);
+            let queue = draft
+                .stopped_bfs
+                .as_ref()
+                .and_then(crate::outcome::StopTotals::exact)
+                .map_or(0, |t| t.queue);
+            let (counters, stats) = bfs_counts(s, queue);
             (counters, stats, None)
         }
         _ => (
@@ -778,22 +784,23 @@ fn simulation_stats(r: &crate::outcome::SimRun) -> (Value, Value) {
     (stats, Value::Object(unknown))
 }
 
-/// `TLCGet`'s counters and `TLCGet("stats")` for a search that ran to the end
-fn bfs_counts(s: &Stats) -> (Value, Value) {
+/// `TLCGet`'s counters and `TLCGet("stats")` for a search that ran to the end, or that a
+/// periodic liveness check stopped where a level ended with `queue` states queued
+fn bfs_counts(s: &Stats, queue: u64) -> (Value, Value) {
     let duration = s.search.seconds as i64;
     (
         json!({
             "distinct": s.distinct,
             "generated": s.generated,
             "diameter": s.depth,
-            "queue": 0,
+            "queue": queue,
             "duration": duration,
         }),
         json!({
             "distinct": s.distinct,
             "generated": s.generated,
             "diameter": s.depth,
-            "queue": 0,
+            "queue": queue,
             "duration": duration,
             "initial": s.search.init.distinct,
             "worker": 0,

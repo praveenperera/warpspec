@@ -21,6 +21,11 @@ use crate::generated::LiveCheck;
 /// reached, when a tableau reads one of the `tableau` atoms. Under a VIEW with temporal checks
 /// `ch` holds, per edge, the hash of the words of the state its step reached, which tells it
 /// from the state of `w` words in `states` its view stands for
+///
+/// Mid-search `off` covers only the states expanded so far, and an edge may lead to a state
+/// found but not expanded, which the checks skip as TLC's periodic check skips a node whose
+/// successors it does not know yet: no product node is that state's, so no cycle or stem
+/// passes through it
 pub(super) struct Graph<'a> {
     pub off: &'a [u64],
     pub dst: &'a [u32],
@@ -39,8 +44,15 @@ pub(super) struct Graph<'a> {
 }
 
 impl Graph<'_> {
+    /// The states expanded, whose successors the graph holds
     pub fn states(&self) -> usize {
         self.off.len() - 1
+    }
+
+    /// Whether state `t` is expanded, which every state is once the search is complete
+    #[inline]
+    pub fn expanded(&self, t: u32) -> bool {
+        (t as usize) < self.states()
     }
 
     #[inline]
@@ -223,6 +235,9 @@ impl Product<'_> {
     /// The node of the pair (t, q2), or None when the product does not hold it
     #[inline]
     fn held(&self, t: u32, q2: u32) -> Option<u32> {
+        if !self.g.expanded(t) {
+            return None;
+        }
         let w = &self.mask[t as usize * self.kw..(t as usize + 1) * self.kw];
         let (word, b) = (q2 as usize / 64, q2 % 64);
         if w[word] >> b & 1 == 0 {
@@ -345,6 +360,9 @@ fn build<'a>(g: &'a Graph<'a>, nodes: &'static [TNode], graph_ram: u64, mem: &Me
             }
 
             let t = g.dst[e];
+            if !g.expanded(t) {
+                continue;
+            }
             for &q2 in nodes[q].2 {
                 let at = t as usize * kw * 64 + q2 as usize;
                 if !bit(&p.mask, at) && p.arrives(q2 as usize, e, t) && p.first_edge(s, e, t, q2 as usize) {

@@ -1,5 +1,9 @@
 # Changelog
 
+## Unreleased
+
+- `warpspec tlc -lncheck default` now checks the temporal PROPERTIES while the search runs, as TLC's default strategy does, instead of ignoring it with a warning. The check runs when a BFS level ends with at least 65,536 * 4^k distinct states, over the states expanded so far, so a violation stops the search early with a counterexample the complete graph also holds, and the same counts on every CPU backend and storage mode. `-lncheck off` skips the search for liveness cycles, and `-lncheck final`, `seqfinal` or no `-lncheck` check once the graph is complete, as before. Periodic checks run on the CPU, and a model with a `VIEW` or a `SYMMETRY` and temporal PROPERTIES refuses `-lncheck default` with an error that points to `-lncheck final`. The checkpoints count states where TLC's periodic check runs on a timer, at least 3 s after its search starts, so on a model TLC checks in less time `-lncheck default` can stop sooner than TLC does, at other counts, or report a temporal violation where TLC reaches a later safety violation first; a passing check answers as TLC does.
+
 ## [0.3.2] - 2026-12-09
 
 - Removed the top-level `warpspec install-nvrtc` subcommand. On-demand NVRTC downloads still run through `warpspec check --install-nvrtc`, `WARPSPEC_INSTALL_NVRTC=1`, or the interactive prompt when direct PTX declines a model or on GPUs older than `sm_70`, and NVRTC hints now follow the selected backend and GPU architecture.

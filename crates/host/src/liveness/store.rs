@@ -393,7 +393,8 @@ impl<T: Pod> DerefMut for Arr<T> {
 pub(super) struct Mapped<T: Pod> {
     map: memmap2::MmapMut,
     len: usize,
-    _file: File,
+    /// Always set; taken only by [`Mapped::into_file`], which drops the mapping
+    file: Option<File>,
     _t: PhantomData<T>,
 }
 
@@ -404,7 +405,12 @@ impl<T: Pod> Mapped<T> {
         // maps or changes it while the mapping lives
         let map = unsafe { memmap2::MmapOptions::new().len(len * size_of::<T>()).map_mut(&file) }.map_err(|e| eyre!("mapping a liveness spill file: {e}"))?;
         governor::register(map.as_ptr() as usize, map.len());
-        Ok(Self { map, len, _file: file, _t: PhantomData })
+        Ok(Self { map, len, file: Some(file), _t: PhantomData })
+    }
+
+    /// The mapped file, the mapping gone
+    fn into_file(mut self) -> File {
+        self.file.take().expect("a mapping keeps its file until into_file")
     }
 }
 
@@ -526,6 +532,19 @@ impl<T: Pod> Column<T> {
             out.extend_from_slice(&self.tail[..b - self.flushed]);
         }
         Ok(Cow::Owned(out))
+    }
+
+    /// The column again from the array [`Column::finish`] made of it, to append to: its
+    /// vector, or its file with nothing left in memory
+    pub fn resume(a: Arr<T>) -> Self {
+        match a {
+            Arr::Ram(tail) => Self { tail, file: None, flushed: 0 },
+            Arr::Map(m) => {
+                let flushed = m.len;
+                Self { tail: Vec::new(), file: Some(m.into_file()), flushed }
+            }
+            Arr::Pool(_) => unreachable!("a finished column is never a pooled array"),
+        }
     }
 
     /// The whole column as an array: its vector, or its file mapped once the tail is in it
