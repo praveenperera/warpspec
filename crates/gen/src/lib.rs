@@ -927,19 +927,35 @@ fn refuse_shared_meta(args: &Args, meta: &Path) -> Result<()> {
 /// `f` of every output the command line names, each `(flag, path)`
 fn with_outputs<R>(args: &Args, f: impl FnOnce(&[(&str, &Path)]) -> R) -> R {
     let lowerings = lowerings(args);
-    // a lowering writes its metadata beside its code
+    // a lowering writes its metadata beside its code, and GPU lowerings also write a sibling `.lir`
+    // so direct PTX, CUDA liveness, and GPU trace decoding reuse the lowered IR without reparsing Rust
     let metas: Vec<PathBuf> = lowerings
         .iter()
         .map(|(_, p)| p.with_extension("json"))
         .collect();
+    let gpu_lirs: Vec<Option<PathBuf>> = lowerings
+        .iter()
+        .map(|(t, p)| matches!(t, Target::Gpu(_)).then(|| p.with_extension("lir")))
+        .collect();
     let mut outputs: Vec<(&str, &Path)> = vec![("OUT", args.out.as_path())];
-    for ((target, code), meta) in lowerings.iter().zip(&metas) {
-        let (flag, of_meta) = match target {
-            Target::Gpu(Dialect::Msl) => ("--emit-msl", "--emit-msl's metadata"),
-            Target::Gpu(Dialect::Cuda) => ("--emit-cuda", "--emit-cuda's metadata"),
-            Target::Cpu => ("--emit-lir", "--emit-lir's metadata"),
+    for (((target, code), meta), lir) in lowerings.iter().zip(&metas).zip(&gpu_lirs) {
+        let (flag, of_meta, of_lir) = match target {
+            Target::Gpu(Dialect::Msl) => (
+                "--emit-msl",
+                "--emit-msl's metadata",
+                Some("--emit-msl's lowered IR"),
+            ),
+            Target::Gpu(Dialect::Cuda) => (
+                "--emit-cuda",
+                "--emit-cuda's metadata",
+                Some("--emit-cuda's lowered IR"),
+            ),
+            Target::Cpu => ("--emit-lir", "--emit-lir's metadata", None),
         };
         outputs.extend([(flag, code.as_path()), (of_meta, meta.as_path())]);
+        if let (Some(of_lir), Some(lir)) = (of_lir, lir.as_deref()) {
+            outputs.push((of_lir, lir));
+        }
     }
     outputs.extend(
         args.gpu_eligibility
@@ -1273,6 +1289,9 @@ fn run(args: &Args) -> Result<()> {
             for p in [path.to_path_buf(), path.with_extension("json")] {
                 remove_stale(&p)?;
             }
+            if matches!(target, Target::Gpu(_)) {
+                remove_stale(&path.with_extension("lir"))?;
+            }
             Ok(())
         };
         // a GPU kernel has no arena to read handles from, so nothing lowers there; the CPU
@@ -1422,6 +1441,11 @@ fn lower_gpu(
     match warpspec_lir::lower_model(src, name, dialect) {
         Ok(low) => {
             std::fs::write(path, &low.code)?;
+            let lir_path = path.with_extension("lir");
+            match warpspec_lir::wire::to_string(&low.module, src) {
+                Some(text) => std::fs::write(&lir_path, text)?,
+                None => remove_stale(&lir_path)?,
+            }
             let mut meta = serde_json::to_value(&low.meta)?;
             // the state layout rides along, so a GPU backend decodes a counterexample without
             // compiling the Rust model's decoders; one the decoder cannot describe costs only
@@ -1441,7 +1465,11 @@ fn lower_gpu(
         }
         Err(b) => {
             // a caller that loads the paths must not find an earlier model's code there
-            for p in [path.to_path_buf(), path.with_extension("json")] {
+            for p in [
+                path.to_path_buf(),
+                path.with_extension("json"),
+                path.with_extension("lir"),
+            ] {
                 remove_stale(&p)?;
             }
             Ok(gpu::lowering(dialect.backend(), b, model, spec_src))

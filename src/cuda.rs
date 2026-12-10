@@ -697,7 +697,6 @@ fn compile_ptx(
                     Some(lir) => warpspec_cuda::compile_direct_program_from_module(
                         model,
                         lir,
-                        &src,
                         program(opts),
                         &tc.arch,
                         cache_dir.as_ref(),
@@ -716,7 +715,7 @@ fn compile_ptx(
                         .filter(|m| matches!(m.live, warpspec_lir::ir::Liveness::Lowered(_)))
                     {
                         Some(lir) => {
-                            cuda_live::compile_from_module(model, lir, &src, tc, cache_dir.as_ref())
+                            cuda_live::compile_from_module(model, lir, tc, cache_dir.as_ref())
                         }
                         None => cuda_live::compile(model, &src, tc, cache_dir.as_ref()),
                     }

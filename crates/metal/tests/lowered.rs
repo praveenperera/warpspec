@@ -379,7 +379,7 @@ fn nested_expression_blocks_compile_and_run_on_metal() {
         defines: Vec::new(),
         pipeline_cache: None,
     };
-    let out = bfs::run(&model, &Options::fixed(10, 64)).expect("Metal BFS runs");
+    let out = bfs::run(&model, &Options::fixed(18, 64)).expect("Metal BFS runs");
     assert_eq!(out.stop, None);
     // States 0 -> 1 -> 2 -> 3 -> 4 -> 5 -> 6 (7 distinct, 7 generated: 1 init + 6 steps, depth 7)
     assert_eq!(

@@ -587,12 +587,22 @@ impl Emitter {
 /// The name of a function's sink parameter
 const SINK: &str = "ws_sink";
 
+/// Target of a labeled block on [`FnEmitter::labels`].
+#[derive(Clone)]
+enum BlockResult {
+    /// `Stmt::Labeled`: exits must carry no value (`Exit { value: None }`).
+    Stmt,
+    /// Unit-typed `ExprKind::Block`: exits may carry no value or a `Ty::Unit` expression.
+    UnitExpr,
+    /// Value-producing `ExprKind::Block`: exits must assign a value into this hoisted temp.
+    Value(String),
+}
+
 /// Active labeled block context on [`FnEmitter::labels`].
 struct LabelFrame {
     label: Label,
-    /// Hoisted result variable (`ws_blk<n>`) for a value-producing `ExprKind::Block`, or
-    /// `None` for a `Stmt::Labeled` / unit block.
-    result: Option<String>,
+    /// Kind of labeled block and optional hoisted result variable (`ws_blk<n>`).
+    result: BlockResult,
     /// Exit flag (`ws_ex<n>`) when an `Exit` targeting `label` occurs inside a nested loop
     /// or native C++ `switch` within this block.
     exit_flag: Option<String>,
@@ -774,10 +784,10 @@ impl<'a> FnEmitter<'a> {
         Ok(())
     }
 
-    /// Emits a labeled block (statement or value-producing expression block) as structured
-    /// `do { ... } while (false);` control flow, introducing a `bool` exit flag when an exit
-    /// originates inside a nested loop or native `switch`.
-    fn labeled_block(&mut self, label: Label, result: Option<String>, body: &Block) -> R<()> {
+    /// Emits a labeled block (statement or expression block) as structured `do { ... } while (false);`
+    /// control flow, introducing a `bool` exit flag when an exit originates inside a nested loop
+    /// or native `switch`.
+    fn labeled_block(&mut self, label: Label, result: BlockResult, body: &Block) -> R<()> {
         let exit_flag = if has_nested_exit(label, body, self.d, false) {
             let flag = self.fresh("ws_ex");
             self.line(&format!("bool {flag} = false;"));
@@ -808,7 +818,9 @@ impl<'a> FnEmitter<'a> {
     /// Evaluates a unit-typed expression statement without producing a `(void)(...)` wrapper.
     fn unit_expr_stmt(&mut self, e: &Expr) -> R<()> {
         match &e.kind {
-            ExprKind::Block { label, body } => self.labeled_block(*label, None, body),
+            ExprKind::Block { label, body } => {
+                self.labeled_block(*label, BlockResult::UnitExpr, body)
+            }
             ExprKind::Select(c, x, y) if contains_block(x) || contains_block(y) => {
                 let cc = self.expr(c)?;
                 self.line(&format!("if ({cc}) {{"));
@@ -976,7 +988,7 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             Stmt::Labeled { label, body } => {
-                self.labeled_block(*label, None, body)?;
+                self.labeled_block(*label, BlockResult::Stmt, body)?;
             }
             Stmt::Exit { label, value } => {
                 let (result, exit_flag, break_depth) = match self.labels.last() {
@@ -986,15 +998,21 @@ impl<'a> FnEmitter<'a> {
                     _ => return Err("an exit past the innermost labeled block".into()),
                 };
                 match (result, value) {
-                    (Some(res), Some(v)) => {
+                    (BlockResult::Value(res), Some(v)) => {
                         let c = self.expr(v)?;
                         self.line(&format!("{res} = {c};"));
                     }
-                    (None, None) => {}
-                    (Some(_), None) => {
+                    (BlockResult::Stmt | BlockResult::UnitExpr, None) => {}
+                    (BlockResult::UnitExpr, Some(v)) if v.ty == Ty::Unit => {
+                        self.unit_expr_stmt(v)?;
+                    }
+                    (BlockResult::UnitExpr, Some(_)) => {
+                        return Err("an exit with a non-unit value from a unit block".into());
+                    }
+                    (BlockResult::Value(_), None) => {
                         return Err("an exit without a value from a value block".into());
                     }
-                    (None, Some(_)) => {
+                    (BlockResult::Stmt, Some(_)) => {
                         return Err("an exit with a value from a statement block".into());
                     }
                 }
@@ -1227,18 +1245,7 @@ impl<'a> FnEmitter<'a> {
             }
             ExprKind::Index(a, i) => {
                 self.operands(&[a, i])?;
-                let base = if contains_block(i)
-                    && !matches!(a.kind, ExprKind::Local(_) | ExprKind::Const(_))
-                    && !const_rooted(a)
-                {
-                    let v = self.indexed(a)?;
-                    let t = self.e.ty(&a.ty)?;
-                    let tmp = self.fresh("ws_op");
-                    self.line(&format!("{t} {tmp} = {v};"));
-                    tmp
-                } else {
-                    self.indexed(a)?
-                };
+                let base = self.indexed_with(a, contains_block(i))?;
                 format!("{base}[{}]", self.expr(i)?)
             }
             ExprKind::Field(b, j) => format!("{}.f{j}", self.expr(b)?),
@@ -1371,7 +1378,7 @@ impl<'a> FnEmitter<'a> {
                 let t = self.e.ty(&e.ty)?;
                 let tmp = self.fresh("ws_blk");
                 self.line(&format!("{t} {tmp};"));
-                self.labeled_block(*label, Some(tmp.clone()), body)?;
+                self.labeled_block(*label, BlockResult::Value(tmp.clone()), body)?;
                 tmp
             }
         })
@@ -1396,12 +1403,23 @@ impl<'a> FnEmitter<'a> {
     }
 
     /// `a` as the base of an index: an element of an array constant is read from its C array
-    /// in place
+    /// in place, checking operand order and materializing inner indices before any later hoisted
+    /// block runs.
     fn indexed(&mut self, a: &Expr) -> R<String> {
+        self.indexed_with(a, false)
+    }
+
+    fn indexed_with(&mut self, a: &Expr, materialize_indices: bool) -> R<String> {
         match &a.kind {
             ExprKind::Const(n) => Ok(format!("m_{n}")),
-            ExprKind::Index(b, i) => Ok(format!("{}[{}]", self.indexed(b)?, self.expr(i)?)),
-            _ => self.expr(a),
+            ExprKind::Index(b, i) => {
+                self.operands(&[b, i])?;
+                let base = self.indexed_with(b, materialize_indices || contains_block(i))?;
+                let idx = self.expr_maybe_temp(i, materialize_indices)?;
+                Ok(format!("{base}[{idx}]"))
+            }
+            ExprKind::Local(_) => self.expr(a),
+            _ => self.expr_maybe_temp(a, materialize_indices),
         }
     }
 

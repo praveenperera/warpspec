@@ -107,11 +107,11 @@ pub struct LiveKernels {
 }
 
 /// The liveness kernels of `model` for `arch` compiled directly from a [`warpspec_lir::ir::Module`]
-/// without re-parsing Rust source.
+/// without re-parsing Rust source. Validates the IR against `model`'s metadata before checking
+/// the cache, which is keyed on a deterministic digest of `lir` in a dedicated IR namespace.
 pub fn compile_direct_live_from_module(
     model: &Model,
     lir: &warpspec_lir::ir::Module,
-    cache_key_source: &str,
     arch: &str,
     cache: Option<&CacheDir>,
 ) -> Result<LiveKernels, CompileError> {
@@ -123,17 +123,42 @@ pub fn compile_direct_live_from_module(
             "the model's metadata has no lowered liveness pass".into(),
         ));
     };
+    if lir.meta.words != model.meta.words as u64 {
+        return Err(refuse(format!(
+            "the IR has {} words per state and the metadata {}",
+            lir.meta.words, model.meta.words
+        )));
+    }
+    if lir.meta.pruned_checks {
+        return Err(CompileError::Direct(Blocker::pruned_checks_in_liveness(
+            warpspec_ptx::BACKEND,
+        )));
+    }
+    if lir.meta.symmetry {
+        return Err(refuse(
+            "the liveness pass does not check the temporal PROPERTIES of a cfg with a SYMMETRY over every state".into(),
+        ));
+    }
+    match &lir.live {
+        warpspec_lir::ir::Liveness::Lowered(l) if l.meta().as_ref() == Ok(live) => {}
+        _ => {
+            return Err(refuse(
+                "the IR's liveness tables are not the ones in the model's metadata".into(),
+            ));
+        }
+    }
+    let ir_digest = warpspec_lir::wire::module_digest(lir).map_err(refuse)?;
     let words = model.meta.words.to_string();
     let tables = serde_json::to_string(live).expect("liveness tables serialize");
     let key = {
         let mut h = Sha256::new();
         for part in [
-            "warpspec-ptx-live",
+            "warpspec-ptx-live-ir",
             warpspec_ptx::SOURCES,
             arch,
             &words,
             &tables,
-            cache_key_source,
+            &ir_digest,
         ] {
             h.update((part.len() as u64).to_le_bytes());
             h.update(part.as_bytes());
@@ -158,20 +183,6 @@ pub fn compile_direct_live_from_module(
         && let Some((_, Some(ptx))) = read_cached_with_prefix(dir, &key, Some(&header))
     {
         return Ok(kernels(ptx, true, false));
-    }
-    if lir.meta.words != model.meta.words as u64 {
-        return Err(refuse(format!(
-            "the IR has {} words per state and the metadata {}",
-            lir.meta.words, model.meta.words
-        )));
-    }
-    match &lir.live {
-        warpspec_lir::ir::Liveness::Lowered(l) if l.meta().as_ref() == Ok(live) => {}
-        _ => {
-            return Err(refuse(
-                "the IR's liveness tables are not the ones in the model's metadata".into(),
-            ));
-        }
     }
     let ptx = format!(
         "{header}{}",

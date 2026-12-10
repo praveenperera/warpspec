@@ -2301,3 +2301,203 @@ fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
     let err = lower_cpu_module(wide, "too_wide").unwrap_err();
     assert_eq!(err.kind, Kind::Capacity);
 }
+
+#[test]
+fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
+    use warpspec_lir::ir::{Block, Expr, ExprKind, Label, Stmt};
+
+    // 1. Nested constant-array indexing `GRID[k][{ k = 1; 0 }][0]` must be refused as an open
+    //    operand-order clash rather than silently reading the mutated `k`.
+    let mut mb = ModuleBuilder::new();
+    mb.set_init(1, vec![0u64], 1);
+    mb.set_check_deadlock(false);
+    mb.add_abi_model_consts().unwrap();
+    let grid_ty = Ty::Array(
+        Box::new(Ty::Array(
+            Box::new(Ty::Array(Box::new(Ty::Int(Int::U64)), 1)),
+            2,
+        )),
+        2,
+    );
+    mb.add_const(
+        "GRID",
+        grid_ty,
+        ConstVal::Array(vec![
+            ConstVal::Array(vec![
+                ConstVal::Array(vec![ConstVal::Int(11)]),
+                ConstVal::Array(vec![ConstVal::Int(12)]),
+            ]),
+            ConstVal::Array(vec![
+                ConstVal::Array(vec![ConstVal::Int(21)]),
+                ConstVal::Array(vec![ConstVal::Int(22)]),
+            ]),
+        ]),
+    )
+    .unwrap();
+    let state_ty = Ty::Array(Box::new(Ty::Int(Int::U64)), 1);
+    mb.func("clash_idx", Ty::Int(Int::U64), false, |fb| {
+        let mut b = fb.body();
+        let k = b.let_typed::<u64>("k", TypedVal::lit(0u64))?;
+        let grid = b.const_val("GRID")?;
+        let row = grid.index(k.get().into())?;
+        let col_idx = b.expr_block(Ty::Int(Int::U64), |eb, lbl| {
+            eb.assign_typed(&k, TypedVal::lit(1u64))?;
+            eb.exit_val(lbl, TypedVal::lit(0u64))
+        })?;
+        let cell = row.index(col_idx)?.index(StagedVal::u64(0))?;
+        b.ret(cell)
+    })
+    .unwrap();
+    mb.func("successors", Ty::Int(Int::U32), true, |fb| {
+        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        fb.body().ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        fb.body().ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb.func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let cur = s.get().index(StagedVal::u64(0))?;
+        fb.body().ret(cur)
+    })
+    .unwrap();
+    let clash_mod = mb.finish().unwrap();
+    for d in [Dialect::Msl, Dialect::Cuda] {
+        let err = emit(&clash_mod, d).unwrap_err();
+        assert!(
+            err.reason.contains("leaves open"),
+            "{d:?}: expected operand-order refusal, got: {}",
+            err.reason
+        );
+    }
+
+    // 2. Non-clashing nested array indexing with a block index + unit-typed ExprKind::Block
+    //    exiting with a `void` call must emit cleanly in MSL and CUDA C++ and match `interp`.
+    let mut mb2 = ModuleBuilder::new();
+    mb2.set_init(1, vec![0u64], 1);
+    mb2.set_check_deadlock(false);
+    mb2.add_abi_model_consts().unwrap();
+    mb2.add_const(
+        "GRID",
+        Ty::Array(
+            Box::new(Ty::Array(
+                Box::new(Ty::Array(Box::new(Ty::Int(Int::U64)), 1)),
+                2,
+            )),
+            2,
+        ),
+        ConstVal::Array(vec![
+            ConstVal::Array(vec![
+                ConstVal::Array(vec![ConstVal::Int(11)]),
+                ConstVal::Array(vec![ConstVal::Int(12)]),
+            ]),
+            ConstVal::Array(vec![
+                ConstVal::Array(vec![ConstVal::Int(21)]),
+                ConstVal::Array(vec![ConstVal::Int(22)]),
+            ]),
+        ]),
+    )
+    .unwrap();
+    mb2.func("bump", Ty::Unit, false, |fb| {
+        let p = fb.param_typed::<u64>("p", Pass::RefMut)?;
+        let mut b = fb.body();
+        b.assign_typed(&p, p.get() + TypedVal::lit(5u64))?;
+        b.ret_unit()
+    })
+    .unwrap();
+    mb2.func("nonclash_and_unit_exit", Ty::Int(Int::U64), false, |fb| {
+        let a = fb.param_typed::<u64>("a", Pass::Value)?;
+        let mut b = fb.body();
+        let acc = b.let_typed::<u64>("acc", TypedVal::lit(0u64))?;
+        let grid = b.const_val("GRID")?;
+        let row = grid.index((a.get() % TypedVal::lit(2u64)).into())?;
+        let col_idx = b.expr_block(Ty::Int(Int::U64), |eb, lbl| {
+            eb.assign_typed(&acc, acc.get() + TypedVal::lit(1u64))?;
+            eb.exit_val(lbl, (a.get() >> TypedVal::lit(1u32)) % TypedVal::lit(2u64))
+        })?;
+        let cell = b.let_typed::<u64>(
+            "cell",
+            TypedVal::from_val(row.index(col_idx)?.index(StagedVal::u64(0))?)?,
+        )?;
+        b.ret(cell.get() + acc.get())
+    })
+    .unwrap();
+    mb2.func("successors", Ty::Int(Int::U32), true, |fb| {
+        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        fb.body().ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb2.func("invariants_hold", Ty::Int(Int::U32), false, |fb| {
+        let _s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        fb.body().ret(TypedVal::lit(0u32))
+    })
+    .unwrap();
+    mb2.func("fingerprint", Ty::Int(Int::U64), false, |fb| {
+        let s = fb.param("s", state_ty.clone(), Pass::Ref)?;
+        let cur = s.get().index(StagedVal::u64(0))?;
+        fb.body().ret(cur)
+    })
+    .unwrap();
+    let mut ok_mod = mb2.finish().unwrap();
+    // Inject a Unit-typed ExprKind::Block exiting with `Stmt::Exit { value: Some(bump(&mut acc)) }`.
+    let f = ok_mod
+        .funcs
+        .iter_mut()
+        .find(|f| f.name == "nonclash_and_unit_exit")
+        .unwrap();
+    let acc_local =
+        warpspec_lir::ir::Local(f.locals.iter().position(|l| l.name == "acc").unwrap() as u32);
+    let unit_blk = Expr {
+        ty: Ty::Unit,
+        kind: ExprKind::Block {
+            label: Label(99),
+            body: Block {
+                stmts: vec![Stmt::Exit {
+                    label: Label(99),
+                    value: Some(Expr {
+                        ty: Ty::Unit,
+                        kind: ExprKind::Call {
+                            func: "bump".into(),
+                            args: vec![warpspec_lir::ir::Arg::Place(
+                                warpspec_lir::ir::Place::Local(acc_local),
+                            )],
+                            sink: false,
+                        },
+                    }),
+                }],
+            },
+        },
+    };
+    let ret_stmt = f.body.stmts.pop().unwrap();
+    f.body.stmts.push(Stmt::Expr(unit_blk));
+    f.body.stmts.push(ret_stmt);
+
+    let it = Interp::new(&ok_mod).unwrap();
+    for a in 0u64..4 {
+        let v = it
+            .call(
+                "nonclash_and_unit_exit",
+                &mut [Value::Int(Int::U64, i128::from(a))],
+                None,
+            )
+            .unwrap();
+        let expected_cell = match (a % 2, (a >> 1) % 2) {
+            (0, 0) => 11,
+            (0, 1) => 12,
+            (1, 0) => 21,
+            _ => 22,
+        };
+        assert_eq!(v, Value::Int(Int::U64, expected_cell + 1 + 5));
+    }
+    for d in [Dialect::Msl, Dialect::Cuda] {
+        let code = emit(&ok_mod, d).expect("emit succeeds");
+        assert!(!code.contains("[&]"), "{d:?} emitted lambda:\n{code}");
+        assert!(
+            code.contains("m_bump(acc);"),
+            "{d:?} missed unit exit call:\n{code}"
+        );
+    }
+}

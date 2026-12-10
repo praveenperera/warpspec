@@ -111,11 +111,10 @@ pub fn frontier_too_small(meta: &ModelMeta, o: &Options) -> Option<Blocker> {
 pub fn compile_from_module(
     model: &Model,
     lir: &warpspec_lir::ir::Module,
-    cache_key_source: &str,
     tc: &GpuToolchain,
     cache: Option<&warpspec_cachefile::CacheDir>,
 ) -> Result<Result<LiveKernels, Blocker>, Stop> {
-    match live::compile_direct_live_from_module(model, lir, cache_key_source, &tc.arch, cache) {
+    match live::compile_direct_live_from_module(model, lir, &tc.arch, cache) {
         Ok(k) => Ok(Ok(k)),
         Err(CompileError::Direct(b)) => Ok(Err(b)),
         Err(e @ CompileError::ArchTooOld { .. }) => {

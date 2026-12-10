@@ -80,6 +80,51 @@ struct LiveIn {
     tables: BTreeMap<String, Table>,
 }
 
+/// Deterministic SHA-256 digest of a [`Module`]'s IR contents (independent of any Rust source
+/// text), for keying caches on typed IR directly.
+pub fn module_digest(module: &Module) -> Result<String, String> {
+    #[derive(Serialize)]
+    enum LiveDigest<'a> {
+        Off,
+        Unsupported(&'a str),
+        Lowered(LiveOut<'a>),
+    }
+    #[derive(Serialize)]
+    struct DigestOut<'a> {
+        format: String,
+        consts: &'a [Const],
+        funcs: &'a [Func],
+        meta: &'a Meta,
+        live: LiveDigest<'a>,
+        pruned_trace: Option<&'a Result<PrunedTrace, String>>,
+        intern: Option<&'a Intern>,
+    }
+    let live = match &module.live {
+        Liveness::Off => LiveDigest::Off,
+        Liveness::Unsupported(why) => LiveDigest::Unsupported(why),
+        Liveness::Lowered(l) => LiveDigest::Lowered(LiveOut {
+            state_atoms: l.state_atoms,
+            step_atoms: l.step_atoms,
+            funcs: &l.funcs,
+            tables: &l.tables,
+        }),
+    };
+    let out = DigestOut {
+        format: format(),
+        consts: &module.consts,
+        funcs: &module.funcs,
+        meta: &module.meta,
+        live,
+        pruned_trace: module.pruned_trace.as_ref(),
+        intern: module.intern.as_ref(),
+    };
+    let bytes = serde_json::to_vec(&out).map_err(|e| format!("serialize module digest: {e}"))?;
+    Ok(Sha256::digest(&bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect())
+}
+
 /// The file's text for `module`, lowered from the generated Rust `src`, or `None` for a module
 /// whose liveness atoms did not lower, which a reader must lower again to learn why
 pub fn to_string(module: &Module, src: &str) -> Option<String> {

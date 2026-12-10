@@ -298,25 +298,35 @@ pub fn compile_direct(
 pub fn compile_direct_from_module(
     model: &Model,
     lir: &warpspec_lir::ir::Module,
-    cache_key_source: &str,
     arch: &str,
     cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
-    compile_direct_program_from_module(model, lir, cache_key_source, Program::Search, arch, cache)
+    compile_direct_program_from_module(model, lir, Program::Search, arch, cache)
 }
 
 /// Direct PTX compilation of `program` from an already-constructed [`warpspec_lir::ir::Module`],
-/// avoiding Rust-source re-parsing when `.lir` or direct IR is already available.
+/// avoiding Rust-source re-parsing when `.lir` or direct IR is already available. The cache is
+/// keyed on a deterministic digest of `lir` in a dedicated IR namespace after validating that
+/// `lir.meta` agrees with `model.meta`.
 pub fn compile_direct_program_from_module(
     model: &Model,
     lir: &warpspec_lir::ir::Module,
-    cache_key_source: &str,
     program: Program,
     arch: &str,
     cache: Option<&CacheDir>,
 ) -> Result<Kernels, CompileError> {
     let start = Instant::now();
     let target = target(arch)?;
+    // Validate the IR against the host metadata and pruned-check soundness rules before touching
+    // the cache so mismatched or unchecked modules can never receive cached kernels.
+    agrees(&lir.meta, &model.meta).map_err(CompileError::Direct)?;
+    if lir.meta.pruned_checks && !lir.meta.pruned_lowered {
+        return Err(CompileError::Direct(Blocker::pruned_checks(
+            warpspec_ptx::BACKEND,
+        )));
+    }
+    let ir_digest = warpspec_lir::wire::module_digest(lir)
+        .map_err(|why| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why)))?;
     let agreed = format!(
         "words={} view={} init_error={} symmetry={}",
         model.meta.words, model.meta.view, model.meta.view_init_error, model.meta.symmetry
@@ -328,12 +338,12 @@ pub fn compile_direct_program_from_module(
     let key = {
         let mut h = Sha256::new();
         for part in [
-            "warpspec-ptx",
+            "warpspec-ptx-ir",
             warpspec_ptx::SOURCES,
             which,
             arch,
             &agreed,
-            cache_key_source,
+            &ir_digest,
         ] {
             h.update((part.len() as u64).to_le_bytes());
             h.update(part.as_bytes());
@@ -361,7 +371,6 @@ pub fn compile_direct_program_from_module(
     {
         return Ok(kernels(ptx, true, false));
     }
-    agrees(&lir.meta, &model.meta).map_err(CompileError::Direct)?;
     let ptx = match program {
         Program::Search => warpspec_ptx::emit(lir, target),
         Program::Simulate => warpspec_ptx::emit_simulation(lir, target),
