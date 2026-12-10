@@ -423,7 +423,7 @@ fn checks_the_path_to_an_overflow_computing_a_successor() {
             })
             .collect();
         json!({
-            "result": "error",
+            "result": "stopped",
             "error": {"kind": "encoding_overflow", "invariant": null, "action": "Div"},
             "trace": steps(&s),
         })
