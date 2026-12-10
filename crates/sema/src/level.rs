@@ -437,6 +437,10 @@ pub enum Resolved<'a, E> {
     Opaque(Level),
     /// An operator of this level, whatever its arguments
     Fixed(Level),
+    /// A name bound to an operator argument, a LAMBDA or an operator's name, applied to
+    /// arguments: the walk binds none of its parameters to them, so they count beside what it
+    /// stands for, never below SANY's level and above it only where it ignores an argument
+    Applied { body: &'a Ast, env: E },
     /// A definition, a LET's, an operator parameter's or a parameter's argument, to read in
     /// `env`: under [`LevelSemantics::SanyLexical`] `env` binds a called operator's
     /// parameters to the arguments; under [`LevelSemantics::TlcBound`] it leaves them
@@ -612,16 +616,9 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
                         args: Vec::new(),
                         unfold: None,
                     },
-                    // a LAMBDA an operator parameter stands for leaves its own parameters
-                    // unbound, so its arguments count beside its body: never below SANY's
-                    // level, above it only where the LAMBDA ignores an argument
-                    Resolved::Unfold {
-                        body: lambda @ Ast::Lambda(..),
-                        env,
-                        ..
-                    } if !args.is_empty() => {
+                    Resolved::Applied { body, env } => {
                         let mut kids = args_kids();
-                        kids.push(AstNode::new(lambda, env));
+                        kids.push(AstNode::new(body, env));
                         Form::Other(kids)
                     }
                     Resolved::Unfold {
@@ -647,7 +644,7 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
             Ast::Bin("\\cdot", a, b) => Form::Action(vec![kid(a), kid(b)]),
             Ast::Temporal("ENABLED", xs) => Form::Enabled(xs.iter().map(kid).collect()),
             Ast::Temporal("<<>>_", xs) => Form::Action(xs.iter().map(kid).collect()),
-            Ast::Temporal(..) => Form::Temporal,
+            Ast::Temporal(..) | Ast::Bin("-+->", ..) => Form::Temporal,
             Ast::Let(defs, body) => match sem {
                 LevelSemantics::SanyLexical => Form::Let {
                     defs: Vec::new(),
@@ -797,13 +794,7 @@ impl<'a, R: Clone> LexScope<'a, R> {
             if x.name == n {
                 return Some(match &x.b {
                     LexBinding::Constant => Resolved::Constant,
-                    LexBinding::Lazy(b, e) => Resolved::Unfold {
-                        key: key(b),
-                        body: b,
-                        env: e.clone(),
-                        memo: false,
-                        by_args: false,
-                    },
+                    LexBinding::Lazy(b, e) => Resolved::bound(b, e.clone(), args),
                     // a LET operator's body closes over its scope, so its level is not kept
                     LexBinding::Op(d, e) => Resolved::Unfold {
                         key: key(&d.body),
@@ -817,6 +808,25 @@ impl<'a, R: Clone> LexScope<'a, R> {
             f = &x.up;
         }
         None
+    }
+}
+
+impl<'a, E> Resolved<'a, E> {
+    /// A name bound to `body` read in `env`, a parameter's argument or a LET definition
+    /// without parameters, applied to `args`: what it stands for, or, applied to arguments,
+    /// an operator argument ([`Resolved::Applied`])
+    pub fn bound(body: &'a Ast, env: E, args: &[Ast]) -> Self {
+        if args.is_empty() {
+            Resolved::Unfold {
+                key: key(body),
+                body,
+                env,
+                memo: false,
+                by_args: false,
+            }
+        } else {
+            Resolved::Applied { body, env }
+        }
     }
 }
 
@@ -1197,6 +1207,18 @@ mod tests {
                     "First",
                     vec![app("First", vec![px(), id("N")]), Ast::Bool(true)],
                 ),
+                Action,
+                Action,
+            ),
+            (
+                "-+->",
+                Ast::Bin("-+->", Box::new(Ast::Bool(true)), Box::new(Ast::Bool(true))),
+                Temporal,
+                Temporal,
+            ),
+            (
+                "a named operator an operator applies to an action",
+                app("Call", vec![id("Same"), px()]),
                 Action,
                 Action,
             ),

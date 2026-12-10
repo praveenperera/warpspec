@@ -107,3 +107,51 @@ fn a_node_with_an_action_part_is_an_action_atom() {
         Verdict::Ok(4, 5),
     );
 }
+
+/// TLC binds a LET definition as a definition, not an argument, and translates it at its
+/// body's level, an action here, which it refuses under `[]` (exit 255)
+#[test]
+fn a_let_definition_is_its_bodys_translated_level() {
+    for defs in [
+        "P == [](LET u == x < 2 /\\ Ignore(x') IN u)",
+        "P == [](LET u == x < 2 /\\ Ignore(x') IN ~u)",
+    ] {
+        assert_verdicts(
+            defs,
+            &spec(defs),
+            "INIT Init\nNEXT Next\nPROPERTY P\n",
+            &[],
+            Verdict::Error(255),
+            Verdict::Ok(4, 5),
+        );
+    }
+}
+
+/// A part TLC keeps as a state formula keeps its node at a state level, though TLC's bound
+/// on the node counts an unused primed argument or LET definition: each holds (exit 0, 4
+/// distinct, 5 generated), and its negation is violated (exit 12)
+#[test]
+fn a_kept_state_part_keeps_its_node_a_state_predicate() {
+    for defs in [
+        "Wrap(a) == Ignore(x)\nP == []Wrap(x')",
+        "P == [](LET A == x' IN Ignore(x))",
+        "P == [](Ignore(x) /\\ (LET A == x' IN TRUE))",
+    ] {
+        assert_verdict(
+            defs,
+            &spec(defs),
+            "INIT Init\nNEXT Next\nPROPERTY P\n",
+            &[],
+            Verdict::Ok(4, 5),
+        );
+    }
+    let defs = "P == [](~(LET A == x' IN Ignore(x)))";
+    assert_verdicts(
+        defs,
+        &spec(defs),
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+        &[],
+        Verdict::Violated(12, "P"),
+        Verdict::Ok(4, 5),
+    );
+}

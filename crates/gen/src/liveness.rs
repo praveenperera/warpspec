@@ -17,6 +17,7 @@
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::Raise;
 use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup, witness_groups};
+use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use warpspec_sema::MAX_SPLIT_DEPTH;
 use warpspec_syntax::lower::Ast;
@@ -2093,7 +2094,7 @@ impl<'a> Live<'a> {
                 .get_or_insert_with(|| (name.to_string(), TableauError::ActionForm));
         }
         let mut live_tf = None;
-        match Self::tlc_live(g, a, env, 0) {
+        match Self::tlc_live(g, a, env, 0, &LetBodies::default()) {
             Ok((Some(true), _, _)) => self.tlc_true += 1,
             Ok((_, _, tf)) => live_tf = Some(tf),
             Err(m) => {
@@ -2129,7 +2130,7 @@ impl<'a> Live<'a> {
     /// TLC's error turning the temporal formula `a` into its tableau, as it does for the
     /// SPECIFICATION's temporal conjuncts and the PROPERTYs (`Liveness.astToLive`)
     pub fn tlc_error_in(g: &Gen<'a>, a: &'a Ast) -> Option<TableauError> {
-        Self::tlc_live(g, a, &None, 0).err()
+        Self::tlc_live(g, a, &None, 0, &LetBodies::default()).err()
     }
 
     /// Whether TLC refuses the PROPERTYs as a tautology: it checks liveness for their temporal
@@ -2154,6 +2155,7 @@ impl<'a> Live<'a> {
         a: &'a Ast,
         env: &Env<'a>,
         depth: usize,
+        lets: &LetBodies,
     ) -> TR<(Option<bool>, Level, Tf)> {
         // a recursive operator TLC keeps unfolding overflows its stack, which is not this
         if depth > 256 {
@@ -2168,21 +2170,22 @@ impl<'a> Live<'a> {
             };
             Ok((b, l, tf))
         };
-        let live = |x: &'a Ast, e: &Env<'a>| Self::tlc_live(g, x, e, depth + 1);
+        let live = |x: &'a Ast, e: &Env<'a>| Self::tlc_live(g, x, e, depth + 1, lets);
         // a node whose parts all stay below temporal level is one atom, as TLC rebuilds it,
         // at its parts' highest level (`Liveness.astToLive` with `getLevel() <= 2`): a part
-        // that is an action makes the node one, whatever SANY's level of the node
-        let leaf = |level: Level| {
-            if level == Level::Action {
-                Ok((None, Level::Action, Tf::Step(0, true)))
-            } else {
-                atom(a, env)
-            }
+        // that is an action makes the node one, and a part kept as a state formula, not
+        // folded to a Boolean, a state predicate, whatever SANY's level or TLC's bound on the
+        // node; only a node of folded parts is levelled as a whole
+        let leaf = |level: Level, kept: bool| match level {
+            Level::Action => Ok((None, Level::Action, Tf::Step(0, true))),
+            Level::State if kept => Ok((None, Level::State, Tf::State(0, true))),
+            _ => atom(a, env),
         };
+        let kept = |part: &(Option<bool>, Level, Tf)| part.0.is_none() && part.1 == Level::State;
         let node = |kids: Vec<(Option<bool>, Level, Tf)>, and: bool| {
             let level = kids.iter().map(|k| k.1).max().unwrap_or(Level::State);
             if level < Level::Temporal {
-                return leaf(level);
+                return leaf(level, kids.iter().any(kept));
             }
             let mut known = true;
             let mut tfs = Vec::with_capacity(kids.len());
@@ -2207,7 +2210,7 @@ impl<'a> Live<'a> {
             Ast::Or(xs) => node(xs.iter().map(|x| live(x, env)).collect::<TR<_>>()?, false),
             Ast::Not(x) => match live(x, env)? {
                 (b, Level::Temporal, tf) => Ok((b.map(|b| !b), Level::Temporal, tf.neg())),
-                (_, level, _) => leaf(level),
+                part => leaf(part.1, kept(&part)),
             },
             Ast::Bin("=>", p, q) => node(vec![not(live(p, env)?), live(q, env)?], false),
             // `ENABLED A` is a state predicate, one atom with whatever it sits in below temporal
@@ -2274,7 +2277,7 @@ impl<'a> Live<'a> {
                     let (c, t, e) = (live(c, env)?, live(t, env)?, live(e, env)?);
                     let level = c.1.max(t.1).max(e.1);
                     if level < Level::Temporal {
-                        return leaf(level);
+                        return leaf(level, [&c, &t, &e].into_iter().any(kept));
                     }
                     let both = |x: Option<bool>, y: Option<bool>| match (x, y) {
                         (Some(false), _) | (_, Some(false)) => Some(false),
@@ -2308,16 +2311,14 @@ impl<'a> Live<'a> {
                 Err(_) => atom(a, env),
             },
             Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold(g, a, env) {
-                Ok(Some((b, e))) => match live(b, &e) {
+                Ok(Some((b, e))) => match lets.entering(a, || live(b, &e)) {
                     Ok(r @ (_, Level::Temporal, _)) => Ok(r),
                     // TLC takes a name bound to an argument at SANY's level of what it stands
-                    // for (`Specs.getLevel`), and keeps a call or a LET at the level its body
-                    // translates to (`Liveness.astToLiveAppl`), so a body with an action part
-                    // is an action whatever SANY's level of the call
-                    Ok(_) if matches!(a, Ast::Ident(n) if matches!(lookup(env, n), Some(Bind::Lazy(..)))) => {
-                        atom(a, env)
-                    }
-                    Ok((_, level, _)) => leaf(level),
+                    // for (`Specs.getLevel`), and keeps a call, a LET or a LET definition at
+                    // the level its body translates to (`Liveness.astToLiveAppl`), so a body
+                    // with an action part is an action whatever SANY's level of the call
+                    Ok(_) if lets.is_argument(a, env) => atom(a, env),
+                    Ok(part) => leaf(part.1, kept(&part)),
                     // TLC catches a failure expanding a definition and keeps it as one atom
                     Err(_) if Self::level(g, a, env) < Level::Temporal => atom(a, env),
                     Err(m) => Err(m),
@@ -3298,5 +3299,35 @@ mod tests {
                 },
             ]
         );
+    }
+}
+
+/// The bodies of the LET definitions without parameters a tableau translation has entered:
+/// TLC binds those as definitions (`OpDefNode`) and a call's arguments as `LazyValue`s, and
+/// translates them differently, though the generator binds both lazily
+#[derive(Default)]
+struct LetBodies(RefCell<HashSet<usize>>);
+
+impl LetBodies {
+    /// `translate`'s result, the definitions of `a` noted first where it is a LET
+    fn entering<T>(&self, a: &Ast, translate: impl FnOnce() -> T) -> T {
+        if let Ast::Let(defs, _) = a {
+            let bodies = defs.iter().filter(|d| d.params.is_empty());
+            self.0
+                .borrow_mut()
+                .extend(bodies.map(|d| &d.body as *const Ast as usize));
+        }
+        translate()
+    }
+
+    /// Whether `a` is a name `env` binds to a call's argument rather than to a LET definition
+    fn is_argument(&self, a: &Ast, env: &Env<'_>) -> bool {
+        let Ast::Ident(n) = a else {
+            return false;
+        };
+        match lookup(env, n) {
+            Some(Bind::Lazy(b, ..)) => !self.0.borrow().contains(&(*b as *const Ast as usize)),
+            _ => false,
+        }
     }
 }

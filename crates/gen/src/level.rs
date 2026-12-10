@@ -159,15 +159,7 @@ impl<'a> AstLevelContext<'a> for Levels<'_, 'a> {
         }
         match lookup(&env.outer, n) {
             Some(Bind::Val(_) | Bind::At(_)) => return Resolved::Constant,
-            Some(Bind::Lazy(b, e, _)) => {
-                return Resolved::Unfold {
-                    key: key(b),
-                    body: b,
-                    env: Scope::new(e.clone()),
-                    memo: false,
-                    by_args: false,
-                };
-            }
+            Some(Bind::Lazy(b, e, _)) => return Resolved::bound(b, Scope::new(e.clone()), args),
             Some(Bind::Op(ps, arities, b, e)) => {
                 // a LAMBDA's arities are unknown, so it is read through its parameters
                 let by_args =

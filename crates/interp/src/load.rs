@@ -3582,19 +3582,16 @@ impl<'b> AstLevelContext<'b> for SpecLevels<'b, '_> {
             return r;
         }
         match spec_lookup(&env.outer, n) {
-            Some(SpecBound::Param(_, arg, s)) => Resolved::Unfold {
-                key: *arg as *const Ast as usize,
-                body: arg,
-                env: LexScope::new(s.clone()),
-                memo: false,
-                by_args: false,
-            },
+            Some(SpecBound::Param(_, arg, s)) => {
+                Resolved::bound(arg, LexScope::new(s.clone()), args)
+            }
+            // a LET operator's body closes over its scope, so its level is not kept
             Some(SpecBound::Let(d, s)) => Resolved::Unfold {
                 key: &d.body as *const Ast as usize,
                 body: &d.body,
                 env: LexScope::new(s.clone()).call(&d.params, args, env, sem),
                 memo: false,
-                by_args: false,
+                by_args: level::reads_by_args(sem, d.op_arity.iter().copied(), args.len()),
             },
             None => self.0.global(n).resolve(args, env, None, sem),
         }
