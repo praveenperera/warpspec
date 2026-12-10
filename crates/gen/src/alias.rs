@@ -36,7 +36,7 @@ use warpspec_trace::Val;
 use crate::cv::{CV, R, Sym, eval_error};
 use crate::layout::value;
 use crate::stage::{
-    Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, StepLevels, V, frame_id, lookup,
+    Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, StepLevels, V, lookup, lookup_scoped,
 };
 
 /// The levels of a trace step's state and of the state it steps to, as TLC numbers the
@@ -582,14 +582,14 @@ fn shaped<'a>(
             let env2 = g.bind_let(env, defs);
             shaped(g, cx, &env2, body, d, in_startup)
         }
-        Ast::Ident(n) => match lookup(env, n) {
-            Some(Bind::Lazy(a, e2, from)) => {
+        Ast::Ident(n) => match lookup_scoped(env, n) {
+            Some((Bind::Lazy(a, e2, from), scope)) => {
                 let (a, e2, expr) = (*a, e2.clone(), matches!(from, LazyFrom::Expr));
                 if !expr {
                     return shaped(g, cx, &e2, a, d, in_startup);
                 }
-                // TLC's evalAppl caches an argument's value at its first read
-                let key = (a as *const Ast as usize, frame_id(&e2));
+                // TLC's evalAppl caches an argument's value at its first read in that call
+                let key = (a as *const Ast as usize, scope);
                 if let Some(s) = cx.shaped_args.as_ref().and_then(|m| m.get(&key)) {
                     return Ok(s.clone());
                 }

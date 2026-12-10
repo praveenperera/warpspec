@@ -10,7 +10,7 @@
 use serde_json::Value;
 
 use crate::harness::AUTO_COLD;
-use crate::support::check_all_modes;
+use crate::support::{check, check_all_modes, write_spec};
 
 /// Checks module `name` of `body` (after `EXTENDS Integers, Sequences, TLC`) with the cfg
 /// lines `cfg` after `INIT Init`/`NEXT Next`, wanting every compiled check to stop on the
@@ -375,4 +375,35 @@ fn an_effects_condition_reads_no_value_past_its_encoding() {
         255,
         "next_evaluation",
     );
+}
+
+/// The length of a sequence an `Append` stages past the capacity its CONSTRAINT gives: the
+/// four-bit length field wrapped 16 to 0, so the generator took `Len(s') - 16` for never zero
+/// and dropped the division's check. TLC 2026.11.28 divides by zero on the full sequence
+/// (exit 255) before the later guard `z > 0` disables the step or the CONSTRAINT prunes it,
+/// where the compiled checks passed. They now read the length the `Append` gives, so every
+/// run stops with TLC's error on its one-state trace
+#[test]
+fn a_length_past_its_field_folds_no_check() {
+    let head = "VARIABLES s, z\nTypeOK == s \\in Seq(0..15) /\\ z \\in 0..3\nKeep == Len(s) <= 15\n\
+                Init == s = [i \\in 1..15 |-> 0] /\\ z = 0";
+    let step = "Next == s' = Append(s, 1) /\\ z' = 1 \\div (Len(s') - 16)";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n";
+    for (name, rest) in [("LenGuarded", " /\\ z > 0"), ("LenStored", "")] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\n{head}\n{step}{rest}\n====\n"
+        );
+        let assert_tlc = |at: &str, code: Option<i32>, v: &Value| {
+            assert_eq!(code, Some(255), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+            let trace = v["trace"].as_array().unwrap_or_else(|| panic!("{at}: {v}"));
+            assert_eq!(trace.len(), 1, "{at}: {v}");
+            assert_eq!(trace[0]["vars"]["s"], Value::from(vec![0; 15]), "{at}: {v}");
+        };
+        check_all_modes(dir.path(), name, &tla, cfg, assert_tlc);
+        let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
+        let (code, v) = check(&spec, &conf, "interp", &[]);
+        assert_tlc(&format!("{name} interp"), code, &v);
+    }
 }

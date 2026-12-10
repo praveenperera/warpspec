@@ -506,3 +506,67 @@ fn a_union_past_max_set_size_is_never_passed() {
         }
     }
 }
+
+/// A union of a set of ten records listed at run time with a record too varied to list,
+/// whose sequence field the records' universe cannot hold, is a set of guarded members, which
+/// the bound on a runtime union did not count. TLC 2026.11.28 under `-maxSetSize 10` stops
+/// with exit 75 building its 11 members, where `S` holds a built set, before the later `FALSE`
+/// disables the step; the compiled checks passed and now refuse it. Where `S` holds the
+/// unbuilt `[a : 1..10]`, TLC keeps the union lazy and passes, and so does every run
+#[test]
+fn a_guarded_union_past_max_set_size_is_never_passed() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (name, init, exits) in [
+        (
+            "Built",
+            "{[a |-> k] : k \\in 1..10}",
+            [("interp", 75), ("auto", 75), ("jit", 1), ("rustc", 1)],
+        ),
+        (
+            "Unbuilt",
+            "[a : 1..10]",
+            [("interp", 0), ("auto", 0), ("jit", 0), ("rustc", 0)],
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, Sequences\nVARIABLES q, S, t\n\
+             TypeOK == q \\in Seq(1..3) /\\ Len(q) <= 2 /\\ S \\subseteq [a : 1..10] /\\ t \\in 0..1\n\
+             Init == q = <<1>> /\\ S = {init} /\\ t = 0\n\
+             Next == /\\ t' = IF [b |-> q] \\in S \\cup {{[b |-> q]}} THEN 1 ELSE 0\n        \
+             /\\ q' = q\n        /\\ S' = S\n        /\\ FALSE\n====\n"
+        );
+        let (spec, _) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n",
+        );
+        for (backend, exit) in exits {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args(["tlc", "-workers", "1", "-maxSetSize", "10"])
+                .arg(&spec)
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_NO_GPU", "1")
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .output()
+                .expect("run warpspec tlc");
+            let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+            let at = format!("{name} on {backend}: {text}");
+            assert_eq!(out.status.code(), Some(exit), "{at}");
+            match exit {
+                75 => assert!(
+                    text.contains("Attempted to construct a set with too many elements (>10)."),
+                    "{at}"
+                ),
+                1 => assert!(
+                    text.contains("may hold 11 members, past -maxSetSize 10"),
+                    "{at}"
+                ),
+                _ => assert!(
+                    text.contains("1 states generated, 1 distinct states found"),
+                    "{at}"
+                ),
+            }
+        }
+    }
+}

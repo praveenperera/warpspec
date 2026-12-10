@@ -7,7 +7,7 @@
 //! draws from an interval without listing it, so one past -maxSetSize, which warpspec
 //! refused, is drawn from
 
-use crate::support::{Expect, Tlc, assert_every_run};
+use crate::support::{BACKENDS, Expect, Tlc, assert_every_run, assert_report, check, write_spec};
 
 #[test]
 fn shared_sets_and_call_arguments_draw_once() {
@@ -27,4 +27,35 @@ fn an_interval_past_max_set_size_is_drawn_from_unlisted() {
         &[],
         &Expect::everywhere(Tlc::Passed((1, 2, 1))),
     );
+}
+
+/// An argument of an expression call is cached for that call alone, as TLC's `evalAppl` makes
+/// a `LazyValue` per call, and so is a LET definition per evaluation of the LET. `Read`, read
+/// once with register 0 set to 0 and again with it set to 1, reached the same argument in the
+/// same scope both times, so the compiled checks reused the first register read and found the
+/// invariant violated in the initial state, where TLC 2026.11.28 passes it
+#[test]
+fn each_call_reads_its_argument_anew() {
+    let inv = "Inv == TLCSet(0, 0) /\\ Read = x /\\ TLCSet(0, 1) /\\ Read = x + 1";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for (name, read) in [
+        ("CallArg", "Id(a) == a\nRead == Id(TLCGet(0)) + x"),
+        ("LetDef", "Read == LET y == TLCGet(0) IN y + x"),
+    ] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLES x\n{read}\n\
+             Init == x = 0\nNext == x' = 1 - x\n{inv}\n====\n"
+        );
+        let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
+        for backend in ["interp"].into_iter().chain(BACKENDS) {
+            let (code, v) = check(&spec, &conf, backend, &[]);
+            assert_report(
+                &format!("{name} on {backend}"),
+                code,
+                v,
+                &Tlc::Passed((2, 3, 2)),
+            );
+        }
+    }
 }

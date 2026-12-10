@@ -74,6 +74,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         kind: r.kind,
                         ix: r.ix,
                         why: CutWhy::Witness,
+                        len: None,
                     });
                 }
             }

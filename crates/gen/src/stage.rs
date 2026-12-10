@@ -759,6 +759,16 @@ pub enum CutWhy {
     Witness,
 }
 
+/// How a sequence temp's length field stands to the values cut short
+pub(crate) enum CutLen {
+    /// No cut value reaches it, so its field holds its length
+    Whole,
+    /// It is a sequence cut short whose full length is held apart from its field
+    Held(V),
+    /// It is or reads a cut value whose length its field may have wrapped
+    Lost,
+}
+
 /// A value an Append past its room cut short, or one staged past its encoding
 #[derive(Clone, Debug)]
 pub struct Cut {
@@ -773,6 +783,9 @@ pub struct Cut {
     /// over the condition's `check_ix` entry, but this check still runs where it was raised
     pub ix: usize,
     pub why: CutWhy,
+    /// The full length of a sequence cut short, held apart from its length field, which
+    /// wraps past the capacity: `Len` reads it, so no check folds on a wrapped length
+    pub len: Option<V>,
 }
 
 /// What a failed check means for a successor
@@ -1435,6 +1448,21 @@ impl Cx {
             GuardAt::Enabled => self.pre.push(c),
             GuardAt::Build => self.post.push(c),
         }
+    }
+
+    /// How the length of the sequence temp `c` stands to the cuts staged so far
+    pub(crate) fn cut_len(&self, c: &str) -> CutLen {
+        if let Some(k) = self.cut.iter().find(|k| k.value == c) {
+            return k.len.clone().map_or(CutLen::Lost, CutLen::Held);
+        }
+        if self
+            .cut
+            .iter()
+            .any(|k| crate::emit::reads(&self.stmts, c, &k.value))
+        {
+            return CutLen::Lost;
+        }
+        CutLen::Whole
     }
 
     /// Raises the check of each cut whose value `c` reads (`raise_check_here`)
@@ -2823,6 +2851,18 @@ pub(crate) fn frame_id(env: &Env<'_>) -> u64 {
     env.as_ref().map_or(0, |f| f.id)
 }
 
+/// The scope a lazy binding's value is cached in: an expression's (`LazyFrom::Expr`) is its
+/// own frame, bound anew at each call or LET, as TLC's `evalAppl` and LET make a `LazyValue`
+/// per evaluation, so two calls with the same argument read a register or draw apart; an
+/// action's is the scope it was written in, as it caches no volatile read
+fn lazy_scope(f: &Frame<'_>) -> u64 {
+    match &f.b {
+        Bind::Lazy(_, _, LazyFrom::Expr) => f.id,
+        Bind::Lazy(_, e, _) => frame_id(e),
+        _ => f.id,
+    }
+}
+
 /// The id of the scope an operator with this body runs in, skipping the frame `call_rec`
 /// adds at each call to bind a recursive LET operator to itself, so every call shares it
 pub(crate) fn op_scope_id(body: &Ast, env: &Env<'_>) -> u64 {
@@ -2879,6 +2919,11 @@ fn take_bound_const<'a>(env: Env<'a>, b: &Bound) -> Result<CV, Env<'a>> {
         Ok(_) => unreachable!("checked a constant above"),
         Err(f) => Err(Some(f)),
     }
+}
+
+/// What `name` is bound to in `env`, with the scope [`lazy_scope`] caches a lazy binding in
+pub(crate) fn lookup_scoped<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<(&'e Bind<'a>, u64)> {
+    lookup_frame(env, name).map(|f| (&f.b, lazy_scope(f)))
 }
 
 fn lookup_frame<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<&'e Frame<'a>> {
@@ -6011,6 +6056,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if ok == "true" {
             return;
         }
+        // an error decided on a value cut short is one TLC may not raise, as it reads the
+        // whole value: the cut stops the run first
+        if kind.raises() {
+            cx.raise_cuts_read_by(&ok);
+        }
         self.log_check(cx, &ok, kind);
         // a check that one of its own guards states holds wherever it is evaluated
         if cx.conds.is_empty() || !cx.conds.contains(&ok) {
@@ -9029,15 +9079,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
     }
 
-    /// The most members a runtime set `v` may hold, as its universe's bits that may be set or
-    /// its slots allow, or None for a described set, an interned value or a value that is not
-    /// a runtime set
+    /// The most members a runtime set `v` may hold, as its universe's bits that may be set,
+    /// its slots or its guarded members allow (each member held where its guard is), or the
+    /// largest constant an index into a universe of sets picks; None for a described set, an
+    /// interned value or a value that is not a runtime set
     fn runtime_set_most(v: &V) -> Option<usize> {
         match v {
             V::Set(u, ws) => Some(Self::bitset_may_len(u, ws)),
             V::Elems(xs) => Some(xs.len()),
             V::Sparse(_, _, ks) => Some(ks.len()),
-            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => Self::runtime_set_most(set),
+            V::E(u, _) => u
+                .list
+                .iter()
+                .map(|c| c.elems().ok().map(|xs| xs.len()))
+                .try_fold(0, |most, n| Some(most.max(n?))),
+            V::X(sx) => match &**sx {
+                SetX::Tagged { set, .. } => Self::runtime_set_most(set),
+                SetX::Guarded(ms) => Some(ms.len()),
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -10527,23 +10587,31 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// A `\cup`, `\cap` or `\` bounded by `-maxSetSize` where TLC lists it or may (`build`):
-    /// a constant by its size where TLC surely lists it, and a runtime set whose universe or
-    /// slots allow more members than the bound refused, since only the run counts its members
-    /// and TLC raises an error only where it lists them
+    /// a constant by its size where TLC surely lists it, and a runtime set whose universe,
+    /// slots or guarded members allow more members than the bound refused, since only the run
+    /// counts its members and TLC raises an error only where it lists them. A runtime set TLC
+    /// surely lists whose size the generator does not bound is refused too
     fn listed_bound(&self, v: V, build: SetBuild) -> R<V> {
         match (&v, build) {
             (_, SetBuild::Lazy | SetBuild::Tested) | (V::C(_), SetBuild::Unknown) => {}
             (V::C(CV::Set(xs)), SetBuild::Listed) => self.check_set_size(xs.len())?,
             (V::C(_), SetBuild::Listed) => {}
             (runtime, SetBuild::Listed | SetBuild::Unknown) => {
-                if let Some(most) = Self::runtime_set_most(runtime)
-                    && most as u64 > self.value_vec_bound()
-                {
-                    return Err(format!(
-                        "a set built at run time that may hold {most} members, past \
-                         -maxSetSize {}, which TLC bounds where it lists the set",
-                        self.read_builtins(|b| b.max_set_size())
-                    ));
+                let max = self.read_builtins(|b| b.max_set_size());
+                match Self::runtime_set_most(runtime) {
+                    Some(most) if most as u64 > self.value_vec_bound() => {
+                        return Err(format!(
+                            "a set built at run time that may hold {most} members, past \
+                             -maxSetSize {max}, which TLC bounds where it lists the set"
+                        ));
+                    }
+                    None if build == SetBuild::Listed => {
+                        return Err(format!(
+                            "a set built at run time whose members the generator cannot \
+                             count, which TLC lists and bounds by -maxSetSize {max}"
+                        ));
+                    }
+                    _ => {}
                 }
             }
         }
@@ -12428,6 +12496,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if let Some(v) = cx.cache.get(&key) {
             return v.clone();
         }
+        match cx.cut_len(c) {
+            CutLen::Held(len) => {
+                cx.cache.insert(key, len.clone());
+                return len;
+            }
+            // the cut stops the run here, so the field's range holds wherever it is read
+            CutLen::Lost => cx.raise_cuts_read_by(c),
+            CutLen::Whole => {}
+        }
         let (lw, _, cap) = Self::seq_parts(t);
         let len = Word::of(t).low(c, lw);
         let v = self.ti(cx, format!("({len}) as i64"), Some((0, cap as i64)));
@@ -12634,12 +12711,27 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let v = self.t(cx, &w.ty(), code);
         // a check one of its own conds states was never raised, so nothing is cut
         if let Some(ix) = ix {
+            // one more than the length `s` holds, which its field gives unless `s` was cut
+            // short itself
+            let full = match cx.cut_len(c) {
+                CutLen::Whole => {
+                    Some(self.ti(cx, format!("({len} + 1) as i64"), Some((1, cap as i64 + 1))))
+                }
+                CutLen::Held(n) => {
+                    let r = self
+                        .irange(&n)
+                        .and_then(|(lo, hi)| Some((lo + 1, hi.checked_add(1)?)));
+                    Some(self.ti(cx, format!("{} + 1", iv(&n)?), r))
+                }
+                CutLen::Lost => None,
+            };
             cx.cut.push(Cut {
                 value: v.clone(),
                 ok,
                 kind,
                 ix,
                 why: CutWhy::Short,
+                len: full,
             });
         }
         Ok(V::Seq(t.clone(), v, Repr::Tuple))
@@ -17241,7 +17333,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 Bind::Lazy(a, e, from) if cx.fresh.is_some() && f.id <= cx.enabled_at => {
                     // written outside the ENABLED, where substitution reached its primes
-                    let key = format!("L{:x}.{}.s", a as *const Ast as usize, frame_id(&e));
+                    let key = format!("L{:x}.{}.s", a as *const Ast as usize, lazy_scope(&f));
                     let cid = CacheId::Local(a as *const Ast as usize, frame_id(&e));
                     let was = cx.fresh.take();
                     let v = self.memo_ev_with(cx, key, matches!(from, LazyFrom::Expr), |cx| {
@@ -17261,7 +17353,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Ok(v)
                 }
                 Bind::Lazy(a, e, from) => {
-                    let key = format!("L{:x}.{}", a as *const Ast as usize, frame_id(&e));
+                    let key = format!("L{:x}.{}", a as *const Ast as usize, lazy_scope(&f));
                     let cid = CacheId::Local(a as *const Ast as usize, frame_id(&e));
                     let v = self.scoped(cx, a, |cx| {
                         self.memo_ev_with(cx, key, matches!(from, LazyFrom::Expr), |cx| {
@@ -21366,12 +21458,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if cap < capa + capb
             && let Some(ix) = ix
         {
+            // the operands' own lengths, which their fields give unless one was cut short
+            let full = match (cx.cut_len(&ca), cx.cut_len(&cb)) {
+                (CutLen::Whole, CutLen::Whole) => Some(self.ti(
+                    cx,
+                    format!("({na} + {nb}) as i64"),
+                    Some((0, (capa + capb) as i64)),
+                )),
+                _ => None,
+            };
             cx.cut.push(Cut {
                 value: v.clone(),
                 ok,
                 kind: k,
                 ix,
                 why: CutWhy::Short,
+                len: full,
             });
         }
         Ok(V::Seq(t, v, Repr::Tuple))

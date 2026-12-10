@@ -96,3 +96,33 @@ fn an_interval_too_large_to_size_is_tlcs_error() {
         );
     }
 }
+
+/// Sets of records of two shapes, `{a}` and `{b}`, joined with sets of `{a}` records whose
+/// field ranges past the one the first sets hold: the union's encoding must widen the existing
+/// `{a}` shape's field, which a merge of a variant record type with a plain one once skipped
+/// because the shape was already there. TLC 2026.11.28 finds 861 distinct of 1302 generated
+/// states at depth 2, and every backend and storage mode the same
+#[test]
+fn a_union_widens_an_existing_record_shape() {
+    let tla = "---- MODULE WidenShape ----\nEXTENDS Naturals\nVARIABLES dst, src\n\
+               Init == /\\ dst \\in {{[a |-> 0], [b |-> x]} : x \\in 0..20}\n        \
+               /\\ src \\in {{[a |-> x]} : x \\in 0..20}\n\
+               Next == dst' = dst \\cup src /\\ src' = src\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let modes: [&[&str]; 3] = [
+        &[],
+        &["--compact", "1024"],
+        &["--compact", "1024", "--spill", "SPILL"],
+    ];
+    for b in ["interp"].into_iter().chain(BACKENDS) {
+        for extra in modes {
+            if (b == "interp" || b == crate::harness::AUTO_COLD) && !extra.is_empty() {
+                // tier 0 runs no compact or spilled search
+                continue;
+            }
+            let (code, v) = check("WidenShape", tla, cfg, b, extra);
+            assert_eq!(code, Some(0), "{b} {extra:?}: {v}");
+            assert_eq!(counts(&v), (861, 1302, 2), "{b} {extra:?}: {v}");
+        }
+    }
+}
