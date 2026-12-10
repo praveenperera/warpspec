@@ -24,7 +24,9 @@
 //! - `temporal`: temporal properties (`SPECIFICATION`, `INVARIANT`, `PROPERTY`) covering
 //!   labeled vs unlabeled `[]P`, nested `[][](P)`, `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`,
 //!   `<>[]P`, `[]<>P`, `P ~> Q`, `IF` and boolean absorption with undefined atoms and
-//!   constant-folding temporal branches, beside `Next` and `Inv` evaluation errors
+//!   constant-folding temporal branches, nested `IF`s with temporal arms, `WF` and `SF` inside
+//!   a property, constant quantifiers, constant parts that raise as TLC builds the tableau,
+//!   and labels, beside `Next` and `Inv` evaluation errors
 //! - `tlcget-key`: `TLCGet` of an argument that is no string or nonnegative integer, constant
 //!   or drawn from the state, in an invariant on a kept or a pruned successor, a CONSTRAINT,
 //!   an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on
@@ -1176,8 +1178,9 @@ fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
 
 /// Temporal properties covering phase/classification parity (`L :: []P` vs `[]P`, `[][](P)`,
 /// `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`, `<>[]P`, `[]<>P`, `P ~> Q`), constant-folding
-/// `IF` branches and boolean absorption with undefined atoms, beside `Next` and `Inv`
-/// evaluation errors
+/// `IF` branches and boolean absorption with undefined atoms, nested `IF`s with temporal
+/// arms, fairness inside a property, constant quantifiers, constant parts that raise and
+/// labels, beside `Next` and `Inv` evaluation errors
 fn temporal_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["temporal"]);
     let m = rng.range(3, 4);
@@ -1222,7 +1225,9 @@ fn temporal_spec(rng: &mut Rng) -> TextSpec {
     let _ = writeln!(body, "Inv == {inv}");
 
     let hit = if rng.chance(2, 3) { 1 } else { m };
-    let (prop, prop_feat) = match rng.below(15) {
+    // a constant part TLC evaluates once as it builds the tableau, which raises there
+    let raise = *rng.pick(&["1 \\div 0", "1 % 0", "<<1>>[2]"]);
+    let (prop, prop_feat) = match rng.below(32) {
         0 => (format!("[](x # {hit})"), "box"),
         1 => (format!("L :: [](x # {hit})"), "labeled_box"),
         2 => (format!("[][](x # {hit})"), "nested_box"),
@@ -1262,6 +1267,67 @@ fn temporal_spec(rng: &mut Rng) -> TextSpec {
                 (expr, fold_feat)
             }
         }
+        15 => {
+            // the outer guard reads the state, so TLC builds both arms, the inner IF's
+            // temporal arms included
+            let (cond, cond_feat) = *rng.pick(&[
+                ("<<x>>[2] = 1", "cond_state_seq_oob"),
+                ("x = 1", "cond_defined"),
+                ("1 = x % x", "cond_mod_zero"),
+            ]);
+            features.insert(cond_feat);
+            (
+                format!(
+                    "IF x = 0 THEN (IF {cond} THEN [](x # {hit}) ELSE <>(x = {hit})) ELSE []<>(x = 0)"
+                ),
+                "nested_if_temporal",
+            )
+        }
+        16 => {
+            let atom = *rng.pick(&["<<x>>[2] = 1", "1 = x % x", "x = 0"]);
+            (format!("({atom}) ~> (x = {hit})"), "leads_to_atom")
+        }
+        17..=18 => match rng.below(4) {
+            0 => (format!("WF_vars(Next) => []<>(x = {hit})"), "wf_in_property"),
+            1 => (format!("SF_vars(Next) => <>(x = {hit})"), "sf_in_property"),
+            2 => (
+                format!("WF_<<x, {raise}>>(Next) => <>(x = {hit})"),
+                "fair_raising_subscript",
+            ),
+            _ => (
+                format!("\\A i \\in 0..{} : WF_vars(x = i /\\ Next) => <>(x = {hit})", m - 1),
+                "wf_under_forall",
+            ),
+        },
+        19..=20 => match rng.below(3) {
+            0 => (
+                format!("\\A i \\in 0..{} : (x = i) ~> (x = (i + 1) % {m})", m - 1),
+                "const_forall",
+            ),
+            1 => (format!("\\E i \\in {hit}..{hit} : <>(x = i)"), "const_exists"),
+            _ => (format!("\\A i \\in {{}} : <>(x = i)"), "forall_empty"),
+        },
+        21..=23 => match rng.below(5) {
+            0 => (format!("({raise} = 1) \\/ <>(x = {hit})"), "const_raise_or"),
+            1 => (format!("[](x # {hit} \\/ {raise} = 1)"), "const_raise_in_box"),
+            2 => (
+                format!("IF {raise} = 1 THEN [](x # {hit}) ELSE <>(x = {hit})"),
+                "const_raise_guard",
+            ),
+            3 => (format!("<>(x = {hit} /\\ {raise} = 1)"), "const_raise_in_dia"),
+            _ => (
+                format!("[]((x = {hit}) => ({raise} = 1 \\/ <>(x = 0)))"),
+                "const_raise_under_box",
+            ),
+        },
+        24..=26 => match rng.below(3) {
+            0 => (format!("L :: <>(x = {hit})"), "labeled_dia"),
+            1 => (
+                format!("(A :: [](x # {hit})) /\\ (B :: <>(x = 0))"),
+                "labeled_conjuncts",
+            ),
+            _ => (format!("L :: ((x = 0) ~> (x = {hit}))"), "labeled_leads_to"),
+        },
         _ => {
             let (atom, atom_feat) = match rng.below(4) {
                 0 => ("1 = x % x", "atom_mod_zero"),
@@ -1481,6 +1547,23 @@ mod tests {
                     "next_case_err",
                     "next_mod0_err",
                     "inv_seq_oob",
+                    "nested_if_temporal",
+                    "leads_to_atom",
+                    "wf_in_property",
+                    "sf_in_property",
+                    "fair_raising_subscript",
+                    "wf_under_forall",
+                    "const_forall",
+                    "const_exists",
+                    "forall_empty",
+                    "const_raise_or",
+                    "const_raise_in_box",
+                    "const_raise_guard",
+                    "const_raise_in_dia",
+                    "const_raise_under_box",
+                    "labeled_dia",
+                    "labeled_conjuncts",
+                    "labeled_leads_to",
                 ][..],
             ),
             (
