@@ -127,7 +127,7 @@ impl GpuDevice for MockGpu {
     }
 }
 
-fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
+pub(crate) fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
     ModelMeta {
         name: "MockModel".into(),
         words: 1,
@@ -145,6 +145,7 @@ fn base_meta(init: Vec<u64>, inv_names: Vec<&str>) -> ModelMeta {
         view: false,
         view_init_error: false,
         inv_one_code: false,
+        dense_key_bits: 0,
         int_bits: 64,
     }
 }

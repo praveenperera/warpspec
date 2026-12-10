@@ -365,6 +365,10 @@ fn fmix(mut x: u64) -> u64 {
     x ^ (x >> 31)
 }
 
+/// Used bits of the one packed word, which `fingerprint` mixes as it is, so the word is the
+/// state's own key in a dense visited set
+pub const DENSE_KEY_BITS: u32 = 5;
+
 /// 64-bit fingerprint of the one packed word: a bijection on states, never 0
 /// (0 marks an empty slot) because the only word mapping to 0 has bit 63 set
 #[inline(always)]

@@ -61,6 +61,9 @@ mod symmetry_sets;
 #[path = "soundness_audit/fixed_table.rs"]
 mod fixed_table;
 
+#[path = "soundness_audit/dense_bitmap.rs"]
+mod dense_bitmap;
+
 #[path = "soundness_audit/after_run.rs"]
 mod after_run;
 

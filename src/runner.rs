@@ -532,6 +532,8 @@ pub struct Conform {
 pub struct Bfs {
     pub slots: Option<u64>,
     pub compact: Option<u64>,
+    /// Whether the plain CPU search may keep a dense bitmap; false passes `--no-dense-bitmap`
+    pub dense: bool,
     /// GPU frontier buffer capacity in states; the CPU driver has no frontier buffers
     pub frontier: Option<u64>,
     pub spill: Option<Spill>,
@@ -1090,6 +1092,11 @@ pub fn command_for(exe: &Exe, plan: &RunPlan) -> Command {
             if let Some(c) = bfs.compact {
                 cmd.arg("--compact").arg(c.to_string());
             }
+            // the GPU driver's search takes no such flag; the check's own GPU backends do. A
+            // run with --slots keeps its fixed table anyway
+            if !bfs.gpu && !bfs.dense && bfs.slots.is_none() {
+                cmd.arg("--no-dense-bitmap");
+            }
             if let (true, Some(f)) = (bfs.gpu, bfs.frontier) {
                 cmd.arg("--frontier").arg(f.to_string());
             }
@@ -1361,6 +1368,7 @@ mod tests {
                 search: Search::Bfs(Box::new(Bfs {
                     slots: None,
                     compact: Some(64),
+                    dense: true,
                     frontier: Some(1 << 20),
                     spill: Some(Spill {
                         dir: "/s".into(),
@@ -1454,6 +1462,7 @@ mod tests {
                 search: Search::Bfs(Box::new(Bfs {
                     slots,
                     compact: None,
+                    dense: true,
                     frontier: None,
                     spill: None,
                     auto_spill_dir: Some("/c/spill".into()),
@@ -1536,6 +1545,7 @@ mod tests {
             search: Search::Bfs(Box::new(Bfs {
                 slots: None,
                 compact: None,
+                dense: true,
                 frontier: None,
                 spill: None,
                 auto_spill_dir: None,

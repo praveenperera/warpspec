@@ -828,6 +828,12 @@ Each BFS level is expanded, filtered against the set and then inserted, so inser
 
 States packed into fewer than 64 bits are mixed with a bijective 64-bit `fmix` seeded with bit 63 set (collision-free and never zero). Full 64-bit and multi-word states use a 64-bit fingerprint (mapping zero to one), so a hash collision could hide a state. The collision odds are not reported.
 
+### Dense bitmap
+
+A model whose state packs into one word of at most 28 used bits, with no VIEW or SYMMETRY and no interned values or sparse sets, has a fingerprint that is a bijection of that word, so the generator writes its width as `DENSE_KEY_BITS`. When such a model's plain search would size its own table, it keeps one bit per possible word instead (`store/src/dense.rs`): at most 2^28 bits, 32 MiB, and only when that fits the table's memory budget. A state is new exactly when its atomic OR sets its bit (`AtomicU64::fetch_or` on the CPU, `atomicOr` on CUDA through direct PTX and NVRTC, `atomic_fetch_or_explicit` on Metal), so the search hashes, probes and grows nothing, and the all-zero word is a state like any other. The bitmap holds the same states as the table, so the verdict, the counts and the trace (which the trace search rebuilds apart from the visited set) are the same. A word past the bitmap, which a wrong width would give, stops the run as a full table does instead of aliasing another state. The CPU search checks every initial state's fingerprint against the word before it trusts the width.
+
+Everything that needs a fingerprint or a table keeps the table: `--slots` (a fixed capacity the user chose), `--compact`, `--spill`, `--checkpoint` and `--recover`, `--continue`, `--coverage`, `--dump-dot` and `--dump-states`, liveness `PROPERTIES`, and tier 0. `--no-dense-bitmap` keeps the table for any model. A passing run's JSON gives `dense` with the key's `bits` and `bytes` in the runner's `extra` in place of `slots`.
+
 ### Auto-sized table
 
 `gen-cpu-bfs` without `--slots` or `--compact` (and so `warpspec check --cpu` without them) sizes the open-addressed table itself, so a small model takes a few megabytes and a big one never stops with `table full`. `--slots N` keeps the fixed table of N slots, which stops the run once full, as before. `--continue`, `--checkpoint` and `--recover` size it too (`--continue` under [Continuing past violations](#continuing-past-violations), the checkpoints under [Pausing and resuming](#pausing-and-resuming)).

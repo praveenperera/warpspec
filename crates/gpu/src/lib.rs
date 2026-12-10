@@ -3,14 +3,15 @@
 //!
 //! Both backends share one plain BFS level loop ([`bfs`]), one compact/spill orchestration
 //! ([`compact`], [`spill`]), one liveness graph-recording and SCC/lasso engine ([`live`]),
-//! one random-walk simulation driver ([`sim`]), and one two-pass counterexample tracer
-//! ([`trace`]). Backend-specific kernel compilation, memory layout, and driver APIs stay
+//! one random-walk simulation driver ([`sim`]), one two-pass counterexample tracer
+//! ([`trace`]), and the rule for when a plain search keeps a dense bitmap ([`dense`]). Backend-specific kernel compilation, memory layout, and driver APIs stay
 //! thin adapters behind the traits here, with generic monomorphization on the hot path so
 //! dispatch adds no extra copies or synchronization barriers.
 
 pub mod abi;
 pub mod bfs;
 pub mod compact;
+pub mod dense;
 pub mod error;
 pub mod live;
 pub mod sim;

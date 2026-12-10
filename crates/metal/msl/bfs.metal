@@ -42,6 +42,11 @@ struct Args {
     ulong next_cap;  // states `next` holds
     uint k;          // log2 of the table's slots
     uint deadlock;   // nonzero when a state with no successor is a deadlock
+    // nonzero when the table is a dense bitmap keyed by a one-word state itself: the host sets
+    // it only for a model whose fingerprint is a bijection of that word, so a bit stands for
+    // exactly the state a fingerprint would
+    uint dense;
+    uint pad;
 };
 
 /// 0 = the key was present, 1 = this call added it, 2 = the probe window is full; `at` is
@@ -134,6 +139,20 @@ inline bool ws_contains(device atomic_uint* t, uint k, ulong fp) {
     return false;
 }
 
+/// Sets the bit of the one-word state `key` in the dense bitmap `t`, the 2^(k+1) uints of a
+/// table of 2^k slots: 0 = it was set already, 1 = this call set it, 2 = the key lies past the
+/// bitmap, which only a bitmap sized below the model's packed width meets and which stops the
+/// search as a full table does. Every key, 0 included, is a state: no word value is reserved
+inline uint ws_dense_insert(device atomic_uint* t, uint k, ulong key) {
+    ulong w = key >> 5;
+    if (w >= (2ul << k)) {
+        return 2;
+    }
+    uint mask = 1u << uint(key & 31ul);
+    uint old = atomic_fetch_or_explicit(t + w, mask, memory_order_relaxed);
+    return (old & mask) == 0u ? 1u : 0u;
+}
+
 /// A 64-bit counter kept as two uints: an add that wraps the low word carries into the high
 inline void ws_add64(device atomic_uint* p, uint v) {
     if (v != 0) {
@@ -168,6 +187,8 @@ struct DevSink {
     device atomic_uint* stats;
     ulong next_cap;
     uint k;
+    // `table` is a dense bitmap keyed by the state's one word
+    uint dense;
     uint gen_all;
     uint gen_in;
     uint added;
@@ -202,7 +223,12 @@ struct DevSink {
         if ((err & ERR_TABLE_FULL) != 0) {
             return;
         }
+#if WS_W == 1
+        uint r = dense != 0 ? ws_dense_insert(table, k, s[0])
+                            : ws_insert(table, k, fingerprint(s), stats + ST_ERR);
+#else
         uint r = ws_insert(table, k, fingerprint(s), stats + ST_ERR);
+#endif
         if (r == 2) {
             err |= ERR_TABLE_FULL;
             // published now rather than at the flush, so every other SIMD group stops probing
@@ -262,6 +288,7 @@ inline DevSink ws_sink(device atomic_uint* table, device ulong* next, device ato
     s.stats = stats;
     s.next_cap = a.next_cap;
     s.k = a.k;
+    s.dense = a.dense;
     s.gen_all = 0;
     s.gen_in = 0;
     s.added = 0;

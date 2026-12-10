@@ -734,6 +734,9 @@ pub struct Extras {
     /// Whether `invariants_hold` fails with one code only (the generated model's
     /// `INV_ONE_CODE`); false for a library, whose every invariant failure is settled
     pub inv_one_code: bool,
+    /// Used bits of the one packed word that is each state's own key (the generated model's
+    /// `DENSE_KEY_BITS`); 0 for a library, which the search keeps in a fingerprint table
+    pub dense_key_bits: u32,
     /// The model's `live_init`, which TLC's replay of Init after an initial state's atom
     /// error needs
     pub live_init: Option<LiveInitFn>,
@@ -975,6 +978,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         inv_eval_error: INV_EVAL_ERROR,
         inv_overflow: INV_OVERFLOW,
         inv_one_code: extras.inv_one_code,
+        dense_key_bits: extras.dense_key_bits,
         var_names,
         slot_names,
         // a library without the pruned table reports no pruned state's failure

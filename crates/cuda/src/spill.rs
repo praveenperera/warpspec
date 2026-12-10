@@ -12,8 +12,8 @@ use warpspec_store::spill::{Config, Faults, Misses, decode};
 use crate::cset;
 use crate::driver::Buffer;
 use crate::search::{
-    Defer, Gpu, Options, Progress, R, SearchError, Searched, SpillConfig, Totals, drv_err, finish,
-    pack_u32s,
+    Defer, Gpu, Options, Progress, R, SearchError, Searched, SpillConfig, Totals, Visited, drv_err,
+    finish, pack_u32s,
 };
 use crate::{Model, ModelMeta, Stop};
 
@@ -176,6 +176,7 @@ impl SpillDevice for CudaSpill<'_> {
             &self.stats,
             None,
             Defer::Invariants,
+            Visited::Hashed,
         )?;
         let st = self.stats.download_prefix(5)?;
         let n_cand = self.cand_len.download_prefix(1)?[0];

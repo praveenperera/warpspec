@@ -254,6 +254,7 @@ pub(crate) fn is_reserved_meta_item(name: &str) -> bool {
             | "VIEW"
             | "INIT_ERROR"
             | "INV_ONE_CODE"
+            | "DENSE_KEY_BITS"
             | "INIT_EVAL_ERROR"
             | "INIT_CONSTRAINT_ERROR"
             | "INIT_PRUNED"
@@ -424,6 +425,10 @@ pub(crate) fn validate_meta_consts(consts: &[Const], meta: &Meta) -> Result<(), 
             ("INIT_ERROR", _) => true,
             ("INV_ONE_CODE", ConstVal::Bool(b)) => *b != meta.inv_one_code,
             ("INV_ONE_CODE", _) => true,
+            ("DENSE_KEY_BITS", ConstVal::Int(v)) => {
+                c.ty != Ty::Int(Int::U32) || *v != i128::from(meta.dense_key_bits)
+            }
+            ("DENSE_KEY_BITS", _) => true,
             ("HAS_PRUNED_CHECKS", ConstVal::Bool(b)) => *b != meta.pruned_checks,
             ("HAS_PRUNED_CHECKS", _) => true,
             ("PRUNED_PROPERTY", ConstVal::Int(v)) if meta.pruned_lowered => {

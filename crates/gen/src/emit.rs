@@ -1459,6 +1459,17 @@ pub fn fingerprint(s: &State) -> u64 {
             o.push_str("    if h == 0 { 1 } else { h }\n}\n\n");
         }
     } else if w == 1 && m.layout.used_bits(0) < 64 {
+        // the word is the state's own key where nothing stands between it and the fingerprint;
+        // written only then, so every other model's code, and its checkpoints' identity, is as
+        // before the constant
+        if m.canon.is_none()
+            && let Some(bits) = m.layout.dense_key_bits()
+        {
+            writeln!(o, "/// Used bits of the one packed word, which `fingerprint` mixes as it is, so the word is the
+/// state's own key in a dense visited set
+pub const DENSE_KEY_BITS: u32 = {bits};
+").unwrap();
+        }
         o.push_str(
             r#"/// 64-bit fingerprint of the one packed word: a bijection on states, never 0
 /// (0 marks an empty slot) because the only word mapping to 0 has bit 63 set

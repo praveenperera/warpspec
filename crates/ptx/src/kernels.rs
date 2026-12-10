@@ -73,6 +73,11 @@ pub mod abi {
     pub const FLAG_DEFER_INV: u64 = 2;
     /// Visited pointer in `ws_expand_sym` is a compact set (`nb` buckets) rather than an FpTable
     pub const FLAG_CSET: u64 = 4;
+    /// The plain search's table is a dense bitmap of `cap` words indexed by a one-word state
+    /// itself: the host sets it only for a model whose fingerprint is a bijection of that word,
+    /// so a bit stands for exactly the state a fingerprint would. A model of more words ignores
+    /// it
+    pub const FLAG_DENSE: u64 = 8;
 }
 
 pub(crate) const FINGERPRINT_FN: &str = "ws_fingerprint";
@@ -346,6 +351,41 @@ fn insert(
     b.goto(top);
 }
 
+/// Sets the bit of the one-word state `key` in the dense bitmap `bits` of `words` words, as
+/// bfs.cuh's ws_dense_insert: goes to `present` when it was set already, `added` when this call
+/// set it and `full` when the key lies past the bitmap. Every key, 0 included, is a state
+fn dense_insert(
+    b: &mut Body,
+    bits: Reg,
+    words: Reg,
+    key: Reg,
+    present: u32,
+    added: u32,
+    full: u32,
+) {
+    let w = b.op2(Op2::Shr, It::U64, key, 6);
+    let past = b.setp(Cmp::Ge, It::U64, w, words);
+    b.branch(past, true, full);
+    let at = entry_addr(b, bits, w, 1);
+    let bit = b.op2(Op2::And, It::U64, key, 63);
+    let bit = b.cvt(It::U32, It::U64, bit);
+    let one = b.imm(Class::B64, 1);
+    let mask = b.op2(Op2::Shl, It::U64, one, bit);
+    let old = b.reg(Class::B64);
+    b.push(Inst::Atom {
+        op: Atom::Or,
+        d: old,
+        a: at,
+        off: 0,
+        b: Src::Reg(mask),
+        c: None,
+    });
+    let had = b.op2(Op2::And, It::U64, old, mask);
+    let seen = b.setp(Cmp::Ne, It::U64, had, 0);
+    b.branch(seen, true, present);
+    b.goto(added);
+}
+
 /// Read-only probe of `table` (`cap` slots) for `fp`, branching to `present` if found or
 /// `absent` if an empty slot is reached or the probe window expires. Must only run while no
 /// thread writes to `table`.
@@ -573,12 +613,21 @@ impl BfsSink {
         let done = b.label();
         b.branch(stopped, true, done);
 
+        let (full, added) = (b.label(), b.label());
+        if let [key] = state[..] {
+            // a one-word state under FLAG_DENSE sets its own bit, as bfs.cuh's ws_dense_insert
+            let hashed = b.label();
+            let d = b.op2(Op2::And, It::U64, flags, abi::FLAG_DENSE);
+            let dense = b.setp(Cmp::Ne, It::U64, d, 0);
+            b.branch(dense, false, hashed);
+            dense_insert(b, table, cap, key, done, added, full);
+            b.place(hashed);
+        }
         let fp = b
             .call(FINGERPRINT_FN, Some(Class::B64), state.clone())
             .expect("a return register");
 
         // insert, as bfs.cuh's ws_insert; a duplicate jumps straight to `done`
-        let (full, added) = (b.label(), b.label());
         insert(b, table, cap, fp, Some(err_word), done, added, full);
         b.place(full);
         publish_full(b, err_word);

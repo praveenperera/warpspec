@@ -905,6 +905,11 @@ pub struct Meta {
     /// `INV_ONE_CODE`), so the lowest code a level reports is the first TLC meets
     #[serde(default)]
     pub inv_one_code: bool,
+    /// Used bits of the one packed word that is each state's own key (the generated model's
+    /// `DENSE_KEY_BITS`): its fingerprint mixes the word as it is, so a dense bitmap over the
+    /// word holds what a fingerprint table would. 0 for every other model
+    #[serde(default)]
+    pub dense_key_bits: u32,
     /// Whether the model checks states CONSTRAINT or ACTION_CONSTRAINT prunes, as TLC does
     /// (a `pruned_<k>` function or a nonempty `INIT_PRUNED`). [`crate::lower`] leaves those
     /// checks out, so [`crate::lower_model`] refuses such a model

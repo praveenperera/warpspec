@@ -104,7 +104,7 @@ impl<P: Spec> Cpu<P> {
             let n_chunks = states[0].len().div_ceil(CHUNK);
             let max_chunks = (self.threads * 4).max(16);
             let cand_bytes = std::mem::size_of::<(P::St, u64)>().max(1) as u64;
-            let slot_cap = level.0.len();
+            let slot_cap = level.slots().len();
             let cand_budget = (slot_cap as u64).min((64 << 20) / cand_bytes).max(1);
             let mut from = 0usize;
             while from < n_chunks && !full {
@@ -181,7 +181,7 @@ impl<P: Spec> Cpu<P> {
 
             // Every candidate in `ordered` already missed `hot` and is in exact frontier order.
             for (s, fp, slot) in ordered {
-                level.0[slot].store(0, Ordering::Relaxed);
+                level.slots()[slot].store(0, Ordering::Relaxed);
                 out.words.extend_from_slice(s.as_ref());
                 out.fps.push(fp);
             }
@@ -223,7 +223,7 @@ impl<P: Spec> Cpu<P> {
             // checked once the runs show which are new and a failed one still outranks the
             // full table
             for &(ref s, fp, slot) in cands.iter().flatten() {
-                level.0[slot].store(0, Ordering::Relaxed);
+                level.slots()[slot].store(0, Ordering::Relaxed);
                 if !hot.has(fp) {
                     out.words.extend_from_slice(s.as_ref());
                     out.fps.push(fp);
@@ -244,7 +244,7 @@ impl<P: Spec> Cpu<P> {
                 par_chunks_ordered(&[&c[..]], 1024, self.threads, |(): &mut (), _, slice| {
                     let mut f = Fresh::default();
                     for &(s, fp, slot) in slice {
-                        level.0[slot].store(0, Ordering::Relaxed);
+                        level.slots()[slot].store(0, Ordering::Relaxed);
                         if !hot.has(fp) {
                             f.words.extend_from_slice(s.as_ref());
                             f.fps.push(fp);
@@ -254,7 +254,7 @@ impl<P: Spec> Cpu<P> {
                 })
             } else {
                 par_over(&[&c[..]], self.threads, Fresh::default, |f, &(s, fp, slot)| {
-                    level.0[slot].store(0, Ordering::Relaxed);
+                    level.slots()[slot].store(0, Ordering::Relaxed);
                     if !hot.has(fp) {
                         f.words.extend_from_slice(s.as_ref());
                         f.fps.push(fp);
@@ -319,7 +319,7 @@ impl<P: Spec> Engine for Cpu<P> {
 
     fn grow_level(&mut self) -> Result<bool> {
         // slot_of's multiply-shift takes 32 bits
-        let slots = self.level.0.len() as u64 * 2;
+        let slots = self.level.slots().len() as u64 * 2;
         if !self.grow || slots > 1 << 32 {
             return Ok(false);
         }
@@ -472,7 +472,7 @@ pub(crate) fn auto_engine<P: Spec>(inline: bool, threads: usize, a: &Auto) -> Re
 /// The summary's fields for the spill tier `eng` ran on
 pub(crate) fn tier_extra<P: Spec>(eng: &Cpu<P>, spill: Value, extra: &mut Value) {
     let g = eng.hot.g;
-    extra["level_slots"] = json!(eng.level.0.len());
+    extra["level_slots"] = json!(eng.level.slots().len());
     // a hot tier that took a full table's keys may have grown
     if eng.hot_max > 0 {
         extra["auto"]["hot_grows"] = json!(eng.hot_grows);
@@ -526,12 +526,12 @@ pub(crate) fn tier_of<P: Spec>(inline: bool, threads: usize, table: FpTable, r: 
     let sizing = a.ram / 4;
     let slots = level_slots(a);
     let chunk = chunk_len::<P>(slots) as u64;
-    let keys: u64 = par_over(&[&table.0[..]], threads, || 0u64, |n, s| *n += u64::from(s.load(Ordering::Relaxed) != 0)).into_iter().sum();
+    let keys: u64 = par_over(&[table.slots()], threads, || 0u64, |n, s| *n += u64::from(s.load(Ordering::Relaxed) != 0)).into_iter().sum();
     // the hot tier is allocated while the table still holds its keys, and leaves runs and
     // frontier chunks at least a quarter of the budget once the table is freed, as the frontier
     // grows level by level
     let loop_ram = working(slots, 0, chunk, P::W, sizing);
-    let table_bytes = (table.0.len() as u64).saturating_mul(8);
+    let table_bytes = (table.slots().len() as u64).saturating_mul(8);
     let need_while_moving = table_bytes.saturating_add(r.frontier_bytes()).saturating_add(loop_ram);
     let need_after = sizing.saturating_add(loop_ram);
     let room = a.ram.saturating_sub(need_while_moving).min(a.ram.saturating_sub(need_after));
@@ -566,7 +566,7 @@ fn hot_of<P: Spec>(inline: bool, threads: usize, table: FpTable, keys: u64, room
     let hot = CSet::new(nb)?;
     // the table's keys are distinct, as the hot tier's inserts need; one it finds no entry for
     // goes to a run, which the level loop looks up as any other
-    let mut lost: Vec<u64> = par_over(&[&table.0[..]], threads, Vec::new, |v, s| {
+    let mut lost: Vec<u64> = par_over(&[table.slots()], threads, Vec::new, |v, s| {
         let k = s.load(Ordering::Relaxed);
         if k != 0 && !hot.add(k) {
             v.push(k);
@@ -598,7 +598,7 @@ fn hot_of<P: Spec>(inline: bool, threads: usize, table: FpTable, keys: u64, room
 /// sizes its batches and flush pieces from, and the seconds it took
 fn runs_of(table: FpTable, a: &Auto, threads: usize, frontier: u64) -> Result<(Store, u64, f64)> {
     let sizing = a.ram / 4;
-    let table_bytes = (table.0.len() as u64).saturating_mul(8);
+    let table_bytes = (table.slots().len() as u64).saturating_mul(8);
     let moving = a.ram.saturating_sub(table_bytes.saturating_add(frontier)).max(sizing);
     let cfg = Config { dir: a.dir.clone(), ram: moving };
     let mut store = Store::new(&cfg, threads)?;
@@ -606,7 +606,7 @@ fn runs_of(table: FpTable, a: &Auto, threads: usize, frontier: u64) -> Result<(S
     // no key never drop one merging
     let piece = (sizing / 4 / 8).max(MIN_PIECE) as usize;
     let t_runs = Instant::now();
-    for slots in table.0.chunks(piece) {
+    for slots in table.slots().chunks(piece) {
         let mut keys: Vec<u64> = par_over(&[slots], threads, Vec::new, |v, s| {
             let k = s.load(Ordering::Relaxed);
             if k != 0 {
@@ -626,7 +626,7 @@ fn runs_of(table: FpTable, a: &Auto, threads: usize, frontier: u64) -> Result<(S
 /// the level loop's working memory (`working`), and at least `sizing`, the quarter the loop
 /// sizes its batches from. What the store holds past it stays where it is
 fn tier_budget<P: Spec>(store: &mut Store, eng: &Cpu<P>, a: &Auto, sizing: u64) {
-    let work = working(eng.level.0.len() as u64, eng.hot.g.nb, eng.chunk as u64, P::W, sizing);
+    let work = working(eng.level.slots().len() as u64, eng.hot.g.nb, eng.chunk as u64, P::W, sizing);
     store.set_budget(a.ram.saturating_sub(work).max(sizing));
 }
 

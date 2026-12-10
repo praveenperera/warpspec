@@ -339,6 +339,7 @@ fn check_options(opts: &ConformOptions) -> CheckOptions {
         view_order: crate::check::ViewOrder::Free,
         slots: None,
         compact: None,
+        no_dense_bitmap: false,
         frontier: None,
         gpu_device: None,
         spill: None,

@@ -46,6 +46,9 @@ pub struct Options {
     /// Called after each batch of levels with the depth, the states generated and distinct so
     /// far, and the states the next level expands, for the live progress a long run shows
     pub progress: Option<Progress>,
+    /// Whether the search may keep a dense bitmap for a model whose one word is its own key
+    /// ([`warpspec_gpu::dense::plain_key`]); `--no-dense-bitmap` keeps the table
+    pub dense: bool,
 }
 
 impl Options {
@@ -60,6 +63,7 @@ impl Options {
             max_slots_log2: slots_log2,
             grow_load: 0.5,
             progress: None,
+            dense: true,
         }
     }
 }
@@ -90,6 +94,8 @@ pub struct Outcome {
     pub grows: Vec<Value>,
     /// The table's final size, log2 of its slots
     pub slots_log2: u32,
+    /// The dense key the table was a bitmap of, if it was one
+    pub dense: Option<warpspec_gpu::dense::DenseKey>,
     pub stop: Option<Stop>,
     pub opts: Options,
 }
@@ -103,6 +109,10 @@ pub(crate) struct Args {
     pub k: u32,
     /// Nonzero when a state with no successor is a deadlock: the model's `check_deadlock`
     pub deadlock: u32,
+    /// Nonzero when the table is a dense bitmap keyed by the state's one word
+    /// ([`warpspec_gpu::dense::DenseKey`])
+    pub dense: u32,
+    pub pad: u32,
 }
 
 impl Args {
@@ -248,6 +258,8 @@ struct MetalBfs<'g> {
     group: usize,
     group_u32: u32,
     deadlock: bool,
+    /// Whether the table is a dense bitmap keyed by the state's one word
+    dense: bool,
 }
 
 struct MetalSymBufs {
@@ -383,6 +395,8 @@ impl BfsDevice for MetalBfs<'_> {
             next_cap: state.frontier,
             k: state.k,
             deadlock: u32::from(self.deadlock),
+            dense: u32::from(self.dense),
+            pad: 0,
         };
         let step_args = StepArgs {
             grow_at,
@@ -701,6 +715,17 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let group = opts.group.min(expand.max_threads()).min(seed.max_threads());
     let group_u32 = u32::try_from(group)?;
 
+    // a dense bitmap is a fixed table of 2^k slots, 2^(k+6) bits, which no state the model
+    // reaches fills; the table's smallest size may hold more bits than the model's keys
+    let dense =
+        warpspec_gpu::dense::plain_key(&model.meta, opts.dense, 8u64 << opts.max_slots_log2);
+    let (slots_log2, max_slots_log2) = match dense {
+        Some(key) => {
+            let k = key.bits().saturating_sub(6).max(MIN_SLOTS_LOG2);
+            (k, k)
+        }
+        None => (opts.slots_log2, opts.max_slots_log2),
+    };
     let t_setup = Instant::now();
     let dev = MetalBfs {
         gpu: &gpu,
@@ -717,10 +742,11 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         group,
         group_u32,
         deadlock: model.meta.check_deadlock,
+        dense: dense.is_some(),
     };
     let cfg = PlainConfig {
-        slots: 1u64 << opts.slots_log2,
-        max_slots: 1u64 << opts.max_slots_log2,
+        slots: 1u64 << slots_log2,
+        max_slots: 1u64 << max_slots_log2,
         frontier: opts.frontier,
         max_frontier: opts.frontier,
         batch: opts.batch,
@@ -746,6 +772,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         per_level: out.per_level,
         grows: out.table_grows,
         slots_log2: out.slots.trailing_zeros(),
+        dense,
         stop: out.stop,
         opts: Options {
             group,
@@ -800,6 +827,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
                 view: false,
                 view_init_error: false,
                 inv_one_code: false,
+                dense_key_bits: 0,
                 int_bits: 64,
             },
             msl: STEPPER.to_string(),
@@ -828,6 +856,8 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
             next_cap: 2,
             k,
             deadlock: 1,
+            dense: 0,
+            pad: 0,
         };
         let mut b = gpu.batch().expect("batch");
         b.dispatch(

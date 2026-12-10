@@ -152,6 +152,12 @@ const EMPTY_INIT_AT: &[u8] = b"pub const INIT_AT: &[u32] = &[];";
 /// checkpoints from before them still resume
 const INV_ONE_CODE_LINES: [&[u8]; 2] = [b"pub const INV_ONE_CODE: bool = false;", b"pub const INV_ONE_CODE: bool = true;"];
 
+/// The start of the declaration of the used bits of a one-word model's own key, which the
+/// generator added after checkpoints were first saved. It says only which visited set a plain
+/// search may keep, never which states it explores, so `source_hash` leaves it out, with the
+/// blank line after it, and a model's checkpoints from before it still resume
+const DENSE_KEY_BITS_LINE: &[u8] = b"pub const DENSE_KEY_BITS: u32 = ";
+
 /// The `live` items a model checks nothing with that the generator emitted once it followed
 /// TLC's liveness solutions: an initial-predicate check and an atom fault that both give 0, and
 /// no solutions. `source_hash` leaves each out, with the blank line after it, so that a model
@@ -232,7 +238,7 @@ fn skipped_only_init_at(at: &[u32]) -> Option<String> {
 /// files elsewhere give the same model
 fn source_hash(src: &[u8], init_at: &[u32]) -> u64 {
     let skipped = skipped_only_init_at(init_at);
-    let legacy = |l: &[u8]| l == EMPTY_INIT_AT || INV_ONE_CODE_LINES.contains(&l) || skipped.as_deref().is_some_and(|d| l == d.as_bytes());
+    let legacy = |l: &[u8]| l == EMPTY_INIT_AT || INV_ONE_CODE_LINES.contains(&l) || l.starts_with(DENSE_KEY_BITS_LINE) || skipped.as_deref().is_some_and(|d| l == d.as_bytes());
     let lines: Vec<std::borrow::Cow<'_, [u8]>> = src
         .split(|&b| b == b'\n')
         .filter(|l| !l.trim_ascii_start().starts_with(b"//") && !NO_VIEW_LINES.contains(l) && !FAULT_STAGE_LINES.contains(l))
@@ -1091,7 +1097,7 @@ fn restore_arena(l: &Loaded, intern: Option<InternHooks>) -> Result<()> {
 pub(crate) fn put_table(st: &mut Stage, t: &FpTable) -> Result<()> {
     st.visited(Kind::Keys, |out| {
         let mut buf = Vec::with_capacity(BLOCK);
-        for slot in t.0.iter() {
+        for slot in t.slots().iter() {
             let k = slot.load(Ordering::Relaxed);
             if k != 0 {
                 buf.push(k);
@@ -1163,7 +1169,7 @@ pub(crate) fn restore_table<P: Spec>(l: &Loaded, t: &FpTable, threads: usize) ->
             if full > 0 {
                 return Err(color_eyre::Report::new(crate::HostStop::capacity(
                     warpspec_abi::CapacityKind::TableFull,
-                    format!("checker error: table full: the checkpoint's {} states do not fit in {} slots; raise --slots", l.tot.distinct, t.0.len()),
+                    format!("checker error: table full: the checkpoint's {} states do not fit in {} slots; raise --slots", l.tot.distinct, t.slots().len()),
                 )));
             }
 
@@ -1384,6 +1390,22 @@ mod tests {
         }
         // any other change to the line is code to the hash
         let other = src.replace(line, "pub const INV_ONE_CODE: bool = !false;");
+        assert_ne!(source_hash(other.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+    }
+
+    /// A one-word model keeps the identity it had before the generator declared the used bits
+    /// of its own key, so a checkpoint an older warpspec saved resumes, whatever the width
+    #[test]
+    fn a_model_hashes_as_before_dense_key_bits() {
+        let src = include_str!("../../../model/gen/trace_diehard.rs");
+        let start = src.find("pub const DENSE_KEY_BITS: u32 = ").expect("a DENSE_KEY_BITS declaration");
+        let end = start + src[start..].find(";\n\n").expect("the declaration's end") + 3;
+        let before = format!("{}{}", &src[..start], &src[end..]);
+        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        let wider = format!("{}pub const DENSE_KEY_BITS: u32 = 27;\n\n{}", &src[..start], &src[end..]);
+        assert_eq!(source_hash(wider.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        // the line's prefix alone marks it, so a different constant is code to the hash
+        let other = src.replace("pub const DENSE_KEY_BITS: u32 = ", "pub const DENSE_KEY_BYTES: u32 = ");
         assert_ne!(source_hash(other.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
     }
 

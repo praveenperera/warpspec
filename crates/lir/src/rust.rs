@@ -98,6 +98,12 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         view_init_error: m.consts.contains_key("INIT_ERROR") && m.int_const("INIT_ERROR")? != 0,
         // a generator that predates it writes none, and its models settle every failure
         inv_one_code: m.consts.contains_key("INV_ONE_CODE") && m.int_const("INV_ONE_CODE")? != 0,
+        // written only for a model whose one word is its own key
+        dense_key_bits: if m.consts.contains_key("DENSE_KEY_BITS") {
+            u32_of("DENSE_KEY_BITS")?
+        } else {
+            0
+        },
         pruned_checks: m.pruned_checks || funcs.iter().any(func_has_sink_pruned),
         pruned_lowered: keep_pruned,
         init_pruned: m.init_pruned.clone(),

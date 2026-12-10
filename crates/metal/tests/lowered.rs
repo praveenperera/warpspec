@@ -131,6 +131,8 @@ fn growing_tables_keep_tlc_counts() {
         for grow_load in [0.5, 2.0] {
             let opts = Options {
                 max_slots_log2: 26,
+                // a growing table, which a dense bitmap would never need
+                dense: false,
                 grow_load,
                 ..Options::fixed(18, 1 << 22)
             };

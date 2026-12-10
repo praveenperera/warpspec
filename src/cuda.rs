@@ -1209,6 +1209,8 @@ fn options(opts: &CheckOptions, meta: &ModelMeta) -> Result<Options, Stop> {
         threads: opts.threads.count(),
         levels: false,
         progress: crate::progress::gpu_hook(),
+        // `--slots` asks for a fixed fingerprint table, which stops with `table full` once full
+        dense: !opts.no_dense_bitmap && opts.slots.is_none(),
     })
 }
 

@@ -15,7 +15,7 @@ use warpspec_gpu::{checks_pruned, init_pruned_stats};
 use warpspec_lir::meta::ViewMode;
 use warpspec_ptx::abi::{
     CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST, CTL_WORDS, FLAG_CSET, FLAG_DEADLOCK,
-    FLAG_DEFER_INV,
+    FLAG_DEFER_INV, FLAG_DENSE,
 };
 
 pub use warpspec_gpu::abi::{
@@ -73,6 +73,9 @@ pub struct Options {
     /// and the states the level expands, for the live progress a long run shows; the plain
     /// search calls it once a batch, for the level the next batch starts with
     pub progress: Option<Progress>,
+    /// Whether the plain search may keep a dense bitmap for a model whose one word is its own
+    /// key ([`warpspec_gpu::dense::plain_key`]); `--no-dense-bitmap` keeps the table
+    pub dense: bool,
 }
 
 /// `--spill` and the host memory it may fill before it writes files
@@ -163,6 +166,25 @@ impl Defer {
         match self {
             Defer::No => 0,
             Defer::Invariants => FLAG_DEFER_INV,
+        }
+    }
+}
+
+/// What a level kernel's table is
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Visited {
+    /// Open addressing over fingerprints, as every search but the dense plain one keeps
+    Hashed,
+    /// A bitmap of one bit per word of a one-word model whose word is its own key, `slots`
+    /// words long ([`warpspec_gpu::dense`])
+    Dense,
+}
+
+impl Visited {
+    fn flag(self) -> u64 {
+        match self {
+            Visited::Hashed => 0,
+            Visited::Dense => FLAG_DENSE,
         }
     }
 }
@@ -294,6 +316,7 @@ impl Gpu {
         stats: &Buffer,
         ctl: Option<&Buffer>,
         defer: Defer,
+        visited: Visited,
     ) -> R<()> {
         let f = if seed {
             &self.fns.seed
@@ -334,7 +357,7 @@ impl Gpu {
                     Arg::U64(slots),
                     Arg::Buf(stats),
                     ctl.map_or(Arg::U64(0), Arg::Buf),
-                    Arg::U64(self.flags | defer.flag()),
+                    Arg::U64(self.flags | defer.flag() | visited.flag()),
                 ],
             )
         }
@@ -698,8 +721,9 @@ struct PlainState {
     sym: Option<SymBufs>,
 }
 
-/// Private adapter so `BfsDevice` associated types stay internal to `warpspec-cuda`.
-struct CudaBfs<'g>(&'g Gpu);
+/// Private adapter so `BfsDevice` associated types stay internal to `warpspec-cuda`, with what
+/// the plain search's table is
+struct CudaBfs<'g>(&'g Gpu, Visited);
 
 impl BfsDevice for CudaBfs<'_> {
     type State = PlainState;
@@ -794,6 +818,7 @@ impl BfsDevice for CudaBfs<'_> {
                 &state.stats,
                 ctl,
                 Defer::No,
+                self.1,
             )?;
             self.0
                 .step(&state.next_len, &state.stats, &state.ctl, grow_at, front_at)?;
@@ -1109,6 +1134,7 @@ impl CompactDevice for CudaCompact<'_> {
             &self.stats,
             None,
             Defer::Invariants,
+            Visited::Hashed,
         )
     }
 
@@ -1293,9 +1319,16 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
 }
 
 fn plain(model: &Model, gpu: &Gpu, opts: &Options, frontier: u64, t_setup: Instant) -> R<Searched> {
+    // a dense bitmap is a fixed table of its words, which no state the model reaches fills
+    let dense =
+        warpspec_gpu::dense::plain_key(&model.meta, opts.dense, opts.max_slots.saturating_mul(8));
+    let (slots, max_slots, visited) = match dense {
+        Some(key) => (key.words(), key.words(), Visited::Dense),
+        None => (opts.slots, opts.max_slots, Visited::Hashed),
+    };
     let cfg = PlainConfig {
-        slots: opts.slots,
-        max_slots: opts.max_slots,
+        slots,
+        max_slots,
         frontier,
         max_frontier: opts.max_frontier,
         batch: opts.batch,
@@ -1308,9 +1341,10 @@ fn plain(model: &Model, gpu: &Gpu, opts: &Options, frontier: u64, t_setup: Insta
         log2_grows: false,
         log_post_level: false,
     };
-    let out = run_plain(&CudaBfs(gpu), &model.meta, &cfg, t_setup)?;
+    let out = run_plain(&CudaBfs(gpu, visited), &model.meta, &cfg, t_setup)?;
     let mut extra = json!({
         "slots": out.slots,
+        "dense": dense.map(|k| json!({"bits": k.bits(), "bytes": k.bytes()})),
         "frontier": out.frontier,
         "table_grows": out.table_grows,
         "frontier_grows": out.frontier_grows,

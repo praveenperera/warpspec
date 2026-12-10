@@ -215,6 +215,7 @@ pub fn run(
     frontier: Option<u64>,
     levels: bool,
     compile_only: bool,
+    dense: bool,
 ) -> Result<Searched, Stop> {
     let gpu = MetalGpu::new().map_err(|e| Stop::new(StopKind::GpuUnavailable, format!("{e:#}")))?;
     let mut ran = Ran::new();
@@ -273,6 +274,7 @@ pub fn run(
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
         "extra": {
             "device": out.device, "slots": 1u64 << out.slots_log2, "frontier": cap,
+            "dense": out.dense.map(|k| json!({"bits": k.bits(), "bytes": k.bytes()})),
             "table_grows": out.grows,
             "compile_s": out.compile_s, "setup_s": out.setup_s, "gpu_s": out.gpu_s,
             "levels": out.per_level,
@@ -366,6 +368,7 @@ fn safety(
             max_slots_log2: max_k,
             grow_load: 0.5,
             progress: crate::progress::gpu_hook(),
+            dense,
         };
         let out = match bfs::run(model, &opts) {
             Ok(o) => o,
@@ -1207,7 +1210,14 @@ pub fn stage(
                 describe(report, opts, &Backend::Cpu);
                 return Ok(Stage::Then(Backend::Cpu));
             }
-            None => match run(&model, opts.slots, opts.frontier, false, opts.build_only) {
+            None => match run(
+                &model,
+                opts.slots,
+                opts.frontier,
+                false,
+                opts.build_only,
+                !opts.no_dense_bitmap && opts.slots.is_none(),
+            ) {
                 Ok(Searched::Ran(r)) => Ok(r),
                 // the liveness pass's limit or order alone: the CPU checks it whole
                 Ok(Searched::Cpu(b)) => return off(report, b),

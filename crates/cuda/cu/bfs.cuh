@@ -49,6 +49,10 @@
 #define WS_FLAG_DEFER_INV 2ull
 // visited pointer in ws_expand_sym is a compact set (nb buckets) rather than an FpTable
 #define WS_FLAG_CSET 4ull
+// the plain search's table is a dense bitmap of `cap` words indexed by a one-word state itself
+// (warpspec_ptx::abi::FLAG_DENSE): the host sets it only for a model whose fingerprint is a
+// bijection of that word, so a bit stands for exactly the state a fingerprint would
+#define WS_FLAG_DENSE 8ull
 
 // a relaxed atomic read of a word other threads change with atomicCAS while this runs: a
 // plain or volatile read of it would race under CUDA C++'s memory model. Before Volta, PTX has
@@ -101,6 +105,20 @@ WS_FN ws_u32 ws_insert(ws_u64* table, ws_u64 cap, ws_u64 fp, const ws_u64* err_w
     return 2;
 }
 
+/// Sets the bit of the one-word state `key` in the dense bitmap `bits` of `words` words: 0 = it
+/// was set already, 1 = this call set it, 2 = the key lies past the bitmap, which only a
+/// bitmap sized below the model's packed width meets and which stops the search as a full
+/// table does. Every key, 0 included, is a state: no word value is reserved
+WS_FN ws_u32 ws_dense_insert(ws_u64* bits, ws_u64 words, ws_u64 key) {
+    ws_u64 w = key >> 6;
+    if (w >= words) {
+        return 2;
+    }
+    ws_u64 mask = 1ull << (key & 63u);
+    ws_u64 old = atomicOr(bits + w, mask);
+    return (old & mask) == 0 ? 1u : 0u;
+}
+
 /// Warp-reduces the four counters and adds them into stats[0..4] from lane 0; every lane of
 /// the warp must reach this, so callers guard work with `if`, not `return`
 WS_FN void ws_flush(ws_u64* stats, ws_u64 a, ws_u64 b, ws_u64 c, ws_u64 e) {
@@ -137,6 +155,8 @@ struct DevSink {
     // the launch's error bits, stats[3], where a full table is published at once
     ws_u64* err_word;
     bool check_inv;
+    // `table` is a dense bitmap of `cap` words keyed by the state's one word
+    bool dense;
     ws_u64 gen_all;
     ws_u64 gen_in;
     ws_u64 added;
@@ -177,7 +197,11 @@ struct DevSink {
         // being the state the thread expands, so a liveness pass would record the edge (the
         // two fingerprints, and the action for fairness) before the duplicate check below
         // drops it
+#if WS_W == 1
+        ws_u32 r = dense ? ws_dense_insert(table, cap, s[0]) : ws_insert(table, cap, fingerprint(s), err_word);
+#else
         ws_u32 r = ws_insert(table, cap, fingerprint(s), err_word);
+#endif
         if (r == 2) {
             err |= WS_ERR_TABLE_FULL;
             // published now rather than at the flush, so every other warp stops probing
@@ -214,6 +238,7 @@ WS_FN DevSink ws_sink(ws_u64* table, ws_u64 cap, ws_u64* next, ws_u64* next_len,
     s.next_cap = next_cap;
     s.err_word = stats + 3;
     s.check_inv = (flags & WS_FLAG_DEFER_INV) == 0;
+    s.dense = (flags & WS_FLAG_DENSE) != 0;
     s.gen_all = 0;
     s.gen_in = 0;
     s.added = 0;

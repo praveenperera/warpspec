@@ -402,6 +402,8 @@ impl SpillDevice for Metal<'_> {
                 next_cap: self.cands,
                 k: self.k,
                 deadlock: u32::from(self.deadlock),
+                dense: 0,
+                pad: 0,
             };
             let mut b = self.gpu.batch()?;
             b.dispatch(
@@ -468,6 +470,8 @@ impl SpillDevice for Metal<'_> {
             next_cap: self.cands,
             k: self.k,
             deadlock: u32::from(self.deadlock),
+            dense: 0,
+            pad: 0,
         };
         let cap_group = [self.cands as u32, self.group as u32];
         let mut b = self.gpu.batch()?;
@@ -803,6 +807,7 @@ mod tests {
                 view: false,
                 view_init_error: false,
                 inv_one_code: false,
+                dense_key_bits: 0,
                 int_bits: 64,
             },
             msl: GOLDEN_EWD998.to_string(),

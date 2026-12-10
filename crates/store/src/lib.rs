@@ -1,5 +1,6 @@
 //! The storage warpspec's searches share across backends: the compact visited set's
-//! geometry ([`cset`]), the spill tier that lets a compact search outgrow it ([`spill`]), and
+//! geometry ([`cset`]), the dense bitmap a one-word model's plain search keeps ([`dense`]), the
+//! spill tier that lets a compact search outgrow it ([`spill`]), and
 //! the physical memory the system has available ([`memory`]), which sizes the spill tier's
 //! default `--spill-ram` and the liveness graph's budget
 //!
@@ -12,6 +13,7 @@ macro_rules! unroll_full {
 }
 
 pub mod cset;
+pub mod dense;
 pub mod memory;
 pub mod packed;
 pub mod spill;

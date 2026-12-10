@@ -203,6 +203,9 @@ pub struct CheckOptions {
     pub view_order: ViewOrder,
     pub slots: Option<u64>,
     pub compact: Option<u64>,
+    /// `--no-dense-bitmap`: the plain search keeps its fingerprint table even for a model whose
+    /// one packed word is its own key, on the CPU and the GPU
+    pub no_dense_bitmap: bool,
     /// GPU frontier buffer capacity in states; the runner's default when `None`
     pub frontier: Option<u64>,
     /// `--gpu-device`, kept apart from device 0 so that a hint can name the flag it was given
@@ -3047,6 +3050,7 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
         (None, None) => Search::Bfs(Box::new(runner::Bfs {
             slots: opts.slots,
             compact: opts.compact,
+            dense: !opts.no_dense_bitmap,
             frontier: opts.frontier,
             spill: opts.spill.clone(),
             auto_spill_dir: None,

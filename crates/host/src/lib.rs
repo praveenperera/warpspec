@@ -160,6 +160,10 @@ enum Cmd {
         spill: spill::SpillArgs,
         #[command(flatten)]
         auto: generated::AutoArgs,
+        /// Keep the auto-sized fingerprint table even for a model whose one packed word is its
+        /// own key, which otherwise searches with a dense bitmap of one bit per word
+        #[arg(long)]
+        no_dense_bitmap: bool,
         /// Where the liveness pass spills its state graph without --spill, once it passes
         /// three quarters of the memory available [default: the spill directory of warpspec's
         /// default cache]
@@ -1227,7 +1231,7 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
             };
             generated::with_spec::<M, _>(&model, generated::CpuContinue { args: &model, threads, sizing: &sizing })??
         }
-        Cmd::GenCpuBfs { model, threads, slots, compact, spill, continue_search: false, checkpoint, auto, live_spill_dir, diag } => generated::with_spec::<M, _>(&model, generated::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, live_dir: live_spill_dir.as_deref(), ck: &checkpoint, diag: &diag })??,
+        Cmd::GenCpuBfs { model, threads, slots, compact, spill, continue_search: false, checkpoint, auto, no_dense_bitmap, live_spill_dir, diag } => generated::with_spec::<M, _>(&model, generated::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, dense: !no_dense_bitmap, live_dir: live_spill_dir.as_deref(), ck: &checkpoint, diag: &diag })??,
         Cmd::GenCpuDfid { model, max_depth } => generated::with_spec::<M, _>(&model, generated::CpuDfid { args: &model, max_depth })??,
         Cmd::GenCpuSimulate { model, threads, sim } => generated::with_spec::<M, _>(&model, generated::Simulate { args: &model, threads, sim: &sim })??,
         Cmd::GenCpuConform { model, conform } => generated::with_spec::<M, _>(&model, conform::Conform { args: &model, conform: &conform })??,

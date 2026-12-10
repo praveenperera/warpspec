@@ -338,6 +338,13 @@ struct CheckArgs {
     /// Use a compact visited table of BUCKETS 64-byte buckets, ~6 bytes per state
     #[arg(long, value_name = "BUCKETS", value_parser = check::parse_count)]
     compact: Option<u64>,
+    /// Keep the fingerprint table for a model whose state packs into one word of at most 28
+    /// used bits, which otherwise searches with a bitmap of one bit per possible state
+    ///
+    /// The bitmap holds the same states as the table, so it changes no verdict, count or
+    /// trace; this flag is for comparing the two. A fixed table (`--slots`) is never a bitmap.
+    #[arg(long)]
+    no_dense_bitmap: bool,
     /// Fixed GPU frontier capacity in states, e.g. 2^24
     #[arg(long, value_name = "N", value_parser = check::parse_count, conflicts_with = "cpu")]
     frontier: Option<u64>,
@@ -874,6 +881,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         view_order: check::ViewOrder::of(args.threads),
         slots: args.slots,
         compact: args.compact,
+        no_dense_bitmap: args.no_dense_bitmap,
         frontier: args.frontier,
         gpu_device: args.gpu_device,
         spill: args.spill.map(|dir| runner::Spill {

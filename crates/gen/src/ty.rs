@@ -1790,6 +1790,16 @@ impl Lay {
         }
     }
 
+    /// Whether a sparse set (`Ty::Sparse`) lies under this node
+    pub fn holds_sparse(&self) -> bool {
+        match self {
+            Lay::Sparse(..) => true,
+            Lay::Leaf(..) | Lay::Wide(..) | Lay::Set(..) | Lay::Map { .. } => false,
+            Lay::Rec(xs) => xs.iter().any(|(_, l)| l.holds_sparse()),
+            Lay::Fun(xs) => xs.iter().any(|(_, l)| l.holds_sparse()),
+        }
+    }
+
     /// The set elements under this node: how many values its bitsets range over, or slots
     /// its sparse sets hold, which is what a set operation over it unrolls per
     pub fn set_bits(&self) -> usize {
@@ -1841,6 +1851,17 @@ impl Layout {
     /// temporary
     pub fn uses_arena(&self) -> bool {
         self.arena_temps.is_some() || self.vars.iter().any(|(_, l)| l.holds_dyn())
+    }
+
+    /// The used bits of a state that packs into one word of its own, which is then its own
+    /// visited-set key (`DENSE_KEY_BITS`): None for a state of several words or of none, one
+    /// whose word is full, or one holding an interned handle or a sparse set, whose words a
+    /// dense search does not take as keys
+    pub fn dense_key_bits(&self) -> Option<u32> {
+        if self.words != 1 || self.uses_arena() || self.vars.iter().any(|(_, l)| l.holds_sparse()) {
+            return None;
+        }
+        Some(self.used_bits(0)).filter(|b| (1..64).contains(b))
     }
 
     /// The number of bits used in word `w`

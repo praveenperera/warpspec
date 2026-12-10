@@ -226,6 +226,7 @@ fn emit_module(m: &Module, opts: &RustOptions) -> R<EmittedRust> {
         "VIEW",
         "INIT_ERROR",
         "INV_ONE_CODE",
+        "DENSE_KEY_BITS",
         "INIT_EVAL_ERROR",
         "INIT_CONSTRAINT_ERROR",
         "INIT_PRUNED",
@@ -716,6 +717,14 @@ fn emit_meta_consts(m: &Module, existing: &HashSet<&str>, out: &mut String) -> R
     }
     if meta.inv_one_code && !existing.contains("INV_ONE_CODE") {
         writeln!(out, "pub const INV_ONE_CODE: bool = true;").unwrap();
+    }
+    if meta.dense_key_bits != 0 && !existing.contains("DENSE_KEY_BITS") {
+        writeln!(
+            out,
+            "pub const DENSE_KEY_BITS: u32 = {}u32;",
+            meta.dense_key_bits
+        )
+        .unwrap();
     }
     if !meta.init_error.is_empty() && !existing.contains("INIT_EVAL_ERROR") {
         writeln!(

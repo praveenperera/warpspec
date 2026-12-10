@@ -42,6 +42,12 @@ pub struct ModelMeta {
     /// reports is the first failure TLC meets. Absent when false
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub inv_one_code: bool,
+    /// Used bits of the one packed word that is each state's own key (the generated model's
+    /// `DENSE_KEY_BITS`), which a plain search may keep in a dense bitmap
+    /// (`warpspec_store::dense`) in place of its fingerprint table. 0, and absent, for every
+    /// other model
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub dense_key_bits: u32,
     /// The widest integer the model's code holds, in bits, which decides whether a compiler
     /// without 128-bit integers can take it; 0 from a generator that predates it, whose
     /// lowerings held nothing wider than the platform's compiler
@@ -102,6 +108,10 @@ pub struct PrunedCodes {
     /// The words of the family cursor a pruned successor's trace record carries
     #[serde(default = "one")]
     pub cursor_words: usize,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 fn one() -> usize {
@@ -597,6 +607,7 @@ impl ModelMeta {
             view: m.view,
             view_init_error: m.view_init_error,
             inv_one_code: m.inv_one_code,
+            dense_key_bits: m.dense_key_bits,
             int_bits: module.widest_int(),
             runtime: m.runtime.then_some(Runtime {
                 one_worker: m.one_worker,
@@ -858,6 +869,7 @@ mod tests {
             view: false,
             view_init_error: false,
             inv_one_code: false,
+            dense_key_bits: 0,
             int_bits: 64,
         }
     }
