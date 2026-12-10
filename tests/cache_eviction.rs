@@ -2516,7 +2516,7 @@ fn an_interrupted_rustc_build_leaves_a_build_directory_the_next_check_reuses() {
         assert_eq!(refused.status.code(), Some(1), "{rel}: {said}");
         assert!(
             said.contains("refusing to build into contaminated or symlinked build directory")
-                && said.contains("remove the directory to let warpspec rebuild it"),
+                && said.contains("move the directory aside to let warpspec rebuild it"),
             "{rel}: {said}"
         );
         run_ok(bare(&["cache", "clean", "--all", "--json", "--cache-dir"]).arg(&cache));
