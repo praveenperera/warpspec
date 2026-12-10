@@ -217,7 +217,9 @@ fn run_bfs_direct(
 /// table outgrows `--auto-ram` instead of falling back to the compact set and spill tier,
 /// which check a chunk's successors after expanding its states and could flip the first
 /// violation (`Late` at x = 600, y = 1 instead of TLC's `Inv` at x = 499, y = 3). A printing
-/// model on two workers, where TLC's own order is unfixed, still spills and finishes cleanly
+/// model on two workers, where TLC's own order is unfixed, moves to the compact set but stops
+/// before it spills, as the spill tier runs a span again when it overflows and cannot stop the
+/// prints at TLC's failure
 #[test]
 fn an_ordered_run_stops_at_the_memory_budget_instead_of_spilling() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -344,8 +346,8 @@ Next == Fan \\/ Stay
             "RegisterFanBudget {b}: spill dir must stay empty"
         );
 
-        // 3. Same 96 KiB budget on a printing model with 2 workers DOES spill and completes
-        //    with TLC's exact counts (confirming the budget genuinely triggers spill)
+        // 3. Same 96 KiB budget on a printing model with 2 workers stops too, before it
+        //    writes anything to the spill directory
         let _ = std::fs::remove_dir_all(&spill);
         std::fs::create_dir_all(&spill).expect("spill dir");
         let out = run_bfs_direct(
@@ -365,24 +367,24 @@ Next == Fan \\/ Stay
             ],
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
-        assert!(out.status.success(), "PrintLevelBudget {b}: {stderr}");
         assert!(
-            stderr.contains("moving to the compact set and spilling"),
-            "PrintLevelBudget {b}: expected spill under 96 KiB:\n{stderr}"
+            !out.status.success(),
+            "PrintLevelBudget {b}: expected a stop:\n{stderr}"
         );
-        let summary: Value = stdout(&out)
-            .lines()
-            .last()
-            .and_then(|l| serde_json::from_str(l).ok())
-            .unwrap_or_else(|| panic!("summary JSON for {b}: {}", stdout(&out)));
+        assert!(
+            stderr.contains("memory budget")
+                && stderr.contains("prints with Print or PrintT")
+                && stderr.contains("so the search stops here"),
+            "PrintLevelBudget {b}: {stderr}"
+        );
+        assert!(
+            !stderr.contains("moving to the compact set and spilling"),
+            "PrintLevelBudget {b}: must not spill:\n{stderr}"
+        );
         assert_eq!(
-            (
-                summary["distinct"].as_u64(),
-                summary["generated_all"].as_u64(),
-                summary["depth"].as_u64()
-            ),
-            (Some(10000), Some(18000), Some(2)),
-            "PrintLevelBudget {b}: {summary}"
+            std::fs::read_dir(&spill).expect("spill dir").count(),
+            0,
+            "PrintLevelBudget {b}: spill dir must stay empty"
         );
     }
 }

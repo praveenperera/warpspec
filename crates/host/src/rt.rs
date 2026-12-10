@@ -160,6 +160,21 @@ pub fn halt() {
     mute(Mute::All);
 }
 
+/// `f` checking again states the search already checked, as the compact set's filter checks the
+/// invariants its expansion checked, with none of their prints, which the first check did. A
+/// halt the first check or `f` met stays
+pub fn again<T>(f: impl FnOnce() -> T) -> T {
+    if halted() {
+        return f();
+    }
+    let was = mute(Mute::Prints);
+    let out = f();
+    if !halted() {
+        mute(was);
+    }
+    out
+}
+
 /// Whether the search has stopped at a failure, which [`begin`] clears
 pub fn halted() -> bool {
     muted() == Mute::All

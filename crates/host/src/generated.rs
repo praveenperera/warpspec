@@ -1539,6 +1539,15 @@ pub(crate) fn in_order<P: Spec>(threads: usize) -> Option<&'static str> {
     }
 }
 
+/// Why the spill tier cannot hold a model that prints, on any number of workers
+const PRINTS_SPILLED: &str = "the model prints with Print or PrintT, and the spill tier expands a span of states again when their successors overflow its level table and tells a new successor from a visited one only once the level is expanded, so it cannot print each state's lines once and stop them where TLC stops at a failure";
+
+/// Why a search on `threads` workers cannot spill: what [`in_order`] refuses, and any model
+/// that prints ([`PRINTS_SPILLED`])
+pub(crate) fn spill_order<P: Spec>(threads: usize) -> Option<&'static str> {
+    in_order::<P>(threads).or_else(|| P::meta().runtime.is_some_and(|r| r.prints).then_some(PRINTS_SPILLED))
+}
+
 /// When a search does what the ASSUMEs set and Init printed and set ([`rt_begin`])
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InitEffects {
@@ -2993,10 +3002,26 @@ impl<T> Chunks<T> {
     }
 }
 
+/// What a level's expansion into a [`LevelSink`] does at the spec's first failure, for a model
+/// with runtime operators, whose prints TLC makes as Next generates each successor
+#[derive(Clone, Copy)]
+pub(crate) enum Halts<'a, Fp> {
+    /// The search stops there, as TLC's does, so nothing after it prints: an error computing a
+    /// successor, a deadlock, a pruned successor's failed check, or a new successor's failed
+    /// invariant, which TLC checks as Next generates it, with the prints the invariants make.
+    /// `seen` holds the states visited before the level, which TLC never checks again
+    AtFirst { seen: &'a (dyn Fn(Fp) -> bool + Sync) },
+    /// Nothing stops: Init's states, which Init's walk already checked in TLC's order
+    /// ([`crate::init_order`]), or the spill tier, which holds no model that prints
+    /// ([`spill_order`])
+    Never,
+}
+
 /// The expand phase's sink: dedups one level in the level table, keeping each first copy
 /// with its fingerprint and slot
 pub(crate) struct LevelSink<'a, P: Spec> {
     table: &'a FpTable<P::Fp>,
+    halts: Halts<'a, P::Fp>,
     /// Probes after which an insert finds the table full
     probes: u32,
     pub(crate) cand: Chunks<(P::St, P::Fp, usize)>,
@@ -3010,15 +3035,20 @@ pub(crate) struct LevelSink<'a, P: Spec> {
 }
 
 impl<'a, P: Spec> LevelSink<'a, P> {
-    pub(crate) fn new(table: &'a FpTable<P::Fp>) -> Self {
-        Self::bounded(table, MAX_PROBE)
+    pub(crate) fn new(table: &'a FpTable<P::Fp>, halts: Halts<'a, P::Fp>) -> Self {
+        Self::bounded(table, MAX_PROBE, halts)
     }
 
     /// A sink whose inserts give up after `probes` probes: a spilling run reruns a span that
     /// fills its level table, and stopping at a few probes keeps that cheap, where linear
     /// probing near full load costs up to the table's size per insert
-    pub(crate) fn bounded(table: &'a FpTable<P::Fp>, probes: u32) -> Self {
-        Self { table, probes, cand: Chunks::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, late: Faults::default() }
+    pub(crate) fn bounded(table: &'a FpTable<P::Fp>, probes: u32, halts: Halts<'a, P::Fp>) -> Self {
+        Self { table, halts, probes, cand: Chunks::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, late: Faults::default() }
+    }
+
+    /// Whether the model's effects stop at the spec's first failure ([`Halts`])
+    fn halts(&self) -> bool {
+        matches!(self.halts, Halts::AtFirst { .. }) && P::meta().runtime.is_some()
     }
 
     /// Records a failure the expansion met: before the level table filled, as the level's own,
@@ -3026,6 +3056,9 @@ impl<'a, P: Spec> LevelSink<'a, P> {
     fn fail(&mut self, f: Faults) {
         match Late::of::<P>(self.err, self.late) {
             Late::Open => {
+                if self.halts() {
+                    crate::rt::halt();
+                }
                 self.err |= f.err;
                 self.inv = first_failure(self.inv, f.inv);
             }
@@ -3037,6 +3070,20 @@ impl<'a, P: Spec> LevelSink<'a, P> {
     /// Records a state that has no successors, which fails a run that checks deadlock
     pub(crate) fn deadlock(&mut self) {
         self.fail(Faults { err: ERR_DEADLOCK, inv: 0 });
+    }
+
+    /// Halts the model's effects at `s`, a successor first in the level with fingerprint `fp`,
+    /// when it is new and fails an invariant: TLC stops there, so no later action of the state
+    /// it came from prints. The level's filter reports the failure
+    fn halt_if_failing(&self, s: &P::St, fp: P::Fp) {
+        if let Halts::AtFirst { seen } = self.halts
+            && P::meta().runtime.is_some()
+            && !crate::rt::halted()
+            && !seen(fp)
+            && P::invariants_hold(s) != 0
+        {
+            crate::rt::halt();
+        }
     }
 
     /// A successor the full level table has no slot for, which the filter never sees: a state
@@ -3071,7 +3118,10 @@ impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
         let fp = P::fp(s);
         match self.table.insert_within::<P>(fp, self.probes.into()) {
             Inserted::Present(_) => {}
-            Inserted::Added(slot) => self.cand.push((*s, fp, slot)),
+            Inserted::Added(slot) => {
+                self.halt_if_failing(s, fp);
+                self.cand.push((*s, fp, slot));
+            }
             Inserted::Full => {
                 self.err |= ERR_TABLE_FULL;
                 self.unfit(s);
@@ -3253,7 +3303,7 @@ fn cpu_compact_of<P: Spec<Fp = u64>>(inline: bool, threads: usize, slots: u64, n
             // the level's filter checks the initial states in no fixed order, so Init's walk
             // stops the run at the first failure in TLC's order first
             let seed_checks = crate::init_order::stop_first::<P>(gate)?;
-            let mut seed = LevelSink::<P>::new(&level);
+            let mut seed = LevelSink::<P>::new(&level, Halts::Never);
             for s in P::init() {
                 seed.emit(s);
             }
@@ -3384,7 +3434,9 @@ fn cpu_compact_of<P: Spec<Fp = u64>>(inline: bool, threads: usize, slots: u64, n
             ordered.0
         } else {
             let expand_threads = if P::meta().symmetry && P::meta().runtime.is_some() { 1 } else { threads };
-            let sinks = par_over(&cur, expand_threads, || LevelSink::<P>::new(&level), |sink, s| {
+            // the compact set holds every state of the levels before, so it tells a new successor
+            let seen = |fp| v.has(fp);
+            let sinks = par_over(&cur, expand_threads, || LevelSink::<P>::new(&level, Halts::AtFirst { seen: &seen }), |sink, s| {
                 if P::successors(s, inline, sink) == 0 && deadlock {
                     sink.deadlock();
                 }
@@ -3419,7 +3471,9 @@ fn cpu_compact_of<P: Spec<Fp = u64>>(inline: bool, threads: usize, slots: u64, n
 
         // this level's states are expanded, so they go before the filter allocates the next
         drop(std::mem::take(&mut cur));
-        cur = filter_insert::<P>(&cands, &level, &v, threads, &tot, found, crate::spill::SeedChecks::Check, deadlock)?;
+        // the expansion checked each new successor's invariants as Next generated it, printing
+        // what they print ([`Halts`]), so the filter checks them again with no prints
+        cur = crate::rt::again(|| filter_insert::<P>(&cands, &level, &v, threads, &tot, found, crate::spill::SeedChecks::Check, deadlock))?;
         tot.distinct += cur.iter().map(|c| c.len() as u64).sum::<u64>();
     }
 
@@ -4600,6 +4654,12 @@ impl WithModel for CpuBfs<'_> {
         {
             bail!("{why}, which --compact and --spill check out of TLC's order; run without them");
         }
+        if compact.is_some()
+            && spill.spill.is_some()
+            && let Some(why) = spill_order::<P>(threads)
+        {
+            bail!("{why}; run without --spill");
+        }
         // every search here checks Init's states in TLC's order, doing Init's effects as it
         // goes: the plain search as it seeds its table, and the compact set and the spill tier
         // in a walk before they seed theirs ([`crate::init_order::Gate`]). Those two check a
@@ -5152,7 +5212,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     bail!("the checkpoint's {} states and frontier reach the {} memory budget, and a run under the cfg's VIEW cannot move to the compact set and spill; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", l.tot.distinct, human_bytes(a.ram));
                 }
 
-                if let Some(order) = in_order::<P>(threads) {
+                if let Some(order) = spill_order::<P>(threads) {
                     bail!("the checkpoint's {} states and frontier reach the {} memory budget; {order}, which the compact set and spilling do not; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", l.tot.distinct, human_bytes(a.ram));
                 }
 
@@ -5381,7 +5441,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 let held = tot.distinct + part.added;
                 match Room::of(a, &table, held, frontier, part.waiting()) {
                     Room::Spill(why) => {
-                        let cannot_spill = P::meta().view || in_order::<P>(threads).is_some() || props == Props::Checked || P::Fp::BITS != 64;
+                        let cannot_spill = P::meta().view || spill_order::<P>(threads).is_some() || props == Props::Checked || P::Fp::BITS != 64;
                         // a finished level that cannot spill still reports a violation among
                         // its waiting states rather than stopping on the memory budget
                         if cannot_spill && done && !part.pending.is_empty() {
@@ -5413,6 +5473,10 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
 
                         if let Some(order) = in_order::<P>(threads) {
                             bail!("checker error: {why} at depth {} with {held} states; {order}, which the compact set and spilling do not, so the search stops here", tot.depth);
+                        }
+
+                        if let Some(order) = spill_order::<P>(threads) {
+                            bail!("{why} at depth {} with {held} states; {order}, so the search stops here; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", tot.depth);
                         }
 
                         // the spilling search checks no PROPERTY, so the liveness pass runs the spec

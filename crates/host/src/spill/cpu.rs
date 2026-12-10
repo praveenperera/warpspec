@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Overflowed, Store, decode, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
-use crate::generated::{Auto, CSet, FpTable, GenSink, Inserted, Late, LevelSink, Spec, SymChunkSink, par_chunks_ordered, par_over, par_over_at, peak_rss, summary};
+use crate::generated::{Auto, CSet, FpTable, GenSink, Halts, Inserted, Late, LevelSink, Spec, SymChunkSink, par_chunks_ordered, par_over, par_over_at, peak_rss, summary};
 use warpspec_store::dense::DenseKey;
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
 
@@ -195,13 +195,13 @@ impl<P: Spec<Fp = u64>> Cpu<P> {
 
         let expand_threads = if P::meta().symmetry && P::meta().runtime.is_some() { 1 } else { self.threads };
         let (sinks, xs): (Vec<LevelSink<'_, P>>, Vec<W::Extra>) = if seed {
-            let mut s = LevelSink::<P>::bounded(level, probes);
+            let mut s = LevelSink::<P>::bounded(level, probes, Halts::Never);
             for st in &states[0] {
                 s.emit(st);
             }
             (vec![s], Vec::new())
         } else {
-            par_over(&states, expand_threads, || (LevelSink::<P>::bounded(level, probes), W::Extra::default()), |(sink, x), s| work.expand(sink, x, s)).into_iter().unzip()
+            par_over(&states, expand_threads, || (LevelSink::<P>::bounded(level, probes, Halts::Never), W::Extra::default()), |(sink, x), s| work.expand(sink, x, s)).into_iter().unzip()
         };
 
         let mut c = Counts::default();

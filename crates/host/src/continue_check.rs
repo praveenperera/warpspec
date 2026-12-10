@@ -27,7 +27,7 @@ use crate::check_order::{
     rank_continue as rank, scan_invariants, walk_init_continue,
 };
 use crate::cset;
-use crate::generated::{Auto, ExpandFrom, FpKey, FpTable, GenSink, Inserted, InvFailure, Level, Narrow, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, chunks_of_len, expand_from_at, fp128_refused, grown, in_order, over_budget, par_over, summary};
+use crate::generated::{Auto, ExpandFrom, FpKey, FpTable, GenSink, Inserted, InvFailure, Level, Narrow, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, chunks_of_len, expand_from_at, fp128_refused, grown, in_order, over_budget, par_over, spill_order, summary};
 use crate::spill::cpu::{Cpu, ExpandWork, SpillSink};
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, FpSet, PrunedChecks, Target};
@@ -720,6 +720,9 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                     Room::Spill(why) => {
                         if let Some(order) = in_order::<P>(threads) {
                             bail!("checker error: {why} at depth {} with {held} states; {order}, which the compact set and spilling do not, so the search stops here", tot.depth);
+                        }
+                        if let Some(order) = spill_order::<P>(threads) {
+                            bail!("{why} at depth {} with {held} states; {order}, so the search stops here; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", tot.depth);
                         }
                         // the spill tier holds 64-bit keys
                         if P::Fp::BITS != 64 {

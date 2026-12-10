@@ -8,7 +8,7 @@ use std::process::Command;
 
 use serde_json::Value;
 
-use crate::harness::{gen_cmd, json, repo, run, stdout};
+use crate::harness::{AUTO_COLD, gen_cmd, json, repo, run, stdout};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// B fails on x = 1, Init's first state, and A on x = 2: TLC 2026.11.28 with one worker
@@ -324,5 +324,211 @@ fn a_table_short_of_room_keeps_tlcs_print_order() {
             [Value::from(0), Value::from(16)],
             "checkpoint={with_ck}: {v}"
         );
+    }
+}
+
+/// Next's first disjunct fails on x = 1 and its second prints: TLC 2026.11.28, with one worker
+/// or four, prints only `<<"later", 0>>`, as the worker expanding x = 1 stops at the failure
+/// before the later disjunct runs. `LaterError` raises an Assert there (exit 14); `LaterInv`
+/// reaches x = 7, which violates `Inv` (exit 12), and `LaterPruned` reaches it past the
+/// CONSTRAINT, where TLC still checks `Inv` (exit 12)
+const LATER_DISJUNCT: [(&str, &str, &str, i32); 3] = [
+    (
+        "LaterError",
+        "(x = 1 /\\ Assert(FALSE, \"boom\") /\\ x' = x)",
+        "",
+        14,
+    ),
+    ("LaterInv", "(x = 1 /\\ x' = 7)", "", 12),
+    ("LaterPruned", "(x = 1 /\\ x' = 7)", "CONSTRAINT Keep\n", 12),
+];
+
+/// A search on several workers checks no fixed order of a level's states, but no worker runs
+/// a state's later actions after it fails, so the compact set, which checks a level's
+/// successors once its states are expanded, stops the model's prints at the failure as the
+/// exact search does
+#[test]
+fn no_later_disjunct_prints_after_a_failure_in_exact_or_compact() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, first, constraint, want) in LATER_DISJUNCT {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == \\/ {first}\n        \\/ (x < 3 /\\ PrintT(<<\"later\", x>>) /\\ x' = x + 1)\nInv == x # 7\nKeep == x < 5\n====\n"
+        );
+        let cfg =
+            format!("INIT Init\nNEXT Next\nINVARIANT Inv\n{constraint}CHECK_DEADLOCK FALSE\n");
+        let (tla, cfg) = write_spec(dir.path(), name, &tla, &cfg);
+        let modes: [(&str, &[&str]); 2] = [("exact", &[]), ("compact", &["--compact", "16"])];
+        for backend in BACKENDS {
+            for (label, mode) in modes {
+                // tier 0 runs no compact search
+                if backend == AUTO_COLD && label != "exact" {
+                    continue;
+                }
+                let base = [
+                    "check",
+                    arg(&tla),
+                    arg(&cfg),
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--threads",
+                    "4",
+                    "--json",
+                ];
+                let out = run(&[&base[..], mode].concat());
+                let v = json(&out);
+                let at = format!("{name} on {backend} {label}");
+                assert_eq!(out.status.code(), Some(want), "{at}: {v}");
+                if want == 12 {
+                    assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                }
+                assert_eq!(prints(&v), ["<<\"later\", 0>>"], "{at}: {v}");
+            }
+        }
+    }
+}
+
+/// The compact set checks a new successor's invariants as Next generates it, to stop the
+/// prints there, and its filter checks them again with no prints. TLC 2026.11.28 on four
+/// workers prints each of `LevelPrint`'s four states once (exit 0), and only `Stop`'s line
+/// at `x = 8, y = 20`, which fails `Inv` before `x = 8`'s later action prints (exit 12)
+#[test]
+fn compact_prints_each_invariant_check_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases: [(&str, &str, &str, i32, &[&str]); 2] = [
+        (
+            "LevelPrint",
+            "---- MODULE LevelPrint ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == x < 3 /\\ x' = x + 1 /\\ y' = TLCGet(\"level\")' * 10 + TLCGet(\"level\")\nInv == PrintT(<<x, y>>)\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            0,
+            &["<<0, 0>>", "<<1, 21>>", "<<2, 32>>", "<<3, 43>>"],
+        ),
+        (
+            "Stop",
+            "---- MODULE Stop ----\nEXTENDS Naturals, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == \\/ x = 0 /\\ x' \\in 1..8 /\\ y' = 0\n        \\/ x \\in 1..8 /\\ y = 0 /\\ x' = x /\\ y' \\in 1..20\n        \\/ x = 8 /\\ y = 0 /\\ PrintT(\"later\") /\\ UNCHANGED <<x, y>>\nInv == (x = 8 /\\ y = 20) => (PrintT(\"invariant stopping\") /\\ FALSE)\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            12,
+            &["\"invariant stopping\""],
+        ),
+    ];
+    for (name, tla, cfg, want, printed) in cases {
+        let (tla, cfg) = write_spec(dir.path(), name, tla, cfg);
+        for backend in ["jit", "rustc"] {
+            let out = run(&[
+                "check",
+                arg(&tla),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "4",
+                "--compact",
+                "16",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(want), "{name} {backend}: {v}");
+            let mut lines = prints(&v);
+            lines.sort_unstable();
+            assert_eq!(lines, printed, "{name} {backend}: {v}");
+        }
+    }
+}
+
+/// The spill tier runs a span of states again when their successors overflow its level
+/// table, and tells a new successor from a visited one only once the level is expanded, so
+/// it cannot print each line once and stop the prints where TLC stops. It refuses any model
+/// that prints, before Init runs, whether the model passes (`Rerun`, where TLC 2026.11.28
+/// prints 421 lines once each), fails (`LaterInv`) or prints under a SYMMETRY (`SymPrint`)
+#[test]
+fn the_spill_tier_refuses_a_model_that_prints() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let specs = [
+        (
+            "Rerun",
+            "---- MODULE Rerun ----\nEXTENDS Integers, TLC\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\nNext == x < 3 /\\ PrintT(<<\"from\", x, y>>) /\\ x' = x + 1 /\\ \\E k \\in 1..20 : y' = y * 20 + k\n====\n".to_string(),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n".to_string(),
+        ),
+        (
+            "LaterInv",
+            "---- MODULE LaterInv ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == \\/ (x = 1 /\\ x' = 7)\n        \\/ (x < 3 /\\ PrintT(<<\"later\", x>>) /\\ x' = x + 1)\nInv == x # 7\n====\n".to_string(),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n".to_string(),
+        ),
+        (
+            "SymPrint",
+            SYM_PRINT_TLA.to_string(),
+            SYM_PRINT_CFG.to_string(),
+        ),
+    ];
+    for (name, tla, cfg) in specs {
+        let (tla, cfg) = write_spec(dir.path(), name, &tla, &cfg);
+        for backend in ["jit", "rustc"] {
+            let _ = std::fs::remove_dir_all(&spill);
+            let out = run(&[
+                "check",
+                arg(&tla),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "4",
+                "--int-bits",
+                "14",
+                "--compact",
+                "16",
+                "--slots",
+                "64",
+                "--spill",
+                arg(&spill),
+                "--spill-ram",
+                "0",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{name} {backend}: {v}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("prints with Print or PrintT")
+                        && m.contains("run without --spill")),
+                "{name} {backend}: {v}"
+            );
+            assert!(prints(&v).is_empty(), "{name} {backend}: {v}");
+        }
+    }
+}
+
+/// `b` is a copy of the visited `a` under the SYMMETRY: TLC never checks `Inv` on it
+const SYM_PRINT_TLA: &str = "---- MODULE SymPrint ----\nEXTENDS TLC\nCONSTANTS a, b\nVARIABLE p\nInit == p = \"x\"\nNext == \\/ (p = \"x\" /\\ p' = a)\n        \\/ (p = a /\\ p' = b)\n        \\/ (p = a /\\ PrintT(<<\"after\", p>>) /\\ p' = p)\nInv == p # b\nSym == Permutations({a, b})\n====\n";
+const SYM_PRINT_CFG: &str = "CONSTANTS a = a\n b = b\nINIT Init\nNEXT Next\nINVARIANT Inv\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n";
+
+/// `b` is a copy of the visited `a` under the SYMMETRY, so TLC 2026.11.28 never checks `Inv`
+/// on it and prints `<<"after", a>>` from the later action (exit 0, 2 distinct states); the
+/// compact set, which holds every visited state, must not stop the print at it
+#[test]
+fn a_symmetric_copy_stops_no_compact_print() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (tla, cfg) = write_spec(dir.path(), "SymPrint", SYM_PRINT_TLA, SYM_PRINT_CFG);
+    for backend in ["jit", "rustc"] {
+        let out = run(&[
+            "check",
+            arg(&tla),
+            arg(&cfg),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "4",
+            "--compact",
+            "16",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 2, "{backend}: {v}");
+        assert_eq!(prints(&v), ["<<\"after\", a>>"], "{backend}: {v}");
     }
 }
