@@ -226,14 +226,21 @@ impl<'s> Lossy<'s> {
             let refs = roots.iter().flat_map(|r| temp::refs(r).map(|(_, t)| t));
             out.extend(reached(&p.stmts, refs));
         }
-        if let Some(sh) = &sl.shown {
-            let mut temps = Vec::new();
-            for v in sh.vars.values().flatten() {
-                crate::stage::v_temps(v, &mut temps);
-            }
-            out.extend(reached(&sh.stmts, temps));
-        }
+        out.extend(self.shown_reach(sl));
         out
+    }
+
+    /// The temps the trace that prints slot `sl`'s successor, unpacked, reads: TLC prints it
+    /// where a constraint prunes it with a check that fails or raises an error on it
+    fn shown_reach(&self, sl: &Slot) -> HashSet<Temp> {
+        let Some(sh) = sl.shown.as_ref().filter(|_| !self.left.is_empty()) else {
+            return HashSet::new();
+        };
+        let mut temps = Vec::new();
+        for v in sh.vars.values().flatten() {
+            crate::stage::v_temps(v, &mut temps);
+        }
+        reached(&sh.stmts, temps)
     }
 
     /// Takes the checks with an index in `range` that hold a value `reads` holds, in order
@@ -343,18 +350,27 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         !stops_at(i) && !early_ix.contains(&i) && !fp.contains(&i)
     });
     let pruned_roots: HashSet<Temp> = lossy.pruned_reach(sl);
+    let shown_roots: HashSet<Temp> = lossy.shown_reach(sl);
     // TLC evaluates the guards and errors of Next in order, so a value a check reads is
-    // checked right before it
-    let in_order = |lossy: &mut Lossy, from: std::ops::Range<usize>, stops: Vec<usize>| {
+    // checked right before it; with `shown`, an error the check raises ends the trace at the
+    // successor, which prints the values `shown` holds
+    let in_order = |lossy: &mut Lossy,
+                    from: std::ops::Range<usize>,
+                    stops: Vec<usize>,
+                    shown: Option<&HashSet<Temp>>| {
         let mut out = Vec::new();
         for i in stops {
-            let reads = lossy.reach(&[&stop_of(i).0]);
+            let mut reads = lossy.reach(&[&stop_of(i).0]);
+            if let Some(shown) = shown.filter(|_| sl.cx.checks[i].1.raises()) {
+                reads.extend(shown.iter().copied());
+            }
             out.extend(lossy.take(from.clone(), &reads).into_iter().map(stop_of));
             out.push(stop_of(i));
         }
         out
     };
-    let mut stops_next = in_order(&mut lossy, next.clone(), pick_stops(next.clone()));
+    // an error Next raises ends the trace at the state it was built from
+    let mut stops_next = in_order(&mut lossy, next.clone(), pick_stops(next.clone()), None);
     // fingerprint checks include overflow stops (such as an unevaluated lazy set under a VIEW)
     // so they run after every constraint, including runtime `constraint_status(t)`
     let stops_fp: Vec<Stop> = fp
@@ -396,7 +412,12 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         }
         None => Vec::new(),
     };
-    let mut stops_action = in_order(&mut lossy, to_action.clone(), pick_stops(action));
+    let mut stops_action = in_order(
+        &mut lossy,
+        to_action.clone(),
+        pick_stops(action),
+        Some(&shown_roots),
+    );
     let action_refs: Vec<&str> = action_cons.iter().map(String::as_str).collect();
     let pre_action = before_prune(
         &mut lossy,

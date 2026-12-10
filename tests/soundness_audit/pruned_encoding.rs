@@ -29,6 +29,32 @@ fn assert_stops_before_reading(name: &str, body: &str, cfg: &str, inv: &str) {
     });
 }
 
+/// Checks module `name` as [`assert_stops_before_reading`] does, wanting tier 0 to stop
+/// with TLC's exit `exit` and error `kind`, its trace ending at the successor whose `s` TLC
+/// prints, unpacked, as `<<2>>`
+fn assert_stops_before_printing(name: &str, body: &str, cfg: &str, exit: i32, kind: &str) {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let tla = format!("---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\n{body}\n====\n");
+    let cfg = format!("INIT Init\nNEXT Next\n{cfg}\nCHECK_DEADLOCK FALSE\n");
+    check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
+        if at.split(' ').any(|w| w == AUTO_COLD) {
+            assert_eq!(code, Some(exit), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+            let trace: Vec<&str> = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{at}: no trace: {v}"))
+                .iter()
+                .map(|s| s["tla"]["s"].as_str().unwrap_or_default())
+                .collect();
+            assert_eq!(trace, ["<<0>>", "<<2>>"], "{at}: {v}");
+            return;
+        }
+        assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+    });
+}
+
 /// The state hints the packed layout takes `s`'s element range and cap from
 const SEQ_TYPE: &str = "TypeOK == (s \\in Seq(0..1)) /\\ (Len(s) <= 2)";
 
@@ -159,5 +185,47 @@ fn a_guard_reads_no_value_past_its_encoding() {
             "INVARIANT TypeOK"
         };
         assert_stops_before_reading(name, body, cfg, inv);
+    }
+}
+
+/// An error a constraint raises on the successor ends TLC's trace at that successor, which it
+/// prints unpacked: TLC 2026.11.28 prints `s = <<2>>`, where warpspec printed the wrapped
+/// `<<1>>` under TLC's exit code
+#[test]
+fn a_trace_prints_no_value_past_its_encoding() {
+    let vars = format!("VARIABLE s, z\n{SEQ_TYPE}\nInit == z = 0 /\\ s = <<0>>");
+    let except = "s' = [s EXCEPT ![1] = 2]";
+    let cases = [
+        // an ACTION_CONSTRAINT that divides by zero: exit 255
+        (
+            "ActionDiv",
+            format!("{vars}\nNext == z' = z /\\ {except}\nAC == (1 \\div z) > 0"),
+            "INVARIANT TypeOK\nACTION_CONSTRAINT AC",
+            255,
+            "next_evaluation",
+        ),
+        // an ACTION_CONSTRAINT whose Assert fails: exit 14
+        (
+            "ActionAssert",
+            format!(
+                "{vars}\nNext == z' = z /\\ {except}\nAC == z' = 0 /\\ Assert(FALSE, \"stop\")"
+            ),
+            "INVARIANT TypeOK\nACTION_CONSTRAINT AC",
+            14,
+            "assert",
+        ),
+        // a CONSTRAINT that divides by zero on the successor: exit 255
+        (
+            "ConstraintDiv",
+            format!(
+                "{vars}\nNext == z' = z + 1 /\\ {except}\nCC == z = 0 \\/ (1 \\div (z - 1)) > 0"
+            ),
+            "INVARIANT TypeOK\nCONSTRAINT CC",
+            255,
+            "next_evaluation",
+        ),
+    ];
+    for (name, body, cfg, exit, kind) in &cases {
+        assert_stops_before_printing(name, body, cfg, *exit, kind);
     }
 }
