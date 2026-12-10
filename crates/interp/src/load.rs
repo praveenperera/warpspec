@@ -2681,10 +2681,11 @@ impl<'a> Loader<'a> {
             .as_ref()
             .map(|n| state_level("VIEW", n))
             .transpose()?;
-        let (view_reads_var, view_uses_ctx) = match &view {
+        let (view_reads_var, view_uses_ctx, view_state_level) = match &view {
             Some(v) => {
                 let mut reads = vec![false; self.var_names.len()];
                 let mut ctx = false;
+                let mut state_level = false;
                 let mut seen_ops = vec![false; ops.len()];
                 fn walk_view(
                     e: &Expr,
@@ -2692,6 +2693,7 @@ impl<'a> Loader<'a> {
                     seen_ops: &mut [bool],
                     reads: &mut [bool],
                     ctx: &mut bool,
+                    state_level: &mut bool,
                 ) {
                     match e {
                         Expr::Var(i) | Expr::Primed(i) => {
@@ -2707,20 +2709,25 @@ impl<'a> Loader<'a> {
                             let idx = *id as usize;
                             if !seen_ops[idx] {
                                 seen_ops[idx] = true;
-                                walk_view(&ops[idx].body, ops, seen_ops, reads, ctx);
+                                walk_view(&ops[idx].body, ops, seen_ops, reads, ctx, state_level);
                             }
                         }
                         Expr::Builtin(bi, _) => match bi {
-                            Bi::TlcGet
-                            | Bi::TlcSet
-                            | Bi::TlcGetAndSet
-                            | Bi::Print
+                            Bi::TlcGet | Bi::TlcSet | Bi::TlcGetAndSet => {
+                                *ctx = true;
+                                *state_level = true;
+                            }
+                            Bi::Print
                             | Bi::PrintT
                             | Bi::RandomElement
                             | Bi::JavaTime
                             | Bi::DotDiGraph => *ctx = true,
+                            Bi::Java(Java::TlcTrace) => {
+                                *ctx = true;
+                                *state_level = true;
+                            }
                             Bi::Java(j)
-                                if matches!(j, Java::TlcTrace | Java::TlcFp)
+                                if matches!(j, Java::TlcFp)
                                     || j.reach() != crate::java::Reach::Pure =>
                             {
                                 *ctx = true;
@@ -2729,20 +2736,28 @@ impl<'a> Loader<'a> {
                         },
                         _ => {}
                     }
-                    e.each_child(&mut |c| walk_view(c, ops, seen_ops, reads, ctx));
+                    e.each_child(&mut |c| walk_view(c, ops, seen_ops, reads, ctx, state_level));
                 }
-                walk_view(v, &ops, &mut seen_ops, &mut reads, &mut ctx);
-                (reads, ctx)
+                walk_view(
+                    v,
+                    &ops,
+                    &mut seen_ops,
+                    &mut reads,
+                    &mut ctx,
+                    &mut state_level,
+                );
+                (reads, ctx, state_level)
             }
-            None => (Vec::new(), false),
+            None => (Vec::new(), false, false),
         };
         // TLC computes a constant VIEW at startup and refuses it where it normalizes, and
         // keeps it as an expression where it does not, which the interpreter does not follow;
         // a bare numeral or string it never computes, so that VIEW is the same on every state;
-        // TLCGet / TLCExt!Trace have minLevel = 1 in TLC so they are never constant views
+        // TLCGet, TLCSet, TLCGetAndSet, and TLCExt!Trace are not constant views in TLC,
+        // whereas constant-level builtins like PrintT still are.
         if let (Some(n), Some(e)) = (&cfg.view, &view)
             && level(e) == 0
-            && !view_uses_ctx
+            && !view_state_level
             && !matches!(e, Expr::Call(id, _) if literal(*id))
         {
             return Err(unsupported(format!("the VIEW {n}, a constant")));
@@ -4361,5 +4376,32 @@ mod tests {
             run.prints
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn constant_view_check_matches_tlc_state_level_builtins() {
+        let print_t = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x \\in {0, 1}\nNext == x' = x\nV == PrintT(1)\n====\n";
+        let err = match load_case(
+            "const_view_printt",
+            &[("M", print_t)],
+            "M",
+            "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n",
+        ) {
+            Err(e) => e,
+            Ok(_) => panic!("PrintT(1) is a constant VIEW in TLC and must be refused"),
+        };
+        assert!(
+            matches!(err, Stop::Unsupported(ref m) if m.contains("a constant")),
+            "{err:?}"
+        );
+
+        let tlc_get = "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\nInit == x \\in {0, 1}\nNext == x' = x\nV == TLCGet(\"level\")\n====\n";
+        load_case(
+            "state_view_tlcget",
+            &[("M", tlc_get)],
+            "M",
+            "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("TLCGet VIEW is accepted by TLC");
     }
 }
