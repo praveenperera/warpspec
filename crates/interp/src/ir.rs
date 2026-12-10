@@ -103,6 +103,8 @@ pub struct Bind {
     pub n: u32,
     pub tuple: bool,
     pub set: Expr,
+    /// Ranges over the set of the bind before it (`x, y \in S`), which TLC evaluates once
+    pub shares_set: bool,
 }
 
 /// The definitions of one LET, which share a frame: definition `i` is slot `i`

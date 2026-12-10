@@ -9,22 +9,19 @@ use crate::value::{
     self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
 };
 
-/// TLC's integers are 32-bit, and leaving that range raises TLC's module `EvalException`
-fn int(n: i64, what: &str) -> R<Value> {
-    int_expr(n, || {
-        format!("the value of {what}: TLC's integers are 32-bit")
-    })
-}
-
-/// TLC's integers are 32-bit, raising TLC's exact `Overflow when computing <expr>` message
-fn int_expr(n: i64, expr: impl FnOnce() -> String) -> R<Value> {
+/// TLC's integers are 32-bit, and leaving that range raises TLC's module `EvalException`,
+/// whose text names the operation as `Integers.java` writes it (`2147483647+1`), which
+/// `TLCExt!AssertError` compares
+fn int(n: i64, op: impl FnOnce() -> String) -> R<Value> {
     if n < i64::from(i32::MIN) || n > i64::from(i32::MAX) {
-        return Err(Fault::overflow(format!(
-            "Overflow when computing {}",
-            expr()
-        )));
+        return Err(overflow(op()));
     }
     Ok(Value::Int(n))
+}
+
+/// TLC's overflow error for the operation written `op`
+fn overflow(op: String) -> Fault {
+    Fault::overflow(format!("Overflow when computing {op}"))
 }
 
 /// The integer value of `v` for a standard-module operator, raising TLC's module `EvalException`
@@ -244,15 +241,15 @@ impl<'p> Machine<'p> {
         match bi {
             Bi::Plus => {
                 let (a, b) = cast("IntValue", "Plus")?;
-                int_expr(a + b, || format!("{a}+{b}"))
+                int(a + b, || format!("{a}+{b}"))
             }
             Bi::Minus => {
                 let (a, b) = cast("IntValue", "Minus")?;
-                int_expr(a - b, || format!("{a}-{b}"))
+                int(a - b, || format!("{a}-{b}"))
             }
             Bi::Times => {
                 let (a, b) = cast("IntValue", "Times")?;
-                int_expr(a * b, || format!("{a}*{b}"))
+                int(a * b, || format!("{a}*{b}"))
             }
             Bi::Div => {
                 let (a, b) = cast("IntValue", "Divide")?;
@@ -266,7 +263,7 @@ impl<'p> Machine<'p> {
                         "Overflow when computing -2147483648 \\div -1",
                     ));
                 }
-                int_expr(floor_div(a, b), || format!("{a} \\div {b}"))
+                int(floor_div(a, b), || format!("{a} \\div {b}"))
             }
             Bi::Mod => {
                 let (a, b) = cast("IntValue", "Mod")?;
@@ -275,7 +272,7 @@ impl<'p> Machine<'p> {
                         "The second argument of % should be a positive number, but instead it is: {b}"
                     )));
                 }
-                int_expr(a.rem_euclid(b), || format!("{a}%{b}"))
+                int(a.rem_euclid(b), || format!("{a}%{b}"))
             }
             Bi::Pow => {
                 let (a, b) = cast("IntValue", "Expt")?;
@@ -290,8 +287,8 @@ impl<'p> Machine<'p> {
                 let r = u32::try_from(b)
                     .ok()
                     .and_then(|b| a.checked_pow(b))
-                    .ok_or_else(|| Fault::overflow(format!("Overflow when computing {a}^{b}")))?;
-                int_expr(r, || format!("{a}^{b}"))
+                    .ok_or_else(|| overflow(format!("{a}^{b}")))?;
+                int(r, || format!("{a}^{b}"))
             }
             Bi::Lt => ints().map(|(a, b)| Value::Bool(a < b)),
             Bi::Gt => ints().map(|(a, b)| Value::Bool(a > b)),
@@ -303,7 +300,7 @@ impl<'p> Machine<'p> {
             }
             Bi::Neg => {
                 let a = cast_int(&ev(0)?, || int_method("IntValue", "Neg", 1))?;
-                int_expr(-a, || format!("-{a}"))
+                int(-a, || format!("-{a}"))
             }
             Bi::Nat => Ok(Value::Lazy(Rc::new(Lazy::Nat))),
             Bi::IntSet => Ok(Value::Lazy(Rc::new(Lazy::Int))),
@@ -555,7 +552,7 @@ impl<'p> Machine<'p> {
                 // inside ENABLED where TLC evaluates TLCGet("level")' at the current state's level
                 Value::Str(s) if s.as_str() == "level" => int(
                     (self.level.get() + u64::from(cx.primed && !cx.enabled)) as i64,
-                    "TLCGet(\"level\")",
+                    || "the value of TLCGet(\"level\")".to_string(),
                 ),
                 v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
                 v => Err(invalid_get_key(&v)),
@@ -896,7 +893,10 @@ impl<'p> Machine<'p> {
                         "Quantify of the non-enumerable set {set}"
                     )));
                 }
-                // TLC lists the set (`toSetEnum`, which -maxSetSize bounds) and walks it sorted
+                // TLC lists the set with `toSetEnum` and walks it sorted: an interval, a set
+                // enumeration and a SUBSET list into an array of their exact size, which
+                // -maxSetSize does not bound, any other set into a growing `ValueVec`, which
+                // it does, as `members` lists them
                 let xs = set.members(budget)?;
                 let mut n: u64 = 0;
                 for x in xs.iter() {

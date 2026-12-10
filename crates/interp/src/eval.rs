@@ -2015,9 +2015,19 @@ impl<'p> Machine<'p> {
         }
     }
 
-    /// The sets of each bound, evaluated in the scope around the binder
+    /// The sets of each bound, evaluated in the scope around the binder once per set written:
+    /// a bound sharing the set of the one before it (`x, y \in S`) reuses its value, as TLC
+    /// evaluates `S` once
     pub(crate) fn bind_sets(&self, binds: &'p [Bind], env: &Env<'p>, cx: &Ctx) -> R<Vec<Value>> {
-        binds.iter().map(|b| self.eval(&b.set, env, cx)).collect()
+        let mut sets: Vec<Value> = Vec::with_capacity(binds.len());
+        for b in binds {
+            let s = match sets.last() {
+                Some(prev) if b.shares_set => prev.clone(),
+                _ => self.eval(&b.set, env, cx)?,
+            };
+            sets.push(s);
+        }
+        Ok(sets)
     }
 
     /// The members of `members` that pass the filter `{b : body}`, onto `out`, under

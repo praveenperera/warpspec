@@ -513,7 +513,12 @@ P == (x # 0) /\\ []<>(x = 2)
             let (code, v) = check(dir.path(), "PropPruned", prop_pruned, cfg_pruned, b, extra);
             assert_eq!(code, Some(13), "{b} {extra:?}: {v}");
             assert_eq!(v["violation"]["kind"], "initial", "{b} {extra:?}: {v}");
-            assert_eq!(v["violation"]["property"], "P", "{b} {extra:?}: {v}");
+            // TLC names the conjunct it checks on the initial states by where it is written
+            // (exit 13, TLC 2026.11.28)
+            assert_eq!(
+                v["violation"]["property"], "line 7, col 7 to line 7, col 11 of module PropPruned",
+                "{b} {extra:?}: {v}"
+            );
             assert_eq!(xs(&v), vec![0], "{b} {extra:?}: {v}");
             assert_eq!(v["trace"][0]["pruned"], true, "{b} {extra:?}: {v}");
         }
@@ -528,7 +533,9 @@ P == (x # 0) /\\ []<>(x = 2)
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(13), "{b} tlc:\n{text}");
         assert!(
-            text.contains("Error: Property P is violated by the initial state:\nx = 0"),
+            text.contains(
+                "Error: Property line 7, col 7 to line 7, col 11 of module PropPruned is violated by the initial state:\nx = 0"
+            ),
             "{b} tlc:\n{text}"
         );
     }
@@ -547,7 +554,10 @@ P == (x # 0) /\\ []<>(x = 2)
             let (code, v) = check(dir.path(), "PropCounts", prop_counts, cfg_counts, b, extra);
             assert_eq!(code, Some(13), "{b} {extra:?}: {v}");
             assert_eq!(v["violation"]["kind"], "initial", "{b} {extra:?}: {v}");
-            assert_eq!(v["violation"]["property"], "P", "{b} {extra:?}: {v}");
+            assert_eq!(
+                v["violation"]["property"], "line 6, col 7 to line 6, col 11 of module PropCounts",
+                "{b} {extra:?}: {v}"
+            );
             assert_eq!(xs(&v), vec![0], "{b} {extra:?}: {v}");
         }
     }
@@ -1244,7 +1254,11 @@ P == (p = b) /\\ []<>(p = b)
         for extra in [&[][..], &["--spill", spill]] {
             let (code, v) = check(dir.path(), "LivenessTrace", tla, cfg, b, extra);
             assert_eq!(code, Some(13), "{b} {extra:?}: {v}");
-            assert_eq!(v["violation"]["property"], "P", "{b} {extra:?}: {v}");
+            assert_eq!(
+                v["violation"]["property"],
+                "line 8, col 7 to line 8, col 11 of module LivenessTrace",
+                "{b} {extra:?}: {v}"
+            );
             let trace = v["trace"]
                 .as_array()
                 .unwrap_or_else(|| panic!("a trace: {v}"));

@@ -52,7 +52,8 @@ use crate::ast;
 use crate::diag::{Diagnostic, Range};
 
 pub use from_ast::{
-    AstStep, Selections, Step, ast_path, canonical_name, expr_range, selection_name, spelling,
+    AstStep, Selections, Step, ast_path, canonical_name, expr_range, locate, selection_name,
+    spelling,
 };
 pub use instance::{Expanded, constant_arity, expand, operator_substitute};
 pub use rename::rename;
@@ -172,6 +173,10 @@ pub struct Bound {
     pub tuple: bool,
     /// The set they range over
     pub set: Ast,
+    /// Whether this name ranges over the set of the bound before it, written once for both as
+    /// `x, y \in S`. TLC evaluates such a set once for all its names, which a set that draws
+    /// at random (`RandomSubset`) or has effects tells apart from evaluating it per name
+    pub shares_set: bool,
 }
 
 /// An operator definition
@@ -433,6 +438,7 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
                 names: x.names.clone(),
                 tuple: x.tuple,
                 set: f(&x.set),
+                shares_set: x.shares_set,
             })
             .collect()
     };
@@ -441,6 +447,7 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
             names: x.names.clone(),
             tuple: x.tuple,
             set: f(&x.set),
+            shares_set: x.shares_set,
         })
     };
     let all = |v: &[Ast], f: &mut dyn FnMut(&Ast) -> Ast| -> Vec<Ast> { v.iter().map(f).collect() };

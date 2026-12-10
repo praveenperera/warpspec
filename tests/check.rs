@@ -2364,7 +2364,10 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
             "ActProp",
             151,
             None,
-            Some("The formula Grows is an action-level formula"),
+            Some(
+                "The formula Grows at line 8, col 10 to line 8, col 16 of module ActProp is an \
+                 action-level formula",
+            ),
         ),
         case("CdotRest", "CdotRest", 0, Some((2, 4, 2)), None),
         // the first action reads x' as x's current value, so x' = x holds there
@@ -7194,7 +7197,12 @@ mod continue_search {
         for line in text.lines() {
             if let Some(rest) = line.strip_prefix("Error: Invariant ") {
                 close(&mut open, &mut t);
-                let name = rest.split(' ').next().expect("a name").to_string();
+                // a name may be a location, `line 23, col 9 to ... of module M`
+                let name = rest
+                    .split(" is violated")
+                    .next()
+                    .expect("a name")
+                    .to_string();
                 *t.failed.entry(name.clone()).or_default() += 1;
                 open = Some((name, Vec::new()));
             } else if line == "Error: Deadlock reached." {
@@ -7423,9 +7431,9 @@ mod continue_search {
     }
 
     #[test]
-    fn a_property_of_several_clauses_is_one_failure() {
-        // TLC names each []P clause of Both by its location and reports 4 and 3 states; the
-        // report gathers them under Both
+    fn a_property_of_several_clauses_is_a_failure_for_each() {
+        // TLC names each []P clause of Both by where it is written and reports 4 and 3 states,
+        // the first at depth 3 and the second at depth 7
         let want = tlc("continue_grid_property-continue-w1.log");
         let (out, v) = continued(&[
             "check",
@@ -7435,17 +7443,26 @@ mod continue_search {
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(counts(&v), (want.distinct, want.generated, want.depth));
         let found = v["violations"].as_array().expect("violations");
-        assert_eq!(found.len(), 1, "{v}");
-        assert_eq!(found[0]["name"], "Both");
-        assert_eq!(
-            found[0]["states"].as_u64(),
-            Some(want.failed.values().sum())
-        );
-        assert_eq!(found[0]["states"], 7);
-        assert_eq!(found[0]["depth"], 3);
-        // TLC names both clauses `line ... of module ContinueGrid`, so its first trace is the
-        // first state failing either one, as the report's is
-        assert_eq!(steps(&found[0]["trace"]), want.first["line"]);
+        let clauses = [
+            (
+                "line 23, col 9 to line 23, col 17 of module ContinueGrid",
+                4,
+                3,
+            ),
+            (
+                "line 23, col 22 to line 23, col 34 of module ContinueGrid",
+                3,
+                7,
+            ),
+        ];
+        assert_eq!(found.len(), clauses.len(), "{v}");
+        for (f, (name, states, depth)) in found.iter().zip(clauses) {
+            assert_eq!(f["name"], name, "{v}");
+            assert_eq!(f["states"].as_u64(), Some(want.failed[name]), "{name}");
+            assert_eq!(f["states"], states, "{name}");
+            assert_eq!(f["depth"], depth, "{name}");
+            assert_eq!(steps(&f["trace"]), want.first[name], "{name}");
+        }
     }
 
     /// Every invariant an initial state fails, on the backend a machine without cargo runs: the

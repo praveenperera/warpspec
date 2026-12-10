@@ -1712,6 +1712,25 @@ pub(crate) struct CfgValues<'c> {
     pub(crate) skipped_defs: HashMap<String, String>,
 }
 
+/// The definitions of `modules` TLC computes in Java, by the module and name each was written
+/// as, wherever an EXTENDS or INSTANCE brought it
+fn java_defs(modules: &[Module]) -> HashSet<String> {
+    modules
+        .iter()
+        .flat_map(|m| {
+            m.defs.iter().filter_map(move |d| {
+                let (om, on) = m
+                    .origins
+                    .get(&d.name)
+                    .map_or((m.name.as_str(), d.name.as_str()), |(om, on)| {
+                        (om.as_str(), on.as_str())
+                    });
+                crate::bundled::java_computed(om, on).then(|| d.name.clone())
+            })
+        })
+        .collect()
+}
+
 /// The stager over `modules`, with the cfg's constants and substitutions, which stops
 /// past `max_temps` temporaries
 #[allow(clippy::too_many_arguments)]
@@ -1794,6 +1813,7 @@ pub(crate) fn new_gen<'a>(
             cfg_named: cfg.named().map(String::from).collect(),
             java_methods,
             skipped_defs,
+            java_defs: java_defs(modules),
             cfg_hidden: HashSet::new(),
             abstract_vars: std::mem::take(&mut uses.abstract_vars),
             inst_scope,
@@ -2047,6 +2067,7 @@ pub(crate) fn new_option_gen<'a>(
             // the root scope's Java-method and skipped-module names are the root's own
             java_methods: Default::default(),
             skipped_defs: Default::default(),
+            java_defs: Default::default(),
             cfg_hidden: HashSet::new(),
             seen: Default::default(),
             untracked: stage::Repr::Tuple,

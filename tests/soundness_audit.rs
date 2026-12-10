@@ -318,5 +318,17 @@ mod filtered_init;
 #[path = "soundness_audit/tlcget_keys.rs"]
 mod tlcget_keys;
 
+#[path = "soundness_audit/shared_draws.rs"]
+mod shared_draws;
+
+#[path = "soundness_audit/assert_error_text.rs"]
+mod assert_error_text;
+
+#[path = "soundness_audit/value_fingerprints.rs"]
+mod value_fingerprints;
+
+#[path = "soundness_audit/seq_emptiness.rs"]
+mod seq_emptiness;
+
 #[path = "soundness_audit/view_symmetry_cmp.rs"]
 mod view_symmetry_cmp;

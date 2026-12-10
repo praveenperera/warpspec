@@ -331,7 +331,9 @@ fn the_other_live_models_reach_the_cpu_verdicts() {
         ),
         (
             "live_counter_init",
-            Verdict::InitialViolated("StartsHigh".into()),
+            Verdict::InitialViolated(
+                "line 22, col 15 to line 22, col 19 of module LiveCounter".into(),
+            ),
             1,
             1,
         ),

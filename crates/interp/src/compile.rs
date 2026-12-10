@@ -627,6 +627,7 @@ impl<'a> Compiler<'a> {
             n: b.names.len() as u32,
             tuple: b.tuple,
             set: self.expr(&b.set),
+            shares_set: b.shares_set,
         }
     }
 

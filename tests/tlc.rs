@@ -3037,6 +3037,29 @@ fn the_config_record_is_the_runs() {
     }
 }
 
+/// `TLCFP` gives TLC's value under the run's `-fp` polynomial on the generator and on tier 0:
+/// TlcfpValues holds under `-fp 3` and fails its first ASSUME under `-fp 0`, as in TLC
+/// (TLC 2026.11.28)
+#[test]
+fn tlcfp_is_tlcs_under_the_runs_polynomial() {
+    for backend in ["jit", "rustc", "interp"] {
+        let (code, text) = one_worker(backend, "TlcfpValues", &["-fp", "3"]);
+        assert_eq!(code, Some(0), "{backend} -fp 3: {text}");
+        assert!(
+            text.contains("2 states generated, 1 distinct states found, 0 states left on queue.\n"),
+            "{backend} -fp 3: {text}"
+        );
+        let (code, text) = one_worker(backend, "TlcfpValues", &["-fp", "0"]);
+        assert_eq!(code, Some(10), "{backend} -fp 0: {text}");
+        assert!(
+            text.contains(
+                "Error: Assumption line 6, col 8 to line 6, col 45 of module TlcfpValues is false.\n"
+            ),
+            "{backend} -fp 0: {text}"
+        );
+    }
+}
+
 /// The POSTCONDITIONs' replay of the ASSUMEs reads the processes they ran with the run's
 /// seed, which the generation that ran them had too (TLC 2026.11.28)
 #[cfg(unix)]

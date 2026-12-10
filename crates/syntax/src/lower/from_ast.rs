@@ -134,6 +134,15 @@ pub fn expr_range(module: &ast::Module, def_name: &str, path: &[AstStep]) -> Opt
     walk_expr(body, path)
 }
 
+/// SANY's `toString` of the lowered node `target` (matched by pointer identity) inside `body`,
+/// the lowered right-hand side of definition `def_name` of the parsed `module`:
+/// `line a, col b to line c, col d of module M`, which TLC names a PROPERTY's conjuncts by
+pub fn locate(module: &ast::Module, def_name: &str, body: &Ast, target: &Ast) -> Option<String> {
+    let path = ast_path(body, target)?;
+    let range = expr_range(module, def_name, &path)?;
+    Some(format!("{range} of module {}", module.name.name))
+}
+
 fn find_def_body<'a>(module: &'a ast::Module, def_name: &str) -> Option<&'a ast::Expr> {
     // match the last definition of `def_name`, matching how the generator indexes module defs
     let mut found = None;
@@ -583,13 +592,15 @@ impl Lowerer<'_> {
                     names: b.names.iter().map(|n| n.name.to_string()).collect(),
                     tuple: true,
                     set,
+                    shares_set: false,
                 });
             } else {
-                for n in &b.names {
+                for (i, n) in b.names.iter().enumerate() {
                     out.push(Bound {
                         names: vec![n.name.to_string()],
                         tuple: false,
                         set: set.clone(),
+                        shares_set: i > 0,
                     });
                 }
             }
@@ -602,6 +613,7 @@ impl Lowerer<'_> {
             names: bound.names.iter().map(|n| n.name.to_string()).collect(),
             tuple: bound.tuple,
             set: self.expr(&bound.set)?,
+            shares_set: false,
         })
     }
 
@@ -612,6 +624,7 @@ impl Lowerer<'_> {
                 names: vec![n.name.to_string()],
                 tuple: false,
                 set: Ast::Ident(UNBOUNDED.to_owned()),
+                shares_set: false,
             })
             .collect()
     }
@@ -872,6 +885,7 @@ impl Lowerer<'_> {
                     names: names.iter().map(|n| n.name.to_string()).collect(),
                     tuple: *tuple,
                     set,
+                    shares_set: false,
                 };
                 Ast::Choose(Box::new(bound), self.boxed(body)?)
             }

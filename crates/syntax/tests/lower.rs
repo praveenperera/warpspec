@@ -86,6 +86,15 @@ fn bound(n: &str, set: Ast) -> Bound {
         names: vec![n.to_owned()],
         tuple: false,
         set,
+        shares_set: false,
+    }
+}
+
+/// A name written after another over the same set, as `y` in `x, y \in S`
+fn shared(n: &str, set: Ast) -> Bound {
+    Bound {
+        shares_set: true,
+        ..bound(n, set)
     }
 }
 
@@ -211,11 +220,12 @@ TQ == \EE t : t = x
             true,
             vec![
                 bound("a", pair.clone()),
-                bound("b", pair),
+                shared("b", pair),
                 Bound {
                     names: vec!["c".into(), "d".into()],
                     tuple: true,
                     set: Ast::SetEnum(vec![Ast::Tuple(vec![num(1), num(2)])]),
+                    shares_set: false,
                 },
             ],
             Box::new(bin("=", id("a"), id("c"))),
@@ -241,6 +251,7 @@ TQ == \EE t : t = x
         names: vec!["v".into(), "w".into()],
         tuple: true,
         set: pairs.clone(),
+        shares_set: false,
     };
     assert_eq!(
         *body(&m, "ChIn"),
@@ -250,6 +261,7 @@ TQ == \EE t : t = x
         names: vec!["a".into(), "b".into()],
         tuple: true,
         set: pairs,
+        shares_set: false,
     };
     assert_eq!(
         *body(&m, "Filter"),
@@ -261,13 +273,13 @@ TQ == \EE t : t = x
         *body(&m, "Map"),
         Ast::SetMap(
             Box::new(sum.clone()),
-            vec![bound("a", one.clone()), bound("b", one.clone())]
+            vec![bound("a", one.clone()), shared("b", one.clone())]
         )
     );
     assert_eq!(
         *body(&m, "Fn"),
         Ast::FuncCons(
-            vec![bound("a", one.clone()), bound("b", one)],
+            vec![bound("a", one.clone()), shared("b", one)],
             Box::new(sum)
         )
     );
@@ -758,7 +770,7 @@ pair[a, b \in Nat] == a + b
     assert_eq!(
         *body(&m, "pair"),
         Ast::FuncCons(
-            vec![bound("a", nat.clone()), bound("b", nat.clone())],
+            vec![bound("a", nat.clone()), shared("b", nat.clone())],
             Box::new(apply("pair!app", vec![Ast::Tuple(vec![id("a"), id("b")])]))
         )
     );

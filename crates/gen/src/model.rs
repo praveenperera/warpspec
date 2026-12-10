@@ -286,9 +286,10 @@ type BoundAtom = ((String, Vec<Step>), Measure, Option<i64>, Option<i64>);
 
 impl<'a> Gen<'a> {
     /// Whether `a` is a conjunction of `[]P` with each P a state predicate, collecting the Ps
-    /// with the names TLC reports them by; `inner` is the innermost definition holding `a`,
-    /// and `depth` how many conjunctions and names deep `a` is, past which a recursive
-    /// definition is left to the liveness split, which refuses it
+    /// with the names TLC reports them by; `inner` is the name `a` was reached under (the
+    /// PROPERTY's, where a conjunct is written, or the innermost definition's), and `depth`
+    /// how many conjunctions and names deep `a` is, past which a recursive definition is left
+    /// to the liveness split, which refuses it, as it does a conjunct with no location
     pub(crate) fn boxed_state_preds(
         &self,
         inner: &str,
@@ -300,9 +301,11 @@ impl<'a> Gen<'a> {
             return false;
         }
         match a {
-            Ast::And(xs) => xs
-                .iter()
-                .all(|x| self.boxed_state_preds(inner, x, out, depth + 1)),
+            // TLC names each conjunct by where it is written (SpecProcessor.processConfigProps)
+            Ast::And(xs) => xs.iter().all(|x| {
+                self.expr_loc(x)
+                    .is_some_and(|by| self.boxed_state_preds(&by, x, out, depth + 1))
+            }),
             Ast::Temporal("[]", xs) if xs.len() == 1 => {
                 // TLC checks `[][]P`, also through a name such as `Q == []P` in `[]Q`,
                 // through its tableau as it expands each state, which the liveness split

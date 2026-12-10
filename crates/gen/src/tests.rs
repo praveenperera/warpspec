@@ -2077,7 +2077,8 @@ fn spec_parts_and_runtime_operators_under_liveness_follow_tlc() {
             "actionprop",
             main("Spec == Init /\\ [][Next]_x\nGrows == x' >= x"),
             "SPECIFICATION Spec\nPROPERTY Grows\n",
-            "The formula Grows is an action-level formula",
+            "The formula Grows at line 7, col 10 to line 7, col 16 of module Main is an \
+             action-level formula",
         ),
         (
             "printlive",

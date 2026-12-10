@@ -370,17 +370,17 @@ impl CheckKind {
 }
 
 /// A conjunct of a PROPERTY that TLC checks as it searches, rather than in its liveness pass,
-/// with the name of the innermost definition it was reached through, which TLC reports a
-/// violation under when the conjunct is that definition's whole body (else it reports the
-/// conjunct's place in the source)
+/// with the name TLC reports its violation by (`SpecProcessor.processConfigProps`): the
+/// PROPERTY's, where the innermost conjunct holding it is written, or the innermost definition
+/// it was unfolded from, whichever TLC met last
 enum Part<'a> {
     /// `[]P` for a state predicate P, which TLC checks on every state as an invariant: under
-    /// P's name when P is a definition's, else under the innermost definition holding the `[]`
-    Always(&'a str, &'a Ast),
+    /// P's name when P is a bare name, else under the name the `[]` was reached by
+    Always(String, &'a Ast),
     /// A state predicate, which TLC checks on the initial states
-    Init(&'a str, &'a Ast),
+    Init(String, &'a Ast),
     /// `[A]_v` of a `[][A]_v`, which TLC checks on every step it generates
-    Action(&'a str, &'a Ast),
+    Action(String, &'a Ast),
     /// A temporal conjunct beyond these, which only a liveness check decides, whether it
     /// is the PROPERTY's whole formula, and whether it was wrapped in `Ast::Label`
     Live(bool, bool, &'a Ast),
@@ -540,6 +540,29 @@ pub(crate) fn load_for_worker(
         Some(interner_names),
         Some(&snapshot.modules),
     )
+}
+
+/// The parsed syntax trees of the modules `checked` loaded beyond the standard ones, and of
+/// the modules nested in them, by name
+fn parsed_modules(
+    checked: &warpspec_syntax::Checked,
+) -> HashMap<String, Rc<warpspec_syntax::ast::Module>> {
+    fn add(
+        m: &Rc<warpspec_syntax::ast::Module>,
+        out: &mut HashMap<String, Rc<warpspec_syntax::ast::Module>>,
+    ) {
+        out.insert(m.name.name.to_string(), m.clone());
+        for u in &m.units {
+            if let warpspec_syntax::ast::Unit::Module(inner) = u {
+                add(&Rc::new((**inner).clone()), out);
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for f in checked.sources().iter().filter(|f| !f.standard) {
+        add(&f.module, &mut out);
+    }
+    out
 }
 
 fn load_inner(
@@ -760,6 +783,7 @@ fn load_inner(
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(&checked);
     loader.substitutions = substitutions;
+    loader.parsed = parsed_modules(&checked);
     let mut prog = loader.finish(&cfg, opts, &fresh)?;
     if interner_names.is_none()
         && let Some(root_sf) = checked
@@ -1341,6 +1365,9 @@ struct Loader<'a> {
     replaced_defs: HashSet<OpId>,
     /// Names whose cfg `CONSTANT X <- literal/const` replacement was folded into `self.consts`
     replaced_consts: HashSet<String>,
+    /// The parsed syntax trees of the loaded modules beyond the standard ones, nested ones
+    /// too, by name, which say where a lowered expression is written ([`Self::locate`])
+    parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
 }
 
 /// What a cfg replacement of a standard operator, `Seq <- LimitedSeq`, may reach
@@ -1390,6 +1417,7 @@ impl<'a> Loader<'a> {
             renamed,
             replaced_defs: HashSet::new(),
             replaced_consts: HashSet::new(),
+            parsed: HashMap::new(),
         };
         for (mi, m) in modules.iter().enumerate() {
             for d in &m.defs {
@@ -1786,6 +1814,22 @@ impl<'a> Loader<'a> {
             return None;
         }
         self.def_named(n)
+    }
+
+    /// Where the expression `a`, part of a definition's body, is written, as SANY's `toString`
+    /// of it gives it, `line a, col b to line c, col d of module M`, which TLC names a
+    /// PROPERTY's conjunct by
+    fn locate(&self, a: &Ast) -> Option<String> {
+        self.defs
+            .iter()
+            .zip(&self.origins)
+            .find_map(|(d, (m, n))| lower::locate(self.parsed.get(m)?, n, &d.body, a))
+    }
+
+    /// Whether definition `id` was written in a standard or library module warpspec bundles,
+    /// some of whose operators TLC computes in Java rather than by their definitions
+    fn library_def(&self, id: OpId) -> bool {
+        bundled::source(&self.origins[id as usize].0).is_some()
     }
 
     fn def_named(&self, n: &str) -> Option<(OpId, &Rc<Def>)> {
@@ -2665,7 +2709,7 @@ impl<'a> Loader<'a> {
                 if level(&e) > most {
                     return Err(liveness());
                 }
-                out.push((name.to_string(), e));
+                out.push((name, e));
             }
             let mut how = Vec::new();
             if !always.is_empty() {
@@ -3378,10 +3422,10 @@ impl<'a> Loader<'a> {
     /// and state predicates P, free of temporal operators and primes, `[][A]_v`, [`Part::Live`]
     /// for each other temporal conjunct, which only a liveness check decides, and
     /// [`Part::Opaque`] for a form the split does not see through; `whole` when no conjunction
-    /// holds `a`
+    /// holds `a`, and `name` the name TLC reached `a` under ([`Part`])
     fn safety_parts<'b>(
         &'b self,
-        name: &'b str,
+        name: &str,
         a: &'b Ast,
         whole: bool,
         out: &mut Vec<Part<'b>>,
@@ -3398,56 +3442,134 @@ impl<'a> Loader<'a> {
             // ones to `Part::Opaque`
             Ast::Label(inner) => {
                 if self.state_level(inner) {
-                    out.push(Part::Init(name, inner));
+                    out.push(Part::Init(name.to_string(), inner));
                 } else if self.has_temporal(inner, 0) {
                     out.push(Part::Live(whole, true, inner));
                 } else {
                     out.push(Part::Opaque(whole, a));
                 }
             }
-            Ast::And(xs) => xs
-                .iter()
-                .try_for_each(|x| self.safety_parts(name, x, false, out, depth + 1))?,
+            // TLC names each conjunct by where it is written (SpecProcessor.processConfigProps)
+            Ast::And(xs) => {
+                for x in xs {
+                    let by = self.locate(x).ok_or_else(|| {
+                        unsupported(
+                            "a PROPERTY conjunct with no source location, which TLC names a \
+                             violation of it by",
+                        )
+                    })?;
+                    self.safety_parts(&by, x, false, out, depth + 1)?;
+                }
+            }
             Ast::Temporal("[]", xs) if xs.len() == 1 => {
-                // the name of the definition `[]` is applied to, through any others
-                let (inner, x) = self.unfold_named(name, &xs[0]);
-                match x {
+                match self.unfold(&xs[0]) {
                     // TLC checks `[][]P` through its tableau as it expands each state, so a
                     // deadlock or an error there comes first; it is not the invariant `[]P`
                     Ast::Temporal("[]", _) => out.push(Part::Live(whole, false, a)),
-                    Ast::BoxAction(..) => out.push(Part::Action(inner, x)),
+                    x @ Ast::BoxAction(..) => out.push(Part::Action(name.to_string(), x)),
                     // TLC checks `[]P` as an invariant wherever P is of state level, an
                     // ENABLED in it too (`Spec.getLevel` below 2)
                     _ if self.state_level(&xs[0]) => {
                         // TLC names a violated []P by P when P is a bare name, one step only,
                         // be it a definition, variable, constant or TRUE and FALSE, and
-                        // otherwise by the definition holding the `[]`
+                        // otherwise by the name the `[]` was reached under
                         let by = match &xs[0] {
                             Ast::Ident(n) => n.as_str(),
                             Ast::Bool(true) => "TRUE",
                             Ast::Bool(false) => "FALSE",
                             _ => name,
                         };
-                        out.push(Part::Always(by, &xs[0]));
+                        out.push(Part::Always(by.to_string(), &xs[0]));
                     }
                     _ => out.push(Part::Live(whole, false, a)),
                 }
             }
             Ast::Ident(_) if !std::ptr::eq(self.unfold(a), a) => {
-                let (inner, x) = self.unfold_named(name, a);
-                self.safety_parts(inner, x, whole, out, depth + 1)?
+                let (inner, x) = self.unfold_named(a);
+                self.safety_parts(inner.unwrap_or(name), x, whole, out, depth + 1)?
             }
             Ast::Temporal(..) | Ast::BoxAction(..) => out.push(Part::Live(whole, false, a)),
             // TLC splits a conjunction an applied operator holds into conjuncts, through its
             // arguments, and stops on one it holds as FALSE ("The spec is trivially false"),
             // which checking the application as one predicate would not
             Ast::Apply(..) if self.applies_a_conjunction(a, 0) => out.push(Part::Opaque(whole, a)),
-            _ if self.primeless(a) => out.push(Part::Init(name, a)),
+            _ if self.primeless(a) => match self.init_name(name, a, &None, 0) {
+                Some(by) => out.push(Part::Init(by, a)),
+                None => out.push(Part::Opaque(whole, a)),
+            },
             // TLC expands `\A k \in S: [](x # k)`, `Check(0)` and `LET P == .. IN []P`
             // into the invariants they hold, scoped as written, which the split does not
             _ => out.push(Part::Opaque(whole, a)),
         }
         Ok(())
+    }
+
+    /// The name TLC reports the state predicate `a` by, a PROPERTY conjunct it reached under
+    /// `name` in `scope`: TLC unfolds a definition, a LET's too, or an application of an
+    /// operator that is not RECURSIVE, naming what it unfolds to by that operator, and an
+    /// argument reached through a parameter under the name it had
+    /// (`SpecProcessor.processConfigProps`). None where TLC splits `a` into checks of their
+    /// own, such as the instances of a `\A` over a domain it computes at startup, which it
+    /// refuses where there are none, or where the interpreter does not follow how TLC unfolds it
+    fn init_name<'b>(
+        &'b self,
+        name: &str,
+        a: &'b Ast,
+        scope: &SpecScope<'b>,
+        depth: u32,
+    ) -> Option<String> {
+        if depth > UNFOLD_DEPTH {
+            return None;
+        }
+        match a {
+            Ast::And(_) | Ast::Quant(true, ..) => None,
+            Ast::Let(defs, body) => self.init_name(name, body, &spec_let(scope, defs), depth + 1),
+            Ast::Ident(n) => match spec_lookup(scope, n) {
+                Some(SpecBound::Param(_, arg, up)) => self.init_name(name, arg, up, depth + 1),
+                Some(SpecBound::Let(d, up)) if d.params.is_empty() => {
+                    self.init_name(n, &d.body, up, depth + 1)
+                }
+                Some(SpecBound::Let(..)) => None,
+                None if self.vars.contains_key(n) || self.consts.contains_key(n) => {
+                    Some(name.to_string())
+                }
+                None => match self.def_named(n) {
+                    Some((id, d)) if d.params.is_empty() && !self.library_def(id) => {
+                        self.init_name(n, &d.body, &None, depth + 1)
+                    }
+                    _ => None,
+                },
+            },
+            Ast::Apply(n, args) => {
+                let (d, up) = match spec_lookup(scope, n) {
+                    Some(SpecBound::Let(d, up)) => (*d, up.clone()),
+                    Some(SpecBound::Param(..)) => return None,
+                    // TLC computes a standard module's operators, and a library module's it has
+                    // Java for, in Java; the interpreter leaves a library operator to the
+                    // compiled tiers, which tell them apart
+                    None => match self.def_named(n) {
+                        Some((id, d))
+                            if !is_standard_op(n) && !n.contains('!') && !self.library_def(id) =>
+                        {
+                            (d, None)
+                        }
+                        _ => return None,
+                    },
+                };
+                if d.params.len() != args.len() || d.op_arity.iter().any(|&k| k > 0) {
+                    return None;
+                }
+                // TLC leaves a RECURSIVE operator whole
+                if self.reaches(n, &d.body, &mut HashSet::new(), 0) {
+                    return Some(name.to_string());
+                }
+                let inner = d.params.iter().zip(args).fold(up, |up, (p, arg)| {
+                    spec_bind(up, SpecBound::Param(p.as_str(), arg, scope.clone()))
+                });
+                self.init_name(n, &d.body, &inner, depth + 1)
+            }
+            _ => Some(name.to_string()),
+        }
     }
 
     /// Whether the application `a` stands for a conjunction or a LET TLC may split: its
@@ -3481,13 +3603,14 @@ impl<'a> Loader<'a> {
         }
     }
 
-    /// [`Self::unfold`], with the name of the last definition it unfolded, else `name`
-    fn unfold_named<'b>(&'b self, name: &'b str, a: &'b Ast) -> (&'b str, &'b Ast) {
-        let (mut name, mut a) = (name, a);
+    /// [`Self::unfold`], with the name of the last definition it unfolded, none where it
+    /// unfolded none
+    fn unfold_named<'b>(&'b self, a: &'b Ast) -> (Option<&'b str>, &'b Ast) {
+        let (mut name, mut a) = (None, a);
         for _ in 0..64 {
             match a {
                 Ast::Ident(n) if !self.vars.contains_key(n) => match self.def_named(n) {
-                    Some((_, d)) if d.params.is_empty() => (name, a) = (n.as_str(), &d.body),
+                    Some((_, d)) if d.params.is_empty() => (name, a) = (Some(n.as_str()), &d.body),
                     _ => break,
                 },
                 _ => break,

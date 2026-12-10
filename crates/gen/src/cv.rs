@@ -779,8 +779,8 @@ impl CV {
 
     /// Whether this constant set is empty as TLC's `isEmpty()` tells it, raising the errors it
     /// raises: it asks an interval its size, which fails past 2^31 - 1 members, and fails on a
-    /// value that is not a set, on `Seq(S)` and on `Any`. A union or difference, which TLC
-    /// answers by listing as it built it, is refused
+    /// value that is not a set and on `Any`. A union or difference, which TLC answers by
+    /// listing as it built it, is refused
     pub fn tlc_is_empty(&self) -> R<bool> {
         self.tlc_is_empty_in(None)
     }
@@ -798,8 +798,13 @@ impl CV {
         };
         match &**sym {
             Sym::Interval(..) => Ok(self.tlc_size_in(ord)? == 0),
-            Sym::Nat | Sym::Int | Sym::Str | Sym::Subset(_) | Sym::Perms(_) => Ok(false),
-            Sym::Seq(_) | Sym::Any => Err(eval_error(format!(
+            // `Seq(S)` holds `<<>>`, and TLC's Sequences answers by its bound, which `Seq` sets
+            // to 2^31 - 1, so never empty
+            Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Subset(_) | Sym::Perms(_) => {
+                Ok(false)
+            }
+            // AnySet leaves `isEmpty` to UserObj, which fails
+            Sym::Any => Err(eval_error(format!(
                 "Attempted to check whether {self} is empty, which TLC does not answer"
             ))),
             Sym::FuncSet(d, c) => Ok(!d.tlc_is_empty_in(ord)? && c.tlc_is_empty_in(ord)?),
@@ -2711,5 +2716,20 @@ mod tests {
         )])));
         assert!(!empty.member(&rec_set, &ord).unwrap());
         assert!(tup2.member(&rec_set, &ord).is_err());
+    }
+
+    /// TLC's `Seq(S)` answers `isEmpty()` with FALSE, so a function set over it has one member
+    /// for a singleton codomain and none for an empty one (TLC 2026.11.28)
+    #[test]
+    fn seq_is_never_empty() {
+        let sym = |s: Sym| CV::Sym(Box::new(s));
+        let seq = |xs: Vec<CV>| sym(Sym::Seq(CV::set(xs)));
+        assert_eq!(seq(vec![]).tlc_is_empty(), Ok(false));
+        let onto = |d: CV, r: Vec<CV>| sym(Sym::FuncSet(d, CV::set(r)));
+        assert_eq!(onto(seq(vec![]), vec![CV::Int(0)]).tlc_size(), Ok(1));
+        assert_eq!(onto(seq(vec![CV::Int(1)]), vec![]).tlc_size(), Ok(0));
+        assert_eq!(onto(seq(vec![CV::Int(1)]), vec![]).tlc_is_empty(), Ok(true));
+        // AnySet leaves isEmpty to UserObj, which fails
+        assert!(sym(Sym::Any).tlc_is_empty().is_err());
     }
 }

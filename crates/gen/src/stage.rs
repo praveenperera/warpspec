@@ -39,6 +39,7 @@ use map::holds_map;
 use set_build::SetBuild;
 use temp::Temp;
 mod fold;
+mod java_ops;
 mod repr;
 mod rtfun;
 mod sparse;
@@ -1118,6 +1119,10 @@ pub struct Cx {
     /// already staged on this branch, so each is staged once (call by need); copy-on-write so
     /// `Cx::clone` stays O(1) across branch forks
     pub memo: Option<Rc<HashMap<String, Memo>>>,
+    /// The values, with their record field order, of the arguments of expression calls the
+    /// startup and `ALIAS` evaluation has already read, by the argument and its frame, so a
+    /// draw or effect in one runs once however often the body reads it (TLC's `LazyValue`)
+    pub(crate) shaped_args: Option<Rc<HashMap<(usize, u64), crate::alias::Shaped>>>,
     /// For each memoized staging in progress: how many conds were pushed when it began, and
     /// the checks it raised, each with the conds pushed since
     pub logs: Vec<Log>,
@@ -2100,10 +2105,11 @@ fn conds_disjoint(p: &[String], q: &[String]) -> bool {
     })
 }
 
-/// Where a lazy binding was introduced: an expression LET caches a volatile read or effect
-/// once per evaluation (TLC's `LazyValue`), an action LET or by-name operator argument
-/// re-evaluates at each use, and `CallArg` memoizes a random-drawing operator argument
-/// call-by-need on first reference within one call (never evaluating if unused).
+/// Where a lazy binding was introduced: an expression LET or an operator argument of a call
+/// in an expression caches a volatile read or effect once per evaluation (TLC's `LazyValue`),
+/// an action LET or an argument of a call TLC walks as an action re-evaluates at each use,
+/// and `CallArg` memoizes a random-drawing operator argument call-by-need on first reference
+/// within one call (never evaluating if unused)
 #[derive(Clone)]
 pub enum LazyFrom {
     Expr,
@@ -2690,6 +2696,9 @@ pub struct GenCore<'a> {
     /// Definitions in the root scope owned by an unlowered non-Java module (such as `TLAPS` or
     /// `Reals`), mapped to that module's name
     pub skipped_defs: HashMap<String, String>,
+    /// The definitions of loaded modules TLC computes in Java ([`crate::bundled::java_computed`]),
+    /// which TLC never unfolds as it splits a PROPERTY into its checks
+    pub java_defs: HashSet<String>,
     /// Another module's LOCAL definitions, which are no definitions the cfg sees
     pub cfg_hidden: HashSet<String>,
     /// The definitions `I!__sub_x` INSTANCE adds for each substituted variable x of a module,
@@ -17187,7 +17196,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
     }
 
-    /// The scope a call's body runs in: the operator's own scope plus its parameters
+    /// The scope a call's body runs in: the operator's own scope plus its parameters, each
+    /// argument bound as a lazy value introduced `from` an expression or an action walk
     pub fn bind_call(
         &self,
         callee: &Env<'a>,
@@ -17195,6 +17205,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         arity: Option<&'a [usize]>,
         args: &'a [Ast],
         caller: &Env<'a>,
+        from: LazyFrom,
     ) -> R<Env<'a>> {
         if params.len() != args.len() {
             return Err(format!(
@@ -17208,7 +17219,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let b = if arity.map(|ar| ar[i] > 0).unwrap_or(false) {
                 self.op_arg(caller, a)?
             } else {
-                Bind::Lazy(a, caller.clone(), LazyFrom::Action)
+                Bind::Lazy(a, caller.clone(), from.clone())
             };
             env = bind(&env, p, b);
         }
@@ -18492,15 +18503,29 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(CV::Tup(order.into_iter().map(|i| xs[i].clone()).collect()))
     }
 
-    /// The body and scope of a user operator call, if `n` names one
+    /// The body and scope of a user operator call, if `n` names one, its arguments
+    /// re-evaluated at each use, as TLC's walk of an action (`getNextStates`) reads them
     pub fn user_call(
         &self,
         env: &Env<'a>,
         n: &str,
         args: &'a [Ast],
     ) -> R<Option<(&'a Ast, Env<'a>)>> {
+        self.user_call_from(env, n, args, LazyFrom::Action)
+    }
+
+    /// The body and scope of a user operator call, if `n` names one, its arguments bound as
+    /// lazy values introduced `from` an expression (evaluated once, as TLC's `evalAppl` caches
+    /// a `LazyValue`) or an action walk
+    pub(crate) fn user_call_from(
+        &self,
+        env: &Env<'a>,
+        n: &str,
+        args: &'a [Ast],
+        from: LazyFrom,
+    ) -> R<Option<(&'a Ast, Env<'a>)>> {
         if let Some(Bind::Op(ps, ar, body, e)) = lookup(env, n).cloned() {
-            return Ok(Some((body, self.bind_call(&e, ps, ar, args, env)?)));
+            return Ok(Some((body, self.bind_call(&e, ps, ar, args, env, from)?)));
         }
         if lookup(env, n).is_some() {
             return Ok(None);
@@ -18515,7 +18540,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         match self.defs.get(n) {
             Some(d) if !d.params.is_empty() => Ok(Some((
                 &d.body,
-                self.bind_call(&None, &d.params, Some(&d.op_arity), args, env)?,
+                self.bind_call(&None, &d.params, Some(&d.op_arity), args, env, from)?,
             ))),
             _ => Ok(None),
         }
@@ -18576,11 +18601,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 return Ok(v);
             }
         }
-        if let Some((body, mut e)) = self.user_call(env, n, args)? {
-            // TLC is call-by-need: arguments are evaluated lazily on first reference and
-            // cached for the call, never evaluated if unused. Wrap any 0-arity argument
-            // reaching a Randomization/RandomElement draw in `LazyFrom::CallArg` so
-            // multiple references observe the same draw while unused arguments do not run.
+        // TLC's evalAppl caches each argument's value at its first use (a LazyValue), so an
+        // argument that draws at random or has effects is evaluated once per call, and never
+        // if unused
+        if let Some((body, mut e)) = self.user_call_from(env, n, args, LazyFrom::Expr)? {
+            // a 0-arity argument reaching a Randomization/RandomElement draw gets a cell of its
+            // own per call (`LazyFrom::CallArg`), so every reference observes the same draw
             if let Some(Bind::Op(ps, ar, _, _)) = self.op_named(env, n) {
                 for (i, (p, a)) in ps.iter().zip(args).enumerate() {
                     if ar.map(|ar| ar[i] > 0).unwrap_or(false) {
@@ -18968,6 +18994,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let s = self.ev(cx, env, &args[0])?;
                 let op = self.op_arg(env, &args[1])?;
                 return self.select_seq(cx, &s, &op);
+            }
+            // TLC's Java folds each copy of each key onto the accumulator, in its order of
+            // the bag's keys, where the definition folds each key's images once
+            "FoldBag" if args.len() == 3 && self.natives.contains("FoldBag") => {
+                let op = self.op_arg(env, &args[0])?;
+                let base = self.ev(cx, env, &args[1])?;
+                let bag = self.ev(cx, env, &args[2])?;
+                return self.fold_bag(cx, &op, base, &bag);
+            }
+            // TLC's Java lists the set and counts the members its test holds of, which
+            // -maxSetSize bounds by how TLC holds the set rather than by the count
+            "Quantify" if args.len() == 2 && self.natives.contains("Quantify") => {
+                let s = self.ev(cx, env, &args[0])?;
+                let op = self.op_arg(env, &args[1])?;
+                return self.quantify(cx, s, &op);
             }
             "FoldFunctionOnSet" | "FoldSet" => {
                 let op = self.op_arg(env, &args[0])?;
@@ -19976,9 +20017,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // each bound's set is evaluated once in the outer scope, before enumerating its names,
         // matching TLC so side effects in a bound set never repeat per outer binding
         let mut sets = Vec::with_capacity(bounds.len());
-        let mut metas = Vec::with_capacity(bounds.len());
+        let mut metas: Vec<BoundMeta> = Vec::with_capacity(bounds.len());
         let mut empty = false;
         for b in bounds {
+            // `x, y \in S`: TLC evaluates `S` once for both names
+            if b.shares_set
+                && let (Some(prev), Some(meta)) = (sets.last().cloned(), metas.last())
+            {
+                let meta = BoundMeta {
+                    origins: meta.origins.clone(),
+                    written: meta.written.clone(),
+                };
+                sets.push(prev);
+                metas.push(meta);
+                continue;
+            }
             if empty {
                 // TLC computes every bound's domain before it enumerates any, so an error in
                 // one past an empty domain is still raised
@@ -23915,13 +23968,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             intv = i;
             vec![s]
         } else {
-            let mut sets = Vec::with_capacity(bounds.len());
-            for b in bounds {
-                sets.push(self.ev(cx, env, &b.set)?);
-            }
-            sets
+            self.bound_sets(cx, env, bounds)?
         };
         self.build_func_cons(cx, env, bounds, body, sets, intv, applied_at_key)
+    }
+
+    /// Each bound's set, evaluated once per set written: a bound that shares the set of the
+    /// one before it (`x, y \in S`) reuses its value, as TLC evaluates `S` once
+    fn bound_sets(&self, cx: &mut Cx, env: &Env<'a>, bounds: &'a [Bound]) -> R<Vec<V>> {
+        let mut sets: Vec<V> = Vec::with_capacity(bounds.len());
+        for b in bounds {
+            let s = match sets.last() {
+                Some(prev) if b.shares_set => prev.clone(),
+                _ => self.ev(cx, env, &b.set)?,
+            };
+            sets.push(s);
+        }
+        Ok(sets)
     }
 
     /// Evaluates a function constructor's domain sets once, recording whether a single-group
@@ -23935,11 +23998,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let (s, i) = self.ev_set_with_intv(cx, env, &b.set, 0)?;
             Ok((vec![s], i))
         } else {
-            let mut sets = Vec::with_capacity(bounds.len());
-            for b in bounds {
-                sets.push(self.ev(cx, env, &b.set)?);
-            }
-            Ok((sets, Intv::No))
+            Ok((self.bound_sets(cx, env, bounds)?, Intv::No))
         }
     }
 
@@ -24900,8 +24959,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 return Ok((v, intv, orig));
             }
             let mut parts = Vec::new();
-            for b in cons.bounds {
-                let s = self.ev(cx, &lenv, &b.set)?;
+            let sets = self.bound_sets(cx, &lenv, cons.bounds)?;
+            for (b, s) in cons.bounds.iter().zip(sets) {
                 if b.tuple {
                     parts.push(s);
                 } else {

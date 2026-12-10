@@ -1882,7 +1882,7 @@ mod tests {
         );
         assert_eq!(
             agree::<live_counter_init::Params>(1),
-            failed("property_violated", "StartsHigh", 1, 1)
+            failed("property_violated", "line 22, col 15 to line 22, col 19 of module LiveCounter", 1, 1)
         );
         // coloring renders the initial-property counterexample trace when decode is enabled
         let v = cpu::<live_counter_init::Params>(
@@ -1896,7 +1896,7 @@ mod tests {
         .unwrap();
         assert_eq!(v["status"], json!("property_violated"));
         assert_eq!(v["kind"], json!("initial"));
-        assert_eq!(v["property"], json!("StartsHigh"));
+        assert_eq!(v["property"], json!("line 22, col 15 to line 22, col 19 of module LiveCounter"));
         assert_eq!(v["trace"][0]["action"], json!("Initial predicate"));
         assert_eq!(v["trace"][0]["vars"]["x"], json!(0));
         // strong fairness holds only once the toggling cycle is pruned

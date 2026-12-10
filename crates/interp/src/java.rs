@@ -27,7 +27,7 @@ use crate::eval::{
 };
 use crate::ir::{Bi, Expr, PathEl};
 use crate::load::RecordOrder;
-use crate::value::{Atom, Budget, Value};
+use crate::value::{Atom, Budget, Lazy, Value};
 use crate::{cbor, formats};
 
 /// Whether a check may change what lies outside the spec: write files and start processes,
@@ -105,6 +105,9 @@ pub enum Java {
     /// normalizes it, where its definition CHOOSEs among every common prefix
     LongestCommonPrefix,
     IsABag,
+    /// Functions' IsInjective, which TLC's Java also computes for a set of records `[a : S]`
+    /// over the sets it lists, where the definition fails on `DOMAIN`
+    IsInjective,
     AssertError,
     TlcDefer,
     TlcCache,
@@ -193,6 +196,7 @@ const TABLE: &[(&str, &str, Java, usize)] = &[
     ),
     ("VectorClocks", "CausalOrder", Java::CausalOrder, 4),
     ("Bags", "IsABag", Java::IsABag, 1),
+    ("Functions", "IsInjective", Java::IsInjective, 1),
     ("TLCExt", "AssertError", Java::AssertError, 2),
     ("TLCExt", "TLCDefer", Java::TlcDefer, 1),
     ("TLCExt", "TLCCache", Java::TlcCache, 2),
@@ -269,8 +273,8 @@ impl Java {
         use Java::*;
         match self {
             Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | NodeOfRingNetwork | PointOnLine
-            | DyadicReduce | ConnectedComponents | LongestCommonPrefix | IsABag | TlcDefer
-            | BitAnd | BitOr | BitXor | BitNot | BitShiftR | AreConnectedIn => true,
+            | DyadicReduce | ConnectedComponents | LongestCommonPrefix | IsABag | IsInjective
+            | TlcDefer | BitAnd | BitOr | BitXor | BitNot | BitShiftR | AreConnectedIn => true,
             // these build strings the check may not have interned yet, or apply operators
             // that may, or depend on `-fp` / search state
             ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue
@@ -329,9 +333,9 @@ impl Java {
             | RandomSetOfSubsetsSet => Reach::Registers,
             Atoi | ToJson | ToJsonArray | ToJsonObject | ToCbor | FromCbor | SvgElemToString
             | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs | DyadicReduce
-            | ConnectedComponents | CausalOrder | LongestCommonPrefix | IsABag | AssertError
-            | TlcDefer | TlcFp | CounterExample | ToTrace | BitAnd | BitOr | BitXor | BitNot
-            | BitShiftR | AreConnectedIn => Reach::Pure,
+            | ConnectedComponents | CausalOrder | LongestCommonPrefix | IsABag | IsInjective
+            | AssertError | TlcDefer | TlcFp | CounterExample | ToTrace | BitAnd | BitOr
+            | BitXor | BitNot | BitShiftR | AreConnectedIn => Reach::Pure,
         }
     }
 }
@@ -741,6 +745,7 @@ impl<'p> Machine<'p> {
             (Java::SetToSeqs, [s]) => self.set_to_seqs(s),
             (Java::LongestCommonPrefix, [s]) => self.longest_common_prefix(s),
             (Java::IsABag, [v]) => Ok(Value::Bool(is_a_bag(v))),
+            (Java::IsInjective, [v]) => is_injective(v, budget).map(Value::Bool),
             (Java::TlcFp, [v]) => {
                 if self.prog.fp.is_none() {
                     self.drew.set(true);
@@ -2351,7 +2356,18 @@ impl<'p> Machine<'p> {
                 | Fault::Module(m)
                 | Fault::Overflow(m)
                 | Fault::Assert(m),
-            ) => Ok(Value::Bool(m == want.as_str())),
+            ) => {
+                if m == want.as_str() {
+                    return Ok(Value::TRUE);
+                }
+                // not every error the interpreter raises is worded as TLC's, so one that
+                // differs from `want` may still be TLC's `want`, which makes it TRUE
+                Err(Fault::unsupported(format!(
+                    "TLCExt!AssertError over an error the interpreter words as \"{m}\", \
+                     which TLC may word as the expected \"{}\"",
+                    want.as_str()
+                )))
+            }
             Err(u) => Err(u),
         }
     }
@@ -3505,6 +3521,50 @@ fn is_a_bag(v: &Value) -> bool {
         Value::Fun(kv, _) => kv.iter().all(|(_, x)| pos_int(x)),
         _ => false,
     }
+}
+
+/// `Functions!IsInjective(v)` as TLC's Java computes it: whether no two of the values of the
+/// function, tuple or record `v`, or of the sets a set of records `[a : S, ...]` gives its
+/// fields, are equal. TLC fails on any other value, and on two values it cannot compare,
+/// which it meets in an order that depends on how it holds `v`; the interpreter refuses both
+/// rather than word TLC's error
+fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
+    let values: Vec<&Value> = match v {
+        Value::Seq(xs, _) => xs.iter().collect(),
+        Value::Rec(fs) => fs.iter().map(|(_, x)| x).collect(),
+        Value::Fun(kv, _) => kv.iter().map(|(_, x)| x).collect(),
+        Value::Lazy(l) => match &**l {
+            Lazy::RecSet(fs) => fs.iter().map(|(_, s)| s).collect(),
+            _ => {
+                return Err(Fault::unsupported(format!(
+                    "Functions!IsInjective of the set {v}, which TLC's Java fails on"
+                )));
+            }
+        },
+        _ => {
+            return Err(Fault::unsupported(format!(
+                "Functions!IsInjective of {v}, which is not a function and which TLC's Java fails on"
+            )));
+        }
+    };
+    // every pair is compared, even past a duplicate: TLC's Java visits the values in its own
+    // order, so an incomparable pair anywhere may fail there before any duplicate is found
+    let mut injective = true;
+    for (i, a) in values.iter().enumerate() {
+        for b in &values[i + 1..] {
+            match crate::value::eq(a, b, budget) {
+                Ok(true) => injective = false,
+                Ok(false) => {}
+                Err(Fault::Eval(m)) => {
+                    return Err(Fault::unsupported(format!(
+                        "Functions!IsInjective over values TLC's Java may compare in another order: {m}"
+                    )));
+                }
+                Err(e) => return Err(e),
+            }
+        }
+    }
+    Ok(injective)
 }
 
 /// Exact finite cardinality of a lazy set for `RandomSubset` unranking.

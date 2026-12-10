@@ -35,7 +35,9 @@ use warpspec_trace::Val;
 
 use crate::cv::{CV, R, Sym, eval_error};
 use crate::layout::value;
-use crate::stage::{Bind, Cx, Env, Gen, Kind, NextLevel, StepLevels, V, lookup};
+use crate::stage::{
+    Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, StepLevels, V, frame_id, lookup,
+};
 
 /// The levels of a trace step's state and of the state it steps to, as TLC numbers the
 /// states it prints: the next state of a trace's last state is the state itself
@@ -581,9 +583,19 @@ fn shaped<'a>(
             shaped(g, cx, &env2, body, d, in_startup)
         }
         Ast::Ident(n) => match lookup(env, n) {
-            Some(Bind::Lazy(a, e2, _)) => {
-                let (a, e2) = (*a, e2.clone());
-                shaped(g, cx, &e2, a, d, in_startup)
+            Some(Bind::Lazy(a, e2, from)) => {
+                let (a, e2, expr) = (*a, e2.clone(), matches!(from, LazyFrom::Expr));
+                if !expr {
+                    return shaped(g, cx, &e2, a, d, in_startup);
+                }
+                // TLC's evalAppl caches an argument's value at its first read
+                let key = (a as *const Ast as usize, frame_id(&e2));
+                if let Some(s) = cx.shaped_args.as_ref().and_then(|m| m.get(&key)) {
+                    return Ok(s.clone());
+                }
+                let s = shaped(g, cx, &e2, a, d, in_startup)?;
+                Rc::make_mut(cx.shaped_args.get_or_insert_default()).insert(key, s.clone());
+                Ok(s)
             }
             Some(_) => leaf(cx).map(Shaped::plain),
             // a definition TLC computed once at startup keeps both its cached value and its
@@ -640,11 +652,14 @@ fn shaped<'a>(
                 c => leaf_after(cx, vec![(&args[0], c)]).map(Shaped::plain),
             }
         }
-        // a recursive operator is staged as a value, as the stager calls it by value
-        Ast::Apply(n, args) if !g.is_recursive_name(env, n) => match g.user_call(env, n, args)? {
-            Some((body, e2)) => shaped(g, cx, &e2, body, d, in_startup),
-            None => leaf(cx).map(Shaped::plain),
-        },
+        // a recursive operator is staged as a value, as the stager calls it by value; the
+        // arguments of a call in an expression are evaluated once, as TLC caches a LazyValue
+        Ast::Apply(n, args) if !g.is_recursive_name(env, n) => {
+            match g.user_call_from(env, n, args, LazyFrom::Expr)? {
+                Some((body, e2)) => shaped(g, cx, &e2, body, d, in_startup),
+                None => leaf(cx).map(Shaped::plain),
+            }
+        }
         _ => leaf(cx).map(Shaped::plain),
     }
 }

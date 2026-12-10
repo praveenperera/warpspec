@@ -138,11 +138,21 @@ pub const POLYS: [i64; 131] = [
     -7929249073132661339,
 ];
 
+/// The type code TLC extends a fingerprint by before a Boolean (`ValueConstants.BOOLVALUE`)
+const BOOL_VALUE: u8 = 0;
+
 /// The type code TLC extends a fingerprint by before an integer (`ValueConstants.INTVALUE`)
 const INT_VALUE: u8 = 1;
 
 /// The type code TLC extends a fingerprint by before a string (`ValueConstants.STRINGVALUE`)
 const STRING_VALUE: u8 = 3;
+
+/// The type code TLC extends a fingerprint by before a set (`ValueConstants.SETENUMVALUE`)
+const SET_ENUM_VALUE: u8 = 5;
+
+/// The type code TLC extends a fingerprint by before a function, record or tuple
+/// (`ValueConstants.FCNRCDVALUE`)
+const FCN_RCD_VALUE: u8 = 9;
 
 /// A value Java's hash maps key by, as TLC holds it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -194,18 +204,53 @@ impl Fp64 {
         x.to_le_bytes().iter().fold(fp, |fp, &b| self.byte(fp, b))
     }
 
+    /// The fingerprint every value's extends (`FP64.New()`)
+    pub fn start(&self) -> i64 {
+        self.poly
+    }
+
+    /// `fp` extended by Boolean `b` (`BoolValue.fingerPrint`)
+    pub fn bool_value(&self, fp: i64, b: bool) -> i64 {
+        let fp = self.byte(fp, BOOL_VALUE);
+        self.byte(fp, if b { b't' } else { b'f' })
+    }
+
+    /// `fp` extended by integer `x` (`IntValue.fingerPrint`), which is also how a tuple's
+    /// index and each member of a function's interval domain extend it
+    pub fn int_value(&self, fp: i64, x: i32) -> i64 {
+        self.int(self.byte(fp, INT_VALUE), x)
+    }
+
+    /// `fp` extended by string `s` (`StringValue.fingerPrint`), which is also how a record's
+    /// field name extends it
+    pub fn string_value(&self, fp: i64, s: &str) -> i64 {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let fp = self.byte(fp, STRING_VALUE);
+        // Java's `String.length` counts UTF-16 units, which its loop extends by their low
+        // bytes; no Java string holds more units than an int counts
+        let fp = self.int(fp, units.len() as i32);
+        units.iter().fold(fp, |fp, &u| self.byte(fp, u as u8))
+    }
+
+    /// `fp` extended by the start of a set of `size` members (`SetEnumValue.fingerPrint`,
+    /// which TLC lists every other set it fingerprints into), which its members then extend
+    /// in TLC's order
+    pub fn set_value(&self, fp: i64, size: i32) -> i64 {
+        self.int(self.byte(fp, SET_ENUM_VALUE), size)
+    }
+
+    /// `fp` extended by the start of a function, record or tuple whose domain has `size`
+    /// members (`FcnRcdValue`, `RecordValue` and `TupleValue.fingerPrint`, which agree), which
+    /// each member of its domain then extends in TLC's order, followed by its value there
+    pub fn fcn_value(&self, fp: i64, size: i32) -> i64 {
+        self.int(self.byte(fp, FCN_RCD_VALUE), size)
+    }
+
     /// The fingerprint of `k` (`Value.fingerPrint(FP64.New())`)
     pub fn fingerprint(&self, k: Key<'_>) -> i64 {
         match k {
-            Key::Int(x) => self.int(self.byte(self.poly, INT_VALUE), x),
-            Key::Str(s) => {
-                let units: Vec<u16> = s.encode_utf16().collect();
-                let fp = self.byte(self.poly, STRING_VALUE);
-                // Java's `String.length` counts UTF-16 units, which its loop extends by
-                // their low bytes
-                let fp = self.int(fp, units.len() as i32);
-                units.iter().fold(fp, |fp, &u| self.byte(fp, u as u8))
-            }
+            Key::Int(x) => self.int_value(self.poly, x),
+            Key::Str(s) => self.string_value(self.poly, s),
         }
     }
 

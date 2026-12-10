@@ -309,34 +309,47 @@ impl Tf {
 }
 
 /// Where a conjunct of a PROPERTY sits
-#[derive(Clone, Copy)]
-struct Site<'s> {
-    /// The innermost definition it came from, which TLC names a violated initial or action
-    /// conjunct by
-    inner: &'s str,
+#[derive(Clone)]
+struct Site {
+    /// The name TLC reports a check this conjunct becomes by, the one
+    /// `SpecProcessor.processConfigProps` threads down: the PROPERTY's own name, then where
+    /// each conjunct or `\A` body it enters is written, or the name of each definition or
+    /// operator it unfolds
+    by: String,
     /// How many conjunctions, quantifiers and names deep it is
     depth: u32,
 }
 
-impl<'s> Site<'s> {
-    /// A conjunct of a conjunction or quantifier sitting here, inside definition `inner`
-    fn below<'t>(self, inner: &'t str) -> Site<'t> {
-        Site {
-            inner,
+impl Site {
+    /// The conjunct or `\A` body `a` of the conjunct sitting here, named where it is written
+    fn below(&self, g: &Gen<'_>, property: &str, a: &Ast) -> R<Site> {
+        Ok(Site {
+            by: conjunct_name(g, property, a)?,
             depth: self.depth + 1,
-        }
+        })
     }
+}
+
+/// The name TLC gives the conjunct or `\A` body `a` of PROPERTY `property`, SANY's
+/// `toString` of it: where it is written, `line a, col b to line c, col d of module M`
+pub fn conjunct_name(g: &Gen<'_>, property: &str, a: &Ast) -> R<String> {
+    g.expr_loc(a).ok_or_else(|| {
+        format!(
+            "PROPERTY {property}: one of its conjuncts has no source location, which TLC names \
+             a violation of it by"
+        )
+    })
 }
 
 /// The name TLC reports a violated `[]p` by: p itself when p is a bare name, one step only,
 /// be it a definition, variable, constant, operator parameter, LET or bound name, or TRUE and
-/// FALSE, else `inner`, the innermost definition holding the `[]`
-pub fn always_name<'s>(inner: &'s str, p: &'s Ast) -> &'s str {
+/// FALSE, else `by`, the name the `[]` was reached under
+pub fn always_name<'s>(by: &'s str, p: &'s Ast) -> &'s str {
     match p {
         Ast::Ident(n) => n,
         Ast::Bool(true) => "TRUE",
         Ast::Bool(false) => "FALSE",
-        _ => inner,
+        _ => by,
     }
 }
 
@@ -1821,10 +1834,10 @@ impl<'a> Live<'a> {
         })
     }
 
-    /// Adds `[]p`, for a state predicate p inside definition `inner`, as an invariant
-    fn always(&mut self, inner: &str, p: &'a Ast, env: &Env<'a>) {
+    /// Adds `[]p`, for a state predicate p reached under the name `by`, as an invariant
+    fn always(&mut self, by: &str, p: &'a Ast, env: &Env<'a>) {
         self.invs
-            .push((always_name(inner, p).to_string(), p, env.clone()));
+            .push((always_name(by, p).to_string(), p, env.clone()));
     }
 
     /// The scopes of a bounded quantifier over constant domains
@@ -1883,7 +1896,7 @@ impl<'a> Live<'a> {
             return Ok(());
         }
         let at = Site {
-            inner: name,
+            by: name.to_string(),
             depth: 0,
         };
         self.conjunct(g, name, at, a, env)
@@ -2014,66 +2027,78 @@ impl<'a> Live<'a> {
     }
 
     /// One conjunct of PROPERTY `name`, sitting at `at`
-    fn conjunct(
-        &mut self,
-        g: &Gen<'a>,
-        name: &str,
-        at: Site<'_>,
-        a: &'a Ast,
-        env: &Env<'a>,
-    ) -> R<()> {
-        let Site { inner, depth } = at;
+    fn conjunct(&mut self, g: &Gen<'a>, name: &str, at: Site, a: &'a Ast, env: &Env<'a>) -> R<()> {
         // TLC overflows its stack on a recursive definition here
-        if depth > 64 {
+        if at.depth > 64 {
             return Err(format!(
                 "PROPERTY {name}: its definitions name each other more than 64 deep"
             ));
         }
         let level = Self::level(g, a, env);
         match a {
+            // TLC names each conjunct by where it is written (SpecProcessor.processConfigProps)
             Ast::And(xs) => {
-                return xs
-                    .iter()
-                    .try_for_each(|x| self.conjunct(g, name, at.below(inner), x, env));
+                for x in xs {
+                    let below = at.below(g, name, x)?;
+                    self.conjunct(g, name, below, x, env)?;
+                }
+                return Ok(());
             }
-            Ast::Quant(true, bounds, body) if level == Level::Temporal => {
-                let instances = Self::instances(g, env, bounds).inspect_err(|m| {
+            // TLC unrolls a bounded `\A` at any level over the domain it computes as it reads
+            // the cfg, naming each instance by where the body is written, and keeps one whose
+            // domain it cannot compute there whole
+            Ast::Quant(true, bounds, body) => match Self::instances(g, env, bounds) {
+                Ok(instances) => {
+                    let below = at.below(g, name, body)?;
+                    for e in instances {
+                        self.conjunct(g, name, below.clone(), body, &e)?;
+                    }
+                    return Ok(());
+                }
+                Err(m) if level == Level::Temporal => {
                     // TLC computes the domain as it builds the tableau, and stops on its error
                     if m.starts_with(crate::cv::EVAL_ERROR) {
                         self.tlc_error
                             .get_or_insert_with(|| (name.to_string(), m.clone().into()));
                     }
-                })?;
-                for e in instances {
-                    self.conjunct(g, name, at.below(inner), body, &e)?;
+                    return Err(m);
                 }
-                return Ok(());
-            }
+                Err(_) => {}
+            },
             // TLC unfolds a definition or a call at any level before it sorts the conjunct
             // by level (SpecProcessor.processConfigProps), so an initial predicate or an
-            // action-level conjunct is named by the innermost definition, and an argument
-            // reached through a parameter keeps the name of the call it was passed to
+            // action-level conjunct is named by the innermost definition or operator, and an
+            // argument reached through a parameter keeps the name of the call it was passed to
             _ => {
                 if let Ast::Let(defs, _) = a {
                     self.let_defs
                         .extend(defs.iter().map(|d| &d.body as *const Ast));
                 }
-                if let Some((b, e)) = Self::unfold(g, a, env)? {
-                    let def = self.def_name(g, a, env).unwrap_or(inner);
+                // TLC's lookup hands back the Java of an operator it computes in Java, which it
+                // checks whole
+                let java = matches!(a, Ast::Ident(n) | Ast::Apply(n, _)
+                    if lookup(env, n).is_none()
+                        && g.java_defs.contains(g.subst.get(n).unwrap_or(n)));
+                if !java && let Some((b, e)) = Self::unfold(g, a, env)? {
+                    let by = match self.def_name(g, a, env) {
+                        Some(def) => def.to_string(),
+                        None => at.by,
+                    };
                     let at = Site {
-                        inner: def,
-                        depth: depth + 1,
+                        by,
+                        depth: at.depth + 1,
                     };
                     return self.conjunct(g, name, at, b, &e);
                 }
             }
         }
+        let by = at.by.as_str();
         if self.split == Split::SafetyOnly {
             if let Ast::Temporal("[]", xs) = a
                 && let [p] = xs.as_slice()
                 && Self::level(g, p, env) == Level::State
             {
-                self.always(inner, p, env);
+                self.always(by, p, env);
             }
             return Ok(());
         }
@@ -2081,31 +2106,36 @@ impl<'a> Live<'a> {
             Level::State => {
                 let k =
                     self.state_atom(a, AtomKind::Pred, env, format!("{name}: initial predicate"));
-                self.inits.push((inner.to_string(), k));
+                self.inits.push((by.to_string(), k));
             }
             // TLC refuses an action-level PROPERTY conjunct as it reads the cfg
             // (SpecProcessor.processConfigProps, TLC_CONFIG_PROPERTY_ACTION_LEVEL*)
             Level::Action => {
+                let loc = conjunct_name(g, name, a)?;
                 let advice = match a {
                     Ast::BoxAction(..) => format!(
-                        "To check that action {inner} holds in *every* step of the behavior, \
+                        "To check that action {by} holds in *every* step of the behavior, \
                          define a temporal property by applying the \"always\" temporal \
-                         operator ([]) to the formula {inner}"
+                         operator ([]) to the formula at {loc} (compare page 90 of Specifying \
+                         Systems at https://lamport.azurewebsites.net/tla/book.html)."
                     ),
                     Ast::Temporal("<<>>_", _) => format!(
-                        "To check that infinitely many {inner} steps occur, define a temporal \
+                        "To check that infinitely many {by} steps occur, define a temporal \
                          property by applying the \"always eventually\" temporal operator \
-                         combination ([]<>) to the formula {inner}"
+                         combination ([]<>) to the formula at {loc} (compare page 91 of \
+                         Specifying Systems at https://lamport.azurewebsites.net/tla/book.html)."
                     ),
                     _ => format!(
-                        "To check that action {inner} holds in *every* step of the behavior, \
-                         define a temporal property: rewrite {inner} as [][{inner}]_v, where v \
-                         is a state function (typically the tuple of variables)"
+                        "To check that action {by} holds in *every* step of the behavior, \
+                         define a temporal property: Let A be the formula at {loc}; rewrite A as \
+                         [][A]_v, where v is a state function (typically the tuple of \
+                         variables) (compare page 90 of Specifying Systems at \
+                         https://lamport.azurewebsites.net/tla/book.html)."
                     ),
                 };
                 return Err(format!(
-                    "{CONFIG_ERROR}The formula {inner} is an action-level formula (i.e., it \
-                     contains no temporal operators). Only temporal-level (or state-level) \
+                    "{CONFIG_ERROR}The formula {by} at {loc} is an action-level formula (i.e., \
+                     it contains no temporal operators). Only temporal-level (or state-level) \
                      formulas are allowed under PROPERTY or PROPERTIES. {advice}"
                 ));
             }
@@ -2118,9 +2148,9 @@ impl<'a> Live<'a> {
                             env,
                             format!("{name}: [A]_v"),
                         );
-                        self.actions.push((inner.to_string(), k));
+                        self.actions.push((by.to_string(), k));
                     }
-                    p if Self::level(g, p, env) == Level::State => self.always(inner, p, env),
+                    p if Self::level(g, p, env) == Level::State => self.always(by, p, env),
                     _ => self.temporal_conjunct(g, name, a, env)?,
                 },
                 _ => self.temporal_conjunct(g, name, a, env)?,

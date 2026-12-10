@@ -627,7 +627,11 @@ P == (x = 1) /\\ []<>(1 \\div x = 1)
             v["violation"]["kind"], "initial-state property",
             "{backend}: {v}"
         );
-        assert_eq!(v["violation"]["name"], "P", "{backend}: {v}");
+        // TLC names the conjunct it checks on the initial states by where it is written
+        assert_eq!(
+            v["violation"]["name"], "line 6, col 7 to line 6, col 11 of module Conflict",
+            "{backend}: {v}"
+        );
         assert_eq!(v["violation"]["line"], 1, "{backend}: {v}");
     }
 }

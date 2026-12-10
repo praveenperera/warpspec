@@ -1,122 +1,63 @@
-//! TLC's 64-bit value fingerprinting (`tlc2.util.FP64` and `tlc2.value.impl.Value.fingerPrint`)
-//! for `TLCExt!TLCFP` and `GraphViz!DotDiGraph`.
+//! TLC's 64-bit value fingerprinting (`tlc2.value.impl.Value.fingerPrint`) for `TLCExt!TLCFP`
+//! and `GraphViz!DotDiGraph`, over the polynomials and steps of `warpspec_modules::fp64`
 
-use warpspec_modules::fp64::POLYS;
+use warpspec_modules::fp64::Fp64;
 
 use crate::error::{Fault, R};
 use crate::value::{Budget, Lazy, Value};
 
-const BOOL_VALUE: u8 = 0;
-const INT_VALUE: u8 = 1;
-const STRING_VALUE: u8 = 3;
-const SET_ENUM_VALUE: u8 = 5;
-const FCN_RCD_VALUE: u8 = 9;
-
-/// TLC's FP64 fingerprint tables for one polynomial index (`-fp N`).
+/// TLC's value fingerprints under the polynomial of one `-fp N`
 #[derive(Clone, Debug)]
-pub(crate) struct ValueFp64 {
-    poly: i64,
-    table: [i64; 256],
-}
+pub(crate) struct ValueFp64(Fp64);
 
 impl ValueFp64 {
-    /// Builds the FP64 table for polynomial `index` (`0..POLYS.len()`), falling back to 0.
+    /// Fingerprints under polynomial `index` (`0..POLYS.len()`), falling back to 0
     pub(crate) fn new(index: usize) -> Self {
-        let poly = POLYS.get(index).copied().unwrap_or(POLYS[0]);
-        let mut powers = [0i64; 72];
-        let mut t: i64 = i64::MIN;
-        for p in &mut powers {
-            *p = t;
-            let mask = if t & 1 != 0 { poly } else { 0 };
-            t = ((t as u64) >> 1) as i64 ^ mask;
-        }
-        let mut table = [0i64; 256];
-        for (j, slot) in table.iter_mut().enumerate() {
-            for k in 0..8 {
-                if j & (1 << k) != 0 {
-                    *slot ^= powers[127 - 7 * 8 - k];
-                }
-            }
-        }
-        Self { poly, table }
-    }
-
-    #[inline]
-    fn ext_byte(&self, fp: i64, b: u8) -> i64 {
-        ((fp as u64) >> 8) as i64 ^ self.table[usize::from(b ^ fp as u8)]
-    }
-
-    #[inline]
-    fn ext_i32(&self, fp: i64, x: i32) -> i64 {
-        x.to_le_bytes()
-            .iter()
-            .fold(fp, |acc, &b| self.ext_byte(acc, b))
-    }
-
-    fn ext_str(&self, fp: i64, s: &str) -> i64 {
-        let units: Vec<u16> = s.encode_utf16().collect();
-        let fp = self.ext_byte(fp, STRING_VALUE);
-        let fp = self.ext_i32(fp, units.len() as i32);
-        units.iter().fold(fp, |acc, &u| self.ext_byte(acc, u as u8))
+        Self(Fp64::new(index).unwrap_or_else(|| Fp64::new(0).expect("polynomial 0 exists")))
     }
 
     /// Computes TLC's 64-bit `Value.fingerPrint(FP64.New())` for `v`.
     /// Refuses model values because TLC hashes their internal SANY `UniqueString` token id.
     pub(crate) fn fingerprint(&self, v: &Value, budget: Budget<'_>) -> R<i64> {
-        self.extend(self.poly, v, budget)
+        self.extend(self.0.start(), v, budget)
     }
 
     fn extend(&self, fp: i64, v: &Value, budget: Budget<'_>) -> R<i64> {
         budget.tick()?;
+        let f = &self.0;
         match v {
-            Value::Bool(b) => {
-                let fp = self.ext_byte(fp, BOOL_VALUE);
-                Ok(self.ext_byte(fp, if *b { b't' } else { b'f' }))
-            }
-            Value::Int(i) => {
-                let n = i32::try_from(*i).map_err(|_| {
-                    Fault::overflow(format!("TLCFP: integer {i} is outside TLC's 32-bit range"))
-                })?;
-                let fp = self.ext_byte(fp, INT_VALUE);
-                Ok(self.ext_i32(fp, n))
-            }
-            Value::Str(a) => Ok(self.ext_str(fp, a.as_str())),
+            Value::Bool(b) => Ok(f.bool_value(fp, *b)),
+            Value::Int(i) => Ok(f.int_value(fp, int(*i)?)),
+            Value::Str(a) => Ok(f.string_value(fp, a.as_str())),
             Value::Model(a) => Err(Fault::unsupported(format!(
                 "fingerprinting model value {}, whose TLC FP64 depends on SANY's internal UniqueString token numbering",
                 a.as_str()
             ))),
             Value::Set(xs) => {
-                let mut fp = self.ext_byte(fp, SET_ENUM_VALUE);
-                fp = self.ext_i32(fp, xs.len() as i32);
+                let mut fp = f.set_value(fp, size(xs.len())?);
                 for x in xs.iter() {
                     fp = self.extend(fp, x, budget)?;
                 }
                 Ok(fp)
             }
             Value::Seq(xs, _) => {
-                let mut fp = self.ext_byte(fp, FCN_RCD_VALUE);
-                fp = self.ext_i32(fp, xs.len() as i32);
+                let mut fp = f.fcn_value(fp, size(xs.len())?);
                 for (i, x) in xs.iter().enumerate() {
-                    let k = i32::try_from(i + 1)
-                        .map_err(|_| Fault::overflow("TLCFP: sequence length overflow"))?;
-                    fp = self.ext_byte(fp, INT_VALUE);
-                    fp = self.ext_i32(fp, k);
+                    fp = f.int_value(fp, size(i + 1)?);
                     fp = self.extend(fp, x, budget)?;
                 }
                 Ok(fp)
             }
             Value::Rec(fs) => {
-                let mut fp = self.ext_byte(fp, FCN_RCD_VALUE);
-                fp = self.ext_i32(fp, fs.len() as i32);
+                let mut fp = f.fcn_value(fp, size(fs.len())?);
                 for (k, val) in fs.iter() {
-                    fp = self.ext_str(fp, k.as_str());
+                    fp = f.string_value(fp, k.as_str());
                     fp = self.extend(fp, val, budget)?;
                 }
                 Ok(fp)
             }
             Value::Fun(kv, _) => {
-                let mut fp = self.ext_byte(fp, FCN_RCD_VALUE);
-                fp = self.ext_i32(fp, kv.len() as i32);
+                let mut fp = f.fcn_value(fp, size(kv.len())?);
                 for (k, val) in kv.iter() {
                     fp = self.extend(fp, k, budget)?;
                     fp = self.extend(fp, val, budget)?;
@@ -131,14 +72,10 @@ impl ValueFp64 {
                         i32::try_from(*hi - *lo + 1)
                             .map_err(|_| Fault::overflow("TLCFP: interval too large"))?
                     };
-                    let mut fp = self.ext_byte(fp, SET_ENUM_VALUE);
-                    fp = self.ext_i32(fp, len);
+                    let mut fp = f.set_value(fp, len);
                     for i in *lo..=*hi {
                         budget.tick()?;
-                        let n = i32::try_from(i)
-                            .map_err(|_| Fault::overflow("TLCFP: interval integer overflow"))?;
-                        fp = self.ext_byte(fp, INT_VALUE);
-                        fp = self.ext_i32(fp, n);
+                        fp = f.int_value(fp, int(i)?);
                     }
                     Ok(fp)
                 }
@@ -146,8 +83,7 @@ impl ValueFp64 {
                     let xs = v.members(budget)?;
                     // Fingerprinting a SetPredValue in TLC caches its listing.
                     crate::value::fingerprinted(v);
-                    let mut fp = self.ext_byte(fp, SET_ENUM_VALUE);
-                    fp = self.ext_i32(fp, xs.len() as i32);
+                    let mut fp = f.set_value(fp, size(xs.len())?);
                     for x in xs.iter() {
                         fp = self.extend(fp, x, budget)?;
                     }
@@ -156,6 +92,17 @@ impl ValueFp64 {
             },
         }
     }
+}
+
+/// Integer `i` as the 32-bit `IntValue` TLC holds it in
+fn int(i: i64) -> R<i32> {
+    i32::try_from(i)
+        .map_err(|_| Fault::overflow(format!("TLCFP: integer {i} is outside TLC's 32-bit range")))
+}
+
+/// A count of members as the Java int TLC sizes a set or a domain by
+fn size(n: usize) -> R<i32> {
+    i32::try_from(n).map_err(|_| Fault::overflow("TLCFP: more members than a Java int counts"))
 }
 
 #[cfg(test)]
@@ -226,5 +173,62 @@ mod tests {
             fp.fingerprint(&Value::Int(2), b).unwrap(),
             -7115858903467826205
         );
+    }
+
+    /// TLCFP's values under `-fp 3` with "zeta" interned before "alpha" (TLC 2026.11.28): a
+    /// value has one fingerprint whatever form holds it, its members and fields in TLC's order
+    #[test]
+    fn value_fp64_matches_tlc_fp3_in_every_form() {
+        let fp = ValueFp64::new(3);
+        let i = Interner::with_order(["zeta", "alpha"].map(String::from));
+        let b = Budget::OUTSIDE_EVAL;
+        let low = |v: &Value| fp.fingerprint(v, b).map(|x| x as i32);
+        let st = |x: &str| Value::Str(i.atom(x));
+        let set = |xs: Vec<Value>| Value::set(xs, b, true).expect("a set");
+        let lazy = |l: Lazy| Value::Lazy(Rc::new(l));
+        let names = || set(vec![st("alpha"), st("zeta")]);
+        assert_eq!(low(&names()), Ok(-1513802782));
+        let rec = Value::rec(
+            vec![
+                (i.atom("alpha"), Value::Int(2)),
+                (i.atom("zeta"), Value::Int(1)),
+            ],
+            b,
+        )
+        .unwrap();
+        assert_eq!(low(&rec), Ok(237457325));
+        let fun = Value::fun(
+            vec![(st("alpha"), Value::Int(0)), (st("zeta"), Value::Int(0))],
+            Dom::Listed,
+            b,
+        )
+        .unwrap();
+        assert_eq!(low(&fun), Ok(-240215558));
+        // an interval and its enumeration
+        assert_eq!(low(&lazy(Lazy::Interval(1, 3))), Ok(-606207455));
+        assert_eq!(
+            low(&set(vec![Value::Int(3), Value::Int(1), Value::Int(2)])),
+            Ok(-606207455)
+        );
+        // the empty function over an empty interval and the empty tuple
+        let over_empty = Value::fun(vec![], Dom::Interval, b).unwrap();
+        assert_eq!(low(&over_empty), Ok(-1747993664));
+        assert_eq!(low(&Value::empty_seq()), Ok(-1747993664));
+        let pairs = set(vec![
+            Value::tuple(Items::small(vec![Value::Int(1), st("zeta")])),
+            Value::tuple(Items::small(vec![Value::Int(1), st("alpha")])),
+        ]);
+        assert_eq!(low(&pairs), Ok(2083187189));
+        // a set of functions and SUBSET, listed to fingerprint them
+        let onto_true = lazy(Lazy::FunSet(names(), set(vec![Value::TRUE])));
+        assert_eq!(low(&onto_true), Ok(-1499971630));
+        assert_eq!(low(&lazy(Lazy::Subset(names()))), Ok(-660455260));
+        assert_eq!(low(&Value::Int(-5)), Ok(-389910166));
+        let nested = set(vec![
+            set(vec![Value::Int(2)]),
+            set(vec![Value::Int(1), Value::Int(3)]),
+            set(vec![]),
+        ]);
+        assert_eq!(low(&nested), Ok(-1281910619));
     }
 }

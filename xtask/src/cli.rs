@@ -1,6 +1,7 @@
 //! The command line: `cargo xtask <group> <task>`. Each flag that replaced an environment
 //! variable of the old scripts still reads that variable
 
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::Duration;
@@ -29,6 +30,7 @@ use crate::verify::pcal_parity;
 use crate::verify::sanitizers::{self, SanitizerOpts, Sanitizers};
 use crate::verify::sany_parity::{self, ParityOpts};
 use crate::verify::stress::{self, StressOpts, ThreadList};
+use crate::verify::suites::{self, SuiteName};
 use crate::verify::sweep::{self, SweepOpts};
 use crate::verify::tlc_suite;
 use crate::verify::trace_validate::{self, ValidateOpts, Warpspec};
@@ -58,8 +60,9 @@ pub enum Cmd {
     /// Checks against TLC on the CPU and the GPU
     #[command(subcommand)]
     Verify(VerifyCmd),
-    /// Run reproducible side-by-side conformance gates (`--pstack` and/or `--tlc-test-model`)
-    /// comparing warpspec against tools/tla2tools.jar and writing structured JSON + Markdown reports
+    /// Run reproducible side-by-side conformance gates (`--suite`, `--pstack` and/or
+    /// `--tlc-test-model`) comparing warpspec against tools/tla2tools.jar and writing structured
+    /// JSON + Markdown reports
     VerifyConformance(VerifyConformanceArgs),
     /// Run, time, profile and collect oracle counts from TLC
     #[command(subcommand)]
@@ -468,6 +471,9 @@ pub struct SanyParityArgs {
 /// `cargo xtask verify-conformance`
 #[derive(Debug, Args)]
 pub struct VerifyConformanceArgs {
+    /// Run these suites, each fetched at its pinned upstream revision; repeatable
+    #[arg(long, value_enum)]
+    pub suite: Vec<SuiteName>,
     /// Run the `pstack` statechart corpus (default: `_scratch/pstack/skills/statechart/scripts/test/corpus`)
     #[arg(long)]
     pub pstack: bool,
@@ -672,26 +678,21 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
         Cmd::PublishOrder => publish::print_order(&root)?,
         Cmd::Publish { dry_run, allow_new } => publish::publish(&root, dry_run, allow_new)?,
         Cmd::VerifyConformance(a) => {
-            let mut suites = Vec::new();
+            let mut names: BTreeSet<SuiteName> = a.suite.iter().copied().collect();
             if a.pstack || a.pstack_dir.is_some() {
-                let pstack_root = conformance::resolve_pstack_dir(&root, a.pstack_dir.as_deref())?;
-                suites.push(SuiteTarget {
-                    name: "pstack".into(),
-                    root: pstack_root,
-                });
+                names.insert(SuiteName::Pstack);
             }
+            if a.fetch_tlc_test_model {
+                names.insert(SuiteName::TlcTestModel);
+            }
+            let mut suites = Vec::new();
             if let Some(dir) = &a.tlc_test_model {
+                names.remove(&SuiteName::TlcTestModel);
                 let tm_root = conformance::resolve_test_model_dir(dir)?;
-                suites.push(SuiteTarget {
-                    name: "tlc-test-model".into(),
-                    root: tm_root,
-                });
-            } else if a.fetch_tlc_test_model {
-                let tm_root = tlc_suite::fetch(&root)?;
-                suites.push(SuiteTarget {
-                    name: "tlc-test-model".into(),
-                    root: tm_root,
-                });
+                suites.push(SuiteTarget::discover("tlc-test-model", tm_root)?);
+            }
+            for name in names {
+                suites.push(suites::prepare(&root, name, a.pstack_dir.as_deref())?);
             }
             let tools = trace_validate::tools_dir(&root, a.tools)?;
             let out_dir = match a.out_dir {

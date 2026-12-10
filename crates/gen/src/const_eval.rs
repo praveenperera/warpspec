@@ -23,6 +23,7 @@ use std::fmt::Write as _;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
+use warpspec_modules::fp64::Fp64;
 use warpspec_sema::{model_type, name_cmp};
 use warpspec_trace::gen_meta::Effect;
 use warpspec_value::{EVAL_ERROR, module_error as eval_error};
@@ -2453,6 +2454,7 @@ impl Builtins {
                 chi_square(e, a, alpha, &self.order)
             }
             ("TLCExt!ToTrace", [ce]) => to_trace(ce),
+            ("TLCExt!TLCFP", [v]) => self.tlc_fp(v),
             (
                 "Randomization!RandomSubset"
                 | "Randomization!RandomSetOfSubsets"
@@ -2601,6 +2603,7 @@ impl Builtins {
                 Err(eval_error(format!("TLCModelValue of a non-string {v}")))
             }
             ("TLCExt!TLCGetOrDefault", [k, d]) => self.tlc_get_or_default(k, d),
+            ("TLCExt!TLCFP", [v]) => self.tlc_fp(v),
             ("SVG!SVGElemToString", [e]) => self.svg_elem(e, held(0)).map(CV::Str),
             ("SVG!NodeOfRingNetwork", [cx, cy, r, n, m]) => ring_node([cx, cy, r, n, m]),
             ("SVG!PointOnLine", [from, to, k]) => point_on_line(from, to, k),
@@ -2617,6 +2620,97 @@ impl Builtins {
                     .join(", ")
             ))),
             _ => return None,
+        })
+    }
+
+    /// `TLCFP(v)` as `TLCExt.tlcFingerprint` computes it: the low 32 bits of the fingerprint
+    /// of `v` deep-normalized, which lists every set and orders every set's members and every
+    /// domain in TLC's order. TLC fingerprints a set, function, record or tuple by its members
+    /// alone, however it holds it, so equal values have equal fingerprints. The polynomial is
+    /// the one `-fp` picks or, where TLC picks one at random, the first, which a TLC run picks
+    /// too, as the interpreter's `TLCFP` does
+    fn tlc_fp(&self, v: &CV) -> R<CV> {
+        let f = Fp64::new(self.fingerprint_index().unwrap_or(0))
+            .ok_or_else(|| tlc_fp_refusal("and the run's -fp names no polynomial"))?;
+        let fp = self.fp_extend(&f, f.start(), v)?;
+        // FP64.Hash: the low half
+        Ok(CV::Int(i64::from(fp as i32)))
+    }
+
+    /// `fp` extended by `v` as TLC's `Value.fingerPrint` extends it
+    fn fp_extend(&self, f: &Fp64, fp: i64, v: &CV) -> R<i64> {
+        let size = |n: usize| {
+            i32::try_from(n)
+                .map_err(|_| tlc_fp_refusal("and a set or domain this large has no Java int size"))
+        };
+        Ok(match v {
+            CV::Bool(b) => f.bool_value(fp, *b),
+            CV::Int(i) => f.int_value(
+                fp,
+                i32::try_from(*i).map_err(|_| {
+                    tlc_fp_refusal(&format!("and {i} is no 32-bit integer TLC holds"))
+                })?,
+            ),
+            CV::Str(s) => f.string_value(fp, s),
+            CV::Model(m) => {
+                return Err(tlc_fp_refusal(&format!(
+                    "and TLC fingerprints model value {m} by the number SANY's parser gave its name, which the generator does not know"
+                )));
+            }
+            CV::Set(xs) => {
+                if crate::stage::sort_stops(xs, &self.order) {
+                    return Err(eval_error(format!(
+                        "TLCFP of {v}, whose members TLC cannot compare"
+                    )));
+                }
+                let xs = self.order.sort(xs).ok_or_else(|| {
+                    tlc_fp_refusal(&format!(
+                        "and the TLC order of the members of {v}, which the fingerprint follows, is not known"
+                    ))
+                })?;
+                let mut fp = f.set_value(fp, size(xs.len())?);
+                for x in &xs {
+                    fp = self.fp_extend(f, fp, x)?;
+                }
+                fp
+            }
+            CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => {
+                let g = v.graph().unwrap_or_default();
+                let keys: Vec<CV> = g.iter().map(|(k, _)| k.clone()).collect();
+                if crate::stage::sort_stops(&keys, &self.order) {
+                    return Err(eval_error(format!(
+                        "TLCFP of {v}, whose domain's members TLC cannot compare"
+                    )));
+                }
+                let g = self.order.sort_graph(g).ok_or_else(|| {
+                    tlc_fp_refusal(&format!(
+                        "and the TLC order of the domain of {v}, which the fingerprint follows, is not known"
+                    ))
+                })?;
+                let mut fp = f.fcn_value(fp, size(g.len())?);
+                for (k, x) in &g {
+                    fp = self.fp_extend(f, fp, k)?;
+                    fp = self.fp_extend(f, fp, x)?;
+                }
+                fp
+            }
+            // a finite set the generator describes rather than lists, which TLC lists to
+            // fingerprint it (`convertAndCache`)
+            CV::Sym(s)
+                if matches!(
+                    **s,
+                    Sym::FuncSet(..) | Sym::RecSet(_) | Sym::Product(_) | Sym::Subset(_)
+                ) =>
+            {
+                return self.fp_extend(f, fp, &CV::Set(v.elems()?));
+            }
+            // any other: an infinite set, which TLC fails to fingerprint, one TLC keeps lazy
+            // and fails to list past -maxSetSize, or one too large to list here
+            CV::Sym(_) => {
+                return Err(tlc_fp_refusal(&format!(
+                    "and the generator does not list {v}, which TLC lists, or fails to list, to fingerprint it"
+                )));
+            }
         })
     }
 
@@ -4437,6 +4531,11 @@ fn to_trace(ce: &CV) -> R<CV> {
     }
     numbered.sort_by_key(|(i, _)| *i);
     Ok(CV::Tup(numbered.into_iter().map(|(_, s)| s).collect()))
+}
+
+/// The refusal of a `TLCFP` the generator does not compute as TLC does, for the reason `why`
+fn tlc_fp_refusal(why: &str) -> String {
+    crate::bundled::override_refusal("TLCExt!TLCFP", why)
 }
 
 /// The refusal of operator `op`, which reads or writes `what`
@@ -6352,5 +6451,95 @@ mod tests {
         assert!(io.printed.is_empty());
         assert!(io.writes.is_empty());
         assert!(io.effects.is_empty());
+    }
+
+    /// TLCFP of each value as TLC 2026.11.28 gives it under `-fp 3`, with "zeta" interned
+    /// before "alpha": equal values in any form agree, and what TLC cannot order fails as in
+    /// TLC, while what the generator cannot reproduce is refused
+    #[test]
+    fn tlcfp_is_tlcs() {
+        let config = Config {
+            fingerprint: Some(crate::fp64::POLYS[3]),
+            ..Config::default()
+        };
+        let mut b = Builtins::new(config, TlcOrder::new(["zeta", "alpha"].map(String::from)));
+        let mut fp = |v: CV| {
+            b.java("TLCExt!TLCFP", &[v], &[false], &[])
+                .expect("computed")
+        };
+        let st = |x: &str| CV::Str(x.into());
+        let sym = |s: Sym| CV::Sym(Box::new(s));
+        let names = || CV::set(vec![st("zeta"), st("alpha")]);
+        let empty_fcn = Ok(CV::Int(-1747993664));
+        for (v, want) in [
+            (names(), -1513802782),
+            (
+                CV::Rec(vec![
+                    ("zeta".into(), CV::Int(1)),
+                    ("alpha".into(), CV::Int(2)),
+                ]),
+                237457325,
+            ),
+            (
+                CV::Rec(vec![
+                    ("alpha".into(), CV::Int(2)),
+                    ("zeta".into(), CV::Int(1)),
+                ]),
+                237457325,
+            ),
+            (
+                CV::Fun(vec![(st("alpha"), CV::Int(0)), (st("zeta"), CV::Int(0))]),
+                -240215558,
+            ),
+            (CV::set((1..=3).map(CV::Int).collect()), -606207455),
+            (
+                CV::set(vec![
+                    CV::Tup(vec![CV::Int(1), st("zeta")]),
+                    CV::Tup(vec![CV::Int(1), st("alpha")]),
+                ]),
+                2083187189,
+            ),
+            (
+                sym(Sym::FuncSet(names(), CV::set(vec![CV::Bool(true)]))),
+                -1499971630,
+            ),
+            (sym(Sym::Subset(names())), -660455260),
+            (CV::Int(-5), -389910166),
+            (
+                CV::set(vec![
+                    CV::set(vec![CV::Int(2)]),
+                    CV::set(vec![CV::Int(1), CV::Int(3)]),
+                    CV::set(vec![]),
+                ]),
+                -1281910619,
+            ),
+        ] {
+            assert_eq!(fp(v.clone()), Ok(CV::Int(want)), "TLCFP({v})");
+        }
+        assert_eq!(fp(CV::Tup(vec![])), empty_fcn);
+        assert_eq!(fp(CV::Fun(vec![])), empty_fcn);
+        assert_eq!(fp(CV::Rec(vec![])), empty_fcn);
+        // a function over 1..2 is the tuple it equals
+        assert_eq!(
+            fp(CV::Fun(vec![
+                (CV::Int(1), CV::Int(10)),
+                (CV::Int(2), CV::Int(20))
+            ])),
+            fp(CV::Tup(vec![CV::Int(10), CV::Int(20)]))
+        );
+        let err = fp(CV::set(vec![CV::Int(1), st("zeta")])).unwrap_err();
+        assert!(err.starts_with(EVAL_ERROR), "{err}");
+        for v in [
+            CV::set(vec![CV::Model("m".into())]),
+            sym(Sym::Nat),
+            sym(Sym::Seq(CV::set(vec![CV::Int(1)]))),
+            CV::Int(i64::from(i32::MAX) + 1),
+            // TLC orders strings by when it interned each, which is not known for this one
+            CV::set(vec![st("zeta"), st("unranked")]),
+        ] {
+            let err = fp(v.clone()).unwrap_err();
+            assert!(!err.starts_with(EVAL_ERROR), "TLCFP({v}): {err}");
+            assert!(crate::bundled::is_override_error(&err), "TLCFP({v}): {err}");
+        }
     }
 }

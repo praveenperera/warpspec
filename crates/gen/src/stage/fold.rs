@@ -521,7 +521,7 @@ fn rebinds(e: &Ast, names: &[&str]) -> bool {
 
 /// Whether `v` is an integer, Boolean, string or model value, a fold's accumulator that
 /// keeps one type whichever members the set holds
-fn is_scalar(v: &V) -> bool {
+pub(super) fn is_scalar(v: &V) -> bool {
     match v {
         V::C(c) => matches!(c, CV::Int(_) | CV::Bool(_) | CV::Str(_) | CV::Model(_)),
         V::I(_) | V::B(_) => true,

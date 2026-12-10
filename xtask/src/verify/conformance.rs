@@ -1,6 +1,8 @@
 //! `cargo xtask verify-conformance`: reproducible side-by-side conformance gate comparing
-//! `warpspec` against `tools/tla2tools.jar` on TLC's `test-model` suite and/or the `pstack`
-//! statechart corpus, emitting structured pass/refuse/mismatch JSON, Markdown, and TSV reports.
+//! `warpspec` against `tools/tla2tools.jar` on the suites [`super::suites`] pins (TLC's
+//! `test-model`, the `pstack` statechart corpus, the TLA+ Foundation's ValidationTestSuite,
+//! CommunityModules' tests, model-checker-hardening's reports, and TLC's value and module
+//! semantics models), emitting structured pass/refuse/mismatch JSON, Markdown, and TSV reports.
 
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -29,10 +31,55 @@ const PSTACK_DEFAULT_REL: &str = "_scratch/pstack";
 /// One conformance suite target to run
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SuiteTarget {
-    /// Short name recorded in JSON/Markdown (`pstack` or `tlc-test-model`)
+    /// Short name recorded in JSON/Markdown, such as `pstack` or `validation-test-suite`
     pub name: String,
-    /// Root directory containing `.tla`/`.cfg` models
+    /// Root directory of the suite's models, on TLC's classpath for the Java overrides there
     pub root: PathBuf,
+    /// The models to check
+    pub models: Vec<SuiteModel>,
+    /// The cfgs or modules no model could be made of
+    pub unpaired: Vec<String>,
+    /// The CommunityModules jar TLC runs with instead of the one beside `tla2tools.jar`
+    pub deps_jar: Option<PathBuf>,
+    /// The module library TLC gets as `-DTLA-Library` instead of the CommunityModules checkout
+    pub library: Option<PathBuf>,
+    /// Environment variables both checkers run with
+    pub env: Vec<(String, String)>,
+}
+
+impl SuiteTarget {
+    /// Every cfg under `root` paired with its spec, as [`tlc_suite::models`] pairs them
+    pub fn discover(name: &str, root: PathBuf) -> Result<Self> {
+        let root = absolute(&root)?;
+        let (models, unpaired) = tlc_suite::models(&root)?;
+        Ok(Self {
+            name: name.into(),
+            root,
+            models: models
+                .into_iter()
+                .map(|model| SuiteModel {
+                    model,
+                    lib: Vec::new(),
+                    aliases: Vec::new(),
+                })
+                .collect(),
+            unpaired,
+            deps_jar: None,
+            library: None,
+            env: Vec::new(),
+        })
+    }
+}
+
+/// One model of a suite and the extra module directories it needs
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SuiteModel {
+    pub model: Model,
+    /// Directories searched for modules after the model's own: TLC's `-DTLA-Library` and
+    /// warpspec's `--lib`
+    pub lib: Vec<PathBuf>,
+    /// Other names the suite writes this same model under, which `--only` matches too
+    pub aliases: Vec<String>,
 }
 
 /// Configuration for [`run`]
@@ -134,6 +181,9 @@ pub enum RunSummary {
         result: String,
         #[serde(skip_serializing_if = "Option::is_none", default)]
         violation: Option<String>,
+        /// The states of the violation's trace, where the run printed one
+        #[serde(skip_serializing_if = "Option::is_none", default)]
+        trace: Option<usize>,
         #[serde(skip_serializing_if = "String::is_empty", default)]
         error: String,
         #[serde(skip_serializing_if = "std::ops::Not::not", default)]
@@ -183,14 +233,32 @@ pub struct ConformanceReport {
     pub suites: Vec<SuiteReport>,
 }
 
+// TLC names a check split out of a PROPERTY conjunct by where the conjunct is written
+// (`line 10, col 40 to line 10, col 51 of module M`), so a name may hold spaces
 static TLC_INV_VIOLATED: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?m)^Error: Invariant (\S+) is violated").expect("valid regex"));
+    LazyLock::new(|| Regex::new(r"(?m)^Error: Invariant (.+?) is violated").expect("valid regex"));
 static TLC_TEMP_VIOLATED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^Error: Temporal property (\S+) was violated").expect("valid regex")
+    Regex::new(r"(?m)^Error: Temporal property (.+?) was violated").expect("valid regex")
 });
 static TLC_ACTION_PROP_VIOLATED: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^Error: Action property (\S+) is violated").expect("valid regex")
+    Regex::new(r"(?m)^Error: Action property (.+?) is violated").expect("valid regex")
 });
+static TLC_INIT_PROP_VIOLATED: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r"(?m)^Error: Property (.+?) is violated by the initial state").expect("valid regex")
+});
+
+static TLC_TRACE_STATE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"(?m)^State \d+: ").expect("valid regex"));
+
+/// The states of the trace TLC printed: an initial state's violation prints that one state
+/// with no `State 1:` header
+fn tlc_trace_len(output: &str) -> Option<usize> {
+    if output.contains("is violated by the initial state:") {
+        return Some(1);
+    }
+    let n = TLC_TRACE_STATE.find_iter(output).count();
+    (n > 0).then_some(n)
+}
 
 /// Parse TLC's exit status and combined output into a [`RunSummary`].
 pub fn parse_tlc_run(exit: i32, output: &str) -> RunSummary {
@@ -210,7 +278,11 @@ pub fn parse_tlc_run(exit: i32, output: &str) -> RunSummary {
                     TLC_ACTION_PROP_VIOLATED
                         .captures(output)
                         .map(|c| c[1].to_string())
-                        .filter(|name| name != "line")
+                })
+                .or_else(|| {
+                    TLC_INIT_PROP_VIOLATED
+                        .captures(output)
+                        .map(|c| c[1].to_string())
                 });
             RunSummary::Done {
                 exit,
@@ -218,6 +290,7 @@ pub fn parse_tlc_run(exit: i32, output: &str) -> RunSummary {
                 generated,
                 result,
                 violation,
+                trace: tlc_trace_len(output),
                 error,
                 unreduced_symmetry_liveness: false,
             }
@@ -240,6 +313,7 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
             generated: None,
             result: "no_report".into(),
             violation: None,
+            trace: None,
             error: "warpspec printed no JSON report".into(),
             unreduced_symmetry_liveness: false,
         };
@@ -253,6 +327,7 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
             generated: None,
             result: "exit_code_mismatch".into(),
             violation: None,
+            trace: None,
             error: format!("report names exit code {reported}, process exited {exit}"),
             unreduced_symmetry_liveness: false,
         };
@@ -279,6 +354,7 @@ pub fn parse_warpspec_run(exit: i32, stdout: &str) -> RunSummary {
             None => result.to_string(),
         },
         violation,
+        trace: v["trace"].as_array().map(Vec::len),
         error,
         unreduced_symmetry_liveness,
     }
@@ -300,6 +376,7 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
             distinct: td,
             generated: tg,
             violation: tviol,
+            trace: ttrace,
             error: terr,
             ..
         },
@@ -309,6 +386,7 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
             generated: wg,
             result: wres,
             violation: wviol,
+            trace: wtrace,
             error: werr,
             ..
         },
@@ -414,6 +492,29 @@ pub fn classify(tlc: &RunSummary, ws: &RunSummary) -> (Status, String) {
                 format!("both exit 13, TLC violates property {tprop}, warpspec {wprop}"),
             );
         }
+        // a violation's counts and trace are TLC's too, where both runs print them; a
+        // temporal trace's lasso is laid out differently, so only a safety trace is compared
+        if matches!(te, 12 | 13) {
+            for (what, t, w) in [("distinct", td, wd), ("generated", tg, wg)] {
+                if let (Some(t), Some(w)) = (t, w)
+                    && t != w
+                {
+                    return (
+                        Status::Mismatch,
+                        format!("both exit {te}, TLC counts {t} {what} states, warpspec {w}"),
+                    );
+                }
+            }
+        }
+        if *te == 12
+            && let (Some(t), Some(w)) = (ttrace, wtrace)
+            && t != w
+        {
+            return (
+                Status::Mismatch,
+                format!("both exit 12, TLC's trace has {t} states, warpspec's {w}"),
+            );
+        }
         return (Status::Pass, String::new());
     }
 
@@ -499,7 +600,9 @@ fn main_checkout_root(root: &Path) -> Option<PathBuf> {
 /// Run all requested conformance suites and write JSON, Markdown, and TSV reports.
 pub fn run(opts: &ConformanceOpts) -> Result<ConformanceReport> {
     if opts.suites.is_empty() {
-        bail!("no conformance suite selected; pass --pstack and/or --tlc-test-model <DIR>");
+        bail!(
+            "no conformance suite selected; pass --suite <NAME>, --pstack or --tlc-test-model <DIR>"
+        );
     }
     // Resolve paths to absolute before child processes switch `current_dir` into each model dir.
     let jar = absolute(&opts.jar)?;
@@ -533,16 +636,15 @@ pub fn run(opts: &ConformanceOpts) -> Result<ConformanceReport> {
     let mut overall_totals = Totals::default();
 
     for suite in &opts.suites {
-        let abs_suite = SuiteTarget {
-            name: suite.name.clone(),
-            root: absolute(&suite.root)?,
-        };
         let report = run_suite(
             opts,
-            &abs_suite,
+            suite,
             &jar,
-            deps_jar.as_deref(),
-            community_modules_dir.as_deref(),
+            suite.deps_jar.as_deref().or(deps_jar.as_deref()),
+            suite
+                .library
+                .as_deref()
+                .or(community_modules_dir.as_deref()),
             &warpspec,
             cache_dir.as_deref(),
             &tlc_cache,
@@ -604,9 +706,16 @@ fn run_suite(
     cache_dir: Option<&Path>,
     tlc_cache: &Path,
 ) -> Result<SuiteReport> {
-    let (mut models, unpaired) = tlc_suite::models(&suite.root)?;
+    let mut models = suite.models.clone();
+    let unpaired = &suite.unpaired;
     if !opts.only.is_empty() {
-        models.retain(|m| opts.only.iter().any(|o| m.name.contains(o.as_str())));
+        models.retain(|m| {
+            opts.only.iter().any(|o| {
+                std::iter::once(&m.model.name)
+                    .chain(&m.aliases)
+                    .any(|n| n.contains(o.as_str()))
+            })
+        });
     }
     if models.is_empty() {
         bail!(
@@ -632,6 +741,7 @@ fn run_suite(
         deps_jar,
         community_modules_dir,
         suite_root: &suite.root,
+        env: &suite.env,
         toolchain: toolchain_digest(jar, deps_jar, community_modules_dir, &suite.root)?,
         cache: tlc_cache,
         meta: &meta,
@@ -657,13 +767,21 @@ fn run_suite(
     let rows: Vec<ModelReport> = pool.install(|| {
         models
             .par_iter()
-            .map(|m| -> Result<ModelReport> {
+            .map(|sm| -> Result<ModelReport> {
+                let m = &sm.model;
                 let t0 = Instant::now();
-                let tlc = oracle.run(m)?;
+                let tlc = oracle.run(sm)?;
                 let tlc_s = t0.elapsed().as_secs_f64();
 
                 let t1 = Instant::now();
-                let ws = run_warpspec(warpspec, cache_dir, opts.threads, opts.timeout, m)?;
+                let ws = run_warpspec(
+                    warpspec,
+                    cache_dir,
+                    opts.threads,
+                    opts.timeout,
+                    sm,
+                    &suite.env,
+                )?;
                 let warpspec_s = t1.elapsed().as_secs_f64();
 
                 // When warpspec checked temporal PROPERTIES under SYMMETRY soundly over every
@@ -684,12 +802,13 @@ fn run_suite(
                     ..
                 } = &tlc
                 {
-                    match oracle.run_with_symmetry(m, false)? {
+                    match oracle.run_with_symmetry(sm, false)? {
                         RunSummary::Done {
                             exit,
                             result,
                             violation,
                             error,
+                            trace,
                             ..
                         } => RunSummary::Done {
                             exit,
@@ -698,6 +817,7 @@ fn run_suite(
                             result,
                             violation,
                             error,
+                            trace,
                             unreduced_symmetry_liveness: false,
                         },
                         other => other,
@@ -745,8 +865,10 @@ fn run_warpspec(
     cache_dir: Option<&Path>,
     threads: usize,
     timeout: Duration,
-    m: &Model,
+    sm: &SuiteModel,
+    env: &[(String, String)],
 ) -> Result<RunSummary> {
+    let m = &sm.model;
     let mut cmd = Command::new(warpspec);
     cmd.current_dir(&m.dir)
         .arg("check")
@@ -754,7 +876,11 @@ fn run_warpspec(
         .arg(&m.cfg)
         .args(["--cpu", "--tlc-ints", "--json", "--threads"])
         .arg(threads.max(1).to_string())
-        .env("WARPSPEC_NO_GPU", "1");
+        .env("WARPSPEC_NO_GPU", "1")
+        .envs(env.iter().map(|(k, v)| (k, v)));
+    for lib in &sm.lib {
+        cmd.arg("--lib").arg(lib);
+    }
     if let Some(c) = cache_dir {
         cmd.arg("--cache-dir").arg(c);
     }
@@ -780,13 +906,25 @@ const TLC_FLAGS: [&str; 7] = [
     "0",
 ];
 
-const JAVA_ENV: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
+/// The variables TLC inherits; every other one is cleared, so a spec reading its
+/// environment (`IOEnv`) sees only these and the suite's own, which the cache key holds
+const TLC_ENV: [&str; 8] = [
+    "PATH",
+    "HOME",
+    "TMPDIR",
+    "LANG",
+    "JAVA_HOME",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+];
 
 struct TlcOracle<'a> {
     jar: &'a Path,
     deps_jar: Option<&'a Path>,
     community_modules_dir: Option<&'a Path>,
     suite_root: &'a Path,
+    env: &'a [(String, String)],
     toolchain: String,
     cache: &'a Path,
     meta: &'a Path,
@@ -794,17 +932,27 @@ struct TlcOracle<'a> {
     timeout: Duration,
 }
 
+/// TLC's exit status and output as it printed them. The cache keeps these rather than
+/// the parsed [`RunSummary`], so a fix to [`parse_tlc_run`] applies to cached runs too
+#[derive(Serialize, Deserialize)]
+struct TlcCapture {
+    exit: i32,
+    output: String,
+}
+
 impl TlcOracle<'_> {
-    fn run(&self, m: &Model) -> Result<RunSummary> {
-        self.run_with_symmetry(m, true)
+    fn run(&self, sm: &SuiteModel) -> Result<RunSummary> {
+        self.run_with_symmetry(sm, true)
     }
 
-    fn run_with_symmetry(&self, m: &Model, with_symmetry: bool) -> Result<RunSummary> {
-        let key = self.key(m, with_symmetry)?;
+    fn run_with_symmetry(&self, sm: &SuiteModel, with_symmetry: bool) -> Result<RunSummary> {
+        let m = &sm.model;
+        let key = self.key(sm, with_symmetry)?;
         let cached = self.cache.join(format!("{key}.json"));
         if !self.no_cache
             && let Ok(text) = fs::read_to_string(&cached)
-            && let Ok(run @ RunSummary::Done { .. }) = serde_json::from_str(&text)
+            && let Ok(TlcCapture { exit, output }) = serde_json::from_str(&text)
+            && let run @ RunSummary::Done { .. } = parse_tlc_run(exit, &output)
         {
             return Ok(run);
         }
@@ -824,14 +972,30 @@ impl TlcOracle<'_> {
             if with_symmetry { "sym" } else { "nosym" }
         ));
         let mut cmd = Command::new("java");
-        cmd.current_dir(&m.dir).args(JVM);
+        cmd.current_dir(&m.dir)
+            .args(JVM)
+            .env_clear()
+            .envs(
+                TLC_ENV
+                    .iter()
+                    .filter_map(|k| Some((k, std::env::var_os(k)?))),
+            )
+            .envs(self.env.iter().map(|(k, v)| (k, v)));
         if !with_symmetry {
             cmd.arg("-Dtlc2.tool.impl.ModelConfig.nosymmetry=true");
         }
-        if let Some(cm) = self.community_modules_dir
-            && cm.is_dir()
-        {
-            cmd.arg(format!("-DTLA-Library={}", cm.display()));
+        let library: Vec<&Path> = sm
+            .lib
+            .iter()
+            .map(PathBuf::as_path)
+            .chain(self.community_modules_dir.filter(|cm| cm.is_dir()))
+            .collect();
+        if !library.is_empty() {
+            let joined = std::env::join_paths(library)
+                .wrap_err("a library directory holds the path separator")?;
+            let mut arg = std::ffi::OsString::from("-DTLA-Library=");
+            arg.push(joined);
+            cmd.arg(arg);
         }
         cmd.arg("-cp")
             .arg(&classpath)
@@ -843,25 +1007,30 @@ impl TlcOracle<'_> {
             .arg(&m.cfg)
             .arg(&m.spec);
 
-        let run = match capture(&mut cmd, Some(self.timeout))? {
-            Waited::TimedOut => RunSummary::Timeout,
-            Waited::Done(c) => parse_tlc_run(c.status.code().unwrap_or(-1), &c.both()),
-        };
+        let waited = capture(&mut cmd, Some(self.timeout))?;
         let _ = fs::remove_dir_all(&metadir);
-
+        let Waited::Done(c) = waited else {
+            return Ok(RunSummary::Timeout);
+        };
+        let capture = TlcCapture {
+            exit: c.status.code().unwrap_or(-1),
+            output: c.both(),
+        };
+        let run = parse_tlc_run(capture.exit, &capture.output);
         if matches!(run, RunSummary::Done { .. }) {
-            let _ = fs::write(&cached, serde_json::to_string(&run)?);
+            let _ = fs::write(&cached, serde_json::to_string(&capture)?);
         }
         Ok(run)
     }
 
-    fn key(&self, m: &Model, with_symmetry: bool) -> Result<String> {
+    fn key(&self, sm: &SuiteModel, with_symmetry: bool) -> Result<String> {
+        let m = &sm.model;
         let mut hash = Sha256::new();
         let mut field = |bytes: &[u8]| {
             hash.update(bytes);
             hash.update([0]);
         };
-        field(b"conformance-v2");
+        field(b"conformance-v4");
         if !with_symmetry {
             field(b"nosymmetry");
         }
@@ -875,7 +1044,22 @@ impl TlcOracle<'_> {
         field(m.name.as_bytes());
         field(m.spec.as_bytes());
         field(m.cfg.as_bytes());
-        for var in JAVA_ENV {
+        // a cfg written outside the model's directory is hashed here, not with its files
+        field(&fs::read(m.dir.join(&m.cfg)).unwrap_or_default());
+        for lib in &sm.lib {
+            field(lib.as_os_str().as_encoded_bytes());
+            if lib.is_dir() {
+                let mut tree = Sha256::new();
+                hash_tree_with_ext(&mut tree, lib, "tla")?;
+                field(&tree.finalize());
+            }
+        }
+        for (k, v) in self.env {
+            field(k.as_bytes());
+            field(v.as_bytes());
+        }
+        // PATH only finds java, whose version the toolchain digest already holds
+        for var in TLC_ENV.iter().filter(|v| **v != "PATH") {
             field(var.as_bytes());
             field(std::env::var_os(var).unwrap_or_default().as_encoded_bytes());
         }
@@ -1192,6 +1376,7 @@ mod tests {
             generated,
             result: result.into(),
             violation: violation.map(str::to_string),
+            trace: None,
             error: error.into(),
             unreduced_symmetry_liveness: false,
         }
@@ -1350,6 +1535,80 @@ mod tests {
             )
             .0,
             Status::HarnessError
+        );
+    }
+
+    #[test]
+    fn parses_tlc_violations_named_by_their_location() {
+        let at = "line 10, col 40 to line 10, col 51 of module TLC_M0";
+        for (exit, line) in [
+            (12, format!("Error: Invariant {at} is violated.")),
+            (
+                12,
+                format!("Error: Invariant {at} is violated by the initial state:"),
+            ),
+            (13, format!("Error: Action property {at} is violated.")),
+            (13, format!("Error: Temporal property {at} was violated.")),
+            (
+                13,
+                format!("Error: Property {at} is violated by the initial state:"),
+            ),
+        ] {
+            let tlc = parse_tlc_run(
+                exit,
+                &format!(
+                    "TLC2 Version 2.19\n{line}\n3 states generated, 2 distinct states found, 0 states left on queue.\nFinished in 00s\n"
+                ),
+            );
+            assert!(
+                matches!(tlc, RunSummary::Done { violation: Some(ref v), .. } if v == at),
+                "{line}: {tlc:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_violation_with_another_trace_or_count_is_a_mismatch() {
+        // Init == x = 0, Next == x' = x + 1, Inv == x < 2: TLC exits 12 with 0 -> 1 -> 2
+        // and 3 generated, 3 distinct states (TLC 2026.11.28)
+        let tlc = parse_tlc_run(
+            12,
+            "TLC2 Version 2.19\nError: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next line 4, col 9 to line 4, col 18 of module M>\nx = 1\n\nState 3: <Next line 4, col 9 to line 4, col 18 of module M>\nx = 2\n\n3 states generated, 3 distinct states found, 0 states left on queue.\nFinished in 00s\n",
+        );
+        assert!(
+            matches!(
+                tlc,
+                RunSummary::Done {
+                    trace: Some(3),
+                    distinct: Some(3),
+                    ..
+                }
+            ),
+            "{tlc:?}"
+        );
+        let ws = |trace: &str, stats: &str| {
+            parse_warpspec_run(
+                12,
+                &format!(
+                    r#"{{"result":"violation","exit_code":12,"violation":{{"kind":"invariant","property":"Inv"}},"stats":{stats},"trace":{trace}}}"#
+                ),
+            )
+        };
+        let same = ws("[{},{},{}]", r#"{"distinct":3,"generated":3}"#);
+        assert_eq!(classify(&tlc, &same).0, Status::Pass);
+        let short = ws("[{},{}]", "null");
+        assert_eq!(classify(&tlc, &short).0, Status::Mismatch);
+        let counts = ws("[{},{},{}]", r#"{"distinct":2,"generated":2}"#);
+        assert_eq!(classify(&tlc, &counts).0, Status::Mismatch);
+
+        // an initial state's violation prints that state alone, with no header
+        let init = parse_tlc_run(
+            12,
+            "TLC2 Version 2.19\nError: Invariant Inv is violated by the initial state:\nx = 0\n\nFinished in 00s\n",
+        );
+        assert!(
+            matches!(init, RunSummary::Done { trace: Some(1), .. }),
+            "{init:?}"
         );
     }
 

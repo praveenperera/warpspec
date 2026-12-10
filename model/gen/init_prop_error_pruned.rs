@@ -8,7 +8,7 @@
 //! - x: no upper bound; encoded up to 31 (overflow is detected)
 //! - 1 CONSTRAINT conjuncts are checked on each successor, not as bounds
 //! - PROPERTY P: 1 liveness checks over the state graph
-//! - PROPERTY P: state predicate checked on the initial states
+//! - PROPERTY line 10, col 7 to line 10, col 48 of module InitPropError: state predicate checked on the initial states
 //!
 //! Layout, 1 words ([c] marks a bound from CONSTRAINT):
 //! - word 0 bit  0: x: 5 bits
@@ -726,7 +726,7 @@ pub mod live {
     /// generates it rather than on the state its VIEW stands for
     pub const TABLEAU_ATOMS: &[u32] = &[];
     /// Property conjuncts checked on the initial states: (property, state atom)
-    pub const INIT: &[(&str, u32)] = &[("P", 0)];
+    pub const INIT: &[(&str, u32)] = &[("line 10, col 7 to line 10, col 48 of module InitPropError", 0)];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)
     pub const ACTION: &[(&str, u32)] = &[];
     /// TLC's liveness solutions, in order: `(check_action, check_state, init_nodes,

@@ -1001,9 +1001,12 @@ fn a_cfg_value_outranks_the_invariant_it_names() {
 #[test]
 fn properties_are_checked_in_the_cfgs_order() {
     // `PROPERTIES P Q` with `P == []A /\ x = 0` and `Q == []B`, both false at x = 0: TLC
-    // reports A, and P for the inline `[](x = 1)` (exit 12)
+    // reports A, and the inline `[](x = 1)` by where it is written (exit 12)
     assert_eq!(violated(run("PropOrderNamed")), "A");
-    assert_eq!(violated(run("PropOrder")), "P");
+    assert_eq!(
+        violated(run("PropOrder")),
+        "line 5, col 6 to line 5, col 14 of module PropOrder"
+    );
 }
 
 #[test]

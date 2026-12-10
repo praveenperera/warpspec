@@ -568,7 +568,10 @@ const LIVE_MODELS: [(&str, &str); 13] = [
     ("live_counter", "ok - 4/5/4"),
     ("live_unfair", "liveness_violated ReachesN 4/5/4"),
     ("live_counter_action", "property_violated OnlyInc 4/5/4"),
-    ("live_counter_init", "property_violated StartsHigh 1/1/0"),
+    (
+        "live_counter_init",
+        "property_violated line 22, col 15 to line 22, col 19 of module LiveCounter 1/1/0",
+    ),
     ("live_strong", "ok - 3/4/3"),
     ("live_weak", "liveness_violated EventuallyHit 3/4/3"),
     ("live_term", "ok - 7/10/3"),

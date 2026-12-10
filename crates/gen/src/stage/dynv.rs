@@ -1174,10 +1174,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         };
         // TLC computes every bound's set, an error in a later one included
         let mut probe = cx.clone();
-        let mut sets = Vec::new();
-        for b in bounds {
-            sets.push(self.ev(&mut probe, env, &b.set)?);
-        }
+        let sets = self.bound_sets(&mut probe, env, bounds)?;
         // a set literal whose members have no listing is interned too, in a model with an
         // arena, since no bitset holds it
         let unlisted =
@@ -1208,10 +1205,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         body: &'a Ast,
     ) -> R<Option<V>> {
         let mut probe = cx.clone();
-        let mut sets = Vec::new();
-        for b in bounds {
-            sets.push(self.ev(&mut probe, env, &b.set)?);
-        }
+        let sets = self.bound_sets(&mut probe, env, bounds)?;
         // a set literal whose members have no listing is interned too, in a model with an
         // arena, since no bitset holds it
         let unlisted =
@@ -1335,10 +1329,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         body: &'a Ast,
     ) -> R<Option<(Cx, V)>> {
         let mut b0 = br.clone();
-        let mut sets = Vec::new();
-        for b in bounds {
-            sets.push(self.ev(&mut b0, env, &b.set)?);
-        }
+        let sets = self.bound_sets(&mut b0, env, bounds)?;
         if !sets.iter().any(Self::h_set) {
             return Ok(None);
         }

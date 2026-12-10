@@ -39,6 +39,9 @@ pub enum Tlc<'a> {
     Violated(&'a str, &'a [Value]),
     /// Exit 13 for the named action property, with each state's variables
     ActionViolated(&'a str, &'a [Value]),
+    /// Exit 13 for the named PROPERTY conjunct an initial state violates, with that state's
+    /// variables
+    InitViolated(&'a str, &'a [Value]),
     /// Exit 11, with each state's variables
     Deadlock(&'a [Value]),
     /// Exit 75, an evaluation error TLC raises too
@@ -274,6 +277,12 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
         }
         Tlc::ActionViolated(prop, trace) => {
             assert_eq!(code, Some(13), "{at}");
+            assert_eq!(v["violation"]["property"], *prop, "{at}");
+            assert_eq!(states(), *trace, "{at}");
+        }
+        Tlc::InitViolated(prop, trace) => {
+            assert_eq!(code, Some(13), "{at}");
+            assert_eq!(v["violation"]["kind"], "initial", "{at}");
             assert_eq!(v["violation"]["property"], *prop, "{at}");
             assert_eq!(states(), *trace, "{at}");
         }

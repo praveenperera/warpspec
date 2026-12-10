@@ -506,7 +506,7 @@ case "$model" in
   live_weak) status=liveness_violated prop=', "property": "EventuallyHit", "lasso": {"stem": 0, "cycle": 2}, "extra": {"liveness": {"lasso_states": {"stem": [0], "cycle": [0, 1, 0]}}}' d=3 g=4 dep=3;;
   live_strong_only) status=liveness_violated prop=', "property": "EventuallyHit", "lasso": {"stem": 0, "cycle": 2}, "extra": {"liveness": {"lasso_states": {"stem": [0], "cycle": [0]}}}' d=3 g=4 dep=3;;
   live_eachdone) status=liveness_violated prop=', "property": "EachDone"' d=7 g=10 dep=3;;
-  live_counter_init) spec=live_counter status=property_violated prop=', "property": "StartsHigh"' d=1 g=1 dep=0;;
+  live_counter_init) spec=live_counter status=property_violated prop=', "property": "line 22, col 15 to line 22, col 19 of module LiveCounter"' d=1 g=1 dep=0;;
   live_counter) mode=cpu-coloring-liveness d=4 g=5 dep=4;;
   live_aba_asyn_byz) d=5843977 g=85612896 dep=45;;
 esac
@@ -581,7 +581,7 @@ fn gpu_suite_gates_the_liveness_models_on_the_cpu_verdict() {
     assert!(out.contains("FAIL live_strong_only gpu-coloring-liveness liveness_violated EventuallyHit 3/4/3 (no lasso) want liveness_violated EventuallyHit 3/4/3\n"), "{out}");
     assert!(out.contains("FAIL live_eachdone gpu-coloring-liveness liveness_violated EachDone 7/10/3 (no lasso) want liveness_violated EachDone 7/10/3\n"), "{out}");
     // the right verdict from another model's run
-    assert!(out.contains("FAIL live_counter gpu-coloring-liveness property_violated StartsHigh 1/1/0 want property_violated StartsHigh 1/1/0\n"), "{out}");
+    assert!(out.contains("FAIL live_counter gpu-coloring-liveness property_violated line 22, col 15 to line 22, col 19 of module LiveCounter 1/1/0 want property_violated line 22, col 15 to line 22, col 19 of module LiveCounter 1/1/0\n"), "{out}");
     // the fake host's counts for live_ewd998_atd are wrong, so its sanitizer runs are no clean runs
     for tool in ["memcheck", "racecheck", "synccheck"] {
         assert!(

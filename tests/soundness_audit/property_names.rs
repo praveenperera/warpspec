@@ -1,10 +1,12 @@
-//! The name a violated `[]P` PROPERTY reports: TLC checks each boxed state predicate as an
-//! invariant named after the definition written directly inside the property where `[]P` is
-//! that definition's whole body, a LET definition's included, and after the PROPERTY itself
-//! otherwise
+//! The name a violated PROPERTY conjunct reports: TLC checks each boxed state predicate as an
+//! invariant, each `[][A]_v` on every step and each state predicate on the initial states,
+//! named by the definition or operator it was unfolded from, where its innermost conjunct or
+//! `\A` body is written, or the PROPERTY itself, whichever TLC met last
+
+use serde_json::json;
 
 use crate::harness::{json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, Expect, Tlc, arg, assert_every_run, write_spec};
 
 /// `Inner` and `Mid` define boxed state predicates the PROPERTY reaches, x = 0 fails at the
 /// second state
@@ -60,5 +62,86 @@ fn a_nested_boxed_state_predicate_is_named_as_tlc_names_it() {
                 .collect();
             assert_eq!(xs, [0, 1], "{at}");
         }
+    }
+}
+
+/// TLC names each check it pulls out of a PROPERTY by the name `processConfigProps` threads
+/// down: where each conjunct or bounded `\A` body it enters is written, SANY's
+/// `line a, col b to line c, col d of module M`, and the operator each definition or call it
+/// unfolds applies, an operator parameter included. Each fixture's `Prop` sits on line 7,
+/// x = y = TRUE at first and x flips each step (TLC 2026.11.28)
+#[test]
+fn a_property_conjunct_is_named_as_tlc_threads_its_name() {
+    let init = [json!({"x": true, "y": true})];
+    let step = [
+        json!({"x": true, "y": true}),
+        json!({"x": false, "y": true}),
+    ];
+    let at = |cols: &str, module: &str| format!("line 7, {cols} of module {module}");
+    let inv = at("col 23 to line 7, col 34", "PropNameInv");
+    let init_conj = at("col 10 to line 7, col 18", "PropNameInit");
+    let action = at("col 23 to line 7, col 37", "PropNameAction");
+    let forall = at("col 27 to line 7, col 38", "PropNameForall");
+    let forall_init = at("col 54 to line 7, col 64", "PropNameForallInit");
+    let bag = at("col 10 to line 7, col 60", "PropNameBag");
+    // each with whether tier 0 checks it: it leaves a `\A`, an operator argument holding a
+    // check and a constant conjunct to the compiled tiers
+    let cases = [
+        // (x = TRUE) /\ [](x = TRUE)
+        ("PropNameInv", true, Tlc::Violated(&inv, &step)),
+        // (x = FALSE) /\ [](x = TRUE)
+        ("PropNameInit", true, Tlc::InitViolated(&init_conj, &init)),
+        // (x = TRUE) /\ [][x' = x]_vars
+        ("PropNameAction", true, Tlc::ActionViolated(&action, &step)),
+        // \A i \in {1, 2} : [](x = TRUE)
+        ("PropNameForall", false, Tlc::Violated(&forall, &step)),
+        // (x = TRUE) /\ \A i \in {1, 2} : (y = TRUE /\ x # (i = 1))
+        (
+            "PropNameForallInit",
+            false,
+            Tlc::InitViolated(&forall_init, &init),
+        ),
+        // (y = TRUE) /\ G(FALSE) with G(p) == x = p
+        ("PropNameApply", true, Tlc::InitViolated("G", &init)),
+        // LET x1(x2(_)) == x2([][x']_x0) IN x1(x3), with x3(a) == a
+        ("PropNameParam", false, Tlc::ActionViolated("x2", &step)),
+        // x1(LAMBDA x3 : [][x']_x0) with x1(x2(_)) == x2(FALSE)
+        ("PropNameLambda", false, Tlc::ActionViolated("x2", &step)),
+        // x1(x2) with x1(def_arg(_)) == def_arg([][x']_x0) and x2(def_arg) == def_arg
+        (
+            "PropNameDefArg",
+            false,
+            Tlc::ActionViolated("def_arg", &step),
+        ),
+        // (B1 \sqsubseteq B2) /\ [](x = TRUE), whose Bags operator TLC computes in Java
+        // rather than unfold
+        ("PropNameBag", false, Tlc::InitViolated(&bag, &init)),
+    ];
+    for (spec, tier0, want) in cases {
+        // `--compact` keeps no state graph for the liveness pass, which checks a PROPERTY's
+        // initial and action conjuncts beside its `[]P`s, so it stops on any but `[]P`s alone
+        let compact = match spec {
+            "PropNameForall" => want,
+            _ => Tlc::Stopped("runner"),
+        };
+        let expect = Expect {
+            tier0: if tier0 { want } else { Tlc::Refused },
+            compiled: want,
+            compact,
+        };
+        assert_every_run(spec, &[], &expect);
+    }
+    // `--skip-liveness` checks only the `[]P`s, as invariants by the same names, the
+    // conjunction's beside the initial conjunct it leaves unchecked too
+    for (spec, name, tier0) in [
+        ("PropNameInv", &inv, true),
+        ("PropNameForall", &forall, false),
+    ] {
+        let want = Tlc::Violated(name, &step);
+        let expect = Expect {
+            tier0: if tier0 { want } else { Tlc::Refused },
+            ..Expect::everywhere(want)
+        };
+        assert_every_run(spec, &["--skip-liveness"], &expect);
     }
 }

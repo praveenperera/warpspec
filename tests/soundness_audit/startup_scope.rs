@@ -66,12 +66,20 @@ fn a_theorem_is_never_computed_at_startup() {
     }
 }
 
-/// TLC fails evaluating an ASSUME of an unbounded `\A` (exit 10), which warpspec does not
-/// report in TLC's words, so it refuses rather than pass
+/// TLC fails evaluating an ASSUME of an unbounded `\A` (exit 10, TLC 2026.11.28): the compiled
+/// checks cannot evaluate it, so they refuse rather than pass, and the default check with
+/// tier 0 on fails the assumption as TLC does
 #[test]
 fn an_unbounded_assumption_still_stops_the_check() {
     let tla = "---- MODULE M ----\nEXTENDS Naturals\nVARIABLE x\nASSUME \\A S : S = S\nInit == x = 0\nNext == x' = x\n====\n";
-    assert_verdict("unbounded_assume", tla, NO_INV_CFG, &[], Verdict::Refused);
+    assert_verdict_past(
+        "unbounded_assume",
+        tla,
+        NO_INV_CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::Error(10),
+    );
 }
 
 /// The parameterized instance `P(c)` that an ASSUME applies at startup: TLC finds `Test`

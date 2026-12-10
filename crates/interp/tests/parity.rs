@@ -319,7 +319,7 @@ VARIABLE x
 
 ASSUME PrintT(<<"AssertError_match", AssertError("The second argument of \\div is 0.", 1 \div 0)>>)
 ASSUME PrintT(<<"AssertError_ok", AssertError("anything", 1 + 1)>>)
-ASSUME PrintT(<<"AssertError_wrong", AssertError("wrong", 1 \div 0)>>)
+ASSUME PrintT(<<"AssertError_overflow", AssertError("Overflow when computing 2147483647+1", 2147483647 + 1)>>)
 ASSUME PrintT(<<"TLCGetAndSet_1", TLCGetAndSet(10, LAMBDA a, b : a + b, 5, 100)>>)
 ASSUME PrintT(<<"TLCGetAndSet_2", TLCGetAndSet(10, LAMBDA a, b : a + b, 7, 100)>>)
 ASSUME PrintT(<<"TLCGet_10", TLCGet(10)>>)
@@ -349,7 +349,7 @@ Inv == PrintT(<<"InvTrace", x, Trace>>)
         vec![
             "<<\"AssertError_match\", TRUE>>",
             "<<\"AssertError_ok\", FALSE>>",
-            "<<\"AssertError_wrong\", FALSE>>",
+            "<<\"AssertError_overflow\", TRUE>>",
             "<<\"TLCGetAndSet_1\", 100>>",
             "<<\"TLCGetAndSet_2\", 105>>",
             "<<\"TLCGet_10\", 112>>",
@@ -1017,6 +1017,24 @@ Next == x' = x
         "{:?}",
         r.verdict
     );
+
+    // an error worded otherwise than AssertError expects may be worded so by TLC, which
+    // makes it TRUE, so it is refused rather than answered FALSE
+    let r = check_temp(
+        "AssertWording",
+        r#"---- MODULE AssertWording ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+ASSUME AssertError("wrong", 1 \div 0)
+Init == x = 0
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
 
     // PickSuccessor(FALSE) is refused rather than silently returning TRUE
     let r = check_temp(
@@ -2295,6 +2313,74 @@ fn parallel_init_matches_single_worker() {
         assert_eq!(r1.stats.init, r4.stats.init, "{name}: init");
         assert_eq!(r1.trace, r4.trace, "{name}: trace");
         assert_eq!(r1.prints, r4.prints, "{name}: prints");
+    }
+}
+
+#[test]
+fn is_injective_follows_tlc_java_over_functions_and_record_sets() {
+    // TLC's Java takes the values of a tuple, record or function, and the field sets of a
+    // set of records, where the definition fails on `DOMAIN [a : 1, b : 2]`
+    let r = check_temp(
+        "IsInj",
+        r#"---- MODULE IsInj ----
+EXTENDS Integers, Sequences, Functions, TLC
+VARIABLE x
+ASSUME PrintT(<<"seq_dup", IsInjective(<<1, 2, 1>>)>>)
+ASSUME PrintT(<<"seq_ok", IsInjective(<<3, 1, 2>>)>>)
+ASSUME PrintT(<<"empty", IsInjective(<<>>)>>)
+ASSUME PrintT(<<"rec_ok", IsInjective([a |-> 1, b |-> 2])>>)
+ASSUME PrintT(<<"rec_dup", IsInjective([a |-> {1}, b |-> {1}])>>)
+ASSUME PrintT(<<"fun_dup", IsInjective("a" :> 1 @@ "b" :> 1)>>)
+ASSUME PrintT(<<"fun_ok", IsInjective([i \in {3, 5} |-> i])>>)
+ASSUME PrintT(<<"rcdset_ok", IsInjective([a : 1, b : 2])>>)
+ASSUME PrintT(<<"rcdset_dup", IsInjective([a : {1}, b : {1}])>>)
+ASSUME PrintT(<<"rcdset_sets", IsInjective([a : {1}, b : {2}])>>)
+Init == x = 0
+Next == x' = x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("IsInj checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    let prints: Vec<String> = r.prints.into_iter().map(|p| p.join("  ")).collect();
+    assert_eq!(
+        prints,
+        vec![
+            "<<\"seq_dup\", FALSE>>",
+            "<<\"seq_ok\", TRUE>>",
+            "<<\"empty\", TRUE>>",
+            "<<\"rec_ok\", TRUE>>",
+            "<<\"rec_dup\", FALSE>>",
+            "<<\"fun_dup\", FALSE>>",
+            "<<\"fun_ok\", TRUE>>",
+            "<<\"rcdset_ok\", TRUE>>",
+            "<<\"rcdset_dup\", FALSE>>",
+            "<<\"rcdset_sets\", TRUE>>",
+        ]
+    );
+
+    // TLC's Java fails on a string and on values it cannot compare, in words and an order
+    // the interpreter does not reproduce
+    // TLC compares TRUE with 1 here before it meets the duplicate 1s (exit 10)
+    for (name, arg) in [
+        ("IsInjStr", "\"ab\""),
+        ("IsInjMixed", "<<1, \"a\">>"),
+        ("IsInjOrder", "(30 :> TRUE) @@ (10 :> 1) @@ (20 :> 1)"),
+    ] {
+        let r = check_temp(
+            name,
+            &format!(
+                "---- MODULE {name} ----\nEXTENDS Functions, TLC\nVARIABLE x\nASSUME IsInjective({arg})\nInit == x = 0\nNext == x' = x\n====\n"
+            ),
+            "INIT Init\nNEXT Next\n",
+            &Options::default(),
+            Limits::default(),
+        );
+        assert!(matches!(r, Err(Stop::Unsupported(_))), "{name}: {r:?}");
     }
 }
 

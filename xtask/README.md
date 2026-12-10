@@ -110,6 +110,45 @@ each model's note and, where the model now times out, its earlier finished class
 refuses a run with a harness error, and only a full run can move the pin.
 `results/tlc-suite/README.md` gives the counts and what each mismatch is.
 
+## Conformance suites
+
+`cargo xtask verify-conformance --suite <NAME>` (repeatable) checks every model of a suite
+with TLC (`-workers 1 -seed 0 -fp 0`) and with `warpspec check --cpu --tlc-ints --json`, side
+by side, and writes `summary.json`, `report.md` and `models.tsv` under `--out-dir`
+(`results/conformance`). Each model is a `pass` (the same exit code, the same distinct and
+generated states when both pass or wherever both print them on a violation, the same violated
+invariant or property, and an invariant's trace of the same length), `refused`
+(warpspec stopped at generation or on its own encoding's limit), a `mismatch`, a `timeout`
+(`--timeout`, 120 s) or a `harness_error` (TLC printed no verdict). The run exits nonzero on a
+mismatch or harness error unless `--no-fail`. TLC runs with its environment cleared but for
+`PATH`, `HOME`, `TMPDIR`, `LANG`, `JAVA_HOME`, the JVM option variables and the suite's own,
+so a spec that reads its environment sees the same one on every machine. TLC's finished runs are cached under
+`target/conformance-tlc-cache` as TLC's exit code and output, which are parsed again on each
+run. The suites, each fetched at a pinned upstream revision into
+the gitignored `third_party/suites/` (shallow and sparse) and turned into models under
+`target/conformance-suites/`:
+
+- `pstack`: the statechart corpus of a `pstack` checkout (`_scratch/pstack`, or `--pstack-dir`)
+- `tlc-test-model`: TLC's own `test-model` directory, as `verify tlc-suite` fetches it
+- `validation-test-suite`: the TLA+ Foundation's tool qualification suite
+  (tlaplus/ValidationTestSuite). Its Python generator (`python3` with PyYAML and jinja2)
+  writes about 19,600 one-worker TLC models (each TLC model it pairs with Apalache or with a
+  second TLC model). A case names its models from its own folder (`specification/` or a
+  variant such as `-workers 2/`), and a model written under several paths runs once, under
+  the shortest, with `--only` matching any of them. Models in another folder get that folder as a library (TLC's
+  `-DTLA-Library`, warpspec's `--lib`). Its anomalous-condition cases, which starve TLC of
+  memory, disk or file handles, are left out
+- `community-modules`: CommunityModules' `tests/`, each `*Tests.tla` on its own plus every cfg
+  there, with TLC given the CommunityModules jar released from the same revision (downloaded
+  and checked against its sha256) and the environment variables its own test target sets
+- `mch-conformance`: the reduced TLA+ modules in model-checker-hardening's (FuzzTLA's)
+  `conformance/` and `findings/` reports, each with the cfg printed beside it, else FuzzTLA's
+  own entry points (`INIT Init`, `NEXT Next`, `INVARIANT Inv`, no deadlock check)
+- `value-module-semantics`: TLC's `ValueSemanticsAssume` and `ModuleSemanticsAssume` models
+
+`--pstack`/`--pstack-dir`, `--tlc-test-model <DIR>` and `--fetch-tlc-test-model` still select
+the first two. `--only` takes substrings of model names.
+
 ## Differential fuzzing against TLC
 
 `cargo xtask fuzz` runs FuzzTLA campaigns with warpspec as its generic checker (`setup`,

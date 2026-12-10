@@ -965,7 +965,8 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
 }
 
 /// Finite sets compared with `Nat`, `Int` and `Seq(Nat)`, which TLC cannot compare and so
-/// fails on, beside comparisons it decides before reaching them (#458)
+/// fails on, beside comparisons it decides before reaching them (#458), and a set of
+/// functions over one, which TLC sizes without listing it, as none of them is empty
 fn infinite_compare_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["infinite_compare"]);
     let k = rng.range(1, 3);
@@ -983,7 +984,7 @@ fn infinite_compare_spec(rng: &mut Rng) -> TextSpec {
     let mut body = String::new();
     let _ = writeln!(body, "VARIABLES x, s");
     let _ = writeln!(body, "Init == x = 0 /\\ s \\in {inits}");
-    let (cmp, feature) = match rng.below(9) {
+    let (cmp, feature) = match rng.below(10) {
         0 => (format!("s = {inf}"), "eq_inf"),
         1 => (format!("s # {inf}"), "ne_inf"),
         2 => (format!("s \\in {{{inf}, {lit}}}"), "member_inf_first"),
@@ -992,6 +993,7 @@ fn infinite_compare_spec(rng: &mut Rng) -> TextSpec {
         5 => (format!("{{}} \\in {{{inf}, {lit}}}"), "empty_member"),
         6 => (format!("{{{inf}, {{}}}} = {{{{}}}}"), "set_of_inf"),
         7 => ("<<x>> \\notin {Seq(Nat), {<<1>>}}".to_string(), "tuple_seq"),
+        8 => (format!("Cardinality([{inf} -> {{x}}]) = 1"), "fcn_set_card"),
         _ => (
             if seqs {
                 "\\A e \\in s : e \\in Seq(Nat)".to_string()
@@ -1447,6 +1449,7 @@ mod tests {
                     "empty_member",
                     "set_of_inf",
                     "tuple_seq",
+                    "fcn_set_card",
                     "seq_sets",
                     "typed",
                     "in_next",

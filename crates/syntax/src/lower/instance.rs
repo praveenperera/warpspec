@@ -104,6 +104,7 @@ impl Rewrite {
             names: b.names.clone(),
             tuple: b.tuple,
             set: self.ast(&b.set, bound),
+            shares_set: b.shares_set,
         }
     }
 

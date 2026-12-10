@@ -2199,7 +2199,7 @@ fn tlc_product_size<'a>(
 
 /// Whether the set `v` is empty as TLC's `isEmpty()` tells it, raising the errors it raises:
 /// it asks an interval its size, which fails past 2^31 - 1 members, and fails on a value
-/// that is not a set and on `Seq(S)`
+/// that is not a set
 pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
     let l = match v {
         Value::Set(xs) => return Ok(xs.is_empty()),
@@ -2217,10 +2217,9 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
         // TLC sizes a lazy filter, intersection, difference or union to tell, normalizing it
         Lazy::Interval(..) | Lazy::Unreduced(..) => Ok(tlc_size(v, budget)? == 0),
         Lazy::Held(xs, _) => Ok(xs.is_empty()),
-        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Subset(_) => Ok(false),
-        Lazy::Seq(_) => Err(Fault::eval(format!(
-            "Attempted to check whether {v} is empty, which TLC does not answer"
-        ))),
+        // `Seq(S)` holds `<<>>`, and TLC's Sequences answers by its bound, which `Seq` sets to
+        // 2^31 - 1, so never empty
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Subset(_) => Ok(false),
         Lazy::FunSet(d, r) => Ok(!tlc_is_empty(d, budget)? && tlc_is_empty(r, budget)?),
         Lazy::RecSet(fs) => {
             let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
@@ -3210,6 +3209,23 @@ mod tests {
     use warpspec_sema::Interner;
 
     const B: Budget<'static> = Budget::OUTSIDE_EVAL;
+
+    /// TLC's `Seq(S)` answers `isEmpty()` with FALSE, so a function set over it has one member
+    /// for a singleton codomain and none for an empty one (TLC 2026.11.28)
+    #[test]
+    fn seq_is_never_empty() {
+        let lazy = |l: Lazy| Value::Lazy(Rc::new(l));
+        let set = |xs: Vec<Value>| Value::set_sorted(Items::small(xs));
+        let seq = |xs: Vec<Value>| lazy(Lazy::Seq(set(xs)));
+        assert_eq!(tlc_is_empty(&seq(vec![]), B), Ok(false));
+        let onto = |d: Value, r: Vec<Value>| lazy(Lazy::FunSet(d, set(r)));
+        assert_eq!(tlc_size(&onto(seq(vec![]), vec![Value::Int(0)]), B), Ok(1));
+        assert_eq!(tlc_size(&onto(seq(vec![Value::Int(1)]), vec![]), B), Ok(0));
+        assert_eq!(
+            tlc_is_empty(&onto(seq(vec![Value::Int(1)]), vec![]), B),
+            Ok(true)
+        );
+    }
 
     #[test]
     fn functions_take_their_canonical_form() {

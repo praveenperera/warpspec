@@ -21,7 +21,7 @@ pub const QUALIFIED_NATIVE: &str = "!qualified-native";
 /// values the way TLC's Java does rather than as the definition says. The definition is never
 /// staged: `const_eval::Builtins::java` computes what the Java does where the arguments are
 /// constant and the generator can (the file, process, CSV, Json, Randomization, SVG and
-/// Statistics operators, TLCModelValue, TLCGetOrDefault, atoi and SetToSeq, which the
+/// Statistics operators, TLCModelValue, TLCGetOrDefault, TLCFP, atoi and SetToSeq, which the
 /// stager also computes on a runtime set), and [`override_error`] refuses every other call,
 /// with the reason. TestRandomSetOfSubsets is not overridden itself, but its five draws of
 /// RandomSetOfSubsets are computed natively. TLC binds an override by module and operator
@@ -132,10 +132,9 @@ const JAVA_DEFINED: &[(&str, &[&str])] = &[
             "CopiesIn",
         ],
     ),
-    ("BagsExt", &["FoldBag"]),
     ("Bitwise", &["And", "Or", "Xor"]),
     ("Combinatorics", &["choose", "factorial"]),
-    ("FiniteSetsExt", &["FoldSet", "Quantify", "kSubset"]),
+    ("FiniteSetsExt", &["FoldSet", "kSubset"]),
     (
         "Functions",
         &[
@@ -371,8 +370,12 @@ enum Binding {
 /// infinite Seq(S)), Bitwise's `^^`, `&` and `|` (the machine operations
 /// of the helpers Xor, And and Or, where the definitions recurse on the bits), Bitwise's
 /// shiftR and Not (32-bit logical shift and complement, which differ from the definitions
-/// for a negative argument), SequencesExt's LongestCommonPrefix, and DyadicRationals'
-/// Reduce (a gcd, where the definition's GCD takes Max of an empty set for a zero numerator)
+/// for a negative argument), SequencesExt's LongestCommonPrefix, DyadicRationals'
+/// Reduce (a gcd, where the definition's GCD takes Max of an empty set for a zero numerator),
+/// Bags' IsABag, BagsExt's FoldBag (each copy of each key folded onto the accumulator, where
+/// the definition folds each key's images once and counts the base once per key) and
+/// FiniteSetsExt's Quantify (the set listed as `toSetEnum` lists it, which `-maxSetSize`
+/// bounds by the set's form, where the definition bounds the filter it counts)
 const NATIVE: &[(&str, &str, Binding)] = &[
     ("Graphs", "AreConnectedIn", Binding::Operator),
     ("UndirectedGraphs", "ConnectedComponents", Binding::Operator),
@@ -384,6 +387,8 @@ const NATIVE: &[(&str, &str, Binding)] = &[
     ("SequencesExt", "LongestCommonPrefix", Binding::Operator),
     ("DyadicRationals", "Reduce", Binding::Operator),
     ("Bags", "IsABag", Binding::Operator),
+    ("BagsExt", "FoldBag", Binding::Operator),
+    ("FiniteSetsExt", "Quantify", Binding::Operator),
 ];
 
 /// Operators the evaluator computes itself, each with the module whose definition it
@@ -474,6 +479,16 @@ pub fn natives(
         .collect()
 }
 
+/// Whether TLC computes operator `op` of module `module` in Java, whose definition its lookup
+/// never hands back as one to unfold
+pub fn java_computed(module: &str, op: &str) -> bool {
+    has_native(module, op)
+        || refused(module, op)
+        || JAVA_DEFINED
+            .iter()
+            .any(|(m, ops)| *m == module && ops.contains(&op))
+}
+
 /// Whether the generator computes operator `op` of module `module` natively, as TLC's Java
 /// override does, when it is in scope
 pub fn has_native(module: &str, op: &str) -> bool {
@@ -531,7 +546,10 @@ fn refusal_reason(op: &str) -> &'static str {
         "TLCExt!TLCCache" => {
             "and reuses the value it cached for an equal closure, which may differ from the expression's"
         }
-        "TLCExt!TLCFP" | "GraphViz!DotDiGraph" => {
+        "TLCExt!TLCFP" => {
+            "and the generator fingerprints only a constant value, which a state's does not stand for"
+        }
+        "GraphViz!DotDiGraph" => {
             "and fingerprints values with a polynomial TLC picks at random for each run"
         }
         "TLCExt!TLCEvalDefinition" => "and evaluates a definition TLC looks up by name",
