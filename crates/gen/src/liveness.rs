@@ -2306,6 +2306,10 @@ impl<'a> Live<'a> {
             Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold(g, a, env) {
                 Ok(Some((b, e))) => match live(b, &e) {
                     Ok(r @ (_, Level::Temporal, _)) => Ok(r),
+                    // TLC keeps a call at the level its body translates to
+                    // (`Liveness.astToLiveAppl`), so a body with an action part is an action
+                    // whatever SANY's level of the call
+                    Ok((_, Level::Action, _)) => Ok((None, Level::Action, Tf::Step(0, true))),
                     Ok(_) => atom(a, env),
                     // TLC catches a failure expanding a definition and keeps it as one atom
                     Err(_) if Self::level(g, a, env) < Level::Temporal => atom(a, env),

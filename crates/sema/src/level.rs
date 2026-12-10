@@ -184,6 +184,13 @@ pub struct Unfold<N, K> {
     /// Whether the body's level is the same wherever it is reached, so a walk may keep it:
     /// a definition of the module's, not a parameter's argument or a closure over a scope
     pub memo: bool,
+    /// Under [`LevelSemantics::SanyLexical`], whether the body's level depends on nothing but
+    /// its arguments' levels: a definition of the module's whose parameters all take values.
+    /// The walk then reads the arguments first, in the caller's scope, and keeps the body's
+    /// level by them, as SANY's level of a call is its definition's level for those of its
+    /// arguments; so a call nested in another call's argument is never taken for the outer
+    /// call recurring, and each definition is walked once per tuple of argument levels
+    pub by_args: bool,
 }
 
 /// One engine's representation of formulas, which the level rules walk
@@ -208,8 +215,16 @@ pub struct LevelWalk<H: LevelHost> {
     host: H,
     sem: LevelSemantics,
     /// The definitions being walked, outermost first
-    open: Vec<H::Key>,
-    done: HashMap<H::Key, Level>,
+    open: Vec<Opened<H::Key>>,
+    done: HashMap<Opened<H::Key>, Level>,
+}
+
+/// A definition a walk unfolds, with its arguments' levels where it is read by them
+/// ([`Unfold::by_args`])
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct Opened<K> {
+    key: K,
+    args: Vec<Level>,
 }
 
 /// What a walk of one node found
@@ -302,17 +317,53 @@ impl<H: LevelHost> LevelWalk<H> {
                 match unfold {
                     Some(u) if tlc => {
                         f.join(self.all(&args));
-                        f.join(self.unfold(u));
+                        let key = Opened {
+                            key: u.key,
+                            args: Vec::new(),
+                        };
+                        f.join(self.unfold(key, u.body, u.memo));
                     }
-                    Some(u) => match self.unfold_open(&u.key) {
-                        // a definition met again inside itself is its arguments, as TLC's
-                        // walk finds the operator bound to a constant there
-                        Some(cut) => {
-                            f.join(self.all(&args));
-                            f.cut = f.cut.min(cut);
+                    Some(u) if u.by_args => {
+                        let mut levels = Vec::with_capacity(args.len());
+                        let mut reached = Found::at(Level::Constant);
+                        for a in &args {
+                            let af = self.node(a);
+                            levels.push(af.level);
+                            reached.join(af);
                         }
-                        None => f.join(self.unfold(u)),
-                    },
+                        // the body counts the arguments through its parameters only
+                        f.cut = reached.cut;
+                        f.deep = reached.deep;
+                        let key = Opened {
+                            key: u.key,
+                            args: levels,
+                        };
+                        match self.done.get(&key) {
+                            Some(&l) => f.join(Found::at(l)),
+                            None => match self.unfold_open(&key) {
+                                // a definition met again inside itself is its arguments, as
+                                // TLC's walk finds the operator bound to a constant there
+                                Some(cut) => {
+                                    f.join(reached);
+                                    f.cut = f.cut.min(cut);
+                                }
+                                None => f.join(self.unfold(key, u.body, true)),
+                            },
+                        }
+                    }
+                    Some(u) => {
+                        let key = Opened {
+                            key: u.key,
+                            args: Vec::new(),
+                        };
+                        match self.unfold_open(&key) {
+                            Some(cut) => {
+                                f.join(self.all(&args));
+                                f.cut = f.cut.min(cut);
+                            }
+                            None => f.join(self.unfold(key, u.body, u.memo)),
+                        }
+                    }
                     None => f.join(self.all(&args)),
                 }
                 f
@@ -322,18 +373,16 @@ impl<H: LevelHost> LevelWalk<H> {
     }
 
     /// The depth in [`Self::open`] of the definition `key`, if it is being walked
-    fn unfold_open(&self, key: &H::Key) -> Option<usize> {
+    fn unfold_open(&self, key: &Opened<H::Key>) -> Option<usize> {
         self.open.iter().position(|k| k == key)
     }
 
-    fn unfold(&mut self, u: Unfold<H::Node, H::Key>) -> Found {
+    fn unfold(&mut self, key: Opened<H::Key>, body: H::Node, memo: bool) -> Found {
         // a level kept from another scope is no answer for a body read in this one
-        if u.memo
-            && let Some(&l) = self.done.get(&u.key)
-        {
+        if memo && let Some(&l) = self.done.get(&key) {
             return Found::at(l);
         }
-        if let Some(cut) = self.unfold_open(&u.key) {
+        if let Some(cut) = self.unfold_open(&key) {
             return Found {
                 level: Level::Constant,
                 cut,
@@ -348,14 +397,14 @@ impl<H: LevelHost> LevelWalk<H> {
             };
         }
         let at = self.open.len();
-        self.open.push(u.key.clone());
-        let mut f = self.node(&u.body);
+        self.open.push(key.clone());
+        let mut f = self.node(&body);
         self.open.pop();
         // a walk that stopped only at this definition itself read all it reads
         if f.cut >= at {
             f.cut = usize::MAX;
-            if u.memo && !f.deep {
-                self.done.insert(u.key, f.level);
+            if memo && !f.deep {
+                self.done.insert(key, f.level);
             }
         }
         f
@@ -384,6 +433,8 @@ pub enum Resolved<'a, E> {
         env: E,
         /// See [`Unfold::memo`]
         memo: bool,
+        /// See [`Unfold::by_args`]
+        by_args: bool,
     },
 }
 
@@ -563,6 +614,7 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
                         body,
                         env,
                         memo,
+                        by_args,
                     } => Form::Use {
                         least: Level::Constant,
                         args: args_kids(),
@@ -570,6 +622,7 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
                             key,
                             body: AstNode::new(body, env),
                             memo,
+                            by_args,
                         }),
                     },
                 }
@@ -734,12 +787,14 @@ impl<'a, R: Clone> LexScope<'a, R> {
                         body: b,
                         env: e.clone(),
                         memo: false,
+                        by_args: false,
                     },
                     LexBinding::Op(d, e) => Resolved::Unfold {
                         key: key(&d.body),
                         body: &d.body,
                         env: e.call(&d.params, args, self, sem),
                         memo: false,
+                        by_args: false,
                     },
                 });
             }
@@ -787,6 +842,10 @@ impl<'a> Global<'a> {
                 // a body whose parameters stand for the arguments is a different level at
                 // each call
                 memo: sem == LevelSemantics::TlcBound || d.params.is_empty(),
+                by_args: sem == LevelSemantics::SanyLexical
+                    && !d.params.is_empty()
+                    && args.len() == d.params.len()
+                    && d.op_arity.iter().all(|&a| a == 0),
             },
         }
     }
@@ -886,7 +945,7 @@ mod tests {
     }
 
     /// `VARIABLE x, y` with `Ignore(a) == TRUE`, `Same(a) == a`, `Rec(n) == Rec(n) \/ x' = 0`,
-    /// `Loop == Loop` and `Call(F(_), a) == F(a)`
+    /// `Loop == Loop`, `First(a, b) == a` and `Call(F(_), a) == F(a)`
     fn module() -> Module {
         let prime_x = Ast::Prime(Box::new(id("x")));
         let defs = [
@@ -898,6 +957,7 @@ mod tests {
                 Ast::Or(vec![app("Rec", vec![id("n")]), eq(prime_x, Ast::Num(0))]),
             ),
             def("Loop", &[], id("Loop")),
+            def("First", &["a", "b"], id("a")),
             Rc::new(Def {
                 name: "Call".into(),
                 params: vec!["F".into(), "a".into()],
@@ -1106,6 +1166,25 @@ mod tests {
                 Constant,
                 Constant,
             ),
+            // a call in another call's argument is no recursion of the outer one
+            (
+                "a call nested in an argument of the same operator",
+                app(
+                    "First",
+                    vec![app("First", vec![id("N"), px()]), Ast::Bool(true)],
+                ),
+                Constant,
+                Action,
+            ),
+            (
+                "a call nested in an argument of the same operator, reading its action",
+                app(
+                    "First",
+                    vec![app("First", vec![px(), id("N")]), Ast::Bool(true)],
+                ),
+                Action,
+                Action,
+            ),
             (
                 "a LAMBDA an operator applies to an action",
                 app(
@@ -1162,6 +1241,35 @@ mod tests {
         };
         assert_eq!(both(&m, id("D0")), (Level::Temporal, Level::Temporal));
         assert_eq!(both(&m, id("D5")), (Level::Constant, Level::Constant));
+    }
+
+    #[test]
+    fn a_definition_calling_another_twice_is_walked_once_per_argument_level() {
+        // D0(a) == a, D1(a) == D0(a) /\ D0(a), ...: walking each call's body again would take
+        // 2^n steps
+        let n = 64;
+        let defs = (0..=n).map(|i| {
+            let body = if i == 0 {
+                id("a")
+            } else {
+                let call = || app(&format!("D{}", i - 1), vec![id("a")]);
+                Ast::And(vec![call(), call()])
+            };
+            def(&format!("D{i}"), &["a"], body)
+        });
+        let m = Module {
+            vars: ["x"].into_iter().collect(),
+            defs: defs.map(|d| (d.name.clone(), d)).collect(),
+        };
+        let top = format!("D{n}");
+        assert_eq!(
+            both(&m, app(&top, vec![id("x")])),
+            (Level::State, Level::State)
+        );
+        assert_eq!(
+            both(&m, app(&top, vec![id("N")])),
+            (Level::Constant, Level::Constant)
+        );
     }
 
     #[test]

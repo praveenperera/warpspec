@@ -1192,6 +1192,29 @@ Next == x < 1 /\ x' = x + 1 /\ TLCCache(x' > x, 1 \div 0)
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (2, 2));
 
+    // TLC caches a closure SANY levels constant: the inner `First` in an argument of the
+    // outer one is no recursion, and its unused `x'` counts for nothing, so the cached value
+    // stays 1 (TLC: 2 distinct, 3 generated, no error)
+    let r = check_temp(
+        "CacheNestedCall",
+        r#"---- MODULE CacheNestedCall ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+First(a, b) == a
+Cached(v) == TLCCache(First(First(v, x'), TRUE), 0)
+Init == x = 0
+Next == x' = Cached(x) + 1
+Inv == x < 2
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheNestedCall checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (2, 3));
+
     // TLCCache through a LET-bound state read caches per state (not constant)
     let r = check_temp(
         "CacheLetState",

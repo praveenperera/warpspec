@@ -3587,12 +3587,14 @@ impl<'b> AstLevelContext<'b> for SpecLevels<'b, '_> {
                 body: arg,
                 env: LexScope::new(s.clone()),
                 memo: false,
+                by_args: false,
             },
             Some(SpecBound::Let(d, s)) => Resolved::Unfold {
                 key: &d.body as *const Ast as usize,
                 body: &d.body,
                 env: LexScope::new(s.clone()).call(&d.params, args, env, sem),
                 memo: false,
+                by_args: false,
             },
             None => self.0.global(n).resolve(args, env, None, sem),
         }

@@ -165,6 +165,7 @@ impl<'a> AstLevelContext<'a> for Levels<'_, 'a> {
                     body: b,
                     env: Scope::new(e.clone()),
                     memo: false,
+                    by_args: false,
                 };
             }
             Some(Bind::Op(ps, _, b, e)) => {
@@ -173,6 +174,7 @@ impl<'a> AstLevelContext<'a> for Levels<'_, 'a> {
                     body: b,
                     env: Scope::new(e.clone()).call(ps, args, env, sem),
                     memo: false,
+                    by_args: false,
                 };
             }
             None => {}

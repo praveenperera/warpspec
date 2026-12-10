@@ -157,6 +157,10 @@ impl<'p> IrLevels<'p> {
             // a body whose parameters stand for the arguments is a different level at each
             // call
             memo: op.params.is_empty() || args.is_none() || sem == LevelSemantics::TlcBound,
+            by_args: sem == LevelSemantics::SanyLexical
+                && args.is_some_and(|(xs, _)| xs.len() == op.params.len())
+                && !op.params.is_empty()
+                && op.params.iter().all(|&a| a == 0),
         }
     }
 
@@ -180,6 +184,7 @@ impl<'p> IrLevels<'p> {
                 key: key(body),
                 body: Node::Expr(body, frames),
                 memo: false,
+                by_args: false,
             }),
         }
     }
@@ -193,6 +198,7 @@ impl<'p> IrLevels<'p> {
                 key: key(body),
                 body: Node::Expr(body, at),
                 memo: false,
+                by_args: false,
             }),
         };
         if let Some(k) = c.frame(s.depth) {

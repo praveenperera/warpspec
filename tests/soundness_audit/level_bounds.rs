@@ -45,6 +45,22 @@ fn an_unused_let_counts_toward_a_property_bound() {
     );
 }
 
+/// TLC checks `[]P` in a PROPERTY as an invariant only where its bound on `P` is a state
+/// level; `Hidden(x < 2)` counts the argument `Ignore` never reads, and TLC translates the
+/// call at its body's level, an action, which it refuses under `[]` (exit 255)
+#[test]
+fn a_call_hiding_an_action_is_no_invariant() {
+    let defs = "Hidden(ap) == ap /\\ Ignore(x')\nP == []Hidden(x < 2)";
+    assert_verdicts(
+        defs,
+        &spec(defs),
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+        &[],
+        Verdict::Error(255),
+        Verdict::Ok(4, 5),
+    );
+}
+
 /// TLC translates `x < 2 /\ Ignore(x')` to one action atom, the highest level of its parts,
 /// though SANY's level of the conjunction is a state level, and refuses the action under
 /// `[]`: "Temporal formulas containing actions must be of forms <>[]A or []<>A." (exit 255)

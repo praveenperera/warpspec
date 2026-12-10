@@ -17216,6 +17216,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         crate::level::Levels(self).sany(e, env) <= crate::level::Level::State
     }
 
+    /// Whether TLC bounds `e` at a state level at most (`getLevelBound`), which counts every
+    /// argument and LET definition, used or not: `SpecProcessor.processConfigProps` checks a
+    /// PROPERTY's `[]P` as an invariant only then
+    pub fn is_state_bounded(&self, e: &'a Ast, env: &Env<'a>) -> bool {
+        crate::level::Levels(self).bound(e, env) <= crate::level::Level::State
+    }
+
     /// Whether `e` has no `\/`, quantifier or `=>`, so TLC's successor walk evaluates it as
     /// it evaluates a Boolean, walking no branch evaluation would skip; unknown names count
     /// as forkless
