@@ -884,9 +884,8 @@ enum TlcGuard {
 impl TlcGuard {
     /// TLC's reading of the guard `c` in `env`, staged with no effect kept
     fn of<'a>(g: &Gen<'a>, c: &'a Ast, env: &Env<'a>) -> Self {
-        if Live::level(g, c, env) == Level::Temporal {
-            return Self::Both;
-        }
+        // a temporal guard is evaluated too, as its short-circuit may never reach the
+        // temporal part, as in `TRUE \/ <>P`
         let before = g.state_reads.get();
         let mut cx = Cx::default();
         let (r, runs) = g.rt.probe(|| g.ev(&mut cx, env, c));

@@ -466,7 +466,15 @@ pub fn build_solutions(
                 1 => pem.tfs.pop(),
                 _ => Some(Tf::And(std::mem::take(&mut pem.tfs))),
             };
-            let idx = match tfbin.iter().position(|t| *t == tf) {
+            let mut found = None;
+            for (j, t) in tfbin.iter().enumerate() {
+                tick()?;
+                if *t == tf {
+                    found = Some(j);
+                    break;
+                }
+            }
+            let idx = match found {
                 Some(j) => j,
                 None => {
                     tfbin.push(tf);
@@ -541,7 +549,18 @@ fn node_lits(
                 NodePred::Compound(f) => lits.push(compounds.lit(&f)),
             }
         }
-        if lits.is_empty() || nodes.contains(&lits) {
+        if lits.is_empty() {
+            continue;
+        }
+        let mut seen = false;
+        for n in &nodes {
+            tick()?;
+            if *n == lits {
+                seen = true;
+                break;
+            }
+        }
+        if seen {
             continue;
         }
         nodes.push(lits);
@@ -702,6 +721,22 @@ mod tests {
                 "budget {budget}: ticks after the first failure"
             );
         }
+    }
+
+    #[test]
+    fn grouping_disjuncts_by_tableau_formula_ticks_at_each_comparison() {
+        // []P0 \/ ... \/ []P199: 200 disjuncts with distinct formulas, each compared with the
+        // groups before it, 199 * 200 / 2 comparisons in all
+        let n = 200;
+        let f = Tf::or((0..n).map(|i| Tf::always(Tf::State(i, true))).collect());
+        let mut calls = 0usize;
+        let s = build_solutions(&[], &[f], n, &mut || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(s.solutions.len(), n);
+        assert!(calls >= n * (n - 1) / 2, "{calls} ticks");
     }
 
     #[test]

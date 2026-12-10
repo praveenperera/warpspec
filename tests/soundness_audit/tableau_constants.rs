@@ -494,6 +494,18 @@ const REFUSED: &[(&str, &str, &str, i32)] = &[
         "IF TLCSet(1, 2) THEN <>(x = 1) ELSE <>(x = 2)",
         255,
     ),
+    (
+        "a temporal IF guard TLC short-circuits to TRUE, with a failing ELSE branch",
+        "",
+        "IF (TRUE \\/ <>(x = 0)) THEN <>(x = 1) ELSE <>(1 \\div 0 = 0)",
+        13,
+    ),
+    (
+        "a temporal IF guard TLC short-circuits to FALSE, with a failing THEN branch",
+        "",
+        "IF (FALSE /\\ <>(x = 0)) THEN <>(1 \\div 0 = 0) ELSE <>TRUE",
+        0,
+    ),
 ];
 
 #[test]
