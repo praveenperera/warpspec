@@ -1048,12 +1048,14 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         ));
     }
     // TLC's -continue reports a false [][A]_v on a successor and searches on
-    // (`Worker.doNextCheckImplied`), where this search would stop at it, so it refuses as the
-    // compiled engines do rather than answer otherwise than TLC
-    if prog.continue_search && !prog.action_props.is_empty() {
+    // (`Worker.doNextCheckImplied`), and reports the false invariants it met before a false
+    // initial PROPERTY predicate, where this search would stop at the property and drop
+    // them, so it refuses any PROPERTY as the compiled engines do rather than answer
+    // otherwise than TLC
+    if prog.continue_search && !(prog.action_props.is_empty() && prog.init_props.is_empty()) {
         return Err(Stop::Unsupported(
-            "--continue does not check [][A]_v PROPERTIES past a false one as TLC's -continue \
-             does; rerun with --skip-liveness"
+            "--continue does not check PROPERTIES as TLC's -continue does; rerun with \
+             --skip-liveness"
                 .into(),
         ));
     }

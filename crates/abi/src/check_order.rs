@@ -258,31 +258,35 @@ impl CheckMode {
         }
     }
 
-    /// Whether the CONSTRAINT comes before the invariants on an initial state, so the
-    /// CONSTRAINT's effects (prints, `TLCSet`) run before the invariants are read
+    /// Whether the mode checks an initial state's CONSTRAINT, and before its invariants, so
+    /// the CONSTRAINT's effects (prints, `TLCSet`) run before the invariants are read. False
+    /// where the CONSTRAINT is no step at all, as in conform, which filters candidates first
     pub const fn constraint_before_invariants(self) -> bool {
         let order = self.init_order();
-        let mut i = 0;
+        let (mut i, mut constraint) = (0, false);
         while i < order.len() {
             match order[i] {
-                InitStep::Constraint => return true,
-                InitStep::Invariant => return false,
-                _ => i += 1,
+                InitStep::Constraint => constraint = true,
+                InitStep::Invariant => return constraint,
+                _ => {}
             }
+            i += 1;
         }
         false
     }
 
-    /// Whether the mode checks a successor's invariants before its CONSTRAINT
+    /// Whether the mode checks a successor's CONSTRAINT, and after its invariants. False
+    /// where the CONSTRAINT is no step at all, as in conform
     pub const fn invariants_before_constraint(self) -> bool {
         let order = self.succ_order();
-        let mut i = 0;
+        let (mut i, mut invariant) = (0, false);
         while i < order.len() {
             match order[i] {
-                SuccStep::Constraint | SuccStep::ActionConstraint => return false,
-                SuccStep::Invariant => return true,
-                _ => i += 1,
+                SuccStep::Invariant => invariant = true,
+                SuccStep::Constraint | SuccStep::ActionConstraint => return invariant,
+                _ => {}
             }
+            i += 1;
         }
         false
     }
@@ -675,6 +679,20 @@ mod tests {
             };
             assert_eq!(walk_init(mode, &mut s), Ok(Fate::Seen));
             assert_eq!(s.calls, ["constraint", "seen"]);
+        }
+    }
+
+    #[test]
+    fn only_a_mode_with_a_constraint_step_orders_it_against_the_invariants() {
+        for mode in CheckMode::ALL {
+            let (before, after) = match mode {
+                CheckMode::Bfs | CheckMode::Dfid | CheckMode::Continue => (true, false),
+                CheckMode::Simulate | CheckMode::Generate => (false, true),
+                // conform filters candidates by the CONSTRAINT before any check
+                CheckMode::Conform => (false, false),
+            };
+            assert_eq!(mode.constraint_before_invariants(), before, "{mode:?}");
+            assert_eq!(mode.invariants_before_constraint(), after, "{mode:?}");
         }
     }
 

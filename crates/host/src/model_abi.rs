@@ -1332,7 +1332,7 @@ impl Events {
                     None
                 }
                 Some(warpspec_abi::StepEvent::Pruned) if !self.pruned => Some("a pruned successor's failure from a model without the pruned table".into()),
-                Some(warpspec_abi::StepEvent::Pruned) if code == 0 || code & PRUNED_TAG != 0 => Some(format!("a pruned successor's failure with code {code:#x}, which the model ABI does not define")),
+                Some(warpspec_abi::StepEvent::Pruned) if code & PRUNED_TAG != 0 || warpspec_abi::check_order::PrunedCheck::from_code(code).is_none() => Some(format!("a pruned successor's failure with code {code:#x}, which the model ABI does not define")),
                 Some(warpspec_abi::StepEvent::Pruned) => {
                     self.tags.push(PRUNED_TAG | code);
                     None
@@ -1387,7 +1387,7 @@ fn pruned_code(pruned: bool, state: *const u64) -> std::result::Result<u32, Stri
     }
     // SAFETY: the ABI's emit contract: the event's state is one readable word
     let code = unsafe { state.read() } as u32;
-    if code == 0 || code & PRUNED_TAG != 0 {
+    if code & PRUNED_TAG != 0 || warpspec_abi::check_order::PrunedCheck::from_code(code).is_none() {
         return Err(format!("a pruned successor's failure with code {code:#x}, which the model ABI does not define"));
     }
     Ok(code)
@@ -2827,6 +2827,19 @@ mod tests {
     }
 
     /// A table the runner must refuse, by what it gets wrong
+    /// A `SUCC_PRUNED` event's code is parsed where the model emits it, so a code the ABI
+    /// does not define is refused there, with the library named, rather than met later
+    #[test]
+    fn a_pruned_event_carries_only_a_code_the_abi_defines() {
+        let read = |code: u32| pruned_code(true, &u64::from(code));
+        assert_eq!(read(warpspec_abi::INV_EVAL_ERROR | 1), Ok(warpspec_abi::INV_EVAL_ERROR | 1));
+        assert_eq!(read(warpspec_abi::PRUNED_TRUNCATED), Ok(warpspec_abi::PRUNED_TRUNCATED));
+        for bad in [0, warpspec_abi::INV_EVAL_ERROR, warpspec_abi::PRUNED_PROPERTY, PRUNED_TAG | 1] {
+            let err = read(bad).expect_err("refused");
+            assert!(err.contains("which the model ABI does not define"), "{bad:#x}: {err}");
+        }
+    }
+
     #[test]
     fn bad_tables_are_refused() {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());

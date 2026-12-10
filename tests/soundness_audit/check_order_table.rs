@@ -318,6 +318,25 @@ const CASES: &[Case] = &[
         bfs_counts: None,
         runs: ["TTTT", "-RRR", "TRRR", "-RRR", "RRRR"],
     },
+    // initial state: TLC's -continue reports the false invariant and then the false initial
+    // PROPERTY predicate on one state (exit 13), which every engine refuses rather than
+    // report the property alone
+    Case {
+        name: "InitInvProp",
+        init: "x \\in 0..1",
+        next: "UNCHANGED x",
+        defs: "Inv == x # 0\nProp == x # 0",
+        cfg: "INVARIANT Inv\nPROPERTY Prop\n",
+        tlc: [
+            Tlc::Violated(12, "Inv", &[0]),
+            Tlc::Violated(12, "Inv", &[0]),
+            Tlc::Violated(12, "Inv", &[0]),
+            Tlc::Violated(12, "Inv", &[0]),
+            Tlc::Exit(13),
+        ],
+        bfs_counts: None,
+        runs: ["TTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
+    },
 ];
 
 fn spec(case: &Case) -> (String, String) {
