@@ -870,14 +870,13 @@ fn run_warpspec(
 ) -> Result<RunSummary> {
     let m = &sm.model;
     let mut cmd = Command::new(warpspec);
-    cmd.current_dir(&m.dir)
+    model_env(&mut cmd, env)
+        .current_dir(&m.dir)
         .arg("check")
         .arg(format!("{}.tla", m.spec))
         .arg(&m.cfg)
         .args(["--cpu", "--tlc-ints", "--json", "--threads"])
-        .arg(threads.max(1).to_string())
-        .env("WARPSPEC_NO_GPU", "1")
-        .envs(env.iter().map(|(k, v)| (k, v)));
+        .arg(threads.max(1).to_string());
     for lib in &sm.lib {
         cmd.arg("--lib").arg(lib);
     }
@@ -906,9 +905,11 @@ const TLC_FLAGS: [&str; 7] = [
     "0",
 ];
 
-/// The variables TLC inherits; every other one is cleared, so a spec reading its
-/// environment (`IOEnv`) sees only these and the suite's own, which the cache key holds
-const TLC_ENV: [&str; 8] = [
+/// The variables TLC and warpspec both inherit; every other one is cleared, so a spec
+/// reading its environment (`IOEnv`) sees the same names and values under both checkers:
+/// these, [`FIXED_ENV`], and the suite's own, which the cache key holds. The Java ones let
+/// TLC start and the Rust ones let warpspec find its toolchain
+const MODEL_ENV: [&str; 10] = [
     "PATH",
     "HOME",
     "TMPDIR",
@@ -917,7 +918,26 @@ const TLC_ENV: [&str; 8] = [
     "JAVA_TOOL_OPTIONS",
     "_JAVA_OPTIONS",
     "JDK_JAVA_OPTIONS",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
 ];
+
+/// Set alike for both checkers: warpspec must not probe a GPU, and TLC sees the same value
+/// so a spec reading it gets one answer
+const FIXED_ENV: [(&str, &str); 1] = [("WARPSPEC_NO_GPU", "1")];
+
+/// Clears `cmd`'s environment down to the one both checkers run a model in: the inherited
+/// [`MODEL_ENV`] variables, then [`FIXED_ENV`], then the suite's `suite_env`
+fn model_env<'c>(cmd: &'c mut Command, suite_env: &[(String, String)]) -> &'c mut Command {
+    cmd.env_clear()
+        .envs(
+            MODEL_ENV
+                .iter()
+                .filter_map(|k| Some((k, std::env::var_os(k)?))),
+        )
+        .envs(FIXED_ENV)
+        .envs(suite_env.iter().map(|(k, v)| (k, v)))
+}
 
 struct TlcOracle<'a> {
     jar: &'a Path,
@@ -972,15 +992,7 @@ impl TlcOracle<'_> {
             if with_symmetry { "sym" } else { "nosym" }
         ));
         let mut cmd = Command::new("java");
-        cmd.current_dir(&m.dir)
-            .args(JVM)
-            .env_clear()
-            .envs(
-                TLC_ENV
-                    .iter()
-                    .filter_map(|k| Some((k, std::env::var_os(k)?))),
-            )
-            .envs(self.env.iter().map(|(k, v)| (k, v)));
+        model_env(&mut cmd, self.env).current_dir(&m.dir).args(JVM);
         if !with_symmetry {
             cmd.arg("-Dtlc2.tool.impl.ModelConfig.nosymmetry=true");
         }
@@ -1059,9 +1071,13 @@ impl TlcOracle<'_> {
             field(v.as_bytes());
         }
         // PATH only finds java, whose version the toolchain digest already holds
-        for var in TLC_ENV.iter().filter(|v| **v != "PATH") {
+        for var in MODEL_ENV.iter().filter(|v| **v != "PATH") {
             field(var.as_bytes());
             field(std::env::var_os(var).unwrap_or_default().as_encoded_bytes());
+        }
+        for (k, v) in FIXED_ENV {
+            field(k.as_bytes());
+            field(v.as_bytes());
         }
         let mut files: Vec<PathBuf> = fs::read_dir(&m.dir)
             .wrap_err_with(|| format!("read {}", m.dir.display()))?
@@ -1361,6 +1377,32 @@ pub fn render_markdown(report: &ConformanceReport) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn both_checkers_see_only_the_shared_model_environment() {
+        // cargo runs tests with its own variables set, outside the allowlist, which `IOEnv`
+        // would read under one checker and not the other if either inherited them
+        assert!(
+            std::env::var_os("CARGO_MANIFEST_DIR").is_some(),
+            "the test inherits a variable the model environment must drop"
+        );
+        let suite = [("SUITE_VAR".to_string(), "from-suite".to_string())];
+        let out = model_env(&mut Command::new("env"), &suite)
+            .output()
+            .expect("run env");
+        assert!(out.status.success());
+        let text = String::from_utf8(out.stdout).expect("utf-8 environment");
+        let seen: Vec<(&str, &str)> = text.lines().filter_map(|l| l.split_once('=')).collect();
+        assert!(seen.contains(&("SUITE_VAR", "from-suite")), "{seen:?}");
+        assert!(seen.contains(&("WARPSPEC_NO_GPU", "1")), "{seen:?}");
+        assert!(!seen.iter().any(|(k, _)| *k == "CARGO_MANIFEST_DIR"));
+        for (k, _) in &seen {
+            assert!(
+                MODEL_ENV.contains(k) || *k == "WARPSPEC_NO_GPU" || *k == "SUITE_VAR",
+                "{k} leaked into the model environment"
+            );
+        }
+    }
 
     fn done(
         exit: i32,

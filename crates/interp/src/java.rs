@@ -3137,6 +3137,9 @@ fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
     let mut injective = true;
     for (i, a) in values.iter().enumerate() {
         for b in &values[i + 1..] {
+            // the pairs grow as the square of the length, so a long tuple must still see the
+            // deadline and cancellation
+            budget.tick()?;
             match crate::value::eq(a, b, budget) {
                 Ok(true) => injective = false,
                 Ok(false) => {}

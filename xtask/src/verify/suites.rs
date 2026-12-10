@@ -176,11 +176,22 @@ pub fn checkout(root: &Path, pin: &Pin) -> Result<PathBuf> {
     Ok(dir)
 }
 
-/// Downloads `f` under `root` unless it is there, checking its digest before it takes its name
+/// Downloads `f` under `root` unless it is there with the pinned digest, checking a fresh
+/// download's digest before it takes its name. A cached copy with another digest (stale,
+/// truncated or swapped) is removed and fetched again
 fn download(root: &Path, f: &PinnedFile) -> Result<PathBuf> {
     let target = root.join(f.file);
     if target.is_file() {
-        return Ok(target);
+        let got = hex(&Sha256::digest(fs::read(&target)?));
+        if got == f.sha256 {
+            return Ok(target);
+        }
+        println!(
+            "{} has digest {got}, not the pinned {}; downloading it again",
+            target.display(),
+            f.sha256
+        );
+        fs::remove_file(&target)?;
     }
     if let Some(parent) = target.parent() {
         fs::create_dir_all(parent)?;
@@ -779,6 +790,43 @@ pub fn extract_models(text: &str) -> Extracted {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_cached_file_is_kept_only_with_the_pinned_digest() {
+        let root = std::env::temp_dir().join(format!("xtask-download-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(&root).unwrap();
+        let good = b"the pinned bytes";
+        let source = root.join("source.bin");
+        fs::write(&source, good).unwrap();
+        let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
+        let pinned = |url: String| PinnedFile {
+            url: leak(url),
+            file: "cache/file.bin",
+            sha256: leak(hex(&Sha256::digest(good))),
+        };
+        let cached = root.join("cache/file.bin");
+        fs::create_dir_all(cached.parent().unwrap()).unwrap();
+
+        // the pinned copy is returned as it is, without fetching the unreachable URL
+        fs::write(&cached, good).unwrap();
+        let unreachable = pinned(format!("file://{}", root.join("missing").display()));
+        assert_eq!(download(&root, &unreachable).unwrap(), cached);
+        assert_eq!(fs::read(&cached).unwrap(), good);
+
+        // a swapped copy is replaced by a fresh, checked download
+        fs::write(&cached, b"tampered").unwrap();
+        let reachable = pinned(format!("file://{}", source.display()));
+        assert_eq!(download(&root, &reachable).unwrap(), cached);
+        assert_eq!(fs::read(&cached).unwrap(), good);
+
+        // a swapped copy whose source also fails the digest is refused, not returned
+        fs::write(&cached, b"tampered").unwrap();
+        fs::write(&source, b"also wrong").unwrap();
+        assert!(download(&root, &reachable).is_err());
+        assert!(!cached.exists());
+        let _ = fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn a_case_names_its_models_from_its_own_folder() {

@@ -3904,3 +3904,78 @@ Next ==
         (r4.stats.distinct, r4.stats.generated, r4.stats.depth)
     );
 }
+
+#[test]
+fn constant_views_are_refused_unless_they_read_checker_state() {
+    // TLC: "Error: The view function V cannot be a constant." PrintT is a constant-level
+    // operator whose effect does not lift the view to state level
+    let r = check_temp(
+        "ViewPrint",
+        r#"---- MODULE ViewPrint ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 3
+V == PrintT(1)
+====
+"#,
+        "INIT Init\nNEXT Next\nVIEW V\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    match r {
+        Err(Stop::Unsupported(m)) => assert!(m.contains("the VIEW V, a constant"), "{m}"),
+        other => panic!("expected the constant VIEW refused, got {other:?}"),
+    }
+
+    // TLC checks a view reading TLCGet("level"): 3 generated, 3 distinct, depth 3
+    let r = check_temp(
+        "ViewLevel",
+        r#"---- MODULE ViewLevel ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+V == TLCGet("level")
+====
+"#,
+        "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("a view reading the level checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (3, 3, 3)
+    );
+}
+
+#[test]
+fn is_injective_over_a_long_tuple_stops_at_the_deadline() {
+    // every pair of 200000 values is about 2e10 comparisons, which must still see the deadline
+    let start = std::time::Instant::now();
+    let r = check_temp(
+        "IsInjLong",
+        r#"---- MODULE IsInjLong ----
+EXTENDS Naturals, Functions
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == IsInjective([i \in 1..200000 |-> i])
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+        Limits {
+            max_elapsed: Some(Duration::from_millis(300)),
+            ..Limits::default()
+        },
+    );
+    assert!(matches!(r, Err(Stop::Limit(_))), "{r:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "a 300 ms budget ran for {:?}",
+        start.elapsed()
+    );
+}
