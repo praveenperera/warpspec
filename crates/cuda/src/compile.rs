@@ -1075,4 +1075,28 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    #[test]
+    fn direct_module_compile_matches_rust_source_ptx() {
+        let rs = include_str!("../../../model/gen/trace_pruned.rs");
+        let low = warpspec_lir::lower_model(rs, "trace_pruned", warpspec_lir::Dialect::Cuda)
+            .expect("trace_pruned lowers");
+        let model = Model {
+            meta: low.meta,
+            cu: low.code,
+        };
+        let from_rs = compile_direct(&model, rs, "sm_89", None).expect("from Rust");
+        let from_ir =
+            compile_direct_from_module(&model, &low.module, "sm_89", None).expect("from IR");
+        assert_eq!(
+            from_rs.ptx(),
+            from_ir.ptx(),
+            "typed IR and Rust PTX must match byte-for-byte"
+        );
+        assert_ne!(
+            from_rs.key(),
+            from_ir.key(),
+            "typed IR cache namespace must stay distinct from Rust-source namespace"
+        );
+    }
 }

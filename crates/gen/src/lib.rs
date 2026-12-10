@@ -1489,13 +1489,11 @@ fn lower_cpu(
         });
     match lowered {
         Ok((low, layout)) => {
-            // the JIT runs a model that checks pruned states with those checks, and any model
-            // with `shown` slots may need `pruned_trace` to render a CONSTRAINT error trace
-            // without re-parsing the Rust source
-            let needs_pruned_ir =
-                low.module.meta.pruned_checks || model.slots.iter().any(|s| s.shown.is_some());
+            // the JIT runs a model that checks pruned states with those checks, which the
+            // lowering above leaves out; a module the file cannot hold, or a lowering with the
+            // checks that fails, leaves none, and the JIT lowers the Rust model itself
             let checking;
-            let module = if needs_pruned_ir {
+            let module = if low.module.meta.pruned_checks {
                 checking = warpspec_lir::rust::lower_checking_pruned(src).ok();
                 checking.as_ref()
             } else {

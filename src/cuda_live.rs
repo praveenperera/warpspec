@@ -106,24 +106,6 @@ pub fn frontier_too_small(meta: &ModelMeta, o: &Options) -> Option<Blocker> {
     })
 }
 
-/// The liveness kernels of `model` from an already-lowered [`warpspec_lir::ir::Module`],
-/// avoiding Rust re-parsing when `.lir` is available.
-pub fn compile_from_module(
-    model: &Model,
-    lir: &warpspec_lir::ir::Module,
-    tc: &GpuToolchain,
-    cache: Option<&warpspec_cachefile::CacheDir>,
-) -> Result<Result<LiveKernels, Blocker>, Stop> {
-    match live::compile_direct_live_from_module(model, lir, &tc.arch, cache) {
-        Ok(k) => Ok(Ok(k)),
-        Err(CompileError::Direct(b)) => Ok(Err(b)),
-        Err(e @ CompileError::ArchTooOld { .. }) => {
-            Ok(Err(crate::cuda::arch_too_old(&e, tc, true)))
-        }
-        Err(e) => Err(Stop::new(StopKind::Build, e.to_string())),
-    }
-}
-
 /// The liveness kernels of `model` from its Rust `src`, or the blocker that keeps the pass off
 /// the GPU
 pub fn compile(
