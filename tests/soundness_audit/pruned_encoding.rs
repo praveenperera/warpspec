@@ -407,3 +407,30 @@ fn a_length_past_its_field_folds_no_check() {
         assert_tlc(&format!("{name} interp"), code, &v);
     }
 }
+
+/// A guard over the length of an `Append` past the cap a CONSTRAINT gives, whose value no
+/// variable stores: TLC 2026.11.28 finds `Len(Append(s, 1)) = 13` and steps to `x = 1`,
+/// which `Bound` keeps (2 distinct of 3 generated states) or prunes (1 of 2). The cap once
+/// folded the guard false, which the generator refused; the length the `Append` gives now
+/// decides it on every run
+#[test]
+fn a_guard_reads_the_full_length_of_a_cut_append() {
+    for (name, x_cap, want) in [("GuardKept", 1, (2, 3, 2)), ("GuardPruned", 0, (1, 2, 1))] {
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences\nVARIABLES s, x\n\
+             Init == s = <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> /\\ x = 0\n\
+             Next == Len(Append(s, 1)) > 12 /\\ UNCHANGED s /\\ x' = 1\n\
+             Bound == Len(s) <= 12 /\\ x <= {x_cap}\nTypeOK == s \\in Seq(Int)\n====\n"
+        );
+        let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT TypeOK\n";
+        let assert_tlc = |at: &str, code: Option<i32>, v: &Value| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(crate::harness::counts(v), want, "{at}: {v}");
+        };
+        check_all_modes(dir.path(), name, &tla, cfg, assert_tlc);
+        let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
+        let (code, v) = check(&spec, &conf, "interp", &[]);
+        assert_tlc(&format!("{name} interp"), code, &v);
+    }
+}

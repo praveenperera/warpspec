@@ -1921,6 +1921,9 @@ pub struct Memo {
     /// whether staging it emitted code that runs only where `conds` hold, such as a
     /// recursion loop, whose value elsewhere is no evaluation's
     reach: bool,
+    /// whether staging it read or wrote a TLC register or ran an effect, so its value is the
+    /// one cached at its first read (TLC's `LazyValue`), which a fresh staging would not give
+    volatile: bool,
     /// evaluated lazy-constructor domain metadata attached to `v`, if any
     lazy_dom: Option<LazyDom>,
     /// cached function bindings reachable in `v`
@@ -10407,7 +10410,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// says, comparing members and bounding it by `-maxSetSize` only where it lists it
     fn set_op_as(&self, cx: &mut Cx, op: &str, a: V, b: V, build: SetBuild) -> R<V> {
         if Self::any_h(&a, &b) {
-            return self.h_set_op(cx, op, &a, &b);
+            let r = self.h_set_op(cx, op, &a, &b)?;
+            return self.listed_bound(cx, r, build);
         }
         let (ra, rb) = (self.v_set_rep(&a), self.v_set_rep(&b));
         // two constants TLC may not list, or one a described interval, are compared and
@@ -10494,6 +10498,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 )));
                             }
                             self.listed_bound(
+                                cx,
                                 V::C(CV::Set((lo..=hi).map(CV::Int).collect())),
                                 build,
                             )
@@ -10527,7 +10532,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         }
                         other => Ok(other),
                     }?;
-                    return self.listed_bound(merged, build);
+                    return self.listed_bound(cx, merged, build);
                 }
                 if staged && self.raising() && !self.reducible_comparable(&a, &b) {
                     if let (Some(mut a_elems), Some(b_elems)) =
@@ -10539,7 +10544,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 a_elems.push(e);
                             }
                         }
-                        return self.listed_bound(norm(V::Elems(a_elems)), build);
+                        return self.listed_bound(cx, norm(V::Elems(a_elems)), build);
                     }
                     // check each member b may hold against a for TLC comparison errors,
                     // whatever encodes b: a stored interval is tagged, and an unchecked
@@ -10562,10 +10567,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         || !self.reducible_comparable(&iter, &other))
                 {
                     let r = self.filter_set_by_mem(cx, &iter, &other, true)?;
-                    return self.listed_bound(r, build);
+                    return self.listed_bound(cx, r, build);
                 }
                 let r = self.set_op_fast(cx, op, iter, other, build)?;
-                return self.listed_bound(r, build);
+                return self.listed_bound(cx, r, build);
             }
             // TLC's OPCODE_setdiff with reducible left operand: iterate left and test against right
             "\\" => {
@@ -10577,23 +10582,40 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     && (!self.v_set_rep(&b).reducible() || !self.reducible_comparable(&a, &b))
                 {
                     let r = self.filter_set_by_mem(cx, &a, &b, false)?;
-                    return self.listed_bound(r, build);
+                    return self.listed_bound(cx, r, build);
                 }
             }
             _ => {}
         }
         let r = self.set_op_fast(cx, op, a, b, build)?;
-        self.listed_bound(r, build)
+        self.listed_bound(cx, r, build)
     }
 
     /// A `\cup`, `\cap` or `\` bounded by `-maxSetSize` where TLC lists it or may (`build`):
     /// a constant by its size where TLC surely lists it, and a runtime set whose universe,
     /// slots or guarded members allow more members than the bound refused, since only the run
     /// counts its members and TLC raises an error only where it lists them. A runtime set TLC
-    /// surely lists whose size the generator does not bound is refused too
-    fn listed_bound(&self, v: V, build: SetBuild) -> R<V> {
+    /// surely lists whose size the generator does not bound is refused too, except an
+    /// interned one, whose members the run counts: past the bound it raises TLC's error where
+    /// TLC surely lists it, and stops on the form where TLC may not
+    fn listed_bound(&self, cx: &mut Cx, v: V, build: SetBuild) -> R<V> {
         match (&v, build) {
             (_, SetBuild::Lazy | SetBuild::Tested) | (V::C(_), SetBuild::Unknown) => {}
+            (V::H(h), SetBuild::Listed | SetBuild::Unknown) => {
+                let bound = self.value_vec_bound();
+                let n = self.h_try(cx, "i64", "card", h);
+                let ok = format!("{n}.1 && {n}.0 <= {bound}i64");
+                let kind = if build == SetBuild::Listed {
+                    Kind::Error(Raise::Core)
+                } else {
+                    overflow(
+                        Why::EvalUncertain,
+                        "a set operation",
+                        format!("at most {bound} members where TLC may list the result"),
+                    )
+                };
+                self.check(cx, ok, kind);
+            }
             (V::C(CV::Set(xs)), SetBuild::Listed) => self.check_set_size(xs.len())?,
             (V::C(_), SetBuild::Listed) => {}
             (runtime, SetBuild::Listed | SetBuild::Unknown) => {
@@ -16847,6 +16869,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return f(cx);
         }
         let key = ctx_key(cx, key);
+        // a register read or effect cached under conds that may hold here too ran first on
+        // that path, and TLC reads its cached value again here, which staging it afresh would
+        // not give
+        if cache_rt
+            && let Some(m) = cx.memo_get(&key)
+            && m.volatile
+            && !cx.conds.starts_with(&m.conds)
+            && !conds_disjoint(&m.conds, &cx.conds)
+        {
+            return Err(
+                "an operator argument or LET definition that reads a TLC register or \
+                 has an effect, read first under a condition and again where that condition \
+                 may hold, which TLC reads as the value cached at its first read"
+                    .to_string(),
+            );
+        }
         // a value computed only where its staging's conds hold is no value where they may not
         if let Some(m) = cx
             .memo_get(&key)
@@ -16948,6 +16986,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     read_state,
                     used_prime,
                     reach: self.guarded_code.get() != guarded || rt_volatile,
+                    volatile: rt_volatile,
                     lazy_dom: cx.lazy_dom.clone(),
                     fn_origins: cx.fn_origins.clone(),
                 },
@@ -17333,7 +17372,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 Bind::Lazy(a, e, from) if cx.fresh.is_some() && f.id <= cx.enabled_at => {
                     // written outside the ENABLED, where substitution reached its primes
-                    let key = format!("L{:x}.{}.s", a as *const Ast as usize, lazy_scope(&f));
+                    let key = format!("L{:x}.{}.s", a as *const Ast as usize, lazy_scope(f));
                     let cid = CacheId::Local(a as *const Ast as usize, frame_id(&e));
                     let was = cx.fresh.take();
                     let v = self.memo_ev_with(cx, key, matches!(from, LazyFrom::Expr), |cx| {
@@ -17353,7 +17392,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Ok(v)
                 }
                 Bind::Lazy(a, e, from) => {
-                    let key = format!("L{:x}.{}", a as *const Ast as usize, lazy_scope(&f));
+                    let key = format!("L{:x}.{}", a as *const Ast as usize, lazy_scope(f));
                     let cid = CacheId::Local(a as *const Ast as usize, frame_id(&e));
                     let v = self.scoped(cx, a, |cx| {
                         self.memo_ev_with(cx, key, matches!(from, LazyFrom::Expr), |cx| {
@@ -20408,14 +20447,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             if empty {
                 // TLC computes every bound's domain before it enumerates any, so an error in
-                // one past an empty domain is still raised
-                match self.domain(cx, env, &b.set) {
-                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => return Err(m),
-                    _ => {
-                        sets.push(V::C(CV::Set(vec![])));
-                        metas.push(BoundMeta::default());
-                    }
-                }
+                // one past an empty domain, or a domain it cannot enumerate, is still raised
+                let s = self.ev(cx, env, &b.set)?;
+                self.enumerable_past_empty(&s)?;
+                sets.push(V::C(CV::Set(vec![])));
+                metas.push(BoundMeta::default());
                 continue;
             }
             // a name bound to a member TLC cannot sort scans it in the order the spec wrote it
@@ -20435,6 +20471,39 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             });
         }
         self.bindings_of_sets_with_origins(cx, env, bounds, &sets, Some(&metas), search)
+    }
+
+    /// Checks a quantifier's domain past an empty one, which TLC still asks for its members
+    /// though it binds none: a value TLC cannot enumerate, such as `Nat` or `{1} \X Nat`, is
+    /// TLC's error, and one whose enumeration the generator cannot settle is refused
+    fn enumerable_past_empty(&self, s: &V) -> R<()> {
+        let non_enumerable = || {
+            Err(eval_error(
+                "TLC encountered the non-enumerable quantifier bound".to_string(),
+            ))
+        };
+        let Some(c) = self.const_cv(s) else {
+            return match tlc_enumerable_class(s) {
+                TlcEnumerableClass::Enumerable => Ok(()),
+                TlcEnumerableClass::NonEnumerable => non_enumerable(),
+                TlcEnumerableClass::Unknown => Err(format!(
+                    "a quantifier domain past an empty one, {s:?}, that TLC may not enumerate"
+                )),
+            };
+        };
+        if c.tlc_enumerable_class() != TlcEnumerableClass::Enumerable {
+            return non_enumerable();
+        }
+        if matches!(&c, CV::Set(_)) || matches!(&c, CV::Sym(x) if matches!(**x, Sym::Interval(..)))
+        {
+            return Ok(());
+        }
+        if !c.finite()? {
+            return non_enumerable();
+        }
+        // a finite set the generator lists is one TLC enumerates too; past that, which of its
+        // parts TLC enumerates first decides whether it fails
+        c.elems().map(|_| ())
     }
 
     /// `bindings_in` over already-evaluated bound sets `sets` (one per bound in `bounds`)
@@ -20470,10 +20539,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let groups = if b.tuple { 1 } else { names.len() };
             let mrep = self.member_rep(None, env, &b.set, MEMBER_REP_DEPTH);
             if out.is_empty() {
-                match self.domain_of(cx, s) {
-                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => return Err(m),
-                    _ => continue,
-                }
+                self.enumerable_past_empty(s)?;
+                continue;
             }
             let dom = self.domain_vals_of(cx, s, search)?;
             // TLC sorts sets with 2+ elements before iterating (`SetEnumValue.normalize`),

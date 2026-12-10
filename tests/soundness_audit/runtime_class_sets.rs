@@ -553,20 +553,65 @@ fn a_guarded_union_past_max_set_size_is_never_passed() {
             let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
             let at = format!("{name} on {backend}: {text}");
             assert_eq!(out.status.code(), Some(exit), "{at}");
-            match exit {
-                75 => assert!(
-                    text.contains("Attempted to construct a set with too many elements (>10)."),
-                    "{at}"
-                ),
-                1 => assert!(
-                    text.contains("may hold 11 members, past -maxSetSize 10"),
-                    "{at}"
-                ),
-                _ => assert!(
-                    text.contains("1 states generated, 1 distinct states found"),
-                    "{at}"
-                ),
-            }
+            assert_union_exit(&at, &text, exit);
+        }
+    }
+}
+
+/// What `warpspec tlc` printed, `text`, for a union past `-maxSetSize 10` that exits `exit`:
+/// TLC's error, the generator's refusal, or a pass
+fn assert_union_exit(at: &str, text: &str, exit: i32) {
+    match exit {
+        75 => assert!(
+            text.contains("Attempted to construct a set with too many elements (>10)."),
+            "{at}"
+        ),
+        1 => assert!(
+            text.contains("may hold 11 members, past -maxSetSize 10"),
+            "{at}"
+        ),
+        _ => assert!(
+            text.contains("1 states generated, 1 distinct states found"),
+            "{at}"
+        ),
+    }
+}
+
+/// A union of a set of records held interned, as one with a field past 2^29 is, with a built
+/// set of ten more: TLC 2026.11.28 under `-maxSetSize 10` lists its 11 members to count them
+/// and stops (exit 75). The interned union skipped the bound and the compiled checks passed;
+/// they now count its members as the model runs and stop there, where the generator cannot
+/// tell whether TLC lists it, and the interpreter and default check give TLC's error
+#[test]
+fn an_interned_union_past_max_set_size_is_never_passed() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let tla = "---- MODULE Interned ----\nEXTENDS Naturals, FiniteSets\nVARIABLES S, n\n\
+               Init == S = {[a |-> 1, b |-> 0, c |-> 0]} /\\ n = 0\n\
+               Grow == n < 2 /\\ n' = n + 1\n        \
+               /\\ S' = S \\cup {[a |-> n + 2, b |-> 2^30 + n, c |-> 2^29 - n]}\n\
+               B == {[a |-> k, b |-> 0, c |-> 0] : k \\in 10..19}\n\
+               Listed == Cardinality(S \\cup B) > 0 /\\ UNCHANGED <<S, n>>\n\
+               Next == Grow \\/ Listed\n====\n";
+    let (spec, _) = write_spec(dir.path(), "Interned", tla, "INIT Init\nNEXT Next\n");
+    for (backend, exit) in [("interp", 75), ("auto", 75), ("jit", 1), ("rustc", 1)] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["tlc", "-workers", "1", "-maxSetSize", "10"])
+            .arg(&spec)
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .output()
+            .expect("run warpspec tlc");
+        let text = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+        let at = format!("Interned on {backend}: {text}");
+        assert_eq!(out.status.code(), Some(exit), "{at}");
+        if exit == 1 {
+            assert!(text.contains("Encoding overflow"), "{at}");
+        } else {
+            assert!(
+                text.contains("Attempted to construct a set with too many elements (>10)."),
+                "{at}"
+            );
         }
     }
 }

@@ -191,8 +191,13 @@ fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let _ = it;
     let v50: u64 = (s[0] >> 0) & 0xffffffffffffffff;
     let v51: u64 = v50 & 0xf;
+    let v53: i64 = (v51 + 1) as i64;
+    let v54: bool = v53 <= 12i64;
     if !((v51 < 12)) {
         return PRUNED_PROPERTY | INV_OVERFLOW | 1;
+    }
+    if !(v54) {
+        return PRUNED_PROPERTY | 1;
     }
     0
 }
@@ -692,9 +697,9 @@ pub mod live {
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
-            let v106: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v107: u64 = v106 & 0xf;
-            if !((v107 < 12)) {
+            let v107: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v108: u64 = v107 & 0xf;
+            if !((v108 < 12)) {
                 return 1;
             }
             if true {
@@ -707,9 +712,9 @@ pub mod live {
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
-        let v106: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v107: u64 = v106 & 0xf;
-        if !((v107 < 12)) {
+        let v107: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+        let v108: u64 = v107 & 0xf;
+        if !((v108 < 12)) {
             return FAULT_OVERFLOW;
         }
         0
@@ -720,9 +725,9 @@ pub mod live {
     /// atom on the step `s -> t`; 0 when none does
     pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
         if k == 0 {
-            let v106: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v107: u64 = v106 & 0xf;
-            if !((v107 < 12)) {
+            let v107: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v108: u64 = v107 & 0xf;
+            if !((v108 < 12)) {
                 return FAULT_OVERFLOW;
             }
         }

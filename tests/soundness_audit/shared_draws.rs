@@ -59,3 +59,32 @@ fn each_call_reads_its_argument_anew() {
         }
     }
 }
+
+/// A call's argument read first inside an `IF` the run decides and again after `TLCSet`
+/// changes the register: TLC reads the value it cached at the first read where `x = 0`, and
+/// finds the invariant violated in the initial state (exit 12, TLC 2026.11.28), while a
+/// fresh read there gives the new register. The compiled checks, which cannot carry the
+/// first read across the branch, refuse it, and tier 0 gives TLC's violation
+#[test]
+fn an_argument_read_in_a_branch_keeps_its_first_value() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let tla = "---- MODULE BranchArg ----\nEXTENDS Naturals, TLC\nVARIABLES x\n\
+               Init == x = 0\nNext == x' = 1 - x\n\
+               Read(a) == (IF x = 0 THEN a = 0 ELSE TRUE) /\\ TLCSet(0, 1) /\\ a = 1\n\
+               Inv == TLCSet(0, 0) /\\ Read(TLCGet(0))\n====\n";
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "BranchArg",
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    let initial = [serde_json::json!({"x": 0})];
+    for backend in ["interp"].into_iter().chain(BACKENDS) {
+        let (code, v) = check(&spec, &conf, backend, &[]);
+        let want = match backend {
+            "jit" | "rustc" => Tlc::Refused,
+            _ => Tlc::Violated("Inv", &initial),
+        };
+        assert_report(&format!("BranchArg on {backend}"), code, v, &want);
+    }
+}

@@ -312,11 +312,16 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
     let v55: i64 = (v54 as i64) + 0;
     let v56: bool = (v55 >= 0) & (v55 <= 1);
     let v58: u64 = v4 & 0xf;
+    let v60: i64 = (v58 + 1) as i64;
+    let v61: bool = v60 <= 12i64;
     if !(v56) {
         return 1;
     }
     if !((!(true) || (v58 < 12))) {
         return INV_OVERFLOW | 2;
+    }
+    if !(v61) {
+        return 2;
     }
     0
 }
@@ -331,6 +336,8 @@ pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
     let v55: i64 = (v54 as i64) + 0;
     let v56: bool = (v55 >= 0) & (v55 <= 1);
     let v58: u64 = v4 & 0xf;
+    let v60: i64 = (v58 + 1) as i64;
+    let v61: bool = v60 <= 12i64;
     if k == 1 {
         if !(v56) {
             return 1;
@@ -339,6 +346,9 @@ pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
     if k == 2 {
         if !((!(true) || (v58 < 12))) {
             return INV_OVERFLOW | 2;
+        }
+        if !(v61) {
+            return 2;
         }
     }
     0

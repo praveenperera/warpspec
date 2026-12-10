@@ -2678,25 +2678,25 @@ fn unstageable_pruned_checks_are_refused() {
     );
 }
 
-/// A guard of Next over an Append past a CONSTRAINT cap reads a cut-short value, so one
-/// that the cap alone makes false is refused rather than dropped with the successor TLC
-/// builds; inside ENABLED the cut stops the run instead (`PrunedSeqGuard*.cfg`)
+/// A guard of Next over an Append past a CONSTRAINT cap reads the length the Append gives,
+/// held apart from the cut-short value's wrapped field, so `Len(Append(s, 1)) > 12` is
+/// staged as the model runs rather than folded false by the cap; the audit's
+/// `a_length_past_its_field_folds_no_check` checks TLC's counts for it
 #[test]
-fn guard_false_only_by_a_cut_short_append_is_refused() {
+fn guard_over_a_cut_short_append_reads_its_full_length() {
     // TLC: Len(Append(s, 1)) = 13, so Next steps to x = 1, which Bound prunes
-    let err = compile_main(
-            "cutshortguard",
-            &[(
-                "Main",
-                "EXTENDS Integers, Sequences\nVARIABLES s, x\nInit == s = <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> /\\ x = 0\nNext == Len(Append(s, 1)) > 12 /\\ UNCHANGED s /\\ x' = 1\nBound == Len(s) <= 12 /\\ x <= 0\nTypeOK == s \\in Seq(Int)",
-            )],
-            "INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT TypeOK\n",
-        )
-        .expect_err("a guard false only by the cap must be refused");
-    let msg = format!("{err:?}");
+    let out = compile_main(
+        "cutshortguard",
+        &[(
+            "Main",
+            "EXTENDS Integers, Sequences\nVARIABLES s, x\nInit == s = <<0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0>> /\\ x = 0\nNext == Len(Append(s, 1)) > 12 /\\ UNCHANGED s /\\ x' = 1\nBound == Len(s) <= 12 /\\ x <= 0\nTypeOK == s \\in Seq(Int)",
+        )],
+        "INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT TypeOK\n",
+    );
     assert!(
-        msg.contains("a guard that appends past the sequence capacity a CONSTRAINT bounds"),
-        "{msg}"
+        out.is_ok(),
+        "a guard over the full length must compile: {:?}",
+        out.err()
     );
 }
 

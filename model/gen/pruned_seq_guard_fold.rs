@@ -197,11 +197,17 @@ fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let v52: bool = (v2 >= 1) & (v2 <= 13);
     let v54: u64 = (s[0] >> 0) & 0xffffffffffffffff;
     let v55: u64 = v54 & 0xf;
+    let v57: i64 = (v55 + 1) as i64;
+    let v58: bool = 12i64 < v57;
+    let v59: bool = !v58;
     if !(v52) {
         return 1;
     }
     if !((!(true) || (v55 < 12))) {
         return PRUNED_PROPERTY | INV_OVERFLOW | 1;
+    }
+    if !(v59) {
+        return PRUNED_PROPERTY | 1;
     }
     0
 }
@@ -323,10 +329,10 @@ pub const INV_ONE_CODE: bool = true;
 /// when a check its evaluation raised failed
 #[inline(always)]
 pub fn invariants_hold(s: &State, p: &Params) -> u32 {
-    let v108: u64 = (s[1] >> 0) & 0xf;
-    let v109: i64 = (v108 as i64) + 1;
-    let v110: bool = (v109 >= 1) & (v109 <= 13);
-    if !(v110) {
+    let v110: u64 = (s[1] >> 0) & 0xf;
+    let v111: i64 = (v110 as i64) + 1;
+    let v112: bool = (v111 >= 1) & (v111 <= 13);
+    if !(v112) {
         return 1;
     }
     0
@@ -337,11 +343,11 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 /// initial state. With runtime effects, each branch emits only invariant `k`'s own statements
 /// and effects, so checking `1..=N` in order runs every invariant's effects as TLC does
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
-    let v108: u64 = (s[1] >> 0) & 0xf;
-    let v109: i64 = (v108 as i64) + 1;
-    let v110: bool = (v109 >= 1) & (v109 <= 13);
+    let v110: u64 = (s[1] >> 0) & 0xf;
+    let v111: i64 = (v110 as i64) + 1;
+    let v112: bool = (v111 >= 1) & (v111 <= 13);
     if k == 1 {
-        if !(v110) {
+        if !(v112) {
             return 1;
         }
     }
@@ -721,9 +727,9 @@ pub mod live {
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
-            let v116: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v117: u64 = v116 & 0xf;
-            if !((!(true) || (v117 < 12))) {
+            let v118: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v119: u64 = v118 & 0xf;
+            if !((!(true) || (v119 < 12))) {
                 return 1;
             }
             if true {
@@ -736,9 +742,9 @@ pub mod live {
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
-        let v116: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v117: u64 = v116 & 0xf;
-        if !((!(true) || (v117 < 12))) {
+        let v118: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+        let v119: u64 = v118 & 0xf;
+        if !((!(true) || (v119 < 12))) {
             return FAULT_OVERFLOW;
         }
         0
@@ -749,9 +755,9 @@ pub mod live {
     /// atom on the step `s -> t`; 0 when none does
     pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
         if k == 0 {
-            let v116: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v117: u64 = v116 & 0xf;
-            if !((!(true) || (v117 < 12))) {
+            let v118: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v119: u64 = v118 & 0xf;
+            if !((!(true) || (v119 < 12))) {
                 return FAULT_OVERFLOW;
             }
         }

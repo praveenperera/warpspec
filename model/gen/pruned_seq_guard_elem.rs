@@ -198,11 +198,11 @@ fn pruned_0(s: &State, it: &[u64]) -> u32 {
     let v54: u64 = (s[0] >> 0) & 0xffffffffffffffff;
     let v55: u64 = v54 & 0xf;
     let v56: u64 = ((((v54 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v55) as u32))) | (v55 + 1)) & 0xffffffffffffffff);
-    let v57: u64 = (s[1] >> 0) & 0xf;
-    let v58: i64 = (v57 as i64) + 1;
-    let v59: i64 = (v56 & 0xf) as i64;
-    let v60: bool = v58 <= v59;
-    let v61: u64 = v56.wrapping_shr(((4 + 5 * (v58 - 1)) as u32)) & 0x1f;
+    let v57: i64 = (v55 + 1) as i64;
+    let v58: u64 = (s[1] >> 0) & 0xf;
+    let v59: i64 = (v58 as i64) + 1;
+    let v60: bool = v59 <= v57;
+    let v61: u64 = v56.wrapping_shr(((4 + 5 * (v59 - 1)) as u32)) & 0x1f;
     let v62: i64 = (v61 as i64) + -16;
     let v63: bool = v62 == 1i64;
     let v64: bool = !v63;
@@ -738,11 +738,10 @@ pub mod live {
         if real {
             let v123: u64 = (s[0] >> 0) & 0xffffffffffffffff;
             let v124: u64 = v123 & 0xf;
-            let v125: u64 = ((((v123 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v124) as u32))) | (v124 + 1)) & 0xffffffffffffffff);
-            let v126: u64 = (s[1] >> 0) & 0xf;
-            let v127: i64 = (v126 as i64) + 1;
-            let v128: i64 = (v125 & 0xf) as i64;
-            let v129: bool = v127 <= v128;
+            let v126: i64 = (v124 + 1) as i64;
+            let v127: u64 = (s[1] >> 0) & 0xf;
+            let v128: i64 = (v127 as i64) + 1;
+            let v129: bool = v128 <= v126;
             if !((!(true) || (v124 < 12)) && (!(true) || (v129))) {
                 return 1;
             }
@@ -758,11 +757,10 @@ pub mod live {
     pub fn step_fault(s: &State, t: &State) -> u32 {
         let v123: u64 = (s[0] >> 0) & 0xffffffffffffffff;
         let v124: u64 = v123 & 0xf;
-        let v125: u64 = ((((v123 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v124) as u32))) | (v124 + 1)) & 0xffffffffffffffff);
-        let v126: u64 = (s[1] >> 0) & 0xf;
-        let v127: i64 = (v126 as i64) + 1;
-        let v128: i64 = (v125 & 0xf) as i64;
-        let v129: bool = v127 <= v128;
+        let v126: i64 = (v124 + 1) as i64;
+        let v127: u64 = (s[1] >> 0) & 0xf;
+        let v128: i64 = (v127 as i64) + 1;
+        let v129: bool = v128 <= v126;
         if !((!(true) || (v124 < 12))) {
             return FAULT_OVERFLOW;
         }
@@ -779,11 +777,10 @@ pub mod live {
         if k == 0 {
             let v123: u64 = (s[0] >> 0) & 0xffffffffffffffff;
             let v124: u64 = v123 & 0xf;
-            let v125: u64 = ((((v123 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v124) as u32))) | (v124 + 1)) & 0xffffffffffffffff);
-            let v126: u64 = (s[1] >> 0) & 0xf;
-            let v127: i64 = (v126 as i64) + 1;
-            let v128: i64 = (v125 & 0xf) as i64;
-            let v129: bool = v127 <= v128;
+            let v126: i64 = (v124 + 1) as i64;
+            let v127: u64 = (s[1] >> 0) & 0xf;
+            let v128: i64 = (v127 as i64) + 1;
+            let v129: bool = v128 <= v126;
             if !((!(true) || (v124 < 12))) {
                 return FAULT_OVERFLOW;
             }
