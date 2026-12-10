@@ -263,8 +263,13 @@ impl<P: Spec> Cpu<P> {
             };
             drop(c);
             for f in fresh {
-                out.words.extend(f.words);
-                out.fps.extend(f.fps);
+                if out.words.is_empty() {
+                    out.words = f.words;
+                    out.fps = f.fps;
+                } else {
+                    out.words.extend(f.words);
+                    out.fps.extend(f.fps);
+                }
             }
         }
 
