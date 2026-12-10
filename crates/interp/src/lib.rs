@@ -53,8 +53,8 @@ pub use check::{
 };
 pub use conform::{ConformOptions, ConformStop};
 pub use diag::{
-    ActionCoverage, ContinueFailure, ContinueKind, CoverageReport, DumpFormat, DumpOption,
-    DumpReport,
+    ActionCoverage, ContinueFailure, ContinueKind, ContinueRaise, CoverageReport, DumpFormat,
+    DumpOption, DumpReport,
 };
 pub use java::EffectPolicy;
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options, SymmetryLiveness};

@@ -1198,19 +1198,34 @@ impl Prints {
 /// TLC stops at, rather than a guess that could give another exit code, or what TLC's totals
 /// are there, rather than the whole search's
 fn unordered_stops(report: Report, continue_search: bool) -> Report {
-    let why = match &report.verdict {
-        Verdict::Violations { found, .. } if continue_search => {
-            found.unordered().or_else(|| found.tlc_totals().err())
-        }
-        _ => None,
+    let Verdict::Violations { found, .. } = &report.verdict else {
+        return report;
     };
-    match why {
-        Some(why) => Report {
+    if !continue_search {
+        return report;
+    }
+    if let Some(why) = found.unordered().or_else(|| found.tlc_totals().err()) {
+        return Report {
             verdict: Stop::new(StopKind::Capacity, why)
                 .with_hint(
                     "give the search the memory to hold its fingerprints, or run without -continue",
                 )
                 .into(),
+            ..report
+        };
+    }
+    // the exit of an invariant's error -continue stops at reads classes a run may not tell
+    let unsettled = (report.draft.mode == Mode::Exhaustive)
+        .then(|| found.tlc_stop().and_then(|f| f.failure.unsettled_exit()))
+        .flatten();
+    match unsettled {
+        Some(why) => Report {
+            verdict: Stop::new(
+                StopKind::Runner,
+                format!("cannot give the code TLC's -continue exits with: {why}"),
+            )
+            .with_hint("check this spec with WARPSPEC_CPU_BACKEND=interp, or with TLC")
+            .into(),
             ..report
         },
         None => report,
@@ -2448,8 +2463,8 @@ fn failure(
                 EvalError::Assumption(m) => error(2105, format!("{m}.")),
                 // TLC reports the pruned successor's error as it does a kept one's, then fails
                 // to fingerprint that successor as it prints the trace
-                EvalError::Invariant(n)
-                | EvalError::InvariantReplayed(n)
+                EvalError::Invariant { name: n, .. }
+                | EvalError::ContinuedInvariant { name: n, .. }
                 | EvalError::PrunedInvariant { name: n, .. } => {
                     error(2111, format!("Evaluating invariant {n} failed."))
                 }

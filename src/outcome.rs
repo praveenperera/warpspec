@@ -7,7 +7,11 @@ use crate::report::Mode;
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use warpspec_abi::check_order::ContinueExitPolicy;
+use warpspec_abi::RaisedKind;
+use warpspec_abi::check_order::{
+    CheckMode, ContinueExitPolicy, ReplayCheck, ReplayOutcome, later_invariant_error_exit,
+    replay_exit,
+};
 use warpspec_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
 pub use warpspec_trace::gen_meta::TemporalFailure;
 use warpspec_trace::gen_meta::{GenFailure, GenHint, GenMeta};
@@ -206,12 +210,20 @@ pub use warpspec_host::generated::Stage as CheckStage;
 pub enum EvalError {
     /// An ASSUME is false, or cannot be evaluated where TLC requires it
     Assumption(String),
-    /// Evaluating the named invariant raised an error, such as a failed Assert
-    Invariant(String),
-    /// Evaluating the named invariant raised an error on a successor, and TLC's replay of the
-    /// step it came from, which TLC runs to place that error, raised another error of TLC's
-    /// own evaluating an invariant on a successor TLC had not seen (TLC's exit 75)
-    InvariantReplayed(String),
+    /// Evaluating the named invariant raised an error, such as a failed Assert, on a successor
+    /// both constraints keep. TLC then expands the state it came from again to print the call
+    /// stack, and in a breadth-first check the first error that replay raises gives the exit
+    Invariant {
+        name: String,
+        replay: InvariantReplay,
+    },
+    /// Under `--continue`, evaluating the named invariant raised an error on a successor both
+    /// constraints keep, where TLC's `-continue` stops: it records the error's own class again
+    /// (14 for a false Assert, 255 for any other), and its replay's first raise replaces that
+    ContinuedInvariant {
+        name: String,
+        raised: Box<ContinuedRaise>,
+    },
     /// Evaluating the named invariant raised an error on an initial state, which TLC raises
     /// while it still computes the initial states (TLC's exit 75), as the one-state trace
     /// to it shows
@@ -337,8 +349,19 @@ impl EvalError {
         };
         match self {
             Self::Assumption(_) => 10,
-            // TLC's "Evaluating invariant X failed"
-            Self::Invariant(_) | Self::InvariantLevel(_) => 76,
+            // TLC's "Evaluating invariant X failed", which only a breadth-first check's replay
+            // can replace
+            Self::Invariant { replay, .. } => match mode {
+                Mode::Exhaustive => replay.exit(CheckMode::Bfs, None),
+                Mode::Dfid | Mode::Simulate => 76,
+            },
+            Self::ContinuedInvariant { raised, .. } => match mode {
+                Mode::Exhaustive => raised.replay.exit(CheckMode::Continue, raised.own),
+                // no run against TLC has shown another code for its depth-first search or its
+                // simulator, so these keep EC 2111's
+                Mode::Dfid | Mode::Simulate => 76,
+            },
+            Self::InvariantLevel(_) => 76,
             Self::Tautology => 77,
             Self::Next { raised, .. } => match (bfs, raised) {
                 (true, Raised::Assert) => 14,
@@ -361,9 +384,6 @@ impl EvalError {
                 PrunedCause::Module => 255,
             },
             Self::Init(_) | Self::InitInvariant(_) | Self::InitView => initial,
-            // TLC's replay of the step it raised the error on raises one of its own computing
-            // a successor
-            Self::InvariantReplayed(_) => 75,
             // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL
             Self::InitIncomplete(_) => 255,
             Self::Incomplete { .. }
@@ -404,8 +424,8 @@ impl EvalError {
             | Self::ActionProperty { .. }
             | Self::LivenessAtom { .. }
             | Self::NoNextAction
-            | Self::Invariant(_)
-            | Self::InvariantReplayed(_)
+            | Self::Invariant { .. }
+            | Self::ContinuedInvariant { .. }
             | Self::PrunedInvariant { .. } => PossibleBefore::Search,
             Self::Int { at, .. } => match at {
                 OverflowAt::Next { .. } | OverflowAt::Invariant { initial: false, .. } => {
@@ -483,6 +503,162 @@ impl IntError {
             Self::ZeroPowZero => 2180,
             Self::NegativeExponent(_) => 2169,
         }
+    }
+}
+
+/// What TLC's replay met, of the state whose successor's invariant raised an error the
+/// search stopped at, which decides a breadth-first or `-continue` check's exit
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InvariantReplay {
+    /// It raised no error: it ran through every successor, or ended at a false check
+    Quiet,
+    /// It raised an error of this class first
+    Raised {
+        check: ReplayCheck,
+        kind: RaisedKind,
+    },
+    /// It raised first evaluating invariant `invariant` on `state` (`{"tla", "level"}`), a
+    /// successor the search had not seen, in a class the generator tells by staging the
+    /// invariant there
+    Unclassified {
+        check: ReplayCheck,
+        invariant: String,
+        state: Box<Value>,
+    },
+    /// The run cannot tell what it met, for the reason given
+    Unknown(String),
+}
+
+/// Why a run that names no replay cannot tell what TLC's replay meets
+const NOT_REPLAYED: &str =
+    "the run did not expand again the state the error was raised beside, as TLC does";
+
+impl InvariantReplay {
+    /// What a replay that met `o` tells
+    pub fn of_outcome(o: ReplayOutcome) -> Self {
+        match o {
+            ReplayOutcome::Quiet => Self::Quiet,
+            ReplayOutcome::Raised { check, kind } => Self::Raised { check, kind },
+        }
+    }
+
+    /// What a run that did not replay the step tells: nothing
+    pub fn unreplayed() -> Self {
+        Self::Unknown(NOT_REPLAYED.to_string())
+    }
+
+    /// Parses the runner's `replay` record, which a run that never replayed lacks
+    pub fn of_runner(v: Option<&Value>) -> Self {
+        let Some(v) = v else {
+            return Self::unreplayed();
+        };
+        let unparsed = || Self::Unknown(format!("the runner's replay record does not parse: {v}"));
+        match v["outcome"].as_str() {
+            Some("quiet") => Self::Quiet,
+            Some("raised") => {
+                let Some(check) = v["check"].as_str().and_then(ReplayCheck::from_wire) else {
+                    return unparsed();
+                };
+                let kind = v["kind"].as_str().and_then(RaisedKind::from_wire);
+                let state = v.get("state").filter(|s| s.is_object());
+                match (kind, v["name"].as_str(), state) {
+                    // a compiled model raises the same fault for a standard module's error
+                    // computing a successor as for another, which TLC exits apart (255 and 75)
+                    (Some(RaisedKind::Core), _, _) if check == ReplayCheck::Next => Self::Unknown(
+                        "TLC's replay raised an error computing a successor, which the compiled model does not tell from a standard module's"
+                            .to_string(),
+                    ),
+                    (Some(kind), _, _) => Self::Raised { check, kind },
+                    (None, Some(name), Some(state))
+                        if matches!(check, ReplayCheck::Invariant | ReplayCheck::PrunedInvariant) =>
+                    {
+                        Self::Unclassified {
+                            check,
+                            invariant: name.to_string(),
+                            state: Box::new(state.clone()),
+                        }
+                    }
+                    _ => Self::Unknown(
+                        "TLC's replay raised an error whose class the run does not name".to_string(),
+                    ),
+                }
+            }
+            Some("unknown") => Self::Unknown(
+                v["why"]
+                    .as_str()
+                    .unwrap_or("the run does not say why")
+                    .to_string(),
+            ),
+            _ => unparsed(),
+        }
+    }
+
+    /// What it met, once the run or the generator told it
+    pub fn outcome(&self) -> Option<ReplayOutcome> {
+        match self {
+            Self::Quiet => Some(ReplayOutcome::Quiet),
+            Self::Raised { check, kind } => Some(ReplayOutcome::Raised {
+                check: *check,
+                kind: *kind,
+            }),
+            Self::Unclassified { .. } | Self::Unknown(_) => None,
+        }
+    }
+
+    /// Why what it met is not known yet, if it is not
+    pub fn unsettled(&self) -> Option<String> {
+        match self {
+            Self::Quiet => None,
+            Self::Raised { kind, .. } => replay_exit(*kind).is_none().then(|| {
+                "TLC's replay raised an undefined name, whose exit no run has shown".to_string()
+            }),
+            Self::Unclassified { invariant, .. } => Some(format!(
+                "TLC's replay raised an error evaluating invariant {invariant} on another successor, whose class no pass told"
+            )),
+            Self::Unknown(why) => Some(why.clone()),
+        }
+    }
+
+    /// TLC's exit in `mode` where the invariant's own error is of class `own`. Where neither
+    /// tells it, warpspec's refusal exit: a check settles the replay or stops before it
+    /// reports (`check::refuse_unsettled_replay`), so no run gives TLC's 76 in its place
+    pub fn exit(&self, mode: CheckMode, own: Option<RaisedKind>) -> u8 {
+        self.outcome()
+            .and_then(|o| later_invariant_error_exit(mode, own, o))
+            .unwrap_or_else(|| StopKind::Runner.exit_code())
+    }
+}
+
+/// What TLC's `-continue` records for an invariant's error on a kept successor it stops at
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContinuedRaise {
+    /// The error's own class, which `-continue` records again; `None` until the generator
+    /// or the interpreter tells it
+    pub own: Option<RaisedKind>,
+    /// The state it was raised on (`{"tla", "level"}`), where the generator tells its class
+    pub state: Option<Value>,
+    /// What TLC's replay of the state it expanded met
+    pub replay: InvariantReplay,
+}
+
+impl ContinuedRaise {
+    /// Why the exit is not known yet, if it is not
+    pub fn unsettled(&self, name: &str) -> Option<String> {
+        if self.exit_known() {
+            return None;
+        }
+        Some(match self.replay.unsettled() {
+            Some(why) => why,
+            None => format!("the class of the error evaluating invariant {name} is not known"),
+        })
+    }
+
+    /// Whether TLC's `-continue` exit for it is known
+    fn exit_known(&self) -> bool {
+        self.replay
+            .outcome()
+            .and_then(|o| later_invariant_error_exit(CheckMode::Continue, self.own, o))
+            .is_some()
     }
 }
 
@@ -599,16 +775,24 @@ pub enum OverflowSite {
     },
 }
 
+/// Where a `--continue` search met an invariant's error on a state both constraints keep
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum EvaluatedOn {
+    /// An initial state, which TLC reports as an Init error (exit 75)
+    Initial,
+    /// A later state, with what TLC's `-continue` records for it where it stops there
+    Later(ContinuedRaise),
+}
+
 /// One kind of failure a `--continue` search counts and traces apart
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Failure {
     /// The named invariant is false
     Invariant(String),
-    /// Evaluating the named invariant raised an error; `initial` is true when it failed on an
-    /// initial state, which TLC reports as an Init error (exit 75) rather than exit 76
+    /// Evaluating the named invariant raised an error, on the state `on` says
     Evaluation {
         name: String,
-        initial: bool,
+        on: EvaluatedOn,
     },
     /// Evaluating the named invariant raised an error first on a successor CONSTRAINT or
     /// ACTION_CONSTRAINT prunes
@@ -651,12 +835,15 @@ impl Failure {
             },
             Self::Evaluation {
                 name,
-                initial: true,
+                on: EvaluatedOn::Initial,
             } => Verdict::Error(EvalError::InitInvariant(name.clone())),
             Self::Evaluation {
                 name,
-                initial: false,
-            } => Verdict::Error(EvalError::Invariant(name.clone())),
+                on: EvaluatedOn::Later(raised),
+            } => Verdict::Error(EvalError::ContinuedInvariant {
+                name: name.clone(),
+                raised: Box::new(raised.clone()),
+            }),
             Self::PrunedEvaluation { name, cause } => Verdict::Error(EvalError::PrunedInvariant {
                 name: name.clone(),
                 cause: *cause,
@@ -745,6 +932,30 @@ impl Failure {
         }
     }
 
+    /// The exit `warpspec check --continue` gives where this failure ranks first: an
+    /// invariant's error on a later state exits with EC 2111's code, which TLC prints it with,
+    /// as the ranking need not pick the failure TLC's `-continue` stops at
+    pub fn ranked_exit(&self, mode: Mode) -> u8 {
+        match self {
+            Self::Evaluation {
+                on: EvaluatedOn::Later(_),
+                ..
+            } => 76,
+            _ => self.verdict().exit_code(mode),
+        }
+    }
+
+    /// Why TLC's `-continue` exit is not known where it stops at this failure, if it is not
+    pub fn unsettled_exit(&self) -> Option<String> {
+        match self {
+            Self::Evaluation {
+                name,
+                on: EvaluatedOn::Later(raised),
+            } => raised.unsettled(name),
+            _ => None,
+        }
+    }
+
     /// Which failure outranks which for the exit code, as one level's errors rank when the
     /// search stops at the first: lower first
     fn rank(&self) -> u8 {
@@ -816,7 +1027,11 @@ impl Found {
     /// Whether this failure stops TLC while it is still computing the initial states
     pub fn stops_in_init(&self) -> bool {
         match self.failure {
-            Failure::Init(_) | Failure::Evaluation { initial: true, .. } => true,
+            Failure::Init(_)
+            | Failure::Evaluation {
+                on: EvaluatedOn::Initial,
+                ..
+            } => true,
             Failure::EncodingOverflow(Some(_)) => self.depth == 1,
             _ => false,
         }
@@ -1120,7 +1335,7 @@ impl Verdict {
     pub fn continue_exit_code(&self, policy: ContinueExitPolicy, mode: Mode) -> u8 {
         match (self, policy) {
             (Self::Violations { found, .. }, ContinueExitPolicy::RankedPrimary) => {
-                found.primary().failure.verdict().exit_code(mode)
+                found.primary().failure.ranked_exit(mode)
             }
             // a search TLC stopped exits as that failure, and one that ran to its end as the
             // POSTCONDITIONs checked after it
@@ -1694,7 +1909,12 @@ fn classify_runner_stop(stop: &Value, raw: Option<&Value>) -> (Verdict, bool) {
                                     cause: PrunedCause::Eval,
                                 }),
                                 RaisedOn::Kept | RaisedOn::Unknown => {
-                                    Verdict::Error(EvalError::Invariant(name))
+                                    Verdict::Error(EvalError::Invariant {
+                                        name,
+                                        replay: InvariantReplay::of_runner(
+                                            raw.and_then(|r| r.get("replay")),
+                                        ),
+                                    })
                                 }
                             }
                         }
@@ -2049,7 +2269,10 @@ pub fn gpu_level_failures(
             InvFailure::EvalError(name) => out.push(Verdict::Error(if stop.init.is_some() {
                 EvalError::InitInvariant(name)
             } else {
-                EvalError::Invariant(name)
+                EvalError::Invariant {
+                    name,
+                    replay: InvariantReplay::unreplayed(),
+                }
             })),
             InvFailure::Overflow(name) => {
                 out.push(Verdict::EncodingLimit(OverflowSite::Invariant(name)))
@@ -2417,8 +2640,8 @@ fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
         _ => return true,
     };
     match e {
-        EvalError::Invariant(n)
-        | EvalError::InvariantReplayed(n)
+        EvalError::Invariant { name: n, .. }
+        | EvalError::ContinuedInvariant { name: n, .. }
         | EvalError::InitInvariant(n)
         | EvalError::SimInitInvariant(n)
         | EvalError::PrunedInvariant { name: n, .. } => {
@@ -2550,9 +2773,19 @@ fn found_of(v: &Value) -> Option<Found> {
                 cause: PrunedCause::Eval,
             }
         }
+        ("evaluation", Some(n)) if depth == 1 => Failure::Evaluation {
+            name: n,
+            on: EvaluatedOn::Initial,
+        },
+        // the class of the error the generator tells over the state TLC stops at, which only
+        // the failure it stops at names
         ("evaluation", Some(n)) => Failure::Evaluation {
             name: n,
-            initial: depth == 1,
+            on: EvaluatedOn::Later(ContinuedRaise {
+                own: None,
+                state: v.get("stop_state").filter(|s| s.is_object()).cloned(),
+                replay: InvariantReplay::of_runner(v.get("replay")),
+            }),
         },
         // the trace of a failure computing a successor tells an error TLC raises from an
         // overflow
@@ -3004,7 +3237,11 @@ mod tests {
             found(
                 Failure::Evaluation {
                     name: "Inv".into(),
-                    initial: false,
+                    on: EvaluatedOn::Later(ContinuedRaise {
+                        own: Some(RaisedKind::Core),
+                        state: None,
+                        replay: InvariantReplay::Quiet,
+                    }),
                 },
                 3,
                 first,
@@ -3030,7 +3267,11 @@ mod tests {
         let later = found(
             Failure::Evaluation {
                 name: "Inv".into(),
-                initial: false,
+                on: EvaluatedOn::Later(ContinuedRaise {
+                    own: None,
+                    state: None,
+                    replay: InvariantReplay::unreplayed(),
+                }),
             },
             4,
             None,
@@ -3038,6 +3279,95 @@ mod tests {
         let lone = Violations::new(vec![later, assert(None)]).unwrap();
         assert_eq!(lone.unordered(), None);
         assert_eq!(lone.tlc_stop().unwrap().failure.kind(), "assert");
+    }
+
+    /// TLC 2026.11.28, `-workers 1`: x = 0 steps to x = 1, whose invariant raises, then to
+    /// x = 2, whose invariant TLC's replay of the step meets first
+    #[test]
+    fn an_invariant_error_on_a_successor_exits_as_tlcs_replay_says() {
+        let runner = |replay: Value| InvariantReplay::of_runner(Some(&replay));
+        let raised = |kind: RaisedKind| InvariantReplay::Raised {
+            check: ReplayCheck::Invariant,
+            kind,
+        };
+        let bfs = |replay: InvariantReplay| {
+            Verdict::Error(EvalError::Invariant {
+                name: "Inv".into(),
+                replay,
+            })
+            .exit_code(Mode::Exhaustive)
+        };
+        assert_eq!(bfs(raised(RaisedKind::Core)), 75);
+        assert_eq!(bfs(raised(RaisedKind::Module)), 255);
+        assert_eq!(bfs(raised(RaisedKind::Assert)), 14);
+        assert_eq!(bfs(InvariantReplay::Quiet), 76);
+        // never TLC's 76 for a replay no pass told, and the check stops before it reports
+        assert_eq!(bfs(InvariantReplay::unreplayed()), 1);
+        assert_eq!(bfs(raised(RaisedKind::Undefined)), 1);
+        assert!(raised(RaisedKind::Undefined).unsettled().is_some());
+        assert_eq!(raised(RaisedKind::Module).unsettled(), None);
+        // DFID prints the replay's error and drops it
+        let dfid = Verdict::Error(EvalError::Invariant {
+            name: "Inv".into(),
+            replay: raised(RaisedKind::Module),
+        });
+        assert_eq!(dfid.exit_code(Mode::Dfid), 76);
+
+        // the runner names the class, or the successor whose class the generator tells
+        assert_eq!(
+            runner(
+                serde_json::json!({"outcome": "raised", "check": "invariant", "kind": "module"})
+            ),
+            raised(RaisedKind::Module)
+        );
+        let state = serde_json::json!({"tla": {"x": "2"}, "level": 2});
+        assert_eq!(
+            runner(
+                serde_json::json!({"outcome": "raised", "check": "invariant", "kind": null, "name": "Inv", "state": state})
+            ),
+            InvariantReplay::Unclassified {
+                check: ReplayCheck::Invariant,
+                invariant: "Inv".into(),
+                state: Box::new(state),
+            }
+        );
+        assert_eq!(
+            runner(serde_json::json!({"outcome": "quiet"})),
+            InvariantReplay::Quiet
+        );
+        // a compiled model's evaluation error computing a successor may be a module's
+        assert!(matches!(
+            runner(serde_json::json!({"outcome": "raised", "check": "next", "kind": "error"})),
+            InvariantReplay::Unknown(_)
+        ));
+        assert!(matches!(
+            runner(serde_json::json!({"outcome": "unknown", "why": "w"})),
+            InvariantReplay::Unknown(w) if w == "w"
+        ));
+
+        // `-continue` exits with the error's own class unless the replay raised first, and
+        // `warpspec check --continue` with EC 2111's code where it ranks the error first
+        let continued = |own, replay| Failure::Evaluation {
+            name: "Inv".into(),
+            on: EvaluatedOn::Later(ContinuedRaise {
+                own,
+                state: None,
+                replay,
+            }),
+        };
+        let exit = |f: &Failure| f.verdict().exit_code(Mode::Exhaustive);
+        let assert_quiet = continued(Some(RaisedKind::Assert), InvariantReplay::Quiet);
+        assert_eq!(exit(&assert_quiet), 14);
+        assert_eq!(assert_quiet.ranked_exit(Mode::Exhaustive), 76);
+        assert_eq!(assert_quiet.unsettled_exit(), None);
+        assert_eq!(
+            exit(&continued(Some(RaisedKind::Core), InvariantReplay::Quiet)),
+            255
+        );
+        assert_eq!(exit(&continued(None, raised(RaisedKind::Core))), 75);
+        let unknown = continued(None, InvariantReplay::Quiet);
+        assert_eq!(exit(&unknown), 1);
+        assert!(unknown.unsettled_exit().is_some());
     }
 
     #[test]

@@ -9,15 +9,22 @@
 //! raised with TLC's text. When that is TLC's integer overflow, the verdict becomes it, with
 //! TLC's message and exit code, so a trace that any backend found is reported the same way.
 //! Anything else, or a state the generator cannot decide, keeps the verdict the run gave
+//!
+//! The same staging tells the class of an invariant's error that TLC's exit depends on: on a
+//! successor the constraints prune, on another successor TLC's replay of the step meets
+//! first, and the error `-continue` stops at, which it records again with its own class (14
+//! for a false `Assert`, 255 for any other). A check that needs a class it cannot tell stops
+//! rather than guess
 
 use serde_json::{Value, json};
 
 use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
-    CheckStage, EvalError, Failure, IntError, OverflowAt, OverflowSite, PrunedCause, Raised, Stop,
-    StopKind, Verdict,
+    CheckStage, ContinuedRaise, EvalError, EvaluatedOn, Failure, IntError, InvariantReplay,
+    OverflowAt, OverflowSite, PrunedCause, Raised, Stop, StopKind, Verdict,
 };
 use crate::report::{Draft, Mode, describe};
+use warpspec_abi::RaisedKind;
 
 /// Where the check failed, for the generator's request
 enum Site {
@@ -31,7 +38,7 @@ enum Site {
 /// may be behind under `tlc_ints`, or an invariant's error on a pruned successor, whose
 /// exception class decides TLC's exit code, so a check that ends otherwise never needs it
 pub fn applies(verdict: &Verdict, tlc_ints: bool) -> bool {
-    needs_pruned(verdict) || site(verdict, tlc_ints).is_some()
+    needs_class(verdict) || site(verdict, tlc_ints).is_some()
 }
 
 /// Where the error `verdict` reports was raised, when TLC's integer overflow may be behind it
@@ -64,8 +71,8 @@ fn site(verdict: &Verdict, tlc_ints: bool) -> Option<Site> {
             },
         },
         Verdict::Error(
-            EvalError::Invariant(n)
-            | EvalError::InvariantReplayed(n)
+            EvalError::Invariant { name: n, .. }
+            | EvalError::ContinuedInvariant { name: n, .. }
             | EvalError::InitInvariant(n)
             | EvalError::SimInitInvariant(n),
         ) if tlc_ints => Site::Invariant {
@@ -80,17 +87,115 @@ fn site(verdict: &Verdict, tlc_ints: bool) -> Option<Site> {
     })
 }
 
-/// Whether `verdict` holds a pruned-successor invariant evaluation error whose exact TLC
-/// exception class (`Assert` / `Module` / `Eval`) must be classified even without `--tlc-ints`
-fn needs_pruned(verdict: &Verdict) -> bool {
+/// Whether `verdict` holds an invariant evaluation error whose exact TLC exception class
+/// (`Assert` / `Module` / `Eval`) must be classified even without `--tlc-ints`: on a pruned
+/// successor, on the successor TLC's replay raised first, or the one `-continue` stops at
+fn needs_class(verdict: &Verdict) -> bool {
     match verdict {
-        Verdict::Error(EvalError::PrunedInvariant { .. }) => true,
-        Verdict::Violations { found, .. } => found
-            .all()
-            .iter()
-            .any(|f| matches!(f.failure, Failure::PrunedEvaluation { .. })),
+        Verdict::Error(EvalError::PrunedInvariant { .. })
+        | Verdict::Error(EvalError::Invariant {
+            replay: InvariantReplay::Unclassified { .. },
+            ..
+        }) => true,
+        Verdict::Violations { found, .. } => found.all().iter().any(|f| match &f.failure {
+            Failure::PrunedEvaluation { .. } => true,
+            Failure::Evaluation {
+                on: EvaluatedOn::Later(raised),
+                ..
+            } => continued_needs_class(raised),
+            _ => false,
+        }),
         _ => false,
     }
+}
+
+/// Whether the error `-continue` stops at needs a class the generator can tell: its own, or
+/// that of the error its replay raised first
+fn continued_needs_class(raised: &ContinuedRaise) -> bool {
+    matches!(raised.replay, InvariantReplay::Unclassified { .. })
+        || (raised.own.is_none() && raised.state.is_some())
+}
+
+/// The class the generator's staging `found` gives the error, if it found one
+fn raised_kind(found: &Value) -> Option<RaisedKind> {
+    match pruned_cause(found)? {
+        PrunedCause::Assert => Some(RaisedKind::Assert),
+        PrunedCause::Module => Some(RaisedKind::Module),
+        PrunedCause::Eval => Some(RaisedKind::Core),
+    }
+}
+
+/// The class of the error evaluating invariant `name` on `state` (`{"tla", "level"}`), or
+/// why the generator cannot tell it; a stop only where the generator itself failed
+fn state_class(
+    run: &AfterCheck,
+    name: &str,
+    state: &Value,
+) -> Result<Result<RaisedKind, String>, Stop> {
+    let (Some(tla), Some(level)) = (state.get("tla"), state.get("level").and_then(Value::as_u64))
+    else {
+        return Ok(Err(format!(
+            "the run names the state in no form the generator reads: {state}"
+        )));
+    };
+    let request = json!({ "state": tla, "level": level, "site": "invariant", "invariant": name });
+    match evaluate(run, &request) {
+        Ok(found) => Ok(raised_kind(&found).ok_or_else(|| {
+            found["refused"]
+                .as_str()
+                .unwrap_or("the generator finds no error there")
+                .to_string()
+        })),
+        Err(EvalFailure::Generator(stop)) => Err(stop),
+        Err(EvalFailure::Failed(e)) => Ok(Err(e)),
+    }
+}
+
+/// Settles what TLC's replay raised first where the run names the successor but not the
+/// class; `Err(why)` where the generator cannot tell it
+fn classify_replay(
+    run: &AfterCheck,
+    replay: &mut InvariantReplay,
+) -> Result<Result<(), String>, Stop> {
+    let InvariantReplay::Unclassified {
+        check,
+        invariant,
+        state,
+    } = replay
+    else {
+        return Ok(Ok(()));
+    };
+    let kind = match state_class(run, invariant, state)? {
+        Ok(kind) => kind,
+        Err(why) => {
+            return Ok(Err(format!(
+                "cannot tell which error TLC's replay raises evaluating invariant {invariant} on another successor, which decides TLC's exit code: {why}"
+            )));
+        }
+    };
+    *replay = InvariantReplay::Raised {
+        check: *check,
+        kind,
+    };
+    Ok(Ok(()))
+}
+
+/// Settles the classes the exit of the error `-continue` stops at reads. One the generator
+/// cannot tell stays unknown, which `warpspec tlc -continue` refuses and `warpspec check
+/// --continue`, which ranks its failures, does not read
+fn classify_continued(
+    run: &AfterCheck,
+    name: &str,
+    raised: &mut ContinuedRaise,
+) -> Result<(), Stop> {
+    // a failed classification leaves the replay unsettled
+    let _ = classify_replay(run, &mut raised.replay)?;
+    if raised.own.is_none()
+        && let Some(state) = &raised.state
+    {
+        raised.own = state_class(run, name, state)?.ok();
+    }
+    Ok(())
 }
 
 /// Extracts `(tla_state, level, initial)` from `trace` (its last state) or `pruned_state`
@@ -143,6 +248,14 @@ fn classified(name: &str, found: &Value) -> Result<PrunedCause, Stop> {
     })
 }
 
+/// Whether the trace `trace` ends in a successor the constraints prune
+fn ends_pruned(trace: Option<&Value>) -> bool {
+    trace
+        .and_then(Value::as_array)
+        .and_then(|steps| steps.last())
+        .is_some_and(|last| last["pruned"].as_bool() == Some(true))
+}
+
 /// Rewrites `verdict` (and its trace heading in `draft`) when `--tlc-ints` sees TLC's integer
 /// overflow, and classifies pruned-successor invariant evaluation errors (`Assert` -> exit 14,
 /// module `EvalException` -> exit 255, core error -> exit 75) so BFS and `--continue` match
@@ -155,6 +268,16 @@ pub fn apply(
 ) -> Result<(), Stop> {
     if let Verdict::Violations { found, .. } = verdict {
         for f in found.all_mut() {
+            if let Failure::Evaluation {
+                name,
+                on: EvaluatedOn::Later(raised),
+            } = &mut f.failure
+            {
+                if continued_needs_class(raised) {
+                    classify_continued(run, name, raised)?;
+                }
+                continue;
+            }
             let Failure::PrunedEvaluation { name, cause } = &mut f.failure else {
                 continue;
             };
@@ -172,6 +295,11 @@ pub fn apply(
             *cause = classified(name, &explained)?;
         }
         return Ok(());
+    }
+    if let Verdict::Error(EvalError::Invariant { replay, .. }) = verdict
+        && let Err(why) = classify_replay(run, replay)?
+    {
+        return Err(Stop::new(StopKind::Generation, why));
     }
     let site = match site(verdict, tlc_ints) {
         None => return Ok(()),
@@ -235,6 +363,26 @@ pub fn apply(
         }
     };
     if tlc_ints && let Some(error) = found["error"].as_str().and_then(IntError::parse) {
+        // a breadth-first check reports an invariant's error on a pruned successor as on any
+        // successor where the replay told its class, its trace ending in the pruned one; DFID
+        // exits 76 for either
+        let pruned_end = draft.mode == Mode::Exhaustive && ends_pruned(draft.trace.as_ref());
+        // TLC's integer overflow is the invariant's own error, and the exit of a replay that
+        // raised after it takes its message where warpspec has no verdict for both; only a
+        // breadth-first check's replay sets the exit, as DFID's prints and a simulation has
+        // none, and a pruned successor's replay raises that overflow again first, as the
+        // siblings before it passed
+        if let Verdict::Error(EvalError::Invariant { replay, .. }) = verdict
+            && draft.mode == Mode::Exhaustive
+            && *replay != InvariantReplay::Quiet
+            && !matches!(site, Site::Invariant { pruned: true, .. })
+            && !pruned_end
+        {
+            return Err(Stop::new(
+                StopKind::Generation,
+                "TLC's integer overflow evaluating an invariant on a successor, where TLC's replay of the step may raise another error, which gives TLC's exit",
+            ));
+        }
         let at = match site {
             Site::Next { action }
             | Site::Constraint { action }
@@ -242,7 +390,7 @@ pub fn apply(
             Site::Invariant { name, pruned } => OverflowAt::Invariant {
                 name,
                 initial,
-                pruned,
+                pruned: pruned || pruned_end,
             },
         };
         *verdict = Verdict::Error(EvalError::Int { at, error });

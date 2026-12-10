@@ -469,6 +469,12 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
         for (k, v) in kinds.iter().zip(violations.iter_mut()) {
             let placed = if k.failures.iter().any(|(f, _)| *f == stop.failure) {
                 v["stopped_bfs"] = stop.totals.clone();
+                if let Some(state) = &stop.state {
+                    v["stop_state"] = state.clone();
+                }
+                if let Some(replay) = &stop.replay {
+                    v["replay"] = replay.clone();
+                }
                 "stop"
             } else if k.failures.iter().any(|(f, _)| stop.before.contains(f)) {
                 "before"
@@ -495,6 +501,11 @@ struct StopTotals {
     totals: Value,
     /// The false invariants TLC's -continue met before it stopped, which it reports
     before: BTreeSet<Failure>,
+    /// The kept successor whose invariant raised the error it stopped at
+    /// (`{"tla", "level"}`), if that is how it stopped
+    state: Option<Value>,
+    /// What TLC's replay of the state it expanded met, where an invariant's error stopped it
+    replay: Option<Value>,
 }
 
 /// The first failure TLC's -continue stops at past Init's states, found by exploring again
@@ -573,7 +584,11 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
                 before.extend(step.nonfatal_invs.iter().map(|&c| Failure::Invariant(c)));
                 let t = step.totals_at_stop(depth, generated, known, (cur.len() - p - 1) as u64);
                 let totals = json!({"depth": t.depth, "generated": t.generated, "distinct": t.distinct, "queue": t.queue, "init": init, "init_generated": P::meta().init_generated});
-                return Some(StopTotals { failure, totals, before });
+                // the state whose invariant raised, which TLC's -continue records the error's
+                // own class for, and what its replay of the state it expanded then met
+                let state = step.stop_state.as_ref().and_then(|t| trace::kept_state_tla::<P>(t, depth + 1));
+                let replay = step.replay_seen(s, &from, depth + 1).map(|r| r.json());
+                return Some(StopTotals { failure, totals, before, state, replay });
             }
             if known + step.added > limit {
                 return None;

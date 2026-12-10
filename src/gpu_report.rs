@@ -320,7 +320,7 @@ fn lowered_blockers(
         #[cfg(not(all(feature = "metal", target_os = "macos")))]
         Gpu::Metal => unreachable!("only a Metal build reports on Metal"),
     };
-    if let Some(stop) = eligibility::view_mode(opts, &meta) {
+    if let Some(stop) = eligibility::view_mode(opts, backend, &meta) {
         return Err(stop);
     }
     if opts.simulate.is_some() {

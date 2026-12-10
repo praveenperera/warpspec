@@ -10,7 +10,8 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use serde_json::{Map, Value as Json, json};
-use warpspec_abi::check_order::{CheckMode, InvariantScan};
+use warpspec_abi::RaisedKind;
+use warpspec_abi::check_order::{CheckMode, InvariantScan, ReplayCheck, ReplayFalse, ReplayRule};
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::early::{self, Decided, Known};
@@ -184,16 +185,8 @@ pub enum InvariantErrorAt {
 /// generates the successors of the state it came from again with its call-stack tool, to
 /// place the error (`ModelChecker.doNext`), with the visited set it has: it checks the
 /// invariants of each successor it has not seen, adding it to the distinct states and
-/// queueing it, and every step's `[][A]_v`, and stops at the first that fails
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Replay {
-    /// The replay finished, or stopped on a false check, which TLC reports no further: the
-    /// invariant's error stands (exit 76)
-    Quiet,
-    /// Evaluating an invariant on a successor it had not seen raised TLC's own error, which
-    /// TLC exits with in place of the invariant's (exit 75)
-    Raised,
-}
+/// queueing it, and every step's `[][A]_v`, and the first error it raises gives the exit
+pub use warpspec_abi::check_order::ReplayOutcome as Replay;
 
 /// Where computing the initial states raised an error
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -236,9 +229,12 @@ enum Raised {
     /// TLC's own error raised inside an operation of a composite value the expression built
     /// ([`Fault::Sourced`]), which TLC's second pass raises as a `FingerprintException`
     Sourced,
-    /// A standard module's error, such as `x \div 0`, or a failed `Assert`, which those
-    /// operations never raise, as their operands are values already
+    /// A standard module's error, such as `x \div 0`, which those operations never raise as a
+    /// `FingerprintException`, as their operands are values already
     Module,
+    /// A false `Assert`, which TLC raises with its own code (exit 14), and never as a
+    /// `FingerprintException` either
+    Assert,
     /// An invariant or an initial state's CONSTRAINT whose value is no Boolean, which TLC
     /// finds testing the value it got, past any operation that could raise a
     /// `FingerprintException`
@@ -251,8 +247,20 @@ impl Raised {
         match f {
             Fault::Eval(_) => Some(Raised::Tlc),
             Fault::Sourced(_) => Some(Raised::Sourced),
-            Fault::Module(_) | Fault::Overflow(_) | Fault::Assert(_) => Some(Raised::Module),
+            Fault::Module(_) | Fault::Overflow(_) => Some(Raised::Module),
+            Fault::Assert(_) => Some(Raised::Assert),
             Fault::MaybeEval(_) | Fault::Unsupported(_) => None,
+        }
+    }
+
+    /// The class of TLC's exception, which gives the exit where TLC's replay raises it; none
+    /// for a value that is no Boolean, which TLC finds past the evaluation
+    fn kind(self) -> Option<RaisedKind> {
+        match self {
+            Raised::Tlc | Raised::Sourced => Some(RaisedKind::Core),
+            Raised::Module => Some(RaisedKind::Module),
+            Raised::Assert => Some(RaisedKind::Assert),
+            Raised::NotBoolean => None,
         }
     }
 
@@ -260,7 +268,7 @@ impl Raised {
     /// `all` initial states, none when the interpreter could not compute them all
     fn totals(self, k: u64, all: Option<u64>) -> InitTotals {
         match (self, all) {
-            (Raised::Module | Raised::NotBoolean, _) => InitTotals::SoFar,
+            (Raised::Module | Raised::Assert | Raised::NotBoolean, _) => InitTotals::SoFar,
             (Raised::Sourced, Some(n)) => InitTotals::Replayed(n),
             // either reading gives the same count when the error is on the last state
             (Raised::Tlc, Some(n)) if n == k => InitTotals::SoFar,
@@ -270,7 +278,7 @@ impl Raised {
 
     /// Whether TLC's totals for this error may count the initial states past it
     fn counts_past(self) -> bool {
-        !matches!(self, Raised::Module | Raised::NotBoolean)
+        !matches!(self, Raised::Module | Raised::Assert | Raised::NotBoolean)
     }
 }
 
@@ -1807,6 +1815,7 @@ fn send_breach_to_breach(sb: SendBreach) -> Breach {
                 SendRaised::Tlc => Raised::Tlc,
                 SendRaised::Sourced => Raised::Sourced,
                 SendRaised::Module => Raised::Module,
+                SendRaised::Assert => Raised::Assert,
                 SendRaised::NotBoolean => Raised::NotBoolean,
             },
         },
@@ -2735,44 +2744,50 @@ impl<'m, 'p> Search<'m, 'p> {
                 Failure::Invariant(_, _, Breach::Error { .. }) => self.replay(i, &s, depth, buf)?,
                 _ => Replay::Quiet,
             };
-            if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
-                match &f {
-                    Failure::Invariant(k, _, Breach::Error { .. }) => {
-                        let name = self.prog.invariants[*k].0.clone();
-                        let (_, trace) = self.failed_after(f, replay)?;
-                        let mut snap = self.stats.clone();
-                        snap.depth = self.depth();
-                        let mut cont = self.cont.take().expect("checked Some");
-                        cont.record(
-                            crate::diag::ContinueKind::InvariantError {
-                                name,
-                                initial: false,
-                            },
-                            depth + 1,
-                            (depth, at as u64, count),
-                            Some(snap),
-                            || trace,
-                        );
-                        return Ok(Some((Verdict::Continued(cont.finish()), None)));
-                    }
-                    Failure::Next(broken) => {
-                        let action = broken.action.as_ref().map(|a| a.to_string());
-                        let cause = broken.cause;
-                        let (_, trace) = self.failed_after(f, replay)?;
-                        let mut snap = self.stats.clone();
-                        snap.depth = self.depth();
-                        let mut cont = self.cont.take().expect("checked Some");
-                        cont.record(
-                            crate::diag::ContinueKind::NextError { action, cause },
-                            depth + 1,
-                            (depth, at as u64, count),
-                            Some(snap),
-                            || trace,
-                        );
-                        return Ok(Some((Verdict::Continued(cont.finish()), None)));
-                    }
-                    _ => {}
-                }
+            // `-continue` exits for an invariant's error on a kept successor with the class it
+            // records again, so that error is a continued failure even as the first; one on a
+            // pruned successor stops as it does without `-continue`
+            if let (Some(_), Failure::Invariant(k, At::Kept(_), Breach::Error { raised, .. })) =
+                (&self.cont, &f)
+            {
+                // `ModelChecker.doNextFailed` records any error but a false Assert with TLC's
+                // general code, a value that is no Boolean too
+                let own = raised.kind().unwrap_or(RaisedKind::Core);
+                let name = self.prog.invariants[*k].0.clone();
+                let (_, trace) = self.failed_after(f, replay)?;
+                let mut snap = self.stats.clone();
+                snap.depth = self.depth();
+                let mut cont = self.cont.take().expect("checked Some");
+                cont.record(
+                    crate::diag::ContinueKind::InvariantError {
+                        name,
+                        initial: false,
+                    },
+                    depth + 1,
+                    (depth, at as u64, count),
+                    Some(snap),
+                    || trace,
+                );
+                cont.stopped_raising(crate::diag::ContinueRaise { own, replay });
+                return Ok(Some((Verdict::Continued(cont.finish()), None)));
+            }
+            if self.cont.as_ref().is_some_and(|c| !c.is_empty())
+                && let Failure::Next(broken) = &f
+            {
+                let action = broken.action.as_ref().map(|a| a.to_string());
+                let cause = broken.cause;
+                let (_, trace) = self.failed_after(f, replay)?;
+                let mut snap = self.stats.clone();
+                snap.depth = self.depth();
+                let mut cont = self.cont.take().expect("checked Some");
+                cont.record(
+                    crate::diag::ContinueKind::NextError { action, cause },
+                    depth + 1,
+                    (depth, at as u64, count),
+                    Some(snap),
+                    || trace,
+                );
+                return Ok(Some((Verdict::Continued(cont.finish()), None)));
             }
             return self.failed_after(f, replay).map(Some);
         }
@@ -4128,10 +4143,12 @@ impl<'m, 'p> Search<'m, 'p> {
     /// memory and state limits, so a replay too large for them stops the search as one would
     /// rather than report totals it did not reach. Past the successor TLC stops at, the rest
     /// are generated and dropped, as an error computing one of them is TLC's before it
-    /// checks any. One whose outcome the interpreter cannot place is refused: an error
-    /// computing a successor, whose order against the checks of earlier successors TLC sets
-    /// by how it splits Next into actions, an error whose exit TLC takes from the Java class
-    /// of its exception, and a print or register write, which TLC's replay makes again
+    /// checks any. TLC computes each action's successors before it checks them, so an error
+    /// computing a successor is the replay's own only before it kept a new state: past one,
+    /// or past the successor the replay stopped at, which of the two TLC meets first is set
+    /// by how it splits Next into actions, and the replay is refused. So are a value that is
+    /// no Boolean, whose exit no run against TLC has shown, and a print or register write,
+    /// which TLC's replay makes again
     fn replay(
         &mut self,
         i: u32,
@@ -4163,20 +4180,36 @@ impl<'m, 'p> Search<'m, 'p> {
             enumerate_named(m, &prog.next, &None, s, buf, &start, &mut sink)
         };
         buf.iter_mut().for_each(|x| *x = None);
-        if let Err(f) = res {
-            return Err(match f.fault {
-                u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
-                _ => Fault::unsupported(
-                    "an error computing a successor in TLC's replay of the step an invariant \
-                     failed to evaluate on, which TLC orders by how it splits Next",
-                ),
-            });
-        }
         if (m.prints.borrow().len(), m.regs.borrow().clone()) != effects {
             return Err(Fault::unsupported(
                 "a print or register write in TLC's replay of the step an invariant failed to \
                  evaluate on, which TLC makes again",
             ));
+        }
+        if let Err(f) = res {
+            let kind = match (&f.fault, &f.partial) {
+                (Fault::Eval(_) | Fault::Sourced(_), None) => Some(RaisedKind::Core),
+                (Fault::Module(_), _) => Some(RaisedKind::Module),
+                (Fault::Assert(_), _) => Some(RaisedKind::Assert),
+                // an incomplete successor, or a result outside TLC's integers, which no run
+                // against TLC has shown the replay's exit for
+                (Fault::Eval(_) | Fault::Sourced(_), Some(_))
+                | (Fault::Overflow(_) | Fault::Unsupported(_) | Fault::MaybeEval(_), _) => None,
+            };
+            return match (&phase, kind) {
+                (ReplayPhase::Checking { queued: 0 }, Some(kind)) => Ok(Replay::Raised {
+                    check: ReplayCheck::Next,
+                    kind,
+                }),
+                _ => Err(match f.fault {
+                    u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
+                    _ => Fault::unsupported(
+                        "an error computing a successor in TLC's replay of the step an \
+                         invariant failed to evaluate on, after a successor TLC may check after \
+                         it, as it orders them by how it splits Next",
+                    ),
+                }),
+            };
         }
         let (met, queued) = match phase {
             ReplayPhase::Checking { queued } => (Replay::Quiet, queued),
@@ -4200,14 +4233,14 @@ impl<'m, 'p> Search<'m, 'p> {
         depth: u64,
         queued: &mut u64,
     ) -> R<Option<ReplayStop>> {
-        // an error past the one TLC reports takes its exit from the Java class of TLC's
-        // exception, which the interpreter does not tell apart
+        // an error whose class the interpreter does not tell, which gives TLC's exit
         let refused = |why: &dyn std::fmt::Display| {
             Fault::unsupported(format!(
                 "an error in TLC's replay of the step an invariant failed to evaluate on, whose \
                  exit TLC takes from its Java class: {why}"
             ))
         };
+        let on_false = self.replay_false();
         let placed = |f: Fault| match f {
             u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
             f => refused(&f),
@@ -4243,7 +4276,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 State::Built(&t),
                 derived,
                 Some(i),
-                || Some(label),
+                || Some(label.clone()),
                 depth + 1,
             )?;
             matches!(admitted, Admitted::New(_))
@@ -4251,20 +4284,41 @@ impl<'m, 'p> Search<'m, 'p> {
         if unseen {
             match self.invariants(St::Full(&t), depth + 1).map_err(placed)? {
                 None => {}
-                Some((_, Breach::False)) => return stop(Replay::Quiet),
-                Some((
-                    _,
-                    Breach::Error {
-                        raised: Raised::Tlc | Raised::Sourced,
-                        ..
-                    },
-                )) => return stop(Replay::Raised),
-                Some((_, Breach::Error { message, .. })) => return Err(refused(&message)),
+                Some((k, Breach::False)) => match on_false {
+                    ReplayFalse::Ends => return stop(Replay::Quiet),
+                    // `-continue` reports it and goes on, queueing the state
+                    ReplayFalse::PassesOver => {
+                        let name = self.prog.invariants[k].0.clone();
+                        let mut steps = self.path(&At::Kept(i));
+                        steps.push((t.clone(), Some(label), !kept));
+                        let trace = self.render(&steps, Head::Violated(&name));
+                        if let Some(cont) = &mut self.cont {
+                            cont.record(
+                                crate::diag::ContinueKind::Invariant(name),
+                                depth + 1,
+                                (depth, u64::from(i), k as u64),
+                                None,
+                                || Some(trace),
+                            );
+                        }
+                    }
+                },
+                Some((_, Breach::Error { message, raised })) => match raised.kind() {
+                    Some(kind) => {
+                        let check = match kept {
+                            true => ReplayCheck::Invariant,
+                            false => ReplayCheck::PrunedInvariant,
+                        };
+                        return stop(Replay::Raised { check, kind });
+                    }
+                    None => return Err(refused(&message)),
+                },
             }
         }
         if self
             .properties(PropertyKind::Action, Some(s), St::Full(&t), depth)?
             .is_some()
+            && on_false == ReplayFalse::Ends
         {
             return stop(Replay::Quiet);
         }
@@ -4272,6 +4326,20 @@ impl<'m, 'p> Search<'m, 'p> {
             *queued += 1;
         }
         Ok(None)
+    }
+
+    /// What a false check does to TLC's replay in this search's mode: it ends it, or under
+    /// `-continue` is reported and passed over
+    fn replay_false(&self) -> ReplayFalse {
+        let mode = match self.cont {
+            Some(_) => CheckMode::Continue,
+            None => CheckMode::Bfs,
+        };
+        match mode.replay_rule() {
+            ReplayRule::Override { on_false } => on_false,
+            // both modes replay to place the error
+            ReplayRule::PrintOnly | ReplayRule::Off => ReplayFalse::Ends,
+        }
     }
 
     /// The verdict and trace for the failure that stopped the search

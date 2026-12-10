@@ -311,7 +311,10 @@ pub(crate) fn level_verdicts(
             out.push(Verdict::Violated {
                 property: name.clone(),
             });
-            out.push(Verdict::Error(EvalError::Invariant(name.clone())));
+            out.push(Verdict::Error(EvalError::Invariant {
+                name: name.clone(),
+                replay: crate::outcome::InvariantReplay::unreplayed(),
+            }));
             out.push(Verdict::Error(EvalError::InitInvariant(name.clone())));
         }
     }
@@ -352,8 +355,13 @@ fn same_failure(gpu: &Verdict, cpu: &Verdict) -> bool {
         // ACTION_CONSTRAINT prunes raised an invariant's evaluation error, which the CPU's
         // trace tells
         (
-            Verdict::Error(EvalError::Invariant(a)),
+            Verdict::Error(EvalError::Invariant { name: a, .. }),
             Verdict::Error(EvalError::PrunedInvariant { name: b, .. }),
+        ) => a == b,
+        // only the CPU runner replays the step, as TLC does to place the error
+        (
+            Verdict::Error(EvalError::Invariant { name: a, .. }),
+            Verdict::Error(EvalError::Invariant { name: b, .. }),
         ) => a == b,
         _ => (next(gpu) && next(cpu)) || format!("{gpu:?}") == format!("{cpu:?}"),
     }
@@ -468,7 +476,9 @@ pub fn stage(
     };
     let (model, layout) = load(cu)?;
     let traces = Traces { layout, rs };
-    if let Some(stop) = crate::eligibility::view_mode(opts, &model.meta) {
+    if let Some(stop) =
+        crate::eligibility::view_mode(opts, crate::eligibility::Gpu::Cuda, &model.meta)
+    {
         return Err(stop);
     }
     // only the direct PTX build runs the liveness pass the cfg's PROPERTIES need
@@ -928,7 +938,7 @@ fn search(
             | Verdict::PropertyViolated { .. }
             | Verdict::Deadlock
             | Verdict::Error(
-                EvalError::Invariant(_)
+                EvalError::Invariant { .. }
                     | EvalError::InitInvariant(_)
                     | EvalError::PrunedInvariant { .. }
                     | EvalError::SimInitInvariant(_)
@@ -948,7 +958,9 @@ fn search(
         .stop
         .as_ref()
         .is_some_and(|stop| crate::outcome::gpu_capacity_invalidates_verdict(&model.meta, stop));
+    // and so does an invariant's error whose exit TLC's replay of the step decides
     let ambiguous = same_level(&parsed.verdict, level_overflow)
+        || gpu_trace::replay_unsettled(&parsed.verdict, opts.simulate.is_some())
         || ran
             .stop
             .as_ref()
@@ -1015,10 +1027,16 @@ fn search(
             // the trace is extra: the search's verdict stands with or without it, but for
             // what only the trace tells
             t.settle(&mut verdict);
-            let r = t.rendered;
-            report.trace = r.json.get("trace").cloned();
-            report.trace_text = Some(r.text.trim_end().to_string());
-            Stage::Done(verdict)
+            // the trace may find TLC's first failure an invariant's error on a successor,
+            // whose exit TLC's replay of the step decides, which only the CPU runner tells
+            if gpu_trace::replay_unsettled(&verdict, opts.simulate.is_some()) {
+                to_cpu_trace(verdict)
+            } else {
+                let r = t.rendered;
+                report.trace = r.json.get("trace").cloned();
+                report.trace_text = Some(r.text.trim_end().to_string());
+                Stage::Done(verdict)
+            }
         }
         // only a search in TLC's order tells which failed invariant TLC meets first, and so
         // the verdict and its exit code, which the CPU runner's settles past any trace limit
@@ -1577,7 +1595,10 @@ mod tests {
     /// TLC exits 75 for, and its verdict is the check's
     #[test]
     fn a_pruned_successor_s_evaluation_error_is_the_cpu_s() {
-        let raised = Verdict::Error(EvalError::Invariant("Inv".into()));
+        let raised = Verdict::Error(EvalError::Invariant {
+            name: "Inv".into(),
+            replay: crate::outcome::InvariantReplay::unreplayed(),
+        });
         let gpu = Found {
             gpu: Gpu::Cuda,
             level: vec![raised.clone()],

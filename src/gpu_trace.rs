@@ -88,7 +88,7 @@ pub fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &KernelStop) -> Option
     match verdict {
         Verdict::Violated { .. }
         | Verdict::Error(
-            EvalError::Invariant(_)
+            EvalError::Invariant { .. }
             | EvalError::InitInvariant(_)
             | EvalError::PrunedInvariant { .. }
             | EvalError::SimInitInvariant(_),
@@ -118,13 +118,23 @@ pub fn first_failure_unsettled(meta: &ModelMeta, verdict: &Verdict) -> bool {
     invariant_failure(verdict) && (!meta.inv_one_code || meta.pruned.codes().is_some())
 }
 
+/// Whether `verdict` is an invariant's error on a successor whose exit TLC's replay of the
+/// step decides, in a search, which only the CPU runner's search in TLC's order replays
+pub fn replay_unsettled(verdict: &Verdict, simulate: bool) -> bool {
+    !simulate
+        && matches!(
+            verdict,
+            Verdict::Error(EvalError::Invariant { replay, .. }) if replay.outcome().is_none()
+        )
+}
+
 /// Whether `verdict` is a failed invariant, which a trace settles in TLC's order
 pub fn invariant_failure(verdict: &Verdict) -> bool {
     matches!(
         verdict,
         Verdict::Violated { .. }
             | Verdict::Error(
-                EvalError::Invariant(_)
+                EvalError::Invariant { .. }
                     | EvalError::InitInvariant(_)
                     | EvalError::PrunedInvariant { .. }
             )
@@ -168,11 +178,16 @@ impl Traced {
                 InvKind::EvalError if self.initial => {
                     Verdict::Error(EvalError::InitInvariant(name))
                 }
-                InvKind::EvalError => Verdict::Error(EvalError::Invariant(name)),
+                InvKind::EvalError => Verdict::Error(EvalError::Invariant {
+                    name,
+                    replay: crate::outcome::InvariantReplay::unreplayed(),
+                }),
             };
         }
-        if let (Verdict::Error(EvalError::Invariant(n)), End::Pruned(PrunedEnd::Successor { .. })) =
-            (&*verdict, &self.end)
+        if let (
+            Verdict::Error(EvalError::Invariant { name: n, .. }),
+            End::Pruned(PrunedEnd::Successor { .. }),
+        ) = (&*verdict, &self.end)
         {
             *verdict = Verdict::Error(EvalError::PrunedInvariant {
                 name: n.clone(),
@@ -188,7 +203,7 @@ fn names(verdict: &Verdict, kind: InvKind, name: &str) -> bool {
         (Verdict::Violated { property }, InvKind::Violated) => property == name,
         (
             Verdict::Error(
-                EvalError::Invariant(n)
+                EvalError::Invariant { name: n, .. }
                 | EvalError::InitInvariant(n)
                 | EvalError::PrunedInvariant { name: n, .. },
             ),

@@ -404,6 +404,17 @@ pub struct ContinueFailure {
     /// TLC's closing totals when this failure is the first fatal stop (deadlock / error)
     /// where TLC's `-continue` stops.
     pub stop_totals: Option<crate::check::Stats>,
+    /// What `-continue` records where an invariant's error on a later state stops it
+    pub raised: Option<ContinueRaise>,
+}
+
+/// What TLC's `-continue` records where an invariant's error on a later state stops it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ContinueRaise {
+    /// The error's own class, which `ModelChecker.doNextFailed` records again
+    pub own: warpspec_abi::RaisedKind,
+    /// What TLC's replay of the state it expanded met, whose first raise replaces that
+    pub replay: crate::check::Replay,
 }
 
 /// Collects all distinct failure kinds during `--continue` BFS.
@@ -448,7 +459,18 @@ impl ContinueTracker {
                 first,
                 first_seq: seq,
                 stop_totals,
+                raised: None,
             });
+        }
+    }
+
+    /// Notes what `-continue` records for the invariant's error it stops at, the failure
+    /// that took TLC's closing totals
+    pub(crate) fn stopped_raising(&mut self, raise: ContinueRaise) {
+        if let Some(e) = self.entries.iter_mut().find(|e| {
+            e.stop_totals.is_some() && matches!(e.kind, ContinueKind::InvariantError { .. })
+        }) {
+            e.raised = Some(raise);
         }
     }
 

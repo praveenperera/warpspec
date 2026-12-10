@@ -1,0 +1,427 @@
+//! An error TLC raises while it expands a state, here an invariant that fails to evaluate on
+//! a successor, makes it expand that state again with its call-stack tool
+//! (`ModelChecker.modelCheckImpl` calling `doNext(predErrState)`), and the first error that
+//! replay throws gives the exit: 75 for a core evaluation error, 255 for a standard module's
+//! and 14 for a false `Assert`. The replay finds the failing successor seen, so a sibling
+//! after it decides, whichever class the first error had; a false check ends the replay under
+//! breadth-first search and is passed over under `-continue`, which otherwise exits with the
+//! first error's own class (14 for a false `Assert`, 255 for any other). Every compiled
+//! backend once exited 76 here and tier 0 refused a module's sibling or a false `Assert`'s.
+//! TLC 2026.11.28, `-workers 1`, gave each code below
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::harness::AUTO_COLD;
+use crate::support::{check, tlc, write_spec};
+
+/// The checks a case runs, in [`RUNS`]' order
+const RUNS: [&str; 6] = ["interp", AUTO_COLD, "jit", "compact", "spill", "rustc"];
+
+/// The backends `warpspec tlc -continue` runs a case on, in this order
+const CONTINUE: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+
+/// One spec of the replay: `x` starts at 0 and steps by `next`, `inv` raising as it says
+struct Case {
+    name: &'static str,
+    /// Definitions before Init, which `cfg` and `next` may name
+    defs: &'static str,
+    next: &'static str,
+    inv: String,
+    /// Lines the cfg adds
+    cfg: &'static str,
+    /// TLC's exit under breadth-first search and under `-continue`
+    tlc: (i32, i32),
+    /// For each of [`RUNS`] and then each of [`CONTINUE`]: `T` for TLC's exit, `R` for a
+    /// refusal, where warpspec cannot tell TLC's
+    runs: (&'static str, &'static str),
+}
+
+/// A core evaluation error, a standard module's and a false `Assert`
+const CORE: &str = "<<1>>[2] = 1";
+const MODULE: &str = "x \\div 0 = 1";
+const ASSERT: &str = "Assert(FALSE, \"boom\")";
+const TWO: &str = "x' = 1 \\/ x' = 2";
+const THREE: &str = "x' = 1 \\/ x' = 2 \\/ x' = 3";
+
+/// `inv` raising `at[i]` on x = i + 1
+fn inv(at: &[&str]) -> String {
+    let arms: String = at
+        .iter()
+        .enumerate()
+        .map(|(i, e)| format!("IF x = {} THEN {e} ELSE ", i + 1))
+        .collect();
+    format!("{arms}TRUE")
+}
+
+fn case(name: &'static str, next: &'static str, at: &[&str], tlc: (i32, i32)) -> Case {
+    Case {
+        name,
+        defs: "",
+        next,
+        inv: inv(at),
+        cfg: "",
+        tlc,
+        runs: ("TTTTTT", "TTTT"),
+    }
+}
+
+fn spec(c: &Case) -> (String, String) {
+    let tla = format!(
+        "---- MODULE {} ----\nEXTENDS Naturals, Sequences, FiniteSets, TLC\nVARIABLES x\n{}\nInit == x = 0\nNext == {}\nInv == {}\n====\n",
+        c.name, c.defs, c.next, c.inv
+    );
+    let cfg = format!(
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n{}",
+        c.cfg
+    );
+    (tla, cfg)
+}
+
+/// The arguments of run `run` beside the backend, a spill directory under `dir`
+fn run_args(run: &str, dir: &Path) -> (&'static str, Vec<String>) {
+    let compact = ["--compact", "1024"].map(String::from).to_vec();
+    match run {
+        "compact" => ("jit", compact),
+        "spill" => {
+            let spill = dir.join("spill").to_string_lossy().into_owned();
+            ("jit", [compact, vec!["--spill".into(), spill]].concat())
+        }
+        "interp" => ("interp", vec!["--no-cache".into()]),
+        "jit" => ("jit", Vec::new()),
+        "rustc" => ("rustc", Vec::new()),
+        _ => (AUTO_COLD, Vec::new()),
+    }
+}
+
+/// The counts where the search stopped: the compiled runner's, else tier 0's
+fn stopped(v: &Value) -> &Value {
+    ["stats", "stopped_bfs", "compiled_bfs"]
+        .into_iter()
+        .map(|k| &v[k])
+        .find(|s| !s.is_null())
+        .unwrap_or(&Value::Null)
+}
+
+fn xs(v: &Value) -> Vec<i64> {
+    v["trace"]
+        .as_array()
+        .map(|t| t.iter().filter_map(|s| s["vars"]["x"].as_i64()).collect())
+        .unwrap_or_default()
+}
+
+/// Checks `c` on every run under breadth-first search and under `warpspec tlc -continue`,
+/// with TLC's totals and trace where `counts` gives them: (generated, distinct)
+fn assert_case(c: &Case, counts: Option<(u64, u64)>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (tla, cfg) = spec(c);
+    let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+    for (run, want) in RUNS.into_iter().zip(c.runs.0.bytes()) {
+        let at = format!("{} on {run}", c.name);
+        let (backend, extra) = run_args(run, dir.path());
+        let (code, v) = check(&p, &f, backend, &extra);
+        if want == b'R' {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            continue;
+        }
+        assert_eq!(code, Some(c.tlc.0), "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        // TLC traces the error to the first successor it raised on
+        assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+        if let Some((generated, distinct)) = counts {
+            let s = stopped(&v);
+            assert_eq!(s["generated"], generated, "{at}: {v}");
+            assert_eq!(s["distinct"], distinct, "{at}: {v}");
+            assert_eq!(s["depth"], 2, "{at}: {v}");
+        }
+    }
+    for (backend, want) in CONTINUE.into_iter().zip(c.runs.1.bytes()) {
+        let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);
+        let at = format!("{} -continue on {backend}", c.name);
+        match want {
+            b'R' => assert_eq!(code, Some(1), "{at}: {text}"),
+            _ => assert_eq!(code, Some(c.tlc.1), "{at}: {text}"),
+        }
+    }
+}
+
+/// The sibling after the failing successor decides, whatever class the first error had
+#[test]
+fn a_sibling_tlcs_replay_meets_gives_the_exit() {
+    for c in [
+        case("RaiseModuleThenCore", TWO, &[MODULE, CORE], (75, 75)),
+        case("RaiseCoreThenModule", TWO, &[CORE, MODULE], (255, 255)),
+        case("RaiseAssertThenCore", TWO, &[ASSERT, CORE], (75, 75)),
+        case("RaiseCoreThenAssert", TWO, &[CORE, ASSERT], (14, 14)),
+    ] {
+        // x = 0 and its successor 1 generated, and 2, which the replay keeps, counted
+        assert_case(&c, Some((2, 3)));
+    }
+    // of two siblings that raise, the first the replay meets
+    assert_case(
+        &case("RaiseThree", THREE, &[CORE, MODULE, ASSERT], (255, 255)),
+        None,
+    );
+}
+
+/// `--coverage` and `--dump-dot` total the search before the replay, which still gives the
+/// exit and counts the state it keeps
+#[test]
+fn diagnostics_keep_the_replay_and_its_totals() {
+    let c = case("DiagnosedReplay", TWO, &[CORE, MODULE], (255, 255));
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (tla, cfg) = spec(&c);
+    let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+    let dot = dir.path().join("graph.dot").to_string_lossy().into_owned();
+    for extra in [
+        vec!["--coverage".to_string()],
+        vec!["--dump-dot".into(), dot],
+    ] {
+        let at = format!("{} on jit {extra:?}", c.name);
+        let (code, v) = check(&p, &f, "jit", &extra);
+        assert_eq!(code, Some(255), "{at}: {v}");
+        assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+        let s = stopped(&v);
+        assert_eq!(
+            (&s["generated"], &s["distinct"]),
+            (&2.into(), &3.into()),
+            "{at}: {v}"
+        );
+    }
+}
+
+/// `-continue` reports a false invariant its replay passes over, with the trace to it, and
+/// queues the state, as TLC does before it exits with the error's own class; a state the
+/// constraint drops is still checked and reported, but never queued
+#[test]
+fn continue_reports_a_violation_its_replay_passes_over() {
+    let kept = Case {
+        inv: format!("IF x = 1 THEN {ASSERT} ELSE x # 2"),
+        ..case("PassedOver", TWO, &[], (76, 14))
+    };
+    let dropped = Case {
+        defs: "Keep == x # 2",
+        inv: kept.inv.clone(),
+        cfg: "CONSTRAINT Keep\n",
+        ..case("PassedOverDropped", TWO, &[], (76, 14))
+    };
+    let totals = [
+        (
+            &kept,
+            "2 states generated, 3 distinct states found, 1 states left on queue.",
+        ),
+        (
+            &dropped,
+            "2 states generated, 2 distinct states found, 0 states left on queue.",
+        ),
+    ];
+    for (c, want) in totals {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (tla, cfg) = spec(c);
+        write_spec(dir.path(), c.name, &tla, &cfg);
+        for backend in CONTINUE {
+            let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);
+            let at = format!("{} -continue on {backend}", c.name);
+            assert_eq!(code, Some(14), "{at}: {text}");
+            let violated = text
+                .split("Error: Invariant Inv is violated.")
+                .nth(1)
+                .unwrap_or_else(|| panic!("{at} reports the violation: {text}"));
+            let trace: Vec<&str> = violated
+                .lines()
+                .filter(|l| l.starts_with("x = "))
+                .take(2)
+                .collect();
+            assert_eq!(trace, ["x = 0", "x = 2"], "{at}: {text}");
+            assert!(text.contains(want), "{at}: {text}");
+        }
+    }
+}
+
+/// A model with TLC's runtime operators halts at its first failure, admitting no successor
+/// after it, so the replay finds a later sibling new, as TLC does, rather than seen
+#[test]
+fn a_runtime_models_replay_checks_the_siblings_after_its_failure() {
+    let c = Case {
+        inv: format!(
+            "IF x = 1 THEN {CORE} ELSE IF x = 2 /\\ TLCGet(\"level\") = 2 THEN {MODULE} ELSE TRUE"
+        ),
+        ..case("RuntimeSibling", TWO, &[], (255, 255))
+    };
+    assert_case(&c, Some((2, 3)));
+}
+
+/// An invariant's error on a successor the constraint prunes stops `--continue` with the
+/// error's own class, as it does without `--continue` and as TLC's `-continue` does
+#[test]
+fn continue_stops_at_a_pruned_successors_error_with_its_class() {
+    for (name, error, want) in [
+        ("PrunedCore", CORE, 75),
+        ("PrunedModule", MODULE, 255),
+        ("PrunedAssert", ASSERT, 14),
+    ] {
+        let c = Case {
+            defs: "Keep == x # 1",
+            inv: format!("IF x = 1 THEN {error} ELSE TRUE"),
+            cfg: "CONSTRAINT Keep\n",
+            ..case(name, TWO, &[], (want, want))
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (tla, cfg) = spec(&c);
+        let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+        for backend in ["interp", "jit"] {
+            let (code, v) = check(&p, &f, backend, &["--continue".to_string()]);
+            assert_eq!(code, Some(want), "{name} --continue on {backend}: {v}");
+        }
+        for backend in CONTINUE {
+            let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);
+            assert_eq!(code, Some(want), "{name} -continue on {backend}: {text}");
+        }
+    }
+}
+
+/// A sibling the replay finds seen, or one generated before the failing successor, raises
+/// nothing in it; a pruned sibling's invariant raises in it, as TLC checks those every time
+#[test]
+fn only_a_sibling_the_replay_checks_raises_in_it() {
+    let seen = Case {
+        defs: "V == x % 2",
+        cfg: "VIEW V\n",
+        // --compact refuses a VIEW, and so does a compiled -continue
+        runs: ("TTTRRT", "TRRR"),
+        ..case("SeenByView", TWO, &[CORE, MODULE], (76, 255))
+    };
+    let before = case(
+        "SiblingBefore",
+        "x' = 2 \\/ x' = 1",
+        &[CORE, "TRUE"],
+        (76, 255),
+    );
+    let pruned = Case {
+        defs: "Small == x # 2",
+        cfg: "CONSTRAINT Small\n",
+        ..case("PrunedSibling", TWO, &[CORE, MODULE], (255, 255))
+    };
+    for c in [seen, before, pruned] {
+        assert_case(&c, None);
+    }
+}
+
+/// A false check ends the replay under breadth-first search, and `-continue` passes over it
+/// to the next sibling, or exits with the first error's own class
+#[test]
+fn a_false_check_ends_the_replay_unless_continuing() {
+    for c in [
+        case("FalseSibling", TWO, &[CORE, "FALSE"], (76, 255)),
+        case(
+            "FalseThenModule",
+            THREE,
+            &[CORE, "FALSE", MODULE],
+            (76, 255),
+        ),
+        case("FalseThenAssert", THREE, &[CORE, "FALSE", ASSERT], (76, 14)),
+    ] {
+        assert_case(&c, None);
+    }
+    // a [][A]_v conjunct: tier 0 refuses one that raises, and -continue checks no PROPERTY
+    let property = |name, body, at: &[&str], tlc, bfs| Case {
+        defs: body,
+        cfg: "PROPERTY P\n",
+        runs: (bfs, "RRRR"),
+        ..case(name, THREE, at, tlc)
+    };
+    for c in [
+        property(
+            "PropertyRaises",
+            "P == [][IF x' = 2 THEN x \\div 0 = 1 ELSE TRUE]_x",
+            &[CORE],
+            (255, 255),
+            "RTTRRT",
+        ),
+        property(
+            "PropertyFalse",
+            "P == [][x' # 2]_x",
+            &[CORE],
+            (76, 255),
+            "TTTRRT",
+        ),
+        property(
+            "PropertyFalseThenAssert",
+            "P == [][x' # 2]_x",
+            &[CORE, "TRUE", ASSERT],
+            (76, 14),
+            "TTTRRT",
+        ),
+    ] {
+        assert_case(&c, None);
+    }
+}
+
+/// An error computing a later successor raises in the replay too. A compiled model's
+/// evaluation error there may be a standard module's, whose exit differs, so it refuses one
+/// and the default check hands it to tier 0
+#[test]
+fn an_error_computing_a_later_successor_raises_in_the_replay() {
+    let core = Case {
+        runs: ("TTRRRR", "TTRR"),
+        ..case("NextCore", "x' = 1 \\/ x' = <<1>>[2]", &[MODULE], (75, 75))
+    };
+    let later = Case {
+        defs: "One == x' = 1\nByZero == x' = x \\div 0",
+        ..case("NextLater", "One \\/ ByZero", &[CORE], (255, 255))
+    };
+    for c in [
+        case(
+            "NextModule",
+            "x' = 1 \\/ x' = x \\div 0",
+            &[CORE],
+            (255, 255),
+        ),
+        later,
+        core,
+        case(
+            "NextAssert",
+            "x' = 1 \\/ (Assert(FALSE, \"b\") /\\ x' = 2)",
+            &[CORE],
+            (14, 14),
+        ),
+    ] {
+        assert_case(&c, None);
+    }
+}
+
+/// With nothing else in the replay, breadth-first search exits 76 for an invariant's error
+/// on a later state, and `-continue` with the error's own class: 14 for a false `Assert`, 255
+/// for any other
+#[test]
+fn continue_exits_with_the_errors_own_class() {
+    let errors = [
+        ("OwnAssert", ASSERT, (76, 14)),
+        ("OwnCore", CORE, (76, 255)),
+        ("OwnRecord", "[a |-> 1].b = 1", (76, 255)),
+        ("OwnChoose", "(CHOOSE y \\in {} : TRUE) = 1", (76, 255)),
+        ("OwnDiv", MODULE, (76, 255)),
+        ("OwnMod", "x % 0 = 1", (76, 255)),
+        ("OwnHead", "Head(<<>>) = 1", (76, 255)),
+        ("OwnTail", "Tail(<<>>) = <<>>", (76, 255)),
+        ("OwnSubSeq", "SubSeq(<<1>>, 0, 1) = <<>>", (76, 255)),
+        ("OwnDomain", "[i \\in 1..2 |-> i][3] = 1", (76, 255)),
+        ("OwnCompare", "\"a\" < 1", (76, 255)),
+        ("OwnIf", "IF 1 THEN TRUE ELSE FALSE", (76, 255)),
+        ("OwnCase", "CASE x = 7 -> TRUE", (76, 255)),
+        ("OwnSubset", "{1} \\subseteq 1", (76, 255)),
+        ("OwnString", "x = \"a\"", (76, 255)),
+        ("OwnInfinite", "Cardinality(Nat) = 1", (76, 255)),
+    ];
+    for (name, e, tlc) in errors {
+        assert_case(&case(name, "x' = 1", &[e], tlc), Some((2, 2)));
+    }
+    // an invariant whose value is no Boolean: the compiled pipeline refuses it
+    let not_boolean = Case {
+        runs: ("TTRRRR", "TTRR"),
+        ..case("OwnNotBoolean", "x' = 1", &["1"], (76, 255))
+    };
+    assert_case(&not_boolean, None);
+}

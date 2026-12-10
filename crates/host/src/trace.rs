@@ -1374,6 +1374,23 @@ pub(crate) fn pruned_state_tla<P: Spec>(parent: &P::St, code: u32, level: u64) -
     res
 }
 
+/// The TLA+ variable values of kept state `s` at 1-based TLC `level`, for `--explain-error`
+/// to classify an error raised on it; a value the model cannot print is null
+pub(crate) fn kept_state_tla<P: Spec>(s: &P::St, level: u64) -> Option<Value> {
+    let shown: Shown<'_, P::St> = Shown::Kept(s);
+    let tla: Map<String, Value> = P::meta()
+        .var_names
+        .iter()
+        .enumerate()
+        .map(|(i, name)| {
+            let mut text = String::new();
+            let v = shown.fmt::<P>(i, &mut text).map_or(Value::Null, |()| Value::String(text));
+            (name.to_string(), v)
+        })
+        .collect();
+    Some(json!({ "tla": tla, "level": level }))
+}
+
 /// The path through `levels` that ends at `(level, index)`, with the slot of each step; with
 /// `regs`, each step's slot is named under the registers its state was expanded with
 fn path_to<P: Spec>(levels: &[Vec<(P::St, usize)>], regs: &[Vec<BTreeMap<i64, i64>>], target: Target, (mut d, mut i): (usize, usize)) -> Result<Path<P::St>> {

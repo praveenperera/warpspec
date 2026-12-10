@@ -9,10 +9,11 @@
 use std::path::Path;
 
 use serde::Serialize;
+use warpspec_abi::check_order::CheckMode;
 use warpspec_lir::gpu::{Blocker, Kind};
-use warpspec_lir::meta::ViewMode;
 
 use crate::backend::BackendChoice;
+use crate::capability::{Engine, Request, SpecFeature, StorageMode};
 use crate::check::CheckOptions;
 use crate::outcome::{Stop, StopKind};
 use crate::report::Draft;
@@ -41,6 +42,14 @@ impl Gpu {
         match self {
             Gpu::Metal => "Metal",
             Gpu::Cuda => "CUDA",
+        }
+    }
+
+    /// The engine the capability table answers for
+    pub fn engine(self) -> Engine {
+        match self {
+            Gpu::Metal => Engine::Metal,
+            Gpu::Cuda => Engine::Cuda,
         }
     }
 }
@@ -257,18 +266,31 @@ pub fn read(path: &Path) -> Result<Vec<Blocker>, Stop> {
 /// no way out: `--compact` and `--spill` check the invariants of states whose view the
 /// compact set already holds, and the generated Init keeps one state per view, so a
 /// simulation could not start from every initial state
-pub fn view_mode(opts: &CheckOptions, meta: &warpspec_lir::meta::ModelMeta) -> Option<Stop> {
+pub fn view_mode(
+    opts: &CheckOptions,
+    gpu: Gpu,
+    meta: &warpspec_lir::meta::ModelMeta,
+) -> Option<Stop> {
     let (mode, hint) = if opts.simulate.is_some() {
         (
-            ViewMode::Simulate,
+            CheckMode::Simulate,
             "drop --simulate, or drop the VIEW to simulate",
         )
-    } else if opts.compact.is_some() {
-        (ViewMode::Compact, "drop --compact and --spill")
     } else {
-        return None;
+        (CheckMode::Bfs, "drop --compact and --spill")
     };
-    let why = meta.refuse_under_view(mode).err()?;
+    let request = Request {
+        mode,
+        storage: [opts.compact.is_some().then_some(StorageMode::Compact)]
+            .into_iter()
+            .flatten()
+            .collect(),
+        features: [meta.view.then_some(SpecFeature::View)]
+            .into_iter()
+            .flatten()
+            .collect(),
+    };
+    let why = request.refusal(gpu.engine())?;
     Some(Stop::new(StopKind::Usage, why).with_hint(hint))
 }
 

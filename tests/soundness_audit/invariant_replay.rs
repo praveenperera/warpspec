@@ -31,8 +31,8 @@ fn an_invariant_error_on_a_successor_exits_as_tlcs_replay_does() {
         },
     );
     assert_promoted("ReplaySubset", &raised);
-    // the compiled tiers check these; promoted past tier 0, the default backend hands their
-    // error to tier 0, which replays the step
+    // the compiled tiers check these and replay the step as TLC does, so a check promoted
+    // past tier 0 gives TLC's exit too
     for (module, want) in [
         ("ReplayDomain", Tlc::InvReplay(75, &to_one, (3, 0))),
         ("ReplayQuiet", Tlc::InvReplay(76, &to_one, (3, 1))),

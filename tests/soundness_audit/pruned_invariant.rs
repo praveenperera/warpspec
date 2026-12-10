@@ -3,7 +3,6 @@
 //! pruned one it then fails to fingerprint that successor as it prints the trace, so it exits
 //! 75 rather than the 76 of a kept successor. warpspec once answered 76 for both
 
-use crate::harness::AUTO_COLD;
 use crate::support::{BACKENDS, check, modes, write_spec};
 
 /// A spec whose invariant `Inv` raises an error on the successor `x = 1`: `1` is no tuple
@@ -156,11 +155,9 @@ fn pruned_and_kept_invariant_errors_preserve_tlc_emission_order() {
         for (i, mode) in kept_runs.iter().enumerate() {
             let (code, v) = check(&kept_tla, &kept_cfg, backend, mode);
             let what = format!("KeptFirst mode {i} {backend}: {v}");
-            // TLC 2026.11.28 replays the step and fails to fingerprint x = 2 (exit 75), which
-            // tier 0 reaches; the compiled checks exit 76 for the invariant's error
-            let tier0 = backend == AUTO_COLD && !mode.iter().any(|a| a == "--compact");
-            let want = if tier0 { 75 } else { 76 };
-            assert_eq!(code, Some(want), "{what}");
+            // TLC 2026.11.28 replays the step, where the pruned x = 1 raises the invariant's
+            // core error first (exit 75), and every engine replays it the same way
+            assert_eq!(code, Some(75), "{what}");
             if mode.iter().any(|a| a == "--no-trace") {
                 assert!(v["trace"].is_null(), "{what}");
             } else {

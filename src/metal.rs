@@ -1172,7 +1172,9 @@ pub fn stage(
     // the kernels take deadlock at run time, so --no-deadlock turns the cfg's check off in
     // the model the searches, the walks and the tracer all read it from
     model.meta.check_deadlock = gpu_sim::deadlock(opts, &model.meta);
-    if let Some(stop) = crate::eligibility::view_mode(opts, &model.meta) {
+    if let Some(stop) =
+        crate::eligibility::view_mode(opts, crate::eligibility::Gpu::Metal, &model.meta)
+    {
         return Err(stop);
     }
     if let Some(plan) = &opts.simulate {
@@ -1301,7 +1303,9 @@ pub fn stage(
         .stop
         .as_ref()
         .is_some_and(|stop| crate::outcome::gpu_capacity_invalidates_verdict(&model.meta, stop));
+    // and so does an invariant's error whose exit TLC's replay of the step decides
     let ambiguous = crate::cuda::same_level(&verdict, level_overflow)
+        || gpu_trace::replay_unsettled(&verdict, opts.simulate.is_some())
         || ran
             .stop
             .as_ref()
@@ -1362,6 +1366,11 @@ pub fn stage(
         match traced {
             Ok(t) => {
                 t.settle(&mut verdict);
+                // the trace may find TLC's first failure an invariant's error on a successor,
+                // whose exit TLC's replay of the step decides, as CUDA's check does
+                if gpu_trace::replay_unsettled(&verdict, opts.simulate.is_some()) {
+                    return Ok(to_cpu_trace(verdict));
+                }
                 let r = t.rendered;
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());

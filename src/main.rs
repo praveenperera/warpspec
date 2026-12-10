@@ -24,6 +24,7 @@ mod alias;
 mod backend;
 mod cache;
 mod cache_cmd;
+mod capability;
 mod check;
 mod conform;
 mod cpu_backend;

@@ -4,11 +4,13 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use warpspec_abi::check_order::CheckMode;
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
 use crate::alias::{AliasRun, Unaliased};
 use crate::backend::{Backend, BackendChoice, GpuSetup, NoGpu};
 use crate::cache::{self, Cache, CacheHit, CacheUse, MODEL_FILE};
+use crate::capability::{Engine, Request, StorageMode};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::download;
 use crate::eligibility::{self, Gpu};
@@ -344,7 +346,7 @@ fn initial_invariant_error(draft: &mut Draft, verdict: &mut Verdict) {
         *verdict = Verdict::Error(EvalError::SimInitInvariant(n.clone()));
         return;
     }
-    let Verdict::Error(EvalError::Invariant(n)) = &*verdict else {
+    let Verdict::Error(EvalError::Invariant { name: n, .. }) = &*verdict else {
         return;
     };
     if draft
@@ -642,6 +644,11 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         {
             // what the passes before the stop rewrote is no longer TLC's answer, so the check
             // reports no trace, rebuild error, totals, or dumps beside the stop
+            draft.clear_verdict_outputs();
+            pending = Some(Vec::new());
+            verdict = Verdict::Stopped(stop);
+        }
+        if let Some(stop) = unsettled_replay(&draft, &verdict) {
             draft.clear_verdict_outputs();
             pending = Some(Vec::new());
             verdict = Verdict::Stopped(stop);
@@ -1012,15 +1019,37 @@ fn simulated_constraint_error(
     .with_hint("check the spec without -simulate, whose search checks the constraints before the invariants as TLC's does"))
 }
 
+/// The stop of a breadth-first check whose invariant failed to evaluate on a successor where
+/// no pass told what TLC's replay of the step raises first, which gives TLC's exit: warpspec
+/// never reports TLC's 76 in its place
+fn unsettled_replay(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
+    let Verdict::Error(EvalError::Invariant { name, replay }) = verdict else {
+        return None;
+    };
+    if draft.mode != Mode::Exhaustive {
+        return None;
+    }
+    let why = replay.unsettled()?;
+    Some(
+        Stop::new(
+            StopKind::Runner,
+            format!(
+                "evaluating invariant {name} failed on a successor, and warpspec cannot tell what TLC's replay of the step raises, which gives TLC's exit: {why}"
+            ),
+        )
+        .with_hint("check this spec with --cpu-backend interp, or with TLC"),
+    )
+}
+
 /// Turns an invariant verdict whose level also overflowed computing a successor into that
 /// overflow, dropping the invariant's trace, which a wider layout's search might not take,
 /// and gives the failed invariant's name
 fn unsettled_level(draft: &mut Draft, verdict: &mut Verdict) -> String {
     let failed = match &*verdict {
         Verdict::Violated { property } => property.clone(),
-        Verdict::Error(EvalError::Invariant(n) | EvalError::PrunedInvariant { name: n, .. }) => {
-            n.clone()
-        }
+        Verdict::Error(
+            EvalError::Invariant { name: n, .. } | EvalError::PrunedInvariant { name: n, .. },
+        ) => n.clone(),
         _ => unreachable!("a same-level cause names a failed invariant"),
     };
     *verdict = Verdict::EncodingLimit(OverflowSite::Next {
@@ -2853,14 +2882,24 @@ fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoi
 /// Refuses `--continue` with `--compact`, whose compact set the search past a failure does not
 /// keep its visited states in
 pub(crate) fn continue_conflict(opts: &CheckOptions) -> Result<(), Stop> {
-    if opts.continue_search && opts.compact.is_some() {
-        return Err(Stop::new(
-            StopKind::Usage,
-            "--continue keeps the visited set in the fingerprint table, not the compact set",
-        )
-        .with_hint("drop --compact; the table grows and spills to disk as it needs"));
+    if !opts.continue_search {
+        return Ok(());
     }
-    Ok(())
+    let request = Request {
+        mode: CheckMode::Continue,
+        storage: opts.compact.iter().map(|_| StorageMode::Compact).collect(),
+        features: Vec::new(),
+    };
+    // the search past a failure runs on a compiled CPU engine, whichever the check picks
+    let refused = Engine::ALL
+        .into_iter()
+        .filter(|e| e.compiled_cpu())
+        .find_map(|e| request.refusal(e));
+    match refused {
+        Some(why) => Err(Stop::new(StopKind::Usage, why)
+            .with_hint("drop --compact; the table grows and spills to disk as it needs")),
+        None => Ok(()),
+    }
 }
 
 /// What keeps a check whose cfg lists `_POSSIBLE` predicates off the GPU: TLC counts them as

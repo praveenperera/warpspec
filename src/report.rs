@@ -374,8 +374,8 @@ impl Report {
             Verdict::Error(e) => {
                 let (kind, invariant) = match e {
                     EvalError::Assumption(_) => ("assumption", None),
-                    EvalError::Invariant(n)
-                    | EvalError::InvariantReplayed(n)
+                    EvalError::Invariant { name: n, .. }
+                    | EvalError::ContinuedInvariant { name: n, .. }
                     | EvalError::InitInvariant(n)
                     | EvalError::SimInitInvariant(n)
                     | EvalError::PrunedInvariant { name: n, .. } => ("evaluation", Some(n.clone())),
@@ -1200,7 +1200,7 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Deadlock => "Error: Deadlock reached.".to_string(),
         Verdict::PostconditionFailed { message, .. } => format!("Error: {message}"),
         Verdict::Error(EvalError::Assumption(m)) => format!("Error: {m}."),
-        Verdict::Error(EvalError::Invariant(n) | EvalError::InvariantReplayed(n)) => format!("Error: Evaluating invariant {n} failed."),
+        Verdict::Error(EvalError::Invariant { name: n, .. } | EvalError::ContinuedInvariant { name: n, .. }) => format!("Error: Evaluating invariant {n} failed."),
         Verdict::Error(EvalError::InitInvariant(n) | EvalError::SimInitInvariant(n)) => format!("Error: Evaluating invariant {n} failed on an initial state."),
         Verdict::Error(EvalError::PrunedInvariant { name: n, .. }) => format!("Error: Evaluating invariant {n} failed on a successor CONSTRAINT or ACTION_CONSTRAINT prunes."),
         Verdict::EncodingLimit(OverflowSite::Invariant(n)) => format!("Encoding overflow while evaluating invariant {n}: a value fell outside warpspec's state encoding."),
@@ -1301,8 +1301,8 @@ pub fn limit_hint(cause: Option<&crate::widen::Cause>, notes: &[String]) -> Opti
 /// What to try after an evaluation error TLC raises too
 pub fn eval_hint(e: &EvalError) -> Option<String> {
     match e {
-        EvalError::Invariant(_)
-        | EvalError::InvariantReplayed(_)
+        EvalError::Invariant { .. }
+        | EvalError::ContinuedInvariant { .. }
         | EvalError::InitInvariant(_)
         | EvalError::SimInitInvariant(_) => Some(
             "TLC reports an error evaluating this invariant too, such as a failed Assert or a function applied outside its domain".to_string(),

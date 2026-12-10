@@ -353,3 +353,6 @@ mod pruned_encoding;
 
 #[path = "soundness_audit/quantifier_bounds.rs"]
 mod quantifier_bounds;
+
+#[path = "soundness_audit/replay_raise.rs"]
+mod replay_raise;

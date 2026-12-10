@@ -2635,9 +2635,9 @@ mod tests {
                 // widest driver
                 let t = args(None, true).trace;
                 let none = CheckpointArgs::default();
-                let want = outcome(generated::traced::<P>(generated::cpu_bfs_of::<P>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, P::meta().check_deadlock, generated::Props::Off), t, trace::PrunedChecks::Checked, 4));
+                let want = outcome(generated::traced::<P>(generated::cpu_bfs_of::<P>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, P::meta().check_deadlock, generated::Props::Off), t, trace::PrunedChecks::Checked, 4, generated::ReplayArgs { deadlock: P::meta().check_deadlock, action_props: false }));
                 for w in [9, MAX_WORDS] {
-                    let got = outcome(with_width!(w, D, generated::traced::<D>(generated::cpu_bfs_of::<D>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, D::meta().check_deadlock, generated::Props::Off), t, trace::PrunedChecks::Checked, 4)));
+                    let got = outcome(with_width!(w, D, generated::traced::<D>(generated::cpu_bfs_of::<D>(false, 4, &generated::Sizing::Fixed(1 << 16), &none, D::meta().check_deadlock, generated::Props::Off), t, trace::PrunedChecks::Checked, 4, generated::ReplayArgs { deadlock: D::meta().check_deadlock, action_props: false })));
                     assert_eq!(got, want, "{name} padded to {w} words");
                 }
             }

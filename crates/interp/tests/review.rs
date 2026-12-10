@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use serde_json::{Value as Json, json};
+use warpspec_abi::RaisedKind;
+use warpspec_abi::check_order::ReplayCheck;
 
 use warpspec_interp::{
     AfterAssigned, Cancel, InitCount, InitStep, InitTotals, InvariantErrorAt, Limits, NextCause,
@@ -1827,9 +1829,13 @@ fn an_invariant_error_on_a_successor_follows_tlcs_replay_of_the_step() {
     // TLC 2026.11.28 generates x = 0's successors again to place the error, keeping the
     // ones it had not seen: Inv fails to evaluate on the next one (exit 75), or holds and
     // the state is queued (exit 76)
+    let core = Replay::Raised {
+        check: ReplayCheck::Invariant,
+        kind: RaisedKind::Core,
+    };
     for (module, replay, queue) in [
-        ("ReplaySubset", Replay::Raised, 0),
-        ("ReplayDomain", Replay::Raised, 0),
+        ("ReplaySubset", core, 0),
+        ("ReplayDomain", core, 0),
         ("ReplayQuiet", Replay::Quiet, 1),
     ] {
         let r = run(module).expect("an invariant error");

@@ -303,8 +303,14 @@ pub fn assert_report(at: &str, code: Option<i32>, v: Value, want: &Tlc) -> Value
             assert_eq!(code, Some(*exit), "{at}");
             assert_eq!(v["error"]["kind"], "evaluation", "{at}");
             assert_eq!(states(), *trace, "{at}");
-            assert_eq!(v["stopped_bfs"]["distinct"], *distinct, "{at}");
-            assert_eq!(v["stopped_bfs"]["queue"], *queue, "{at}");
+            // tier 0's totals, else the compiled runner's, which replays the step too
+            let totals = ["stopped_bfs", "compiled_bfs"]
+                .into_iter()
+                .map(|k| &v[k])
+                .find(|t| !t.is_null())
+                .unwrap_or(&Value::Null);
+            assert_eq!(totals["distinct"], *distinct, "{at}");
+            assert_eq!(totals["queue"], *queue, "{at}");
         }
         Tlc::InitEvaluation => {
             assert_eq!(code, Some(75), "{at}");

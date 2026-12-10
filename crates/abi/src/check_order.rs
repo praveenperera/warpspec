@@ -13,10 +13,12 @@
 //! follows. `isGoodState` (a state with an unassigned variable) comes before every row and is
 //! left out, as it is no check of the cfg's. The module also owns the decoding of a pruned
 //! state's failure code ([`PrunedCheck`]), how TLC latches the first error ([`ErrorLatch`]),
-//! how many invariants a state's check evaluates ([`InvariantScan`]) and which failure a
-//! `--continue` run exits with ([`ContinueExitPolicy`]).
+//! how many invariants a state's check evaluates ([`InvariantScan`]), which failure a
+//! `--continue` run exits with ([`ContinueExitPolicy`]), and the replay TLC runs once an
+//! error stops the search while it expands a state ([`ReplayRule`], [`ReplayOutcome`]),
+//! whose first raise can replace the error's exit code ([`later_invariant_error_exit`]).
 
-use crate::fault::FaultCause;
+use crate::fault::{FaultCause, RaisedKind};
 use crate::packed::{
     DecodedPrunedCode, INV_EVAL_ERROR, INV_OVERFLOW, InvFailureKind, decode_inv_code,
     decode_pruned_code,
@@ -258,6 +260,31 @@ impl CheckMode {
         }
     }
 
+    /// What the mode does once an error stops it while it expands a state: TLC sets
+    /// `keepCallStack` and expands that state again with its call-stack tool, against the
+    /// fingerprint set as the error left it
+    pub const fn replay_rule(self) -> ReplayRule {
+        match self {
+            // `ModelChecker.modelCheckImpl` (offsets 987-1148) calls `doNext(predErrState)` and
+            // takes the exit from what it throws: a `FingerprintException` (2147), an
+            // `EvalException`'s own code, or any other error (2103). A false invariant or
+            // `[][A]_v` conjunct ends the replay, as `setErrState` stays latched
+            Self::Bfs => ReplayRule::Override {
+                on_false: ReplayFalse::Ends,
+            },
+            // the same replay, where `setErrState` never latches, so a false check is reported
+            // and the replay goes on to the next successor
+            Self::Continue => ReplayRule::Override {
+                on_false: ReplayFalse::PassesOver,
+            },
+            // `DFIDModelChecker.modelCheck` (offsets 385-456) replays `doNext(predErrState)`,
+            // prints any `Throwable` it throws with code 2103 and drops it, so the exit stands
+            Self::Dfid => ReplayRule::PrintOnly,
+            // the simulator and conformance replay nothing
+            Self::Simulate | Self::Generate | Self::Conform => ReplayRule::Off,
+        }
+    }
+
     /// Whether the mode checks an initial state's CONSTRAINT, and before its invariants, so
     /// the CONSTRAINT's effects (prints, `TLCSet`) run before the invariants are read. False
     /// where the CONSTRAINT is no step at all, as in conform, which filters candidates first
@@ -457,6 +484,149 @@ pub enum ContinueExitPolicy {
     /// warpspec's report (`warpspec check --continue`): the highest-ranked failure the run
     /// found, so a run with a violation never exits 0
     RankedPrimary,
+}
+
+/// Whether and how a mode replays the state it was expanding when an error stopped it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReplayRule {
+    /// No replay
+    Off,
+    /// The state is expanded again only to print the call stack: whatever the replay throws
+    /// is printed and dropped, so the error's own exit stands
+    PrintOnly,
+    /// The state is expanded again, and the first error the replay throws gives the exit
+    Override {
+        /// What a check that is false, rather than raising, does to the replay
+        on_false: ReplayFalse,
+    },
+}
+
+/// What a false invariant or `[][A]_v` conjunct does to TLC's replay
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReplayFalse {
+    /// It ends the replay with no exit of its own: `setErrState` is latched, so the check
+    /// returns at once and the replay throws nothing
+    Ends,
+    /// Under `-continue` it is reported and the replay goes on to the next successor
+    PassesOver,
+}
+
+/// The error that stopped a search while it expanded a state, which decides where TLC's
+/// replay of that state starts to differ from the search
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DoNextError {
+    /// An invariant raised on a successor both constraints keep. The search put that successor
+    /// in the fingerprint set before checking it, so the replay finds it seen, skips its
+    /// invariants and goes on to the successors after it: one of them may raise first
+    KeptInvariant,
+    /// An invariant raised on a successor a constraint pruned, which is never put
+    PrunedInvariant,
+    /// A `[][A]_v` conjunct raised, which TLC checks on every successor, a seen one too
+    ActionProperty,
+    /// Computing a successor raised
+    Next,
+}
+
+impl DoNextError {
+    /// Whether the replay meets this same error again before anything else can raise. Every
+    /// successor generated before the failing one passed its checks already, and the replay
+    /// checks the same ones against a fingerprint set that only grew, so only an error the
+    /// replay skips can let a later successor's raise decide the exit
+    pub const fn replay_meets_it_again(self) -> bool {
+        match self {
+            Self::KeptInvariant => false,
+            Self::PrunedInvariant | Self::ActionProperty | Self::Next => true,
+        }
+    }
+}
+
+/// Which check raised the error that ended TLC's replay
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReplayCheck {
+    /// An invariant on a successor not yet seen that both constraints keep
+    Invariant,
+    /// An invariant on a successor a constraint prunes
+    PrunedInvariant,
+    /// A `[][A]_v` conjunct on a step to any successor
+    ActionProperty,
+    /// Computing a later successor
+    Next,
+}
+
+impl ReplayCheck {
+    /// The name the runner's JSON report gives this check
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Invariant => "invariant",
+            Self::PrunedInvariant => "pruned_invariant",
+            Self::ActionProperty => "action_property",
+            Self::Next => "next",
+        }
+    }
+
+    /// Parses [`Self::as_wire`]
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "invariant" => Some(Self::Invariant),
+            "pruned_invariant" => Some(Self::PrunedInvariant),
+            "action_property" => Some(Self::ActionProperty),
+            "next" => Some(Self::Next),
+            _ => None,
+        }
+    }
+}
+
+/// What ended TLC's replay of the state an error stopped the search on
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ReplayOutcome {
+    /// The replay ran through every successor, or ended at a false check, and threw nothing,
+    /// so the error's own exit stands
+    Quiet,
+    /// The replay threw this error first, whose class gives the exit
+    Raised {
+        check: ReplayCheck,
+        kind: RaisedKind,
+    },
+}
+
+/// TLC's exit for an error its replay threw: a core evaluation error reaches the replay as a
+/// `FingerprintException` (EC 2147, exit 75), a standard module's `EvalException` and a
+/// false `Assert` (EC 2132) with their own codes (255 and 14). `None` for an undefined name,
+/// whose exit there no run has shown
+pub const fn replay_exit(kind: RaisedKind) -> Option<u8> {
+    match kind {
+        RaisedKind::Core => Some(75),
+        RaisedKind::Module => Some(255),
+        RaisedKind::Assert => Some(14),
+        RaisedKind::Undefined => None,
+    }
+}
+
+/// TLC's exit for a run whose search stopped where an invariant raised on a successor both
+/// constraints keep ([`DoNextError::KeptInvariant`]), in `mode`. `own` is the class of that
+/// error, which only `-continue` reads: `ModelChecker.doNextEvalFailed` records EC 2111 (76)
+/// and rethrows, and `doNextFailed` records the exception again, which only takes where no
+/// error latches, with 14 for a false `Assert` and 255 for any other. Then the replay's first
+/// raise, where the mode lets it override, replaces either. `None` where the exit is not
+/// known: a class the caller could not tell, or an undefined name raised in the replay
+pub const fn later_invariant_error_exit(
+    mode: CheckMode,
+    own: Option<RaisedKind>,
+    replay: ReplayOutcome,
+) -> Option<u8> {
+    let stands = match mode.error_latch() {
+        ErrorLatch::LatchFirst => Some(76),
+        ErrorLatch::LastRaiseWins => match own {
+            Some(RaisedKind::Assert) => Some(14),
+            Some(RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined) => Some(255),
+            None => None,
+        },
+    };
+    match (mode.replay_rule(), replay) {
+        (ReplayRule::Override { .. }, ReplayOutcome::Raised { kind, .. }) => replay_exit(kind),
+        (ReplayRule::Override { .. }, ReplayOutcome::Quiet)
+        | (ReplayRule::PrintOnly | ReplayRule::Off, _) => stands,
+    }
 }
 
 /// How a failure was raised in a check on a pruned state, decoded from the check's flags
@@ -841,6 +1011,98 @@ mod tests {
             }
         }
         assert_eq!(CheckMode::Continue.error_latch(), ErrorLatch::LastRaiseWins);
+    }
+
+    #[test]
+    fn the_replay_overrides_the_exit_as_tlc_does_in_each_mode() {
+        use RaisedKind::{Assert, Core, Module};
+        use ReplayCheck::{ActionProperty, Invariant, Next, PrunedInvariant};
+        let raised = |check, kind| ReplayOutcome::Raised { check, kind };
+        let exit = later_invariant_error_exit;
+        // TLC 2026.11.28, `-workers 1`: x = 0 steps to x = 1, whose invariant raises `own`,
+        // then to its sibling x = 2, which raises in the replay
+        for mode in [CheckMode::Bfs, CheckMode::Continue] {
+            // R1 to R4: the sibling's class decides, whatever the first error's
+            assert_eq!(exit(mode, Some(Module), raised(Invariant, Core)), Some(75));
+            assert_eq!(exit(mode, Some(Core), raised(Invariant, Module)), Some(255));
+            assert_eq!(exit(mode, Some(Assert), raised(Invariant, Core)), Some(75));
+            assert_eq!(exit(mode, Some(Core), raised(Invariant, Assert)), Some(14));
+            // a pruned sibling, a sibling's `[][A]_v` and a later successor's Next raise too
+            assert_eq!(
+                exit(mode, Some(Core), raised(PrunedInvariant, Module)),
+                Some(255)
+            );
+            assert_eq!(
+                exit(mode, Some(Core), raised(ActionProperty, Module)),
+                Some(255)
+            );
+            assert_eq!(exit(mode, Some(Module), raised(Next, Core)), Some(75));
+            assert_eq!(exit(mode, Some(Module), raised(Next, Assert)), Some(14));
+        }
+        // with a quiet replay, BFS keeps EC 2111, and -continue the class of the error itself
+        assert_eq!(exit(CheckMode::Bfs, None, ReplayOutcome::Quiet), Some(76));
+        assert_eq!(
+            exit(CheckMode::Bfs, Some(Assert), ReplayOutcome::Quiet),
+            Some(76)
+        );
+        assert_eq!(
+            exit(CheckMode::Continue, Some(Assert), ReplayOutcome::Quiet),
+            Some(14)
+        );
+        assert_eq!(
+            exit(CheckMode::Continue, Some(Core), ReplayOutcome::Quiet),
+            Some(255)
+        );
+        assert_eq!(
+            exit(CheckMode::Continue, Some(Module), ReplayOutcome::Quiet),
+            Some(255)
+        );
+        assert_eq!(exit(CheckMode::Continue, None, ReplayOutcome::Quiet), None);
+        // DFID prints the replay's error and drops it
+        assert_eq!(
+            exit(CheckMode::Dfid, None, raised(Invariant, Module)),
+            Some(76)
+        );
+        assert_eq!(CheckMode::Dfid.replay_rule(), ReplayRule::PrintOnly);
+        // an undefined name's exit in the replay is unknown, and the simulator replays
+        // nothing, so its EC 2111 stands
+        assert_eq!(
+            exit(
+                CheckMode::Bfs,
+                None,
+                raised(Invariant, RaisedKind::Undefined)
+            ),
+            None
+        );
+        for mode in [CheckMode::Simulate, CheckMode::Generate, CheckMode::Conform] {
+            assert_eq!(mode.replay_rule(), ReplayRule::Off);
+            assert_eq!(exit(mode, Some(Core), raised(Invariant, Module)), Some(76));
+        }
+        // a false check ends the replay only where errors latch
+        assert_eq!(
+            CheckMode::Bfs.replay_rule(),
+            ReplayRule::Override {
+                on_false: ReplayFalse::Ends
+            }
+        );
+        assert_eq!(
+            CheckMode::Continue.replay_rule(),
+            ReplayRule::Override {
+                on_false: ReplayFalse::PassesOver
+            }
+        );
+        // only a kept successor's invariant is skipped by the replay
+        assert!(!DoNextError::KeptInvariant.replay_meets_it_again());
+        for e in [
+            DoNextError::PrunedInvariant,
+            DoNextError::ActionProperty,
+            DoNextError::Next,
+        ] {
+            assert!(e.replay_meets_it_again());
+        }
+        for c in [Invariant, PrunedInvariant, ActionProperty, Next] {
+            assert_eq!(ReplayCheck::from_wire(c.as_wire()), Some(c));
+        }
     }
 
     #[test]

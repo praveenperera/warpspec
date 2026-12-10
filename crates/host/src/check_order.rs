@@ -15,8 +15,9 @@ use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 pub use warpspec_abi::check_order::{
     CheckMode, ContinueExitPolicy, ErrorLatch, InitStep, InvariantScan, ParentStep, PrunedCheck,
-    PrunedRaise, SuccStep, is_fatal_invariant,
+    PrunedRaise, ReplayCheck, ReplayFalse, SuccStep, is_fatal_invariant,
 };
+use warpspec_abi::RaisedKind;
 
 use crate::generated::{
     ATOM_OVERFLOW_PREFIX, AtomAt, Cause, ExpandFrom, Fault, FpKey, FpTable, GenSink, INIT_SUFFIX,
@@ -1573,14 +1574,16 @@ impl SafetyStop {
 }
 
 /// The first failure a one-worker search meets in a level, with TLC's totals there.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) struct LevelStop {
     pub stop: SafetyStop,
     pub at: crate::progress::Stop,
+    /// What TLC's replay of the state the search stopped expanding met, where TLC replays it
+    pub replay: Option<ReplaySeen>,
 }
 
 /// Result of replaying a failing level on one worker in TLC's BFS order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub(crate) enum StopReplay {
     /// Replaying met this first failure and its TLC totals.
     Found(LevelStop),
@@ -1603,7 +1606,7 @@ pub(crate) fn settle_level_stop<P: Spec>(
     match find() {
         StopReplay::Found(found) => {
             crate::progress::stopped(Some(found.at));
-            found.stop.check::<P>(err, inv)
+            found.stop.check::<P>(err, inv).map_err(|e| with_replay(e, found.stop, found.replay))
         }
         StopReplay::TooLarge => {
             let ambiguous_kind =
@@ -1616,6 +1619,16 @@ pub(crate) fn settle_level_stop<P: Spec>(
             check::<P>(err, inv)
         }
     }
+}
+
+/// `e`, a stop the one-worker search placed at `stop`, carrying what TLC's replay met there
+pub(crate) fn with_replay(mut e: Report, stop: SafetyStop, replay: Option<ReplaySeen>) -> Report {
+    if let (SafetyStop::Invariant(code), Some(r)) = (stop, replay)
+        && let Some(s) = e.downcast_mut::<crate::generated::Stopped>()
+    {
+        s.replay = Some((code, r));
+    }
+    e
 }
 
 /// Shared level-boundary stop gate for the spill tier (`spill::search` and `spill::resume`):
@@ -1640,7 +1653,7 @@ impl SpillLevelGate {
         let err = mask_deadlock(err, self.deadlock);
         if !self.at_init.get() {
             return settle_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || {
-                *self.found.get_or_init(|| recount_stop::<P>(self.deadlock))
+                self.found.get_or_init(|| recount_stop::<P>(self.deadlock)).clone()
             });
         }
         check::<P>(err, inv)?;
@@ -1654,26 +1667,113 @@ impl SpillLevelGate {
 // Step-level precedence helpers (DFID, simulate, explore, continue)
 // ---------------------------------------------------------------------------
 
-/// TLC's `keepCallStack` replay state after an invariant evaluation error on a new successor.
+/// Where TLC's `keepCallStack` replay of the state the search stopped expanding stands: once an
+/// invariant raises on a new successor, TLC expands that state again against its fingerprint
+/// set ([`warpspec_abi::check_order::ReplayRule`]), and the first error it throws decides the
+/// exit
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Replay {
-    /// Level has not stopped, or stopped where TLC does not replay.
+pub(crate) enum Replay<St> {
+    /// The level has not stopped, or stopped where TLC does not replay
     Off,
-    /// Replaying remaining successors of the failing state to count/queue them.
+    /// Checking the successors after the one that stopped the search
     Running,
-    /// A failure in the replay ended it.
-    Ended,
+    /// Something ended the replay; a later error computing a successor, which TLC's replay
+    /// meets first when it is in the same action ([`Self::next_after`]), is noted
+    Ended { by: ReplayEnd<St>, next_after: bool },
 }
 
-impl Replay {
-    /// Whether stopping on invariant code `code` of a new successor triggers TLC's replay.
+/// What ended TLC's replay in a one-worker search
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ReplayEnd<St> {
+    /// A false invariant or `[][A]_v` conjunct, where that ends it (`ReplayFalse::Ends`)
+    False,
+    /// An invariant raised on a successor not yet seen that the constraints keep, with its code
+    Invariant { code: u32, to: St },
+    /// An invariant raised on a successor the constraints prune, with its pruned-check code
+    PrunedInvariant { code: u32 },
+    /// A `[][A]_v` conjunct raised, as `fault` says when the model names it
+    ActionProperty { index: usize, fault: Option<Fault> },
+    /// Computing a successor raised or left the encoding
+    Next,
+    /// Computing a successor raised after the replay kept a new state, which TLC keeps only
+    /// where that state's action came first, as it computes an action's successors before it
+    /// checks them
+    NextAfterNew,
+    /// A pruned successor was cut short at a sequence's capacity, a limit of warpspec's
+    Overflow,
+}
+
+impl<St> Replay<St> {
+    /// Whether stopping on invariant code `code` of a new successor starts TLC's replay
     pub(crate) fn after<P: Spec>(code: u32) -> Self {
         match InvFailure::parse::<P>(code) {
             Ok(InvFailure::EvalError(_)) => Self::Running,
             Ok(InvFailure::Violated(_) | InvFailure::Overflow(_)) | Err(_) => Self::Off,
         }
     }
+
+    const fn running(&self) -> bool {
+        matches!(self, Self::Running)
+    }
 }
+
+/// What TLC's replay met, as the one-worker search saw it, for the runner's JSON. The class of
+/// an invariant's error is not in its code, so the CLI classifies it over `state` with the
+/// generator; a `[][A]_v` conjunct's or Next's the model names
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) enum ReplaySeen {
+    /// The replay threw nothing
+    Quiet,
+    /// The replay threw at `check`, on a successor at TLC `level`
+    Raised {
+        check: ReplayCheck,
+        /// The class, when the model names it
+        kind: Option<RaisedKind>,
+        /// The invariant's or `PROPERTY`'s name; none for Next
+        name: Option<&'static str>,
+        /// The successor's TLA+ values and TLC level (`{"tla": ..., "level": ...}`), for an
+        /// invariant whose class the CLI classifies
+        state: Option<Value>,
+    },
+    /// What the replay throws cannot be told, for the reason given
+    Unknown(&'static str),
+}
+
+impl ReplaySeen {
+    /// The runner's JSON for it, under the stop's `replay` key
+    pub(crate) fn json(&self) -> Value {
+        match self {
+            Self::Quiet => json!({ "outcome": "quiet" }),
+            Self::Raised {
+                check,
+                kind,
+                name,
+                state,
+            } => json!({
+                "outcome": "raised",
+                "check": check.as_wire(),
+                "kind": kind.map(RaisedKind::as_wire),
+                "name": name,
+                "state": state,
+            }),
+            Self::Unknown(why) => json!({ "outcome": "unknown", "why": why }),
+        }
+    }
+}
+
+/// Why a replay's outcome is unknown when an error computing a later successor follows what
+/// ended it
+const NEXT_AFTER_END: &str = "computing a later successor raised an error, which TLC's replay meets first when Next's split into actions puts it in the same action, and the model does not say";
+
+/// Why a replay's outcome is unknown when an error computing a successor follows a state it
+/// kept
+const NEXT_AFTER_NEW: &str = "computing a successor in TLC's replay raised an error after the replay kept a new state, which TLC keeps only where Next's split into actions puts that state's action first, and the model does not say";
+
+/// Why a replay's outcome is unknown when a successor left the state encoding there
+const REPLAY_OVERFLOW: &str = "a successor in TLC's replay left warpspec's state encoding, which TLC has no error for";
+
+/// Why a replay's outcome is unknown when a `[][A]_v` conjunct on a pruned successor raised
+const PRUNED_PROPERTY: &str = "a PROPERTY's [][A]_v conjunct raised in TLC's replay, and the model does not name its error class";
 
 /// Where an expansion's first overflow falls beside a successor that failed an invariant.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1849,6 +1949,9 @@ pub(crate) struct StepConfig {
     pub pruned_checks: PrunedChecks,
     pub action_props: bool,
     pub replay_on_inv_eval_error: bool,
+    /// What a false check does to the replay: it ends it, or under `--continue` the replay
+    /// goes past it
+    pub replay_false: ReplayFalse,
     pub stop_on_false_invariant: bool,
     pub track_uncounted_fork: bool,
     pub resolve_overflow: bool,
@@ -1864,6 +1967,7 @@ impl StepConfig {
             pruned_checks: PrunedChecks::Checked,
             action_props: false,
             replay_on_inv_eval_error: true,
+            replay_false: ReplayFalse::Ends,
             stop_on_false_invariant: true,
             track_uncounted_fork: false,
             resolve_overflow: true,
@@ -1879,6 +1983,7 @@ impl StepConfig {
             pruned_checks: PrunedChecks::Checked,
             action_props: true,
             replay_on_inv_eval_error: true,
+            replay_false: ReplayFalse::Ends,
             stop_on_false_invariant: true,
             track_uncounted_fork: false,
             resolve_overflow: true,
@@ -1894,6 +1999,7 @@ impl StepConfig {
             pruned_checks,
             action_props: true,
             replay_on_inv_eval_error: true,
+            replay_false: ReplayFalse::Ends,
             stop_on_false_invariant: true,
             track_uncounted_fork: false,
             resolve_overflow: true,
@@ -1908,7 +2014,8 @@ impl StepConfig {
             deadlock,
             pruned_checks: PrunedChecks::Checked,
             action_props: false,
-            replay_on_inv_eval_error: false,
+            replay_on_inv_eval_error: true,
+            replay_false: ReplayFalse::PassesOver,
             stop_on_false_invariant: false,
             track_uncounted_fork: true,
             resolve_overflow: false,
@@ -1962,11 +2069,16 @@ pub(crate) struct OrderedStep<P: Spec, FNew, FFp, FNextFp> {
     uncounted: bool,
     pub uncounted_fork: bool,
     overflowed: bool,
-    replay: Replay,
+    replay: Replay<P::St>,
     pub stop: Option<OrderedStop<P::St>>,
     /// Non-fatal false invariant codes seen before stopping (used when
     /// `!cfg.stop_on_false_invariant`, i.e. `--continue`).
     pub nonfatal_invs: BTreeSet<u32>,
+    /// The kept successor whose invariant stopped the search, which `-continue` classifies its
+    /// own error on
+    pub stop_state: Option<P::St>,
+    /// Whether TLC's replay kept a new state
+    replay_kept: bool,
 }
 
 impl<P: Spec, FNew, FFp, FNextFp> OrderedStep<P, FNew, FFp, FNextFp>
@@ -2009,6 +2121,8 @@ where
             replay: Replay::Off,
             stop: None,
             nonfatal_invs: BTreeSet::new(),
+            stop_state: None,
+            replay_kept: false,
         }
     }
 
@@ -2030,16 +2144,105 @@ where
 
     #[inline(always)]
     fn counting(&self) -> bool {
-        self.stop.is_none() || self.replay == Replay::Running
+        self.stop.is_none() || self.replay.running()
     }
 
     #[inline]
     fn record_stop(&mut self, stop: OrderedStop<P::St>) {
         if self.stop.is_none() {
             self.stop = Some(stop);
-        } else if self.replay == Replay::Running {
-            self.replay = Replay::Ended;
         }
+    }
+
+    /// Ends TLC's replay at `by`
+    #[inline]
+    fn end_replay(&mut self, by: ReplayEnd<P::St>) {
+        self.replay = Replay::Ended {
+            by,
+            next_after: false,
+        };
+    }
+
+    /// The first check TLC's replay makes past the successors that passed theirs: the step to
+    /// successor `t`, whose invariant raised. The replay finds `t` seen and skips its
+    /// invariants, but checks every step's `[][A]_v`
+    fn replay_failing_step(&mut self, t: &P::St) {
+        if !self.replay.running() || !self.cfg.action_props {
+            return;
+        }
+        let Some(fail) = eval_action_props::<P>(&self.cur, t, &mut self.step_bits) else {
+            return;
+        };
+        match (fail, self.cfg.replay_false) {
+            (ActionFail::Error(index), _) => {
+                let fault = Fault::from_code(P::step_fault(&self.cur, t));
+                self.end_replay(ReplayEnd::ActionProperty { index, fault });
+            }
+            (ActionFail::Violated(_), ReplayFalse::Ends) => self.end_replay(ReplayEnd::False),
+            (ActionFail::Violated(_), ReplayFalse::PassesOver) => {}
+        }
+    }
+
+    /// What TLC's replay met, once the expansion of `s` from registers `from` that stopped
+    /// at an invariant's error on a successor at TLC `level` has run; none when no replay ran
+    pub(crate) fn replay_seen(&self, s: &P::St, from: &ExpandFrom, level: u64) -> Option<ReplaySeen> {
+        let (by, next_after) = match self.replay {
+            Replay::Off => return None,
+            Replay::Running => return Some(ReplaySeen::Quiet),
+            Replay::Ended { by, next_after } => (by, next_after),
+        };
+        if next_after && !matches!(by, ReplayEnd::Next) {
+            return Some(ReplaySeen::Unknown(NEXT_AFTER_END));
+        }
+        let inv_name = |code: u32| {
+            let index = (code & warpspec_abi::INV_CODE_MASK).checked_sub(1)? as usize;
+            P::meta().invariant_names.get(index).copied()
+        };
+        Some(match by {
+            ReplayEnd::False => ReplaySeen::Quiet,
+            ReplayEnd::Overflow => ReplaySeen::Unknown(REPLAY_OVERFLOW),
+            ReplayEnd::NextAfterNew => ReplaySeen::Unknown(NEXT_AFTER_NEW),
+            ReplayEnd::Invariant { code, to } => match InvFailure::parse::<P>(code) {
+                Ok(InvFailure::EvalError(_)) => ReplaySeen::Raised {
+                    check: ReplayCheck::Invariant,
+                    kind: None,
+                    name: inv_name(code),
+                    state: crate::trace::kept_state_tla::<P>(&to, level),
+                },
+                _ => ReplaySeen::Unknown(REPLAY_OVERFLOW),
+            },
+            ReplayEnd::PrunedInvariant { code } => match InvFailure::parse::<P>(code) {
+                Ok(InvFailure::EvalError(_)) => ReplaySeen::Raised {
+                    check: ReplayCheck::PrunedInvariant,
+                    kind: None,
+                    name: inv_name(code),
+                    state: crate::trace::pruned_state_tla::<P>(s, code, level),
+                },
+                _ => ReplaySeen::Unknown(REPLAY_OVERFLOW),
+            },
+            ReplayEnd::ActionProperty { index, fault } => match Raised::of(fault) {
+                Some(raised) => ReplaySeen::Raised {
+                    check: ReplayCheck::ActionProperty,
+                    kind: Some(raised.kind()),
+                    name: P::meta().live.action.get(index).map(|a| a.0),
+                    state: None,
+                },
+                None if fault.is_none() => ReplaySeen::Unknown(PRUNED_PROPERTY),
+                None => ReplaySeen::Unknown(REPLAY_OVERFLOW),
+            },
+            ReplayEnd::Next => match overflow_build::<P>(s, from) {
+                Some(OverflowAction::Slot { fault, .. }) => match Raised::of(Some(fault)) {
+                    Some(raised) => ReplaySeen::Raised {
+                        check: ReplayCheck::Next,
+                        kind: Some(raised.kind()),
+                        name: None,
+                        state: None,
+                    },
+                    None => ReplaySeen::Unknown(REPLAY_OVERFLOW),
+                },
+                _ => ReplaySeen::Unknown(REPLAY_OVERFLOW),
+            },
+        })
     }
 
     /// Runs post-`P::successors` stop-precedence checks for `s` (deadlock after overflow /
@@ -2133,35 +2336,70 @@ where
             self.added += 1;
             let c = P::invariants_hold(t);
             if c != 0 {
-                if self.cfg.stop_on_false_invariant || is_fatal_invariant(c) {
-                    self.unqueued += 1;
-                    if replaying {
-                        self.replay = Replay::Ended;
-                    } else {
-                        self.stop = Some(OrderedStop::Safety(SafetyStop::Invariant(c)));
-                        if self.cfg.replay_on_inv_eval_error {
-                            self.replay = Replay::after::<P>(c);
+                let fatal = is_fatal_invariant(c);
+                if replaying {
+                    match (fatal, self.cfg.replay_false) {
+                        (true, _) => {
+                            self.unqueued += 1;
+                            self.end_replay(ReplayEnd::Invariant { code: c, to: *t });
+                            return;
+                        }
+                        (false, ReplayFalse::Ends) => {
+                            self.unqueued += 1;
+                            self.end_replay(ReplayEnd::False);
+                            return;
+                        }
+                        // `-continue` reports it and queues the state as it goes on
+                        (false, ReplayFalse::PassesOver) => {
+                            self.nonfatal_invs.insert(c);
                         }
                     }
+                } else if self.cfg.stop_on_false_invariant || fatal {
+                    self.unqueued += 1;
+                    self.stop = Some(OrderedStop::Safety(SafetyStop::Invariant(c)));
+                    self.stop_state = Some(*t);
+                    if self.cfg.replay_on_inv_eval_error {
+                        self.replay = Replay::after::<P>(c);
+                        self.replay_failing_step(t);
+                    }
                     return;
+                } else {
+                    self.nonfatal_invs.insert(c);
                 }
-                self.nonfatal_invs.insert(c);
             }
         }
         if self.cfg.action_props
             && let Some(fail) = eval_action_props::<P>(&self.cur, t, &mut self.step_bits)
         {
-            self.unqueued += u64::from(added);
             let fault = matches!(fail, ActionFail::Error(_))
                 .then(|| Fault::from_code(P::step_fault(&self.cur, t)))
                 .flatten();
-            self.record_stop(OrderedStop::Action {
-                fail,
-                src_id: self.cur_id,
-                to: StepTo::Kept(*t),
-                fault,
-            });
-            return;
+            match (replaying, fail, self.cfg.replay_false) {
+                (false, _, _) => {
+                    self.unqueued += u64::from(added);
+                    self.record_stop(OrderedStop::Action {
+                        fail,
+                        src_id: self.cur_id,
+                        to: StepTo::Kept(*t),
+                        fault,
+                    });
+                    return;
+                }
+                (true, ActionFail::Error(index), _) => {
+                    self.unqueued += u64::from(added);
+                    self.end_replay(ReplayEnd::ActionProperty { index, fault });
+                    return;
+                }
+                (true, ActionFail::Violated(_), ReplayFalse::Ends) => {
+                    self.unqueued += u64::from(added);
+                    self.end_replay(ReplayEnd::False);
+                    return;
+                }
+                (true, ActionFail::Violated(_), ReplayFalse::PassesOver) => {}
+            }
+        }
+        if replaying && added {
+            self.replay_kept = true;
         }
         if !replaying {
             if added && self.cfg.keep_next {
@@ -2185,8 +2423,18 @@ where
             } else if self.cfg.track_uncounted_fork {
                 self.uncounted_fork = true;
             }
+            self.stop = Some(OrderedStop::Safety(SafetyStop::Overflow));
+            return;
         }
-        self.record_stop(OrderedStop::Safety(SafetyStop::Overflow));
+        // TLC's replay computes an action's successors before it checks them, so an error
+        // computing one decides the replay where nothing before it ended it, and makes what
+        // did end it unknown otherwise
+        match &mut self.replay {
+            Replay::Running if self.replay_kept => self.end_replay(ReplayEnd::NextAfterNew),
+            Replay::Running => self.end_replay(ReplayEnd::Next),
+            Replay::Ended { next_after, .. } => *next_after = true,
+            Replay::Off => {}
+        }
     }
 
     fn pruned(&mut self, code: u32) {
@@ -2197,33 +2445,56 @@ where
         let replaying = self.stop.is_some();
         match PrunedCheck::parse(code) {
             PrunedCheck::Property { index, error } => {
-                let error = error.map(pruned_fault);
-                if self.cfg.action_props {
-                    let fail = if error.is_some() {
-                        ActionFail::Error(index)
-                    } else {
-                        ActionFail::Violated(index)
-                    };
-                    self.record_stop(OrderedStop::Action {
-                        fail,
-                        src_id: self.cur_id,
-                        to: StepTo::Pruned { code, error },
-                        fault: error,
-                    });
+                if !self.cfg.action_props {
+                    return;
+                }
+                let fail = if error.is_some() {
+                    ActionFail::Error(index)
+                } else {
+                    ActionFail::Violated(index)
+                };
+                match (replaying, error, self.cfg.replay_false) {
+                    (false, _, _) => {
+                        let error = error.map(pruned_fault);
+                        self.record_stop(OrderedStop::Action {
+                            fail,
+                            src_id: self.cur_id,
+                            to: StepTo::Pruned { code, error },
+                            fault: error,
+                        });
+                    }
+                    // a pruned check's code tells a false Assert apart, but no standard module's
+                    // error from TLC's own
+                    (true, Some(raise), _) => self.end_replay(ReplayEnd::ActionProperty {
+                        index,
+                        fault: match raise {
+                            PrunedRaise::Eval => None,
+                            PrunedRaise::Assert | PrunedRaise::Overflow => Some(pruned_fault(raise)),
+                        },
+                    }),
+                    (true, None, ReplayFalse::Ends) => self.end_replay(ReplayEnd::False),
+                    (true, None, ReplayFalse::PassesOver) => {}
                 }
             }
-            PrunedCheck::Invariant { code, fatal } => {
-                if replaying {
-                    self.replay = Replay::Ended;
-                } else if self.cfg.stop_on_false_invariant || fatal {
+            PrunedCheck::Invariant { code, fatal } => match (replaying, fatal) {
+                (true, true) => self.end_replay(ReplayEnd::PrunedInvariant { code }),
+                (true, false) => match self.cfg.replay_false {
+                    ReplayFalse::Ends => self.end_replay(ReplayEnd::False),
+                    // a state the constraint drops is still checked, so `-continue` reports it
+                    ReplayFalse::PassesOver => {
+                        self.nonfatal_invs.insert(code);
+                    }
+                },
+                (false, _) if self.cfg.stop_on_false_invariant || fatal => {
                     self.record_stop(OrderedStop::Safety(SafetyStop::Invariant(code)));
-                } else {
+                }
+                (false, _) => {
                     self.nonfatal_invs.insert(code);
                 }
-            }
+            },
             PrunedCheck::Truncated => {
                 if replaying {
-                    self.replay = Replay::Ended;
+                    self.end_replay(ReplayEnd::Overflow);
                 } else {
                     self.record_stop(OrderedStop::Safety(SafetyStop::Overflow));
                 }

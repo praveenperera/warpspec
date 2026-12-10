@@ -1173,6 +1173,11 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 if let (Some(o), Some(ps)) = (out.as_object_mut(), stop.pruned_state.as_ref()) {
                     o.insert("pruned_state".into(), ps.clone());
                 }
+                // what TLC's replay of the state the search stopped expanding met, which may
+                // give the exit of an invariant's error on a kept successor
+                if let (Some(o), Some((_, r))) = (out.as_object_mut(), stop.replay.as_ref()) {
+                    o.insert("replay".into(), r.json());
+                }
                 // the error TLC raises printing the trace, after the states before its last
                 if let (Some(o), Some(r)) = (out.as_object_mut(), stop.rebuild) {
                     o.insert("trace_rebuild".into(), r.name().into());
