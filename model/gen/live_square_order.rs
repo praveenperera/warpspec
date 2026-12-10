@@ -300,8 +300,8 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 
 /// The `invariants_hold` code of the cfg's INVARIANT at the 1-based index `k` into
 /// `INVARIANT_NAMES` alone, 0 when it holds, so TLC's `-continue` can check every one on an
-/// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
-/// only as `invariants_hold` runs them, and the runner checks it that way
+/// initial state. With runtime effects, each branch emits only invariant `k`'s own statements
+/// and effects, so checking `1..=N` in order runs every invariant's effects as TLC does
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
     0
 }
@@ -653,21 +653,19 @@ pub mod live {
         let v6: i64 = (v5 as i64) + 0;
         let v7: bool = v2 == v6;
         let v8: i64 = v2.wrapping_sub(v6);
-        let v9: i64 = if v8 == 0 { 0 } else { 1i64.div_euclid(v8) - ((v8 < 0 && 1i64.rem_euclid(v8) != 0) as i64) };
-        let v10: bool = v9 == 1i64;
-        let v13: bool = v7 & v10;
-        let v11: bool = !v7;
+        let v9: bool = v7;
+        let v10: i64 = if v8 == 0 { 0 } else { 1i64.div_euclid(v8) - ((v8 < 0 && 1i64.rem_euclid(v8) != 0) as i64) };
+        let v11: bool = v10 == 1i64;
         let v12: bool = v2 == 2i64;
-        let v15: bool = v11 & v12;
-        let v17: bool = v13 | v15;
-        let v18: u64 = (s[0] >> 5) & 0x1f;
-        let v19: i64 = (v18 as i64) + 0;
-        let v20: bool = v4 == v19;
-        let v22: bool = v17 | v20;
-        if !((!(v7) || (v8 != 0))) {
+        let v13: bool = if v7 { v11 } else { v12 };
+        let v14: u64 = (s[0] >> 5) & 0x1f;
+        let v15: i64 = (v14 as i64) + 0;
+        let v16: bool = v4 == v15;
+        let v17: bool = v13 | v16;
+        if !((!v9 || (v8 != 0))) {
             return 1;
         }
-        if v22 {
+        if v17 {
             out[0] |= 1 << 0;
         }
         0
@@ -690,7 +688,8 @@ pub mod live {
             let v6: i64 = (v5 as i64) + 0;
             let v7: bool = v2 == v6;
             let v8: i64 = v2.wrapping_sub(v6);
-            if !((!(v7) || (v8 != 0))) {
+            let v9: bool = v7;
+            if !((!v9 || (v8 != 0))) {
                 return FAULT_EVAL | FAULT_MODULE;
             }
         }

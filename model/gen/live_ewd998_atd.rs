@@ -4324,8 +4324,8 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 
 /// The `invariants_hold` code of the cfg's INVARIANT at the 1-based index `k` into
 /// `INVARIANT_NAMES` alone, 0 when it holds, so TLC's `-continue` can check every one on an
-/// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
-/// only as `invariants_hold` runs them, and the runner checks it that way
+/// initial state. With runtime effects, each branch emits only invariant `k`'s own statements
+/// and effects, so checking `1..=N` in order runs every invariant's effects as TLC does
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
     let v1397: u64 = (s[0] >> 12) & 0x1;
     let v1398: bool = v1397 != 0;
@@ -5455,36 +5455,26 @@ pub mod live {
         let v1592: bool = v1558 == v1591;
         let v1593: bool = v1589 & v1592;
         let v1594: bool = !v1593;
-        let v1603: bool = !v1560;
-        let v1604: i64 = if v1603 { 1i64 } else { 0i64 };
-        let v1614: bool = v1575 == 0i64;
-        let v1615: i64 = if v1614 { 1i64 } else { 0i64 };
-        let v1616: i64 = v1604 * v1615;
-        let v1617: bool = !v1562;
-        let v1618: i64 = if v1617 { 1i64 } else { 0i64 };
-        let v1620: bool = v1577 == 0i64;
-        let v1621: i64 = if v1620 { 1i64 } else { 0i64 };
-        let v1622: i64 = v1618 * v1621;
-        let v1623: i64 = v1616 * v1622;
-        let v1624: bool = !v1564;
-        let v1625: i64 = if v1624 { 1i64 } else { 0i64 };
-        let v1627: bool = v1579 == 0i64;
-        let v1628: i64 = if v1627 { 1i64 } else { 0i64 };
-        let v1629: i64 = v1625 * v1628;
-        let v1630: i64 = v1623 * v1629;
-        let v1631: bool = !v1566;
-        let v1632: i64 = if v1631 { 1i64 } else { 0i64 };
-        let v1634: bool = v1581 == 0i64;
-        let v1635: i64 = if v1634 { 1i64 } else { 0i64 };
-        let v1636: i64 = v1632 * v1635;
-        let v1637: i64 = v1630 * v1636;
-        let v1638: bool = 0i64 < v1637;
-        let v1639: bool = v1558 == true;
-        let v1654: bool = v1638 & v1639;
-        let v1655: bool = v1654 & v1573;
-        let v1656: bool = v1655 & v1588;
-        let v1657: bool = v1656 & v1594;
-        if v1657 {
+        let v1595: bool = !v1560;
+        let v1596: bool = v1575 == 0i64;
+        let v1597: bool = v1595 & v1596;
+        let v1598: bool = !v1562;
+        let v1599: bool = v1577 == 0i64;
+        let v1600: bool = v1598 & v1599;
+        let v1601: bool = v1597 & v1600;
+        let v1602: bool = !v1564;
+        let v1603: bool = v1579 == 0i64;
+        let v1604: bool = v1602 & v1603;
+        let v1605: bool = v1601 & v1604;
+        let v1606: bool = !v1566;
+        let v1607: bool = v1581 == 0i64;
+        let v1608: bool = v1606 & v1607;
+        let v1609: bool = v1605 & v1608;
+        let v1610: bool = v1558 == true;
+        let v1611: bool = v1609 & v1610;
+        let v1612: bool = v1611 & v1589;
+        let v1613: bool = v1594 & v1612;
+        if v1613 {
             out[0] |= 1 << 0;
         }
         0

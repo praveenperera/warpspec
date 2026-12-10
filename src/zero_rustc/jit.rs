@@ -608,7 +608,7 @@ fn install_ready(ready: Ready) -> Result<()> {
         } else {
             std::ptr::null()
         },
-        // the compiled model leaves it out under the checker's runtime, as the ABI asks
+        // checks one invariant at a time on initial states under `--continue`
         invariant_failed: jit.entry.invariant_failed,
         // a model that calls the runtime hands each successor on as Next builds it
         successors_batch: jit

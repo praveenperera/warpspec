@@ -30,11 +30,15 @@ pub const MAX_SEQ_WORDS: u32 = 16;
 /// The `--seq-words` a first widening asks for: the generator's own choice is one word, or two
 /// when one holds fewer than 8 elements, so 4 is always wider
 const FIRST_SEQ_WORDS: u32 = 4;
+/// The most members `--set-cap` gives a sparse set with no Cardinality bound
+pub const MAX_SET_CAP: u32 = 64;
+/// The `--set-cap` a first widening asks for (the generator's default is 16)
+const FIRST_SET_CAP: u32 = 32;
 /// The most times one check runs again: each widening doubles or sets at least one flag, so
-/// this takes every flag from its narrowest, `--int-bits 1`, `--seq-words 1` and no
-/// `--seq-cap-room`, to its limit one flag at a time (5 doublings to 32 bits, 4 to 16 words
-/// and the cap room)
-pub const MAX_WIDENINGS: usize = (MAX_INT_BITS.ilog2() + MAX_SEQ_WORDS.ilog2() + 1) as usize;
+/// this takes every flag from its narrowest, `--int-bits 1`, `--seq-words 1`, `--set-cap 1`
+/// and no `--seq-cap-room`, to its limit one flag at a time
+pub const MAX_WIDENINGS: usize =
+    (MAX_INT_BITS.ilog2() + MAX_SEQ_WORDS.ilog2() + MAX_SET_CAP.ilog2() + 1) as usize;
 
 /// The generator's overflow site table, from its `--meta-out` record
 pub use warpspec_trace::gen_meta::{Site, SiteKind};
@@ -132,6 +136,12 @@ impl Cause {
                         s.at, s.detail
                     )
                 }
+                SiteKind::SetCap => {
+                    format!(
+                        "a sparse set in {} went past its encoding ({})",
+                        s.at, s.detail
+                    )
+                }
                 SiteKind::Value => {
                     format!(
                         "a value in {} fell outside its encoding ({})",
@@ -184,6 +194,8 @@ pub struct Room {
     pub seq_words: Option<u32>,
     /// A sequence a CONSTRAINT caps holds one element past its cap (`--seq-cap-room`)
     pub seq_cap_room: bool,
+    /// Member capacity for an unbounded sparse set (`--set-cap`), None for default 16
+    pub set_cap: Option<u32>,
 }
 
 impl Room {
@@ -197,15 +209,20 @@ impl Room {
             },
             seq_words: flags.seq_words,
             seq_cap_room: flags.seq_cap_room,
+            set_cap: flags.set_cap,
         }
     }
 
     pub fn to_json(self) -> Value {
-        json!({
+        let mut obj = json!({
             "int_bits": self.int_bits,
             "seq_words": self.seq_words,
             "seq_cap_room": self.seq_cap_room,
-        })
+        });
+        if let Some(cap) = self.set_cap {
+            obj["set_cap"] = json!(cap);
+        }
+        obj
     }
 
     fn wider_ints(self) -> Option<Self> {
@@ -223,6 +240,18 @@ impl Room {
         };
         Some(Room {
             seq_words: Some(next),
+            ..self
+        })
+    }
+
+    fn wider_sets(self) -> Option<Self> {
+        let next = match self.set_cap {
+            None => FIRST_SET_CAP,
+            Some(n) if n < MAX_SET_CAP => (n * 2).min(MAX_SET_CAP),
+            Some(_) => return None,
+        };
+        Some(Room {
+            set_cap: Some(next),
             ..self
         })
     }
@@ -277,6 +306,11 @@ impl Room {
                         "--seq-words is already {MAX_SEQ_WORDS}, the most a sequence with no length bound is given; bound it with `Len(s) <= k` in an invariant or CONSTRAINT"
                     )
                 }),
+                SiteKind::SetCap => self.wider_sets().ok_or_else(|| {
+                    format!(
+                        "--set-cap is already {MAX_SET_CAP}, the most a sparse set with no Cardinality bound is given; bound it with `Cardinality(s) <= k` in an invariant or CONSTRAINT"
+                    )
+                }),
                 SiteKind::Value => {
                     Err("the value is of a kind the encoding does not hold, which no wider layout changes".into())
                 }
@@ -320,6 +354,7 @@ impl Room {
             ints,
             seq_words: self.seq_words,
             seq_cap_room: self.seq_cap_room,
+            set_cap: self.set_cap,
             ..flags.clone()
         }
     }
@@ -412,6 +447,16 @@ impl Step {
                     .to_string(),
             );
         }
+        if self.from.set_cap != self.to.set_cap {
+            let from = self
+                .from
+                .set_cap
+                .map_or("its default".to_string(), |n| n.to_string());
+            moved.push(format!(
+                "--set-cap {from} to {}",
+                self.to.set_cap.unwrap_or(0)
+            ));
+        }
         format!(
             "encoding overflow {}: {}; widening {} and checking again",
             self.met.describe(),
@@ -460,12 +505,19 @@ mod tests {
             int_bits: 1,
             seq_words: Some(1),
             seq_cap_room: false,
+            set_cap: Some(1),
         };
         let mut n = 0;
-        // take turns, as a spec whose integer and sequences all outgrow their room does
-        let kinds = [SiteKind::Int, SiteKind::SeqLen, SiteKind::Cut];
+        // take turns, as a spec whose integer, sequences and sparse sets all outgrow their room does
+        let kinds = [
+            SiteKind::Int,
+            SiteKind::SeqLen,
+            SiteKind::SetCap,
+            SiteKind::Cut,
+        ];
         for i in 0.. {
-            let Some(next) = (0..kinds.len()).find_map(|j| r.widen(&site(kinds[(i + j) % 3])).ok())
+            let Some(next) =
+                (0..kinds.len()).find_map(|j| r.widen(&site(kinds[(i + j) % kinds.len()])).ok())
             else {
                 break;
             };
@@ -473,8 +525,8 @@ mod tests {
             n += 1;
         }
         assert_eq!(
-            (r.int_bits, r.seq_words, r.seq_cap_room),
-            (MAX_INT_BITS, Some(MAX_SEQ_WORDS), true)
+            (r.int_bits, r.seq_words, r.set_cap, r.seq_cap_room),
+            (MAX_INT_BITS, Some(MAX_SEQ_WORDS), Some(MAX_SET_CAP), true)
         );
         assert_eq!(n, MAX_WIDENINGS);
     }
@@ -485,6 +537,7 @@ mod tests {
             int_bits: DEFAULT_INT_BITS,
             seq_words: None,
             seq_cap_room: false,
+            set_cap: None,
         };
         let mut r = start;
         let mut bits = Vec::new();
@@ -504,6 +557,16 @@ mod tests {
             r = n;
         }
         assert_eq!(words, [4, 8, 16]);
+
+        let mut r = start;
+        let mut caps = Vec::new();
+        while let Ok(n) = r.widen(&site(SiteKind::SetCap)) {
+            assert_eq!(n.int_bits, DEFAULT_INT_BITS);
+            caps.push(n.set_cap.unwrap());
+            r = n;
+        }
+        assert_eq!(caps, [32, 64]);
+        assert!(r.widen(&site(SiteKind::SetCap)).unwrap_err().contains("64"));
 
         // a cut sequence gets room for the one element past its cap, and no other flag moves
         let r = start.widen(&site(SiteKind::Cut)).unwrap();
@@ -543,6 +606,7 @@ mod tests {
                     int_bits: 10,
                     seq_words: Some(4),
                     seq_cap_room: true,
+                    set_cap: None,
                 },
                 Room {
                     seq_words: Some(4),

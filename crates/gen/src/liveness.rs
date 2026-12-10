@@ -1105,13 +1105,6 @@ enum Form {
     Square,
 }
 
-/// The most branches a liveness step's action is walked into before it is staged as one
-/// Boolean (`action`)
-const STEP_BRANCHES: usize = 4096;
-/// The most staged statements held across branches of a liveness step's action walk before it
-/// falls back to staging the action as one Boolean
-const STEP_BRANCH_STMTS: usize = 200_000;
-
 /// Stages the PROPERTY's `[][A]_v` conjunct `at` on the step to the successor whose values
 /// `base` assigns, as TLC checks it on each transition it generates, a pruned one included;
 /// its statements go to `out` (`seen` holds those already there), and it returns the value and
@@ -1153,15 +1146,95 @@ fn action<'a>(
             }
         }
     };
-    let mut acc = V::C(CV::Bool(false));
     let mut oks = Vec::new();
     let step = form != Form::Enabled;
-    // TLC compares an angle action's v first, so a step leaving v unchanged makes <<A>>_v
-    // false without evaluating A; a square action evaluates A first, below
-    let mut moved = V::C(CV::Bool(true));
-    if form == Form::Angle {
-        let mut b = base.clone();
-        let same = g.ev(&mut b, &at.env, unch)?;
+    if step {
+        // On a step every primed variable holds the successor's value, so TLC evaluates
+        // `<<A>>_v` and `[A]_v` as one Boolean left-to-right (LNAction.eval, Tool.isValid),
+        // stopping at the first conjunct, disjunct, or `\E` witness that decides it. Keep
+        // `no_merge = true` so checks never merge or reorder across disjuncts or repeated calls.
+        let mut b = base;
+        b.no_merge = true;
+        let v = if form == Form::Angle {
+            // TLC compares v first, so an unchanged v makes <<A>>_v false without evaluating A
+            let same = match g.ev(&mut b, &at.env, unch) {
+                Ok(sv) => Some(sv),
+                Err(m) if m.starts_with(EVAL_ERROR) => {
+                    g.check(
+                        &mut b,
+                        "false".into(),
+                        crate::stage::eval_error_check_kind(&m),
+                    );
+                    None
+                }
+                Err(m) => return Err(m),
+            };
+            match same {
+                None => V::C(CV::Bool(false)),
+                Some(sv) => {
+                    let moved = g.not(&mut b, sv)?;
+                    if matches!(moved, V::C(CV::Bool(false))) {
+                        V::C(CV::Bool(false))
+                    } else {
+                        let av = match g.reached_with(&mut b, &moved, true, |b| {
+                            let av = g.ev(b, &at.env, at.ast)?;
+                            g.expect_bool(b, av)
+                        }) {
+                            Ok(Some(av)) => av,
+                            Ok(None) => V::C(CV::Bool(false)),
+                            Err(m) if m.starts_with(EVAL_ERROR) => {
+                                g.check(
+                                    &mut b,
+                                    "false".into(),
+                                    crate::stage::eval_error_check_kind(&m),
+                                );
+                                V::C(CV::Bool(false))
+                            }
+                            Err(m) => return Err(m),
+                        };
+                        g.and(&mut b, moved, av)?
+                    }
+                }
+            }
+        } else {
+            // Form::Square: evaluate A first, then UNCHANGED v only where A is false
+            let av = match g
+                .ev(&mut b, &at.env, at.ast)
+                .and_then(|v| g.expect_bool(&mut b, v))
+            {
+                Ok(av) => Some(av),
+                Err(m) if m.starts_with(EVAL_ERROR) => {
+                    g.check(
+                        &mut b,
+                        "false".into(),
+                        crate::stage::eval_error_check_kind(&m),
+                    );
+                    None
+                }
+                Err(m) => return Err(m),
+            };
+            match av {
+                None => V::C(CV::Bool(false)),
+                Some(av) if matches!(av, V::C(CV::Bool(true))) => av,
+                Some(av) => {
+                    let same = match g.reached_with(&mut b, &av, false, |b| g.ev(b, &at.env, unch))
+                    {
+                        Ok(Some(sv)) => sv,
+                        Ok(None) => V::C(CV::Bool(false)),
+                        Err(m) if m.starts_with(EVAL_ERROR) => {
+                            g.check(
+                                &mut b,
+                                "false".into(),
+                                crate::stage::eval_error_check_kind(&m),
+                            );
+                            V::C(CV::Bool(false))
+                        }
+                        Err(m) => return Err(m),
+                    };
+                    g.or(&mut b, av, same)?
+                }
+            }
+        };
         merge(out, seen, &b.stmts);
         oks.extend(
             b.checks
@@ -1169,66 +1242,21 @@ fn action<'a>(
                 .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
                 .map(|(ok, k)| (format!("({ok})"), *k)),
         );
-        moved = g.not(out, same)?;
+        return Ok((code(v)?, oks));
     }
-    let base_after = base.clone();
+    let mut acc = V::C(CV::Bool(false));
+    let moved = V::C(CV::Bool(true));
     let mut base = base;
     // ENABLED compares the subscript after each of A's witnesses: where the walk folds A's
     // last step into a loop over its witnesses, inside that loop, else below
-    base.changed = !step;
+    base.changed = true;
     base.compared = false;
-    // on a step every primed variable holds the successor's value, so A is a Boolean, which
-    // TLC evaluates as one (Tool.isValid), stopping at the first disjunct or instance that
-    // decides it; walking it as an action forks at every \/, \E and =>, exponentially in a
-    // conjunction of them, so past `STEP_BRANCHES` branches A is staged as a Boolean instead.
-    // Below that the branches are kept, which stage less code than the Boolean's disjunctions
-    let brs = if step {
-        let cap = g.branch_cap.replace(STEP_BRANCHES);
-        let stmt_cap = g.branch_stmt_cap.replace(STEP_BRANCH_STMTS);
-        let work = g.branch_work.replace(0);
-        let brs = g.isolated(|| g.enumerate(at.ast, &at.env, base.clone()));
-        g.branch_cap.set(cap);
-        g.branch_stmt_cap.set(stmt_cap);
-        g.branch_work.set(work);
-        if g.over_cap.replace(false) {
-            None
-        } else {
-            Some(brs?)
-        }
-    } else {
-        let work = g.branch_work.replace(0);
-        let brs = g.with_enabled_sub(unch, &at.env, || {
-            g.isolated(|| g.enumerate(at.ast, &at.env, base.clone()))
-        });
-        g.branch_work.set(work);
-        Some(brs?)
-    };
-    let Some(brs) = brs else {
-        let mut b = base;
-        let v = g.ev(&mut b, &at.env, at.ast)?;
-        {
-            merge(out, seen, &b.stmts);
-            // A is evaluated only where the step changes v, except under [][A]_v
-            let open = if form == Form::Square {
-                "true".to_string()
-            } else {
-                code(moved.clone())?
-            };
-            oks.extend(
-                b.checks
-                    .iter()
-                    .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
-                    .map(|(ok, k)| (format!("(!({open}) || ({ok}))"), *k)),
-            );
-            let gd = if form == Form::Angle {
-                g.and(out, v, moved.clone())?
-            } else {
-                v
-            };
-            acc = g.or(out, acc, gd)?;
-            return implied_tail(g, at, form, base_after, unch, acc, oks, out, seen, merge);
-        }
-    };
+    let work = g.branch_work.replace(0);
+    let brs = g.with_enabled_sub(unch, &at.env, || {
+        g.isolated(|| g.enumerate(at.ast, &at.env, base.clone()))
+    });
+    g.branch_work.set(work);
+    let brs = brs?;
     // a branch over a runtime domain witnesses the action where a value's guards hold and
     // the step changes v; one that only raises errors witnesses nothing. Each other branch
     // keeps whether it only raises errors and whether its step changes v
@@ -1303,37 +1331,6 @@ fn action<'a>(
             gd = g.and(out, gd, moved.clone())?;
         }
         acc = g.or(out, acc, gd)?;
-    }
-    implied_tail(g, at, form, base_after, unch, acc, oks, out, seen, merge)
-}
-
-/// The value and checks of the atom whose A evaluates to `acc` with checks `oks`: under
-/// `[][A]_v`, `UNCHANGED v` joins A, evaluated only where A is false
-#[allow(clippy::too_many_arguments)]
-fn implied_tail<'a>(
-    g: &Gen<'a>,
-    at: &Atom<'a>,
-    form: Form,
-    base: Cx,
-    unch: &'a Ast,
-    mut acc: V,
-    mut oks: Vec<(String, Kind)>,
-    out: &mut Cx,
-    seen: &mut std::collections::HashSet<crate::stage::Stmt>,
-    merge: impl Fn(&mut Cx, &mut std::collections::HashSet<crate::stage::Stmt>, &[crate::stage::Stmt]),
-) -> R<(String, Vec<(String, Kind)>)> {
-    if form == Form::Square {
-        let mut b = base;
-        let same = g.ev(&mut b, &at.env, unch)?;
-        merge(out, seen, &b.stmts);
-        let open = code(g.not(out, acc.clone())?)?;
-        oks.extend(
-            b.checks
-                .iter()
-                .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
-                .map(|(ok, k)| (format!("(!({open}) || ({ok}))"), *k)),
-        );
-        acc = g.or(out, acc, same)?;
     }
     Ok((code(acc)?, oks))
 }

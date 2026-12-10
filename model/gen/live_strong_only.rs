@@ -356,8 +356,8 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 
 /// The `invariants_hold` code of the cfg's INVARIANT at the 1-based index `k` into
 /// `INVARIANT_NAMES` alone, 0 when it holds, so TLC's `-continue` can check every one on an
-/// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
-/// only as `invariants_hold` runs them, and the runner checks it that way
+/// initial state. With runtime effects, each branch emits only invariant `k`'s own statements
+/// and effects, so checking `1..=N` in order runs every invariant's effects as TLC does
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
     0
 }
@@ -736,14 +736,14 @@ pub mod live {
         let v35: bool = v29 == v34;
         let v36: bool = v32 & v35;
         let v37: bool = !v36;
-        let v40: bool = v31 == 1i64;
-        let v43: bool = !v34;
-        let v44: bool = v29 == true;
-        let v46: bool = v40 & v43;
-        let v47: bool = v46 & v44;
-        let v48: bool = v47 & v32;
-        let v49: bool = v48 & v37;
-        if v49 {
+        let v38: bool = v31 == 1i64;
+        let v39: bool = !v34;
+        let v40: bool = v38 & v39;
+        let v41: bool = v29 == true;
+        let v42: bool = v40 & v41;
+        let v43: bool = v42 & v32;
+        let v44: bool = v37 & v43;
+        if v44 {
             out[0] |= 1 << 0;
         }
         0

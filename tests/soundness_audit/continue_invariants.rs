@@ -476,3 +476,172 @@ Inv == {inv}
         }
     }
 }
+
+/// Models with TLC runtime operators (`PrintT`, `TLCSet`, `TLCGet`) in `Init`, `Next`, or
+/// invariants still check every invariant on an initial state under `--continue`, in cfg
+/// order, running each invariant's effects and stopping on the first evaluation error.
+/// Verified against TLC 2026.11.28 (`-workers 1 -continue`).
+#[test]
+fn continue_reports_every_initial_invariant_with_runtime_effects() {
+    struct Case {
+        name: &'static str,
+        tla: &'static str,
+        cfg: &'static str,
+        exit: i32,
+        counts: (u64, u64, u64),
+        want: Failures,
+        prints: &'static [&'static str],
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        Case {
+            name: "RtInitTwoInv",
+            tla: "---- MODULE RtInitTwoInv ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in {0, 1} /\\ PrintT(<<\"init\", x>>)
+Next == x < 2 /\\ x' = x + 1
+First == x # 1
+Second == x # 1
+====
+",
+            cfg: "INIT Init\nNEXT Next\nINVARIANT First\nINVARIANT Second\nCHECK_DEADLOCK FALSE\n",
+            exit: 12,
+            counts: (3, 4, 2),
+            want: vec![f("First", 1, 1, &[1]), f("Second", 1, 1, &[1])],
+            prints: &["<<\"init\", 0>>", "<<\"init\", 1>>"],
+        },
+        Case {
+            name: "RtNextPrintTwoInv",
+            tla: "---- MODULE RtNextPrintTwoInv ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in {0, 1}
+Next == x < 2 /\\ x' = x + 1 /\\ PrintT(<<\"next\", x>>)
+First == x # 1
+Second == x # 1
+====
+",
+            cfg: "INIT Init\nNEXT Next\nINVARIANT First\nINVARIANT Second\nCHECK_DEADLOCK FALSE\n",
+            exit: 12,
+            counts: (3, 4, 2),
+            want: vec![f("First", 1, 1, &[1]), f("Second", 1, 1, &[1])],
+            prints: &["<<\"next\", 0>>", "<<\"next\", 1>>"],
+        },
+        Case {
+            name: "RtInvPrintTwoInv",
+            tla: "---- MODULE RtInvPrintTwoInv ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in {0, 1}
+Next == x < 2 /\\ x' = x + 1
+First == PrintT(<<\"first\", x>>) /\\ x # 1
+Second == PrintT(<<\"second\", x>>) /\\ x # 1
+====
+",
+            cfg: "INIT Init\nNEXT Next\nINVARIANT First\nINVARIANT Second\nCHECK_DEADLOCK FALSE\n",
+            exit: 12,
+            counts: (3, 4, 2),
+            want: vec![f("First", 1, 1, &[1]), f("Second", 1, 1, &[1])],
+            prints: &[
+                "<<\"first\", 0>>",
+                "<<\"second\", 0>>",
+                "<<\"first\", 1>>",
+                "<<\"second\", 1>>",
+                "<<\"first\", 2>>",
+                "<<\"second\", 2>>",
+            ],
+        },
+        Case {
+            name: "RtRegTwoInv",
+            tla: "---- MODULE RtRegTwoInv ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in {0, 1}
+Next == x < 2 /\\ x' = x + 1
+First == TLCSet(1, x + 10) /\\ x # 1
+Second == PrintT(<<\"reg\", x, TLCGet(1)>>) /\\ x # 1
+====
+",
+            cfg: "INIT Init\nNEXT Next\nINVARIANT First\nINVARIANT Second\nCHECK_DEADLOCK FALSE\n",
+            exit: 12,
+            counts: (3, 4, 2),
+            want: vec![f("First", 1, 1, &[1]), f("Second", 1, 1, &[1])],
+            prints: &[
+                "<<\"reg\", 0, 10>>",
+                "<<\"reg\", 1, 11>>",
+                "<<\"reg\", 2, 12>>",
+            ],
+        },
+        Case {
+            name: "RtInvPrintErr",
+            tla: "---- MODULE RtInvPrintErr ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in {0, 1}
+Next == x < 2 /\\ x' = x + 1
+First == PrintT(<<\"first\", x>>) /\\ x # 1
+Bad == PrintT(<<\"bad\", x>>) /\\ (x = 0 \\/ 1 \\div (x - 1) = 0)
+Last == PrintT(<<\"last\", x>>) /\\ x # 1
+====
+",
+            cfg: "INIT Init\nNEXT Next\nINVARIANT First\nINVARIANT Bad\nINVARIANT Last\nCHECK_DEADLOCK FALSE\n",
+            exit: 12,
+            counts: (2, 2, 1),
+            want: vec![f("First", 1, 1, &[1]), f("Bad", 1, 1, &[1])],
+            prints: &[
+                "<<\"first\", 0>>",
+                "<<\"bad\", 0>>",
+                "<<\"last\", 0>>",
+                "<<\"first\", 1>>",
+                "<<\"bad\", 1>>",
+            ],
+        },
+        Case {
+            name: "RtPrunedInitTwoInv",
+            tla: "---- MODULE RtPrunedInitTwoInv ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in {0, 1} /\\ PrintT(<<\"init\", x>>)
+Next == x < 2 /\\ x' = x + 1
+Small == x < 1
+First == x # 1
+Second == x # 1
+====
+",
+            cfg: "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT First\nINVARIANT Second\nCHECK_DEADLOCK FALSE\n",
+            exit: 12,
+            counts: (1, 3, 1),
+            want: vec![f("First", 2, 1, &[1]), f("Second", 1, 1, &[1])],
+            prints: &["<<\"init\", 0>>", "<<\"init\", 1>>"],
+        },
+    ];
+    for c in cases {
+        let (spec, conf) = write_spec(dir.path(), c.name, c.tla, c.cfg);
+        for b in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--threads",
+                "1",
+                "--continue",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(c.exit), "{} {b}: {v}", c.name);
+            assert_eq!(counts(&v), c.counts, "{} {b}: {v}", c.name);
+            assert_eq!(failures(&v), c.want, "{} {b}: {v}", c.name);
+            let got_prints: Vec<&str> = v["prints"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{} {b} prints: {v}", c.name))
+                .iter()
+                .map(|p| p.as_str().expect("print string"))
+                .collect();
+            assert_eq!(got_prints, c.prints, "{} {b}: {v}", c.name);
+        }
+    }
+}

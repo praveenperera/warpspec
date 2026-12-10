@@ -1215,7 +1215,7 @@ pub(crate) fn view_code<'a>(
             "VIEW {n}: its value can be a set of values TLC cannot order, such as {{TRUE, 1}}, which TLC fails to fingerprint on the states holding one; such a view is not supported"
         );
     }
-    t.close(int_bits, seq_words, VIEW_PATH, notes)
+    t.close(int_bits, seq_words, None, VIEW_PATH, notes)
         .map_err(|m| eyre!("VIEW {n}: {m}"))?;
     let line = format!("VIEW {n}: {}", describe(&t));
     let mut layout =

@@ -436,7 +436,9 @@ impl<'a> Compiler<'a> {
             };
         }
         if name == warpspec_syntax::lower::UNBOUNDED {
-            return unsupported("an unbounded CHOOSE or quantifier");
+            return Expr::EvalError(Rc::from(
+                "TLC attempted to evaluate an unbounded CHOOSE or quantifier.",
+            ));
         }
         if let Some(why) = self.skipped_instance(name) {
             return why;

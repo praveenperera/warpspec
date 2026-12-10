@@ -1257,3 +1257,267 @@ fn a_shared_predicate_keeps_its_checks_in_every_atom() {
         }
     }
 }
+
+/// Liveness step atoms (`<<A>>_v`, `[A]_v`, `[][A]_v`) evaluate `A` as one Boolean
+/// left-to-right, matching TLC (`LNAction.eval`, `Tool.isValid`): short-circuiting past
+/// errors in unreachable disjuncts and `\E` witnesses (including runtime ranges > 256),
+/// guarding interned Boolean reads under their disjuncts, keeping `\cdot` intermediate-state
+/// guards on evaluation errors, checking non-Boolean operands before folding `\/ TRUE`, and
+/// never merging or reordering checks across disjuncts or repeated operator calls.
+/// Verified against TLC 2026.11.28 (`-workers 1`, with `-Dtlc2.tool.impl.Tool.cdot=true` for `\cdot`).
+#[test]
+fn step_atoms_preserve_tlc_left_to_right_error_order() {
+    struct Case {
+        name: &'static str,
+        tla: &'static str,
+        cfg: &'static str,
+        exit: i32,
+        pass_counts: Option<(u64, u64, u64)>,
+    }
+    let cases = [
+        Case {
+            name: "StepRangeDisjunct",
+            tla: "---- MODULE StepRangeDisjunct ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+B == x = 0 \\/ 1 \\div x = 1
+A == B \\/ (\\E m \\in 1..(x + 300) : x' = m)
+P == [][A]_x
+====
+",
+            cfg: "INIT Init\nNEXT Next\nPROPERTY P\n",
+            exit: 0,
+            pass_counts: Some((2, 3, 2)),
+        },
+        Case {
+            name: "StepInternedBoolGuard",
+            tla: "---- MODULE StepInternedBoolGuard ----
+EXTENDS Naturals, Sequences
+VARIABLES x, b
+vars == <<x, b>>
+TypeOK == x \\in 0..2 /\\ b \\in Seq(Seq(BOOLEAN))
+Init == x = 0 /\\ b = <<<<TRUE>>>>
+Next == x < 2 /\\ x' = x + 1 /\\ UNCHANGED b
+Spec == Init /\\ [][Next]_vars
+P == [][((x' # x \\/ (1 \\div 0 = 0)) /\\ FALSE) \\/ (x' # x) \\/ b']_vars
+====
+",
+            cfg: "SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            exit: 0,
+            pass_counts: Some((3, 3, 3)),
+        },
+        Case {
+            name: "StepCdotLetGuard",
+            tla: "---- MODULE StepCdotLetGuard ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == x' = 1 - x /\\ y' = 1 - y
+A == x # y /\\ x' = 0 /\\ y' = 0
+B == x' = (1 \\div x) /\\ UNCHANGED y
+v == x - y
+Check(ActionArg) == [][ActionArg]_v
+Indirect == LET Comp == A \\cdot B IN Check(Comp)
+====
+",
+            cfg: "INIT Init\nNEXT Next\nPROPERTY Indirect\nCHECK_DEADLOCK FALSE\n",
+            exit: 0,
+            pass_counts: Some((2, 3, 2)),
+        },
+        Case {
+            name: "StepRepeatedCallOrder",
+            tla: "---- MODULE StepRepeatedCallOrder ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+Bad == (1 \\div x >= 0) /\\ Assert(FALSE, \"later\")
+P == [][(x' = x /\\ Bad) \\/ Bad]_x
+====
+",
+            cfg: "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            exit: 255,
+            pass_counts: None,
+        },
+        Case {
+            name: "StepNonBoolBeforeTrue",
+            tla: "---- MODULE StepNonBoolBeforeTrue ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+P == [][x' \\/ TRUE]_x
+====
+",
+            cfg: "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            exit: 75,
+            pass_counts: None,
+        },
+        Case {
+            name: "StepNonBoolAfterFalse",
+            tla: "---- MODULE StepNonBoolAfterFalse ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+P == [][((x' # x \\/ (1 \\div 0 = 0)) /\\ FALSE) \\/ x' \\/ TRUE]_x
+====
+",
+            cfg: "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            exit: 75,
+            pass_counts: None,
+        },
+        Case {
+            name: "StepNoMergeAcrossAssert",
+            tla: "---- MODULE StepNoMergeAcrossAssert ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+P == [][\\/ (x' = x /\\ 1 \\div x > 0) \\/ (Assert(FALSE, \"first\") /\\ FALSE) \\/ 1 \\div x > 0]_x
+====
+",
+            cfg: "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            exit: 14,
+            pass_counts: None,
+        },
+        Case {
+            name: "StepIfCdotGuard",
+            tla: "---- MODULE StepIfCdotGuard ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == x' = 1 - x /\\ y' = 1 - y
+A == x # y /\\ x' = 0 /\\ y' = 0
+B == x' = (1 \\div x) /\\ UNCHANGED y
+v == x - y
+P == [][IF x' # x THEN (A \\cdot B) ELSE FALSE]_v
+====
+",
+            cfg: "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            exit: 0,
+            pass_counts: Some((2, 3, 2)),
+        },
+        Case {
+            name: "StepPrimedRangeQuant",
+            tla: "---- MODULE StepPrimedRangeQuant ----
+EXTENDS Naturals
+VARIABLE n
+TypeOK == n \\in 0..300
+Init == n = 0
+Next == n = 0 /\\ n' = 1
+Q == \\E i \\in 1..n : i = n
+P == [][Q']_n
+====
+",
+            cfg: "INIT Init\nNEXT Next\nINVARIANT TypeOK\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            exit: 0,
+            pass_counts: Some((2, 2, 2)),
+        },
+        Case {
+            name: "StepGuardedRangeQuantMemo",
+            tla: "---- MODULE StepGuardedRangeQuantMemo ----
+EXTENDS Naturals
+VARIABLE n
+Init == n \\in 0..300
+Next == n = 1 /\\ n' = 2
+Q == \\E i \\in 1..n : i = 1
+P == [][IF n = 0 THEN Q ELSE ~Q]_n
+====
+",
+            cfg: "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            exit: 13,
+            pass_counts: None,
+        },
+    ];
+    let dir = tempfile::tempdir().expect("temp dir");
+    for c in cases {
+        let (spec, conf) = write_spec(dir.path(), c.name, c.tla, c.cfg);
+        for b in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ]);
+            let v = json(&out);
+            let at = format!("{} {b}: {v}", c.name);
+            assert_eq!(out.status.code(), Some(c.exit), "{at}");
+            if let Some(want) = c.pass_counts {
+                assert_eq!(v["result"], "ok", "{at}");
+                assert_eq!(counts(&v), want, "{at}");
+            } else if c.exit == 13 {
+                assert_eq!(v["result"], "violation", "{at}");
+                let ns: Vec<i64> = v["trace"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("trace: {at}"))
+                    .iter()
+                    .map(|s| s["vars"]["n"].as_i64().expect("n"))
+                    .collect();
+                assert_eq!(ns, [1, 2], "{at}");
+            } else {
+                assert_eq!(v["result"], "error", "{at}");
+            }
+        }
+    }
+}
+
+/// A variable over a sparse set (`> 4096` universe members) quantified inside a fairness /
+/// liveness atom (`ENABLED <<Step>>_s` and `<<Step>>_s`) matches TLC across tier 0, JIT,
+/// rustc, and `--spill`. Verified against TLC 2026.11.28 (`-workers 1`): `Done` passes with
+/// (3 distinct, 6 generated, depth 3), and `Fails` violates liveness (exit 13, 3/6/3).
+#[test]
+fn sparse_sets_in_liveness_atoms_match_tlc() {
+    const TLA: &str = "---- MODULE SparseLive ----
+EXTENDS Naturals
+VARIABLE s
+TypeOK == s \\subseteq (1..5000)
+Init == s = {1}
+Step == \\E x \\in s : x < 3 /\\ s' = s \\cup {x + 1}
+Next == Step
+Spec == Init /\\ [][Next]_s /\\ WF_s(Step)
+Done == <>(3 \\in s)
+Fails == <>(4 \\in s)
+====
+";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    for (prop, exit, result) in [("Done", 0, "ok"), ("Fails", 13, "violation")] {
+        let cfg = format!(
+            "SPECIFICATION Spec\nINVARIANT TypeOK\nPROPERTY {prop}\nCHECK_DEADLOCK FALSE\n"
+        );
+        let (spec, conf) = write_spec(dir.path(), "SparseLive", TLA, &cfg);
+        for b in BACKENDS {
+            let extras: &[&[&str]] = if b == AUTO_COLD {
+                &[&[][..]]
+            } else {
+                &[&[][..], &["--spill", spill, "--spill-ram", "0"][..]]
+            };
+            for extra in extras {
+                let _ = std::fs::remove_dir_all(spill);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend_from_slice(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{prop} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(exit), "{at}");
+                assert_eq!(v["result"], result, "{at}");
+                assert_eq!(counts(&v), (3, 6, 3), "{at}");
+            }
+        }
+    }
+}

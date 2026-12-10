@@ -1324,12 +1324,49 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
     o.push_str(
         r#"/// The `invariants_hold` code of the cfg's INVARIANT at the 1-based index `k` into
 /// `INVARIANT_NAMES` alone, 0 when it holds, so TLC's `-continue` can check every one on an
-/// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
-/// only as `invariants_hold` runs them, and the runner checks it that way
+/// initial state. With runtime effects, each branch emits only invariant `k`'s own statements
+/// and effects, so checking `1..=N` in order runs every invariant's effects as TLC does
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
 "#,
     );
-    if m.rt.is_none() {
+    if let Some(r) = &m.rt {
+        for (k, i) in inv.each.iter().enumerate() {
+            let k1 = k + 1;
+            let mut body = String::new();
+            let mut roots = roots_of(i);
+            roots.extend(r.invariants[k].iter().map(String::as_str));
+            for s in needed(&inv.stmts, &roots) {
+                writeln!(body, "        {s}").unwrap();
+            }
+            if !i.overflows.is_empty() {
+                writeln!(
+                    body,
+                    "        if !({}) {{\n            return INV_OVERFLOW | {k1};\n        }}",
+                    conj(&i.overflows)
+                )
+                .unwrap();
+            }
+            if !i.errors.is_empty() {
+                writeln!(
+                    body,
+                    "        if !({}) {{\n            return INV_EVAL_ERROR | {k1};\n        }}",
+                    conj(&i.errors)
+                )
+                .unwrap();
+            }
+            if i.holds != "true" {
+                writeln!(
+                    body,
+                    "        if !({}) {{\n            return {k1};\n        }}",
+                    i.holds
+                )
+                .unwrap();
+            }
+            if !body.is_empty() {
+                write!(o, "    if k == {k1} {{\n{body}    }}\n").unwrap();
+            }
+        }
+    } else {
         let roots: Vec<&str> = inv.each.iter().flat_map(roots_of).collect();
         for s in needed(&inv.stmts, &roots) {
             writeln!(o, "    {s}").unwrap();

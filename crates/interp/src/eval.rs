@@ -705,6 +705,7 @@ impl<'p> Machine<'p> {
         let _g = self.enter()?;
         match e {
             Expr::Lit(v) => Ok(v.clone()),
+            Expr::EvalError(m) => Err(Fault::eval(m.to_string())),
             Expr::Unsupported(m) => Err(Fault::unsupported(m.to_string())),
             Expr::Local(s) => self.local(*s, env, cx),
             Expr::Var(i) => self.var(cx.cur, *i, cx.primed),

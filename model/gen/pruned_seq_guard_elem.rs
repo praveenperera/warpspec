@@ -208,11 +208,11 @@ fn pruned_0(s: &State, it: &[u64]) -> u32 {
     if !(v52) {
         return 1;
     }
-    if !((!(true) || (!(true) || (v60)))) {
-        return PRUNED_PROPERTY | INV_EVAL_ERROR | 1;
-    }
-    if !((!(v64) || (!(true) || (v55 < 12)))) {
+    if !((!(true) || (v55 < 12))) {
         return PRUNED_PROPERTY | INV_OVERFLOW | 1;
+    }
+    if !((!(true) || (v60))) {
+        return PRUNED_PROPERTY | INV_EVAL_ERROR | 1;
     }
     if !(v64) {
         return PRUNED_PROPERTY | 1;
@@ -337,10 +337,10 @@ pub const INV_ONE_CODE: bool = true;
 /// when a check its evaluation raised failed
 #[inline(always)]
 pub fn invariants_hold(s: &State, p: &Params) -> u32 {
-    let v116: u64 = (s[1] >> 0) & 0xf;
-    let v117: i64 = (v116 as i64) + 1;
-    let v118: bool = (v117 >= 1) & (v117 <= 13);
-    if !(v118) {
+    let v115: u64 = (s[1] >> 0) & 0xf;
+    let v116: i64 = (v115 as i64) + 1;
+    let v117: bool = (v116 >= 1) & (v116 <= 13);
+    if !(v117) {
         return 1;
     }
     0
@@ -348,14 +348,14 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 
 /// The `invariants_hold` code of the cfg's INVARIANT at the 1-based index `k` into
 /// `INVARIANT_NAMES` alone, 0 when it holds, so TLC's `-continue` can check every one on an
-/// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
-/// only as `invariants_hold` runs them, and the runner checks it that way
+/// initial state. With runtime effects, each branch emits only invariant `k`'s own statements
+/// and effects, so checking `1..=N` in order runs every invariant's effects as TLC does
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
-    let v116: u64 = (s[1] >> 0) & 0xf;
-    let v117: i64 = (v116 as i64) + 1;
-    let v118: bool = (v117 >= 1) & (v117 <= 13);
+    let v115: u64 = (s[1] >> 0) & 0xf;
+    let v116: i64 = (v115 as i64) + 1;
+    let v117: bool = (v116 >= 1) & (v116 <= 13);
     if k == 1 {
-        if !(v118) {
+        if !(v117) {
             return 1;
         }
     }
@@ -715,18 +715,14 @@ pub mod live {
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         if real {
-            let v124: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v125: u64 = v124 & 0xf;
-            let v126: u64 = ((((v124 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v125) as u32))) | (v125 + 1)) & 0xffffffffffffffff);
-            let v127: u64 = (s[1] >> 0) & 0xf;
-            let v128: i64 = (v127 as i64) + 1;
-            let v129: i64 = (v126 & 0xf) as i64;
-            let v130: bool = v128 <= v129;
-            let v131: u64 = v126.wrapping_shr(((4 + 5 * (v128 - 1)) as u32)) & 0x1f;
-            let v132: i64 = (v131 as i64) + -16;
-            let v133: bool = v132 == 1i64;
-            let v134: bool = !v133;
-            if !((!(true) || (!(true) || (v130))) && (!(v134) || (!(true) || (v125 < 12)))) {
+            let v123: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v124: u64 = v123 & 0xf;
+            let v125: u64 = ((((v123 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v124) as u32))) | (v124 + 1)) & 0xffffffffffffffff);
+            let v126: u64 = (s[1] >> 0) & 0xf;
+            let v127: i64 = (v126 as i64) + 1;
+            let v128: i64 = (v125 & 0xf) as i64;
+            let v129: bool = v127 <= v128;
+            if !((!(true) || (v124 < 12)) && (!(true) || (v129))) {
                 return 1;
             }
             if true {
@@ -739,22 +735,18 @@ pub mod live {
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
     /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
     pub fn step_fault(s: &State, t: &State) -> u32 {
-        let v124: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v125: u64 = v124 & 0xf;
-        let v126: u64 = ((((v124 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v125) as u32))) | (v125 + 1)) & 0xffffffffffffffff);
-        let v127: u64 = (s[1] >> 0) & 0xf;
-        let v128: i64 = (v127 as i64) + 1;
-        let v129: i64 = (v126 & 0xf) as i64;
-        let v130: bool = v128 <= v129;
-        let v131: u64 = v126.wrapping_shr(((4 + 5 * (v128 - 1)) as u32)) & 0x1f;
-        let v132: i64 = (v131 as i64) + -16;
-        let v133: bool = v132 == 1i64;
-        let v134: bool = !v133;
-        if !((!(true) || (!(true) || (v130)))) {
-            return FAULT_EVAL;
-        }
-        if !((!(v134) || (!(true) || (v125 < 12)))) {
+        let v123: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+        let v124: u64 = v123 & 0xf;
+        let v125: u64 = ((((v123 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v124) as u32))) | (v124 + 1)) & 0xffffffffffffffff);
+        let v126: u64 = (s[1] >> 0) & 0xf;
+        let v127: i64 = (v126 as i64) + 1;
+        let v128: i64 = (v125 & 0xf) as i64;
+        let v129: bool = v127 <= v128;
+        if !((!(true) || (v124 < 12))) {
             return FAULT_OVERFLOW;
+        }
+        if !((!(true) || (v129))) {
+            return FAULT_EVAL;
         }
         0
     }
@@ -764,22 +756,18 @@ pub mod live {
     /// atom on the step `s -> t`; 0 when none does
     pub fn atom_fault(s: &State, t: &State, k: u32) -> u32 {
         if k == 0 {
-            let v124: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v125: u64 = v124 & 0xf;
-            let v126: u64 = ((((v124 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v125) as u32))) | (v125 + 1)) & 0xffffffffffffffff);
-            let v127: u64 = (s[1] >> 0) & 0xf;
-            let v128: i64 = (v127 as i64) + 1;
-            let v129: i64 = (v126 & 0xf) as i64;
-            let v130: bool = v128 <= v129;
-            let v131: u64 = v126.wrapping_shr(((4 + 5 * (v128 - 1)) as u32)) & 0x1f;
-            let v132: i64 = (v131 as i64) + -16;
-            let v133: bool = v132 == 1i64;
-            let v134: bool = !v133;
-            if !((!(true) || (!(true) || (v130)))) {
-                return FAULT_EVAL;
-            }
-            if !((!(v134) || (!(true) || (v125 < 12)))) {
+            let v123: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v124: u64 = v123 & 0xf;
+            let v125: u64 = ((((v123 & !0xf) | (17u64).wrapping_shl(((4 + 5 * v124) as u32))) | (v124 + 1)) & 0xffffffffffffffff);
+            let v126: u64 = (s[1] >> 0) & 0xf;
+            let v127: i64 = (v126 as i64) + 1;
+            let v128: i64 = (v125 & 0xf) as i64;
+            let v129: bool = v127 <= v128;
+            if !((!(true) || (v124 < 12))) {
                 return FAULT_OVERFLOW;
+            }
+            if !((!(true) || (v129))) {
+                return FAULT_EVAL;
             }
         }
         0

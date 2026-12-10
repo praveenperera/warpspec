@@ -877,7 +877,7 @@ fn compile_staged(
         types.iter_mut().for_each(|(_, t)| t.unclaim());
     }
     for (n, t) in &mut types {
-        t.close(int_bits, args.seq_words, n, &mut notes)
+        t.close(int_bits, args.seq_words, args.set_cap, n, &mut notes)
             .map_err(e)?;
         // after `close`, so the slack an open side gets still counts from the invariant's
         // bound rather than from past it
@@ -1839,7 +1839,7 @@ fn compile_staged(
                             });
                         }
                         if let Some(t) = inferred.get(n) {
-                            g.want_shape(n, t, &v);
+                            g.want_shape(n, t, l, &v);
                         }
                         // under a VIEW, TLC fingerprints the view rather than the state
                         let store = match cfg.view {
@@ -3020,6 +3020,7 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
             stage::WITNESS_ELEMS
         )
     };
+    let mut best_large: Option<(Model, Report, String)> = None;
     loop {
         stage::DYN_WANT.with(|w| w.borrow_mut().clear());
         stage::SPARSIFIED.with(|s| s.borrow_mut().clear());
@@ -3041,45 +3042,56 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                     out.1.notes.push(loops_note(why));
                 }
                 let src = emit::file(&out.0, &out.1);
-                if CodeSize::of(src.len()) == CodeSize::Small {
+                let size = CodeSize::of(src.len());
+                if size == CodeSize::Small {
                     return Ok((out.0, out.1, src));
                 }
-                // unrolling an action's `\E` over a set's members folds each one, which is
-                // smaller than a loop for most models, but not where each member's branch is
-                // large; a packed loop is tried before any variable is interned
-                if !args.member_loops && out.0.unrolled_members {
-                    args.member_loops = true;
-                    loops_why = Some(format!("is over {} MB", SOFT_MAX_BYTES >> 20));
-                    continue;
-                }
-                // the code unrolls a set operation per element of a wide set: held as a
-                // handle, the set is looped over at run time instead
+                let unrolled_here = out.0.unrolled_members;
                 let widest = out
                     .0
                     .layout
                     .vars
                     .iter()
                     .filter(|(n, l)| !args.dyn_vars.contains_key(n) && l.set_bits() > 64)
-                    .max_by_key(|(_, l)| l.set_bits());
-                if let Some((v, l)) = widest {
+                    .max_by_key(|(_, l)| l.set_bits())
+                    .map(|(v, l)| (v.clone(), l.set_bits()));
+                let src_len = src.len();
+                let mut keep = Some((out.0, out.1, src));
+                // Remember a valid `Large` (`<= HARD_MAX_BYTES`) build so an interned-handle
+                // size-reduction retry that fails falls back to it instead of refusing the spec
+                if size == CodeSize::Large
+                    && best_large.as_ref().is_none_or(|b| src_len < b.2.len())
+                {
+                    best_large = keep.take();
+                }
+                // unrolling an action's `\E` over a set's members folds each one, which is
+                // smaller than a loop for most models, but not where each member's branch is
+                // large; a packed loop is tried before any variable is interned
+                if !args.member_loops && unrolled_here {
+                    args.member_loops = true;
+                    loops_why = Some(format!("is over {} MB", SOFT_MAX_BYTES >> 20));
+                    continue;
+                }
+                // the code unrolls a set operation per element of a wide set: held as a
+                // handle, the set is looped over at run time instead
+                if let Some((v, bits)) = widest {
                     let why = format!(
-                        "its sets range over {} values, and the generated code unrolled per value is {} MB, over {} MB",
-                        l.set_bits(),
-                        megabytes(src.len()),
+                        "its sets range over {bits} values, and the generated code unrolled per value is {} MB, over {} MB",
+                        megabytes(src_len),
                         SOFT_MAX_BYTES >> 20
                     );
-                    args.dyn_vars.insert(v.clone(), why);
+                    args.dyn_vars.insert(v, why);
                     continue;
                 }
                 // a sparse set's operations unroll per slot and member field instead
                 if sparse.is_empty() {
-                    return Ok((out.0, out.1, src));
+                    return Ok(best_large.or(keep).unwrap());
                 }
                 for v in sparse {
                     let why = format!(
                         "its sets range over more than {} values, and the generated code unrolled per slot of the sparse set that packs them is {} MB, over {} MB",
                         ty::MAX_SET_BITS,
-                        megabytes(src.len()),
+                        megabytes(src_len),
                         SOFT_MAX_BYTES >> 20
                     );
                     args.dyn_vars.insert(v, why);
@@ -3117,6 +3129,8 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
                     });
                 }
                 sparse_err = Some((sparse.into_iter().collect(), e));
+            } else if let Some(fallback) = best_large.take() {
+                return Ok(fallback);
             } else if let Some((vars, first)) = sparse_err {
                 return Err(first.wrap_err(format!(
                     "the model does not generate with {} held as interned handles either: {e:#}",
@@ -3127,6 +3141,9 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
             }
         }
         if args.dyn_vars.len() > MAX_DYN {
+            if let Some(fallback) = best_large.take() {
+                return Ok(fallback);
+            }
             bail!("more than {MAX_DYN} variables need interned handles");
         }
     }

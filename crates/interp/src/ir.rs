@@ -198,6 +198,10 @@ pub enum Temporal {
 #[derive(Debug)]
 pub enum Expr {
     Lit(Value),
+    /// A construct TLC always stops on with an evaluation error (such as an unbounded CHOOSE
+    /// or quantifier), which TLC catches and ignores if it only appears in an unused startup
+    /// definition
+    EvalError(Rc<str>),
     /// A construct the interpreter does not evaluate, with why
     Unsupported(Rc<str>),
     Local(Slot),
@@ -262,6 +266,7 @@ impl Expr {
         let bind = |b: &Bind, f: &mut dyn FnMut(&Expr)| f(&b.set);
         match self {
             Expr::Lit(_)
+            | Expr::EvalError(_)
             | Expr::Unsupported(_)
             | Expr::Local(_)
             | Expr::Var(_)

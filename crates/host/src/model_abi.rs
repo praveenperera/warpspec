@@ -322,8 +322,8 @@ pub struct ModelVTable {
     /// else null, for a model whose CONSTRAINT prunes no state TLC still checks
     pub pruned: *const ModelPruned,
     /// Version 6, optional: the `invariants_hold` code of the invariant at the 1-based index
-    /// `k` into `invariant_names` alone, 0 when it holds. A model with a `runtime` table leaves
-    /// it null, as each invariant's effects run only as `invariants_hold` runs them
+    /// `k` into `invariant_names` alone, 0 when it holds. When present on a runtime model,
+    /// calling `1..=N` in order runs each invariant's effects as TLC `-continue` does
     pub invariant_failed: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, k: u32) -> u32>,
     /// Version 7: for a model whose states hold handles into an interned-value arena, else
     /// null
@@ -848,8 +848,6 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     let successors = vt.successors.ok_or_else(|| required("successors"))?;
     let traced = vt.traced_successors.ok_or_else(|| required("traced_successors"))?;
     let invariants = vt.invariants_hold.ok_or_else(|| required("invariants_hold"))?;
-    // its effects run only in `invariants_hold`, so the one-at-a-time check would skip them
-    ensure!(vt.runtime.is_null() || vt.invariant_failed.is_none(), "a model with a runtime table sets invariant_failed");
     // its successors are acted on one at a time, as Next generates them
     ensure!(vt.runtime.is_null() || vt.successors_batch.is_none(), "a model with a runtime table sets successors_batch");
     let decode = vt.decode_var.ok_or_else(|| required("decode_var"))?;

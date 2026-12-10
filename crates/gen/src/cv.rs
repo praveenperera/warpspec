@@ -2319,6 +2319,11 @@ pub struct Univ {
     /// For an inferred universe, the integers a member listed from a runtime value's possible
     /// values may hold for it to widen the universe (see `stage::want_listed`)
     pub room: Option<IntRoom>,
+    /// When built from runtime images (`set_of_picked`), the integer extent of ONLY the
+    /// runtime-valued sub-expressions that produced each member `list[i]` (ignoring constant
+    /// components such as graph node IDs), so `want_listed` does not mistake constant values
+    /// for creeping arithmetic
+    pub runtime_extents: Option<Vec<Option<(i64, i64)>>>,
     /// a 128-bit digest of `list`, taken when first asked for
     digest: std::cell::OnceCell<(u64, u64)>,
 }
@@ -2380,7 +2385,24 @@ impl Univ {
             idx,
             tag: None,
             room: None,
+            runtime_extents: None,
             digest: Default::default(),
+        }
+    }
+
+    /// Attaches per-member runtime-only integer extents (parallel to `self.list`).
+    pub fn with_runtime_extents(mut self, extents: Vec<Option<(i64, i64)>>) -> Self {
+        debug_assert_eq!(extents.len(), self.list.len());
+        self.runtime_extents = Some(extents);
+        self
+    }
+
+    /// The integer extent to check against `IntRoom` when widening with `self.list[i]`:
+    /// uses the runtime-only extent when recorded, else falls back to `self.list[i].int_extent()`.
+    pub fn runtime_extent(&self, i: usize) -> Option<(i64, i64)> {
+        match &self.runtime_extents {
+            Some(es) => es[i],
+            None => self.list[i].int_extent(),
         }
     }
 

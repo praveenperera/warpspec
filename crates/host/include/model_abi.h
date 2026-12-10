@@ -265,7 +265,7 @@ typedef struct {
     /* version 5: for a model that checks pruned states, else NULL */
     const ws_model_pruned *pruned;
     /* version 6, optional: the invariants_hold code of the invariant at the 1-based index k
-       into invariant_names alone, 0 when it holds; NULL with a runtime table */
+       into invariant_names alone, 0 when it holds */
     uint32_t (*invariant_failed)(void *ctx, const uint64_t *state, uint32_t k);
     /* version 7: for a model whose states hold interned handles, else NULL */
     const ws_model_intern *intern;

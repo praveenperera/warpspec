@@ -1282,21 +1282,24 @@ impl Ty {
 
     /// Fills integer bounds the type and constraints left open: `slack` bits counted from
     /// the known side, or centred on zero when neither side is known. A sequence without a
-    /// length bound gets the elements `seq_words` words hold, when given
+    /// length bound gets the elements `seq_words` words hold, when given; a sparse set without
+    /// a Cardinality bound gets `set_cap` members (default `DEFAULT_SET_CAP`)
     pub fn close(
         &mut self,
         slack: u32,
         seq_words: Option<u32>,
+        set_cap: Option<u32>,
         path: &str,
         notes: &mut Vec<String>,
     ) -> R<()> {
-        self.close_in(slack, seq_words, path, notes, Room::Leaves)
+        self.close_in(slack, seq_words, set_cap, path, notes, Room::Leaves)
     }
 
     fn close_in(
         &mut self,
         slack: u32,
         seq_words: Option<u32>,
+        set_cap: Option<u32>,
         path: &str,
         notes: &mut Vec<String>,
         room: Room,
@@ -1329,7 +1332,14 @@ impl Ty {
                 Ok(())
             }
             Ty::Rec(fs) => fs.iter_mut().try_for_each(|(n, t)| {
-                t.close_in(slack, seq_words, &format!("{path}.{n}"), notes, room)
+                t.close_in(
+                    slack,
+                    seq_words,
+                    set_cap,
+                    &format!("{path}.{n}"),
+                    notes,
+                    room,
+                )
             }),
             // every field shares the one word the shape index takes its bits from, so a
             // sequence with no length bound gets the room the other fields leave, split
@@ -1345,13 +1355,14 @@ impl Ty {
                             elem.close_in(
                                 slack,
                                 seq_words,
+                                set_cap,
                                 &format!("{p}[_]"),
                                 notes,
                                 Room::OneWord,
                             )?;
                             open.push(i);
                         }
-                        t => t.close_in(slack, seq_words, &p, notes, Room::OneWord)?,
+                        t => t.close_in(slack, seq_words, set_cap, &p, notes, Room::OneWord)?,
                     }
                 }
                 if open.is_empty() {
@@ -1384,13 +1395,21 @@ impl Ty {
                 Ok(())
             }
             Ty::Fun(kv) => kv.iter_mut().try_for_each(|(k, t)| {
-                t.close_in(slack, seq_words, &format!("{path}[{k}]"), notes, room)
+                t.close_in(
+                    slack,
+                    seq_words,
+                    set_cap,
+                    &format!("{path}[{k}]"),
+                    notes,
+                    room,
+                )
             }),
             Ty::Seq { elem, cap, .. } => {
                 let nested = matches!(&**elem, Ty::Seq { cap: None, .. });
                 elem.close_in(
                     slack,
                     seq_words,
+                    set_cap,
                     &format!("{path}[_]"),
                     notes,
                     Room::OneWord,
@@ -1423,13 +1442,18 @@ impl Ty {
                 }
                 Ok(())
             }
-            Ty::Map { val, .. } => val.close(slack, seq_words, &format!("{path}[_]"), notes),
+            Ty::Map { val, .. } => {
+                val.close(slack, seq_words, set_cap, &format!("{path}[_]"), notes)
+            }
             Ty::Sparse { elem, cap, .. } => {
-                elem.close(slack, seq_words, &format!("{path}{{_}}"), notes)?;
+                elem.close(slack, seq_words, set_cap, &format!("{path}{{_}}"), notes)?;
                 if cap.is_none() {
-                    *cap = Some(DEFAULT_SET_CAP);
+                    let chosen = set_cap
+                        .map(|n| (n as usize).min(MAX_SET_CAP - 1))
+                        .unwrap_or(DEFAULT_SET_CAP);
+                    *cap = Some(chosen);
                     notes.push(format!(
-                        "{path}: no Cardinality bound; encoded up to {DEFAULT_SET_CAP} members (overflow is detected)"
+                        "{path}: no Cardinality bound; encoded up to {chosen} members (overflow is detected)"
                     ));
                 }
                 Ok(())

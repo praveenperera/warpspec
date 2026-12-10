@@ -1722,14 +1722,6 @@ macro_rules! models {
                 }
 
                 fn invariant_failures(s: &Self::St, f: &mut dyn FnMut(u32)) {
-                    // a model with runtime effects checks its invariants only in order
-                    if Self::meta().runtime.is_some() {
-                        let code = $name::invariants_hold(s, &$name::Params);
-                        if code != 0 {
-                            f(code);
-                        }
-                        return;
-                    }
                     for k in 1..=$name::INVARIANT_NAMES.len() as u32 {
                         let code = $name::invariant_failed(s, &$name::Params, k);
                         if code != 0 {

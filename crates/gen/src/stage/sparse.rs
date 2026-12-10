@@ -2029,5 +2029,5 @@ fn top_of_all<'c>(mut xs: impl Iterator<Item = &'c CV>) -> Option<Top> {
 /// The kind of a check that fails where a sparse set outgrows the member slots it is built
 /// with, which no wider layout flag holds
 fn sp_overflow() -> Kind {
-    overflow(Why::EncodingLimit, "set", "members up to its capacity")
+    overflow(Why::SetCap, "set", "members up to its capacity")
 }

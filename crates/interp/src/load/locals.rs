@@ -170,5 +170,22 @@ fn rename_module(m: &Module, x: &str, y: &str) -> Option<Module> {
     if let Some(o) = out.origins.remove(x) {
         out.origins.insert(y.to_string(), o);
     }
+    if let Some(by) = out.copied_by.remove(x) {
+        out.copied_by.insert(y.to_string(), by);
+    }
+    if out.named_copies.remove(x) {
+        out.named_copies.insert(y.to_string());
+    }
+    if let Some(w) = out.wrapped_by.remove(x) {
+        out.wrapped_by.insert(y.to_string(), w);
+    }
+    for r in &mut out.internal_refs {
+        if r.def == x {
+            r.def = y.to_string();
+        }
+        if r.names == x {
+            r.names = y.to_string();
+        }
+    }
     Some(out)
 }

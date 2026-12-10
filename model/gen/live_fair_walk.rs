@@ -293,8 +293,8 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 
 /// The `invariants_hold` code of the cfg's INVARIANT at the 1-based index `k` into
 /// `INVARIANT_NAMES` alone, 0 when it holds, so TLC's `-continue` can check every one on an
-/// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
-/// only as `invariants_hold` runs them, and the runner checks it that way
+/// initial state. With runtime effects, each branch emits only invariant `k`'s own statements
+/// and effects, so checking `1..=N` in order runs every invariant's effects as TLC does
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
     0
 }
@@ -681,15 +681,8 @@ pub mod live {
         let v33: bool = v30 == v32;
         let v34: bool = !v33;
         let v35: bool = v30 == 0i64;
-        let v38: bool = v32 == 0i64;
-        let v39: i64 = if v38 { 1i64 } else { 0i64 };
-        let v40: bool = 0i64 < v39;
-        let v41: bool = v40;
-        let v47: bool = v35 & v34;
-        if !((!(v47) || (!v41 || (v32 != 0)))) {
-            return 1;
-        }
-        if v47 {
+        let v36: bool = v34 & v35;
+        if v36 {
             out[0] |= 1 << 0;
         }
         0
@@ -714,23 +707,6 @@ pub mod live {
             let v15: bool = v3 == 0i64;
             let v24: bool = v15 & v22;
             if !((!(v24) || (v3 != 0))) {
-                return FAULT_EVAL | FAULT_MODULE;
-            }
-        }
-        if k == 2 {
-            let v29: u64 = (t[0] >> 0) & 0x1f;
-            let v30: i64 = (v29 as i64) + 0;
-            let v31: u64 = (s[0] >> 0) & 0x1f;
-            let v32: i64 = (v31 as i64) + 0;
-            let v33: bool = v30 == v32;
-            let v34: bool = !v33;
-            let v35: bool = v30 == 0i64;
-            let v38: bool = v32 == 0i64;
-            let v39: i64 = if v38 { 1i64 } else { 0i64 };
-            let v40: bool = 0i64 < v39;
-            let v41: bool = v40;
-            let v47: bool = v35 & v34;
-            if !((!(v47) || (!v41 || (v32 != 0)))) {
                 return FAULT_EVAL | FAULT_MODULE;
             }
         }

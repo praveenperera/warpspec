@@ -130,6 +130,8 @@ pub struct GenFlags {
     /// `--seq-cap-room`: a sequence a CONSTRAINT caps holds one element past its cap, so a
     /// successor the CONSTRAINT prunes keeps the element TLC reads on it
     pub seq_cap_room: bool,
+    /// `--set-cap`: member capacity for an unbounded sparse set (default 16, up to 64)
+    pub set_cap: Option<u32>,
     pub skip_liveness: bool,
     /// Which of the states Init emits the model keeps
     pub init: InitStates,
@@ -854,6 +856,10 @@ fn run(
     if flags.seq_cap_room {
         args.push(OsString::from("--seq-cap-room"));
     }
+    if let Some(cap) = flags.set_cap {
+        args.push(OsString::from("--set-cap"));
+        args.push(OsString::from(cap.to_string()));
+    }
     if flags.skip_liveness {
         args.push(OsString::from("--skip-liveness"));
     }
@@ -1326,10 +1332,11 @@ pub fn input_key(
         .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE);
     part(
         format!(
-            "{:?} {:?} {} {} {:?} {:?} {} {:?} {:?} {:?} {:?} {:?} {} {} {:?}",
+            "{:?} {:?} {} {:?} {} {:?} {:?} {} {:?} {:?} {:?} {:?} {:?} {} {} {:?}",
             flags.ints,
             flags.seq_words,
             flags.seq_cap_room,
+            flags.set_cap,
             flags.skip_liveness,
             flags.init,
             flags.after_assigned,

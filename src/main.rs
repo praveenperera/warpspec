@@ -284,6 +284,9 @@ struct GeneratorFlags {
     /// CONSTRAINT drops it. Enabled automatically by `check` when needed.
     #[arg(long)]
     seq_cap_room: bool,
+    /// Member capacity for unbounded sparse sets, 1 to 64 (default 16)
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=64))]
+    set_cap: Option<u32>,
     /// Skip liveness, action, and initial-state PROPERTY checks
     #[arg(long)]
     skip_liveness: bool,
@@ -647,6 +650,7 @@ fn main() -> ExitCode {
                 ints: args.generator.ints(),
                 seq_words: args.generator.seq_words,
                 seq_cap_room: args.generator.seq_cap_room,
+                set_cap: args.generator.set_cap,
                 libs: args.generator.libs,
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
@@ -875,6 +879,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             ints: args.generator.ints(),
             seq_words: args.generator.seq_words,
             seq_cap_room: args.generator.seq_cap_room,
+            set_cap: args.generator.set_cap,
             libs: args.generator.libs,
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
@@ -928,6 +933,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 ints: args.generator.ints(),
                 seq_words: args.generator.seq_words,
                 seq_cap_room: args.generator.seq_cap_room,
+                set_cap: args.generator.set_cap,
                 libs: args.generator.libs,
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,

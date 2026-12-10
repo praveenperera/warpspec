@@ -81,3 +81,32 @@ fn a_bare_copy_reading_the_declaration_it_wrapped_is_refused() {
         Verdict::Refused,
     );
 }
+
+/// TLC: an unscoped `Val = 99` or `Init <- MCInit` overrides only the root declaration,
+/// leaving a named INSTANCE's own declaration of that name untouched across tier 0, JIT,
+/// and rustc (exit 0, 1 distinct, 2 generated).
+#[test]
+fn unscoped_override_leaves_separate_named_instance_declaration_untouched() {
+    let inner_val = "---- MODULE InnerVal ----\nVal == 1\n====\n";
+    let main_val = "---- MODULE M ----\nVARIABLE x\nVal == 2\nI == INSTANCE InnerVal\nInit == x = <<Val, I!Val>>\nNext == UNCHANGED x\nInv == x = <<99, 1>>\n====\n";
+    let cfg_val = "CONSTANT Val = 99\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    assert_verdict(
+        "named separate value",
+        main_val,
+        cfg_val,
+        &[("InnerVal", inner_val)],
+        Verdict::Ok(1, 2),
+    );
+
+    let inner_init = "---- MODULE InnerInit ----\nVARIABLE x\nInit == x = 1\n====\n";
+    let main_init = "---- MODULE M ----\nVARIABLE x\nInit == x = 2\nMCInit == x = 3\nI == INSTANCE InnerInit\nNext == UNCHANGED x\nInv == x = 3 /\\ ~I!Init\n====\n";
+    let cfg_init =
+        "CONSTANT Init <- MCInit\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    assert_verdict(
+        "named separate replace",
+        main_init,
+        cfg_init,
+        &[("InnerInit", inner_init)],
+        Verdict::Ok(1, 2),
+    );
+}

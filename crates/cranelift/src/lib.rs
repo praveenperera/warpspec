@@ -11,9 +11,9 @@
 //! - `invariants_hold(s: *const u64) -> u32` is 0 when every invariant holds, else the code of
 //!   the first that fails
 //! - `fingerprint(s: *const u64) -> u64` is the state's fingerprint
-//! - `invariant_failed(s: *const u64, k: u32) -> u32`, for a model without the checker's
-//!   runtime, is the `invariants_hold` code of the invariant at the 1-based index `k` alone, so
-//!   a host can report every invariant a state violates, as TLC's `-continue` does
+//! - `invariant_failed(s: *const u64, k: u32) -> u32` is the `invariants_hold` code of the
+//!   invariant at the 1-based index `k` alone, so a host can report every invariant an initial
+//!   state violates, as TLC's `-continue` does
 //!
 //! Before translation, warpspec-lir's optimizer (`warpspec_lir::opt`) folds and forwards
 //! what it can and replaces each boolean the model computes from a few small bit-fields with
@@ -691,8 +691,7 @@ pub struct EntryPoints {
     pub successors: SuccessorsFn,
     pub invariants_hold: InvariantsFn,
     pub fingerprint: FingerprintFn,
-    /// For a model without the checker's runtime that has `invariant_failed`: a model with it
-    /// runs each invariant's effects only as `invariants_hold` checks them in order
+    /// Optional `invariant_failed(ctx, s, k)` entry point for checking one invariant at a time
     pub invariant_failed: Option<InvariantFailedFn>,
     /// For a model that calls the checker's runtime
     pub rt_start: Option<RtStartFn>,
@@ -824,8 +823,8 @@ impl CompiledModel {
         unsafe { (self.entry.fingerprint)(std::ptr::null_mut(), s.as_ptr()) }
     }
 
-    /// The code of the invariant at the 1-based index `k` alone, 0 when it holds; `None` for a
-    /// model that checks its invariants only in order (see [`EntryPoints::invariant_failed`])
+    /// The code of the invariant at the 1-based index `k` alone, 0 when it holds; `None` when
+    /// the image omits `invariant_failed` (see [`EntryPoints::invariant_failed`])
     pub fn invariant_failed(&self, s: &[u64], k: u32) -> Option<u32> {
         assert_eq!(s.len(), self.words(), "a state of the model's width");
         let f = self.entry.invariant_failed?;
@@ -871,7 +870,7 @@ impl ModelImage {
         if m.meta.runtime {
             exports.push(Export::plain("rt_start"));
         }
-        let one_by_one = !m.meta.runtime && m.func("invariant_failed").is_some();
+        let one_by_one = m.func("invariant_failed").is_some();
         if one_by_one {
             exports.push(Export::abi("invariant_failed"));
         }

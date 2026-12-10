@@ -437,8 +437,8 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 
 /// The `invariants_hold` code of the cfg's INVARIANT at the 1-based index `k` into
 /// `INVARIANT_NAMES` alone, 0 when it holds, so TLC's `-continue` can check every one on an
-/// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
-/// only as `invariants_hold` runs them, and the runner checks it that way
+/// initial state. With runtime effects, each branch emits only invariant `k`'s own statements
+/// and effects, so checking `1..=N` in order runs every invariant's effects as TLC does
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
     0
 }
@@ -877,39 +877,39 @@ pub mod live {
         let v105: bool = v103 & v104;
         let v106: bool = v94 & v105;
         let v107: bool = !v106;
-        let v110: bool = v93 < 2i64;
-        let v117: bool = !v96;
-        let v118: i64 = v93.wrapping_add(1i64);
-        let v119: bool = v85 == v118;
-        let v120: bool = v87 == true;
-        let v122: bool = v120 & v102;
-        let v124: bool = v122 & v104;
-        let v125: bool = v110 & v117;
-        let v126: bool = v125 & v119;
-        let v127: bool = v126 & v124;
-        let v128: bool = v127 & v107;
-        if v128 {
+        let v108: bool = v93 < 2i64;
+        let v109: bool = !v96;
+        let v110: bool = v108 & v109;
+        let v111: i64 = v93.wrapping_add(1i64);
+        let v112: bool = v85 == v111;
+        let v113: bool = v110 & v112;
+        let v114: bool = v87 == true;
+        let v115: bool = v114 & v102;
+        let v116: bool = v115 & v104;
+        let v117: bool = v113 & v116;
+        let v118: bool = v107 & v117;
+        if v118 {
             out[0] |= 1 << 0;
         }
-        let v163: bool = !v98;
-        let v167: bool = v89 == true;
-        let v168: bool = v101 & v167;
-        let v170: bool = v168 & v104;
-        let v171: bool = v110 & v163;
-        let v172: bool = v171 & v119;
-        let v173: bool = v172 & v170;
-        let v174: bool = v173 & v107;
-        if v174 {
+        let v145: bool = !v98;
+        let v146: bool = v108 & v145;
+        let v149: bool = v146 & v112;
+        let v150: bool = v89 == true;
+        let v151: bool = v101 & v150;
+        let v152: bool = v151 & v104;
+        let v153: bool = v149 & v152;
+        let v154: bool = v107 & v153;
+        if v154 {
             out[0] |= 1 << 1;
         }
-        let v209: bool = !v100;
-        let v215: bool = v91 == true;
-        let v216: bool = v103 & v215;
-        let v217: bool = v110 & v209;
-        let v218: bool = v217 & v119;
-        let v219: bool = v218 & v216;
-        let v220: bool = v219 & v107;
-        if v220 {
+        let v181: bool = !v100;
+        let v182: bool = v108 & v181;
+        let v185: bool = v182 & v112;
+        let v186: bool = v91 == true;
+        let v187: bool = v103 & v186;
+        let v188: bool = v185 & v187;
+        let v189: bool = v107 & v188;
+        if v189 {
             out[0] |= 1 << 2;
         }
         0

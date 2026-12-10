@@ -166,6 +166,8 @@ pub enum SiteKind {
     Int,
     /// A sequence longer than its encoding holds
     SeqLen,
+    /// A sparse set with more members than its encoding's capacity holds
+    SetCap,
     /// A value no wider layout holds, such as one outside a finite universe
     Value,
     /// A sequence past the widest one the generator packs, whatever the flags

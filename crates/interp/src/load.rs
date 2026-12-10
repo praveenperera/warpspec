@@ -17,9 +17,12 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use warpspec_sema::cfg::cfg_names;
-use warpspec_sema::scopes::{local_names, sany_levels, unkept_modules, visible_names};
+use warpspec_sema::scopes::{
+    DeclId, Node, Scopes, local_names, sany_levels, unkept_modules, visible_names,
+};
 use warpspec_sema::shadow::{
-    JAVA_DIFFERS, PROOF_OR_REALS as PROOF, STANDARD, modified_bundled_copy, modified_standard_copy,
+    JAVA_DIFFERS, JAVA_STANDARD, PROOF_OR_REALS as PROOF, STANDARD, modified_bundled_copy,
+    modified_standard_copy,
 };
 use warpspec_syntax::cfg::{self, Config, Constant};
 use warpspec_syntax::lower::{self, Ast, Def, Module};
@@ -589,8 +592,13 @@ fn load_inner(
         }
     }
     let mut sources: HashMap<String, Result<Module, String>> = HashMap::new();
+    let mut standard_mods: HashMap<String, (Module, bool)> = HashMap::new();
     for file in checked.sources() {
         if STANDARD.contains(&&*file.name) {
+            if let Ok(m) = lower::lower(&file.module) {
+                let java = JAVA_STANDARD.contains(&&*file.name);
+                standard_mods.insert(file.name.to_string(), (m, java));
+            }
             continue;
         }
         let lowered = lower::lower_selecting(&file.module, &selections);
@@ -623,15 +631,42 @@ fn load_inner(
     let mut out = Vec::new();
     let mut scope = LoadScope {
         sources: &sources,
+        standard: &standard_mods,
         clashes: &clashes,
         scoping: Scoping::default(),
         apart: Apart::new(),
         substitutions: HashSet::new(),
+        instance_params: HashMap::new(),
     };
     load_module(&mut scope, checked.root(), &mut out)?;
     let scoping = scope.scoping;
     let apart = scope.apart;
     let substitutions = scope.substitutions;
+    let instance_params = scope.instance_params;
+    let scopes = Scopes::new(&sources, &standard_mods, checked.root());
+    // Follow TLC's per-declaration scoping for unscoped cfg overrides: an INSTANCE copy's
+    // internal reference reads the override exactly when it stands for the root's declaration
+    {
+        let declared: HashSet<&str> = out
+            .iter()
+            .flat_map(|m| &m.constants)
+            .map(String::as_str)
+            .collect();
+        let unscoped: Vec<&str> = cfg
+            .constants
+            .iter()
+            .filter_map(|c| match c {
+                Constant::Value {
+                    name, module: None, ..
+                }
+                | Constant::Replace {
+                    name, module: None, ..
+                } if !declared.contains(name.name.as_str()) => Some(name.name.as_str()),
+                _ => None,
+            })
+            .collect();
+        follow_internal_refs(&mut out, &scopes, &unscoped, &instance_params)?;
+    }
     let locals = local_names(&sources, checked.root());
     // the cfg sees only what the root module defines or imports, never another module's
     // LOCAL definition
@@ -690,7 +725,9 @@ fn load_inner(
             })
             .collect(),
     };
-    let mut loader = Loader::new(&cfg, &out, scoping, &locals, hidden, standard, interner)?;
+    let mut loader = Loader::new(
+        &cfg, &out, &scopes, scoping, &locals, hidden, standard, interner,
+    )?;
     loader.bind_scopes(&apart);
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(&checked);
@@ -764,6 +801,7 @@ type Apart = HashMap<(String, String), BTreeSet<String>>;
 /// What [`load_module`] reads across the modules it loads
 struct LoadScope<'s> {
     sources: &'s HashMap<String, Result<Module, String>>,
+    standard: &'s HashMap<String, (Module, bool)>,
     clashes: &'s locals::Clashes<'s>,
     /// What it records as it loads them
     scoping: Scoping,
@@ -772,6 +810,8 @@ struct LoadScope<'s> {
     /// Definitions an expansion makes for an instance's substitutions (`I!__sub_x`, and their
     /// copies in an enclosing instance)
     substitutions: HashSet<String>,
+    /// Leading parameter count of each parameterized INSTANCE copy, by (module, def name)
+    instance_params: HashMap<(String, String), usize>,
 }
 
 /// Which names of the loaded modules do not mean what they say in the one namespace
@@ -865,10 +905,60 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
                     .substitutions
                     .extend(x.defs[..inst.subs.len()].iter().map(|d| d.name.clone()));
                 let start = m.defs.len();
-                copied.push(start + inst.subs.len()..start + x.defs.len());
+                let subs = inst.subs.len();
+                copied.push(start + subs..start + x.defs.len());
                 if inst.local && inst.name.is_empty() {
-                    imported.extend(x.defs[inst.subs.len()..].iter().map(|d| d.name.clone()));
+                    imported.extend(x.defs[subs..].iter().map(|d| d.name.clone()));
                 }
+                if !inst.params.is_empty() {
+                    for d in x.defs.iter().skip(subs) {
+                        scope
+                            .instance_params
+                            .insert((m.name.clone(), d.name.clone()), inst.params.len());
+                    }
+                }
+                // Record SANY's declaration-wrapping metadata for INSTANCE copies, matching
+                // `gen/src/frontend.rs` so unscoped cfg overrides bind to the exact same
+                // declarations as TLC
+                let substitutes = group
+                    .iter()
+                    .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
+                let mut wrapped: HashMap<String, Vec<String>> = x.wrapped_by.into_iter().collect();
+                if prefix.is_empty() {
+                    let copied_in: HashMap<String, String> = x.copied_by.into_iter().collect();
+                    let origins_in: HashMap<&str, &str> = x
+                        .origins
+                        .iter()
+                        .map(|(n, (om, _))| (n.as_str(), om.as_str()))
+                        .collect();
+                    for d in x.defs.iter().skip(subs) {
+                        let owner = wrapped
+                            .get(&d.name)
+                            .and_then(|v| v.last())
+                            .map(String::as_str)
+                            .or_else(|| origins_in.get(d.name.as_str()).copied())
+                            .unwrap_or(&inst.module);
+                        let wraps =
+                            substitutes && module_has_params(scope.sources, scope.standard, owner);
+                        if wraps || inst.local {
+                            m.copied_by.insert(d.name.clone(), m.name.clone());
+                        } else if let Some(by) = copied_in.get(&d.name) {
+                            m.copied_by.insert(d.name.clone(), by.clone());
+                        }
+                        if wraps {
+                            wrapped
+                                .entry(d.name.clone())
+                                .or_default()
+                                .push(m.name.clone());
+                        }
+                    }
+                } else {
+                    m.copied_by.extend(x.copied_by);
+                    m.named_copies
+                        .extend(x.defs.iter().skip(subs).map(|d| d.name.clone()));
+                }
+                m.wrapped_by.extend(wrapped);
+                m.internal_refs.extend(x.internal_refs);
                 m.defs.extend(x.defs);
                 m.origins.extend(x.origins);
             }
@@ -935,6 +1025,159 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
         a.expr = lower::resolve_symbols(&a.expr, &user);
     }
     out.push(m);
+    Ok(())
+}
+
+/// Whether `module` or any module it transitively EXTENDS declares a constant or variable,
+/// matching when SANY wraps definitions owned by `module` in a `SubstInNode` on a substituting
+/// bare INSTANCE
+fn module_has_params(
+    sources: &HashMap<String, Result<Module, String>>,
+    standard: &HashMap<String, (Module, bool)>,
+    module: &str,
+) -> bool {
+    let mut todo = vec![module.to_string()];
+    let mut seen = HashSet::new();
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        let m = match (sources.get(&n), standard.get(&n)) {
+            (Some(Ok(m)), _) | (_, Some((m, _))) => m,
+            _ => continue,
+        };
+        if !m.constants.is_empty() || !m.variables.is_empty() {
+            return true;
+        }
+        todo.extend(m.extends.iter().cloned());
+    }
+    false
+}
+
+/// The module and name the definition `d` of module `md` was written as
+fn written_as(md: &Module, d: &Def) -> (String, String) {
+    match md.origins.get(&d.name) {
+        Some((om, on)) => (om.clone(), on.clone()),
+        None => (md.name.clone(), d.name.clone()),
+    }
+}
+
+/// (module index, definition index) of every loaded definition that is the declaration `id`,
+/// matching TLC's unscoped override target (never a named instance's copy, which SANY declares
+/// apart)
+fn declaration_defs(modules: &[Module], id: &DeclId) -> Vec<(usize, usize)> {
+    let holds = |md: &Module, d: &Def| {
+        let named = md.named_copies.contains(&d.name);
+        let by = md.copied_by.get(&d.name);
+        let (from, ok) = match &id.at {
+            Node::Written(e) => (e, !named && by.is_none()),
+            Node::Copied { by: b, from } => (from, by == Some(b) && !named),
+        };
+        ok && written_as(md, d) == (from.clone(), id.name.clone())
+    };
+    let mut held = Vec::new();
+    for (i, md) in modules.iter().enumerate() {
+        for (j, d) in md.defs.iter().enumerate() {
+            if holds(md, d) {
+                held.push((i, j));
+            }
+        }
+    }
+    held
+}
+
+/// Points each INSTANCE copy's internal reference at the unscoped override TLC reads there,
+/// matching `gen/src/frontend.rs::follow_internal_refs`
+fn follow_internal_refs(
+    modules: &mut [Module],
+    scopes: &Scopes<'_>,
+    unscoped: &[&str],
+    instance_params: &HashMap<(String, String), usize>,
+) -> L<()> {
+    struct Overridden<'n> {
+        name: &'n str,
+        id: DeclId,
+        held: Vec<(usize, usize)>,
+    }
+    let overridden: Vec<Overridden> = unscoped
+        .iter()
+        .filter_map(|&name| {
+            let id = scopes.root_node(name)?;
+            let held = declaration_defs(modules, &id);
+            (!held.is_empty()).then_some(Overridden { name, id, held })
+        })
+        .collect();
+    if overridden.is_empty() {
+        return Ok(());
+    }
+    for (i, md) in modules.iter_mut().enumerate() {
+        for r in md.internal_refs.clone() {
+            let Some(x) = md.defs.iter().rposition(|d| d.name == r.def) else {
+                continue;
+            };
+            let at = match &r.copied_by {
+                Some(by) => Node::Copied {
+                    by: by.clone(),
+                    from: r.module.clone(),
+                },
+                None => Node::Written(r.module.clone()),
+            };
+            let stands_for = DeclId {
+                name: r.name.clone(),
+                at,
+            };
+            let follows = overridden
+                .iter()
+                .find(|o| o.id == stands_for)
+                .map(|o| o.name);
+            let reads = md
+                .defs
+                .iter()
+                .rposition(|d| d.name == r.names)
+                .and_then(|c| {
+                    overridden
+                        .iter()
+                        .find(|o| o.held.contains(&(i, c)))
+                        .map(|o| o.name)
+                });
+            let d = md.defs[x].clone();
+            let unread = |body: &Ast| lower::rename(body, &r.names, "\0").is_ok_and(|b| b == *body);
+            match (follows, reads) {
+                (Some(n), Some(m)) if n == m => {}
+                (Some(n), _) => {
+                    if unread(&d.body) {
+                        continue;
+                    }
+                    let twice = md.defs.iter().filter(|e| e.name == r.def).count() > 1;
+                    let leading = instance_params
+                        .get(&(md.name.clone(), r.names.clone()))
+                        .copied()
+                        .unwrap_or(0);
+                    if twice || leading > 0 || d.params.iter().any(|p| p == n) {
+                        return Err(unsupported(format!(
+                            "CONSTANT {n}: {} reads the root's {n} through {}, which TLC overrides there and the interpreter cannot point it at",
+                            r.def, r.names
+                        )));
+                    }
+                    let body = lower::rename(&d.body, &r.names, n)
+                        .map_err(|w| unsupported(format!("CONSTANT {n}: {}: {w}", r.def)))?;
+                    md.defs[x] = Rc::new(Def {
+                        name: d.name.clone(),
+                        params: d.params.clone(),
+                        op_arity: d.op_arity.clone(),
+                        body,
+                    });
+                }
+                (None, Some(m)) if !unread(&d.body) => {
+                    return Err(unsupported(format!(
+                        "CONSTANT {m}: {} reads {}, which an INSTANCE copied apart from the declaration {} was written against, so TLC does not read the override there",
+                        r.def, r.names, r.def
+                    )));
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1083,9 +1326,11 @@ struct StandardScope {
 }
 
 impl<'a> Loader<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         cfg: &Config,
         modules: &'a [Module],
+        scopes: &Scopes<'_>,
         scoping: Scoping,
         locals: &HashSet<String>,
         hidden: HashSet<String>,
@@ -1119,13 +1364,6 @@ impl<'a> Loader<'a> {
             replaced_consts: HashSet::new(),
         };
         for (mi, m) in modules.iter().enumerate() {
-            // an INSTANCE copies a definition apart from the one a module extending the
-            // instantiated module reads, and TLC's cfg reaches only some of the copies
-            for (om, on) in m.origins.values() {
-                l.shared
-                    .entry(on.clone())
-                    .or_insert_with(|| format!("{on}, which an INSTANCE copies from {om}"));
-            }
             for d in &m.defs {
                 let (om, on) = m
                     .origins
@@ -1196,7 +1434,7 @@ impl<'a> Loader<'a> {
                 d.name
             )));
         }
-        l.bind_constants(cfg)?;
+        l.bind_constants(cfg, scopes)?;
         Ok(l)
     }
 
@@ -1231,7 +1469,7 @@ impl<'a> Loader<'a> {
     }
 
     /// The cfg's `X = v` and `X <- Y`, after checking every declared constant has one
-    fn bind_constants(&mut self, cfg: &Config) -> L<()> {
+    fn bind_constants(&mut self, cfg: &Config, scopes: &Scopes<'_>) -> L<()> {
         // a declared constant is one declaration, which every copy substitutes or reads
         let declared: HashSet<&str> = self
             .modules
@@ -1255,6 +1493,26 @@ impl<'a> Loader<'a> {
                 return Err(unsupported(format!(
                     "the cfg's entry for {why}, which TLC gives to some of its declarations alone"
                 )));
+            }
+            // If an unscoped override targets a loaded definition named `n`, every loaded
+            // definition with that name must be the root's declaration (`scopes.root_node(n)`),
+            // matching TLC's per-declaration scoping
+            if !declared.contains(n) && self.index.contains_key(n) {
+                let held = scopes
+                    .root_node(n)
+                    .map(|id| declaration_defs(self.modules, &id))
+                    .unwrap_or_default();
+                let all_match = self.modules.iter().enumerate().all(|(mi, m)| {
+                    m.defs
+                        .iter()
+                        .enumerate()
+                        .all(|(di, d)| d.name != n || held.contains(&(mi, di)))
+                });
+                if !all_match {
+                    return Err(unsupported(format!(
+                        "the cfg's entry for {n}, which does not match every loaded declaration of {n}"
+                    )));
+                }
             }
         }
         for c in &cfg.constants {
@@ -3890,5 +4148,155 @@ mod tests {
                 "{skipped} must not run at startup: {defined_at_startup:?}"
             );
         }
+    }
+
+    #[test]
+    fn unscoped_cfg_overrides_follow_tlc_instance_declaration_scoping() {
+        type InstCase = (
+            &'static str,
+            &'static [(&'static str, &'static str)],
+            &'static str,
+            &'static str,
+        );
+        let cases: &[InstCase] = &[
+            (
+                "named_separate",
+                &[
+                    ("Inner", "---- MODULE Inner ----\nVal == 1\n====\n"),
+                    (
+                        "NamedSeparate",
+                        "---- MODULE NamedSeparate ----\nVARIABLE x\nVal == 2\nI == INSTANCE Inner\nInit == x = <<Val, I!Val>>\nNext == UNCHANGED x\nInv == x = <<99, 1>>\n====\n",
+                    ),
+                ],
+                "NamedSeparate",
+                "CONSTANT Val = 99\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            ),
+            (
+                "named_shared_base",
+                &[
+                    ("Base", "---- MODULE Base ----\nVal == 1\n====\n"),
+                    (
+                        "Other",
+                        "---- MODULE Other ----\nEXTENDS Base\nRead == Val\n====\n",
+                    ),
+                    (
+                        "NamedSharedBase",
+                        "---- MODULE NamedSharedBase ----\nEXTENDS Base\nVARIABLE x\nI == INSTANCE Other\nInit == x = <<Val, I!Val, I!Read>>\nNext == UNCHANGED x\nInv == x = <<99, 1, 99>>\n====\n",
+                    ),
+                ],
+                "NamedSharedBase",
+                "CONSTANT Val = 99\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            ),
+            (
+                "named_replace",
+                &[
+                    (
+                        "Inner",
+                        "---- MODULE Inner ----\nVARIABLE x\nInit == x = 1\n====\n",
+                    ),
+                    (
+                        "NamedReplace",
+                        "---- MODULE NamedReplace ----\nVARIABLE x\nInit == x = 2\nMCInit == x = 3\nI == INSTANCE Inner\nNext == UNCHANGED x\nInv == x = 3 /\\ ~I!Init\n====\n",
+                    ),
+                ],
+                "NamedReplace",
+                "CONSTANT Init <- MCInit\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            ),
+        ];
+        for (tag, files, main, cfg) in cases {
+            let dir = std::env::temp_dir()
+                .join(format!("warpspec-interp-inst-{tag}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create tempdir");
+            for (name, body) in *files {
+                std::fs::write(dir.join(format!("{name}.tla")), body).expect("write tla");
+            }
+            let spec = dir.join(format!("{main}.tla"));
+            let cfg_path = dir.join(format!("{main}.cfg"));
+            std::fs::write(&cfg_path, cfg).expect("write cfg");
+            let res = crate::check(
+                &spec,
+                &cfg_path,
+                &Options::default(),
+                crate::Limits::default(),
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+            let run = res.unwrap_or_else(|e| panic!("{tag}: {e:?}"));
+            assert_eq!(
+                run.verdict,
+                crate::Verdict::Passed,
+                "{tag}: {:?}",
+                run.verdict
+            );
+            assert_eq!(
+                (run.stats.distinct, run.stats.generated, run.stats.depth),
+                (1, 2, 1),
+                "{tag}"
+            );
+        }
+    }
+
+    #[test]
+    fn unused_unbounded_choose_in_startup_is_ignored_like_tlc_and_evaluated_one_raises() {
+        let dir =
+            std::env::temp_dir().join(format!("warpspec-interp-unbounded-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        std::fs::write(
+            dir.join("Inner.tla"),
+            "---- MODULE Inner ----\nCONSTANT V\nNone == CHOOSE v : v \\notin V\n====\n",
+        )
+        .expect("write Inner");
+        std::fs::write(
+            dir.join("Unused.tla"),
+            "---- MODULE Unused ----\nCONSTANT V\nVARIABLE x\nP == INSTANCE Inner\nNone == CHOOSE v : v \\notin V\nInit == x = 0\nNext == UNCHANGED x\n====\n",
+        )
+        .expect("write Unused");
+        std::fs::write(
+            dir.join("Unused.cfg"),
+            "CONSTANT V = {1}\nCONSTANT None = None\nINIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("write Unused cfg");
+        let run = crate::check(
+            &dir.join("Unused.tla"),
+            &dir.join("Unused.cfg"),
+            &Options::default(),
+            crate::Limits::default(),
+        )
+        .expect("unused P!None must not refuse startup");
+        assert_eq!(run.verdict, crate::Verdict::Passed);
+        assert_eq!(
+            (run.stats.distinct, run.stats.generated, run.stats.depth),
+            (1, 2, 1)
+        );
+
+        std::fs::write(
+            dir.join("Used.tla"),
+            "---- MODULE Used ----\nEXTENDS TLC\nVARIABLE x\nBad == CHOOSE v : PrintT(\"nope\") /\\ v # 1\nInit == x = Bad\nNext == UNCHANGED x\n====\n",
+        )
+        .expect("write Used");
+        std::fs::write(
+            dir.join("Used.cfg"),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("write Used cfg");
+        let run = crate::check(
+            &dir.join("Used.tla"),
+            &dir.join("Used.cfg"),
+            &Options::default(),
+            crate::Limits::default(),
+        )
+        .expect("evaluated unbounded CHOOSE returns TLC eval verdict");
+        assert!(
+            matches!(run.verdict, crate::Verdict::InitError { .. }),
+            "expected InitError, got {:?}",
+            run.verdict
+        );
+        assert!(
+            run.prints.is_empty(),
+            "body must not evaluate: {:?}",
+            run.prints
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

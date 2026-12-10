@@ -791,8 +791,11 @@ impl Report {
             } else {
                 ""
             };
+            let set_cap = room
+                .set_cap
+                .map_or(String::new(), |n| format!(" and --set-cap {n}"));
             println!(
-                "A value outgrew the state encoding, so the check ran again from the start with a wider one {} time{}, ending at --int-bits {} and --seq-words {words}{cap_room}.",
+                "A value outgrew the state encoding, so the check ran again from the start with a wider one {} time{}, ending at --int-bits {} and --seq-words {words}{set_cap}{cap_room}.",
                 log.steps.len(),
                 plural(log.steps.len() as u64),
                 room.int_bits
@@ -1282,6 +1285,7 @@ pub fn limit_hint(cause: Option<&crate::widen::Cause>, notes: &[String]) -> Opti
         Some(Cause::Site(s)) if s.kind == SiteKind::Int => "bound the integer in TypeOK or a CONSTRAINT, or pass a larger --int-bits; past 32 bits TLC's integers overflow too".to_string(),
         Some(Cause::Site(s)) if s.kind == SiteKind::Cut => "TLC checks the invariants on a successor the CONSTRAINT prunes, which here holds more elements than the cap that sizes the sequence: pass --seq-cap-room for one element more (a check that widens sets it itself), or guard the action that grows it with `Len(s) < k` so the CONSTRAINT never prunes it".to_string(),
         Some(Cause::Site(s)) if s.kind == SiteKind::SeqLen => "bound the sequence's length with `Len(s) <= k` in TypeOK or a CONSTRAINT, or pass a larger --seq-words".to_string(),
+        Some(Cause::Site(s)) if s.kind == SiteKind::SetCap => "bound the set's size with `Cardinality(s) <= k` in TypeOK or a CONSTRAINT, or pass a larger --set-cap (up to 64)".to_string(),
         _ => overflow_hint(notes),
     })
 }

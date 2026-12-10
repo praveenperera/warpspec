@@ -497,27 +497,40 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     let mut seen = FpSet::default();
-    let mut cur: Vec<P::St> = P::init().iter().filter(|s| seen.insert(P::fingerprint(s))).copied().collect();
-    // TLC's -continue checks every invariant on an initial state, kept or pruned, and any
-    // that fails to evaluate stops it inside Init
+    let mut cur = Vec::new();
+    // TLC's -continue checks every invariant on an initial state in Init's order, kept or
+    // pruned, and any that fails to evaluate stops it inside Init
     let mut before = BTreeSet::new();
-    let mut init_fatal = false;
-    let mut init_failed = |code: u32| {
-        let f = Failure::Invariant(code);
-        init_fatal |= fatal::<P>(f);
-        before.insert(f);
-    };
-    for s in &cur {
-        scan_invariants::<P>(s, InvariantScan::for_continue(1), |c, _| init_failed(c));
-    }
-    for &c in P::meta().init_pruned {
-        if let PrunedCheck::Invariant { code, .. } = PrunedCheck::parse::<P>(c) {
-            init_failed(code);
+    for (at, item) in crate::init_order::items::<P>() {
+        crate::init_order::start_through::<P>(at);
+        let mut init_fatal = false;
+        match item {
+            crate::init_order::Item::Kept(i) => {
+                let s = &P::init()[i];
+                if seen.insert(P::fingerprint(s)) {
+                    cur.push(*s);
+                    scan_invariants::<P>(s, InvariantScan::for_continue(1), |c, _| {
+                        let f = Failure::Invariant(c);
+                        init_fatal |= fatal::<P>(f);
+                        before.insert(f);
+                    });
+                }
+            }
+            crate::init_order::Item::Pruned(j) => {
+                if let PrunedCheck::Invariant { code, .. } =
+                    PrunedCheck::parse::<P>(P::meta().init_pruned[j])
+                {
+                    let f = Failure::Invariant(code);
+                    init_fatal |= fatal::<P>(f);
+                    before.insert(f);
+                }
+            }
+        }
+        if init_fatal {
+            return None;
         }
     }
-    if init_fatal {
-        return None;
-    }
+    crate::rt::start_rest();
     let init = cur.len() as u64;
     let mut generated = P::meta().init_generated;
     let mut depth = 1u64;

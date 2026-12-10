@@ -104,6 +104,10 @@ pub(crate) struct Args {
     /// each successor rather than as the sequence's bound
     #[arg(long)]
     pub(crate) seq_cap_room: bool,
+    /// Member capacity for a sparse set whose invariants and constraints give no Cardinality
+    /// bound, 1 to 64 (default 16)
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub(crate) set_cap: Option<u32>,
     /// Write what the run tells warpspec here as typed JSON (`warpspec_trace::gen_meta`):
     /// first the contract it is read under (`warpspec_trace::GENERATOR_CONTRACT`), then,
     /// once the run ends, its notes, prints, effects, overflow sites, actions and failure

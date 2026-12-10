@@ -478,7 +478,7 @@
       "type": "object",
       "required": ["kind"],
       "properties": {
-        "kind": { "enum": ["int", "seq_len", "limit", "cut", "value", "fingerprint", "evaluation_error", "fork", "unknown", "same_level"] },
+        "kind": { "enum": ["int", "seq_len", "set_cap", "limit", "cut", "value", "fingerprint", "evaluation_error", "fork", "unknown", "same_level"] },
         "at": { "type": "string" },
         "detail": { "type": "string" }
       }
@@ -490,7 +490,8 @@
       "properties": {
         "int_bits": { "type": "integer", "minimum": 1, "maximum": 32 },
         "seq_words": { "type": ["integer", "null"], "minimum": 1, "maximum": 16, "description": "null: the generator's own choice of one or two words" },
-        "seq_cap_room": { "type": "boolean", "description": "Whether a sequence a CONSTRAINT caps held one element past its cap (--seq-cap-room)" }
+        "seq_cap_room": { "type": "boolean", "description": "Whether a sequence a CONSTRAINT caps held one element past its cap (--seq-cap-room)" },
+        "set_cap": { "type": ["integer", "null"], "minimum": 1, "maximum": 64, "description": "Member capacity for unbounded sparse sets (--set-cap)" }
       }
     },
     "stop": {

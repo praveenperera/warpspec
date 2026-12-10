@@ -354,8 +354,8 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 
 /// The `invariants_hold` code of the cfg's INVARIANT at the 1-based index `k` into
 /// `INVARIANT_NAMES` alone, 0 when it holds, so TLC's `-continue` can check every one on an
-/// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
-/// only as `invariants_hold` runs them, and the runner checks it that way
+/// initial state. With runtime effects, each branch emits only invariant `k`'s own statements
+/// and effects, so checking `1..=N` in order runs every invariant's effects as TLC does
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
     0
 }
@@ -747,30 +747,29 @@ pub mod live {
             let v29: i64 = v28.wrapping_add(1i64);
             let v30: bool = v26 == v29;
             let v31: bool = v26 == 0i64;
-            let v34: bool = v30 | v31;
-            let v37: bool = v26 == v28;
-            let v39: bool = v34 | v37;
-            if v39 {
+            let v32: bool = v30 | v31;
+            let v33: bool = v26 == v28;
+            let v34: bool = v32 | v33;
+            if v34 {
                 out[0] |= 1 << 0;
             }
         }
-        let v41: u64 = (t[0] >> 0) & 0x1f;
-        let v42: i64 = (v41 as i64) + 0;
-        let v43: u64 = (s[0] >> 0) & 0x1f;
-        let v44: i64 = (v43 as i64) + 0;
-        let v45: bool = v42 == v44;
-        let v46: bool = !v45;
-        let v49: bool = v44 < 3i64;
-        let v50: i64 = v44.wrapping_add(1i64);
-        let v51: bool = v42 == v50;
-        let v56: bool = v49 & v51;
-        let v57: bool = v56 & v46;
-        let v54: bool = v44 == 3i64;
-        let v55: bool = v42 == 0i64;
-        let v60: bool = v54 & v55;
-        let v62: bool = v60 & v46;
-        let v63: bool = v57 | v62;
-        if v63 {
+        let v36: u64 = (t[0] >> 0) & 0x1f;
+        let v37: i64 = (v36 as i64) + 0;
+        let v38: u64 = (s[0] >> 0) & 0x1f;
+        let v39: i64 = (v38 as i64) + 0;
+        let v40: bool = v37 == v39;
+        let v41: bool = !v40;
+        let v42: bool = v39 < 3i64;
+        let v43: i64 = v39.wrapping_add(1i64);
+        let v44: bool = v37 == v43;
+        let v45: bool = v42 & v44;
+        let v46: bool = v39 == 3i64;
+        let v47: bool = v37 == 0i64;
+        let v48: bool = v46 & v47;
+        let v49: bool = v45 | v48;
+        let v50: bool = v41 & v49;
+        if v50 {
             out[0] |= 1 << 1;
         }
         0

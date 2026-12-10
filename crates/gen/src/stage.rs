@@ -3366,6 +3366,9 @@ pub enum Why {
     /// A sequence longer than its encoding holds, which `--seq-words` sets where no
     /// invariant, TypeOK or CONSTRAINT bounds its length
     SeqLen,
+    /// A sparse set with more members than its encoding's capacity holds, which `--set-cap`
+    /// sets where no invariant or CONSTRAINT bounds its Cardinality
+    SetCap,
     /// A value outside the packed state representation: outside a finite universe, record
     /// shape, fixed function domain, or sparse set key/capacity limit. warpspec's own
     /// encoding limit, which TLC does not have
@@ -3398,6 +3401,7 @@ impl Why {
         match self {
             Why::Int => SiteKind::Int,
             Why::SeqLen | Why::SeqCut => SiteKind::SeqLen,
+            Why::SetCap => SiteKind::SetCap,
             Why::EncodingLimit | Why::EvalUncertain | Why::Form => SiteKind::Value,
             Why::Limit => SiteKind::Limit,
             Why::Cut => SiteKind::Cut,
@@ -3684,25 +3688,60 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Files the shape of each part of `v`, stored into the type `t` that `Ty::infer` gave the
     /// variable `path`, whose domain differs from the type's: a tuple of another length or a
     /// record with other fields, which Init's values did not show
-    pub fn want_shape(&self, path: &str, t: &Ty, v: &V) {
-        let (keys, sub): (Vec<CV>, Vec<(String, &Ty)>) = match t {
-            Ty::Rec(fs) => (
-                fs.iter().map(|(n, _)| CV::Str(n.clone())).collect(),
-                fs.iter()
-                    .map(|(n, ft)| (format!("{path}.{n}"), ft))
-                    .collect(),
-            ),
-            Ty::Fun(kv) => (
-                kv.iter().map(|(k, _)| k.clone()).collect(),
-                kv.iter()
-                    .map(|(_, ft)| (format!("{path}[_]"), ft))
-                    .collect(),
-            ),
+    pub fn want_shape(&self, path: &str, t: &Ty, lay: &Lay, v: &V) {
+        type SubField<'t> = (String, &'t Ty, Option<&'t Lay>);
+        let (keys, sub): (Vec<CV>, Vec<SubField<'_>>) = match t {
+            Ty::Rec(fs) => {
+                let lfs = match lay {
+                    Lay::Rec(lfs) => Some(lfs.as_slice()),
+                    _ => None,
+                };
+                (
+                    fs.iter().map(|(n, _)| CV::Str(n.clone())).collect(),
+                    fs.iter()
+                        .enumerate()
+                        .map(|(i, (n, ft))| {
+                            (
+                                format!("{path}.{n}"),
+                                ft,
+                                lfs.and_then(|s| s.get(i).map(|(_, l)| l)),
+                            )
+                        })
+                        .collect(),
+                )
+            }
+            Ty::Fun(kv) => {
+                let lkv = match lay {
+                    Lay::Fun(lkv) => Some(lkv.as_slice()),
+                    _ => None,
+                };
+                (
+                    kv.iter().map(|(k, _)| k.clone()).collect(),
+                    kv.iter()
+                        .enumerate()
+                        .map(|(i, (_, ft))| {
+                            (
+                                format!("{path}[_]"),
+                                ft,
+                                lkv.and_then(|s| s.get(i).map(|(_, l)| l)),
+                            )
+                        })
+                        .collect(),
+                )
+            }
             Ty::Seq { elem, .. } => {
                 if let Some(g) = graph(v) {
                     for (_, x) in &g {
-                        self.want_shape(&format!("{path}[_]"), elem, x);
+                        self.want_shape(&format!("{path}[_]"), elem, lay, x);
                     }
+                }
+                return;
+            }
+            Ty::Set(u) if u.len() > crate::ty::MAX_SET_BITS => {
+                if let Lay::Sparse(st, ..) = lay
+                    && let Ty::Sparse { elem, .. } = &**st
+                {
+                    self.want_sparse_members(u, elem, v);
                 }
                 return;
             }
@@ -3732,9 +3771,343 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             return;
         }
-        for ((_, x), (p, ft)) in g.iter().zip(sub) {
-            self.want_shape(&p, ft, x);
+        for ((_, x), (p, ft, fl)) in g.iter().zip(sub) {
+            self.want_shape(&p, ft, fl.unwrap_or(lay), x);
         }
+    }
+
+    /// Widens an inferred universe `u` that was sparsified (`u.len() > MAX_SET_BITS`) with
+    /// any members stored by `v` that `have` (the sparse element type) cannot encode (for
+    /// instance a new record variant shape that only became reachable after an earlier round).
+    fn want_sparse_members(&self, u: &Univ, have: &Ty, v: &V) {
+        if u.tag.is_none() {
+            return;
+        }
+        match v {
+            V::C(c) => {
+                if let Ok(xs) = c.elems() {
+                    for x in &xs {
+                        if self.key_const(have, x).is_none() {
+                            want(u, x);
+                        }
+                    }
+                }
+            }
+            V::Elems(xs) => {
+                for x in xs {
+                    match x {
+                        V::C(c) if self.key_const(have, c).is_none() => want(u, c),
+                        V::C(_) => {}
+                        _ => {
+                            if let Some(ps) = possible(self, x) {
+                                for p in &ps {
+                                    if self.key_const(have, p).is_none() {
+                                        want_listed_ext(u, p, runtime_extent_of_v(x, p));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            V::Set(w, _) => {
+                for (i, x) in w.list.iter().enumerate() {
+                    if self.key_const(have, x).is_none() {
+                        want_listed_ext(u, x, w.runtime_extent(i));
+                    }
+                }
+            }
+            V::Sparse(t_v, ..) => {
+                if ty_covered_by(have, t_v) {
+                    return;
+                }
+                let mut added = Vec::new();
+                collect_missing_sparse_vals(have, t_v, &mut added);
+                for x in &added {
+                    if self.key_const(have, x).is_none() {
+                        want_listed(u, x);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Whether every value encodable by `got` is already encodable by `have`.
+fn ty_covered_by(have: &Ty, got: &Ty) -> bool {
+    if have == got {
+        return true;
+    }
+    match (have, got) {
+        (Ty::Bool, Ty::Bool) => true,
+        (
+            Ty::Int {
+                lo: Some(hl),
+                hi: Some(hh),
+                ..
+            },
+            Ty::Int {
+                lo: Some(gl),
+                hi: Some(gh),
+                ..
+            },
+        ) => *hl <= *gl && *gh <= *hh,
+        (Ty::Enum(hu), Ty::Enum(gu)) => gu.list.iter().all(|x| hu.idx.contains_key(x)),
+        (
+            Ty::Enum(hu),
+            Ty::Int {
+                lo: Some(gl),
+                hi: Some(gh),
+                ..
+            },
+        ) => (*gl..=*gh).all(|k| hu.idx.contains_key(&CV::Int(k))),
+        (Ty::Rec(hf), Ty::Rec(gf)) => {
+            hf.len() == gf.len()
+                && hf
+                    .iter()
+                    .zip(gf)
+                    .all(|((hn, ht), (gn, gt))| hn == gn && ty_covered_by(ht, gt))
+        }
+        (Ty::Fun(hk), Ty::Fun(gk)) => {
+            hk.len() == gk.len()
+                && hk
+                    .iter()
+                    .zip(gk)
+                    .all(|((h, ht), (g, gt))| h == g && ty_covered_by(ht, gt))
+        }
+        (
+            Ty::Var {
+                shapes: hs,
+                fields: hf,
+            },
+            Ty::Var {
+                shapes: gs,
+                fields: gf,
+            },
+        ) => {
+            gs.list.iter().all(|sh| hs.idx.contains_key(sh))
+                && gf.iter().all(|(n, gt)| {
+                    hf.iter()
+                        .find(|(m, _)| m == n)
+                        .is_some_and(|(_, ht)| ty_covered_by(ht, gt))
+                })
+        }
+        (
+            Ty::Var {
+                shapes: hs,
+                fields: hf,
+            },
+            Ty::Rec(gf),
+        ) => {
+            let sh = CV::set(gf.iter().map(|(n, _)| CV::Str(n.clone())).collect());
+            hs.idx.contains_key(&sh)
+                && gf.iter().all(|(n, gt)| {
+                    hf.iter()
+                        .find(|(m, _)| m == n)
+                        .is_some_and(|(_, ht)| ty_covered_by(ht, gt))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Lists sample concrete values of `ty` sufficient for `Ty::elem_of` to recover `ty`'s full
+/// shape and bounds (endpoints for integer intervals, every member for enums/booleans).
+fn list_ty_vals(ty: &Ty, cap: usize) -> Option<Vec<CV>> {
+    match ty {
+        Ty::Bool => Some(vec![CV::Bool(false), CV::Bool(true)]),
+        Ty::Int {
+            lo: Some(lo),
+            hi: Some(hi),
+            ..
+        } => {
+            if lo == hi {
+                Some(vec![CV::Int(*lo)])
+            } else {
+                Some(vec![CV::Int(*lo), CV::Int(*hi)])
+            }
+        }
+        Ty::Enum(u) => (u.list.len() <= cap).then(|| u.list.clone()),
+        Ty::Rec(fs) => {
+            let cols: Vec<Vec<CV>> = fs
+                .iter()
+                .map(|(_, ft)| list_ty_vals(ft, cap))
+                .collect::<Option<_>>()?;
+            if cols.iter().any(Vec::is_empty) {
+                return Some(Vec::new());
+            }
+            let base: Vec<(String, CV)> = fs
+                .iter()
+                .zip(&cols)
+                .map(|((n, _), vs)| (n.clone(), vs[0].clone()))
+                .collect();
+            let mut out = vec![CV::rec(base.clone())];
+            for (i, vs) in cols.iter().enumerate() {
+                for v in vs.iter().skip(1) {
+                    if out.len() >= cap {
+                        return Some(out);
+                    }
+                    let mut row = base.clone();
+                    row[i].1 = v.clone();
+                    out.push(CV::rec(row));
+                }
+            }
+            Some(out)
+        }
+        Ty::Fun(kv) => {
+            let cols: Vec<Vec<CV>> = kv
+                .iter()
+                .map(|(_, ft)| list_ty_vals(ft, cap))
+                .collect::<Option<_>>()?;
+            if cols.iter().any(Vec::is_empty) {
+                return Some(Vec::new());
+            }
+            let base: Vec<(CV, CV)> = kv
+                .iter()
+                .zip(&cols)
+                .map(|((k, _), vs)| (k.clone(), vs[0].clone()))
+                .collect();
+            let mut out = vec![CV::fun(base.clone())];
+            for (i, vs) in cols.iter().enumerate() {
+                for v in vs.iter().skip(1) {
+                    if out.len() >= cap {
+                        return Some(out);
+                    }
+                    let mut row = base.clone();
+                    row[i].1 = v.clone();
+                    out.push(CV::fun(row));
+                }
+            }
+            Some(out)
+        }
+        _ => None,
+    }
+}
+
+/// Collects values representable by `got` that `have` cannot encode (such as new variant
+/// record shapes or wider field types), keeping the listing small by skipping shapes already
+/// covered by `have`.
+fn collect_missing_sparse_vals(have: &Ty, got: &Ty, out: &mut Vec<CV>) {
+    const CAP: usize = 4096;
+    let list_shape = |sh: &CV, fields: &[(String, Ty)], out: &mut Vec<CV>| {
+        if crate::ty::is_atom_shape(sh) {
+            out.push(sh.clone());
+            return;
+        }
+        let Ok(names) = sh.elems() else { return };
+        let mut rec_fields = Vec::with_capacity(names.len());
+        for n in names {
+            let CV::Str(s) = n else { return };
+            let Some((_, ft)) = fields.iter().find(|(m, _)| m == &s) else {
+                return;
+            };
+            rec_fields.push((s, ft.clone()));
+        }
+        if let Some(vs) = list_ty_vals(&Ty::Rec(rec_fields), CAP) {
+            out.extend(vs);
+        }
+    };
+    match (have, got) {
+        (
+            Ty::Var {
+                shapes: hs,
+                fields: hf,
+            },
+            Ty::Var {
+                shapes: gs,
+                fields: gf,
+            },
+        ) => {
+            for sh in &gs.list {
+                if !hs.idx.contains_key(sh) {
+                    list_shape(sh, gf, out);
+                    continue;
+                }
+                let Ok(names) = sh.elems() else { continue };
+                let field_grew = names.iter().any(|n| {
+                    let CV::Str(s) = n else { return false };
+                    let h = hf.iter().find(|(m, _)| m == s).map(|(_, t)| t);
+                    let g = gf.iter().find(|(m, _)| m == s).map(|(_, t)| t);
+                    match (h, g) {
+                        (Some(ht), Some(gt)) => !ty_covered_by(ht, gt),
+                        _ => h != g,
+                    }
+                });
+                if field_grew {
+                    list_shape(sh, gf, out);
+                }
+            }
+        }
+        (Ty::Var { shapes: hs, .. }, Ty::Rec(gf)) => {
+            let sh = CV::set(gf.iter().map(|(n, _)| CV::Str(n.clone())).collect());
+            if !hs.idx.contains_key(&sh)
+                && let Some(vs) = list_ty_vals(got, CAP)
+            {
+                out.extend(vs);
+            }
+        }
+        (_, got) => {
+            if let Some(vs) = list_ty_vals(got, CAP) {
+                out.extend(vs);
+            }
+        }
+    }
+}
+
+/// Combines two optional integer extents.
+fn join_ext(a: Option<(i64, i64)>, b: Option<(i64, i64)>) -> Option<(i64, i64)> {
+    match (a, b) {
+        (Some((l1, h1)), Some((l2, h2))) => Some((l1.min(l2), h1.max(h2))),
+        (x, y) => x.or(y),
+    }
+}
+
+/// The integer extent of ONLY the runtime-valued sub-expressions of `v` that produced `c`,
+/// ignoring constant sub-expressions (so constant graph node IDs or model indices inside a
+/// tuple like `<<lvl, node_a, node_b>>` are not mistaken for creeping runtime arithmetic).
+fn runtime_extent_of_v(v: &V, c: &CV) -> Option<(i64, i64)> {
+    match (v, c) {
+        (V::C(_), _) => None,
+        (V::I(_), CV::Int(k)) => Some((*k, *k)),
+        (V::E(..), CV::Int(k)) => Some((*k, *k)),
+        (V::Tup(vs), CV::Tup(cs)) if vs.len() == cs.len() => {
+            vs.iter().zip(cs).fold(None, |acc, (vi, ci)| {
+                join_ext(acc, runtime_extent_of_v(vi, ci))
+            })
+        }
+        (V::Rec(vfs), CV::Rec(cfs)) => cfs.iter().fold(None, |acc, (k, ci)| {
+            let sub = vfs
+                .iter()
+                .find(|(m, _)| m == k)
+                .map(|(_, vi)| runtime_extent_of_v(vi, ci))
+                .unwrap_or_else(|| ci.int_extent());
+            join_ext(acc, sub)
+        }),
+        (V::Fun(vkv), CV::Fun(ckv)) => ckv.iter().fold(None, |acc, (k, ci)| {
+            let sub = vkv
+                .iter()
+                .find(|(m, _)| m == k)
+                .map(|(_, vi)| runtime_extent_of_v(vi, ci))
+                .unwrap_or_else(|| ci.int_extent());
+            join_ext(acc, sub)
+        }),
+        (_, c) => c.int_extent(),
+    }
+}
+
+/// Files a request to widen `u` with `x` using `ext` as the runtime integer extent to check
+/// against `u.room`.
+pub fn want_listed_ext(u: &Univ, x: &CV, ext: Option<(i64, i64)>) {
+    let (Some(room), Some((a, b)), Some(t)) = (u.room, ext, &u.tag) else {
+        want(u, x);
+        return;
+    };
+    if (room.span.0 <= a && b <= room.span.1) || u.idx.contains_key(x) {
+        want(u, x);
+    } else if room.open {
+        PAST_ROOM.with(|p| p.borrow_mut().push((t.clone(), x.clone(), room.slack)));
+        want(u, x);
     }
 }
 
@@ -3746,16 +4119,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 /// room, and past a held room, as past an integer leaf's encoding, storing the value stops
 /// the run as an overflow
 pub fn want_listed(u: &Univ, x: &CV) {
-    let (Some(room), Some((a, b)), Some(t)) = (u.room, x.int_extent(), &u.tag) else {
-        want(u, x);
-        return;
-    };
-    if (room.span.0 <= a && b <= room.span.1) || u.idx.contains_key(x) {
-        want(u, x);
-    } else if room.open {
-        PAST_ROOM.with(|p| p.borrow_mut().push((t.clone(), x.clone(), room.slack)));
-        want(u, x);
-    }
+    want_listed_ext(u, x, x.int_extent());
 }
 
 /// One constant of the same shape as a runtime value, to infer its type from: the least
@@ -7874,7 +8238,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         // value's range, so it widens this one only within its room, unless
                         // it is a copy (see `PAST_ROOM`)
                         None => {
-                            want_listed(u, x);
+                            want_listed_ext(u, x, w.runtime_extent(i));
                             let k = overflow(Why::EncodingLimit, "set", "members of its universe");
                             self.check(cx, format!("(({code} >> {}) & 1) == 0", i % 64), k)
                         }
@@ -7907,7 +8271,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     match x {
                         V::C(c) => want(u, c),
                         _ => match possible(self, x) {
-                            Some(ps) => ps.iter().for_each(|p| want_listed(u, p)),
+                            Some(ps) => ps
+                                .iter()
+                                .for_each(|p| want_listed_ext(u, p, runtime_extent_of_v(x, p))),
                             None => self.want_dyn(u, x),
                         },
                     }
@@ -11050,7 +11416,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     picked.first().map(|(v, _)| v)
                 ));
             };
-            let u = Rc::new(Univ::new(list));
+            let mut u_raw = Univ::new(list);
+            let mut exts: Vec<Option<(i64, i64)>> = vec![None; u_raw.len()];
+            for ((v, g), vals) in picked.iter().zip(&each) {
+                if matches!(g, C(CV::Bool(false))) {
+                    continue;
+                }
+                for val in vals {
+                    if let Some(&idx) = u_raw.idx.get(val) {
+                        exts[idx] = join_ext(exts[idx], runtime_extent_of_v(v, val));
+                    }
+                }
+            }
+            u_raw = u_raw.with_runtime_extents(exts);
+            let u = Rc::new(u_raw);
             let mut from: Vec<Vec<V>> = vec![Vec::new(); u.len()];
             // per word, the bits images set by their index, and the bits they may set
             let mut runs: Vec<(Vec<String>, u64)> = vec![(Vec::new(), 0); u.words()];
@@ -11757,6 +12136,34 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             self.raise_folded_cuts_from(cx, &seen, cut_from);
         }
         Ok(cv)
+    }
+
+    /// Evaluates `x` only where `c` is `want` (as `ev_reached` does), converts the result to a
+    /// Boolean while still under that guard, and if `x` folds to a constant Boolean, raises any
+    /// sequence cut created while evaluating it or read through primed variables
+    pub(crate) fn ev_bool_reached_raising_cuts(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        c: &V,
+        want: bool,
+        x: &'a Ast,
+    ) -> R<Option<V>> {
+        let cut_from = cx.cut.len();
+        let outer = cx.primed_seen.replace(BTreeSet::new());
+        let v = self.reached_with(cx, c, want, |cx| {
+            let v = self.ev(cx, env, x)?;
+            self.expect_bool(cx, v)
+        });
+        let seen = std::mem::replace(&mut cx.primed_seen, outer).unwrap_or_default();
+        if let Some(o) = &mut cx.primed_seen {
+            o.extend(seen.iter().cloned());
+        }
+        let v = v?;
+        if matches!(v, Some(V::C(CV::Bool(_)))) {
+            self.raise_folded_cuts_from(cx, &seen, cut_from);
+        }
+        Ok(v)
     }
 
     /// Evaluates `x` only where `c` is `want` (as `ev_reached` does) and, if `x` folds to a
@@ -15349,8 +15756,34 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.reached_with(cx, c, want, |cx| self.ev(cx, env, x))
     }
 
+    /// Maps an `EVAL_ERROR` message to the check `Kind` TLC stops with
+    pub(crate) fn eval_error_check_kind(m: &str) -> Kind {
+        eval_error_check_kind(m)
+    }
+
+    /// Converts `v` to a Boolean inside the current `cx.conds` guard: interned handles emit
+    /// their Boolean-tag check here (so it stays guarded), and values that cannot be Booleans
+    /// raise TLC's core evaluation error before any later operand can fold them away
+    pub(crate) fn expect_bool(&self, cx: &mut Cx, v: V) -> R<V> {
+        let v = self.unh_bool(cx, v);
+        match &v {
+            V::C(CV::Bool(_)) | V::B(_) => Ok(v),
+            V::E(..) if may_be_bool(&v) => {
+                let is_t = self.eq(cx, &v, &V::C(CV::Bool(true)))?;
+                let is_f = self.eq(cx, &v, &V::C(CV::Bool(false)))?;
+                let ok = self.or(cx, is_t.clone(), is_f)?;
+                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                Ok(is_t)
+            }
+            _ if !may_be_bool(&v) => Err(crate::cv::eval_error(format!(
+                "Attempted to evaluate a boolean operator on non-boolean value {v:?}"
+            ))),
+            _ => Err(format!("expected a boolean, got {v:?}")),
+        }
+    }
+
     /// `ev_reached` of any evaluation `f`
-    fn reached_with<T>(
+    pub(crate) fn reached_with<T>(
         &self,
         cx: &mut Cx,
         c: &V,
@@ -15372,7 +15805,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 } else {
                     c.clone()
                 };
-                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                 Ok(None)
             }
             Err(m) => Err(m),
@@ -15392,6 +15825,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     ) -> R<V> {
         use V::*;
         let cv = self.ev_cond_raising_cuts(cx, env, c)?;
+        let cv = self.expect_bool(cx, cv)?;
         Ok(match cv {
             C(CV::Bool(true)) => arm(cx, a)?,
             C(CV::Bool(false)) => arm(cx, b)?,
@@ -15931,6 +16365,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// check under its own guards, so a staging that reuses others, each with checks of their
     /// own, as recursion does, would raise them all again at every level
     fn fold_errors(&self, cx: &mut Cx, checks: Vec<Logged>) -> Vec<Logged> {
+        if cx.no_merge {
+            return checks;
+        }
         let mut rest = Vec::new();
         let mut stops: Vec<(Kind, Vec<Logged>)> = Vec::new();
         for c in checks {
@@ -18811,9 +19248,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let wide = self.wide_elems(cx, s)?;
         let s = wide.as_ref().unwrap_or(s);
         if matches!(s, V::Sparse(..)) {
-            if cx.live {
-                return Err("a liveness atom ranges over a sparse set".into());
-            }
             return if search {
                 self.sp_members_tlc(cx, s)
             } else {
@@ -19753,6 +20187,141 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         *cx = probe;
         Ok(Some(V::C(CV::Set(vec![]))))
+    }
+
+    /// Streams `CHOOSE f \in [D -> R] : P(f)` lazily in TLC's exact value order when `[D -> R]`
+    /// is a large constant function set (between 1025 and `value_vec_bound()` functions, default
+    /// 1,000,000) and both the domain and `P` are purely constant, avoiding materializing and
+    /// sorting all `|R|^|D|` functions upfront (e.g. `RingOfNodes` on 7 nodes). Runs inside
+    /// `pure_probe` so speculative evaluation never runs `Print`, `TLCSet`, or other effects.
+    fn choose_lazy_func_set(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        b: &'a Bound,
+        body: &'a Ast,
+    ) -> R<Option<V>> {
+        if cx.src.is_some() || cx.over.is_some() || !cx.assigns.is_empty() {
+            return Ok(None);
+        }
+        let ([name], false) = (b.names.as_slice(), b.tuple) else {
+            return Ok(None);
+        };
+        let budget = self.value_vec_bound() as u128;
+        let cx_when = cx.when;
+        let cx_level = cx.level;
+        let cx_effects_barred = cx.effects_barred;
+        let (res, rt_ran) = self.pure_probe(|pure_g| -> R<Option<CV>> {
+            let mut probe = Cx {
+                when: cx_when,
+                level: cx_level,
+                effects_barred: cx_effects_barred,
+                ..Default::default()
+            };
+            let reads0 = pure_g.state_reads.get();
+            let Ok(set_v) = pure_g.ev(&mut probe, env, &b.set) else {
+                return Ok(None);
+            };
+            let set_quiet = probe.raised == 0
+                && probe.unlogged == 0
+                && probe.err_at.is_empty()
+                && probe.stmts.is_empty()
+                && probe.effects.run().is_empty()
+                && probe.effects.start().is_empty()
+                && !probe.used_prime
+                && pure_g.state_reads.get() == reads0;
+            if !set_quiet {
+                return Ok(None);
+            }
+            let V::C(CV::Sym(sym)) = &set_v else {
+                return Ok(None);
+            };
+            let Sym::FuncSet(d, c) = &**sym else {
+                return Ok(None);
+            };
+            let (Ok(d_raw), Ok(c_raw)) = (d.elems(), c.elems()) else {
+                return Ok(None);
+            };
+            if d_raw.is_empty() || c_raw.is_empty() {
+                return Ok(None);
+            }
+            let total = (c_raw.len() as u128).saturating_pow(d_raw.len() as u32);
+            if total > budget {
+                return Err(crate::cv::eval_error(format!(
+                    "Attempted to construct a set with too many elements (>{}).",
+                    pure_g.read_builtins(|b| b.max_set_size())
+                )));
+            }
+            if total <= 1024 {
+                return Ok(None);
+            }
+            let tlc_sort = |xs: Vec<CV>| -> Option<Vec<CV>> {
+                if sort_stops(&xs, &pure_g.order) {
+                    return None;
+                }
+                let refs: Vec<&CV> = xs.iter().collect();
+                let ord = pure_g.order.members(&refs)?;
+                let mut slots: Vec<Option<CV>> = xs.into_iter().map(Some).collect();
+                Some(ord.into_iter().filter_map(|i| slots[i].take()).collect())
+            };
+            let (Some(d_sorted), Some(c_sorted)) = (tlc_sort(d_raw), tlc_sort(c_raw)) else {
+                return Ok(None);
+            };
+            let mut digits = vec![0usize; d_sorted.len()];
+            let clen = c_sorted.len();
+            loop {
+                let kv: Vec<(CV, CV)> = d_sorted
+                    .iter()
+                    .enumerate()
+                    .map(|(i, k)| (k.clone(), c_sorted[digits[i]].clone()))
+                    .collect();
+                let f = CV::fun(kv);
+                let mut body_probe = Cx {
+                    when: cx_when,
+                    level: cx_level,
+                    effects_barred: cx_effects_barred,
+                    ..Default::default()
+                };
+                let reads = pure_g.state_reads.get();
+                let env2 = bind(env, name, Bind::Val(V::C(f.clone())));
+                let res = pure_g.ev(&mut body_probe, &env2, body);
+                let quiet = body_probe.raised == 0
+                    && body_probe.unlogged == 0
+                    && body_probe.err_at.is_empty()
+                    && body_probe.stmts.is_empty()
+                    && body_probe.effects.run().is_empty()
+                    && body_probe.effects.start().is_empty()
+                    && !body_probe.used_prime
+                    && pure_g.state_reads.get() == reads;
+                if !quiet {
+                    return Ok(None);
+                }
+                match res {
+                    Ok(V::C(CV::Bool(true))) => return Ok(Some(f)),
+                    Ok(V::C(CV::Bool(false))) => {}
+                    Ok(_) | Err(_) => return Ok(None),
+                }
+                // advance odometer, last digit stepping first (matches TLC FcnSetValue order)
+                let mut pos = digits.len();
+                while pos > 0 {
+                    pos -= 1;
+                    digits[pos] += 1;
+                    if digits[pos] < clen {
+                        break;
+                    }
+                    digits[pos] = 0;
+                    if pos == 0 {
+                        return Err(crate::cv::eval_error(
+                            "CHOOSE with no element that satisfies it".into(),
+                        ));
+                    }
+                }
+            }
+        });
+        if rt_ran {
+            return Ok(None);
+        }
+        Ok(res?.map(V::C))
     }
 
     /// Raises TLC's error for a runtime argument outside a function's domain `dom`: a range
@@ -22196,6 +22765,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     #[inline(never)]
     fn ev_not(&self, cx: &mut Cx, env: &Env<'a>, x: &'a Ast) -> R<V> {
         let v = self.ev(cx, env, x)?;
+        let v = self.expect_bool(cx, v)?;
         self.not(cx, v)
     }
 
@@ -22221,12 +22791,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // A /\ v' # v, where TLC evaluates v only once A leaves the value open
             Ast::BoxAction(a, v) if !cx.init => {
                 let a = self.ev(cx, env, a)?;
+                let a = self.expect_bool(cx, a)?;
                 let open = self.not(cx, a.clone())?;
                 let same = self.test_reached(cx, &open, |cx| self.unchanged(cx, env, v))?;
                 self.or(cx, a, same)
             }
             Ast::Temporal("<<>>_", xs) if xs.len() == 2 && !cx.init => {
                 let a = self.ev(cx, env, &xs[0])?;
+                let a = self.expect_bool(cx, a)?;
                 let moved = self.test_reached(cx, &a, |cx| {
                     let same = self.unchanged(cx, env, &xs[1])?;
                     self.not(cx, same)
@@ -22247,10 +22819,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let Ast::And(xs) = e else { unreachable!() };
         let mut acc = C(CV::Bool(true));
         for x in xs {
-            // TLC stops at the first false conjunct, so a later one's checks need the
-            // earlier ones to hold; one that fails wherever it is reached leaves the
-            // conjunction FALSE wherever it does not fail
-            let v = self.ev_reached_raising_cuts(cx, env, &acc, true, x)?;
+            // TLC stops at the first false conjunct, so a later one's checks (including
+            // interned Boolean unpacking and non-Boolean errors) need the earlier ones to
+            // hold; one that fails wherever it is reached leaves the conjunction FALSE
+            // wherever it does not fail
+            let v = self.ev_bool_reached_raising_cuts(cx, env, &acc, true, x)?;
             acc = self.and(cx, acc, v.unwrap_or(C(CV::Bool(false))))?;
             if matches!(acc, C(CV::Bool(false))) {
                 break;
@@ -22266,7 +22839,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let Ast::Or(xs) = e else { unreachable!() };
         let mut acc = C(CV::Bool(false));
         for x in xs {
-            let v = self.ev_reached_raising_cuts(cx, env, &acc, false, x)?;
+            let v = self.ev_bool_reached_raising_cuts(cx, env, &acc, false, x)?;
             acc = self.or(cx, acc, v.unwrap_or(C(CV::Bool(true))))?;
             if matches!(acc, C(CV::Bool(true))) {
                 break;
@@ -22302,6 +22875,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let Ast::Quant(forall, bounds, body) = e else {
             unreachable!()
         };
+        if let [b] = &bounds[..]
+            && !b.tuple
+            && b.names.len() == 1
+            && let Some(v) = self.ev_quant_range_loop(cx, env, *forall, b, body)?
+        {
+            return Ok(v);
+        }
         // \E: some member satisfies the body; \A: no member fails it. Members whose
         // body is a constant reduce to their membership tests, which `any` and `none`
         // combine a bitset word at a time. `open` tracks whether no earlier element
@@ -22389,7 +22969,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 continue;
             }
             let reached = self.and(cx, g.clone(), open.clone())?;
-            let Some(v) = self.member_ev(cx, &e2, &reached, body)? else {
+            let Some(v) = self.reached_with(cx, &reached, true, |cx| {
+                let v = self.ev(cx, &e2, body)?;
+                self.expect_bool(cx, v)
+            })?
+            else {
                 continue;
             };
             let decided =
@@ -22431,6 +23015,124 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         })
     }
 
+    /// Stages `\E x \in lo..hi : body` or `\A x \in lo..hi : body` in a liveness atom as a
+    /// runtime loop when `lo..hi` has a runtime bound spanning more than `LIVE_UNROLL`
+    /// integers. Evaluates `lo..hi` in ascending order and stops at the first witness,
+    /// counterexample, or failed check, matching TLC's left-to-right order.
+    fn ev_quant_range_loop(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        forall: bool,
+        b: &'a Bound,
+        body: &'a Ast,
+    ) -> R<Option<V>> {
+        if !cx.live {
+            return Ok(None);
+        }
+        let Ast::Bin("..", lo_ast, hi_ast) = &b.set else {
+            return Ok(None);
+        };
+        let mut probe = cx.clone();
+        let lo = self.ev(&mut probe, env, lo_ast)?;
+        let hi = self.ev(&mut probe, env, hi_ast)?;
+        if is_const(&lo) && is_const(&hi) {
+            return Ok(None);
+        }
+        let (Some((alo, _)), Some((_, bhi))) = (self.irange(&lo), self.irange(&hi)) else {
+            return Ok(None);
+        };
+        if i128::from(bhi) - i128::from(alo) < LIVE_UNROLL as i128 {
+            return Ok(None);
+        }
+        *cx = probe;
+        let lo_code = int_arg(&lo, IntArg::Cast)?;
+        let hi_code = int_arg(&hi, IntArg::Cast)?;
+        let open = self.conds_guard(cx);
+        if open.is_some() {
+            self.mark_guarded();
+        }
+        let id = self.tmp.get();
+        self.tmp.set(id + 1);
+        let it = format!("qi{id}");
+        let end = format!("qe{id}");
+        self.ibounds.borrow_mut().insert(it.clone(), (alo, bhi));
+        let mut sub = cx.clone();
+        sub.stmts = Vec::new();
+        sub.checks = Vec::new();
+        sub.check_ix = HashMap::new();
+        sub.check_floor = 0;
+        sub.err_at = Vec::new();
+        sub.logs = Vec::new();
+        sub.conds = Vec::new();
+        sub.guard_tmps = HashMap::new();
+        sub.raised = 0;
+        sub.unlogged = 0;
+        sub.used_prime = false;
+        let env2 = bind(env, &b.names[0], Bind::Val(V::I(it.clone())));
+        let rv = match self
+            .ev(&mut sub, &env2, body)
+            .and_then(|v| self.expect_bool(&mut sub, v))
+        {
+            Ok(v) => Some(v),
+            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                self.check(&mut sub, "false".into(), Self::eval_error_check_kind(&m));
+                None
+            }
+            Err(m) => return Err(m),
+        };
+        if sub.assigns.len() != cx.assigns.len()
+            || sub.family.len() != cx.family.len()
+            || sub.mult.len() != cx.mult.len()
+            || sub.failed.is_some()
+            || sub.dead
+        {
+            return Ok(None);
+        }
+        cx.vars_read.extend(sub.vars_read);
+        cx.used_prime |= sub.used_prime;
+        let sub_checks: Vec<(String, Kind)> = sub
+            .checks
+            .into_iter()
+            .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
+            .collect();
+        let init_r = if forall { 1u64 } else { 0u64 };
+        let mut loop_body = format!(
+            "let mut {it}: i64 = {lo_code}; let {end}: i64 = {hi_code}; loop {{ if {it} > {end} {{ break; }} "
+        );
+        loop_body.push_str(&Stmt::join_rendered(&sub.stmts));
+        for (k, (ok, _)) in sub_checks.iter().enumerate() {
+            let code = k as u64 + 2;
+            loop_body.push_str(&format!(" if !({ok}) {{ qr = {code}u64; break; }}"));
+        }
+        if let Some(v) = rv {
+            match (forall, v) {
+                (false, V::C(CV::Bool(true))) => loop_body.push_str(" qr = 1u64; break;"),
+                (false, V::C(CV::Bool(false))) => {}
+                (false, V::B(c)) => loop_body.push_str(&format!(" if {c} {{ qr = 1u64; break; }}")),
+                (true, V::C(CV::Bool(false))) => loop_body.push_str(" qr = 0u64; break;"),
+                (true, V::C(CV::Bool(true))) => {}
+                (true, V::B(c)) => {
+                    loop_body.push_str(&format!(" if !({c}) {{ qr = 0u64; break; }}"))
+                }
+                _ => unreachable!("expect_bool checked above"),
+            }
+        }
+        loop_body.push_str(&format!(
+            " if {it} == {end} {{ break; }} {it} = {it}.wrapping_add(1); }}"
+        ));
+        let block = match open {
+            Some(g) => format!("{{ let mut qr: u64 = {init_r}u64; if {g} {{ {loop_body} }} qr }}"),
+            None => format!("{{ let mut qr: u64 = {init_r}u64; {loop_body} qr }}"),
+        };
+        let res = self.fresh(cx, "u64", block);
+        for (k, (_, kind)) in sub_checks.into_iter().enumerate() {
+            let code = k as u64 + 2;
+            self.check(cx, format!("{res} != {code}u64"), kind);
+        }
+        Ok(Some(V::B(self.t(cx, "bool", format!("{res} == 1u64")))))
+    }
+
     /// A bounded CHOOSE
     #[inline(never)]
     fn ev_choose(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
@@ -22439,6 +23141,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             unreachable!()
         };
         if let Some(v) = self.choose_empty_subset(cx, env, b, body)? {
+            return Ok(v);
+        }
+        if let Some(v) = self.choose_lazy_func_set(cx, env, b, body)? {
             return Ok(v);
         }
         // the first element in value order that satisfies the body, as TLC picks;
@@ -25934,6 +26639,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .cloned()
                 .collect(),
             no_family: true,
+            no_merge: cx.no_merge,
             witness: true,
             // A's effects happen where the composition is evaluated: in Next as Next's, and
             // refused inside an ENABLED or a liveness atom
@@ -25985,27 +26691,27 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let open = self.not(cx, acc.clone())?;
             let open = self.and(cx, reach.clone(), open)?;
             let at = self.and(cx, g, open)?;
-            let held = match &at {
-                V::C(CV::Bool(false)) => continue,
-                V::C(CV::Bool(true)) => None,
-                v => Some(bv(v)?),
-            };
+            if matches!(at, V::C(CV::Bool(false))) {
+                continue;
+            }
             // B reads the state A built as its unprimed variables, one level deeper, and
-            // nothing staged over the current state
+            // nothing staged over the current state; errors in B stay guarded by `at`
             let over = cx.over.replace(Rc::new(br.assigns.clone()));
             let src = cx.src.take();
             let memo = std::mem::take(&mut cx.memo);
             let levels = cx.step_levels;
             cx.step_levels = levels.second();
-            let r = match &held {
-                Some(cs) => Self::under(cx, cs, true, |cx| self.ev(cx, env, b)),
-                None => self.ev(cx, env, b),
-            };
+            let r = self.reached_with(cx, &at, true, |cx| {
+                let v = self.ev(cx, env, b)?;
+                self.expect_bool(cx, v)
+            });
             cx.over = over;
             cx.src = src;
             cx.memo = memo;
             cx.step_levels = levels;
-            let v = r?;
+            let Some(v) = r? else {
+                continue;
+            };
             let v = self.and(cx, at, v)?;
             acc = self.or(cx, acc, v)?;
             if matches!(acc, V::C(CV::Bool(true))) {
@@ -27403,11 +28109,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // short-circuit forms first: TLC evaluates `=>` lazily
         if op == "=>" {
             let x = self.ev_cond_raising_cuts(cx, env, a)?;
+            let x = self.expect_bool(cx, x)?;
             if matches!(x, C(CV::Bool(false))) {
                 return Ok(C(CV::Bool(true)));
             }
             let nx = self.not(cx, x.clone())?;
-            let y = self.ev_reached_raising_cuts(cx, env, &x, true, b)?;
+            let y = self.ev_bool_reached_raising_cuts(cx, env, &x, true, b)?;
             return self.or(cx, nx, y.unwrap_or(C(CV::Bool(true))));
         }
         let x = self.ev(cx, env, a)?;
@@ -27965,6 +28672,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
 /// The variables an `ENABLED` primes as its own (`Cx::fresh`), if any
 pub type Fresh = Option<Rc<HashSet<String>>>;
+
+/// Maps an `EVAL_ERROR` message to the check `Kind` TLC stops with
+pub(crate) fn eval_error_check_kind(m: &str) -> Kind {
+    match crate::cv::EvalErrorKind::of(m) {
+        crate::cv::EvalErrorKind::Assert => Kind::Assert,
+        crate::cv::EvalErrorKind::Module => Kind::Error(Raise::Module),
+        crate::cv::EvalErrorKind::Core => Kind::Error(Raise::Core),
+    }
+}
 
 /// Whether a staged value may be a Boolean: one that cannot, such as an integer, a set or a
 /// record, is TLC's error where it expects one
