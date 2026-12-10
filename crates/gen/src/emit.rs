@@ -7,7 +7,7 @@
 
 use crate::cv::{CV, Sym, Univ};
 use crate::stage::temp::{self, Temp};
-use crate::stage::{Kind, Raise, SparseHelpers, StageExpr, Stmt, TlcOrder, V};
+use crate::stage::{CheckStage, Kind, Raise, SparseHelpers, StageExpr, Stmt, TlcOrder, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
 use crate::{InitFail, InitStop, Model, Pruned, Report, Slot};
@@ -149,11 +149,14 @@ fn fault_code(kind: Kind) -> &'static str {
 /// counted
 fn check_site(sl: &crate::Slot, i: usize, k: Kind) -> u64 {
     match k.stopping() {
-        Kind::Error(_) if sl.cx.composed_from.is_some_and(|c| c <= i) && i < sl.ac_from => {
+        Kind::Error(_)
+            if sl.cx.composed_from.is_some_and(|c| c <= i)
+                && sl.cx.stages.of(i) == CheckStage::Next =>
+        {
             crate::stage::COMPOSED_SITE
         }
         // TLC counts the successor before it checks the ACTION_CONSTRAINTs and fingerprints it
-        k if i >= sl.ac_from => crate::stage::generated_site_of(k),
+        k if sl.cx.stages.of(i) != CheckStage::Next => crate::stage::generated_site_of(k),
         k => crate::stage::site_of(k),
     }
 }
@@ -285,12 +288,14 @@ type Stop = (String, Kind, u64, FaultStage);
 fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     let sl = &m.slots[k];
     // Next's checks, then the ACTION_CONSTRAINT's, which TLC evaluates only on a successor the
-    // CONSTRAINT keeps, then fingerprinting's (`fp_from..fp_to`), which TLC evaluates only on
-    // one both keep, then packing checks (`fp_to..`)
+    // CONSTRAINT keeps, then fingerprinting's, which TLC evaluates only on one both keep, then
+    // packing checks
     let n_checks = sl.cx.checks.len();
-    let ac_from = sl.ac_from.min(n_checks);
-    let fp_from = sl.fp_from.clamp(ac_from, n_checks);
-    let fp_to = sl.fp_to.clamp(fp_from, n_checks);
+    let next = sl.cx.stages.range(CheckStage::Next, n_checks);
+    let action = sl.cx.stages.range(CheckStage::ActionConstraint, n_checks);
+    let fp = sl.cx.stages.range(CheckStage::Fingerprint, n_checks);
+    // the checks a pruning of Next or the ACTION_CONSTRAINT can read the values of
+    let to_action = 0..action.end;
     let err_at_ix: BTreeSet<usize> = sl
         .cx
         .err_at
@@ -319,10 +324,9 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     // a check of Next, fingerprinting's among them, or of the ACTION_CONSTRAINT, by its index
     let stop_of = |i: usize| -> Stop {
         let (c, k) = &sl.cx.checks[i];
-        let stage = if (ac_from..fp_from).contains(&i) {
-            FaultStage::ActionConstraint
-        } else {
-            FaultStage::Next
+        let stage = match sl.cx.stages.of(i) {
+            CheckStage::ActionConstraint => FaultStage::ActionConstraint,
+            CheckStage::Next | CheckStage::Fingerprint | CheckStage::Packing => FaultStage::Next,
         };
         (format!("({c})"), *k, check_site(sl, i, *k), stage)
     };
@@ -336,7 +340,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     // checks TLC makes on a pruned successor and the trace that prints it; one only the
     // packing reads is checked with the rest of the packing
     let mut lossy = Lossy::of(sl, &|i| {
-        !stops_at(i) && !early_ix.contains(&i) && !(fp_from..fp_to).contains(&i)
+        !stops_at(i) && !early_ix.contains(&i) && !fp.contains(&i)
     });
     let pruned_roots: HashSet<Temp> = lossy.pruned_reach(sl);
     // TLC evaluates the guards and errors of Next in order, so a value a check reads is
@@ -350,10 +354,11 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         }
         out
     };
-    let mut stops_next = in_order(&mut lossy, 0..ac_from, pick_stops(0..ac_from));
+    let mut stops_next = in_order(&mut lossy, next.clone(), pick_stops(next.clone()));
     // fingerprint checks include overflow stops (such as an unevaluated lazy set under a VIEW)
     // so they run after every constraint, including runtime `constraint_status(t)`
-    let stops_fp: Vec<Stop> = (fp_from..fp_to)
+    let stops_fp: Vec<Stop> = fp
+        .clone()
         .filter(|&i| sl.cx.checks[i].1.raises() || sl.cx.checks[i].1.overflows())
         .map(stop_of)
         .collect();
@@ -363,9 +368,9 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             .map(|i| format!("({})", sl.cx.checks[i].0))
             .collect()
     };
-    let cons = pick_prunes(0..ac_from);
-    let action_cons = pick_prunes(ac_from..fp_from);
-    let fp_cons = pick_prunes(fp_from..fp_to);
+    let cons = pick_prunes(next.clone());
+    let action_cons = pick_prunes(action.clone());
+    let fp_cons = pick_prunes(fp.clone());
     // the values a pruning reads, and on the first that may prune, those the checks on the
     // pruned successor read
     let mut pruning_pending = true;
@@ -378,24 +383,24 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             lossy.take(from, &reads)
         };
     let cons_refs: Vec<&str> = cons.iter().map(String::as_str).collect();
-    let pre_cons = before_prune(&mut lossy, 0..ac_from, &cons_refs, !cons.is_empty());
+    let pre_cons = before_prune(&mut lossy, next.clone(), &cons_refs, !cons.is_empty());
     stops_next.extend(pre_cons.into_iter().map(stop_of));
     let pre_constraint: Vec<Stop> = match &sl.constraint {
         Some(c) => {
             let mut roots: Vec<&str> = c.checks.iter().map(|(s, _)| s.as_str()).collect();
             roots.push(&c.holds);
-            before_prune(&mut lossy, 0..ac_from, &roots, c.holds != "true")
+            before_prune(&mut lossy, next.clone(), &roots, c.holds != "true")
                 .into_iter()
                 .map(stop_of)
                 .collect()
         }
         None => Vec::new(),
     };
-    let mut stops_action = in_order(&mut lossy, 0..fp_from, pick_stops(ac_from..fp_from));
+    let mut stops_action = in_order(&mut lossy, to_action.clone(), pick_stops(action));
     let action_refs: Vec<&str> = action_cons.iter().map(String::as_str).collect();
     let pre_action = before_prune(
         &mut lossy,
-        0..fp_from,
+        to_action.clone(),
         &action_refs,
         !action_cons.is_empty(),
     );
@@ -407,7 +412,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         Vec::new()
     } else {
         let fp_refs: Vec<&str> = fp_cons.iter().map(String::as_str).collect();
-        before_prune(&mut lossy, 0..fp_from, &fp_refs, !fp_cons.is_empty())
+        before_prune(&mut lossy, to_action, &fp_refs, !fp_cons.is_empty())
     };
     let stops_fp: Vec<Stop> = pre_fp.into_iter().map(stop_of).chain(stops_fp).collect();
     let placed: BTreeSet<usize> = lossy.taken().collect();
@@ -418,7 +423,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         .iter()
         .enumerate()
         .filter(|&(i, (_, k))| {
-            k.overflows() && !stops_at(i) && !placed.contains(&i) && !(fp_from..fp_to).contains(&i)
+            k.overflows() && !stops_at(i) && !placed.contains(&i) && !fp.contains(&i)
         })
         .map(|(i, _)| stop_of(i))
         .collect();

@@ -1810,6 +1810,8 @@ fn compile_staged(
             // errors raised inside the composition are ordered after pre-composition checks
             p.composed_from = oks.iter().position(|(_, _, composed, _)| *composed);
             p.checks = oks.into_iter().map(|(c, k, _, _)| (c, k)).collect();
+            // its checks are all Next's
+            p.stages = stage::CheckStages::default();
             p.mult.clear();
             p.probe = true;
             // keep only the effects evaluated before this error, so later ones do not run
@@ -1824,7 +1826,6 @@ fn compile_staged(
                 p.pre = pre;
                 p.post.splice(0..0, dep);
             }
-            let ac_from = p.checks.len();
             slots.push(Slot {
                 label: format!("{} (error before a later guard)", b.label.join(" ")),
                 cx: p,
@@ -1833,9 +1834,6 @@ fn compile_staged(
                 pruned: None,
                 shown: None,
                 constraint: None,
-                ac_from,
-                fp_from: ac_from,
-                fp_to: ac_from,
             });
         }
         if b.dead {
@@ -1846,7 +1844,6 @@ fn compile_staged(
                 p.checks.clear();
                 p.mult.clear();
                 p.probe = true;
-                let ac_from = p.checks.len();
                 slots.push(Slot {
                     label: format!("{} (effects before a false guard)", p.label.join(" ")),
                     cx: p,
@@ -1855,9 +1852,6 @@ fn compile_staged(
                     pruned: None,
                     shown: None,
                     constraint: None,
-                    ac_from,
-                    fp_from: ac_from,
-                    fp_to: ac_from,
                 });
             }
             continue;
@@ -1869,9 +1863,6 @@ fn compile_staged(
         let mut pruned = None;
         let mut shown = None;
         let mut constraint = None;
-        let mut ac_from = None;
-        let mut fp_from = None;
-        let mut fp_to = None;
         let mut missing = Vec::new();
         // packs the values of the successor's variables `pack` picks into `writes`, naming each
         // variable left unassigned
@@ -1976,8 +1967,7 @@ fn compile_staged(
                     .map_err(|m| eyre!("{label}: CONSTRAINT: {m}"))?;
             }
             // the ACTION_CONSTRAINT's checks stay apart from Next's, as they run later
-            ac_from = Some(b.checks.len());
-            b.check_floor = b.checks.len();
+            b.enter_stage(stage::CheckStage::ActionConstraint);
             // TLC evaluates the ACTION_CONSTRAINTs in order and stops at the first that is false
             // or fails, so each one's checks hold only where the ones before it do
             let conds = b.conds.len();
@@ -2027,7 +2017,9 @@ fn compile_staged(
                 || constraint
                     .as_ref()
                     .is_some_and(|c: &SlotConstraint| c.checks.iter().any(|(_, k)| k.raises()))
-                || ac_from.is_some_and(|ac| b.checks[ac..].iter().any(|(_, k)| k.raises()));
+                || b.checks[b.stages.past_next(b.checks.len())]
+                    .iter()
+                    .any(|(_, k)| k.raises());
             if pruned.is_some() || raises {
                 let after = pruned.as_ref().map_or(&b.stmts, |p: &Pruned| &p.stmts);
                 shown = Some(stage_shown(&g, &b, after));
@@ -2046,24 +2038,26 @@ fn compile_staged(
                     .filter(|(n, _)| b.assigns.get(n).is_some_and(|v| g.has_deferred_set(v)))
                     .map(|(n, _)| n.clone())
                     .collect();
-                let mat_from = b.checks.len();
+                b.enter_stage(stage::CheckStage::Fingerprint);
                 match g
                     .materialize_assigned(&mut b)
                     .map_err(|m| eyre!("{label}: {m}"))?
                 {
                     None => {
-                        fp_from = Some(mat_from);
-                        fp_to = Some(b.checks.len());
-                        if rt_checks && b.checks.len() > mat_from {
+                        let fp = b
+                            .stages
+                            .range(stage::CheckStage::Fingerprint, b.checks.len());
+                        b.enter_stage(stage::CheckStage::Packing);
+                        if rt_checks && !fp.is_empty() {
                             rt_lazy_checked.extend(lazy_vars.iter().cloned());
                         }
                         write_vars(&mut b, &mut writes, &mut missing, &|n, _| {
                             lazy_vars.iter().any(|l| l == n)
                         })?;
-                        // the slot reads only the checks before `fp_to` as pruning, and TLC
-                        // prunes before it fingerprints, so a CONSTRAINT bound inside a value
-                        // that held a lazy set cannot be checked in TLC's order
-                        if b.checks[fp_to.unwrap_or(b.checks.len())..]
+                        // the slot reads no packing check as pruning, and TLC prunes before
+                        // it fingerprints, so a CONSTRAINT bound inside a value that held a
+                        // lazy set cannot be checked in TLC's order
+                        if b.checks[b.stages.range(stage::CheckStage::Packing, b.checks.len())]
                             .iter()
                             .any(|(_, k)| k.prunes())
                         {
@@ -2079,7 +2073,6 @@ fn compile_staged(
                         if rt_checks {
                             rt_lazy_unpacked.extend(lazy_vars);
                         }
-                        fp_from = Some(b.checks.len());
                         let k = stage::overflow(
                             stage::Why::EvalUncertain,
                             "Next",
@@ -2088,17 +2081,16 @@ fn compile_staged(
                             ),
                         );
                         b.checks.push(("false".into(), k));
-                        fp_to = Some(b.checks.len());
+                        b.enter_stage(stage::CheckStage::Packing);
                     }
                     Some(why) => {
                         if rt_checks {
                             rt_lazy_unpacked.extend(lazy_vars);
                         }
-                        fp_from = Some(b.checks.len());
                         failing.push(format!("{label} ({why})"));
                         b.checks
                             .push(("false".into(), stage::Kind::Error(Raise::Core)));
-                        fp_to = Some(b.checks.len());
+                        b.enter_stage(stage::CheckStage::Packing);
                     }
                 }
             }
@@ -2136,20 +2128,14 @@ fn compile_staged(
                 *ck = k.stopping();
             }
         }
-        let ac_from = ac_from.unwrap_or(b.checks.len());
-        let fp_from = fp_from.unwrap_or(b.checks.len());
-        let fp_to = fp_to.unwrap_or(fp_from);
         slots.push(Slot {
             label,
             cx: b,
             writes,
             early_probes,
-            fp_from,
-            fp_to,
             pruned,
             shown,
             constraint,
-            ac_from,
         });
     }
     if !incomplete.is_empty() {

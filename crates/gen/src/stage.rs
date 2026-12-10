@@ -667,6 +667,77 @@ pub const WITNESS_ELEMS: u32 = 64;
 /// saves, as when S is computed from a set as wide as `PermsOf` of a runtime sequence
 pub const FAMILY_COPY_BYTES: usize = 1 << 20;
 
+/// The part of a slot's build a check belongs to, in the order the build runs them
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CheckStage {
+    /// Next building the successor, and the CONSTRAINT's bounds and checks on it
+    Next,
+    /// The ACTION_CONSTRAINT, which TLC evaluates only on a successor the CONSTRAINT keeps,
+    /// so its errors come after the CONSTRAINT's pruning
+    ActionConstraint,
+    /// Fingerprinting the successor, which evaluates a lazy `\cap` or `\` it holds only on
+    /// one both constraints keep, so its errors come after all the pruning
+    Fingerprint,
+    /// Packing the values fingerprinting evaluated
+    Packing,
+}
+
+/// Where each stage's checks start in `Cx::checks`. The build enters the stages in order, so
+/// each check belongs to exactly one, and a stage it never entered holds none
+#[derive(Clone, Debug, Default)]
+pub struct CheckStages {
+    /// Each stage past `Next` the build entered, with its first check's index, in order
+    starts: Vec<(CheckStage, usize)>,
+}
+
+impl CheckStages {
+    /// Enters `stage` with its first check at `at`, past every stage entered before
+    fn enter(&mut self, stage: CheckStage, at: usize) {
+        let (last, from) = self.starts.last().copied().unwrap_or((CheckStage::Next, 0));
+        assert!(
+            stage > last && at >= from,
+            "check stage {stage:?} entered after {last:?}"
+        );
+        self.starts.push((stage, at));
+    }
+
+    /// The stage of check `i`
+    pub fn of(&self, i: usize) -> CheckStage {
+        self.starts
+            .iter()
+            .rev()
+            .find(|&&(_, at)| at <= i)
+            .map_or(CheckStage::Next, |&(s, _)| s)
+    }
+
+    /// The indices of `stage`'s checks among `n` checks
+    pub fn range(&self, stage: CheckStage, n: usize) -> std::ops::Range<usize> {
+        // a stage starts where the first stage entered at or after it does
+        let start = |s: CheckStage| {
+            if s == CheckStage::Next {
+                return 0;
+            }
+            self.starts
+                .iter()
+                .find(|&&(t, _)| t >= s)
+                .map_or(n, |&(_, at)| at.min(n))
+        };
+        let end = match stage {
+            CheckStage::Next => start(CheckStage::ActionConstraint),
+            CheckStage::ActionConstraint => start(CheckStage::Fingerprint),
+            CheckStage::Fingerprint => start(CheckStage::Packing),
+            CheckStage::Packing => n,
+        };
+        start(stage)..end
+    }
+
+    /// The indices of the checks among `n` past Next's, which TLC makes on a successor it has
+    /// already counted as generated
+    pub fn past_next(&self, n: usize) -> std::ops::Range<usize> {
+        self.range(CheckStage::ActionConstraint, n).start..n
+    }
+}
+
 /// Why a value holds another than it stands for
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CutWhy {
@@ -1119,6 +1190,8 @@ pub struct Cx {
     /// Checks before this index are not merged into, so a check raised for one invariant
     /// stays apart from the invariants before it
     pub check_floor: usize,
+    /// The stage of a slot's build each check belongs to (`Cx::enter_stage`)
+    pub stages: CheckStages,
     /// The consumer the checks being raised belong to, which a memoized value staged for
     /// another owner raises again
     pub check_owner: CheckOwner,
@@ -1307,6 +1380,14 @@ pub(crate) struct BranchSetReps {
 }
 
 impl Cx {
+    /// Starts `stage` of a slot's build: the checks raised from here on are its own, and
+    /// none merges into an earlier stage's, which runs elsewhere
+    pub(crate) fn enter_stage(&mut self, stage: CheckStage) {
+        let at = self.checks.len();
+        self.stages.enter(stage, at);
+        self.check_floor = at;
+    }
+
     /// Forgets everything that names a check from index `n` on, which the caller dropped
     /// from `checks`: the cuts and witnesses of the values they checked and their merge
     /// entries, so no check pushed later at the same index inherits them

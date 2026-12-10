@@ -52,14 +52,6 @@ pub struct Slot {
     /// The CONSTRAINT conjuncts not compiled into bounds, staged over the successor's values
     /// before they are packed; None where they hold on every successor the slot builds
     pub constraint: Option<SlotConstraint>,
-    /// Where the ACTION_CONSTRAINT's checks start in `cx.checks`: TLC evaluates it only on a
-    /// successor the CONSTRAINT keeps, so its errors come after the CONSTRAINT's pruning
-    pub ac_from: usize,
-    /// Where the checks of fingerprinting the successor start and end in `cx.checks`, at or
-    /// after `ac_from`: TLC evaluates a lazy `\cap` or `\` a successor holds only when it
-    /// fingerprints a successor both constraints keep, so their errors come after all pruning
-    pub fp_from: usize,
-    pub fp_to: usize,
 }
 
 /// What one bound did to the type it bounds

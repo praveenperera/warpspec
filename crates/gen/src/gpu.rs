@@ -232,7 +232,7 @@ pub(crate) fn raises_generated(model: &Model) -> Option<Blocker> {
     let raises = |checks: &[(String, crate::stage::Kind)]| checks.iter().any(|(_, k)| k.raises());
     let slot = model.slots.iter().find(|s| {
         s.constraint.as_ref().is_some_and(|c| raises(&c.checks))
-            || raises(&s.cx.checks[s.ac_from..])
+            || raises(&s.cx.checks[s.cx.stages.past_next(s.cx.checks.len())])
     })?;
     let action = slot.label.as_str();
     Some(
