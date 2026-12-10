@@ -956,6 +956,7 @@ impl Invocation {
             view_order: self.workers.map_or(ViewOrder::Queue, ViewOrder::of),
             slots: None,
             compact: None,
+            fp128: false,
             no_dense_bitmap: false,
             frontier: None,
             gpu_device: None,

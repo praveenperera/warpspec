@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use serde_json::{Map, Value, json};
 
-use crate::generated::{Failed, Fault, GenSink, InvFailure, OverflowAction, Spec, Stage};
+use crate::generated::{Failed, Fault, GenSink, InvFailure, OverflowAction, Placed, Spec, Stage};
 
 /// The kind of a compound TLA+ value, as a model's `trace::Kind`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -218,7 +218,9 @@ impl Builder {
     }
 }
 
-/// The fingerprints are hashes already, so the set uses them as they are
+/// The fingerprints are hashes already, so a set uses them as they are: a 64-bit key is its
+/// own hash, and a 128-bit key's is its low word turned half way round beside its high word,
+/// two independent hashes whose every bit the table's index and tag bits see
 #[derive(Default)]
 pub(crate) struct FpHasher(u64);
 
@@ -228,15 +230,20 @@ impl Hasher for FpHasher {
     }
 
     fn write(&mut self, _: &[u8]) {
-        unreachable!("only u64 fingerprints are hashed");
+        unreachable!("only fingerprint keys, whole u64 words, are hashed");
     }
 
+    #[inline(always)]
     fn write_u64(&mut self, x: u64) {
-        self.0 = x;
+        self.0 = self.0.rotate_left(32) ^ x;
     }
 }
 
-pub(crate) type FpSet = HashSet<u64, BuildHasherDefault<FpHasher>>;
+/// A set of fingerprint keys of one width ([`crate::generated::Spec::Fp`])
+pub(crate) type FpSet<K> = HashSet<K, BuildHasherDefault<FpHasher>>;
+
+/// A map from fingerprint keys of one width
+pub(crate) type FpMap<K, V> = std::collections::HashMap<K, V, BuildHasherDefault<FpHasher>>;
 
 /// What stopped the run, which the trace leads to
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -343,7 +350,7 @@ impl Recover {
 /// the order TLC generates the successors
 fn recover<P: Spec>(from: &P::St, to: &P::St) -> Recover {
     struct Step<P: Spec> {
-        want: u64,
+        want: P::Fp,
         generated: u64,
         kept_before: u64,
         matched: bool,
@@ -361,7 +368,7 @@ fn recover<P: Spec>(from: &P::St, to: &P::St) -> Recover {
             if self.matched {
                 return;
             }
-            if P::fingerprint(t) == self.want {
+            if P::fp(t) == self.want {
                 self.matched = true;
                 // every successor before this one that Next did not emit was pruned
                 self.pruned_before = self.generated - 1 > self.kept_before;
@@ -377,7 +384,7 @@ fn recover<P: Spec>(from: &P::St, to: &P::St) -> Recover {
 
         fn pruned(&mut self, _: u32) {}
     }
-    let mut step = Step::<P> { want: P::fingerprint(to), generated: 0, kept_before: 0, matched: false, pruned_before: false, failed: false, _model: std::marker::PhantomData };
+    let mut step = Step::<P> { want: P::fp(to), generated: 0, kept_before: 0, matched: false, pruned_before: false, failed: false, _model: std::marker::PhantomData };
     P::successors(from, false, &mut step);
     let fingerprints_pruned = P::meta().view || P::meta().symmetry;
     Recover { generated: step.generated, sure: step.matched && !step.failed && !(fingerprints_pruned && step.pruned_before) }
@@ -454,13 +461,17 @@ impl<St: Copy> GenSink<St> for Collect<St> {
     }
 }
 
+/// A new-looking successor: its state, its key, its invariant code, its parent's index and
+/// its ordinal among that parent's successors
+type Kid<St, K> = (St, K, u32, usize, usize);
+
 /// One expanded chunk of a level, in level order: new-looking successors with their
 /// fingerprint, invariant code, parent index and per-parent emission ordinal, the first state
 /// with no successor, the first state with a successor outside the encoding, and for each code
 /// in `want` the first state (with its emission ordinal) with a pruned successor that fails
 /// with it
-struct ChunkOut<St> {
-    kids: Vec<(St, u64, u32, usize, usize)>,
+struct ChunkOut<St, K> {
+    kids: Vec<Kid<St, K>>,
     dead: Option<usize>,
     over: Option<usize>,
     pruned: Vec<(u32, usize, usize)>,
@@ -470,8 +481,8 @@ struct ChunkOut<St> {
 const CHUNK: usize = 1024;
 
 /// One expanded level, in level order so the trace does not depend on the thread count
-struct Expanded<St> {
-    chunks: Vec<ChunkOut<St>>,
+struct Expanded<St, K> {
+    chunks: Vec<ChunkOut<St, K>>,
     /// Whether the chunks held more than the cap of successors, so some were dropped
     full: bool,
 }
@@ -500,12 +511,12 @@ impl PrunedWant<'_> {
 /// still found. `want` holds the invariant codes a pruned successor may fail with
 fn expand<P: Spec>(
     level: &[(P::St, usize)],
-    seen: &FpSet,
+    seen: &FpSet<P::Fp>,
     threads: usize,
     cap: usize,
     scan: bool,
     want: PrunedWant<'_>,
-) -> Expanded<P::St> {
+) -> Expanded<P::St, P::Fp> {
     let n = level.len().div_ceil(CHUNK);
     let idx = AtomicUsize::new(0);
     let held = AtomicUsize::new(0);
@@ -546,7 +557,7 @@ fn expand<P: Spec>(
                 }
 
                 for &(ref t, seq) in sink.kids.iter().take_while(|_| !full) {
-                    let fp = P::fingerprint(t);
+                    let fp = P::fp(t);
                     if !seen.contains(&fp) {
                         out.kids.push((*t, fp, P::invariants_hold(t), i, seq));
                     }
@@ -562,7 +573,7 @@ fn expand<P: Spec>(
     // a narrow level, or one worker, runs here: a deep chain of levels would otherwise start a
     // thread for each
     let workers = threads.clamp(1, n.max(1));
-    let mut outs: Vec<(usize, ChunkOut<P::St>)> = if workers == 1 {
+    let mut outs: Placed<ChunkOut<P::St, P::Fp>> = if workers == 1 {
         work()
     } else {
         std::thread::scope(|sc| {
@@ -604,9 +615,9 @@ enum End {
 /// The sink of `expand_in_order`: each successor not seen before, with its invariants checked
 /// as Next generates it
 struct InOrder<'a, P: Spec> {
-    seen: &'a FpSet,
-    here: FpSet,
-    kids: Vec<(P::St, u64, u32, usize, usize)>,
+    seen: &'a FpSet<P::Fp>,
+    here: FpSet<P::Fp>,
+    kids: Vec<Kid<P::St, P::Fp>>,
     parent: usize,
     seq: usize,
     overflowed: bool,
@@ -626,7 +637,7 @@ impl<P: Spec> GenSink<P::St> for InOrder<'_, P> {
             return;
         }
 
-        let fp = P::fingerprint(t);
+        let fp = P::fp(t);
         if !self.seen.contains(&fp) && self.here.insert(fp) {
             self.kids.push((*t, fp, P::invariants_hold(t), self.parent, seq));
         }
@@ -648,7 +659,7 @@ impl<P: Spec> GenSink<P::St> for InOrder<'_, P> {
 /// every state reads the registers the search read; `regs` gets the registers each state
 /// of the level was expanded with. `want` holds the invariant codes a pruned successor may
 /// fail with, as for `expand`
-fn expand_in_order<P: Spec>(level: &[(P::St, usize)], seen: &FpSet, cap: usize, scan: bool, want: PrunedWant<'_>, regs: &mut Vec<BTreeMap<i64, i64>>) -> Expanded<P::St> {
+fn expand_in_order<P: Spec>(level: &[(P::St, usize)], seen: &FpSet<P::Fp>, cap: usize, scan: bool, want: PrunedWant<'_>, regs: &mut Vec<BTreeMap<i64, i64>>) -> Expanded<P::St, P::Fp> {
     let mut sink = InOrder::<P> { seen, here: FpSet::default(), kids: Vec::new(), parent: 0, seq: 0, overflowed: false, cap, pruned: Vec::new() };
     let mut out = ChunkOut { kids: Vec::new(), dead: None, over: None, pruned: Vec::new() };
     for (i, (s, _)) in level.iter().enumerate() {
@@ -748,7 +759,7 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
         match item {
             crate::init_order::Item::Kept(k) => {
                 let s = &P::init()[k];
-                if seen.insert(P::fingerprint(s)) {
+                if seen.insert(P::fp(s)) {
                     // an initial state ends a trace for each invariant it fails, as `--continue`
                     // notes every one there
                     let i = first.len();
@@ -907,7 +918,7 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     crate::rt::start_rest();
-    let mut level: Vec<(P::St, usize)> = P::init().iter().filter(|s| seen.insert(P::fingerprint(s))).map(|s| (*s, usize::MAX)).collect();
+    let mut level: Vec<(P::St, usize)> = P::init().iter().filter(|s| seen.insert(P::fp(s))).map(|s| (*s, usize::MAX)).collect();
     let mut d = 0u64;
     while !level.is_empty() {
         crate::rt::set_level(d + 1);
@@ -1019,8 +1030,8 @@ type Pos = (usize, usize);
 /// One pass of [`expand_to_first`] over a level: its new-looking successors in level order,
 /// cut short past the first failing one, the first pruned successor failing an invariant, and
 /// how many successors it held, which the path's limit counts
-struct ToFirst<St> {
-    chunks: Vec<ToFirstChunk<St>>,
+struct ToFirst<St, K> {
+    chunks: Vec<ToFirstChunk<St, K>>,
     held: u64,
 }
 
@@ -1028,8 +1039,8 @@ struct ToFirst<St> {
 /// code, parent index and per-parent emission ordinal, the chunk's first pruned successor
 /// failing an invariant as (code, parent index, ordinal), and where it stopped short of its
 /// end, past a failing successor
-struct ToFirstChunk<St> {
-    kids: Vec<(St, u64, u32, usize, usize)>,
+struct ToFirstChunk<St, K> {
+    kids: Vec<Kid<St, K>>,
     pruned: Option<(u32, usize, usize)>,
     stopped: Option<Pos>,
 }
@@ -1039,12 +1050,12 @@ struct ToFirstChunk<St> {
 /// may still want the level's successors, so a wide failing level is neither buffered nor
 /// checked past its first failure
 struct ToFirstSink<'a, P: Spec> {
-    seen: &'a FpSet,
+    seen: &'a FpSet<P::Fp>,
     /// The successors this chunk held so far, so a successor it already met is neither checked
     /// nor stops it, as TLC never checks a state it has seen
-    here: FpSet,
+    here: FpSet<P::Fp>,
     want: PrunedWant<'a>,
-    out: ToFirstChunk<P::St>,
+    out: ToFirstChunk<P::St, P::Fp>,
     parent: usize,
     seq: usize,
     /// The ordinals of the current parent's successors an earlier pass already looked at
@@ -1083,7 +1094,7 @@ impl<P: Spec> GenSink<P::St> for ToFirstSink<'_, P> {
         if self.done || seq < self.skip_below {
             return;
         }
-        let fp = P::fingerprint(t);
+        let fp = P::fp(t);
         if self.seen.contains(&fp) || !self.here.insert(fp) {
             return;
         }
@@ -1125,7 +1136,7 @@ impl<P: Spec> GenSink<P::St> for ToFirstSink<'_, P> {
 #[allow(clippy::too_many_arguments)]
 fn expand_to_first<P: Spec>(
     level: &[(P::St, usize)],
-    seen: &FpSet,
+    seen: &FpSet<P::Fp>,
     threads: usize,
     in_order: bool,
     cap: Option<usize>,
@@ -1133,7 +1144,7 @@ fn expand_to_first<P: Spec>(
     (from, from_seq): Pos,
     held_before: usize,
     regs: &mut Vec<BTreeMap<i64, i64>>,
-) -> ToFirst<P::St> {
+) -> ToFirst<P::St, P::Fp> {
     let sink = |held_before: usize| ToFirstSink::<P> {
         seen,
         here: FpSet::default(),
@@ -1201,7 +1212,7 @@ fn expand_to_first<P: Spec>(
     // a narrow level, or one worker, runs here: a deep chain of levels would otherwise start a
     // thread for each
     let workers = threads.clamp(1, n.max(1));
-    let mut outs: Vec<(usize, ToFirstChunk<P::St>)> = if workers == 1 {
+    let mut outs: Placed<ToFirstChunk<P::St, P::Fp>> = if workers == 1 {
         work()
     } else {
         std::thread::scope(|sc| {
@@ -1234,7 +1245,7 @@ pub(crate) fn first_inv_event<P: Spec>(checks: PrunedChecks, threads: usize, tra
     crate::rt::start_rest();
     let mut level = Vec::new();
     for s in P::init() {
-        if seen.insert(P::fingerprint(s)) {
+        if seen.insert(P::fp(s)) {
             level.push((*s, usize::MAX));
         }
     }
@@ -1486,10 +1497,10 @@ fn slot_between<P: Spec>(from: &P::St, to: &P::St) -> Option<u32> {
 }
 
 /// The first slot whose successor of `from` has fingerprint `fp`, and that successor
-fn successor_with<P: Spec>(from: &P::St, fp: u64) -> Option<(u32, P::St)> {
+fn successor_with<P: Spec>(from: &P::St, fp: P::Fp) -> Option<(u32, P::St)> {
     let mut found = None;
     P::traced_successors(from, &mut |k, t| {
-        if found.is_none() && P::fingerprint(t) == fp {
+        if found.is_none() && P::fp(t) == fp {
             found = Some((k, *t));
         }
     });
@@ -1502,7 +1513,7 @@ fn successor_with<P: Spec>(from: &P::St, fp: u64) -> Option<(u32, P::St)> {
 /// view, which may not be `to` itself
 fn lasso_step<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, P::St)> {
     if P::meta().view {
-        successor_with::<P>(from, P::fingerprint(to))
+        successor_with::<P>(from, P::fp(to))
     } else {
         slot_between::<P>(from, to).map(|k| (k, *to))
     }
@@ -1510,7 +1521,7 @@ fn lasso_step<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, P::St)> {
 
 /// Under VIEW, the first successor of `from` in `to`'s view, as TLC recovers a trace step
 pub(crate) fn first_of_view_step<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, P::St)> {
-    successor_with::<P>(from, P::fingerprint(to))
+    successor_with::<P>(from, P::fp(to))
 }
 
 /// Kept state `s` as TLC prints a state
@@ -1864,7 +1875,7 @@ impl<St: AsRef<[u64]>> Lasso<St> {
         let mut cur = all[0];
         out.push(cur);
         for (i, next) in all.iter().enumerate().skip(1) {
-            let (_, t) = successor_with::<P>(&cur, P::fingerprint(next)).ok_or_else(|| eyre!("no successor of lasso state {i} has the fingerprint of state {}", i + 1))?;
+            let (_, t) = successor_with::<P>(&cur, P::fp(next)).ok_or_else(|| eyre!("no successor of lasso state {i} has the fingerprint of state {}", i + 1))?;
             cur = t;
             out.push(cur);
         }
@@ -1967,7 +1978,7 @@ pub fn render_lasso<P: Spec>(property: &str, lasso: &Lasso<P::St>) -> Result<Ren
     let back = match lasso.back {
         // the closing step only returns to the first state's view, as TLC's `Back to state`
         Back::First => lasso_step::<P>(&shown_states[last - 1], &lasso.cycle[0]).map(|(k, _)| k),
-        Back::Orbit => successor_with::<P>(&shown_states[last - 1], P::fingerprint(&lasso.cycle[0])).map(|(k, _)| k),
+        Back::Orbit => successor_with::<P>(&shown_states[last - 1], P::fp(&lasso.cycle[0])).map(|(k, _)| k),
     };
     let back_to = match (lasso.cycle.len(), back) {
         (1, _) => {
@@ -2309,14 +2320,14 @@ pub(crate) mod tests {
     /// The least depth of a failing state, from a plain BFS that keeps no parents
     fn failing_depth<P: Spec>(target: Target) -> usize {
         let mut seen = HashSet::new();
-        let mut level: Vec<P::St> = P::init().iter().copied().filter(|s| seen.insert(P::fingerprint(s))).collect();
+        let mut level: Vec<P::St> = P::init().iter().copied().filter(|s| seen.insert(P::fp(s))).collect();
         for d in 0.. {
             assert!(!level.is_empty(), "no failing state");
             if level.iter().any(|s| fails::<P>(s, target)) {
                 return d;
             }
 
-            level = level.iter().flat_map(|s| successors_of::<P>(s).1).filter(|t| seen.insert(P::fingerprint(t))).collect();
+            level = level.iter().flat_map(|s| successors_of::<P>(s).1).filter(|t| seen.insert(P::fp(t))).collect();
         }
 
         unreachable!()
@@ -2325,9 +2336,9 @@ pub(crate) mod tests {
     /// How many distinct states a BFS reaches up to and including the first failing depth
     fn failing_states<P: Spec>(target: Target) -> usize {
         let mut seen = HashSet::new();
-        let mut level: Vec<P::St> = P::init().iter().copied().filter(|s| seen.insert(P::fingerprint(s))).collect();
+        let mut level: Vec<P::St> = P::init().iter().copied().filter(|s| seen.insert(P::fp(s))).collect();
         while !level.iter().any(|s| fails::<P>(s, target)) {
-            level = level.iter().flat_map(|s| successors_of::<P>(s).1).filter(|t| seen.insert(P::fingerprint(t))).collect();
+            level = level.iter().flat_map(|s| successors_of::<P>(s).1).filter(|t| seen.insert(P::fp(t))).collect();
         }
 
         seen.len()
@@ -2519,7 +2530,7 @@ pub(crate) mod tests {
         while !level.is_empty() && checked < 5000 {
             let mut next = Vec::new();
             for s in &level {
-                if !seen.insert(P::fingerprint(s)) {
+                if !seen.insert(P::fp(s)) {
                     continue;
                 }
                 for i in 0..P::meta().var_names.len() {

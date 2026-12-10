@@ -330,6 +330,7 @@ fn run_into(opts: &ConformOptions, draft: &mut Draft) -> Result<Box<Run>, Stop> 
         // `gen-cpu-conform` omits the conforming behavior trace when `--no-trace` is set;
         // mismatch and violation traces are always reported
         no_trace: !opts.behavior,
+        fp128: false,
         search: Search::Conform(runner::Conform {
             log,
             hidden: opts.hidden,
@@ -476,6 +477,7 @@ fn check_options(opts: &ConformOptions) -> CheckOptions {
         view_order: crate::check::ViewOrder::Free,
         slots: None,
         compact: None,
+        fp128: false,
         no_dense_bitmap: false,
         frontier: None,
         gpu_device: None,

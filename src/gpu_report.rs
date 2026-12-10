@@ -295,6 +295,9 @@ fn flag_blockers(opts: &mut CheckOptions, cfg: &Path) -> Result<Vec<Blocker>, St
     if opts.continue_search {
         out.push(check::continue_blocker());
     }
+    if opts.fp128 {
+        out.push(check::fp128_blocker());
+    }
     out.extend(check::possible_blockers(
         &crate::postcondition::Configured::read(cfg),
     ));

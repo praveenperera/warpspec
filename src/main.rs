@@ -348,6 +348,16 @@ struct CheckArgs {
     /// Use a compact visited table of BUCKETS 64-byte buckets, ~6 bytes per state
     #[arg(long, value_name = "BUCKETS", value_parser = check::parse_count)]
     compact: Option<u64>,
+    /// Key the visited set on 128-bit fingerprints instead of 64-bit ones
+    ///
+    /// Two states share a 64-bit fingerprint with odds of about n^2 / 2^65 across n distinct
+    /// states, so a run of billions of states may merge two of them without knowing; at 128
+    /// bits that is negligible. Each table slot takes 16 bytes instead of 8. Runs on the CPU
+    /// with the plain fingerprint table: not with --gpu, --compact (and its --spill tier),
+    /// --simulate or --generate. A cold check the interpreter settles compares whole states,
+    /// which no collision can merge
+    #[arg(long, conflicts_with_all = ["gpu", "compact", "random_walk"])]
+    fp128: bool,
     /// Keep the fingerprint table for a model whose state packs into one word of at most 28
     /// used bits, which otherwise searches with a bitmap of one bit per possible state
     ///
@@ -893,6 +903,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         view_order: check::ViewOrder::of(args.threads),
         slots: args.slots,
         compact: args.compact,
+        fp128: args.fp128,
         no_dense_bitmap: args.no_dense_bitmap,
         frontier: args.frontier,
         gpu_device: args.gpu_device,

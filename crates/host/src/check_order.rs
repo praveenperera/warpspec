@@ -12,13 +12,12 @@
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeSet, HashSet};
-use std::hash::{BuildHasherDefault, Hasher};
 
 use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 
 use crate::generated::{
-    ATOM_OVERFLOW_PREFIX, AtomAt, Cause, ExpandFrom, Fault, FpTable, GenSink, INIT_SUFFIX,
+    ATOM_OVERFLOW_PREFIX, AtomAt, Cause, ExpandFrom, Fault, FpKey, FpTable, GenSink, INIT_SUFFIX,
     InitError, InitStop, InvFailure, OverflowAction, Raised, RecountLimit, Spec, check,
     counted_build, exploring_again, first_failure, mask_deadlock, node_reaches, overflow_build,
     recount_stop,
@@ -603,6 +602,29 @@ pub(crate) fn state_fp(words: &[u64]) -> u64 {
         .fold(0x243f_6a88_85a3_08d3, |h, &w| fmix(h ^ w))
 }
 
+/// A second hash of a state's own words, with its own seed and MurmurHash3's finalizer, which
+/// a 128-bit key holds beside [`state_fp`]
+pub(crate) fn state_fp_hi(words: &[u64]) -> u64 {
+    let fmix = |mut x: u64| {
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^ (x >> 33)
+    };
+    words.iter().fold(0x6a09_e667_f3bc_c909, |h, &w| fmix(h ^ w))
+}
+
+/// [`state_fp`] as a key of width `K`, so a run keyed on 128 bits tells concrete states apart
+/// on 128 bits too: [`state_fp_hi`] fills the high word
+pub(crate) fn state_key<K: FpKey>(words: &[u64]) -> K {
+    if K::WORDS == 1 {
+        K::get(&[state_fp(words)])
+    } else {
+        K::get(&[state_fp(words), state_fp_hi(words)])
+    }
+}
+
 /// Outcome of walking `LiveCheck.addNextState` across `live.solutions` in order.
 pub(crate) enum NextStateOutcome<St, T> {
     Ok,
@@ -811,7 +833,7 @@ pub fn distinct_init<P: Spec>() -> u64 {
     let init = P::init();
     let mut seen = HashSet::with_capacity(init.len());
     for s in init {
-        seen.insert(P::fingerprint(s));
+        seen.insert(P::fp(s));
     }
     seen.len() as u64
 }
@@ -858,7 +880,7 @@ impl<F> Stop<F> {
         let mut seen = HashSet::with_capacity(init.len());
         for (_, item) in init_items::<P>() {
             if let Item::Kept(i) = item {
-                seen.insert(P::fingerprint(&init[i]));
+                seen.insert(P::fp(&init[i]));
             }
             if item == self.item {
                 break;
@@ -1060,7 +1082,7 @@ fn walk_init<P: Spec, F>(
         }
         let fail = match item {
             Item::Kept(i)
-                if candidates == Candidates::Distinct && !seen.insert(P::fingerprint(&init[i])) =>
+                if candidates == Candidates::Distinct && !seen.insert(P::fp(&init[i])) =>
             {
                 None
             }
@@ -1164,7 +1186,7 @@ pub fn check_and_admit_init<P: Spec>(mut admit: impl FnMut(&P::St) -> Admit) -> 
 pub fn check_init_safety<P: Spec>() -> Option<Stop<Safety>> {
     let mut seen = HashSet::with_capacity(P::init().len());
     match check_and_admit_init::<P>(|s| {
-        if seen.insert(P::fingerprint(s)) {
+        if seen.insert(P::fp(s)) {
             Admit::New
         } else {
             Admit::Duplicate
@@ -1285,7 +1307,7 @@ pub fn live_init<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> LiveI
     let mut set = HashSet::with_capacity(init.len());
     for (_, item) in init_items::<P>() {
         if let Item::Kept(i) = item {
-            set.insert(P::fingerprint(&init[i]));
+            set.insert(P::fp(&init[i]));
         }
         if item == atom.item {
             break;
@@ -1297,7 +1319,7 @@ pub fn live_init<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> LiveI
             Candidates::Every,
             EffectsAt::BeforeChecks,
             |s| {
-                if set.insert(P::fingerprint(s))
+                if set.insert(P::fp(s))
                     && let Some(code) = eval.temporal(s)
                 {
                     return Some(LiveFail::Temporal(code));
@@ -1382,7 +1404,7 @@ pub(crate) fn first_init_invariant_code<P: Spec>(checked: impl Fn(u32) -> bool) 
         let code = match item {
             Item::Kept(i) => {
                 let s = &P::init()[i];
-                if !seen.insert(P::fingerprint(s)) {
+                if !seen.insert(P::fp(s)) {
                     continue;
                 }
                 P::invariants_hold(s)
@@ -1410,7 +1432,7 @@ pub(crate) fn init_fails_code<P: Spec>(threads: usize, code: u32) -> bool {
             match item {
                 Item::Kept(i) => {
                     let s = &P::init()[i];
-                    if !seen.insert(P::fingerprint(s)) {
+                    if !seen.insert(P::fp(s)) {
                         continue;
                     }
                     let mut hit = false;
@@ -1456,7 +1478,7 @@ pub(crate) struct ContinueInitWalk<St> {
 /// state (`InvariantScan::AllUntilFatal`) and each pruned initial state, stopping immediately
 /// only on a fatal invariant failure (`inv_eval_error | inv_overflow`) or a full fixed table.
 pub(crate) fn walk_init_continue<P: Spec>(
-    table: Option<&FpTable>,
+    table: Option<&FpTable<P::Fp>>,
     mut on_failure: impl FnMut(u32, u32),
 ) -> ContinueInitWalk<P::St> {
     let mut seen = FpSet::default();
@@ -1469,7 +1491,7 @@ pub(crate) fn walk_init_continue<P: Spec>(
             Item::Kept(i) => {
                 let s = &P::init()[i];
                 gen_in += 1;
-                let fp = P::fingerprint(s);
+                let fp = P::fp(s);
                 let new = match table {
                     None => seen.insert(fp),
                     Some(t) => match t.insert::<P>(fp) {
@@ -1527,15 +1549,18 @@ pub(crate) enum DfidInitStop<St> {
     InitStop(Report),
 }
 
-/// Kept distinct initial states paired with their fingerprints for DFID.
-pub(crate) type DfidRoots<St> = Vec<(St, u64)>;
+/// Kept distinct initial states paired with their keys for DFID.
+pub(crate) type DfidRoots<St, K> = Vec<(St, K)>;
+
+/// What DFID's walk over Init gives: its roots, or the stop Init met
+pub(crate) type DfidInit<St, K> = std::result::Result<DfidRoots<St, K>, DfidInitStop<St>>;
 
 /// Walks Init in TLC's order for DFID (`InitFirst` effects, distinct states via `discover`,
 /// invariants on kept and pruned states, then remaining effects and post-Init stop check).
 pub(crate) fn walk_init_dfid<P: Spec>(
-    mut discover: impl FnMut(u64) -> bool,
+    mut discover: impl FnMut(P::Fp) -> bool,
     mut on_kept: impl FnMut(),
-) -> std::result::Result<DfidRoots<P::St>, DfidInitStop<P::St>> {
+) -> DfidInit<P::St, P::Fp> {
     let mut roots = Vec::new();
     for (at, item) in init_items::<P>() {
         start_through::<P>(at);
@@ -1543,7 +1568,7 @@ pub(crate) fn walk_init_dfid<P: Spec>(
             Item::Kept(i) => {
                 let s = &P::init()[i];
                 on_kept();
-                let fp = P::fingerprint(s);
+                let fp = P::fp(s);
                 if discover(fp) {
                     let code = P::invariants_hold(s);
                     if code != 0 {
@@ -1949,22 +1974,7 @@ impl LevelTotals {
 // Unified sequential one-worker TLC step-checking state machine
 // ---------------------------------------------------------------------------
 
-#[derive(Default)]
-struct FpHasher(u64);
-
-impl Hasher for FpHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("only u64 fingerprints are hashed")
-    }
-    fn write_u64(&mut self, x: u64) {
-        self.0 = x;
-    }
-}
-
-type FpSet = HashSet<u64, BuildHasherDefault<FpHasher>>;
+use crate::trace::FpSet;
 
 /// Policy configuring [`OrderedStep`] for each sequential CPU mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2077,7 +2087,7 @@ pub(crate) struct OrderedStep<P: Spec, FNew, FFp, FNextFp> {
     step_bits: Vec<u64>,
     pub next: Vec<P::St>,
     pub cur_next: Vec<P::St>,
-    cur_next_fps: FpSet,
+    cur_next_fps: FpSet<P::Fp>,
     pub gen_all: u64,
     pub gen_in: u64,
     pub added: u64,
@@ -2095,9 +2105,9 @@ pub(crate) struct OrderedStep<P: Spec, FNew, FFp, FNextFp> {
 
 impl<P: Spec, FNew, FFp, FNextFp> OrderedStep<P, FNew, FFp, FNextFp>
 where
-    FNew: FnMut(u64) -> bool,
-    FFp: Fn(&P::St) -> u64,
-    FNextFp: Fn(&P::St, u64) -> u64,
+    FNew: FnMut(P::Fp) -> bool,
+    FFp: Fn(&P::St) -> P::Fp,
+    FNextFp: Fn(&P::St, P::Fp) -> P::Fp,
 {
     pub(crate) fn new(
         cfg: StepConfig,
@@ -2231,9 +2241,9 @@ where
 
 impl<P: Spec, FNew, FFp, FNextFp> GenSink<P::St> for OrderedStep<P, FNew, FFp, FNextFp>
 where
-    FNew: FnMut(u64) -> bool,
-    FFp: Fn(&P::St) -> u64,
-    FNextFp: Fn(&P::St, u64) -> u64,
+    FNew: FnMut(P::Fp) -> bool,
+    FFp: Fn(&P::St) -> P::Fp,
+    FNextFp: Fn(&P::St, P::Fp) -> P::Fp,
 {
     fn generated(&mut self) {
         if self.stop.is_none() {
@@ -2523,6 +2533,20 @@ mod tests {
         fn fingerprint(s: &Self::St) -> u64 {
             // [10] and [11] share SYMMETRY orbit fingerprint 11
             if s[0] == 11 { 11 } else { s[0] + 1 }
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        type Fp = u64;
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
         }
 
         fn slot_of(fp: u64, cap: u64) -> u64 {
@@ -3097,6 +3121,20 @@ mod tests {
 
         fn fingerprint(s: &Self::St) -> u64 {
             s[0] + 1
+        }
+
+        fn fingerprint_hi(s: &Self::St) -> u64 {
+            s[0] + 1
+        }
+
+        type Fp = u64;
+
+        fn fp(s: &Self::St) -> u64 {
+            Self::fingerprint(s)
+        }
+
+        fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+            Some(v.run())
         }
 
         fn slot_of(fp: u64, cap: u64) -> u64 {

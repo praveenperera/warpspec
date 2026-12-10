@@ -63,6 +63,23 @@ fn every_model_lowers_to_both_dialects() {
     );
 }
 
+/// The second, 128-bit-only fingerprint hash lowers with the model for the CPU backends but
+/// stays out of the GPU kernels, whose tables key on the 64-bit hash alone
+#[test]
+fn gpu_kernels_leave_out_the_high_fingerprint_hash() {
+    let m = lower(&model("ewd998_n3")).expect("lowers");
+    assert!(m.func("fingerprint_hi").is_some());
+    for d in [Dialect::Msl, Dialect::Cuda] {
+        let code = emit(&m, d).expect("emits");
+        assert!(code.contains("fingerprint("), "{d:?}: no fingerprint");
+        assert!(
+            !code.contains("fingerprint_hi"),
+            "{d:?}: fingerprint_hi emitted"
+        );
+        assert!(!code.contains("fmix_hi"), "{d:?}: fmix_hi emitted");
+    }
+}
+
 /// A model that checks the states a CONSTRAINT prunes, as TLC does, lowers for both GPU
 /// dialects with those checks (`sink.pruned`) and the codes the host parses them with; only
 /// Metal's liveness pass, which does not check them, keeps such a model off its GPU

@@ -10392,6 +10392,28 @@ pub fn fingerprint(s: &State) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
+/// MurmurHash3's 64-bit finalizer, a bijection on u64 independent of `fmix`
+#[inline(always)]
+fn fmix_hi(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^ (x >> 33)
+}
+
+/// A second 64-bit hash of the words `fingerprint` hashes, independent of it, never 0: with
+/// `fingerprint` the 128-bit fingerprint a `--fp128` run keys its visited set on
+#[inline(always)]
+pub fn fingerprint_hi(s: &State) -> u64 {
+    let mut h = 0x6a09_e667_f3bc_c909u64;
+    h = fmix_hi(h ^ s[0]);
+    h = fmix_hi(h ^ s[1]);
+    h = fmix_hi(h ^ s[2]);
+    h = fmix_hi(h ^ s[3]);
+    if h == 0 { 1 } else { h }
+}
+
 
 /// State decoding and slot-tagged successors for counterexample traces, compiled for the
 /// host only so the device code is unchanged

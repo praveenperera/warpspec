@@ -253,9 +253,17 @@ enum Storage {
     /// A compact set of 64 buckets spilling to disk with no host memory (`--spill-ram 0`); for
     /// a liveness model, which refuses `--compact`, the liveness pass's own spill tier
     Spill,
+    /// The plain table keyed on 128-bit fingerprints (`--fp128`), which must answer exactly
+    /// as the 64-bit one does
+    Fp128,
 }
 
-const STORAGES: [Storage; 3] = [Storage::Exact, Storage::Compact, Storage::Spill];
+const STORAGES: [Storage; 4] = [
+    Storage::Exact,
+    Storage::Compact,
+    Storage::Spill,
+    Storage::Fp128,
+];
 
 impl Storage {
     fn args(self, model: Model, spill: &Path) -> Vec<String> {
@@ -267,6 +275,7 @@ impl Storage {
                 vec!["--compact", "64", "--spill", &spill, "--spill-ram", "0"]
             }
             (Storage::Spill, true) => vec!["--spill", &spill, "--spill-ram", "0"],
+            (Storage::Fp128, _) => vec!["--fp128"],
         };
         v.into_iter().map(String::from).collect()
     }
@@ -298,13 +307,13 @@ enum Want<'a> {
 
 /// Why warpspec refuses a cell, if it does
 fn refusal(model: Model, storage: Storage, extra: Extra) -> Option<&'static str> {
-    if model == Model::View && storage != Storage::Exact {
+    if model == Model::View && matches!(storage, Storage::Compact | Storage::Spill) {
         return Some("--compact under the cfg's VIEW is not supported");
     }
     if model.liveness() && storage == Storage::Compact {
         return Some("--compact needs --skip-liveness");
     }
-    if extra == Extra::Continue && storage != Storage::Exact {
+    if extra == Extra::Continue && !matches!(storage, Storage::Exact | Storage::Fp128) {
         return Some("--continue keeps the visited set in the fingerprint table");
     }
     None
@@ -320,6 +329,13 @@ fn cells(model: Model) -> Vec<(Storage, Extra)> {
         _ => &[],
     };
     out.extend(extras.iter().map(|&e| (Storage::Exact, e)));
+    // --fp128 keys every set on 128 bits, so the modes that read the table run under it too
+    out.extend(
+        extras
+            .iter()
+            .filter(|&&e| matches!(e, Extra::Continue | Extra::Checkpoint))
+            .map(|&e| (Storage::Fp128, e)),
+    );
     if matches!(model, Model::Pass | Model::Viol) {
         // --tlc-ints across every storage mode
         out.extend(STORAGES.iter().map(|&s| (s, Extra::TlcInts)));

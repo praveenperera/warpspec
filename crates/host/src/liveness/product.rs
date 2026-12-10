@@ -19,8 +19,8 @@ use crate::generated::LiveCheck;
 /// bytes of state atom bits per state in `sb`. Under a VIEW a state stands for every state of
 /// its view, and `dbw` bytes per edge in `db` hold the atoms of the state the edge's step
 /// reached, when a tableau reads one of the `tableau` atoms. Under a VIEW with temporal checks
-/// `ch` holds, per edge, the hash of the words of the state its step reached, which tells it
-/// from the state of `w` words in `states` its view stands for
+/// `ch` holds, per edge, the hash of the words of the state its step reached (`chw` words, the
+/// run's key width), which tells it from the state of `w` words in `states` its view stands for
 pub(super) struct Graph<'a> {
     pub off: &'a [u64],
     pub dst: &'a [u32],
@@ -31,6 +31,8 @@ pub(super) struct Graph<'a> {
     pub db: &'a [u8],
     pub dbw: usize,
     pub ch: &'a [u64],
+    /// Words of each edge's hash in `ch`: 1, or 2 under 128-bit keys
+    pub chw: usize,
     pub states: &'a [u64],
     pub w: usize,
     pub init: &'a [u32],
@@ -62,7 +64,12 @@ impl Graph<'_> {
     /// another of its view
     pub(super) fn reaches_own(&self, e: usize, t: u32) -> bool {
         let t = t as usize;
-        self.ch.is_empty() || super::state_fp(&self.states[t * self.w..(t + 1) * self.w]) == self.ch[e]
+        if self.ch.is_empty() {
+            return true;
+        }
+        let own = &self.states[t * self.w..(t + 1) * self.w];
+        let reached = &self.ch[e * self.chw..(e + 1) * self.chw];
+        reached[0] == super::state_fp(own) && reached[1..].iter().all(|&h| h == super::state_fp_hi(own))
     }
 
     #[inline]
@@ -1510,7 +1517,7 @@ mod tests {
         let n = 200u32;
         let off: Vec<u64> = (0..=u64::from(n)).map(|s| s * u64::from(n)).collect();
         let dst: Vec<u32> = (0..n).flat_map(|_| 0..n).collect();
-        let g = Graph { off: &off, dst: &dst, eb: &[], ebw: 0, sb: &[], sbw: 0, db: &[], dbw: 0, ch: &[], states: &[], w: 0, init: &[0], view: false, tableau: &[] };
+        let g = Graph { off: &off, dst: &dst, eb: &[], ebw: 0, sb: &[], sbw: 0, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: false, tableau: &[] };
         const NODES: &[TNode] = &[(true, &[], &[0])];
         let checks: Vec<LiveCheck> = vec![("P", NODES, &[]); 4];
         let worst = worst_bytes(&g, &checks[0]);
@@ -1533,7 +1540,7 @@ mod tests {
         let dst = [1u32, 2, 1, 2];
         let eb = [0u8; 4];
         let sb = [0u8; 3];
-        let g_view = Graph { off: &off, dst: &dst, eb: &eb, ebw: 1, sb: &sb, sbw: 1, db: &[], dbw: 0, ch: &[], states: &[], w: 0, init: &[0], view: true, tableau: &[] };
+        let g_view = Graph { off: &off, dst: &dst, eb: &eb, ebw: 1, sb: &sb, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
         let out = check(&g_view, &c, &[], 0, &mem).unwrap();
         assert!(out.lasso.is_some());
         assert!(out.ambiguous_component);
@@ -1549,7 +1556,7 @@ mod tests {
         let dst_chain = [0u32, 1, 1];
         let eb_chain = [0u8; 3];
         let sb_chain = [0u8; 2];
-        let g_chain = Graph { off: &off_chain, dst: &dst_chain, eb: &eb_chain, ebw: 1, sb: &sb_chain, sbw: 1, db: &[], dbw: 0, ch: &[], states: &[], w: 0, init: &[0], view: true, tableau: &[] };
+        let g_chain = Graph { off: &off_chain, dst: &dst_chain, eb: &eb_chain, ebw: 1, sb: &sb_chain, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
         let out = check(&g_chain, &c, &[], 0, &mem).unwrap();
         assert_eq!(out.lasso, Some((vec![0], vec![1])));
         assert!(!out.ambiguous_component);
@@ -1569,7 +1576,7 @@ mod tests {
         let dst = [1u32, 2, 5, 3, 3, 4, 4, 6, 3];
         let eb = [0u8; 9];
         let sb = [0u8; 7];
-        let g = Graph { off: &off, dst: &dst, eb: &eb, ebw: 1, sb: &sb, sbw: 1, db: &[], dbw: 0, ch: &[], states: &[], w: 0, init: &[0], view: true, tableau: &[] };
+        let g = Graph { off: &off, dst: &dst, eb: &eb, ebw: 1, sb: &sb, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
         let out = check(&g, &c, &[], 0, &mem).unwrap();
         assert_eq!(out.lasso, Some((vec![0, 1, 3], vec![4])));
         assert_eq!(out.stems.roots, [(0, 0)]);

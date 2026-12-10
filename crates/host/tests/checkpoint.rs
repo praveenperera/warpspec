@@ -297,6 +297,54 @@ fn a_violation_after_recovery_prints_the_whole_trace() {
 }
 
 #[test]
+fn a_checkpoint_keyed_on_128_bits_resumes_only_under_fp128() {
+    // saved and resumed under --fp128, in a fixed table and in an auto-sized one that grows
+    // from 16 slots, the run ends with TLC's counts
+    for (name, sizing) in [("fp128-fixed", &["--slots", "2097152"][..]), ("fp128-auto", &["--auto-start", "16"])] {
+        let dir = fresh(name);
+        let o = run("lm_c6", Mode::Plain, &with_flags(&["--fp128".to_string()], &[sizing, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"][..]].concat()), Some(30));
+        assert_eq!(o.status.code(), Some(3), "{name}: {}", stderr(&o));
+        let v = json(&o);
+        assert_eq!((v["status"].as_str(), v["depth"].as_u64()), (Some("paused"), Some(30)), "{name}: {v}");
+        let manifest = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
+        assert_eq!(json_u64(&manifest, "fingerprint_bits"), 128, "{name}");
+        // keyed on 64 bits, the resumed run would merge states the saved table keeps apart
+        let o = run("lm_c6", Mode::Plain, &with_flags(&[], &[sizing, &["--recover", s(&dir)][..]].concat()), None);
+        assert_eq!(o.status.code(), Some(1), "{name}");
+        assert!(stderr(&o).contains("the checkpoint keys its visited set on 128-bit fingerprints and this run on 64; resume with --fp128"), "{name}: {}", stderr(&o));
+        let o = run("lm_c6", Mode::Plain, &with_flags(&["--fp128".to_string()], &[sizing, &["--recover", s(&dir)][..]].concat()), None);
+        assert!(o.status.success(), "{name}: {}", stderr(&o));
+        let v = json(&o);
+        assert_eq!(counts(&v), LM, "{name}");
+        assert_eq!(v["checkpoint"]["recovered_depth"].as_u64(), Some(30), "{name}");
+    }
+
+    // a 64-bit checkpoint names no width and refuses a --fp128 resume
+    let dir = pause("lm_c6", Mode::Plain, 30, "fp64");
+    assert!(!std::fs::read_to_string(dir.join("manifest.json")).unwrap().contains("fingerprint_bits"));
+    let o = run("lm_c6", Mode::Plain, &["--fp128", "--recover", s(&dir)], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("the checkpoint keys its visited set on 64-bit fingerprints and this run on 128; resume without --fp128"), "{}", stderr(&o));
+    // nor can a --fp128 run resume in the compact set, which holds 64-bit keys
+    let o = run("lm_c6", Mode::Compact, &["--fp128", "--recover", s(&dir)], None);
+    assert_eq!(o.status.code(), Some(1));
+    assert!(stderr(&o).contains("--fp128 keys the visited set on 128-bit fingerprints, which the compact set (--compact) cannot hold"), "{}", stderr(&o));
+
+    // a violation after the checkpoint prints the uninterrupted run's trace
+    let whole = run("trace_diehard", Mode::Plain, &["--fp128"], None);
+    assert_eq!(whole.status.code(), Some(1), "{}", stderr(&whole));
+    let dir = fresh("fp128-trace");
+    let o = run("trace_diehard", Mode::Plain, &["--fp128", "--checkpoint", s(&dir), "--checkpoint-interval", "0"], Some(2));
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    let o = run("trace_diehard", Mode::Plain, &["--fp128", "--recover", s(&dir)], None);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert!(stderr(&o).contains("Error: Invariant NotSolved is violated."), "{}", stderr(&o));
+    let (t, w) = (json(&o)["trace"].clone(), json(&whole)["trace"].clone());
+    assert!(t.as_array().is_some_and(|a| a.len() >= 3 && a[0]["action"] == "Initial predicate"), "{t}");
+    assert_eq!(t, w);
+}
+
+#[test]
 fn recover_refuses_other_models_and_damaged_checkpoints() {
     let refuse = |args: &[&str], want: &str| {
         let o = host(args, None);

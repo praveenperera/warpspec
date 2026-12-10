@@ -18,7 +18,7 @@ use crate::generated::gpu::{PRUNED_CHECKS, cfg, inv_code};
 use crate::generated::{Spec, summary};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL, buf_len, check_err};
 
-pub(crate) struct Gpu<P: Spec> {
+pub(crate) struct Gpu<P: Spec<Fp = u64>> {
     stream: Arc<CudaStream>,
     seed_fn: CudaFunction,
     expand_fn: CudaFunction,
@@ -45,7 +45,7 @@ pub(crate) struct Gpu<P: Spec> {
     _p: PhantomData<P>,
 }
 
-impl<P: Spec> Gpu<P> {
+impl<P: Spec<Fp = u64>> Gpu<P> {
     fn clear_table(&mut self) -> Result<()> {
         self.stream.memset_zeros(&mut self.table)?;
         self.fill = 0;
@@ -53,7 +53,7 @@ impl<P: Spec> Gpu<P> {
     }
 }
 
-impl<P: Spec> Engine for Gpu<P> {
+impl<P: Spec<Fp = u64>> Engine for Gpu<P> {
     fn chunk(&self) -> usize {
         self.frontier as usize
     }
@@ -176,7 +176,7 @@ impl<P: Spec> Engine for Gpu<P> {
 
 /// `gen-gpu-bfs --compact <nb> --spill`
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn run<P: Spec>(ptx: Ptx, inline: bool, slots: u64, frontier: u64, cands: u64, levels: bool, nb: u64, cfg: &Config, deadlock: bool) -> Result<Value> {
+pub(crate) fn run<P: Spec<Fp = u64>>(ptx: Ptx, inline: bool, slots: u64, frontier: u64, cands: u64, levels: bool, nb: u64, cfg: &Config, deadlock: bool) -> Result<Value> {
     if P::meta().symmetry {
         bail!("--compact under SYMMETRY is not supported by cuda-oxide; use the default direct PTX or NVRTC CUDA backend");
     }

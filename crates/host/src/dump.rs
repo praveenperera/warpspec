@@ -25,7 +25,15 @@ use std::path::{Path, PathBuf};
 use color_eyre::eyre::{Result, WrapErr};
 use serde_json::{Value, json};
 
-use crate::generated::Spec;
+use crate::generated::{FpKey, Spec};
+
+/// The node a dot graph names a state by: its 64-bit fingerprint as TLC writes one, signed,
+/// or under `--fp128` the 128-bit key, so two states the run keeps apart stay two nodes
+fn node_id<K: FpKey>(k: K) -> i128 {
+    let mut w = [0u64; 2];
+    k.put(&mut w);
+    if K::WORDS == 1 { i128::from(w[0] as i64) } else { ((u128::from(w[1]) << 64) | u128::from(w[0])) as i128 }
+}
 
 /// How a dump writes the states
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -55,7 +63,7 @@ pub struct DumpWriter {
     /// Scratch space for one state's text
     text: String,
     /// The current level's states with edges written from them, for its rank group
-    rank: Vec<u64>,
+    rank: Vec<i128>,
     /// The open group is Init's, which holds every initial state already
     init_level: bool,
 }
@@ -134,7 +142,8 @@ impl DumpWriter {
     }
 
     /// An initial state, met for the first time
-    pub fn init<P: Spec>(&mut self, fp: u64, s: &P::St) -> Result<()> {
+    pub fn init<P: Spec>(&mut self, fp: P::Fp, s: &P::St) -> Result<()> {
+        let fp = node_id(fp);
         if self.format == Format::States {
             return self.state::<P>(s);
         }
@@ -142,7 +151,7 @@ impl DumpWriter {
         writeln!(
             self.out,
             "{} [label=\"{}\",style = filled]",
-            fp as i64, self.text
+            fp, self.text
         )?;
         self.nodes += 1;
         self.rank.push(fp);
@@ -151,7 +160,8 @@ impl DumpWriter {
     }
 
     /// Puts `from` in its level's rank group, once: a state that generated a successor
-    pub fn rank(&mut self, from: u64) {
+    pub fn rank<K: FpKey>(&mut self, from: K) {
+        let from = node_id(from);
         // a state's successors are written together, and a plain dump has no groups
         if self.format != Format::States && !self.init_level && self.rank.last() != Some(&from) {
             self.rank.push(from);
@@ -159,7 +169,7 @@ impl DumpWriter {
     }
 
     /// `mult` edges `from -> to` taken by `action`
-    pub fn edge(&mut self, from: u64, to: u64, action: &str, mult: u32) -> Result<()> {
+    pub fn edge<K: FpKey>(&mut self, from: K, to: K, action: &str, mult: u32) -> Result<()> {
         self.edges += u64::from(mult);
         let Format::Dot { labels, colorize } = self.format else {
             return Ok(());
@@ -182,14 +192,16 @@ impl DumpWriter {
             writeln!(
                 self.out,
                 "{} -> {} [label=\"{}\",color=\"{color}\",fontcolor=\"{color}\"];",
-                from as i64, to as i64, self.text
+                node_id(from),
+                node_id(to),
+                self.text
             )?;
         }
         Ok(())
     }
 
     /// A successor met for the first time, after the edge that reached it
-    pub fn node<P: Spec>(&mut self, fp: u64, s: &P::St) -> Result<()> {
+    pub fn node<P: Spec>(&mut self, fp: P::Fp, s: &P::St) -> Result<()> {
         if self.format == Format::States {
             return self.state::<P>(s);
         }
@@ -197,7 +209,7 @@ impl DumpWriter {
         writeln!(
             self.out,
             "{fp} [label=\"{t}\",tooltip=\"{t}\"];",
-            fp = fp as i64,
+            fp = node_id(fp),
             t = self.text
         )?;
         self.nodes += 1;
@@ -213,7 +225,7 @@ impl DumpWriter {
 
         self.out.write_all(b"{rank = same; ")?;
         for fp in self.rank.drain(..) {
-            write!(self.out, "{};", fp as i64)?;
+            write!(self.out, "{fp};")?;
         }
 
         self.out.write_all(b"}\n")?;

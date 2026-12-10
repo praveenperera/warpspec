@@ -167,6 +167,25 @@ fn undeclared_entry_point_parameter_is_refused() {
     assert_eq!(e.item, "fingerprint");
 }
 
+/// The second hash, which a `--fp128` run calls on one state as it calls `fingerprint`, is
+/// refused when it reads more than a state, and compiles when it reads one
+#[test]
+fn second_hash_of_another_state_width_is_refused() {
+    let src = format!("{SRC}\npub fn fingerprint_hi(s: &[u64; 2]) -> u64 {{\n    s[1]\n}}\n");
+    let wide = warpspec_lir::lower(&src).expect("lowers");
+    let e = match CompiledModel::compile(&wide) {
+        Ok(_) => panic!("compiled a fingerprint_hi that reads past the state"),
+        Err(e) => e,
+    };
+    assert_eq!(e.item, "fingerprint_hi");
+    assert!(e.reason.contains("fn(&State) -> U64"), "{e}");
+
+    let src = format!("{SRC}\npub fn fingerprint_hi(s: &State) -> u64 {{\n    s[0] + 7\n}}\n");
+    let jit = CompiledModel::compile(&warpspec_lir::lower(&src).expect("lowers"))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(jit.fingerprint_hi(&[5]), Some(12));
+}
+
 fn traced_model() -> Module {
     let src = std::fs::read_to_string(format!(
         "{}/../../model/gen/trace_hanoi.rs",

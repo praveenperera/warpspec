@@ -27,7 +27,7 @@ use crate::check_order::{
     rank_continue as rank, scan_invariants, walk_init_continue,
 };
 use crate::cset;
-use crate::generated::{Auto, ExpandFrom, FpTable, GenSink, InvFailure, Level, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, chunks_of_len, expand_from_at, grown, in_order, over_budget, par_over, summary};
+use crate::generated::{Auto, ExpandFrom, FpKey, FpTable, GenSink, Inserted, InvFailure, Level, Narrow, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, chunks_of_len, expand_from_at, fp128_refused, grown, in_order, over_budget, par_over, summary};
 use crate::spill::cpu::{Cpu, ExpandWork, SpillSink};
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, FpSet, PrunedChecks, Target};
@@ -244,7 +244,7 @@ fn expand_noting<P: Spec, K: GenSink<P::St>>(s: &P::St, inline: bool, deadlock: 
 
 /// A level's sink: dedups successors in the table, checks the new ones and notes failures
 struct Sink<'a, P: Spec> {
-    table: TableRef<'a>,
+    table: TableRef<'a, P::Fp>,
     /// Probes after which an insert finds no room
     probes: u64,
     room: NoRoom,
@@ -256,7 +256,7 @@ struct Sink<'a, P: Spec> {
     /// where the state that generated them sits so a grown table keeps TLC's ordering
     pending: Vec<(P::St, Met)>,
     /// New successors the table had no room for, noted already (`NoRoom::Owe`)
-    owed: Owed<P::St>,
+    owed: Owed<P::St, P::Fp>,
     gen_all: u64,
     gen_in: u64,
     added: u64,
@@ -271,11 +271,11 @@ struct Sink<'a, P: Spec> {
 }
 
 impl<'a, P: Spec> Sink<'a, P> {
-    fn shared(table: &'a FpTable, depth: u64, room: NoRoom, defer: bool) -> Self {
+    fn shared(table: &'a FpTable<P::Fp>, depth: u64, room: NoRoom, defer: bool) -> Self {
         Self::with_table(TableRef::Shared(table), depth, room, defer)
     }
 
-    fn with_table(table: TableRef<'a>, depth: u64, room: NoRoom, defer: bool) -> Self {
+    fn with_table(table: TableRef<'a, P::Fp>, depth: u64, room: NoRoom, defer: bool) -> Self {
         // the caller sets the place of each state it expands
         let at = Met::somewhere(depth - 1);
         let probes = room.probes(table.table());
@@ -293,11 +293,11 @@ impl<'a, P: Spec> Sink<'a, P> {
             self.pending.push((*s, self.at));
             return;
         }
-        let fp = P::fingerprint(s);
+        let fp = P::fp(s);
         self.admit_fp_inner(s, fp);
     }
 
-    fn admit_fp(&mut self, s: &P::St, fp: u64) {
+    fn admit_fp(&mut self, s: &P::St, fp: P::Fp) {
         if self.table.failed() {
             return;
         }
@@ -308,11 +308,11 @@ impl<'a, P: Spec> Sink<'a, P> {
         self.admit_fp_inner(s, fp);
     }
 
-    fn admit_fp_inner(&mut self, s: &P::St, fp: u64) {
+    fn admit_fp_inner(&mut self, s: &P::St, fp: P::Fp) {
         loop {
-            match self.table.table().insert_within::<P>(fp, self.probes).0 {
-                0 => return,
-                1 => {
+            match self.table.table().insert_within::<P>(fp, self.probes) {
+                Inserted::Present(_) => return,
+                Inserted::Added(_) => {
                     self.fresh(s);
                     if self.table.should_proactive_grow(self.added) {
                         let front = self.front();
@@ -408,7 +408,7 @@ struct Part<P: Spec> {
     /// Successors the table had no room for, not yet known to be new, with their places
     pending: Vec<(P::St, Met)>,
     /// New successors the table had no room for, noted already
-    owed: Owed<P::St>,
+    owed: Owed<P::St, P::Fp>,
     found: Found<P::St>,
 }
 
@@ -517,7 +517,7 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
         match item {
             crate::init_order::Item::Kept(i) => {
                 let s = &P::init()[i];
-                if seen.insert(P::fingerprint(s)) {
+                if seen.insert(P::fp(s)) {
                     cur.push(*s);
                     scan_invariants::<P>(s, InvariantScan::for_continue(1), |c, _| {
                         let f = Failure::Invariant(c);
@@ -553,7 +553,7 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
             StepConfig::continue_fatal(deadlock),
             cur[0],
             |fp| seen.insert(fp),
-            P::fingerprint,
+            P::fp,
             |_, fp| fp,
         );
         for (p, s) in cur.iter().enumerate() {
@@ -598,7 +598,7 @@ struct InitWalk<St> {
 }
 
 /// Walks Init's states in TLC's order through [`walk_init_continue`].
-fn walk_init<P: Spec>(table: Option<&FpTable>) -> InitWalk<P::St> {
+fn walk_init<P: Spec>(table: Option<&FpTable<P::Fp>>) -> InitWalk<P::St> {
     let mut found = Found::default();
     let w = walk_init_continue::<P>(table, |at, code| {
         found.note(Failure::Invariant(code), 1, Met::at(0, u64::from(at)), RaisedOn::Initial, None);
@@ -610,9 +610,10 @@ fn walk_init<P: Spec>(table: Option<&FpTable>) -> InitWalk<P::St> {
 /// Init ended. The table's memory goes back before it returns, as the trace search keeps
 /// states of its own
 fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool) -> Result<(Totals, Found<P::St>, Value, InitEnd)> {
+    let slot_bytes = FpTable::<P::Fp>::SLOT_BYTES;
     let (slots, auto) = match sizing {
         Sizing::Fixed(s) => (*s, None),
-        Sizing::Auto(a) => (a.start, Some(a)),
+        Sizing::Auto(a) => (a.start_for(slot_bytes), Some(a)),
         // `gen-cpu-bfs --continue` sizes its own table and asks for no bitmap
         Sizing::Dense(..) => bail!("checker error: the --continue search keeps a fingerprint table, not a dense bitmap"),
     };
@@ -622,10 +623,10 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
     let mut table = FpTable::new(slots)?;
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let (mut grows, mut grow_s) = (0u32, 0.0);
-    let extra = |table: &FpTable, grows: u32, grow_s: f64| {
-        let mut x = json!({"threads": threads, "slots": table.slots().len(), "alloc_s": alloc_s, "inline": inline, "continue": true});
+    let extra = |table: &FpTable<P::Fp>, grows: u32, grow_s: f64| {
+        let mut x = json!({"threads": threads, "slots": table.cap(), "alloc_s": alloc_s, "inline": inline, "continue": true});
         if let Some(a) = auto {
-            x["auto"] = json!({"start_slots": a.start, "grows": grows, "grow_s": grow_s, "ram_budget": a.ram, "spilled": false});
+            x["auto"] = json!({"start_slots": a.start_for(slot_bytes), "grows": grows, "grow_s": grow_s, "ram_budget": a.ram, "spilled": false});
         }
         x
     };
@@ -720,6 +721,10 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         if let Some(order) = in_order::<P>(threads) {
                             bail!("checker error: {why} at depth {} with {held} states; {order}, which the compact set and spilling do not, so the search stops here", tot.depth);
                         }
+                        // the spill tier holds 64-bit keys
+                        if P::Fp::BITS != 64 {
+                            bail!("{why} at depth {} with {held} states, and a --fp128 run cannot move to the compact set and spill, which hold 64-bit keys; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", tot.depth);
+                        }
 
                         eprintln!("{why} at depth {} with {held} states; moving to the compact set and spilling to {}", tot.depth, a.dir.display());
                         let mut x = extra(&table, grows, grow_s);
@@ -735,7 +740,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         // search hands its blocks over
                         let (cur, next) = (packed_from::<P>(cur, at, threads), packed_from::<P>(part.next, (0, 0), threads));
                         let r = Handed::<P> { tot, seed, cur, next, pending: part.pending.into_iter().map(|(s, _)| s).collect(), checked: Vec::new(), acc, deadlock, held: 0 };
-                        let (tot, notes) = spilled::<P>(inline, threads, table, r, a, deadlock, &mut x)?;
+                        let (tot, notes) = P::narrow(Spilled { inline, threads, table, handed: r, auto: a, deadlock, extra: &mut x }).unwrap_or_else(|| Err(fp128_refused("the spill tier")))?;
                         found.merge(notes);
                         return Ok((tot, found, x, end));
                     }
@@ -806,21 +811,21 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                 // Under SYMMETRY, expand a batch of chunks in parallel against the read-only
                 // table, then commit in exact frontier order so orbit representatives and
                 // `--continue` violation counts match 1-worker TLC.
-                struct SymContChunk<St> {
-                    cands: Vec<(St, u64, Met)>,
+                struct SymContChunk<St, K> {
+                    cands: Vec<(St, K, Met)>,
                     gen_all: u64,
                     gen_in: u64,
                     found: Found<St>,
                     overflowed: bool,
                 }
                 struct SymContSink<'a, P: Spec> {
-                    table: &'a FpTable,
+                    table: &'a FpTable<P::Fp>,
                     probes: u64,
-                    seen: &'a mut FpSet,
+                    seen: &'a mut FpSet<P::Fp>,
                     cap: usize,
                     overflowed: bool,
                     at: Met,
-                    cands: Vec<(P::St, u64, Met)>,
+                    cands: Vec<(P::St, P::Fp, Met)>,
                     gen_all: u64,
                     gen_in: u64,
                 }
@@ -833,7 +838,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         if self.overflowed {
                             return;
                         }
-                        let fp = P::fingerprint(s);
+                        let fp = P::fp(s);
                         if self.table.contains_within::<P>(fp, self.probes) {
                             return;
                         }
@@ -854,15 +859,15 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                     }
                 }
                 let probes = room.probes(&table);
-                let fixed_cap = if auto.is_none() { table.slots().len() } else { usize::MAX };
+                let fixed_cap = if auto.is_none() { table.cap() as usize } else { usize::MAX };
                 let max_chunks = (threads * 4).max(16);
                 let batch_end = (from + max_chunks).min(chunks.len());
-                let cand_bytes = std::mem::size_of::<(P::St, u64, Met)>().max(1) as u64;
+                let cand_bytes = std::mem::size_of::<(P::St, P::Fp, Met)>().max(1) as u64;
                 let cand_budget = trip.min((64 << 20) / cand_bytes).max(1);
                 let idx = std::sync::atomic::AtomicUsize::new(from);
                 let held = std::sync::atomic::AtomicU64::new(0);
                 let workers = threads.min(batch_end - from).max(1);
-                let mut batch: Vec<(usize, SymContChunk<P::St>)> = std::thread::scope(|sc| {
+                let mut batch: crate::generated::Placed<SymContChunk<P::St, P::Fp>> = std::thread::scope(|sc| {
                     let table = &table;
                     let cur = &cur;
                     let chunks = &chunks;
@@ -1016,7 +1021,7 @@ fn packed_from<P: Spec>(segs: Vec<Vec<P::St>>, at: (usize, usize), threads: usiz
 
 /// The spill tier's CPU engine for `--continue`: the plain engine, noting the failures of
 /// the states it expands and of the new states the tier finds rather than stopping at them
-struct NotingCpu<P: Spec> {
+struct NotingCpu<P: Spec<Fp = u64>> {
     cpu: Cpu<P>,
     inline: bool,
     deadlock: bool,
@@ -1026,7 +1031,7 @@ struct NotingCpu<P: Spec> {
     found: Found<P::St>,
 }
 
-impl<P: Spec> Engine for NotingCpu<P> {
+impl<P: Spec<Fp = u64>> Engine for NotingCpu<P> {
     fn chunk(&self) -> usize {
         self.cpu.chunk()
     }
@@ -1046,7 +1051,7 @@ impl<P: Spec> Engine for NotingCpu<P> {
             deadlock: bool,
             depth: u64,
         }
-        impl<P: Spec> ExpandWork<P> for NotingWork {
+        impl<P: Spec<Fp = u64>> ExpandWork<P> for NotingWork {
             type Extra = Found<P::St>;
             fn expand<S: SpillSink<P::St>>(&self, sink: &mut S, found: &mut Found<P::St>, s: &P::St) {
                 // the tier's chunks keep no place in the level
@@ -1100,10 +1105,33 @@ impl<P: Spec> Engine for NotingCpu<P> {
     }
 }
 
+/// [`spilled`] as the search hands it over, which only a 64-bit key runs
+struct Spilled<'a, P: Spec> {
+    inline: bool,
+    threads: usize,
+    table: FpTable<P::Fp>,
+    handed: Handed<P>,
+    auto: &'a Auto,
+    deadlock: bool,
+    extra: &'a mut Value,
+}
+
+impl<P: Spec> Narrow<P> for Spilled<'_, P> {
+    type Out = Result<(Totals, Found<P::St>)>;
+
+    fn run(self) -> Self::Out
+    where
+        P: Spec<Fp = u64>,
+    {
+        let Self { inline, threads, table, handed, auto, deadlock, extra } = self;
+        spilled::<P>(inline, threads, table, handed, auto, deadlock, extra)
+    }
+}
+
 /// Carries on in the compact set and the spill tier the search `r` hands over once `table`
 /// can grow no further within `a.ram`, as `spill::cpu::resume` carries on the plain search;
 /// the totals and the failures found from there, with the tier's fields added to `extra`
-fn spilled<P: Spec>(inline: bool, threads: usize, table: FpTable, mut r: Handed<P>, a: &Auto, deadlock: bool, extra: &mut Value) -> Result<(Totals, Found<P::St>)> {
+fn spilled<P: Spec<Fp = u64>>(inline: bool, threads: usize, table: FpTable<u64>, mut r: Handed<P>, a: &Auto, deadlock: bool, extra: &mut Value) -> Result<(Totals, Found<P::St>)> {
     let (cpu, store, ram) = crate::spill::cpu::tier_of::<P>(inline, threads, table, &mut r, a, extra)?;
     let mut eng = NotingCpu { cpu, inline, deadlock, threads, depth: 0, found: Found::default() };
     let (tot, spill, _) = crate::spill::resume::<P, _>(&mut eng, store, ram, threads, r, None)?;

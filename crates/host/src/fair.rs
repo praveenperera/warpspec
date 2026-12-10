@@ -150,7 +150,7 @@ impl At for HostAt {
 /// A generated model as the recording steps see it on the host
 pub struct HostModel<P>(PhantomData<P>);
 
-impl<P: Spec> LiveModel for HostModel<P> {
+impl<P: Spec<Fp = u64>> LiveModel for HostModel<P> {
     type St = P::St;
     fn n_action() -> usize {
         P::meta().live.action.len()
@@ -161,7 +161,7 @@ impl<P: Spec> LiveModel for HostModel<P> {
     }
 
     fn fingerprint(s: &P::St) -> u64 {
-        P::fingerprint(s)
+        P::fp(s)
     }
 
     fn slot_of(fp: u64, cap: u64) -> u64 {
@@ -386,7 +386,7 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
     let mut seen = HashSet::new();
     let mut level: Vec<P::St> = P::init()
         .iter()
-        .filter(|s| seen.insert(P::fingerprint(s)))
+        .filter(|s| seen.insert(P::fp(s)))
         .copied()
         .collect();
     let mut f = Firsts::default();
@@ -398,7 +398,7 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
             StepConfig::coloring_replay(deadlock, checks),
             level[0],
             |fp| seen.insert(fp),
-            P::fingerprint,
+            P::fp,
             |_, fp| fp,
         );
         let target = d + 1 == depth;
@@ -517,7 +517,7 @@ pub fn run<P: Spec, D: Dev>(
         let mut seen = HashSet::new();
         let mut bits = vec![0u64; words(P::meta().live.state_atoms)];
         init.iter().any(|s| {
-            if !seen.insert(P::fingerprint(s)) {
+            if !seen.insert(P::fp(s)) {
                 return false;
             }
             bits.fill(0);
@@ -1071,7 +1071,7 @@ pub(crate) fn zeroed<T: Zero>(n: u64, words: u64, what: &str) -> Result<Vec<T>> 
 }
 
 /// The steps on CPU threads, over buffers in host memory
-pub struct CpuDev<P: Spec> {
+pub struct CpuDev<P: Spec<Fp = u64>> {
     threads: usize,
     inline: bool,
     table: Vec<u64>,
@@ -1093,7 +1093,7 @@ pub struct CpuDev<P: Spec> {
     _p: PhantomData<P>,
 }
 
-impl<P: Spec> CpuDev<P> {
+impl<P: Spec<Fp = u64>> CpuDev<P> {
     pub fn new(threads: usize, inline: bool, slots: u64, caps: &LiveCaps) -> Result<Self> {
         let (sw, ew) = (
             words(P::meta().live.state_atoms) as u64,
@@ -1189,9 +1189,9 @@ impl<P: Spec> CpuDev<P> {
 }
 
 /// A generated model's `Sink` calls, recorded
-struct SimSink<'a, P: Spec>(Rec<'a, HostModel<P>, HostAt>);
+struct SimSink<'a, P: Spec<Fp = u64>>(Rec<'a, HostModel<P>, HostAt>);
 
-impl<P: Spec> GenSink<P::St> for SimSink<'_, P> {
+impl<P: Spec<Fp = u64>> GenSink<P::St> for SimSink<'_, P> {
 
     fn generated(&mut self) {
         self.0.t.gen_all += 1;
@@ -1211,7 +1211,7 @@ impl<P: Spec> GenSink<P::St> for SimSink<'_, P> {
     }
 }
 
-impl<P: Spec> Dev for CpuDev<P> {
+impl<P: Spec<Fp = u64>> Dev for CpuDev<P> {
     fn seed(&mut self) -> Result<()> {
         let d = self.d;
         let init = P::init();
@@ -1343,7 +1343,7 @@ impl<P: Spec> Dev for CpuDev<P> {
 }
 
 /// `gen-cpu-bfs --liveness-engine coloring`: the GPU pass's steps on CPU threads
-pub fn cpu<P: Spec>(
+pub fn cpu<P: Spec<Fp = u64>>(
     inline: bool,
     threads: usize,
     slots: u64,
@@ -1366,7 +1366,7 @@ pub fn cpu<P: Spec>(
 /// `gen-cpu-bfs --liveness-engine cross`: the CPU pass and the coloring pass, which must agree
 /// on how the run ends, the property, the check and the counts; prints the CPU pass's result
 /// with the coloring pass's beside it
-pub fn cross<P: Spec>(
+pub fn cross<P: Spec<Fp = u64>>(
     inline: bool,
     threads: usize,
     slots: u64,
@@ -1459,7 +1459,7 @@ pub mod gpu {
     }
 
     /// The steps on the GPU, over device buffers
-    pub struct GpuDev<P: Spec> {
+    pub struct GpuDev<P: Spec<Fp = u64>> {
         stream: Arc<CudaStream>,
         kernels: HashMap<&'static str, CudaFunction>,
         lseed: CudaFunction,
@@ -1487,7 +1487,7 @@ pub mod gpu {
         _p: PhantomData<P>,
     }
 
-    impl<P: Spec> GpuDev<P> {
+    impl<P: Spec<Fp = u64>> GpuDev<P> {
         pub fn new(ctx: &Arc<CudaContext>, ptx: Ptx, slots: u64, caps: &LiveCaps) -> Result<Self> {
             check_slots(slots)?;
             let stream = ctx.default_stream();
@@ -1656,7 +1656,7 @@ pub mod gpu {
         Sweep::SeekStep,
     ];
 
-    impl<P: Spec> Dev for GpuDev<P> {
+    impl<P: Spec<Fp = u64>> Dev for GpuDev<P> {
         fn seed(&mut self) -> Result<()> {
             let f = self.lseed.clone();
             let a = addr(&self.init_states, &self.stream);
@@ -1791,7 +1791,7 @@ pub mod gpu {
 
     /// `gen-gpu-bfs --liveness-engine coloring`; `generated::gpu_liveness` has refused the
     /// arguments it cannot run
-    pub fn run<P: Spec>(ptx: Ptx, slots: u64, caps: &LiveCaps, decode: bool, deadlock: bool) -> Result<Value> {
+    pub fn run<P: Spec<Fp = u64>>(ptx: Ptx, slots: u64, caps: &LiveCaps, decode: bool, deadlock: bool) -> Result<Value> {
         let t_setup = Instant::now();
         let ctx = CudaContext::new(0)?;
         let mut dev = GpuDev::<P>::new(&ctx, ptx, slots, caps)?;
@@ -1834,7 +1834,7 @@ mod tests {
     /// 2 generated and 1 distinct when the CONSTRAINT prunes it
     #[test]
     fn an_initial_predicate_error_keeps_init_cutoff() {
-        fn stop<P: Spec>() -> (&'static str, Cutoff) {
+        fn stop<P: Spec<Fp = u64>>() -> (&'static str, Cutoff) {
             let e = cpu::<P>(false, 1, 1 << 16, &CAPS, false, P::meta().check_deadlock).unwrap_err();
             let p = e.downcast_ref::<PropertyError>().unwrap_or_else(|| panic!("an initial predicate's error: {e}"));
             (p.atom, p.cutoff)
@@ -1844,7 +1844,7 @@ mod tests {
     }
 
     /// Runs both passes through `cross` and returns the agreed status, property and counts
-    fn agree<P: Spec>(threads: usize) -> (String, Option<String>, u64, u64) {
+    fn agree<P: Spec<Fp = u64>>(threads: usize) -> (String, Option<String>, u64, u64) {
         let v = cross::<P>(false, threads, 1 << 16, &CAPS, false, P::meta().check_deadlock, &crate::liveness::LiveSpill::auto(None).unwrap()).unwrap();
         assert_eq!(v["cross"]["agree"], json!(true));
         let s = |k: &str| v[k].as_str().map(str::to_string);
@@ -2047,6 +2047,7 @@ mod tests {
             inline: false,
             skip_liveness: false,
             no_deadlock: false,
+            fp128: false,
             installed: false,
             liveness_engine: LiveEngine::Coloring,
             symmetry_liveness: Default::default(),
@@ -2131,7 +2132,7 @@ mod tests {
 
     /// The coloring pass's lasso for check 0 of a model it finds violated, with the dev
     /// that holds the graph
-    fn lasso_of<P: Spec>() -> (CpuDev<P>, Tableau, Lasso) {
+    fn lasso_of<P: Spec<Fp = u64>>() -> (CpuDev<P>, Tableau, Lasso) {
         let mut dev = CpuDev::<P>::new(1, false, 1 << 16, &CAPS).unwrap();
         let v = run::<P, _>(&mut dev, "test", &CAPS, 1 << 16, false, true, json!("cpu")).unwrap();
         assert_eq!(v["status"], json!("liveness_violated"));

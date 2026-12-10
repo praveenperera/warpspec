@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Overflowed, Store, decode, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
-use crate::generated::{Auto, CSet, FpTable, GenSink, Late, LevelSink, Spec, SymChunkSink, par_chunks_ordered, par_over, par_over_at, peak_rss, summary};
+use crate::generated::{Auto, CSet, FpTable, GenSink, Inserted, Late, LevelSink, Spec, SymChunkSink, par_chunks_ordered, par_over, par_over_at, peak_rss, summary};
 use warpspec_store::dense::DenseKey;
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
 
@@ -19,8 +19,8 @@ use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE
 /// averages under three
 const PROBES: u32 = 64;
 
-pub(crate) struct Cpu<P: Spec> {
-    level: FpTable,
+pub(crate) struct Cpu<P: Spec<Fp = u64>> {
+    level: FpTable<u64>,
     hot: CSet,
     threads: usize,
     inline: bool,
@@ -49,13 +49,13 @@ pub(crate) trait SpillSink<St>: GenSink<St> {
     fn deadlock(&mut self);
 }
 
-impl<P: Spec> SpillSink<P::St> for LevelSink<'_, P> {
+impl<P: Spec<Fp = u64>> SpillSink<P::St> for LevelSink<'_, P> {
     fn deadlock(&mut self) {
         LevelSink::deadlock(self);
     }
 }
 
-impl<P: Spec, V: Fn(u64) -> bool> SpillSink<P::St> for SymChunkSink<'_, P, V> {
+impl<P: Spec<Fp = u64>, V: Fn(u64) -> bool> SpillSink<P::St> for SymChunkSink<'_, P, V> {
     fn deadlock(&mut self) {
         SymChunkSink::deadlock(self);
     }
@@ -63,7 +63,7 @@ impl<P: Spec, V: Fn(u64) -> bool> SpillSink<P::St> for SymChunkSink<'_, P, V> {
 
 /// Per-state expansion callback for [`Cpu::expand_by`], polymorphic over the sink so
 /// non-SYMMETRY runs keep monomorphized `LevelSink` with zero overhead
-pub(crate) trait ExpandWork<P: Spec>: Sync {
+pub(crate) trait ExpandWork<P: Spec<Fp = u64>>: Sync {
     type Extra: Default + Send;
     fn expand<S: SpillSink<P::St>>(&self, sink: &mut S, x: &mut Self::Extra, s: &P::St);
 }
@@ -72,7 +72,7 @@ struct SafetyWork {
     inline: bool,
 }
 
-impl<P: Spec> ExpandWork<P> for SafetyWork {
+impl<P: Spec<Fp = u64>> ExpandWork<P> for SafetyWork {
     type Extra = ();
     fn expand<S: SpillSink<P::St>>(&self, sink: &mut S, (): &mut (), s: &P::St) {
         if P::successors(s, self.inline, sink) == 0 && P::meta().check_deadlock {
@@ -81,7 +81,7 @@ impl<P: Spec> ExpandWork<P> for SafetyWork {
     }
 }
 
-impl<P: Spec> Cpu<P> {
+impl<P: Spec<Fp = u64>> Cpu<P> {
     /// `Engine::expand`, with `work` expanding each state of a level past Init's into its
     /// worker's sink beside the worker's own `X`; with the workers' `X`s once the chunk ran
     /// whole, and none when it overflowed and runs again
@@ -105,7 +105,7 @@ impl<P: Spec> Cpu<P> {
             let n_chunks = states[0].len().div_ceil(CHUNK);
             let max_chunks = (self.threads * 4).max(16);
             let cand_bytes = std::mem::size_of::<(P::St, u64)>().max(1) as u64;
-            let slot_cap = level.slots().len();
+            let slot_cap = level.cap() as usize;
             let cand_budget = (slot_cap as u64).min((64 << 20) / cand_bytes).max(1);
             let mut from = 0usize;
             while from < n_chunks && !full {
@@ -113,7 +113,7 @@ impl<P: Spec> Cpu<P> {
                 let idx = std::sync::atomic::AtomicUsize::new(from);
                 let held = std::sync::atomic::AtomicU64::new(0);
                 let workers = self.threads.min(batch_end - from).max(1);
-                let mut parts: Vec<(usize, crate::generated::SymChunk<P::St>, W::Extra)> = std::thread::scope(|sc| {
+                let mut parts: Vec<(usize, crate::generated::SymChunkOf<P>, W::Extra)> = std::thread::scope(|sc| {
                     let all = &states[0];
                     let handles: Vec<_> = (0..workers)
                         .map(|_| {
@@ -165,9 +165,9 @@ impl<P: Spec> Cpu<P> {
                     }
                     for (s, fp) in chunk.cands {
                         match level.insert_within::<P>(fp, probes.into()) {
-                            (0, _) => {}
-                            (1, slot) => ordered.push((s, fp, slot)),
-                            _ => {
+                            Inserted::Present(_) => {}
+                            Inserted::Added(slot) => ordered.push((s, fp, slot)),
+                            Inserted::Full => {
                                 full = true;
                                 c.expand.add(Faults { err: ERR_TABLE_FULL, inv: 0 });
                                 break;
@@ -182,7 +182,7 @@ impl<P: Spec> Cpu<P> {
 
             // Every candidate in `ordered` already missed `hot` and is in exact frontier order.
             for (s, fp, slot) in ordered {
-                level.slots()[slot].store(0, Ordering::Relaxed);
+                level.clear(slot);
                 out.words.extend_from_slice(s.as_ref());
                 out.fps.push(fp);
             }
@@ -224,7 +224,7 @@ impl<P: Spec> Cpu<P> {
             // checked once the runs show which are new and a failed one still outranks the
             // full table
             for &(ref s, fp, slot) in cands.iter().flatten() {
-                level.slots()[slot].store(0, Ordering::Relaxed);
+                level.clear(slot);
                 if !hot.has(fp) {
                     out.words.extend_from_slice(s.as_ref());
                     out.fps.push(fp);
@@ -245,7 +245,7 @@ impl<P: Spec> Cpu<P> {
                 par_chunks_ordered(&[&c[..]], 1024, self.threads, |(): &mut (), _, slice| {
                     let mut f = Fresh::default();
                     for &(s, fp, slot) in slice {
-                        level.slots()[slot].store(0, Ordering::Relaxed);
+                        level.clear(slot);
                         if !hot.has(fp) {
                             f.words.extend_from_slice(s.as_ref());
                             f.fps.push(fp);
@@ -255,7 +255,7 @@ impl<P: Spec> Cpu<P> {
                 })
             } else {
                 par_over(&[&c[..]], self.threads, Fresh::default, |f, &(s, fp, slot)| {
-                    level.slots()[slot].store(0, Ordering::Relaxed);
+                    level.clear(slot);
                     if !hot.has(fp) {
                         f.words.extend_from_slice(s.as_ref());
                         f.fps.push(fp);
@@ -278,7 +278,7 @@ impl<P: Spec> Cpu<P> {
     }
 }
 
-impl<P: Spec> Engine for Cpu<P> {
+impl<P: Spec<Fp = u64>> Engine for Cpu<P> {
     fn chunk(&self) -> usize {
         self.chunk
     }
@@ -320,7 +320,7 @@ impl<P: Spec> Engine for Cpu<P> {
 
     fn grow_level(&mut self) -> Result<bool> {
         // slot_of's multiply-shift takes 32 bits
-        let slots = self.level.slots().len() as u64 * 2;
+        let slots = self.level.cap() * 2;
         if !self.grow || slots > 1 << 32 {
             return Ok(false);
         }
@@ -411,7 +411,7 @@ const CHUNK_BYTES: u64 = 16 << 20;
 
 /// States a frontier chunk of `P`'s states holds beside a level table of `slots` slots: an
 /// eighth of the slots, and no more than `CHUNK_BYTES` holds
-fn chunk_len<P: Spec>(slots: u64) -> usize {
+fn chunk_len<P: Spec<Fp = u64>>(slots: u64) -> usize {
     let state = 8 * (P::W as u64).max(1);
     (slots / 8).min(CHUNK_BYTES / state).max(1) as usize
 }
@@ -462,7 +462,7 @@ fn level_slots(a: &Auto) -> u64 {
 /// take `a.ram / 4` before they go to files under `a.dir`, beside a level table of `a.ram / 16`
 /// bytes (2^20..=2^26 slots) and a hot tier of `a.ram / 4` bytes, the level table doubling when
 /// one state's successors overflow it
-pub(crate) fn auto_engine<P: Spec>(inline: bool, threads: usize, a: &Auto) -> Result<(Config, Cpu<P>)> {
+pub(crate) fn auto_engine<P: Spec<Fp = u64>>(inline: bool, threads: usize, a: &Auto) -> Result<(Config, Cpu<P>)> {
     let cfg = Config { dir: a.dir.clone(), ram: a.ram / 4 };
     let slots = level_slots(a);
     let nb = floor_pow2(a.ram / 4 / cset::WORDS as u64 / 8, cset::MIN_NB).min(1 << 32);
@@ -471,9 +471,9 @@ pub(crate) fn auto_engine<P: Spec>(inline: bool, threads: usize, a: &Auto) -> Re
 }
 
 /// The summary's fields for the spill tier `eng` ran on
-pub(crate) fn tier_extra<P: Spec>(eng: &Cpu<P>, spill: Value, extra: &mut Value) {
+pub(crate) fn tier_extra<P: Spec<Fp = u64>>(eng: &Cpu<P>, spill: Value, extra: &mut Value) {
     let g = eng.hot.g;
-    extra["level_slots"] = json!(eng.level.slots().len());
+    extra["level_slots"] = json!(eng.level.cap());
     // a hot tier that took a full table's keys may have grown
     if eng.hot_max > 0 {
         extra["auto"]["hot_grows"] = json!(eng.hot_grows);
@@ -488,7 +488,7 @@ pub(crate) fn tier_extra<P: Spec>(eng: &Cpu<P>, spill: Value, extra: &mut Value)
 /// checkpointing through `ck` from the next level boundary on. `start` is when the search
 /// began, and `extra` its summary's extra fields so far
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, mut r: Handed<P>, a: &Auto, start: Instant, mut extra: Value, mut ck: Option<Session>) -> Result<Value> {
+pub(crate) fn resume<P: Spec<Fp = u64>>(inline: bool, threads: usize, table: FpTable<u64>, mut r: Handed<P>, a: &Auto, start: Instant, mut extra: Value, mut ck: Option<Session>) -> Result<Value> {
     let (mut eng, store, ram) = tier_of::<P>(inline, threads, table, &mut r, a, &mut extra)?;
     if let Some(ck) = &mut ck {
         ck.set_mode(Mode::Spill);
@@ -523,7 +523,7 @@ const HOT_START_LOAD: f64 = 0.4;
 /// `a.ram / 4` (`auto_engine`), and runs and frontier chunks may take what the budget leaves
 /// beside the tier's tables and the level loop's working memory (`tier_budget`). Either way
 /// the table is freed
-pub(crate) fn tier_of<P: Spec>(inline: bool, threads: usize, table: FpTable, r: &mut Handed<P>, a: &Auto, extra: &mut Value) -> Result<(Cpu<P>, Store, u64)> {
+pub(crate) fn tier_of<P: Spec<Fp = u64>>(inline: bool, threads: usize, table: FpTable<u64>, r: &mut Handed<P>, a: &Auto, extra: &mut Value) -> Result<(Cpu<P>, Store, u64)> {
     let sizing = a.ram / 4;
     let slots = level_slots(a);
     let chunk = chunk_len::<P>(slots) as u64;
@@ -553,14 +553,9 @@ pub(crate) fn tier_of<P: Spec>(inline: bool, threads: usize, table: FpTable, r: 
 /// Runs `f` on each fingerprint `table` holds across up to `threads` workers, each with its
 /// own state from `init`: a hashed table's filled slots, or the fingerprint of each word a
 /// dense bitmap has a bit set for, which the bijection gives back
-fn par_keys<S: Send>(table: &FpTable, threads: usize, init: impl Fn() -> S + Sync, f: impl Fn(&mut S, u64) + Sync) -> Vec<S> {
+fn par_keys<S: Send>(table: &FpTable<u64>, threads: usize, init: impl Fn() -> S + Sync, f: impl Fn(&mut S, u64) + Sync) -> Vec<S> {
     match table {
-        FpTable::Hashed(slots) => par_over(&[&slots[..]], threads, init, |st, s| {
-            let k = s.load(Ordering::Relaxed);
-            if k != 0 {
-                f(st, k);
-            }
-        }),
+        FpTable::Hashed { .. } => table.par_keys(threads, init, f),
         FpTable::Dense(b) => par_over_at(&[b.words()], threads, init, |st, i, w| {
             let mut bits = w.load(Ordering::Relaxed);
             let at = (i as u64) << 6;
@@ -574,7 +569,7 @@ fn par_keys<S: Send>(table: &FpTable, threads: usize, init: impl Fn() -> S + Syn
 
 /// `tier_of` with a hot tier that takes the table's `keys` keys and may grow to `room` buckets
 #[allow(clippy::too_many_arguments)]
-fn hot_of<P: Spec>(inline: bool, threads: usize, table: FpTable, keys: u64, room: u64, r: &mut Handed<P>, a: &Auto, extra: &mut Value) -> Result<(Cpu<P>, Store, u64)> {
+fn hot_of<P: Spec<Fp = u64>>(inline: bool, threads: usize, table: FpTable<u64>, keys: u64, room: u64, r: &mut Handed<P>, a: &Auto, extra: &mut Value) -> Result<(Cpu<P>, Store, u64)> {
     let sizing = a.ram / 4;
     let slots = level_slots(a);
     let chunk = chunk_len::<P>(slots);
@@ -618,7 +613,7 @@ fn hot_of<P: Spec>(inline: bool, threads: usize, table: FpTable, keys: u64, room
 /// what the table and the `frontier` bytes beside it leave of `a.ram`, or a quarter of it if
 /// that is more, and the rest go to files. The store, the quarter the spill tier's level loop
 /// sizes its batches and flush pieces from, and the seconds it took
-fn runs_of(table: FpTable, a: &Auto, threads: usize, frontier: u64) -> Result<(Store, u64, f64)> {
+fn runs_of(table: FpTable<u64>, a: &Auto, threads: usize, frontier: u64) -> Result<(Store, u64, f64)> {
     let sizing = a.ram / 4;
     let table_bytes = table.bytes();
     let moving = a.ram.saturating_sub(table_bytes.saturating_add(frontier)).max(sizing);
@@ -667,8 +662,8 @@ fn runs_of(table: FpTable, a: &Auto, threads: usize, frontier: u64) -> Result<(S
 /// Lets `store`'s runs and frontier chunks take what `a.ram` leaves beside `eng`'s tables and
 /// the level loop's working memory (`working`), and at least `sizing`, the quarter the loop
 /// sizes its batches from. What the store holds past it stays where it is
-fn tier_budget<P: Spec>(store: &mut Store, eng: &Cpu<P>, a: &Auto, sizing: u64) {
-    let work = working(eng.level.slots().len() as u64, eng.hot.g.nb, eng.chunk as u64, P::W, sizing);
+fn tier_budget<P: Spec<Fp = u64>>(store: &mut Store, eng: &Cpu<P>, a: &Auto, sizing: u64) {
+    let work = working(eng.level.cap(), eng.hot.g.nb, eng.chunk as u64, P::W, sizing);
     store.set_budget(a.ram.saturating_sub(work).max(sizing));
 }
 
@@ -694,7 +689,7 @@ fn working(slots: u64, nb: u64, chunk: u64, w: usize, sizing: u64) -> u64 {
 /// Resumes, with `--recover` under an auto-sized table, a checkpoint whose visited set and
 /// frontier would not fit `a.ram` in the plain table: the search goes on in the spill tier
 /// (`auto_engine`) from the checkpoint's runs, as one that spilled before it was saved
-pub(crate) fn recover<P: Spec>(inline: bool, threads: usize, a: &Auto, mut ck: Session, deadlock: bool) -> Result<Value> {
+pub(crate) fn recover<P: Spec<Fp = u64>>(inline: bool, threads: usize, a: &Auto, mut ck: Session, deadlock: bool) -> Result<Value> {
     ck.set_mode(Mode::Spill);
     let (depth, held) = ck.resuming().map_or((0, 0), |l| (l.tot.depth, l.tot.distinct));
     let (cfg, mut eng) = auto_engine::<P>(inline, threads, a)?;
@@ -703,7 +698,7 @@ pub(crate) fn recover<P: Spec>(inline: bool, threads: usize, a: &Auto, mut ck: S
     let gate = crate::init_order::Gate::Muted(crate::trace::PrunedChecks::Checked);
     let (tot, spill, paused) = search::<P, _>(&mut eng, &cfg, threads, false, Some(&mut ck), deadlock, gate)?;
     let secs = start.elapsed().as_secs_f64();
-    let mut extra = json!({"threads": threads, "slots": 0, "alloc_s": 0.0, "inline": inline, "auto": {"start_slots": a.start, "grows": 0, "grow_s": 0.0, "ram_budget": a.ram, "spilled": true, "spill_depth": depth, "spill_states": held}});
+    let mut extra = json!({"threads": threads, "slots": 0, "alloc_s": 0.0, "inline": inline, "auto": {"start_slots": a.start_for(FpTable::<u64>::SLOT_BYTES), "grows": 0, "grow_s": 0.0, "ram_budget": a.ram, "spilled": true, "spill_depth": depth, "spill_states": held}});
     tier_extra(&eng, spill, &mut extra);
     Ok(crate::checkpoint::reported(Some(ck), summary::<P>("cpu", &tot, secs, extra), paused))
 }
@@ -719,7 +714,7 @@ pub(crate) struct Tables {
 }
 
 /// `gen-cpu-bfs --compact <nb> --spill`, its tables sized by `tables`
-pub(crate) fn run<P: Spec>(inline: bool, threads: usize, tables: Tables, cfg: &Config, ck: &CheckpointArgs, deadlock: bool, gate: crate::init_order::Gate) -> Result<Value> {
+pub(crate) fn run<P: Spec<Fp = u64>>(inline: bool, threads: usize, tables: Tables, cfg: &Config, ck: &CheckpointArgs, deadlock: bool, gate: crate::init_order::Gate) -> Result<Value> {
     let Tables { slots, buckets: nb } = tables;
     let mut ck = Session::open::<P>(ck, Mode::Spill, deadlock)?;
     let t_alloc = Instant::now();
@@ -742,7 +737,7 @@ mod tests {
 
     /// The spill tier's search of `P` on a level table of `slots` slots that doubles when one
     /// state's successors overflow it if `grow`, with every run in host memory under `dir`
-    fn tiny<P: Spec>(slots: u64, grow: bool, dir: &str) -> Result<(u64, u64, u64)> {
+    fn tiny<P: Spec<Fp = u64>>(slots: u64, grow: bool, dir: &str) -> Result<(u64, u64, u64)> {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/spill-tests").join(dir);
         std::fs::create_dir_all(&dir)?;
         let cfg = Config { dir, ram: 1 << 30 };

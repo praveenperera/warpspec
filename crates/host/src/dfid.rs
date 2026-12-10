@@ -22,9 +22,7 @@
 //! holds the path from an initial state, which is a shortest one: that is the counterexample,
 //! with no second search
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::time::Instant;
 
 use color_eyre::eyre::{Report, Result};
@@ -36,27 +34,7 @@ use crate::check_order::{
     overflow_beats_invariant, walk_init_dfid,
 };
 use crate::generated::{Cause, GenSink, InvFailure, RaisedOn, Spec, Stopped, summary};
-use crate::trace::{self, Target};
-
-/// Fingerprints are hashes already, so the map uses them as they are
-#[derive(Default)]
-struct FpHasher(u64);
-
-impl Hasher for FpHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.0 = (self.0 << 8) ^ u64::from(b);
-        }
-    }
-
-    fn write_u64(&mut self, x: u64) {
-        self.0 = x;
-    }
-}
+use crate::trace::{self, FpMap, Target};
 
 /// What the search knows of one state
 #[derive(Clone, Copy, Debug)]
@@ -69,14 +47,15 @@ struct Mark {
     done: bool,
 }
 
-type Marks = HashMap<u64, Mark, BuildHasherDefault<FpHasher>>;
+/// The mark of each state the search found, by its key
+type Marks<K> = FpMap<K, Mark>;
 
 /// One state on the stack, with the successors the search may still enter from it
-struct Frame<St> {
+struct Frame<St, K> {
     state: St,
-    fp: u64,
+    fp: K,
     /// Successors marked one deeper than this state, as of its expansion
-    kids: Vec<(St, u64)>,
+    kids: Vec<(St, K)>,
     next: usize,
 }
 
@@ -196,13 +175,13 @@ struct Search<P: Spec> {
     max_depth: u32,
     /// Whether a state with no successor stops the run
     deadlock: bool,
-    marks: Marks,
+    marks: Marks<P::Fp>,
     tot: Totals,
     /// States found at each depth
     widths: Vec<u64>,
-    stack: Vec<Frame<P::St>>,
+    stack: Vec<Frame<P::St, P::Fp>>,
     /// Successor buffers of popped frames, kept for the next frames pushed
-    spare: Vec<Vec<(P::St, u64)>>,
+    spare: Vec<Vec<(P::St, P::Fp)>>,
     sink: Collect<P::St>,
     /// The current iteration found a state
     found: bool,
@@ -229,7 +208,7 @@ impl<P: Spec> Search<P> {
 
     /// Marks the state with fingerprint `fp` found at `depth` unless it is marked; its mark,
     /// and whether it was new
-    fn discover(&mut self, fp: u64, depth: u32) -> (Mark, bool) {
+    fn discover(&mut self, fp: P::Fp, depth: u32) -> (Mark, bool) {
         match self.marks.entry(fp) {
             Entry::Occupied(o) => (*o.get(), false),
             Entry::Vacant(v) => {
@@ -252,7 +231,7 @@ impl<P: Spec> Search<P> {
     }
 
     /// Pushes `s`, found at the depth the stack reaches, and expands it in iteration `k`
-    fn expand(&mut self, s: P::St, fp: u64, k: u32) -> Result<(), Failure<P::St>> {
+    fn expand(&mut self, s: P::St, fp: P::Fp, k: u32) -> Result<(), Failure<P::St>> {
         let depth = self.stack.len() as u32;
         if let Some(m) = self.marks.get_mut(&fp) {
             m.expanded = k;
@@ -310,7 +289,7 @@ impl<P: Spec> Search<P> {
                 return Err(Failure::PrunedInvariant { code, states: self.path(None), beside });
             }
 
-            let tf = P::fingerprint(t);
+            let tf = P::fp(t);
             let (m, new) = self.discover(tf, depth + 1);
             if new {
                 if overflow_at.is_some_and(|a| j >= a) {
@@ -387,7 +366,7 @@ impl<P: Spec> Search<P> {
     }
 
     /// Iteration `k` from the initial state `s`
-    fn descend(&mut self, s: P::St, fp: u64, k: u32) -> Result<(), Failure<P::St>> {
+    fn descend(&mut self, s: P::St, fp: P::Fp, k: u32) -> Result<(), Failure<P::St>> {
         self.expand(s, fp, k)?;
         let mut steps: u32 = 0;
         loop {
@@ -606,7 +585,7 @@ mod tests {
     /// deeper
     fn bfs<P: Spec>(levels: usize) -> (Levels<P::St>, bool) {
         let mut seen = HashSet::new();
-        let mut level: Vec<P::St> = P::init().iter().copied().filter(|s| seen.insert(P::fingerprint(s))).collect();
+        let mut level: Vec<P::St> = P::init().iter().copied().filter(|s| seen.insert(P::fp(s))).collect();
         let mut out = Vec::new();
         while !level.is_empty() && out.len() < levels {
             let mut next = Vec::new();
@@ -615,7 +594,7 @@ mod tests {
                 let mut c = Collect::new();
                 P::successors(s, false, &mut c);
                 generated += c.gen_all;
-                next.extend(c.out.into_iter().filter(|t| seen.insert(P::fingerprint(t))));
+                next.extend(c.out.into_iter().filter(|t| seen.insert(P::fp(t))));
             }
 
             out.push((level, generated));

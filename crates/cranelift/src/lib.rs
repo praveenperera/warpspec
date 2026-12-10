@@ -691,6 +691,8 @@ pub struct EntryPoints {
     pub successors: SuccessorsFn,
     pub invariants_hold: InvariantsFn,
     pub fingerprint: FingerprintFn,
+    /// For a model that has `fingerprint_hi`, which a `--fp128` run pairs with `fingerprint`
+    pub fingerprint_hi: Option<FingerprintFn>,
     /// Optional `invariant_failed(ctx, s, k)` entry point for checking one invariant at a time
     pub invariant_failed: Option<InvariantFailedFn>,
     /// For a model that calls the checker's runtime
@@ -823,6 +825,15 @@ impl CompiledModel {
         unsafe { (self.entry.fingerprint)(std::ptr::null_mut(), s.as_ptr()) }
     }
 
+    /// The model's second hash of `s`, or None for a model without `fingerprint_hi`
+    pub fn fingerprint_hi(&self, s: &[u64]) -> Option<u64> {
+        assert_eq!(s.len(), self.words(), "a state of the model's width");
+        // SAFETY: `s` holds one state, and the entry has `fingerprint`'s signature
+        self.entry
+            .fingerprint_hi
+            .map(|f| unsafe { f(std::ptr::null_mut(), s.as_ptr()) })
+    }
+
     /// The code of the invariant at the 1-based index `k` alone, 0 when it holds; `None` when
     /// the image omits `invariant_failed` (see [`EntryPoints::invariant_failed`])
     pub fn invariant_failed(&self, s: &[u64], k: u32) -> Option<u32> {
@@ -869,6 +880,10 @@ impl ModelImage {
         ];
         if m.meta.runtime {
             exports.push(Export::plain("rt_start"));
+        }
+        // a model generated before the second hash existed has none, and runs no --fp128
+        if m.func("fingerprint_hi").is_some() {
+            exports.push(Export::abi("fingerprint_hi"));
         }
         let one_by_one = m.func("invariant_failed").is_some();
         if one_by_one {
@@ -923,6 +938,8 @@ impl ModelImage {
             .then(|| ptr("invariant_failed"))
             .transpose()?;
         let rt_start = self.meta.runtime.then(|| ptr("rt_start")).transpose()?;
+        // exported exactly when the model has it, which an older model does not
+        let fp_hi = ptr("fingerprint_hi").ok();
         // SAFETY: check_entry_points fixed these signatures, rt_start's included, which the
         // image compiled them with; an image read back from disk is one whose reader vouched
         // it is this build's (`wscode::Artifact::decode`)
@@ -931,6 +948,7 @@ impl ModelImage {
                 successors: std::mem::transmute::<*const u8, SuccessorsFn>(succ),
                 invariants_hold: std::mem::transmute::<*const u8, InvariantsFn>(inv),
                 fingerprint: std::mem::transmute::<*const u8, FingerprintFn>(fp),
+                fingerprint_hi: fp_hi.map(|f| std::mem::transmute::<*const u8, FingerprintFn>(f)),
                 invariant_failed: failed
                     .map(|f| std::mem::transmute::<*const u8, InvariantFailedFn>(f)),
                 rt_start: rt_start.map(|f| std::mem::transmute::<*const u8, RtStartFn>(f)),
@@ -1044,6 +1062,20 @@ fn check_entry_points(m: &Module) -> Result<(), Error> {
                     "not the signature the host calls (fn(&State{}) -> {ret:?})",
                     if sink { ", sink" } else { "" }
                 ),
+            ));
+        }
+    }
+    // optional, as a model generated before the second hash has none; when present it is
+    // called on one state as `fingerprint` is
+    if let Some(f) = m.func("fingerprint_hi") {
+        let ok = !f.sink
+            && f.ret == Ty::Int(Int::U64)
+            && matches!(f.params.as_slice(), [p] if p.pass == Pass::Ref
+                && f.locals.get(p.local.0 as usize).is_some_and(|d| d.ty == state));
+        if !ok {
+            return Err(Error::new(
+                "fingerprint_hi",
+                "not the signature the host calls (fn(&State) -> U64)",
             ));
         }
     }

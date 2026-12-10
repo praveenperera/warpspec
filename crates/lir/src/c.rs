@@ -195,9 +195,11 @@ pub fn emit(m: &Module, d: Dialect) -> Result<String, Blocker> {
     emit_text(m, cxx).map_err(|why| Blocker::construct(d.backend(), why))
 }
 
-/// The model's functions only the CPU runner calls, for its traces, its replay of Init and
-/// its liveness pass under a VIEW, left out of the kernels
+/// The model's functions only the CPU runner calls, for its traces, its replay of Init, its
+/// liveness pass under a VIEW and the second hash `--fp128` keys on, left out of the kernels
 const CPU_TRACE_FNS: &[&str] = &[
+    "fingerprint_hi",
+    "fmix_hi",
     "fault",
     "live_step_fault",
     "live_init",

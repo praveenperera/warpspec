@@ -489,6 +489,8 @@ pub struct RunPlan {
     /// Report no deadlock whatever the cfg says, a runner flag that keeps the cache key
     pub no_deadlock: bool,
     pub no_trace: bool,
+    /// `--fp128`: key every set that tells states apart on 128-bit fingerprints
+    pub fp128: bool,
     pub search: Search,
 }
 
@@ -1178,6 +1180,9 @@ pub fn command_for(exe: &Exe, plan: &RunPlan) -> Command {
     if plan.no_trace {
         cmd.arg("--no-trace");
     }
+    if plan.fp128 {
+        cmd.arg("--fp128");
+    }
     if crate::progress::active() {
         cmd.env(crate::progress::RUNNER_ENV, "1");
     } else {
@@ -1365,6 +1370,7 @@ mod tests {
                 skip_liveness: true,
                 no_deadlock: true,
                 no_trace: false,
+                fp128: false,
                 search: Search::Bfs(Box::new(Bfs {
                     slots: None,
                     compact: Some(64),
@@ -1458,6 +1464,7 @@ mod tests {
                 threads: 4,
                 skip_liveness: false,
                 no_trace: false,
+                fp128: false,
                 no_deadlock: false,
                 search: Search::Bfs(Box::new(Bfs {
                     slots,
@@ -1542,6 +1549,7 @@ mod tests {
             skip_liveness: false,
             no_deadlock: false,
             no_trace: false,
+            fp128: false,
             search: Search::Bfs(Box::new(Bfs {
                 slots: None,
                 compact: None,
@@ -1587,6 +1595,7 @@ mod tests {
             skip_liveness: true,
             no_deadlock: true,
             no_trace: true,
+            fp128: false,
             search: Search::Dfid(NonZeroU32::new(5).expect("5 is not 0")),
         };
         let args: Vec<String> = command_for(&Exe::Built("/r".into()), &plan)
@@ -1606,6 +1615,7 @@ mod tests {
             skip_liveness: false,
             no_deadlock: false,
             no_trace: true,
+            fp128: false,
             search: Search::Simulate(Simulate {
                 traces: 500,
                 depth: 40,
@@ -1656,6 +1666,7 @@ mod tests {
             skip_liveness: true,
             no_deadlock: true,
             no_trace: false,
+            fp128: false,
             search: Search::Replay {
                 sim: Simulate {
                     traces: 500,

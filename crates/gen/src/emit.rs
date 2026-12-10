@@ -1463,39 +1463,25 @@ fn fmix(mut x: u64) -> u64 {
     } else {
         ""
     };
-    // with one word whose top bit is free, seeding with a top-bit-set constant makes
-    // the preimage of 0 (which is the seed itself, as fmix(0) = 0) an unreachable
-    // word, so the fingerprint is a bijection on states that never yields 0
-    if let Some(v) = &m.view {
+    // the words both hashes read, the code that makes them, and whether they are one word
+    // whose top bit is free
+    let (doc, prelude, words, n, one_word) = if let Some(v) = &m.view {
         // the view's own words, computed here rather than stored in the state, so W and the
         // frontier stay as without a VIEW; `view_ok` has held on every state hashed
-        o.push_str(
-            r#"/// 64-bit fingerprint of the cfg's VIEW of `s`, packed into words of its own: states with one
-/// view share it, and it is never 0 (0 marks an empty slot)
-#[inline(always)]
-pub fn fingerprint(s: &State) -> u64 {
-"#,
-        );
+        let mut pre = String::new();
         if m.canon.is_some() {
-            o.push_str("    let s = &canon(s);\n    let _ = s;\n");
+            pre.push_str("    let s = &canon(s);\n    let _ = s;\n");
         }
         let roots: Vec<&str> = v.writes.iter().map(|w| w.3.as_str()).collect();
         for st in needed(&v.stmts, &roots) {
-            writeln!(o, "    {st}").unwrap();
+            writeln!(pre, "    {st}").unwrap();
         }
-        writeln!(o, "    let mut view = [0u64; {}];", v.words).unwrap();
+        writeln!(pre, "    let mut view = [0u64; {}];", v.words).unwrap();
         for (w, off, _, raw) in &v.writes {
-            writeln!(o, "    view[{w}] |= ({raw}) << {off};").unwrap();
+            writeln!(pre, "    view[{w}] |= ({raw}) << {off};").unwrap();
         }
-        if v.one_word {
-            o.push_str("    fmix(0x9e37_79b9_7f4a_7c15 ^ view[0])\n}\n\n");
-        } else {
-            o.push_str("    let mut h = 0x243f_6a88_85a3_08d3u64;\n");
-            for i in 0..v.words {
-                writeln!(o, "    h = fmix(h ^ view[{i}]);").unwrap();
-            }
-            o.push_str("    if h == 0 { 1 } else { h }\n}\n\n");
-        }
+        let doc = "64-bit fingerprint of the cfg's VIEW of `s`, packed into words of its own: states with one\n/// view share it, and it is never 0 (0 marks an empty slot)";
+        (doc, pre, "view", v.words, v.one_word)
     } else if w == 1 && m.layout.used_bits(0) < 64 {
         // the word is the state's own key where nothing stands between it and the fingerprint;
         // written only then, so every other model's code, and its checkpoints' identity, is as
@@ -1508,29 +1494,48 @@ pub fn fingerprint(s: &State) -> u64 {
 pub const DENSE_KEY_BITS: u32 = {bits};
 ").unwrap();
         }
-        o.push_str(
-            r#"/// 64-bit fingerprint of the one packed word: a bijection on states, never 0
-/// (0 marks an empty slot) because the only word mapping to 0 has bit 63 set
-#[inline(always)]
-pub fn fingerprint(s: &State) -> u64 {
-"#,
-        );
-        o.push_str(canon);
-        o.push_str("    fmix(0x9e37_79b9_7f4a_7c15 ^ s[0])\n}\n\n");
+        let doc = "64-bit fingerprint of the one packed word: a bijection on states, never 0\n/// (0 marks an empty slot) because the only word mapping to 0 has bit 63 set";
+        (doc, canon.to_string(), "s", 1, true)
     } else {
-        o.push_str(
-            r#"/// 64-bit fingerprint of the packed words, never 0 (0 marks an empty slot)
-#[inline(always)]
-pub fn fingerprint(s: &State) -> u64 {
-"#,
-        );
-        o.push_str(canon);
+        (
+            "64-bit fingerprint of the packed words, never 0 (0 marks an empty slot)",
+            canon.to_string(),
+            "s",
+            w,
+            false,
+        )
+    };
+    write!(
+        o,
+        "/// {doc}\n#[inline(always)]\npub fn fingerprint(s: &State) -> u64 {{\n{prelude}"
+    )
+    .unwrap();
+    // with one word whose top bit is free, seeding with a top-bit-set constant makes
+    // the preimage of 0 (which is the seed itself, as fmix(0) = 0) an unreachable
+    // word, so the fingerprint is a bijection on states that never yields 0
+    if one_word {
+        writeln!(o, "    fmix(0x9e37_79b9_7f4a_7c15 ^ {words}[0])\n}}\n").unwrap();
+    } else {
         o.push_str("    let mut h = 0x243f_6a88_85a3_08d3u64;\n");
-        for i in 0..w {
-            writeln!(o, "    h = fmix(h ^ s[{i}]);").unwrap();
+        for i in 0..n {
+            writeln!(o, "    h = fmix(h ^ {words}[{i}]);").unwrap();
         }
         o.push_str("    if h == 0 { 1 } else { h }\n}\n\n");
     }
+    // a second hash of the same words, with its own seed and mixer, so two states whose
+    // fingerprints collide still differ here unless both hashes collide at once
+    o.push_str(FMIX_HI);
+    write!(
+        o,
+        "/// A second 64-bit hash of the words `fingerprint` hashes, independent of it, never 0: with\n\
+         /// `fingerprint` the 128-bit fingerprint a `--fp128` run keys its visited set on\n\
+         #[inline(always)]\npub fn fingerprint_hi(s: &State) -> u64 {{\n{prelude}    let mut h = 0x6a09_e667_f3bc_c909u64;\n"
+    )
+    .unwrap();
+    for i in 0..n {
+        writeln!(o, "    h = fmix_hi(h ^ {words}[{i}]);").unwrap();
+    }
+    o.push_str("    if h == 0 { 1 } else { h }\n}\n\n");
     o.push_str(&trace_module(m, families));
     o.push_str(
         r#"
@@ -3513,6 +3518,20 @@ pub mod trace {
         }
     }
 }
+"#;
+
+/// MurmurHash3's 64-bit finalizer, a bijection on u64 whose constants share nothing with
+/// `fmix`'s, for `fingerprint_hi`
+const FMIX_HI: &str = r#"/// MurmurHash3's 64-bit finalizer, a bijection on u64 independent of `fmix`
+#[inline(always)]
+fn fmix_hi(mut x: u64) -> u64 {
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    x ^= x >> 33;
+    x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    x ^ (x >> 33)
+}
+
 "#;
 
 #[cfg(test)]

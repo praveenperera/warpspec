@@ -39,10 +39,10 @@ use crate::check_order::{
 };
 pub(crate) use crate::check_order::{
     ActionFail, AtomRaised, InitFailure, StepTo, atom_error, atom_name, atom_overflow,
-    first_next_state_atom_err, raised_name, state_fp,
+    first_next_state_atom_err, raised_name, state_fp, state_fp_hi, state_key,
 };
 use crate::generated::{
-    AtomAt, Fault, GenSink, InvFailure, Spec, check, check_init, check_init_with, first_failure,
+    AtomAt, Fault, FpKey, GenSink, InvFailure, Spec, check, check_init, check_init_with, first_failure,
     init_error, summary,
 };
 use crate::init_order::{Cutoff, Live, LiveFail, LiveInit};
@@ -82,18 +82,18 @@ pub fn default_spill_root() -> std::path::PathBuf {
 
 /// What one expansion worker produced: per expanded state its successors, each with its
 /// fingerprint, the new state when the map did not hold it yet, and its step atom bits
-struct Expansion<St> {
+struct Expansion<St, K> {
     /// (source id, first edge, edge count)
     runs: Vec<(u32, usize, usize)>,
-    fps: Vec<u64>,
+    fps: Vec<K>,
     /// index into `fresh`, or `u32::MAX` for a state the map already held
     fresh_ix: Vec<u32>,
     fresh: Vec<St>,
     ebits: Vec<u64>,
     /// each successor's own state atom bits, when the graph keeps them (`EdgeSink::dw`)
     dbits: Vec<u64>,
-    /// each successor's own words' hash ([`state_fp`]), when the graph keeps them
-    /// (`EdgeSink::hashes`)
+    /// each successor's own words' hash ([`state_key`]), `K::WORDS` words each, when the
+    /// graph keeps them (`EdgeSink::hashes`)
     chash: Vec<u64>,
     gen_all: u64,
     gen_in: u64,
@@ -118,13 +118,13 @@ struct Expansion<St> {
     io: Option<color_eyre::eyre::Report>,
 }
 
-impl<St> Expansion<St> {
+impl<St, K: FpKey> Expansion<St, K> {
     fn new() -> Self {
         Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), dbits: Vec::new(), chash: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, halt: None, building: false, atom_err: 0, ordered_atom: None, succ_err: 0, io: None }
     }
 
     fn bytes(&self) -> usize {
-        self.runs.capacity() * size_of::<(u32, usize, usize)>() + (self.fps.capacity() + self.ebits.capacity() + self.dbits.capacity() + self.chash.capacity()) * 8 + self.fresh_ix.capacity() * 4 + self.fresh.capacity() * size_of::<St>()
+        self.runs.capacity() * size_of::<(u32, usize, usize)>() + (self.fps.capacity() * K::WORDS + self.ebits.capacity() + self.dbits.capacity() + self.chash.capacity()) * 8 + self.fresh_ix.capacity() * 4 + self.fresh.capacity() * size_of::<St>()
     }
 }
 
@@ -190,10 +190,10 @@ enum Nodes {
 }
 
 impl Nodes {
-    fn fp<P: Spec>(self, s: &P::St) -> u64 {
+    fn fp<P: Spec>(self, s: &P::St) -> P::Fp {
         match self {
-            Nodes::Fingerprints | Nodes::Orbits => P::fingerprint(s),
-            Nodes::States => state_fp(s.as_ref()),
+            Nodes::Fingerprints | Nodes::Orbits => P::fp(s),
+            Nodes::States => state_key::<P::Fp>(s.as_ref()),
         }
     }
 }
@@ -222,17 +222,17 @@ struct EdgeSink<'a, P: Spec> {
     ordered: bool,
     cur: P::St,
     cur_id: u32,
-    known: &'a Index,
+    known: &'a Index<P::Fp>,
     /// The new successors whose invariants an ordered search checked as it met them, across
     /// every expansion of the chunk, as the map gains them only once the chunk is merged
-    checked: &'a Mutex<FpSet>,
+    checked: &'a Mutex<FpSet<P::Fp>>,
     /// New successors discovered from `cur` in an ordered search, checked for tableau errors
     /// once `cur`'s safety and action checks finish
     ordered_fresh: Vec<P::St>,
     /// Distinct kept successors of `cur` in generation order (for an ordered search)
     ordered_next: Vec<P::St>,
-    ordered_next_fps: FpSet,
-    out: &'a mut Expansion<P::St>,
+    ordered_next_fps: FpSet<P::Fp>,
+    out: &'a mut Expansion<P::St, P::Fp>,
     ew: usize,
     /// Words of state atom bits kept per successor: under VIEW with a tableau, whose nodes TLC
     /// tests on each successor, which need not be the state its view stands for; else 0
@@ -279,7 +279,7 @@ impl<P: Spec> EdgeSink<'_, P> {
             }
             self.ordered_fresh.push(*t);
         }
-        if real && self.ordered && self.ordered_next_fps.insert(if P::meta().view { state_fp(t.as_ref()) } else { fp }) {
+        if real && self.ordered && self.ordered_next_fps.insert(if P::meta().view { state_key::<P::Fp>(t.as_ref()) } else { fp }) {
             self.ordered_next.push(*t);
         }
         let e = P::live_step(&self.cur, t, real && self.safety, &mut self.out.ebits[at..]);
@@ -297,7 +297,9 @@ impl<P: Spec> EdgeSink<'_, P> {
             }
         }
         if self.hashes {
-            self.out.chash.push(state_fp(t.as_ref()));
+            let at = self.out.chash.len();
+            self.out.chash.resize(at + P::Fp::WORDS, 0);
+            state_key::<P::Fp>(t.as_ref()).put(&mut self.out.chash[at..]);
         }
         if real && self.out.action.is_none() {
             let fail = ActionFail::first::<P>(e, &self.out.ebits[at..]);
@@ -309,7 +311,7 @@ impl<P: Spec> EdgeSink<'_, P> {
     }
 
     /// Whether no spilled run holds `fp`; an error reading them halts the search
-    fn unspilled(&mut self, fp: u64) -> bool {
+    fn unspilled(&mut self, fp: P::Fp) -> bool {
         if !self.known.has_runs() {
             return true;
         }
@@ -762,7 +764,7 @@ fn count_up_to<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, stop_at: us
             P::load(&words),
             |fp| new.contains(&fp) && met.insert(fp),
             |s| nodes.fp::<P>(s),
-            |s, fp| if P::meta().view { state_fp(s.as_ref()) } else { fp },
+            |s, fp| if P::meta().view { state_key::<P::Fp>(s.as_ref()) } else { fp },
         );
         let mut a = lo;
         while a <= stop_at {
@@ -811,7 +813,7 @@ fn replay_level<P: Spec>(
         P::load(&words),
         |fp| new.contains(&fp) && met.insert(fp),
         |s| nodes.fp::<P>(s),
-        |s, fp| if P::meta().view { state_fp(s.as_ref()) } else { fp },
+        |s, fp| if P::meta().view { state_key::<P::Fp>(s.as_ref()) } else { fp },
     );
     let mut queue = 0u64;
     let mut safety_temporal = None;
@@ -946,16 +948,18 @@ struct Rec {
     ch: Column<u64>,
     init: Vec<u32>,
     w: usize,
+    /// Words of each edge's hash in `ch`: the key's (`FpKey::WORDS`)
+    chw: usize,
     sbw: usize,
     ebw: usize,
     dbw: usize,
 }
 
 impl Rec {
-    fn new(w: usize, sbw: usize, ebw: usize, dbw: usize) -> Self {
+    fn new(w: usize, chw: usize, sbw: usize, ebw: usize, dbw: usize) -> Self {
         let mut off = Column::new();
         off.push(0);
-        Self { states: Column::new(), sb: Column::new(), off, dst: Column::new(), eb: Column::new(), db: Column::new(), ch: Column::new(), init: Vec::new(), w, sbw, ebw, dbw }
+        Self { states: Column::new(), sb: Column::new(), off, dst: Column::new(), eb: Column::new(), db: Column::new(), ch: Column::new(), init: Vec::new(), w, chw, sbw, ebw, dbw }
     }
 
     fn states(&self) -> usize {
@@ -991,7 +995,7 @@ impl Rec {
     }
 
     fn finish(self, mem: &Mem) -> Result<Graph> {
-        Ok(Graph { states: self.states.finish(mem)?, sb: self.sb.finish(mem)?, off: self.off.finish(mem)?, dst: self.dst.finish(mem)?, eb: self.eb.finish(mem)?, db: self.db.finish(mem)?, ch: self.ch.finish(mem)?, init: self.init, w: self.w, sbw: self.sbw, ebw: self.ebw, dbw: self.dbw })
+        Ok(Graph { states: self.states.finish(mem)?, sb: self.sb.finish(mem)?, off: self.off.finish(mem)?, dst: self.dst.finish(mem)?, eb: self.eb.finish(mem)?, db: self.db.finish(mem)?, ch: self.ch.finish(mem)?, init: self.init, w: self.w, chw: self.chw, sbw: self.sbw, ebw: self.ebw, dbw: self.dbw })
     }
 }
 
@@ -1006,6 +1010,7 @@ struct Graph {
     ch: Arr<u64>,
     init: Vec<u32>,
     w: usize,
+    chw: usize,
     sbw: usize,
     ebw: usize,
     dbw: usize,
@@ -1018,7 +1023,7 @@ impl Graph {
 
     fn view<P: Spec>(&self) -> product::Graph<'_> {
         let m = P::meta();
-        product::Graph { off: &self.off, dst: &self.dst, eb: &self.eb, ebw: self.ebw, sb: &self.sb, sbw: self.sbw, db: &self.db, dbw: self.dbw, ch: &self.ch, states: &self.states, w: self.w, init: &self.init, view: m.view, tableau: m.live.tableau.unwrap_or(&[]) }
+        product::Graph { off: &self.off, dst: &self.dst, eb: &self.eb, ebw: self.ebw, sb: &self.sb, sbw: self.sbw, db: &self.db, dbw: self.dbw, ch: &self.ch, chw: self.chw, states: &self.states, w: self.w, init: &self.init, view: m.view, tableau: m.live.tableau.unwrap_or(&[]) }
     }
 
     /// Bytes it holds in memory, not in files
@@ -1308,7 +1313,7 @@ pub(crate) fn check_behavior<P: Spec>(path: &[P::St], spill: &LiveSpill) -> Resu
     }
 
     // a behavior's states are its own, with no VIEW to stand for others
-    let g = product::Graph { off: &off, dst: &dst, eb: &eb, ebw, sb: &sb, sbw, db: &[], dbw: 0, ch: &[], states: &[], w: 0, init: &[0], view: false, tableau: &[] };
+    let g = product::Graph { off: &off, dst: &dst, eb: &eb, ebw, sb: &sb, sbw, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: false, tableau: &[] };
     let graph_ram = (sb.len() + eb.len() + off.len() * 8 + dst.len() * 4) as u64;
     let mem = Mem::new(spill);
     for (check, c) in live.checks.iter().enumerate() {
@@ -1403,7 +1408,7 @@ fn search<P: Spec>(
 
 /// Moves the recording to files and caps the fingerprint map, once the pass outgrows its
 /// budget in memory
-fn start_spilling(g: &mut Rec, index: &mut Index, mem: &Mem) -> Result<()> {
+fn start_spilling<K: FpKey>(g: &mut Rec, index: &mut Index<K>, mem: &Mem) -> Result<()> {
     mem.start_spilling();
     g.flush(mem)?;
     index.set_cap(mem.budget as usize / 8 * 3);
@@ -1439,8 +1444,10 @@ fn explore<P: Spec>(
     // under VIEW a lasso's trace is replayed from the states each view stands for, so the
     // graph keeps which state each step reached
     let hashes = P::meta().view && checks != Checks::Safety;
-    let mut g = Rec::new(P::W, sbw, ebw, dbw);
-    let mut index = Index::new();
+    // words of each successor's hash in `chash` and each edge's in the graph
+    let cw = P::Fp::WORDS;
+    let mut g = Rec::new(P::W, P::Fp::WORDS, sbw, ebw, dbw);
+    let mut index = Index::<P::Fp>::new();
     if mem.spilling() {
         // a second search under SYMMETRY, after a first one that spilled
         start_spilling(&mut g, &mut index, mem)?;
@@ -1565,7 +1572,7 @@ fn explore<P: Spec>(
                     0,
                     b - a,
                     if ordered { 1 } else { threads },
-                    Expansion::<P::St>::new,
+                    Expansion::<P::St, P::Fp>::new,
                     |out, i| {
                         let s = P::load(&words[i * P::W..(i + 1) * P::W]);
                         let id = (a + i) as u32;
@@ -1618,7 +1625,7 @@ fn explore<P: Spec>(
                                 }
                             }
                             if !ordered_safety && (sink.out.atom_err != 0 || sink.out.succ_err != 0 || src_here.is_some() || fresh_found) {
-                                let fp0 = if P::meta().view { state_fp(s.as_ref()) } else { nodes.fp::<P>(&s) };
+                                let fp0 = if P::meta().view { state_key::<P::Fp>(s.as_ref()) } else { nodes.fp::<P>(&s) };
                                 if sink.ordered_next_fps.insert(fp0) {
                                     sink.ordered_next.push(s);
                                 }
@@ -1669,7 +1676,7 @@ fn explore<P: Spec>(
             index.make_room(steps, mem)?;
             let mut resolved = FpMap::default();
             if index.has_runs() {
-                let mut miss: Vec<u64> = parts.iter().flat_map(|(_, p)| p.fps.iter().copied()).filter(|&fp| !index.contains_ram(fp)).collect();
+                let mut miss: Vec<P::Fp> = parts.iter().flat_map(|(_, p)| p.fps.iter().copied()).filter(|&fp| !index.contains_ram(fp)).collect();
                 miss.sort_unstable();
                 miss.dedup();
                 index.resolve(&miss, &mut resolved)?;
@@ -1725,7 +1732,7 @@ fn explore<P: Spec>(
                         // `product::check` checks for order-dependent ambiguity or late tableau
                         // expansion. An edge repeating an earlier one's atoms, and concrete
                         // target where the tableau reads it, adds nothing
-                        let bits = |e: usize| (&p.ebits[e * ew..(e + 1) * ew], &p.dbits[e * dw..(e + 1) * dw], if dw > 0 { p.chash[e] } else { 0 });
+                        let bits = |e: usize| (&p.ebits[e * ew..(e + 1) * ew], &p.dbits[e * dw..(e + 1) * dw], if dw > 0 { &p.chash[e * cw..(e + 1) * cw] } else { &[][..] });
                         run.sort_by_key(|&(id, e)| (id, e == first));
                         let (mut kept, mut group) = (0, 0);
                         for i in 0..run.len() {
@@ -1747,7 +1754,9 @@ fn explore<P: Spec>(
                             pack(&p.dbits[e * dw..(e + 1) * dw], dbw, &mut g.db);
                         }
                         if hashes {
-                            g.ch.push(p.chash[e]);
+                            for &h in &p.chash[e * cw..(e + 1) * cw] {
+                                g.ch.push(h);
+                            }
                         }
                     }
 

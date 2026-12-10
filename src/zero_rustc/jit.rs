@@ -580,6 +580,7 @@ fn install_ready(ready: Ready) -> Result<()> {
         invariants_hold: Some(jit.entry.invariants_hold),
         decode_var: Some(decode_var),
         fingerprint: Some(jit.entry.fingerprint),
+        fingerprint_hi: jit.entry.fingerprint_hi,
         canonicalize: None,
         live_state: jit.live.map(|(state, _)| state),
         live_step: jit.live.map(|(_, step)| step),

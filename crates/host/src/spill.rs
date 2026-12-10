@@ -65,11 +65,11 @@ pub fn parse_bytes(s: &str) -> Result<u64, String> {
 
 /// The fingerprints of the states `words` holds, across `threads`
 #[cfg(feature = "gpu")]
-pub(crate) fn fingerprints<P: Spec>(words: &[u64], threads: usize) -> Vec<u64> {
+pub(crate) fn fingerprints<P: Spec<Fp = u64>>(words: &[u64], threads: usize) -> Vec<u64> {
     let n = words.len() / P::W;
     let part = n.div_ceil(tier::workers(n, threads)).max(1);
     let pieces: Vec<Vec<u64>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = words.chunks(part * P::W).map(|c| sc.spawn(move || c.chunks_exact(P::W).map(|s| P::fingerprint(&P::load(s))).collect())).collect();
+        let hs: Vec<_> = words.chunks(part * P::W).map(|c| sc.spawn(move || c.chunks_exact(P::W).map(|s| P::fp(&P::load(s))).collect())).collect();
         hs.into_iter().map(|h| h.join().expect("fingerprint worker panicked")).collect()
     });
     pieces.concat()
@@ -80,7 +80,7 @@ pub(crate) fn fingerprints<P: Spec>(words: &[u64], threads: usize) -> Vec<u64> {
 /// Init's walk runs before the seed: with Init's effects, or muted, checking Init's pruned
 /// states when the engine checks the states CONSTRAINT prunes
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usize, levels: bool, ck: Option<&mut Session>, deadlock: bool, gate: crate::init_order::Gate) -> Result<(Totals, Value, bool)> {
+pub(crate) fn search<P: Spec<Fp = u64>, E: Engine>(eng: &mut E, cfg: &Config, threads: usize, levels: bool, ck: Option<&mut Session>, deadlock: bool, gate: crate::init_order::Gate) -> Result<(Totals, Value, bool)> {
     let init: Vec<u64> = P::init().iter().flat_map(|x| x.as_ref().iter().copied()).collect();
     // the first level the tier checks is Init's, after which TLC stops where a later branch
     // of Init raises its error, or evaluating the VIEW of the next initial state fails
@@ -140,20 +140,20 @@ impl<P: Spec> Handed<P> {
 /// Carries on the search `r` hands over on `eng`, whose `store`'s runs and hot tier (with
 /// `r.held` keys) hold every state visited so far, checkpointing through `ck`; the totals, the
 /// tier's report and whether the run paused at a checkpoint
-pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, threads: usize, r: Handed<P>, ck: Option<&mut Session>) -> Result<(Totals, Value, bool)> {
+pub(crate) fn resume<P: Spec<Fp = u64>, E: Engine>(eng: &mut E, store: Store, ram: u64, threads: usize, r: Handed<P>, ck: Option<&mut Session>) -> Result<(Totals, Value, bool)> {
     // the waiting successors are misses of the hot tier (the engine dropped those it holds),
     // whose invariants the tier checks once the runs show which are new
     let mut pending = Misses::default();
     for st in &r.pending {
         pending.words.extend_from_slice(st.as_ref());
-        pending.fps.push(P::fingerprint(st));
+        pending.fps.push(P::fp(st));
     }
 
     drop(r.pending);
     let mut checked = Misses::default();
     for st in &r.checked {
         checked.words.extend_from_slice(st.as_ref());
-        checked.fps.push(P::fingerprint(st));
+        checked.fps.push(P::fp(st));
     }
     drop(r.checked);
     let cur = r.cur;

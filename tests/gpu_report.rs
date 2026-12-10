@@ -111,6 +111,19 @@ fn an_eligible_spec_is_eligible_on_a_machine_without_a_gpu() {
         }]),
         "{v}"
     );
+    let v = report_json(spec, &["--fp128"]);
+    assert_eq!(v["eligible"], false, "{v}");
+    assert_eq!(
+        v["blockers"],
+        json!([{
+            "kind": "mode",
+            "subject": { "kind": "flag", "name": "--fp128" },
+            "location": null,
+            "reason": "--fp128 keys the visited set on 128-bit fingerprints, which the GPU searches do not",
+            "hint": "drop --fp128 to search on the GPU with 64-bit fingerprints",
+        }]),
+        "{v}"
+    );
 }
 
 /// A spec two pre-lowering checks refuse lists both, each with its place, not just the first

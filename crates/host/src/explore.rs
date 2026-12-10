@@ -12,8 +12,6 @@
 //! after the level that pass stopped after; its dump stops at the first step that fails a
 //! `[][A]_v` conjunct when that is the verdict, as TLC's does
 
-use std::collections::HashSet;
-use std::hash::{BuildHasherDefault, Hasher};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
@@ -31,7 +29,7 @@ use crate::generated::{
     Fault, GenArgs, GenSink, NextOverflow, OverflowAction, Raised, Spec, Stopped, TraceRebuild, check, first_failure, init_error,
     summary,
 };
-use crate::trace::{self, PropertyKind, PrunedChecks};
+use crate::trace::{self, FpMap, FpSet, PropertyKind, PrunedChecks};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
 
 /// What the search reports besides its verdict
@@ -93,26 +91,6 @@ impl DiagArgs {
     }
 }
 
-/// The fingerprints are hashes already, so the set uses them as they are
-#[derive(Default)]
-struct FpHasher(u64);
-
-impl Hasher for FpHasher {
-    fn finish(&self) -> u64 {
-        self.0
-    }
-
-    fn write(&mut self, _: &[u8]) {
-        unreachable!("only u64 fingerprints are hashed");
-    }
-
-    fn write_u64(&mut self, x: u64) {
-        self.0 = x;
-    }
-}
-
-type FpSet = HashSet<u64, BuildHasherDefault<FpHasher>>;
-
 /// What `successors` reports for one state, each event with its place among the successors
 /// TLC generates, counted from 1: the successors the CONSTRAINT keeps, in order, each as many
 /// times as TLC generates it, how many failed to evaluate, how many of `kept` came before the
@@ -171,20 +149,20 @@ impl<St: Copy> GenSink<St> for Record<St> {
 /// generates, how many times TLC generates it and how many of those come before the first
 /// successor that failed to evaluate, its fingerprint, and its `invariants_hold` code when it
 /// was not visited before its level was expanded
-struct Succ<St> {
+struct Succ<St, K> {
     slot: u32,
     at: u64,
     mult: u32,
     /// `mult` when none failed
     before_failure: u32,
     t: St,
-    fp: u64,
+    fp: K,
     inv: u32,
 }
 
 /// One expanded state
-struct Expanded {
-    fp: u64,
+struct Expanded<K> {
+    fp: K,
     gen_all: u64,
     gen_in: u64,
     /// Successors that failed to evaluate, which stop the run
@@ -204,9 +182,9 @@ struct Expanded {
     pruned_len: usize,
 }
 
-struct Chunk<St> {
-    states: Vec<Expanded>,
-    succ: Vec<Succ<St>>,
+struct Chunk<St, K> {
+    states: Vec<Expanded<K>>,
+    succ: Vec<Succ<St, K>>,
     /// The first copy of each pruned successor that failed a check: its place among its
     /// state's successors and its code
     pruned: Vec<(u64, u32)>,
@@ -219,10 +197,10 @@ const CHUNK: usize = 256;
 /// a worker
 const BATCH_BYTES: usize = 256 << 20;
 
-impl<St> Chunk<St> {
+impl<St, K> Chunk<St, K> {
     fn bytes(&self) -> usize {
-        self.states.len() * size_of::<Expanded>()
-            + self.succ.len() * size_of::<Succ<St>>()
+        self.states.len() * size_of::<Expanded<K>>()
+            + self.succ.len() * size_of::<Succ<St, K>>()
             + self.pruned.len() * size_of::<(u64, u32)>()
     }
 }
@@ -276,11 +254,11 @@ fn align<St: Copy + AsRef<[u64]>>(
 /// `P::successors` (matching TLC's exact interleaved order for `Print`/`PrintT`/`TLCSet`) and
 /// halts further runtime effects at the first failure.
 struct RtRecord<'a, P: Spec> {
-    seen: &'a FpSet,
-    local_seen: FpSet,
+    seen: &'a FpSet<P::Fp>,
+    local_seen: FpSet<P::Fp>,
     kept: Vec<P::St>,
     kept_at: Vec<u64>,
-    kept_fp: Vec<u64>,
+    kept_fp: Vec<P::Fp>,
     kept_inv: Vec<u32>,
     gen_all: u64,
     failed: u64,
@@ -295,7 +273,7 @@ impl<P: Spec> GenSink<P::St> for RtRecord<'_, P> {
     }
 
     fn emit(&mut self, s: &P::St) {
-        let fp = P::fingerprint(s);
+        let fp = P::fp(s);
         let inv = if self.seen.contains(&fp) || !self.local_seen.insert(fp) || crate::rt::halted() {
             0
         } else {
@@ -332,10 +310,10 @@ impl<P: Spec> GenSink<P::St> for RtRecord<'_, P> {
 /// registers around `traced_successors` to recover action labels.
 fn expand_one_rt<P: Spec>(
     s: &P::St,
-    seen: &FpSet,
+    seen: &FpSet<P::Fp>,
     inline: bool,
     deadlock: bool,
-) -> Result<Chunk<P::St>> {
+) -> Result<Chunk<P::St, P::Fp>> {
     let mut chunk = Chunk {
         states: Vec::with_capacity(1),
         succ: Vec::new(),
@@ -368,7 +346,7 @@ fn expand_one_rt<P: Spec>(
                 crate::rt::halt();
             }
             P::traced_successors(s, &mut |k, t| {
-                let fp = P::fingerprint(t);
+                let fp = P::fp(t);
                 if !seen.contains(&fp) && local_seen2.insert(fp) && !crate::rt::halted() {
                     let code = P::invariants_hold(t);
                     if code != 0 {
@@ -419,7 +397,7 @@ fn expand_one_rt<P: Spec>(
         i += run;
     }
     chunk.states.push(Expanded {
-        fp: P::fingerprint(s),
+        fp: P::fp(s),
         gen_all: rec.gen_all,
         gen_in: rec.kept.len() as u64,
         failed: rec.failed,
@@ -439,10 +417,10 @@ fn expand_one_rt<P: Spec>(
 /// `deadlock` whether a state with no successor deadlocks
 fn expand_chunk<P: Spec>(
     states: &[P::St],
-    seen: &FpSet,
+    seen: &FpSet<P::Fp>,
     inline: bool,
     deadlock: bool,
-) -> Result<Chunk<P::St>> {
+) -> Result<Chunk<P::St, P::Fp>> {
     let mut chunk = Chunk {
         states: Vec::with_capacity(states.len()),
         succ: Vec::new(),
@@ -471,7 +449,7 @@ fn expand_chunk<P: Spec>(
         align(&rec.kept, &rec.kept_at, &traced, |slot, mult, t| {
             let before_failure = failed_at.saturating_sub(at).min(mult as usize) as u32;
             at += mult as usize;
-            let fp = P::fingerprint(t);
+            let fp = P::fp(t);
             // a state visited before this level cannot be new, so its invariants wait
             let inv = if seen.contains(&fp) {
                 0
@@ -503,7 +481,7 @@ fn expand_chunk<P: Spec>(
             i += run;
         }
         chunk.states.push(Expanded {
-            fp: P::fingerprint(s),
+            fp: P::fp(s),
             gen_all: rec.gen_all,
             gen_in: rec.kept.len() as u64,
             failed: rec.failed,
@@ -525,12 +503,12 @@ fn expand_chunk<P: Spec>(
 /// chunks expanded, which cover a prefix of `level`, in level order
 fn expand<P: Spec>(
     level: &[P::St],
-    seen: &FpSet,
+    seen: &FpSet<P::Fp>,
     inline: bool,
     deadlock: bool,
     threads: usize,
     budget: usize,
-) -> Result<Vec<Chunk<P::St>>> {
+) -> Result<Vec<Chunk<P::St, P::Fp>>> {
     let n = level.len().div_ceil(CHUNK);
     let part = |c: usize| &level[c * CHUNK..((c + 1) * CHUNK).min(level.len())];
     let workers = threads.clamp(1, n.max(1));
@@ -553,7 +531,7 @@ fn expand<P: Spec>(
     // chunks are claimed in order and each claimed one is expanded, so the ones expanded
     // are a prefix of the level
     let (idx, held) = (AtomicUsize::new(0), AtomicUsize::new(0));
-    let mut outs: Vec<(usize, Result<Chunk<P::St>>)> = std::thread::scope(|sc| {
+    let mut outs: crate::generated::Placed<Result<Chunk<P::St, P::Fp>>> = std::thread::scope(|sc| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 sc.spawn(|| {
@@ -668,7 +646,7 @@ enum Rebuild {
 
 /// Whether TLC hits its `StateVec` cap (`cap` copies in one action, `-maxSetSize`) rebuilding
 /// the step from `e` to `stop_slot`
-fn rebuild_cap<St: Copy>(names: &[&str], succs: &[Succ<St>], e: &Expanded, stop_slot: Option<u32>, cap: u64) -> Rebuild {
+fn rebuild_cap<St: Copy, K>(names: &[&str], succs: &[Succ<St, K>], e: &Expanded<K>, stop_slot: Option<u32>, cap: u64) -> Rebuild {
     if e.gen_all <= cap {
         return Rebuild::Clean;
     }
@@ -991,23 +969,23 @@ fn other_stop<P: Spec>(o: Other, from: &P::St, actions: bool, at: &dyn Fn(u64) -
     }
 }
 
-type Parents = std::collections::HashMap<u64, u64, BuildHasherDefault<FpHasher>>;
+type Parents<K> = FpMap<K, K>;
 
 /// The behavior to the state with fingerprint `fp`: each state from the first successor
 /// with the next one's fingerprint, as the search met it, from the state `parents` names
-fn behavior_to<P: Spec>(parents: &Parents, fp: u64) -> Result<Vec<P::St>> {
+fn behavior_to<P: Spec>(parents: &Parents<P::Fp>, fp: P::Fp) -> Result<Vec<P::St>> {
     let mut fps = vec![fp];
     while let Some(&p) = parents.get(fps.last().expect("one fingerprint")) {
         fps.push(p);
     }
     fps.reverse();
     let lost = || eyre!("checker error: the labeled search lost the behavior to a step it stopped at");
-    let mut cur = *P::init().iter().find(|s| P::fingerprint(s) == fps[0]).ok_or_else(lost)?;
+    let mut cur = *P::init().iter().find(|s| P::fp(s) == fps[0]).ok_or_else(lost)?;
     let mut states = vec![cur];
     for &fp in &fps[1..] {
         let mut found = None;
         P::traced_successors(&cur, &mut |_, t| {
-            if found.is_none() && P::fingerprint(t) == fp {
+            if found.is_none() && P::fp(t) == fp {
                 found = Some(*t);
             }
         });
@@ -1174,7 +1152,7 @@ fn search<P: Spec>(
     dump: &mut Dump<P::St>,
 ) -> Result<Ended<P::St>> {
     let start = Instant::now();
-    let mut seen = FpSet::default();
+    let mut seen = FpSet::<P::Fp>::default();
     // the state each was first met from, which gives the behavior to a step that fails a
     // [][A]_v conjunct
     let mut parents = bound.actions.then(Parents::default);
@@ -1195,7 +1173,7 @@ fn search<P: Spec>(
     let init_mute = rt_live.then(|| crate::rt::mute(crate::rt::Mute::All));
     for s in P::init() {
         tot.gen_in += 1;
-        let fp = P::fingerprint(s);
+        let fp = P::fp(s);
         if !seen.insert(fp) {
             continue;
         }
@@ -1233,7 +1211,7 @@ fn search<P: Spec>(
         && let Some(w) = dump.live()
     {
         for s in &level {
-            w.init::<P>(P::fingerprint(s), s)?;
+            w.init::<P>(P::fp(s), s)?;
         }
     }
 
@@ -1501,7 +1479,7 @@ fn search<P: Spec>(
         dump.level()?;
         if let FirstStop::Placed(Stop { failure: Failure::Action { fail, from, to }, at, .. }) = dump.first {
             let behavior = match &parents {
-                Some(p) => behavior_to::<P>(p, P::fingerprint(&from)),
+                Some(p) => behavior_to::<P>(p, P::fp(&from)),
                 None => Err(eyre!("checker error: the labeled search kept no behavior to a step")),
             };
             let out = summary::<P>(
@@ -1532,9 +1510,11 @@ fn search<P: Spec>(
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
     use crate::checkpoint::CheckpointArgs;
-    use crate::generated::{AutoArgs, CpuBfs, Models, TraceArgs, with_spec};
+    use crate::generated::{AutoArgs, CpuBfs, Models, TraceArgs, with_spec_64};
     use crate::spill::SpillArgs;
 
     fn run_model(model: &str, threads: usize, diag: &DiagArgs) -> Value {
@@ -1545,6 +1525,7 @@ mod tests {
             inline: false,
             skip_liveness: false,
             no_deadlock: false,
+            fp128: false,
             liveness_engine: Default::default(),
             symmetry_liveness: Default::default(),
             live_caps: Default::default(),
@@ -1568,7 +1549,7 @@ mod tests {
             ck: &ck,
             diag,
         };
-        with_spec::<Models, _>(&args, bfs).unwrap().unwrap()
+        with_spec_64::<Models, _>(&args, bfs).unwrap().unwrap()
     }
 
     fn totals(v: &Value) -> [u64; 5] {

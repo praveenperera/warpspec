@@ -146,10 +146,11 @@ enum Cmd {
         model: generated::GenArgs,
         #[arg(long, default_value_t = 24, value_parser = parse_threads)]
         threads: usize,
-        /// Fingerprint-set slots (8 bytes each), a fixed table that stops the run with `table
-        /// full` once full; with --compact, the per-level table's [default: 2^27]. Without
-        /// either, the table starts at 2^20 slots, doubles at half load, and past --auto-ram
-        /// moves to the compact set and spills to files, under --checkpoint and --continue too
+        /// Fingerprint-set slots (8 bytes each, 16 under --fp128), a fixed table that stops the
+        /// run with `table full` once full; with --compact, the per-level table's [default:
+        /// 2^27]. Without either, the table starts at 2^20 slots, doubles at half load, and past
+        /// --auto-ram moves to the compact set and spills to files, under --checkpoint and
+        /// --continue too
         #[arg(long)]
         slots: Option<u64>,
         /// Keep the visited set in a compact table of this many 64-byte buckets
@@ -270,6 +271,11 @@ impl Cmd {
                 // without --compact, --spill spills the liveness pass, which the run checks the
                 // model has
                 check_gen::<M>(model, *compact, &spill::SpillArgs::default())?;
+                // the compact set and the spill tier store 64-bit keys only
+                if model.fp128 && compact.is_some() {
+                    let mode = if spill.spill.is_some() { "the spill tier (--compact with --spill)" } else { "the compact set (--compact)" };
+                    return Err(generated::fp128_refused(mode));
+                }
                 if *continue_search && (compact.is_some() || spill.spill.is_some()) {
                     bail!("--continue keeps the visited set in the fingerprint table; it cannot take --compact or --spill");
                 }
@@ -295,9 +301,17 @@ impl Cmd {
                 auto.config()?;
             }
             Cmd::GenCpuDfid { model, .. } => check_model::<M>(model)?,
+            // a random walk and a trace's conformance keep no visited set to key on 128 bits,
+            // so the flag would do nothing there
+            Cmd::GenCpuSimulate { model, .. } if model.fp128 => return Err(generated::fp128_refused("simulation")),
+            Cmd::GenCpuConform { model, .. } if model.fp128 => return Err(generated::fp128_refused("trace conformance")),
             Cmd::GenCpuSimulate { model, .. } => check_gen::<M>(model, None, &spill::SpillArgs::default())?,
             Cmd::GenCpuConform { model, .. } => check_model::<M>(model)?,
             Cmd::GenGpuBfs { model, compact, candidates, spill, slots, .. } => {
+                // the GPU tables hold 64-bit keys only
+                if model.fp128 {
+                    return Err(generated::fp128_refused("the GPU driver"));
+                }
                 check_gen::<M>(model, *compact, spill)?;
                 M::with(model.compiled("gen-gpu-bfs")?, generated::GpuLiveness { args: model, compact: *compact, slots: *slots, checks: trace::PrunedChecks::GPU })??;
                 if candidates.is_some() && compact.is_none() {
@@ -1233,8 +1247,8 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
         }
         Cmd::GenCpuBfs { model, threads, slots, compact, spill, continue_search: false, checkpoint, auto, no_dense_bitmap, live_spill_dir, diag } => generated::with_spec::<M, _>(&model, generated::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, dense: !no_dense_bitmap, live_dir: live_spill_dir.as_deref(), ck: &checkpoint, diag: &diag })??,
         Cmd::GenCpuDfid { model, max_depth } => generated::with_spec::<M, _>(&model, generated::CpuDfid { args: &model, max_depth })??,
-        Cmd::GenCpuSimulate { model, threads, sim } => generated::with_spec::<M, _>(&model, generated::Simulate { args: &model, threads, sim: &sim })??,
-        Cmd::GenCpuConform { model, conform } => generated::with_spec::<M, _>(&model, conform::Conform { args: &model, conform: &conform })??,
+        Cmd::GenCpuSimulate { model, threads, sim } => generated::with_spec_64::<M, _>(&model, generated::Simulate { args: &model, threads, sim: &sim })??,
+        Cmd::GenCpuConform { model, conform } => generated::with_spec_64::<M, _>(&model, conform::Conform { args: &model, conform: &conform })??,
         #[cfg(feature = "gpu")]
         Cmd::GenGpuBfs { model, slots, frontier, candidates, levels, compact, spill } => M::with(model.compiled("the GPU driver")?, generated::gpu::Bfs { args: &model, slots, frontier, cands: candidates.unwrap_or(frontier), levels, compact, spill: &spill })??,
         #[cfg(feature = "gpu")]

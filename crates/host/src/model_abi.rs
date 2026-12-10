@@ -48,7 +48,11 @@
 //! initial state after the states before it, which an older table loads without, and lets
 //! `overflow_fault` and `action_fault` set `FAULT_MODULE` (16) beside an evaluation error a
 //! standard module's operator raised, such as `\div` by zero, which TLC exits 255 on; an
-//! older model never sets it, and its errors are its core evaluator's
+//! older model never sets it, and its errors are its core evaluator's. Version 16 lets
+//! `live_atom_fault` and `overflow_fault` set `FAULT_UNDEFINED` (32) and appends
+//! `live_safety_sinks`, each safety-temporal check's accepting sink. Version 17 appends
+//! `fingerprint_hi`, a second hash of the words `fingerprint` hashes, which `--fp128` pairs
+//! with it; an older model with its own `fingerprint` runs no `--fp128`
 //!
 //! A state is `words` 64-bit words, 1 to `MAX_WORDS`. The drivers keep states in fixed-size
 //! arrays, so a model of `words` words runs as `DynamicSpec<W>` for the smallest width in
@@ -393,6 +397,12 @@ pub struct ModelVTable {
     /// parallel to `liveness.checks`; empty (len 0) when no check has a safety sink or on
     /// older tables
     pub live_safety_sinks: U32Slice,
+    /// Version 17, optional: a second 64-bit hash of the words `fingerprint` hashes, with a
+    /// seed and mixer unrelated to its, never 0. A `--fp128` run keys its visited set on the
+    /// pair, so states whose `fingerprint`s collide stay apart. A model with `fingerprint` and
+    /// without it cannot run `--fp128`; one without `fingerprint` needs neither, as the runner
+    /// hashes the words itself
+    pub fingerprint_hi: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u64>,
 }
 
 /// One TLC liveness solution in the ABI: its `checkAction` entries (`atom << 1 | step`), its
@@ -537,7 +547,8 @@ struct PrunedFns {
 /// How the runner fingerprints a state of a loaded model
 #[derive(Clone, Copy)]
 enum Fingerprint {
-    Model(FpFn),
+    /// The model's `fingerprint`, and its `fingerprint_hi` when it has one
+    Model(FpFn, Option<FpFn>),
     Canonical(CanonFn),
     Words,
 }
@@ -838,6 +849,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         13 => std::mem::offset_of!(ModelVTable, decode_overflow_var),
         14 => std::mem::offset_of!(ModelVTable, init_constraint_error),
         15 => std::mem::offset_of!(ModelVTable, live_safety_sinks),
+        16 => std::mem::offset_of!(ModelVTable, fingerprint_hi),
         _ => size_of::<ModelVTable>(),
     };
     let mut table = std::mem::MaybeUninit::<ModelVTable>::zeroed();
@@ -873,7 +885,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     let decode_overflow_var = vt.decode_overflow_var;
     let overflow_next = vt.overflow_next;
     let fingerprint = match (vt.fingerprint, vt.canonicalize) {
-        (Some(f), _) => Fingerprint::Model(f),
+        (Some(f), _) => Fingerprint::Model(f, vt.fingerprint_hi),
         (None, Some(c)) => Fingerprint::Canonical(c),
         (None, None) => Fingerprint::Words,
     };
@@ -1206,6 +1218,29 @@ fn hash_words(words: &[u64]) -> u64 {
     }
     let h = words.iter().fold(0x243f_6a88_85a3_08d3u64, |h, &w| fmix(h ^ w));
     if h == 0 { 1 } else { h }
+}
+
+/// The second hash of the words of a state with no `fingerprint` callback, as a generated
+/// model's `fingerprint_hi`: its own seed and MurmurHash3's finalizer, never 0
+fn hash_words_hi(words: &[u64]) -> u64 {
+    fn fmix_hi(mut x: u64) -> u64 {
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xff51_afd7_ed55_8ccd);
+        x ^= x >> 33;
+        x = x.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+        x ^ (x >> 33)
+    }
+    let h = words.iter().fold(0x6a09_e667_f3bc_c909u64, |h, &w| fmix_hi(h ^ w));
+    if h == 0 { 1 } else { h }
+}
+
+/// Whether the installed model can run `--fp128`: it has `fingerprint_hi` beside its
+/// `fingerprint`, or the runner hashes its words itself
+pub(crate) fn fp128_support<const W: usize>() -> Result<()> {
+    match model::<W>().fingerprint {
+        Fingerprint::Model(_, None) => bail!("--fp128: the model library gives a fingerprint but no fingerprint_hi (model ABI version 17), so it cannot key on 128 bits; rebuild it with this warpspec"),
+        _ => Ok(()),
+    }
 }
 
 /// What one `successors` or `traced_successors` call emitted: per event its kind (or slot),
@@ -1667,7 +1702,7 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         let l = model::<W>();
         match l.fingerprint {
             // SAFETY: the ABI's fingerprint contract
-            Fingerprint::Model(f) => match unsafe { f(l.ctx, s.as_ptr()) } {
+            Fingerprint::Model(f, _) => match unsafe { f(l.ctx, s.as_ptr()) } {
                 // 0 marks an empty slot, and mapping it to another key would merge two states
                 0 => fault(l, "fingerprint returned 0, which the model ABI reserves"),
                 fp => fp,
@@ -1683,6 +1718,41 @@ impl<const W: usize> Spec for DynamicSpec<W> {
             }
             Fingerprint::Words => hash_words(&s[..l.words]),
         }
+    }
+
+    #[inline]
+    fn fingerprint_hi(s: &[u64; W]) -> u64 {
+        let l = model::<W>();
+        match l.fingerprint {
+            // SAFETY: the ABI's fingerprint_hi contract
+            Fingerprint::Model(_, Some(f)) => match unsafe { f(l.ctx, s.as_ptr()) } {
+                0 => fault(l, "fingerprint_hi returned 0, which the model ABI reserves"),
+                fp => fp,
+            },
+            // `fp128_support` refuses a run that would get here before it starts
+            Fingerprint::Model(_, None) => fault(l, "the model has no fingerprint_hi, which --fp128 needs"),
+            Fingerprint::Canonical(c) => {
+                let mut out = [0u64; W];
+                // SAFETY: as `fingerprint`'s
+                let status = unsafe { c(l.ctx, s.as_ptr(), out.as_mut_ptr()) };
+                if status != 0 {
+                    fault(l, format_args!("canonicalize failed with status {status}"));
+                }
+                hash_words_hi(&out[..l.words])
+            }
+            Fingerprint::Words => hash_words_hi(&s[..l.words]),
+        }
+    }
+
+    type Fp = u64;
+
+    #[inline]
+    fn fp(s: &[u64; W]) -> u64 {
+        Self::fingerprint(s)
+    }
+
+    fn narrow<V: crate::generated::Narrow<Self>>(v: V) -> Option<V::Out> {
+        Some(v.run())
     }
 
     fn slot_of(fp: u64, cap: u64) -> u64 {
@@ -1911,6 +1981,35 @@ macro_rules! with_dynamic {
     };
 }
 pub(crate) use with_dynamic;
+
+/// The width a `--fp128` run drives the installed model at: the smallest power of two that
+/// holds it, so the 128-bit drivers are compiled for 10 widths rather than every one of
+/// `WIDTHS`, the words past the model's own zero as at any wider width
+pub fn wide_width() -> usize {
+    const { assert!(MAX_WORDS.is_power_of_two(), "the widest model has a --fp128 driver") };
+    current().words.next_power_of_two()
+}
+
+/// Runs `$body`, a `--fp128` run, with `$p` bound to `DynamicSpec` at [`wide_width`] once the
+/// installed model can key on 128 bits ([`fp128_support`]); a `Result` of `$body`
+macro_rules! with_wide_dynamic {
+    ($p:ident, $body:expr) => {
+        match $crate::model_abi::wide_width() {
+            1 => { type $p = $crate::model_abi::DynamicSpec<1>; $crate::model_abi::fp128_support::<1>().map(|()| $body) }
+            2 => { type $p = $crate::model_abi::DynamicSpec<2>; $crate::model_abi::fp128_support::<2>().map(|()| $body) }
+            4 => { type $p = $crate::model_abi::DynamicSpec<4>; $crate::model_abi::fp128_support::<4>().map(|()| $body) }
+            8 => { type $p = $crate::model_abi::DynamicSpec<8>; $crate::model_abi::fp128_support::<8>().map(|()| $body) }
+            16 => { type $p = $crate::model_abi::DynamicSpec<16>; $crate::model_abi::fp128_support::<16>().map(|()| $body) }
+            32 => { type $p = $crate::model_abi::DynamicSpec<32>; $crate::model_abi::fp128_support::<32>().map(|()| $body) }
+            64 => { type $p = $crate::model_abi::DynamicSpec<64>; $crate::model_abi::fp128_support::<64>().map(|()| $body) }
+            128 => { type $p = $crate::model_abi::DynamicSpec<128>; $crate::model_abi::fp128_support::<128>().map(|()| $body) }
+            256 => { type $p = $crate::model_abi::DynamicSpec<256>; $crate::model_abi::fp128_support::<256>().map(|()| $body) }
+            512 => { type $p = $crate::model_abi::DynamicSpec<512>; $crate::model_abi::fp128_support::<512>().map(|()| $body) }
+            w => unreachable!("no --fp128 driver for width {w}; a model takes at most MAX_WORDS, a power of two, words"),
+        }
+    };
+}
+pub(crate) use with_wide_dynamic;
 
 /// Runs `$body` with `$p` bound to `DynamicSpec` at width `$w`, one of `WIDTHS`; the arms list
 /// `WIDTHS`
@@ -2280,6 +2379,11 @@ mod tests {
             P::fingerprint(&Self::state(s))
         }
 
+        unsafe extern "C" fn fingerprint_hi(_: *mut c_void, s: *const u64) -> u64 {
+            enter();
+            P::fingerprint_hi(&Self::state(s))
+        }
+
         unsafe extern "C" fn traced_pruned(_: *mut c_void, s: *const u64, emit: EmitPruned, user: *mut c_void) -> u32 {
             emitting(|| P::traced_pruned(&Self::state(s), &mut |k, c, it| unsafe { emit(user, k, c, it.as_ptr(), it.len()) }));
             0
@@ -2368,6 +2472,7 @@ mod tests {
                 invariants_hold: Some(Self::invariants),
                 decode_var: Some(Self::decode),
                 fingerprint: own_fp.then_some(Self::fingerprint as FpFn),
+                fingerprint_hi: own_fp.then_some(Self::fingerprint_hi as FpFn),
                 canonicalize: None,
                 live_state: l.on.then_some(Self::live_state as LiveStateFn),
                 live_step: l.on.then_some(Self::live_step as LiveStepFn),
@@ -2444,6 +2549,7 @@ mod tests {
             inline: false,
             skip_liveness: false,
             no_deadlock: false,
+            fp128: false,
             liveness_engine: Default::default(),
             symmetry_liveness: Default::default(),
             live_caps: Default::default(),
@@ -2516,6 +2622,22 @@ mod tests {
             assert_eq!(installed_width(), width_for(P::W).unwrap());
             let got = outcome(generated::cpu_run::<generated::Models>(&args(None, true), 4, 1 << 23, compact, &spill, &CheckpointArgs::default()));
             assert_eq!(got, want, "{name} through the ABI (own fingerprint: {own_fp}, batch: {batch})");
+            if compact.is_none() {
+                // keyed on 128 bits, through the library's `fingerprint_hi` or the runner's
+                // second hash of the words, at the power-of-two width `--fp128` runs at
+                let wide = GenArgs { fp128: true, ..args(None, true) };
+                let got = outcome(generated::cpu_run::<generated::Models>(&wide, 4, 1 << 23, None, &spill, &CheckpointArgs::default()));
+                assert_eq!(got, want, "{name} --fp128 through the ABI (own fingerprint: {own_fp}, batch: {batch})");
+                if own_fp && !batch {
+                    // a library with its own 64-bit fingerprint and no second one cannot key on 128 bits
+                    let vt = Bridge::<P>::vtable(true).cast_mut();
+                    unsafe { (*vt).fingerprint_hi = None };
+                    unsafe { install(vt, None, P::meta().code) }.unwrap();
+                    let got = outcome(generated::cpu_run::<generated::Models>(&wide, 4, 1 << 23, None, &spill, &CheckpointArgs::default()));
+                    assert_eq!(got, "error: --fp128: the model library gives a fingerprint but no fingerprint_hi (model ABI version 17), so it cannot key on 128 bits; rebuild it with this warpspec", "{name}");
+                    unsafe { install(Bridge::<P>::vtable(own_fp), None, P::meta().code) }.unwrap();
+                }
+            }
             if let Some((want_continue, want_dfid, want_sim)) = &others {
                 let got = outcome(with_dynamic!(D, crate::continue_check::run::<D>(false, 4, &generated::Sizing::Fixed(1 << 23), t, D::meta().check_deadlock)));
                 assert_eq!(&got, want_continue, "{name} --continue through the ABI (own fingerprint: {own_fp}, batch: {batch})");
@@ -2666,6 +2788,9 @@ mod tests {
             (v, lasso)
         };
         let (got, got_lasso) = lassoless(&run(&args(None, true)));
+        // keyed on 128 bits, as are the hashes of the states each step reached
+        let (wide, wide_lasso) = lassoless(&run(&GenArgs { fp128: true, ..args(None, true) }));
+        assert_eq!((&wide, &wide_lasso), (&got, &got_lasso));
         let (want, want_lasso) = lassoless(&want_live);
         assert_eq!(got, want);
         let tlc = (json!({"stem": 1, "cycle": 2}), json!({"state": 2, "action": "Step", "slot": 0}));
@@ -3064,6 +3189,7 @@ mod tests {
                 overflow_next: with_next.then_some(overflow_next),
                 init_constraint_error: str_ref(""),
                 live_safety_sinks: u32s(&[]),
+                fingerprint_hi: None,
             };
             unsafe { install(&vt, None, ModelCode::Library(0)) }.unwrap();
             let diag = crate::explore::DiagArgs { coverage: true, ..Default::default() };

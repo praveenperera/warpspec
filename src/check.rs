@@ -203,6 +203,8 @@ pub struct CheckOptions {
     pub view_order: ViewOrder,
     pub slots: Option<u64>,
     pub compact: Option<u64>,
+    /// `--fp128`: the visited set keys on 128-bit fingerprints, on the CPU's plain table
+    pub fp128: bool,
     /// `--no-dense-bitmap`: the plain search keeps its fingerprint table even for a model whose
     /// one packed word is its own key, on the CPU and the GPU
     pub no_dense_bitmap: bool,
@@ -2812,6 +2814,13 @@ fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoi
     if opts.diagnostics.any() {
         return Ok(BackendChoice::Cpu);
     }
+    if opts.fp128 {
+        // clap refuses --fp128 with --gpu or --compact; the GPU searches key on 64 bits
+        if opts.backend == BackendChoice::Auto {
+            note_to(report, opts, format!("checking on the CPU: {FP128_ON_CPU}"));
+        }
+        return Ok(BackendChoice::Cpu);
+    }
     // --spill without --compact spills the CPU liveness pass's graph
     if opts.spill.is_some() && opts.compact.is_none() {
         spill_conflict(opts)?;
@@ -2875,6 +2884,20 @@ pub(crate) fn possible_blockers(configured: &crate::postcondition::Configured) -
 }
 
 /// What keeps a `--continue` check off the GPU
+/// Why `--fp128` checks on the CPU, as the check notes it and the GPU report lists it
+const FP128_ON_CPU: &str =
+    "--fp128 keys the visited set on 128-bit fingerprints, which the GPU searches do not";
+
+/// The blocker `--fp128` raises against every GPU search
+pub(crate) fn fp128_blocker() -> Blocker {
+    Blocker::new(
+        Kind::Mode,
+        FP128_ON_CPU,
+        "drop --fp128 to search on the GPU with 64-bit fingerprints",
+    )
+    .about(SubjectKind::Flag, "--fp128")
+}
+
 pub(crate) fn continue_blocker() -> Blocker {
     Blocker::new(
         Kind::Mode,
@@ -3076,6 +3099,7 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
         skip_liveness: opts.generator.skip_liveness,
         no_deadlock: opts.no_deadlock,
         no_trace: opts.no_trace,
+        fp128: opts.fp128,
         search,
     }
 }

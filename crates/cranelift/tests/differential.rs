@@ -29,9 +29,9 @@ mod trace_wideseq;
 #[path = "../../../model/gen/voting.rs"]
 mod voting;
 
-/// What a state gives under one build: fingerprint, invariant code, successors generated, the
-/// sink's count and overflow flag, and the emitted states
-type Outcome = (u64, u32, u32, u64, bool, Vec<u64>);
+/// What a state gives under one build: fingerprint, its second hash, invariant code,
+/// successors generated, the sink's count and overflow flag, and the emitted states
+type Outcome = (u64, u64, u32, u32, u64, bool, Vec<u64>);
 
 macro_rules! rustc_build {
     ($m:ident) => {
@@ -58,6 +58,7 @@ macro_rules! rustc_build {
                 let n = $m::successors(&st, &$m::Params, &mut k);
                 (
                     $m::fingerprint(&st),
+                    $m::fingerprint_hi(&st),
                     $m::invariants_hold(&st, &$m::Params),
                     n,
                     k.0.generated_count(),
@@ -87,6 +88,8 @@ fn jit_outcome(m: &CompiledModel, s: &[u64]) -> Outcome {
     let n = m.successors(s, &mut out);
     (
         m.fingerprint(s),
+        m.fingerprint_hi(s)
+            .expect("a generated model's build exports fingerprint_hi"),
         m.invariants_hold(s),
         n,
         out.generated_count(),
@@ -151,7 +154,7 @@ fn compare(name: &str, rustc: impl Fn(&[u64]) -> Option<Outcome>) {
                 panic!("{name}: state {t:x?}: cranelift {got:?}, rustc {want:?}");
             }
             checked += 1;
-            failing += u32::from(want.1 != 0);
+            failing += u32::from(want.2 != 0);
         }
     }
     std::panic::set_hook(prev);

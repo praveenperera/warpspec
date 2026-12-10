@@ -40,7 +40,7 @@ pub use stop::{
 };
 
 /// Current C model ABI table version (`ModelVTable::abi_version` and `host/include/model_abi.h`).
-pub const ABI_VERSION: u32 = 16;
+pub const ABI_VERSION: u32 = 17;
 
 /// Oldest C model ABI table version the host runner still loads.
 pub const MIN_ABI_VERSION: u32 = 1;

@@ -29,13 +29,17 @@ use serde_json::{Value, json};
 
 use crate::Totals;
 use crate::cset;
-use crate::generated::{CSet, FpTable, InternHooks, ModelCode, Spec, par_over};
+use crate::generated::{CSet, FpKey, FpTable, InternHooks, ModelCode, Spec, par_over};
 use crate::spill::{as_bytes, as_bytes_mut, decode};
 
 const MANIFEST: &str = "manifest.json";
 const LOCK: &str = "lock";
 const FORMAT: &str = "warpspec-checkpoint";
 const VERSION: u64 = 1;
+/// The format version of a checkpoint whose visited set holds 128-bit keys
+/// ([`Kind::WideKeys`]): a runner that reads only version 1 refuses it rather than take each
+/// key's two words for two 64-bit fingerprints
+const WIDE_VERSION: u64 = 2;
 /// The interned-value arena's snapshot in a data directory, for a model whose states hold
 /// handles into it
 const ARENA: &str = "arena.bin";
@@ -169,6 +173,30 @@ const EMPTY_LIVE_ITEMS: [&[&[u8]]; 4] = [
     &[b"    pub const SAFETY_SINKS: &[u32] = &[];"],
 ];
 
+/// The first lines of the two functions the generator emitted once `--fp128` keyed a run on
+/// a second hash, each after `#[inline(always)]`. A 64-bit run never calls them, so
+/// `source_hash` leaves each out of its identity through its closing brace, with the blank
+/// line after it, and a model's checkpoints from before them still resume ([`SecondHash`])
+const SECOND_HASH_ITEMS: [&[u8]; 2] = [b"fn fmix_hi(mut x: u64) -> u64 {", b"pub fn fingerprint_hi(s: &State) -> u64 {"];
+
+/// Whether a model's identity hashes the functions of its second hash: a 64-bit run leaves them
+/// out, as it never calls them, so its checkpoints from before them still resume, and a 128-bit
+/// run keeps them, since its saved keys are only the keys of a run whose second hash is the same
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SecondHash {
+    Left,
+    Kept,
+}
+
+/// Lines of the second-hash function that starts at `rest[0]`'s attribute, through its
+/// closing brace; 0 when `rest` does not start one
+fn second_hash_item(rest: &[std::borrow::Cow<'_, [u8]>]) -> usize {
+    if rest.len() < 2 || rest[0].as_ref() != b"#[inline(always)]" || !SECOND_HASH_ITEMS.contains(&rest[1].as_ref()) {
+        return 0;
+    }
+    rest.iter().position(|l| l.as_ref() == b"}").map_or(0, |end| end + 1)
+}
+
 /// The fault-stage flags every model declares since the generator told a CONSTRAINT's or an
 /// ACTION_CONSTRAINT's error from Next's (generator contract 7), and the standard-module flag
 /// it declares since it told a module's error from its evaluator's (generator contract 9),
@@ -242,7 +270,7 @@ fn skipped_only_init_at(at: &[u32]) -> Option<String> {
 /// The hash of a generated model's code, whose places in Init's order are `init_at`: its
 /// lines without comments, since the header names the spec and cfg by path, and the same
 /// files elsewhere give the same model
-fn source_hash(src: &[u8], init_at: &[u32]) -> u64 {
+fn source_hash(src: &[u8], init_at: &[u32], second: SecondHash) -> u64 {
     let skipped = skipped_only_init_at(init_at);
     let legacy = |l: &[u8]| l == EMPTY_INIT_AT || INV_ONE_CODE_LINES.contains(&l) || l.starts_with(DENSE_KEY_BITS_LINE) || skipped.as_deref().is_some_and(|d| l == d.as_bytes());
     let lines: Vec<std::borrow::Cow<'_, [u8]>> = src
@@ -257,7 +285,10 @@ fn source_hash(src: &[u8], init_at: &[u32]) -> u64 {
         let rest = &lines[i..];
         let skip = match EMPTY_LIVE_ITEMS.iter().find(|item| rest.len() >= item.len() && rest.iter().zip(item.iter()).all(|(a, b)| a.as_ref() == *b)) {
             Some(item) => item.len(),
-            None => usize::from(legacy(lines[i].as_ref())),
+            None => match (second, second_hash_item(rest)) {
+                (SecondHash::Left, n) if n > 0 => n,
+                _ => usize::from(legacy(lines[i].as_ref())),
+            },
         };
         if skip == 0 {
             code.push(lines[i].as_ref());
@@ -279,10 +310,14 @@ fn source_hash(src: &[u8], init_at: &[u32]) -> u64 {
 fn identity<P: Spec>(deadlock: bool) -> Value {
     let mut id = json!({
         "source_hash": format!("{:016x}", match P::meta().code {
-            ModelCode::Generated(src) => source_hash(src, match P::meta().init_replay {
-                crate::generated::InitReplay::Indexed(at) => at,
-                crate::generated::InitReplay::AllBeforeFirstCheck => &[],
-            }),
+            ModelCode::Generated(src) => source_hash(
+                src,
+                match P::meta().init_replay {
+                    crate::generated::InitReplay::Indexed(at) => at,
+                    crate::generated::InitReplay::AllBeforeFirstCheck => &[],
+                },
+                if P::Fp::BITS == 64 { SecondHash::Left } else { SecondHash::Kept },
+            ),
             // a library's bytes, whatever built them, are the model it runs
             ModelCode::Library(hash) => hash,
         }),
@@ -295,7 +330,22 @@ fn identity<P: Spec>(deadlock: bool) -> Value {
     if P::meta().symmetry {
         id["symmetry_frontier_order"] = json!("bfs-1-worker");
     }
+    // a 64-bit run writes nothing new, so a checkpoint saved before `--fp128` still resumes
+    if P::Fp::BITS != 64 {
+        id[FINGERPRINT_BITS] = json!(P::Fp::BITS);
+    }
     id
+}
+
+/// The identity's width of the keys the visited set holds, absent for 64
+const FINGERPRINT_BITS: &str = "fingerprint_bits";
+
+/// The width of the keys a checkpoint's identity says its visited set holds
+fn fingerprint_bits(id: &Value) -> Option<u64> {
+    match id.get(FINGERPRINT_BITS) {
+        None => Some(64),
+        Some(v) => v.as_u64(),
+    }
 }
 
 /// A saved data file: its name in the checkpoint's data directory, its length and checksum
@@ -373,10 +423,22 @@ impl Out {
 pub(crate) enum Kind {
     /// Distinct fingerprints in no order
     Keys,
+    /// Distinct 128-bit fingerprints in no order, two words a key, low word first
+    WideKeys,
     /// Distinct fingerprints in ascending order, as a spill run holds them
     Sorted,
     /// The words of a compact set of this many buckets, which `cset::Geo::keys` decodes
     Buckets(u64),
+}
+
+impl Kind {
+    /// Words one key of such a segment takes once read
+    pub(crate) fn key_words(self) -> usize {
+        match self {
+            Kind::WideKeys => 2,
+            Kind::Keys | Kind::Sorted | Kind::Buckets(_) => 1,
+        }
+    }
 }
 
 /// One file of the visited set
@@ -396,6 +458,7 @@ impl Segment {
         let mut v = self.entry.to_json();
         match self.kind {
             Kind::Keys => v["kind"] = json!("keys"),
+            Kind::WideKeys => v["kind"] = json!("keys128"),
             Kind::Sorted => v["kind"] = json!("sorted"),
             Kind::Buckets(nb) => {
                 v["kind"] = json!("buckets");
@@ -410,6 +473,7 @@ impl Segment {
         let entry = Entry::parse(v)?;
         let kind = match v.get("kind")?.as_str()? {
             "keys" => Kind::Keys,
+            "keys128" if entry.words % 2 == 0 => Kind::WideKeys,
             "sorted" => Kind::Sorted,
             "buckets" => {
                 let nb = v.get("buckets")?.as_u64()?;
@@ -494,9 +558,20 @@ impl Loaded {
         self.read_entry(&seg.entry, f)
     }
 
-    /// Calls `f` with the fingerprints of `seg` in blocks, decoding a compact set's buckets
-    pub(crate) fn read_keys(&self, seg: &Segment, threads: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        let Kind::Buckets(nb) = seg.kind else { return self.read(seg, f) };
+    /// Calls `f` with the 64-bit fingerprints of `seg` in blocks, decoding a compact set's
+    /// buckets; a segment of 128-bit keys is refused, as no 64-bit set can hold them
+    pub(crate) fn read_keys(&self, seg: &Segment, threads: usize, f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
+        if seg.kind.key_words() != 1 {
+            bail!("--recover {}: the checkpoint's visited set holds 128-bit fingerprints, which this run's set does not; resume with --fp128", self.from.display());
+        }
+        self.read_keys_of(seg, threads, f)
+    }
+
+    /// Calls `f` with the keys of `seg` in blocks of whole keys, `seg.kind.key_words()` words
+    /// each, decoding a compact set's buckets
+    fn read_keys_of(&self, seg: &Segment, threads: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
+        let words = seg.kind.key_words();
+        let Kind::Buckets(nb) = seg.kind else { return self.read_entry_in(&seg.entry, BLOCK / words * words, f) };
         let g = cset::Geo::new(nb);
         let mut j0 = 0;
         self.read(seg, |words| {
@@ -775,8 +850,9 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
         return Err(bad(&format!("{MANIFEST} is not a warpspec checkpoint")));
     }
 
-    match m.get("version").and_then(Value::as_u64) {
-        Some(VERSION) => {}
+    let version = m.get("version").and_then(Value::as_u64);
+    match version {
+        Some(VERSION | WIDE_VERSION) => {}
         v => return Err(bad(&format!("checkpoint format version {} is not this build's {VERSION}", v.map_or("?".to_string(), |v| v.to_string())))),
     }
 
@@ -787,9 +863,20 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
     }
 
     let saved = m.get("identity").ok_or_else(|| bad(&format!("{MANIFEST} has no model identity")))?;
+    // the width before the model: a 128-bit identity hashes the second hash a 64-bit one
+    // leaves out, so a run at the other width would otherwise read as another model
+    match (fingerprint_bits(saved), fingerprint_bits(id)) {
+        (Some(n), Some(m)) if n == m => {}
+        (Some(n), Some(m)) => {
+            let how = if m > 64 { "without" } else { "with" };
+            return Err(bad(&format!("the checkpoint keys its visited set on {n}-bit fingerprints and this run on {m}; resume {how} --fp128")));
+        }
+        _ => return Err(bad(&format!("{MANIFEST} is corrupt: its {FINGERPRINT_BITS} is not a width"))),
+    }
     if let Some(obj) = id.as_object() {
-        // the model's own identity first: the deadlock check differs only between runs of one model
-        let (run, model): (Vec<_>, Vec<_>) = obj.iter().partition(|(k, _)| *k == "check_deadlock");
+        // the model's own identity first: the deadlock check differs only between runs of one
+        // model
+        let (run, model): (Vec<_>, Vec<_>) = obj.iter().filter(|(k, _)| *k != FINGERPRINT_BITS).partition(|(k, _)| *k == "check_deadlock");
         for (k, want) in model.into_iter().chain(run) {
             let got = saved.get(k).unwrap_or(&Value::Null);
             if got != want {
@@ -818,6 +905,10 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
         }
 
         let visited = m.get("visited")?.as_array()?.iter().map(Segment::parse).collect::<Option<Vec<_>>>()?;
+        // the version says whether the keys are 128-bit, and so does every segment
+        if version != Some(version_of(&visited)) {
+            return None;
+        }
         let f = m.get("frontier")?;
         Some((
             Loaded {
@@ -1013,7 +1104,7 @@ impl Session {
         fr["states"] = json!(states);
         let mut manifest = json!({
             "format": FORMAT,
-            "version": VERSION,
+            "version": version_of(&st.visited),
             "seq": self.seq,
             "data": name,
             "mode": self.mode.name(),
@@ -1099,18 +1190,23 @@ fn restore_arena(l: &Loaded, intern: Option<InternHooks>) -> Result<()> {
     }
 }
 
-/// Saves the plain table's keys as one segment
-pub(crate) fn put_table(st: &mut Stage, t: &FpTable) -> Result<()> {
-    st.visited(Kind::Keys, |out| {
+/// The format version of a checkpoint whose visited set is `visited`: [`WIDE_VERSION`] when it
+/// holds 128-bit keys, which a runner of 64-bit keys alone must refuse
+fn version_of(visited: &[Segment]) -> u64 {
+    if visited.iter().any(|s| s.kind == Kind::WideKeys) { WIDE_VERSION } else { VERSION }
+}
+
+/// Saves the plain table's keys as one segment, `K::WORDS` words a key
+pub(crate) fn put_table<K: FpKey>(st: &mut Stage, t: &FpTable<K>) -> Result<()> {
+    st.visited(if K::WORDS == 1 { Kind::Keys } else { Kind::WideKeys }, |out| {
         let mut buf = Vec::with_capacity(BLOCK);
-        for slot in t.slots().iter() {
-            let k = slot.load(Ordering::Relaxed);
-            if k != 0 {
-                buf.push(k);
-                if buf.len() == BLOCK {
-                    out.put(&buf)?;
-                    buf.clear();
-                }
+        let mut w = [0u64; 2];
+        for k in t.keys() {
+            k.put(&mut w);
+            buf.extend_from_slice(&w[..K::WORDS]);
+            if buf.len() + K::WORDS > BLOCK {
+                out.put(&buf)?;
+                buf.clear();
             }
         }
 
@@ -1167,15 +1263,26 @@ pub(crate) fn put_packed<P: Spec>(st: &mut Stage, cur: &warpspec_store::packed::
     })
 }
 
-/// Puts every saved fingerprint into the plain table
-pub(crate) fn restore_table<P: Spec>(l: &Loaded, t: &FpTable, threads: usize) -> Result<()> {
+/// Puts every saved key into the plain table
+pub(crate) fn restore_table<P: Spec>(l: &Loaded, t: &FpTable<P::Fp>, threads: usize) -> Result<()> {
+    let words = <P::Fp as FpKey>::WORDS;
     for seg in l.segments() {
-        l.read_keys(seg, threads, |keys| {
+        // the identity's width matched, so a segment of the other width is a corrupt manifest
+        if seg.kind.key_words() != words {
+            bail!("--recover {}: a segment of the visited set holds {}-bit keys where this run keys on {} bits", l.from.display(), 64 * seg.kind.key_words(), <P::Fp as FpKey>::BITS);
+        }
+        l.read_keys_of(seg, threads, |keys| {
+            // a zero word is an empty slot's, and a wide slot with a zero high word reads as
+            // one an insert has not finished, which a probe for its low word would wait on
+            if keys.contains(&0) {
+                bail!("--recover {}: a segment of the visited set holds a zero fingerprint word, which no state hashes to", l.from.display());
+            }
+            let keys: Vec<P::Fp> =keys.chunks_exact(words).map(<P::Fp as FpKey>::get).collect();
             let full: u64 = par_over(&[keys], threads, || 0u64, |full, &k| *full += u64::from(t.insert::<P>(k) == 2)).into_iter().sum();
             if full > 0 {
                 return Err(color_eyre::Report::new(crate::HostStop::capacity(
                     warpspec_abi::CapacityKind::TableFull,
-                    format!("checker error: table full: the checkpoint's {} states do not fit in {} slots; raise --slots", l.tot.distinct, t.slots().len()),
+                    format!("checker error: table full: the checkpoint's {} states do not fit in {} slots; raise --slots", l.tot.distinct, t.cap()),
                 )));
             }
 
@@ -1293,13 +1400,13 @@ mod tests {
         let flag = |l: &&str| NO_VIEW_LINES.contains(&l.as_bytes());
         assert_eq!(src.split('\n').filter(flag).count(), 2, "INIT_ERROR and VIEW, each unset");
         let before = src.split('\n').filter(|l| !flag(l)).collect::<Vec<_>>().join("\n");
-        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
         for flag in ["INIT_ERROR", "VIEW"] {
             let set = src.replace(&format!("pub const {flag}: bool = false;"), &format!("pub const {flag}: bool = true;"));
-            assert_ne!(source_hash(set.as_bytes(), &[]), source_hash(src.as_bytes(), &[]), "{flag}");
+            assert_ne!(source_hash(set.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left), "{flag}");
         }
         let raised = src.replace("pub const INIT_EVAL_ERROR: &str = \"\";", "pub const INIT_EVAL_ERROR: &str = \"boom\";");
-        assert_ne!(source_hash(raised.as_bytes(), &[]), source_hash(src.as_bytes(), &[]), "INIT_EVAL_ERROR");
+        assert_ne!(source_hash(raised.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left), "INIT_EVAL_ERROR");
     }
 
     /// A model keeps the identity it had before generator contract 7 added the fault-stage flags
@@ -1317,9 +1424,33 @@ mod tests {
             before = before.replace(&format!("{new}\n"), &format!("{old}\n"));
         }
         assert_eq!(mapped, 3, "the signature and a slot's two calls, as a model without families has them");
-        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
         let other = src.replace("pub const FAULT_CONSTRAINT: u32 = 4;", "pub const FAULT_CONSTRAINT: u32 = 16;");
-        assert_ne!(source_hash(other.as_bytes(), &[]), source_hash(src.as_bytes(), &[]));
+        assert_ne!(source_hash(other.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
+    }
+
+    /// A model keeps the identity it had before the generator emitted the second hash
+    /// `--fp128` pairs with its fingerprint, so a checkpoint an older warpspec saved resumes,
+    /// while a 128-bit run, whose keys hold the second hash, counts a change to it
+    #[test]
+    fn a_model_hashes_as_before_the_second_hash() {
+        let src = include_str!("../../../model/gen/trace_diehard.rs");
+        let start = src.find("/// MurmurHash3's 64-bit finalizer").expect("fmix_hi's doc comment");
+        let body = "    if h == 0 { 1 } else { h }\n}\n\n";
+        let end = src[start..].find(body).expect("fingerprint_hi's end") + start + body.len();
+        let before = format!("{}{}", &src[..start], &src[end..]);
+        assert!(!before.contains("fingerprint_hi") && before.contains("pub fn fingerprint(s: &State) -> u64 {"));
+        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
+        let other = src.replace("let mut h = 0x6a09_e667_f3bc_c909u64;", "let mut h = 0x6a09_e667_f3bc_c90bu64;");
+        assert_ne!(other, src);
+        assert_eq!(source_hash(other.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left), "a 64-bit run leaves the whole function out");
+        // a 128-bit run's keys hold the second hash, so another one is another model to it
+        assert_ne!(source_hash(other.as_bytes(), &[], SecondHash::Kept), source_hash(src.as_bytes(), &[], SecondHash::Kept), "a 128-bit run hashes it");
+        assert_ne!(source_hash(src.as_bytes(), &[], SecondHash::Kept), source_hash(before.as_bytes(), &[], SecondHash::Kept));
+        // the fingerprint itself still counts
+        let moved = src.replace("fmix(0x9e37_79b9_7f4a_7c15 ^ s[0])", "fmix(0x9e37_79b9_7f4a_7c17 ^ s[0])");
+        assert_ne!(moved, src);
+        assert_ne!(source_hash(moved.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
     }
 
     /// A model whose `live` items check nothing keeps the identity it had before the generator
@@ -1348,10 +1479,10 @@ mod tests {
             }
         }
         assert_eq!(found, 4, "init, atom_fault, SOLUTIONS and SAFETY_SINKS, each empty");
-        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.join("\n").as_bytes(), &[]));
+        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.join("\n").as_bytes(), &[], SecondHash::Left));
         let checks = src.replacen("    pub fn init(s: &State, out: &mut [u64]) -> u32 {\n        0\n", "    pub fn init(s: &State, out: &mut [u64]) -> u32 {\n        1\n", 1);
         assert_ne!(checks, src, "the empty init");
-        assert_ne!(source_hash(checks.as_bytes(), &[]), source_hash(src.as_bytes(), &[]));
+        assert_ne!(source_hash(checks.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
     }
 
     /// A model whose initial states come in `INIT`'s order keeps the identity it had before
@@ -1364,20 +1495,20 @@ mod tests {
         let at = src.find("/// The place in Init's order").expect("INIT_AT's doc comment");
         let end = src[at..].find("pub const INIT_AT: &[u32] = &[];\n\n").expect("an empty INIT_AT") + at;
         let before = format!("{}{}", &src[..at], &src[end + "pub const INIT_AT: &[u32] = &[];\n\n".len()..]);
-        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
         let placed = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 0];");
-        assert_ne!(source_hash(placed.as_bytes(), &[1, 0]), source_hash(src.as_bytes(), &[]));
+        assert_ne!(source_hash(placed.as_bytes(), &[1, 0], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
         // places that rise count only pruned states that fail nothing, whose order a model
         // without places has too, so its older checkpoints resume
         let skipped = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 3];");
-        assert_eq!(source_hash(skipped.as_bytes(), &[1, 3]), source_hash(src.as_bytes(), &[]));
+        assert_eq!(source_hash(skipped.as_bytes(), &[1, 3], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
         // only the declaration of the model's own places is left out
-        assert_ne!(source_hash(skipped.as_bytes(), &[1, 2]), source_hash(src.as_bytes(), &[]));
+        assert_ne!(source_hash(skipped.as_bytes(), &[1, 2], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
         let tied = src.replace("pub const INIT_AT: &[u32] = &[];", "pub const INIT_AT: &[u32] = &[1, 1];");
-        assert_ne!(source_hash(tied.as_bytes(), &[1, 1]), source_hash(src.as_bytes(), &[]));
+        assert_ne!(source_hash(tied.as_bytes(), &[1, 1], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
         // a blank line is code to the hash anywhere but after the empty declaration
         let spaced = src.replace("pub const INIT_PRUNED: &[u32] = &[];\n", "pub const INIT_PRUNED: &[u32] = &[];\n\n");
-        assert_ne!(source_hash(spaced.as_bytes(), &[]), source_hash(src.as_bytes(), &[]));
+        assert_ne!(source_hash(spaced.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
     }
 
     /// A model keeps the identity it had before the generator declared whether its
@@ -1389,14 +1520,14 @@ mod tests {
         let line = INV_ONE_CODE_LINES.iter().map(|l| std::str::from_utf8(l).expect("utf-8")).find(|l| src.contains(&format!("{l}\n\n"))).expect("an INV_ONE_CODE declaration");
         let before = src.replace(&format!("{line}\n\n"), "");
         assert_ne!(before, src);
-        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
         for l in INV_ONE_CODE_LINES {
             let set = src.replace(line, std::str::from_utf8(l).expect("utf-8"));
-            assert_eq!(source_hash(set.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+            assert_eq!(source_hash(set.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
         }
         // any other change to the line is code to the hash
         let other = src.replace(line, "pub const INV_ONE_CODE: bool = !false;");
-        assert_ne!(source_hash(other.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        assert_ne!(source_hash(other.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
     }
 
     /// A one-word model keeps the identity it had before the generator declared the used bits
@@ -1407,12 +1538,12 @@ mod tests {
         let start = src.find("pub const DENSE_KEY_BITS: u32 = ").expect("a DENSE_KEY_BITS declaration");
         let end = start + src[start..].find(";\n\n").expect("the declaration's end") + 3;
         let before = format!("{}{}", &src[..start], &src[end..]);
-        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
         let wider = format!("{}pub const DENSE_KEY_BITS: u32 = 27;\n\n{}", &src[..start], &src[end..]);
-        assert_eq!(source_hash(wider.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        assert_eq!(source_hash(wider.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
         // the line's prefix alone marks it, so a different constant is code to the hash
         let other = src.replace("pub const DENSE_KEY_BITS: u32 = ", "pub const DENSE_KEY_BYTES: u32 = ");
-        assert_ne!(source_hash(other.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        assert_ne!(source_hash(other.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
     }
 
     /// A v1 checkpoint saved before `totals.init` existed must recover the seed count from the
@@ -1535,13 +1666,13 @@ mod tests {
         assert_eq!(src.split('\n').filter(|l| *l == line).count(), 1, "FAULT_MODULE");
         let before = src.split('\n').filter(|l| *l != line).collect::<Vec<_>>().join("\n");
         assert_ne!(before, src);
-        assert_eq!(source_hash(src.as_bytes(), &[]), source_hash(before.as_bytes(), &[]));
+        assert_eq!(source_hash(src.as_bytes(), &[], SecondHash::Left), source_hash(before.as_bytes(), &[], SecondHash::Left));
         let raise = |code: &str| src.replacen("        0 => 'b: {\n            0\n", &format!("        0 => 'b: {{\n            {code}\n"), 1);
         let older = raise("FAULT_EVAL");
         assert_ne!(older, src);
-        assert_ne!(source_hash(older.as_bytes(), &[]), source_hash(src.as_bytes(), &[]), "a new raise");
-        assert_eq!(source_hash(raise("FAULT_EVAL | FAULT_MODULE").as_bytes(), &[]), source_hash(older.as_bytes(), &[]));
-        assert_ne!(source_hash(raise("FAULT_ASSERT").as_bytes(), &[]), source_hash(older.as_bytes(), &[]));
+        assert_ne!(source_hash(older.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left), "a new raise");
+        assert_eq!(source_hash(raise("FAULT_EVAL | FAULT_MODULE").as_bytes(), &[], SecondHash::Left), source_hash(older.as_bytes(), &[], SecondHash::Left));
+        assert_ne!(source_hash(raise("FAULT_ASSERT").as_bytes(), &[], SecondHash::Left), source_hash(older.as_bytes(), &[], SecondHash::Left));
     }
 
     /// The generator emits a CONSTRAINT's Init error only for a model that has one, so every
@@ -1555,6 +1686,6 @@ mod tests {
         let line = "pub const INIT_CONSTRAINT_ERROR: &str = \"boom\";";
         let with = src.replacen(anchor, &format!("{line}\n{anchor}"), 1);
         assert_ne!(with, src);
-        assert_ne!(source_hash(with.as_bytes(), &[]), source_hash(src.as_bytes(), &[]));
+        assert_ne!(source_hash(with.as_bytes(), &[], SecondHash::Left), source_hash(src.as_bytes(), &[], SecondHash::Left));
     }
 }
