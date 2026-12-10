@@ -168,7 +168,20 @@ fn dense_bitmaps_keep_the_tables_counts_and_stops() {
     let mut failed = Vec::new();
     let mut compared = 0;
     for name in names {
-        let model = lowered(&name);
+        let src = std::fs::read_to_string(dir.join(format!("{name}.rs"))).expect("read the model");
+        // a liveness model with pruned states never reaches the Metal search, and liveness
+        // keeps the table anyway
+        let low = match warpspec_lir::lower_model(&src, &name, Dialect::Msl) {
+            Ok(low) => low,
+            Err(b) if matches!(b.kind, Kind::PrunedChecks) => continue,
+            Err(b) => panic!("{name}: {b}"),
+        };
+        let model = Model {
+            meta: low.meta,
+            msl: low.code,
+            defines: Vec::new(),
+            pipeline_cache: None,
+        };
         let m = &model.meta;
         if !(1..=28).contains(&m.dense_key_bits) || m.words != 1 || m.live() {
             continue;
