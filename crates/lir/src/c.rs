@@ -1123,9 +1123,10 @@ impl<'a> FnEmitter<'a> {
     /// Evaluates a slice of expressions left-to-right, materializing any expression before a
     /// later expression containing a hoisted block.
     fn expr_list(&mut self, xs: &[Expr]) -> R<Vec<String>> {
+        let last_block = xs.iter().rposition(contains_block);
         let mut cs = Vec::with_capacity(xs.len());
         for (k, x) in xs.iter().enumerate() {
-            let later_block = xs[k + 1..].iter().any(contains_block);
+            let later_block = last_block.is_some_and(|last| k < last);
             cs.push(self.expr_maybe_temp(x, later_block)?);
         }
         Ok(cs)
@@ -1277,9 +1278,10 @@ impl<'a> FnEmitter<'a> {
                     .func(func)
                     .map(|f| f.params.as_slice())
                     .unwrap_or(&[]);
+                let last_block = args.iter().rposition(arg_contains_block);
                 let mut cs = Vec::new();
                 for (k, a) in args.iter().enumerate() {
-                    let later_block = args[k + 1..].iter().any(arg_contains_block);
+                    let later_block = last_block.is_some_and(|last| k < last);
                     let pass = params.get(k).map(|p| p.pass).unwrap_or(Pass::Value);
                     cs.push(match a {
                         // `Arg::Value` passed to `Pass::Ref` (`const T&`) must bind to a snapshot
