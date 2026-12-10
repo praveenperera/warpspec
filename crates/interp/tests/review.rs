@@ -176,6 +176,21 @@ fn real_is_declined_and_empty_products_are_finite() {
 }
 
 #[test]
+fn a_chain_of_let_definitions_each_naming_the_last_twice_is_levelled_once_per_definition() {
+    // D30 == D29 \/ D29, ..., D1 == D0 \/ D0: SANY's level walk reads both operands of
+    // each, so a walk that keeps no LET definition's level reads 2^30 paths; TLC finds no
+    // error, with 2 states generated and 1 distinct
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(run("LetChain").map(|r| (r.verdict, r.stats.generated, r.stats.distinct)));
+    });
+    let r = rx
+        .recv_timeout(Duration::from_secs(60))
+        .expect("LetChain checks within a minute");
+    assert_eq!(r.expect("LetChain checks"), (Verdict::Passed, 2, 1));
+}
+
+#[test]
 fn repeated_initial_states_count_as_generated() {
     // `x \in 0..1 \/ x \in 0..2`: TLC generates 5 initial states, 3 distinct, then 3 more
     let r = run("InitDup").expect("InitDup checks");

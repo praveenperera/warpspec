@@ -36,8 +36,23 @@ pub(crate) struct Ctx<'p> {
 }
 
 struct Frame<'p> {
+    /// This frame's own number, unique for the thread, so a scope keeps one identity while a
+    /// frame freed and allocated again at its address never takes it
+    id: u64,
     kind: Kind<'p>,
     up: Option<Rc<Frame<'p>>>,
+}
+
+thread_local! {
+    static NEXT_FRAME: std::cell::Cell<u64> = const { std::cell::Cell::new(1) };
+}
+
+fn next_frame() -> u64 {
+    NEXT_FRAME.with(|n| {
+        let id = n.get();
+        n.set(id + 1);
+        id
+    })
 }
 
 enum Kind<'p> {
@@ -65,6 +80,7 @@ impl<'p> Ctx<'p> {
         Ctx {
             env: self.env.clone(),
             frames: Some(Rc::new(Frame {
+                id: next_frame(),
                 kind,
                 up: self.frames.clone(),
             })),
@@ -74,6 +90,15 @@ impl<'p> Ctx<'p> {
 
     fn bound(&self, n: usize) -> Self {
         (0..n).fold(self.clone(), |c, _| c.push(Kind::Bound))
+    }
+
+    /// The identity of this scope: the frame the walk entered last and the run's frames
+    /// beneath, which a level read in it is kept by
+    fn scope(&self) -> Scope {
+        Scope {
+            frame: self.frames.as_ref().map_or(0, |f| f.id),
+            env: self.env.as_ref().map_or(0, |f| Rc::as_ptr(f) as usize),
+        }
     }
 
     /// The frame the walk entered `depth` frames out, if it entered that many
@@ -95,11 +120,20 @@ pub(crate) enum Node<'p> {
     Expr(&'p Expr, Ctx<'p>),
 }
 
+/// The identity of a scope a body is read in ([`Ctx::scope`])
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct Scope {
+    frame: u64,
+    env: usize,
+}
+
 /// The identity of what a walk unfolds
 #[derive(Clone, PartialEq, Eq, Hash)]
 pub(crate) enum Key {
     Op(OpId),
-    Expr(usize),
+    /// An expression read in a scope: a LET definition's body in the scope around its LET,
+    /// or an argument in its caller's, whose level is the same at every reference there
+    Expr(usize, Scope),
 }
 
 /// The interpreter's compiled operators, as the level rules read them
@@ -128,8 +162,8 @@ impl Java {
     }
 }
 
-fn key(e: &Expr) -> Key {
-    Key::Expr(e as *const Expr as usize)
+fn key(e: &Expr, scope: Scope) -> Key {
+    Key::Expr(e as *const Expr as usize, scope)
 }
 
 impl<'p> IrLevels<'p> {
@@ -167,15 +201,18 @@ impl<'p> IrLevels<'p> {
         }
     }
 
-    /// A LET definition with parameters, in `home`, called with `args` from `c`
+    /// A LET definition with parameters, in `home`, the frames of the scope `around` its LET,
+    /// called with `args` from `c`
     fn let_call(
         &self,
         d: &'p crate::ir::LetDef,
         home: Ctx<'p>,
+        around: Scope,
         args: &'p [Expr],
         c: &Ctx<'p>,
         sem: LevelSemantics,
     ) -> Form<Node<'p>, Key> {
+        let by_args = reads_by_args(sem, d.params.iter().map(|&a| a as usize), args.len());
         let frames = match sem {
             LevelSemantics::SanyLexical => home.push(Kind::Params(args, c.clone())),
             LevelSemantics::TlcBound => home.push(Kind::Bound),
@@ -184,24 +221,28 @@ impl<'p> IrLevels<'p> {
             least: Level::Constant,
             args: nodes(args, c),
             unfold: Some(Unfold {
-                key: key(&d.body),
+                // the body closes over the scope around its LET, so its level is kept for that
+                // scope alone, and only where the call's arguments count by their levels
+                key: key(&d.body, around),
                 body: Node::Expr(&d.body, frames),
-                // a LET operator's body closes over its scope, so its level is not kept
-                memo: false,
-                by_args: reads_by_args(sem, d.params.iter().map(|&a| a as usize), args.len()),
+                memo: sem == LevelSemantics::TlcBound || by_args,
+                by_args,
             }),
         }
     }
 
     /// What slot `s` of `c` read as a value is
     fn local(&self, s: Slot, c: &Ctx<'p>) -> Form<Node<'p>, Key> {
-        let lazy = |body: &'p Expr, at: Ctx<'p>| Form::Use {
+        // what a name stands for is read in one scope at every reference to it, so its level
+        // is kept for that scope: a chain of LET definitions each naming the one before twice
+        // is walked once per definition, not once per path through the chain
+        let lazy = |body: &'p Expr, at: Ctx<'p>, scope: Scope| Form::Use {
             least: Level::Constant,
             args: Vec::new(),
             unfold: Some(Unfold {
-                key: key(body),
+                key: key(body, scope),
                 body: Node::Expr(body, at),
-                memo: false,
+                memo: true,
                 by_args: false,
             }),
         };
@@ -209,13 +250,17 @@ impl<'p> IrLevels<'p> {
             return match k {
                 Kind::Bound => Form::Constant,
                 Kind::Params(xs, caller) => match xs.get(s.idx as usize) {
-                    Some(x) => lazy(x, caller.clone()),
+                    Some(x) => lazy(x, caller.clone(), caller.scope()),
                     None => Form::Constant,
                 },
                 Kind::Let(g, before) => {
                     let d = &g.defs[s.idx as usize];
                     if d.params.is_empty() {
-                        lazy(&d.body, before.push(Kind::Let(g, before.clone())))
+                        lazy(
+                            &d.body,
+                            before.push(Kind::Let(g, before.clone())),
+                            before.scope(),
+                        )
                     } else {
                         Form::Constant
                     }
@@ -229,10 +274,14 @@ impl<'p> IrLevels<'p> {
         let (b, frame) = lookup(&c.env, s);
         match b {
             Binding::Thunk(x, e) | Binding::Arg(x, e, _) if self.outer == Outer::Bound => {
-                lazy(x, Ctx::new(e))
+                let at = Ctx::new(e);
+                let scope = at.scope();
+                lazy(x, at, scope)
             }
             Binding::Let(d, ..) if d.params.is_empty() => {
-                lazy(&d.body, Ctx::new(&Some(frame.clone())))
+                let at = Ctx::new(&Some(frame.clone()));
+                let scope = at.scope();
+                lazy(&d.body, at, scope)
             }
             _ => Form::Constant,
         }
@@ -263,7 +312,7 @@ impl<'p> IrLevels<'p> {
                 Kind::Let(g, before) => {
                     let d = &g.defs[s.idx as usize];
                     let home = before.push(Kind::Let(g, before.clone()));
-                    self.let_call(d, home, args, c, sem)
+                    self.let_call(d, home, before.scope(), args, c, sem)
                 }
             };
         }
@@ -278,12 +327,18 @@ impl<'p> IrLevels<'p> {
                 args: nodes(args, c),
                 unfold: Some(self.call(*id, Some((args, c)), sem)),
             },
-            Binding::Let(d, ..) => self.let_call(d, Ctx::new(&Some(frame.clone())), args, c, sem),
+            Binding::Let(d, ..) => {
+                let home = Ctx::new(&Some(frame.clone()));
+                let around = home.scope();
+                self.let_call(d, home, around, args, c, sem)
+            }
             Binding::Op(Closure::Lambda(l, e)) if self.outer == Outer::Bound => {
                 counted(Some(Node::Expr(&l.body, Ctx::new(e).push(Kind::Bound))))
             }
             Binding::Op(Closure::Let(d, f)) if self.outer == Outer::Bound => {
-                self.let_call(d, Ctx::new(&Some(f.clone())), args, c, sem)
+                let home = Ctx::new(&Some(f.clone()));
+                let around = home.scope();
+                self.let_call(d, home, around, args, c, sem)
             }
             _ => counted(None),
         }
