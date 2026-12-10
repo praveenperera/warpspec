@@ -227,6 +227,10 @@ impl Outcome {
                     reason: Refusal::Capacity,
                     message: message(),
                 },
+                "runner" if sound_runner_refusal(&message()) => Self::Refused {
+                    reason: Refusal::Unsupported,
+                    message: message(),
+                },
                 kind => Self::Fault {
                     kind: kind.to_string(),
                     message: message(),
@@ -563,6 +567,17 @@ pub(crate) fn generator_crashed(message: &str) -> bool {
         || message.contains("panicked at")
         || message.contains("the generator was killed by a signal")
         || message.contains("the generator stopped with exit code")
+}
+
+/// A runner stop where warpspec declines to answer because it cannot tell what TLC would
+/// answer: whether TLC recovers or rebuilds the counterexample's earlier states (under VIEW or
+/// SYMMETRY with a CONSTRAINT), TLC's totals where the search stopped, or a simulation whose
+/// constraint raised an error TLC checks in another order. Every other runner stop, such as
+/// the compiled pipeline and the interpreter disagreeing or a runner that died, is a fault
+pub(crate) fn sound_runner_refusal(message: &str) -> bool {
+    (message.contains("whether TLC ") && message.contains(" is not known"))
+        || message.contains("warpspec cannot give TLC's totals where its search stopped")
+        || message.contains("so warpspec cannot answer as TLC does")
 }
 
 /// A generation stop on an initial value outside the range or shape warpspec inferred for its

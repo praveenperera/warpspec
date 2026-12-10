@@ -14,7 +14,9 @@ use color_eyre::eyre::Result;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
 
-use super::adapter::{WarpspecBin, generator_crashed, init_outside_encoding, one_line};
+use super::adapter::{
+    WarpspecBin, generator_crashed, init_outside_encoding, one_line, sound_runner_refusal,
+};
 use crate::util::{self, Waited};
 
 /// How a check ended
@@ -664,6 +666,7 @@ pub fn parse_warpspec(json: &str, code: Option<i32>, backend: CpuBackend) -> Run
                 Outcome::Unanswered(Unanswered::InitEncoding)
             }
             "generation" | "capacity" => Outcome::Unanswered(Unanswered::Refused),
+            "runner" if sound_runner_refusal(&message) => Outcome::Unanswered(Unanswered::Refused),
             _ => Outcome::Fault,
         },
         _ => Outcome::Fault,
@@ -1077,6 +1080,39 @@ mod tests {
             parse_warpspec(panicked, Some(1), rustc).outcome,
             Outcome::Fault
         );
+        // a runner stop where warpspec cannot tell what TLC answers is a sound refusal, and
+        // any other runner stop (the engines disagreeing, a runner that died) a fault
+        let unknown = r#"{"result":"stopped","exit_code":1,"cpu_backend":null,"error":{"kind":"runner","message":"Invariant Inv is violated: whether TLC recovers the counterexample's earlier states by fingerprint is not known: under VIEW or SYMMETRY it fingerprints successors the CONSTRAINT pruned, which the search never did, or an action there generates more successors than its -maxSetSize"}}"#;
+        let run = parse_warpspec(unknown, Some(1), rustc);
+        assert_eq!(run.outcome, Outcome::Unanswered(Unanswered::Refused));
+        assert!(run.detail.contains("is not known"), "{}", run.detail);
+        let totals = unknown.replace(
+            "Invariant Inv is violated: whether TLC recovers",
+            "Invariant Inv is violated, but warpspec cannot give TLC's totals where its search stopped: whether TLC recovers",
+        );
+        assert_eq!(
+            parse_warpspec(&totals, Some(1), rustc).outcome,
+            Outcome::Unanswered(Unanswered::Refused)
+        );
+        let rebuild = r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","message":"Invariant Inv is violated: whether TLC fails rebuilding the counterexample's last step is not known"}}"#;
+        assert_eq!(
+            parse_warpspec(rebuild, Some(1), rustc).outcome,
+            Outcome::Unanswered(Unanswered::Refused)
+        );
+        for fault in [
+            "the compiled pipeline met `deadlock`, where the interpreter found `ok`; the two disagree, so the check gives neither",
+            "run /c/models/k/runner: No such file or directory",
+            "the runner printed no summary: ",
+        ] {
+            let report = format!(
+                r#"{{"result":"stopped","exit_code":1,"error":{{"kind":"runner","message":"{fault}"}}}}"#
+            );
+            assert_eq!(
+                parse_warpspec(&report, Some(1), rustc).outcome,
+                Outcome::Fault,
+                "{fault}"
+            );
+        }
         let lowering = r#"{"result":"stopped","exit_code":2,"error":{"kind":"usage","message":"--cpu-backend jit: the zero-rustc CPU backend cannot lower this model: SUBSET"}}"#;
         assert_eq!(
             parse_warpspec(lowering, Some(2), CpuBackend::Jit).outcome,
