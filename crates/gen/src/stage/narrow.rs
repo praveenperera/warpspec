@@ -11,7 +11,7 @@
 //! raises (those of the nodes inside it are their own) and registers each encoding check
 //! among them as a [`Cut`] on every temp the value reads: the mechanism a value an `Append`
 //! cut short already used. A guard that reads a cut value raises the check at its position
-//! (`Gen::raise_cuts_read_by`), and a slot stops the run on it before any check or pruning
+//! (`Cx::push_guard`), and a slot stops the run on it before any check or pruning
 //! that reads the value (`emit::Lossy`). No operator, present or added later, can stage a
 //! value whose witness is lost: a value folded to a constant, which no reader can trace,
 //! stops the run where it was staged.
@@ -60,7 +60,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // through, so they stop the run here, wherever the guards before this point hold
         if temps.is_empty() {
             for r in &raised {
-                Self::raise_here(cx, r.ix, &r.ok, r.kind);
+                cx.raise_check_here(r.ix, &r.ok, r.kind);
             }
             return;
         }

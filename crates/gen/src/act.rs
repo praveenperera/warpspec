@@ -304,14 +304,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 Some(br)
             }
             V::B(c) => {
-                self.raise_cuts_read_by(&mut br, &c);
-                // a guard after a runtime effect (e.g. TLCSet) must run in `build` after the
-                // effect, not in `enabled`, which skips `effects.run()`
-                if br.used_prime || !br.effects.run().is_empty() {
-                    br.post.push(c);
-                } else {
-                    br.pre.push(c);
-                }
+                br.push_guard(c);
                 Some(br)
             }
             // a guard read from the arena is TLC's error where it is no Boolean
@@ -387,12 +380,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         env: &Env<'a>,
         e: &'a Ast,
     ) -> R<(Option<V>, BTreeSet<String>)> {
-        let outer = br.primed_seen.replace(BTreeSet::new());
-        let r = self.ev_branch(br, env, e);
-        let seen = std::mem::replace(&mut br.primed_seen, outer).unwrap_or_default();
-        if let Some(o) = &mut br.primed_seen {
-            o.extend(seen.iter().cloned());
-        }
+        let (r, seen) = br.watching_primed(|br| self.ev_branch(br, env, e));
         Ok((r?, seen))
     }
 
@@ -2212,7 +2200,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             && g != "true"
         {
             let g_tmp = self.t(&mut merged, "bool", g);
-            merged.post.push(g_tmp);
+            merged.push_guard_at(crate::stage::GuardAt::Build, g_tmp);
         }
 
         let full_after = (

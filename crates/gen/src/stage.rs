@@ -740,6 +740,15 @@ impl CheckStages {
     }
 }
 
+/// Where a branch evaluates a guard
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GuardAt {
+    /// In `enabled`, before the successor is built
+    Enabled,
+    /// In `build`, after the primed reads and runtime effects before it
+    Build,
+}
+
 /// Why a value holds another than it stands for
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CutWhy {
@@ -1388,6 +1397,110 @@ impl Cx {
         let at = self.checks.len();
         self.stages.enter(stage, at);
         self.check_floor = at;
+    }
+
+    /// Runs `f`, returning with its result the primed variables it read, which the reads
+    /// around it see too
+    pub(crate) fn watching_primed<T>(
+        &mut self,
+        f: impl FnOnce(&mut Cx) -> T,
+    ) -> (T, BTreeSet<String>) {
+        let outer = self.primed_seen.replace(BTreeSet::new());
+        let r = f(self);
+        let seen = std::mem::replace(&mut self.primed_seen, outer).unwrap_or_default();
+        if let Some(o) = &mut self.primed_seen {
+            o.extend(seen.iter().cloned());
+        }
+        (r, seen)
+    }
+
+    /// Adds guard `c` to the branch, which builds its successor only where it holds. A value
+    /// staged past its encoding (a `Cut`) that `c` reads stops the run here instead, where
+    /// the guards before `c` hold, as the guard would decide on a value TLC never sees. A
+    /// guard after a primed read or a runtime effect, such as TLCSet, runs in `build` after
+    /// it rather than in `enabled`, which skips the effects
+    pub(crate) fn push_guard(&mut self, c: String) {
+        let at = if self.used_prime || !self.effects.run().is_empty() {
+            GuardAt::Build
+        } else {
+            GuardAt::Enabled
+        };
+        self.push_guard_at(at, c);
+    }
+
+    /// Adds guard `c` where `at` says, raising the cuts it reads as `push_guard` does
+    pub(crate) fn push_guard_at(&mut self, at: GuardAt, c: String) {
+        self.raise_cuts_read_by(&c);
+        match at {
+            GuardAt::Enabled => self.pre.push(c),
+            GuardAt::Build => self.post.push(c),
+        }
+    }
+
+    /// Raises the check of each cut whose value `c` reads (`raise_check_here`)
+    pub(crate) fn raise_cuts_read_by(&mut self, c: &str) {
+        self.raise_cuts_matching(|_, stmts, t| crate::emit::reads(stmts, c, t));
+    }
+
+    /// Raises the check of every cut created at index `>= cut_from`, while staging a
+    /// condition that folded to a constant Boolean, or read through a primed variable in
+    /// `seen` (`raise_check_here`)
+    pub(crate) fn raise_folded_cuts_from(&mut self, seen: &BTreeSet<String>, cut_from: usize) {
+        let held: Vec<V> = seen
+            .iter()
+            .filter_map(|n| self.assigns.get(n).cloned())
+            .collect();
+        self.raise_cuts_matching(|idx, stmts, t| {
+            idx >= cut_from || held.iter().any(|v| v_reads(stmts, v, t))
+        });
+    }
+
+    fn raise_cuts_matching(&mut self, matches: impl Fn(usize, &[Stmt], &str) -> bool) {
+        let hit: Vec<(usize, String, Kind)> = self
+            .cut
+            .iter()
+            .enumerate()
+            .filter(|(idx, c)| matches(*idx, &self.stmts, &c.value))
+            .map(|(_, c)| (c.ix, c.ok.clone(), c.kind))
+            .collect();
+        for (ix, ok, kind) in hit {
+            self.raise_check_here(ix, &ok, kind);
+        }
+    }
+
+    /// Moves check `ix`, of condition `ok`, which a cut of kind `cut_kind` holds, to `err_at`
+    /// at the current guard position unless it is there already: it then stops the run
+    /// wherever the guards before that position hold, as an error does
+    pub(crate) fn raise_check_here(&mut self, ix: usize, ok: &str, cut_kind: Kind) {
+        let pos = (
+            self.pre.len(),
+            self.post.len(),
+            self.family.len(),
+            self.effects.run().len(),
+        );
+        let Some((code, kind)) = self.checks.get(ix).cloned() else {
+            return;
+        };
+        let key = (ok.to_string(), cut_kind.class());
+        // the condition's entry is this check's unless a later one took it over; then
+        // whether this one was raised shows in err_at
+        let entry = self.check_ix.get(&key).cloned().filter(|e| e.0 == ix);
+        let raised = match &entry {
+            Some((_, _, err_ix)) => err_ix.is_some(),
+            None => self
+                .err_at
+                .iter()
+                .any(|e| e.0 == code && e.5.class() == kind.class()),
+        };
+        // a merged check keeps the first site of its class, so the classes are compared
+        if kind.class() != cut_kind.class() || raised {
+            return;
+        }
+        if let Some((i, g, None)) = entry {
+            self.check_ix.insert(key, (i, g, Some(self.err_at.len())));
+        }
+        self.err_at
+            .push((code, pos.0, pos.1, pos.2, pos.3, kind, ix));
     }
 
     /// The kind of the first error check that fails wherever it is reached: staging met an
@@ -12336,7 +12449,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // before an unreachable out-of-range error fires
             V::C(CV::Int(k)) if *k < 1 || *k > cap => {
                 if *k > cap {
-                    self.raise_cuts_read_by(cx, c);
+                    cx.raise_cuts_read_by(c);
                 }
                 self.check(cx, "false".into(), Kind::Error(Raise::Core));
                 "0u64".to_string()
@@ -12543,56 +12656,49 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         w.and(&w.or(&w.or(&body, &elem), &next), &w.mask(full))
     }
 
-    /// Moves each Truncated check whose cut-short value guard `c` reads to `err_at`, at the
-    /// guard's position: the guard would decide the branch on a value TLC never sees, so the
-    /// cut stops the run wherever the guards before it hold, as an error does
-    pub fn raise_cuts_read_by(&self, cx: &mut Cx, c: &str) {
-        self.raise_cuts(cx, |stmts, t| crate::emit::reads(stmts, c, t));
-    }
-
-    /// Moves the check of each value cut short that `reads` says the next guard reads to
-    /// `err_at`, at that guard's position, as `raise_cuts_read_by` does
-    pub fn raise_cuts(&self, cx: &mut Cx, reads: impl Fn(&[Stmt], &str) -> bool) {
-        self.raise_cuts_matching(cx, |_, stmts, t| reads(stmts, t));
-    }
-
-    /// Raises every sequence cut created at index `>= cut_from` (while staging a condition
-    /// that folded to a constant Boolean) or read through any primed variable in `seen`
+    /// Raises every cut created at index `>= cut_from` (while staging a condition that
+    /// folded to a constant Boolean) or read through any primed variable in `seen`
     pub(crate) fn raise_folded_cuts_from(
         &self,
         cx: &mut Cx,
         seen: &BTreeSet<String>,
         cut_from: usize,
     ) {
-        let held: Vec<V> = seen
-            .iter()
-            .filter_map(|n| cx.assigns.get(n).cloned())
-            .collect();
-        self.raise_cuts_matching(cx, |idx, stmts, t| {
-            idx >= cut_from || held.iter().any(|v| v_reads(stmts, v, t))
-        });
+        cx.raise_folded_cuts_from(seen, cut_from);
     }
 
-    /// Evaluates a branch condition `c` and, if it folds to a constant Boolean, raises any
-    /// sequence cut created while evaluating it or read through primed variables
-    pub(crate) fn ev_cond_raising_cuts(&self, cx: &mut Cx, env: &Env<'a>, c: &'a Ast) -> R<V> {
+    /// Runs `stage`, which stages a condition, recording the primed variables it reads; where
+    /// `folded` says the condition folded to a constant Boolean, which short-circuiting or
+    /// simplification would let drop a cut it read, raises every cut created while staging it
+    /// or read through those variables
+    fn raising_folded_cuts<T>(
+        &self,
+        cx: &mut Cx,
+        stage: impl FnOnce(&mut Cx) -> R<T>,
+        folded: impl Fn(&T) -> bool,
+    ) -> R<T> {
         let cut_from = cx.cut.len();
-        let outer = cx.primed_seen.replace(BTreeSet::new());
-        let cv = self.ev(cx, env, c);
-        let seen = std::mem::replace(&mut cx.primed_seen, outer).unwrap_or_default();
-        if let Some(o) = &mut cx.primed_seen {
-            o.extend(seen.iter().cloned());
+        let (v, seen) = cx.watching_primed(stage);
+        let v = v?;
+        if folded(&v) {
+            cx.raise_folded_cuts_from(&seen, cut_from);
         }
-        let cv = cv?;
-        if matches!(cv, V::C(CV::Bool(_))) {
-            self.raise_folded_cuts_from(cx, &seen, cut_from);
-        }
-        Ok(cv)
+        Ok(v)
+    }
+
+    /// Evaluates a branch condition `c`, raising the cuts it read where it folds to a
+    /// constant Boolean (`raising_folded_cuts`)
+    pub(crate) fn ev_cond_raising_cuts(&self, cx: &mut Cx, env: &Env<'a>, c: &'a Ast) -> R<V> {
+        self.raising_folded_cuts(
+            cx,
+            |cx| self.ev(cx, env, c),
+            |v| matches!(v, V::C(CV::Bool(_))),
+        )
     }
 
     /// Evaluates `x` only where `c` is `want` (as `ev_reached` does), converts the result to a
-    /// Boolean while still under that guard, and if `x` folds to a constant Boolean, raises any
-    /// sequence cut created while evaluating it or read through primed variables
+    /// Boolean while still under that guard, and raises the cuts it read where it folds to a
+    /// constant Boolean (`raising_folded_cuts`)
     pub(crate) fn ev_bool_reached_raising_cuts(
         &self,
         cx: &mut Cx,
@@ -12601,26 +12707,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         want: bool,
         x: &'a Ast,
     ) -> R<Option<V>> {
-        let cut_from = cx.cut.len();
-        let outer = cx.primed_seen.replace(BTreeSet::new());
-        let v = self.reached_with(cx, c, want, |cx| {
-            let v = self.ev(cx, env, x)?;
-            self.expect_bool(cx, v)
-        });
-        let seen = std::mem::replace(&mut cx.primed_seen, outer).unwrap_or_default();
-        if let Some(o) = &mut cx.primed_seen {
-            o.extend(seen.iter().cloned());
-        }
-        let v = v?;
-        if matches!(v, Some(V::C(CV::Bool(_)))) {
-            self.raise_folded_cuts_from(cx, &seen, cut_from);
-        }
-        Ok(v)
+        self.raising_folded_cuts(
+            cx,
+            |cx| {
+                self.reached_with(cx, c, want, |cx| {
+                    let v = self.ev(cx, env, x)?;
+                    self.expect_bool(cx, v)
+                })
+            },
+            |v| matches!(v, Some(V::C(CV::Bool(_)))),
+        )
     }
 
-    /// Evaluates `x` only where `c` is `want` (as `ev_reached` does) and, if `x` folds to a
-    /// constant Boolean, raises any sequence cut created while evaluating it or read through
-    /// primed variables before short-circuiting or simplification can drop the cut
+    /// Evaluates `x` only where `c` is `want` (as `ev_reached` does), raising the cuts it read
+    /// where it folds to a constant Boolean (`raising_folded_cuts`)
     pub(crate) fn ev_reached_raising_cuts(
         &self,
         cx: &mut Cx,
@@ -12629,65 +12729,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         want: bool,
         x: &'a Ast,
     ) -> R<Option<V>> {
-        let cut_from = cx.cut.len();
-        let outer = cx.primed_seen.replace(BTreeSet::new());
-        let v = self.ev_reached(cx, env, c, want, x);
-        let seen = std::mem::replace(&mut cx.primed_seen, outer).unwrap_or_default();
-        if let Some(o) = &mut cx.primed_seen {
-            o.extend(seen.iter().cloned());
-        }
-        let v = v?;
-        if matches!(v, Some(V::C(CV::Bool(_)))) {
-            self.raise_folded_cuts_from(cx, &seen, cut_from);
-        }
-        Ok(v)
-    }
-
-    fn raise_cuts_matching(&self, cx: &mut Cx, matches: impl Fn(usize, &[Stmt], &str) -> bool) {
-        let hit: Vec<(usize, String, Kind)> = cx
-            .cut
-            .iter()
-            .enumerate()
-            .filter(|(idx, c)| matches(*idx, &cx.stmts, &c.value))
-            .map(|(_, c)| (c.ix, c.ok.clone(), c.kind))
-            .collect();
-        for (ix, ok, kind) in hit {
-            Self::raise_here(cx, ix, &ok, kind);
-        }
-    }
-
-    /// Moves check `ix`, of condition `ok`, which a cut of kind `cut_kind` holds, to `err_at`
-    /// at the current guard position unless it is there already: it then stops the run
-    /// wherever the guards before that position hold, as an error does
-    pub(crate) fn raise_here(cx: &mut Cx, ix: usize, ok: &str, cut_kind: Kind) {
-        let pos = (
-            cx.pre.len(),
-            cx.post.len(),
-            cx.family.len(),
-            cx.effects.run().len(),
-        );
-        let Some((code, kind)) = cx.checks.get(ix).cloned() else {
-            return;
-        };
-        let key = (ok.to_string(), cut_kind.class());
-        // the condition's entry is this check's unless a later one took it over; then
-        // whether this one was raised shows in err_at
-        let entry = cx.check_ix.get(&key).cloned().filter(|e| e.0 == ix);
-        let raised = match &entry {
-            Some((_, _, err_ix)) => err_ix.is_some(),
-            None => cx
-                .err_at
-                .iter()
-                .any(|e| e.0 == code && e.5.class() == kind.class()),
-        };
-        // a merged check keeps the first site of its class, so the classes are compared
-        if kind.class() != cut_kind.class() || raised {
-            return;
-        }
-        if let Some((i, g, None)) = entry {
-            cx.check_ix.insert(key, (i, g, Some(cx.err_at.len())));
-        }
-        cx.err_at.push((code, pos.0, pos.1, pos.2, pos.3, kind, ix));
+        self.raising_folded_cuts(
+            cx,
+            |cx| self.ev_reached(cx, env, c, want, x),
+            |v| matches!(v, Some(V::C(CV::Bool(_)))),
+        )
     }
 
     /// A packed sequence type's element type
