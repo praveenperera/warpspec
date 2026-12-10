@@ -895,7 +895,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             cx.stmts.push(crate::stage::Stmt::impure(
                 res_temp,
                 format!("[u64; {}]", w + 1),
-                rhs,
+                crate::stage::StageExpr::raw(rhs),
             ));
             let fword = format!("{res}[{w}]");
             for (bit, kind) in kinds.iter().enumerate() {

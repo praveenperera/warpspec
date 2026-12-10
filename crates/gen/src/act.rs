@@ -2139,7 +2139,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             {
                 return Ok(None);
             }
-            if b.stmts[base.stmts.len()..].iter().any(|s| !s.reusable) {
+            if b.stmts[base.stmts.len()..].iter().any(|s| !s.reusable()) {
                 return Ok(None);
             }
             let b_full = (
@@ -2165,10 +2165,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         merged.memo_clear();
         merged.cache.clear();
         let mut seen_temps: HashSet<crate::stage::temp::Temp> =
-            merged.stmts.iter().map(|s| s.name).collect();
+            merged.stmts.iter().map(|s| s.name()).collect();
         for b in &live {
             for s in &b.stmts[base.stmts.len()..] {
-                if seen_temps.insert(s.name) {
+                if seen_temps.insert(s.name()) {
                     merged.stmts.push(s.clone());
                 }
             }

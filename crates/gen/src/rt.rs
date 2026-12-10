@@ -822,8 +822,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let n = self.tmp.get();
         self.tmp.set(n + 1);
         let name = crate::stage::temp::Temp(n);
-        cx.stmts
-            .push(crate::stage::Stmt::impure(name, ty.to_string(), expr));
+        cx.stmts.push(crate::stage::Stmt::impure(
+            name,
+            ty,
+            crate::stage::StageExpr::raw(expr),
+        ));
         name.to_string()
     }
 

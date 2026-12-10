@@ -7,7 +7,7 @@
 
 use crate::cv::{CV, Sym, Univ};
 use crate::stage::temp::{self, Temp};
-use crate::stage::{Kind, Raise, SparseHelpers, Stmt, TlcOrder, V};
+use crate::stage::{Kind, Raise, SparseHelpers, StageExpr, Stmt, TlcOrder, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
 use crate::{InitFail, InitStop, Model, Pruned, Report, Slot};
@@ -15,28 +15,35 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
-/// The statements of `stmts` that `roots` depend on, in order: those whose temps the roots
-/// read, and those the read statements' own expressions read, by the temps staged into them
-pub fn needed(stmts: &[Stmt], roots: &[&str]) -> Vec<Stmt> {
+/// The indices in `stmts` of the statements `roots` depend on, in order: those whose temps
+/// the roots read, and those the read statements' own expressions read
+fn needed_ix(stmts: &[Stmt], roots: impl IntoIterator<Item = Temp>) -> Vec<usize> {
     let mut def: HashMap<Temp, usize> = HashMap::new();
     for (i, s) in stmts.iter().enumerate() {
-        def.entry(s.name).or_insert(i);
+        def.entry(s.name()).or_insert(i);
     }
     let mut want: HashSet<usize> = HashSet::new();
-    let mut stack: Vec<Temp> = roots
-        .iter()
-        .flat_map(|r| temp::refs(r).map(|(_, t)| t))
-        .collect();
+    let mut stack: Vec<Temp> = roots.into_iter().collect();
     while let Some(t) = stack.pop() {
         if let Some(&i) = def.get(&t)
             && want.insert(i)
         {
-            stack.extend(temp::refs(&stmts[i].expr).map(|(_, t)| t));
+            stack.extend(stmts[i].deps().iter().copied());
         }
     }
     let mut idx: Vec<usize> = want.into_iter().collect();
     idx.sort();
-    idx.into_iter().map(|i| stmts[i].clone()).collect()
+    idx
+}
+
+/// The statements of `stmts` that `roots` depend on, in order: those whose temps the roots
+/// read, and those the read statements' own expressions read, by the temps staged into them
+pub fn needed(stmts: &[Stmt], roots: &[&str]) -> Vec<Stmt> {
+    let roots = roots.iter().flat_map(|r| temp::refs(r).map(|(_, t)| t));
+    needed_ix(stmts, roots)
+        .into_iter()
+        .map(|i| stmts[i].clone())
+        .collect()
 }
 
 /// The lets one scope of `enabled` holds before the next slot opens a new one
@@ -54,29 +61,30 @@ pub struct Block {
     ren: HashMap<Temp, Temp>,
     defined: HashSet<Temp>,
     /// each `(type, value)` written, and its temp
-    values: HashMap<(String, String), Temp>,
+    values: HashMap<(Rc<str>, StageExpr), Temp>,
 }
 
 impl Block {
     /// `stmt` with the dropped temps it reads renamed, or None where it is not written
     pub fn push(&mut self, stmt: &Stmt) -> Option<String> {
-        if !self.defined.insert(stmt.name) {
+        let name = stmt.name();
+        if !self.defined.insert(name) {
             return None;
         }
-        let expr = self.rename(&stmt.expr);
+        let expr = stmt.expr().renamed(|t| self.ren.get(&t).copied());
         // runtime effects and local loops are marked non-reusable when staged (`Stmt::impure`)
-        if !stmt.reusable {
-            return Some(format!("let {}: {} = {};", stmt.name, stmt.ty, expr));
+        if !stmt.reusable() {
+            return Some(format!("let {name}: {} = {expr};", stmt.ty()));
         }
-        let key = (stmt.ty.clone(), expr);
+        let key = (Rc::from(stmt.ty()), expr);
         match self.values.get(&key) {
             Some(&t) => {
-                self.ren.insert(stmt.name, t);
+                self.ren.insert(name, t);
                 None
             }
             None => {
-                let rendered = format!("let {}: {} = {};", stmt.name, key.0, key.1);
-                self.values.insert(key, stmt.name);
+                let rendered = format!("let {name}: {} = {};", key.0, key.1);
+                self.values.insert(key, name);
                 Some(rendered)
             }
         }
@@ -96,7 +104,11 @@ pub fn reads(stmts: &[Stmt], root: &str, t: &str) -> bool {
     let Some(t) = Temp::of(t) else {
         return false;
     };
-    temp::refs(root).any(|(_, r)| r == t) || needed(stmts, &[root]).iter().any(|s| s.name == t)
+    let roots: Vec<Temp> = temp::refs(root).map(|(_, r)| r).collect();
+    roots.contains(&t)
+        || needed_ix(stmts, roots)
+            .into_iter()
+            .any(|i| stmts[i].name() == t)
 }
 
 fn conj(xs: &[String]) -> String {
@@ -1327,7 +1339,7 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
             let mut roots = roots_of(i);
             roots.extend(r.invariants[k].iter().map(String::as_str));
             for s in needed(&inv.stmts, &roots) {
-                if emitted.insert(s.name) {
+                if emitted.insert(s.name()) {
                     writeln!(o, "    {s}").unwrap();
                 }
             }
@@ -3537,8 +3549,8 @@ fn fmix_hi(mut x: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::{Block, needed, reads};
-    use crate::stage::Stmt;
     use crate::stage::temp::{Temp, spell};
+    use crate::stage::{StageExpr, Stmt};
     use crate::text;
 
     #[test]
@@ -3547,12 +3559,13 @@ mod tests {
         // a spec string that spells the names of dropped temps
         let lit = text::str_lit("v1 v3");
         let mut block = Block::default();
-        let a = Stmt::pure(t[0], "i64".into(), "s[0] as i64".into());
-        let b = Stmt::pure(t[1], "i64".into(), "s[0] as i64".into());
-        let c = Stmt::pure(t[2], "i64".into(), format!("{}.wrapping_add(1)", t[1]));
-        let d = Stmt::impure(t[3], "u64".into(), "rt::pr_begin(true, 1u64)".into());
-        let e = Stmt::impure(t[4], "u64".into(), "rt::pr_begin(true, 1u64)".into());
-        let f = Stmt::impure(t[5], "u64".into(), format!("rt::put({lit}, {})", t[2]));
+        let raw = |c: String| StageExpr::raw(c);
+        let a = Stmt::pure(t[0], "i64", raw("s[0] as i64".into()));
+        let b = Stmt::pure(t[1], "i64", raw("s[0] as i64".into()));
+        let c = Stmt::pure(t[2], "i64", raw(format!("{}.wrapping_add(1)", t[1])));
+        let d = Stmt::impure(t[3], "u64", raw("rt::pr_begin(true, 1u64)".into()));
+        let e = Stmt::impure(t[4], "u64", raw("rt::pr_begin(true, 1u64)".into()));
+        let f = Stmt::impure(t[5], "u64", raw(format!("rt::put({lit}, {})", t[2])));
         let pushed = |b: &mut Block, s: &Stmt| b.push(s).map(|x| spell(&x));
 
         assert_eq!(
@@ -3584,11 +3597,11 @@ mod tests {
 
         let stmts = vec![a, b, c, d, e, f];
         let keep = needed(&stmts, &[&t[2].to_string()]);
-        let names: Vec<Temp> = keep.iter().map(|s| s.name).collect();
+        let names: Vec<Temp> = keep.iter().map(|s| s.name()).collect();
         assert_eq!(names, [t[1], t[2]]);
         // the literal in v5 reads neither v1 nor v3
         let keep = needed(&stmts, &[&t[5].to_string()]);
-        let names: Vec<Temp> = keep.iter().map(|s| s.name).collect();
+        let names: Vec<Temp> = keep.iter().map(|s| s.name()).collect();
         assert_eq!(names, [t[1], t[2], t[5]]);
         assert!(reads(&stmts, &t[2].to_string(), &t[1].to_string()));
         assert!(!reads(&stmts, &t[2].to_string(), &t[0].to_string()));

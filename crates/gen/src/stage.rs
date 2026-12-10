@@ -44,7 +44,9 @@ mod repr;
 mod rtfun;
 mod sparse;
 pub use repr::{Forms, Intv, Place, Repr, Seen};
+pub mod expr;
 pub mod temp;
+pub use expr::StageExpr;
 pub use sparse::SparseHelpers;
 pub use words::Word;
 pub use words::{
@@ -961,38 +963,63 @@ pub fn tlc_enumerable_class(v: &V) -> TlcEnumerableClass {
 
 /// One straight-line `let` binding staged into a context: its temp name, Rust type, right-hand
 /// expression, and whether `emit::Block` may deduplicate and alias it onto an earlier identical
-/// binding
+/// binding. Its fields are private so the temps it reads always come from its expression
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct Stmt {
     /// The temp it binds
-    pub name: Temp,
+    name: Temp,
     /// Rust type annotation
-    pub ty: String,
+    ty: Rc<str>,
     /// Right-hand expression, without a trailing semicolon
-    pub expr: String,
+    expr: StageExpr,
     /// Whether the expression is pure and reusable across statements in one emitted block
-    pub reusable: bool,
+    reusable: bool,
 }
 
 impl Stmt {
     /// A pure staging temp binding eligible for reuse in an emitted block
-    pub fn pure(name: Temp, ty: String, expr: String) -> Self {
+    pub fn pure(name: Temp, ty: impl Into<Rc<str>>, expr: StageExpr) -> Self {
         Self {
             name,
-            ty,
+            ty: ty.into(),
             expr,
             reusable: true,
         }
     }
 
     /// A one-shot temp binding (runtime effect, witness/recursive loop) kept as emitted
-    pub fn impure(name: Temp, ty: String, expr: String) -> Self {
+    pub fn impure(name: Temp, ty: impl Into<Rc<str>>, expr: StageExpr) -> Self {
         Self {
             name,
-            ty,
+            ty: ty.into(),
             expr,
             reusable: false,
         }
+    }
+
+    /// The temp it binds
+    pub fn name(&self) -> Temp {
+        self.name
+    }
+
+    /// Its Rust type
+    pub fn ty(&self) -> &str {
+        &self.ty
+    }
+
+    /// Its right-hand expression
+    pub fn expr(&self) -> &StageExpr {
+        &self.expr
+    }
+
+    /// The temps its expression reads
+    pub fn deps(&self) -> &[Temp] {
+        self.expr.deps()
+    }
+
+    /// Whether `emit::Block` may alias it onto an earlier binding of the same value
+    pub fn reusable(&self) -> bool {
+        self.reusable
     }
 
     /// Approximate rendered byte length for code-size heuristics
@@ -5654,7 +5681,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let n = self.tmp.get();
         self.tmp.set(n + 1);
         let name = Temp(n).to_string();
-        cx.stmts.push(Stmt::pure(Temp(n), ty.to_string(), expr));
+        cx.stmts.push(Stmt::pure(Temp(n), ty, StageExpr::raw(expr)));
         cx.cse.insert(key, name.clone());
         name
     }
