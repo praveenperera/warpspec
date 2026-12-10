@@ -2,7 +2,8 @@
 //! for its members before it binds any name, so `\A i \in {}, j \in Nat : TRUE` stops with
 //! "TLC encountered the non-enumerable quantifier bound" (exit 75, TLC 2026.11.28), and so does
 //! a product with `Nat` in it. The compiled checks stopped asking once a domain was empty and
-//! passed the invariant. The interpreter, which lists no `Nat`, refuses both
+//! passed the invariant. The interpreter, which lists no `Nat`, refuses both, and the compiled
+//! checks refuse a product built at run time with `Nat` in it
 
 use serde_json::Value;
 
@@ -45,11 +46,25 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
         &Tlc::Refused,
         &stop,
     );
+    // a product built at run time fails TLC's enumeration or not by its parts in order,
+    // which the compiled checks do not settle, so they refuse it
+    assert_bound(
+        "PastEmptyRuntimeProduct",
+        "\\A i \\in {}, j \\in ({x} \\X Nat) : TRUE",
+        &Tlc::Refused,
+        &Tlc::Refused,
+    );
     // a finite domain past the empty one binds nothing, and TLC passes
     let passed = Tlc::Passed((2, 3, 2));
     assert_bound(
         "PastEmptyFinite",
         "\\A i \\in {}, j \\in 1..3 : TRUE",
+        &passed,
+        &passed,
+    );
+    assert_bound(
+        "PastEmptyRuntimeFinite",
+        "\\A i \\in {}, j \\in ({x} \\X {1, 2}) : TRUE",
         &passed,
         &passed,
     );

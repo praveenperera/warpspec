@@ -88,3 +88,33 @@ fn an_argument_read_in_a_branch_keeps_its_first_value() {
         assert_report(&format!("BranchArg on {backend}"), code, v, &want);
     }
 }
+
+/// An argument read in both arms of an `IF` the run decides, then again under the first
+/// arm's condition after `TLCSet`: TLC reuses the `0` it cached in the `THEN` arm and finds
+/// the invariant violated in the initial state (exit 12, TLC 2026.11.28). Staging the `ELSE`
+/// arm replaced the `THEN` arm's cached read, so the last read could take the new register
+/// and pass; every guarded read stays on record, and the compiled checks refuse it
+#[test]
+fn an_argument_read_in_both_arms_keeps_the_first_value() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let tla = "---- MODULE ArmsArg ----\nEXTENDS Naturals, TLC\nVARIABLES x\n\
+               Init == x = 0\nNext == x' = 1 - x\n\
+               Read(a) == LET p == x = 0 IN\n    \
+               <<(IF p THEN a ELSE a), TLCSet(0, 1), (IF p THEN a ELSE 1)>>\n\
+               Inv == TLCSet(0, 0) /\\ Read(TLCGet(0)) = <<0, TRUE, 1>>\n====\n";
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "ArmsArg",
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    let initial = [serde_json::json!({"x": 0})];
+    for backend in ["interp"].into_iter().chain(BACKENDS) {
+        let (code, v) = check(&spec, &conf, backend, &[]);
+        let want = match backend {
+            "jit" | "rustc" => Tlc::Refused,
+            _ => Tlc::Violated("Inv", &initial),
+        };
+        assert_report(&format!("ArmsArg on {backend}"), code, v, &want);
+    }
+}

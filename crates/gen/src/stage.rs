@@ -1921,9 +1921,11 @@ pub struct Memo {
     /// whether staging it emitted code that runs only where `conds` hold, such as a
     /// recursion loop, whose value elsewhere is no evaluation's
     reach: bool,
-    /// whether staging it read or wrote a TLC register or ran an effect, so its value is the
-    /// one cached at its first read (TLC's `LazyValue`), which a fresh staging would not give
-    volatile: bool,
+    /// the conds of each staging of this key that read or wrote a TLC register or ran an
+    /// effect, this one last if it did: TLC caches the value of its first read (`LazyValue`),
+    /// so a later read this value cannot serve, on a path one of them may have run on, would
+    /// read afresh where TLC reuses
+    volatile_at: Vec<Vec<String>>,
     /// evaluated lazy-constructor domain metadata attached to `v`, if any
     lazy_dom: Option<LazyDom>,
     /// cached function bindings reachable in `v`
@@ -16874,9 +16876,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // not give
         if cache_rt
             && let Some(m) = cx.memo_get(&key)
-            && m.volatile
             && !cx.conds.starts_with(&m.conds)
-            && !conds_disjoint(&m.conds, &cx.conds)
+            && m.volatile_at
+                .iter()
+                .any(|at| !conds_disjoint(at, &cx.conds))
         {
             return Err(
                 "an operator argument or LET definition that reads a TLC register or \
@@ -16976,6 +16979,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         {
             let read_state = self.state_reads.get() != reads;
             let checks = self.fold_errors(cx, log.entries);
+            // an earlier read this one replaces stays on record, so a later read on its path
+            // is refused rather than served by neither
+            let mut volatile_at = cx
+                .memo_get(&key)
+                .map(|m| m.volatile_at.clone())
+                .unwrap_or_default();
+            if rt_volatile {
+                volatile_at.push(cx.conds.clone());
+            }
             cx.memo_insert(
                 key,
                 Memo {
@@ -16986,7 +16998,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     read_state,
                     used_prime,
                     reach: self.guarded_code.get() != guarded || rt_volatile,
-                    volatile: rt_volatile,
+                    volatile_at,
                     lazy_dom: cx.lazy_dom.clone(),
                     fn_origins: cx.fn_origins.clone(),
                 },
@@ -20484,9 +20496,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         let Some(c) = self.const_cv(s) else {
             return match tlc_enumerable_class(s) {
-                TlcEnumerableClass::Enumerable => Ok(()),
+                TlcEnumerableClass::Enumerable if self.parts_enumerable(s) => Ok(()),
                 TlcEnumerableClass::NonEnumerable => non_enumerable(),
-                TlcEnumerableClass::Unknown => Err(format!(
+                _ => Err(format!(
                     "a quantifier domain past an empty one, {s:?}, that TLC may not enumerate"
                 )),
             };
@@ -20504,6 +20516,33 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // a finite set the generator lists is one TLC enumerates too; past that, which of its
         // parts TLC enumerates first decides whether it fails
         c.elems().map(|_| ())
+    }
+
+    /// Whether every part of a set staged at run time is one TLC enumerates: a constant part
+    /// such as `Nat` in `{x} \X Nat` fails TLC's enumeration or not by the run-time parts
+    /// before it, which the generator does not settle
+    fn parts_enumerable(&self, s: &V) -> bool {
+        let part = |v: &V| match self.const_cv(v) {
+            Some(c) => {
+                c.tlc_enumerable_class() == TlcEnumerableClass::Enumerable
+                    && c.finite().unwrap_or(false)
+            }
+            None => self.parts_enumerable(v),
+        };
+        match s {
+            V::X(x) => match &**x {
+                SetX::Product(vs) => vs.iter().all(part),
+                SetX::FuncSet(d, c, _) => part(d) && part(c),
+                SetX::Subset(v) => part(v),
+                SetX::RecSet(fs) => fs.iter().all(|(_, v)| part(v)),
+                SetX::Guarded(_) => true,
+                SetX::Cup(a, b) | SetX::Cap(a, b) | SetX::Diff(a, b) | SetX::Filter(a, b) => {
+                    part(a) && part(b)
+                }
+                SetX::Tagged { set, .. } => part(set),
+            },
+            _ => tlc_enumerable_class(s) == TlcEnumerableClass::Enumerable,
+        }
     }
 
     /// `bindings_in` over already-evaluated bound sets `sets` (one per bound in `bounds`)
