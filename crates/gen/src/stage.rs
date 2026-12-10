@@ -3835,7 +3835,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 }
 
 /// Whether every value encodable by `got` is already encodable by `have`.
-fn ty_covered_by(have: &Ty, got: &Ty) -> bool {
+pub(crate) fn ty_covered_by(have: &Ty, got: &Ty) -> bool {
     if have == got {
         return true;
     }
@@ -3988,7 +3988,7 @@ fn list_ty_vals(ty: &Ty, cap: usize) -> Option<Vec<CV>> {
 /// Collects values representable by `got` that `have` cannot encode (such as new variant
 /// record shapes or wider field types), keeping the listing small by skipping shapes already
 /// covered by `have`.
-fn collect_missing_sparse_vals(have: &Ty, got: &Ty, out: &mut Vec<CV>) {
+pub(crate) fn collect_missing_sparse_vals(have: &Ty, got: &Ty, out: &mut Vec<CV>) {
     const CAP: usize = 4096;
     let list_shape = |sh: &CV, fields: &[(String, Ty)], out: &mut Vec<CV>| {
         if crate::ty::is_atom_shape(sh) {
@@ -4039,11 +4039,21 @@ fn collect_missing_sparse_vals(have: &Ty, got: &Ty, out: &mut Vec<CV>) {
                 }
             }
         }
-        (Ty::Var { shapes: hs, .. }, Ty::Rec(gf)) => {
+        (
+            Ty::Var {
+                shapes: hs,
+                fields: hf,
+            },
+            Ty::Rec(gf),
+        ) => {
             let sh = CV::set(gf.iter().map(|(n, _)| CV::Str(n.clone())).collect());
-            if !hs.idx.contains_key(&sh)
-                && let Some(vs) = list_ty_vals(got, CAP)
-            {
+            let field_grew = !hs.idx.contains_key(&sh)
+                || gf.iter().any(|(n, gt)| {
+                    !hf.iter()
+                        .find(|(m, _)| m == n)
+                        .is_some_and(|(_, ht)| ty_covered_by(ht, gt))
+                });
+            if field_grew && let Some(vs) = list_ty_vals(got, CAP) {
                 out.extend(vs);
             }
         }
