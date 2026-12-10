@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use warpspec_sema::level::{
     AstHost, AstLevelContext, AstNode, Global, JavaOp, LevelWalk, LexScope, ModuleNames, Resolved,
-    ast_level,
+    ast_level, reads_by_args,
 };
 use warpspec_syntax::lower::{Ast, Def};
 
@@ -168,13 +168,16 @@ impl<'a> AstLevelContext<'a> for Levels<'_, 'a> {
                     by_args: false,
                 };
             }
-            Some(Bind::Op(ps, _, b, e)) => {
+            Some(Bind::Op(ps, arities, b, e)) => {
+                // a LAMBDA's arities are unknown, so it is read through its parameters
+                let by_args =
+                    arities.is_some_and(|a| reads_by_args(sem, a.iter().copied(), args.len()));
                 return Resolved::Unfold {
                     key: key(b),
                     body: b,
                     env: Scope::new(e.clone()).call(ps, args, env, sem),
                     memo: false,
-                    by_args: false,
+                    by_args,
                 };
             }
             None => {}

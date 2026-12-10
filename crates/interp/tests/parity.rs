@@ -1215,6 +1215,27 @@ Inv == x < 2
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (2, 3));
 
+    // the same through a LET operator, whose level is not kept across calls (TLC: 2
+    // distinct, 3 generated, no error)
+    let r = check_temp(
+        "CacheNestedLet",
+        r#"---- MODULE CacheNestedLet ----
+EXTENDS Naturals, TLCExt
+VARIABLE x
+Cached(v) == LET First(a, b) == a IN TLCCache(First(First(v, x'), TRUE), 0)
+Init == x = 0
+Next == x' = Cached(x) + 1
+Inv == x < 2
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("CacheNestedLet checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (2, 3));
+
     // TLCCache through a LET-bound state read caches per state (not constant)
     let r = check_temp(
         "CacheLetState",

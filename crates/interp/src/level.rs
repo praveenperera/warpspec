@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use warpspec_sema::level::{Form, JavaOp, LevelHost, LevelWalk, Unfold, from_rank};
+use warpspec_sema::level::{Form, JavaOp, LevelHost, LevelWalk, Unfold, from_rank, reads_by_args};
 
 pub(crate) use warpspec_sema::level::{Level, LevelSemantics};
 
@@ -145,6 +145,9 @@ impl<'p> IrLevels<'p> {
         sem: LevelSemantics,
     ) -> Unfold<Node<'p>, Key> {
         let op = &self.ops[id as usize];
+        let by_args = args.is_some_and(|(xs, _)| {
+            reads_by_args(sem, op.params.iter().map(|&a| a as usize), xs.len())
+        });
         let top = Ctx::new(&None);
         let frames = match (sem, args) {
             _ if op.params.is_empty() => top,
@@ -155,19 +158,19 @@ impl<'p> IrLevels<'p> {
             key: Key::Op(id),
             body: Node::Expr(&op.body, frames),
             // a body whose parameters stand for the arguments is a different level at each
-            // call
-            memo: op.params.is_empty() || args.is_none() || sem == LevelSemantics::TlcBound,
-            by_args: sem == LevelSemantics::SanyLexical
-                && args.is_some_and(|(xs, _)| xs.len() == op.params.len())
-                && !op.params.is_empty()
-                && op.params.iter().all(|&a| a == 0),
+            // call, unless the walk tells the calls apart by their arguments' levels
+            memo: op.params.is_empty()
+                || args.is_none()
+                || sem == LevelSemantics::TlcBound
+                || by_args,
+            by_args,
         }
     }
 
     /// A LET definition with parameters, in `home`, called with `args` from `c`
     fn let_call(
         &self,
-        body: &'p Expr,
+        d: &'p crate::ir::LetDef,
         home: Ctx<'p>,
         args: &'p [Expr],
         c: &Ctx<'p>,
@@ -181,10 +184,11 @@ impl<'p> IrLevels<'p> {
             least: Level::Constant,
             args: nodes(args, c),
             unfold: Some(Unfold {
-                key: key(body),
-                body: Node::Expr(body, frames),
+                key: key(&d.body),
+                body: Node::Expr(&d.body, frames),
+                // a LET operator's body closes over its scope, so its level is not kept
                 memo: false,
-                by_args: false,
+                by_args: reads_by_args(sem, d.params.iter().map(|&a| a as usize), args.len()),
             }),
         }
     }
@@ -259,7 +263,7 @@ impl<'p> IrLevels<'p> {
                 Kind::Let(g, before) => {
                     let d = &g.defs[s.idx as usize];
                     let home = before.push(Kind::Let(g, before.clone()));
-                    self.let_call(&d.body, home, args, c, sem)
+                    self.let_call(d, home, args, c, sem)
                 }
             };
         }
@@ -274,14 +278,12 @@ impl<'p> IrLevels<'p> {
                 args: nodes(args, c),
                 unfold: Some(self.call(*id, Some((args, c)), sem)),
             },
-            Binding::Let(d, ..) => {
-                self.let_call(&d.body, Ctx::new(&Some(frame.clone())), args, c, sem)
-            }
+            Binding::Let(d, ..) => self.let_call(d, Ctx::new(&Some(frame.clone())), args, c, sem),
             Binding::Op(Closure::Lambda(l, e)) if self.outer == Outer::Bound => {
                 counted(Some(Node::Expr(&l.body, Ctx::new(e).push(Kind::Bound))))
             }
             Binding::Op(Closure::Let(d, f)) if self.outer == Outer::Bound => {
-                self.let_call(&d.body, Ctx::new(&Some(f.clone())), args, c, sem)
+                self.let_call(d, Ctx::new(&Some(f.clone())), args, c, sem)
             }
             _ => counted(None),
         }

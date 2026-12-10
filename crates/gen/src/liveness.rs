@@ -2170,15 +2170,19 @@ impl<'a> Live<'a> {
         };
         let live = |x: &'a Ast, e: &Env<'a>| Self::tlc_live(g, x, e, depth + 1);
         // a node whose parts all stay below temporal level is one atom, as TLC rebuilds it,
-        // at its parts' highest level (`LNConj.getLevel`): a part that is an action makes the
-        // node one, whatever SANY's level of the node
+        // at its parts' highest level (`Liveness.astToLive` with `getLevel() <= 2`): a part
+        // that is an action makes the node one, whatever SANY's level of the node
+        let leaf = |level: Level| {
+            if level == Level::Action {
+                Ok((None, Level::Action, Tf::Step(0, true)))
+            } else {
+                atom(a, env)
+            }
+        };
         let node = |kids: Vec<(Option<bool>, Level, Tf)>, and: bool| {
             let level = kids.iter().map(|k| k.1).max().unwrap_or(Level::State);
-            if level == Level::Action {
-                return Ok((None, Level::Action, Tf::Step(0, true)));
-            }
             if level < Level::Temporal {
-                return atom(a, env);
+                return leaf(level);
             }
             let mut known = true;
             let mut tfs = Vec::with_capacity(kids.len());
@@ -2203,7 +2207,7 @@ impl<'a> Live<'a> {
             Ast::Or(xs) => node(xs.iter().map(|x| live(x, env)).collect::<TR<_>>()?, false),
             Ast::Not(x) => match live(x, env)? {
                 (b, Level::Temporal, tf) => Ok((b.map(|b| !b), Level::Temporal, tf.neg())),
-                _ => atom(a, env),
+                (_, level, _) => leaf(level),
             },
             Ast::Bin("=>", p, q) => node(vec![not(live(p, env)?), live(q, env)?], false),
             // `ENABLED A` is a state predicate, one atom with whatever it sits in below temporal
@@ -2270,7 +2274,7 @@ impl<'a> Live<'a> {
                     let (c, t, e) = (live(c, env)?, live(t, env)?, live(e, env)?);
                     let level = c.1.max(t.1).max(e.1);
                     if level < Level::Temporal {
-                        return atom(a, env);
+                        return leaf(level);
                     }
                     let both = |x: Option<bool>, y: Option<bool>| match (x, y) {
                         (Some(false), _) | (_, Some(false)) => Some(false),
@@ -2306,11 +2310,14 @@ impl<'a> Live<'a> {
             Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold(g, a, env) {
                 Ok(Some((b, e))) => match live(b, &e) {
                     Ok(r @ (_, Level::Temporal, _)) => Ok(r),
-                    // TLC keeps a call at the level its body translates to
-                    // (`Liveness.astToLiveAppl`), so a body with an action part is an action
-                    // whatever SANY's level of the call
-                    Ok((_, Level::Action, _)) => Ok((None, Level::Action, Tf::Step(0, true))),
-                    Ok(_) => atom(a, env),
+                    // TLC takes a name bound to an argument at SANY's level of what it stands
+                    // for (`Specs.getLevel`), and keeps a call or a LET at the level its body
+                    // translates to (`Liveness.astToLiveAppl`), so a body with an action part
+                    // is an action whatever SANY's level of the call
+                    Ok(_) if matches!(a, Ast::Ident(n) if matches!(lookup(env, n), Some(Bind::Lazy(..)))) => {
+                        atom(a, env)
+                    }
+                    Ok((_, level, _)) => leaf(level),
                     // TLC catches a failure expanding a definition and keeps it as one atom
                     Err(_) if Self::level(g, a, env) < Level::Temporal => atom(a, env),
                     Err(m) => Err(m),

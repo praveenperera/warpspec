@@ -184,13 +184,28 @@ pub struct Unfold<N, K> {
     /// Whether the body's level is the same wherever it is reached, so a walk may keep it:
     /// a definition of the module's, not a parameter's argument or a closure over a scope
     pub memo: bool,
-    /// Under [`LevelSemantics::SanyLexical`], whether the body's level depends on nothing but
-    /// its arguments' levels: a definition of the module's whose parameters all take values.
-    /// The walk then reads the arguments first, in the caller's scope, and keeps the body's
-    /// level by them, as SANY's level of a call is its definition's level for those of its
-    /// arguments; so a call nested in another call's argument is never taken for the outer
-    /// call recurring, and each definition is walked once per tuple of argument levels
+    /// Under [`LevelSemantics::SanyLexical`], whether the body reads its parameters only
+    /// through their arguments' levels: a call whose parameters all take values
+    /// ([`reads_by_args`]). The walk then reads the arguments first, in the caller's scope,
+    /// and tells the call by the definition and those levels, as SANY's level of a call is its
+    /// definition's level for its arguments' levels; so a call nested in another call's
+    /// argument is never taken for the outer call recurring, and where [`Self::memo`] holds
+    /// each definition is walked once per tuple of argument levels
     pub by_args: bool,
+}
+
+/// Whether a walk under `sem` reads a call with `args` arguments of a definition whose
+/// parameters have the arities `arities` by its arguments' levels ([`Unfold::by_args`]):
+/// under SANY's rules, where every parameter takes a value and each has its argument
+pub fn reads_by_args(
+    sem: LevelSemantics,
+    arities: impl ExactSizeIterator<Item = usize>,
+    args: usize,
+) -> bool {
+    sem == LevelSemantics::SanyLexical && arities.len() == args && args > 0 && {
+        let mut arities = arities;
+        arities.all(|a| a == 0)
+    }
 }
 
 /// One engine's representation of formulas, which the level rules walk
@@ -338,7 +353,7 @@ impl<H: LevelHost> LevelWalk<H> {
                             key: u.key,
                             args: levels,
                         };
-                        match self.done.get(&key) {
+                        match self.done.get(&key).filter(|_| u.memo) {
                             Some(&l) => f.join(Found::at(l)),
                             None => match self.unfold_open(&key) {
                                 // a definition met again inside itself is its arguments, as
@@ -347,7 +362,7 @@ impl<H: LevelHost> LevelWalk<H> {
                                     f.join(reached);
                                     f.cut = f.cut.min(cut);
                                 }
-                                None => f.join(self.unfold(key, u.body, true)),
+                                None => f.join(self.unfold(key, u.body, u.memo)),
                             },
                         }
                     }
@@ -789,12 +804,13 @@ impl<'a, R: Clone> LexScope<'a, R> {
                         memo: false,
                         by_args: false,
                     },
+                    // a LET operator's body closes over its scope, so its level is not kept
                     LexBinding::Op(d, e) => Resolved::Unfold {
                         key: key(&d.body),
                         body: &d.body,
                         env: e.call(&d.params, args, self, sem),
                         memo: false,
-                        by_args: false,
+                        by_args: reads_by_args(sem, d.op_arity.iter().copied(), args.len()),
                     },
                 });
             }
@@ -840,12 +856,11 @@ impl<'a> Global<'a> {
                 body: &d.body,
                 env: LexScope::new(top).call(&d.params, args, caller, sem),
                 // a body whose parameters stand for the arguments is a different level at
-                // each call
-                memo: sem == LevelSemantics::TlcBound || d.params.is_empty(),
-                by_args: sem == LevelSemantics::SanyLexical
-                    && !d.params.is_empty()
-                    && args.len() == d.params.len()
-                    && d.op_arity.iter().all(|&a| a == 0),
+                // each call, unless the walk tells the calls apart by their arguments' levels
+                memo: sem == LevelSemantics::TlcBound
+                    || d.params.is_empty()
+                    || reads_by_args(sem, d.op_arity.iter().copied(), args.len()),
+                by_args: reads_by_args(sem, d.op_arity.iter().copied(), args.len()),
             },
         }
     }

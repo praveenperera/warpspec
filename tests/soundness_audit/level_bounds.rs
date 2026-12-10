@@ -61,6 +61,37 @@ fn a_call_hiding_an_action_is_no_invariant() {
     );
 }
 
+/// TLC keeps a negation below temporal level as one atom at its operand's level, an action
+/// here, which it refuses under `[]` (exit 255)
+#[test]
+fn a_negated_action_part_stays_an_action() {
+    let defs = "P == [](~(x < 2 /\\ Ignore(x')))";
+    assert_verdicts(
+        defs,
+        &spec(defs),
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+        &[],
+        Verdict::Error(255),
+        Verdict::Ok(4, 5),
+    );
+}
+
+/// TLC takes a parameter bound to an argument at SANY's level of the argument, a state
+/// level since `Ignore` reads nothing, so it checks `[]Wrap(...)` and finds it violated
+/// (exit 12)
+#[test]
+fn a_parameter_is_its_arguments_sany_level() {
+    let defs = "Wrap(p) == p\nP == []Wrap(x < 2 /\\ Ignore(x'))";
+    assert_verdicts(
+        defs,
+        &spec(defs),
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+        &[],
+        Verdict::Violated(12, "P"),
+        Verdict::Ok(4, 5),
+    );
+}
+
 /// TLC translates `x < 2 /\ Ignore(x')` to one action atom, the highest level of its parts,
 /// though SANY's level of the conjunction is a state level, and refuses the action under
 /// `[]`: "Temporal formulas containing actions must be of forms <>[]A or []<>A." (exit 255)
