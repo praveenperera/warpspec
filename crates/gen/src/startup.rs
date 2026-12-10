@@ -649,8 +649,7 @@ pub(crate) fn startup_value_at(g: &Gen, body: &Ast, pre_fingerprint: bool) -> St
     let norms = g.snap_fn_norms();
     let lazy_reads = g.lazy_global_reads.get();
     let r = g.ev(&mut cx, &None, body);
-    let raised = matches!(&r, Err(m) if m.starts_with(EVAL_ERROR))
-        || cx.checks.iter().any(|(c, k)| c == "false" && k.raises());
+    let raised = matches!(&r, Err(m) if m.starts_with(EVAL_ERROR)) || cx.always_raises().is_some();
     if pre_fingerprint && raised && g.lazy_global_reads.get() != lazy_reads {
         g.restore_fn_norms(norms);
         return Startup::Unknown;
@@ -659,9 +658,7 @@ pub(crate) fn startup_value_at(g: &Gen, body: &Ast, pre_fingerprint: bool) -> St
         Err(m) if m.starts_with(EVAL_ERROR) => Startup::Error(format!(": {}", cv::unmarked(&m))),
         // a constant's guards fold away, so an error check that is simply false, such as
         // `Assert(FALSE, msg)`'s, is one TLC raises evaluating it
-        _ if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) => {
-            Startup::Error(String::new())
-        }
+        _ if cx.always_raises().is_some() => Startup::Error(String::new()),
         Ok(v)
             if cx.checks.is_empty()
                 && let Some(c) = g.const_cv(&v) =>
@@ -1290,7 +1287,7 @@ pub(crate) fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> 
             // an ASSUME is constant, so every guard folds away and an error check that is
             // simply false, such as `Assert(FALSE, msg)`'s, is one TLC raises evaluating it,
             // whatever the staging met after it
-            if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) {
+            if cx.always_raises().is_some() {
                 return Err(Rejected::Assumption(format!(
                     "ASSUME at {at}: evaluating it fails (a false Assert or an evaluation error)"
                 ))
@@ -2178,7 +2175,7 @@ pub(crate) fn check_substitutes(
         // a constant's guards fold away, so an error check that is simply false, such as
         // `Assert(FALSE, msg)`'s in the branch an `IF TRUE` takes, is one TLC raises
         let result = match result {
-            Ok(_) if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) => {
+            Ok(_) if cx.always_raises().is_some() => {
                 Err(format!("{EVAL_ERROR}: evaluating {y} raises an error"))
             }
             r => r,

@@ -215,13 +215,13 @@ impl<'s> Lossy<'s> {
         if let Some(p) = &sl.pruned {
             let mut roots: Vec<&str> = Vec::new();
             for i in &p.invs {
-                roots.push(&i.holds);
+                roots.push(i.holds.code());
                 roots.extend(i.errors.iter().map(String::as_str));
                 roots.extend(i.overflows.iter().map(String::as_str));
             }
             for (h, oks) in &p.actions {
-                roots.push(h);
-                roots.extend(oks.iter().map(|(c, _)| c.as_str()));
+                roots.push(h.code());
+                roots.extend(oks.iter().map(|(c, _)| c.code()));
             }
             let refs = roots.iter().flat_map(|r| temp::refs(r).map(|(_, t)| t));
             out.extend(reached(&p.stmts, refs));
@@ -387,9 +387,9 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     stops_next.extend(pre_cons.into_iter().map(stop_of));
     let pre_constraint: Vec<Stop> = match &sl.constraint {
         Some(c) => {
-            let mut roots: Vec<&str> = c.checks.iter().map(|(s, _)| s.as_str()).collect();
-            roots.push(&c.holds);
-            before_prune(&mut lossy, next.clone(), &roots, c.holds != "true")
+            let mut roots: Vec<&str> = c.checks.iter().map(|(s, _)| s.code()).collect();
+            roots.push(c.holds.code());
+            before_prune(&mut lossy, next.clone(), &roots, !c.holds.is_true())
                 .into_iter()
                 .map(stop_of)
                 .collect()
@@ -439,8 +439,8 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     roots.extend(ovf.iter().map(|(s, _, _, _)| s.as_str()));
     roots.extend(pre_constraint.iter().map(|(s, _, _, _)| s.as_str()));
     if let Some(c) = &sl.constraint {
-        roots.extend(c.checks.iter().map(|(s, _)| s.as_str()));
-        roots.push(&c.holds);
+        roots.extend(c.checks.iter().map(|(s, _)| s.code()));
+        roots.push(c.holds.code());
     }
     roots.extend(sl.writes.iter().map(|w| w.3.as_str()));
     // the result is (branch count << 2) | outcome; the count is how many times TLC
@@ -471,7 +471,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     roots.extend(fam.iter().map(|s| s.as_str()));
     for ep in &sl.early_probes {
         roots.extend(ep.guards.iter().map(|s| s.as_str()));
-        roots.extend(ep.checks.iter().map(|(c, _, _)| c.as_str()));
+        roots.extend(ep.checks.iter().map(|(c, _, _)| c.code()));
     }
     let fault = body == Body::Fault;
     // what a block that builds no successor and stops no run yields
@@ -648,11 +648,11 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             .iter()
             .map(|(c, k)| {
                 let site = crate::stage::generated_site_of(k.stopping());
-                (c.clone(), *k, site, FaultStage::Constraint)
+                (format!("({c})"), *k, site, FaultStage::Constraint)
             })
             .collect();
         stop(&mut o, &checks);
-        if c.holds != "true" {
+        if !c.holds.is_true() {
             prune(&mut o, &[format!("({})", c.holds)]);
         }
     }
@@ -686,7 +686,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         }
         // an error the VIEW raises is told apart from an overflow only by the run that stops
         // on it, so it stays an overflow, as does a CONSTRAINT check that holds again here
-        if rt_constraint || m.view.as_ref().is_some_and(|v| v.ok != "true") {
+        if rt_constraint || m.view.as_ref().is_some_and(|v| !v.ok.is_true()) {
             write!(o, "{ind}    FAULT_OVERFLOW\n{ind}}}").unwrap();
         } else {
             write!(o, "{ind}    0\n{ind}}}").unwrap();
@@ -725,7 +725,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     // TLC evaluates the VIEW only on a successor the constraints keep, and stops on its error;
     // the view's checks name no site
     let shift = warpspec_abi::COUNT_SHIFT;
-    if m.view.as_ref().is_some_and(|v| v.ok != "true") {
+    if m.view.as_ref().is_some_and(|v| !v.ok.is_true()) {
         writeln!(
             o,
             "{ind}    if !view_ok(t) {{ t[0] = NO_SITE; break 'b ({kc} << {shift}) | OVERFLOW; }}"
@@ -752,13 +752,13 @@ fn pruned_fn(k: usize, sl: &Slot, p: &Pruned) -> String {
         .collect();
     let mut roots: Vec<String> = trunc.clone();
     for i in &p.invs {
-        roots.push(i.holds.clone());
+        roots.push(i.holds.to_string());
         roots.extend(i.errors.iter().cloned());
         roots.extend(i.overflows.iter().cloned());
     }
     for (h, oks) in &p.actions {
-        roots.push(h.clone());
-        roots.extend(oks.iter().map(|(c, _)| c.clone()));
+        roots.push(h.to_string());
+        roots.extend(oks.iter().map(|(c, _)| c.to_string()));
     }
     let roots: Vec<&str> = roots.iter().map(|s| s.as_str()).collect();
     let mut o = String::new();
@@ -801,7 +801,7 @@ fn pruned_fn(k: usize, sl: &Slot, p: &Pruned) -> String {
             )
             .unwrap();
         }
-        if inv.holds != "true" {
+        if !inv.holds.is_true() {
             writeln!(o, "    if !({}) {{\n        return {i};\n    }}", inv.holds).unwrap();
         }
     }
@@ -822,7 +822,7 @@ fn pruned_fn(k: usize, sl: &Slot, p: &Pruned) -> String {
             )
             .unwrap();
         }
-        if h != "true" {
+        if !h.is_true() {
             writeln!(
                 o,
                 "    if !({h}) {{\n        return PRUNED_PROPERTY | {a};\n    }}"
@@ -1420,10 +1420,10 @@ pub trait Sink {
     }
 
     if let Some(v) = &m.view
-        && v.ok != "true"
+        && !v.ok.is_true()
     {
         writeln!(o, "/// Whether evaluating the cfg's VIEW on `s` raises no error TLC reports and gives a value its\n/// encoding holds\n#[inline(always)]\nfn view_ok(s: &State) -> bool {{").unwrap();
-        for st in needed(&v.stmts, &[v.ok.as_str()]) {
+        for st in needed(&v.stmts, &[v.ok.code()]) {
             writeln!(o, "    {st}").unwrap();
         }
         writeln!(o, "    {}\n}}\n", v.ok).unwrap();
@@ -1496,7 +1496,7 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 "#,
     );
     fn roots_of(i: &crate::Invariant) -> Vec<&str> {
-        let mut roots: Vec<&str> = vec![&i.holds];
+        let mut roots: Vec<&str> = vec![i.holds.code()];
         roots.extend(i.errors.iter().map(|c| c.as_str()));
         roots.extend(i.overflows.iter().map(|c| c.as_str()));
         roots
@@ -1538,7 +1538,7 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
             )
             .unwrap();
         }
-        if i.holds != "true" {
+        if !i.holds.is_true() {
             writeln!(o, "    if !({}) {{\n        return {k};\n    }}", i.holds).unwrap();
         }
     }
@@ -1578,7 +1578,7 @@ pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
                 )
                 .unwrap();
             }
-            if i.holds != "true" {
+            if !i.holds.is_true() {
                 writeln!(
                     body,
                     "        if !({}) {{\n            return {k1};\n        }}",
@@ -1615,7 +1615,7 @@ pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
                 )
                 .unwrap();
             }
-            if i.holds != "true" {
+            if !i.holds.is_true() {
                 writeln!(
                     body,
                     "        if !({}) {{\n            return {k};\n        }}",

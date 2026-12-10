@@ -118,7 +118,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             let gd = bv(&guard)?;
             for (ok, np, nq, nf, _, k, _) in &b.err_at {
-                if ok == "true" {
+                if ok.is_true() {
                     continue;
                 }
                 let mut pg = V::C(CV::Bool(true));
@@ -139,7 +139,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             }
             for (ok, k) in &b.checks {
                 if k.overflows()
-                    && ok != "true"
+                    && !ok.is_true()
                     && !b
                         .err_at
                         .iter()

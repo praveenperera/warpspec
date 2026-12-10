@@ -1015,7 +1015,7 @@ fn view_fingerprints_the_view_without_state_words() {
         // W[x] fails at x = 3, which the build checks before the successor is kept
         if v == "Picky" {
             assert!(src.contains("if !view_ok(t)"), "{v}");
-            assert!(vc.ok.contains("<= 2"), "{v}: {}", vc.ok);
+            assert!(vc.ok.code().contains("<= 2"), "{v}: {}", vc.ok);
         }
     }
     // TLC stops on the first initial state whose view fails, after checking those before
@@ -1228,7 +1228,7 @@ fn view_errors_and_substitutions_follow_tlc() {
             (
                 m.init_views,
                 m.init_error == Some(crate::InitStop::View),
-                vc.ok == "false"
+                vc.ok.is_false()
             ),
             (kept, init_error, fails),
             "{rest}"
@@ -1277,7 +1277,7 @@ fn view_errors_and_substitutions_follow_tlc() {
         &cfg("VIEW Typed\nCONSTANT A = a_1\n"),
     )
     .unwrap();
-    assert_eq!(m.view.as_ref().map(|v| v.ok.as_str()), Some("false"));
+    assert_eq!(m.view.as_ref().map(|v| v.ok.code()), Some("false"));
     assert_eq!(m.init_error, Some(crate::InitStop::View));
 }
 

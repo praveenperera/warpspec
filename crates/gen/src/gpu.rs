@@ -188,9 +188,9 @@ pub(crate) fn init_raises(model: &Model) -> Option<Blocker> {
 /// fail an Assert: the kernels report it as an encoding overflow or another error, while TLC
 /// exits 14 for it, which the CPU runner tells apart; none when nothing asserts
 pub(crate) fn asserts(model: &Model) -> Option<Blocker> {
-    let asserts = |checks: &[(String, crate::stage::Kind)]| {
+    fn asserts<C>(checks: &[(C, crate::stage::Kind)]) -> bool {
         checks.iter().any(|(_, k)| *k == crate::stage::Kind::Assert)
-    };
+    }
     // a [][A]_v conjunct that asserts, whose failure TLC exits 14 for too
     let property = model.live.actions.iter().find(|(_, k)| {
         model
@@ -229,7 +229,9 @@ pub(crate) fn asserts(model: &Model) -> Option<Blocker> {
 /// a successor Next generated: TLC counts that successor and its trace ends in it, while the
 /// kernels report the error as their parent's overflow; none when no such check raises
 pub(crate) fn raises_generated(model: &Model) -> Option<Blocker> {
-    let raises = |checks: &[(String, crate::stage::Kind)]| checks.iter().any(|(_, k)| k.raises());
+    fn raises<C>(checks: &[(C, crate::stage::Kind)]) -> bool {
+        checks.iter().any(|(_, k)| k.raises())
+    }
     let slot = model.slots.iter().find(|s| {
         s.constraint.as_ref().is_some_and(|c| raises(&c.checks))
             || raises(&s.cx.checks[s.cx.stages.past_next(s.cx.checks.len())])

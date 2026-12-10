@@ -290,7 +290,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 );
                 for (i, (code, kind)) in br.checks.iter().enumerate() {
                     if kind.early_overflow()
-                        && code != "true"
+                        && !code.is_true()
                         && !br
                             .err_at
                             .iter()
@@ -447,7 +447,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         );
         for i in mark.0..br.checks.len() {
             let (code, kind) = br.checks[i].clone();
-            if kind.overflows() && code != "true" {
+            if kind.overflows() && !code.is_true() {
                 if !br
                     .err_at
                     .iter()
@@ -1804,7 +1804,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             Err(m) => {
                 let raised = b.checks[..n]
                     .iter()
-                    .any(|(ok, k)| k.raises() && ok == "false");
+                    .any(|(ok, k)| k.raises() && ok.is_false());
                 b.checks.truncate(n);
                 b.err_at.truncate(ne);
                 b.forget_checks_from(n);
@@ -2224,11 +2224,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         for (i, b) in live.iter().enumerate() {
             for (idx, (c, kind)) in b.checks.iter().enumerate() {
                 let is_new = idx >= base.checks.len() || b.checks[idx] != base.checks[idx];
-                if !is_new || c == "true" {
+                if !is_new || c.is_true() {
                     continue;
                 }
                 let guarded = self.t(&mut merged, "bool", format!("({arm} != {i}i64) || ({c})"));
                 let check_ix = merged.checks.len();
+                let guarded = crate::stage::Cond::from(guarded);
                 merged.checks.push((guarded.clone(), *kind));
                 if kind.raises() {
                     merged.err_at.push((

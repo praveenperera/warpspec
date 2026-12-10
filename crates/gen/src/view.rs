@@ -165,7 +165,7 @@ impl View {
         if !cx
             .checks
             .iter()
-            .all(|(code, _)| const_bool(code) == Some(true))
+            .all(|(code, _)| const_bool(code.code()) == Some(true))
         {
             return Err(cannot(
                 "evaluating it fails or depends on more than the state, where TLC's printing stops",
@@ -500,7 +500,8 @@ impl Printer<'_, '_> {
         match self.g.ev(&mut cx, &None, &e) {
             Ok(V::C(CV::Bool(b)))
                 if cx.failed.is_none()
-                    && (cx.checks.iter()).all(|(code, _)| const_bool(code) == Some(true)) =>
+                    && (cx.checks.iter())
+                        .all(|(code, _)| const_bool(code.code()) == Some(true)) =>
             {
                 Some(b)
             }

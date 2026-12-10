@@ -674,7 +674,7 @@ fn holds(
     let beyond = "its value depends on more than a state's variables and its successor's";
     // over constants each check is a constant too, and one that fails is an error TLC raises
     for (code, kind) in &cx.checks {
-        match (const_bool(code), kind) {
+        match (const_bool(code.code()), kind) {
             (Some(true), _) => {}
             (Some(false), Kind::Assert) => {
                 return Err(fails("the first argument of Assert evaluated to FALSE"));

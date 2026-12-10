@@ -44,9 +44,11 @@ mod repr;
 mod rtfun;
 mod sparse;
 pub use repr::{Forms, Intv, Place, Repr, Seen};
+pub mod cond;
 pub mod expr;
 mod narrow;
 pub mod temp;
+pub use cond::Cond;
 pub use expr::StageExpr;
 pub use sparse::SparseHelpers;
 pub use words::Word;
@@ -1183,7 +1185,7 @@ pub struct Cx {
     pub init: bool,
     /// Each check as `!(guard) || (ok)`: it must hold when the guard does. Raise them with
     /// `Gen::check`, which merges checks of one condition into one with the guards OR-ed
-    pub checks: Vec<(String, Kind)>,
+    pub checks: Vec<(Cond, Kind)>,
     /// Where each condition's check is in `checks`, its guard temp (None: unguarded), and
     /// for `Kind::Error` its entry in `err_at`
     pub check_ix: HashMap<(String, CheckClass), CheckIx>,
@@ -1283,7 +1285,7 @@ pub struct Cx {
     /// index in `checks`: TLC raises it before evaluating the guards, domains and effects after
     /// it. Semantic/form overflows and raised sequence cuts are kept here too, with their kind,
     /// so later guards, assertions or constraints cannot hide or precede them
-    pub err_at: Vec<(String, usize, usize, usize, usize, Kind, usize)>,
+    pub err_at: Vec<(Cond, usize, usize, usize, usize, Kind, usize)>,
     /// the branch ends at a guard that is false wherever it is evaluated, after raising errors
     /// that hold under the guards before them, so it yields only those errors
     pub dead: bool,
@@ -1386,6 +1388,15 @@ impl Cx {
         let at = self.checks.len();
         self.stages.enter(stage, at);
         self.check_floor = at;
+    }
+
+    /// The kind of the first error check that fails wherever it is reached: staging met an
+    /// error TLC raises
+    pub fn always_raises(&self) -> Option<Kind> {
+        self.checks
+            .iter()
+            .find(|(c, k)| k.raises() && c.is_false())
+            .map(|(_, k)| *k)
     }
 
     /// Forgets everything that names a check from index `n` on, which the caller dropped
@@ -5999,7 +6010,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 (Some(a), Some(b)) if a == b => Some(a),
                 (Some(a), Some(b)) => Some(self.t(cx, "bool", format!("{a} | {b}"))),
             };
-            let code = render(&g);
+            let code = Cond::from(render(&g));
             cx.checks[i].0 = code.clone();
             if let Some(ei) = err_ix {
                 cx.err_at[ei].0 = code;
@@ -6008,7 +6019,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Self::witness_raised(cx, i, ok, kind);
             return;
         }
-        let code = render(&guard);
+        let code = Cond::from(render(&guard));
         let check_i = cx.checks.len();
         // where no successor is built, an Append past a CONSTRAINT cap prunes nothing, and the
         // guards after it would read the value it cut short: it stops the run wherever the
@@ -16499,7 +16510,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let was = std::mem::replace(&mut cx.no_merge, true);
         let r = f(cx);
         cx.no_merge = was;
-        let added: Vec<(String, Kind)> = cx.checks.drain(n..).collect();
+        let added: Vec<(Cond, Kind)> = cx.checks.drain(n..).collect();
         let added_err_at: Vec<_> = cx.err_at.drain(ne..).collect();
         let added_cuts: Vec<_> = cx.cut.drain(nc..).collect();
         cx.forget_checks_from(n);
@@ -16529,7 +16540,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             } else if matches!(kind, Kind::Overflow(_)) {
                 ambigs.push(V::B(self.t(cx, "bool", format!("!({code})"))));
             } else {
-                let new_ix = self.push_check_ix(cx, code, kind);
+                let new_ix = self.push_check_ix(cx, code.to_string(), kind);
                 remap.insert(n + offset, new_ix);
             }
         }
@@ -16633,7 +16644,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let was = std::mem::replace(&mut cx.no_merge, true);
         let r = f(cx);
         cx.no_merge = was;
-        let added: Vec<(String, Kind)> = cx.checks.drain(n..).collect();
+        let added: Vec<(Cond, Kind)> = cx.checks.drain(n..).collect();
         let added_err_at: Vec<_> = cx.err_at.drain(ne..).collect();
         let added_cuts: Vec<_> = cx.cut.drain(nc..).collect();
         cx.forget_checks_from(n);
@@ -16664,7 +16675,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             if kind.raises() {
                 fails.push(V::B(self.t(cx, "bool", format!("!({code})"))));
             } else {
-                let new_ix = self.push_check_ix(cx, code, kind);
+                let new_ix = self.push_check_ix(cx, code.to_string(), kind);
                 remap.insert(n + offset, new_ix);
             }
         }
@@ -19694,9 +19705,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     Some(Ok(c)) => Ok(V::C(c)),
                     Some(Err(_))
-                        if n == "TLCSet"
-                            && cx.when.runs()
-                            && cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) =>
+                        if n == "TLCSet" && cx.when.runs() && cx.always_raises().is_some() =>
                     {
                         // an argument already emitted an unconditional Assert/Error check, which
                         // TLC hits before validating TLCSet's key
@@ -23743,10 +23752,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         cx.vars_read.extend(sub.vars_read);
         cx.used_prime |= sub.used_prime;
-        let sub_checks: Vec<(String, Kind)> = sub
+        let sub_checks: Vec<(Cond, Kind)> = sub
             .checks
             .into_iter()
-            .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
+            .filter(|(ok, k)| *k != Kind::Constrained && !ok.is_true())
             .collect();
         let init_r = if forall { 1u64 } else { 0u64 };
         let mut loop_body = format!(
@@ -27407,7 +27416,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     pub fn witness_checks(&self, out: &mut Cx, b: &Cx, gd: &V, open: &V) -> R<Vec<(String, Kind)>> {
         let mut oks = Vec::new();
         for (ok, np, nq, _, _, k, _) in &b.err_at {
-            if ok == "true" {
+            if ok.is_true() {
                 continue;
             }
             let mut pg = V::C(CV::Bool(true));
@@ -27428,7 +27437,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         for (ok, k) in &b.checks {
             if matches!(k, Kind::Overflow(_))
-                && ok != "true"
+                && !ok.is_true()
                 && !b
                     .err_at
                     .iter()

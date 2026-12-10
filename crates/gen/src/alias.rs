@@ -370,7 +370,7 @@ impl<'a> Alias<'a> {
         // over constants each check the stager raised is a constant too: one that fails is an
         // error TLC raises on this state, such as a failed Assert under ENABLED
         for (code, kind) in &cx.checks {
-            match (const_bool(code), kind) {
+            match (const_bool(code.code()), kind) {
                 (Some(true), _) => {}
                 (Some(false), Kind::Error(_) | Kind::Assert) => {
                     return Ok(Aliased::EvalError(

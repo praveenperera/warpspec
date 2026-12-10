@@ -244,11 +244,11 @@ fn from_err(m: String) -> Found {
 }
 
 /// First failed raising check in `checks`, if any, preserving evaluation order
-fn failed_check(checks: &[(String, Kind)]) -> Option<Found> {
+fn failed_check(checks: &[(crate::stage::Cond, Kind)]) -> Option<Found> {
     let (c, k) = checks
         .iter()
-        .find(|(c, k)| k.raises() && const_bool(c) != Some(true))?;
-    if const_bool(c).is_none() {
+        .find(|(c, k)| k.raises() && const_bool(c.code()) != Some(true))?;
+    if const_bool(c.code()).is_none() {
         return Some(Found::Refused(format!(
             "a check of the invariant is not constant: {c}"
         )));
@@ -334,7 +334,7 @@ fn next_error<'a>(
         }
         if b.checks
             .iter()
-            .any(|(c, k)| k.raises() && const_bool(c) == Some(false))
+            .any(|(c, k)| k.raises() && const_bool(c.code()) == Some(false))
         {
             return Found::Refused(
                 "Next raises an error whose message the staging does not keep".into(),
@@ -425,9 +425,9 @@ fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<boo
         if let Some((chk, _)) = cx
             .checks
             .iter()
-            .find(|(chk, k)| k.raises() && const_bool(chk) != Some(true))
+            .find(|(chk, k)| k.raises() && const_bool(chk.code()) != Some(true))
         {
-            return Err(Found::Refused(if const_bool(chk).is_none() {
+            return Err(Found::Refused(if const_bool(chk.code()).is_none() {
                 format!("a check of {what} is not constant: {chk}")
             } else {
                 format!("{what} raises an error whose message the staging does not keep")

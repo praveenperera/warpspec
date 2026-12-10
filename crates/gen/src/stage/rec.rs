@@ -261,9 +261,9 @@ struct Step {
 /// What staging a loop body saves of the context around it
 struct Outer {
     stmts: Vec<crate::stage::Stmt>,
-    checks: Vec<(String, Kind)>,
+    checks: Vec<(Cond, Kind)>,
     check_ix: HashMap<(String, CheckClass), CheckIx>,
-    err_at: Vec<(String, usize, usize, usize, usize, Kind, usize)>,
+    err_at: Vec<(Cond, usize, usize, usize, usize, Kind, usize)>,
     cut: Vec<Cut>,
     narrowing: Vec<Vec<narrow::Raised>>,
     truncs: usize,
@@ -317,7 +317,7 @@ impl Outer {
     }
 
     /// Restores the context, returning the body's statements and checks
-    fn leave(self, cx: &mut Cx) -> (Vec<crate::stage::Stmt>, Vec<(String, Kind)>, bool) {
+    fn leave(self, cx: &mut Cx) -> (Vec<crate::stage::Stmt>, Vec<(Cond, Kind)>, bool) {
         let stmts = std::mem::replace(&mut cx.stmts, self.stmts);
         let checks = std::mem::replace(&mut cx.checks, self.checks);
         // a body that ended its branch or forked cannot be a loop's step, nor one that
