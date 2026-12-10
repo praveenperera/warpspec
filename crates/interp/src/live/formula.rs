@@ -474,8 +474,9 @@ impl<'m, 'p> Build<'m, 'p> {
             &mut tick,
         )
         .map_err(refuse)?;
-        // every temporal conjunct was a \A over no values, or no behavior violates it
-        if plan.checks.is_empty() {
+        // every temporal conjunct's negation is FALSE, which TLC refuses (exit 77); a negation
+        // whose tableau has no node, such as <>TRUE's, leaves no check, and TLC passes it
+        if plan.tautology {
             return Err(tautology());
         }
         // TLC expands each SF into a 2-way disjunction in DNF using 32-bit int counts, so 31

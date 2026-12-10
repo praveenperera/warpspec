@@ -6,6 +6,9 @@
 //! and every node on each new successor, so a predicate that fails in any node it reaches is
 //! TLC's error (exit 255), though no behavior reaches that node. Dropping such particles as
 //! inconsistent once gave a pass (0), an invariant violation (12) or a deadlock (75) there.
+//! TLC translates an IF whose guard it computes, a LET and a quantifier over no values as
+//! what they hold, so `(IF TRUE THEN TRUE ELSE x = 0) \/ <>Bad` is `TRUE \/ <>Bad`, which
+//! folds to TRUE and never reads Bad, while a call or a disjunction stays one predicate.
 //! TLC's answers and counts are from TLC 2026.11.28
 
 use crate::support::{BACKENDS, check, write_spec};
@@ -17,6 +20,9 @@ struct Case {
     inv: &'static str,
     prop: &'static str,
     exit: i32,
+    /// Tier 0's exit: it refuses (1) where TLC stops with an error, as it cannot word it, and
+    /// where it reaches an atom error TLC's node short-circuits past
+    tier0: i32,
     counts: (u64, u64, u64),
 }
 
@@ -29,6 +35,7 @@ const CASES: &[Case] = &[
         inv: "x < 4",
         prop: "(<<x>>[2] = 1) \\/ <>TRUE",
         exit: 255,
+        tier0: 1,
         counts: (1, 1, 1),
     },
     Case {
@@ -37,6 +44,7 @@ const CASES: &[Case] = &[
         inv: "x < 4",
         prop: "<>TRUE \\/ (<<x>>[2] = 1)",
         exit: 255,
+        tier0: 1,
         counts: (1, 1, 1),
     },
     Case {
@@ -45,6 +53,7 @@ const CASES: &[Case] = &[
         inv: "x < 4",
         prop: "[](<<x>>[2] = 1) \\/ <>TRUE",
         exit: 0,
+        tier0: 1,
         counts: (4, 3, 0),
     },
     Case {
@@ -53,6 +62,7 @@ const CASES: &[Case] = &[
         inv: "x < 4",
         prop: "<>TRUE \\/ [](<<x>>[2] = 1)",
         exit: 0,
+        tier0: 1,
         counts: (4, 3, 0),
     },
     Case {
@@ -61,6 +71,7 @@ const CASES: &[Case] = &[
         inv: "x # 2",
         prop: "(1 = x % x) \\/ <>TRUE",
         exit: 255,
+        tier0: 1,
         counts: (1, 1, 1),
     },
     Case {
@@ -69,6 +80,7 @@ const CASES: &[Case] = &[
         inv: "x < 5",
         prop: "(1 = x % x) \\/ <>TRUE",
         exit: 255,
+        tier0: 1,
         counts: (1, 1, 1),
     },
     Case {
@@ -77,6 +89,7 @@ const CASES: &[Case] = &[
         inv: "x < 4",
         prop: "(IF x = 1 THEN <<x>>[2] = 1 ELSE TRUE) \\/ <>TRUE",
         exit: 255,
+        tier0: 1,
         counts: (2, 2, 1),
     },
     Case {
@@ -85,6 +98,7 @@ const CASES: &[Case] = &[
         inv: "x < 4",
         prop: "[]((<<x>>[2] = 1) \\/ <>TRUE)",
         exit: 255,
+        tier0: 1,
         counts: (1, 1, 1),
     },
     Case {
@@ -93,6 +107,7 @@ const CASES: &[Case] = &[
         inv: "x < 4",
         prop: "(<<x>>[2] = 1) \\/ []TRUE",
         exit: 255,
+        tier0: 1,
         counts: (1, 1, 1),
     },
     Case {
@@ -101,6 +116,7 @@ const CASES: &[Case] = &[
         inv: "x < 4",
         prop: "(IF x = 1 THEN <<x>>[2] = 1 ELSE TRUE) /\\ <>FALSE",
         exit: 13,
+        tier0: 13,
         counts: (4, 3, 0),
     },
     Case {
@@ -109,6 +125,7 @@ const CASES: &[Case] = &[
         inv: "x < 4",
         prop: "<>(x = 5) \\/ ((<<x>>[2] = 1) \\/ <>TRUE)",
         exit: 255,
+        tier0: 1,
         counts: (1, 1, 1),
     },
     Case {
@@ -117,13 +134,86 @@ const CASES: &[Case] = &[
         inv: "x < 4",
         prop: "(x = 0 /\\ <>TRUE) \\/ (<<x>>[2] = 1)",
         exit: 255,
+        tier0: 1,
         counts: (1, 1, 1),
+    },
+    Case {
+        name: "an IF whose guard is TRUE picking TRUE, beside an eventually",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((IF TRUE THEN TRUE ELSE x = 0) \\/ <>Bad)",
+        exit: 0,
+        tier0: 0,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a \\A over no values beside an always",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((\\A i \\in {} : x = i) \\/ []Bad)",
+        exit: 0,
+        tier0: 0,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a LET whose body is an IF picking TRUE, beside an eventually",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((LET a == TRUE IN IF a THEN TRUE ELSE x = 0) \\/ <>Bad)",
+        exit: 0,
+        tier0: 0,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "an IF picking TRUE beside an eventually, a tautology",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "(IF TRUE THEN TRUE ELSE x = 0) \\/ <>(x = 1)",
+        exit: 77,
+        tier0: 1,
+        counts: (0, 0, 0),
+    },
+    Case {
+        name: "an eventually TRUE alone",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "<>TRUE",
+        exit: 0,
+        tier0: 0,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a \\E over no values beside an eventually failing predicate",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((\\E i \\in {} : x = i) \\/ <>Bad)",
+        exit: 255,
+        tier0: 1,
+        counts: (2, 2, 1),
+    },
+    Case {
+        name: "an IF picking a disjunction stays one predicate",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((IF TRUE THEN x = 0 \\/ x # 0 ELSE x = 0) \\/ <>Bad)",
+        exit: 255,
+        tier0: 1,
+        counts: (2, 2, 1),
+    },
+    Case {
+        name: "a call of an IF picking TRUE stays one predicate",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[](T \\/ <>Bad)",
+        exit: 255,
+        tier0: 1,
+        counts: (2, 2, 1),
     },
 ];
 
 fn spec(c: &Case) -> String {
     format!(
-        "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLES x\nInit == x = 0\nNext == {}\nSpec == Init /\\ [][Next]_<<x>>\nInv == {}\nProp == {}\n====\n",
+        "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLES x\nInit == x = 0\nNext == {}\nSpec == Init /\\ [][Next]_<<x>>\nInv == {}\nBad == <<x>>[2] = 1\nT == IF TRUE THEN TRUE ELSE x = 0\nProp == {}\n====\n",
         c.next, c.inv, c.prop
     )
 }
@@ -133,10 +223,8 @@ const CFG: &str = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADL
 #[test]
 fn a_boolean_constant_beside_a_predicate_keeps_tlc_s_tableau_nodes() {
     for c in CASES {
-        // tier 0 cannot word a liveness evaluation error as TLC does, so it refuses there
-        let interp = if c.exit == 255 { 1 } else { c.exit };
         let backends = BACKENDS.iter().map(|&b| (b, c.exit));
-        for (backend, want) in std::iter::once(("interp", interp)).chain(backends) {
+        for (backend, want) in std::iter::once(("interp", c.tier0)).chain(backends) {
             let dir = tempfile::tempdir().expect("temp dir");
             let (p, cfg) = write_spec(dir.path(), "M", &spec(c), CFG);
             let (code, v) = check(&p, &cfg, backend, &["--no-cache".to_string()]);
@@ -145,6 +233,10 @@ fn a_boolean_constant_beside_a_predicate_keeps_tlc_s_tableau_nodes() {
             let stats = match want {
                 1 => {
                     assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+                    continue;
+                }
+                77 => {
+                    assert_eq!(v["error"]["kind"], "tautology", "{at}: {v}");
                     continue;
                 }
                 255 => {

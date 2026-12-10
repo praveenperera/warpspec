@@ -489,6 +489,41 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
         Ok(Tf::State(k, true))
     }
 
+    /// The part `e` of PROPERTY `name` that TLC translates below temporal level, as TLC builds
+    /// it: a label, a LET, an IF whose guard TLC computes on no state and a quantifier over no
+    /// values stand for what they hold, which may be a Boolean the formula around folds, and
+    /// any other part is one leaf, since TLC wraps the parts it translates only for `/\`,
+    /// `\/`, `~`, `=>`, a quantifier over values and a call (`Liveness.astToLiveAppl`)
+    fn state_part(
+        &mut self,
+        name: &str,
+        e: &'p H::Node,
+        env: &H::Env,
+        depth: u32,
+    ) -> Result<Tf, H::Error> {
+        if depth > MAX_UNFOLD_DEPTH {
+            return Err(self.too_deep(name));
+        }
+        let d = depth + 1;
+        match self.host.shape(e, env) {
+            Shape::Label(x) => self.state_part(name, x, env, d),
+            Shape::Let => match self.host.unfold(e, env)? {
+                Some((b, en)) => self.state_part(name, b, &en, d),
+                None => self.leaf(name, e, env),
+            },
+            // a guard TLC cannot compute leaves both branches, which it wraps as one leaf
+            Shape::If(c, x, y) => match self.host.guard(c, env).ok().flatten() {
+                Some(b) => self.state_part(name, if b { x } else { y }, env, d),
+                None => self.leaf(name, e, env),
+            },
+            Shape::Quant(univ, binds, _) => match self.host.instances(binds, env) {
+                Ok(all) if all.is_empty() => Ok(Tf::Bool(univ)),
+                _ => self.leaf(name, e, env),
+            },
+            _ => self.leaf(name, e, env),
+        }
+    }
+
     /// The temporal formula `e` of PROPERTY `name` in `env`; anything outside the fragment TLC
     /// checks is the host's refusal
     pub fn formula(&mut self, name: &str, e: &'p H::Node, env: &H::Env) -> Result<Tf, H::Error> {
@@ -513,7 +548,7 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             // TLC translates a part SANY levels a state predicate through its own parts,
             // whose highest may be an action
             LiveLevel::State if self.tlc_level(e, env, depth) <= Level::State => {
-                return self.leaf(name, e, env);
+                return self.state_part(name, e, env, depth);
             }
             LiveLevel::State | LiveLevel::Action => {
                 return Err(self.host.refuse(format!(
