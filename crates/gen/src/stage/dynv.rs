@@ -610,10 +610,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             Ty::Bool => V::B(self.h_call(cx, "bool", "get_bool", h)),
             Ty::Enum(u) => {
                 let tab = self.h_table(u)?;
+                // a plain loop rather than a closure, so the LIR frontend lowers it; the first
+                // match's index, or u64::MAX when the handle is no member
                 let at = self.t(
                     cx,
                     "u64",
-                    format!("{tab}.iter().position(|&x| x == {h}).map_or(u64::MAX, |i| i as u64)"),
+                    format!(
+                        "{{ let mut i = 0usize; let mut at = u64::MAX; while at == u64::MAX && i < {tab}.len() {{ if {tab}[i] == {h} {{ at = i as u64; }} i += 1; }} at }}"
+                    ),
                 );
                 let k = overflow(Why::EncodingLimit, "enum", "a value of its universe");
                 self.check(cx, format!("{at} != u64::MAX"), k);
@@ -634,11 +638,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 let mut ws = Vec::new();
                 for c in 0..u.words() {
                     let n = (u.len() - 64 * c).min(64);
+                    // each member's first index in the universe by a plain loop, so the LIR
+                    // frontend lowers it; a member outside the universe clears `all`
                     let w = self.t(
                         cx,
                         "(u64, bool)",
                         format!(
-                            "{{ let mut w = 0u64; let mut all = true; for &x in {ms}.0 {{ match {tab}.iter().position(|&y| y == x) {{ Some(i) if i / 64 == {c} => w |= 1u64 << (i % 64), Some(_) => {{}} None => all = false }} }} (w, all) }}"
+                            "{{ let mut w = 0u64; let mut all = true; for &x in {ms}.0 {{ let mut i = 0usize; let mut found = false; while !found && i < {tab}.len() {{ if {tab}[i] == x {{ found = true; }} else {{ i += 1; }} }} if !found {{ all = false; }} else if i / 64 == {c} {{ w |= 1u64 << (i % 64); }} }} (w, all) }}"
                         ),
                     );
                     let k = overflow(Why::EncodingLimit, "set", "members of its universe");
