@@ -141,6 +141,14 @@ pub enum Verdict {
         property: String,
         lasso: Lasso,
     },
+    /// Evaluating a `[][A]_v` conjunct of a PROPERTY on a simulated step raised an error,
+    /// which TLC's simulator reports as that property's failure (exit 13); `assert` when a
+    /// false Assert raised it
+    ActionPropertyError {
+        property: String,
+        message: String,
+        assert: bool,
+    },
     /// TLC rejected the temporal formula before checking states (exit 255)
     TemporalError {
         property: String,

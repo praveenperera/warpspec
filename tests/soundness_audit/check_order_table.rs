@@ -70,15 +70,18 @@ enum Tlc {
     Ok,
     /// The exit code, the false invariant or property, and the values of `x` along the trace
     Violated(i32, &'static str, &'static [i64]),
-    /// The exit code of an error whose message holds this text
-    Error(i32, &'static str),
+    /// The exit code of an error whose message holds this text, and the values of `x` along
+    /// the trace
+    Error(i32, &'static str, &'static [i64]),
+    /// The exit code alone, of `warpspec tlc`, whose output this does not read
+    Exit(i32),
 }
 
 impl Tlc {
     fn code(self) -> i32 {
         match self {
             Self::Ok => 0,
-            Self::Violated(code, ..) | Self::Error(code, _) => code,
+            Self::Violated(code, ..) | Self::Error(code, ..) | Self::Exit(code) => code,
         }
     }
 }
@@ -109,11 +112,11 @@ const CASES: &[Case] = &[
         defs: "Inv == x # 0\nC == Assert(FALSE, \"C-ERR\")",
         cfg: "INVARIANT Inv\nCONSTRAINT C\n",
         tlc: [
-            Tlc::Error(75, "Assert"),
-            Tlc::Error(75, "Assert"),
+            Tlc::Error(75, "Assert", &[]),
+            Tlc::Error(75, "Assert", &[]),
             Tlc::Violated(12, "Inv", &[0]),
             Tlc::Violated(12, "Inv", &[0]),
-            Tlc::Error(75, ""),
+            Tlc::Exit(75),
         ],
         bfs_counts: None,
         runs: ["TTTT", "-TTT", "TTRR", "-RRR", "TTTT"],
@@ -131,7 +134,7 @@ const CASES: &[Case] = &[
             Tlc::Violated(12, "Inv", &[0]),
             Tlc::Violated(12, "Inv", &[0]),
             Tlc::Violated(12, "Inv", &[0]),
-            Tlc::Error(75, ""),
+            Tlc::Exit(75),
         ],
         bfs_counts: None,
         runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
@@ -147,11 +150,11 @@ const CASES: &[Case] = &[
         ),
         cfg: "CONSTRAINT C\nACTION_CONSTRAINT A\n",
         tlc: [
-            Tlc::Error(14, "the CONSTRAINT"),
-            Tlc::Error(255, "the CONSTRAINT"),
-            Tlc::Error(255, "the CONSTRAINT"),
-            Tlc::Error(255, "the CONSTRAINT"),
-            Tlc::Error(14, ""),
+            Tlc::Error(14, "the CONSTRAINT", &[0, 1]),
+            Tlc::Error(255, "the CONSTRAINT", &[0, 1]),
+            Tlc::Error(255, "the CONSTRAINT", &[0]),
+            Tlc::Error(255, "the CONSTRAINT", &[0]),
+            Tlc::Exit(14),
         ],
         bfs_counts: None,
         runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
@@ -175,11 +178,11 @@ const CASES: &[Case] = &[
         defs: "A == Assert(FALSE, \"A-ERR\")",
         cfg: "ACTION_CONSTRAINT A\n",
         tlc: [
-            Tlc::Error(14, "the ACTION_CONSTRAINT"),
-            Tlc::Error(255, "the ACTION_CONSTRAINT"),
-            Tlc::Error(255, "the ACTION_CONSTRAINT"),
-            Tlc::Error(255, "the ACTION_CONSTRAINT"),
-            Tlc::Error(14, ""),
+            Tlc::Error(14, "the ACTION_CONSTRAINT", &[0, 0]),
+            Tlc::Error(255, "the ACTION_CONSTRAINT", &[0, 0]),
+            Tlc::Error(255, "the ACTION_CONSTRAINT", &[0]),
+            Tlc::Error(255, "the ACTION_CONSTRAINT", &[0]),
+            Tlc::Exit(14),
         ],
         bfs_counts: None,
         runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
@@ -246,11 +249,11 @@ const CASES: &[Case] = &[
         ),
         cfg: "INVARIANT Inv\nCONSTRAINT C\n",
         tlc: [
-            Tlc::Error(14, "the CONSTRAINT"),
-            Tlc::Error(255, "the CONSTRAINT"),
+            Tlc::Error(14, "the CONSTRAINT", &[0, 1]),
+            Tlc::Error(255, "the CONSTRAINT", &[0, 1]),
             Tlc::Violated(12, "Inv", &[0, 1]),
             Tlc::Violated(12, "Inv", &[0, 1]),
-            Tlc::Error(14, ""),
+            Tlc::Exit(14),
         ],
         bfs_counts: None,
         runs: ["TTTT", "-TTT", "TRRR", "-RRR", "TTTT"],
@@ -267,11 +270,50 @@ const CASES: &[Case] = &[
         ),
         cfg: "PROPERTY Prop\nCONSTRAINT C\n",
         tlc: [
-            Tlc::Error(14, "the CONSTRAINT"),
-            Tlc::Error(255, "the CONSTRAINT"),
+            Tlc::Error(14, "the CONSTRAINT", &[0, 1]),
+            Tlc::Error(255, "the CONSTRAINT", &[0, 1]),
             Tlc::Violated(13, "Prop", &[0, 1]),
             Tlc::Violated(13, "Prop", &[0, 1]),
-            Tlc::Error(14, ""),
+            Tlc::Exit(14),
+        ],
+        bfs_counts: None,
+        runs: ["TTTT", "-RRR", "TRRR", "-RRR", "RRRR"],
+    },
+    // successor: an action property's error is the property's failure in simulation (exit
+    // 13), traced through the step
+    Case {
+        name: "PropError",
+        init: "x = 0",
+        next: "x' = 1",
+        defs: "Prop == [][IF x' = 1 THEN Assert(FALSE, \"P-ERR\") ELSE TRUE]_x",
+        cfg: "PROPERTY Prop\n",
+        tlc: [
+            Tlc::Error(14, "action property Prop", &[0, 1]),
+            Tlc::Error(13, "action property Prop", &[0, 1]),
+            Tlc::Error(13, "action property Prop", &[0, 1]),
+            Tlc::Error(13, "action property Prop", &[0, 1]),
+            Tlc::Exit(14),
+        ],
+        bfs_counts: Some((2, 2)),
+        runs: ["RTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
+    },
+    // successor: an action property's error before a CONSTRAINT's in simulation, after it in
+    // the search
+    Case {
+        name: "PropErrorConstraint",
+        init: "x = 0",
+        next: "x' = 1",
+        defs: concat!(
+            "Prop == [][IF x' = 1 THEN Assert(FALSE, \"P-ERR\") ELSE TRUE]_x\n",
+            "C == IF x = 1 THEN Assert(FALSE, \"C-ERR\") ELSE TRUE"
+        ),
+        cfg: "PROPERTY Prop\nCONSTRAINT C\n",
+        tlc: [
+            Tlc::Error(14, "the CONSTRAINT", &[0, 1]),
+            Tlc::Error(255, "the CONSTRAINT", &[0, 1]),
+            Tlc::Error(13, "action property Prop", &[0, 1]),
+            Tlc::Error(13, "action property Prop", &[0, 1]),
+            Tlc::Exit(14),
         ],
         bfs_counts: None,
         runs: ["TTTT", "-RRR", "TRRR", "-RRR", "RRRR"],
@@ -296,6 +338,16 @@ fn spec(case: &Case) -> (String, String) {
     )
 }
 
+/// Asserts the values of `x` along the trace of report `v` are `xs`, where no trace is none
+fn assert_trace(at: &str, v: &Value, xs: &[i64]) {
+    let trace: Vec<Value> = v["trace"]
+        .as_array()
+        .map(|t| t.iter().map(|s| s["vars"]["x"].clone()).collect())
+        .unwrap_or_default();
+    let want: Vec<Value> = xs.iter().map(|&x| Value::from(x)).collect();
+    assert_eq!(trace, want, "{at}: {v}");
+}
+
 /// Asserts `warpspec check`'s report `v`, exiting `code`, is TLC's answer `want`
 fn assert_tlc(
     at: &str,
@@ -313,19 +365,14 @@ fn assert_tlc(
         ),
         Tlc::Violated(_, property, xs) => {
             assert_eq!(v["violation"]["property"], property, "{at}: {v}");
-            let trace: Vec<Value> = v["trace"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{at}: no trace: {v}"))
-                .iter()
-                .map(|s| s["vars"]["x"].clone())
-                .collect();
-            let want: Vec<Value> = xs.iter().map(|&x| Value::from(x)).collect();
-            assert_eq!(trace, want, "{at}: {v}");
+            assert_trace(at, v, xs);
         }
-        Tlc::Error(_, needle) => {
+        Tlc::Error(_, needle, xs) => {
             let message = v["error"]["message"].as_str().unwrap_or("");
             assert!(message.contains(needle), "{at}: {v}");
+            assert_trace(at, v, xs);
         }
+        Tlc::Exit(_) => unreachable!("{at}: `warpspec check` gives a report to read"),
     }
     if let (Mode::Bfs, Some((generated, distinct))) = (mode, counts) {
         // a search that stopped at a violation counts what it met before the stop

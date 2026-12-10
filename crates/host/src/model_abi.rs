@@ -950,7 +950,12 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         };
         // SAFETY: the caller's contract
         let codes = unsafe { items(p.init_codes.ptr, p.init_codes.len, "pruned.init_codes")? };
-        ensure!(codes.iter().all(|&c| c != 0), "pruned.init_codes holds a 0, which is no failure");
+        // each code is parsed here, once, so the walks that read it later cannot meet one
+        // the ABI does not define
+        ensure!(
+            codes.iter().all(|&c| warpspec_abi::check_order::PrunedCheck::from_code(c).is_some()),
+            "pruned.init_codes holds a code the ABI does not define (0 or an undefined flag set)"
+        );
         (Some(fns), &*Vec::leak(codes.to_vec()))
     };
     let intern = if vt.intern.is_null() {
@@ -2882,6 +2887,19 @@ mod tests {
         assert!(matches!(loaded.meta.init_replay, InitReplay::Indexed(_)));
         let many: &'static [u32] = Vec::leak(vec![0u32; 99]);
         refuse(&|v, _| v.init_at = U32Slice { ptr: many.as_ptr(), len: many.len() }, "init_at holds 99 places");
+
+        // a pruned initial state's code is parsed once, here: 0 is no failure, and an error
+        // flag with no invariant index is no code the ABI defines
+        for bad in [0, warpspec_abi::INV_EVAL_ERROR] {
+            let codes: &'static [u32] = Vec::leak(vec![bad]);
+            let pruned = &raw const *Box::leak(Box::new(ModelPruned {
+                init_codes: U32Slice { ptr: codes.as_ptr(), len: codes.len() },
+                traced: Some(Bridge::<P>::traced_pruned),
+                decode_var: Some(Bridge::<P>::decode_pruned),
+                decode_init_var: Some(Bridge::<P>::decode_init_pruned),
+            }));
+            refuse(&|v, _| v.pruned = pruned, "pruned.init_codes holds a code the ABI does not define");
+        }
 
         // version 11's runtime table ends before `prints`, so a non-writing runtime library is
         // conservatively treated as printing; version 12 reads `prints` directly

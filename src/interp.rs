@@ -1147,6 +1147,7 @@ fn run(
         warpspec_interp::Verdict::InvariantError { .. }
         | warpspec_interp::Verdict::InitError { .. }
         | warpspec_interp::Verdict::Assumption { .. }
+        | warpspec_interp::Verdict::ActionPropertyError { .. }
         | warpspec_interp::Verdict::TemporalError { .. } => true,
     };
     if matches!(how, Use::Cold | Use::Race) && handed {
@@ -1383,6 +1384,17 @@ fn verdict(
             }),
             stats: Some(Box::new(stats(s))),
         },
+        // TLC's simulator stops on the property's error with exit 13
+        V::ActionPropertyError {
+            property, assert, ..
+        } => Verdict::Error(EvalError::ActionProperty {
+            property,
+            raised: if assert {
+                Raised::Assert
+            } else {
+                Raised::Error
+            },
+        }),
         V::TemporalError { property, message } => Verdict::Error(EvalError::Temporal {
             property,
             failure: crate::outcome::TemporalFailure::Eval(message),

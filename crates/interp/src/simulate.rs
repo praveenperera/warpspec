@@ -421,7 +421,11 @@ fn run_inner(
                         if let Some(fail) = fail {
                             if step_fail.is_none() {
                                 let mut fail_path = path.as_slice().to_vec();
-                                fail_path.push((next_vals, Some(label)));
+                                // TLC's simulator traces a constraint's error up to the
+                                // successor's source, and any other failure through it
+                                if !matches!(fail, SimFail::Constraint(..)) {
+                                    fail_path.push((next_vals, Some(label)));
+                                }
                                 step_fail = Some(step_failure(prog, act, fail, &fail_path));
                             }
                             return Ok(sim.refuse_draws);
@@ -610,6 +614,15 @@ enum SimBreach {
     Error(String),
 }
 
+/// How a `[][A]_v` conjunct failed on a simulated step
+enum PropBreach {
+    False,
+    /// Its value is not a Boolean
+    NotBoolean(String),
+    /// Evaluating it raised this error
+    Raised(Fault),
+}
+
 /// Why a simulated state's checks stopped the walk
 enum SimFail {
     /// The CONSTRAINT or ACTION_CONSTRAINT raised an error
@@ -617,7 +630,7 @@ enum SimFail {
     /// The invariant at this index is false or raised an error
     Invariant(usize, SimBreach),
     /// The `[][A]_v` conjunct at this index is false or raised an error
-    ActionProperty(usize, SimBreach),
+    ActionProperty(usize, PropBreach),
     /// The interpreter cannot decide the check, which stops the simulation
     Fault(Fault),
 }
@@ -778,7 +791,7 @@ fn step_failure(
         SimFail::ActionProperty(k, breach) => {
             let name = prog.action_props[k].0.clone();
             match breach {
-                SimBreach::False => (
+                PropBreach::False => (
                     Verdict::PropertyViolated {
                         kind: PropertyKind::Action,
                         property: name.clone(),
@@ -791,24 +804,43 @@ fn step_failure(
                         &format!("Error: Action property {name} is violated."),
                     ),
                 ),
-                SimBreach::Error(message) => (
-                    Verdict::NextError {
-                        action: Some(name.clone()),
-                        message,
-                        cause: NextCause::Eval,
-                    },
-                    render_sim_trace(
-                        prog,
-                        path,
-                        "next evaluation",
-                        Some(&name),
-                        &format!("Error: Evaluating action property {name} failed."),
-                    ),
-                ),
+                PropBreach::NotBoolean(message) => {
+                    action_property_error(prog, path, name, message, false)
+                }
+                PropBreach::Raised(f) => {
+                    let assert = matches!(f, Fault::Assert(_));
+                    action_property_error(prog, path, name, f.message().to_string(), assert)
+                }
             }
         }
         SimFail::Fault(_) => unreachable!("a fault stops the simulation before it is reported"),
     }
+}
+
+/// The verdict and trace of a `[][A]_v` conjunct `name` whose evaluation raised `message`
+/// on the last step of `path`
+fn action_property_error(
+    prog: &Program,
+    path: &[(Vec<Value>, Option<Label>)],
+    name: String,
+    message: String,
+    assert: bool,
+) -> (Verdict, Trace) {
+    let trace = render_sim_trace(
+        prog,
+        path,
+        "action property evaluation",
+        Some(&name),
+        &format!("Error: Evaluating action property {name} failed."),
+    );
+    (
+        Verdict::ActionPropertyError {
+            property: name,
+            message,
+            assert,
+        },
+        trace,
+    )
 }
 
 /// Whether the CONSTRAINT keeps `next`, read at TLC level `level`
@@ -893,22 +925,22 @@ fn check_action_props(
     cur: &[Value],
     next: &[Value],
     level: u64,
-) -> Result<Option<(usize, SimBreach)>, Fault> {
+) -> Result<Option<(usize, PropBreach)>, Fault> {
     m.level.set(level);
     let cx = Ctx::succ(Some(cur), St::Full(next));
     for (idx, (_, prop)) in prog.action_props.iter().enumerate() {
         match m.eval(prop, &None, &cx) {
             Ok(Value::Bool(true)) => {}
-            Ok(Value::Bool(false)) => return Ok(Some((idx, SimBreach::False))),
+            Ok(Value::Bool(false)) => return Ok(Some((idx, PropBreach::False))),
             Ok(v) => {
                 return Ok(Some((
                     idx,
-                    SimBreach::Error(format!("Action property evaluated to non-Boolean {v}")),
+                    PropBreach::NotBoolean(format!("Action property evaluated to non-Boolean {v}")),
                 )));
             }
             Err(Fault::Unsupported(w)) => return Err(Fault::Unsupported(w)),
             Err(Fault::MaybeEval(w)) => return Err(Fault::MaybeEval(w)),
-            Err(f) => return Ok(Some((idx, SimBreach::Error(f.message().to_string())))),
+            Err(f) => return Ok(Some((idx, PropBreach::Raised(f)))),
         }
     }
     Ok(None)
