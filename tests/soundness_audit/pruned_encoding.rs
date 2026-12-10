@@ -7,20 +7,27 @@
 //! The compiled checks now stop on the value before any of them reads it, and tier 0, which
 //! has no encoding to outgrow, gives TLC's verdict
 
+use serde_json::Value;
+
 use crate::harness::AUTO_COLD;
 use crate::support::check_all_modes;
 
 /// Checks module `name` of `body` (after `EXTENDS Integers, Sequences, TLC`) with the cfg
-/// lines `cfg` after `INIT Init`/`NEXT Next`, wanting the compiled checks to stop on the
-/// encoding and tier 0 to report TLC's violation of `inv` (exit 12)
-fn assert_stops_before_reading(name: &str, body: &str, cfg: &str, inv: &str) {
+/// lines `cfg` after `INIT Init`/`NEXT Next`, wanting every compiled check to stop on the
+/// encoding and passing tier 0's exit code and JSON to `tier0`, which has no encoding to
+/// outgrow and gives TLC's answer
+fn assert_compiled_stop(
+    name: &str,
+    body: &str,
+    cfg: &str,
+    tier0: impl Fn(&str, Option<i32>, &Value),
+) {
     let dir = tempfile::tempdir().expect("a temp dir");
     let tla = format!("---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\n{body}\n====\n");
     let cfg = format!("INIT Init\nNEXT Next\n{cfg}\nCHECK_DEADLOCK FALSE\n");
     check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
         if at.split(' ').any(|w| w == AUTO_COLD) {
-            assert_eq!(code, Some(12), "{at}: {v}");
-            assert_eq!(v["violation"]["property"], inv, "{at}: {v}");
+            tier0(at, code, v);
             return;
         }
         assert_eq!(code, Some(1), "{at}: {v}");
@@ -29,29 +36,37 @@ fn assert_stops_before_reading(name: &str, body: &str, cfg: &str, inv: &str) {
     });
 }
 
-/// Checks module `name` as [`assert_stops_before_reading`] does, wanting tier 0 to stop
-/// with TLC's exit `exit` and error `kind`, its trace ending at the successor whose `s` TLC
-/// prints, unpacked, as `<<2>>`
+/// Checks module `name` as [`assert_compiled_stop`] does, wanting tier 0 to report TLC's
+/// violation of `inv` (exit 12)
+fn assert_stops_before_reading(name: &str, body: &str, cfg: &str, inv: &str) {
+    assert_compiled_stop(name, body, cfg, |at, code, v| {
+        assert_eq!(code, Some(12), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], inv, "{at}: {v}");
+    });
+}
+
+/// Checks module `name` as [`assert_compiled_stop`] does, wanting tier 0 to stop with TLC's
+/// exit `exit` and error `kind`
+fn assert_stops_before_raising(name: &str, body: &str, cfg: &str, exit: i32, kind: &str) {
+    assert_compiled_stop(name, body, cfg, |at, code, v| {
+        assert_eq!(code, Some(exit), "{at}: {v}");
+        assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+    });
+}
+
+/// Checks module `name` as [`assert_stops_before_raising`] does, wanting tier 0's trace to
+/// end at the successor whose `s` TLC prints, unpacked, as `<<2>>`
 fn assert_stops_before_printing(name: &str, body: &str, cfg: &str, exit: i32, kind: &str) {
-    let dir = tempfile::tempdir().expect("a temp dir");
-    let tla = format!("---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\n{body}\n====\n");
-    let cfg = format!("INIT Init\nNEXT Next\n{cfg}\nCHECK_DEADLOCK FALSE\n");
-    check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
-        if at.split(' ').any(|w| w == AUTO_COLD) {
-            assert_eq!(code, Some(exit), "{at}: {v}");
-            assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
-            let trace: Vec<&str> = v["trace"]
-                .as_array()
-                .unwrap_or_else(|| panic!("{at}: no trace: {v}"))
-                .iter()
-                .map(|s| s["tla"]["s"].as_str().unwrap_or_default())
-                .collect();
-            assert_eq!(trace, ["<<0>>", "<<2>>"], "{at}: {v}");
-            return;
-        }
-        assert_eq!(code, Some(1), "{at}: {v}");
-        assert_eq!(v["result"], "stopped", "{at}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+    assert_compiled_stop(name, body, cfg, |at, code, v| {
+        assert_eq!(code, Some(exit), "{at}: {v}");
+        assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+        let trace: Vec<&str> = v["trace"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{at}: no trace: {v}"))
+            .iter()
+            .map(|s| s["tla"]["s"].as_str().unwrap_or_default())
+            .collect();
+        assert_eq!(trace, ["<<0>>", "<<2>>"], "{at}: {v}");
     });
 }
 
@@ -224,8 +239,140 @@ fn a_trace_prints_no_value_past_its_encoding() {
             255,
             "next_evaluation",
         ),
+        // a CONSTRAINT that never prunes but whose Assert fails on the successor: exit 14
+        (
+            "ConstraintAssert",
+            format!("{vars}\nNext == z' = z + 1 /\\ {except}\nCC == Assert(z # 1, \"stop\")"),
+            "INVARIANT TypeOK\nCONSTRAINT CC",
+            14,
+            "assert",
+        ),
     ];
     for (name, body, cfg, exit, kind) in &cases {
         assert_stops_before_printing(name, body, cfg, *exit, kind);
     }
+}
+
+/// An error TLC raises in Next before a later guard, or before a variable the step leaves
+/// unassigned, is checked on its own, without the rest of the successor's checks, and read
+/// the wrapped value there: where TLC divides by zero (exit 255) or reports the missing
+/// variable (exit 75), TLC 2026.11.28, warpspec passed or raised the division
+#[test]
+fn an_error_checked_on_its_own_reads_no_value_past_its_encoding() {
+    let vars = format!("VARIABLE s, z\n{SEQ_TYPE} /\\ z \\in 0..3\nInit == z = 0 /\\ s = <<0>>");
+    let except = "s' = [s EXCEPT ![1] = 2]";
+    let cases = [
+        // the division before a false guard
+        (
+            "ProbeDiv",
+            format!("{vars}\nNext == {except} /\\ z' = 1 \\div (s'[1] - 2) /\\ z > 0"),
+            255,
+            "next_evaluation",
+        ),
+        // the same inside an `\E`, whose guard over the bound variable is later
+        (
+            "FamilyDiv",
+            format!(
+                "{vars}\nNext == \\E i \\in 1..2 : {except} /\\ z' = i \\div (s'[1] - 2) /\\ i > 5"
+            ),
+            255,
+            "next_evaluation",
+        ),
+        // a division that holds on TLC's value, in a step that leaves w unassigned
+        (
+            "MissingVar",
+            format!(
+                "VARIABLE s, z, w\n{SEQ_TYPE} /\\ z \\in 0..3\nInit == z = 0 /\\ w = 0 /\\ s = <<0>>\nNext == {except} /\\ z' = 1 \\div (s'[1] - 1)"
+            ),
+            75,
+            "incomplete_successor",
+        ),
+    ];
+    for (name, body, exit, kind) in &cases {
+        assert_stops_before_raising(name, body, "INVARIANT TypeOK", *exit, kind);
+    }
+}
+
+/// A print in Next ran on the wrapped value before the encoding check stopped the run: TLC
+/// 2026.11.28 prints 2 and passes, where warpspec printed 1
+#[test]
+fn an_effect_reads_no_value_past_its_encoding() {
+    let body = format!(
+        "VARIABLE s, z\n{SEQ_TYPE}\nInit == z = 0 /\\ s = <<0>>\nNext == s' = [s EXCEPT ![1] = 2] /\\ PrintT(s'[1]) /\\ FALSE"
+    );
+    let prints = |v: &Value| -> Vec<String> {
+        v["prints"]
+            .as_array()
+            .map(|ps| {
+                ps.iter()
+                    .map(|p| p.as_str().unwrap_or_default().to_owned())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let tla =
+        format!("---- MODULE EffectPrint ----\nEXTENDS Integers, Sequences, TLC\n{body}\n====\n");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    check_all_modes(dir.path(), "EffectPrint", &tla, cfg, |at, code, v| {
+        if at.split(' ').any(|w| w == AUTO_COLD) {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(prints(v), ["2"], "{at}: {v}");
+            return;
+        }
+        assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+        // --compact and --spill still run a later slot's effects after an earlier slot
+        // stopped the run, whatever stopped it, so only the exact search prints in TLC's order
+        if at.ends_with(" exact") {
+            assert!(prints(v).is_empty(), "{at}: {v}");
+        }
+    });
+}
+
+/// An effect's own condition, and an error in the other arm of the IF the effect sits in,
+/// read the value too: TLC 2026.11.28 sets the register where the wrapped value said not to
+/// and fails `Inv` (exit 12), and divides by zero where the wrapped value did not (exit 255),
+/// where warpspec passed both
+#[test]
+fn an_effects_condition_reads_no_value_past_its_encoding() {
+    let set = format!(
+        "VARIABLE s, x, b\n{SEQ_TYPE} /\\ x \\in 0..2\nInv == TLCGet(1) = 0\n\
+         Init == s = <<0>> /\\ x = 0 /\\ b = TRUE /\\ TLCSet(1, 0)\n\
+         Next == \\/ /\\ x = 0 /\\ s' = [s EXCEPT ![1] = x + 2]\n\
+         \x20          /\\ b' = (IF s'[1] = 2 - x THEN TLCSet(1, 1) ELSE TRUE) /\\ FALSE\n\
+         \x20       \\/ /\\ x = 0 /\\ s' = s /\\ x' = 1 /\\ b' = b"
+    );
+    // --compact and --spill refuse a model that writes TLC's registers before they run it
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let tla =
+        format!("---- MODULE SetUnderIf ----\nEXTENDS Integers, Sequences, TLC\n{set}\n====\n");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    check_all_modes(dir.path(), "SetUnderIf", &tla, cfg, |at, code, v| {
+        if at.split(' ').any(|w| w == AUTO_COLD) {
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            return;
+        }
+        assert_eq!(code, Some(1), "{at}: {v}");
+        let kind = if at.ends_with(" exact") {
+            "encoding_overflow"
+        } else {
+            "runner"
+        };
+        assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
+    });
+    let div = format!(
+        "VARIABLE s, z, b\n{SEQ_TYPE} /\\ z \\in 0..3\nInit == s = <<0>> /\\ z = 0 /\\ b = TRUE\n\
+         Next == s' = [s EXCEPT ![1] = z + 2]\n\
+         \x20   /\\ b' = (IF z = 0 THEN (1 \\div (s'[1] - (2 - z))) = 0 ELSE PrintT(s'[1]))\n\
+         \x20   /\\ z' = z /\\ FALSE"
+    );
+    assert_stops_before_raising(
+        "DivBesidePrint",
+        &div,
+        "INVARIANT TypeOK",
+        255,
+        "next_evaluation",
+    );
 }

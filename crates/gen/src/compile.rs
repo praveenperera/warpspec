@@ -1751,8 +1751,6 @@ fn compile_staged(
             b.family.len(),
             b.effects.run().len(),
         );
-        // each error with whether it is raised inside an action composition and its check index
-        type Errs = Vec<(stage::Cond, stage::Kind, bool, usize)>;
         let mut at: BTreeMap<(usize, usize, usize, usize), Errs> = BTreeMap::new();
         for (ok, np, nq, nf, ne, k, check_ix) in &b.err_at {
             if b.dead || (*np, *nq, *nf, *ne) != full {
@@ -1774,6 +1772,7 @@ fn compile_staged(
         let mut min_pre = b.pre.len();
         for ((np, nq, nf, ne), mut oks) in at {
             oks.sort_by_key(|(_, _, composed, check_ix)| (*composed, *check_ix));
+            let oks = with_witnesses(&b, oks);
             // for a live family slot, an error inside a loop level (nf > 0) stays inline on
             // the slot rather than splitting into a separate probe slot that would scan the
             // whole domain before earlier members' successors are built and checked
@@ -1809,6 +1808,16 @@ fn compile_staged(
             p.family.truncate(nf);
             // errors raised inside the composition are ordered after pre-composition checks
             p.composed_from = oks.iter().position(|(_, _, composed, _)| *composed);
+            // the cuts name the probe's own checks
+            p.cut = b
+                .cut
+                .iter()
+                .filter_map(|c| {
+                    let ix = oks.iter().position(|o| o.3 == c.ix)?;
+                    Some(stage::Cut { ix, ..c.clone() })
+                })
+                .collect();
+            p.check_ix.clear();
             p.checks = oks.into_iter().map(|(c, k, _, _)| (c, k)).collect();
             // its checks are all Next's
             p.stages = stage::CheckStages::default();
@@ -1934,20 +1943,38 @@ fn compile_staged(
             b.checks.truncate(action_checks);
             b.forget_checks_from(action_checks);
             // a value staged past its encoding that nothing read is no fault TLC meets before
-            // the missing variable
-            let keep: BTreeSet<usize> = b
+            // the missing variable, but one a check kept here reads is
+            let mut keep: BTreeSet<usize> = b
                 .cut
                 .iter()
                 .filter(|c| c.kind.overflows() && c.why == stage::CutWhy::Short)
                 .map(|c| c.ix)
                 .chain(b.err_at.iter().map(|e| e.6))
+                .chain(b.checks.iter().enumerate().filter_map(|(i, (_, k))| {
+                    (k.raises() || *k == stage::Kind::Incomplete || k.early_overflow()).then_some(i)
+                }))
                 .collect();
-            for (i, (c, k)) in b.checks.iter_mut().enumerate() {
-                let stops = k.raises()
-                    || *k == stage::Kind::Incomplete
-                    || k.early_overflow()
-                    || keep.contains(&i);
-                if !stops {
+            loop {
+                let read: Vec<usize> = b
+                    .cut
+                    .iter()
+                    .filter(|c| c.kind.overflows() && !keep.contains(&c.ix))
+                    .filter(|c| {
+                        keep.iter().any(|&i| {
+                            b.checks
+                                .get(i)
+                                .is_some_and(|(ok, _)| emit::reads(&b.stmts, ok.code(), &c.value))
+                        })
+                    })
+                    .map(|c| c.ix)
+                    .collect();
+                if read.is_empty() {
+                    break;
+                }
+                keep.extend(read);
+            }
+            for (i, (c, _)) in b.checks.iter_mut().enumerate() {
+                if !keep.contains(&i) {
                     *c = "true".into();
                 }
             }
@@ -2650,6 +2677,36 @@ fn refuse_spec_constants(
 /// it computes, which need not fit the layout: TLC evaluates the CONSTRAINT on the successor
 /// before the ACTION_CONSTRAINT and needs no encoding for a value it prunes. Its statements join
 /// the branch's; None when the conjuncts hold on every such successor and raise no check
+/// Each error a probe checks, with whether it is raised inside an action composition and its
+/// check index
+type Errs = Vec<(stage::Cond, stage::Kind, bool, usize)>;
+
+/// A probe's errors `oks`, in the order TLC raises them, each after the checks of the values
+/// staged past their encoding that it reads and no error before it does: the probe checks only
+/// its errors, so without them one would read the value the encoding holds in place of TLC's
+fn with_witnesses(b: &Cx, oks: Errs) -> Errs {
+    let mut placed: BTreeSet<usize> = oks.iter().map(|o| o.3).collect();
+    let mut out = Vec::with_capacity(oks.len());
+    for ok in oks {
+        for c in &b.cut {
+            let Some((cond, k)) = b.checks.get(c.ix) else {
+                continue;
+            };
+            if c.kind.overflows()
+                && k.overflows()
+                && !placed.contains(&c.ix)
+                && emit::reads(&b.stmts, ok.0.code(), &c.value)
+            {
+                placed.insert(c.ix);
+                let composed = b.composed_from.is_some_and(|f| f <= c.ix);
+                out.push((cond.clone(), k.stopping(), composed, c.ix));
+            }
+        }
+        out.push(ok);
+    }
+    out
+}
+
 fn stage_constraint<'a>(
     g: &Gen<'a>,
     b: &mut Cx,

@@ -387,25 +387,39 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     let cons = pick_prunes(next.clone());
     let action_cons = pick_prunes(action.clone());
     let fp_cons = pick_prunes(fp.clone());
-    // the values a pruning reads, and on the first that may prune, those the checks on the
-    // pruned successor read
+    // the values a pruning reads, on the first that may prune those the checks on the pruned
+    // successor read, and where it may raise an error, which ends the trace at the successor,
+    // those the trace prints
     let mut pruning_pending = true;
-    let mut before_prune =
-        |lossy: &mut Lossy, from: std::ops::Range<usize>, roots: &[&str], prunes: bool| {
-            let mut reads = lossy.reach(roots);
-            if prunes && std::mem::take(&mut pruning_pending) {
-                reads.extend(pruned_roots.iter().copied());
-            }
-            lossy.take(from, &reads)
-        };
+    let mut before_prune = |lossy: &mut Lossy,
+                            from: std::ops::Range<usize>,
+                            roots: &[&str],
+                            prunes: bool,
+                            raises: bool| {
+        let mut reads = lossy.reach(roots);
+        if prunes && std::mem::take(&mut pruning_pending) {
+            reads.extend(pruned_roots.iter().copied());
+        }
+        if raises {
+            reads.extend(shown_roots.iter().copied());
+        }
+        lossy.take(from, &reads)
+    };
     let cons_refs: Vec<&str> = cons.iter().map(String::as_str).collect();
-    let pre_cons = before_prune(&mut lossy, next.clone(), &cons_refs, !cons.is_empty());
+    let pre_cons = before_prune(
+        &mut lossy,
+        next.clone(),
+        &cons_refs,
+        !cons.is_empty(),
+        false,
+    );
     stops_next.extend(pre_cons.into_iter().map(stop_of));
     let pre_constraint: Vec<Stop> = match &sl.constraint {
         Some(c) => {
             let mut roots: Vec<&str> = c.checks.iter().map(|(s, _)| s.code()).collect();
             roots.push(c.holds.code());
-            before_prune(&mut lossy, next.clone(), &roots, !c.holds.is_true())
+            let raises = c.checks.iter().any(|(_, k)| k.raises());
+            before_prune(&mut lossy, next.clone(), &roots, !c.holds.is_true(), raises)
                 .into_iter()
                 .map(stop_of)
                 .collect()
@@ -424,6 +438,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         to_action.clone(),
         &action_refs,
         !action_cons.is_empty(),
+        false,
     );
     stops_action.extend(pre_action.into_iter().map(stop_of));
     // a runtime CONSTRAINT reads the packed successor before fingerprinting does, so the
@@ -433,7 +448,8 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         Vec::new()
     } else {
         let fp_refs: Vec<&str> = fp_cons.iter().map(String::as_str).collect();
-        before_prune(&mut lossy, to_action, &fp_refs, !fp_cons.is_empty())
+        let raises = fp.clone().any(|i| sl.cx.checks[i].1.raises());
+        before_prune(&mut lossy, to_action, &fp_refs, !fp_cons.is_empty(), raises)
     };
     let stops_fp: Vec<Stop> = pre_fp.into_iter().map(stop_of).chain(stops_fp).collect();
     let placed: BTreeSet<usize> = lossy.taken().collect();

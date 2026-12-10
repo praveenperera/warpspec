@@ -99,8 +99,12 @@ impl Effects {
         self.0.as_ref().map_or(&[], |e| &e.run)
     }
 
-    fn push_run(&mut self, t: String) {
-        self.get().run.push(t);
+    /// Adds effect `t` to those the model runs; a value it reads that was staged past its
+    /// encoding is checked first, where the effect stands, so the effect never sees the value
+    /// the encoding holds in its place, as a guard does not
+    fn push_run(cx: &mut Cx, t: String) {
+        cx.raise_cuts_read_by(&t);
+        cx.effects.get().run.push(t);
     }
 
     fn push_start(&mut self, x: Start) {
@@ -699,7 +703,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 "u64",
                 format!("rt::reg_set({on}, {fx}, {i}i64, {code})"),
             );
-            cx.effects.push_run(t);
+            Effects::push_run(cx, t);
         }
         Ok(V::C(CV::Bool(true)))
     }
@@ -747,7 +751,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
         self.flush(cx, &mut o);
         let end = self.fresh(cx, "u64", format!("rt::pr_end({}, true)", o.tok));
-        cx.effects.push_run(end);
+        Effects::push_run(cx, end);
         Ok(())
     }
 
