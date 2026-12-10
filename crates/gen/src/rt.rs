@@ -160,6 +160,14 @@ impl Effects {
     }
 }
 
+/// How much staging has touched TLC's runtime operators, from [`Runtime::mark`]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct RtMark {
+    reads: u64,
+    sets: u64,
+    uses: u64,
+}
+
 /// The generator's side of the runtime operators
 #[derive(Default)]
 pub struct Runtime {
@@ -286,6 +294,17 @@ impl Runtime {
     /// How many uses of runtime operators have been staged so far
     pub fn uses(&self) -> u64 {
         self.uses.get()
+    }
+
+    /// The register reads and writes and runtime operator uses staged so far, which differs
+    /// from an earlier mark exactly where what was staged since touches TLC's runtime
+    /// operators, however often it runs one
+    pub fn mark(&self) -> RtMark {
+        RtMark {
+            reads: self.reads.get(),
+            sets: self.sets.get(),
+            uses: self.uses.get(),
+        }
     }
 
     /// Snapshot of runtime-operator tracking state, restored by [`Runtime::restore`] when a

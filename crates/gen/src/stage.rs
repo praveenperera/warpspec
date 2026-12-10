@@ -8692,10 +8692,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             | V::Var(..)
             | V::Map { .. }
             | V::RtFun(..) => return Ok(()),
-            V::Set(u, _) => Some(u.list.len()),
-            V::Elems(xs) => Some(xs.len()),
-            V::Sparse(_, _, ks) => Some(ks.len()),
-            V::X(_) | V::H(_) => None,
+            V::Set(..) | V::Elems(_) | V::Sparse(..) | V::X(_) | V::H(_) => {
+                Self::runtime_set_most(x)
+            }
         };
         match most {
             Some(n) if n <= bound => Ok(()),
@@ -8704,6 +8703,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                  -maxSetSize {}, which TLC lists or not depending on how it built the set",
                 self.read_builtins(|b| b.max_set_size())
             )),
+        }
+    }
+
+    /// The most members a runtime set `v` may hold, as its universe's bits that may be set or
+    /// its slots allow, or None for a described set, an interned value or a value that is not
+    /// a runtime set
+    fn runtime_set_most(v: &V) -> Option<usize> {
+        match v {
+            V::Set(u, ws) => Some(Self::bitset_may_len(u, ws)),
+            V::Elems(xs) => Some(xs.len()),
+            V::Sparse(_, _, ks) => Some(ks.len()),
+            V::X(sx) if let SetX::Tagged { set, .. } = &**sx => Self::runtime_set_most(set),
+            _ => None,
         }
     }
 
@@ -10089,7 +10101,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     // operand is empty; with a non-empty left operand and an empty right one
                     // TLC merges into a SetEnumValue (converting an interval and enforcing
                     // -maxSetSize), never returning an IntervalValue
-                    return match a {
+                    let merged = match a {
                         V::C(CV::Sym(ref s)) if let Sym::Interval(lo, hi) = **s => {
                             let n = (hi as i128 - lo as i128 + 1) as u128;
                             if n > self.value_vec_bound() as u128 {
@@ -10131,7 +10143,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             })))
                         }
                         other => Ok(other),
-                    };
+                    }?;
+                    return self.listed_bound(merged, build);
                 }
                 if staged && self.raising() && !self.reducible_comparable(&a, &b) {
                     if let (Some(mut a_elems), Some(b_elems)) =
@@ -10168,7 +10181,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let r = self.filter_set_by_mem(cx, &iter, &other, true)?;
                     return self.listed_bound(r, build);
                 }
-                return self.set_op_fast(cx, op, iter, other, build);
+                let r = self.set_op_fast(cx, op, iter, other, build)?;
+                return self.listed_bound(r, build);
             }
             // TLC's OPCODE_setdiff with reducible left operand: iterate left and test against right
             "\\" => {
@@ -10185,16 +10199,30 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             _ => {}
         }
-        self.set_op_fast(cx, op, a, b, build)
+        let r = self.set_op_fast(cx, op, a, b, build)?;
+        self.listed_bound(r, build)
     }
 
-    /// A `\cup`, `\cap` or `\` built member by member, bounded by `-maxSetSize` where TLC
-    /// lists it (`build`) and the generator knows its size
+    /// A `\cup`, `\cap` or `\` bounded by `-maxSetSize` where TLC lists it or may (`build`):
+    /// a constant by its size where TLC surely lists it, and a runtime set whose universe or
+    /// slots allow more members than the bound refused, since only the run counts its members
+    /// and TLC raises an error only where it lists them
     fn listed_bound(&self, v: V, build: SetBuild) -> R<V> {
-        if build == SetBuild::Listed
-            && let V::C(CV::Set(xs)) = &v
-        {
-            self.check_set_size(xs.len())?;
+        match (&v, build) {
+            (_, SetBuild::Lazy | SetBuild::Tested) | (V::C(_), SetBuild::Unknown) => {}
+            (V::C(CV::Set(xs)), SetBuild::Listed) => self.check_set_size(xs.len())?,
+            (V::C(_), SetBuild::Listed) => {}
+            (runtime, SetBuild::Listed | SetBuild::Unknown) => {
+                if let Some(most) = Self::runtime_set_most(runtime)
+                    && most as u64 > self.value_vec_bound()
+                {
+                    return Err(format!(
+                        "a set built at run time that may hold {most} members, past \
+                         -maxSetSize {}, which TLC bounds where it lists the set",
+                        self.read_builtins(|b| b.max_set_size())
+                    ));
+                }
+            }
         }
         Ok(v)
     }

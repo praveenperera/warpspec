@@ -571,13 +571,15 @@ pub(crate) fn generator_crashed(message: &str) -> bool {
 
 /// A runner stop where warpspec declines to answer because it cannot tell what TLC would
 /// answer: whether TLC recovers or rebuilds the counterexample's earlier states (under VIEW or
-/// SYMMETRY with a CONSTRAINT), TLC's totals where the search stopped, or a simulation whose
-/// constraint raised an error TLC checks in another order. Every other runner stop, such as
+/// SYMMETRY with a CONSTRAINT), TLC's totals where the search stopped, a simulation whose
+/// constraint raised an error TLC checks in another order, or a storage mode the cfg's VIEW
+/// rules out. Every other runner stop, such as
 /// the compiled pipeline and the interpreter disagreeing or a runner that died, is a fault
 pub(crate) fn sound_runner_refusal(message: &str) -> bool {
     (message.contains("whether TLC ") && message.contains(" is not known"))
         || message.contains("warpspec cannot give TLC's totals where its search stopped")
         || message.contains("so warpspec cannot answer as TLC does")
+        || message.contains("under the cfg's VIEW is not supported")
 }
 
 /// A generation stop on an initial value outside the range or shape warpspec inferred for its
@@ -1006,6 +1008,26 @@ mod tests {
             Some(1),
         );
         assert!(matches!(silent, Outcome::Fault { .. }), "{silent:?}");
+    }
+
+    #[test]
+    fn a_mode_the_view_rules_out_is_a_refusal_and_other_runner_errors_are_faults() {
+        let o = Outcome::from_report(
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","message":"--compact under the cfg's VIEW is not supported: a compact run checks the invariants of states whose view it has already seen, so it can report a violation TLC does not","hint":null}}"#,
+            Some(1),
+        );
+        assert!(
+            matches!(&o, Outcome::Refused { reason: Refusal::Unsupported, message } if message.starts_with("--compact under")),
+            "{o:?}"
+        );
+        let crashed = Outcome::from_report(
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"runner","message":"the runner stopped with signal 11","hint":null}}"#,
+            Some(1),
+        );
+        assert!(
+            matches!(&crashed, Outcome::Fault { kind, .. } if kind == "runner"),
+            "{crashed:?}"
+        );
     }
 
     #[test]

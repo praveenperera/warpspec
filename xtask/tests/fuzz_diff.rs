@@ -349,8 +349,10 @@ fn every_template_agrees_with_tlc_through_the_differential_checks() {
             if bfs != CheckResult::Agree {
                 continue;
             }
+            // `--compact` and `--spill` refuse any cfg with a VIEW before they run
+            let view = features.iter().any(|f| f.starts_with("view"));
             for check in [Check::Spill, Check::Jit] {
-                if t.skip_reason(check).is_some() {
+                if t.skip_reason(check).is_some() || (view && check == Check::Spill) {
                     continue;
                 }
                 assert_eq!(

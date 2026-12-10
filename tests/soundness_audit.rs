@@ -135,6 +135,9 @@ mod view;
 #[path = "soundness_audit/lazy_union.rs"]
 mod lazy_union;
 
+#[path = "soundness_audit/runtime_class_sets.rs"]
+mod runtime_class_sets;
+
 #[path = "soundness_audit/lazy_fingerprint.rs"]
 mod lazy_fingerprint;
 

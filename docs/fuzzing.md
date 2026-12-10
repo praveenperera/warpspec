@@ -134,7 +134,8 @@ cargo xtask fuzz diff --seed 7 --only 123 --keep-work --out /tmp/diff-7-123
 cargo xtask fuzz diff --count 500 --checks jit --out /tmp/diff-backends
 
 # 100 specs from one adversarial family (override, symmetry, hostile-text, multiplicity,
-# runtime-set-tuple, lazy-function, infinite-compare, subseq, temporal, tlcget-key)
+# runtime-set-tuple, lazy-function, infinite-compare, subseq, temporal, tlcget-key,
+# runtime-class-set)
 cargo xtask fuzz diff --template symmetry --count 100 --seed 7 --out /tmp/diff-sym
 ```
 
@@ -170,6 +171,7 @@ The generator steers clear of evaluation errors, which the `lazy-function`, `inf
 | `infinite-compare` | runtime sets of integers or sequences compared with `Nat`, `Int` or `Seq(Nat)` by `=`, `#`, `\in` and `\notin` an enumerated set holding the infinite set first or last, which TLC fails on unless it decides first, sometimes under a guard, a `TypeOK` or in `Next` |
 | `subseq` | `SubSeq(q, m, n)` with bounds drawn from the state (`0`, `Len(q) + 1`, `x`), which TLC's Sequences module fails on outside the sequence, in `Init`, actions and invariants |
 | `tlcget-key` | `TLCGet` of an argument that is no string or nonnegative integer, a constant (`TRUE`, `<<1>>`, `-1`, `{}`) or a value drawn from the state (`x = 1`, `{x}`, `[a \|-> x]`), read in an invariant on a kept or a pruned successor, a CONSTRAINT, an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on with its core error |
+| `runtime-class-set` | a filter over a state variable's set of pairs (`{p \in s : P}`), joined by `\cup`, `\cap` and `\` with built sets and products, under an `IF` that a cfg constant or the state decides, and assigned back to the variable. TLC builds the filter where the variable holds a built set and keeps it lazy where it holds an unbuilt one (an initial `{<<0, 0>>} \cup ({1} \X (0..1))` or a product), and merges a union or keeps its repeats the same way, so the predicate is pure, fails or prints, and the new set is enumerated, mapped or counted in the same step or left out of a `VIEW` |
 
 `--template random`, the default, is the typed generator above. Each template's spec `i` comes from the seed and `i` alone, like the random generator's.
 

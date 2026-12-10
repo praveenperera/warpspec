@@ -28,6 +28,10 @@
 //! - `tlcget-key`: `TLCGet` of an argument that is no string or nonnegative integer, constant
 //!   or drawn from the state, in an invariant on a kept or a pruned successor, a CONSTRAINT,
 //!   an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on
+//! - `runtime-class-set`: a filter over a state variable's set, which TLC builds where the set
+//!   it holds is built and keeps lazy where it is not, joined with built and lazy sets under an
+//!   `IF` a cfg constant or the state decides, with pure, failing or printing predicates, then
+//!   enumerated in the same step or kept out of a `VIEW`
 //!
 //! Each case is one module named [`MODULE`] and its cfg; a seed names one case on every platform
 
@@ -57,6 +61,7 @@ pub enum Template {
     Subseq,
     Temporal,
     TlcgetKey,
+    RuntimeClassSet,
 }
 
 /// Why a template skips a check before running it
@@ -68,7 +73,7 @@ pub struct SkipReason {
 
 impl Template {
     /// The adversarial families, without the random generator
-    pub const ADVERSARIAL: [Template; 10] = [
+    pub const ADVERSARIAL: [Template; 11] = [
         Template::Override,
         Template::Symmetry,
         Template::HostileText,
@@ -79,6 +84,7 @@ impl Template {
         Template::Subseq,
         Template::Temporal,
         Template::TlcgetKey,
+        Template::RuntimeClassSet,
     ];
 
     pub fn label(self) -> &'static str {
@@ -94,6 +100,7 @@ impl Template {
             Template::Subseq => "subseq",
             Template::Temporal => "temporal",
             Template::TlcgetKey => "tlcget-key",
+            Template::RuntimeClassSet => "runtime-class-set",
         }
     }
 
@@ -114,7 +121,8 @@ impl Template {
             | Template::InfiniteCompare
             | Template::Subseq
             | Template::Temporal
-            | Template::TlcgetKey => &[],
+            | Template::TlcgetKey
+            | Template::RuntimeClassSet => &[],
         }
     }
 
@@ -161,6 +169,7 @@ impl Template {
             Template::Subseq => subseq_spec(&mut rng),
             Template::Temporal => temporal_spec(&mut rng),
             Template::TlcgetKey => tlcget_key_spec(&mut rng),
+            Template::RuntimeClassSet => runtime_class_set_spec(&mut rng),
         })
     }
 }
@@ -1174,6 +1183,89 @@ fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
     }
 }
 
+/// A filter over state variable `s`, a set of pairs, joined with built and lazy sets and
+/// assigned back to `s`. TLC builds the filter where `s` holds a built set and keeps a lazy
+/// `SetPredValue` where it holds an unbuilt one (the initial `{<<0, 0>>} \cup ...` or a
+/// product), which agree only for a predicate that raises no error and prints nothing, and
+/// which merge into a union or keep its repeats as the run decides
+fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
+    let mut features = BTreeSet::from(["runtime_class_set"]);
+    let steps = rng.range(2, 4);
+    let (init, init_feature) = match rng.below(4) {
+        0 => ("{}", "init_empty"),
+        1 => ("{<<0, 1>>, <<1, 0>>}", "init_enum"),
+        2 => ("{<<0, 0>>} \\cup ({1} \\X (0..1))", "init_lazy_cup"),
+        _ => ("(0..1) \\X {0}", "init_product"),
+    };
+    features.insert(init_feature);
+    let (pred, pred_feature) = match rng.below(6) {
+        0 | 1 => (format!("p[1] >= n - {}", rng.range(0, 1)), "pred_pure"),
+        2 => ("p[2] # n".to_string(), "pred_pure"),
+        3 => ("6 \\div (p[1] - 1) > 0".to_string(), "pred_error"),
+        4 => ("<<1>>[p[2] + 1] = 1".to_string(), "pred_error"),
+        _ => ("PrintT(p) /\\ p[1] < n".to_string(), "pred_print"),
+    };
+    features.insert(pred_feature);
+    let filter = format!("{{p \\in s : {pred}}}");
+    let flag = rng.chance(1, 2);
+    let (rhs, rhs_feature) = match rng.below(7) {
+        0 => (format!("{filter} \\cup {{<<n, n>>}}"), "filter_cup"),
+        1 => (
+            format!("(IF Flag THEN {filter} ELSE s) \\cup {{<<n, 0>>}}"),
+            "if_const",
+        ),
+        2 => (
+            format!("(IF n % 2 = 0 THEN {filter} ELSE s) \\cup {{<<n, 1>>}}"),
+            "if_state",
+        ),
+        3 => (
+            format!("({filter} \\cup {{<<n, n>>}}) \\cap ((0..4) \\X (0..1))"),
+            "filter_cap",
+        ),
+        4 => (
+            format!("({filter} \\cup {{<<n, 0>>}}) \\ {{<<0, 0>>}}"),
+            "filter_diff",
+        ),
+        5 => (format!("{filter} \\cup ({{n}} \\X {{0, 1}})"), "filter_cup_lazy"),
+        _ => (filter.clone(), "filter_alone"),
+    };
+    features.insert(rhs_feature);
+    let (later, later_feature) = match rng.below(4) {
+        0 => ("\\E q \\in s' : t' = q[1]", "later_exists"),
+        1 => ("t' \\in {q[2] : q \\in s'}", "later_map"),
+        2 => ("t' = Cardinality(s') % 5", "later_count"),
+        _ => ("t' = t", "later_none"),
+    };
+    features.insert(later_feature);
+    let mut extra = String::new();
+    if rng.chance(1, 4) {
+        features.insert("view");
+        extra.push_str("VIEW View\n");
+    }
+    let mut body = String::new();
+    let _ = writeln!(body, "CONSTANTS Flag\nVARIABLES s, n, t");
+    let _ = writeln!(body, "View == <<n, t>>");
+    let _ = writeln!(body, "Init == s = {init} /\\ n = 0 /\\ t = 0");
+    let _ = writeln!(
+        body,
+        "Next == /\\ n < {steps}\n        /\\ n' = n + 1\n        /\\ s' = {rhs}\n        /\\ {later}"
+    );
+    let _ = writeln!(
+        body,
+        "TypeOK == s \\subseteq (0..4) \\X (0..4) /\\ n \\in 0..4 /\\ t \\in 0..4"
+    );
+    TextSpec {
+        module: wrap("", &body),
+        cfg: cfg(
+            &[format!("Flag = {}", if flag { "TRUE" } else { "FALSE" })],
+            &["TypeOK".to_string()],
+            &extra,
+            false,
+        ),
+        features,
+    }
+}
+
 /// Temporal properties covering phase/classification parity (`L :: []P` vs `[]P`, `[][](P)`,
 /// `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`, `<>[]P`, `[]<>P`, `P ~> Q`), constant-folding
 /// `IF` branches and boolean absorption with undefined atoms, beside `Next` and `Inv`
@@ -1350,8 +1442,13 @@ mod tests {
                         | "INIT" | "NEXT" | "SPECIFICATION" | "PROPERTY" => {
                             vec![rest]
                         }
-                        // `name = name` pairs: each model value is a declared constant
-                        "CONSTANTS" => rest.split(" = ").flat_map(|s| s.split(' ')).collect(),
+                        // `name = name` pairs: each model value is a declared constant, and a
+                        // constant may also take a boolean
+                        "CONSTANTS" => rest
+                            .split(" = ")
+                            .flat_map(|s| s.split(' '))
+                            .filter(|n| !matches!(*n, "TRUE" | "FALSE"))
+                            .collect(),
                         "CHECK_DEADLOCK" => vec![],
                         other => panic!("{}: unexpected cfg key {other}", t.label()),
                     };
@@ -1498,6 +1595,30 @@ mod tests {
                     "constraint",
                     "action_constraint",
                     "init",
+                ][..],
+            ),
+            (
+                Template::RuntimeClassSet,
+                &[
+                    "init_empty",
+                    "init_enum",
+                    "init_lazy_cup",
+                    "init_product",
+                    "pred_pure",
+                    "pred_error",
+                    "pred_print",
+                    "filter_cup",
+                    "if_const",
+                    "if_state",
+                    "filter_cap",
+                    "filter_diff",
+                    "filter_cup_lazy",
+                    "filter_alone",
+                    "later_exists",
+                    "later_map",
+                    "later_count",
+                    "later_none",
+                    "view",
                 ][..],
             ),
         ];

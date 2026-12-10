@@ -31,6 +31,9 @@ const MAX_FORM_DEPTH: u32 = 64;
 /// Maximum total elements across a constant `UNION` expanded to prove strict TLC ordering
 const MAX_UNION_ORDER_ELEMS: u128 = 16_384;
 
+/// The refusal for enumerating a `Held::Undecided` set
+const UNDECIDED_ENUMERATION: &str = "enumerating a set combined from one whose TLC representation (built or lazy) is decided only at run time: TLC enumerates a built set sorted, each member once, and an unbuilt union, intersection or difference in operand order, keeping repeats";
+
 /// Static TLC representation of one element of `UNION inner` when it enumerates once in TLC order
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum UnionElem {
@@ -61,6 +64,17 @@ pub(crate) enum SetShape {
     /// A set already normalized by TLC's state fingerprinting (sorted, each member once, no
     /// lazy filters), whose `Reducible` class is known only at run time
     Normalized,
+    /// A filter over a `Normalized` set (`{x \in s : P}` for a fingerprinted `s`): TLC builds
+    /// it eagerly where `s` is `Reducible` and keeps a lazy `SetPredValue` where it is not,
+    /// which agree only where the predicate raises no error and runs no TLC runtime operator.
+    /// `held` walks it to prove that, after which it enumerates as `Normalized` does
+    NormalizedWalk,
+    /// A set combining a `NormalizedWalk` set with a built or normalized one (such as
+    /// `{x \in s : P} \cup {y}`), whose TLC form only the run decides: a built set merged
+    /// without repeats, or an unbuilt union, intersection or difference keeping them. `held`
+    /// walks it to check its filters; assigning it records `AssignedSet::Opaque` and
+    /// enumerating it refuses
+    UndecidedWalk,
     /// An `IF` or `CASE` whose arms are all walkable sets (`Built*`, `Lazy*`, `Normalized`,
     /// `BranchWalk`) with differing shapes, so `held` forks on its condition before combining
     BranchWalk,
@@ -83,9 +97,17 @@ impl SetShape {
             SetShape::BuiltWalk
                 | SetShape::LazyWalk
                 | SetShape::BranchWalk
+                | SetShape::NormalizedWalk
+                | SetShape::UndecidedWalk
                 | SetShape::OpaqueBranch
                 | SetShape::Opaque
         )
+    }
+
+    /// Whether this set holds a filter over a set whose `Reducible` class only the run
+    /// decides (`NormalizedWalk` or `UndecidedWalk`), which `held` must walk to check
+    fn checks_filter(self) -> bool {
+        matches!(self, SetShape::NormalizedWalk | SetShape::UndecidedWalk)
     }
 
     /// Whether this set is known `Reducible` (`BuiltFlat` or `BuiltWalk`)
@@ -183,6 +205,19 @@ struct FormCtx<'b> {
     tainted: bool,
     /// State variables assumed `Normalized` via `Gen::view_flat_vars` during this shape walk
     view_vars: BTreeSet<String>,
+    /// Set when the walk classified a filter whose base has a `Reducible` class only the run
+    /// decides (`SetShape::NormalizedWalk`), even where an enclosing form is `Opaque`
+    runtime_class_filter: bool,
+}
+
+/// What `Gen::set_shape_with_deps` proves about a set expression
+struct ShapeInfo {
+    shape: SetShape,
+    /// The `VIEW`-flat state variables whose `Normalized` assumption the shape relied on
+    deps: BTreeSet<String>,
+    /// Whether the expression holds a filter over a set whose `Reducible` class only the run
+    /// decides, which TLC may evaluate eagerly or lazily (`FormCtx::runtime_class_filter`)
+    runtime_class_filter: bool,
 }
 
 /// A set TLC evaluated once, held as TLC's lazy value tree (`SetEnumValue`/`IntervalValue`,
@@ -200,6 +235,11 @@ pub(crate) enum Held<'a> {
     /// An already-fingerprinted set (sorted, each member once, no lazy filters) whose
     /// `Reducible` class is known only at run time
     Normalized(V),
+    /// A set whose value is known but whose TLC form only the run decides: a built
+    /// `SetEnumValue` where an operand is `Reducible`, else an unbuilt `SetCupValue`,
+    /// `SetCapValue`, `SetDiffValue` or `SetPredValue` keeping repeats. Membership reads the
+    /// value; enumerating it refuses, since its order and repeats follow that form
+    Undecided(V),
     /// `SetCupValue(a, b)`: enumerates `a` then `b` keeping repeats; `member` short-circuits
     Cup(Box<Held<'a>>, Box<Held<'a>>),
     /// `SetCapValue(a, b)`: enumerates `a` and tests `b.member` lazily; `member` short-circuits
@@ -227,7 +267,7 @@ impl Held<'_> {
     /// `SetCapValue$Enumerator`), independent of whether inner enumeration succeeds
     fn tlc_enumerable_class(&self) -> TlcEnumerableClass {
         match self {
-            Held::Built(v, _) | Held::Lazy(v) | Held::Normalized(v) => {
+            Held::Built(v, _) | Held::Lazy(v) | Held::Normalized(v) | Held::Undecided(v) => {
                 crate::stage::tlc_enumerable_class(v)
             }
             Held::Cup(..)
@@ -244,7 +284,8 @@ impl Held<'_> {
     fn touch_all(&self) {
         match self {
             Held::Built(_, sb) => sb.touch(),
-            Held::Lazy(_) | Held::Normalized(_) => {}
+            // its operands were touched as it was formed
+            Held::Lazy(_) | Held::Normalized(_) | Held::Undecided(_) => {}
             Held::Cup(a, b) | Held::Cap(a, b) | Held::Diff(a, b) => {
                 a.touch_all();
                 b.touch_all();
@@ -264,7 +305,12 @@ impl<'a> Held<'a> {
     /// Whether this tree contains any unevaluated lazy `SetPredValue`
     fn has_filter(&self) -> bool {
         match self {
-            Held::Built(_, _) | Held::Lazy(_) | Held::Normalized(_) | Held::Shared(_) => false,
+            // an undecided set's filters were proven free of errors and effects as it was formed
+            Held::Built(_, _)
+            | Held::Lazy(_)
+            | Held::Normalized(_)
+            | Held::Undecided(_)
+            | Held::Shared(_) => false,
             Held::Filter { .. } => true,
             Held::Cup(a, b) | Held::Cap(a, b) | Held::Diff(a, b) => {
                 a.has_filter() || b.has_filter()
@@ -284,6 +330,7 @@ impl<'a> Held<'a> {
             }
             Held::Lazy(v) => Ok(Held::Lazy(v.clone())),
             Held::Normalized(v) => Ok(Held::Normalized(v.clone())),
+            Held::Undecided(_) => Err(UNDECIDED_ENUMERATION.into()),
             Held::Cup(a, b) => Ok(Held::Cup(
                 Box::new(a.open_enumerator()?),
                 Box::new(b.open_enumerator()?),
@@ -354,7 +401,8 @@ impl<'a> Held<'a> {
                     .map(Held::to_assigned)
                     .collect::<Option<Vec<_>>>()?,
             ),
-            Held::Filter { .. } | Held::Shared(_) => return None,
+            // an undecided set has no TLC form to keep, so whoever holds it holds it opaquely
+            Held::Filter { .. } | Held::Shared(_) | Held::Undecided(_) => return None,
         })
     }
 
@@ -433,7 +481,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         rhs: &'a Ast,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
-        let (shape, deps) = self.set_shape_with_deps(&br, env, rhs);
+        let ShapeInfo {
+            shape,
+            deps,
+            runtime_class_filter,
+        } = self.set_shape_info(&br, env, rhs);
         // TLC lists a stored filter only where fingerprinting the state normalizes it, so one
         // the VIEW may leave unfingerprinted is staged as it is, for `stored_value` to keep
         // lazy, not walked into a list
@@ -453,9 +505,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             | SetShape::Opaque => {
                 let mut b = br;
                 let ty = self.var_ty(v);
+                let mark = (b.checks.len(), b.err_at.len());
+                let rt_before = self.rt.mark();
                 let staged =
-                    crate::stage::assigning(ty.as_ref(), || self.ev_branch(&mut b, env, rhs));
-                let Some(val) = staged? else {
+                    crate::stage::assigning(ty.as_ref(), || self.ev_branch(&mut b, env, rhs))?;
+                // staging evaluates a filter eagerly, as TLC does only where its base is
+                // Reducible: one whose base's class only the run decides agrees with TLC's
+                // lazy SetPredValue only where nothing it ran raised an error or an effect
+                if runtime_class_filter
+                    && (staged.is_none()
+                        || b.checks.len() != mark.0
+                        || b.err_at.len() != mark.1
+                        || self.rt.mark() != rt_before)
+                {
+                    return Err(
+                        "assigning a set holding a filter over a set whose TLC representation is known only at run time, where evaluating it raises errors or runs TLC runtime operators: TLC tests a filter over a built set as it builds it and one over any other set only when the set is enumerated"
+                            .into(),
+                    );
+                }
+                let Some(val) = staged else {
                     return Ok(vec![b].into());
                 };
                 let val = self.store_assigned(&mut b, v, env, rhs, val)?;
@@ -469,9 +537,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 b.assigns.insert(v.to_string(), val);
                 self.run_cont(b, cont)
             }
-            SetShape::BuiltWalk | SetShape::LazyWalk | SetShape::BranchWalk => {
-                self.assign_eq_walk(br, v, env, rhs, cont)
-            }
+            SetShape::BuiltWalk
+            | SetShape::LazyWalk
+            | SetShape::BranchWalk
+            | SetShape::NormalizedWalk
+            | SetShape::UndecidedWalk => self.assign_eq_walk(br, v, env, rhs, cont),
         }
     }
 
@@ -550,13 +620,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 continue;
             };
             let mark = (b.checks.len(), b.err_at.len());
-            let rt_before = (self.rt.reads(), self.rt.sets(), self.rt.ops().len());
+            let rt_before = self.rt.mark();
             let val = crate::stage::assigning(ty.as_ref(), || self.held_value(&mut b, &h));
             if h.has_filter()
                 && (val.is_err()
                     || b.checks.len() != mark.0
                     || b.err_at.len() != mark.1
-                    || (self.rt.reads(), self.rt.sets(), self.rt.ops().len()) != rt_before)
+                    || self.rt.mark() != rt_before)
             {
                 return Err(
                     "assigning a lazy filter whose predicate raises errors or runs TLC runtime operators to a state variable is not supported"
@@ -953,6 +1023,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 }
                 Ok(out)
             }
+            Held::Undecided(_) => Err(UNDECIDED_ENUMERATION.into()),
             Held::Cup(a, b) => {
                 let mut out = self.walk_held(b0.clone(), a, on_member)?;
                 out.extend(self.walk_held(b0, b, on_member)?);
@@ -1093,7 +1164,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             return Ok(V::C(CV::Bool(false)));
         }
         match h {
-            Held::Built(v, _) | Held::Lazy(v) | Held::Normalized(v) => {
+            Held::Built(v, _) | Held::Lazy(v) | Held::Normalized(v) | Held::Undecided(v) => {
                 self.mem_under(cx, reach, m, v)
             }
             // membership reads no enumeration, so a normalized object answers the same
@@ -1524,6 +1595,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 self.held_ev(br, env, s, BuiltOrder::Normalized)
             }
             Ast::Bin(op @ ("\\cup" | "\\cap" | "\\"), a, b) => self.held_set_op(br, env, op, a, b),
+            // the arm a constant condition picks, as `shape_at` classified it, keeps the order
+            // TLC stores it in
+            Ast::If(..) | Ast::Case(..) if let Some(arm) = self.const_arm(env, s) => {
+                self.held_built(br, env, arm)
+            }
             Ast::Let(defs, body) => self.held_built(br, &self.bind_let(env, defs), body),
             Ast::Prime(inner) => match inner.as_ref() {
                 Ast::Ident(v) if self.is_var(v) && lookup(env, v).is_none() => {
@@ -1773,7 +1849,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// Materializes `h` into a staged `V` (used when storing an assigned set in `Cx::assigns`)
     fn held_value(&self, cx: &mut Cx, h: &Held<'a>) -> R<V> {
         match h {
-            Held::Built(v, _) | Held::Lazy(v) | Held::Normalized(v) => Ok(v.clone()),
+            Held::Built(v, _) | Held::Lazy(v) | Held::Normalized(v) | Held::Undecided(v) => {
+                Ok(v.clone())
+            }
             Held::Shared(set) => self.held_value(cx, &Held::from_assigned(&set.tree)),
             Held::Cup(a, b) => {
                 let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
@@ -1840,9 +1918,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     }
 
     /// `x \cup y` as `Tool.java` `OPCODE_cup` holds it: built when both are built, else a
-    /// `SetCupValue` placing a built operand first (without enumerating either operand yet)
+    /// `SetCupValue` placing a built operand first (without enumerating either operand yet).
+    /// With an operand whose `Reducible` class only the run decides it is `Held::Undecided`
+    /// where the other is built or of such a class too, since TLC then merges them or not as
+    /// the run decides
     fn held_cup(&self, cx: &mut Cx, x: Held<'a>, y: Held<'a>) -> R<Held<'a>> {
-        use Held::{Built, Normalized};
+        use Held::{Built, Normalized, Undecided};
+        let undecided = |h: &Held<'a>| matches!(h, Normalized(_) | Undecided(_));
+        let flat = |h: &Held<'a>| matches!(h, Built(..) | Normalized(_) | Undecided(_));
         match (x, y) {
             (Built(a, sa), Built(b, sb)) => {
                 // TLC's SetEnumValue.cup / IntervalValue.cup returns `b` directly (preserving
@@ -1896,10 +1979,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     SharedBuilt::new(order),
                 ))
             }
-            (Normalized(_), _) | (_, Normalized(_)) => Err(
-                "a union with a set whose TLC representation (built or lazy) is decided only at run time: TLC merges two built sets without repeats and puts a built operand before an unbuilt one, keeping repeats"
-                    .into(),
-            ),
             // TLC's Tool.java calls `reducible.cup(other)`, which returns `other` directly when
             // `reducible` is empty (`{} \cup s'` and `s' \cup {}` both alias `s'`)
             (Built(a, _), b) | (b, Built(a, _))
@@ -1907,7 +1986,23 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             {
                 Ok(b)
             }
-            (a @ Built(_, _), b) | (b, a @ Built(_, _)) => Ok(Held::Cup(Box::new(a), Box::new(b))),
+            // `a.cup(b)` merging the two where either is Reducible (normalizing a built operand
+            // in place as it enumerates it), else a SetCupValue keeping repeats
+            (x, y) if (undecided(&x) && flat(&y)) || (flat(&x) && undecided(&y)) => {
+                x.touch_all();
+                y.touch_all();
+                let (va, vb) = (self.held_value(cx, &x)?, self.held_value(cx, &y)?);
+                Ok(Undecided(self.set_op(cx, "\\cup", va, vb)?))
+            }
+            // a first operand ahead of an unbuilt one stays first whichever class it has:
+            // `a.cup(b)` of a Reducible `a` and a SetCupValue(a, b) otherwise
+            (a @ (Built(..) | Normalized(_) | Undecided(_)), b) | (b, a @ Built(_, _)) => {
+                Ok(Held::Cup(Box::new(a), Box::new(b)))
+            }
+            (_, Normalized(_) | Undecided(_)) => Err(
+                "a union of an unbuilt set with a later operand whose TLC representation (built or lazy) is decided only at run time: TLC puts a built operand before an unbuilt one, so which it enumerates first is decided only at run time"
+                    .into(),
+            ),
             (a, b) => Ok(Held::Cup(Box::new(a), Box::new(b))),
         }
     }
@@ -2034,10 +2129,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// `other.member(elem)` on each element of the built set without enumerating `other`),
     /// else a lazy `SetCapValue(x, y)`
     fn held_cap(&self, cx: &mut Cx, x: Held<'a>, y: Held<'a>) -> R<Held<'a>> {
-        use Held::{Built, Lazy, Normalized};
+        use Held::{Built, Lazy, Normalized, Undecided};
         match (x, y) {
-            (Built(a, sa), Built(b, _) | Lazy(b) | Normalized(b))
-            | (Lazy(b) | Normalized(b), Built(a, sa)) => {
+            (Built(a, sa), Built(b, _) | Lazy(b) | Normalized(b) | Undecided(b))
+            | (Lazy(b), Built(a, sa)) => {
                 if let BuiltOrder::Exact(_) = sa.order()
                     && matches!((&a, &b), (V::C(_), V::C(_)))
                 {
@@ -2052,13 +2147,32 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     SharedBuilt::new(out_order),
                 ))
             }
+            // `cap` iterates the first operand where the run finds it Reducible, and `a`
+            // otherwise, so the result is stored in an order known only where both agree
+            (first @ (Normalized(_) | Undecided(_)), Built(a, sa)) => {
+                let out_order = match (&first, sa.order()) {
+                    (Normalized(_), BuiltOrder::Normalized) => BuiltOrder::Normalized,
+                    _ => BuiltOrder::Unknown,
+                };
+                let b = self.held_value(cx, &first)?;
+                Ok(Built(
+                    self.set_op(cx, "\\cap", a, b)?,
+                    SharedBuilt::new(out_order),
+                ))
+            }
             (Built(a, sa), other) | (other, Built(a, sa)) => {
                 // TLC's Reducible.cap iterates only `a`'s members in stored order and calls
                 // `other.member(m)`
                 self.held_reducible_filter(cx, true, a, &sa, &other)
             }
             (Normalized(a), Normalized(b)) => Ok(Normalized(self.set_op(cx, "\\cap", a, b)?)),
-            (Normalized(_), _) | (_, Normalized(_)) => Err(
+            // built over whichever operand is Reducible, else a SetCapValue enumerating one
+            // that may repeat members
+            (Undecided(a), Undecided(b) | Normalized(b) | Lazy(b))
+            | (Normalized(a) | Lazy(a), Undecided(b)) => {
+                Ok(Undecided(self.set_op(cx, "\\cap", a, b)?))
+            }
+            (Normalized(_) | Undecided(_), _) | (_, Normalized(_) | Undecided(_)) => Err(
                 "an intersection of a set whose TLC representation is known only at run time and an unbuilt set: TLC preserves repeats only when neither operand is built"
                     .into(),
             ),
@@ -2070,9 +2184,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// `!y.member(elem)` on each member of `x` without enumerating `y`), else a lazy
     /// `SetDiffValue(x, y)`
     fn held_diff(&self, cx: &mut Cx, x: Held<'a>, y: Held<'a>) -> R<Held<'a>> {
-        use Held::{Built, Lazy, Normalized};
+        use Held::{Built, Lazy, Normalized, Undecided};
         match (x, y) {
-            (Built(a, sa), Built(b, _) | Lazy(b) | Normalized(b)) => {
+            (Built(a, sa), Built(b, _) | Lazy(b) | Normalized(b) | Undecided(b)) => {
                 if let BuiltOrder::Exact(_) = sa.order()
                     && matches!((&a, &b), (V::C(_), V::C(_)))
                 {
@@ -2088,10 +2202,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 ))
             }
             (Built(a, sa), other) => self.held_reducible_filter(cx, false, a, &sa, &other),
-            (Normalized(a), Built(b, _) | Lazy(b) | Normalized(b)) => {
+            (Normalized(a), Built(b, _) | Lazy(b) | Normalized(b) | Undecided(b)) => {
                 Ok(Normalized(self.set_op(cx, "\\", a, b)?))
             }
-            (Normalized(_), _) => Err(
+            // built where its left operand is Reducible, else a SetDiffValue enumerating it
+            (Undecided(a), Built(b, _) | Lazy(b) | Normalized(b) | Undecided(b)) => {
+                Ok(Undecided(self.set_op(cx, "\\", a, b)?))
+            }
+            (Normalized(_) | Undecided(_), _) => Err(
                 "a set difference whose left operand's TLC representation is known only at run time and whose right operand is a lazy filter or unbuilt set"
                     .into(),
             ),
@@ -2138,49 +2256,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     SharedBuilt::new(BuiltOrder::Normalized),
                 ))
             }
-            Held::Normalized(v) => {
-                // a fingerprinted set may be Reducible (eager filter) or non-Reducible (lazy
-                // filter) at run time; both agree only when the predicate has no errors or effects
-                let mark = (cx.checks.len(), cx.err_at.len());
-                let rt_before = (self.rt.reads(), self.rt.sets(), self.rt.ops().len());
-                let out_v = if matches!(v, V::Sparse(..) | V::H(..)) {
-                    self.ev(cx, env, whole)?
-                } else {
-                    let ms = self.tlc_sorted(self.domain_of(cx, &v)?)?;
-                    let mut kept = Vec::new();
-                    for (m, g) in ms {
-                        let env2 = self.bound_to(env, bound, &m)?;
-                        let Some(p) = self.member_ev(cx, &env2, &g, pred)? else {
-                            return Err(
-                                "filtering a set whose TLC representation is known only at run time with a predicate that may raise an evaluation error: eager and lazy filters disagree on when the error runs"
-                                    .into(),
-                            );
-                        };
-                        let g = self.and(cx, g, p)?;
-                        if !matches!(g, V::C(CV::Bool(false))) {
-                            kept.push((m, g));
-                        }
-                    }
-                    self.members_set(cx, kept)?
-                };
-                if cx.checks.len() != mark.0
-                    || cx.err_at.len() != mark.1
-                    || (self.rt.reads(), self.rt.sets(), self.rt.ops().len()) != rt_before
-                {
-                    return Err(
-                        "filtering a set whose TLC representation is known only at run time with a predicate that raises checks or touches TLC runtime operators"
-                            .into(),
-                    );
-                }
-                Ok(Held::Normalized(out_v))
-            }
+            Held::Normalized(v) => Ok(Held::Normalized(
+                self.filter_runtime_class(cx, env, whole, bound, pred, v)?,
+            )),
+            Held::Undecided(v) => Ok(Held::Undecided(
+                self.filter_runtime_class(cx, env, whole, bound, pred, v)?,
+            )),
             Held::Lazy(V::Sparse(..) | V::H(..)) => {
                 let mark = (cx.checks.len(), cx.err_at.len());
-                let rt_before = (self.rt.reads(), self.rt.sets(), self.rt.ops().len());
+                let rt_before = self.rt.mark();
                 let out_v = self.ev(cx, env, whole)?;
                 if cx.checks.len() != mark.0
                     || cx.err_at.len() != mark.1
-                    || (self.rt.reads(), self.rt.sets(), self.rt.ops().len()) != rt_before
+                    || self.rt.mark() != rt_before
                 {
                     return Err(
                         "filtering an interned or sparse lazy set with a predicate that raises checks or touches TLC runtime operators"
@@ -2211,6 +2299,60 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 pred,
             }),
         }
+    }
+
+    /// `{bound \in v : pred}` over a set `v` whose `Reducible` class only the run decides:
+    /// TLC filters it eagerly where it is Reducible and keeps a lazy `SetPredValue` where it
+    /// is not, which agree only where the predicate raises no error and runs no TLC runtime
+    /// operator, so any other predicate refuses
+    fn filter_runtime_class(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        whole: &'a Ast,
+        bound: &'a Bound,
+        pred: &'a Ast,
+        v: V,
+    ) -> R<V> {
+        const MAY_RAISE: &str = "filtering a set whose TLC representation is known only at run time with a predicate that may raise an evaluation error: eager and lazy filters disagree on when the error runs";
+        // a fingerprinted set may be Reducible (eager filter) or non-Reducible (lazy
+        // filter) at run time; both agree only when the predicate has no errors or effects,
+        // so an error raised evaluating it, even on members known here, is never TLC's yet
+        let mark = (cx.checks.len(), cx.err_at.len());
+        let rt_before = self.rt.mark();
+        let out_v = if matches!(v, V::Sparse(..) | V::H(..)) {
+            self.ev(cx, env, whole).map_err(|e| {
+                if e.starts_with(EVAL_ERROR) {
+                    MAY_RAISE.to_string()
+                } else {
+                    e
+                }
+            })?
+        } else {
+            let ms = self.tlc_sorted(self.domain_of(cx, &v)?)?;
+            let mut kept = Vec::new();
+            for (m, g) in ms {
+                let env2 = self.bound_to(env, bound, &m)?;
+                let p = match self.member_ev(cx, &env2, &g, pred) {
+                    Ok(Some(p)) => p,
+                    Ok(None) => return Err(MAY_RAISE.into()),
+                    Err(e) if e.starts_with(EVAL_ERROR) => return Err(MAY_RAISE.into()),
+                    Err(e) => return Err(e),
+                };
+                let g = self.and(cx, g, p)?;
+                if !matches!(g, V::C(CV::Bool(false))) {
+                    kept.push((m, g));
+                }
+            }
+            self.members_set(cx, kept)?
+        };
+        if cx.checks.len() != mark.0 || cx.err_at.len() != mark.1 || self.rt.mark() != rt_before {
+            return Err(
+                "filtering a set whose TLC representation is known only at run time with a predicate that raises checks or touches TLC runtime operators"
+                    .into(),
+            );
+        }
+        Ok(out_v)
     }
 
     /// Whether a filter evaluated to `v` holds only constant members: a constant set, or the
@@ -2246,7 +2388,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// Static TLC set-form classification, memoized across operator calls and pruning
     /// unreachable arms of constant conditions
     pub(crate) fn set_shape(&self, br: &Cx, env: &Env<'a>, s: &'a Ast) -> SetShape {
-        self.set_shape_with_deps(br, env, s).0
+        self.set_shape_info(br, env, s).shape
     }
 
     /// Like `set_shape`, also returning the `VIEW`-flat state variables whose `Normalized`
@@ -2257,6 +2399,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         env: &Env<'a>,
         s: &'a Ast,
     ) -> (SetShape, BTreeSet<String>) {
+        let info = self.set_shape_info(br, env, s);
+        (info.shape, info.deps)
+    }
+
+    /// Everything `shape_at` proves about `s`
+    fn set_shape_info(&self, br: &Cx, env: &Env<'a>, s: &'a Ast) -> ShapeInfo {
         let mut ctx = FormCtx {
             br,
             memo: HashMap::new(),
@@ -2264,23 +2412,67 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             assume_built_rec: None,
             tainted: false,
             view_vars: BTreeSet::new(),
+            runtime_class_filter: false,
         };
         let shape = self.shape_at(&mut ctx, env, &None, s, 0);
-        (shape, ctx.view_vars)
+        ShapeInfo {
+            shape,
+            deps: ctx.view_vars,
+            runtime_class_filter: ctx.runtime_class_filter,
+        }
     }
 
-    /// Evaluates a syntactically constant boolean condition without side effects
+    /// The arm an `IF` or `CASE` takes where its conditions fold as `const_bool` folds them,
+    /// the first of a `CASE`'s whose condition holds after only ones that fail
+    fn const_arm(&self, env: &Env<'a>, s: &'a Ast) -> Option<&'a Ast> {
+        match s {
+            Ast::If(c, a, b) => Some(if self.const_bool(env, &None, c)? {
+                a
+            } else {
+                b
+            }),
+            Ast::Case(arms, other) => {
+                for (c, x) in arms {
+                    if self.const_bool(env, &None, c)? {
+                        return Some(x);
+                    }
+                }
+                other.as_deref()
+            }
+            _ => None,
+        }
+    }
+
+    /// Evaluates a syntactically constant boolean condition without side effects: a literal,
+    /// a negation, or a name bound to one, whether an operator argument, a LET definition, a
+    /// cfg constant (`Prune = TRUE`) or a definition without parameters, after the cfg's
+    /// substitutions
     fn const_bool(&self, env: &Env<'a>, fenv: &FormEnv, c: &'a Ast) -> Option<bool> {
+        self.const_bool_at(env, fenv, c, MAX_FORM_DEPTH)
+    }
+
+    fn const_bool_at(&self, env: &Env<'a>, fenv: &FormEnv, c: &'a Ast, depth: u32) -> Option<bool> {
+        let depth = depth.checked_sub(1)?;
         match c {
             Ast::Bool(b) => Some(*b),
-            Ast::Not(x) => self.const_bool(env, fenv, x).map(|b| !b),
+            Ast::Not(x) => self.const_bool_at(env, fenv, x, depth).map(|b| !b),
             Ast::Ident(n) => match flookup(fenv, n) {
                 Some(ArgVal::Bool(b)) => Some(b),
                 Some(_) => None,
                 None => match lookup(env, n) {
                     Some(Bind::Val(V::C(CV::Bool(b)))) => Some(*b),
-                    Some(Bind::Lazy(a, e2, _)) => self.const_bool(e2, &None, a),
-                    _ => None,
+                    Some(Bind::Lazy(a, e2, _)) => self.const_bool_at(e2, &None, a, depth),
+                    Some(Bind::Op([], _, body, e2)) => self.const_bool_at(e2, &None, body, depth),
+                    Some(_) => None,
+                    None if self.is_var(n) => None,
+                    None => match self.consts.get(n.as_str()) {
+                        Some(CV::Bool(b)) => Some(*b),
+                        Some(_) => None,
+                        None => {
+                            let def = self.spec_def(n)?;
+                            self.const_bool_at(&None, &None, &def.body, depth)
+                        }
+                    },
                 },
             },
             _ => None,
@@ -2410,6 +2602,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
     }
 
+    /// Whether a set operation on operands of shapes `x` and `y` that no rule proves must still
+    /// be walked rather than staged as `Opaque`: one of them holds a filter whose base class
+    /// only the run decides, and neither is opaque, so `held` checks that filter's predicate
+    /// before it builds the result or refuses
+    fn walks_checked(x: SetShape, y: SetShape) -> bool {
+        use SetShape::*;
+        (x.checks_filter() || y.checks_filter())
+            && !matches!(x, Opaque | OpaqueBranch | NotSet)
+            && !matches!(y, Opaque | OpaqueBranch | NotSet)
+    }
+
     fn join_arms(arms: &[SetShape]) -> SetShape {
         use SetShape::*;
         let Some(&first) = arms.first() else {
@@ -2461,7 +2664,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 BuiltWalk => BuiltWalk,
                 LazyFlat | LazyWalk => LazyWalk,
                 BranchWalk => BranchWalk,
-                Normalized => LazyWalk,
+                Normalized | NormalizedWalk => {
+                    ctx.runtime_class_filter = true;
+                    NormalizedWalk
+                }
+                UndecidedWalk => {
+                    ctx.runtime_class_filter = true;
+                    UndecidedWalk
+                }
                 NotSet => NotSet,
                 Opaque | OpaqueBranch => Opaque,
             },
@@ -2470,7 +2680,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 for p in ps {
                     match self.shape_at(ctx, env, fenv, p, d) {
                         BuiltFlat | LazyFlat | Normalized => {}
-                        BuiltWalk | LazyWalk | BranchWalk => any_walk = true,
+                        BuiltWalk | LazyWalk | BranchWalk | NormalizedWalk | UndecidedWalk => {
+                            any_walk = true
+                        }
                         NotSet | Opaque | OpaqueBranch => return Opaque,
                     }
                 }
@@ -2531,11 +2743,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     (BuiltFlat | BuiltWalk, BuiltFlat | BuiltWalk) => BuiltWalk,
                     (BuiltFlat | BuiltWalk | LazyFlat | LazyWalk, LazyFlat | LazyWalk)
                     | (LazyFlat | LazyWalk, BuiltFlat | BuiltWalk) => LazyWalk,
+                    // merged or kept unbuilt as the run decides (`Gen::held_cup`)
+                    (
+                        NormalizedWalk | UndecidedWalk,
+                        BuiltFlat | BuiltWalk | Normalized | NormalizedWalk | UndecidedWalk,
+                    )
+                    | (BuiltFlat | BuiltWalk | Normalized, NormalizedWalk | UndecidedWalk) => {
+                        UndecidedWalk
+                    }
+                    // an unbuilt union with it first, whatever class the run gives it
+                    (NormalizedWalk | UndecidedWalk, LazyFlat | LazyWalk) => LazyWalk,
                     (BranchWalk, x) | (x, BranchWalk)
                         if !matches!(x, Opaque | OpaqueBranch | Normalized | NotSet) =>
                     {
                         BranchWalk
                     }
+                    // walked so its filters are checked, then refused where TLC's operand
+                    // order is decided only at run time
+                    (x, y) if Self::walks_checked(x, y) => UndecidedWalk,
                     _ => Opaque,
                 }
             }
@@ -2548,15 +2773,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     (BuiltFlat | BuiltWalk, BuiltWalk | LazyWalk | BranchWalk)
                     | (BuiltWalk | LazyWalk | BranchWalk, BuiltFlat | BuiltWalk)
                     | (BuiltWalk, LazyFlat | Normalized)
-                    | (LazyFlat | Normalized, BuiltWalk) => BuiltWalk,
+                    | (LazyFlat | Normalized, BuiltWalk)
+                    | (BuiltFlat | BuiltWalk, NormalizedWalk | UndecidedWalk)
+                    | (NormalizedWalk | UndecidedWalk, BuiltFlat | BuiltWalk) => BuiltWalk,
                     (LazyFlat, LazyFlat) => LazyFlat,
                     (LazyFlat | LazyWalk, LazyWalk) | (LazyWalk, LazyFlat) => LazyWalk,
                     (Normalized, Normalized) => Normalized,
+                    (Normalized | NormalizedWalk, NormalizedWalk)
+                    | (NormalizedWalk, Normalized) => NormalizedWalk,
                     (BranchWalk, x) | (x, BranchWalk)
                         if !matches!(x, Opaque | OpaqueBranch | NotSet) =>
                     {
                         BranchWalk
                     }
+                    (x, y) if Self::walks_checked(x, y) => UndecidedWalk,
                     _ => Opaque,
                 }
             }
@@ -2566,12 +2796,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 match sb {
                     Opaque | OpaqueBranch | NotSet => Opaque,
                     BuiltFlat | LazyFlat | Normalized => sa,
-                    BuiltWalk | LazyWalk | BranchWalk => match sa {
-                        BuiltFlat | BuiltWalk => BuiltWalk,
-                        LazyFlat | LazyWalk => LazyWalk,
-                        BranchWalk => BranchWalk,
-                        _ => Opaque,
-                    },
+                    BuiltWalk | LazyWalk | BranchWalk | NormalizedWalk | UndecidedWalk => {
+                        match sa {
+                            BuiltFlat | BuiltWalk => BuiltWalk,
+                            LazyFlat | LazyWalk => LazyWalk,
+                            BranchWalk => BranchWalk,
+                            // TLC's `diff` keeps its left operand's order whichever class it has
+                            Normalized | NormalizedWalk
+                                if matches!(sb, BuiltWalk | NormalizedWalk | UndecidedWalk) =>
+                            {
+                                NormalizedWalk
+                            }
+                            UndecidedWalk
+                                if matches!(sb, BuiltWalk | NormalizedWalk | UndecidedWalk) =>
+                            {
+                                UndecidedWalk
+                            }
+                            x if Self::walks_checked(x, sb) => UndecidedWalk,
+                            _ => Opaque,
+                        }
+                    }
                 }
             }
             Ast::If(c, a, b) => match self.const_bool(env, fenv, c) {
@@ -2800,12 +3044,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     }),
                     tainted: false,
                     view_vars: BTreeSet::new(),
+                    runtime_class_filter: false,
                 };
                 let mut sub_fenv = None;
                 for (p, av) in ps.iter().zip(&assumed) {
                     sub_fenv = fbind(&sub_fenv, p, *av);
                 }
                 let shape = self.shape_at(&mut sub, &def_env, &sub_fenv, body, depth);
+                ctx.runtime_class_filter |= sub.runtime_class_filter;
                 if shape != BuiltFlat || sub.tainted {
                     return Opaque;
                 }
