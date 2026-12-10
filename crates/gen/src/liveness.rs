@@ -18,295 +18,162 @@ use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::Raise;
 use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup, witness_groups};
 use std::cell::RefCell;
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use warpspec_sema::MAX_SPLIT_DEPTH;
-use warpspec_syntax::lower::Ast;
+use warpspec_sema::level::LevelSemantics;
+use warpspec_syntax::lower::{Ast, Bound};
+use warpspec_tableau::frontend::{
+    self, Atoms, ConstValue, HostAtoms, PlanInput, PropertyHost, Shape, Translator,
+};
+use warpspec_tableau::tlc_schedule::Compound;
 use warpspec_trace::gen_meta::UnderSymmetry;
 
-/// Why TLC fails to build the liveness tableau of a temporal formula, each with TLC's own
-/// message (`Liveness.astToLive`), which the CLI reads back to give TLC's message code
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum TableauError {
-    /// A constant part that is no Boolean (`EC.TLC_EXPECTED_VALUE`), with the expression as
-    /// SANY prints it: a numeral's image, else its source location (`line a, col b to line c,
-    /// col d of module M`), falling back to TLC's value where no source span is known
-    NotBoolean(String),
-    /// `<><<A>>_v` under no `[]` (`EC.TLC_LIVE_WRONG_FORMULA_FORMAT`)
-    ActionForm,
-    /// `x \div 0` in a constant part (`EC.TLC_MODULE_DIVISION_BY_ZERO`), which TLC frames
-    /// inside the EvalException it reports as its general error
-    DivisionByZero,
-    /// Any other error evaluating a constant part, as the generator words it, which TLC
-    /// reports as an EvalException
-    Eval(String),
-}
+pub use warpspec_tableau::frontend::TableauError;
+pub use warpspec_tableau::tlc_schedule::{Fair, Solution};
+pub use warpspec_tableau::{Tableau, Tf};
 
-impl TableauError {
-    /// TLC's words for `NotBoolean`, before the expression
-    pub const NOT_BOOLEAN: &str = "TLC expected a boolean value, but did not find one. ";
-    /// TLC's words for `ActionForm`
-    pub const ACTION_FORM: &str =
-        "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
-    /// TLC's words for `DivisionByZero`
-    pub const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
-
-    /// The error of a constant part that is the value `v`, no Boolean, written as `a`
-    fn not_boolean(g: &Gen<'_>, a: &Ast, v: &CV) -> Self {
-        Self::NotBoolean(match a {
-            Ast::Num(n) => n.to_string(),
-            _ => g.expr_loc(a).unwrap_or_else(|| v.to_string()),
-        })
-    }
+/// The error of a constant part that is the value `v`, no Boolean, written as `a`
+fn not_boolean(g: &Gen<'_>, a: &Ast, v: &CV) -> TableauError {
+    TableauError::NotBoolean(match a {
+        Ast::Num(n) => n.to_string(),
+        _ => g.expr_loc(a).unwrap_or_else(|| v.to_string()),
+    })
 }
 
 /// An evaluation error the generator raised, as TLC reports it building the tableau
-impl From<String> for TableauError {
-    fn from(m: String) -> Self {
-        let div = crate::cv::eval_message(&m)
-            .and_then(|r| r.strip_prefix(crate::stage::INT_UNDEFINED))
-            .is_some_and(|r| r.ends_with(" \\div 0"));
-        if div {
-            Self::DivisionByZero
-        } else {
-            Self::Eval(m)
-        }
-    }
-}
-
-impl std::fmt::Display for TableauError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::NotBoolean(e) => write!(f, "{}{e}", Self::NOT_BOOLEAN),
-            Self::ActionForm => f.write_str(Self::ACTION_FORM),
-            Self::DivisionByZero => f.write_str(Self::DIVISION_BY_ZERO),
-            Self::Eval(m) => f.write_str(m),
-        }
+fn eval_error(m: String) -> TableauError {
+    let div = crate::cv::eval_message(&m)
+        .and_then(|r| r.strip_prefix(crate::stage::INT_UNDEFINED))
+        .is_some_and(|r| r.ends_with(" \\div 0"));
+    if div {
+        TableauError::DivisionByZero
+    } else {
+        TableauError::Eval(m)
     }
 }
 
 /// What building the tableau gives, or TLC's error doing so
 type TR<T> = Result<T, TableauError>;
 
-/// A temporal formula in negation normal form over the model's atoms
-#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Tf {
-    Bool(bool),
-    /// A state atom, or its negation
-    State(usize, bool),
-    /// A step atom, or its negation
-    Step(usize, bool),
-    And(Vec<Tf>),
-    Or(Vec<Tf>),
-    Always(Box<Tf>),
-    Eventually(Box<Tf>),
+/// The generator's view of a formula for the shared property front end ([`frontend`]): its
+/// lowered syntax under its staging scope
+pub(crate) struct GenHost<'g, 'a> {
+    g: &'g Gen<'a>,
+    /// The bodies of the LET definitions met so far, which a name the scope binds lazily
+    /// stands for as a definition, not as an argument ([`Shape::Param`])
+    lets: RefCell<HashSet<usize>>,
 }
 
-impl Tf {
-    /// The conjunction of `xs`, flattened in operand order and with constants folded
-    pub fn and(xs: Vec<Tf>) -> Tf {
-        let mut out: Vec<Tf> = Vec::new();
-        let mut push = |x: Tf| {
-            if !out.contains(&x) {
-                out.push(x);
-            }
-        };
-        for x in xs {
-            match x {
-                Tf::Bool(true) => {}
-                Tf::Bool(false) => return Tf::Bool(false),
-                Tf::And(ys) => ys.into_iter().for_each(&mut push),
-                x => push(x),
-            }
-        }
-        match out.len() {
-            0 => Tf::Bool(true),
-            1 => out.pop().unwrap(),
-            _ => Tf::And(out),
+impl<'g, 'a> GenHost<'g, 'a> {
+    /// A view knowing the LET definitions whose bodies are `lets`
+    pub(crate) fn new(g: &'g Gen<'a>, lets: impl IntoIterator<Item = *const Ast>) -> Self {
+        GenHost {
+            g,
+            lets: RefCell::new(lets.into_iter().map(|b| b as usize).collect()),
         }
     }
+}
 
-    /// The disjunction of `xs`, flattened in operand order and with constants folded
-    pub fn or(xs: Vec<Tf>) -> Tf {
-        let mut out: Vec<Tf> = Vec::new();
-        let mut push = |x: Tf| {
-            if !out.contains(&x) {
-                out.push(x);
-            }
-        };
-        for x in xs {
-            match x {
-                Tf::Bool(false) => {}
-                Tf::Bool(true) => return Tf::Bool(true),
-                Tf::Or(ys) => ys.into_iter().for_each(&mut push),
-                x => push(x),
-            }
-        }
-        match out.len() {
-            0 => Tf::Bool(false),
-            1 => out.pop().unwrap(),
-            _ => Tf::Or(out),
-        }
-    }
+impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
+    type Node = Ast;
+    type Binds = [Bound];
+    type Env = Env<'a>;
+    type Error = String;
 
-    pub fn always(x: Tf) -> Tf {
-        match x {
-            // [][]P is []P; TLC (`LNAll.simplify`) never folds []TRUE or []FALSE to a Boolean
-            x @ Tf::Always(_) => x,
-            x => Tf::Always(Box::new(x)),
-        }
-    }
-
-    pub fn eventually(x: Tf) -> Tf {
-        match x {
-            // <><>P is <>P; TLC (`LNEven.simplify`) never folds <>TRUE or <>FALSE to a Boolean
-            x @ Tf::Eventually(_) => x,
-            x => Tf::Eventually(Box::new(x)),
-        }
-    }
-
-    /// The negation, in negation normal form
-    pub fn neg(&self) -> Tf {
-        match self {
-            Tf::Bool(b) => Tf::Bool(!b),
-            Tf::State(a, p) => Tf::State(*a, !p),
-            Tf::Step(a, p) => Tf::Step(*a, !p),
-            Tf::And(xs) => Tf::or(xs.iter().map(Tf::neg).collect()),
-            Tf::Or(xs) => Tf::and(xs.iter().map(Tf::neg).collect()),
-            Tf::Always(x) => Tf::eventually(x.neg()),
-            Tf::Eventually(x) => Tf::always(x.neg()),
-        }
-    }
-
-    /// The formula with the atoms whose value is a constant replaced by it, and renumbered
-    /// through `st` and `sp`
-    fn fold(&self, st: &[Result<usize, bool>], sp: &[Result<usize, bool>]) -> Tf {
-        match self {
-            Tf::Bool(b) => Tf::Bool(*b),
-            Tf::State(a, p) => match st[*a] {
-                Ok(i) => Tf::State(i, *p),
-                Err(b) => Tf::Bool(b == *p),
+    fn shape(&self, e: &'a Ast, env: &Env<'a>) -> Shape<'a, Ast, [Bound]> {
+        match e {
+            Ast::Label(x) => Shape::Label(x),
+            Ast::And(xs) => Shape::And(xs),
+            Ast::Or(xs) => Shape::Or(xs),
+            Ast::Not(x) => Shape::Not(x),
+            Ast::Bin("=>", p, q) => Shape::Implies(p, q),
+            Ast::If(c, x, y) => Shape::If(c, x, y),
+            Ast::Quant(univ, bounds, body) => Shape::Quant(*univ, bounds, body),
+            Ast::Temporal("[]", xs) if xs.len() == 1 => Shape::Always(&xs[0]),
+            Ast::Temporal("<>", xs) if xs.len() == 1 => Shape::Eventually(&xs[0]),
+            Ast::Temporal("~>", xs) if xs.len() == 2 => Shape::LeadsTo(&xs[0], &xs[1]),
+            Ast::Temporal(kind @ ("WF" | "SF"), xs) if xs.len() == 2 => Shape::Fair {
+                strong: *kind == "SF",
+                sub: &xs[0],
+                act: &xs[1],
             },
-            Tf::Step(a, p) => match sp[*a] {
-                Ok(i) => Tf::Step(i, *p),
-                Err(b) => Tf::Bool(b == *p),
+            Ast::Temporal("ENABLED", xs) if xs.len() == 1 => Shape::Enabled(&xs[0]),
+            Ast::Temporal("<<>>_", xs) if xs.len() == 2 => Shape::Angle {
+                act: &xs[0],
+                sub: &xs[1],
             },
-            Tf::And(xs) => Tf::and(xs.iter().map(|x| x.fold(st, sp)).collect()),
-            Tf::Or(xs) => Tf::or(xs.iter().map(|x| x.fold(st, sp)).collect()),
-            Tf::Always(x) => Tf::always(x.fold(st, sp)),
-            Tf::Eventually(x) => Tf::eventually(x.fold(st, sp)),
-        }
-    }
-
-    fn atoms(&self, st: &mut BTreeSet<usize>, sp: &mut BTreeSet<usize>) {
-        match self {
-            Tf::Bool(_) => {}
-            Tf::State(a, _) => {
-                st.insert(*a);
+            Ast::BoxAction(act, sub) => Shape::Square { act, sub },
+            Ast::Let(defs, _) => {
+                let bodies = defs.iter().filter(|d| d.params.is_empty());
+                self.lets
+                    .borrow_mut()
+                    .extend(bodies.map(|d| &d.body as *const Ast as usize));
+                Shape::Let
             }
-            Tf::Step(a, _) => {
-                sp.insert(*a);
+            Ast::Ident(n) => match lookup(env, n) {
+                Some(Bind::Lazy(b, ..))
+                    if !self.lets.borrow().contains(&(*b as *const Ast as usize)) =>
+                {
+                    Shape::Param
+                }
+                Some(Bind::Lazy(..) | Bind::Op(..)) => Shape::Local(&[]),
+                _ => Shape::Other,
+            },
+            Ast::Apply(n, xs) if matches!(lookup(env, n), Some(Bind::Lazy(..) | Bind::Op(..))) => {
+                Shape::Local(xs)
             }
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.atoms(st, sp)),
-            Tf::Always(x) | Tf::Eventually(x) => x.atoms(st, sp),
+            _ => Shape::Other,
         }
     }
 
-    /// Whether TLC checks this formula without a tableau: each term of its disjunctive normal
-    /// form is a conjunction of `[]<>A` and `<>[]A` for non-temporal A, which TLC turns into
-    /// conditions on the cycles of the state graph itself
-    fn tableau_free(&self) -> bool {
-        let flat = |x: &Tf| !matches!(x, Tf::Always(_) | Tf::Eventually(_)) && x.non_temporal();
-        match self {
-            Tf::Bool(_) => true,
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().all(Tf::tableau_free),
-            Tf::Always(x) => matches!(&**x, Tf::Eventually(y) if flat(y)),
-            Tf::Eventually(x) => matches!(&**x, Tf::Always(y) if flat(y)),
-            Tf::State(..) | Tf::Step(..) => false,
+    fn level(&self, e: &'a Ast, env: &Env<'a>, sem: LevelSemantics) -> warpspec_sema::level::Level {
+        crate::level::Levels(self.g).of(e, env, sem)
+    }
+
+    fn unfold(&self, e: &'a Ast, env: &Env<'a>) -> R<Option<(&'a Ast, Env<'a>)>> {
+        Live::unfold(self.g, e, env)
+    }
+
+    fn instances(&self, binds: &'a [Bound], env: &Env<'a>) -> R<Vec<Env<'a>>> {
+        Live::instances(self.g, env, binds)
+    }
+
+    fn eval_constant(&self, e: &'a Ast, env: &Env<'a>) -> ConstValue {
+        let g = self.g;
+        let mut cx = Cx::default();
+        let r = g.ev(&mut cx, env, e);
+        if let Err(m) = raised(&cx) {
+            return ConstValue::Raised(eval_error(m));
+        }
+        if !cx.checks.is_empty() || !cx.stmts.is_empty() {
+            return ConstValue::Unknown;
+        }
+        match r {
+            Ok(V::C(CV::Bool(b))) => ConstValue::Bool(b),
+            Ok(V::C(v)) => ConstValue::Raised(not_boolean(g, e, &v)),
+            Err(m) if m.starts_with(EVAL_ERROR) => ConstValue::Raised(eval_error(m)),
+            _ => ConstValue::Unknown,
         }
     }
 
-    fn non_temporal(&self) -> bool {
-        match self {
-            Tf::Bool(_) | Tf::State(..) | Tf::Step(..) => true,
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().all(Tf::non_temporal),
-            Tf::Always(_) | Tf::Eventually(_) => false,
-        }
+    fn guard(&self, c: &'a Ast, env: &Env<'a>) -> R<Option<bool>> {
+        let mut cx = Cx::default();
+        Ok(match self.g.ev(&mut cx, env, c) {
+            Ok(V::C(CV::Bool(b))) if cx.checks.is_empty() => Some(b),
+            _ => None,
+        })
     }
 
-    fn has_step(&self) -> bool {
-        match self {
-            Tf::Step(..) => true,
-            Tf::Bool(_) | Tf::State(..) => false,
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().any(Tf::has_step),
-            Tf::Always(x) | Tf::Eventually(x) => x.has_step(),
-        }
+    fn scope_id(&self, env: &Env<'a>) -> usize {
+        crate::stage::frame_id(env) as usize
     }
 
-    /// Whether `self` (a negated formula in NNF) contains an action (`Tf::Step`) inside a
-    /// tableau conjunct, i.e. outside a top-level DNF conjunct `<>[]A` or `[]<>A` with
-    /// non-temporal `A`. TLC rejects such formulas during setup
-    /// (`EC.TLC_LIVE_WRONG_FORMULA_FORMAT`, exit 255).
-    fn has_illegal_step(&self) -> bool {
-        match self {
-            Tf::Bool(_) | Tf::State(..) => false,
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().any(Tf::has_illegal_step),
-            Tf::Eventually(x) if matches!(&**x, Tf::Always(y) if y.non_temporal()) => false,
-            Tf::Always(x) if matches!(&**x, Tf::Eventually(y) if y.non_temporal()) => false,
-            other => other.has_step(),
-        }
+    fn refuse(&self, why: String) -> String {
+        why
     }
 
-    /// Atoms in `self` in left-to-right order, encoded as `atom << 1 | step`
-    fn ordered_atoms(&self, out: &mut Vec<u32>) {
-        match self {
-            Tf::Bool(_) => {}
-            Tf::State(a, _) => push_uniq(out, (*a as u32) << 1),
-            Tf::Step(a, _) => push_uniq(out, ((*a as u32) << 1) | 1),
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.ordered_atoms(out)),
-            Tf::Always(x) | Tf::Eventually(x) => x.ordered_atoms(out),
-        }
-    }
-
-    /// State atoms in `self` in left-to-right order
-    fn ordered_state_atoms(&self, out: &mut Vec<u32>) {
-        match self {
-            Tf::State(a, _) => push_uniq(out, *a as u32),
-            Tf::Bool(_) | Tf::Step(..) => {}
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.ordered_state_atoms(out)),
-            Tf::Always(x) | Tf::Eventually(x) => x.ordered_state_atoms(out),
-        }
-    }
-
-    /// The state atoms TLC's tableau reads: those outside the `<>[]x` and `[]<>x` disjuncts'
-    /// conjuncts, with x free of temporal operators, which TLC checks without a tableau on the
-    /// states it explores (`Liveness.classifyExpr`). TLC tests a tableau node against each
-    /// successor as Next generates it, which under VIEW need not be the state its view stands for
-    fn tableau_atoms(&self, out: &mut BTreeSet<usize>) {
-        match self {
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.tableau_atoms(out)),
-            Tf::Eventually(x) if matches!(&**x, Tf::Always(y) if y.non_temporal()) => {}
-            Tf::Always(x) if matches!(&**x, Tf::Eventually(y) if y.non_temporal()) => {}
-            x => x.atoms(out, &mut BTreeSet::new()),
-        }
-    }
-    fn disjuncts(self) -> Vec<Tf> {
-        match self {
-            Tf::Or(xs) => xs,
-            Tf::Bool(false) => Vec::new(),
-            x => vec![x],
-        }
-    }
-
-    fn eventualities(&self, out: &mut BTreeSet<Tf>) {
-        match self {
-            Tf::Eventually(x) => {
-                out.insert(self.clone());
-                x.eventualities(out);
-            }
-            Tf::Always(x) => x.eventualities(out),
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.eventualities(out)),
-            _ => {}
-        }
+    fn tableau_error(&self, name: &str, error: TableauError) -> String {
+        format!("PROPERTY {name}: {error}")
     }
 }
 
@@ -355,238 +222,15 @@ pub fn always_name<'s>(by: &'s str, p: &'s Ast) -> &'s str {
     }
 }
 
-/// A literal as the host reads it: `atom << 2 | step << 1 | positive`
-fn lit(step: bool, atom: usize, pos: bool) -> u32 {
-    ((atom as u32) << 2) | (u32::from(step) << 1) | u32::from(pos)
-}
-
-/// One tableau node: whether a behavior may start in it, the literals that must hold at its
-/// position (state literals on the state, step literals on the step out of it), and the nodes
-/// that may follow it
-pub struct TNode {
-    pub init: bool,
-    pub lits: Vec<u32>,
-    pub succ: Vec<usize>,
-}
-
-/// A generalized Büchi automaton for one check: an accepting run visits every set in `accept`
-/// infinitely often
-pub struct Tableau {
-    pub nodes: Vec<TNode>,
-    pub accept: Vec<Vec<usize>>,
-    /// Index of the empty accepting sink node (`old = {}, next = {}`), matching TLC's
-    /// `TBGraphNode.isAccepting()` for safety-temporal properties when the spec has no fairness
-    pub safety_sink: Option<usize>,
-}
-
-/// The most tableau nodes one check may have
-const MAX_NODES: usize = 4096;
-
-/// The tableau of `f`, by the expansion of Gerth, Peled, Vardi and Wolper with `<>x` read as
-/// `TRUE U x` and `[]x` as `FALSE R x`
-pub fn tableau(f: &Tf) -> R<Tableau> {
-    #[derive(Clone)]
-    struct P {
-        incoming: BTreeSet<usize>,
-        new: BTreeSet<Tf>,
-        old: BTreeSet<Tf>,
-        next: BTreeSet<Tf>,
-    }
-    // node i of `done` has id i + 1; id 0 stands for the start
-    let mut done: Vec<P> = Vec::new();
-    let mut stack = vec![P {
-        incoming: BTreeSet::from([0]),
-        new: BTreeSet::from([f.clone()]),
-        old: BTreeSet::new(),
-        next: BTreeSet::new(),
-    }];
-    while let Some(mut q) = stack.pop() {
-        let Some(eta) = q.new.pop_first() else {
-            if let Some(r) = done.iter_mut().find(|r| r.old == q.old && r.next == q.next) {
-                r.incoming.extend(q.incoming);
-            } else {
-                if done.len() >= MAX_NODES {
-                    return Err(format!(
-                        "the tableau of a liveness check has more than {MAX_NODES} nodes"
-                    ));
-                }
-                let next = q.next.clone();
-                done.push(q);
-                stack.push(P {
-                    incoming: BTreeSet::from([done.len()]),
-                    new: next,
-                    old: BTreeSet::new(),
-                    next: BTreeSet::new(),
-                });
-            }
-            continue;
-        };
-        if q.old.contains(&eta) {
-            stack.push(q);
-            continue;
-        }
-        match &eta {
-            Tf::Bool(false) => {}
-            Tf::Bool(true) => {
-                q.old.insert(eta);
-                stack.push(q);
-            }
-            Tf::State(a, p) | Tf::Step(a, p) => {
-                let negated = match &eta {
-                    Tf::State(..) => Tf::State(*a, !p),
-                    _ => Tf::Step(*a, !p),
-                };
-                if !q.old.contains(&negated) {
-                    q.old.insert(eta);
-                    stack.push(q);
-                }
-            }
-            Tf::And(xs) => {
-                for x in xs {
-                    if !q.old.contains(x) {
-                        q.new.insert(x.clone());
-                    }
-                }
-                q.old.insert(eta);
-                stack.push(q);
-            }
-            Tf::Or(xs) => {
-                for x in xs {
-                    let mut q1 = q.clone();
-                    if !q1.old.contains(x) {
-                        q1.new.insert(x.clone());
-                    }
-                    q1.old.insert(eta.clone());
-                    stack.push(q1);
-                }
-            }
-            Tf::Eventually(x) => {
-                // x now, or <>x from the next position on
-                let mut q1 = q.clone();
-                if !q1.old.contains(&**x) {
-                    q1.new.insert((**x).clone());
-                }
-                q1.old.insert(eta.clone());
-                stack.push(q1);
-                q.next.insert(eta.clone());
-                q.old.insert(eta);
-                stack.push(q);
-            }
-            Tf::Always(x) => {
-                if !q.old.contains(&**x) {
-                    q.new.insert((**x).clone());
-                }
-                q.next.insert(eta.clone());
-                q.old.insert(eta);
-                stack.push(q);
-            }
-        }
-    }
-    let mut nodes: Vec<TNode> = done
-        .iter()
-        .map(|p| TNode {
-            init: p.incoming.contains(&0),
-            lits: p
-                .old
-                .iter()
-                .filter_map(|x| match x {
-                    Tf::State(a, b) => Some(lit(false, *a, *b)),
-                    Tf::Step(a, b) => Some(lit(true, *a, *b)),
-                    _ => None,
-                })
-                .collect(),
-            succ: Vec::new(),
-        })
-        .collect();
-    for (j, p) in done.iter().enumerate() {
-        for &i in &p.incoming {
-            if i > 0 {
-                nodes[i - 1].succ.push(j);
-            }
-        }
-    }
-    let mut evs = BTreeSet::new();
-    f.eventualities(&mut evs);
-    let mut accept = Vec::new();
-    for ev in &evs {
-        let Tf::Eventually(x) = ev else {
-            unreachable!()
-        };
-        let set: Vec<usize> = (0..done.len())
-            .filter(|&j| !done[j].old.contains(ev) || done[j].old.contains(&**x))
-            .collect();
-        // a set holding every node constrains nothing
-        if set.len() < done.len() && !accept.contains(&set) {
-            accept.push(set);
-        }
-    }
-    let state_only = nodes.iter().all(|n| n.lits.iter().all(|&l| l & 2 == 0));
-    let safety_sink = if state_only {
-        done.iter()
-            .position(|p| p.old.is_empty() && p.next.is_empty())
-    } else {
-        None
-    };
-    Ok(Tableau {
-        nodes,
-        accept,
-        safety_sink,
-    })
-}
-
-/// How a formula reads the behavior, as the tableau sorts it: a level of
-/// [`crate::level::Level`] with a constant taken as a state predicate
-#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-pub(crate) enum Level {
-    /// a constant or state predicate
-    State,
-    /// reads primed variables
-    Action,
-    /// has a temporal operator
-    Temporal,
-}
-
-impl From<crate::level::Level> for Level {
-    fn from(l: crate::level::Level) -> Self {
-        match l {
-            crate::level::Level::Constant | crate::level::Level::State => Level::State,
-            crate::level::Level::Action => Level::Action,
-            crate::level::Level::Temporal => Level::Temporal,
-        }
-    }
-}
+/// How a formula reads the behavior, as the tableau sorts it: a level with a constant taken
+/// as a state predicate
+pub(crate) use warpspec_tableau::frontend::LiveLevel as Level;
 
 /// What an atom tests
-#[derive(Clone, Copy)]
-pub enum AtomKind<'a> {
-    /// a state predicate, the atom's formula
-    Pred,
-    /// `ENABLED <<A>>_v` for the atom's action A and this v
-    Enabled(&'a Ast),
-    /// the step `<<A>>_v`
-    Angle(&'a Ast),
-    /// the step `[A]_v`
-    Box(&'a Ast),
-    /// a PROPERTY's `[][A]_v` conjunct, `A \/ UNCHANGED v` checked on each transition
-    Implied(&'a Ast),
-}
+pub type AtomKind<'a> = warpspec_tableau::frontend::AtomKind<&'a Ast>;
 
 /// An atom: a state predicate or an action, the scope it is evaluated in, and what it tests
-pub struct Atom<'a> {
-    pub ast: &'a Ast,
-    pub kind: AtomKind<'a>,
-    pub env: Env<'a>,
-    pub label: String,
-}
-
-/// One fairness constraint of the SPECIFICATION: strong or weak, its `ENABLED <<A>>_v` state
-/// atom and its `<<A>>_v` step atom
-#[derive(Clone)]
-pub struct Fair {
-    pub strong: bool,
-    pub enabled: usize,
-    pub step: usize,
-}
+pub type Atom<'a> = warpspec_tableau::frontend::Atom<&'a Ast, Env<'a>>;
 
 /// A conjunct of a PROPERTY TLC refuses as it reads the cfg
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -628,9 +272,6 @@ pub struct Live<'a> {
     pub classify: bool,
     /// the SPECIFICATION's fairness conjuncts, lowered only when a temporal conjunct needs them
     pub fair_src: Vec<crate::act::Scoped<'a>>,
-    /// SPECIFICATION conjuncts that constrain behaviors as fairness does but are not WF or SF,
-    /// such as `<>[][A]_v`, conjoined into every check
-    pub assume: Vec<Tf>,
     /// Which conjuncts the PROPERTIES are split into
     split: Split,
     /// The bodies of the LET definitions a property's conjuncts were unfolded through, which
@@ -683,412 +324,6 @@ pub type StepAtom = (Vec<crate::stage::Stmt>, String, Vec<(String, Kind)>);
 /// A state atom over `LiveCode::state_stmts`: its value, and the checks that must hold for it
 /// to be defined, each with the kind of failure it stands for, in the order it evaluates them
 pub type StateAtom = (String, Vec<(String, Kind)>);
-
-/// One TLC `OrderOfSolution`, matching `Liveness.processLiveness` and `LiveCheck`:
-/// its `checkAction` atoms (`atom << 1 | step`, 0 for a state atom and 1 for a step atom),
-/// its `checkState` state atoms, and its particle tableau nodes (the first `init_nodes`
-/// initial), each an ordered list of state literals `atom << 1 | positive`
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Solution {
-    pub action: Vec<u32>,
-    pub state: Vec<u32>,
-    pub init_nodes: usize,
-    pub nodes: Vec<Vec<u32>>,
-}
-
-fn push_uniq(out: &mut Vec<u32>, v: u32) {
-    if !out.contains(&v) {
-        out.push(v);
-    }
-}
-
-/// DNF expansion of `f` (matching TLC `LNConj.toDNF` / `LNDisj.toDNF`), preserving operand
-/// order, with a cap so pathological formulas fail cleanly instead of exhausting memory
-fn to_dnf(f: &Tf) -> R<Vec<Vec<Tf>>> {
-    match f {
-        Tf::Bool(false) => Ok(Vec::new()),
-        Tf::Bool(true) => Ok(vec![Vec::new()]),
-        Tf::Or(xs) => {
-            let mut out = Vec::new();
-            for x in xs {
-                out.extend(to_dnf(x)?);
-                if out.len() > MAX_NODES {
-                    return Err(format!("liveness DNF has more than {MAX_NODES} disjuncts"));
-                }
-            }
-            Ok(out)
-        }
-        Tf::And(xs) => {
-            let mut acc: Vec<Vec<Tf>> = vec![Vec::new()];
-            for x in xs {
-                let rhs = to_dnf(x)?;
-                if rhs.is_empty() {
-                    return Ok(Vec::new());
-                }
-                let mut next =
-                    Vec::with_capacity(acc.len().saturating_mul(rhs.len()).min(MAX_NODES + 1));
-                for a in &acc {
-                    for b in &rhs {
-                        let mut c = a.clone();
-                        for t in b {
-                            if !c.contains(t) {
-                                c.push(t.clone());
-                            }
-                        }
-                        next.push(c);
-                        if next.len() > MAX_NODES {
-                            return Err(format!(
-                                "liveness DNF has more than {MAX_NODES} disjuncts"
-                            ));
-                        }
-                    }
-                }
-                acc = next;
-            }
-            Ok(acc)
-        }
-        x => Ok(vec![vec![x.clone()]]),
-    }
-}
-
-/// A binary particle-tableau formula, matching TLC's `TBPar` / `TBGraph` (`LiveExprNode` in
-/// positive form with `LNNext`)
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum PForm {
-    Bool(bool),
-    State(usize, bool),
-    Step(usize, bool),
-    And(Box<PForm>, Box<PForm>),
-    Or(Box<PForm>, Box<PForm>),
-    Always(Box<PForm>),
-    Eventually(Box<PForm>),
-    Next(Box<PForm>),
-}
-
-impl PForm {
-    /// Converts `f` into TLC's binary form (`LNConj.makeBinary` / `LNDisj.makeBinary`),
-    /// splitting multi-way junctions at `len / 2` to match TLC's expansion order
-    fn make_binary(f: &Tf) -> Self {
-        fn split(xs: &[Tf], conj: bool) -> PForm {
-            debug_assert!(!xs.is_empty());
-            if xs.len() == 1 {
-                return PForm::make_binary(&xs[0]);
-            }
-            let mid = xs.len() / 2;
-            let l = Box::new(split(&xs[..mid], conj));
-            let r = Box::new(split(&xs[mid..], conj));
-            if conj {
-                PForm::And(l, r)
-            } else {
-                PForm::Or(l, r)
-            }
-        }
-        match f {
-            Tf::Bool(b) => PForm::Bool(*b),
-            Tf::State(a, p) => PForm::State(*a, *p),
-            Tf::Step(a, p) => PForm::Step(*a, *p),
-            Tf::And(xs) => split(xs, true),
-            Tf::Or(xs) => split(xs, false),
-            Tf::Always(x) => PForm::Always(Box::new(Self::make_binary(x))),
-            Tf::Eventually(x) => PForm::Eventually(Box::new(Self::make_binary(x))),
-        }
-    }
-}
-
-/// Builds TLC's particle tableau (`TBGraph.java`, `TBPar.java`, `TBGraphNode.java`) for `tf`,
-/// returning `(init_nodes, nodes)` where each node is its ordered `statePreds` as
-/// `(atom << 1) | positive`
-fn tb_graph(tf: &Tf) -> R<(usize, Vec<Vec<u32>>)> {
-    fn par_eq(a: &[PForm], b: &[PForm]) -> bool {
-        a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
-    }
-    fn locally_consistent(par: &[PForm]) -> bool {
-        for (i, x) in par.iter().enumerate() {
-            match x {
-                PForm::Bool(false) => return false,
-                PForm::State(a, p) if par[i + 1..].contains(&PForm::State(*a, !*p)) => {
-                    return false;
-                }
-                _ => {}
-            }
-        }
-        true
-    }
-    fn positive_closure(init: &[PForm]) -> Vec<PForm> {
-        let mut stack: Vec<PForm> = init.to_vec();
-        let mut res: Vec<PForm> = Vec::new();
-        while let Some(ln) = stack.pop() {
-            match &ln {
-                PForm::State(a, false) => stack.push(PForm::State(*a, true)),
-                PForm::Step(a, false) => stack.push(PForm::Step(*a, true)),
-                PForm::Next(body) => {
-                    let b = (**body).clone();
-                    res.push(ln);
-                    stack.push(b);
-                }
-                PForm::Eventually(body) | PForm::Always(body) => {
-                    let b = (**body).clone();
-                    let nxt = PForm::Next(Box::new(ln.clone()));
-                    res.push(ln);
-                    res.push(nxt);
-                    stack.push(b);
-                }
-                PForm::And(l, r) | PForm::Or(l, r) => {
-                    let (l, r) = ((**l).clone(), (**r).clone());
-                    res.push(ln);
-                    stack.push(l);
-                    stack.push(r);
-                }
-                PForm::State(_, true) | PForm::Step(_, true) | PForm::Bool(_) => res.push(ln),
-            }
-        }
-        res
-    }
-    fn closure(
-        terms: Vec<PForm>,
-        alphas: &[(PForm, PForm, PForm)],
-        betas: &[(PForm, PForm, PForm)],
-        out: &mut Vec<Vec<PForm>>,
-    ) -> R<()> {
-        if !locally_consistent(&terms) {
-            return Ok(());
-        }
-        let mut t = terms;
-        let orig_len = t.len();
-        // alpha expansion (TBPar.java:134)
-        let mut i = 0;
-        while i < t.len() {
-            let pair = match &t[i] {
-                PForm::Always(body) => {
-                    Some(((**body).clone(), PForm::Next(Box::new(t[i].clone()))))
-                }
-                PForm::And(l, r) => Some(((**l).clone(), (**r).clone())),
-                _ => None,
-            };
-            if let Some((k1, k2)) = pair {
-                if !t.contains(&k1) {
-                    t.push(k1);
-                }
-                if !t.contains(&k2) {
-                    t.push(k2);
-                }
-            }
-            i += 1;
-        }
-        // alpha^-1 closure (TBPar.java:159)
-        loop {
-            let mut changed = false;
-            for (a, b, c) in alphas {
-                if t.contains(b) && t.contains(c) && !t.contains(a) {
-                    t.push(a.clone());
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        if t.len() > orig_len && !locally_consistent(&t) {
-            return Ok(());
-        }
-        // beta expansion (TBPar.java:180)
-        for i in 0..t.len() {
-            let pair = match &t[i] {
-                PForm::Eventually(body) => {
-                    Some(((**body).clone(), PForm::Next(Box::new(t[i].clone()))))
-                }
-                PForm::Or(l, r) => Some(((**l).clone(), (**r).clone())),
-                _ => None,
-            };
-            if let Some((k1, k2)) = pair
-                && !t.contains(&k1)
-                && !t.contains(&k2)
-            {
-                let mut t1 = t.clone();
-                t1.push(k1);
-                closure(t1, alphas, betas, out)?;
-                let mut t2 = t;
-                t2.push(k2);
-                closure(t2, alphas, betas, out)?;
-                return Ok(());
-            }
-        }
-        // beta^-1 closure (TBPar.java:199)
-        for (a, b, c) in betas {
-            if (t.contains(b) || t.contains(c)) && !t.contains(a) {
-                t.push(a.clone());
-                return closure(t, alphas, betas, out);
-            }
-        }
-        if !out.iter().any(|p| par_eq(p, &t)) {
-            if out.len() >= MAX_NODES {
-                return Err(format!(
-                    "the tableau of a liveness check has more than {MAX_NODES} nodes"
-                ));
-            }
-            out.push(t);
-        }
-        Ok(())
-    }
-    fn particle_closure(init: Vec<PForm>) -> R<Vec<Vec<PForm>>> {
-        let pos = positive_closure(&init);
-        let mut alphas = Vec::new();
-        let mut betas = Vec::new();
-        for ln in &pos {
-            match ln {
-                PForm::Always(body) => {
-                    alphas.push((
-                        ln.clone(),
-                        (**body).clone(),
-                        PForm::Next(Box::new(ln.clone())),
-                    ));
-                }
-                PForm::And(l, r) => alphas.push((ln.clone(), (**l).clone(), (**r).clone())),
-                PForm::Eventually(body) => {
-                    betas.push((
-                        ln.clone(),
-                        (**body).clone(),
-                        PForm::Next(Box::new(ln.clone())),
-                    ));
-                }
-                PForm::Or(l, r) => betas.push((ln.clone(), (**l).clone(), (**r).clone())),
-                _ => {}
-            }
-        }
-        let mut out = Vec::new();
-        closure(init, &alphas, &betas, &mut out)?;
-        Ok(out)
-    }
-
-    let root = PForm::make_binary(tf);
-    let mut pars = particle_closure(vec![root])?;
-    let init_cnt = pars.len();
-    let mut i = 0;
-    while i < pars.len() {
-        let imps: Vec<PForm> = pars[i]
-            .iter()
-            .filter_map(|ln| match ln {
-                PForm::Next(body) => Some((**body).clone()),
-                _ => None,
-            })
-            .collect();
-        let succs = particle_closure(imps)?;
-        for s in succs {
-            if !pars.iter().any(|p| par_eq(p, &s)) {
-                if pars.len() >= MAX_NODES {
-                    return Err(format!(
-                        "the tableau of a liveness check has more than {MAX_NODES} nodes"
-                    ));
-                }
-                pars.push(s);
-            }
-        }
-        i += 1;
-    }
-    let mut nodes: Vec<Vec<u32>> = Vec::new();
-    let mut init_nodes = 0usize;
-    for (idx, par) in pars.into_iter().enumerate() {
-        let preds: Vec<u32> = par
-            .into_iter()
-            .filter_map(|ln| match ln {
-                PForm::State(a, pos) => Some(((a as u32) << 1) | u32::from(pos)),
-                _ => None,
-            })
-            .collect();
-        if preds.is_empty() || nodes.contains(&preds) {
-            continue;
-        }
-        nodes.push(preds);
-        if idx < init_cnt {
-            init_nodes += 1;
-        }
-    }
-    Ok((init_nodes, nodes))
-}
-
-/// Builds TLC's `OrderOfSolution[]` schedule (`Liveness.processLiveness`) over the compacted
-/// atom indices, grouping DNF disjuncts by their tableau formula `tf`
-fn build_solutions(fair: &[Fair], checks_tf: &[Tf]) -> R<Vec<Solution>> {
-    #[derive(Default)]
-    struct Pem {
-        ae_action: Vec<u32>,
-        ae_state: Vec<u32>,
-        ea_action: Vec<u32>,
-        tfs: Vec<Tf>,
-    }
-    let mut tfbin: Vec<Option<Tf>> = Vec::new();
-    let mut pembin: Vec<Vec<Pem>> = Vec::new();
-    for f in checks_tf {
-        for conj in to_dnf(f)? {
-            let mut pem = Pem::default();
-            for c in conj {
-                if let Tf::Eventually(inner) = &c
-                    && let Tf::Always(body) = &**inner
-                    && body.non_temporal()
-                {
-                    body.ordered_atoms(&mut pem.ea_action);
-                } else if let Tf::Always(inner) = &c
-                    && let Tf::Eventually(body) = &**inner
-                    && body.non_temporal()
-                {
-                    if body.has_step() {
-                        body.ordered_atoms(&mut pem.ae_action);
-                    } else {
-                        body.ordered_state_atoms(&mut pem.ae_state);
-                    }
-                } else {
-                    pem.tfs.push(c);
-                }
-            }
-            let tf = match pem.tfs.len() {
-                0 => None,
-                1 => Some(pem.tfs.pop().unwrap()),
-                _ => Some(Tf::And(std::mem::take(&mut pem.tfs))),
-            };
-            let idx = match tfbin.iter().position(|t| *t == tf) {
-                Some(j) => j,
-                None => {
-                    tfbin.push(tf);
-                    pembin.push(Vec::new());
-                    tfbin.len() - 1
-                }
-            };
-            pembin[idx].push(pem);
-        }
-    }
-    let mut solutions = Vec::with_capacity(tfbin.len());
-    for (tf, pems) in tfbin.into_iter().zip(pembin) {
-        let mut action = Vec::new();
-        let mut state = Vec::new();
-        // SPECIFICATION's WF/SF fairness precedes the property conjuncts in TLC's livespec /\ ~prop
-        for f in fair {
-            push_uniq(&mut action, (f.enabled as u32) << 1);
-            push_uniq(&mut action, ((f.step as u32) << 1) | 1);
-        }
-        for pem in pems {
-            for a in pem.ae_action {
-                push_uniq(&mut action, a);
-            }
-            for s in pem.ae_state {
-                push_uniq(&mut state, s);
-            }
-            for a in pem.ea_action {
-                push_uniq(&mut action, a);
-            }
-        }
-        let (init_nodes, nodes) = match tf {
-            Some(tf) => tb_graph(&tf)?,
-            None => (0, Vec::new()),
-        };
-        solutions.push(Solution {
-            action,
-            state,
-            init_nodes,
-            nodes,
-        });
-    }
-    Ok(solutions)
-}
 
 /// The lowered liveness section of a model
 #[derive(Default)]
@@ -1175,7 +410,7 @@ pub fn implied_step<'a>(
     seen: &mut std::collections::HashSet<crate::stage::Stmt>,
 ) -> R<(String, Vec<(String, Kind)>)> {
     match at.kind {
-        AtomKind::Implied(v) => action(g, at, v, base, Form::Square, out, seen),
+        AtomKind::Implied { sub: v, .. } => action(g, at, v, base, Form::Square, out, seen),
         _ => Err(format!("{}: not a [][A]_v conjunct", at.label)),
     }
 }
@@ -1606,15 +841,15 @@ fn setup_leaf<'a>(
     if let Err(m) = &v
         && m.starts_with(EVAL_ERROR)
     {
-        return Err(raises(m.clone().into()));
+        return Err(raises(eval_error(m.clone())));
     }
     // a constant's guards fold away, so an error check that is simply false, such as
     // `Assert(FALSE, msg)`'s, is one TLC raises evaluating it
-    raised(&cx).map_err(|m| raises(m.into()))?;
+    raised(&cx).map_err(|m| raises(eval_error(m)))?;
     match v {
         Ok(V::C(CV::Bool(_))) if clean => Ok(SetupLevel::Constant),
         // TLC's TLC_EXPECTED_VALUE
-        Ok(V::C(c)) if clean => Err(raises(TableauError::not_boolean(g, a, &c))),
+        Ok(V::C(c)) if clean => Err(raises(not_boolean(g, a, &c))),
         Ok(v) => Err(SetupStop::Unsupported(format!(
             "PROPERTY {name}: a constant part of it is not a constant boolean to the generator: {v:?}"
         ))),
@@ -1653,15 +888,9 @@ fn code(v: V) -> R<String> {
 }
 
 impl<'a> Live<'a> {
-    fn state_atom(
-        &mut self,
-        ast: &'a Ast,
-        kind: AtomKind<'a>,
-        env: &Env<'a>,
-        label: String,
-    ) -> usize {
+    fn state_atom(&mut self, kind: AtomKind<'a>, env: &Env<'a>, label: String) -> usize {
         self.state.push(Atom {
-            ast,
+            ast: kind.body(),
             kind,
             env: env.clone(),
             label,
@@ -1669,15 +898,9 @@ impl<'a> Live<'a> {
         self.state.len() - 1
     }
 
-    fn step_atom(
-        &mut self,
-        ast: &'a Ast,
-        kind: AtomKind<'a>,
-        env: &Env<'a>,
-        label: String,
-    ) -> usize {
+    fn step_atom(&mut self, kind: AtomKind<'a>, env: &Env<'a>, label: String) -> usize {
         self.step.push(Atom {
-            ast,
+            ast: kind.body(),
             kind,
             env: env.clone(),
             label,
@@ -1945,7 +1168,7 @@ impl<'a> Live<'a> {
                     // TLC computes the domain as it builds the tableau, and stops on its error
                     if m.starts_with(crate::cv::EVAL_ERROR) {
                         self.tlc_error
-                            .get_or_insert_with(|| (name.to_string(), m.clone().into()));
+                            .get_or_insert_with(|| (name.to_string(), eval_error(m.clone())));
                     }
                     return Err(m);
                 }
@@ -1991,7 +1214,7 @@ impl<'a> Live<'a> {
         match level {
             Level::State => {
                 let k =
-                    self.state_atom(a, AtomKind::Pred, env, format!("{name}: initial predicate"));
+                    self.state_atom(AtomKind::Pred(a), env, format!("{name}: initial predicate"));
                 self.inits.push((by.to_string(), k));
             }
             // TLC refuses an action-level PROPERTY conjunct as it reads the cfg
@@ -2029,8 +1252,7 @@ impl<'a> Live<'a> {
                 Ast::Temporal("[]", xs) if xs.len() == 1 => match &xs[0] {
                     Ast::BoxAction(act, v) => {
                         let k = self.step_atom(
-                            act,
-                            AtomKind::Implied(v),
+                            AtomKind::Implied { act, sub: v },
                             env,
                             format!("{name}: [A]_v"),
                         );
@@ -2110,7 +1332,7 @@ impl<'a> Live<'a> {
             }
             return Ok(());
         }
-        let f = self.tr(g, name, a, env)?;
+        let f = self.translate(g, name, a, env)?;
         if f.neg().has_illegal_step() {
             self.tlc_error
                 .get_or_insert_with(|| (name.to_string(), TableauError::ActionForm));
@@ -2307,7 +1529,7 @@ impl<'a> Live<'a> {
                     Err(_) if Self::level(g, a, env) < Level::Temporal => atom(a, env),
                     Err(m) => Err(m),
                 },
-                Err(m) if m.starts_with(EVAL_ERROR) => Err(m.into()),
+                Err(m) if m.starts_with(EVAL_ERROR) => Err(eval_error(m)),
                 Err(_) => atom(a, env),
             },
             Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold(g, a, env) {
@@ -2340,7 +1562,7 @@ impl<'a> Live<'a> {
         let mut cx = Cx::default();
         let r = g.ev(&mut cx, env, c);
         if g.state_reads.get() == before {
-            raised(&cx)?;
+            raised(&cx).map_err(eval_error)?;
         }
         if g.state_reads.get() != before || !cx.checks.is_empty() || !cx.stmts.is_empty() {
             return Ok(None);
@@ -2348,8 +1570,8 @@ impl<'a> Live<'a> {
         match r {
             Ok(V::C(CV::Bool(b))) => Ok(Some(b)),
             // TLC builds a guard that is no Boolean as an atom, and stops on it there
-            Ok(V::C(v)) => Err(TableauError::not_boolean(g, c, &v)),
-            Err(m) if m.starts_with(EVAL_ERROR) => Err(m.into()),
+            Ok(V::C(v)) => Err(not_boolean(g, c, &v)),
+            Err(m) if m.starts_with(EVAL_ERROR) => Err(eval_error(m)),
             _ => Ok(None),
         }
     }
@@ -2380,203 +1602,27 @@ impl<'a> Live<'a> {
         }
         let mut cx = Cx::default();
         let r = g.ev(&mut cx, env, a);
-        raised(&cx)?;
+        raised(&cx).map_err(eval_error)?;
         if !cx.checks.is_empty() || !cx.stmts.is_empty() {
             return Ok((None, level));
         }
         match r {
             Ok(V::C(CV::Bool(b))) => Ok((Some(b), Level::State)),
-            Ok(V::C(v)) => Err(TableauError::not_boolean(g, a, &v)),
-            Err(m) if m.starts_with(EVAL_ERROR) => Err(m.into()),
+            Ok(V::C(v)) => Err(not_boolean(g, a, &v)),
+            Err(m) if m.starts_with(EVAL_ERROR) => Err(eval_error(m)),
             _ => Ok((None, level)),
         }
     }
 
     /// Whether TLC keeps `a` as a predicate or action in its tableau rather than evaluating
-    /// it as it builds the tableau (`Liveness.astToLive`): it translates a LET as its body, so
-    /// `(LET A == x = 0 IN TRUE) \/ <>P` folds to TRUE, and a name bound to an argument or a
-    /// LET definition as what it stands for; any other formula it evaluates where SANY levels
-    /// it constant and so does its bound (`getLevelBound`), which is never below SANY's level
+    /// it as it builds the tableau ([`frontend::reads_state`])
     pub(crate) fn reads_state(
         g: &Gen<'a>,
         a: &'a Ast,
         env: &Env<'a>,
         seen: &mut Vec<usize>,
     ) -> bool {
-        if let Ast::Let(defs, body) = a {
-            return Self::reads_state(g, body, &g.bind_let(env, defs), seen);
-        }
-        if let Ast::Ident(n) | Ast::Apply(n, _) = a
-            && let Some(Bind::Lazy(b, e, _) | Bind::Op(_, _, b, e)) = lookup(env, n)
-        {
-            let args = match a {
-                Ast::Apply(_, xs) => xs.as_slice(),
-                _ => &[],
-            };
-            if args.iter().any(|x| Self::reads_state(g, x, env, seen)) {
-                return true;
-            }
-            let k = *b as *const Ast as usize;
-            if seen.contains(&k) {
-                return false;
-            }
-            seen.push(k);
-            return Self::reads_state(g, b, e, seen);
-        }
-        crate::level::Levels(g).bound(a, env) > crate::level::Level::Constant
-    }
-
-    /// The atoms `ENABLED <<A>>_v` and `<<A>>_v`
-    fn fair_atoms(
-        &mut self,
-        v: &'a Ast,
-        act: &'a Ast,
-        env: &Env<'a>,
-        label: &str,
-    ) -> (usize, usize) {
-        let en = self.state_atom(
-            act,
-            AtomKind::Enabled(v),
-            env,
-            format!("{label}: ENABLED <<A>>_v"),
-        );
-        let st = self.step_atom(act, AtomKind::Angle(v), env, format!("{label}: <<A>>_v"));
-        (en, st)
-    }
-
-    /// `a` as a temporal formula; anything outside the supported fragment is an error
-    fn tr(&mut self, g: &Gen<'a>, name: &str, a: &'a Ast, env: &Env<'a>) -> R<Tf> {
-        if let Ast::Temporal("ENABLED", xs) = a
-            && let [Ast::Temporal("<<>>_", ys)] = xs.as_slice()
-            && ys.len() == 2
-        {
-            let k = self.state_atom(
-                &ys[0],
-                AtomKind::Enabled(&ys[1]),
-                env,
-                format!("{name}: ENABLED <<A>>_v"),
-            );
-            return Ok(Tf::State(k, true));
-        }
-        match Self::level(g, a, env) {
-            Level::State => {
-                if let Ok((Some(b), _)) = Self::tlc_atom(g, a, env) {
-                    return Ok(Tf::Bool(b));
-                }
-                let n = self.state.len();
-                let k = self.state_atom(
-                    a,
-                    AtomKind::Pred,
-                    env,
-                    format!("{name}: state predicate {n}"),
-                );
-                return Ok(Tf::State(k, true));
-            }
-            Level::Action => {
-                return Err(format!(
-                    "PROPERTY {name}: an action where a temporal formula is expected; write [][A]_v or <><<A>>_v"
-                ));
-            }
-            Level::Temporal => {}
-        }
-        let tr1 = |s: &mut Self, x: &'a Ast| s.tr(g, name, x, env);
-        Ok(match a {
-            Ast::Label(x) => tr1(self, x)?,
-            Ast::And(xs) => {
-                let mut ys = Vec::new();
-                for x in xs {
-                    ys.push(tr1(self, x)?);
-                }
-                Tf::and(ys)
-            }
-            Ast::Or(xs) => {
-                let mut ys = Vec::new();
-                for x in xs {
-                    ys.push(tr1(self, x)?);
-                }
-                Tf::or(ys)
-            }
-            Ast::Not(x) => tr1(self, x)?.neg(),
-            Ast::Bin("=>", p, q) => Tf::or(vec![tr1(self, p)?.neg(), tr1(self, q)?]),
-            Ast::Temporal("[]", xs) if xs.len() == 1 => match &xs[0] {
-                Ast::BoxAction(act, v) => {
-                    let k = self.step_atom(act, AtomKind::Box(v), env, format!("{name}: [A]_v"));
-                    Tf::always(Tf::Step(k, true))
-                }
-                // []<><<A>>_v, the one form TLC takes <><<A>>_v in
-                Ast::Temporal("<>", ys) if ys.len() == 1 => match &ys[0] {
-                    Ast::Temporal("<<>>_", zs) if zs.len() == 2 => {
-                        let k = self.step_atom(
-                            &zs[0],
-                            AtomKind::Angle(&zs[1]),
-                            env,
-                            format!("{name}: <<A>>_v"),
-                        );
-                        Tf::always(Tf::eventually(Tf::Step(k, true)))
-                    }
-                    x => Tf::always(Tf::eventually(tr1(self, x)?)),
-                },
-                x => Tf::always(tr1(self, x)?),
-            },
-            Ast::Temporal("<>", xs) if xs.len() == 1 => match &xs[0] {
-                Ast::Temporal("<<>>_", zs) if zs.len() == 2 => {
-                    let k = self.step_atom(
-                        &zs[0],
-                        AtomKind::Angle(&zs[1]),
-                        env,
-                        format!("{name}: <<A>>_v"),
-                    );
-                    Tf::eventually(Tf::Step(k, true))
-                }
-                x => Tf::eventually(tr1(self, x)?),
-            },
-            // P ~> Q is [](P => <>Q)
-            Ast::Temporal("~>", xs) if xs.len() == 2 => {
-                let p = tr1(self, &xs[0])?;
-                let q = tr1(self, &xs[1])?;
-                Tf::always(Tf::or(vec![p.neg(), Tf::eventually(q)]))
-            }
-            Ast::Temporal(kind @ ("WF" | "SF"), xs) if xs.len() == 2 => {
-                let (en, st) = self.fair_atoms(&xs[0], &xs[1], env, &format!("{name}: {kind}"));
-                let taken = Tf::always(Tf::eventually(Tf::Step(st, true)));
-                // WF: []<>~EN \/ []<><<A>>_v; SF: <>[]~EN \/ []<><<A>>_v
-                let off = if *kind == "WF" {
-                    Tf::always(Tf::eventually(Tf::State(en, false)))
-                } else {
-                    Tf::eventually(Tf::always(Tf::State(en, false)))
-                };
-                Tf::or(vec![off, taken])
-            }
-            Ast::Quant(univ, bounds, body) => {
-                let mut ys = Vec::new();
-                for e in Self::instances(g, env, bounds)? {
-                    ys.push(self.tr(g, name, body, &e)?);
-                }
-                if *univ { Tf::and(ys) } else { Tf::or(ys) }
-            }
-            // IF c THEN F ELSE G, with c a state predicate read at the first position
-            Ast::If(c, x, y) if Self::level(g, c, env) == Level::State => {
-                let mut cx = Cx::default();
-                match g.ev(&mut cx, env, c) {
-                    Ok(V::C(CV::Bool(true))) if cx.checks.is_empty() => tr1(self, x)?,
-                    Ok(V::C(CV::Bool(false))) if cx.checks.is_empty() => tr1(self, y)?,
-                    _ => {
-                        let c = tr1(self, c)?;
-                        let (x, y) = (tr1(self, x)?, tr1(self, y)?);
-                        Tf::or(vec![Tf::and(vec![c.clone(), x]), Tf::and(vec![c.neg(), y])])
-                    }
-                }
-            }
-            _ => match Self::unfold(g, a, env)? {
-                Some((b, e)) => self.tr(g, name, b, &e)?,
-                None => {
-                    return Err(format!(
-                        "PROPERTY {name}: temporal formula outside the supported fragment: {:.200}",
-                        format!("{a:?}")
-                    ));
-                }
-            },
-        })
+        frontend::reads_state(&GenHost::new(g, []), a, env, seen)
     }
 
     /// Whether TLC's 32-bit `LNN.toDNF` overflows on the SPECIFICATION's strong fairness
@@ -2631,80 +1677,30 @@ impl<'a> Live<'a> {
         false
     }
 
-    /// Adds the SPECIFICATION fairness conjunct `a`
-    fn fairness(&mut self, g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, out: &mut Vec<Fair>) -> R<()> {
-        match a {
-            Ast::Label(x) => self.fairness(g, x, env, out),
-            Ast::And(xs) => xs.iter().try_for_each(|x| self.fairness(g, x, env, out)),
-            Ast::Quant(true, bounds, body) => {
-                for e in Self::instances(g, env, bounds)? {
-                    self.fairness(g, body, &e, out)?;
-                }
-                Ok(())
-            }
-            // `c => F` with `c` constant once the quantifiers are bound: F where c holds
-            Ast::Bin("=>", p, q) if Self::level(g, p, env) == Level::State => {
-                let mut cx = Cx::default();
-                match g.ev(&mut cx, env, p) {
-                    Ok(V::C(CV::Bool(c))) if cx.checks.is_empty() && cx.stmts.is_empty() => {
-                        if c {
-                            self.fairness(g, q, env, out)?;
-                        }
-                        Ok(())
-                    }
-                    _ => self.assumption(g, a, env),
-                }
-            }
-            Ast::Temporal(kind @ ("WF" | "SF"), xs) if xs.len() == 2 => {
-                let label = format!("fairness {} ({kind})", out.len());
-                let (enabled, step) = self.fair_atoms(&xs[0], &xs[1], env, &label);
-                out.push(Fair {
-                    strong: *kind == "SF",
-                    enabled,
-                    step,
-                });
-                Ok(())
-            }
-            _ => match Self::unfold(g, a, env)? {
-                Some((b, e)) => self.fairness(g, b, &e, out),
-                None => self.assumption(g, a, env),
-            },
-        }
-    }
-
-    /// Adds the SPECIFICATION conjunct `a`, which is no WF or SF, as an assumption each check
-    /// carries
-    fn assumption(&mut self, g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> R<()> {
-        let f = self
-            .tr(g, "SPECIFICATION", a, env)
-            .map_err(|m| format!("unsupported fairness conjunct in SPECIFICATION: {m}"))?;
-        self.assume.push(f);
-        Ok(())
-    }
-
     /// The liveness section, staged over the layout `g` now has
     pub fn lower(mut self, g: &Gen<'a>, symmetry: bool) -> R<(LiveCode, Vec<String>)> {
         let mut notes = Vec::new();
         let mut fair = Vec::new();
+        let mut assume = Vec::new();
         if !self.temporal.is_empty() {
-            for (a, env) in std::mem::take(&mut self.fair_src) {
-                self.fairness(g, a, &env, &mut fair)?;
-            }
+            let host = GenHost::new(g, self.let_defs.iter().copied());
+            let mut atoms = self.take_atoms();
+            let mut tr = Translator::new(&host, &mut atoms);
+            let r = std::mem::take(&mut self.fair_src)
+                .into_iter()
+                .try_for_each(|(a, env)| tr.fairness(a, &env, &mut fair, &mut assume));
+            self.put_atoms(atoms);
+            r.map_err(|m| format!("unsupported fairness conjunct in SPECIFICATION: {m}"))?;
         }
 
         let effectful = self.state.iter().chain(&self.step).find_map(|at| {
-            let v = match at.kind {
-                AtomKind::Pred => None,
-                AtomKind::Enabled(v)
-                | AtomKind::Angle(v)
-                | AtomKind::Box(v)
-                | AtomKind::Implied(v) => Some(v),
-            };
+            let v = at.kind.sub();
+            let ast = at.kind.body();
             // a constant-level predicate's effects run once, as TLC builds the tableau
             // (`check_tableau`), and never again as its liveness checker evaluates the atom
-            let again = v.is_some() || Self::reads_state(g, at.ast, &at.env, &mut Vec::new());
+            let again = v.is_some() || Self::reads_state(g, ast, &at.env, &mut Vec::new());
             let runs =
-                g.runs_effects(at.ast, &at.env) || v.is_some_and(|v| g.runs_effects(v, &at.env));
+                g.runs_effects(ast, &at.env) || v.is_some_and(|v| g.runs_effects(v, &at.env));
             (runs && again).then(|| at.label.clone())
         });
 
@@ -2716,7 +1712,7 @@ impl<'a> Live<'a> {
         if self
             .state
             .iter()
-            .any(|a| matches!(a.kind, AtomKind::Enabled(_)))
+            .any(|a| matches!(a.kind, AtomKind::Enabled { .. }))
         {
             let lay = g
                 .layout
@@ -2735,7 +1731,7 @@ impl<'a> Live<'a> {
             // carries the checks of every value it reads, even one an earlier atom staged
             cx.check_owner = crate::stage::CheckOwner::Atom(k);
             let lowered = match at.kind {
-                AtomKind::Pred => match g.ev(&mut cx, &at.env, at.ast) {
+                AtomKind::Pred(ast) => match g.ev(&mut cx, &at.env, ast) {
                     Ok(v) => {
                         let mut oks: Vec<(String, Kind)> = cx.checks[first..]
                             .iter()
@@ -2769,7 +1765,7 @@ impl<'a> Live<'a> {
                     }
                     Err(m) => Err(m),
                 },
-                AtomKind::Enabled(v) => {
+                AtomKind::Enabled { act, sub: v } => {
                     let mut base = Cx::on("s");
                     base.cache = cx.cache.clone();
                     base.cursor = Some(g.loop_cursor());
@@ -2782,7 +1778,7 @@ impl<'a> Live<'a> {
                     base.live = true;
                     // an instance substitutes into the action before the ENABLED its code
                     // states sees it, primes excepted, as for `ENABLED` itself
-                    base.fresh = g.inst_scope.get(&(at.ast as *const Ast as usize)).cloned();
+                    base.fresh = g.inst_scope.get(&(act as *const Ast as usize)).cloned();
                     base.enabled_at = crate::stage::frames_made();
                     for st in &cx.stmts {
                         seen.insert(st.clone());
@@ -2810,8 +1806,8 @@ impl<'a> Live<'a> {
                 base.assigns.insert(n.clone(), v);
             }
             let (v, form) = match at.kind {
-                AtomKind::Angle(v) => (v, Form::Angle),
-                AtomKind::Box(v) | AtomKind::Implied(v) => (v, Form::Square),
+                AtomKind::Angle { sub, .. } => (sub, Form::Angle),
+                AtomKind::Square { sub, .. } | AtomKind::Implied { sub, .. } => (sub, Form::Square),
                 _ => unreachable!("a state atom among the step atoms"),
             };
             let mut acc_cx = Cx::on("s");
@@ -2821,136 +1817,64 @@ impl<'a> Live<'a> {
             step.push((acc_cx.stmts, h, oks));
         }
 
-        // atoms whose value is constant fold away, and the rest are renumbered
-        let fold = |vals: &[StateAtom]| -> Vec<Result<usize, bool>> {
-            vals.iter()
-                .map(|(h, oks)| match (h.as_str(), oks.is_empty()) {
-                    ("true", true) => Err(true),
-                    ("false", true) => Err(false),
-                    _ => Ok(0),
-                })
-                .collect()
-        };
-        let st_fold = fold(&state);
-        let sp_vals: Vec<StateAtom> = step
+        let temporal: Vec<(String, Tf)> = self
+            .temporal
             .iter()
-            .map(|(_, h, o)| (h.clone(), o.clone()))
+            .map(|t| (t.name.clone(), t.f.clone()))
             .collect();
-        let sp_fold = fold(&sp_vals);
-        // identity numbering for now; the used atoms are compacted below
-        let ident = |f: &[Result<usize, bool>]| -> Vec<Result<usize, bool>> {
-            f.iter().enumerate().map(|(i, x)| x.map(|_| i)).collect()
-        };
-        let (st_id, sp_id) = (ident(&st_fold), ident(&sp_fold));
-
-        let assume: Vec<Tf> = self.assume.iter().map(|f| f.fold(&st_id, &sp_id)).collect();
-        let mut checks_tf = Vec::new();
-        for Temporal { name, f, .. } in &self.temporal {
-            let f = f.fold(&st_id, &sp_id);
-            for d in f.neg().disjuncts() {
-                let mut all = assume.clone();
-                all.push(d);
-                let conj = Tf::and(all);
-                // An atom-free negated temporal branch whose tableau is empty (such as `~<>TRUE =
-                // []FALSE`) can never accept a behavior and evaluates no atoms; drop it when there
-                // are no fairness constraints whose atoms TLC would still evaluate.
-                if fair.is_empty() {
-                    let (mut ds, mut dp) = (BTreeSet::new(), BTreeSet::new());
-                    conj.atoms(&mut ds, &mut dp);
-                    if ds.is_empty() && dp.is_empty() && tableau(&conj)?.nodes.is_empty() {
-                        continue;
-                    }
-                }
-                checks_tf.push((name.clone(), conj));
-            }
-        }
-        // the used atoms: those in checks, then fairness (only when a check exists), inits and
-        // action properties, which keep even a constant atom so its value is checked
-        let mut used_st = BTreeSet::new();
-        let mut used_sp = BTreeSet::new();
-        for (_, f) in &checks_tf {
-            f.atoms(&mut used_st, &mut used_sp);
-        }
-        if !checks_tf.is_empty() {
-            for f in &fair {
-                used_st.insert(f.enabled);
-                used_sp.insert(f.step);
-            }
-        }
-        let graph_st = used_st.clone();
-        for (_, k) in &self.inits {
-            used_st.insert(*k);
-        }
-        for (_, k) in &self.actions {
-            used_sp.insert(*k);
-        }
-        // order initial-predicate atoms first in cfg order so live_state never stops on an
-        // ordinary temporal atom before every initial predicate has been evaluated
-        let mut ordered_st = Vec::with_capacity(used_st.len());
-        let mut seen_st = BTreeSet::new();
-        for (_, k) in &self.inits {
-            if seen_st.insert(*k) {
-                ordered_st.push(*k);
-            }
-        }
-        for &k in &used_st {
-            if seen_st.insert(k) {
-                ordered_st.push(k);
-            }
-        }
-        let st_map: BTreeMap<usize, usize> = ordered_st
+        let inits: Vec<usize> = self.inits.iter().map(|(_, k)| *k).collect();
+        let actions: Vec<usize> = self.actions.iter().map(|(_, k)| *k).collect();
+        let plan = frontend::assemble(
+            &PlanInput {
+                state_atoms: self.state.len(),
+                step_atoms: self.step.len(),
+                temporal: &temporal,
+                assume: &assume,
+                fair: &fair,
+                leading_state: &inits,
+                extra_step: &actions,
+            },
+            &mut || Ok(()),
+        )?;
+        let st_map: HashMap<usize, usize> = plan
+            .state_order
             .iter()
             .enumerate()
             .map(|(i, &k)| (k, i))
             .collect();
-        let sp_map: BTreeMap<usize, usize> =
-            used_sp.iter().enumerate().map(|(i, &k)| (k, i)).collect();
-        let st_re: Vec<Result<usize, bool>> = (0..self.state.len())
-            .map(|k| st_map.get(&k).copied().ok_or(false))
+        let sp_map: HashMap<usize, usize> = plan
+            .step_order
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, i))
             .collect();
-        let sp_re: Vec<Result<usize, bool>> = (0..self.step.len())
-            .map(|k| sp_map.get(&k).copied().ok_or(false))
-            .collect();
-
         // a cycle through the orbits need not be a cycle of any behavior, and fairness can hold
         // on an orbit's cycle that no behavior's meets, so the host checks these over every
         // state unless asked to check them over the orbits, as TLC does
         // (`host/src/liveness.rs`); the CLI says which and why
-        let under_symmetry = (symmetry && !checks_tf.is_empty()).then(|| {
-            let mut tableau: Vec<String> = Vec::new();
-            for (name, f) in &checks_tf {
-                if !f.tableau_free() && !tableau.contains(name) {
-                    tableau.push(name.clone());
-                }
-            }
-            UnderSymmetry { tableau }
+        let under_symmetry = (symmetry && !plan.checks.is_empty()).then(|| UnderSymmetry {
+            tableau: plan.tableau_props.clone(),
         });
-        let mut checks = Vec::new();
-        let mut folded_tf = Vec::with_capacity(checks_tf.len());
-        let mut tableau_atoms = BTreeSet::new();
-        for (name, f) in &checks_tf {
-            let f = f.fold(&st_re, &sp_re);
-            f.tableau_atoms(&mut tableau_atoms);
-            checks.push((name.clone(), tableau(&f)?));
-            folded_tf.push(f);
-        }
-        let mut names: Vec<String> = ordered_st
+        let mut lowered_state: Vec<StateAtom> =
+            plan.state_order.iter().map(|&k| state[k].clone()).collect();
+        let mut names: Vec<String> = plan
+            .state_order
             .iter()
             .map(|&k| self.state[k].label.clone())
             .collect();
-        names.extend(used_sp.iter().map(|&k| self.step[k].label.clone()));
-        let fair: Vec<Fair> = if checks.is_empty() {
-            Vec::new()
-        } else {
-            fair.iter()
-                .map(|f| Fair {
-                    strong: f.strong,
-                    enabled: st_map[&f.enabled],
-                    step: sp_map[&f.step],
-                })
-                .collect()
-        };
-        let solutions = build_solutions(&fair, &folded_tf)?;
+        // each state predicate of a tableau node that is a junction, evaluated whole as TLC
+        // evaluates it, with its own short-circuit
+        for (i, c) in plan.schedule.compounds.iter().enumerate() {
+            lowered_state.push(compound(&lowered_state, c));
+            names.push(format!("tableau node predicate {i}"));
+        }
+        names.extend(plan.step_order.iter().map(|&k| self.step[k].label.clone()));
+        let fair = plan.fair;
+        let checks: Vec<(String, Tableau)> = plan
+            .checks
+            .into_iter()
+            .map(|c| (c.property, c.tableau))
+            .collect();
         let mut by_prop: HashMap<&str, usize> = HashMap::new();
         for (n, _) in &checks {
             *by_prop.entry(n.as_str()).or_default() += 1;
@@ -2982,12 +1906,16 @@ impl<'a> Live<'a> {
             || self
                 .state
                 .iter()
-                .any(|at| matches!(at.kind, AtomKind::Enabled(_)));
+                .any(|at| matches!(at.kind, AtomKind::Enabled { .. }));
+        let graph_st: BTreeSet<usize> = plan.graph_state.iter().copied().collect();
+        let init_only = (0..lowered_state.len())
+            .map(|k| k < plan.state_order.len() && !graph_st.contains(&k))
+            .collect();
         let lc = LiveCode {
-            reevaluates_actions: searches || !used_sp.is_empty() || !fair.is_empty(),
+            reevaluates_actions: searches || !plan.step_order.is_empty() || !fair.is_empty(),
             state_stmts,
-            state: ordered_st.iter().map(|&k| state[k].clone()).collect(),
-            step: used_sp.iter().map(|&k| step[k].clone()).collect(),
+            state: lowered_state,
+            step: plan.step_order.iter().map(|&k| step[k].clone()).collect(),
             names,
             fair,
             inits: self
@@ -3001,18 +1929,72 @@ impl<'a> Live<'a> {
                 .map(|(n, k)| (n.clone(), sp_map[k]))
                 .collect(),
             checks,
-            tableau_atoms: tableau_atoms.into_iter().collect(),
-            init_only: ordered_st.iter().map(|k| !graph_st.contains(k)).collect(),
-            solutions,
-            real_only: used_sp
+            tableau_atoms: plan.tableau_atoms,
+            init_only,
+            solutions: plan.schedule.solutions,
+            real_only: plan
+                .step_order
                 .iter()
-                .map(|&k| matches!(self.step[k].kind, AtomKind::Implied(_)))
+                .map(|&k| matches!(self.step[k].kind, AtomKind::Implied { .. }))
                 .collect(),
             under_symmetry,
             effectful,
         };
         Ok((lc, notes))
     }
+
+    /// The temporal formula `a` of PROPERTY `name`, its atoms numbered after this one's
+    fn translate(&mut self, g: &Gen<'a>, name: &str, a: &'a Ast, env: &Env<'a>) -> R<Tf> {
+        let host = GenHost::new(g, self.let_defs.iter().copied());
+        let mut atoms = self.take_atoms();
+        let f = Translator::new(&host, &mut atoms).formula(name, a, env);
+        self.put_atoms(atoms);
+        f
+    }
+
+    /// The translation's atoms, which [`Self::put_atoms`] gives back
+    fn take_atoms(&mut self) -> HostAtoms<'a, GenHost<'_, 'a>> {
+        Atoms {
+            state: std::mem::take(&mut self.state),
+            step: std::mem::take(&mut self.step),
+        }
+    }
+
+    fn put_atoms(&mut self, atoms: HostAtoms<'a, GenHost<'_, 'a>>) {
+        self.state = atoms.state;
+        self.step = atoms.step;
+    }
+}
+
+/// The staged state atom of the tableau node predicate `c`, over the atoms `atoms` staged
+/// before it: the left literal's value and checks, then the right's, whose checks hold only
+/// where the left does not decide the junction, as TLC skips its evaluation there
+fn compound(atoms: &[StateAtom], c: &Compound) -> StateAtom {
+    let lit = |l: u32| -> (String, &[(String, Kind)]) {
+        let (h, oks) = &atoms[(l >> 1) as usize];
+        let v = if l & 1 == 1 {
+            format!("({h})")
+        } else {
+            format!("(!({h}))")
+        };
+        (v, oks)
+    };
+    let (lv, loks) = lit(c.parts[0]);
+    let (rv, roks) = lit(c.parts[1]);
+    // the right literal is read only where the left is true in a conjunction, false in a
+    // disjunction
+    let reached = if c.and {
+        lv.clone()
+    } else {
+        format!("(!{lv})")
+    };
+    let mut oks: Vec<(String, Kind)> = loks.to_vec();
+    oks.extend(
+        roks.iter()
+            .map(|(ok, k)| (format!("(!{reached} || {ok})"), *k)),
+    );
+    let op = if c.and { "&&" } else { "||" };
+    (format!("({lv} {op} {rv})"), oks)
 }
 
 /// TLC's error where evaluating a constant part of the tableau surely raises one, a check
@@ -3025,281 +2007,6 @@ fn raised(cx: &Cx) -> R<()> {
         ));
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// Whether some run of `t` accepts the lasso `stem` then `cycle` repeated, each position a
-    /// pair of (state atom 0, step atom 0) values
-    fn accepts(t: &Tableau, stem: &[Pos], cycle: &[Pos]) -> bool {
-        let pos: Vec<Pos> = stem.iter().chain(cycle).copied().collect();
-        let n = pos.len();
-        let loop_to = stem.len();
-        let holds = |q: usize, i: usize| {
-            t.nodes[q].lits.iter().all(|&l| {
-                let atom_val = if l & 2 != 0 { pos[i].1 } else { pos[i].0 };
-                atom_val == (l & 1 != 0)
-            })
-        };
-        // product of positions and nodes; search a reachable accepting cycle
-        let id = |i: usize, q: usize| i * t.nodes.len() + q;
-        let succ = |i: usize, q: usize| -> Vec<(usize, usize)> {
-            let j = if i + 1 == n { loop_to } else { i + 1 };
-            t.nodes[q]
-                .succ
-                .iter()
-                .filter(|&&r| holds(r, j))
-                .map(|&r| (j, r))
-                .collect()
-        };
-        let total = n * t.nodes.len();
-        let mut reach = vec![false; total];
-        let mut stack: Vec<(usize, usize)> = (0..t.nodes.len())
-            .filter(|&q| t.nodes[q].init && holds(q, 0))
-            .map(|q| (0, q))
-            .collect();
-        while let Some((i, q)) = stack.pop() {
-            if std::mem::replace(&mut reach[id(i, q)], true) {
-                continue;
-            }
-            stack.extend(succ(i, q));
-        }
-        // a node on the cycle part that reaches itself through nodes covering every set
-        for i in loop_to..n {
-            for q in 0..t.nodes.len() {
-                if !reach[id(i, q)] {
-                    continue;
-                }
-                // nodes reachable from (i, q) that reach back to it form its SCC
-                let mut fwd = vec![false; total];
-                let mut st = succ(i, q);
-                while let Some((j, r)) = st.pop() {
-                    if std::mem::replace(&mut fwd[id(j, r)], true) {
-                        continue;
-                    }
-                    st.extend(succ(j, r));
-                }
-                if !fwd[id(i, q)] {
-                    continue;
-                }
-                let scc: Vec<(usize, usize)> = (loop_to..n)
-                    .flat_map(|j| (0..t.nodes.len()).map(move |r| (j, r)))
-                    .filter(|&(j, r)| {
-                        fwd[id(j, r)] && {
-                            let mut back = vec![false; total];
-                            let mut st = succ(j, r);
-                            let mut ok = false;
-                            while let Some((a, b)) = st.pop() {
-                                if (a, b) == (i, q) {
-                                    ok = true;
-                                    break;
-                                }
-                                if std::mem::replace(&mut back[id(a, b)], true) {
-                                    continue;
-                                }
-                                st.extend(succ(a, b));
-                            }
-                            ok
-                        }
-                    })
-                    .collect();
-                if t.accept
-                    .iter()
-                    .all(|set| scc.iter().any(|&(_, r)| set.contains(&r)))
-                {
-                    return true;
-                }
-            }
-        }
-        false
-    }
-
-    /// A position of a lasso: whether P holds there, and whether the step after it is A
-    type Pos = (bool, bool);
-
-    #[test]
-    fn tableaux_accept_exactly_their_lassos() {
-        let p = Tf::State(0, true);
-        let a = Tf::Step(0, true);
-        let cases: Vec<(Tf, &[Pos], &[Pos], bool)> = vec![
-            // <>P
-            (
-                Tf::eventually(p.clone()),
-                &[(false, false)],
-                &[(true, false)],
-                true,
-            ),
-            (Tf::eventually(p.clone()), &[], &[(false, false)], false),
-            // []<>P
-            (
-                Tf::always(Tf::eventually(p.clone())),
-                &[(true, false)],
-                &[(false, false)],
-                false,
-            ),
-            (
-                Tf::always(Tf::eventually(p.clone())),
-                &[],
-                &[(false, false), (true, false)],
-                true,
-            ),
-            // <>[]P
-            (
-                Tf::eventually(Tf::always(p.clone())),
-                &[(false, false)],
-                &[(true, false)],
-                true,
-            ),
-            (
-                Tf::eventually(Tf::always(p.clone())),
-                &[],
-                &[(true, false), (false, false)],
-                false,
-            ),
-            // ~(P ~> Q) with Q = <<A>>-free: <>(P /\ []~P) is unsatisfiable
-            (
-                Tf::eventually(Tf::and(vec![p.clone(), Tf::always(p.neg())])),
-                &[(true, false)],
-                &[(false, false)],
-                false,
-            ),
-            // []<><<A>>
-            (
-                Tf::always(Tf::eventually(a.clone())),
-                &[],
-                &[(false, false), (false, true)],
-                true,
-            ),
-            (
-                Tf::always(Tf::eventually(a.clone())),
-                &[(false, true)],
-                &[(false, false)],
-                false,
-            ),
-            // P is checked at the first position only
-            (p.clone(), &[(true, false)], &[(false, false)], true),
-            (p.clone(), &[(false, false)], &[(true, false)], false),
-        ];
-        for (k, (f, stem, cycle, want)) in cases.iter().enumerate() {
-            let t = tableau(f).unwrap();
-            assert_eq!(accepts(&t, stem, cycle), *want, "case {k}: {f:?}");
-        }
-    }
-
-    #[test]
-    fn negation_is_dual() {
-        let f = Tf::always(Tf::or(vec![
-            Tf::State(0, false),
-            Tf::eventually(Tf::State(1, true)),
-        ]));
-        assert_eq!(
-            f.neg(),
-            Tf::eventually(Tf::and(vec![
-                Tf::State(0, true),
-                Tf::always(Tf::State(1, false)),
-            ]))
-        );
-        assert_eq!(f.neg().neg(), f);
-    }
-
-    #[test]
-    fn solutions_preserve_tableau_predicate_order_and_solution_grouping() {
-        let p = Tf::State(0, true);
-        let q = Tf::State(1, true);
-        let a = Tf::Step(0, true);
-
-        // <>P \/ <>Q -> []~P /\ []~Q: single initial node [~P, ~Q]
-        let short1 = Tf::or(vec![Tf::eventually(p.clone()), Tf::eventually(q.clone())]).neg();
-        let sols1 = build_solutions(&[], &[short1]).unwrap();
-        assert_eq!(
-            sols1,
-            vec![Solution {
-                action: vec![],
-                state: vec![],
-                init_nodes: 1,
-                nodes: vec![vec![0, 2]],
-            }]
-        );
-
-        // <>Q \/ <>P -> []~Q /\ []~P: keeps Q before P even though atom 0 < atom 1
-        let short2 = Tf::or(vec![Tf::eventually(q.clone()), Tf::eventually(p.clone())]).neg();
-        let sols2 = build_solutions(&[], &[short2]).unwrap();
-        assert_eq!(
-            sols2,
-            vec![Solution {
-                action: vec![],
-                state: vec![],
-                init_nodes: 1,
-                nodes: vec![vec![2, 0]],
-            }]
-        );
-
-        // P ~> Q -> <>(P /\ []~Q): initial node [P, ~Q], non-initial node [~Q]
-        let leads = Tf::eventually(Tf::and(vec![p.clone(), Tf::always(q.neg())]));
-        let sols_leads = build_solutions(&[], &[leads]).unwrap();
-        assert_eq!(
-            sols_leads,
-            vec![Solution {
-                action: vec![],
-                state: vec![],
-                init_nodes: 1,
-                nodes: vec![vec![1, 2], vec![2]],
-            }]
-        );
-
-        // <>P \/ (P ~> Q) -> []~P /\ <>(P /\ []~Q): P /\ ~P clashes, so Q appears in no node
-        let short5 = Tf::and(vec![
-            Tf::always(p.neg()),
-            Tf::eventually(Tf::and(vec![p.clone(), Tf::always(q.neg())])),
-        ]);
-        let sols5 = build_solutions(&[], &[short5]).unwrap();
-        assert_eq!(
-            sols5,
-            vec![Solution {
-                action: vec![],
-                state: vec![],
-                init_nodes: 1,
-                nodes: vec![vec![0]],
-            }]
-        );
-
-        // AtomOrder: []<>P and []<><<A>>_x -> both in solution 0 checkAction, P before A
-        let state_goal = Tf::always(Tf::eventually(p.clone())).neg();
-        let step_goal = Tf::always(Tf::eventually(a.clone())).neg();
-        let sols_atom = build_solutions(&[], &[state_goal, step_goal.clone()]).unwrap();
-        assert_eq!(
-            sols_atom,
-            vec![Solution {
-                action: vec![0, 1],
-                state: vec![],
-                init_nodes: 0,
-                nodes: vec![],
-            }]
-        );
-
-        // target-step: <>P (solution 0 tableau) before []<><<A>>_x (solution 1 checkAction)
-        let target_goal = Tf::eventually(p).neg();
-        let sols_ts = build_solutions(&[], &[target_goal, step_goal]).unwrap();
-        assert_eq!(
-            sols_ts,
-            vec![
-                Solution {
-                    action: vec![],
-                    state: vec![],
-                    init_nodes: 1,
-                    nodes: vec![vec![0]],
-                },
-                Solution {
-                    action: vec![1],
-                    state: vec![],
-                    init_nodes: 0,
-                    nodes: vec![],
-                },
-            ]
-        );
-    }
 }
 
 /// The bodies of the LET definitions without parameters a tableau translation has entered:

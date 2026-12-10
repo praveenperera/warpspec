@@ -1,9 +1,10 @@
 [package]
 name = "warpspec-tableau"
-description = "Temporal formulas in negation normal form and their GPVW tableaux for warpspec's tier-0 interpreter, as its generator builds them"
+description = "TLC's property and liveness front end for warpspec: temporal formulas, their tableaux and TLC's atom evaluation schedule, shared by every engine"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
 [dependencies]
+warpspec-sema = { workspace = true }

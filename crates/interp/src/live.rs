@@ -1,8 +1,8 @@
 //! Liveness: the temporal PROPERTIES and the SPECIFICATION's fairness, checked over the state
 //! graph the search records, as the compiled pipeline checks them
 //!
-//! `formula` reads each temporal conjunct as the generator reads it, into checks with a
-//! tableau each; `graph` records the graph and evaluates the atoms as the search runs; and
+//! `formula` reads each temporal conjunct through the property front end the generator
+//! shares (`warpspec_tableau::frontend`), into checks with a tableau each; `graph` records the graph and evaluates the atoms as the search runs; and
 //! `product` searches each check's product with the graph for a fair accepting cycle, in the
 //! compiled pipeline's order, so the first check that fails and its lasso are the compiled
 //! pipeline's. What either would refuse, or would answer otherwise than TLC, is declined

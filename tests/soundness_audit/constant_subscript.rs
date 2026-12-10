@@ -1,9 +1,11 @@
-//! A step, `ENABLED` or fairness formula over a constant subscript folds to the value it
-//! gives wherever it computes: FALSE for `<<A>>_c` and `ENABLED <<A>>_c`, TRUE for `[A]_c`.
-//! TLC computes it on every state and step all the same, so where the subscript or the
-//! action fails (`<<A>>_(1 \div 0)`, `[Bad]_0` with `Bad == 1 \div 0 = 0`), TLC stops on the
-//! error (exit 255). Tier 0 folded the atom without computing either, and so reported a
-//! liveness violation (exit 13) or a pass (exit 0) there
+//! A step, `ENABLED` or fairness formula over a constant subscript is an atom TLC keeps
+//! (`LNAction`, `LNStateAST`) and computes on every state and step it reads it on, its action
+//! and its subscript, though its value never changes: FALSE for `<<A>>_c` and
+//! `ENABLED <<A>>_c`, TRUE for `[A]_c`. So where the subscript or the action fails
+//! (`<<A>>_(1 \div 0)`, `[Bad]_0` with `Bad == 1 \div 0 = 0`), TLC stops on the error (exit
+//! 255) on the first step it reads it on, and where it never fails TLC decides the PROPERTY.
+//! Folding such an atom to its value once gave a liveness violation (exit 13) or a pass (exit
+//! 0) there, or a refusal where TLC decides. TLC's answers are from TLC 2026.11.28
 
 use crate::harness::AUTO_COLD;
 use crate::support::{check, write_spec};
@@ -21,14 +23,15 @@ const fn exits(interp: i32, auto: i32, jit: i32, rustc: i32) -> Exits {
     ]
 }
 
-/// PROPERTYs on which TLC stops with a division by zero (exit 255): where the compiled
-/// model raises it as TLC does, a cold check gives TLC's 255, and an engine that cannot
-/// word it as TLC does refuses
+/// PROPERTYs on which TLC stops with a division by zero (exit 255) on the first step it reads
+/// the atom on, after 2 states generated, 2 distinct and 1 left on the queue, its trace the
+/// initial state: the compiled engines raise it there as TLC does, and tier 0, which cannot
+/// word it as TLC does, refuses
 const FAILING: &[(&str, &str, Exits)] = &[
     (
         "angle over a failing subscript",
         "[]<><<Next>>_(1 \\div 0)",
-        exits(1, 1, 1, 1),
+        exits(1, 255, 255, 255),
     ),
     (
         "ENABLED over a failing subscript",
@@ -38,17 +41,17 @@ const FAILING: &[(&str, &str, Exits)] = &[
     (
         "WF over a failing subscript",
         "WF_(1 \\div 0)(Next) => []<>(x = 1)",
-        exits(1, 1, 1, 1),
+        exits(1, 255, 255, 255),
     ),
     (
         "SF over a failing subscript",
         "SF_(1 \\div 0)(Next) => []<>(x = 7)",
-        exits(1, 1, 1, 1),
+        exits(1, 255, 255, 255),
     ),
     (
         "square over a failing action",
         "<>[][Bad]_(0) /\\ <>(x = 0)",
-        exits(1, 1, 1, 1),
+        exits(1, 255, 255, 255),
     ),
     (
         "ENABLED over a failing action",
@@ -58,12 +61,12 @@ const FAILING: &[(&str, &str, Exits)] = &[
     (
         "WF over a failing action",
         "WF_(0)(Bad) => []<>(x = 1)",
-        exits(1, 1, 1, 1),
+        exits(1, 255, 255, 255),
     ),
     (
         "SF over a failing action",
         "SF_(0)(Bad) => []<>(x = 1)",
-        exits(1, 1, 1, 1),
+        exits(1, 255, 255, 255),
     ),
 ];
 
@@ -89,12 +92,12 @@ const DECIDED: &[(&str, &str, Exits)] = &[
     (
         "angle over a failing action it never reaches",
         "[]<><<Bad>>_(0)",
-        exits(13, 13, 1, 1),
+        exits(13, 13, 13, 13),
     ),
     (
         "square over a failing subscript it never reaches",
         "[][Next]_(1 \\div 0)",
-        exits(0, 0, 1, 1),
+        exits(0, 0, 0, 0),
     ),
 ];
 
@@ -120,7 +123,17 @@ fn run(cases: &[(&str, &str, Exits)]) {
                     assert_eq!(v["result"], "violation", "{at}: {v}");
                     assert_eq!(v["stats"]["distinct"], 2, "{at}: {v}");
                 }
-                255 => assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}: {v}"),
+                255 => {
+                    assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}: {v}");
+                    let bfs = &v["compiled_bfs"];
+                    assert_eq!(
+                        (&bfs["generated"], &bfs["distinct"], &bfs["queue"]),
+                        (&2.into(), &2.into(), &1.into()),
+                        "{at}: {v}"
+                    );
+                    assert_eq!(v["trace"][0]["vars"]["x"], 0, "{at}: {v}");
+                    assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{at}: {v}");
+                }
                 _ => {
                     assert_eq!(v["result"], "stopped", "{at}: {v}");
                     assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");

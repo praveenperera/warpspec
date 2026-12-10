@@ -1,0 +1,894 @@
+//! TLC's translation of temporal PROPERTY conjuncts and the SPECIFICATION's fairness into
+//! liveness checks (`Liveness.astToLive`, `Liveness.processLiveness`), once for every engine
+//!
+//! Each engine reads a formula in its own representation and scope: the generator a lowered
+//! syntax tree under its staging scope, tier 0 its compiled expressions under a runtime
+//! environment of values, thunks and closures. Through [`PropertyHost`] each only says what a
+//! node is ([`Shape`]), what level it has, what a name or call stands for, what a constant
+//! domain holds, and what a part evaluates to where this module asks. Every rule is here:
+//!
+//! - which atom a part becomes, numbered per occurrence and never merged with an equal one;
+//! - which part is constant: one whose bound on the level (`getLevelBound`) is constant, a LET
+//!   read through its body and a name bound to an argument through what it stands for. Only
+//!   those are evaluated, once, and fold to their Boolean;
+//! - an IF in a temporal formula takes the branch its guard picks where TLC evaluates the
+//!   guard on the empty state to a Boolean, and is both branches otherwise;
+//! - a step or ENABLED atom over a constant subscript stays an atom, evaluated where TLC
+//!   evaluates it (`LNAction.eval`), so an error in its subscript or action is raised on the
+//!   state or step TLC raises it on, never folded away;
+//! - the checks: each disjunct of a temporal conjunct's negation, conjoined with the
+//!   SPECIFICATION's conjuncts that are neither WF nor SF, its tableau ([`crate::gba`]) and
+//!   TLC's evaluation schedule ([`crate::tlc_schedule`])
+
+use std::collections::{BTreeSet, HashMap};
+
+use warpspec_sema::level::{Level, LevelSemantics, MAX_UNFOLD_DEPTH};
+
+use crate::gba::{R, Tableau, tableau_with};
+use crate::tf::Tf;
+use crate::tlc_schedule::{Fair, Schedule, build_solutions};
+
+/// Why TLC fails to build the liveness tableau of a temporal formula, each with TLC's own
+/// message (`Liveness.astToLive`), which the CLI reads back to give TLC's message code
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TableauError {
+    /// A constant part that is no Boolean (`EC.TLC_EXPECTED_VALUE`), with the expression as
+    /// SANY prints it: a numeral's image, else its source location (`line a, col b to line c,
+    /// col d of module M`), falling back to TLC's value where no source span is known
+    NotBoolean(String),
+    /// `<><<A>>_v` under no `[]` (`EC.TLC_LIVE_WRONG_FORMULA_FORMAT`)
+    ActionForm,
+    /// `x \div 0` in a constant part (`EC.TLC_MODULE_DIVISION_BY_ZERO`), which TLC frames
+    /// inside the EvalException it reports as its general error
+    DivisionByZero,
+    /// Any other error evaluating a constant part, as the engine words it, which TLC
+    /// reports as an EvalException
+    Eval(String),
+}
+
+impl TableauError {
+    /// TLC's words for `NotBoolean`, before the expression
+    pub const NOT_BOOLEAN: &str = "TLC expected a boolean value, but did not find one. ";
+    /// TLC's words for `ActionForm`
+    pub const ACTION_FORM: &str =
+        "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
+    /// TLC's words for `DivisionByZero`
+    pub const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
+}
+
+impl std::fmt::Display for TableauError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotBoolean(e) => write!(f, "{}{e}", Self::NOT_BOOLEAN),
+            Self::ActionForm => f.write_str(Self::ACTION_FORM),
+            Self::DivisionByZero => f.write_str(Self::DIVISION_BY_ZERO),
+            Self::Eval(m) => f.write_str(m),
+        }
+    }
+}
+
+/// How the liveness translation reads a formula: a level of [`Level`] with a constant taken
+/// as a state predicate, as TLC's `LiveExprNode` levels are
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+pub enum LiveLevel {
+    /// A constant or state predicate
+    State,
+    /// It reads primed variables
+    Action,
+    /// It has a temporal operator
+    Temporal,
+}
+
+impl From<Level> for LiveLevel {
+    fn from(l: Level) -> Self {
+        match l {
+            Level::Constant | Level::State => LiveLevel::State,
+            Level::Action => LiveLevel::Action,
+            Level::Temporal => LiveLevel::Temporal,
+        }
+    }
+}
+
+/// What a node of a formula is to the translation, in the host's representation
+pub enum Shape<'p, N, B: ?Sized> {
+    /// A labeled formula `L :: body`
+    Label(&'p N),
+    And(&'p [N]),
+    Or(&'p [N]),
+    Not(&'p N),
+    Implies(&'p N, &'p N),
+    If(&'p N, &'p N, &'p N),
+    /// A bounded `\A` (true) or `\E` (false)
+    Quant(bool, &'p B, &'p N),
+    Always(&'p N),
+    Eventually(&'p N),
+    LeadsTo(&'p N, &'p N),
+    /// `WF_sub(act)` or `SF_sub(act)`
+    Fair {
+        strong: bool,
+        sub: &'p N,
+        act: &'p N,
+    },
+    /// `ENABLED x`
+    Enabled(&'p N),
+    /// `<<act>>_sub`
+    Angle {
+        act: &'p N,
+        sub: &'p N,
+    },
+    /// `[act]_sub`
+    Square {
+        act: &'p N,
+        sub: &'p N,
+    },
+    /// `LET ... IN body`, which [`PropertyHost::unfold`] opens
+    Let,
+    /// A name the scope binds to an operator's argument, which TLC reads at SANY's level of
+    /// the argument (`Specs.getLevel` of a `LazyValue`) rather than translate it, and which
+    /// [`PropertyHost::unfold`] opens
+    Param,
+    /// A name or call the scope binds to a LET definition or an operator, or a call of an
+    /// argument, with the call's arguments, which [`PropertyHost::unfold`] opens
+    Local(&'p [N]),
+    /// Anything else, a global definition or call included
+    Other,
+}
+
+/// What evaluating a constant part gives
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ConstValue {
+    Bool(bool),
+    /// TLC's error evaluating it, or the error that it is no Boolean
+    Raised(TableauError),
+    /// The engine cannot evaluate it before any state; it is kept as an atom, evaluated on
+    /// each state, where it gives the same value
+    Unknown,
+}
+
+/// One engine's view of the formulas: what each node is and what TLC computes of it
+pub trait PropertyHost<'p> {
+    /// A formula node
+    type Node: 'p;
+    /// A quantifier's bounds
+    type Binds: ?Sized + 'p;
+    /// The scope a node is read in
+    type Env: Clone;
+    /// The engine's error
+    type Error;
+
+    /// What `e` is in `env`
+    fn shape(&self, e: &'p Self::Node, env: &Self::Env) -> Shape<'p, Self::Node, Self::Binds>;
+    /// The level of `e` in `env` under `sem`, through [`warpspec_sema::level`]
+    fn level(&self, e: &'p Self::Node, env: &Self::Env, sem: LevelSemantics) -> Level;
+    /// The body a name, call or LET stands for, and its scope
+    fn unfold(
+        &self,
+        e: &'p Self::Node,
+        env: &Self::Env,
+    ) -> Result<Option<Scoped<'p, Self>>, Self::Error>;
+    /// The scopes a bounded quantifier over constant domains binds, the first bound slowest
+    fn instances(
+        &self,
+        binds: &'p Self::Binds,
+        env: &Self::Env,
+    ) -> Result<Vec<Self::Env>, Self::Error>;
+    /// The value of `e`, which this module has found constant, with no effect run
+    fn eval_constant(&self, e: &'p Self::Node, env: &Self::Env) -> ConstValue;
+    /// The value TLC computes for the IF guard `c` on the empty state, None where that raises
+    /// or reads a variable or is no Boolean: then TLC keeps both branches
+    fn guard(&self, c: &'p Self::Node, env: &Self::Env) -> Result<Option<bool>, Self::Error>;
+    /// The identity of the scope `env`, the same for every clone of it, which a walk keeps
+    /// what it found in that scope by while it holds a clone
+    fn scope_id(&self, env: &Self::Env) -> usize;
+    /// The engine's error for what the translation cannot take
+    fn refuse(&self, why: String) -> Self::Error;
+    /// The engine's error for TLC's error building PROPERTY `name`'s tableau
+    fn tableau_error(&self, name: &str, error: TableauError) -> Self::Error;
+    /// Checks a state-level part of PROPERTY `name` before it becomes an atom, where the
+    /// engine cannot tell an error TLC raises building the tableau from one it does not
+    fn check_state_leaf(
+        &self,
+        _name: &str,
+        _e: &'p Self::Node,
+        _env: &Self::Env,
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+/// A host's node and the scope it is read in
+pub type Scoped<'p, H> = (
+    &'p <H as PropertyHost<'p>>::Node,
+    <H as PropertyHost<'p>>::Env,
+);
+
+/// What an atom tests, over the host's nodes `X`
+#[derive(Clone, Copy, Debug)]
+pub enum AtomKind<X> {
+    /// A state predicate
+    Pred(X),
+    /// `ENABLED <<act>>_sub` on a state
+    Enabled { act: X, sub: X },
+    /// The step `<<act>>_sub`
+    Angle { act: X, sub: X },
+    /// The step `[act]_sub` inside a temporal formula
+    Square { act: X, sub: X },
+    /// A PROPERTY's `[][act]_sub` conjunct, `act \/ UNCHANGED sub` checked on each transition
+    /// Next generates
+    Implied { act: X, sub: X },
+}
+
+impl<X: Copy> AtomKind<X> {
+    /// The predicate or action the atom evaluates
+    pub fn body(&self) -> X {
+        match *self {
+            AtomKind::Pred(x) => x,
+            AtomKind::Enabled { act, .. }
+            | AtomKind::Angle { act, .. }
+            | AtomKind::Square { act, .. }
+            | AtomKind::Implied { act, .. } => act,
+        }
+    }
+
+    /// The subscript of a step or ENABLED atom
+    pub fn sub(&self) -> Option<X> {
+        match *self {
+            AtomKind::Pred(_) => None,
+            AtomKind::Enabled { sub, .. }
+            | AtomKind::Angle { sub, .. }
+            | AtomKind::Square { sub, .. }
+            | AtomKind::Implied { sub, .. } => Some(sub),
+        }
+    }
+
+    /// Whether the atom is read on a step rather than a state
+    pub fn on_step(&self) -> bool {
+        matches!(
+            self,
+            AtomKind::Angle { .. } | AtomKind::Square { .. } | AtomKind::Implied { .. }
+        )
+    }
+}
+
+/// An atom: what it tests, the host's scope it is evaluated in, and a name for messages
+#[derive(Clone, Debug)]
+pub struct Atom<X, E> {
+    /// The predicate or action the atom evaluates, always `kind.body()`
+    pub ast: X,
+    pub kind: AtomKind<X>,
+    pub env: E,
+    pub label: String,
+}
+
+/// The state and step atoms a translation numbers, each in the order it meets them
+#[derive(Debug)]
+pub struct Atoms<X, E> {
+    pub state: Vec<Atom<X, E>>,
+    pub step: Vec<Atom<X, E>>,
+}
+
+impl<X, E> Default for Atoms<X, E> {
+    fn default() -> Self {
+        Self {
+            state: Vec::new(),
+            step: Vec::new(),
+        }
+    }
+}
+
+impl<X: Copy, E> Atoms<X, E> {
+    /// Numbers a new state atom
+    pub fn state_atom(&mut self, kind: AtomKind<X>, env: &E, label: String) -> usize
+    where
+        E: Clone,
+    {
+        self.state.push(Atom {
+            ast: kind.body(),
+            kind,
+            env: env.clone(),
+            label,
+        });
+        self.state.len() - 1
+    }
+
+    /// Numbers a new step atom
+    pub fn step_atom(&mut self, kind: AtomKind<X>, env: &E, label: String) -> usize
+    where
+        E: Clone,
+    {
+        self.step.push(Atom {
+            ast: kind.body(),
+            kind,
+            env: env.clone(),
+            label,
+        });
+        self.step.len() - 1
+    }
+}
+
+/// The atoms a host translates formulas into
+pub type HostAtoms<'p, H> = Atoms<&'p <H as PropertyHost<'p>>::Node, <H as PropertyHost<'p>>::Env>;
+
+/// Whether TLC evaluates `e` once as it builds the tableau rather than keep it as a predicate
+/// (`Liveness.astToLive`): it translates a LET as its body, so `(LET A == x = 0 IN TRUE) \/
+/// <>P` folds to TRUE, and a name bound to an argument or a LET definition as what it stands
+/// for; any other formula it evaluates where its bound on the level (`getLevelBound`) is
+/// constant
+pub fn is_constant<'p, H: PropertyHost<'p>>(h: &H, e: &'p H::Node, env: &H::Env) -> bool {
+    !reads_state(h, e, env, &mut Vec::new())
+}
+
+/// Whether TLC keeps `e` as a predicate or action rather than evaluate it as it builds the
+/// tableau ([`is_constant`]), `seen` holding the bodies already entered through names, so a
+/// recursive one ends there
+pub fn reads_state<'p, H: PropertyHost<'p>>(
+    h: &H,
+    e: &'p H::Node,
+    env: &H::Env,
+    seen: &mut Vec<usize>,
+) -> bool {
+    match h.shape(e, env) {
+        Shape::Let => {
+            if let Ok(Some((b, en))) = h.unfold(e, env) {
+                return reads_state(h, b, &en, seen);
+            }
+        }
+        Shape::Local(_) | Shape::Param => {
+            if let Shape::Local(args) = h.shape(e, env)
+                && args.iter().any(|x| reads_state(h, x, env, seen))
+            {
+                return true;
+            }
+            if let Ok(Some((b, en))) = h.unfold(e, env) {
+                let k = b as *const H::Node as usize;
+                if seen.contains(&k) {
+                    return false;
+                }
+                seen.push(k);
+                return reads_state(h, b, &en, seen);
+            }
+        }
+        _ => {}
+    }
+    h.level(e, env, LevelSemantics::TlcBound) > Level::Constant
+}
+
+/// Translates PROPERTY conjuncts and SPECIFICATION fairness into formulas over atoms
+pub struct Translator<'h, 'p, H: PropertyHost<'p>> {
+    host: &'h H,
+    atoms: &'h mut HostAtoms<'p, H>,
+    /// TLC's level of each node below temporal level met so far ([`Self::tlc_level`]), by
+    /// node and scope, each holding its scope so no other takes its identity
+    tlc_levels: HashMap<(usize, usize), (Level, H::Env)>,
+}
+
+impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
+    /// A translation numbering its atoms after those already in `atoms`
+    pub fn new(host: &'h H, atoms: &'h mut HostAtoms<'p, H>) -> Self {
+        Self {
+            host,
+            atoms,
+            tlc_levels: HashMap::new(),
+        }
+    }
+
+    /// The level of the node TLC translates `e` into, which SANY levels at most a state
+    /// level (`Liveness.astToLive`): TLC translates `/\`, `\/`, `~`, `=>`, an IF whose guard it
+    /// cannot compute, a bounded quantifier over a constant domain and every definition
+    /// through their parts, whatever their level, and the node is as high as its highest
+    /// part (`LNConj.getLevel`). Each other part is a leaf at SANY's level of it with the
+    /// arguments in place of the parameters (`Specs.getLevel`), and a constant leaf, or a
+    /// definition whose body is constant, is at TLC's bound on it (`getLevelBound`), which
+    /// counts every argument, so `Ignore(x')` with `Ignore(a) == TRUE` is an action
+    fn tlc_level(&mut self, e: &'p H::Node, env: &H::Env, depth: u32) -> Level {
+        if depth > MAX_UNFOLD_DEPTH {
+            return Level::Temporal;
+        }
+        let key = (e as *const H::Node as usize, self.host.scope_id(env));
+        if let Some((l, _)) = self.tlc_levels.get(&key) {
+            return *l;
+        }
+        let d = depth + 1;
+        let bounded = |s: &Self, l: Level| {
+            if l == Level::Constant {
+                s.host.level(e, env, LevelSemantics::TlcBound)
+            } else {
+                l
+            }
+        };
+        let level = match self.host.shape(e, env) {
+            Shape::Label(x) | Shape::Not(x) => self.tlc_level(x, env, d),
+            Shape::And(xs) | Shape::Or(xs) => xs
+                .iter()
+                .map(|x| self.tlc_level(x, env, d))
+                .max()
+                .unwrap_or(Level::Constant),
+            Shape::Implies(p, q) => self.tlc_level(p, env, d).max(self.tlc_level(q, env, d)),
+            Shape::If(c, x, y) => match self.host.guard(c, env).ok().flatten() {
+                Some(b) => self.tlc_level(if b { x } else { y }, env, d),
+                None => self
+                    .tlc_level(c, env, d)
+                    .max(self.tlc_level(x, env, d))
+                    .max(self.tlc_level(y, env, d)),
+            },
+            Shape::Quant(_, binds, body) => match self.host.instances(binds, env) {
+                Ok(all) => all
+                    .iter()
+                    .map(|en| self.tlc_level(body, en, d))
+                    .max()
+                    .unwrap_or(Level::Constant),
+                Err(_) => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
+            },
+            Shape::Let => match self.host.unfold(e, env) {
+                Ok(Some((b, en))) => self.tlc_level(b, &en, d),
+                _ => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
+            },
+            Shape::Param => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
+            _ => match self.host.unfold(e, env) {
+                Ok(Some((b, en))) => {
+                    let l = self.tlc_level(b, &en, d);
+                    bounded(self, l)
+                }
+                _ => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
+            },
+        };
+        self.tlc_levels.insert(key, (level, env.clone()));
+        level
+    }
+
+    /// SANY's level of `e`, which TLC sorts a formula by as it translates it
+    /// (`Liveness.astToLive`)
+    fn level(&self, e: &'p H::Node, env: &H::Env) -> LiveLevel {
+        self.host.level(e, env, LevelSemantics::SanyLexical).into()
+    }
+
+    fn too_deep(&self, name: &str) -> H::Error {
+        self.host.refuse(format!(
+            "PROPERTY {name}: its definitions name each other more than {MAX_UNFOLD_DEPTH} deep"
+        ))
+    }
+
+    /// The atoms `ENABLED <<act>>_sub` and `<<act>>_sub`
+    fn fair_atoms(
+        &mut self,
+        sub: &'p H::Node,
+        act: &'p H::Node,
+        env: &H::Env,
+        label: &str,
+    ) -> (usize, usize) {
+        let en = self.atoms.state_atom(
+            AtomKind::Enabled { act, sub },
+            env,
+            format!("{label}: ENABLED <<A>>_v"),
+        );
+        let st = self.atoms.step_atom(
+            AtomKind::Angle { act, sub },
+            env,
+            format!("{label}: <<A>>_v"),
+        );
+        (en, st)
+    }
+
+    /// The state-level part `e` of PROPERTY `name` as TLC builds it: its Boolean where it is
+    /// constant, else one atom, a compound evaluated with its own short-circuit
+    fn leaf(&mut self, name: &str, e: &'p H::Node, env: &H::Env) -> Result<Tf, H::Error> {
+        if is_constant(self.host, e, env) {
+            match self.host.eval_constant(e, env) {
+                ConstValue::Bool(b) => return Ok(Tf::Bool(b)),
+                ConstValue::Raised(err) => return Err(self.host.tableau_error(name, err)),
+                ConstValue::Unknown => {}
+            }
+        }
+        self.host.check_state_leaf(name, e, env)?;
+        let n = self.atoms.state.len();
+        let k = self.atoms.state_atom(
+            AtomKind::Pred(e),
+            env,
+            format!("{name}: state predicate {n}"),
+        );
+        Ok(Tf::State(k, true))
+    }
+
+    /// The temporal formula `e` of PROPERTY `name` in `env`; anything outside the fragment TLC
+    /// checks is the host's refusal
+    pub fn formula(&mut self, name: &str, e: &'p H::Node, env: &H::Env) -> Result<Tf, H::Error> {
+        self.tr(name, e, env, 0)
+    }
+
+    fn tr(&mut self, name: &str, e: &'p H::Node, env: &H::Env, depth: u32) -> Result<Tf, H::Error> {
+        if depth > MAX_UNFOLD_DEPTH {
+            return Err(self.too_deep(name));
+        }
+        if let Shape::Enabled(x) = self.host.shape(e, env)
+            && let Shape::Angle { act, sub } = self.host.shape(x, env)
+        {
+            let k = self.atoms.state_atom(
+                AtomKind::Enabled { act, sub },
+                env,
+                format!("{name}: ENABLED <<A>>_v"),
+            );
+            return Ok(Tf::State(k, true));
+        }
+        match self.level(e, env) {
+            // TLC translates a part SANY levels a state predicate through its own parts,
+            // whose highest may be an action
+            LiveLevel::State if self.tlc_level(e, env, depth) <= Level::State => {
+                return self.leaf(name, e, env);
+            }
+            LiveLevel::State | LiveLevel::Action => {
+                return Err(self.host.refuse(format!(
+                    "PROPERTY {name}: an action where a temporal formula is expected; write \
+                     [][A]_v or <><<A>>_v"
+                )));
+            }
+            LiveLevel::Temporal => {}
+        }
+        let d = depth + 1;
+        Ok(match self.host.shape(e, env) {
+            Shape::Label(x) => self.tr(name, x, env, d)?,
+            Shape::And(xs) => {
+                let mut ys = Vec::with_capacity(xs.len());
+                for x in xs {
+                    ys.push(self.tr(name, x, env, d)?);
+                }
+                Tf::and(ys)
+            }
+            Shape::Or(xs) => {
+                let mut ys = Vec::with_capacity(xs.len());
+                for x in xs {
+                    ys.push(self.tr(name, x, env, d)?);
+                }
+                Tf::or(ys)
+            }
+            Shape::Not(x) => self.tr(name, x, env, d)?.neg(),
+            Shape::Implies(p, q) => {
+                let p = self.tr(name, p, env, d)?;
+                Tf::or(vec![p.neg(), self.tr(name, q, env, d)?])
+            }
+            Shape::Always(x) => match self.host.shape(x, env) {
+                Shape::Square { act, sub } => {
+                    let k = self.atoms.step_atom(
+                        AtomKind::Square { act, sub },
+                        env,
+                        format!("{name}: [A]_v"),
+                    );
+                    Tf::always(Tf::Step(k, true))
+                }
+                // []<><<A>>_v, the one form TLC takes <><<A>>_v in
+                Shape::Eventually(y) => match self.host.shape(y, env) {
+                    Shape::Angle { act, sub } => {
+                        let k = self.atoms.step_atom(
+                            AtomKind::Angle { act, sub },
+                            env,
+                            format!("{name}: <<A>>_v"),
+                        );
+                        Tf::always(Tf::eventually(Tf::Step(k, true)))
+                    }
+                    _ => Tf::always(Tf::eventually(self.tr(name, y, env, d)?)),
+                },
+                _ => Tf::always(self.tr(name, x, env, d)?),
+            },
+            Shape::Eventually(x) => match self.host.shape(x, env) {
+                Shape::Angle { act, sub } => {
+                    let k = self.atoms.step_atom(
+                        AtomKind::Angle { act, sub },
+                        env,
+                        format!("{name}: <<A>>_v"),
+                    );
+                    Tf::eventually(Tf::Step(k, true))
+                }
+                _ => Tf::eventually(self.tr(name, x, env, d)?),
+            },
+            // P ~> Q is [](P => <>Q)
+            Shape::LeadsTo(p, q) => {
+                let p = self.tr(name, p, env, d)?;
+                let q = self.tr(name, q, env, d)?;
+                Tf::always(Tf::or(vec![p.neg(), Tf::eventually(q)]))
+            }
+            Shape::Fair { strong, sub, act } => {
+                let word = if strong { "SF" } else { "WF" };
+                let (en, st) = self.fair_atoms(sub, act, env, &format!("{name}: {word}"));
+                let taken = Tf::always(Tf::eventually(Tf::Step(st, true)));
+                // WF: []<>~EN \/ []<><<A>>_v; SF: <>[]~EN \/ []<><<A>>_v
+                let off = if strong {
+                    Tf::eventually(Tf::always(Tf::State(en, false)))
+                } else {
+                    Tf::always(Tf::eventually(Tf::State(en, false)))
+                };
+                Tf::or(vec![off, taken])
+            }
+            Shape::Quant(univ, binds, body) => {
+                let mut ys = Vec::new();
+                for en in self.host.instances(binds, env)? {
+                    ys.push(self.tr(name, body, &en, d)?);
+                }
+                if univ { Tf::and(ys) } else { Tf::or(ys) }
+            }
+            // IF c THEN F ELSE G with c a state predicate: TLC evaluates c on the empty state
+            // and builds the branch it picks, or both, read at the first position
+            Shape::If(c, x, y) if self.level(c, env) == LiveLevel::State => {
+                match self.host.guard(c, env)? {
+                    Some(true) => self.tr(name, x, env, d)?,
+                    Some(false) => self.tr(name, y, env, d)?,
+                    None => {
+                        let c = self.tr(name, c, env, d)?;
+                        let (x, y) = (self.tr(name, x, env, d)?, self.tr(name, y, env, d)?);
+                        Tf::or(vec![Tf::and(vec![c.clone(), x]), Tf::and(vec![c.neg(), y])])
+                    }
+                }
+            }
+            _ => match self.host.unfold(e, env)? {
+                Some((b, en)) => self.tr(name, b, &en, d)?,
+                None => {
+                    return Err(self.host.refuse(format!(
+                        "PROPERTY {name}: a temporal formula outside the fragment TLC checks"
+                    )));
+                }
+            },
+        })
+    }
+
+    /// Adds the SPECIFICATION conjunct `e` to `fair` where it is WF or SF, through its
+    /// conjunctions, constant `\A`s, constant `=>` and IF guards and definitions, and any other
+    /// to `assume`, a formula each check carries
+    pub fn fairness(
+        &mut self,
+        e: &'p H::Node,
+        env: &H::Env,
+        fair: &mut Vec<Fair>,
+        assume: &mut Vec<Tf>,
+    ) -> Result<(), H::Error> {
+        self.fair_in(e, env, fair, assume, 0)
+    }
+
+    fn fair_in(
+        &mut self,
+        e: &'p H::Node,
+        env: &H::Env,
+        fair: &mut Vec<Fair>,
+        assume: &mut Vec<Tf>,
+        depth: u32,
+    ) -> Result<(), H::Error> {
+        const SPEC: &str = "SPECIFICATION";
+        if depth > MAX_UNFOLD_DEPTH {
+            return Err(self.too_deep(SPEC));
+        }
+        let d = depth + 1;
+        let constant = |s: &Self, x: &'p H::Node| -> Result<Option<bool>, H::Error> {
+            if !is_constant(s.host, x, env) {
+                return Ok(None);
+            }
+            match s.host.eval_constant(x, env) {
+                ConstValue::Bool(b) => Ok(Some(b)),
+                ConstValue::Raised(err) => Err(s.host.tableau_error(SPEC, err)),
+                ConstValue::Unknown => Ok(None),
+            }
+        };
+        match self.host.shape(e, env) {
+            Shape::Label(x) => self.fair_in(x, env, fair, assume, d),
+            Shape::And(xs) => xs
+                .iter()
+                .try_for_each(|x| self.fair_in(x, env, fair, assume, d)),
+            Shape::Quant(true, binds, body) => {
+                for en in self.host.instances(binds, env)? {
+                    self.fair_in(body, &en, fair, assume, d)?;
+                }
+                Ok(())
+            }
+            // `c => F` with `c` constant once the quantifiers are bound: F where c holds
+            Shape::Implies(p, q) if self.level(p, env) == LiveLevel::State => {
+                match constant(self, p)? {
+                    Some(true) => self.fair_in(q, env, fair, assume, d),
+                    Some(false) => Ok(()),
+                    None => self.assumption(e, env, assume),
+                }
+            }
+            Shape::If(c, x, y) if self.level(c, env) == LiveLevel::State => {
+                match constant(self, c)? {
+                    Some(b) => self.fair_in(if b { x } else { y }, env, fair, assume, d),
+                    None => self.assumption(e, env, assume),
+                }
+            }
+            Shape::Fair { strong, sub, act } => {
+                let word = if strong { "SF" } else { "WF" };
+                let label = format!("fairness {} ({word})", fair.len());
+                let (enabled, step) = self.fair_atoms(sub, act, env, &label);
+                fair.push(Fair {
+                    strong,
+                    enabled,
+                    step,
+                });
+                Ok(())
+            }
+            _ => match self.host.unfold(e, env)? {
+                Some((b, en)) => self.fair_in(b, &en, fair, assume, d),
+                None => self.assumption(e, env, assume),
+            },
+        }
+    }
+
+    /// Adds the SPECIFICATION conjunct `e`, which is no WF or SF, as an assumption each check
+    /// carries
+    fn assumption(
+        &mut self,
+        e: &'p H::Node,
+        env: &H::Env,
+        assume: &mut Vec<Tf>,
+    ) -> Result<(), H::Error> {
+        let f = self.tr("SPECIFICATION", e, env, 0)?;
+        assume.push(f);
+        Ok(())
+    }
+}
+
+/// One liveness check: a disjunct of a temporal conjunct's negation, with the SPECIFICATION's
+/// assumptions, over the plan's numbering of atoms
+#[derive(Debug)]
+pub struct TemporalCheck {
+    /// The PROPERTY it is of
+    pub property: String,
+    pub formula: Tf,
+    pub tableau: Tableau,
+    /// Whether TLC checks it without a tableau ([`Tf::tableau_free`]), over the graph's own
+    /// nodes
+    pub tableau_free: bool,
+    /// State atoms its tableau reads ([`Tf::tableau_atoms`]), ascending
+    pub tableau_atoms: Vec<usize>,
+    /// Its other state atoms, read when a state is expanded (`OrderOfSolution.checkState`)
+    pub source_atoms: Vec<usize>,
+    /// Its step atoms (`checkAction`), ascending
+    pub step_atoms: Vec<usize>,
+}
+
+/// What [`assemble`] builds checks from: the translated formulas over the translation's atom
+/// numbers
+pub struct PlanInput<'a> {
+    /// The state and step atoms the translation numbered
+    pub state_atoms: usize,
+    pub step_atoms: usize,
+    /// Each temporal conjunct's PROPERTY and formula, in the cfg's order
+    pub temporal: &'a [(String, Tf)],
+    /// The SPECIFICATION's conjuncts that are neither WF nor SF
+    pub assume: &'a [Tf],
+    /// The SPECIFICATION's WF and SF
+    pub fair: &'a [Fair],
+    /// State atoms read beside the checks, first and in this order: the PROPERTIES' initial
+    /// predicates, in the cfg's order
+    pub leading_state: &'a [usize],
+    /// Step atoms read beside the checks: the PROPERTIES' `[][A]_v` conjuncts
+    pub extra_step: &'a [usize],
+}
+
+/// The liveness checks of a model, over a numbering of only the atoms they read
+#[derive(Debug)]
+pub struct PropertyPlan {
+    /// The translation's number of each state atom the plan reads, in the plan's order: the
+    /// leading atoms, then the rest in the order the translation met them
+    pub state_order: Vec<usize>,
+    /// The translation's number of each step atom the plan reads, ascending
+    pub step_order: Vec<usize>,
+    /// The SPECIFICATION's fairness, renumbered; none without a check
+    pub fair: Vec<Fair>,
+    /// Each check, in the cfg's order of their PROPERTIES and each one's disjuncts in order
+    pub checks: Vec<TemporalCheck>,
+    /// The PROPERTIES with a check that needs a tableau, in the cfg's order, which a
+    /// SYMMETRY's liveness rules name
+    pub tableau_props: Vec<String>,
+    /// The state atoms the checks' tableaux read, ascending, compounds included
+    pub tableau_atoms: Vec<usize>,
+    /// The state atoms the checks or the fairness read, ascending
+    pub graph_state: Vec<usize>,
+    /// TLC's evaluation schedule, whose compounds are state atoms numbered after
+    /// `state_order`
+    pub schedule: Schedule,
+    /// Whether every temporal conjunct's negation is FALSE, so no behavior can violate it:
+    /// TLC's tautology (exit 77)
+    pub tautology: bool,
+}
+
+/// Builds the checks of `input`'s temporal conjuncts: each disjunct of a conjunct's negation,
+/// with the SPECIFICATION's assumptions, becomes a check with its tableau, except one that
+/// reads no atom and whose tableau has no node, which no behavior can satisfy, without a
+/// fairness constraint whose atoms TLC would read for it. `tick` is called through each
+/// tableau's expansion, which a caller with a deadline stops through its error
+pub fn assemble(input: &PlanInput<'_>, tick: &mut dyn FnMut() -> R<()>) -> R<PropertyPlan> {
+    let mut checks_tf: Vec<(String, Tf)> = Vec::new();
+    let mut tautology = !input.temporal.is_empty();
+    for (name, f) in input.temporal {
+        let disjuncts = f.neg().disjuncts();
+        tautology &= disjuncts.is_empty();
+        for d in disjuncts {
+            let mut all = input.assume.to_vec();
+            all.push(d);
+            let conj = Tf::and(all);
+            if input.fair.is_empty() {
+                let (mut ds, mut dp) = (BTreeSet::new(), BTreeSet::new());
+                conj.atoms(&mut ds, &mut dp);
+                if ds.is_empty() && dp.is_empty() && tableau_with(&conj, tick)?.nodes.is_empty() {
+                    continue;
+                }
+            }
+            checks_tf.push((name.clone(), conj));
+        }
+    }
+    // the atoms the plan reads: those of the checks, then the fairness where a check exists,
+    // then the leading and extra atoms, which keep their values checked
+    let (mut used_st, mut used_sp) = (BTreeSet::new(), BTreeSet::new());
+    for (_, f) in &checks_tf {
+        f.atoms(&mut used_st, &mut used_sp);
+    }
+    let fair_src: &[Fair] = if checks_tf.is_empty() {
+        &[]
+    } else {
+        input.fair
+    };
+    for f in fair_src {
+        used_st.insert(f.enabled);
+        used_sp.insert(f.step);
+    }
+    let graph_st = used_st.clone();
+    used_st.extend(input.leading_state);
+    used_sp.extend(input.extra_step);
+    let mut state_order = Vec::with_capacity(used_st.len());
+    for &k in input.leading_state.iter().chain(&used_st) {
+        crate::tf::push_uniq(&mut state_order, k);
+    }
+    let step_order: Vec<usize> = used_sp.into_iter().collect();
+    let renumber = |order: &[usize], n: usize| -> Vec<Result<usize, bool>> {
+        let mut re = vec![Err(false); n];
+        for (i, &k) in order.iter().enumerate() {
+            re[k] = Ok(i);
+        }
+        re
+    };
+    let st_re = renumber(&state_order, input.state_atoms);
+    let sp_re = renumber(&step_order, input.step_atoms);
+    let at = |re: &[Result<usize, bool>], k: usize| re[k].expect("a used atom is numbered");
+    let fair: Vec<Fair> = fair_src
+        .iter()
+        .map(|f| Fair {
+            strong: f.strong,
+            enabled: at(&st_re, f.enabled),
+            step: at(&sp_re, f.step),
+        })
+        .collect();
+    let mut checks = Vec::with_capacity(checks_tf.len());
+    let mut tableau_props: Vec<String> = Vec::new();
+    let mut tableau_atoms = BTreeSet::new();
+    let mut formulas = Vec::with_capacity(checks_tf.len());
+    for (name, f) in checks_tf {
+        let f = f.fold(&st_re, &sp_re);
+        let (mut c_st, mut c_sp, mut c_tab) = (BTreeSet::new(), BTreeSet::new(), BTreeSet::new());
+        f.atoms(&mut c_st, &mut c_sp);
+        f.tableau_atoms(&mut c_tab);
+        tableau_atoms.extend(&c_tab);
+        let tableau_free = f.tableau_free();
+        if !tableau_free && !tableau_props.contains(&name) {
+            tableau_props.push(name.clone());
+        }
+        checks.push(TemporalCheck {
+            tableau: tableau_with(&f, tick)?,
+            source_atoms: c_st.difference(&c_tab).copied().collect(),
+            tableau_atoms: c_tab.into_iter().collect(),
+            step_atoms: c_sp.into_iter().collect(),
+            tableau_free,
+            formula: f.clone(),
+            property: name,
+        });
+        formulas.push(f);
+    }
+    let schedule = build_solutions(&fair, &formulas, state_order.len())?;
+    // the compounds are read by the tableau nodes alone
+    tableau_atoms.extend((0..schedule.compounds.len()).map(|i| schedule.first_compound + i));
+    Ok(PropertyPlan {
+        graph_state: graph_st.iter().map(|&k| at(&st_re, k)).collect(),
+        state_order,
+        step_order,
+        fair,
+        checks,
+        tableau_props,
+        tableau_atoms: tableau_atoms.into_iter().collect(),
+        schedule,
+        tautology,
+    })
+}

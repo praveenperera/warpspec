@@ -5,7 +5,7 @@
 # through, the `warpspec-metal` and `warpspec-cuda` backends, the `warpspec-trace`
 # counterexample decoder, the `warpspec-cranelift` CPU JIT, the `warpspec-ptx` direct PTX
 # emitter, the `warpspec-pcal` PlusCal translator, the `warpspec-interp` tier-0 interpreter
-# and the `warpspec-tableau` liveness tableaux the interpreter builds as the generator does.
+# and the `warpspec-tableau` property and liveness front end the generator and interpreter share.
 # crates/host stays standalone because `warpspec check` builds it against each generated model,
 # and crates/kernels needs cuda-oxide's pinned nightly toolchain. Every crate here but
 # crates/kernels and xtask/ is published to crates.io; `cargo xtask publish-order` prints the order

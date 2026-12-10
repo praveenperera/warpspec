@@ -1,0 +1,170 @@
+//! A Boolean constant beside a state predicate in a temporal PROPERTY (`P \/ <>TRUE`). TLC
+//! keeps the constant in the tableau as a state predicate of its own (`LNBool`): a particle
+//! holding FALSE is still consistent (`TBPar.isLocallyConsistent` only rejects a predicate
+//! beside its negation), and a node evaluates its predicates in order, stopping at the first
+//! false one (`TBGraphNode.isConsistent`). TLC tests every initial node on each initial state
+//! and every node on each new successor, so a predicate that fails in any node it reaches is
+//! TLC's error (exit 255), though no behavior reaches that node. Dropping such particles as
+//! inconsistent once gave a pass (0), an invariant violation (12) or a deadlock (75) there.
+//! TLC's answers and counts are from TLC 2026.11.28
+
+use crate::support::{BACKENDS, check, write_spec};
+
+/// One PROPERTY with TLC's exit and counts: generated, distinct and left on the queue
+struct Case {
+    name: &'static str,
+    next: &'static str,
+    inv: &'static str,
+    prop: &'static str,
+    exit: i32,
+    counts: (u64, u64, u64),
+}
+
+const CYCLE: &str = "x' = (x + 1) % 3";
+
+const CASES: &[Case] = &[
+    Case {
+        name: "a failing predicate before an eventually TRUE",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "(<<x>>[2] = 1) \\/ <>TRUE",
+        exit: 255,
+        counts: (1, 1, 1),
+    },
+    Case {
+        name: "a failing predicate after an eventually TRUE",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "<>TRUE \\/ (<<x>>[2] = 1)",
+        exit: 255,
+        counts: (1, 1, 1),
+    },
+    Case {
+        name: "an always over a failing predicate beside an eventually TRUE",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[](<<x>>[2] = 1) \\/ <>TRUE",
+        exit: 0,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "an eventually TRUE beside an always over a failing predicate",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "<>TRUE \\/ [](<<x>>[2] = 1)",
+        exit: 0,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a modulus by zero beside an eventually TRUE, with a later invariant violation",
+        next: "x' = (x + 1) % 4 \\/ x' = x",
+        inv: "x # 2",
+        prop: "(1 = x % x) \\/ <>TRUE",
+        exit: 255,
+        counts: (1, 1, 1),
+    },
+    Case {
+        name: "a modulus by zero beside an eventually TRUE, with a later deadlock",
+        next: "CASE x = 0 -> x' = 1",
+        inv: "x < 5",
+        prop: "(1 = x % x) \\/ <>TRUE",
+        exit: 255,
+        counts: (1, 1, 1),
+    },
+    Case {
+        name: "a predicate failing on a later state beside an eventually TRUE",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "(IF x = 1 THEN <<x>>[2] = 1 ELSE TRUE) \\/ <>TRUE",
+        exit: 255,
+        counts: (2, 2, 1),
+    },
+    Case {
+        name: "an always over a failing predicate or eventually TRUE",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "[]((<<x>>[2] = 1) \\/ <>TRUE)",
+        exit: 255,
+        counts: (1, 1, 1),
+    },
+    Case {
+        name: "a failing predicate beside an always TRUE",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "(<<x>>[2] = 1) \\/ []TRUE",
+        exit: 255,
+        counts: (1, 1, 1),
+    },
+    Case {
+        name: "a predicate failing on a later state beside an eventually FALSE",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "(IF x = 1 THEN <<x>>[2] = 1 ELSE TRUE) /\\ <>FALSE",
+        exit: 13,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a failing predicate or eventually TRUE inside a disjunction",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "<>(x = 5) \\/ ((<<x>>[2] = 1) \\/ <>TRUE)",
+        exit: 255,
+        counts: (1, 1, 1),
+    },
+    Case {
+        name: "a failing predicate beside a conjunction with an eventually TRUE",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "(x = 0 /\\ <>TRUE) \\/ (<<x>>[2] = 1)",
+        exit: 255,
+        counts: (1, 1, 1),
+    },
+];
+
+fn spec(c: &Case) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, Sequences\nVARIABLES x\nInit == x = 0\nNext == {}\nSpec == Init /\\ [][Next]_<<x>>\nInv == {}\nProp == {}\n====\n",
+        c.next, c.inv, c.prop
+    )
+}
+
+const CFG: &str = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+
+#[test]
+fn a_boolean_constant_beside_a_predicate_keeps_tlc_s_tableau_nodes() {
+    for c in CASES {
+        // tier 0 cannot word a liveness evaluation error as TLC does, so it refuses there
+        let interp = if c.exit == 255 { 1 } else { c.exit };
+        let backends = BACKENDS.iter().map(|&b| (b, c.exit));
+        for (backend, want) in std::iter::once(("interp", interp)).chain(backends) {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (p, cfg) = write_spec(dir.path(), "M", &spec(c), CFG);
+            let (code, v) = check(&p, &cfg, backend, &["--no-cache".to_string()]);
+            let at = format!("{} on {backend}", c.name);
+            assert_eq!(code, Some(want), "{at}: {v}");
+            let stats = match want {
+                1 => {
+                    assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+                    continue;
+                }
+                255 => {
+                    assert!(
+                        ["temporal_evaluation", "liveness_evaluation"]
+                            .contains(&v["error"]["kind"].as_str().unwrap_or_default()),
+                        "{at}: {v}"
+                    );
+                    &v["compiled_bfs"]
+                }
+                _ => &v["stats"],
+            };
+            let (generated, distinct, queue) = c.counts;
+            assert_eq!(stats["distinct"], distinct, "{at}: {v}");
+            if want != 13 {
+                assert_eq!(stats["generated"], generated, "{at}: {v}");
+            }
+            if want == 255 {
+                assert_eq!(stats["queue"], queue, "{at}: {v}");
+            }
+        }
+    }
+}

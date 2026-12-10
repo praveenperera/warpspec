@@ -672,7 +672,7 @@ fn eval_state_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
             v => Err(Fault::eval(format!("its value is a {}", v.describe()))),
         },
         AtomKind::Enabled { act, sub } => enabled(m, act, sub, &env, s),
-        AtomKind::Angle { .. } | AtomKind::Square { .. } => {
+        AtomKind::Angle { .. } | AtomKind::Square { .. } | AtomKind::Implied { .. } => {
             unreachable!("a step atom among the state atoms")
         }
     }
@@ -699,7 +699,9 @@ fn eval_step<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -> R<b
                 }
                 same(m, sub, &env, St::Full(s), St::Full(t))
             }
-            AtomKind::Pred(_) | AtomKind::Enabled { .. } => {
+            // tier 0 checks a PROPERTY's top-level [][A]_v as an action property, never as
+            // an atom
+            AtomKind::Pred(_) | AtomKind::Enabled { .. } | AtomKind::Implied { .. } => {
                 unreachable!("a state atom among the step atoms")
             }
         }

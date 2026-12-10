@@ -299,6 +299,9 @@ mod fuzztla;
 #[path = "soundness_audit/constant_subscript.rs"]
 mod constant_subscript;
 
+#[path = "soundness_audit/tableau_constants.rs"]
+mod tableau_constants;
+
 #[path = "soundness_audit/interval_set_rep.rs"]
 mod interval_set_rep;
 #[path = "soundness_audit/startup_scope.rs"]
