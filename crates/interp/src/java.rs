@@ -839,6 +839,18 @@ impl<'p> Machine<'p> {
             (Java::BitXor, [Value::Int(a), Value::Int(b)]) => {
                 Ok(Value::Int(i64::from((*a as i32) ^ (*b as i32))))
             }
+            // Bitwise defines `x & y`, `x | y` and `x ^^ y` in TLA+ as `IF x >= y THEN ...`,
+            // and only the local helpers they call are Java overrides, so a non-integer
+            // operand fails Integers' `>=` first, a module `EvalException`, not a cast
+            (Java::BitAnd | Java::BitOr | Java::BitXor, [a, b]) => {
+                let (nth, v) = match a {
+                    Value::Int(_) => ("second", b),
+                    _ => ("first", a),
+                };
+                Err(Fault::module(format!(
+                    "The {nth} argument of >= should be an integer, but instead it is:\n{v}"
+                )))
+            }
             (Java::BitNot, [Value::Int(a)]) => {
                 let x = *a as i32;
                 let shift = (x.leading_zeros() as i32).wrapping_sub(1) & 31;
@@ -864,9 +876,6 @@ impl<'p> Machine<'p> {
                 | Java::ChiSquare
                 | Java::IoSerialize
                 | Java::IoDeserialize
-                | Java::BitAnd
-                | Java::BitOr
-                | Java::BitXor
                 | Java::BitNot
                 | Java::BitShiftR,
                 _,
