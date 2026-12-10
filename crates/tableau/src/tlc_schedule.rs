@@ -494,20 +494,21 @@ pub fn build_solutions(
         let mut action = Vec::new();
         let mut state = Vec::new();
         // SPECIFICATION's WF/SF fairness precedes the property conjuncts in TLC's livespec /\ ~prop
+        // each merge scans the atoms so far, so it ticks as the tableau's searches do
         for f in fair {
+            tick()?;
             push_uniq(&mut action, (f.enabled as u32) << 1);
             push_uniq(&mut action, ((f.step as u32) << 1) | 1);
         }
         for pem in pems {
-            pem.ae_action
-                .into_iter()
-                .for_each(|a| push_uniq(&mut action, a));
-            pem.ae_state
-                .into_iter()
-                .for_each(|s| push_uniq(&mut state, s));
-            pem.ea_action
-                .into_iter()
-                .for_each(|a| push_uniq(&mut action, a));
+            for a in pem.ae_action.into_iter().chain(pem.ea_action) {
+                tick()?;
+                push_uniq(&mut action, a);
+            }
+            for s in pem.ae_state {
+                tick()?;
+                push_uniq(&mut state, s);
+            }
         }
         let (init_nodes, nodes) = match tf {
             Some(tf) => node_lits(&tf, &mut compounds, tick)?,
@@ -737,6 +738,46 @@ mod tests {
         .unwrap();
         assert_eq!(s.solutions.len(), n);
         assert!(calls >= n * (n - 1) / 2, "{calls} ticks");
+    }
+
+    #[test]
+    fn merging_fairness_into_a_solution_ticks_and_stops_at_the_deadline() {
+        // <>[]P under 500 weak fairness constraints, which the solution's atoms begin with
+        let fair: Vec<Fair> = (0..500)
+            .map(|i| Fair {
+                strong: false,
+                enabled: i + 1,
+                step: i,
+            })
+            .collect();
+        let f = Tf::eventually(Tf::always(Tf::State(0, true)));
+        let mut calls = 0usize;
+        let s = build_solutions(&fair, std::slice::from_ref(&f), 501, &mut || {
+            calls += 1;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            s.solutions[0].action.len(),
+            1000 + 1,
+            "{:?}",
+            s.solutions[0]
+        );
+        assert_eq!(s.solutions[0].action[..2], [2, 1]);
+        assert!(calls >= 500, "{calls} ticks");
+        // a deadline passing during the merge stops it on the next tick
+        let mut ticks = 0usize;
+        let before = calls - 500;
+        let r = build_solutions(&fair, &[f], 501, &mut || {
+            ticks += 1;
+            if ticks > before {
+                Err("the deadline passed".to_string())
+            } else {
+                Ok(())
+            }
+        });
+        assert_eq!(r, Err("the deadline passed".to_string()));
+        assert_eq!(ticks, before + 1);
     }
 
     #[test]
