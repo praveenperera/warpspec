@@ -3953,29 +3953,35 @@ V == TLCGet("level")
 
 #[test]
 fn is_injective_over_a_long_tuple_stops_at_the_deadline() {
-    // every pair of 200000 values is about 2e10 comparisons, which must still see the deadline
-    let start = std::time::Instant::now();
-    let r = check_temp(
-        "IsInjLong",
-        r#"---- MODULE IsInjLong ----
-EXTENDS Naturals, Functions
-VARIABLE x
-Init == x = 0
-Next == x' = x
-Inv == IsInjective([i \in 1..200000 |-> i])
-====
-"#,
-        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-        &Options::default(),
-        Limits {
-            max_elapsed: Some(Duration::from_millis(300)),
-            ..Limits::default()
-        },
+    let run = |inv: &str| {
+        let start = std::time::Instant::now();
+        let r = check_temp(
+            "IsInjLong",
+            &format!(
+                "---- MODULE IsInjLong ----\nEXTENDS Naturals, FiniteSets, Functions\nVARIABLE x\n\
+                 F == [i \\in 1..200000 |-> i]\nInit == x = 0\nNext == x' = x\nInv == {inv}\n====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            &Options::default(),
+            Limits {
+                max_elapsed: Some(Duration::from_secs(2)),
+                ..Limits::default()
+            },
+        );
+        (r, start.elapsed())
+    };
+    // building the tuple and more fits well inside the deadline, so the deadline below can
+    // only fall inside IsInjective's own loop
+    let (r, _) = run("Cardinality(Range(F)) = 200000");
+    assert_eq!(
+        r.expect("the tuple builds in time").verdict,
+        Verdict::Passed
     );
+    // every pair of 200000 values is about 2e10 comparisons, minutes without the deadline
+    let (r, elapsed) = run("IsInjective(F)");
     assert!(matches!(r, Err(Stop::Limit(_))), "{r:?}");
     assert!(
-        start.elapsed() < Duration::from_secs(10),
-        "a 300 ms budget ran for {:?}",
-        start.elapsed()
+        elapsed < Duration::from_secs(8),
+        "a 2 s budget stopped after {elapsed:?}"
     );
 }

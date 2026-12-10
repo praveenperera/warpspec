@@ -5,6 +5,7 @@
 //! semantics models), emitting structured pass/refuse/mismatch JSON, Markdown, and TSV reports.
 
 use std::collections::BTreeMap;
+use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -926,17 +927,21 @@ const MODEL_ENV: [&str; 10] = [
 /// so a spec reading it gets one answer
 const FIXED_ENV: [(&str, &str); 1] = [("WARPSPEC_NO_GPU", "1")];
 
-/// Clears `cmd`'s environment down to the one both checkers run a model in: the inherited
-/// [`MODEL_ENV`] variables, then [`FIXED_ENV`], then the suite's `suite_env`
+/// The whole environment both checkers run a model in, a later entry of a name winning: the
+/// inherited [`MODEL_ENV`] variables that are set, then [`FIXED_ENV`], then the suite's
+/// `suite_env`. The TLC cache key hashes exactly this list
+fn model_vars(suite_env: &[(String, String)]) -> Vec<(OsString, OsString)> {
+    MODEL_ENV
+        .iter()
+        .filter_map(|k| Some((OsString::from(k), std::env::var_os(k)?)))
+        .chain(FIXED_ENV.iter().map(|(k, v)| (k.into(), v.into())))
+        .chain(suite_env.iter().map(|(k, v)| (k.into(), v.into())))
+        .collect()
+}
+
+/// Clears `cmd`'s environment down to [`model_vars`]
 fn model_env<'c>(cmd: &'c mut Command, suite_env: &[(String, String)]) -> &'c mut Command {
-    cmd.env_clear()
-        .envs(
-            MODEL_ENV
-                .iter()
-                .filter_map(|k| Some((k, std::env::var_os(k)?))),
-        )
-        .envs(FIXED_ENV)
-        .envs(suite_env.iter().map(|(k, v)| (k, v)))
+    cmd.env_clear().envs(model_vars(suite_env))
 }
 
 struct TlcOracle<'a> {
@@ -1066,18 +1071,11 @@ impl TlcOracle<'_> {
                 field(&tree.finalize());
             }
         }
-        for (k, v) in self.env {
-            field(k.as_bytes());
-            field(v.as_bytes());
-        }
-        // PATH only finds java, whose version the toolchain digest already holds
-        for var in MODEL_ENV.iter().filter(|v| **v != "PATH") {
-            field(var.as_bytes());
-            field(std::env::var_os(var).unwrap_or_default().as_encoded_bytes());
-        }
-        for (k, v) in FIXED_ENV {
-            field(k.as_bytes());
-            field(v.as_bytes());
+        // a spec reads every variable through IOEnv, PATH included, and an unset one differs
+        // from an empty one, so the key holds the environment exactly as TLC gets it
+        for (k, v) in model_vars(self.env) {
+            field(k.as_encoded_bytes());
+            field(v.as_encoded_bytes());
         }
         let mut files: Vec<PathBuf> = fs::read_dir(&m.dir)
             .wrap_err_with(|| format!("read {}", m.dir.display()))?

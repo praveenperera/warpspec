@@ -120,11 +120,12 @@ generated states when both pass or wherever both print them on a violation, the 
 invariant or property, and an invariant's trace of the same length), `refused`
 (warpspec stopped at generation or on its own encoding's limit), a `mismatch`, a `timeout`
 (`--timeout`, 120 s) or a `harness_error` (TLC printed no verdict). The run exits nonzero on a
-mismatch or harness error unless `--no-fail`. TLC runs with its environment cleared but for
-`PATH`, `HOME`, `TMPDIR`, `LANG`, `JAVA_HOME`, the JVM option variables and the suite's own,
-so a spec that reads its environment sees the same one on every machine. TLC's finished runs are cached under
-`target/conformance-tlc-cache` as TLC's exit code and output, which are parsed again on each
-run. The suites, each fetched at a pinned upstream revision into
+mismatch or harness error unless `--no-fail`. TLC and warpspec both run with their environment cleared but for
+`PATH`, `HOME`, `TMPDIR`, `LANG`, `JAVA_HOME`, the JVM option variables, `CARGO_HOME`,
+`RUSTUP_HOME`, `WARPSPEC_NO_GPU=1` and the suite's own, so a spec that reads its environment
+(`IOEnv`) sees the same one under both checkers and on every machine. TLC's finished runs are
+cached under `target/conformance-tlc-cache`, keyed by that environment among the model's
+inputs, as TLC's exit code and output, which are parsed again on each run. The suites, each fetched at a pinned upstream revision into
 the gitignored `third_party/suites/` (shallow and sparse) and turned into models under
 `target/conformance-suites/`:
 
