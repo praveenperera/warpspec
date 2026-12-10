@@ -3958,30 +3958,29 @@ fn is_injective_over_a_long_tuple_stops_at_the_deadline() {
         let r = check_temp(
             "IsInjLong",
             &format!(
-                "---- MODULE IsInjLong ----\nEXTENDS Naturals, FiniteSets, Functions\nVARIABLE x\n\
-                 F == [i \\in 1..200000 |-> i]\nInit == x = 0\nNext == x' = x\nInv == {inv}\n====\n"
+                "---- MODULE IsInjLong ----\nEXTENDS Naturals, Functions\nVARIABLE x\n\
+                 Init == x = [i \\in 1..100000 |-> i]\nNext == x' = x\nInv == {inv}\n====\n"
             ),
             "INIT Init\nNEXT Next\nINVARIANT Inv\n",
             &Options::default(),
             Limits {
-                max_elapsed: Some(Duration::from_secs(2)),
+                max_elapsed: Some(Duration::from_secs(3)),
                 ..Limits::default()
             },
         );
         (r, start.elapsed())
     };
-    // building the tuple and more fits well inside the deadline, so the deadline below can
-    // only fall inside IsInjective's own loop
-    let (r, _) = run("Cardinality(Range(F)) = 200000");
-    assert_eq!(
-        r.expect("the tuple builds in time").verdict,
-        Verdict::Passed
-    );
-    // every pair of 200000 values is about 2e10 comparisons, minutes without the deadline
-    let (r, elapsed) = run("IsInjective(F)");
+    // the same search with a trivial invariant fits inside the deadline, so the deadline
+    // below can only fall inside IsInjective's own loop
+    let (r, _) = run("TRUE");
+    let r = r.expect("the tuple builds in time");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    // every pair of 100000 values is 5e9 comparisons, far past the deadline without it
+    let (r, elapsed) = run("IsInjective(x)");
     assert!(matches!(r, Err(Stop::Limit(_))), "{r:?}");
     assert!(
-        elapsed < Duration::from_secs(8),
-        "a 2 s budget stopped after {elapsed:?}"
+        elapsed < Duration::from_secs(10),
+        "a 3 s budget stopped after {elapsed:?}"
     );
 }
