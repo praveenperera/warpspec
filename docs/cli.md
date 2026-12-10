@@ -243,7 +243,7 @@ A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec`
 | 151 | A cfg TLC rejects: malformed, missing, or naming what the spec does not define |
 | 1 | Anything else that stopped the check: a usage error, an unsupported construct, a full table, a build failure, a value outside warpspec's state encoding that no widening holds (`encoding_overflow`, a limit of warpspec's own that TLC does not share) |
 
-`warpspec tlc -continue` exits 0 after invariant violations, as TLC does, and with the code of a deadlock or error that stopped it; `warpspec check --continue` exits with its highest-ranked failure's code.
+`warpspec tlc -continue` exits 0 after invariant violations, as TLC does, and with the code of a deadlock or error that stopped it; `warpspec check --continue` exits with its highest-ranked failure's code. TLC's `-continue` also searches on past a false `[][A]_v` PROPERTY, which warpspec does not yet do, so `--continue` with one is refused on every engine until `--skip-liveness` leaves it out.
 
 Differences from TLC remain. An error that the generator raises through one of its generic checks, rather than at the standard module's operator, exits 75 where TLC may exit 255. A false `Assert` in an invariant under `-continue` exits 76 where TLC exits 14. Under `--dfid`, an error evaluating an invariant on an initial state exits 75 where TLC exits 0. See [Exit codes and TLC's command line](architecture.md#exit-codes-and-tlcs-command-line).
 

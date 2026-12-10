@@ -341,3 +341,6 @@ mod level_bounds;
 
 #[path = "soundness_audit/unfiltered_guard.rs"]
 mod unfiltered_guard;
+
+#[path = "soundness_audit/check_order_table.rs"]
+mod check_order_table;

@@ -34,7 +34,7 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::check_order::{
-    LevelTotals, NextStateOutcome, OrderedStep, OrderedStop, PrunedCheck, StepConfig,
+    LevelTotals, NextStateOutcome, OrderedStep, OrderedStop, PrunedCheck, PrunedSafety, StepConfig,
     walk_next_state_solutions,
 };
 pub(crate) use crate::check_order::{
@@ -390,7 +390,7 @@ impl<P: Spec> GenSink<P::St> for EdgeSink<'_, P> {
                     self.out.action = Some((fail, self.cur_id, to));
                 }
             }
-            None => PrunedCheck::parse::<P>(code).fold_safety(&mut self.out.err, &mut self.out.inv),
+            None => PrunedCheck::parse(code).fold_safety(&mut self.out.err, &mut self.out.inv),
         }
         // each code is a failure
         self.fail(0);

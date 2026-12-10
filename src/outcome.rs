@@ -7,6 +7,7 @@ use crate::report::Mode;
 use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use warpspec_abi::check_order::ContinueExitPolicy;
 use warpspec_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
 pub use warpspec_trace::gen_meta::TemporalFailure;
 use warpspec_trace::gen_meta::{GenFailure, GenHint, GenMeta};
@@ -1104,26 +1105,35 @@ impl Verdict {
             // warpspec's own limit, which TLC has no code for
             Self::EncodingLimit(_) => 1,
             Self::Stopped(s) => s.kind.exit_code(),
-            Self::Violations { found, .. } => found.primary().failure.verdict().exit_code(mode),
+            // `warpspec check --continue` exits as its report ranks its failures
+            Self::Violations { .. } => {
+                self.continue_exit_code(ContinueExitPolicy::RankedPrimary, mode)
+            }
             Self::Paused { .. } => 3,
         }
     }
 
-    /// TLC's exit code under `-continue`, which searches past a violated invariant and exits
-    /// 0 when nothing else failed, a POSTCONDITION after the search included; any other
-    /// failure stops TLC's search with its own code
-    pub fn continued_exit_code(&self, mode: Mode) -> u8 {
-        match self {
+    /// The exit code of a run that went on past its failures, as `policy` picks the failure
+    /// that sets it: the highest-ranked one, or the one TLC's `-continue` stops at, past any
+    /// number of violated invariants, which exits 0 when nothing else failed, a POSTCONDITION
+    /// after the search included. Any other verdict exits with its own code
+    pub fn continue_exit_code(&self, policy: ContinueExitPolicy, mode: Mode) -> u8 {
+        match (self, policy) {
+            (Self::Violations { found, .. }, ContinueExitPolicy::RankedPrimary) => {
+                found.primary().failure.verdict().exit_code(mode)
+            }
             // a search TLC stopped exits as that failure, and one that ran to its end as the
             // POSTCONDITIONs checked after it
-            Self::Violations { found, after, .. } => match (found.tlc_stop(), after) {
-                (Some(f), _) => f.failure.verdict().exit_code(mode),
-                (None, AfterContinue::Held) => 0,
-                (None, AfterContinue::Failed) => 10,
-                (None, AfterContinue::Constant) => 255,
-                (None, AfterContinue::Refused) => StopKind::Generation.exit_code(),
-            },
-            v => v.exit_code(mode),
+            (Self::Violations { found, after, .. }, ContinueExitPolicy::TlcLastRaise) => {
+                match (found.tlc_stop(), after) {
+                    (Some(f), _) => f.failure.verdict().exit_code(mode),
+                    (None, AfterContinue::Held) => 0,
+                    (None, AfterContinue::Failed) => 10,
+                    (None, AfterContinue::Constant) => 255,
+                    (None, AfterContinue::Refused) => StopKind::Generation.exit_code(),
+                }
+            }
+            (v, _) => v.exit_code(mode),
         }
     }
 

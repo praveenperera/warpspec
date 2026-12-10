@@ -1,6 +1,11 @@
 //! Reports this package's source directory (`DEP_WARPSPEC_ABI_ROOT`) and source hash
 //! (`DEP_WARPSPEC_ABI_SOURCES`) to direct dependents: the warpspec CLI embeds these sources for
 //! the runners it builds, and `warpspec-ptx` folds the hash into its PTX cache key
+//!
+//! The hash covers every source file, so any edit here, `check_order.rs`'s rules included,
+//! rebuilds every cached runner and PTX module once. The runners compile `check_order.rs` in,
+//! so they must; the PTX modules do not, and a change to the check order alone costs them one
+//! needless rebuild, which keeps the key a plain hash of the directory
 
 use std::path::{Path, PathBuf};
 

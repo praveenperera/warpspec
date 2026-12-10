@@ -20,7 +20,7 @@ use color_eyre::eyre::{Report, Result, eyre};
 use serde_json::{Value, json};
 
 use crate::check_order::{
-    ActionFail, LevelTotals, PrunedCheck, StepTo, overflow_generated_at,
+    ActionFail, LevelTotals, PrunedCheck, PrunedSafety, StepTo, overflow_generated_at,
 };
 use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
@@ -392,7 +392,7 @@ fn expand_one_rt<P: Spec>(
         let run = rec.pruned[i..].iter().take_while(|&&(_, e)| e == end).count();
         chunk.pruned.push((end + 1 - run as u64, code));
         for &(c, _) in &rec.pruned[i..i + run] {
-            PrunedCheck::parse::<P>(c).fold_safety(&mut pruned_err, &mut pruned_inv);
+            PrunedCheck::parse(c).fold_safety(&mut pruned_err, &mut pruned_inv);
         }
         i += run;
     }
@@ -476,7 +476,7 @@ fn expand_chunk<P: Spec>(
             let run = rec.pruned[i..].iter().take_while(|&&(_, e)| e == end).count();
             chunk.pruned.push((end + 1 - run as u64, code));
             for &(c, _) in &rec.pruned[i..i + run] {
-                PrunedCheck::parse::<P>(c).fold_safety(&mut pruned_err, &mut pruned_inv);
+                PrunedCheck::parse(c).fold_safety(&mut pruned_err, &mut pruned_inv);
             }
             i += run;
         }
@@ -956,7 +956,7 @@ fn other_stop<P: Spec>(o: Other, from: &P::St, actions: bool, at: &dyn Fn(u64) -
         },
         Other::Pruned(g, code) => {
             let placed = |failure| Some(FirstStop::Placed(Stop { failure, at: at(g), rebuild: Rebuild::Clean }));
-            match PrunedCheck::parse::<P>(code) {
+            match PrunedCheck::parse(code) {
             PrunedCheck::Invariant { code: c, .. } => (placed(Failure::Invariant(c)), false),
             PrunedCheck::Truncated => (Some(FirstStop::Unplaced), true),
             // a [][A]_v conjunct is checked only when the liveness pass ran
@@ -1192,7 +1192,7 @@ fn search<P: Spec>(
         crate::rt::mute(was);
     }
     // a pruned initial state that fails an invariant, which the witness log cannot place
-    let pruned = P::meta().init_pruned.iter().any(|&c| matches!(PrunedCheck::parse::<P>(c), PrunedCheck::Invariant { .. }));
+    let pruned = P::meta().init_pruned.iter().any(|&c| matches!(PrunedCheck::parse(c), PrunedCheck::Invariant { .. }));
     dump.first = match (init_stop, init_failing, pruned) {
         (None, ..) => FirstStop::Clear,
         (Some(stop), 1, false) => FirstStop::Init(stop.fail.inv),

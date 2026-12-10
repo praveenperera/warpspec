@@ -497,10 +497,10 @@ enum PrunedWant<'a> {
 }
 
 impl PrunedWant<'_> {
-    fn wants<P: Spec>(self, code: u32) -> bool {
+    fn wants(self, code: u32) -> bool {
         match self {
             Self::Codes(codes) => codes.contains(&code),
-            Self::AnyInvariant => code != 0 && crate::generated::PrunedFail::parse::<P>(code).invariant() != 0,
+            Self::AnyInvariant => code != 0 && crate::generated::PrunedFail::parse(code).invariant_code() != 0,
         }
     }
 }
@@ -546,12 +546,12 @@ fn expand<P: Spec>(
                 }
 
                 // a sequence a pruned successor cuts short leaves the encoding too
-                if (sink.overflowed || sink.pruned.iter().any(|&(c, _)| c == P::meta().pruned_truncated)) && out.over.is_none() {
+                if (sink.overflowed || sink.pruned.iter().any(|&(c, _)| c == warpspec_abi::PRUNED_TRUNCATED)) && out.over.is_none() {
                     out.over = Some(i);
                 }
 
                 for &(code, seq) in &sink.pruned {
-                    if want.wants::<P>(code) && !out.pruned.iter().any(|&(c, _, _)| c == code) {
+                    if want.wants(code) && !out.pruned.iter().any(|&(c, _, _)| c == code) {
                         out.pruned.push((code, i, seq));
                     }
                 }
@@ -677,12 +677,12 @@ fn expand_in_order<P: Spec>(level: &[(P::St, usize)], seen: &FpSet<P::Fp>, cap: 
         }
 
         // a sequence a pruned successor cuts short leaves the encoding too
-        if (sink.overflowed || sink.pruned.iter().any(|&(c, _)| c == P::meta().pruned_truncated)) && out.over.is_none() {
+        if (sink.overflowed || sink.pruned.iter().any(|&(c, _)| c == warpspec_abi::PRUNED_TRUNCATED)) && out.over.is_none() {
             out.over = Some(i);
         }
 
         for &(code, seq) in &sink.pruned {
-            if want.wants::<P>(code) && !out.pruned.iter().any(|&(c, _, _)| c == code) {
+            if want.wants(code) && !out.pruned.iter().any(|&(c, _, _)| c == code) {
                 out.pruned.push((code, i, seq));
             }
         }
@@ -1112,7 +1112,7 @@ impl<P: Spec> GenSink<P::St> for ToFirstSink<'_, P> {
     fn pruned(&mut self, code: u32) {
         let seq = self.seq;
         self.seq += 1;
-        if self.done || seq < self.skip_below || self.out.pruned.is_some() || !self.want.wants::<P>(code) {
+        if self.done || seq < self.skip_below || self.out.pruned.is_some() || !self.want.wants(code) {
             return;
         }
         self.out.pruned = Some((code, self.parent, seq));
@@ -1239,7 +1239,7 @@ pub(crate) fn first_inv_event<P: Spec>(checks: PrunedChecks, threads: usize, tra
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     let want = if checks == PrunedChecks::Checked { PrunedWant::AnyInvariant } else { PrunedWant::Codes(&[]) };
-    if let Some(code) = crate::generated::first_init_failure::<P>(|c| want.wants::<P>(c)) {
+    if let Some(code) = crate::generated::first_init_failure::<P>(|c| want.wants(c)) {
         return Ok(Some(Settled { first: FirstInv::Initial(code), path: None }));
     }
     crate::rt::start_rest();

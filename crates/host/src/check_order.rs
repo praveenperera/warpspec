@@ -1,20 +1,22 @@
-//! Authoritative TLC check-order and stop-precedence state machine shared across CPU storage
-//! and search modes (`exact`, `--compact`, `--spill`, `--continue`, `--dfid`, `--simulate`,
-//! `--conform`, and the Tarjan and coloring liveness passes).
+//! The CPU search drivers' side of TLC's check order, over a generated model `P: Spec`
 //!
-//! TLC evaluates a specification in a fixed sequential order:
-//! `Init` -> `CONSTRAINT` -> `INVARIANT` -> initial `PROPERTY` -> temporal atoms -> `Next` ->
-//! `ACTION_CONSTRAINT` -> pruned checks -> action `PROPERTY` -> deadlock -> `POSTCONDITION`.
-//!
-//! Parallel and out-of-order CPU modes keep their fast paths monomorphized and zero-overhead
-//! during expansion, and settle any stop or check-order decision through the types and
-//! transition helpers in this module so every engine agrees on TLC's verdict, counts, and trace.
+//! TLC's order itself, for every search mode, lives in [`warpspec_abi::check_order`], which
+//! every engine shares: the steps on an initial state and on a successor, the steps once per
+//! expanded state, the invariant scan, error latching and the decoding of a pruned state's
+//! failure code. This module re-exports it and builds the drivers' walks over Init, their
+//! stop precedence within a level and the ordered replay of a level on top of it, so the
+//! exact, `--compact`, `--spill`, `--continue`, `--dfid`, `--simulate` and `--conform` runs
+//! and the liveness passes settle every stop the same way.
 
 use std::cell::{Cell, OnceCell};
 use std::collections::{BTreeSet, HashSet};
 
 use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
+pub use warpspec_abi::check_order::{
+    CheckMode, ContinueExitPolicy, ErrorLatch, InitStep, InvariantScan, ParentStep, PrunedCheck,
+    PrunedRaise, SuccStep, is_fatal_invariant,
+};
 
 use crate::generated::{
     ATOM_OVERFLOW_PREFIX, AtomAt, Cause, ExpandFrom, Fault, FpKey, FpTable, GenSink, INIT_SUFFIX,
@@ -27,80 +29,8 @@ use crate::trace::PrunedChecks;
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, check_err};
 
 // ---------------------------------------------------------------------------
-// TLC lifecycle phases and postcondition reachability
+// Invariant scanning and pruned-check folding
 // ---------------------------------------------------------------------------
-
-/// The sequential phases of TLC model checking, in exact evaluation order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Phase {
-    Init = 0,
-    Constraint = 1,
-    Invariant = 2,
-    InitialProperty = 3,
-    TemporalAtoms = 4,
-    Next = 5,
-    ActionConstraint = 6,
-    PrunedChecks = 7,
-    ActionProperty = 8,
-    Deadlock = 9,
-    Postcondition = 10,
-}
-
-impl Phase {
-    /// Complete sequential phase order as TLC evaluates a specification.
-    pub const ORDER: [Phase; 11] = [
-        Phase::Init,
-        Phase::Constraint,
-        Phase::Invariant,
-        Phase::InitialProperty,
-        Phase::TemporalAtoms,
-        Phase::Next,
-        Phase::ActionConstraint,
-        Phase::PrunedChecks,
-        Phase::ActionProperty,
-        Phase::Deadlock,
-        Phase::Postcondition,
-    ];
-
-    #[inline(always)]
-    pub const fn rank(self) -> u8 {
-        self as u8
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Invariant scanning hook and pruned-check classification
-// ---------------------------------------------------------------------------
-
-/// How invariants are checked on a single state in cfg declaration order.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InvariantScan {
-    /// Stop at the first failing invariant in cfg order (standard TLC safety / successor check).
-    FirstFailure,
-    /// Evaluate every invariant in cfg order until a fatal invariant error or encoding overflow
-    /// stops evaluation (TLC `-continue` on initial states, and the clean extension point for
-    /// reporting all violated invariants per successor under `-continue`).
-    AllUntilFatal,
-}
-
-impl InvariantScan {
-    /// The invariant scan policy for `--continue` at 1-based `depth` (initial states are 1).
-    #[inline(always)]
-    pub const fn for_continue(depth: u64) -> Self {
-        if depth == 1 {
-            Self::AllUntilFatal
-        } else {
-            Self::FirstFailure
-        }
-    }
-}
-
-/// Whether an `invariants_hold` code is fatal (evaluation error or encoding overflow rather
-/// than a plain FALSE invariant), stopping even `--continue`.
-#[inline(always)]
-pub fn is_fatal_invariant<P: Spec>(code: u32) -> bool {
-    code != 0 && (code & (P::meta().inv_eval_error | P::meta().inv_overflow) != 0)
-}
 
 /// Evaluates `P`'s invariants on `s` according to `scan`, invoking `on_fail(code, fatal)` for
 /// each failing invariant code in cfg order. Returns `true` if a fatal failure stopped
@@ -115,7 +45,7 @@ pub fn scan_invariants<P: Spec>(
         InvariantScan::FirstFailure => {
             let code = P::invariants_hold(s);
             if code != 0 {
-                let fatal = is_fatal_invariant::<P>(code);
+                let fatal = is_fatal_invariant(code);
                 on_fail(code, fatal);
                 fatal
             } else {
@@ -125,7 +55,7 @@ pub fn scan_invariants<P: Spec>(
         InvariantScan::AllUntilFatal => {
             let mut stopped = false;
             P::invariant_failures(s, &mut |code| {
-                let fatal = is_fatal_invariant::<P>(code);
+                let fatal = is_fatal_invariant(code);
                 stopped |= fatal;
                 on_fail(code, fatal);
             });
@@ -134,76 +64,19 @@ pub fn scan_invariants<P: Spec>(
     }
 }
 
-/// A check that failed on a state pruned by `CONSTRAINT` or `ACTION_CONSTRAINT`, parsed from
-/// its nonzero code (`Sink::pruned` or `SpecMeta::init_pruned`).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PrunedCheck {
-    /// An `invariants_hold` code, with whether it is fatal (`inv_eval_error | inv_overflow`).
-    Invariant { code: u32, fatal: bool },
-    /// A `PROPERTY` conjunct, by index into `LIVE_ACTION` for a successor or `LIVE_INIT` for
-    /// an initial state; `error` names the fault when evaluating it raised rather than giving
-    /// false.
-    Property { index: usize, error: Option<Fault> },
-    /// The slot cut a sequence short at its capacity, so the pruned state holds no value to
-    /// check.
-    Truncated,
+/// The host's folds of a [`PrunedCheck`] into a safety search's error bits
+pub trait PrunedSafety {
+    /// Folds the failure into a safety sink's error bits and lowest invariant code; a
+    /// `PROPERTY` conjunct belongs to the liveness pass and is skipped by safety searches
+    fn fold_safety(self, err: &mut u64, inv: &mut u32);
+
+    /// The initial-state safety failure this pruned failure is, if it is one
+    fn to_safety(self) -> Option<Safety>;
 }
 
-impl PrunedCheck {
+impl PrunedSafety for PrunedCheck {
     #[inline(always)]
-    pub fn parse<P: Spec>(code: u32) -> Self {
-        debug_assert_ne!(code, 0);
-        let meta = P::meta();
-        if code == meta.pruned_truncated {
-            return Self::Truncated;
-        }
-        if code & meta.pruned_property == 0 {
-            return Self::Invariant {
-                code,
-                fatal: code & (meta.inv_eval_error | meta.inv_overflow) != 0,
-            };
-        }
-        let raw_idx =
-            code & !(meta.pruned_property | meta.inv_eval_error | meta.inv_overflow);
-        assert!(
-            raw_idx > 0
-                && (!meta.pruned_truncated.is_power_of_two() || code & meta.pruned_truncated == 0),
-            "invalid pruned property code {code:#x}"
-        );
-        let index = (raw_idx - 1) as usize;
-        // INV_EVAL_ERROR marks an error TLC raises, a false Assert with INV_OVERFLOW too, and
-        // INV_OVERFLOW alone a value outside the encoding.
-        let error = match (
-            code & meta.inv_eval_error != 0,
-            code & meta.inv_overflow != 0,
-        ) {
-            (true, true) => Some(Fault::Assert),
-            (true, false) => Some(Fault::Eval),
-            (false, true) => Some(Fault::Overflow),
-            (false, false) => None,
-        };
-        Self::Property { index, error }
-    }
-
-    /// The invariant code, or 0 for anything else.
-    #[inline(always)]
-    pub const fn invariant(self) -> u32 {
-        self.invariant_code()
-    }
-
-    /// The invariant code, or 0 for anything else.
-    #[inline(always)]
-    pub const fn invariant_code(self) -> u32 {
-        match self {
-            Self::Invariant { code, .. } => code,
-            Self::Property { .. } | Self::Truncated => 0,
-        }
-    }
-
-    /// Folds the failure into a safety sink's error bits and lowest invariant code; a
-    /// `PROPERTY` conjunct belongs to the liveness pass and is skipped by safety searches.
-    #[inline(always)]
-    pub fn fold_safety(self, err: &mut u64, inv: &mut u32) {
+    fn fold_safety(self, err: &mut u64, inv: &mut u32) {
         match self {
             Self::Invariant { code, .. } => {
                 *err |= ERR_INVARIANT;
@@ -214,9 +87,8 @@ impl PrunedCheck {
         }
     }
 
-    /// Maps a pruned failure into an initial-state safety failure, if it is one.
     #[inline(always)]
-    pub const fn to_safety(self) -> Option<Safety> {
+    fn to_safety(self) -> Option<Safety> {
         match self {
             Self::Invariant { code, .. } => Some(Safety {
                 err: ERR_INVARIANT,
@@ -229,15 +101,15 @@ impl PrunedCheck {
             Self::Property { .. } => None,
         }
     }
+}
 
-    /// Whether this pruned failure halts a simulation step (`props` is whether `PROPERTIES`
-    /// are checked).
-    #[inline(always)]
-    pub const fn stops_simulation(self, props: bool) -> bool {
-        match self {
-            Self::Invariant { .. } | Self::Truncated => true,
-            Self::Property { .. } => props,
-        }
+/// The host's fault for how a pruned check raised
+#[inline(always)]
+pub(crate) const fn pruned_fault(raise: PrunedRaise) -> Fault {
+    match raise {
+        PrunedRaise::Eval => Fault::Eval,
+        PrunedRaise::Assert => Fault::Assert,
+        PrunedRaise::Overflow => Fault::Overflow,
     }
 }
 
@@ -398,14 +270,14 @@ impl ActionFail {
     /// check is a `[][A]_v` conjunct's.
     #[inline]
     pub(crate) fn pruned<P: Spec>(code: u32) -> Option<(Self, StepTo<P::St>)> {
-        match PrunedCheck::parse::<P>(code) {
+        match PrunedCheck::parse(code) {
             PrunedCheck::Property { index, error } => {
                 let fail = if error.is_some() {
                     Self::Error(index)
                 } else {
                     Self::Violated(index)
                 };
-                Some((fail, StepTo::Pruned { code, error }))
+                Some((fail, StepTo::Pruned { code, error: error.map(pruned_fault) }))
             }
             PrunedCheck::Invariant { .. } | PrunedCheck::Truncated => None,
         }
@@ -1039,15 +911,6 @@ pub enum Gate {
     Muted(PrunedChecks),
 }
 
-/// Where a walk over Init does the effects numbered with a state's place.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum EffectsAt {
-    /// Before the state's checks, as TLC's BFS evaluates its `CONSTRAINT` before invariants.
-    BeforeChecks,
-    /// After them, as TLC's simulator checks invariants before `CONSTRAINT`, so a state that
-    /// fails makes no `CONSTRAINT` effects.
-    AfterChecks,
-}
 
 fn kept_safety<P: Spec>(s: &P::St) -> Option<Safety> {
     match P::invariants_hold(s) {
@@ -1059,8 +922,8 @@ fn kept_safety<P: Spec>(s: &P::St) -> Option<Safety> {
     }
 }
 
-fn pruned_safety<P: Spec>(code: u32) -> Option<Safety> {
-    PrunedCheck::parse::<P>(code).to_safety()
+fn pruned_safety(code: u32) -> Option<Safety> {
+    PrunedCheck::parse(code).to_safety()
 }
 
 fn muted<T>(f: impl FnOnce() -> T) -> T {
@@ -1070,14 +933,18 @@ fn muted<T>(f: impl FnOnce() -> T) -> T {
 fn walk_init<P: Spec, F>(
     checks: PrunedChecks,
     candidates: Candidates,
-    fx: EffectsAt,
+    mode: CheckMode,
     mut kept: impl FnMut(&P::St) -> Option<F>,
     mut pruned: impl FnMut(u32) -> Option<F>,
 ) -> Option<Stop<F>> {
     let init = P::init();
     let mut seen = HashSet::with_capacity(init.len());
+    // the effects numbered with a state's place are its CONSTRAINT's, which run where the
+    // mode's order puts the CONSTRAINT: before the state's invariants in a search, after them
+    // in a simulation, so a state that fails there makes none
+    let constraint_first = mode.constraint_before_invariants();
     for (at, item) in init_items::<P>() {
-        if fx == EffectsAt::BeforeChecks {
+        if constraint_first {
             start_through::<P>(at);
         }
         let fail = match item {
@@ -1093,7 +960,7 @@ fn walk_init<P: Spec, F>(
         if let Some(fail) = fail {
             return Some(Stop { at, item, fail });
         }
-        if fx == EffectsAt::AfterChecks {
+        if !constraint_first {
             start_through::<P>(at);
         }
     }
@@ -1161,7 +1028,7 @@ pub fn check_and_admit_init<P: Spec>(mut admit: impl FnMut(&P::St) -> Admit) -> 
                 }
             }
             Item::Pruned(j) => {
-                if let Some(fail) = pruned_safety::<P>(P::meta().init_pruned[j]) {
+                if let Some(fail) = pruned_safety(P::meta().init_pruned[j]) {
                     outcome = Checked::Failed(Stop { at, item, fail });
                     break;
                 }
@@ -1207,9 +1074,9 @@ pub fn simulator_init_safety<P: Spec>(
     walk_init::<P, _>(
         checks,
         candidates,
-        EffectsAt::AfterChecks,
+        CheckMode::Simulate,
         kept_safety::<P>,
-        pruned_safety::<P>,
+        pruned_safety,
     )
 }
 
@@ -1222,9 +1089,9 @@ pub fn first_init_safety_failure<P: Spec>(
         walk_init::<P, _>(
             checks,
             candidates,
-            EffectsAt::BeforeChecks,
+            CheckMode::Bfs,
             kept_safety::<P>,
-            pruned_safety::<P>,
+            pruned_safety,
         )
     })
 }
@@ -1260,7 +1127,7 @@ pub fn first_init_property_failure<P: Spec>(
         InitPropCheck::Violated(k) => Some(Live::Property(k)),
         InitPropCheck::Error(code) => Some(Live::Error(code)),
     };
-    let pruned = |code: u32| match PrunedCheck::parse::<P>(code) {
+    let pruned = |code: u32| match PrunedCheck::parse(code) {
         PrunedCheck::Property { index, error: None } => Some(Live::Property(index)),
         PrunedCheck::Property {
             index,
@@ -1268,7 +1135,7 @@ pub fn first_init_property_failure<P: Spec>(
         } => Some(Live::Error(live.init[index].1 + 1)),
         PrunedCheck::Invariant { .. } | PrunedCheck::Truncated => None,
     };
-    muted(|| walk_init::<P, _>(checks, candidates, EffectsAt::BeforeChecks, kept, pruned))
+    muted(|| walk_init::<P, _>(checks, candidates, CheckMode::Bfs, kept, pruned))
 }
 
 /// Two-pass TLC `DoInitFunctor` walk over Init for liveness runs:
@@ -1281,7 +1148,7 @@ pub fn live_init<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> LiveI
         walk_init::<P, _>(
             checks,
             candidates,
-            EffectsAt::BeforeChecks,
+            CheckMode::Bfs,
             |s| eval.first(s),
             LiveEval::<P>::pruned,
         )
@@ -1317,7 +1184,7 @@ pub fn live_init<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> LiveI
         walk_init::<P, _>(
             checks,
             Candidates::Every,
-            EffectsAt::BeforeChecks,
+            CheckMode::Bfs,
             |s| {
                 if set.insert(P::fp(s))
                     && let Some(code) = eval.temporal(s)
@@ -1382,14 +1249,14 @@ impl<P: Spec> LiveEval<P> {
 
     fn pruned(code: u32) -> Option<LiveFail> {
         let live = &P::meta().live;
-        let fail = match PrunedCheck::parse::<P>(code) {
+        let fail = match PrunedCheck::parse(code) {
             PrunedCheck::Property { index, error: None } => Live::Property(index),
             PrunedCheck::Property {
                 index,
                 error: Some(_),
             } => Live::Error(live.init[index].1 + 1),
             PrunedCheck::Invariant { .. } | PrunedCheck::Truncated => {
-                Live::Safety(pruned_safety::<P>(code)?)
+                Live::Safety(pruned_safety(code)?)
             }
         };
         Some(LiveFail::Check(fail))
@@ -1476,7 +1343,7 @@ pub(crate) struct ContinueInitWalk<St> {
 
 /// Walks Init in TLC's order under `--continue`: checks every invariant on each kept initial
 /// state (`InvariantScan::AllUntilFatal`) and each pruned initial state, stopping immediately
-/// only on a fatal invariant failure (`inv_eval_error | inv_overflow`) or a full fixed table.
+/// only on a fatal invariant failure (`INV_EVAL_ERROR | INV_OVERFLOW`) or a full fixed table.
 pub(crate) fn walk_init_continue<P: Spec>(
     table: Option<&FpTable<P::Fp>>,
     mut on_failure: impl FnMut(u32, u32),
@@ -1507,11 +1374,11 @@ pub(crate) fn walk_init_continue<P: Spec>(
                     continue;
                 }
                 kept.push(*s);
-                scan_invariants::<P>(s, InvariantScan::for_continue(1), |code, _| {
+                scan_invariants::<P>(s, CheckMode::Continue.invariant_scan(true), |code, _| {
                     on_failure(at, code);
                 })
             }
-            Item::Pruned(j) => match PrunedCheck::parse::<P>(P::meta().init_pruned[j]) {
+            Item::Pruned(j) => match PrunedCheck::parse(P::meta().init_pruned[j]) {
                 PrunedCheck::Invariant { code, fatal } => {
                     on_failure(at, code);
                     fatal
@@ -1579,7 +1446,7 @@ pub(crate) fn walk_init_dfid<P: Spec>(
             }
             Item::Pruned(j) => {
                 if let PrunedCheck::Invariant { code, .. } =
-                    PrunedCheck::parse::<P>(P::meta().init_pruned[j])
+                    PrunedCheck::parse(P::meta().init_pruned[j])
                 {
                     return Err(DfidInitStop::PrunedInit { code, index: j });
                 }
@@ -1886,9 +1753,9 @@ pub(crate) enum ContinueFailure {
 
 /// Whether TLC's `-continue` stops at a failure of this kind (any except a false invariant).
 #[inline(always)]
-pub(crate) fn is_continue_fatal<P: Spec>(f: ContinueFailure) -> bool {
+pub(crate) fn is_continue_fatal(f: ContinueFailure) -> bool {
     match f {
-        ContinueFailure::Invariant(code) => is_fatal_invariant::<P>(code),
+        ContinueFailure::Invariant(code) => is_fatal_invariant(code),
         ContinueFailure::Overflow | ContinueFailure::Deadlock => true,
     }
 }
@@ -1897,14 +1764,13 @@ pub(crate) fn is_continue_fatal<P: Spec>(f: ContinueFailure) -> bool {
 /// false invariants in cfg order < invariant eval errors < invariant encoding overflows <
 /// successor encoding overflow < deadlock.
 #[inline(always)]
-pub(crate) fn rank_continue<P: Spec>(f: ContinueFailure) -> (u8, u32) {
+pub(crate) fn rank_continue(f: ContinueFailure) -> (u8, u32) {
     match f {
         ContinueFailure::Invariant(code) => {
-            let meta = P::meta();
-            let index = code & !(meta.inv_eval_error | meta.inv_overflow);
-            let class = if code & meta.inv_overflow != 0 {
+            let index = code & warpspec_abi::INV_CODE_MASK;
+            let class = if code & warpspec_abi::INV_OVERFLOW != 0 {
                 2
-            } else if code & meta.inv_eval_error != 0 {
+            } else if code & warpspec_abi::INV_EVAL_ERROR != 0 {
                 1
             } else {
                 0
@@ -2267,7 +2133,7 @@ where
             self.added += 1;
             let c = P::invariants_hold(t);
             if c != 0 {
-                if self.cfg.stop_on_false_invariant || is_fatal_invariant::<P>(c) {
+                if self.cfg.stop_on_false_invariant || is_fatal_invariant(c) {
                     self.unqueued += 1;
                     if replaying {
                         self.replay = Replay::Ended;
@@ -2329,8 +2195,9 @@ where
             return;
         }
         let replaying = self.stop.is_some();
-        match PrunedCheck::parse::<P>(code) {
+        match PrunedCheck::parse(code) {
             PrunedCheck::Property { index, error } => {
+                let error = error.map(pruned_fault);
                 if self.cfg.action_props {
                     let fail = if error.is_some() {
                         ActionFail::Error(index)
@@ -2378,10 +2245,10 @@ mod tests {
 
     // Synthetic Spec harness for deterministic, self-contained tests of every TLC precedence rule
     // without requiring compiled-in repository fixtures.
-    const INV_EVAL: u32 = 1 << 28;
-    const INV_OVF: u32 = 1 << 29;
-    const PRUNED_PROP: u32 = 1 << 30;
-    const PRUNED_TRUNC: u32 = u32::MAX;
+    const INV_EVAL: u32 = warpspec_abi::INV_EVAL_ERROR;
+    const INV_OVF: u32 = warpspec_abi::INV_OVERFLOW;
+    const PRUNED_PROP: u32 = warpspec_abi::PRUNED_PROPERTY;
+    const PRUNED_TRUNC: u32 = warpspec_abi::PRUNED_TRUNCATED;
 
     struct MockModel;
 
@@ -2399,14 +2266,10 @@ mod tests {
                 init_error: None,
                 view: false,
                 invariant_names: &["InvA", "InvB", "InvC"],
-                inv_eval_error: INV_EVAL,
-                inv_overflow: INV_OVF,
                 inv_one_code: false,
                 dense_key_bits: 0,
                 var_names: &["x"],
                 slot_names: &["Step"],
-                pruned_property: PRUNED_PROP,
-                pruned_truncated: PRUNED_TRUNC,
                 // pruned initial state at place 0 fails InvB (code 2)
                 init_pruned: &[2],
                 // init()[0] at place 1, init()[1] at place 2 (same orbit as 0), init()[2] at place 3,
@@ -2651,24 +2514,6 @@ mod tests {
     }
 
     #[test]
-    fn phase_order_encodes_tlc_sequential_lifecycle() {
-        for pair in Phase::ORDER.windows(2) {
-            assert!(pair[0].rank() < pair[1].rank(), "{:?} < {:?}", pair[0], pair[1]);
-        }
-        assert_eq!(Phase::ORDER[0], Phase::Init);
-        assert_eq!(Phase::ORDER[1], Phase::Constraint);
-        assert_eq!(Phase::ORDER[2], Phase::Invariant);
-        assert_eq!(Phase::ORDER[3], Phase::InitialProperty);
-        assert_eq!(Phase::ORDER[4], Phase::TemporalAtoms);
-        assert_eq!(Phase::ORDER[5], Phase::Next);
-        assert_eq!(Phase::ORDER[6], Phase::ActionConstraint);
-        assert_eq!(Phase::ORDER[7], Phase::PrunedChecks);
-        assert_eq!(Phase::ORDER[8], Phase::ActionProperty);
-        assert_eq!(Phase::ORDER[9], Phase::Deadlock);
-        assert_eq!(Phase::ORDER[10], Phase::Postcondition);
-    }
-
-    #[test]
     fn init_order_interleaves_pruned_and_kept_and_respects_symmetry_candidates() {
         // Place 0 is Pruned(0) failing InvB (code 2), which precedes Kept(0) at place 1.
         let stop = first_init_safety_failure::<MockModel>(PrunedChecks::Checked, Candidates::Distinct)
@@ -2722,8 +2567,8 @@ mod tests {
 
     #[test]
     fn invariant_scan_hook_supports_first_failure_and_all_until_fatal() {
-        assert_eq!(InvariantScan::for_continue(1), InvariantScan::AllUntilFatal);
-        assert_eq!(InvariantScan::for_continue(2), InvariantScan::FirstFailure);
+        assert_eq!(CheckMode::Continue.invariant_scan(true), InvariantScan::AllUntilFatal);
+        assert_eq!(CheckMode::Continue.invariant_scan(false), InvariantScan::FirstFailure);
 
         let mut first_only = Vec::new();
         let fatal = scan_invariants::<MockModel>(&[20], InvariantScan::FirstFailure, |c, f| {
@@ -2769,7 +2614,7 @@ mod tests {
             ContinueFailure::Invariant(1 | INV_OVF),
             ContinueFailure::Invariant(1),
         ];
-        fs.sort_by_key(|&f| rank_continue::<MockModel>(f));
+        fs.sort_by_key(|&f| rank_continue(f));
         assert_eq!(
             fs,
             vec![
@@ -2781,40 +2626,38 @@ mod tests {
                 ContinueFailure::Deadlock,
             ]
         );
-        assert!(!is_continue_fatal::<MockModel>(ContinueFailure::Invariant(1)));
-        assert!(is_continue_fatal::<MockModel>(ContinueFailure::Invariant(2 | INV_EVAL)));
-        assert!(is_continue_fatal::<MockModel>(ContinueFailure::Invariant(1 | INV_OVF)));
-        assert!(is_continue_fatal::<MockModel>(ContinueFailure::Overflow));
-        assert!(is_continue_fatal::<MockModel>(ContinueFailure::Deadlock));
+        assert!(!is_continue_fatal(ContinueFailure::Invariant(1)));
+        assert!(is_continue_fatal(ContinueFailure::Invariant(2 | INV_EVAL)));
+        assert!(is_continue_fatal(ContinueFailure::Invariant(1 | INV_OVF)));
+        assert!(is_continue_fatal(ContinueFailure::Overflow));
+        assert!(is_continue_fatal(ContinueFailure::Deadlock));
     }
 
     #[test]
-    fn pruned_check_parsing_covers_invariant_property_and_truncation() {
+    fn pruned_checks_fold_into_a_safety_search_and_name_the_hosts_faults() {
+        let (mut err, mut inv) = (0, 0);
+        PrunedCheck::parse(2 | INV_EVAL).fold_safety(&mut err, &mut inv);
+        assert_eq!((err, inv), (ERR_INVARIANT, 2 | INV_EVAL));
+        // the lower invariant code is the first failure of the level
+        PrunedCheck::parse(1).fold_safety(&mut err, &mut inv);
+        assert_eq!((err, inv), (ERR_INVARIANT, 1));
+        PrunedCheck::parse(PRUNED_TRUNC).fold_safety(&mut err, &mut inv);
+        assert_eq!((err, inv), (ERR_INVARIANT | ERR_ENCODING, 1));
+        // a PROPERTY conjunct is the liveness pass's, not the safety search's
+        PrunedCheck::parse(PRUNED_PROP | 1).fold_safety(&mut err, &mut inv);
+        assert_eq!((err, inv), (ERR_INVARIANT | ERR_ENCODING, 1));
+        assert_eq!(PrunedCheck::parse(PRUNED_PROP | INV_EVAL | 1).to_safety(), None);
         assert_eq!(
-            PrunedCheck::parse::<MockModel>(1),
-            PrunedCheck::Invariant { code: 1, fatal: false }
+            PrunedCheck::parse(PRUNED_TRUNC).to_safety(),
+            Some(Safety { err: ERR_ENCODING, inv: 0 })
         );
-        assert_eq!(
-            PrunedCheck::parse::<MockModel>(2 | INV_EVAL),
-            PrunedCheck::Invariant { code: 2 | INV_EVAL, fatal: true }
-        );
-        assert_eq!(
-            PrunedCheck::parse::<MockModel>(PRUNED_PROP | 1),
-            PrunedCheck::Property { index: 0, error: None }
-        );
-        assert_eq!(
-            PrunedCheck::parse::<MockModel>(PRUNED_PROP | INV_EVAL | 2),
-            PrunedCheck::Property { index: 1, error: Some(Fault::Eval) }
-        );
-        assert_eq!(
-            PrunedCheck::parse::<MockModel>(PRUNED_PROP | INV_EVAL | INV_OVF | 1),
-            PrunedCheck::Property { index: 0, error: Some(Fault::Assert) }
-        );
-        assert_eq!(
-            PrunedCheck::parse::<MockModel>(PRUNED_PROP | INV_OVF | 1),
-            PrunedCheck::Property { index: 0, error: Some(Fault::Overflow) }
-        );
-        assert_eq!(PrunedCheck::parse::<MockModel>(PRUNED_TRUNC), PrunedCheck::Truncated);
+        assert_eq!(pruned_fault(PrunedRaise::Eval), Fault::Eval);
+        assert_eq!(pruned_fault(PrunedRaise::Assert), Fault::Assert);
+        assert_eq!(pruned_fault(PrunedRaise::Overflow), Fault::Overflow);
+        let (fail, to) = ActionFail::pruned::<MockModel>(PRUNED_PROP | INV_EVAL | INV_OVF | 1)
+            .expect("a PROPERTY conjunct's failure");
+        assert_eq!(fail, ActionFail::Error(0));
+        assert!(matches!(to, StepTo::Pruned { error: Some(Fault::Assert), .. }));
     }
 
     #[test]
@@ -3062,14 +2905,10 @@ mod tests {
                     init_error,
                     view: false,
                     invariant_names: &["InvA"],
-                    inv_eval_error: INV_EVAL,
-                    inv_overflow: INV_OVF,
                     inv_one_code: true,
                     dense_key_bits: 0,
                     var_names: &["x"],
                     slot_names: &[],
-                    pruned_property: PRUNED_PROP,
-                    pruned_truncated: PRUNED_TRUNC,
                     init_pruned: &[],
                     init_replay: InitReplay::Indexed(&[]),
                     pruned_checks: false,

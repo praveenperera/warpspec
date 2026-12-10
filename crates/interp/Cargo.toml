@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# TLC's check order for each search mode, which the interpreter's checks follow
+warpspec-abi = { workspace = true }
 # temporal formulas and their tableaux, built as the generator builds them
 warpspec-tableau = { workspace = true }
 # the front end: SANY's checks, the lowered expression tree and TLC's cfg

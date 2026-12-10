@@ -1,0 +1,397 @@
+//! TLC checks each state in an order fixed per mode (`warpspec_abi::check_order`): its search
+//! runs a successor's CONSTRAINT, ACTION_CONSTRAINT and seen test before its invariants and
+//! action properties, and checks the action properties of a seen successor too, while its
+//! simulator checks the invariants and action properties first. Each case makes two
+//! adjacent checks fail distinguishably on one state, so a run that takes them in another
+//! order answers otherwise. Every engine gives TLC's answer for each mode or refuses the run
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::harness::AUTO_COLD;
+use crate::support::{check, tlc, write_spec};
+
+/// The engines, in the order a case's [`Case::runs`] names them
+const BACKENDS: [&str; 4] = ["interp", AUTO_COLD, "jit", "rustc"];
+
+/// The modes a case is checked in, in the order its [`Case::tlc`] and [`Case::runs`] name
+/// them, as `warpspec check` takes them; `-continue` goes through `warpspec tlc`, which
+/// exits as TLC's last raise does
+#[derive(Clone, Copy, Debug)]
+enum Mode {
+    Bfs,
+    Dfid,
+    Simulate,
+    Generate,
+    Continue,
+}
+
+const MODES: [Mode; 5] = [
+    Mode::Bfs,
+    Mode::Dfid,
+    Mode::Simulate,
+    Mode::Generate,
+    Mode::Continue,
+];
+
+impl Mode {
+    fn check_args(self) -> &'static [&'static str] {
+        match self {
+            Self::Bfs => &[],
+            Self::Dfid => &["--dfid", "5"],
+            Self::Simulate => &[
+                "--simulate",
+                "--num-traces",
+                "5",
+                "--depth",
+                "5",
+                "--seed",
+                "1",
+            ],
+            Self::Generate => &[
+                "--generate",
+                "--num-traces",
+                "5",
+                "--depth",
+                "5",
+                "--seed",
+                "1",
+            ],
+            Self::Continue => unreachable!("-continue runs through `warpspec tlc`"),
+        }
+    }
+}
+
+/// TLC's answer in one mode
+#[derive(Clone, Copy, Debug)]
+enum Tlc {
+    /// No error
+    Ok,
+    /// The exit code, the false invariant or property, and the values of `x` along the trace
+    Violated(i32, &'static str, &'static [i64]),
+    /// The exit code of an error whose message holds this text
+    Error(i32, &'static str),
+}
+
+impl Tlc {
+    fn code(self) -> i32 {
+        match self {
+            Self::Ok => 0,
+            Self::Violated(code, ..) | Self::Error(code, _) => code,
+        }
+    }
+}
+
+struct Case {
+    name: &'static str,
+    init: &'static str,
+    next: &'static str,
+    defs: &'static str,
+    cfg: &'static str,
+    /// TLC's answer in each of [`MODES`]
+    tlc: [Tlc; 5],
+    /// TLC's generated and distinct counts in BFS, where it prints them
+    bfs_counts: Option<(u64, u64)>,
+    /// For each of [`MODES`], one letter per backend of [`BACKENDS`]: `T` gives TLC's
+    /// answer, `R` refuses the run and `-` takes no such mode
+    runs: [&'static str; 5],
+}
+
+/// The answers of TLC 2026.11.28 (`-workers 1`; `-simulate` and `-generate` with
+/// `num=5 -depth 5 -seed 1`; `-dfid 5`) on each case
+const CASES: &[Case] = &[
+    // initial state: CONSTRAINT before the invariants in the search, after them in simulation
+    Case {
+        name: "InitConstraintInv",
+        init: "x = 0",
+        next: "UNCHANGED x",
+        defs: "Inv == x # 0\nC == Assert(FALSE, \"C-ERR\")",
+        cfg: "INVARIANT Inv\nCONSTRAINT C\n",
+        tlc: [
+            Tlc::Error(75, "Assert"),
+            Tlc::Error(75, "Assert"),
+            Tlc::Violated(12, "Inv", &[0]),
+            Tlc::Violated(12, "Inv", &[0]),
+            Tlc::Error(75, ""),
+        ],
+        bfs_counts: None,
+        runs: ["TTTT", "-TTT", "TTRR", "-RRR", "TTTT"],
+    },
+    // initial states: the search stops at the first false invariant, -continue goes on to
+    // the next state's CONSTRAINT error, whose raise sets its exit code
+    Case {
+        name: "InitScan",
+        init: "x \\in 0..1",
+        next: "UNCHANGED x",
+        defs: "Inv == x # 0\nC == IF x = 1 THEN Assert(FALSE, \"C-ERR\") ELSE TRUE",
+        cfg: "INVARIANT Inv\nCONSTRAINT C\n",
+        tlc: [
+            Tlc::Violated(12, "Inv", &[0]),
+            Tlc::Violated(12, "Inv", &[0]),
+            Tlc::Violated(12, "Inv", &[0]),
+            Tlc::Violated(12, "Inv", &[0]),
+            Tlc::Error(75, ""),
+        ],
+        bfs_counts: None,
+        runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
+    },
+    // successor: CONSTRAINT before ACTION_CONSTRAINT in every mode
+    Case {
+        name: "SuccConstraintAction",
+        init: "x = 0",
+        next: "x' = 1",
+        defs: concat!(
+            "C == IF x = 1 THEN Assert(FALSE, \"C-ERR\") ELSE TRUE\n",
+            "A == IF x' = 1 THEN Assert(FALSE, \"A-ERR\") ELSE TRUE"
+        ),
+        cfg: "CONSTRAINT C\nACTION_CONSTRAINT A\n",
+        tlc: [
+            Tlc::Error(14, "the CONSTRAINT"),
+            Tlc::Error(255, "the CONSTRAINT"),
+            Tlc::Error(255, "the CONSTRAINT"),
+            Tlc::Error(255, "the CONSTRAINT"),
+            Tlc::Error(14, ""),
+        ],
+        bfs_counts: None,
+        runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
+    },
+    // successor: a pruned successor skips its ACTION_CONSTRAINT
+    Case {
+        name: "PrunedAction",
+        init: "x = 0",
+        next: "x' = 1",
+        defs: "C == x = 0\nA == IF x' = 1 THEN Assert(FALSE, \"A-ERR\") ELSE TRUE",
+        cfg: "CONSTRAINT C\nACTION_CONSTRAINT A\n",
+        tlc: [Tlc::Ok; 5],
+        bfs_counts: Some((2, 1)),
+        runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
+    },
+    // successor: ACTION_CONSTRAINT before the seen test, so a seen successor raises it
+    Case {
+        name: "SeenAction",
+        init: "x = 0",
+        next: "x' = x",
+        defs: "A == Assert(FALSE, \"A-ERR\")",
+        cfg: "ACTION_CONSTRAINT A\n",
+        tlc: [
+            Tlc::Error(14, "the ACTION_CONSTRAINT"),
+            Tlc::Error(255, "the ACTION_CONSTRAINT"),
+            Tlc::Error(255, "the ACTION_CONSTRAINT"),
+            Tlc::Error(255, "the ACTION_CONSTRAINT"),
+            Tlc::Error(14, ""),
+        ],
+        bfs_counts: None,
+        runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
+    },
+    // successor: a pruned successor's invariants are still checked
+    Case {
+        name: "PrunedInv",
+        init: "x = 0",
+        next: "x' = 1",
+        defs: "C == x = 0\nInv == x = 0",
+        cfg: "CONSTRAINT C\nINVARIANT Inv\n",
+        tlc: [
+            Tlc::Violated(12, "Inv", &[0, 1]),
+            Tlc::Violated(12, "Inv", &[0, 1]),
+            Tlc::Violated(12, "Inv", &[0, 1]),
+            Tlc::Violated(12, "Inv", &[0, 1]),
+            Tlc::Ok,
+        ],
+        bfs_counts: Some((2, 1)),
+        runs: ["TTTT", "-TTT", "TTTT", "-TTT", "TTTT"],
+    },
+    // successor: a seen successor's step is still checked against the action property
+    Case {
+        name: "SeenProp",
+        init: "x = 0",
+        next: "x' = 1 - x",
+        defs: "Prop == [][x' = 1]_x",
+        cfg: "PROPERTY Prop\n",
+        tlc: [
+            Tlc::Violated(13, "Prop", &[0, 1, 0]),
+            Tlc::Violated(13, "Prop", &[0, 1, 0]),
+            Tlc::Violated(13, "Prop", &[0, 1, 0]),
+            Tlc::Violated(13, "Prop", &[0, 1, 0]),
+            Tlc::Ok,
+        ],
+        bfs_counts: Some((3, 2)),
+        runs: ["TTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
+    },
+    // successor: invariants before action properties in every mode
+    Case {
+        name: "InvProp",
+        init: "x = 0",
+        next: "x' = 1",
+        defs: "Inv == x = 0\nProp == [][x' = 0]_x",
+        cfg: "INVARIANT Inv\nPROPERTY Prop\n",
+        tlc: [
+            Tlc::Violated(12, "Inv", &[0, 1]),
+            Tlc::Violated(12, "Inv", &[0, 1]),
+            Tlc::Violated(12, "Inv", &[0, 1]),
+            Tlc::Violated(12, "Inv", &[0, 1]),
+            Tlc::Ok,
+        ],
+        bfs_counts: None,
+        runs: ["TTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
+    },
+    // successor: CONSTRAINT before the invariants in the search, after them in simulation
+    Case {
+        name: "InvConstraint",
+        init: "x = 0",
+        next: "x' = 1",
+        defs: concat!(
+            "Inv == x = 0\n",
+            "C == IF x = 1 THEN Assert(FALSE, \"C-ERR\") ELSE TRUE"
+        ),
+        cfg: "INVARIANT Inv\nCONSTRAINT C\n",
+        tlc: [
+            Tlc::Error(14, "the CONSTRAINT"),
+            Tlc::Error(255, "the CONSTRAINT"),
+            Tlc::Violated(12, "Inv", &[0, 1]),
+            Tlc::Violated(12, "Inv", &[0, 1]),
+            Tlc::Error(14, ""),
+        ],
+        bfs_counts: None,
+        runs: ["TTTT", "-TTT", "TRRR", "-RRR", "TTTT"],
+    },
+    // successor: CONSTRAINT before the action properties in the search, after them in
+    // simulation
+    Case {
+        name: "PropConstraint",
+        init: "x = 0",
+        next: "x' = 1",
+        defs: concat!(
+            "Prop == [][x' = 0]_x\n",
+            "C == IF x = 1 THEN Assert(FALSE, \"C-ERR\") ELSE TRUE"
+        ),
+        cfg: "PROPERTY Prop\nCONSTRAINT C\n",
+        tlc: [
+            Tlc::Error(14, "the CONSTRAINT"),
+            Tlc::Error(255, "the CONSTRAINT"),
+            Tlc::Violated(13, "Prop", &[0, 1]),
+            Tlc::Violated(13, "Prop", &[0, 1]),
+            Tlc::Error(14, ""),
+        ],
+        bfs_counts: None,
+        runs: ["TTTT", "-RRR", "TRRR", "-RRR", "RRRR"],
+    },
+];
+
+fn spec(case: &Case) -> (String, String) {
+    let Case {
+        name,
+        init,
+        next,
+        defs,
+        cfg,
+        ..
+    } = case;
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == {init}\nNext == {next}\n{defs}\n====\n"
+    );
+    (
+        tla,
+        format!("INIT Init\nNEXT Next\n{cfg}CHECK_DEADLOCK FALSE\n"),
+    )
+}
+
+/// Asserts `warpspec check`'s report `v`, exiting `code`, is TLC's answer `want`
+fn assert_tlc(
+    at: &str,
+    mode: Mode,
+    want: Tlc,
+    counts: Option<(u64, u64)>,
+    code: Option<i32>,
+    v: &Value,
+) {
+    assert_eq!(code, Some(want.code()), "{at}: {v}");
+    match want {
+        Tlc::Ok => assert!(
+            v["error"].is_null() && v["violation"].is_null(),
+            "{at}: {v}"
+        ),
+        Tlc::Violated(_, property, xs) => {
+            assert_eq!(v["violation"]["property"], property, "{at}: {v}");
+            let trace: Vec<Value> = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{at}: no trace: {v}"))
+                .iter()
+                .map(|s| s["vars"]["x"].clone())
+                .collect();
+            let want: Vec<Value> = xs.iter().map(|&x| Value::from(x)).collect();
+            assert_eq!(trace, want, "{at}: {v}");
+        }
+        Tlc::Error(_, needle) => {
+            let message = v["error"]["message"].as_str().unwrap_or("");
+            assert!(message.contains(needle), "{at}: {v}");
+        }
+    }
+    if let (Mode::Bfs, Some((generated, distinct))) = (mode, counts) {
+        // a search that stopped at a violation counts what it met before the stop
+        let stats = ["stats", "stopped_bfs", "compiled_bfs"]
+            .into_iter()
+            .map(|k| &v[k])
+            .find(|s| !s.is_null())
+            .unwrap_or_else(|| panic!("{at}: no counts: {v}"));
+        assert_eq!(stats["generated"], generated, "{at}: {v}");
+        assert_eq!(stats["distinct"], distinct, "{at}: {v}");
+    }
+}
+
+#[test]
+fn every_engine_checks_in_tlcs_order_or_refuses() {
+    for case in CASES {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let d: &Path = dir.path();
+        let (tla, cfg) = spec(case);
+        let (p, c) = write_spec(d, case.name, &tla, &cfg);
+        for (m, mode) in MODES.into_iter().enumerate() {
+            for (b, backend) in BACKENDS.into_iter().enumerate() {
+                let at = format!("{} {mode:?} on {backend}", case.name);
+                let run = case.runs[m].as_bytes()[b];
+                if let Mode::Continue = mode {
+                    let (code, text) = tlc(d, backend, &["-continue", case.name]);
+                    match run {
+                        b'T' => assert_eq!(code, Some(case.tlc[m].code()), "{at}: {text}"),
+                        _ => assert_eq!(code, Some(1), "{at}: {text}"),
+                    }
+                    continue;
+                }
+                let extra: Vec<String> = mode.check_args().iter().map(|a| a.to_string()).collect();
+                let (code, v) = check(&p, &c, backend, &extra);
+                match run {
+                    b'T' => assert_tlc(&at, mode, case.tlc[m], case.bfs_counts, code, &v),
+                    b'R' => {
+                        assert_eq!(code, Some(1), "{at}: {v}");
+                        assert!(v["error"]["message"].is_string(), "{at}: {v}");
+                        assert_ne!(v["error"]["kind"], "usage", "{at}: {v}");
+                    }
+                    _ => {
+                        assert_eq!(code, Some(1), "{at}: {v}");
+                        assert_eq!(v["error"]["kind"], "usage", "{at}: {v}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// `warpspec tlc -continue` exits with TLC's last raise, here the CONSTRAINT error on the
+/// second initial state (exit 75), where `warpspec check --continue` exits with the
+/// highest-ranked failure it found, the false invariant on the first (exit 12)
+#[test]
+fn check_continue_ranks_where_tlc_continue_takes_the_last_raise() {
+    let case = &CASES[1];
+    assert_eq!(case.name, "InitScan");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (tla, cfg) = spec(case);
+    let (p, c) = write_spec(dir.path(), case.name, &tla, &cfg);
+    for backend in BACKENDS {
+        let (code, v) = check(&p, &c, backend, &["--continue".to_string()]);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        let (code, text) = tlc(dir.path(), backend, &["-continue", case.name]);
+        assert_eq!(code, Some(75), "{backend}: {text}");
+    }
+}

@@ -3,13 +3,15 @@
 //!
 //! Every packed bit-layout (`(count << 2) | outcome`), fault code, invariant code, search
 //! error bit, overflow site sentinel, stop reason, and MSL/CUDA/PTX constant definition lives
-//! here once so no two subsystems can silently drift.
+//! here once so no two subsystems can silently drift, as does TLC's check order for each search
+//! mode ([`check_order`]), which every engine's checks follow.
 
 #![no_std]
 
 #[cfg(test)]
 extern crate std;
 
+pub mod check_order;
 pub mod codegen;
 pub mod fault;
 pub mod hash;

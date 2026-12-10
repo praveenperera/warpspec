@@ -247,7 +247,7 @@ impl<P: Spec> Search<P> {
         let pruned = std::mem::take(&mut self.sink.pruned);
         let mut failed_pruned = None;
         for &(at, code) in &pruned {
-            match PrunedCheck::parse::<P>(code) {
+            match PrunedCheck::parse(code) {
                 PrunedCheck::Invariant { code: c, .. } if failed_pruned.is_none() => failed_pruned = Some((at, c)),
                 PrunedCheck::Truncated => {
                     self.sink.overflow = true;

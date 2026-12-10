@@ -17,6 +17,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use warpspec_abi::check_order::ContinueExitPolicy;
 use warpspec_interp::AfterAssigned;
 
 use crate::backend::BackendChoice;
@@ -1127,7 +1128,9 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
     let lines = prints.divert(messages(&report, &inv, &clock, &live));
     print!("{}", render(&lines, inv.tool));
     ExitCode::from(if inv.continue_search {
-        report.verdict.continued_exit_code(report.draft.mode)
+        report
+            .verdict
+            .continue_exit_code(ContinueExitPolicy::TlcLastRaise, report.draft.mode)
     } else {
         report.exit_code()
     })
@@ -1844,7 +1847,9 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 found_failure(out, f, draft.mode, report.overflow_cause(), &draft.notes);
             }
             // TLC's -continue claims no error once the search ends past its violations
-            if verdict.continued_exit_code(draft.mode) == 0 && draft.mode != Mode::Simulate {
+            if verdict.continue_exit_code(ContinueExitPolicy::TlcLastRaise, draft.mode) == 0
+                && draft.mode != Mode::Simulate
+            {
                 out.push(Msg::new(
                     2193,
                     Class::Info,

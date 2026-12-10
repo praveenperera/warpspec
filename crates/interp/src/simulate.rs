@@ -1,14 +1,19 @@
 //! Random-walk simulation on tier 0 (`warpspec-interp`), matching `crates/host/src/simulate.rs`
-//! and TLC's `-simulate`: computes all initial states first before checking initial-state
-//! constraints and invariants, walks `traces` behaviors (or `--replay N`) of up to `depth`
-//! steps seeded with SplitMix64 by `(seed, trace_id)`, checks invariants, deadlock, and
-//! `[][A]_v` action properties, and optionally writes behaviors to `{prefix}_{worker}_{id}`.
+//! and TLC's `-simulate`: computes all initial states first, then checks each in the
+//! simulator's order (`CheckMode::Simulate`: its invariants, then its CONSTRAINT), walks
+//! `traces` behaviors (or `--replay N`) of up to `depth` steps seeded with SplitMix64 by
+//! `(seed, trace_id)`, checks each successor in that order too (invariants and `[][A]_v` action
+//! properties before the CONSTRAINT and ACTION_CONSTRAINT), then deadlock, and optionally
+//! writes behaviors to `{prefix}_{worker}_{id}`.
 
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
 
 use serde_json::json;
+use warpspec_abi::check_order::{
+    CheckMode, Fate, InitChecks, SuccChecks, walk_init, walk_successor,
+};
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
 use crate::check::{
@@ -207,29 +212,84 @@ fn run_inner(
         };
     }
 
-    // Phase 2: Check CONSTRAINTs and invariants on each initial state at level 1.
-    // TLC counts all generated initial states before checking constraints/invariants.
+    // Phase 2: check each initial state at level 1 in TLC's simulator order
+    // (`CheckMode::Simulate`): its invariants, then its CONSTRAINT, so an invariant the state
+    // violates stops the run even where the CONSTRAINT would raise an error on that state.
+    // TLC counts all generated initial states before checking any of them
     let mut init_states: BudgetedVec<Vec<Value>> = BudgetedVec::new();
     let mut states_generated: u64 = raw_init.len() as u64;
     for st_vals in raw_init.drain(..) {
-        let kept = match check_constraints(m, prog, None, &st_vals, 1) {
-            Ok(b) => b,
-            Err((_, Fault::Unsupported(w))) => return Err(Stop::Unsupported(w)),
-            Err((_, Fault::MaybeEval(w))) => return Err(Stop::MaybeEval(w)),
-            Err((by, f)) => {
-                let trace = render_sim_trace(
-                    prog,
-                    &[(st_vals, None)],
-                    "init evaluation",
-                    None,
-                    &format!("Error: Evaluating constraint failed: {}", f.message()),
-                );
+        let mut checks = SimInit {
+            m,
+            prog,
+            state: &st_vals,
+        };
+        let failed = match walk_init(CheckMode::Simulate, &mut checks) {
+            Ok(fate) => Ok(fate),
+            Err((_, SimFail::Fault(Fault::Unsupported(w)))) => return Err(Stop::Unsupported(w)),
+            Err((_, SimFail::Fault(Fault::MaybeEval(w)))) => return Err(Stop::MaybeEval(w)),
+            Err((_, SimFail::Fault(f))) => return Err(Stop::Unsupported(f.message().to_string())),
+            Err((_, fail)) => Err(fail),
+        };
+        let kept = match failed {
+            Ok(Fate::Kept) => true,
+            Ok(Fate::Pruned) => false,
+            Ok(Fate::Seen) => unreachable!("TLC's simulator puts no state in a fingerprint set"),
+            Err(fail) => {
+                let (verdict, trace) = match fail {
+                    SimFail::Constraint(by, f) => (
+                        Verdict::InitError {
+                            message: format!("{by:?}: {}", f.message()),
+                            at: InitStep::State(InitTotals::SoFar),
+                        },
+                        render_sim_trace(
+                            prog,
+                            &[(st_vals, None)],
+                            "init evaluation",
+                            None,
+                            &format!("Error: Evaluating constraint failed: {}", f.message()),
+                        ),
+                    ),
+                    SimFail::Invariant(inv_idx, breach) => {
+                        let name = prog.invariants[inv_idx].0.clone();
+                        match breach {
+                            SimBreach::False => (
+                                Verdict::Violated {
+                                    invariant: name.clone(),
+                                },
+                                render_sim_trace(
+                                    prog,
+                                    &[(st_vals, None)],
+                                    "invariant",
+                                    Some(&name),
+                                    &format!(
+                                        "Error: Invariant {name} is violated by the initial state:"
+                                    ),
+                                ),
+                            ),
+                            SimBreach::Error(message) => (
+                                Verdict::InvariantError {
+                                    invariant: name.clone(),
+                                    message,
+                                    at: InvariantErrorAt::Initial(InitTotals::SoFar),
+                                },
+                                render_sim_trace(
+                                    prog,
+                                    &[(st_vals, None)],
+                                    "invariant evaluation error",
+                                    Some(&name),
+                                    &format!("Error: Evaluating invariant {name} failed."),
+                                ),
+                            ),
+                        }
+                    }
+                    SimFail::ActionProperty(..) | SimFail::Fault(_) => {
+                        unreachable!("an initial state has no step and its faults returned above")
+                    }
+                };
                 let secs = start.elapsed().as_secs_f64();
                 return Ok(SimReport {
-                    verdict: Verdict::InitError {
-                        message: format!("{by:?}: {}", f.message()),
-                        at: InitStep::State(InitTotals::SoFar),
-                    },
+                    verdict,
                     stats: SimStats {
                         traces_completed: 0,
                         states_generated,
@@ -246,56 +306,6 @@ fn run_inner(
                 });
             }
         };
-        if let Some((inv_idx, breach)) = check_invariants(m, prog, &st_vals, 1)
-            .map_err(|f| Stop::Unsupported(f.message().to_string()))?
-        {
-            let name = prog.invariants[inv_idx].0.clone();
-            let (verdict, trace) = match breach {
-                SimBreach::False => (
-                    Verdict::Violated {
-                        invariant: name.clone(),
-                    },
-                    render_sim_trace(
-                        prog,
-                        &[(st_vals, None)],
-                        "invariant",
-                        Some(&name),
-                        &format!("Error: Invariant {name} is violated by the initial state:"),
-                    ),
-                ),
-                SimBreach::Error(message) => (
-                    Verdict::InvariantError {
-                        invariant: name.clone(),
-                        message,
-                        at: InvariantErrorAt::Initial(InitTotals::SoFar),
-                    },
-                    render_sim_trace(
-                        prog,
-                        &[(st_vals, None)],
-                        "invariant evaluation error",
-                        Some(&name),
-                        &format!("Error: Evaluating invariant {name} failed."),
-                    ),
-                ),
-            };
-            let secs = start.elapsed().as_secs_f64();
-            return Ok(SimReport {
-                verdict,
-                stats: SimStats {
-                    traces_completed: 0,
-                    states_generated,
-                    failing_trace: Some(0),
-                    seconds: secs,
-                    states_per_s: rate(states_generated, secs),
-                    ..Default::default()
-                },
-                trace: Some(trace),
-                prints: m.prints.take(),
-                notes: prog.notes.clone(),
-                changed_world: m.changed_world.get(),
-                drew_random: m.drew.get(),
-            });
-        }
         if kept {
             init_states
                 .push(st_vals, Some(&m.memory), || {
@@ -389,130 +399,36 @@ fn run_inner(
                         }
                         let next_vals: Vec<Value> = t.iter().cloned().collect();
                         let label = act.label();
-                        let kept =
-                            match check_constraints(m, prog, Some(&cur), &next_vals, cur_depth + 1)
-                            {
-                                Ok(b) => b,
-                                Err((_, Fault::Unsupported(w))) => {
-                                    return Err(Fault::Unsupported(w));
-                                }
-                                Err((_, Fault::MaybeEval(w))) => return Err(Fault::MaybeEval(w)),
-                                Err((by, f)) => {
-                                    let cause = match f {
-                                        Fault::Assert(_) => NextCause::ConstraintAssert(by),
-                                        Fault::Module(_) => NextCause::ConstraintModule(by),
-                                        Fault::Overflow(_) => NextCause::ConstraintOverflow(by),
-                                        _ => NextCause::ConstraintEval(by),
-                                    };
-                                    let mut fail_path = path.as_slice().to_vec();
-                                    fail_path.push((next_vals, Some(label)));
-                                    let trace = render_sim_trace(
-                                        prog,
-                                        &fail_path,
-                                        "next evaluation",
-                                        Some(&act.name),
-                                        &format!(
-                                            "Error: Evaluating constraint failed: {}",
-                                            f.message()
-                                        ),
-                                    );
-                                    if step_fail.is_none() {
-                                        step_fail = Some((
-                                            Verdict::NextError {
-                                                action: Some(act.name.to_string()),
-                                                message: f.message().to_string(),
-                                                cause,
-                                            },
-                                            trace,
-                                        ));
-                                    }
-                                    return Ok(sim.refuse_draws);
-                                }
-                            };
-                        if let Some((inv_idx, breach)) =
-                            check_invariants(m, prog, &next_vals, cur_depth + 1)?
-                        {
+                        // TLC's simulator checks the successor's invariants and `[][A]_v`
+                        // conjuncts before its CONSTRAINT and ACTION_CONSTRAINT
+                        // (`CheckMode::Simulate`), and stops at the first that fails
+                        let mut checks = SimStep {
+                            m,
+                            prog,
+                            cur: &cur,
+                            next: &next_vals,
+                            level: cur_depth,
+                        };
+                        let fail = match walk_successor(CheckMode::Simulate, &mut checks) {
+                            Ok(Fate::Kept) => None,
+                            Ok(Fate::Pruned) => return Ok(true),
+                            Ok(Fate::Seen) => {
+                                unreachable!("TLC's simulator puts no state in a fingerprint set")
+                            }
+                            Err((_, SimFail::Fault(f))) => return Err(f),
+                            Err((_, fail)) => Some(fail),
+                        };
+                        if let Some(fail) = fail {
                             if step_fail.is_none() {
-                                let name = prog.invariants[inv_idx].0.clone();
                                 let mut fail_path = path.as_slice().to_vec();
                                 fail_path.push((next_vals, Some(label)));
-                                step_fail = Some(match breach {
-                                    SimBreach::False => (
-                                        Verdict::Violated {
-                                            invariant: name.clone(),
-                                        },
-                                        render_sim_trace(
-                                            prog,
-                                            &fail_path,
-                                            "invariant",
-                                            Some(&name),
-                                            &format!("Error: Invariant {name} is violated."),
-                                        ),
-                                    ),
-                                    SimBreach::Error(message) => (
-                                        Verdict::InvariantError {
-                                            invariant: name.clone(),
-                                            message,
-                                            at: InvariantErrorAt::Successor(Replay::Quiet),
-                                        },
-                                        render_sim_trace(
-                                            prog,
-                                            &fail_path,
-                                            "invariant evaluation error",
-                                            Some(&name),
-                                            &format!("Error: Evaluating invariant {name} failed."),
-                                        ),
-                                    ),
-                                });
+                                step_fail = Some(step_failure(prog, act, fail, &fail_path));
                             }
                             return Ok(sim.refuse_draws);
                         }
-                        if let Some((prop_idx, breach)) =
-                            check_action_props(m, prog, &cur, &next_vals, cur_depth)?
-                        {
-                            if step_fail.is_none() {
-                                let name = prog.action_props[prop_idx].0.clone();
-                                let mut fail_path = path.as_slice().to_vec();
-                                fail_path.push((next_vals, Some(label)));
-                                step_fail = Some(match breach {
-                                    SimBreach::False => (
-                                        Verdict::PropertyViolated {
-                                            kind: PropertyKind::Action,
-                                            property: name.clone(),
-                                        },
-                                        render_sim_trace(
-                                            prog,
-                                            &fail_path,
-                                            "action",
-                                            Some(&name),
-                                            &format!("Error: Action property {name} is violated."),
-                                        ),
-                                    ),
-                                    SimBreach::Error(message) => (
-                                        Verdict::NextError {
-                                            action: Some(name.clone()),
-                                            message,
-                                            cause: NextCause::Eval,
-                                        },
-                                        render_sim_trace(
-                                            prog,
-                                            &fail_path,
-                                            "next evaluation",
-                                            Some(&name),
-                                            &format!(
-                                                "Error: Evaluating action property {name} failed."
-                                            ),
-                                        ),
-                                    ),
-                                });
-                            }
-                            return Ok(sim.refuse_draws);
-                        }
-                        if kept {
-                            kept_succs.push((next_vals, label), Some(&m.memory), || {
-                                "simulation step successors".into()
-                            })?;
-                        }
+                        kept_succs.push((next_vals, label), Some(&m.memory), || {
+                            "simulation step successors".into()
+                        })?;
                         Ok(true)
                     })();
                     // Always restore parent level before the next sibling action/branch runs.
@@ -694,10 +610,211 @@ enum SimBreach {
     Error(String),
 }
 
-fn check_constraints(
+/// Why a simulated state's checks stopped the walk
+enum SimFail {
+    /// The CONSTRAINT or ACTION_CONSTRAINT raised an error
+    Constraint(Pruner, Fault),
+    /// The invariant at this index is false or raised an error
+    Invariant(usize, SimBreach),
+    /// The `[][A]_v` conjunct at this index is false or raised an error
+    ActionProperty(usize, SimBreach),
+    /// The interpreter cannot decide the check, which stops the simulation
+    Fault(Fault),
+}
+
+impl SimFail {
+    /// A constraint's error, or the fault that stops the simulation when the interpreter
+    /// cannot evaluate it
+    fn constraint(by: Pruner, f: Fault) -> Self {
+        match f {
+            Fault::Unsupported(_) | Fault::MaybeEval(_) => Self::Fault(f),
+            f => Self::Constraint(by, f),
+        }
+    }
+}
+
+/// An initial state's checks, which [`walk_init`] runs in the simulator's order
+struct SimInit<'a, 'm> {
+    m: &'a Machine<'m>,
+    prog: &'a Program,
+    state: &'a [Value],
+}
+
+impl InitChecks for SimInit<'_, '_> {
+    type Fail = SimFail;
+
+    fn constraint(&mut self) -> Result<bool, SimFail> {
+        check_constraint(self.m, self.prog, self.state, 1)
+            .map_err(|(by, f)| SimFail::constraint(by, f))
+    }
+
+    fn seen(&mut self) -> Result<bool, SimFail> {
+        unreachable!("TLC's simulator puts no state in a fingerprint set")
+    }
+
+    fn temporal_init_atoms(&mut self) -> Result<(), SimFail> {
+        unreachable!("TLC's simulator builds no liveness tableau as it walks")
+    }
+
+    fn invariants(&mut self) -> Result<(), SimFail> {
+        match check_invariants(self.m, self.prog, self.state, 1) {
+            Ok(None) => Ok(()),
+            Ok(Some((k, breach))) => Err(SimFail::Invariant(k, breach)),
+            Err(f) => Err(SimFail::Fault(Fault::Unsupported(f.message().to_string()))),
+        }
+    }
+
+    fn initial_properties(&mut self) -> Result<(), SimFail> {
+        unreachable!("TLC's simulator checks no PROPERTY's initial predicate")
+    }
+}
+
+/// A successor's checks, which [`walk_successor`] runs in the simulator's order; `level` is
+/// the level of the state `cur` the step leaves
+struct SimStep<'a, 'm> {
+    m: &'a Machine<'m>,
+    prog: &'a Program,
+    cur: &'a [Value],
+    next: &'a [Value],
+    level: u64,
+}
+
+impl SuccChecks for SimStep<'_, '_> {
+    type Fail = SimFail;
+
+    fn constraint(&mut self) -> Result<bool, SimFail> {
+        check_constraint(self.m, self.prog, self.next, self.level + 1)
+            .map_err(|(by, f)| SimFail::constraint(by, f))
+    }
+
+    fn action_constraint(&mut self) -> Result<bool, SimFail> {
+        check_action_constraint(self.m, self.prog, self.cur, self.next, self.level)
+            .map_err(|(by, f)| SimFail::constraint(by, f))
+    }
+
+    fn seen(&mut self) -> Result<bool, SimFail> {
+        unreachable!("TLC's simulator puts no state in a fingerprint set")
+    }
+
+    fn invariants(&mut self) -> Result<(), SimFail> {
+        match check_invariants(self.m, self.prog, self.next, self.level + 1) {
+            Ok(None) => Ok(()),
+            Ok(Some((k, breach))) => Err(SimFail::Invariant(k, breach)),
+            Err(f) => Err(SimFail::Fault(f)),
+        }
+    }
+
+    fn action_properties(&mut self) -> Result<(), SimFail> {
+        match check_action_props(self.m, self.prog, self.cur, self.next, self.level) {
+            Ok(None) => Ok(()),
+            Ok(Some((k, breach))) => Err(SimFail::ActionProperty(k, breach)),
+            Err(f) => Err(SimFail::Fault(f)),
+        }
+    }
+}
+
+/// The verdict and trace of a step whose check `fail` stopped the behavior `path`, the
+/// failing successor of action `act` last
+fn step_failure(
+    prog: &Program,
+    act: &crate::action::Act,
+    fail: SimFail,
+    path: &[(Vec<Value>, Option<Label>)],
+) -> (Verdict, Trace) {
+    match fail {
+        SimFail::Constraint(by, f) => {
+            let cause = match f {
+                Fault::Assert(_) => NextCause::ConstraintAssert(by),
+                Fault::Module(_) => NextCause::ConstraintModule(by),
+                Fault::Overflow(_) => NextCause::ConstraintOverflow(by),
+                _ => NextCause::ConstraintEval(by),
+            };
+            (
+                Verdict::NextError {
+                    action: Some(act.name.to_string()),
+                    message: f.message().to_string(),
+                    cause,
+                },
+                render_sim_trace(
+                    prog,
+                    path,
+                    "next evaluation",
+                    Some(&act.name),
+                    &format!("Error: Evaluating constraint failed: {}", f.message()),
+                ),
+            )
+        }
+        SimFail::Invariant(k, breach) => {
+            let name = prog.invariants[k].0.clone();
+            match breach {
+                SimBreach::False => (
+                    Verdict::Violated {
+                        invariant: name.clone(),
+                    },
+                    render_sim_trace(
+                        prog,
+                        path,
+                        "invariant",
+                        Some(&name),
+                        &format!("Error: Invariant {name} is violated."),
+                    ),
+                ),
+                SimBreach::Error(message) => (
+                    Verdict::InvariantError {
+                        invariant: name.clone(),
+                        message,
+                        at: InvariantErrorAt::Successor(Replay::Quiet),
+                    },
+                    render_sim_trace(
+                        prog,
+                        path,
+                        "invariant evaluation error",
+                        Some(&name),
+                        &format!("Error: Evaluating invariant {name} failed."),
+                    ),
+                ),
+            }
+        }
+        SimFail::ActionProperty(k, breach) => {
+            let name = prog.action_props[k].0.clone();
+            match breach {
+                SimBreach::False => (
+                    Verdict::PropertyViolated {
+                        kind: PropertyKind::Action,
+                        property: name.clone(),
+                    },
+                    render_sim_trace(
+                        prog,
+                        path,
+                        "action",
+                        Some(&name),
+                        &format!("Error: Action property {name} is violated."),
+                    ),
+                ),
+                SimBreach::Error(message) => (
+                    Verdict::NextError {
+                        action: Some(name.clone()),
+                        message,
+                        cause: NextCause::Eval,
+                    },
+                    render_sim_trace(
+                        prog,
+                        path,
+                        "next evaluation",
+                        Some(&name),
+                        &format!("Error: Evaluating action property {name} failed."),
+                    ),
+                ),
+            }
+        }
+        SimFail::Fault(_) => unreachable!("a fault stops the simulation before it is reported"),
+    }
+}
+
+/// Whether the CONSTRAINT keeps `next`, read at TLC level `level`
+fn check_constraint(
     m: &Machine<'_>,
     prog: &Program,
-    cur: Option<&[Value]>,
     next: &[Value],
     level: u64,
 ) -> Result<bool, (Pruner, Fault)> {
@@ -715,21 +832,31 @@ fn check_constraints(
             Err(f) => return Err((Pruner::Constraint, f)),
         }
     }
-    if let Some(cur) = cur {
-        m.level.set(level.saturating_sub(1));
-        let cx = Ctx::succ(Some(cur), St::Full(next));
-        for c in &prog.action_constraints {
-            match m.eval(c, &None, &cx) {
-                Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => return Ok(false),
-                Ok(v) => {
-                    return Err((
-                        Pruner::ActionConstraint,
-                        Fault::eval(format!("ACTION_CONSTRAINT evaluated to non-Boolean {v}")),
-                    ));
-                }
-                Err(f) => return Err((Pruner::ActionConstraint, f)),
+    Ok(true)
+}
+
+/// Whether the ACTION_CONSTRAINT keeps the step `cur -> next`, read at the level `level` of
+/// the state the step leaves
+fn check_action_constraint(
+    m: &Machine<'_>,
+    prog: &Program,
+    cur: &[Value],
+    next: &[Value],
+    level: u64,
+) -> Result<bool, (Pruner, Fault)> {
+    m.level.set(level);
+    let cx = Ctx::succ(Some(cur), St::Full(next));
+    for c in &prog.action_constraints {
+        match m.eval(c, &None, &cx) {
+            Ok(Value::Bool(true)) => {}
+            Ok(Value::Bool(false)) => return Ok(false),
+            Ok(v) => {
+                return Err((
+                    Pruner::ActionConstraint,
+                    Fault::eval(format!("ACTION_CONSTRAINT evaluated to non-Boolean {v}")),
+                ));
             }
+            Err(f) => return Err((Pruner::ActionConstraint, f)),
         }
     }
     Ok(true)

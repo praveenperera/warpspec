@@ -992,15 +992,10 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         init_error: InitStop::of(extras.init_error, init_error, init_constraint_error),
         view: m.has_view,
         invariant_names,
-        inv_eval_error: INV_EVAL_ERROR,
-        inv_overflow: INV_OVERFLOW,
         inv_one_code: extras.inv_one_code,
         dense_key_bits: extras.dense_key_bits,
         var_names,
         slot_names,
-        // a library without the pruned table reports no pruned state's failure
-        pruned_property: if pruned.is_some() { PRUNED_PROPERTY } else { 0 },
-        pruned_truncated: if pruned.is_some() { PRUNED_TRUNCATED } else { 0 },
         init_pruned,
         init_replay,
         pruned_checks: pruned.is_some(),
@@ -2306,35 +2301,19 @@ mod tests {
             }
         }
 
-        /// The model's invariant code with its flags moved to the ABI's
+        /// The model's invariant code, whose flags are the ABI's
         unsafe extern "C" fn invariants(_: *mut c_void, s: *const u64) -> u32 {
             enter();
-            let m = P::meta();
-            let c = P::invariants_hold(&Self::state(s));
-            let mut out = c & !(m.inv_eval_error | m.inv_overflow);
-            if c & m.inv_eval_error != 0 {
-                out |= INV_EVAL_ERROR;
-            }
-            if c & m.inv_overflow != 0 {
-                out |= INV_OVERFLOW;
-            }
-            out
+            P::invariants_hold(&Self::state(s))
         }
 
-        /// The code `invariant_failures` gives invariant `k`, its flags moved to the ABI's
+        /// The code `invariant_failures` gives invariant `k`
         unsafe extern "C" fn invariant_failed(_: *mut c_void, s: *const u64, k: u32) -> u32 {
             enter();
-            let m = P::meta();
             let mut out = 0;
             P::invariant_failures(&Self::state(s), &mut |c| {
-                if c & !(m.inv_eval_error | m.inv_overflow) == k {
-                    out = c & !(m.inv_eval_error | m.inv_overflow);
-                    if c & m.inv_eval_error != 0 {
-                        out |= INV_EVAL_ERROR;
-                    }
-                    if c & m.inv_overflow != 0 {
-                        out |= INV_OVERFLOW;
-                    }
+                if c & warpspec_abi::INV_CODE_MASK == k {
+                    out = c;
                 }
             });
             out

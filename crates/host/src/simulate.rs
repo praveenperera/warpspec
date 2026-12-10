@@ -161,9 +161,9 @@ fn action_fails<P: Spec>(cur: &P::St, t: &P::St, bits: &mut Vec<u64>) -> bool {
     kept_action_fault::<P>(cur, t, bits).is_some()
 }
 
-/// [`Halt::pruned_fails`] for model `P`, as the walk's event loop classifies the code
-fn pruned_fails<P: Spec>(code: u32, props: bool) -> bool {
-    PrunedCheck::parse::<P>(code).stops_simulation(props)
+/// [`Halt::pruned_fails`]: whether a pruned successor's code stops the walk, as its event loop classifies it
+fn pruned_fails(code: u32, props: bool) -> bool {
+    PrunedCheck::parse(code).stops_simulation(props)
 }
 
 impl<St: Copy> Expansion<St> {
@@ -173,7 +173,7 @@ impl<St: Copy> Expansion<St> {
             .flatten();
         let halt = (!generate)
             .then(|| {
-                P::meta().runtime.map(|_| Halt { cur: None, props, bits: Vec::new(), action_fails: action_fails::<P>, pruned_fails: pruned_fails::<P> })
+                P::meta().runtime.map(|_| Halt { cur: None, props, bits: Vec::new(), action_fails: action_fails::<P>, pruned_fails })
             })
             .flatten();
         Self { kept: Vec::new(), generated: 0, events: Vec::new(), check, codes: Vec::new(), halt }
@@ -641,7 +641,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                 match non_kept.swap_remove(nk as usize) {
                     NonKept::Pruned { code, ord, wide_overflow } => {
                         tally.generated += 1;
-                        match PrunedCheck::parse::<P>(code) {
+                        match PrunedCheck::parse(code) {
                             PrunedCheck::Invariant { code: c, .. } => {
                                 return Walk::Failed(Failure {
                                     trace_id: id,
@@ -662,7 +662,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                             }
                             PrunedCheck::Property { index: k, error } if plan.props => {
                                 let fault = match error {
-                                    Some(f) => property_error::<P>(k, Some(f)),
+                                    Some(f) => property_error::<P>(k, Some(crate::check_order::pruned_fault(f))),
                                     None => Fault::Property(PropertyKind::Action, k),
                                 };
                                 return Walk::Failed(Failure {
@@ -777,7 +777,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                         .take_while(|e| matches!(e, Event::Pruned { at_gen: g, .. } if *g == at_gen))
                         .count();
                     let first_gen = pruned_burst_first_gen(at_gen, burst);
-                    match PrunedCheck::parse::<P>(code) {
+                    match PrunedCheck::parse(code) {
                         PrunedCheck::Invariant { code: c, .. } => {
                             tally.generated += first_gen;
                             return Walk::Failed(Failure {
@@ -800,7 +800,7 @@ fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &
                         }
                         PrunedCheck::Property { index: k, error } if plan.props => {
                             let fault = match error {
-                                Some(f) => property_error::<P>(k, Some(f)),
+                                Some(f) => property_error::<P>(k, Some(crate::check_order::pruned_fault(f))),
                                 None => Fault::Property(PropertyKind::Action, k),
                             };
                             tally.generated += first_gen;

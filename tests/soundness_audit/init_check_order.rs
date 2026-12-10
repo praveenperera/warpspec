@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 
-use crate::harness::{json, run};
+use crate::harness::{AUTO_COLD, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// Every search mode TLC's verdict must hold in, with `SPILL` for the spill directory
@@ -289,10 +289,11 @@ CHECK_DEADLOCK FALSE\n";
 }
 
 /// TLC's BFS and DFID evaluate CONSTRAINT before INVARIANT on an initial state (exit 75),
-/// whereas TLC's `-simulate` checks invariants first (exit 12): warpspec matches TLC on BFS
-/// and DFID and refuses `--simulate` cleanly rather than hiding the invariant violation
+/// whereas TLC's `-simulate` checks invariants first (exit 12). warpspec matches TLC on BFS
+/// and DFID. Under `--simulate` the compiled models refuse the run, and the cold default
+/// hands it to the interpreter, which reports TLC's invariant violation on the failing state
 #[test]
-fn simulation_refuses_initial_constraint_error_hiding_invariant() {
+fn simulation_checks_initial_invariants_before_a_constraint_error() {
     let cases = [
         (
             "SimConstraint",
@@ -304,6 +305,7 @@ Next == UNCHANGED x\n\
 Inv == x\n\
 Keep == Assert(FALSE, \"constraint error\")\n\
 ====\n",
+            Value::Bool(false),
         ),
         (
             "SimLaterConstraint",
@@ -315,24 +317,36 @@ Next == UNCHANGED x\n\
 Inv == x = 0\n\
 Keep == IF x = 1 THEN Assert(FALSE, \"late constraint\") ELSE TRUE\n\
 ====\n",
+            Value::from(1),
         ),
     ];
     let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
-    for (name, tla) in cases {
+    for (name, tla, failing) in cases {
         for b in BACKENDS {
             for mode in [&[][..], &["--dfid", "5"][..]] {
                 let (code, v) = check(name, tla, cfg, b, mode);
                 assert_eq!(code, Some(75), "{name} {b} {mode:?}: {v}");
             }
             let (code, v) = check(name, tla, cfg, b, MODES[5]);
-            assert_eq!(code, Some(1), "{name} {b} sim: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{name} {b} sim: {v}");
-            assert!(
-                v["error"]["hint"]
-                    .as_str()
-                    .is_some_and(|h| h.contains("--simulate")),
-                "{name} {b} sim: {v}"
-            );
+            if b == AUTO_COLD {
+                assert_eq!(code, Some(12), "{name} {b} sim: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{name} {b} sim: {v}");
+                assert_eq!(
+                    v["trace"].as_array().map(Vec::len),
+                    Some(1),
+                    "{name} {b} sim: {v}"
+                );
+                assert_eq!(v["trace"][0]["vars"]["x"], failing, "{name} {b} sim: {v}");
+            } else {
+                assert_eq!(code, Some(1), "{name} {b} sim: {v}");
+                assert_eq!(v["error"]["kind"], "generation", "{name} {b} sim: {v}");
+                assert!(
+                    v["error"]["hint"]
+                        .as_str()
+                        .is_some_and(|h| h.contains("--simulate")),
+                    "{name} {b} sim: {v}"
+                );
+            }
         }
     }
 }

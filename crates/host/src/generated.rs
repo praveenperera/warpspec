@@ -696,9 +696,6 @@ pub struct SpecMeta {
     pub view: bool,
     /// The cfg's invariants, in the order `invariants_hold` checks them
     pub invariant_names: &'static [&'static str],
-    /// The flags `invariants_hold` sets for an error or an overflow while evaluating one
-    pub inv_eval_error: u32,
-    pub inv_overflow: u32,
     /// Whether `invariants_hold` fails with one code only: one invariant, whose evaluation
     /// raises no error and gives no value outside the encoding. The lowest code a level
     /// reports is then the first failure TLC meets, wherever no pruned state is checked too
@@ -712,10 +709,6 @@ pub struct SpecMeta {
     pub var_names: &'static [&'static str],
     /// The TLC action of each slot
     pub slot_names: &'static [&'static str],
-    /// Set in a pruned state's failure code when it names a PROPERTY conjunct, not an invariant
-    pub pruned_property: u32,
-    /// A pruned successor's code when the slot cut a sequence short, so nothing can be checked
-    pub pruned_truncated: u32,
     /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
     /// failure code each
     pub init_pruned: &'static [u32],
@@ -970,7 +963,7 @@ impl<P: Spec, K: GenSink<P::St>> GenSink<P::St> for StepCheck<'_, P, K> {
 
     fn pruned(&mut self, code: u32) {
         // the model checks a pruned successor's [][A]_v conjuncts itself, in its code
-        if matches!(PrunedFail::parse::<P>(code), PrunedFail::Property { .. }) {
+        if matches!(PrunedFail::parse(code), PrunedFail::Property { .. }) {
             self.failed.store(true, Ordering::Relaxed);
         }
         self.inner.pruned(code);
@@ -999,7 +992,7 @@ pub trait GenSink<St> {
 }
 
 pub(crate) use crate::check_order::{
-    Late, LevelStop, PrunedCheck as PrunedFail, SPEC_ERRORS, SafetyStop, StopReplay,
+    Late, LevelStop, PrunedCheck as PrunedFail, PrunedSafety, SPEC_ERRORS, SafetyStop, StopReplay,
     check_post_init_stop as init_error, first_init_invariant_code as first_init_failure,
     full_stops, init_fails_code as fails_initially, settle_level_stop as check_level_stop, weigh,
 };
@@ -1017,11 +1010,11 @@ pub enum InvFailure {
 
 impl InvFailure {
     pub fn parse<P: Spec>(code: u32) -> Result<Self> {
-        let i = code & !(P::meta().inv_eval_error | P::meta().inv_overflow);
+        let i = code & warpspec_abi::INV_CODE_MASK;
         let name = (i as usize).checked_sub(1).and_then(|i| P::meta().invariant_names.get(i)).ok_or_else(|| eyre!("invariant code {code:#x} names none of {} invariants", P::meta().invariant_names.len()))?;
-        Ok(if code & P::meta().inv_overflow != 0 {
+        Ok(if code & warpspec_abi::INV_OVERFLOW != 0 {
             Self::Overflow(name)
-        } else if code & P::meta().inv_eval_error != 0 {
+        } else if code & warpspec_abi::INV_EVAL_ERROR != 0 {
             Self::EvalError(name)
         } else {
             Self::Violated(name)
@@ -1909,14 +1902,10 @@ macro_rules! models {
                         init_error: $crate::init_stop_of!($name),
                         view: $name::VIEW,
                         invariant_names: $name::INVARIANT_NAMES,
-                        inv_eval_error: $name::INV_EVAL_ERROR,
-                        inv_overflow: $name::INV_OVERFLOW,
                         inv_one_code: $name::INV_ONE_CODE,
                         dense_key_bits: $crate::dense_key_bits_of!($name),
                         var_names: $name::VAR_NAMES,
                         slot_names: $name::SLOT_NAMES,
-                        pruned_property: $name::PRUNED_PROPERTY,
-                        pruned_truncated: $name::PRUNED_TRUNCATED,
                         init_pruned: $name::INIT_PRUNED,
                         init_replay: $crate::generated::InitReplay::Indexed($name::INIT_AT),
                         pruned_checks: $name::HAS_PRUNED_CHECKS,
@@ -2956,7 +2945,7 @@ impl<P: Spec, V: Fn(P::Fp) -> bool> GenSink<P::St> for SymChunkSink<'_, P, V> {
             return;
         }
         let mut f = Faults::default();
-        PrunedFail::parse::<P>(code).fold_safety(&mut f.err, &mut f.inv);
+        PrunedFail::parse(code).fold_safety(&mut f.err, &mut f.inv);
         if f.err != 0 {
             self.chunk.err |= f.err;
             self.chunk.inv = first_failure(self.chunk.inv, f.inv);
@@ -3096,7 +3085,7 @@ impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
 
     fn pruned(&mut self, code: u32) {
         let mut f = Faults::default();
-        PrunedFail::parse::<P>(code).fold_safety(&mut f.err, &mut f.inv);
+        PrunedFail::parse(code).fold_safety(&mut f.err, &mut f.inv);
         if f.err != 0 {
             self.fail(f);
         }
@@ -4181,7 +4170,7 @@ impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
         if halted::<P>() || self.stopped() {
             return;
         }
-        match crate::check_order::PrunedCheck::parse::<P>(code) {
+        match crate::check_order::PrunedCheck::parse(code) {
             crate::check_order::PrunedCheck::Invariant { code, .. } => self.fail_invariant(code, Site::Counted),
             crate::check_order::PrunedCheck::Truncated => self.fail(ERR_ENCODING),
             crate::check_order::PrunedCheck::Property { .. } => {}
@@ -5220,7 +5209,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             // one listed has failed
             if props == Props::Checked {
                 let mut bits = vec![0u64; P::meta().live.state_atoms.div_ceil(64).max(1)];
-                if P::meta().init_pruned.iter().any(|&c| matches!(PrunedFail::parse::<P>(c), PrunedFail::Property { .. })) || P::init().iter().any(|s| fails_initial::<P>(s, &mut bits)) {
+                if P::meta().init_pruned.iter().any(|&c| matches!(PrunedFail::parse(c), PrunedFail::Property { .. })) || P::init().iter().any(|s| fails_initial::<P>(s, &mut bits)) {
                     return Err(Report::new(ToLiveness));
                 }
             }
@@ -6459,14 +6448,10 @@ mod tests {
                     init_error: None,
                     view,
                     invariant_names: &["Inv"],
-                    inv_eval_error: 1 << 30,
-                    inv_overflow: 1 << 31,
                     inv_one_code: true,
                     dense_key_bits: 0,
                     var_names: &["x", "y"],
                     slot_names: &[],
-                    pruned_property: 1 << 29,
-                    pruned_truncated: 1 << 28,
                     init_pruned: &[],
                     init_replay: InitReplay::Indexed(&[]),
                     pruned_checks: false,
@@ -6790,13 +6775,9 @@ mod tests {
                 init_error: None,
                 view: false,
                 invariant_names: &["Inv"],
-                inv_eval_error: 1 << 30,
-                inv_overflow: 1 << 31,
                 inv_one_code: true,
                 var_names: &["a", "b"],
                 slot_names: &["Step"],
-                pruned_property: 1 << 29,
-                pruned_truncated: 1 << 28,
                 init_pruned: &[],
                 init_replay: InitReplay::Indexed(&[]),
                 pruned_checks: false,

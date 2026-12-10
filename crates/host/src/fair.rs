@@ -179,11 +179,10 @@ impl<P: Spec<Fp = u64>> LiveModel for HostModel<P> {
     }
 
     fn pruned_codes() -> PrunedCodes {
-        let m = P::meta();
         PrunedCodes {
-            property: m.pruned_property,
-            truncated: m.pruned_truncated,
-            eval_error: m.inv_eval_error,
+            property: warpspec_abi::PRUNED_PROPERTY,
+            truncated: warpspec_abi::PRUNED_TRUNCATED,
+            eval_error: warpspec_abi::INV_EVAL_ERROR,
         }
     }
 

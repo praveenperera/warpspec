@@ -22,7 +22,7 @@ use warpspec_store::packed::{Block, Packer};
 
 use super::{ERR_TABLE_FULL, Totals, check_err};
 use crate::check_order::{
-    ContinueFailure as Failure, ContinueInitEnd as InitEnd, InvariantScan, OrderedStep,
+    CheckMode, ContinueFailure as Failure, ContinueInitEnd as InitEnd, OrderedStep,
     OrderedStop, PrunedCheck, SafetyStop, StepConfig, is_continue_fatal as fatal,
     rank_continue as rank, scan_invariants, walk_init_continue,
 };
@@ -174,10 +174,10 @@ impl<St: Copy + AsRef<[u64]>> Found<St> {
 }
 
 /// Notes the invariants a new state at `depth`, met `at`, fails according to the authoritative
-/// `--continue` scan policy (`InvariantScan::for_continue`).
+/// `--continue` scan policy (`CheckMode::Continue.invariant_scan`).
 fn note_invariants<P: Spec>(found: &mut Found<P::St>, s: &P::St, depth: u64, at: Met) {
     let origin = if depth == 1 { RaisedOn::Initial } else { RaisedOn::Kept };
-    scan_invariants::<P>(s, InvariantScan::for_continue(depth), |code, _| {
+    scan_invariants::<P>(s, CheckMode::Continue.invariant_scan(depth == 1), |code, _| {
         found.note(Failure::Invariant(code), depth, at, origin, None);
     });
 }
@@ -216,7 +216,7 @@ impl<P: Spec, K: GenSink<P::St>> GenSink<P::St> for Noting<'_, P, K> {
     fn pruned(&mut self, code: u32) {
         let at = self.at;
         self.at.seq += 1;
-        match PrunedCheck::parse::<P>(code) {
+        match PrunedCheck::parse(code) {
             PrunedCheck::Invariant { code: c, .. } => self.found.note(Failure::Invariant(c), self.depth + 1, at, RaisedOn::Pruned, Some((self.parent, c))),
             PrunedCheck::Truncated => self.overflowed = true,
             PrunedCheck::Property { .. } => {}
@@ -462,7 +462,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     let spilled = extra["auto"]["spilled"] == json!(true);
     if !spilled
         && end == InitEnd::Done
-        && kinds.iter().any(|k| k.failures.iter().any(|&(f, _)| fatal::<P>(f)))
+        && kinds.iter().any(|k| k.failures.iter().any(|&(f, _)| fatal(f)))
         && let Some(stop) = crate::generated::exploring_again::<P, _>(1, |_| stopping_totals::<P>(inline, deadlock, t.trace_limit))
         && kinds.iter().any(|k| k.failures.iter().any(|(f, _)| *f == stop.failure))
     {
@@ -519,19 +519,19 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
                 let s = &P::init()[i];
                 if seen.insert(P::fp(s)) {
                     cur.push(*s);
-                    scan_invariants::<P>(s, InvariantScan::for_continue(1), |c, _| {
+                    scan_invariants::<P>(s, CheckMode::Continue.invariant_scan(true), |c, _| {
                         let f = Failure::Invariant(c);
-                        init_fatal |= fatal::<P>(f);
+                        init_fatal |= fatal(f);
                         before.insert(f);
                     });
                 }
             }
             crate::init_order::Item::Pruned(j) => {
                 if let PrunedCheck::Invariant { code, .. } =
-                    PrunedCheck::parse::<P>(P::meta().init_pruned[j])
+                    PrunedCheck::parse(P::meta().init_pruned[j])
                 {
                     let f = Failure::Invariant(code);
-                    init_fatal |= fatal::<P>(f);
+                    init_fatal |= fatal(f);
                     before.insert(f);
                 }
             }
@@ -1153,7 +1153,7 @@ struct Kind<St> {
 /// The failures found, gathered into kinds and in rank order
 fn kinds<P: Spec>(found: Found<P::St>) -> Result<Vec<Kind<P::St>>> {
     let mut failures: Vec<(Failure, Seen<P::St>)> = found.0.into_iter().collect();
-    failures.sort_by_key(|(f, _)| rank::<P>(*f));
+    failures.sort_by_key(|(f, _)| rank(*f));
     let mut kinds: Vec<Kind<P::St>> = Vec::new();
     for (f, seen) in failures {
         let inv = match f {
@@ -1364,9 +1364,8 @@ mod tests {
 
     #[test]
     fn ranks_failures_for_the_exit_code() {
-        type P = trace_twoinv::Params;
-        let mut fs = vec![Failure::Deadlock, Failure::Overflow, Failure::Invariant(2 | P::meta().inv_eval_error), Failure::Invariant(2), Failure::Invariant(1 | P::meta().inv_overflow), Failure::Invariant(1)];
-        fs.sort_by_key(|f| rank::<P>(*f));
-        assert_eq!(fs, vec![Failure::Invariant(1), Failure::Invariant(2), Failure::Invariant(2 | P::meta().inv_eval_error), Failure::Invariant(1 | P::meta().inv_overflow), Failure::Overflow, Failure::Deadlock]);
+        let mut fs = vec![Failure::Deadlock, Failure::Overflow, Failure::Invariant(2 | warpspec_abi::INV_EVAL_ERROR), Failure::Invariant(2), Failure::Invariant(1 | warpspec_abi::INV_OVERFLOW), Failure::Invariant(1)];
+        fs.sort_by_key(|f| rank(*f));
+        assert_eq!(fs, vec![Failure::Invariant(1), Failure::Invariant(2), Failure::Invariant(2 | warpspec_abi::INV_EVAL_ERROR), Failure::Invariant(1 | warpspec_abi::INV_OVERFLOW), Failure::Overflow, Failure::Deadlock]);
     }
 }
