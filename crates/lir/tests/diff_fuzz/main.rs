@@ -580,24 +580,28 @@ fn regression_interpreter_bounds_recursion() {
             "{\n".repeat(depth),
             "};\n".repeat(depth)
         );
-        // the lowering recurses once a block too, and runs on a stack with room for it
+        // the lowering and the module's drop recurse once a block too, so the module lives
+        // and drops on a stack with room for both: dropped on the test's own thread, 8192
+        // levels overflowed an unoptimized build on macOS
         let big = std::thread::Builder::new().stack_size(256 << 20);
-        let m = std::thread::scope(|s| {
-            big.spawn_scoped(s, || lower(&src).expect("lowers"))
-                .unwrap()
-                .join()
-                .unwrap()
-        });
-        let it = Interp::new(&m).unwrap();
-        let small = std::thread::Builder::new().stack_size(512 << 10);
         std::thread::scope(|s| {
-            small
-                .spawn_scoped(s, || {
-                    it.call("nest", &mut [Value::Bool(true), Value::Bool(true)], None)
+            big.spawn_scoped(s, || {
+                let m = lower(&src).expect("lowers");
+                let it = Interp::new(&m).unwrap();
+                let small = std::thread::Builder::new().stack_size(512 << 10);
+                std::thread::scope(|s| {
+                    small
+                        .spawn_scoped(s, || {
+                            it.call("nest", &mut [Value::Bool(true), Value::Bool(true)], None)
+                        })
+                        .unwrap()
+                        .join()
+                        .unwrap()
                 })
-                .unwrap()
-                .join()
-                .unwrap()
+            })
+            .unwrap()
+            .join()
+            .unwrap()
         })
     };
     assert_eq!(nest(4), Ok(Value::Bool(true)));
