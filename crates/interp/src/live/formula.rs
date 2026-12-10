@@ -9,6 +9,7 @@
 
 use std::collections::BTreeSet;
 
+use warpspec_abi::LivenessCheck;
 use warpspec_tableau::{Tableau, Tf, tableau_with};
 
 use crate::error::{Fault, R};
@@ -115,6 +116,17 @@ impl<'p> Plan<'p> {
         m.effects.set(was);
         let plan = r?;
         if let Some(p) = &plan {
+            // a VIEW's lasso is replayed from the states each view stands for, and under a
+            // SYMMETRY the checks run over every state in a search of their own, so each
+            // graph is read whole, where TLC's periodic check reads it as it grows
+            if prog.liveness == LivenessCheck::Periodic
+                && (prog.view.is_some() || prog.symmetry.is_some())
+            {
+                return Err(refuse(
+                    "periodic liveness checking under a VIEW or SYMMETRY, whose graphs the \
+                     checks read once complete; check liveness with -lncheck final",
+                ));
+            }
             // over every state the checks are the spec's without SYMMETRY, which the search
             // makes once a search by orbits has given the counts and the safety verdicts;
             // over the orbits, as TLC checks them, only a check needing no tableau is, and

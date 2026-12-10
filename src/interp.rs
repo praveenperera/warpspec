@@ -836,6 +836,7 @@ fn run(
                 warpspec_interp::SymmetryLiveness::Unreduced
             }
         },
+        liveness: opts.liveness.check(),
         fp: opts.generator.fp.map(crate::generator::FpIndex::get),
         seed: opts.seed,
         workers: opts.generator.workers.get(),
@@ -1180,7 +1181,10 @@ fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<B
         })
     };
     let at_init = match v {
-        // a temporal property's violation carries its stats, as a pass does
+        // a temporal property's violation on the complete graph carries its stats, as a pass
+        // does; one a periodic check found has states left on the queue, which they do not
+        // count
+        V::LivenessViolated { .. } if s.queue > 0 => InitTotals::SoFar,
         V::Passed | V::Assumption { .. } | V::LivenessViolated { .. } => return None,
         // TLC prints no totals for a violation on an initial state
         V::Violated { .. } | V::PropertyViolated { .. } if s.init.is_none() => return None,

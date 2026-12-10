@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 use warpspec_interp::AfterAssigned;
 
 use crate::backend::BackendChoice;
-use crate::check::{self, CheckOptions, Threads, ViewOrder};
+use crate::check::{self, CheckOptions, LivenessSchedule, Threads, ViewOrder};
 use crate::cpu_backend::{self, CpuBackendChoice};
 use crate::generator::{FpIndex, GenFlags, Ints, JvmProperties, TlcWorkers};
 use crate::java::ModulePath;
@@ -125,7 +125,9 @@ Options:
                       Check MOD!OP after search finishes; repeatable
   -userFile FILE      Write Print and PrintT output to FILE
   -maxSetSize N       Maximum enumerated set size [default: 1000000]
-  -lncheck WHEN       Accepts final, seqfinal, or off
+  -lncheck WHEN       final or seqfinal checks liveness once the state graph is complete,
+                      off never, and default also at each of the distinct-state
+                      checkpoints 65,536 * 4^k as the graph grows [default: final]
   -cleanup, -terse, -gzip, -fpbits N, -fpmem X, -noGenerateSpecTE,
   -teSpecOutDir DIR
                       Ignored with a warning
@@ -190,25 +192,13 @@ const IGNORED: &[(&str, Takes, &str)] = &[
 ];
 
 /// When TLC checks liveness, from `-lncheck`'s strategy, which TLC lowercases and compares
-/// whole (`TLCGlobals.doLiveness`, `LiveCheck.finalCheck`)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum LivenessCheck {
-    /// `final` or `seqfinal`: once, on the complete state graph, as warpspec always does
-    Final,
-    /// `off`: never searched for cycles, so a liveness violation warpspec finds TLC misses
-    Off,
-    /// Any other strategy, TLC's `default`: also while the graph grows, which can only stop TLC
-    /// on the same violation sooner
-    Periodic,
-}
-
-impl LivenessCheck {
-    fn parse(strategy: &str) -> Self {
-        match strategy.to_lowercase().as_str() {
-            "final" | "seqfinal" => Self::Final,
-            "off" => Self::Off,
-            _ => Self::Periodic,
-        }
+/// whole (`TLCGlobals.doLiveness`, `LiveCheck.finalCheck`): `final` or `seqfinal` once, on the
+/// complete state graph; `off` never; and any other, TLC's `default`, while the graph grows too
+fn lncheck(strategy: &str) -> LivenessSchedule {
+    match strategy.to_lowercase().as_str() {
+        "final" | "seqfinal" => LivenessSchedule::Final,
+        "off" => LivenessSchedule::Off,
+        _ => LivenessSchedule::Periodic,
     }
 }
 
@@ -278,9 +268,10 @@ pub struct Invocation {
     /// `--sound-symmetry-liveness`, warpspec's own: check temporal PROPERTIES under a SYMMETRY
     /// over every state rather than over the orbits as TLC does
     pub sound_symmetry_liveness: bool,
-    /// `-lncheck off`: skip temporal liveness cycle checking while keeping initial-state and
-    /// action properties
-    pub lncheck_off: bool,
+    /// `-lncheck`: when the temporal PROPERTIES are checked. Without it,
+    /// [`LivenessSchedule::Final`]: TLC's own default checks on a timer as well, which gives
+    /// the same answer on a run that ends before the timer first fires
+    pub liveness: LivenessSchedule,
     /// The Java system properties `warpspec java` takes from the command line, which
     /// `TLCGet("-D...")` reads
     pub jvm_properties: JvmProperties,
@@ -370,7 +361,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         lib_first: Vec::new(),
         libs: Vec::new(),
         sound_symmetry_liveness: false,
-        lncheck_off: false,
+        liveness: LivenessSchedule::Final,
         jvm_properties: JvmProperties::default(),
     };
     let (mut simulate, mut generate, mut traces, mut sim_file, mut depth, mut seed, mut aril) =
@@ -437,17 +428,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                     )
                 })?);
             }
-            "-lncheck" => match LivenessCheck::parse(&value("-lncheck")?) {
-                LivenessCheck::Final => inv.lncheck_off = false,
-                LivenessCheck::Off => inv.lncheck_off = true,
-                LivenessCheck::Periodic => {
-                    inv.lncheck_off = false;
-                    inv.ignored.push((
-                        "-lncheck".into(),
-                        "warpspec checks liveness once the state graph is complete",
-                    ));
-                }
-            },
+            "-lncheck" => inv.liveness = lncheck(&value("-lncheck")?),
             "-maxSetSize" => {
                 let v = value("-maxSetSize")?;
                 inv.max_set_size = Some(
@@ -1004,7 +985,13 @@ impl Invocation {
                 self.sound_symmetry_liveness,
                 self.no_warning,
             )),
-            lncheck_off: self.lncheck_off && self.simulate.is_none() && self.dfid.is_none(),
+            // a schedule for TLC's breadth-first search; a simulation, a depth-first search and
+            // -continue check their behaviors as warpspec always does
+            liveness: match self.liveness {
+                _ if self.simulate.is_some() || self.dfid.is_some() => LivenessSchedule::Final,
+                LivenessSchedule::Periodic if self.continue_search => LivenessSchedule::Final,
+                l => l,
+            },
         }
     }
 }
@@ -1607,7 +1594,7 @@ fn opening(out: &mut Lines, header: &progress::Header, inv: &Invocation, started
         format!("Starting... ({})", timestamp(started, ' ')),
     ));
     // TLC warns as it starts, before the ASSUMEs print
-    if header.symmetry_warning && !inv.no_warning && !inv.lncheck_off {
+    if header.symmetry_warning && !inv.no_warning && inv.liveness != LivenessSchedule::Off {
         // without -tool, TLC follows it with how to turn it off
         out.push(Msg {
             plain: Some(format!(
@@ -2046,6 +2033,12 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals
     // mid-level with states still left on the queue
     if let Verdict::PropertyViolated { kind, .. } = verdict
         && kind == "action"
+        && let Some(at) = draft.stopped_bfs.as_ref().and_then(StopTotals::exact)
+    {
+        return Some(at);
+    }
+    // a periodic check stops the search where a level ends, with the next level queued
+    if let Verdict::LivenessViolated { .. } = verdict
         && let Some(at) = draft.stopped_bfs.as_ref().and_then(StopTotals::exact)
     {
         return Some(at);

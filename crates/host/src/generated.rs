@@ -2034,6 +2034,11 @@ pub struct GenArgs {
     /// as given, and the CLI asks for it only for a model whose checks need none
     #[arg(long, value_enum, default_value_t)]
     pub symmetry_liveness: crate::liveness::SymmetryLiveness,
+    /// When the liveness pass checks the temporal PROPERTIES: `final`, once on the complete
+    /// state graph, or `periodic`, also where a level ends at each checkpoint of the distinct
+    /// states, over the states expanded so far, as TLC's default `-lncheck` checks them
+    #[arg(long, value_parser = parse_liveness_check, default_value = "final")]
+    pub liveness_check: crate::liveness::LivenessCheck,
     #[command(flatten)]
     pub live_caps: crate::fair::LiveCaps,
     /// Report no deadlock, whatever the cfg's CHECK_DEADLOCK says
@@ -2041,6 +2046,12 @@ pub struct GenArgs {
     pub no_deadlock: bool,
     #[command(flatten)]
     pub trace: TraceArgs,
+}
+
+/// `--liveness-check`'s value, by its wire name
+fn parse_liveness_check(v: &str) -> std::result::Result<crate::liveness::LivenessCheck, String> {
+    use crate::liveness::LivenessCheck;
+    [LivenessCheck::Final, LivenessCheck::Periodic].into_iter().find(|c| c.as_wire() == v).ok_or_else(|| format!("{v} is not final or periodic"))
 }
 
 /// Where a run's model comes from
@@ -4127,7 +4138,11 @@ fn cpu_live<P: Spec>(args: &GenArgs, threads: usize, slots: u64, live: &dyn Fn()
         use crate::fair::LiveEngine;
         let (inline, caps, decode, deadlock) = (args.inline, &args.live_caps, !args.trace.no_trace, args.deadlock::<P>());
         Some(match args.liveness_engine {
-            LiveEngine::Tarjan => live().and_then(|l| crate::liveness::run::<P>(inline, threads, decode, deadlock, &l, args.symmetry_liveness)),
+            // only the tarjan pass checks the graph as its search grows it
+            LiveEngine::Coloring | LiveEngine::Cross if args.liveness_check == crate::liveness::LivenessCheck::Periodic => {
+                Err(eyre!("the coloring liveness pass checks the complete state graph only; --liveness-check periodic needs --liveness-engine tarjan"))
+            }
+            LiveEngine::Tarjan => live().and_then(|l| crate::liveness::run::<P>(inline, threads, decode, deadlock, &l, args.symmetry_liveness, args.liveness_check)),
             // the other passes expand states out of the search's order, some more than once
             _ if P::meta().runtime.is_some() => Err(eyre!("{RUNTIME_OPERATORS}, which only the tarjan liveness pass runs as TLC does; use --liveness-engine tarjan")),
             _ if P::meta().symmetry => Err(eyre!("the coloring pass does not check liveness under SYMMETRY; use --liveness-engine tarjan")),
@@ -4162,6 +4177,9 @@ impl WithModel for GpuLiveness<'_> {
             return Ok(false);
         }
 
+        if args.liveness_check == crate::liveness::LivenessCheck::Periodic {
+            bail!("the GPU liveness pass checks the complete state graph only; --liveness-check periodic needs gen-cpu-bfs");
+        }
         match (args.liveness_engine, compact, args.inline) {
             (LiveEngine::Tarjan, ..) => Err(Report::new(crate::HostStop::need_skip_liveness(
                 "the GPU driver checks safety only, and liveness with --liveness-engine coloring (not yet verified on a GPU); run gen-cpu-bfs for the model's liveness PROPERTIES, or pass --skip-liveness",

@@ -7,6 +7,8 @@ license.workspace = true
 repository.workspace = true
 
 [dependencies]
+# when the liveness checks run, which the CLI and the runner's liveness pass share
+warpspec-abi = { workspace = true }
 # temporal formulas and their tableaux, built as the generator builds them
 warpspec-tableau = { workspace = true }
 # the front end: SANY's checks, the lowered expression tree and TLC's cfg

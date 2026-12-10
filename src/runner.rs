@@ -551,6 +551,9 @@ pub struct Bfs {
     /// How the CPU liveness pass checks temporal PROPERTIES under a SYMMETRY; the GPU driver
     /// runs no liveness pass under one
     pub symmetry_liveness: crate::symmetry_liveness::SymmetryLiveness,
+    /// When the CPU liveness pass checks the temporal PROPERTIES; the GPU driver refuses
+    /// any but [`warpspec_abi::LivenessCheck::Final`]
+    pub liveness_check: warpspec_abi::LivenessCheck,
 }
 
 /// Where a simulation's seed comes from, which decides whose draws the walk makes and how the
@@ -1109,6 +1112,14 @@ pub fn command_for(exe: &Exe, plan: &RunPlan) -> Command {
                 cmd.arg("--symmetry-liveness")
                     .arg(bfs.symmetry_liveness.name());
             }
+            // the runner's default is the check of the complete graph alone; the GPU driver,
+            // which refuses any other, is asked for it so it refuses rather than ignore it
+            if (cpu_liveness_pass(bfs, plan.skip_liveness) || (bfs.gpu && !plan.skip_liveness))
+                && bfs.liveness_check != warpspec_abi::LivenessCheck::Final
+            {
+                cmd.arg("--liveness-check")
+                    .arg(bfs.liveness_check.as_wire());
+            }
             if let (false, Some(c)) = (bfs.gpu, &bfs.checkpoint) {
                 if let Some(d) = &c.dir {
                     cmd.arg("--checkpoint").arg(d);
@@ -1369,6 +1380,7 @@ mod tests {
                     max_set_size: None,
                     continue_search: false,
                     symmetry_liveness: SymmetryLiveness::Orbits,
+                    liveness_check: warpspec_abi::LivenessCheck::Final,
                     diagnostics: Diagnostics {
                         dump: Some(StateDump {
                             path: "/d.dot".into(),
@@ -1455,6 +1467,7 @@ mod tests {
                     continue_search,
                     diagnostics,
                     symmetry_liveness: SymmetryLiveness::Unreduced,
+                    liveness_check: warpspec_abi::LivenessCheck::Final,
                 })),
             };
             command_for(&Exe::Built("/r".into()), &plan)
@@ -1534,6 +1547,7 @@ mod tests {
                 max_set_size: Some(4),
                 continue_search: false,
                 symmetry_liveness: SymmetryLiveness::Orbits,
+                liveness_check: warpspec_abi::LivenessCheck::Final,
                 diagnostics: Diagnostics {
                     dump: Some(StateDump {
                         path: "/out/result.dump".into(),

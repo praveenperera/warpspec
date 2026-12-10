@@ -47,6 +47,8 @@ use crate::generated::{
 use crate::init_order::{Cutoff, Live, LiveFail, LiveInit};
 use crate::trace::{self, Lasso, PrunedChecks, PropertyKind, render_initial_property, render_lasso, render_step_failure};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
+pub use warpspec_abi::LivenessCheck;
+use warpspec_abi::Checkpoints;
 use index::{FpMap, FpSet, Index};
 use store::{Arr, Column, Mem};
 pub use store::LiveSpill;
@@ -585,6 +587,12 @@ impl Rec {
     fn finish(self, mem: &Mem) -> Result<Graph> {
         Ok(Graph { states: self.states.finish(mem)?, sb: self.sb.finish(mem)?, off: self.off.finish(mem)?, dst: self.dst.finish(mem)?, eb: self.eb.finish(mem)?, db: self.db.finish(mem)?, ch: self.ch.finish(mem)?, init: self.init, w: self.w, sbw: self.sbw, ebw: self.ebw, dbw: self.dbw })
     }
+
+    /// The recording again from the graph [`Rec::finish`] made of it mid-search, to go on
+    /// with, its arrays neither copied nor read
+    fn resume(g: Graph) -> Self {
+        Self { states: Column::resume(g.states), sb: Column::resume(g.sb), off: Column::resume(g.off), dst: Column::resume(g.dst), eb: Column::resume(g.eb), db: Column::resume(g.db), ch: Column::resume(g.ch), init: g.init, w: g.w, sbw: g.sbw, ebw: g.ebw, dbw: g.dbw }
+    }
 }
 
 /// The recorded graph, finished
@@ -909,13 +917,16 @@ pub(crate) fn check_behavior<P: Spec>(path: &[P::St], spill: &LiveSpill) -> Resu
 /// The liveness pass: the search with the graph recorded, then each check; one JSON object
 /// whose `status` is `ok`, `property_violated` (an initial-state or `[][A]_v` conjunct) or
 /// `liveness_violated`. With `decode`, a violated temporal property's lasso is printed to
-/// stderr as TLC prints it and its decoded states go in the object's `counterexample`
-pub fn run<P: Spec>(inline: bool, threads: usize, decode: bool, deadlock: bool, spill: &LiveSpill, sym: SymmetryLiveness) -> Result<Value> {
-    run_counted::<P>(inline, threads, decode, deadlock, spill, sym, &mut Totals::default())
+/// stderr as TLC prints it and its decoded states go in the object's `counterexample`.
+/// `schedule` says whether the checks also run on the graph as it grows, as TLC's default
+/// `-lncheck` does
+pub fn run<P: Spec>(inline: bool, threads: usize, decode: bool, deadlock: bool, spill: &LiveSpill, sym: SymmetryLiveness, schedule: LivenessCheck) -> Result<Value> {
+    run_counted::<P>(inline, threads, decode, deadlock, spill, sym, schedule, &mut Totals::default())
 }
 
 /// `run`, leaving in `tot` the counts of the search as far as it went, so the caller knows
 /// the level it stopped after even when it failed
+#[allow(clippy::too_many_arguments)]
 pub fn run_counted<P: Spec>(
     inline: bool,
     threads: usize,
@@ -923,11 +934,12 @@ pub fn run_counted<P: Spec>(
     deadlock: bool,
     spill: &LiveSpill,
     sym: SymmetryLiveness,
+    schedule: LivenessCheck,
     tot: &mut Totals,
 ) -> Result<Value> {
     let mut text = None;
     let mem = Mem::new(spill);
-    let out = search::<P>(inline, threads, decode.then_some(&mut text), deadlock, sym, tot, &mem)?;
+    let out = search::<P>(inline, threads, decode.then_some(&mut text), deadlock, sym, schedule, tot, &mem)?;
     if let Some(text) = text {
         eprint!("{text}");
     }
@@ -936,22 +948,31 @@ pub fn run_counted<P: Spec>(
 }
 
 /// `run`, writing the lasso's text to `text` in place of printing it
+#[allow(clippy::too_many_arguments)]
 fn search<P: Spec>(
     inline: bool,
     threads: usize,
     mut text: Option<&mut Option<String>>,
     deadlock: bool,
     sym: SymmetryLiveness,
+    schedule: LivenessCheck,
     tot: &mut Totals,
     mem: &Mem,
 ) -> Result<Value> {
     let m = P::meta();
+    // a VIEW's lasso is replayed from the states each view stands for, and under SYMMETRY
+    // the temporal checks run over every state in a search of their own, so each graph is
+    // read whole; checking it once complete where TLC checks it as it grows would stop at
+    // other counts
+    if schedule == LivenessCheck::Periodic && !m.live.checks.is_empty() && (m.view || m.symmetry) {
+        bail!("periodic liveness checking is not supported under a VIEW or SYMMETRY, whose liveness graphs are checked once complete; check liveness with -lncheck final");
+    }
     if !(m.symmetry && !m.live.checks.is_empty()) {
-        return explore::<P>(Nodes::Fingerprints, Checks::All, inline, threads, text, deadlock, tot, mem);
+        return explore::<P>(Nodes::Fingerprints, Checks::All, schedule, inline, threads, text, deadlock, tot, mem);
     }
     if sym == SymmetryLiveness::Orbits {
         // one search, its graph TLC's, which is as unsound as TLC's: the caller warns
-        let mut out = explore::<P>(Nodes::Orbits, Checks::All, inline, threads, text, deadlock, tot, mem)?;
+        let mut out = explore::<P>(Nodes::Orbits, Checks::All, schedule, inline, threads, text, deadlock, tot, mem)?;
         out["extra"]["liveness"]["symmetry"] = json!(sym.name());
         return Ok(out);
     }
@@ -962,7 +983,7 @@ fn search<P: Spec>(
     // the initial and `[][A]_v` properties are the reduced search's, as TLC's are, and so is
     // the level `tot` says the search stopped after. The reduced search reports an initial
     // property's failure, so it writes that counterexample where the caller asked for one
-    let reduced = explore::<P>(Nodes::Fingerprints, Checks::Safety, inline, threads, text.as_deref_mut(), deadlock, tot, mem)?;
+    let reduced = explore::<P>(Nodes::Fingerprints, Checks::Safety, schedule, inline, threads, text.as_deref_mut(), deadlock, tot, mem)?;
     if reduced["status"] != "ok" {
         return Ok(reduced);
     }
@@ -970,7 +991,7 @@ fn search<P: Spec>(
     // the second search expands the states again, so nothing prints a second time
     let was = crate::rt::mute(crate::rt::Mute::All);
     crate::rt::set_level(0);
-    let full = explore::<P>(Nodes::States, Checks::Temporal, inline, threads, text, deadlock, &mut Totals::default(), mem);
+    let full = explore::<P>(Nodes::States, Checks::Temporal, schedule, inline, threads, text, deadlock, &mut Totals::default(), mem);
     crate::rt::mute(was);
     let mut full = full?;
     for k in ["distinct", "generated_all", "generated_in_model", "depth", "widest_level"] {
@@ -1001,6 +1022,7 @@ fn start_spilling(g: &mut Rec, index: &mut Index, mem: &Mem) -> Result<()> {
 fn explore<P: Spec>(
     nodes: Nodes,
     checks: Checks,
+    schedule: LivenessCheck,
     inline: bool,
     threads: usize,
     mut text: Option<&mut Option<String>>,
@@ -1089,6 +1111,13 @@ fn explore<P: Spec>(
     // the first state with an atom TLC evaluates only as it expands the state that raised an
     // error, which stops the run at that state's expansion unless a failure comes first
     let mut src_err = got.src;
+
+    // the checkpoints of TLC's default -lncheck, for a search by fingerprints making every
+    // check. Under a SYMMETRY the graph TLC checks as it grows is one of orbits, whose edges
+    // depend on the order states are expanded in, and under a VIEW one of views, whose
+    // counterexample TLC replays: both are checked once, on the complete graph
+    let mut periodic = (schedule == LivenessCheck::Periodic && nodes == Nodes::Fingerprints && checks == Checks::All && !P::meta().view && !P::meta().live.checks.is_empty()).then(Checkpoints::new);
+    let mut periodic_checks = 0u64;
 
     // the last chunk's bytes per state, which sizes the next level's and, once spilled, its
     // chunks
@@ -1431,6 +1460,44 @@ fn explore<P: Spec>(
         // states it expands
         atom_error::<P>(0, succ_err, false)?;
 
+        // TLC's default -lncheck also checks the graph as it grows, skipping the states it
+        // has not expanded; this search does so where a level ends, at its checkpoints, while
+        // states are left to expand, as the final check covers a complete graph
+        let n = g.states();
+        if n > hi
+            && let Some(cps) = periodic.as_mut()
+            && cps.due(n as u64)
+        {
+            periodic_checks += 1;
+            let counts = (n, g.edges());
+            let graph_ram = (g.ram_bytes() + index.ram_bytes()) as u64;
+            let was_spilling = mem.spilling();
+            let fin = g.finish(mem)?;
+            // a one-worker TLC paused here has expanded the level and queued the next one
+            let at = Totals { depth: tot.depth + 1, ..*tot };
+            let judged = judge::<P>(&fin, nodes, checks, threads, text.as_deref_mut(), &at, counts, start, start.elapsed().as_secs_f64(), graph_ram, mem);
+            g = Rec::resume(fin);
+            // a check that moved to files leaves the search to go on in them, with the
+            // index capped as when the search starts spilling itself
+            if mem.spilling() && !was_spilling {
+                start_spilling(&mut g, &mut index, mem)?;
+            }
+            if let Judged::Violated(mut out) = judged? {
+                crate::progress::stopped(Some(crate::progress::Stop {
+                    start: (tot.depth, gen_all0, hi as u64),
+                    depth: at.depth,
+                    generated: tot.gen_all,
+                    distinct: n as u64,
+                    queue: (n - hi) as u64,
+                }));
+                if let Some(at) = crate::progress::last_level() {
+                    out["stopped_bfs"] = at;
+                }
+                out["extra"]["liveness"]["periodic_checks"] = json!(periodic_checks);
+                return Ok(out);
+            }
+        }
+
         lo = hi;
     }
 
@@ -1440,11 +1507,56 @@ fn explore<P: Spec>(
     let counts = (g.states(), g.edges());
     let g = g.finish(mem)?;
     let search_s = start.elapsed().as_secs_f64();
+    let graph_ram = g.ram_bytes() as u64;
+    let (product_nodes, workers, check_s) = match judge::<P>(&g, nodes, checks, threads, text, tot, counts, start, search_s, graph_ram, mem)? {
+        Judged::Violated(mut out) => {
+            if let Some(n) = periodic.map(|_| periodic_checks) {
+                out["extra"]["liveness"]["periodic_checks"] = json!(n);
+            }
+            return Ok(out);
+        }
+        Judged::Held { product_nodes, workers, check_s } => (product_nodes, workers, check_s),
+    };
+
+    let mut out = report::<P>(tot, counts, start, json!({"status": "ok"}), Some(Checked { search_s, check_s, product_nodes, workers }), mem);
+    if let Some(n) = periodic.map(|_| periodic_checks) {
+        out["extra"]["liveness"]["periodic_checks"] = json!(n);
+    }
+    Ok(out)
+}
+
+/// What the temporal checks found over a recorded graph
+enum Judged {
+    /// The report of the first check that fails, with its counterexample
+    Violated(Value),
+    /// Every check holds: the most product nodes one took, how many ran at once, and the
+    /// seconds they took
+    Held { product_nodes: u64, workers: usize, check_s: f64 },
+}
+
+/// The temporal checks of a search that makes `checks`, over `g`: the graph complete, or, for
+/// a periodic check, as far as the search has expanded it, whose other states the checks
+/// skip. `tot` and `counts` are the totals and graph size a violation reports, and
+/// `graph_ram` the bytes the search holds in memory besides the checks' own
+#[allow(clippy::too_many_arguments)]
+fn judge<P: Spec>(
+    g: &Graph,
+    nodes: Nodes,
+    checks: Checks,
+    threads: usize,
+    text: Option<&mut Option<String>>,
+    tot: &Totals,
+    counts: (usize, usize),
+    start: Instant,
+    search_s: f64,
+    graph_ram: u64,
+    mem: &Mem,
+) -> Result<Judged> {
     let t_live = Instant::now();
     let mut product_nodes = 0u64;
     let temporal = if checks == Checks::Safety { &[] } else { P::meta().live.checks };
     let view = g.view::<P>();
-    let (outcomes, workers) = product::check_all(&view, temporal, P::meta().live.fair, g.ram_bytes() as u64, threads, mem);
+    let (outcomes, workers) = product::check_all(&view, temporal, P::meta().live.fair, graph_ram, threads, mem);
     for ((k, c), r) in temporal.iter().enumerate().zip(outcomes) {
         let r = r?;
         product_nodes = product_nodes.max(r.nodes as u64);
@@ -1483,11 +1595,11 @@ fn explore<P: Spec>(
                     );
                 }
                 let max_returns = (P::meta().live.fair.len() + c.2.iter().filter(|acc| acc.len() < c.1.len()).count()).max(1);
-                let stem_entries = check_view_stem_replay::<P>(&g, &view, &r.stems, &r.comp_states, c.0)?;
-                check_view_component_replay::<P>(&g, &view, &r.comp_states, Some(&stem_entries), max_returns, c.0)?;
+                let stem_entries = check_view_stem_replay::<P>(g, &view, &r.stems, &r.comp_states, c.0)?;
+                check_view_component_replay::<P>(g, &view, &r.comp_states, Some(&stem_entries), max_returns, c.0)?;
                 for comp in &r.accepting {
                     if comp.as_slice() != r.comp_states.as_slice() {
-                        check_view_component_replay::<P>(&g, &view, comp, None, max_returns, c.0)?;
+                        check_view_component_replay::<P>(g, &view, comp, None, max_returns, c.0)?;
                     }
                 }
                 if r.ambiguous_component {
@@ -1534,18 +1646,12 @@ fn explore<P: Spec>(
                 }
             }
 
-            return Ok(out);
+            return Ok(Judged::Violated(out));
         }
     }
 
-    Ok(report::<P>(
-        tot,
-        counts,
-        start,
-        json!({"status": "ok"}),
-        Some(Checked { search_s, check_s: t_live.elapsed().as_secs_f64(), product_nodes, workers }),
-        mem,
-    ))
+
+    Ok(Judged::Held { product_nodes, workers, check_s: t_live.elapsed().as_secs_f64() })
 }
 
 /// Concrete `(node, state)` pairs a VIEW replay fixpoint explores before refusing
@@ -1943,7 +2049,7 @@ mod tests {
 
     /// `search` within `spill`, with no lasso text
     fn quiet<P: Spec>(spill: &LiveSpill) -> Result<Value> {
-        search::<P>(false, 2, None, P::meta().check_deadlock, Default::default(), &mut Totals::default(), &Mem::new(spill))
+        search::<P>(false, 2, None, P::meta().check_deadlock, Default::default(), Default::default(), &mut Totals::default(), &Mem::new(spill))
     }
 
     /// Runs the fixture's liveness pass and compares its counterexample with TLC's in `log`:
@@ -1957,6 +2063,7 @@ mod tests {
             2,
             Some(&mut text),
             P::meta().check_deadlock,
+            Default::default(),
             Default::default(),
             &mut Totals::default(),
             &Mem::new(&in_memory()),
@@ -1973,11 +2080,11 @@ mod tests {
         assert_eq!(out["property"], property);
         // the counterexample does not depend on how many threads search
         assert_eq!(
-            run::<P>(false, 1, true, P::meta().check_deadlock, &in_memory(), Default::default()).unwrap()["counterexample"],
+            run::<P>(false, 1, true, P::meta().check_deadlock, &in_memory(), Default::default(), Default::default()).unwrap()["counterexample"],
             out["counterexample"]
         );
         // nor on whether the graph and the checks spill to files
-        let spilled = run::<P>(false, 2, true, P::meta().check_deadlock, &forced(), Default::default()).unwrap();
+        let spilled = run::<P>(false, 2, true, P::meta().check_deadlock, &forced(), Default::default(), Default::default()).unwrap();
         assert_eq!(spilled["extra"]["liveness"]["spilled"], true, "{spilled}");
         for k in ["status", "property", "lasso", "counterexample", "distinct", "generated_all", "depth"] {
             assert_eq!(spilled[k], out[k], "{k}");
@@ -2148,7 +2255,7 @@ mod tests {
         // without fairness the counter may stutter at x = 0 forever, which never reaches
         // x = 3: a lasso of one state. TLC's search prints one that climbs to x = 2 first
         let mut text = None;
-        let out = search::<live_unfair::Params>(false, 2, Some(&mut text), true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory())).unwrap();
+        let out = search::<live_unfair::Params>(false, 2, Some(&mut text), true, Default::default(), Default::default(), &mut Totals::default(), &Mem::new(&in_memory())).unwrap();
         assert_eq!(out["status"], "liveness_violated");
         assert_eq!(out["lasso"], json!({"stem": 0, "cycle": 1}));
         let ce = &out["counterexample"];
@@ -2220,7 +2327,7 @@ mod tests {
     fn truncated_append_on_a_pruned_step_stops_the_run() {
         // TLC finds Prop violated on the step CONSTRAINT prunes, where Append(s, 1) passes the
         // sequence cap; the checker cannot hold that value, so it stops rather than passing
-        let e = search::<pruned_seq_prop::Params>(false, 1, None, true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory()))
+        let e = search::<pruned_seq_prop::Params>(false, 1, None, true, Default::default(), Default::default(), &mut Totals::default(), &Mem::new(&in_memory()))
             .unwrap_err()
             .to_string();
         assert_eq!(e, "checker error: encoding overflow in liveness atom Prop: [A]_v");
@@ -2235,15 +2342,15 @@ mod tests {
         let runs = [
             (
                 "PropFold",
-                search::<pruned_seq_guard_fold::Params>(false, 1, None, true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory())),
+                search::<pruned_seq_guard_fold::Params>(false, 1, None, true, Default::default(), Default::default(), &mut Totals::default(), &Mem::new(&in_memory())),
             ),
             (
                 "PropFork",
-                search::<pruned_seq_guard_fork::Params>(false, 1, None, true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory())),
+                search::<pruned_seq_guard_fork::Params>(false, 1, None, true, Default::default(), Default::default(), &mut Totals::default(), &Mem::new(&in_memory())),
             ),
             (
                 "PropElem",
-                search::<pruned_seq_guard_elem::Params>(false, 1, None, true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory())),
+                search::<pruned_seq_guard_elem::Params>(false, 1, None, true, Default::default(), Default::default(), &mut Totals::default(), &Mem::new(&in_memory())),
             ),
         ];
         for (prop, r) in runs {

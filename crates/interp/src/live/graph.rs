@@ -411,7 +411,15 @@ impl<'p> Recorder<'p> {
         self.own.get(e).is_none_or(|&o| o)
     }
 
-    /// State `s`'s edges, as indices into `dst`
+    /// The states expanded so far, `0..expanded_states()`, whose edges the graph holds: every state
+    /// once the search is complete, and those before the level being queued when a periodic
+    /// check runs, which skips the rest as TLC's skips a node whose successors it does not
+    /// know yet
+    pub fn expanded_states(&self) -> usize {
+        self.off.len() - 1
+    }
+
+    /// State `s`'s edges, as indices into `dst`, of an expanded state
     pub fn edges(&self, s: u32) -> std::ops::Range<usize> {
         self.off[s as usize]..self.off[s as usize + 1]
     }

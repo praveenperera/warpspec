@@ -5,6 +5,7 @@ use crate::fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
     FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FaultCause, FaultStage, RaisedKind,
 };
+use crate::liveness::{Checkpoints, LivenessCheck};
 use crate::packed::{
     BUILT, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, ERR_DEADLOCK, ERR_ENCODING,
     ERR_FRONTIER_FULL, ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL, FORK_SITE, GENERATED_SITE,
@@ -222,6 +223,10 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
 .write_bytes(TemporalFailureKind::ActionForm.as_wire().as_bytes())
 .write_bytes(TemporalFailureKind::DivisionByZero.as_wire().as_bytes())
 .write_bytes(TemporalFailureKind::Eval.as_wire().as_bytes())
+.write_bytes(LivenessCheck::Final.as_wire().as_bytes())
+.write_bytes(LivenessCheck::Periodic.as_wire().as_bytes())
+.write_u64(Checkpoints::FIRST)
+.write_u64(Checkpoints::GROWTH)
 .finish();
 
 /// Derives a downstream contract or cache-format hash that automatically mixes in

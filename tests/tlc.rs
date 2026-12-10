@@ -7151,7 +7151,8 @@ fn tool_output_follows_tlcs_on_the_statechart_corpus() {
                 "{backend} {args:?}: {f:#?}"
             );
         }
-        // a periodic strategy is ignored with a warning, and `off` skips temporal liveness cycles
+        // TLC's default periodic strategy is warpspec's too, with no warning, and `off` skips
+        // temporal liveness cycles
         let out = tlc_on(
             backend,
             dir.path(),
@@ -7159,7 +7160,7 @@ fn tool_output_follows_tlcs_on_the_statechart_corpus() {
         );
         let f = frames(&stdout(&out));
         assert_eq!(out.status.code(), Some(0), "{backend}: {f:#?}");
-        assert_eq!(text_of(&f, 1000).len(), 1, "{backend}: {f:#?}");
+        assert!(f.iter().all(|(c, ..)| *c != 1000), "{backend}: {f:#?}");
         let out = tlc_on(
             backend,
             dir.path(),

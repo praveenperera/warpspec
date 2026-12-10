@@ -885,7 +885,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         diagnostics,
         trace_output,
         symmetry_liveness: Some(SymmetryRequest::check(args.unsafe_symmetry_liveness)),
-        lncheck_off: false,
+        liveness: crate::check::LivenessSchedule::Final,
     }
 }
 

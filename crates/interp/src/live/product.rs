@@ -148,6 +148,9 @@ impl Product<'_, '_> {
 
     /// The node of the pair (t, q2), or None when the product does not hold it
     fn held(&self, t: u32, q2: usize) -> Option<u32> {
+        if t as usize >= self.g.expanded_states() {
+            return None;
+        }
         let w = &self.mask[t as usize * self.kw..(t as usize + 1) * self.kw];
         let (word, b) = (q2 / 64, q2 % 64);
         if w[word] >> b & 1 == 0 {
@@ -231,7 +234,8 @@ impl Product<'_, '_> {
 
 /// The product of `g` with the tableau `nodes`: the pairs an initial pair reaches
 fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> R<Product<'a, 'p>> {
-    let n = g.states.len();
+    // a state not expanded yet pairs with no tableau node, so no cycle or stem passes through it
+    let n = g.expanded_states();
     let k = nodes.len();
     if k > usize::from(u16::MAX) {
         return Err(Fault::unsupported(format!(
@@ -290,6 +294,9 @@ fn build<'a, 'p>(g: &'a Recorder<'p>, nodes: &'a [TNode], clock: &mut Clock) -> 
                 continue;
             }
             let t = g.dst[e];
+            if t as usize >= n {
+                continue;
+            }
             for &q2 in &nodes[q].succ {
                 let at = t as usize * kw * 64 + q2;
                 if p.mask[at / 64] >> (at % 64) & 1 == 0

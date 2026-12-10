@@ -13,6 +13,7 @@ extern crate std;
 pub mod codegen;
 pub mod fault;
 pub mod hash;
+pub mod liveness;
 pub mod packed;
 pub mod stop;
 
@@ -22,6 +23,7 @@ pub use fault::{
     FaultStage, RaisedKind,
 };
 pub use hash::{ABI_SCHEMA_HASH, ConstHasher, derive_contract_hash};
+pub use liveness::{Checkpoints, LivenessCheck};
 pub use packed::{
     BUILT, BuildOutcome, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, DecodedBuild,
     DecodedInvCode, DecodedPrunedCode, ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL,
