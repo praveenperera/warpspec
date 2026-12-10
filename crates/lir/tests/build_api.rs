@@ -2475,6 +2475,45 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
     f.body.stmts.push(Stmt::Expr(unit_blk));
     f.body.stmts.push(ret_stmt);
 
+    // Also verify `return <unit ExprKind::Block>` emits cleanly in both MSL and CUDA C++.
+    let bump_fn = ok_mod.funcs.iter_mut().find(|f| f.name == "bump").unwrap();
+    let p_local = warpspec_lir::ir::Local(0);
+    let bump_return_blk = Expr {
+        ty: Ty::Unit,
+        kind: ExprKind::Block {
+            label: Label(100),
+            body: Block {
+                stmts: vec![
+                    Stmt::Assign {
+                        place: warpspec_lir::ir::Place::Local(p_local),
+                        value: Expr {
+                            ty: Ty::Int(Int::U64),
+                            kind: ExprKind::Binary(
+                                warpspec_lir::ir::BinOp::Add,
+                                Box::new(Expr {
+                                    ty: Ty::Int(Int::U64),
+                                    kind: ExprKind::Local(p_local),
+                                }),
+                                Box::new(Expr {
+                                    ty: Ty::Int(Int::U64),
+                                    kind: ExprKind::Int(5),
+                                }),
+                            ),
+                        },
+                    },
+                    Stmt::Exit {
+                        label: Label(100),
+                        value: Some(Expr {
+                            ty: Ty::Unit,
+                            kind: ExprKind::Tuple(vec![]),
+                        }),
+                    },
+                ],
+            },
+        },
+    };
+    bump_fn.body.stmts = vec![Stmt::Return(Some(bump_return_blk))];
+
     let it = Interp::new(&ok_mod).unwrap();
     for a in 0u64..4 {
         let v = it

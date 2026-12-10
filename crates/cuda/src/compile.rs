@@ -328,8 +328,12 @@ pub fn compile_direct_program_from_module(
     let ir_digest = warpspec_lir::wire::module_digest(lir)
         .map_err(|why| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why)))?;
     let agreed = format!(
-        "words={} view={} init_error={} symmetry={}",
-        model.meta.words, model.meta.view, model.meta.view_init_error, model.meta.symmetry
+        "words={} view={} init_error={} symmetry={} pruned={:?}",
+        model.meta.words,
+        model.meta.view,
+        model.meta.view_init_error,
+        model.meta.symmetry,
+        model.meta.pruned
     );
     let which = match program {
         Program::Search => "search",
@@ -401,8 +405,12 @@ pub fn compile_direct_program(
     let start = Instant::now();
     let target = target(arch)?;
     let agreed = format!(
-        "words={} view={} init_error={} symmetry={}",
-        model.meta.words, model.meta.view, model.meta.view_init_error, model.meta.symmetry
+        "words={} view={} init_error={} symmetry={} pruned={:?}",
+        model.meta.words,
+        model.meta.view,
+        model.meta.view_init_error,
+        model.meta.symmetry,
+        model.meta.pruned
     );
     let which = match program {
         Program::Search => "search",
@@ -483,6 +491,36 @@ fn agrees(
             warpspec_ptx::BACKEND,
             "the IR's SYMMETRY and its metadata's disagree",
         ));
+    }
+    match &meta.pruned {
+        warpspec_lir::meta::Pruned::None => {
+            if ir.pruned_checks {
+                return Err(Blocker::construct(
+                    warpspec_ptx::BACKEND,
+                    "the IR checks pruned states, but the metadata reports none",
+                ));
+            }
+        }
+        warpspec_lir::meta::Pruned::Skipped => {
+            return Err(Blocker::pruned_checks(warpspec_ptx::BACKEND));
+        }
+        warpspec_lir::meta::Pruned::Checked(codes) => {
+            if !ir.pruned_checks || !ir.pruned_lowered {
+                return Err(Blocker::construct(
+                    warpspec_ptx::BACKEND,
+                    "the metadata requires pruned-state checks, but the IR does not carry them",
+                ));
+            }
+            if ir.pruned_property != codes.property
+                || ir.pruned_truncated != codes.truncated
+                || ir.init_pruned != codes.init
+            {
+                return Err(Blocker::construct(
+                    warpspec_ptx::BACKEND,
+                    "the IR's pruned-state codes and its metadata's disagree",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1016,5 +1054,25 @@ mod tests {
             f.set_len(5u64 << 30).unwrap();
         }
         assert!(read_cached(&dir, key).is_none());
+    }
+
+    #[test]
+    fn direct_module_compile_rejects_mismatched_pruned_metadata() {
+        let pruned_rs = include_str!("../../../model/gen/trace_pruned.rs");
+        let ovf_rs = include_str!("../../../model/gen/trace_overflow.rs");
+        let pruned_low =
+            warpspec_lir::lower_model(pruned_rs, "trace_pruned", warpspec_lir::Dialect::Cuda)
+                .expect("trace_pruned lowers");
+        let ovf_ir = warpspec_ptx::lower_model(ovf_rs).expect("trace_overflow lowers");
+        let pruned_model = Model {
+            meta: pruned_low.meta,
+            cu: pruned_low.code,
+        };
+        let err = compile_direct_from_module(&pruned_model, &ovf_ir, "sm_89", None)
+            .expect_err("pruned metadata paired with non-pruned IR must be refused");
+        assert!(
+            matches!(err, CompileError::Direct(ref b) if b.reason.contains("pruned")),
+            "unexpected error: {err}"
+        );
     }
 }

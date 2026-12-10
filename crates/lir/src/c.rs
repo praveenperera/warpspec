@@ -980,6 +980,10 @@ impl<'a> FnEmitter<'a> {
                     return Err("a return inside an expression block".into());
                 }
                 match v {
+                    Some(v) if v.ty == Ty::Unit => {
+                        self.unit_expr_stmt(v)?;
+                        self.line("return;");
+                    }
                     Some(v) => {
                         let c = self.expr(v)?;
                         self.line(&format!("return {c};"));
@@ -1002,14 +1006,14 @@ impl<'a> FnEmitter<'a> {
                         let c = self.expr(v)?;
                         self.line(&format!("{res} = {c};"));
                     }
-                    (BlockResult::Stmt | BlockResult::UnitExpr, None) => {}
+                    (BlockResult::Stmt, None) => {}
                     (BlockResult::UnitExpr, Some(v)) if v.ty == Ty::Unit => {
                         self.unit_expr_stmt(v)?;
                     }
                     (BlockResult::UnitExpr, Some(_)) => {
                         return Err("an exit with a non-unit value from a unit block".into());
                     }
-                    (BlockResult::Value(_), None) => {
+                    (BlockResult::Value(_) | BlockResult::UnitExpr, None) => {
                         return Err("an exit without a value from a value block".into());
                     }
                     (BlockResult::Stmt, Some(_)) => {
