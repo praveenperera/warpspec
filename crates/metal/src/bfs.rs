@@ -52,7 +52,8 @@ pub struct Options {
 }
 
 impl Options {
-    /// A fixed table of 2^slots_log2 slots and frontiers of `frontier` states
+    /// A fixed fingerprint table of 2^slots_log2 slots and frontiers of `frontier` states,
+    /// which fills as its capacity says: a dense bitmap is the auto-sized search's choice
     pub fn fixed(slots_log2: u32, frontier: u64) -> Self {
         Self {
             slots_log2,
@@ -63,7 +64,7 @@ impl Options {
             max_slots_log2: slots_log2,
             grow_load: 0.5,
             progress: None,
-            dense: true,
+            dense: false,
         }
     }
 }

@@ -249,7 +249,7 @@ pub fn run(
             .about(SubjectKind::Flag, "--frontier"),
         ));
     }
-    let Some((out, cap)) = safety(&gpu, model, slots, frontier, levels, &mut ran)? else {
+    let Some((out, cap)) = safety(&gpu, model, slots, frontier, levels, dense, &mut ran)? else {
         return Ok(Searched::Ran(ran));
     };
     if model.live_meta().is_some() {
@@ -274,7 +274,8 @@ pub fn run(
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
         "extra": {
             "device": out.device, "slots": 1u64 << out.slots_log2, "frontier": cap,
-            "dense": out.dense.map(|k| json!({"bits": k.bits(), "bytes": k.bytes()})),
+            // the bitmap takes the table's buffer, whose smallest size may pass the key's bits
+            "dense": out.dense.map(|k| json!({"bits": k.bits(), "bytes": 8u64 << out.slots_log2})),
             "table_grows": out.grows,
             "compile_s": out.compile_s, "setup_s": out.setup_s, "gpu_s": out.gpu_s,
             "levels": out.per_level,
@@ -294,6 +295,7 @@ fn safety(
     slots: Option<u64>,
     frontier: Option<u64>,
     levels: bool,
+    dense: bool,
     ran: &mut Ran,
 ) -> Result<Option<(bfs::Outcome, u64)>, Stop> {
     let state_bytes = 8 * model.meta.words as u64;

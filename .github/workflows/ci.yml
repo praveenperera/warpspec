@@ -325,6 +325,7 @@ jobs:
         run: |
           cargo test --locked -p warpspec-metal --test golden --test sim -- --test-threads 2
           cargo test --locked -p warpspec-metal --test lowered -- every_model_lowers_and_compiles nested_expression_blocks_compile_and_run_on_metal
+          cargo test --locked -p warpspec-metal --test lowered dense_bitmaps_keep_the_tables_counts_and_stops
           cargo test --locked -p warpspec --test check metal:: -- --test-threads 2
 
   windows:

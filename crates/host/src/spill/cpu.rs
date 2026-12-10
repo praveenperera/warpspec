@@ -11,7 +11,8 @@ use serde_json::{Value, json};
 use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Overflowed, Store, decode, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
-use crate::generated::{Auto, CSet, FpTable, GenSink, Late, LevelSink, Spec, SymChunkSink, par_chunks_ordered, par_over, peak_rss, summary};
+use crate::generated::{Auto, CSet, FpTable, GenSink, Late, LevelSink, Spec, SymChunkSink, par_chunks_ordered, par_over, par_over_at, peak_rss, summary};
+use warpspec_store::dense::DenseKey;
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
 
 /// Probes after which a level-table insert overflows the span; linear probing at half load
@@ -526,12 +527,12 @@ pub(crate) fn tier_of<P: Spec>(inline: bool, threads: usize, table: FpTable, r: 
     let sizing = a.ram / 4;
     let slots = level_slots(a);
     let chunk = chunk_len::<P>(slots) as u64;
-    let keys: u64 = par_over(&[table.slots()], threads, || 0u64, |n, s| *n += u64::from(s.load(Ordering::Relaxed) != 0)).into_iter().sum();
+    let keys: u64 = par_keys(&table, threads, || 0u64, |n, _| *n += 1).into_iter().sum();
     // the hot tier is allocated while the table still holds its keys, and leaves runs and
     // frontier chunks at least a quarter of the budget once the table is freed, as the frontier
     // grows level by level
     let loop_ram = working(slots, 0, chunk, P::W, sizing);
-    let table_bytes = (table.slots().len() as u64).saturating_mul(8);
+    let table_bytes = table.bytes();
     let need_while_moving = table_bytes.saturating_add(r.frontier_bytes()).saturating_add(loop_ram);
     let need_after = sizing.saturating_add(loop_ram);
     let room = a.ram.saturating_sub(need_while_moving).min(a.ram.saturating_sub(need_after));
@@ -547,6 +548,28 @@ pub(crate) fn tier_of<P: Spec>(inline: bool, threads: usize, table: FpTable, r: 
     r.held = 0;
     extra["auto"]["table_to_runs_s"] = json!(runs_s);
     Ok((eng, store, ram))
+}
+
+/// Runs `f` on each fingerprint `table` holds across up to `threads` workers, each with its
+/// own state from `init`: a hashed table's filled slots, or the fingerprint of each word a
+/// dense bitmap has a bit set for, which the bijection gives back
+fn par_keys<S: Send>(table: &FpTable, threads: usize, init: impl Fn() -> S + Sync, f: impl Fn(&mut S, u64) + Sync) -> Vec<S> {
+    match table {
+        FpTable::Hashed(slots) => par_over(&[&slots[..]], threads, init, |st, s| {
+            let k = s.load(Ordering::Relaxed);
+            if k != 0 {
+                f(st, k);
+            }
+        }),
+        FpTable::Dense(b) => par_over_at(&[b.words()], threads, init, |st, i, w| {
+            let mut bits = w.load(Ordering::Relaxed);
+            let at = (i as u64) << 6;
+            while bits != 0 {
+                f(st, DenseKey::fingerprint(at | u64::from(bits.trailing_zeros())));
+                bits &= bits - 1;
+            }
+        }),
+    }
 }
 
 /// `tier_of` with a hot tier that takes the table's `keys` keys and may grow to `room` buckets
@@ -566,9 +589,8 @@ fn hot_of<P: Spec>(inline: bool, threads: usize, table: FpTable, keys: u64, room
     let hot = CSet::new(nb)?;
     // the table's keys are distinct, as the hot tier's inserts need; one it finds no entry for
     // goes to a run, which the level loop looks up as any other
-    let mut lost: Vec<u64> = par_over(&[table.slots()], threads, Vec::new, |v, s| {
-        let k = s.load(Ordering::Relaxed);
-        if k != 0 && !hot.add(k) {
+    let mut lost: Vec<u64> = par_keys(&table, threads, Vec::new, |v, k| {
+        if !hot.add(k) {
             v.push(k);
         }
     })
@@ -598,7 +620,7 @@ fn hot_of<P: Spec>(inline: bool, threads: usize, table: FpTable, keys: u64, room
 /// sizes its batches and flush pieces from, and the seconds it took
 fn runs_of(table: FpTable, a: &Auto, threads: usize, frontier: u64) -> Result<(Store, u64, f64)> {
     let sizing = a.ram / 4;
-    let table_bytes = (table.slots().len() as u64).saturating_mul(8);
+    let table_bytes = table.bytes();
     let moving = a.ram.saturating_sub(table_bytes.saturating_add(frontier)).max(sizing);
     let cfg = Config { dir: a.dir.clone(), ram: moving };
     let mut store = Store::new(&cfg, threads)?;
@@ -606,6 +628,26 @@ fn runs_of(table: FpTable, a: &Auto, threads: usize, frontier: u64) -> Result<(S
     // no key never drop one merging
     let piece = (sizing / 4 / 8).max(MIN_PIECE) as usize;
     let t_runs = Instant::now();
+    if let FpTable::Dense(b) = &table {
+        // each set bit is one state's word, whose fingerprint the bijection gives back; a
+        // piece of `piece / 64` words holds at most `piece` keys
+        let per = piece.div_ceil(64).max(1);
+        for (n, words) in b.words().chunks(per).enumerate() {
+            let mut keys: Vec<u64> = par_over_at(&[words], threads, Vec::new, |v, i, w| {
+                let mut bits = w.load(Ordering::Relaxed);
+                let at = ((n * per + i) as u64) << 6;
+                while bits != 0 {
+                    v.push(DenseKey::fingerprint(at | u64::from(bits.trailing_zeros())));
+                    bits &= bits - 1;
+                }
+            })
+            .concat();
+            par_sort(&mut keys, |&k| k, threads);
+            store.add_run(keys)?;
+        }
+        drop(table);
+        return Ok((store, sizing, t_runs.elapsed().as_secs_f64()));
+    }
     for slots in table.slots().chunks(piece) {
         let mut keys: Vec<u64> = par_over(&[slots], threads, Vec::new, |v, s| {
             let k = s.load(Ordering::Relaxed);

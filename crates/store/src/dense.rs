@@ -106,6 +106,12 @@ impl DenseKey {
         key >> self.bits == 0
     }
 
+    /// The generated fingerprint of the word `key`, which [`DenseKey::of_fingerprint`] inverts
+    #[inline(always)]
+    pub const fn fingerprint(key: u64) -> u64 {
+        fmix(FP_SEED ^ key)
+    }
+
     /// The word whose generated fingerprint is `fp`
     #[inline(always)]
     pub const fn of_fingerprint(fp: u64) -> u64 {
@@ -175,6 +181,11 @@ impl AtomicBitmap {
         self.key.holds(key) && self.words[(key >> 6) as usize].load(Ordering::Relaxed) & (1u64 << (key & 63)) != 0
     }
 
+    /// The bitmap's words, key `k` at bit `k % 64` of word `k / 64`
+    pub fn words(&self) -> &[AtomicU64] {
+        &self.words
+    }
+
     /// Keys set, counted bit by bit; no insert may run concurrently
     pub fn len(&self) -> u64 {
         self.words.iter().map(|w| u64::from(w.load(Ordering::Relaxed).count_ones())).sum()
@@ -203,6 +214,7 @@ mod tests {
         }
         // the generated fingerprint of word 5, as emit.rs writes it
         let fp = fmix(FP_SEED ^ 5);
+        assert_eq!(DenseKey::fingerprint(5), fp);
         assert_eq!(DenseKey::of_fingerprint(fp), 5);
         let k = DenseKey::new(3).unwrap();
         assert!(k.fingerprints(5, fp));

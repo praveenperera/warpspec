@@ -650,7 +650,7 @@ fn dense_searches_match_the_interpreter_and_a_short_bitmap_fills() {
         let it = Interp::new(&m).expect("an interpreter");
         let p = ptx(&m);
         let dl = m.meta.check_deadlock;
-        let flags = u64::from(dl) * abi::FLAG_DEADLOCK | abi::FLAG_DENSE;
+        let flags = (u64::from(dl) * abi::FLAG_DEADLOCK) | abi::FLAG_DENSE;
         let want = interp_search(&m, &it, LIMIT, dl);
         let words = (1u64 << bits).div_ceil(64);
         let (got, bitmap) = ptx_search_in(&m, &p, LIMIT, flags, u64::MAX, words);

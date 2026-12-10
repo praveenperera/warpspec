@@ -390,10 +390,10 @@ pub fn compile_direct_program_from_module(
 /// lowered with those checks ([`warpspec_ptx::lower_model`]), which both programs make. The
 /// PTX goes into `cache`, a directory, under a hash of what decides it: the program, the Rust,
 /// the arch, the emitter's sources ([`warpspec_ptx::SOURCES`]) and what the metadata must
-/// agree with the IR on (the state's width, the VIEW and `INIT_ERROR`), so a second check of
-/// the same model and metadata reads it back without lowering or emitting again, and metadata
-/// that disagrees with the Rust misses the cache and is refused. Lowering
-/// and emitting recurse as deeply as the model's expressions nest, so a large model needs a
+/// agree with the IR on (the state's width, the VIEW, `INIT_ERROR`, the SYMMETRY, the pruned
+/// checks and the dense key's width), so a second check of the same model and metadata reads it
+/// back without lowering or emitting again, and metadata that disagrees with the Rust misses
+/// the cache and is refused. Lowering and emitting recurse as deeply as the model's expressions nest, so a large model needs a
 /// thread with a large stack
 pub fn compile_direct_program(
     model: &Model,
@@ -405,12 +405,13 @@ pub fn compile_direct_program(
     let start = Instant::now();
     let target = target(arch)?;
     let agreed = format!(
-        "words={} view={} init_error={} symmetry={} pruned={:?}",
+        "words={} view={} init_error={} symmetry={} pruned={:?} dense_key_bits={}",
         model.meta.words,
         model.meta.view,
         model.meta.view_init_error,
         model.meta.symmetry,
-        model.meta.pruned
+        model.meta.pruned,
+        model.meta.dense_key_bits
     );
     let which = match program {
         Program::Search => "search",
@@ -466,7 +467,7 @@ pub fn compile_direct_program(
 
 /// Whether the IR lowered from the Rust model agrees with the metadata the host runs it by:
 /// the state's width, and the VIEW and `INIT_ERROR`, since the host stops after Init by the
-/// metadata's
+/// metadata's, and the dense key's width, which sizes the bitmap the kernels set bits in
 fn agrees(
     ir: &warpspec_lir::ir::Meta,
     meta: &warpspec_lir::meta::ModelMeta,
@@ -521,6 +522,15 @@ fn agrees(
                 ));
             }
         }
+    }
+    if ir.dense_key_bits != meta.dense_key_bits {
+        return Err(Blocker::construct(
+            warpspec_ptx::BACKEND,
+            format!(
+                "the IR's dense key has {} bits and the metadata's {}",
+                ir.dense_key_bits, meta.dense_key_bits
+            ),
+        ));
     }
     Ok(())
 }
@@ -955,6 +965,43 @@ mod tests {
                 Err(e) => panic!("{e:?}"),
             }
         }
+    }
+
+    /// Metadata that disagrees with the Rust on the dense key's width is refused, before and
+    /// after the PTX of the agreeing pair is cached, since that width sizes the bitmap
+    #[test]
+    fn a_cached_ptx_never_runs_by_metadata_of_another_dense_key() {
+        let rs = include_str!("../../../model/gen/trace_diehard.rs");
+        let low = warpspec_lir::lower_model(rs, "trace_diehard", warpspec_lir::Dialect::Cuda)
+            .expect("the CUDA lowering");
+        assert_eq!(low.meta.dense_key_bits, 10);
+        let model = Model {
+            meta: low.meta,
+            cu: low.code,
+        };
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let cache = CacheDir::root(dir.path());
+        let narrow = |m: &Model| {
+            let mut other = m.clone();
+            other.meta.dense_key_bits = 6;
+            match compile_direct(&other, rs, "sm_89", Some(&cache)) {
+                Err(CompileError::Direct(b)) => assert!(b.reason.contains("dense key"), "{b:?}"),
+                Ok(k) => panic!("a 6-bit key compiled, cached {}", k.cached),
+                Err(e) => panic!("{e:?}"),
+            }
+        };
+        narrow(&model);
+        assert!(
+            !compile_direct(&model, rs, "sm_89", Some(&cache))
+                .expect("PTX")
+                .cached
+        );
+        assert!(
+            compile_direct(&model, rs, "sm_89", Some(&cache))
+                .expect("PTX")
+                .cached
+        );
+        narrow(&model);
     }
 
     /// A warm PTX cache hit refreshes a modification time older than an hour and leaves a

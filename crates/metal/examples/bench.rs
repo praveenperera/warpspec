@@ -1,6 +1,7 @@
 //! Times the Metal search of a checked-in model (model/gen/<name>.rs) through warpspec-lir's
 //! MSL lowering: `cargo run --release -p warpspec-metal --example bench -- <name> [slots_log2]
-//! [frontier] [group] [runs] [levels] [batch] [max_slots_log2]`; prints one JSON line per run
+//! [frontier] [group] [runs] [levels] [batch] [max_slots_log2] [dense]`, a nonzero `dense`
+//! keeping a dense bitmap where the model allows one; prints one JSON line per run
 
 #[cfg(target_os = "macos")]
 fn main() {
@@ -20,6 +21,7 @@ fn main() {
         batch: arg(6, u64::from(bfs::BATCH)) as u32,
         max_slots_log2: arg(7, arg(1, 27)) as u32,
         grow_load: 0.5,
+        dense: arg(8, 0) != 0,
         progress: None,
     };
     let runs = arg(4, 3);

@@ -614,7 +614,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
         Sizing::Fixed(s) => (*s, None),
         Sizing::Auto(a) => (a.start, Some(a)),
         // `gen-cpu-bfs --continue` sizes its own table and asks for no bitmap
-        Sizing::Dense(_) => bail!("checker error: the --continue search keeps a fingerprint table, not a dense bitmap"),
+        Sizing::Dense(..) => bail!("checker error: the --continue search keeps a fingerprint table, not a dense bitmap"),
     };
     let room = NoRoom::of::<P>(auto.is_some(), threads);
     let st_bytes = std::mem::size_of::<P::St>() as u64;

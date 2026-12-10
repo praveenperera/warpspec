@@ -89,8 +89,6 @@ fn golden_ewd998_n3_grows_its_table_exactly() {
     for grow_load in [0.5, 2.0] {
         let opts = Options {
             max_slots_log2: 24,
-            // a growing table, which a dense bitmap would never need
-            dense: false,
             grow_load,
             ..Options::fixed(18, 1 << 20)
         };

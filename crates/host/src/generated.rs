@@ -2153,9 +2153,9 @@ pub(crate) fn with_installed<M: Registry, F: WithModel>(args: &GenArgs, f: F) ->
 /// word ([`warpspec_store::dense`]), which holds exactly the states the table would
 pub(crate) enum FpTable {
     Hashed(Box<[AtomicU64]>),
-    /// Only the plain search's fixed set is dense ([`Sizing::Dense`]): it never grows, spills,
-    /// saves a checkpoint or hands its slots to another search, the operations [`FpTable::slots`]
-    /// serves
+    /// Only the plain search's auto-sized set may be dense ([`Sizing::Dense`]): it never grows,
+    /// saves a checkpoint or hands its slots to another search, the operations
+    /// [`FpTable::slots`] serves, and hands its keys to the spill tier as fingerprints
     Dense(AtomicBitmap),
 }
 
@@ -2178,13 +2178,30 @@ impl FpTable {
         Self::Dense(AtomicBitmap::new(key))
     }
 
-    /// The slots of a hashed table. Only a hashed table grows, spills, saves a checkpoint or
-    /// is scanned whole, so a dense set reaching here is a checker bug, which stops the run
-    /// rather than reading its bits as fingerprints
+    /// The slots of a hashed table. Only a hashed table grows, saves a checkpoint or is
+    /// scanned whole, so a dense set reaching here is a checker bug, which stops the run rather
+    /// than reading its bits as fingerprints
     pub(crate) fn slots(&self) -> &[AtomicU64] {
         match self {
             Self::Hashed(s) => s,
             Self::Dense(_) => panic!("checker error: the dense visited set has no fingerprint slots"),
+        }
+    }
+
+    /// Bytes the set takes in the memory budget
+    pub(crate) fn bytes(&self) -> u64 {
+        match self {
+            Self::Hashed(s) => s.len() as u64 * 8,
+            Self::Dense(b) => b.bytes(),
+        }
+    }
+
+    /// What it may do within the auto-sized run `a`'s budget beside a frontier of `frontier`
+    /// bytes: a dense set never fills or grows, so it only meets the budget
+    fn limits(&self, a: &Auto, frontier: u64) -> Limits {
+        match self {
+            Self::Hashed(s) => Limits::of(a, s.len() as u64, frontier),
+            Self::Dense(b) => Limits { can_grow: false, fill: u64::MAX, over: b.bytes().saturating_add(frontier) >= a.ram },
         }
     }
 
@@ -3073,8 +3090,10 @@ pub enum Sizing {
     /// budget hands the search to the compact set and the spill tier
     Auto(Auto),
     /// A dense bitmap over a one-word model's own key ([`FpTable::Dense`]), which has a bit for
-    /// every state the model can reach, so it never fills, grows or spills
-    Dense(DenseKey),
+    /// every state the model can reach, so it never fills or grows, within the auto-sized
+    /// run's budget: once the bitmap and the frontier reach it, the search hands its keys to
+    /// the compact set and the spill tier as the table would
+    Dense(DenseKey, Auto),
 }
 
 impl Sizing {
@@ -3082,8 +3101,9 @@ impl Sizing {
     /// is its own key and the search needs nothing the bitmap lacks, else `sized`.
     ///
     /// The bitmap holds exactly the states a fingerprint table would, so it changes no verdict,
-    /// count or trace. It stands in only for an auto-sized table, within its memory budget,
-    /// never for the fixed table `--slots` asks for, which stops with `table full` once full;
+    /// count or trace. It stands in only for an auto-sized table, whose memory budget it keeps
+    /// and takes at most a quarter of, leaving the frontier the rest, and never for the fixed
+    /// table `--slots` asks for, which stops with `table full` once full;
     /// and only where the search never saves or resumes a checkpoint, never meets a SYMMETRY
     /// or VIEW, which fingerprint a state's orbit or view rather than its word, and never
     /// checks a PROPERTY in it. Init's states must each have the fingerprint the generator's
@@ -3097,10 +3117,10 @@ impl Sizing {
         let Sizing::Auto(a) = &sized else {
             return sized;
         };
-        let fits = key.bytes() <= a.ram;
+        let fits = key.bytes() <= a.ram / 4;
         let keyed = P::words() == 1 && P::init().iter().all(|s| key.fingerprints(s.as_ref()[0], P::fingerprint(s)));
         if allowed && fits && keyed && !m.symmetry && !m.view && m.intern.is_none() && !ck.active() && props == Props::Off {
-            Sizing::Dense(key)
+            Sizing::Dense(key, a.clone())
         } else {
             sized
         }
@@ -3347,12 +3367,11 @@ impl<'a> TableRef<'a> {
         let Some(a) = auto else {
             return (u64::MAX, u64::MAX, u64::MAX);
         };
-        let cap = table.slots().len() as u64;
-        let Limits { can_grow, fill, over } = Limits::of(a, cap, base_bytes.saturating_add(front));
+        let Limits { can_grow, fill, over } = table.limits(a, base_bytes.saturating_add(front));
         let fill_at = fill.saturating_sub(base_distinct);
         let grow_at = if can_grow && !over { fill_at } else { u64::MAX };
         // the table and the frontier reach the budget once the sink's own frontier takes the rest
-        let room_at = a.ram.saturating_sub(cap.saturating_mul(8)).saturating_sub(base_bytes);
+        let room_at = a.ram.saturating_sub(table.bytes()).saturating_sub(base_bytes);
         (grow_at, fill_at, room_at)
     }
 
@@ -3405,7 +3424,7 @@ impl<'a> TableRef<'a> {
         }
         let held = *base_distinct + added;
         let frontier = base_bytes.saturating_add(front);
-        let Limits { can_grow, over, .. } = Limits::of(a, table.slots().len() as u64, frontier);
+        let Limits { can_grow, over, .. } = table.limits(a, frontier);
         if over || !can_grow {
             (*grow_at, *fill_at, *room_at) = Self::thresholds(Some(a), table, *base_distinct, *base_bytes, front);
             return false;
@@ -4044,25 +4063,30 @@ impl Room {
     /// What the table `table` of the auto-sized run `a` does holding `held` states, beside a
     /// frontier of `frontier` bytes, `waiting` when a state found no room in it
     pub(crate) fn of(a: &Auto, table: &FpTable, held: u64, frontier: u64, waiting: bool) -> Room {
-        let cap = table.slots().len() as u64;
-        let Limits { can_grow, fill, over } = Limits::of(a, cap, frontier);
+        let Limits { can_grow, fill, over } = table.limits(a, frontier);
         let need = held >= fill || waiting;
         let budget = human_bytes(a.ram);
         if over {
-            Room::Spill(format!("the fingerprint table and frontier reached the {budget} memory budget"))
+            let set = match table {
+                FpTable::Hashed(_) => "fingerprint table",
+                FpTable::Dense(_) => "dense bitmap",
+            };
+            Room::Spill(format!("the {set} and frontier reached the {budget} memory budget"))
         } else if need && !can_grow {
-            // a table full at the most slots it may grow to may have memory to spare
-            if cap.saturating_mul(2) > a.max_slots {
-                Room::Spill(format!("the fingerprint table is full at its most slots, {}, within the {budget} memory budget", pow2(cap)))
-            } else {
-                Room::Spill(format!("the fingerprint table can grow no further within the {budget} memory budget"))
+            // a table full at the most slots it may grow to may have memory to spare; a dense
+            // set never fills, so it only meets the budget above
+            match table {
+                FpTable::Hashed(slots) if (slots.len() as u64).saturating_mul(2) > a.max_slots => {
+                    Room::Spill(format!("the fingerprint table is full at its most slots, {}, within the {budget} memory budget", pow2(slots.len() as u64)))
+                }
+                _ => Room::Spill(format!("the fingerprint table can grow no further within the {budget} memory budget")),
             }
         } else if need {
             Room::Grow
         } else {
             Room::Fill {
                 states: fill.saturating_sub(held),
-                bytes: a.ram.saturating_sub(cap.saturating_mul(8)).saturating_sub(frontier),
+                bytes: a.ram.saturating_sub(table.bytes()).saturating_sub(frontier),
             }
         }
     }
@@ -4587,10 +4611,12 @@ fn recover_slots(a: &Auto, distinct: u64, frontier: u64) -> Option<u64> {
 /// or on the spill tier when that size would pass the budget
 pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, ck: &CheckpointArgs, deadlock: bool, props: Props) -> Result<Value> {
     let auto = match sizing {
-        Sizing::Fixed(_) | Sizing::Dense(_) => None,
-        Sizing::Auto(a) => Some(a),
+        Sizing::Fixed(_) => None,
+        Sizing::Auto(a) | Sizing::Dense(_, a) => Some(a),
     };
-    let room = NoRoom::of::<P>(auto.is_some(), threads);
+    // a key past the bitmap never finds room by waiting for a growth, so it stops the run as a
+    // full fixed table does
+    let room = NoRoom::of::<P>(matches!(sizing, Sizing::Auto(_)), threads);
     let st_bytes = std::mem::size_of::<P::St>() as u64;
     let mut ck = Session::open::<P>(ck, Mode::Plain, deadlock)?;
     // a checkpoint's frontier is packed as it is read, as the search keeps its levels, and an
@@ -4605,7 +4631,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             *s
         }
         // the bitmap has no slots, and a run that saves or resumes a checkpoint keeps a table
-        (Sizing::Dense(_), _) => 0,
+        (Sizing::Dense(..), _) => 0,
         (Sizing::Auto(a), None) => a.start,
         (Sizing::Auto(a), Some(l)) => match checkpoint::restore_packed::<P>(l, a.ram)?.and_then(|cur| recover_slots(a, l.tot.distinct, cur.live_bytes()).map(|s| (s, cur))) {
             Some((s, cur)) => {
@@ -4629,7 +4655,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
     };
     let t_alloc = Instant::now();
     let mut table = match sizing {
-        Sizing::Dense(key) => FpTable::dense(*key),
+        Sizing::Dense(key, _) => FpTable::dense(*key),
         Sizing::Fixed(_) | Sizing::Auto(_) => FpTable::new(slots)?,
     };
     let alloc_s = t_alloc.elapsed().as_secs_f64();

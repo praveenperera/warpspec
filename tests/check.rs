@@ -264,19 +264,39 @@ fn a_register_writing_model_grows_its_table_mid_level_only_within_the_budget() {
     // one state's 1,024 successors overflow a 16-slot table many times over in one expansion:
     // each that finds no room is checked at once and owed to the table, which doubles once
     // the chunk ends. A 2 KiB budget holds the old and doubled table of no more than 64 slots,
-    // and a model that writes registers cannot spill, so the run stops at the budget
+    // and a model that writes registers cannot spill, so the run stops at the budget. Its one
+    // word is its own key, so by default it keeps a 256-byte dense bitmap, which never fills
+    // but keeps the budget too: its frontier of 1,024 states passes it the same way
+    for (flags, set) in [
+        (&[][..], "the dense bitmap and frontier reached"),
+        (&["--no-dense-bitmap"][..], "the 2 KiB memory budget"),
+    ] {
+        let mut args = vec!["--threads", "1", "--auto-start", "16", "--auto-ram", "2048"];
+        args.extend_from_slice(flags);
+        let out = runner_bfs_output("tests/specs/RegisterFan.tla", &args);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{flags:?}: {stderr}");
+        assert!(
+            stderr.contains(set)
+                && stderr.contains("the 2 KiB memory budget")
+                && stderr.contains("writes TLC's registers")
+                && stderr.contains("so the search stops here"),
+            "{flags:?}: {stderr}"
+        );
+    }
     let out = runner_bfs_output(
         "tests/specs/RegisterFan.tla",
-        &["--threads", "1", "--auto-start", "16", "--auto-ram", "2048"],
+        &[
+            "--threads",
+            "1",
+            "--auto-start",
+            "16",
+            "--auto-ram",
+            "2048",
+            "--no-dense-bitmap",
+        ],
     );
     let stderr = String::from_utf8_lossy(&out.stderr);
-    assert!(!out.status.success(), "{stderr}");
-    assert!(
-        stderr.contains("the 2 KiB memory budget")
-            && stderr.contains("writes TLC's registers")
-            && stderr.contains("so the search stops here"),
-        "{stderr}"
-    );
     for line in stderr
         .lines()
         .filter(|l| l.starts_with("fingerprint table grown to 2^"))
@@ -288,6 +308,53 @@ fn a_register_writing_model_grows_its_table_mid_level_only_within_the_budget() {
             .unwrap_or_else(|| panic!("{line}"));
         // the old table, the doubled one and its rehash all fit the budget
         assert!(3 * (1u64 << (k - 1)) * 8 <= 2048, "{stderr}");
+    }
+}
+
+/// A dense bitmap keeps the auto-sized run's memory budget: once it and the frontier reach the
+/// budget mid-level, its keys go to the spill tier as the fingerprints the table would have held,
+/// and the run ends with TLC's counts (8,192 distinct, 262,145 generated, depth 4), as the
+/// fingerprint table's run under the same budget does, on one worker and on four
+#[test]
+fn a_dense_bitmap_spills_within_the_budget_with_tlcs_counts() {
+    let spec = "tests/specs/DenseSpill.tla";
+    let (ok, v) = runner_bfs(spec, &["--threads", "4"]);
+    assert!(ok, "{v}");
+    assert_eq!(runner_counts(&v), (8_192, 262_145, 4), "{v}");
+    let bits = v["extra"]["dense"]["bits"]
+        .as_u64()
+        .expect("a dense bitmap");
+    assert!(bits <= 15, "{v}");
+    for threads in ["1", "4"] {
+        for dense in [true, false] {
+            let at = format!("--threads {threads} dense {dense}");
+            let dir = target().join("dense-spill").join(at.replace(' ', "_"));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("spill dir");
+            let mut args = vec![
+                "--threads",
+                threads,
+                "--auto-start",
+                "16",
+                "--auto-ram",
+                "16K",
+                "--auto-spill-dir",
+                dir.to_str().expect("utf-8"),
+            ];
+            if !dense {
+                args.push("--no-dense-bitmap");
+            }
+            let (ok, v) = runner_bfs(spec, &args);
+            assert!(ok, "{at}: {v}");
+            assert_eq!(runner_counts(&v), (8_192, 262_145, 4), "{at}: {v}");
+            assert_eq!(v["extra"]["auto"]["spilled"], true, "{at}: {v}");
+            assert_eq!(v["extra"]["dense"].is_object(), dense, "{at}: {v}");
+            assert_eq!(
+                std::fs::read_dir(&dir).expect("spill dir").count(),
+                0,
+                "{at}"
+            );
+        }
     }
 }
 
