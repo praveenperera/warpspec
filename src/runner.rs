@@ -1241,6 +1241,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn nested_cargo_clears_rustc_wrappers_and_target_overrides() {
+        let cmd = cargo();
+        let env = |name: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == name)
+                .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        for wrapper in [
+            "RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        ] {
+            // empty, not removed, so it also overrides a cargo config's wrapper
+            assert_eq!(env(wrapper), Some(Some(String::new())), "{wrapper}");
+        }
+        for var in [
+            "CARGO_TARGET_DIR",
+            "CARGO_BUILD_TARGET_DIR",
+            "CARGO_BUILD_TARGET",
+        ] {
+            assert_eq!(env(var), Some(None), "{var}");
+        }
+    }
+
+    #[test]
     fn rust_flags_select_their_own_runner() {
         use RustFlags::{Config, Encoded, Plain};
         let cfg = "--cfg warpspec_gpu_pruned_checks";
