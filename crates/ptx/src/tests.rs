@@ -478,8 +478,21 @@ fn interp_search(m: &Module, it: &Interp, limit: u64, deadlock: bool) -> Vec<Opt
 /// The same search through the PTX kernels on the simulator, each level on at most
 /// `threads` threads, which then loop over the level grid-stride
 fn ptx_search(m: &Module, p: &Ptx, limit: u64, flags: u64, threads: u64) -> Vec<Option<Level>> {
+    ptx_search_in(m, p, limit, flags, threads, 8 * limit).0
+}
+
+/// [`ptx_search`] on a table of `slots` words, a fingerprint table's slots or under
+/// `FLAG_DENSE` the bitmap's u64 words, with the table's words once it stops
+fn ptx_search_in(
+    m: &Module,
+    p: &Ptx,
+    limit: u64,
+    flags: u64,
+    threads: u64,
+    slots: u64,
+) -> (Vec<Option<Level>>, Vec<u64>) {
     let w = m.meta.words;
-    let (frontier, slots) = (4 * limit, 8 * limit);
+    let frontier = 4 * limit;
     let mut mc = Machine::new(p);
     let cur = mc.mem.buffer(frontier * w);
     let next = mc.mem.buffer(frontier * w);
@@ -500,7 +513,7 @@ fn ptx_search(m: &Module, p: &Ptx, limit: u64, flags: u64, threads: u64) -> Vec<
         );
         if sim(ran).is_none() {
             levels.push(None);
-            return levels;
+            return (levels, mc.mem.words(table, slots));
         }
         kernel = "ws_expand";
         let st: [u64; 5] = mc.mem.words(stats, 5).try_into().expect("5 words");
@@ -510,7 +523,7 @@ fn ptx_search(m: &Module, p: &Ptx, limit: u64, flags: u64, threads: u64) -> Vec<
         levels.push(Some((st, states.clone())));
         let distinct = st[2];
         if st[3] != 0 || n == 0 || distinct >= limit {
-            return levels;
+            return (levels, mc.mem.words(table, slots));
         }
         mc.mem.write_words(cur, &states);
     }
@@ -616,6 +629,80 @@ fn searches_match_the_interpreter() {
     }
     assert!(failed.is_empty(), "{}", failed.join("\n"));
     assert!(compared >= 30, "{compared} models");
+}
+
+/// Every model with a dense key searched with `FLAG_DENSE` sets bits in a bitmap of
+/// `2^DENSE_KEY_BITS` bits in place of probing a fingerprint table, and must find the
+/// interpreter's levels state for state: the same counts, frontiers and errors. A bitmap one
+/// word long holds only keys below 64, so a search that reaches a larger key stops with
+/// `ERR_TABLE_FULL` instead of setting a bit that belongs to another state
+#[test]
+fn dense_searches_match_the_interpreter_and_a_short_bitmap_fills() {
+    const LIMIT: u64 = 400;
+    let mut failed = Vec::new();
+    let (mut compared, mut filled) = (0, 0);
+    for (name, m) in models() {
+        let bits = m.meta.dense_key_bits;
+        // the simulator zeroes the bitmap word by word, so keep to widths it zeroes quickly
+        if bits == 0 || bits > 22 || m.meta.words != 1 {
+            continue;
+        }
+        let it = Interp::new(&m).expect("an interpreter");
+        let p = ptx(&m);
+        let dl = m.meta.check_deadlock;
+        let flags = u64::from(dl) * abi::FLAG_DEADLOCK | abi::FLAG_DENSE;
+        let want = interp_search(&m, &it, LIMIT, dl);
+        let words = (1u64 << bits).div_ceil(64);
+        let (got, bitmap) = ptx_search_in(&m, &p, LIMIT, flags, u64::MAX, words);
+        if want != got {
+            let at = want.iter().zip(&got).position(|(a, b)| a != b);
+            failed.push(format!(
+                "{name}: dense levels {} vs {}, first difference at {at:?}: {:?} vs {:?}",
+                want.len(),
+                got.len(),
+                at.map(|i| &want[i]),
+                at.map(|i| &got[i]),
+            ));
+            continue;
+        }
+        // the bitmap holds a bit at each state's own word, and nothing else
+        let mut keys: Vec<u64> = m.meta.init.clone();
+        keys.extend(
+            want.iter()
+                .flatten()
+                .flat_map(|(_, states)| states.iter().copied()),
+        );
+        let set = |k: u64| bitmap[(k >> 6) as usize] >> (k & 63) & 1 == 1;
+        let ones: u64 = bitmap.iter().map(|w| u64::from(w.count_ones())).sum();
+        let distinct = want
+            .last()
+            .and_then(Option::as_ref)
+            .map_or(0, |(st, _)| st[2]);
+        if !keys.iter().all(|&k| set(k)) || ones != distinct {
+            failed.push(format!(
+                "{name}: {ones} bits set for {distinct} distinct states"
+            ));
+            continue;
+        }
+        compared += 1;
+        let reaches_past_64 = want
+            .iter()
+            .flatten()
+            .any(|(_, states)| states.iter().any(|&k| k >= 64));
+        let init_below_64 = m.meta.init.iter().all(|&k| k < 64);
+        if reaches_past_64 && init_below_64 {
+            let (short, _) = ptx_search_in(&m, &p, LIMIT, flags, u64::MAX, 1);
+            let last = short.last().and_then(Option::as_ref).map(|(st, _)| st[3]);
+            if last.is_none_or(|e| e & ERR_TABLE_FULL == 0) {
+                failed.push(format!("{name}: a one-word bitmap ended with {last:?}"));
+            } else {
+                filled += 1;
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(compared >= 10, "{compared} dense models");
+    assert!(filled >= 1, "no model filled a one-word bitmap");
 }
 
 /// The totals of a finished search: stats words, depth and widest level
