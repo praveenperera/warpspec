@@ -1,161 +1,186 @@
-//! The level TLC bounds a formula by once the cfg's values and substitutions are in place
-//! (`Tool.getLevelBound`), which decides what TLC evaluates once at startup: a definition
-//! without parameters bounded at constant level becomes its value before TLC reads the cfg's
-//! INVARIANTs and PROPERTYs, whatever level SANY gave the definition as the spec wrote it
+//! What a name stands for, in the generator's scopes, to the level rules every engine shares
+//! ([`warpspec_sema::level`])
+//!
+//! TLC asks SANY's level where it splits the SPECIFICATION and translates a PROPERTY
+//! (`Specs.getLevel`), and its own bound on the level (`getLevelBound`) where it decides
+//! what it evaluates once: at startup, as a constant part of a PROPERTY, or as an IF's guard
+//! in one. [`Levels`] answers either for a formula read in a scope of the evaluator's
 
-use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
-use warpspec_syntax::lower::{Ast, Def, children};
+use warpspec_sema::level::{
+    AstHost, AstLevelContext, AstNode, Global, JavaOp, LevelWalk, LexScope, ModuleNames, Resolved,
+    ast_level,
+};
+use warpspec_syntax::lower::{Ast, Def};
 
-use crate::stage::Gen;
+pub use warpspec_sema::level::{Level, LevelSemantics};
 
-/// The operators TLC implements in Java and levels above constant whatever their arguments
-/// (`minLevel = 1`), as they read the checker's state: TLC's `TLCGet` and TLCExt's `Trace`
-/// and `CounterExample`
-const STATE_LEVEL_JAVA: &[&str] = &["TLCGet", "Trace", "CounterExample"];
+use crate::stage::{Bind, Env, GenCore, STANDARD, lookup};
 
-/// Whether the name `n` the spec uses, unbound in its formula, is one of the Java operators
-/// that read the checker's state ([`STATE_LEVEL_JAVA`]): a spec's own definition of the
-/// name, a declared constant of it the cfg gives a value, and a cfg substitution for it are
-/// no such operator
-pub fn reads_checker_state(g: &Gen, n: &str) -> bool {
-    let r = g.subst.get(n).map_or(n, String::as_str);
-    STATE_LEVEL_JAVA.contains(&r)
-        && !g.defs.contains_key(r)
-        && !g.consts.contains_key(r)
-        && !g.vars.iter().any(|v| v == r)
-}
+/// A scope the level rules read a formula in: the evaluator's own, beneath the parameters
+/// and LET definitions the walk bound inside it
+pub type Scope<'a> = LexScope<'a, Env<'a>>;
 
-/// How much of a behavior a formula reads, in TLC's order
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Bound {
-    /// No variable: a constant, a cfg value or a name the cfg replaces by one
-    Constant,
-    /// The current state's variables
-    State,
-    /// A primed variable or an action operator
-    Action,
-    /// A temporal operator
-    Temporal,
-}
+/// The generator's answer to what a name stands for
+#[derive(Clone, Copy)]
+pub struct Levels<'g, 'a>(pub &'g GenCore<'a>);
 
-/// The level TLC bounds the definition `n` by, the cfg's substitution for it applied
-pub fn of_def(g: &Gen, n: &str) -> Bound {
-    Walk {
-        g,
-        open: HashSet::new(),
-        done: HashMap::new(),
+impl<'g, 'a> Levels<'g, 'a> {
+    /// The level of `a` in the evaluator's scope `env` under `sem`
+    pub fn of(self, a: &'a Ast, env: &Env<'a>, sem: LevelSemantics) -> Level {
+        ast_level(self, a, &Scope::new(env.clone()), sem)
     }
-    .name(n, &[], &mut Vec::new())
+
+    /// TLC's bound on the level of `a` in `env` (`getLevelBound`)
+    pub fn bound(self, a: &'a Ast, env: &Env<'a>) -> Level {
+        self.of(a, env, LevelSemantics::TlcBound)
+    }
+
+    /// SANY's level of `a` with the arguments `env` binds in place of their parameters
+    /// (`Specs.getLevel`)
+    pub fn sany(self, a: &'a Ast, env: &Env<'a>) -> Level {
+        self.of(a, env, LevelSemantics::SanyLexical)
+    }
+
+    /// A walk under `sem` that keeps each definition's level across the questions asked of it
+    pub fn walk(self, sem: LevelSemantics) -> DefLevels<'g, 'a> {
+        DefLevels {
+            levels: self,
+            sem,
+            walk: LevelWalk::new(AstHost::new(self), sem),
+        }
+    }
+
+    /// TLC's bound on the level of the name `n` read at the top of the module, the cfg's value
+    /// or substitution for it applied
+    pub fn name_bound(self, n: &str) -> Level {
+        self.walk(LevelSemantics::TlcBound).name(n)
+    }
+
+    /// The least level TLC gives `n` as an operator it implements in Java, where the spec
+    /// does not define, declare or substitute the name itself
+    pub fn java(self, n: &str) -> Option<Level> {
+        self.java_op(n).map(JavaOp::min_level)
+    }
+
+    /// The operator TLC implements in Java that `n` names, where the spec does not define,
+    /// declare or substitute the name itself
+    fn java_op(self, n: &str) -> Option<JavaOp> {
+        let g = self.0;
+        if let Some(n) = n.strip_prefix(STANDARD) {
+            return JavaOp::named(n);
+        }
+        let r = g.subst.get(n).map_or(n, String::as_str);
+        if g.consts.contains_key(r) || g.vars.iter().any(|v| v == r) {
+            return None;
+        }
+        // a definition TLC computes in Java keeps its name, or its last part through a named
+        // INSTANCE; any other definition of the name is the spec's own
+        if g.defs.contains_key(r) && !g.java_defs.contains(r) {
+            return None;
+        }
+        JavaOp::named(r.rsplit('!').next().unwrap_or(r))
+    }
 }
 
-struct Walk<'g, 'a> {
-    g: &'g Gen<'a>,
-    /// The top-level definitions being walked, so a recursive one ends
-    open: HashSet<String>,
-    /// Each definition's bound, by its address, so a definition many others reach is
-    /// walked once: its parameters are bound whatever the arguments, which count apart
-    done: HashMap<*const Def, Bound>,
+/// A walk of the generator's formulas that keeps each definition's level it finished
+pub struct DefLevels<'g, 'a> {
+    levels: Levels<'g, 'a>,
+    sem: LevelSemantics,
+    walk: LevelWalk<AstHost<'a, Levels<'g, 'a>>>,
 }
 
-impl<'a> Walk<'_, 'a> {
-    /// The bound of `n` applied to `args`, where `scope` holds the names bound inside the
-    /// formula: a bound variable, a parameter, whose argument's level its use already
-    /// counted, and a LET definition, which counts once where it is written
-    fn name<'s>(&mut self, n: &'s str, args: &'s [Ast], scope: &mut Vec<&'s str>) -> Bound
-    where
-        'a: 's,
-    {
-        let l = args
-            .iter()
-            .map(|a| self.ast(a, scope))
-            .max()
-            .unwrap_or(Bound::Constant);
-        if scope.contains(&n) {
-            return l;
-        }
-        if self.g.vars.iter().any(|v| v == n) {
-            return l.max(Bound::State);
-        }
-        let r = self.g.subst.get(n).map_or(n, String::as_str);
-        let Some(d) = self.g.defs.get(r).copied() else {
-            // a Java operator that reads the checker's state is above constant level, so TLC
-            // computes a definition calling it at each use, not once at startup
-            if reads_checker_state(self.g, n) {
-                return l.max(Bound::State);
+impl<'a> DefLevels<'_, 'a> {
+    /// The level of the name `n` read at the top of the module, as a bare name: the cfg's
+    /// value or substitution for it applied, and a definition's parameters read as constants
+    pub fn name(&mut self, n: &str) -> Level {
+        match self.levels.global(n) {
+            Global::Variable => Level::State,
+            Global::Constant => Level::Constant,
+            Global::Opaque(l) => l,
+            Global::Java(op) => op.read(self.sem).0,
+            Global::Def(d) => {
+                let scope = Scope::new(None).constants(d.params.iter().map(String::as_str));
+                self.walk.level(&AstNode::new(&d.body, scope))
             }
-            // a cfg value, a declared constant or any other built-in operator
-            return l;
-        };
-        if let Some(&b) = self.done.get(&(d as *const Def)) {
-            return l.max(b);
         }
-        if !self.open.insert(r.to_string()) {
-            return l;
-        }
-        let mut inner = d.params.iter().map(String::as_str).collect();
-        let b = self.ast(&d.body, &mut inner);
-        self.open.remove(r);
-        self.done.insert(d, b);
-        l.max(b)
     }
+}
 
-    fn ast<'s>(&mut self, a: &'s Ast, scope: &mut Vec<&'s str>) -> Bound
-    where
-        'a: 's,
-    {
-        let depth = scope.len();
-        let kids = |w: &mut Self, scope: &mut Vec<&'s str>| {
-            children(a)
-                .into_iter()
-                .map(|c| w.ast(c, scope))
-                .max()
-                .unwrap_or(Bound::Constant)
-        };
-        let l = match a {
-            Ast::Ident(n) => self.name(n, &[], scope),
-            Ast::Apply(n, args) => self.name(n, args, scope),
-            Ast::Temporal("ENABLED", _) => Bound::State,
-            Ast::Temporal("<<>>_", _) | Ast::BoxAction(..) => Bound::Action,
-            Ast::Temporal(..) => Bound::Temporal,
-            Ast::Prime(_) | Ast::Unchanged(_) | Ast::Bin("\\cdot", ..) => Bound::Action,
-            Ast::Quant(_, bs, _) | Ast::SetMap(_, bs) | Ast::FuncCons(bs, _) => {
-                let sets = bs.iter().map(|b| self.ast(&b.set, scope)).max();
-                let names = bs.iter().flat_map(|b| &b.names);
-                scope.extend(names.map(String::as_str));
-                let body = match a {
-                    Ast::Quant(_, _, e) | Ast::SetMap(e, _) | Ast::FuncCons(_, e) => {
-                        self.ast(e, scope)
-                    }
-                    _ => unreachable!(),
+impl<'a> ModuleNames<'a> for Levels<'_, 'a> {
+    fn global(&self, n: &str) -> Global<'a> {
+        let g = self.0;
+        if let Some(op) = self.java_op(n) {
+            return Global::Java(op);
+        }
+        if n.starts_with(STANDARD) {
+            return Global::Opaque(Level::Constant);
+        }
+        let named = |x: &str| g.vars.iter().any(|v| v == x);
+        if named(n) {
+            return Global::Variable;
+        }
+        // TLC holds the value the cfg gives a name, and reads the replacement it names
+        if g.consts.contains_key(n) {
+            return Global::Constant;
+        }
+        let r = g.subst.get(n).map_or(n, String::as_str);
+        if named(r) {
+            return Global::Variable;
+        }
+        if g.consts.contains_key(r) {
+            return Global::Constant;
+        }
+        match g.defs.get(r) {
+            Some(d) => Global::Def(d),
+            // a built-in operator, its arguments counted
+            None => Global::Opaque(Level::Constant),
+        }
+    }
+}
+
+fn key(a: &Ast) -> usize {
+    a as *const Ast as usize
+}
+
+impl<'a> AstLevelContext<'a> for Levels<'_, 'a> {
+    type Env = Scope<'a>;
+
+    fn resolve(
+        &self,
+        n: &'a str,
+        args: &'a [Ast],
+        env: &Scope<'a>,
+        sem: LevelSemantics,
+    ) -> Resolved<'a, Scope<'a>> {
+        if let Some(r) = env.resolve_local(n, args, sem) {
+            return r;
+        }
+        match lookup(&env.outer, n) {
+            Some(Bind::Val(_) | Bind::At(_)) => return Resolved::Constant,
+            Some(Bind::Lazy(b, e, _)) => {
+                return Resolved::Unfold {
+                    key: key(b),
+                    body: b,
+                    env: Scope::new(e.clone()),
+                    memo: false,
                 };
-                body.max(sets.unwrap_or(Bound::Constant))
             }
-            Ast::Choose(b, e) | Ast::SetFilter(b, e) => {
-                let set = self.ast(&b.set, scope);
-                scope.extend(b.names.iter().map(String::as_str));
-                set.max(self.ast(e, scope))
+            Some(Bind::Op(ps, _, b, e)) => {
+                return Resolved::Unfold {
+                    key: key(b),
+                    body: b,
+                    env: Scope::new(e.clone()).call(ps, args, env, sem),
+                    memo: false,
+                };
             }
-            Ast::Lambda(ps, e) => {
-                scope.extend(ps.iter().map(String::as_str));
-                self.ast(e, scope)
-            }
-            // each LET definition counts once, used or not, as TLC walks every one; a use
-            // of it, its own recursive ones included, then adds nothing
-            Ast::Let(ds, e) => {
-                let mut l = Bound::Constant;
-                for d in ds {
-                    scope.push(&d.name);
-                    let at = scope.len();
-                    scope.extend(d.params.iter().map(String::as_str));
-                    l = l.max(self.ast(&d.body, scope));
-                    scope.truncate(at);
-                }
-                l.max(self.ast(e, scope))
-            }
-            _ => kids(self, scope),
-        };
-        scope.truncate(depth);
-        l
+            None => {}
+        }
+        self.global(n).resolve(args, env, None, sem)
+    }
+
+    fn bind_let(&self, env: &Scope<'a>, defs: &'a [Rc<Def>]) -> Scope<'a> {
+        env.bind_let(defs)
     }
 }

@@ -14955,27 +14955,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(())
     }
 
-    /// Whether `e` is a constant-level expression (reads no state variables, primes,
-    /// `UNCHANGED`, or temporal operators)
+    /// Whether TLC bounds the level of `e` at constant (`getLevelBound`), as
+    /// `processConstantDefns` asks of a definition it computes once at startup
     fn is_const_expr(&self, e: &'a Ast) -> bool {
-        fn has_temporal_or_prime(e: &Ast) -> bool {
-            if matches!(
-                e,
-                Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..)
-            ) {
-                return true;
-            }
-            warpspec_syntax::lower::children(e)
-                .into_iter()
-                .any(has_temporal_or_prime)
-        }
-        if has_temporal_or_prime(e) {
-            return false;
-        }
-        let mut reads = HashSet::new();
-        let mut opaque = false;
-        self.collect_var_reads(&None, e, 64, &mut reads, &mut opaque);
-        !opaque && reads.is_empty()
+        crate::level::Levels(self).bound(e, &None) == crate::level::Level::Constant
     }
 
     /// Whether TLC's `processConstantDefns` eagerly materializes module-level constant
@@ -17226,15 +17209,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(env)
     }
 
-    /// Whether `e` reads no primed variable and has no UNCHANGED, so every branch TLC
-    /// forks it into yields the same successor; unknown names count as primeless
+    /// Whether `e` is at most a state predicate as SANY levels it with the arguments `env`
+    /// binds in place of their parameters: it reads no primed variable and has no UNCHANGED
+    /// outside an ENABLED, so every branch TLC forks it into yields the same successor
     pub fn is_primeless(&self, e: &'a Ast, env: &Env<'a>) -> bool {
-        !self.reaches(e, env, &|a| {
-            matches!(
-                a,
-                Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal("<<>>_", _)
-            )
-        })
+        crate::level::Levels(self).sany(e, env) <= crate::level::Level::State
     }
 
     /// Whether `e` has no `\/`, quantifier or `=>`, so TLC's successor walk evaluates it as

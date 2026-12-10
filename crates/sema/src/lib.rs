@@ -7,15 +7,19 @@
 //! - [`cfg`]: TLC `.cfg` parsing, tables, and normalized override entries.
 //! - [`scopes`]: SANY `(ModuleId, DeclId)` lexical scope resolution across `EXTENDS`, `LOCAL`,
 //!   and bare `INSTANCE` copies.
+//! - [`level`]: the level of an expression under SANY's rules or TLC's bound
+//!   (`LevelSemantics`), one walk every engine shares.
 //! - [`spec_processor`]: TLC `.cfg` override and Java-method precedence (`SpecProcessor`).
 
 pub mod cfg;
+pub mod level;
 pub mod order;
 pub mod scopes;
 pub mod shadow;
 pub mod spec_processor;
 
 pub use cfg::{Cfg, CfgBase, CfgError, ParsedCfg, ScopedValue, Table, cfg_models, cfg_names};
+pub use level::{Level, LevelSemantics, MAX_SPLIT_DEPTH, MAX_UNFOLD_DEPTH, java_min_level};
 pub use order::{
     Atom, Interner, MadeAt, NameOrder, NameRanks, TlcNameOrder, model_type, name_cmp, sort_fields,
 };

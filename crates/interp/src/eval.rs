@@ -361,9 +361,6 @@ fn stack_here() -> usize {
 /// Cache key for `TLCExt!TLCCache` constant-level entries: `(expr_site, closure_val)`.
 pub(crate) type TlcCacheKey = (usize, Value);
 
-/// Cached SANY lexical operator levels and per-parameter level weights for `TLCExt!TLCCache`.
-pub(crate) type SanyLevels = (Vec<u8>, Vec<Vec<bool>>);
-
 /// Evaluates a program's expressions
 pub(crate) struct Machine<'p> {
     pub prog: &'p Program,
@@ -406,8 +403,10 @@ pub(crate) struct Machine<'p> {
     /// `TLCExt!TLCCache` constant-level memo table keyed by `(expr_site, closure_val)`
     #[allow(clippy::mutable_key_type)]
     pub cache: RefCell<HashMap<TlcCacheKey, Value>>,
-    /// Lazily computed `(sany_op_levels, sany_param_weights)` for `TLCExt!TLCCache`
-    pub tlc_cache_levels: RefCell<Option<SanyLevels>>,
+    /// SANY's level of each expression `TLCExt!TLCCache` caches, by its address, which is
+    /// the same wherever it is evaluated, as it reads the definition it is written in as
+    /// written
+    pub tlc_cache_levels: RefCell<HashMap<usize, crate::level::Level>>,
     /// Admitted states tracked for `TLCExt!PickSuccessor` (populated only when
     /// `prog.uses_pick_successor` is true so TLC's fingerprint-set shortcut runs lazily
     /// only when `PickSuccessor` itself is evaluated, in both `Next` and `ACTION_CONSTRAINT`).
@@ -541,7 +540,7 @@ impl<'p> Machine<'p> {
             made_models: RefCell::new(std::collections::HashSet::new()),
             made_models_order: RefCell::new(Vec::new()),
             cache: RefCell::new(HashMap::new()),
-            tlc_cache_levels: RefCell::new(None),
+            tlc_cache_levels: RefCell::new(HashMap::new()),
             seen_states: RefCell::new(std::collections::HashSet::new()),
             trace_prefix: RefCell::new(None),
             read_stateless: Cell::new(false),

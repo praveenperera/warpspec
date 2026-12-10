@@ -35,6 +35,7 @@ mod formats;
 mod fp64;
 mod ir;
 mod java;
+mod level;
 mod list;
 mod live;
 mod load;

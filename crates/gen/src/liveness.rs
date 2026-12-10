@@ -18,6 +18,7 @@ use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::Raise;
 use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup, witness_groups};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use warpspec_sema::MAX_SPLIT_DEPTH;
 use warpspec_syntax::lower::Ast;
 use warpspec_trace::gen_meta::UnderSymmetry;
 
@@ -532,7 +533,8 @@ pub fn tableau(f: &Tf) -> R<Tableau> {
     })
 }
 
-/// How a formula reads the behavior, SANY's level
+/// How a formula reads the behavior, as the tableau sorts it: a level of
+/// [`crate::level::Level`] with a constant taken as a state predicate
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 pub(crate) enum Level {
     /// a constant or state predicate
@@ -541,6 +543,16 @@ pub(crate) enum Level {
     Action,
     /// has a temporal operator
     Temporal,
+}
+
+impl From<crate::level::Level> for Level {
+    fn from(l: crate::level::Level) -> Self {
+        match l {
+            crate::level::Level::Constant | crate::level::Level::State => Level::State,
+            crate::level::Level::Action => Level::Action,
+            crate::level::Level::Temporal => Level::Temporal,
+        }
+    }
 }
 
 /// What an atom tests
@@ -1433,19 +1445,9 @@ fn action<'a>(
     Ok((code(acc)?, oks))
 }
 
-/// The level of what TLC's liveness setup makes of a formula (`LiveExprNode.getLevel`)
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum SetupLevel {
-    /// Evaluated once at setup; as what `sany_level` gives, at most a state predicate, which
-    /// `setup_leaf` evaluates only where its bound is constant too
-    Constant,
-    State,
-    Action,
-    Temporal,
-}
-
-/// Calls the setup walk expands within one another, past which it gives up
-const SETUP_DEPTH: u32 = 256;
+/// The level of what TLC's liveness setup makes of a formula (`LiveExprNode.getLevel`), a
+/// constant being one it evaluated once at setup
+type SetupLevel = crate::level::Level;
 
 /// TLC's `Liveness.astToLive` over `a`, part of the PROPERTY or SPECIFICATION `name`: the level of what it makes of `a`,
 /// having evaluated each part of constant level it reaches. It translates the boolean and
@@ -1459,8 +1461,8 @@ fn setup_walk<'a>(
     env: &Env<'a>,
     depth: u32,
 ) -> Result<SetupLevel, SetupStop> {
-    use SetupLevel::{Action, Constant, State, Temporal};
-    if depth > SETUP_DEPTH {
+    use crate::level::Level::{Action, Constant, State, Temporal};
+    if depth > warpspec_sema::level::MAX_UNFOLD_DEPTH {
         return Err(SetupStop::Unsupported(format!(
             "PROPERTY {name}: its calls nest too deeply to evaluate its constant parts as TLC does"
         )));
@@ -1564,17 +1566,15 @@ fn setup_dropped<'a>(
     }
 }
 
-/// SANY's level of `a`, with a state predicate taken as possibly constant
+/// SANY's level of `a` with the arguments `env` binds in place of their parameters
+/// (`Specs.getLevel`)
 fn sany_level<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> SetupLevel {
-    match Live::level(g, a, env) {
-        Level::State => SetupLevel::Constant,
-        Level::Action => SetupLevel::Action,
-        Level::Temporal => SetupLevel::Temporal,
-    }
+    crate::level::Levels(g).sany(a, env)
 }
 
-/// `a` taken whole at level `l`: TLC evaluates it once where its level is constant and so is
-/// its bound (`getLevelBound`), and leaves it to the states otherwise
+/// `a` taken whole at SANY's level `l` (`Liveness.astToLive`): where that is constant, TLC
+/// takes its bound on the level (`getLevelBound`) instead, and evaluates `a` once where that
+/// is constant too; it keeps any other as a state predicate at bound 1 and as an action above
 fn setup_leaf<'a>(
     g: &Gen<'a>,
     name: &str,
@@ -1582,8 +1582,13 @@ fn setup_leaf<'a>(
     env: &Env<'a>,
     l: SetupLevel,
 ) -> Result<SetupLevel, SetupStop> {
-    if l != SetupLevel::Constant || !bound_constant(g, a, env) {
-        return Ok(l.max(SetupLevel::State));
+    if l != SetupLevel::Constant {
+        return Ok(l);
+    }
+    match crate::level::Levels(g).bound(a, env) {
+        SetupLevel::Constant => {}
+        SetupLevel::State => return Ok(SetupLevel::State),
+        _ => return Ok(SetupLevel::Action),
     }
     let mut cx = Cx::default();
     let (v, runs) = g.rt.probe(|| g.ev(&mut cx, env, a));
@@ -1629,45 +1634,9 @@ fn setup_guard<'a>(g: &Gen<'a>, c: &'a Ast, env: &Env<'a>) -> Option<bool> {
     }
 }
 
-/// Whether TLC's bound on the level of `a` (`getLevelBound`) is constant: it reaches no
-/// variable, prime, UNCHANGED, ENABLED, composition, temporal operator, TLCGet or TLCSet,
-/// through the definitions it uses and every argument of its calls, whether or not the callee
-/// reads it
+/// Whether TLC's bound on the level of `a` (`getLevelBound`) is constant
 fn bound_constant<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> bool {
-    fn go<'a>(
-        g: &Gen<'a>,
-        a: &'a Ast,
-        env: &Env<'a>,
-        seen: &mut HashMap<String, (bool, bool)>,
-        ops: &mut std::collections::HashSet<usize>,
-    ) -> bool {
-        match a {
-            Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => {
-                return false;
-            }
-            Ast::Bin(op, ..) if *op == crate::act::CDOT => return false,
-            Ast::Ident(n) | Ast::Apply(n, _) => {
-                let constant = match lookup(env, n) {
-                    Some(Bind::Val(_) | Bind::At(_)) => true,
-                    // an operator reached again within itself adds nothing
-                    Some(Bind::Lazy(b, e, _) | Bind::Op(_, _, b, e)) => {
-                        let (b, e) = (*b, e.clone());
-                        !ops.insert(b as *const Ast as usize) || go(g, b, &e, seen, ops)
-                    }
-                    None if g.vars.contains(n) => false,
-                    None => !crate::reach(g.subst.get(n).map_or(n, String::as_str), g, seen).1,
-                };
-                if !constant {
-                    return false;
-                }
-            }
-            _ => {}
-        }
-        warpspec_syntax::lower::children(a)
-            .into_iter()
-            .all(|c| go(g, c, env, seen, ops))
-    }
-    go(g, a, env, &mut HashMap::new(), &mut Default::default())
+    crate::level::Levels(g).bound(a, env) == SetupLevel::Constant
 }
 
 /// The code of a staged boolean, a constant or a runtime one
@@ -1715,101 +1684,17 @@ impl<'a> Live<'a> {
         self.step.len() - 1
     }
 
-    /// The level of `a`: an action reads primes, a temporal formula has a temporal operator,
-    /// and `ENABLED` of an action is a state predicate
+    /// SANY's level of `a` with the arguments `env` binds in place of their parameters
+    /// (`Specs.getLevel`), which TLC sorts a formula by as it translates it into its tableau
+    /// (`Liveness.astToLive`) and splits the SPECIFICATION
     pub(crate) fn level(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> Level {
-        /// What a walk enters, by address: a call site, or the body a name is bound to or
-        /// defined as, which can be one AST with a call site, as an argument that is a call
-        #[derive(Clone, Copy, PartialEq, Eq)]
-        enum Entered {
-            Call(usize),
-            Body(usize),
-        }
-        /// What is being walked, innermost last, which a recursion meets again, and the level
-        /// of each definition without parameters walked so far, which reads nothing from
-        /// where it is used
-        #[derive(Default)]
-        struct Walked {
-            active: Vec<Entered>,
-            defs: HashMap<usize, Level>,
-        }
-        fn walk<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, w: &mut Walked) -> Level {
-            let kids = |w: &mut Walked| {
-                warpspec_syntax::lower::children(a)
-                    .into_iter()
-                    .map(|c| walk(g, c, env, w))
-                    .max()
-                    .unwrap_or(Level::State)
-            };
-            // `b` in `e` at `key`, unless a recursion is walking it already
-            let nested = |w: &mut Walked, key: Entered, b: &'a Ast, e: &Env<'a>| {
-                if w.active.contains(&key) {
-                    return None;
-                }
-                w.active.push(key);
-                let l = walk(g, b, e, w);
-                w.active.pop();
-                Some(l)
-            };
-            match a {
-                // ENABLED <<A>>_v: <<A>>_v is an action under its subscript
-                Ast::Temporal("ENABLED", xs) => match xs.as_slice() {
-                    [Ast::Temporal("<<>>_", ys)] if ys.len() == 2 => {
-                        match walk(g, &ys[0], env, w).max(walk(g, &ys[1], env, w)) {
-                            Level::Temporal => Level::Temporal,
-                            _ => Level::State,
-                        }
-                    }
-                    _ => match kids(w) {
-                        Level::Temporal => Level::Temporal,
-                        _ => Level::State,
-                    },
-                },
-                // `[A]_v` and `<<A>>_v` are actions, unless A or v is temporal
-                Ast::BoxAction(..) | Ast::Temporal("<<>>_", _) => kids(w).max(Level::Action),
-                Ast::Temporal(..) => Level::Temporal,
-                Ast::Prime(_) | Ast::Unchanged(_) => kids(w).max(Level::Action),
-                // SANY's level of a call is its body's with the arguments in place of the
-                // parameters, so an argument the body never reads adds nothing. A call site
-                // already being walked is a recursive call, which its arguments' level stands
-                // for; the same operator called again elsewhere, as in an argument, is not
-                Ast::Apply(n, args) if let Ok(Some((b, e))) = g.user_call(env, n, args) => {
-                    nested(w, Entered::Call(a as *const Ast as usize), b, &e)
-                        .unwrap_or_else(|| kids(w))
-                }
-                // SANY levels a LET as its body, reaching only the definitions it calls
-                Ast::Let(defs, body) => walk(g, body, &g.bind_let(env, defs), w),
-                Ast::Ident(n) | Ast::Apply(n, _) => {
-                    let mut l = kids(w);
-                    match lookup(env, n) {
-                        Some(Bind::Lazy(b, e, _)) | Some(Bind::Op(_, _, b, e)) => {
-                            let (b, e) = (*b, e.clone());
-                            let key = Entered::Body(b as *const Ast as usize);
-                            l = l.max(nested(w, key, b, &e).unwrap_or(l));
-                        }
-                        Some(Bind::Val(_) | Bind::At(_)) => {}
-                        None if g.vars.contains(n) => {}
-                        None => {
-                            let name = g.subst.get(n.as_str()).map(|s| s.as_str()).unwrap_or(n);
-                            if let Some(d) = g.defs.get(name) {
-                                let k = &d.body as *const Ast as usize;
-                                let body = match w.defs.get(&k) {
-                                    Some(&l) => Some(l),
-                                    None => nested(w, Entered::Body(k), &d.body, &None),
-                                };
-                                if let Some(b) = body {
-                                    w.defs.insert(k, b);
-                                    l = l.max(b);
-                                }
-                            }
-                        }
-                    }
-                    l
-                }
-                _ => kids(w),
-            }
-        }
-        walk(g, a, env, &mut Walked::default())
+        crate::level::Levels(g).sany(a, env).into()
+    }
+
+    /// TLC's bound on the level of `a` (`getLevelBound`), which it sorts a PROPERTY's
+    /// conjuncts by (`SpecProcessor.processConfigProps`)
+    fn bound(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> Level {
+        crate::level::Levels(g).bound(a, env).into()
     }
 
     /// The body a name or call in a temporal formula stands for
@@ -1947,9 +1832,9 @@ impl<'a> Live<'a> {
     fn temporal_conjunct_in(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, depth: usize) -> bool {
         // a recursive operator is not unrolled, as TLC keeps it whole
         if depth > 256 {
-            return Self::level(g, a, env) == Level::Temporal;
+            return Self::bound(g, a, env) == Level::Temporal;
         }
-        if Self::level(g, a, env) != Level::Temporal {
+        if Self::bound(g, a, env) != Level::Temporal {
             return false;
         }
         match a {
@@ -1959,7 +1844,7 @@ impl<'a> Live<'a> {
             Ast::Quant(true, _, body) => Self::temporal_conjunct_in(g, body, env, depth + 1),
             Ast::Temporal("[]", xs) if xs.len() == 1 => match &xs[0] {
                 Ast::BoxAction(..) => false,
-                p => Self::level(g, p, env) != Level::State,
+                p => Self::bound(g, p, env) != Level::State,
             },
             _ => match Self::unfold(g, a, env) {
                 Ok(Some((b, e))) => Self::temporal_conjunct_in(g, b, &e, depth + 1),
@@ -2029,12 +1914,12 @@ impl<'a> Live<'a> {
     /// One conjunct of PROPERTY `name`, sitting at `at`
     fn conjunct(&mut self, g: &Gen<'a>, name: &str, at: Site, a: &'a Ast, env: &Env<'a>) -> R<()> {
         // TLC overflows its stack on a recursive definition here
-        if at.depth > 64 {
+        if at.depth > MAX_SPLIT_DEPTH {
             return Err(format!(
-                "PROPERTY {name}: its definitions name each other more than 64 deep"
+                "PROPERTY {name}: its definitions name each other more than {MAX_SPLIT_DEPTH} deep"
             ));
         }
-        let level = Self::level(g, a, env);
+        let level = Self::bound(g, a, env);
         match a {
             // TLC names each conjunct by where it is written (SpecProcessor.processConfigProps)
             Ast::And(xs) => {
@@ -2096,7 +1981,7 @@ impl<'a> Live<'a> {
         if self.split == Split::SafetyOnly {
             if let Ast::Temporal("[]", xs) = a
                 && let [p] = xs.as_slice()
-                && Self::level(g, p, env) == Level::State
+                && Self::bound(g, p, env) == Level::State
             {
                 self.always(by, p, env);
             }
@@ -2150,7 +2035,7 @@ impl<'a> Live<'a> {
                         );
                         self.actions.push((by.to_string(), k));
                     }
-                    p if Self::level(g, p, env) == Level::State => self.always(by, p, env),
+                    p if Self::bound(g, p, env) == Level::State => self.always(by, p, env),
                     _ => self.temporal_conjunct(g, name, a, env)?,
                 },
                 _ => self.temporal_conjunct(g, name, a, env)?,
@@ -2284,9 +2169,14 @@ impl<'a> Live<'a> {
             Ok((b, l, tf))
         };
         let live = |x: &'a Ast, e: &Env<'a>| Self::tlc_live(g, x, e, depth + 1);
-        // a node whose parts all stay below temporal level is one atom, as TLC rebuilds it
+        // a node whose parts all stay below temporal level is one atom, as TLC rebuilds it,
+        // at its parts' highest level (`LNConj.getLevel`): a part that is an action makes the
+        // node one, whatever SANY's level of the node
         let node = |kids: Vec<(Option<bool>, Level, Tf)>, and: bool| {
             let level = kids.iter().map(|k| k.1).max().unwrap_or(Level::State);
+            if level == Level::Action {
+                return Ok((None, Level::Action, Tf::Step(0, true)));
+            }
             if level < Level::Temporal {
                 return atom(a, env);
             }
@@ -2452,10 +2342,24 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// The level TLC keeps `a` at as a leaf of its tableau (`Liveness.astToLive`): SANY's,
+    /// or where that is constant, its bound on the level, a state predicate at 1 and an
+    /// action above
+    fn leaf_level(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> Level {
+        let levels = crate::level::Levels(g);
+        match levels.sany(a, env) {
+            crate::level::Level::Constant => match levels.bound(a, env) {
+                crate::level::Level::Constant | crate::level::Level::State => Level::State,
+                _ => Level::Action,
+            },
+            l => l.into(),
+        }
+    }
+
     /// `a` as one atom of TLC's tableau: its value when it is constant level, which TLC
     /// computes as it builds the tableau, and otherwise a predicate or action it keeps
     fn tlc_atom(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> TR<(Option<bool>, Level)> {
-        let level = Self::level(g, a, env);
+        let level = Self::leaf_level(g, a, env);
         if level == Level::Temporal {
             return Ok((None, Level::Temporal));
         }
@@ -2476,48 +2380,38 @@ impl<'a> Live<'a> {
         }
     }
 
-    /// Whether `a` is above constant level as SANY levels it, through the definitions and
-    /// operator arguments it reaches: TLC evaluates only a constant-level formula as it builds
-    /// the tableau, whatever its value would short-circuit
+    /// Whether TLC keeps `a` as a predicate or action in its tableau rather than evaluating
+    /// it as it builds the tableau (`Liveness.astToLive`): it translates a LET as its body, so
+    /// `(LET A == x = 0 IN TRUE) \/ <>P` folds to TRUE, and a name bound to an argument or a
+    /// LET definition as what it stands for; any other formula it evaluates where SANY levels
+    /// it constant and so does its bound (`getLevelBound`), which is never below SANY's level
     pub(crate) fn reads_state(
         g: &Gen<'a>,
         a: &'a Ast,
         env: &Env<'a>,
         seen: &mut Vec<usize>,
     ) -> bool {
-        // SANY levels a LET as its body, so a definition the body never calls is never read,
-        // and `(LET A == x = 0 IN TRUE) \/ <>P` folds to TRUE (`LetInNode.levelCheck`)
         if let Ast::Let(defs, body) = a {
             return Self::reads_state(g, body, &g.bind_let(env, defs), seen);
         }
-        let Some(n) = (match a {
-            Ast::Ident(n) | Ast::Apply(n, _) => Some(n),
-            _ => None,
-        }) else {
-            return crate::above_constant_shallow(a)
-                || warpspec_syntax::lower::children(a)
-                    .into_iter()
-                    .any(|c| Self::reads_state(g, c, env, seen));
-        };
-        let args = match a {
-            Ast::Apply(_, xs) => xs.as_slice(),
-            _ => &[],
-        };
-        if args.iter().any(|x| Self::reads_state(g, x, env, seen)) {
-            return true;
-        }
-        match lookup(env, n) {
-            Some(Bind::Lazy(b, e, _)) | Some(Bind::Op(_, _, b, e)) => {
-                let k = *b as *const Ast as usize;
-                if seen.contains(&k) {
-                    return false;
-                }
-                seen.push(k);
-                Self::reads_state(g, b, e, seen)
+        if let Ast::Ident(n) | Ast::Apply(n, _) = a
+            && let Some(Bind::Lazy(b, e, _) | Bind::Op(_, _, b, e)) = lookup(env, n)
+        {
+            let args = match a {
+                Ast::Apply(_, xs) => xs.as_slice(),
+                _ => &[],
+            };
+            if args.iter().any(|x| Self::reads_state(g, x, env, seen)) {
+                return true;
             }
-            Some(_) => false,
-            None => crate::above_constant(g, a, &mut std::collections::HashSet::new()),
+            let k = *b as *const Ast as usize;
+            if seen.contains(&k) {
+                return false;
+            }
+            seen.push(k);
+            return Self::reads_state(g, b, e, seen);
         }
+        crate::level::Levels(g).bound(a, env) > crate::level::Level::Constant
     }
 
     /// The atoms `ENABLED <<A>>_v` and `<<A>>_v`

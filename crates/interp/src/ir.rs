@@ -264,8 +264,8 @@ pub enum Expr {
 
 impl Expr {
     /// Calls `f` on each direct subexpression
-    pub fn each_child(&self, f: &mut dyn FnMut(&Expr)) {
-        let bind = |b: &Bind, f: &mut dyn FnMut(&Expr)| f(&b.set);
+    pub fn each_child<'a>(&'a self, f: &mut dyn FnMut(&'a Expr)) {
+        let bind = |b: &'a Bind, f: &mut dyn FnMut(&'a Expr)| f(&b.set);
         match self {
             Expr::Lit(_)
             | Expr::EvalError(_)

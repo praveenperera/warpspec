@@ -1,0 +1,1179 @@
+//! The level of a TLA+ expression, by one set of rules for every engine
+//!
+//! TLC asks two different questions about a formula's level, and each engine must ask the
+//! one TLC asks where TLC asks it ([`LevelSemantics`]):
+//!
+//! - SANY's level of a syntax node (`SemanticNode.getLevel`), which TLC reads to split the
+//!   SPECIFICATION and for `TLCCache`: a LET is the level of its body, and an operator's
+//!   argument counts only where the operator's body uses it.
+//! - TLC's bound on the level (`SymbolNodeValueLookupProvider.getLevelBound`), which decides
+//!   what TLC evaluates once at startup, how `SpecProcessor.processConfigProps` sorts a
+//!   PROPERTY's conjuncts and what `Liveness.astToLive` folds to a constant: every LET
+//!   definition and every argument counts, a parameter bound in the context counts as its
+//!   argument, and `ENABLED`, the action forms and the temporal operators are a fixed level
+//!   whatever their operands.
+//!
+//! The rules live in [`LevelWalk`], once, over [`Form`]: what a node is to them. Each engine
+//! only answers what a node is in its own representation ([`LevelHost`]); the lowered syntax
+//! tree has one shared walker ([`AstHost`]), which asks its engine only what a name stands
+//! for in its scope ([`AstLevelContext`]).
+
+use std::collections::HashMap;
+use std::hash::Hash;
+use std::marker::PhantomData;
+use std::rc::Rc;
+
+use warpspec_syntax::lower::{Ast, Def};
+
+pub use warpspec_syntax::resolved::Level;
+
+/// Which of TLC's two level questions a walk answers
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum LevelSemantics {
+    /// SANY's level of a syntax node (`SemanticNode.getLevel`): a LET is its body, a called
+    /// operator's parameters stand for the call's arguments, so an argument the body never
+    /// reads adds nothing, and `ENABLED`, `[A]_v`, `<<A>>_v`, a prime, `UNCHANGED` and
+    /// `\cdot` take the most of their own level and their operands'. A formal parameter of
+    /// the scope the walk starts in is a constant, whatever argument a run binds it to
+    SanyLexical,
+    /// TLC's bound on the level (`getLevelBound`): every LET definition counts, used or not,
+    /// and every argument of a call, while the called body reads its parameters as
+    /// constants; a parameter the context binds to an argument counts as that argument
+    /// (`LazyValue`); `ENABLED` is a state level, the action forms an action level and the
+    /// temporal forms a temporal level, without reading their operands; an operator TLC
+    /// implements in Java counts at least its declared `minLevel` ([`java_min_level`]),
+    /// where SANY reads the operator's TLA+ definition ([`JavaOp`])
+    TlcBound,
+}
+
+/// How many definitions, arguments and bindings deep a level walk, or the translation of a
+/// PROPERTY into TLC's liveness checks, unfolds names before it gives up, shared by every
+/// engine so none gives up where another does not
+pub const MAX_UNFOLD_DEPTH: u32 = 256;
+
+/// How many definitions deep the split of the SPECIFICATION or a PROPERTY into the parts TLC
+/// checks follows names before it refuses: TLC overflows its own stack on a recursive
+/// definition there
+pub const MAX_SPLIT_DEPTH: u32 = 64;
+
+/// The least level TLC gives the operator it implements in Java under `name`, its
+/// `@TLAPlusOperator(minLevel = ...)`, where that is above constant: such an operator reads
+/// the checker's state or the world, so TLC evaluates a definition calling it at each use
+/// rather than once at startup. The caller makes sure `name` names that operator, not a
+/// definition of the spec's own
+pub fn java_min_level(name: &str) -> Option<Level> {
+    match name {
+        // tla2tools' `TLCGetSet.TLCGet`, `TLCExt.Trace` and `TLCExt.CounterExample`, and
+        // CommunityModules' `IOUtils` operators that start a process
+        "TLCGet" | "Trace" | "CounterExample" | "IOExec" | "IOEnvExec" | "IOExecTemplate"
+        | "IOEnvExecTemplate" => Some(Level::State),
+        // `TLCExt.PickSuccessor`
+        "PickSuccessor" => Some(Level::Action),
+        _ => None,
+    }
+}
+
+/// [`java_min_level`] of the operator `name` of the module `module`, where that is one of
+/// the modules TLC implements such operators of in Java
+pub fn java_min_level_in(module: &str, name: &str) -> Option<Level> {
+    match module {
+        "TLC" | "TLCExt" | "IOUtils" => java_min_level(name),
+        _ => None,
+    }
+}
+
+/// An operator TLC implements in Java with a `minLevel` above constant
+/// ([`java_min_level`]), which the two level questions read differently
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct JavaOp {
+    min_level: Level,
+    sany_reads_args: bool,
+}
+
+impl JavaOp {
+    /// The operator `name`, where the caller makes sure the name is the built-in's
+    pub fn named(name: &str) -> Option<Self> {
+        Some(Self {
+            min_level: java_min_level(name)?,
+            // SANY reads the TLA+ definition, not the Java: `PickSuccessor(exp)` is
+            // `IF exp THEN TRUE ELSE ...`, and every other one a `CHOOSE` or `TRUE` that
+            // reads none of its parameters
+            sany_reads_args: name == "PickSuccessor",
+        })
+    }
+
+    /// The operator `name` of the module `module` ([`java_min_level_in`])
+    pub fn in_module(module: &str, name: &str) -> Option<Self> {
+        java_min_level_in(module, name)?;
+        Self::named(name)
+    }
+
+    /// The level TLC gives a call whatever its arguments, its `minLevel`
+    pub fn min_level(self) -> Level {
+        self.min_level
+    }
+
+    /// The level a call counts at least under `sem`, and whether its arguments count too
+    pub fn read(self, sem: LevelSemantics) -> (Level, bool) {
+        match sem {
+            LevelSemantics::TlcBound => (self.min_level, true),
+            LevelSemantics::SanyLexical => (Level::Constant, self.sany_reads_args),
+        }
+    }
+}
+
+/// The level whose rank (0 constant, 1 state, 2 action, 3 temporal) is `r`, a rank past 3
+/// being temporal
+pub const fn from_rank(r: u8) -> Level {
+    match r {
+        0 => Level::Constant,
+        1 => Level::State,
+        2 => Level::Action,
+        _ => Level::Temporal,
+    }
+}
+
+/// The rank of `l`: 0 constant, 1 state, 2 action, 3 temporal
+pub const fn rank(l: Level) -> u8 {
+    match l {
+        Level::Constant => 0,
+        Level::State => 1,
+        Level::Action => 2,
+        Level::Temporal => 3,
+    }
+}
+
+/// What one node is to the level rules, with the nodes below it that they read
+pub enum Form<N, K> {
+    /// A state variable
+    Variable,
+    /// A value: a literal, a bound name, a declared constant, a formal parameter
+    Constant,
+    /// A prime, `UNCHANGED`, `[A]_v`, `<<A>>_v` or `\cdot`, over its operands
+    Action(Vec<N>),
+    /// `ENABLED`, over its operand
+    Enabled(Vec<N>),
+    /// `[]`, `<>`, `~>`, `WF`, `SF`, `\AA`, `\EE` or `-+->`
+    Temporal,
+    /// A LET: under [`LevelSemantics::TlcBound`] the bodies of its definitions, which the
+    /// host reads with their parameters and the definitions before them as constants, and
+    /// its body, where the host reads the definitions' names as constants; under
+    /// [`LevelSemantics::SanyLexical`] only its body, where the host binds the definitions
+    Let { defs: Vec<N>, body: N },
+    /// A name or an operator applied to arguments: the least level the operator has whatever
+    /// its arguments (constant, or a Java operator's `minLevel`), its arguments, and what it
+    /// unfolds to, if anything. Under [`LevelSemantics::SanyLexical`] the host binds the
+    /// unfolded body's parameters to the arguments, which then count only through the body;
+    /// under [`LevelSemantics::TlcBound`] the body reads its parameters as constants and
+    /// every argument counts
+    Use {
+        least: Level,
+        args: Vec<N>,
+        unfold: Option<Unfold<N, K>>,
+    },
+    /// Any other node, which is as high as its highest operand
+    Other(Vec<N>),
+}
+
+/// The body a name stands for
+pub struct Unfold<N, K> {
+    /// The definition's identity, which a walk meeting it again inside itself stops at, as
+    /// TLC's walk binds the operator being walked to a constant (`Context.cons(op, ValOne)`)
+    pub key: K,
+    pub body: N,
+    /// Whether the body's level is the same wherever it is reached, so a walk may keep it:
+    /// a definition of the module's, not a parameter's argument or a closure over a scope
+    pub memo: bool,
+}
+
+/// One engine's representation of formulas, which the level rules walk
+pub trait LevelHost {
+    /// A node with the scope it is read in
+    type Node;
+    /// The identity of a definition, see [`Unfold::key`]
+    type Key: Clone + Eq + Hash;
+
+    /// What `node` is to the rules of `sem`
+    fn form(&self, node: &Self::Node, sem: LevelSemantics) -> Form<Self::Node, Self::Key>;
+}
+
+/// The level of `node` under `sem`
+pub fn level_of<H: LevelHost>(host: H, node: &H::Node, sem: LevelSemantics) -> Level {
+    LevelWalk::new(host, sem).level(node)
+}
+
+/// A walk of one host's formulas under one semantics, which keeps the level of each
+/// definition it finished across the questions asked of it
+pub struct LevelWalk<H: LevelHost> {
+    host: H,
+    sem: LevelSemantics,
+    /// The definitions being walked, outermost first
+    open: Vec<H::Key>,
+    done: HashMap<H::Key, Level>,
+}
+
+/// What a walk of one node found
+struct Found {
+    level: Level,
+    /// The outermost open definition, by its depth in [`LevelWalk::open`], that the walk met
+    /// again and stopped at; a definition below that one read less than it would alone, so
+    /// its level is not kept
+    cut: usize,
+    /// Whether the walk gave up past [`MAX_UNFOLD_DEPTH`]
+    deep: bool,
+}
+
+impl Found {
+    fn at(level: Level) -> Self {
+        Found {
+            level,
+            cut: usize::MAX,
+            deep: false,
+        }
+    }
+
+    fn join(&mut self, o: Found) {
+        self.level = self.level.max(o.level);
+        self.cut = self.cut.min(o.cut);
+        self.deep |= o.deep;
+    }
+}
+
+impl<H: LevelHost> LevelWalk<H> {
+    /// A walk of `host`'s formulas under `sem`, which has kept no level yet
+    pub fn new(host: H, sem: LevelSemantics) -> Self {
+        LevelWalk {
+            host,
+            sem,
+            open: Vec::new(),
+            done: HashMap::new(),
+        }
+    }
+
+    /// The level of `node`; past [`MAX_UNFOLD_DEPTH`] unfoldings it is temporal, the highest,
+    /// so a question about a formula nested too deep to tell never takes it for a constant
+    pub fn level(&mut self, node: &H::Node) -> Level {
+        self.node(node).level
+    }
+
+    fn all(&mut self, nodes: &[H::Node]) -> Found {
+        let mut f = Found::at(Level::Constant);
+        for n in nodes {
+            f.join(self.node(n));
+        }
+        f
+    }
+
+    fn node(&mut self, node: &H::Node) -> Found {
+        let tlc = self.sem == LevelSemantics::TlcBound;
+        match self.host.form(node, self.sem) {
+            Form::Variable => Found::at(Level::State),
+            Form::Constant => Found::at(Level::Constant),
+            Form::Temporal => Found::at(Level::Temporal),
+            Form::Action(_) if tlc => Found::at(Level::Action),
+            Form::Action(kids) => {
+                let mut f = self.all(&kids);
+                f.level = f.level.max(Level::Action);
+                f
+            }
+            Form::Enabled(_) if tlc => Found::at(Level::State),
+            Form::Enabled(kids) => {
+                let mut f = self.all(&kids);
+                if f.level != Level::Temporal {
+                    f.level = Level::State;
+                }
+                f
+            }
+            Form::Let { defs, body } => {
+                let mut f = if tlc {
+                    self.all(&defs)
+                } else {
+                    Found::at(Level::Constant)
+                };
+                f.join(self.node(&body));
+                f
+            }
+            Form::Use {
+                least,
+                args,
+                unfold,
+            } => {
+                let mut f = Found::at(least);
+                match unfold {
+                    Some(u) if tlc => {
+                        f.join(self.all(&args));
+                        f.join(self.unfold(u));
+                    }
+                    Some(u) => match self.unfold_open(&u.key) {
+                        // a definition met again inside itself is its arguments, as TLC's
+                        // walk finds the operator bound to a constant there
+                        Some(cut) => {
+                            f.join(self.all(&args));
+                            f.cut = f.cut.min(cut);
+                        }
+                        None => f.join(self.unfold(u)),
+                    },
+                    None => f.join(self.all(&args)),
+                }
+                f
+            }
+            Form::Other(kids) => self.all(&kids),
+        }
+    }
+
+    /// The depth in [`Self::open`] of the definition `key`, if it is being walked
+    fn unfold_open(&self, key: &H::Key) -> Option<usize> {
+        self.open.iter().position(|k| k == key)
+    }
+
+    fn unfold(&mut self, u: Unfold<H::Node, H::Key>) -> Found {
+        // a level kept from another scope is no answer for a body read in this one
+        if u.memo
+            && let Some(&l) = self.done.get(&u.key)
+        {
+            return Found::at(l);
+        }
+        if let Some(cut) = self.unfold_open(&u.key) {
+            return Found {
+                level: Level::Constant,
+                cut,
+                deep: false,
+            };
+        }
+        if self.open.len() >= MAX_UNFOLD_DEPTH as usize {
+            return Found {
+                level: Level::Temporal,
+                cut: usize::MAX,
+                deep: true,
+            };
+        }
+        let at = self.open.len();
+        self.open.push(u.key.clone());
+        let mut f = self.node(&u.body);
+        self.open.pop();
+        // a walk that stopped only at this definition itself read all it reads
+        if f.cut >= at {
+            f.cut = usize::MAX;
+            if u.memo && !f.deep {
+                self.done.insert(u.key, f.level);
+            }
+        }
+        f
+    }
+}
+
+/// What a name stands for in the scope it is read in, as an engine resolves it
+pub enum Resolved<'a, E> {
+    /// A state variable
+    Variable,
+    /// A value: a declared constant or the cfg's value of a name, a bound value
+    Constant,
+    /// An operator with no body the walk unfolds, a built-in or a Java operator, of at least
+    /// this level; its arguments count
+    Opaque(Level),
+    /// An operator of this level, whatever its arguments
+    Fixed(Level),
+    /// A definition, a LET's, an operator parameter's or a parameter's argument, to read in
+    /// `env`: under [`LevelSemantics::SanyLexical`] `env` binds a called operator's
+    /// parameters to the arguments; under [`LevelSemantics::TlcBound`] it leaves them
+    /// unbound, so they read as constants
+    Unfold {
+        /// The definition's identity: the address of its body
+        key: usize,
+        body: &'a Ast,
+        env: E,
+        /// See [`Unfold::memo`]
+        memo: bool,
+    },
+}
+
+/// What an engine tells the shared walker of the lowered syntax tree: what a name stands for
+/// in a scope of its own representation
+pub trait AstLevelContext<'a> {
+    /// The engine's scope
+    type Env: Clone;
+
+    /// What `name`, applied to `args` (none for a bare name), stands for in `env` under `sem`
+    fn resolve(
+        &self,
+        name: &'a str,
+        args: &'a [Ast],
+        env: &Self::Env,
+        sem: LevelSemantics,
+    ) -> Resolved<'a, Self::Env>;
+
+    /// `env` with the LET definitions `defs` bound, which [`LevelSemantics::SanyLexical`]
+    /// reads its body in
+    fn bind_let(&self, env: &Self::Env, defs: &'a [Rc<Def>]) -> Self::Env;
+}
+
+impl<'a, C: AstLevelContext<'a>> AstLevelContext<'a> for &C {
+    type Env = C::Env;
+
+    fn resolve(
+        &self,
+        name: &'a str,
+        args: &'a [Ast],
+        env: &Self::Env,
+        sem: LevelSemantics,
+    ) -> Resolved<'a, Self::Env> {
+        (**self).resolve(name, args, env, sem)
+    }
+
+    fn bind_let(&self, env: &Self::Env, defs: &'a [Rc<Def>]) -> Self::Env {
+        (**self).bind_let(env, defs)
+    }
+}
+
+/// Names bound inside a formula the walk entered, which read as constants: a quantifier's,
+/// a LAMBDA's parameters, and under [`LevelSemantics::TlcBound`] a LET's definitions
+#[derive(Clone, Default)]
+pub struct Bound<'a>(Option<Rc<(&'a str, Bound<'a>)>>);
+
+impl<'a> Bound<'a> {
+    fn with(&self, names: impl IntoIterator<Item = &'a str>) -> Bound<'a> {
+        names
+            .into_iter()
+            .fold(self.clone(), |up, n| Bound(Some(Rc::new((n, up)))))
+    }
+
+    fn has(&self, n: &str) -> bool {
+        let mut b = &self.0;
+        while let Some(f) = b {
+            if f.0 == n {
+                return true;
+            }
+            b = &(f.1).0;
+        }
+        false
+    }
+}
+
+/// A lowered expression in an engine's scope, with the names bound inside it since
+pub struct AstNode<'a, E> {
+    pub ast: &'a Ast,
+    pub env: E,
+    pub bound: Bound<'a>,
+}
+
+impl<'a, E> AstNode<'a, E> {
+    /// `ast` read in `env`, with no name bound inside it yet
+    pub fn new(ast: &'a Ast, env: E) -> Self {
+        AstNode {
+            ast,
+            env,
+            bound: Bound::default(),
+        }
+    }
+}
+
+/// The shared walker of the lowered syntax tree, over one engine's scopes
+pub struct AstHost<'a, C> {
+    ctx: C,
+    ast: PhantomData<&'a Ast>,
+}
+
+impl<'a, C: AstLevelContext<'a>> AstHost<'a, C> {
+    /// The walker over the scopes `ctx` resolves names in
+    pub fn new(ctx: C) -> Self {
+        AstHost {
+            ctx,
+            ast: PhantomData,
+        }
+    }
+}
+
+/// The level of `ast` read in `env` under `sem`
+pub fn ast_level<'a, C: AstLevelContext<'a>>(
+    ctx: C,
+    ast: &'a Ast,
+    env: &C::Env,
+    sem: LevelSemantics,
+) -> Level {
+    level_of(AstHost::new(ctx), &AstNode::new(ast, env.clone()), sem)
+}
+
+impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
+    type Node = AstNode<'a, C::Env>;
+    type Key = usize;
+
+    fn form(&self, n: &Self::Node, sem: LevelSemantics) -> Form<Self::Node, usize> {
+        let kid = |a: &'a Ast| AstNode {
+            ast: a,
+            env: n.env.clone(),
+            bound: n.bound.clone(),
+        };
+        let under = |a: &'a Ast, names: Vec<&'a str>| AstNode {
+            ast: a,
+            env: n.env.clone(),
+            bound: n.bound.with(names),
+        };
+        let kids = |xs: Vec<&'a Ast>| xs.into_iter().map(kid).collect::<Vec<_>>();
+        match n.ast {
+            Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::At => Form::Constant,
+            Ast::Ident(x) | Ast::Apply(x, _) => {
+                let args: &'a [Ast] = match n.ast {
+                    Ast::Apply(_, args) => args,
+                    _ => &[],
+                };
+                let args_kids = || args.iter().map(kid).collect::<Vec<_>>();
+                if n.bound.has(x) {
+                    return if args.is_empty() {
+                        Form::Constant
+                    } else {
+                        Form::Use {
+                            least: Level::Constant,
+                            args: args_kids(),
+                            unfold: None,
+                        }
+                    };
+                }
+                match self.ctx.resolve(x, args, &n.env, sem) {
+                    Resolved::Variable => Form::Variable,
+                    Resolved::Constant if args.is_empty() => Form::Constant,
+                    Resolved::Constant => Form::Use {
+                        least: Level::Constant,
+                        args: args_kids(),
+                        unfold: None,
+                    },
+                    Resolved::Opaque(least) => Form::Use {
+                        least,
+                        args: args_kids(),
+                        unfold: None,
+                    },
+                    Resolved::Fixed(least) => Form::Use {
+                        least,
+                        args: Vec::new(),
+                        unfold: None,
+                    },
+                    // a LAMBDA an operator parameter stands for leaves its own parameters
+                    // unbound, so its arguments count beside its body: never below SANY's
+                    // level, above it only where the LAMBDA ignores an argument
+                    Resolved::Unfold {
+                        body: lambda @ Ast::Lambda(..),
+                        env,
+                        ..
+                    } if !args.is_empty() => {
+                        let mut kids = args_kids();
+                        kids.push(AstNode::new(lambda, env));
+                        Form::Other(kids)
+                    }
+                    Resolved::Unfold {
+                        key,
+                        body,
+                        env,
+                        memo,
+                    } => Form::Use {
+                        least: Level::Constant,
+                        args: args_kids(),
+                        unfold: Some(Unfold {
+                            key,
+                            body: AstNode::new(body, env),
+                            memo,
+                        }),
+                    },
+                }
+            }
+            Ast::Prime(x) | Ast::Unchanged(x) => Form::Action(vec![kid(x)]),
+            Ast::BoxAction(a, v) => Form::Action(vec![kid(a), kid(v)]),
+            Ast::Bin("\\cdot", a, b) => Form::Action(vec![kid(a), kid(b)]),
+            Ast::Temporal("ENABLED", xs) => Form::Enabled(xs.iter().map(kid).collect()),
+            Ast::Temporal("<<>>_", xs) => Form::Action(xs.iter().map(kid).collect()),
+            Ast::Temporal(..) => Form::Temporal,
+            Ast::Let(defs, body) => match sem {
+                LevelSemantics::SanyLexical => Form::Let {
+                    defs: Vec::new(),
+                    body: AstNode {
+                        ast: body,
+                        env: self.ctx.bind_let(&n.env, defs),
+                        bound: n.bound.clone(),
+                    },
+                },
+                // TLC walks each definition with those before it bound to a constant, and the
+                // body with all of them so
+                LevelSemantics::TlcBound => {
+                    let names: Vec<&'a str> = defs.iter().map(|d| d.name.as_str()).collect();
+                    let defs = defs
+                        .iter()
+                        .map(|d| {
+                            let mut b = names.clone();
+                            b.extend(d.params.iter().map(String::as_str));
+                            under(&d.body, b)
+                        })
+                        .collect();
+                    Form::Let {
+                        defs,
+                        body: under(body, names),
+                    }
+                }
+            },
+            Ast::Lambda(ps, body) => {
+                Form::Other(vec![under(body, ps.iter().map(String::as_str).collect())])
+            }
+            Ast::Quant(_, bs, body) | Ast::FuncCons(bs, body) | Ast::SetMap(body, bs) => {
+                let mut v: Vec<_> = bs.iter().map(|b| kid(&b.set)).collect();
+                let names = bs.iter().flat_map(|b| b.names.iter().map(String::as_str));
+                v.push(under(body, names.collect()));
+                Form::Other(v)
+            }
+            Ast::Choose(b, body) | Ast::SetFilter(b, body) => Form::Other(vec![
+                kid(&b.set),
+                under(body, b.names.iter().map(String::as_str).collect()),
+            ]),
+            a => Form::Other(kids(warpspec_syntax::lower::children(a))),
+        }
+    }
+}
+
+/// A scope of the lowered syntax tree: the names a walk bound as it unfolded calls and LETs,
+/// over an engine's own scope `R` beneath them
+pub struct LexScope<'a, R> {
+    /// The engine's scope, which binds what the walk did not
+    pub outer: R,
+    local: Option<Rc<LexFrame<'a, R>>>,
+}
+
+impl<'a, R: Clone> Clone for LexScope<'a, R> {
+    fn clone(&self) -> Self {
+        LexScope {
+            outer: self.outer.clone(),
+            local: self.local.clone(),
+        }
+    }
+}
+
+struct LexFrame<'a, R> {
+    name: &'a str,
+    b: LexBinding<'a, R>,
+    up: Option<Rc<LexFrame<'a, R>>>,
+}
+
+enum LexBinding<'a, R> {
+    /// A parameter of a body [`LevelSemantics::TlcBound`] reads, a constant there
+    Constant,
+    /// A parameter bound to its argument, or a LET definition without parameters, read in
+    /// its scope
+    Lazy(&'a Ast, LexScope<'a, R>),
+    /// A LET definition with parameters, and its scope
+    Op(&'a Def, LexScope<'a, R>),
+}
+
+fn key(a: &Ast) -> usize {
+    a as *const Ast as usize
+}
+
+impl<'a, R: Clone> LexScope<'a, R> {
+    /// The engine's scope `outer`, with no name the walk bound
+    pub fn new(outer: R) -> Self {
+        LexScope { outer, local: None }
+    }
+
+    fn bind(&self, name: &'a str, b: LexBinding<'a, R>) -> Self {
+        LexScope {
+            outer: self.outer.clone(),
+            local: Some(Rc::new(LexFrame {
+                name,
+                b,
+                up: self.local.clone(),
+            })),
+        }
+    }
+
+    /// This scope with `names` bound to constants
+    pub fn constants(&self, names: impl IntoIterator<Item = &'a str>) -> Self {
+        names
+            .into_iter()
+            .fold(self.clone(), |s, n| s.bind(n, LexBinding::Constant))
+    }
+
+    /// The scope a body with `params` is read in, below `self`, when called with `args` from
+    /// `caller`: under [`LevelSemantics::SanyLexical`] each parameter stands for its argument,
+    /// under [`LevelSemantics::TlcBound`] each is a constant
+    pub fn call(
+        &self,
+        params: &'a [String],
+        args: &'a [Ast],
+        caller: &Self,
+        sem: LevelSemantics,
+    ) -> Self {
+        params.iter().enumerate().fold(self.clone(), |s, (i, p)| {
+            let b = match (sem, args.get(i)) {
+                (LevelSemantics::SanyLexical, Some(a)) => LexBinding::Lazy(a, caller.clone()),
+                _ => LexBinding::Constant,
+            };
+            s.bind(p, b)
+        })
+    }
+
+    /// This scope with the LET definitions `defs` bound, each read in the scope before it
+    pub fn bind_let(&self, defs: &'a [Rc<Def>]) -> Self {
+        defs.iter().fold(self.clone(), |s, d| {
+            let b = if d.params.is_empty() {
+                LexBinding::Lazy(&d.body, s.clone())
+            } else {
+                LexBinding::Op(d, s.clone())
+            };
+            s.bind(&d.name, b)
+        })
+    }
+
+    /// What `n` applied to `args` stands for among the names the walk bound, if it bound it
+    pub fn resolve_local(
+        &self,
+        n: &str,
+        args: &'a [Ast],
+        sem: LevelSemantics,
+    ) -> Option<Resolved<'a, Self>> {
+        let mut f = &self.local;
+        while let Some(x) = f {
+            if x.name == n {
+                return Some(match &x.b {
+                    LexBinding::Constant => Resolved::Constant,
+                    LexBinding::Lazy(b, e) => Resolved::Unfold {
+                        key: key(b),
+                        body: b,
+                        env: e.clone(),
+                        memo: false,
+                    },
+                    LexBinding::Op(d, e) => Resolved::Unfold {
+                        key: key(&d.body),
+                        body: &d.body,
+                        env: e.call(&d.params, args, self, sem),
+                        memo: false,
+                    },
+                });
+            }
+            f = &x.up;
+        }
+        None
+    }
+}
+
+/// What a name the walk did not bind stands for at the top of a module
+pub enum Global<'a> {
+    Variable,
+    /// A declared constant, or a name with a value
+    Constant,
+    /// An operator with no body the walk reads, a built-in, of at least this level
+    Opaque(Level),
+    /// An operator TLC implements in Java
+    Java(JavaOp),
+    /// A module's definition
+    Def(&'a Def),
+}
+
+impl<'a> Global<'a> {
+    /// What the name standing for this, applied to `args` in `caller`, is to the walk, a
+    /// definition's body read in the engine's top scope `top`
+    pub fn resolve<R: Clone>(
+        self,
+        args: &'a [Ast],
+        caller: &LexScope<'a, R>,
+        top: R,
+        sem: LevelSemantics,
+    ) -> Resolved<'a, LexScope<'a, R>> {
+        match self {
+            Global::Variable => Resolved::Variable,
+            Global::Constant => Resolved::Constant,
+            Global::Opaque(l) => Resolved::Opaque(l),
+            Global::Java(op) => match op.read(sem) {
+                (l, true) => Resolved::Opaque(l),
+                (l, false) => Resolved::Fixed(l),
+            },
+            Global::Def(d) => Resolved::Unfold {
+                key: key(&d.body),
+                body: &d.body,
+                env: LexScope::new(top).call(&d.params, args, caller, sem),
+                // a body whose parameters stand for the arguments is a different level at
+                // each call
+                memo: sem == LevelSemantics::TlcBound || d.params.is_empty(),
+            },
+        }
+    }
+}
+
+/// What an engine tells the shared walker about a module's names, for formulas read at the
+/// top of the module
+pub trait ModuleNames<'a> {
+    /// What the name `n` stands for at the top of the module
+    fn global(&self, n: &str) -> Global<'a>;
+}
+
+/// The level context of a module whose names `N` resolves, for formulas read at its top
+#[derive(Clone, Copy)]
+pub struct ModuleLevels<N>(pub N);
+
+impl<'a, N: ModuleNames<'a>> AstLevelContext<'a> for ModuleLevels<N> {
+    type Env = LexScope<'a, ()>;
+
+    fn resolve(
+        &self,
+        n: &'a str,
+        args: &'a [Ast],
+        env: &Self::Env,
+        sem: LevelSemantics,
+    ) -> Resolved<'a, Self::Env> {
+        if let Some(r) = env.resolve_local(n, args, sem) {
+            return r;
+        }
+        self.0.global(n).resolve(args, env, (), sem)
+    }
+
+    fn bind_let(&self, env: &Self::Env, defs: &'a [Rc<Def>]) -> Self::Env {
+        env.bind_let(defs)
+    }
+}
+
+/// The level of `a` read at the top of the module whose names `names` resolves
+pub fn module_level<'a, N: ModuleNames<'a>>(names: N, a: &'a Ast, sem: LevelSemantics) -> Level {
+    ast_level(ModuleLevels(names), a, &LexScope::new(()), sem)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::{HashMap, HashSet};
+
+    use LevelSemantics::{SanyLexical, TlcBound};
+
+    /// A module's names: its variables and definitions, any other name a constant
+    struct Module {
+        vars: HashSet<&'static str>,
+        defs: HashMap<String, Rc<Def>>,
+    }
+
+    fn leak<T>(x: T) -> &'static T {
+        Box::leak(Box::new(x))
+    }
+
+    impl ModuleNames<'static> for &Module {
+        fn global(&self, n: &str) -> Global<'static> {
+            if self.vars.contains(n) {
+                return Global::Variable;
+            }
+            if let Some(op) = JavaOp::named(n) {
+                return Global::Java(op);
+            }
+            match self.defs.get(n) {
+                Some(d) => {
+                    let d: &'static Rc<Def> = leak(Rc::clone(d));
+                    Global::Def(d)
+                }
+                None => Global::Constant,
+            }
+        }
+    }
+
+    fn id(n: &str) -> Ast {
+        Ast::Ident(n.into())
+    }
+
+    fn app(n: &str, args: Vec<Ast>) -> Ast {
+        Ast::Apply(n.into(), args)
+    }
+
+    fn eq(a: Ast, b: Ast) -> Ast {
+        Ast::Bin("=", Box::new(a), Box::new(b))
+    }
+
+    fn def(name: &str, params: &[&str], body: Ast) -> Rc<Def> {
+        Rc::new(Def {
+            name: name.into(),
+            params: params.iter().map(|p| p.to_string()).collect(),
+            op_arity: vec![0; params.len()],
+            body,
+        })
+    }
+
+    /// `VARIABLE x, y` with `Ignore(a) == TRUE`, `Same(a) == a`, `Rec(n) == Rec(n) \/ x' = 0`,
+    /// `Loop == Loop` and `Call(F(_), a) == F(a)`
+    fn module() -> Module {
+        let prime_x = Ast::Prime(Box::new(id("x")));
+        let defs = [
+            def("Ignore", &["a"], Ast::Bool(true)),
+            def("Same", &["a"], id("a")),
+            def(
+                "Rec",
+                &["n"],
+                Ast::Or(vec![app("Rec", vec![id("n")]), eq(prime_x, Ast::Num(0))]),
+            ),
+            def("Loop", &[], id("Loop")),
+            Rc::new(Def {
+                name: "Call".into(),
+                params: vec!["F".into(), "a".into()],
+                op_arity: vec![1, 0],
+                body: app("F", vec![id("a")]),
+            }),
+        ];
+        Module {
+            vars: ["x", "y"].into_iter().collect(),
+            defs: defs.into_iter().map(|d| (d.name.clone(), d)).collect(),
+        }
+    }
+
+    /// The level of `a` read at the module's top under SANY's rules and TLC's bound
+    fn both(m: &Module, a: Ast) -> (Level, Level) {
+        let a: &'static Ast = leak(a);
+        (
+            module_level(m, a, SanyLexical),
+            module_level(m, a, TlcBound),
+        )
+    }
+
+    #[test]
+    fn sany_and_tlc_levels_tell_apart_what_tlc_tells_apart() {
+        use Level::{Action, Constant, State, Temporal};
+        let m = module();
+        let x = || id("x");
+        let px = || Ast::Prime(Box::new(x()));
+        let enabled = |e: Ast| Ast::Temporal("ENABLED", vec![e]);
+        let always = |e: Ast| Ast::Temporal("[]", vec![e]);
+        let let_in = |defs: Vec<Rc<Def>>, body: Ast| Ast::Let(defs, Box::new(body));
+        let cases: Vec<(&str, Ast, Level, Level)> = vec![
+            ("a numeral", Ast::Num(1), Constant, Constant),
+            ("a variable", x(), State, State),
+            (
+                "an unknown name, a declared constant",
+                id("N"),
+                Constant,
+                Constant,
+            ),
+            ("a prime", px(), Action, Action),
+            ("UNCHANGED", Ast::Unchanged(Box::new(x())), Action, Action),
+            (
+                "[A]_v",
+                Ast::BoxAction(Box::new(eq(px(), Ast::Num(1))), Box::new(x())),
+                Action,
+                Action,
+            ),
+            (
+                "<<A>>_v",
+                Ast::Temporal("<<>>_", vec![eq(px(), Ast::Num(1)), x()]),
+                Action,
+                Action,
+            ),
+            (
+                "\\cdot",
+                Ast::Bin("\\cdot", Box::new(px()), Box::new(px())),
+                Action,
+                Action,
+            ),
+            (
+                "ENABLED of an action",
+                enabled(eq(px(), Ast::Num(1))),
+                State,
+                State,
+            ),
+            // SANY takes ENABLED as high as a temporal operand; TLC's bound is a state level
+            (
+                "ENABLED of a temporal formula",
+                enabled(always(x())),
+                Temporal,
+                State,
+            ),
+            // the action forms reach their operands' temporal level in SANY only
+            (
+                "a prime of a temporal formula",
+                Ast::Prime(Box::new(always(x()))),
+                Temporal,
+                Action,
+            ),
+            ("[]", always(Ast::Bool(true)), Temporal, Temporal),
+            ("<>", Ast::Temporal("<>", vec![x()]), Temporal, Temporal),
+            (
+                "~>",
+                Ast::Temporal("~>", vec![x(), x()]),
+                Temporal,
+                Temporal,
+            ),
+            (
+                "WF",
+                Ast::Temporal("WF", vec![x(), eq(px(), Ast::Num(1))]),
+                Temporal,
+                Temporal,
+            ),
+            (
+                "SF",
+                Ast::Temporal("SF", vec![x(), eq(px(), Ast::Num(1))]),
+                Temporal,
+                Temporal,
+            ),
+            // an argument the operator never reads adds nothing to SANY's level, and counts
+            // in TLC's bound
+            (
+                "an unused argument",
+                app("Ignore", vec![px()]),
+                Constant,
+                Action,
+            ),
+            ("a used argument", app("Same", vec![x()]), State, State),
+            // a LET is its body to SANY, and TLC's bound counts every definition
+            (
+                "an unused LET definition",
+                let_in(vec![def("u", &[], x())], Ast::Num(0)),
+                Constant,
+                State,
+            ),
+            (
+                "a used LET definition",
+                let_in(vec![def("u", &[], px())], id("u")),
+                Action,
+                Action,
+            ),
+            (
+                "a LET operator applied to a variable",
+                let_in(
+                    vec![def(
+                        "f",
+                        &["p"],
+                        Ast::Bin("+", Box::new(id("p")), Box::new(Ast::Num(1))),
+                    )],
+                    app("f", vec![x()]),
+                ),
+                State,
+                State,
+            ),
+            (
+                "a LAMBDA's parameter",
+                Ast::Lambda(vec!["p".into()], Box::new(id("p"))),
+                Constant,
+                Constant,
+            ),
+            (
+                "a quantifier over a constant set reading its bound name",
+                Ast::Quant(
+                    true,
+                    vec![warpspec_syntax::lower::Bound {
+                        names: vec!["i".into()],
+                        tuple: false,
+                        set: id("S"),
+                        shares_set: false,
+                    }],
+                    Box::new(eq(id("i"), Ast::Num(1))),
+                ),
+                Constant,
+                Constant,
+            ),
+            (
+                "CHOOSE over a variable",
+                Ast::Choose(
+                    Box::new(warpspec_syntax::lower::Bound {
+                        names: vec!["i".into()],
+                        tuple: false,
+                        set: x(),
+                        shares_set: false,
+                    }),
+                    Box::new(Ast::Bool(true)),
+                ),
+                State,
+                State,
+            ),
+            // SANY reads a Java operator's TLA+ definition, TLC's bound its `minLevel`
+            (
+                "TLCGet, a Java operator above constant",
+                app("TLCGet", vec![Ast::Num(0)]),
+                Constant,
+                State,
+            ),
+            (
+                "IOExec of a state, whose definition reads no parameter",
+                app("IOExec", vec![id("x")]),
+                Constant,
+                State,
+            ),
+            (
+                "PickSuccessor",
+                app("PickSuccessor", vec![Ast::Bool(true)]),
+                Constant,
+                Action,
+            ),
+            (
+                "PickSuccessor of a state, whose definition reads its parameter",
+                app("PickSuccessor", vec![id("x")]),
+                State,
+                Action,
+            ),
+            // a recursive operator is what it reads besides itself
+            (
+                "a recursive operator",
+                app("Rec", vec![Ast::Num(1)]),
+                Action,
+                Action,
+            ),
+            (
+                "a definition that is only itself",
+                id("Loop"),
+                Constant,
+                Constant,
+            ),
+            (
+                "a LAMBDA an operator applies to an action",
+                app(
+                    "Call",
+                    vec![Ast::Lambda(vec!["y".into()], Box::new(id("y"))), px()],
+                ),
+                Action,
+                Action,
+            ),
+        ];
+        for (what, a, sany, tlc) in cases {
+            assert_eq!(both(&m, a), (sany, tlc), "{what}");
+        }
+    }
+
+    #[test]
+    fn a_level_kept_from_a_cut_walk_never_hides_what_the_definition_reads() {
+        // A == B \/ x', B == A /\ C, C == 0: walking A meets A again inside B, so B's level
+        // found there is short of B's own and must not be kept for a later question about B
+        let prime_x = Ast::Prime(Box::new(id("x")));
+        let defs = [
+            def("A", &[], Ast::Or(vec![id("B"), prime_x])),
+            def("B", &[], Ast::And(vec![id("A"), id("C")])),
+            def("C", &[], Ast::Num(0)),
+        ];
+        let m = Module {
+            vars: ["x"].into_iter().collect(),
+            defs: defs.into_iter().map(|d| (d.name.clone(), d)).collect(),
+        };
+        for sem in [SanyLexical, TlcBound] {
+            let mut w = LevelWalk::new(AstHost::new(ModuleLevels(&m)), sem);
+            let a: &'static Ast = leak(id("A"));
+            let b: &'static Ast = leak(id("B"));
+            assert_eq!(w.level(&AstNode::new(a, LexScope::new(()))), Level::Action);
+            assert_eq!(w.level(&AstNode::new(b, LexScope::new(()))), Level::Action);
+        }
+    }
+
+    #[test]
+    fn a_walk_nested_past_the_limit_is_temporal() {
+        // D0 == D1, D1 == D2, ..., each a distinct definition, deeper than the limit
+        let n = MAX_UNFOLD_DEPTH as usize + 2;
+        let defs = (0..n).map(|i| {
+            let body = if i + 1 == n {
+                Ast::Num(0)
+            } else {
+                id(&format!("D{}", i + 1))
+            };
+            def(&format!("D{i}"), &[], body)
+        });
+        let m = Module {
+            vars: HashSet::new(),
+            defs: defs.map(|d| (d.name.clone(), d)).collect(),
+        };
+        assert_eq!(both(&m, id("D0")), (Level::Temporal, Level::Temporal));
+        assert_eq!(both(&m, id("D5")), (Level::Constant, Level::Constant));
+    }
+
+    #[test]
+    fn ranks_round_trip() {
+        for l in [
+            Level::Constant,
+            Level::State,
+            Level::Action,
+            Level::Temporal,
+        ] {
+            assert_eq!(from_rank(rank(l)), l);
+        }
+        assert_eq!(from_rank(9), Level::Temporal);
+    }
+}

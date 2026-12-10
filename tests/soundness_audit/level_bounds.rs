@@ -1,0 +1,62 @@
+//! Which of its two level questions TLC asks where: SANY's level (`OpDefNode.getLevel`) for
+//! an INVARIANT, which skips an argument or LET definition the body never reads, and its own
+//! bound (`getLevelBound`) for a PROPERTY's `[]`, which counts every one; a tableau node
+//! below temporal level is one atom at its parts' highest level (`LNConj.getLevel`), not
+//! SANY's level of the node
+
+use crate::support::{Verdict, assert_verdict, assert_verdicts};
+
+/// The module `M` with `defs`, `x` counting 0 to 3 and round again
+fn spec(defs: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 4\nIgnore(a) == TRUE\n{defs}\n====\n"
+    )
+}
+
+/// TLC: SANY's level of each is a state level, so TLC checks it as an invariant and finds
+/// it violated at `x = 2` (exit 12), never reading the primed variable
+#[test]
+fn an_invariant_is_refused_only_by_what_its_body_reads() {
+    for defs in ["Inv == Ignore(x') /\\ x < 2", "Inv == LET u == x' IN x < 2"] {
+        assert_verdict(
+            defs,
+            &spec(defs),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            &[],
+            Verdict::Violated(12, "Inv"),
+        );
+    }
+}
+
+/// TLC bounds the LET's action level into the `[]`'s operand, so checks `P` as a temporal
+/// property over the behavior rather than as an invariant: "Temporal property P was
+/// violated" (exit 12) with 4 distinct states and 4 generated; `--compact` skips liveness
+/// and explores the whole graph
+#[test]
+fn an_unused_let_counts_toward_a_property_bound() {
+    let defs = "P == [](LET u == x' IN x < 2)";
+    assert_verdicts(
+        defs,
+        &spec(defs),
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+        &[],
+        Verdict::Violated(12, "P"),
+        Verdict::Ok(4, 5),
+    );
+}
+
+/// TLC translates `x < 2 /\ Ignore(x')` to one action atom, the highest level of its parts,
+/// though SANY's level of the conjunction is a state level, and refuses the action under
+/// `[]`: "Temporal formulas containing actions must be of forms <>[]A or []<>A." (exit 255)
+#[test]
+fn a_node_with_an_action_part_is_an_action_atom() {
+    let defs = "P == [](x < 2 /\\ Ignore(x'))";
+    assert_verdicts(
+        defs,
+        &spec(defs),
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+        &[],
+        Verdict::Error(255),
+        Verdict::Ok(4, 5),
+    );
+}

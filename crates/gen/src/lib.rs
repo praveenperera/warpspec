@@ -50,8 +50,8 @@ pub use model::{
     SlotConstraint, ViewCode,
 };
 pub(crate) use startup::{
-    CfgValues, NO_NEXT, above_constant, above_constant_shallow, builtins_config, check_assumes,
-    conjoin_inits, new_gen, new_option_gen, perform_effects, reach, report_effects, startup_defs,
+    CfgValues, NO_NEXT, PerUse, builtins_config, check_assumes, conjoin_inits, new_gen,
+    new_option_gen, perform_effects, report_effects, startup_defs,
 };
 
 use compile::{CodeSize, generate_nullable, too_large};

@@ -16,7 +16,11 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
+use warpspec_sema::MAX_SPLIT_DEPTH;
 use warpspec_sema::cfg::cfg_names;
+use warpspec_sema::level::{
+    self, AstLevelContext, Global, JavaOp, Level, LevelSemantics, LexScope, ModuleNames, Resolved,
+};
 use warpspec_sema::scopes::{
     DeclId, Node, Scopes, local_names, sany_levels, unkept_modules, visible_names,
 };
@@ -32,8 +36,8 @@ use crate::bundled;
 use crate::check::Stop;
 use crate::compile::{Compiler, DefScope, FreshScopes, Globals, Scope};
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Closure, Env, SubstMemo, lookup};
-use crate::ir::{Bi, Expr, OpDef, OpId, PathEl, Slot};
+use crate::eval::{Env, SubstMemo};
+use crate::ir::{Bi, Expr, OpDef, OpId};
 use crate::java::{EffectPolicy, Java, Reach};
 use crate::value::{Atom, Budget, Interner, Items, Value};
 
@@ -501,14 +505,10 @@ fn config(why: impl Into<String>) -> Stop {
     Stop::Config(why.into())
 }
 
-/// How many definitions deep a walk of a SPECIFICATION or PROPERTY formula follows names: a
-/// recursive definition there overflows TLC's own stack, so tier 0 refuses it
-const UNFOLD_DEPTH: u32 = 64;
-
 /// The refusal of a SPECIFICATION or PROPERTY that names itself through its definitions
 fn cyclic(what: &str) -> Stop {
     unsupported(format!(
-        "a {what} whose definitions name each other more than {UNFOLD_DEPTH} deep"
+        "a {what} whose definitions name each other more than {MAX_SPLIT_DEPTH} deep"
     ))
 }
 
@@ -1594,7 +1594,7 @@ impl<'a> Loader<'a> {
                     // only for a body of constant level, where the two agree
                     if targets.iter().any(|t| {
                         let body = &self.defs[self.index[t] as usize].body;
-                        self.above_constant(body, &mut HashSet::new())
+                        self.above_constant(body)
                     }) {
                         return Err(unsupported(format!(
                             "the cfg entry for {name}, scoped to the module {m}, whose definition is above constant level, which TLC still checks it at"
@@ -1841,33 +1841,10 @@ impl<'a> Loader<'a> {
         Some((id, &self.defs[id as usize]))
     }
 
-    /// Whether `a` is above SANY's constant level through the definitions it names: it reads
-    /// a variable, or a prime, UNCHANGED, `[A]_v`, `\cdot`, ENABLED or a temporal operator
-    /// raises it
-    fn above_constant(&self, a: &Ast, seen: &mut HashSet<usize>) -> bool {
-        match a {
-            Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => {
-                return true;
-            }
-            Ast::Bin(op, ..) if *op == "\\cdot" => return true,
-            _ => {}
-        }
-        if lower::children(a)
-            .into_iter()
-            .any(|c| self.above_constant(c, seen))
-        {
-            return true;
-        }
-        let (Ast::Ident(n) | Ast::Apply(n, _)) = a else {
-            return false;
-        };
-        if self.vars.contains_key(n.as_str()) {
-            return true;
-        }
-        match self.def_named(n) {
-            Some((id, d)) if seen.insert(id as usize) => self.above_constant(&d.body, seen),
-            _ => false,
-        }
+    /// Whether TLC bounds the level of `a` above constant (`getLevelBound`), through the
+    /// definitions it names and every argument of its calls
+    fn above_constant(&self, a: &Ast) -> bool {
+        level::module_level(self, a, LevelSemantics::TlcBound) > Level::Constant
     }
 
     /// `a` with a name of a definition without parameters replaced by its body, until it is
@@ -2354,14 +2331,17 @@ impl<'a> Loader<'a> {
                 op.least_level = self.sany_level(i);
             }
         }
-        let levels = op_levels(&ops);
+        let levels = crate::level::op_levels(&ops, LevelSemantics::TlcBound);
+        // TLC refuses an INVARIANT by SANY's level of its definition (`OpDefNode.getLevel` in
+        // `SpecProcessor.processConfigInvariants`), which reads only what the body uses
+        let sany_levels = crate::level::op_levels(&ops, LevelSemantics::SanyLexical);
         let volatile = op_volatile(&ops);
         let effectful = op_effectful(&ops);
         let makes_strings = op_makes_strings(&ops);
         let read_vars = op_read_vars(&ops);
         let total_vars = self.var_names.len();
         for (i, ((op, &l), &v)) in ops.iter_mut().zip(&levels).zip(&volatile).enumerate() {
-            op.constant = l == 0;
+            op.constant = l == Level::Constant;
             // a copy reading variables apart is never computed at startup, as TLC computes
             // the definition it copies
             op.kept = op.constant
@@ -2389,7 +2369,7 @@ impl<'a> Loader<'a> {
                 && i < self.defs.len()
                 && !effectful[i]
                 && !makes_strings[i]
-                && l == 1
+                && l == Level::State
                 && !read_vars[i].is_empty()
                 && read_vars[i].len() < total_vars
                 && matches!(
@@ -2403,7 +2383,7 @@ impl<'a> Loader<'a> {
             }
         }
         let top = |a: &Ast| Compiler::new(&g).top(a);
-        let level = |e: &Expr| level_of(e, &levels);
+        let level = |e: &Expr| crate::level::bound(&ops, e, &None);
 
         if cfg.specification.is_some() && (cfg.init.is_some() || cfg.next.is_some()) {
             return Err(config(
@@ -2469,9 +2449,7 @@ impl<'a> Loader<'a> {
                 let (init, next) = (named("INIT", i)?, named("NEXT", n)?);
                 // TLC refuses a constant INIT or NEXT, by SANY's level, which the compiled tree
                 // cannot give where it holds a refusal; without variables both always are
-                let constant = |n: &cfg::Name| {
-                    !self.above_constant(&Ast::Ident(n.name.clone()), &mut HashSet::new())
-                };
+                let constant = |n: &cfg::Name| !self.above_constant(&Ast::Ident(n.name.clone()));
                 if constant(i) {
                     return Err(config(format!(
                         "The initial predicate {i} cannot be a constant."
@@ -2537,9 +2515,11 @@ impl<'a> Loader<'a> {
         };
 
         let mut invariants = Vec::new();
-        let state_level = |what: &str, n: &cfg::Name| -> L<Expr> {
+        // TLC checks no level of a CONSTRAINT or VIEW before it evaluates one, so its bound
+        // refuses what might read a prime
+        let state_level = |what: &str, n: &cfg::Name, levels: &[Level]| -> L<Expr> {
             let id = named(what, n)?;
-            if levels[id as usize] > 1 {
+            if levels[id as usize] > Level::State {
                 return Err(unsupported(format!(
                     "the {what} {n}, which is not a state predicate"
                 )));
@@ -2587,7 +2567,7 @@ impl<'a> Loader<'a> {
             if valued("invariant", n)? {
                 continue;
             }
-            let e = state_level("INVARIANT", n)?;
+            let e = state_level("INVARIANT", n, &sany_levels)?;
             if let Expr::Call(id, _) = e {
                 constant_checks.extend(startup_check(CheckKind::Invariant, n, id));
             }
@@ -2661,7 +2641,7 @@ impl<'a> Loader<'a> {
             if parts.len() > 1
                 && parts
                     .iter()
-                    .any(|p| matches!(p, Part::Init(_, a) if level(&top(a)) == 0))
+                    .any(|p| matches!(p, Part::Init(_, a) if level(&top(a)) == Level::Constant))
             {
                 return Err(unsupported(format!(
                     "the PROPERTY {n}, which conjoins a constant TLC computes building its tableau"
@@ -2682,9 +2662,9 @@ impl<'a> Loader<'a> {
             let mut temporal_here = 0;
             for part in parts {
                 let (name, e, most, out) = match part {
-                    Part::Always(name, p) => (name, top(p), 1, &mut always),
-                    Part::Init(name, p) => (name, top(p), 1, &mut inits),
-                    Part::Action(name, a) => (name, top(a), 2, &mut actions),
+                    Part::Always(name, p) => (name, top(p), Level::State, &mut always),
+                    Part::Init(name, p) => (name, top(p), Level::State, &mut inits),
+                    Part::Action(name, a) => (name, top(a), Level::Action, &mut actions),
                     Part::Live(whole, labeled, a) => {
                         temporal.push(TemporalPart {
                             property: n.name.clone(),
@@ -2741,7 +2721,7 @@ impl<'a> Loader<'a> {
                 constant_checks.extend(check);
                 continue;
             }
-            let e = state_level("CONSTRAINT", n)?;
+            let e = state_level("CONSTRAINT", n, &levels)?;
             if let Expr::Call(id, _) = e {
                 constant_checks.extend(startup_check(CheckKind::Constraint, n, id));
             }
@@ -2754,7 +2734,7 @@ impl<'a> Loader<'a> {
                 continue;
             }
             let id = named("ACTION_CONSTRAINT", n)?;
-            if levels[id as usize] > 2 {
+            if levels[id as usize] > Level::Action {
                 return Err(unsupported(format!("the ACTION_CONSTRAINT {n}")));
             }
             constant_checks.extend(startup_check(CheckKind::ActionConstraint, n, id));
@@ -2763,7 +2743,7 @@ impl<'a> Loader<'a> {
         let view = cfg
             .view
             .as_ref()
-            .map(|n| state_level("VIEW", n))
+            .map(|n| state_level("VIEW", n, &levels))
             .transpose()?;
         let (view_reads_var, view_uses_ctx, view_state_level) = match &view {
             Some(v) => {
@@ -2840,7 +2820,7 @@ impl<'a> Loader<'a> {
         // TLCGet, TLCSet, TLCGetAndSet, and TLCExt!Trace are not constant views in TLC,
         // whereas constant-level builtins like PrintT still are.
         if let (Some(n), Some(e)) = (&cfg.view, &view)
-            && level(e) == 0
+            && level(e) == Level::Constant
             && !view_state_level
             && !matches!(e, Expr::Call(id, _) if literal(*id))
         {
@@ -2851,7 +2831,7 @@ impl<'a> Loader<'a> {
             .as_ref()
             .map(|n| {
                 let id = named("SYMMETRY", n)?;
-                if levels[id as usize] > 0 {
+                if levels[id as usize] > Level::Constant {
                     return Err(unsupported(format!(
                         "the SYMMETRY {n}, which is not constant"
                     )));
@@ -2862,12 +2842,12 @@ impl<'a> Loader<'a> {
         // TLC does not reject an undefined or constant ALIAS when reading the cfg: if no
         // counterexample trace is printed the check passes, and when a trace is printed TLC
         // reports the alias error in `_ALIASEvalError` on each state (handled by the ALIAS pass).
-        if init.as_ref().is_some_and(|i| level(i) > 1) {
+        if init.as_ref().is_some_and(|i| level(i) > Level::State) {
             return Err(unsupported(
                 "an initial predicate that is not a state predicate",
             ));
         }
-        if level(&next) > 2 {
+        if level(&next) > Level::Action {
             return Err(unsupported("a next-state relation that is not an action"));
         }
 
@@ -2882,7 +2862,7 @@ impl<'a> Loader<'a> {
         // the spec uses the constant or not; the interpreter computes the constant ones and
         // leaves the rest to the compiled pipeline, which follows TLC there
         for c in &copies {
-            if levels[c.copy as usize] > 0 || volatile[c.copy as usize] {
+            if levels[c.copy as usize] > Level::Constant || volatile[c.copy as usize] {
                 return Err(unsupported(format!(
                     "the cfg substitutes {}, which reads the state or TLC's registers, for the constant {}, which TLC computes before its checker exists",
                     c.by, c.constant
@@ -3099,7 +3079,7 @@ impl<'a> Loader<'a> {
         parts: &mut (Vec<&'b Ast>, Option<&'b Ast>, Vec<&'b Ast>),
         depth: u32,
     ) -> L<()> {
-        if depth > UNFOLD_DEPTH {
+        if depth > MAX_SPLIT_DEPTH {
             return Err(cyclic("SPECIFICATION"));
         }
         let (inits, next, fair) = parts;
@@ -3115,7 +3095,7 @@ impl<'a> Loader<'a> {
                     *next = Some(&**n);
                     Ok(())
                 }
-                [inner] if self.has_temporal(inner, 0) => {
+                [inner] if self.has_temporal(inner) => {
                     // `[]<>P`, `[](P => <>Q)`, `[](WF_v(A))`, etc.: TLC accepts temporal
                     // formulas under `[]` as SPECIFICATION assumptions while rejecting `[]P`
                     // for a state predicate `P`.
@@ -3133,15 +3113,11 @@ impl<'a> Loader<'a> {
             Ast::Temporal(op, _) => Err(unsupported(format!(
                 "the temporal operator {op} in SPECIFICATION"
             ))),
-            Ast::Ident(n)
-                if self
-                    .spec_def(n)
-                    .is_some_and(|d| self.has_temporal(&d.body, 0)) =>
-            {
+            Ast::Ident(n) if self.spec_def(n).is_some_and(|d| self.has_temporal(&d.body)) => {
                 let d = self.spec_def(n).expect("checked just above");
                 self.walk_spec(&d.body, parts, depth + 1)
             }
-            _ if self.has_temporal(a, 0) => {
+            _ if self.has_temporal(a) => {
                 fair.push(a);
                 Ok(())
             }
@@ -3172,11 +3148,11 @@ impl<'a> Loader<'a> {
         out: &mut SpecConjunct,
         depth: u32,
     ) -> L<()> {
-        if depth > UNFOLD_DEPTH {
+        if depth > MAX_SPLIT_DEPTH {
             return Err(cyclic("SPECIFICATION"));
         }
         let leaf = |out: &mut SpecConjunct| -> L<()> {
-            if self.spec_level(a, scope, 0) > 1 {
+            if self.spec_level(a, scope) > Level::State {
                 return Err(unsupported(
                     "a conjunct of the SPECIFICATION above state level that is not [][Next]_vars \
                      or fairness",
@@ -3210,7 +3186,7 @@ impl<'a> Loader<'a> {
                     if let Some(v) = self.startup_literal(&d.body) {
                         out.checks.push(SpecConstant::Equals(n.clone(), v));
                         Ok(())
-                    } else if self.spec_level(&d.body, s, 0) == 1 {
+                    } else if self.spec_level(&d.body, s) == Level::State {
                         out.state = true;
                         Ok(())
                     } else {
@@ -3275,12 +3251,10 @@ impl<'a> Loader<'a> {
         }
         let ident = Ast::Ident(n.to_string());
         match self.def_named(n) {
-            Some(_) if !self.primeless(&ident) => Err(unsupported(format!(
+            Some(_) if self.spec_level(&ident, &None) > Level::State => Err(unsupported(format!(
                 "the SPECIFICATION's conjunct {n}, which is above state level"
             ))),
-            Some((id, d))
-                if d.params.is_empty() && !self.above_constant(&ident, &mut HashSet::new()) =>
-            {
+            Some((id, d)) if d.params.is_empty() && !self.above_constant(&ident) => {
                 if ops[id as usize].kept && !self.replace.contains_key(n) {
                     out.checks.push(SpecConstant::Def(n.to_string(), id));
                     Ok(())
@@ -3306,61 +3280,15 @@ impl<'a> Loader<'a> {
         }
     }
 
-    /// The level of `a` read in `scope`, a parameter at its argument's: 0 for a constant, 1
-    /// for a state function, 2 for anything higher, or for a definition nested too deep to
-    /// tell
-    fn spec_level<'b>(&'b self, a: &'b Ast, scope: &SpecScope<'b>, depth: u32) -> u8 {
-        if depth > UNFOLD_DEPTH {
-            return 2;
-        }
-        match a {
-            Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => {
-                return 2;
-            }
-            Ast::Bin(op, ..) if *op == "\\cdot" => return 2,
-            Ast::Let(defs, body) => {
-                return self.spec_level(body, &spec_let(scope, defs), depth + 1);
-            }
-            _ => {}
-        }
-        let (Ast::Ident(n) | Ast::Apply(n, _)) = a else {
-            return lower::children(a)
-                .into_iter()
-                .map(|c| self.spec_level(c, scope, depth + 1))
-                .max()
-                .unwrap_or(0);
-        };
-        let args = match a {
-            Ast::Apply(_, args) => args
-                .iter()
-                .map(|c| self.spec_level(c, scope, depth + 1))
-                .max()
-                .unwrap_or(0),
-            _ => 0,
-        };
-        let own = match spec_lookup(scope, n) {
-            Some(SpecBound::Param(_, arg, s)) => self.spec_level(arg, &s.clone(), depth + 1),
-            Some(SpecBound::Let(d, s)) => {
-                // the parameters of a LET operator are as constant as SANY takes them
-                let inner = d.params.iter().fold(s.clone(), |up, p| {
-                    spec_bind(up, SpecBound::Param(p.as_str(), &Ast::Bool(true), None))
-                });
-                self.spec_level(&d.body, &inner, depth + 1)
-            }
-            None => {
-                let ident = Ast::Ident(n.clone());
-                if self.vars.contains_key(n.as_str()) {
-                    1
-                } else if !self.primeless(&ident) {
-                    2
-                } else if self.above_constant(&ident, &mut HashSet::new()) {
-                    1
-                } else {
-                    0
-                }
-            }
-        };
-        own.max(args)
+    /// SANY's level of `a` read in `scope`, a parameter at its argument's, which
+    /// `SpecProcessor.processConfigSpec` sorts a SPECIFICATION's conjuncts by
+    fn spec_level<'b>(&'b self, a: &'b Ast, scope: &SpecScope<'b>) -> Level {
+        level::ast_level(
+            SpecLevels(self),
+            a,
+            &LexScope::new(scope.clone()),
+            LevelSemantics::SanyLexical,
+        )
     }
 
     /// Whether `a` names the definition `target`, directly or through the definitions it
@@ -3397,25 +3325,10 @@ impl<'a> Loader<'a> {
             .filter(|d| d.params.is_empty())
     }
 
-    fn has_temporal(&self, a: &Ast, depth: u32) -> bool {
-        if depth > 64 {
-            return false;
-        }
-        match a {
-            Ast::Temporal(..) => true,
-            Ast::Ident(n) => self
-                .spec_def(n)
-                .is_some_and(|d| self.has_temporal(&d.body, depth + 1)),
-            Ast::Apply(n, args) => {
-                args.iter().any(|x| self.has_temporal(x, depth + 1))
-                    || self
-                        .def_named(n)
-                        .is_some_and(|(_, d)| self.has_temporal(&d.body, depth + 1))
-            }
-            _ => lower::children(a)
-                .into_iter()
-                .any(|x| self.has_temporal(x, depth + 1)),
-        }
+    /// Whether SANY levels `a` temporal (`Specs.getLevel`), as
+    /// `SpecProcessor.processConfigSpec` sorts a SPECIFICATION's conjuncts
+    fn has_temporal(&self, a: &Ast) -> bool {
+        self.spec_level(a, &None) == Level::Temporal
     }
 
     /// The conjuncts of `a`, through definitions without parameters, as TLC checks them: `[]P`
@@ -3431,7 +3344,7 @@ impl<'a> Loader<'a> {
         out: &mut Vec<Part<'b>>,
         depth: u32,
     ) -> L<()> {
-        if depth > UNFOLD_DEPTH {
+        if depth > MAX_SPLIT_DEPTH {
             return Err(cyclic("PROPERTY"));
         }
         match a {
@@ -3443,7 +3356,9 @@ impl<'a> Loader<'a> {
             Ast::Label(inner) => {
                 if self.state_level(inner) {
                     out.push(Part::Init(name.to_string(), inner));
-                } else if self.has_temporal(inner, 0) {
+                } else if level::module_level(self, inner, LevelSemantics::TlcBound)
+                    == Level::Temporal
+                {
                     out.push(Part::Live(whole, true, inner));
                 } else {
                     out.push(Part::Opaque(whole, a));
@@ -3493,7 +3408,7 @@ impl<'a> Loader<'a> {
             // arguments, and stops on one it holds as FALSE ("The spec is trivially false"),
             // which checking the application as one predicate would not
             Ast::Apply(..) if self.applies_a_conjunction(a, 0) => out.push(Part::Opaque(whole, a)),
-            _ if self.primeless(a) => match self.init_name(name, a, &None, 0) {
+            _ if self.state_level(a) => match self.init_name(name, a, &None, 0) {
                 Some(by) => out.push(Part::Init(by, a)),
                 None => out.push(Part::Opaque(whole, a)),
             },
@@ -3518,7 +3433,7 @@ impl<'a> Loader<'a> {
         scope: &SpecScope<'b>,
         depth: u32,
     ) -> Option<String> {
-        if depth > UNFOLD_DEPTH {
+        if depth > MAX_SPLIT_DEPTH {
             return None;
         }
         match a {
@@ -3576,7 +3491,7 @@ impl<'a> Loader<'a> {
     /// operator's body is one, or is a parameter whose argument is one, through the
     /// definitions and applications it names
     fn applies_a_conjunction(&self, a: &Ast, depth: u32) -> bool {
-        if depth > UNFOLD_DEPTH {
+        if depth > MAX_SPLIT_DEPTH {
             return true;
         }
         match a {
@@ -3619,49 +3534,72 @@ impl<'a> Loader<'a> {
         (name, a)
     }
 
-    /// Whether `a` holds no prime, action or temporal operator, through the definitions it
-    /// names or applies; the compiled predicate's level is checked again after
-    fn primeless(&self, a: &Ast) -> bool {
-        self.primeless_in(a, false, &mut HashSet::new(), 0)
-    }
-
-    /// Whether `a` is of state level at most: [`Self::primeless`], save that an ENABLED,
-    /// whose action it closes over the next state, is of state level as SANY gives it
+    /// Whether TLC bounds the level of `a` at state level at most (`getLevelBound`), as
+    /// `SpecProcessor.processConfigProps` sorts a PROPERTY's parts: an ENABLED is of state
+    /// level, and every argument and LET definition counts; the compiled predicate's level is
+    /// checked again after
     fn state_level(&self, a: &Ast) -> bool {
-        self.primeless_in(a, true, &mut HashSet::new(), 0)
+        level::module_level(self, a, LevelSemantics::TlcBound) <= Level::State
+    }
+}
+
+impl<'b> ModuleNames<'b> for &'b Loader<'_> {
+    fn global(&self, n: &str) -> Global<'b> {
+        if self.vars.contains_key(n) {
+            return Global::Variable;
+        }
+        match self.def_named(n) {
+            Some((id, d)) => {
+                let (m, on) = &self.origins[id as usize];
+                match JavaOp::in_module(m, on) {
+                    Some(op) => Global::Java(op),
+                    None => Global::Def(d),
+                }
+            }
+            None if self.consts.contains_key(n) => Global::Constant,
+            // a built-in operator, its arguments counted
+            None => JavaOp::named(n).map_or(Global::Opaque(Level::Constant), Global::Java),
+        }
+    }
+}
+
+/// The loader's names in a SPECIFICATION conjunct, beneath the parameters and LET definitions
+/// around it ([`SpecScope`])
+#[derive(Clone, Copy)]
+struct SpecLevels<'l, 'a>(&'l Loader<'a>);
+
+impl<'b> AstLevelContext<'b> for SpecLevels<'b, '_> {
+    type Env = LexScope<'b, SpecScope<'b>>;
+
+    fn resolve(
+        &self,
+        n: &'b str,
+        args: &'b [Ast],
+        env: &Self::Env,
+        sem: LevelSemantics,
+    ) -> Resolved<'b, Self::Env> {
+        if let Some(r) = env.resolve_local(n, args, sem) {
+            return r;
+        }
+        match spec_lookup(&env.outer, n) {
+            Some(SpecBound::Param(_, arg, s)) => Resolved::Unfold {
+                key: *arg as *const Ast as usize,
+                body: arg,
+                env: LexScope::new(s.clone()),
+                memo: false,
+            },
+            Some(SpecBound::Let(d, s)) => Resolved::Unfold {
+                key: &d.body as *const Ast as usize,
+                body: &d.body,
+                env: LexScope::new(s.clone()).call(&d.params, args, env, sem),
+                memo: false,
+            },
+            None => self.0.global(n).resolve(args, env, None, sem),
+        }
     }
 
-    /// [`Self::primeless`], or [`Self::state_level`] where `enabled`, where a definition in
-    /// `seen` was or is being checked already
-    fn primeless_in<'b>(
-        &'b self,
-        a: &'b Ast,
-        enabled: bool,
-        seen: &mut HashSet<&'b str>,
-        depth: u32,
-    ) -> bool {
-        if depth > 256 {
-            return false;
-        }
-        let def = |n: &'b str, seen: &mut HashSet<&'b str>| match self.def_named(n) {
-            Some((_, d)) if seen.insert(n) => self.primeless_in(&d.body, enabled, seen, depth + 1),
-            _ => true,
-        };
-        match a {
-            Ast::Temporal("ENABLED", _) if enabled => true,
-            Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => false,
-            Ast::Ident(n) if !self.vars.contains_key(n) => def(n, seen),
-            // `Check(0)` with `Check(k) == [](x # k)` is as temporal as its body
-            Ast::Apply(n, args) => {
-                def(n, seen)
-                    && args
-                        .iter()
-                        .all(|c| self.primeless_in(c, enabled, seen, depth + 1))
-            }
-            _ => lower::children(a)
-                .into_iter()
-                .all(|c| self.primeless_in(c, enabled, seen, depth + 1)),
-        }
+    fn bind_let(&self, env: &Self::Env, defs: &'b [Rc<Def>]) -> Self::Env {
+        env.bind_let(defs)
     }
 }
 
@@ -4167,48 +4105,6 @@ fn expr_reaches(e: &Expr, hit: &[bool], leaf: impl Fn(&Bi) -> bool + Copy) -> bo
     }
 }
 
-/// Each operator's level, as TLC bounds it with its parameters taken as constants: 0 for a
-/// constant, 1 for a state function, 2 for an action, 3 for a temporal formula
-pub(crate) fn op_levels(ops: &[OpDef]) -> Vec<u8> {
-    let mut levels: Vec<u8> = ops.iter().map(|op| op.least_level).collect();
-    // levels only rise, and at most three times per operator
-    loop {
-        let mut changed = false;
-        for (i, op) in ops.iter().enumerate() {
-            let l = level_of(&op.body, &levels);
-            if l > levels[i] {
-                levels[i] = l;
-                changed = true;
-            }
-        }
-        if !changed {
-            return levels;
-        }
-    }
-}
-
-/// The level of `e`, operators' levels taken from `levels`
-pub(crate) fn level_of(e: &Expr, levels: &[u8]) -> u8 {
-    let own = match e {
-        // a variable an ENABLED primes apart reads a state where its substitution does not
-        Expr::Var(_) | Expr::Fresh(_) | Expr::Enabled(_) => 1,
-        // TLC's Java for these declares a least level of 1, so a definition reaching one is
-        // not computed at startup or kept, but run at each use
-        Expr::Builtin(Bi::Java(j), _) if j.reach() == Reach::Runs => 1,
-        Expr::Primed(_) | Expr::Prime(_) | Expr::Unchanged(_) => 2,
-        Expr::SquareAct(..) | Expr::AngleAct(..) => 2,
-        Expr::Temporal(..) => 3,
-        Expr::Call(id, _) | Expr::OpRef(id) => levels[*id as usize],
-        _ => 0,
-    };
-    if own == 3 || matches!(e, Expr::Enabled(_)) {
-        return own;
-    }
-    let mut l = own;
-    e.each_child(&mut |c| l = l.max(level_of(c, levels)));
-    l
-}
-
 impl Program {
     /// The name the instantiated module gives the variable an ENABLED primes apart in `slot`
     pub(crate) fn fresh_name(&self, slot: u32) -> &str {
@@ -4220,102 +4116,11 @@ impl Program {
         }
     }
 
-    /// Whether `e`, in the frames `env`, reads no state: TLC splits an action over a domain
-    /// it can evaluate before any state, and names an operator call's action by the call
-    /// only when the arguments are such
-    pub(crate) fn is_constant(&self, e: &Expr, env: &Env<'_>) -> bool {
-        self.konst(e, env, 0, 0)
-    }
-
-    fn konst(&self, e: &Expr, env: &Env<'_>, inner: u32, fuel: u32) -> bool {
-        if fuel > 256 {
-            return false;
-        }
-        let all = |xs: &[Expr], inner: u32| xs.iter().all(|x| self.konst(x, env, inner, fuel + 1));
-        match e {
-            Expr::Var(_)
-            | Expr::Fresh(_)
-            | Expr::Primed(_)
-            | Expr::Prime(_)
-            | Expr::Unchanged(_)
-            | Expr::Enabled(_)
-            | Expr::SquareAct(..)
-            | Expr::AngleAct(..)
-            | Expr::Temporal(..) => false,
-            Expr::Local(s) => s.depth < inner || self.binding_const(env, outer(*s, inner), fuel),
-            Expr::CallLocal(s, args) => {
-                all(args, inner)
-                    && (s.depth < inner || self.closure_const(env, outer(*s, inner), fuel))
-            }
-            Expr::Call(id, args) => self.ops[*id as usize].constant && all(args, inner),
-            Expr::OpRef(id) => self.ops[*id as usize].constant,
-            Expr::Lambda(l) => self.konst(&l.body, env, inner + 1, fuel + 1),
-            Expr::Let(g, body) => {
-                g.defs.iter().all(|d| {
-                    let ps = u32::from(!d.params.is_empty());
-                    self.konst(&d.body, env, inner + 1 + ps, fuel + 1)
-                }) && self.konst(body, env, inner + 1, fuel + 1)
-            }
-            Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
-                bs.iter().all(|b| self.konst(&b.set, env, inner, fuel + 1))
-                    && self.konst(body, env, inner + bs.len() as u32, fuel + 1)
-            }
-            Expr::Choose(b, body) | Expr::SetFilter(b, body) => {
-                self.konst(&b.set, env, inner, fuel + 1)
-                    && self.konst(body, env, inner + 1, fuel + 1)
-            }
-            Expr::Except(f, ups) => {
-                self.konst(f, env, inner, fuel + 1)
-                    && ups.iter().all(|(path, x)| {
-                        path.iter().all(|el| match el {
-                            PathEl::Idx(ix) => all(ix, inner),
-                            PathEl::Field(_) => true,
-                        }) && self.konst(x, env, inner + 1, fuel + 1)
-                    })
-            }
-            _ => {
-                let mut ok = true;
-                e.each_child(&mut |c| ok = ok && self.konst(c, env, inner, fuel + 1));
-                ok
-            }
-        }
-    }
-
-    fn binding_const(&self, env: &Env<'_>, s: Slot, fuel: u32) -> bool {
-        let (b, frame) = lookup(env, s);
-        match b {
-            Binding::Val(_) | Binding::Op(_) => true,
-            Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => self.konst(x, tenv, 0, fuel + 1),
-            Binding::Let(d, ..) => {
-                d.params.is_empty() && self.konst(&d.body, &Some(frame.clone()), 0, fuel + 1)
-                    || !d.params.is_empty()
-            }
-        }
-    }
-
-    fn closure_const(&self, env: &Env<'_>, s: Slot, fuel: u32) -> bool {
-        let (b, frame) = lookup(env, s);
-        match b {
-            Binding::Op(Closure::Global(id)) => self.ops[*id as usize].constant,
-            Binding::Op(Closure::Lambda(l, lenv)) => self.konst(&l.body, lenv, 1, fuel + 1),
-            Binding::Op(Closure::Let(d, f)) => {
-                let ps = u32::from(!d.params.is_empty());
-                self.konst(&d.body, &Some(f.clone()), ps, fuel + 1)
-            }
-            Binding::Let(d, ..) => {
-                let ps = u32::from(!d.params.is_empty());
-                self.konst(&d.body, &Some(frame.clone()), ps, fuel + 1)
-            }
-            Binding::Val(_) | Binding::Thunk(..) | Binding::Arg(..) => true,
-        }
-    }
-}
-
-/// Slot `s` of an expression `inner` frames deep, as a slot of the frames outside it
-fn outer(s: Slot, inner: u32) -> Slot {
-    Slot {
-        depth: s.depth - inner,
-        idx: s.idx,
+    /// Whether TLC bounds the level of `e` in the frames `env` at constant
+    /// (`getLevelBound`): TLC splits an action over a domain it can evaluate before any state,
+    /// and names an operator call's action by the call only when the arguments are such
+    pub(crate) fn is_constant<'p>(&'p self, e: &'p Expr, env: &Env<'p>) -> bool {
+        crate::level::bound(&self.ops, e, env) == Level::Constant
     }
 }
 

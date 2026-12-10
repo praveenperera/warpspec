@@ -91,7 +91,7 @@ fn is_constant_postcondition(g: &stage::Gen, levels: &HashMap<String, Level>, na
     if !d.params.is_empty() || matches!(d.body, Ast::Num(_) | Ast::Str(_)) {
         return false;
     }
-    if crate::reach(op, g, &mut HashMap::new()).1 {
+    if crate::PerUse::new(g).is(op) {
         return false;
     }
     let mut cx = Cx::default();

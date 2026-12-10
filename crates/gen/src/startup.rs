@@ -565,7 +565,7 @@ pub(crate) fn spec_inits<'a>(
                     Some(d)
                         if d.params.is_empty()
                             && (levels.get(r) == Some(&Level::Constant)
-                                || !above_constant(g, &d.body, &mut HashSet::new())) =>
+                                || !above_constant(g, &d.body)) =>
                     {
                         match startup_value(g, &d.body) {
                             Startup::Value(v) => Some(v),
@@ -729,7 +729,7 @@ impl StartupScope<'_> {
         };
         // TLC leaves a numeral or string literal a definition, which it evaluates on states
         let literal = matches!(d.body, Ast::Num(_) | Ast::Str(_));
-        if !literal && d.params.is_empty() && level::of_def(g, n) == level::Bound::Constant {
+        if !literal && d.params.is_empty() && level::Levels(g).name_bound(n) == Level::Constant {
             StartupBinding::ConstantDef(&d.body)
         } else {
             StartupBinding::StateDef
@@ -974,6 +974,7 @@ fn startup_plan<'g>(
     per_use: &mut PerUseRefusals,
 ) -> Result<Vec<StartupStep<'g>>, String> {
     let (mut seen, mut strings) = (HashMap::new(), HashMap::new());
+    let mut each_use = PerUse::new(g);
     let mut io = HashMap::new();
     let mut steps = Vec::new();
     let root = modules.last().map(|m| m.name.as_str());
@@ -996,7 +997,7 @@ fn startup_plan<'g>(
             // TLC computes a substitution here whatever its level, so one above constant
             // level that still evaluates, as `IF TRUE THEN "a" \o "a" ELSE x` does, prints
             // and interns in this place; one that fails is refused by `check_substitutes`
-            let effects = reach(by, g, &mut seen).0;
+            let effects = reach_effects(by, g, &mut seen);
             let shows = effects || makes_strings(by, g, &mut strings);
             if effects
                 && Some(m.name.as_str()) != root
@@ -1015,7 +1016,7 @@ fn startup_plan<'g>(
                     );
                     if g.defs
                         .get(by.as_str())
-                        .is_some_and(|d| above_constant(g, &d.body, &mut HashSet::new()))
+                        .is_some_and(|d| above_constant(g, &d.body))
                     {
                         per_use.0.push(m);
                     } else {
@@ -1058,7 +1059,7 @@ fn startup_plan<'g>(
                 Some(_) => continue,
                 None => d.name.as_str(),
             };
-            let (effects, state) = reach(name, g, &mut seen);
+            let (effects, state) = (reach_effects(name, g, &mut seen), each_use.is(name));
             // TLC keeps the replacement's value on the replacement alone, so each use of
             // the replaced name computes its body anew, printing or reading the file again,
             // while the generator reads the value it kept
@@ -1398,70 +1399,51 @@ pub(crate) fn startup_constant<'a>(
     r: &str,
 ) -> Option<&'a Ast> {
     let d = g.defs.get(r)?;
-    (levels.get(r) == Some(&Level::Constant)
-        && d.params.is_empty()
-        && !reach(r, g, &mut HashMap::new()).1)
+    (levels.get(r) == Some(&Level::Constant) && d.params.is_empty() && !PerUse::new(g).is(r))
         .then_some(&d.body)
 }
 
-/// Whether the definition named `n` reaches an operator in ACTS, and whether it reaches
-/// one that is not at constant level, as TLC bounds a level (`getLevelBound`): through every
-/// name its body and its calls' arguments use, whether or not the callee reads them, and
-/// through a prime, UNCHANGED, `\cdot`, ENABLED or temporal form, which TLC counts above
-/// constant level even on a constant
-pub(crate) fn reach(n: &str, g: &Gen, seen: &mut HashMap<String, (bool, bool)>) -> (bool, bool) {
-    if let Some(r) = seen.get(n) {
-        return *r;
-    }
-    // TLC holds the value the cfg gives a name, and computes the replacement it names
-    if g.consts.contains_key(n) && !g.vars.iter().any(|v| v == n) {
-        return (false, false);
-    }
-    if let Some(r) = g.subst.get(n).filter(|r| *r != n) {
-        seen.insert(n.to_string(), (false, false));
-        let to = reach(r, g, seen);
-        seen.insert(n.to_string(), to);
-        return to;
-    }
-    // a standard module is never lowered, so its operator is TLC's own only where no
-    // definition of that name is in scope: without EXTENDS TLC, a spec may define TLCGet
-    let tlcs = !(STANDARD_OPS.contains(&n) && g.defs.contains_key(n));
-    let r = if g.vars.iter().any(|v| v == n) || tlcs && matches!(n, "TLCGet" | "TLCSet") {
-        (false, true)
-    } else if tlcs && ACTS.contains(&n) {
-        (true, false)
-    } else if let Some(d) = g.defs.get(n) {
-        // a recursive definition reaches what it reaches without itself
-        seen.insert(n.to_string(), (false, false));
-        let mut names = BTreeSet::new();
-        let raised = idents(&d.body, &mut names);
-        names.iter().fold((false, raised), |(a, s), m| {
-            let (ma, ms) = reach(m, g, seen);
-            (a || ma, s || ms)
-        })
-    } else {
-        (false, false)
-    };
-    seen.insert(n.to_string(), r);
-    r
+/// Whether the definition named `n` reaches an operator in ACTS, through every name its body
+/// and its calls' arguments use, whether or not the callee reads them
+pub(crate) fn reach_effects(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
+    reaches_act(n, g, seen, |m| ACTS.contains(&m).then_some(true))
 }
 
-/// The names `a` uses, as identifiers or operators it applies, and whether it holds a form
-/// whose level TLC counts above constant whatever its operands are
-fn idents<'b>(a: &'b Ast, out: &mut BTreeSet<&'b str>) -> bool {
-    let mut raised = match a {
-        Ast::Ident(x) | Ast::Apply(x, _) => {
-            out.insert(x);
-            false
+/// Which definitions TLC computes at each use rather than once at startup: those whose level
+/// TLC bounds above constant (`getLevelBound`), and those reaching `TLCSet`, whose register
+/// write the generator makes at each use
+pub(crate) struct PerUse<'g, 'a> {
+    g: &'g Gen<'a>,
+    levels: level::DefLevels<'g, 'a>,
+    sets: HashMap<String, bool>,
+}
+
+impl<'g, 'a> PerUse<'g, 'a> {
+    pub(crate) fn new(g: &'g Gen<'a>) -> Self {
+        PerUse {
+            g,
+            levels: level::Levels(g).walk(level::LevelSemantics::TlcBound),
+            sets: HashMap::new(),
         }
-        Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => true,
-        Ast::Bin(op, ..) => *op == act::CDOT,
-        _ => false,
-    };
-    for c in warpspec_syntax::lower::children(a) {
-        raised |= idents(c, out);
     }
-    raised
+
+    /// Whether TLC computes the name `n` at each use
+    pub(crate) fn is(&mut self, n: &str) -> bool {
+        self.levels.name(n) > Level::Constant
+            || reaches_act(n, self.g, &mut self.sets, |m| {
+                (m == "TLCSet").then_some(true)
+            })
+    }
+}
+
+/// The names `a` uses, as identifiers or operators it applies
+fn idents<'b>(a: &'b Ast, out: &mut BTreeSet<&'b str>) {
+    if let Ast::Ident(x) | Ast::Apply(x, _) = a {
+        out.insert(x);
+    }
+    for c in warpspec_syntax::lower::children(a) {
+        idents(c, out);
+    }
 }
 
 /// The definitions TLC computes before the ASSUMEs that print, draw, or read or write a file
@@ -1473,13 +1455,14 @@ fn idents<'b>(a: &'b Ast, out: &mut BTreeSet<&'b str>) -> bool {
 /// each use
 pub(crate) fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
     let mut seen = HashMap::new();
+    let mut each_use = PerUse::new(g);
     modules
         .iter()
         .flat_map(|m| &m.defs)
         .filter(|d| d.params.is_empty())
         // a definition a later module overrides is not the one TLC computes under its name
         .filter(|d| g.defs.get(&d.name).is_some_and(|x| std::ptr::eq(*x, &***d)))
-        .filter(|d| reach(&d.name, g, &mut seen) == (true, false))
+        .filter(|d| reach_effects(&d.name, g, &mut seen) && !each_use.is(&d.name))
         .map(|d| d.name.as_str())
         .collect()
 }
@@ -2216,9 +2199,7 @@ pub(crate) fn check_substitutes(
         let Err(m) = result else {
             continue;
         };
-        if !constants.contains(x.as_str())
-            || !(read_state || above_constant(g, &d.body, &mut HashSet::new()))
-        {
+        if !constants.contains(x.as_str()) || !(read_state || above_constant(g, &d.body)) {
             continue;
         }
         // an evaluation the generator cannot make with no variable read, such as
@@ -2235,64 +2216,11 @@ pub(crate) fn check_substitutes(
     Ok(())
 }
 
-/// Whether `a` is above SANY's constant level, through the definitions it names: it reads a
-/// variable, or primes, `UNCHANGED`, `[A]_v`, `\cdot`, `ENABLED` or a temporal operator raise
-/// it. TLC evaluates a constant-level definition once at startup and leaves the others be
-pub(crate) fn above_constant(g: &Gen, a: &Ast, seen: &mut HashSet<usize>) -> bool {
-    above_constant_in(g, a, seen, &mut Vec::new())
-}
-
-/// [`above_constant`] under the LET definitions in `local`, whose names shadow the module's
-fn above_constant_in(g: &Gen, a: &Ast, seen: &mut HashSet<usize>, local: &mut Vec<String>) -> bool {
-    if above_constant_shallow(a) {
-        return true;
-    }
-    if let Ast::Let(defs, body) = a {
-        let n = local.len();
-        local.extend(defs.iter().map(|d| d.name.clone()));
-        let above = defs
-            .iter()
-            .any(|d| above_constant_in(g, &d.body, seen, local))
-            || above_constant_in(g, body, seen, local);
-        local.truncate(n);
-        return above;
-    }
-    let shadowed = |local: &[String], n: &str| local.iter().any(|l| l == n);
-    match a {
-        // the Java operators TLC gives a level above constant (`minLevel = 1`), as they read
-        // the checker's state
-        Ast::Ident(n) | Ast::Apply(n, _)
-            if !shadowed(local, n) && level::reads_checker_state(g, n) =>
-        {
-            return true;
-        }
-        _ => {}
-    }
-    if warpspec_syntax::lower::children(a)
-        .into_iter()
-        .any(|c| above_constant_in(g, c, seen, local))
-    {
-        return true;
-    }
-    let (Ast::Ident(n) | Ast::Apply(n, _)) = a else {
-        return false;
-    };
-    if shadowed(local, n) {
-        return false;
-    }
-    let n = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
-    if g.consts.contains_key(n) {
-        return false;
-    }
-    if g.vars.iter().any(|v| v == n) {
-        return true;
-    }
-    match g.defs.get(n) {
-        Some(d) if seen.insert(&d.body as *const Ast as usize) => {
-            above_constant_in(g, &d.body, seen, &mut Vec::new())
-        }
-        _ => false,
-    }
+/// Whether TLC bounds the level of `a` above constant (`getLevelBound`), through the
+/// definitions it names and every argument of its calls. TLC evaluates a definition bounded at
+/// constant level once at startup and leaves the others be
+pub(crate) fn above_constant<'a>(g: &Gen<'a>, a: &'a Ast) -> bool {
+    level::Levels(g).bound(a, &None) > Level::Constant
 }
 
 /// Whether `a` reads any state variable outside `fixed`, or any checker-state / runtime
@@ -2330,7 +2258,7 @@ pub(crate) fn view_uses_unfixed_or_runtime(g: &Gen, a: &Ast, fixed: &BTreeSet<St
         if let Ast::Ident(n) | Ast::Apply(n, _) = a
             && !shadowed(local, n)
         {
-            if level::reads_checker_state(g, n) {
+            if level::Levels(g).java(n).is_some() {
                 return true;
             }
             let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);

@@ -1,0 +1,407 @@
+//! What a compiled expression is, in the interpreter's frames, to the level rules every
+//! engine shares ([`warpspec_sema::level`])
+//!
+//! A compiled expression names its locals by slot: each binder pushes one frame. A walk
+//! tracks the frames it entered inside the expression it began at ([`Ctx`]) and reads any
+//! slot beyond them from the run's frames ([`Env`]), as [`Outer`] says
+
+use std::rc::Rc;
+
+use warpspec_sema::level::{Form, JavaOp, LevelHost, LevelWalk, Unfold, from_rank};
+
+pub(crate) use warpspec_sema::level::{Level, LevelSemantics};
+
+use crate::eval::{Binding, Closure, Env, lookup};
+use crate::ir::{Bi, Expr, LetGroup, OpDef, OpId, PathEl, Slot};
+use crate::java::Java;
+
+/// What the run's frames beneath a walked expression are to the level rules
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Outer {
+    /// What the run bound: an argument counts as its expression, read where it was passed,
+    /// as TLC's bound on the level reads a `LazyValue` in its context
+    Bound,
+    /// The formal parameters and bound names of the definition the expression is written in,
+    /// constants to SANY, save a LET definition, which is its body
+    Formal,
+}
+
+/// The frames a walk entered inside the expression it began at, innermost first, over the
+/// run's frames
+#[derive(Clone)]
+pub(crate) struct Ctx<'p> {
+    env: Env<'p>,
+    frames: Option<Rc<Frame<'p>>>,
+    len: u32,
+}
+
+struct Frame<'p> {
+    kind: Kind<'p>,
+    up: Option<Rc<Frame<'p>>>,
+}
+
+enum Kind<'p> {
+    /// Names bound to values the walk does not know, constants to it
+    Bound,
+    /// The parameters of a body [`LevelSemantics::SanyLexical`] reads in place of a call,
+    /// bound to the call's arguments in the caller's frames
+    Params(&'p [Expr], Ctx<'p>),
+    /// The definitions of a LET [`LevelSemantics::SanyLexical`] reads, with the frames
+    /// around the LET
+    Let(&'p LetGroup, Ctx<'p>),
+}
+
+impl<'p> Ctx<'p> {
+    /// The run's frames `env`, with no frame entered inside the expression
+    pub(crate) fn new(env: &Env<'p>) -> Self {
+        Ctx {
+            env: env.clone(),
+            frames: None,
+            len: 0,
+        }
+    }
+
+    fn push(&self, kind: Kind<'p>) -> Self {
+        Ctx {
+            env: self.env.clone(),
+            frames: Some(Rc::new(Frame {
+                kind,
+                up: self.frames.clone(),
+            })),
+            len: self.len + 1,
+        }
+    }
+
+    fn bound(&self, n: usize) -> Self {
+        (0..n).fold(self.clone(), |c, _| c.push(Kind::Bound))
+    }
+
+    /// The frame the walk entered `depth` frames out, if it entered that many
+    fn frame(&self, depth: u32) -> Option<&Kind<'p>> {
+        let mut f = self.frames.as_deref()?;
+        for _ in 0..depth {
+            f = f.up.as_deref()?;
+        }
+        Some(&f.kind)
+    }
+}
+
+/// A node of a level walk
+#[derive(Clone)]
+pub(crate) enum Node<'p> {
+    /// A global operator itself, its parameters constants
+    Op(OpId),
+    /// An expression in frames
+    Expr(&'p Expr, Ctx<'p>),
+}
+
+/// The identity of what a walk unfolds
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub(crate) enum Key {
+    Op(OpId),
+    Expr(usize),
+}
+
+/// The interpreter's compiled operators, as the level rules read them
+#[derive(Clone, Copy)]
+pub(crate) struct IrLevels<'p> {
+    pub(crate) ops: &'p [OpDef],
+    pub(crate) outer: Outer,
+}
+
+/// The level a call of the built-in operator `bi` counts at least under `sem`, and whether
+/// its arguments count too
+fn builtin_level(bi: &Bi, sem: LevelSemantics) -> (Level, bool) {
+    let op = match bi {
+        Bi::TlcGet => JavaOp::named("TLCGet"),
+        Bi::Java(j) => j.op(),
+        _ => None,
+    };
+    op.map_or((Level::Constant, true), |op| op.read(sem))
+}
+
+impl Java {
+    /// The operator TLC computes in Java, where its `minLevel` is above constant
+    pub(crate) fn op(self) -> Option<JavaOp> {
+        let (module, op) = self.source()?;
+        JavaOp::in_module(module, op)
+    }
+}
+
+fn key(e: &Expr) -> Key {
+    Key::Expr(e as *const Expr as usize)
+}
+
+impl<'p> IrLevels<'p> {
+    fn least(&self, id: OpId) -> Level {
+        from_rank(self.ops[id as usize].least_level)
+    }
+
+    /// Operator `id`'s body, read as a call with `args` from `c` reads it
+    fn call(
+        &self,
+        id: OpId,
+        args: Option<(&'p [Expr], &Ctx<'p>)>,
+        sem: LevelSemantics,
+    ) -> Unfold<Node<'p>, Key> {
+        let op = &self.ops[id as usize];
+        let top = Ctx::new(&None);
+        let frames = match (sem, args) {
+            _ if op.params.is_empty() => top,
+            (LevelSemantics::SanyLexical, Some((xs, c))) => top.push(Kind::Params(xs, c.clone())),
+            _ => top.push(Kind::Bound),
+        };
+        Unfold {
+            key: Key::Op(id),
+            body: Node::Expr(&op.body, frames),
+            // a body whose parameters stand for the arguments is a different level at each
+            // call
+            memo: op.params.is_empty() || args.is_none() || sem == LevelSemantics::TlcBound,
+        }
+    }
+
+    /// A LET definition with parameters, in `home`, called with `args` from `c`
+    fn let_call(
+        &self,
+        body: &'p Expr,
+        home: Ctx<'p>,
+        args: &'p [Expr],
+        c: &Ctx<'p>,
+        sem: LevelSemantics,
+    ) -> Form<Node<'p>, Key> {
+        let frames = match sem {
+            LevelSemantics::SanyLexical => home.push(Kind::Params(args, c.clone())),
+            LevelSemantics::TlcBound => home.push(Kind::Bound),
+        };
+        Form::Use {
+            least: Level::Constant,
+            args: nodes(args, c),
+            unfold: Some(Unfold {
+                key: key(body),
+                body: Node::Expr(body, frames),
+                memo: false,
+            }),
+        }
+    }
+
+    /// What slot `s` of `c` read as a value is
+    fn local(&self, s: Slot, c: &Ctx<'p>) -> Form<Node<'p>, Key> {
+        let lazy = |body: &'p Expr, at: Ctx<'p>| Form::Use {
+            least: Level::Constant,
+            args: Vec::new(),
+            unfold: Some(Unfold {
+                key: key(body),
+                body: Node::Expr(body, at),
+                memo: false,
+            }),
+        };
+        if let Some(k) = c.frame(s.depth) {
+            return match k {
+                Kind::Bound => Form::Constant,
+                Kind::Params(xs, caller) => match xs.get(s.idx as usize) {
+                    Some(x) => lazy(x, caller.clone()),
+                    None => Form::Constant,
+                },
+                Kind::Let(g, before) => {
+                    let d = &g.defs[s.idx as usize];
+                    if d.params.is_empty() {
+                        lazy(&d.body, before.push(Kind::Let(g, before.clone())))
+                    } else {
+                        Form::Constant
+                    }
+                }
+            };
+        }
+        let s = Slot {
+            depth: s.depth - c.len,
+            idx: s.idx,
+        };
+        let (b, frame) = lookup(&c.env, s);
+        match b {
+            Binding::Thunk(x, e) | Binding::Arg(x, e, _) if self.outer == Outer::Bound => {
+                lazy(x, Ctx::new(e))
+            }
+            Binding::Let(d, ..) if d.params.is_empty() => {
+                lazy(&d.body, Ctx::new(&Some(frame.clone())))
+            }
+            _ => Form::Constant,
+        }
+    }
+
+    /// What slot `s` of `c` applied to `args` is
+    fn call_local(
+        &self,
+        s: Slot,
+        args: &'p [Expr],
+        c: &Ctx<'p>,
+        sem: LevelSemantics,
+    ) -> Form<Node<'p>, Key> {
+        // an operator argument applied: its arguments and what it is count, which never
+        // reads below SANY's level of a LAMBDA or an operator applied to them
+        let counted = |also: Option<Node<'p>>| {
+            let mut v = nodes(args, c);
+            v.extend(also);
+            Form::Other(v)
+        };
+        if let Some(k) = c.frame(s.depth) {
+            return match k {
+                Kind::Bound => counted(None),
+                Kind::Params(xs, caller) => match xs.get(s.idx as usize) {
+                    Some(x) => counted(Some(Node::Expr(x, caller.clone()))),
+                    None => counted(None),
+                },
+                Kind::Let(g, before) => {
+                    let d = &g.defs[s.idx as usize];
+                    let home = before.push(Kind::Let(g, before.clone()));
+                    self.let_call(&d.body, home, args, c, sem)
+                }
+            };
+        }
+        let s = Slot {
+            depth: s.depth - c.len,
+            idx: s.idx,
+        };
+        let (b, frame) = lookup(&c.env, s);
+        match b {
+            Binding::Op(Closure::Global(id)) if self.outer == Outer::Bound => Form::Use {
+                least: self.least(*id),
+                args: nodes(args, c),
+                unfold: Some(self.call(*id, Some((args, c)), sem)),
+            },
+            Binding::Let(d, ..) => {
+                self.let_call(&d.body, Ctx::new(&Some(frame.clone())), args, c, sem)
+            }
+            Binding::Op(Closure::Lambda(l, e)) if self.outer == Outer::Bound => {
+                counted(Some(Node::Expr(&l.body, Ctx::new(e).push(Kind::Bound))))
+            }
+            Binding::Op(Closure::Let(d, f)) if self.outer == Outer::Bound => {
+                self.let_call(&d.body, Ctx::new(&Some(f.clone())), args, c, sem)
+            }
+            _ => counted(None),
+        }
+    }
+}
+
+fn nodes<'p>(xs: &'p [Expr], c: &Ctx<'p>) -> Vec<Node<'p>> {
+    xs.iter().map(|x| Node::Expr(x, c.clone())).collect()
+}
+
+impl<'p> LevelHost for IrLevels<'p> {
+    type Node = Node<'p>;
+    type Key = Key;
+
+    fn form(&self, n: &Node<'p>, sem: LevelSemantics) -> Form<Node<'p>, Key> {
+        let (e, c) = match n {
+            Node::Op(id) => {
+                return Form::Use {
+                    least: self.least(*id),
+                    args: Vec::new(),
+                    unfold: Some(self.call(*id, None, sem)),
+                };
+            }
+            Node::Expr(e, c) => (*e, c),
+        };
+        let at = |x: &'p Expr| Node::Expr(x, c.clone());
+        let under = |x: &'p Expr, n: usize| Node::Expr(x, c.bound(n));
+        match e {
+            Expr::Lit(_) | Expr::EvalError(_) | Expr::Unsupported(_) => Form::Constant,
+            Expr::Var(_) | Expr::Fresh(_) => Form::Variable,
+            Expr::Local(s) => self.local(*s, c),
+            Expr::CallLocal(s, args) => self.call_local(*s, args, c, sem),
+            Expr::Primed(_) => Form::Action(Vec::new()),
+            Expr::Prime(x) | Expr::Unchanged(x) => Form::Action(vec![at(x)]),
+            Expr::SquareAct(a, v) | Expr::AngleAct(a, v) => Form::Action(vec![at(a), at(v)]),
+            Expr::Enabled(x) => Form::Enabled(vec![at(x)]),
+            Expr::Temporal(..) => Form::Temporal,
+            Expr::Call(id, args) => Form::Use {
+                least: self.least(*id),
+                args: nodes(args, c),
+                unfold: Some(self.call(*id, Some((args, c)), sem)),
+            },
+            Expr::OpRef(id) => Form::Use {
+                least: self.least(*id),
+                args: Vec::new(),
+                unfold: Some(self.call(*id, None, sem)),
+            },
+            Expr::Builtin(bi, args) => {
+                let (least, reads) = builtin_level(bi, sem);
+                Form::Use {
+                    least,
+                    args: if reads { nodes(args, c) } else { Vec::new() },
+                    unfold: None,
+                }
+            }
+            Expr::Lambda(l) => Form::Other(vec![under(&l.body, 1)]),
+            Expr::Let(g, body) => match sem {
+                LevelSemantics::SanyLexical => Form::Let {
+                    defs: Vec::new(),
+                    body: Node::Expr(body, c.push(Kind::Let(g, c.clone()))),
+                },
+                // TLC walks each definition with the LET's names bound to constants
+                LevelSemantics::TlcBound => Form::Let {
+                    defs: g
+                        .defs
+                        .iter()
+                        .map(|d| under(&d.body, 1 + usize::from(!d.params.is_empty())))
+                        .collect(),
+                    body: under(body, 1),
+                },
+            },
+            Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
+                let mut v: Vec<_> = bs.iter().map(|b| at(&b.set)).collect();
+                v.push(under(body, bs.len()));
+                Form::Other(v)
+            }
+            Expr::Choose(b, body) | Expr::SetFilter(b, body) => {
+                Form::Other(vec![at(&b.set), under(body, 1)])
+            }
+            Expr::Except(f, ups) => {
+                let mut v = vec![at(f)];
+                for (path, x) in ups {
+                    for el in path {
+                        if let PathEl::Idx(ix) = el {
+                            v.extend(ix.iter().map(at));
+                        }
+                    }
+                    v.push(under(x, 1));
+                }
+                Form::Other(v)
+            }
+            _ => {
+                let mut v = Vec::new();
+                e.each_child(&mut |x| v.push(at(x)));
+                Form::Other(v)
+            }
+        }
+    }
+}
+
+/// Each operator's level under `sem`, its parameters constants
+pub(crate) fn op_levels(ops: &[OpDef], sem: LevelSemantics) -> Vec<Level> {
+    let mut w = LevelWalk::new(
+        IrLevels {
+            ops,
+            outer: Outer::Bound,
+        },
+        sem,
+    );
+    (0..ops.len())
+        .map(|i| w.level(&Node::Op(i as OpId)))
+        .collect()
+}
+
+/// The level of `e` under `sem`, in the run's frames `env`, which are `outer`
+pub(crate) fn expr_level<'p>(
+    ops: &'p [OpDef],
+    e: &'p Expr,
+    env: &Env<'p>,
+    sem: LevelSemantics,
+    outer: Outer,
+) -> Level {
+    warpspec_sema::level::level_of(IrLevels { ops, outer }, &Node::Expr(e, Ctx::new(env)), sem)
+}
+
+/// TLC's bound on the level of `e` (`getLevelBound`) in the run's frames `env`
+pub(crate) fn bound<'p>(ops: &'p [OpDef], e: &'p Expr, env: &Env<'p>) -> Level {
+    expr_level(ops, e, env, LevelSemantics::TlcBound, Outer::Bound)
+}

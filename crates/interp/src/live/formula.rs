@@ -15,11 +15,12 @@ use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Defer, Deferral, Effects, Env, LetFrom, Machine, let_frame, lookup, push,
 };
-use crate::ir::{Expr, Slot, Temporal};
-use crate::load::{SymmetryLiveness, op_levels};
+use crate::ir::{Expr, Temporal};
+use crate::load::SymmetryLiveness;
 use crate::value::Value;
 
-/// How a formula reads the behavior
+/// How a formula reads the behavior, as the pass sorts it: a level of
+/// [`crate::level::Level`] with a constant taken as a state predicate
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
 enum Level {
     /// A constant or state predicate
@@ -28,6 +29,16 @@ enum Level {
     Action,
     /// It has a temporal operator
     Temporal,
+}
+
+impl From<crate::level::Level> for Level {
+    fn from(l: crate::level::Level) -> Self {
+        match l {
+            crate::level::Level::Constant | crate::level::Level::State => Level::State,
+            crate::level::Level::Action => Level::Action,
+            crate::level::Level::Temporal => Level::Temporal,
+        }
+    }
 }
 
 /// What an atom tests
@@ -105,7 +116,7 @@ fn tautology() -> Fault {
 }
 
 /// How deep a formula's definitions may unfold, as TLC's stack allows
-const MAX_DEPTH: u32 = 64;
+const MAX_DEPTH: u32 = warpspec_sema::MAX_SPLIT_DEPTH;
 
 /// The refusal of what the liveness pass does not check as TLC does
 fn refuse(why: impl std::fmt::Display) -> Fault {
@@ -156,7 +167,6 @@ impl<'p> Plan<'p> {
 
 struct Build<'m, 'p> {
     m: &'m Machine<'p>,
-    levels: Vec<u8>,
     state: Vec<Atom<'p>>,
     step: Vec<Atom<'p>>,
     /// Each temporal conjunct's PROPERTY and formula
@@ -170,7 +180,6 @@ impl<'m, 'p> Build<'m, 'p> {
     fn new(m: &'m Machine<'p>) -> R<Self> {
         Ok(Build {
             m,
-            levels: op_levels(&m.prog.ops),
             state: Vec::new(),
             step: Vec::new(),
             temporal: Vec::new(),
@@ -410,112 +419,10 @@ impl<'m, 'p> Build<'m, 'p> {
         self.step.len() - 1
     }
 
-    /// The level of `e` in the frames `env`: an action reads primes, a temporal formula has a
-    /// temporal operator, and ENABLED of an action is a state predicate
+    /// TLC's bound on the level of `e` in the frames `env` (`getLevelBound`): `[A]_v` and
+    /// `<<A>>_v` are actions, ENABLED a state predicate, whatever their operands
     fn level(&self, e: &'p Expr, env: &Env<'p>) -> Level {
-        match self.lvl(e, env, 0, 0) {
-            0 | 1 => Level::State,
-            2 => Level::Action,
-            _ => Level::Temporal,
-        }
-    }
-
-    /// SANY's level of `e`, 0 to 3, `inner` frames deep inside the expression the walk began
-    /// at, whose names bound outside it are read from `env`; an operator's level is the most
-    /// of its own and its arguments', which is never below the level of the call
-    fn lvl(&self, e: &'p Expr, env: &Env<'p>, inner: u32, fuel: u32) -> u8 {
-        if fuel > 256 {
-            // past any spec a person writes: taken as temporal, which the pass refuses
-            return 3;
-        }
-        let f = fuel + 1;
-        let kids = |xs: &'p [Expr], inner: u32| {
-            xs.iter()
-                .map(|x| self.lvl(x, env, inner, f))
-                .max()
-                .unwrap_or(0)
-        };
-        match e {
-            Expr::Var(_) | Expr::Enabled(_) => 1,
-            Expr::Primed(_) => 2,
-            Expr::Prime(x) | Expr::Unchanged(x) => self.lvl(x, env, inner, f).max(2),
-            Expr::SquareAct(..) | Expr::AngleAct(..) | Expr::Temporal(..) => 3,
-            Expr::Call(id, args) => self.levels[*id as usize].max(kids(args, inner)),
-            Expr::OpRef(id) => self.levels[*id as usize],
-            Expr::Local(s) if s.depth >= inner => self.binding_level(env, outer(*s, inner), f),
-            Expr::CallLocal(s, args) => {
-                let own = if s.depth >= inner {
-                    self.binding_level(env, outer(*s, inner), f)
-                } else {
-                    0
-                };
-                own.max(kids(args, inner))
-            }
-            Expr::Let(g, body) => {
-                let defs = g
-                    .defs
-                    .iter()
-                    .map(|d| {
-                        let ps = u32::from(!d.params.is_empty());
-                        self.lvl(&d.body, env, inner + 1 + ps, f)
-                    })
-                    .max()
-                    .unwrap_or(0);
-                defs.max(self.lvl(body, env, inner + 1, f))
-            }
-            Expr::Lambda(l) => self.lvl(&l.body, env, inner + 1, f),
-            Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => bs
-                .iter()
-                .map(|b| self.lvl(&b.set, env, inner, f))
-                .max()
-                .unwrap_or(0)
-                .max(self.lvl(body, env, inner + bs.len() as u32, f)),
-            Expr::Choose(b, body) | Expr::SetFilter(b, body) => self
-                .lvl(&b.set, env, inner, f)
-                .max(self.lvl(body, env, inner + 1, f)),
-            Expr::Except(g, ups) => {
-                let mut l = self.lvl(g, env, inner, f);
-                for (path, x) in ups {
-                    for el in path {
-                        if let crate::ir::PathEl::Idx(ix) = el {
-                            l = l.max(kids(ix, inner));
-                        }
-                    }
-                    l = l.max(self.lvl(x, env, inner + 1, f));
-                }
-                l
-            }
-            _ => {
-                let mut l = 0;
-                e.each_child(&mut |c| l = l.max(self.lvl(c, env, inner, f)));
-                l
-            }
-        }
-    }
-
-    /// The level of what slot `s` of `env` is bound to
-    fn binding_level(&self, env: &Env<'p>, s: Slot, fuel: u32) -> u8 {
-        let (b, frame) = lookup(env, s);
-        match b {
-            Binding::Val(_) => 0,
-            Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => self.lvl(x, tenv, 0, fuel),
-            Binding::Let(d, ..) => {
-                let ps = u32::from(!d.params.is_empty());
-                self.lvl(&d.body, &Some(frame.clone()), ps, fuel)
-            }
-            Binding::Op(c) => self.closure_level(c, fuel),
-        }
-    }
-
-    fn closure_level(&self, c: &Closure<'p>, fuel: u32) -> u8 {
-        match c {
-            Closure::Global(id) => self.levels[*id as usize],
-            Closure::Lambda(l, lenv) => self.lvl(&l.body, lenv, 1, fuel),
-            Closure::Let(d, frame) => {
-                let ps = u32::from(!d.params.is_empty());
-                self.lvl(&d.body, &Some(frame.clone()), ps, fuel)
-            }
-        }
+        crate::level::bound(&self.m.prog.ops, e, env).into()
     }
 
     /// The body a name or call in a temporal formula stands for, in the frames it is read in
@@ -1019,13 +926,5 @@ impl<'m, 'p> Build<'m, 'p> {
                 }
             },
         }
-    }
-}
-
-/// Slot `s` of an expression `inner` frames deep, as a slot of the frames outside it
-fn outer(s: Slot, inner: u32) -> Slot {
-    Slot {
-        depth: s.depth - inner,
-        idx: s.idx,
     }
 }

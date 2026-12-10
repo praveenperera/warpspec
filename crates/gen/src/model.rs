@@ -1219,7 +1219,7 @@ pub(crate) fn view_code<'a>(
         // enumerates to `{}` and passes (exit 0)
         Ok(v)
             if cx.checks.is_empty()
-                && !above_constant(g, body, &mut HashSet::new())
+                && !above_constant(g, body)
                 && let Some(c) = g.const_cv(&v) =>
         {
             let norm = if <Gen>::unnormalizable(&c) {
