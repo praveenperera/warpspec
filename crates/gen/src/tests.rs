@@ -2909,6 +2909,56 @@ fn a_wide_bitset_takes_a_sparse_sets_members_in_a_union() {
     }
 }
 
+#[test]
+fn sparse_init_fits_open_nat_field_past_default_range() {
+    use crate::ty::Lay;
+    let dir = std::env::temp_dir().join(format!(
+        "tla-gpu-gen-sparse-init-fit-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let tla = dir.join("SparseInitFit.tla");
+    let cfg = dir.join("SparseInitFit.cfg");
+    let out = dir.join("out.rs");
+    std::fs::write(
+        &tla,
+        "---- MODULE SparseInitFit ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE s\n\
+         TypeOK == s \\in SUBSET [k : {1, 2}, v : Nat]\n\
+         Init == s = {[k |-> 1, v |-> 40]}\n\
+         Next == s' = s\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n").unwrap();
+    let args = Args::parse_from([
+        "tla-gpu-gen",
+        tla.to_str().unwrap(),
+        cfg.to_str().unwrap(),
+        out.to_str().unwrap(),
+    ]);
+    let (model, report) = generate(&args).expect("SparseInitFit generates");
+    let (_, lay) = model
+        .layout
+        .vars
+        .iter()
+        .find(|(n, _)| n == "s")
+        .expect("var s");
+    assert!(
+        matches!(lay, Lay::Sparse(..)),
+        "s must remain Lay::Sparse when Init starts past default Nat bound 31, got {lay:?}"
+    );
+    let src = crate::emit::file(&model, &report);
+    for d in [Dialect::Msl, Dialect::Cuda] {
+        let low = warpspec_lir::lower_model(&src, "SparseInitFit", d)
+            .unwrap_or_else(|e| panic!("SparseInitFit {d:?}: {}", e.reason));
+        assert!(!low.code.is_empty(), "{d:?}");
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// The layout descriptor Metal prints traces with maps a sparse set's order keys back to
 /// the members the generator packed, in slot order and up to the count
 #[test]

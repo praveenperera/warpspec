@@ -1303,7 +1303,8 @@ impl Ty {
             Ty::Rec(fs) | Ty::Var { fields: fs, .. } => fs.iter().any(|(_, t)| t.fits_from_init()),
             Ty::Fun(kv) => kv.iter().any(|(_, t)| t.fits_from_init()),
             Ty::Map { val, .. } => val.fits_from_init(),
-            Ty::Bool | Ty::Sparse { .. } | Ty::Dyn => false,
+            Ty::Sparse { elem, .. } => elem.fits_from_init(),
+            Ty::Bool | Ty::Dyn => false,
         }
     }
 
