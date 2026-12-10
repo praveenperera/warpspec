@@ -360,10 +360,11 @@ fn a_dense_bitmap_spills_within_the_budget_with_tlcs_counts() {
 
 /// A level's last parent or worker chunk can take both frontiers past the budget after the
 /// level's last mid-level check. The finished level still answers to the budget: a plain model
-/// spills with TLC's counts (2,049 distinct, 3,073 generated, depth 3) and a model that writes
-/// TLC's registers stops. The dense bitmap meets the overrun at the level's end (four workers
-/// for the plain model, any number for the fan); the table, which must grow, meets the budget
-/// earlier, and both visited sets must agree
+/// whose two-state level fans out to 4,096 states spills with TLC's counts (4,099 distinct,
+/// 8,195 generated, depth 3), past what the packed frontier saves, and a model that writes
+/// TLC's registers, whose last state of a level fans out alike, stops. With four workers the
+/// dense bitmap meets the plain model's overrun only at the level's end; the table, which must
+/// grow, meets the budget earlier, and both visited sets must agree
 #[test]
 fn a_finished_level_still_keeps_the_memory_budget() {
     for threads in ["1", "4"] {
@@ -378,7 +379,7 @@ fn a_finished_level_still_keeps_the_memory_budget() {
                 "--auto-start",
                 "16",
                 "--auto-ram",
-                "12K",
+                "6K",
                 "--auto-spill-dir",
                 dir.to_str().expect("utf-8"),
             ];
@@ -387,7 +388,7 @@ fn a_finished_level_still_keeps_the_memory_budget() {
             }
             let (ok, v) = runner_bfs("tests/specs/LevelEndSpill.tla", &args);
             assert!(ok, "{at}: {v}");
-            assert_eq!(runner_counts(&v), (2_049, 3_073, 3), "{at}: {v}");
+            assert_eq!(runner_counts(&v), (4_099, 8_195, 3), "{at}: {v}");
             assert_eq!(v["extra"]["auto"]["spilled"], true, "{at}: {v}");
             assert_eq!(v["extra"]["dense"].is_object(), dense, "{at}: {v}");
 
@@ -397,7 +398,7 @@ fn a_finished_level_still_keeps_the_memory_budget() {
                 "--auto-start",
                 "16",
                 "--auto-ram",
-                "10K",
+                "6K",
             ];
             if !dense {
                 args.push("--no-dense-bitmap");
@@ -406,7 +407,7 @@ fn a_finished_level_still_keeps_the_memory_budget() {
             let stderr = String::from_utf8_lossy(&out.stderr);
             assert!(!out.status.success(), "{at}: {stderr}");
             assert!(
-                stderr.contains("the 10 KiB memory budget")
+                stderr.contains("the 6 KiB memory budget")
                     && stderr.contains("writes TLC's registers")
                     && stderr.contains("so the search stops here"),
                 "{at}: {stderr}"
