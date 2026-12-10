@@ -1458,8 +1458,8 @@ fn room_holds_only_what_creeps_on_and_matches_tlc() {
 fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
     let spec = "tests/specs/SparseOverflow.tla";
     for backend in ["jit", "rustc"] {
-        // TLC accepts this spec; with no Cardinality bound the set holds 16 members, so the
-        // 17th must stop the run rather than vanish from the state
+        // TLC accepts this spec; with no Cardinality bound the set starts at 16 members, so with
+        // auto-widening off the 17th must stop the run rather than vanish from the state
         let out = run(&[
             "check",
             spec,
@@ -1467,6 +1467,7 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
             "--cpu",
             "--cpu-backend",
             backend,
+            "--no-auto-widen",
             "--json",
         ]);
         assert_eq!(out.status.code(), Some(1), "{backend}");
@@ -1484,6 +1485,26 @@ fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
             v["notes"][0],
             "s: no Cardinality bound; encoded up to 16 members (overflow is detected)",
             "{backend}"
+        );
+
+        // With auto-widening on, --set-cap widens past 16 and finishes with TLC's exact counts
+        let widened = json(&run(&[
+            "check",
+            spec,
+            "tests/specs/SparseOverflow.cfg",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]));
+        assert_eq!(widened["result"], "ok", "{backend}: {widened}");
+        assert_eq!(widened["cpu_backend"], backend, "{widened}");
+        assert_eq!(counts(&widened), (131_072, 131_072, 18), "{backend}");
+        assert!(
+            widened["auto_widen"]["steps"]
+                .as_array()
+                .is_some_and(|s| !s.is_empty()),
+            "{backend}: {widened}"
         );
 
         // TLC 2026.11.28, one worker: 131072 generated, 131072 distinct, depth 18
