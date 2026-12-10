@@ -1803,12 +1803,8 @@ impl Builtins {
             ("TLCGet", [CV::Str(s)]) if s.starts_with("-D") => self.config.jvm.get(s),
             ("TLCGet", [CV::Str(s)]) if s == "action" && self.in_assume() => Ok(unnamed_action()),
             // a key TLC refuses reads nothing the checker keeps, so it raises here as it does
-            // wherever TLC evaluates it outside a POSTCONDITION
-            ("TLCGet", [k])
-                if GetKey::of(k) == GetKey::Invalid && self.get_phase() != GetPhase::Post =>
-            {
-                Err(invalid_get_key(k))
-            }
+            // in every phase
+            ("TLCGet", [k]) if GetKey::of(k) == GetKey::Invalid => Err(invalid_get_key(k)),
             ("RandomElement", [_]) if !self.in_frame() => Err(per_state(
                 "RandomElement",
                 "a new value each time TLC evaluates it, for each state",
@@ -2105,12 +2101,16 @@ impl Builtins {
             .finished
             .as_ref()
             .ok_or("TLCGet in a POSTCONDITION evaluated with no finished run")?;
-        let CV::Str(s) = k else {
-            return Err(format!(
-                "TLCGet({k}) in a POSTCONDITION reads TLC's registers as the run left them, which warpspec does not keep"
-            ));
+        let s = match GetKey::of(k) {
+            GetKey::Name(s) => s,
+            GetKey::Register(_) => {
+                return Err(format!(
+                    "TLCGet({k}) in a POSTCONDITION reads TLC's registers as the run left them, which warpspec does not keep"
+                ));
+            }
+            GetKey::Invalid => return Err(invalid_get_key(k)),
         };
-        match s.as_str() {
+        match s {
             "config" => self.config(),
             // TLC evaluates a POSTCONDITION outside any state
             "level" => Ok(CV::Int(0)),
@@ -2170,14 +2170,14 @@ impl Builtins {
                 ))),
             },
             _ if s.starts_with("-D") => self.config.jvm.get(s),
-            _ => match (run.counters.get(s.as_str()), &run.missing) {
+            _ => match (run.counters.get(s), &run.missing) {
                 (Some(v), _) => Ok(v.clone()),
-                (None, Some(why)) if COUNTERS.contains(&s.as_str()) => {
+                (None, Some(why)) if COUNTERS.contains(&s) => {
                     Err(format!("TLCGet(\"{s}\") in a POSTCONDITION: {why}"))
                 }
-                (None, _) if COUNTERS.contains(&s.as_str()) => Err(crate::cv::module_error(
-                    format!("TLCGet({s}) was undefined."),
-                )),
+                (None, _) if COUNTERS.contains(&s) => Err(crate::cv::module_error(format!(
+                    "TLCGet({s}) was undefined."
+                ))),
                 (None, _) => Err(format!("TLCGet(\"{s}\") is not supported")),
             },
         }

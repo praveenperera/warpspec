@@ -92,3 +92,60 @@ fn an_invalid_key_raises_tlcs_error_at_every_site() {
         }
     }
 }
+
+/// A key whose evaluation prints is evaluated once: TLC 2026.11.28 prints `<<"c", 1>>` once
+/// for the CONSTRAINT on the successor `x = 1` and passes, where the generator once evaluated
+/// a constant key again after it named no register
+#[test]
+fn a_key_that_prints_is_evaluated_once() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let name = "GetPrintedKey";
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        name,
+        &spec(
+            name,
+            "Init == x = 0\nNext == x' = x + 1\nKeep == x = 0 \\/ TLCGet(@K@) = \"x\"",
+            "Print(<<\"c\", x>>, \"-Dnope\")",
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
+    );
+    for backend in BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(
+            v["prints"],
+            serde_json::json!(["<<\"c\", 1>>  \"-Dnope\""]),
+            "{backend}: {v}"
+        );
+    }
+}
+
+/// A POSTCONDITION reading an invalid key fails as TLC 2026.11.28 fails it (exit 10), where
+/// the generator once refused it as a read of TLC's registers
+#[test]
+fn an_invalid_key_fails_a_postcondition() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (kind, key) in [("Bool", "TRUE"), ("Negative", "-1")] {
+        let name = format!("GetPost{kind}");
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            &name,
+            &spec(
+                &name,
+                "Init == x = 0\nNext == x' = x\nPost == TLCGet(@K@) = 0",
+                key,
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n",
+        );
+        for backend in BACKENDS {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            assert_eq!(code, Some(10), "{name} {backend}: {v}");
+            assert_eq!(
+                v["violation"]["kind"], "postcondition",
+                "{name} {backend}: {v}"
+            );
+            assert_eq!(v["violation"]["property"], "Post", "{name} {backend}: {v}");
+        }
+    }
+}
