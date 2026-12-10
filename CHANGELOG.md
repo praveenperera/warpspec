@@ -9,6 +9,7 @@
 - A cold check finds a large Init's states on several threads, so a spec whose Init lists most of its states (such as a check of an inductive invariant) reaches its verdict sooner, with the same verdict, counts and trace as before. The generator orders and types initial states without copying them, which cuts the cold start of models with many initial states.
 - The GitHub Action takes `spec`, `config` and `check-args` inputs to check one spec without writing `args`, and keeps its install in the runner's tool cache, so a later use in the same job, or a later job on a self-hosted runner, downloads nothing.
 - A model whose state packs into one word of at most 28 bits, with no VIEW or SYMMETRY, keeps its visited set as a bitmap of one bit per possible state on the CPU, CUDA and Metal when the table would size itself: no hashing, probing or growth, and the same verdict, counts and trace. `--slots`, `--compact`, `--spill`, checkpoints, `--continue`, coverage and state dumps, and liveness keep the table, and `--no-dense-bitmap` turns it off.
+- A CPU search under the memory budget now checks it when a level ends too. The level's last states could queue enough successors to pass the budget after the last check, so a run finished over it, or a register-writing model passed where it should stop, and one worker and several could disagree.
 
 ## [0.3.2] - 2026-12-09
 

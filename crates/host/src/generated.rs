@@ -4092,6 +4092,14 @@ impl Room {
     }
 }
 
+/// Whether `table` and a frontier of `frontier` bytes have reached the budget of the
+/// auto-sized run `a`, if any. A finished level inserts nothing more, so only that overrun
+/// counts there: a table too full to grow beside both frontiers may grow at the next level,
+/// once the old one is freed
+pub(crate) fn over_budget(a: Option<&Auto>, table: &FpTable, frontier: u64) -> bool {
+    a.is_some_and(|a| table.limits(a, frontier).over)
+}
+
 /// What an auto-sized table of `cap` slots beside a frontier of `frontier` bytes may do within
 /// its budget, which the search and a resumed checkpoint size it by alike
 struct Limits {
@@ -4816,11 +4824,17 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         let mut err_replay: Option<ErrReplay> = None;
         loop {
             let done = from == nblocks;
+            // a level whose errors already stop the run only runs on to rank them: what finds
+            // no room in the table waits for the level's end, as it would before a growth, and
+            // nothing goes to disk, where a failing write could take the failure's place
+            let stops = part.err != 0 && check::<P>(part.err, part.inv).is_err();
             // a finished level with a stopping error checks any waiting states before breaking
             // so their invariants rank with the level's other failures; otherwise, if the table
             // will grow or spill, those paths check each new waiting state once in order
             if done {
-                if !part.waiting() {
+                // the last parent or worker chunk may take both frontiers past the budget after
+                // its last check, so a finished level still spills or stops on it
+                if !part.waiting() && !over_budget(auto.filter(|_| !stops), &table, part.next_bytes) {
                     break;
                 }
                 if part.err != 0 {
@@ -4840,10 +4854,6 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             }
 
             let (mut trip, mut trip_bytes) = (u64::MAX, u64::MAX);
-            // a level whose errors already stop the run only runs on to rank them: what finds
-            // no room in the table waits for the level's end, as it would before a growth, and
-            // nothing goes to disk, where a failing write could take the failure's place
-            let stops = part.err != 0 && check::<P>(part.err, part.inv).is_err();
             if let Some(a) = auto.filter(|_| !stops) {
                 // the blocks of this level not yet expanded, the next level's blocks so far and
                 // the states waiting for room; on one worker, count the next block at its

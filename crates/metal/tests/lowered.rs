@@ -163,6 +163,8 @@ fn dense_bitmaps_keep_the_tables_counts_and_stops() {
         })
         .collect();
     names.sort();
+    // a fixed table is the caller's capacity, which a bitmap would quietly replace
+    assert!(!Options::fixed(18, 1 << 20).dense);
     let mut failed = Vec::new();
     let mut compared = 0;
     for name in names {
