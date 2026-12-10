@@ -545,7 +545,9 @@ fn check_auto_ram_reaches_the_cpu_search_and_skips_tier0() {
         );
 
         // with 1 worker and a 128 B budget, SpillPrint must stop at the budget rather than spill
-        // out of print order, proving --auto-ram reached the runner
+        // out of print order, proving --auto-ram reached the runner. The table asked for takes
+        // the whole budget at its smallest, where the model's one-word dense bitmap would fit
+        // beside the frontier
         let tight = run(&[
             "check",
             "tests/specs/SpillPrint.tla",
@@ -555,6 +557,7 @@ fn check_auto_ram_reaches_the_cpu_search_and_skips_tier0() {
             "1",
             "--auto-ram",
             "128",
+            "--no-dense-bitmap",
             "--json",
         ]);
         let t_stderr = String::from_utf8_lossy(&tight.stderr);

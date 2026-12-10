@@ -254,7 +254,8 @@ Next == Fan \\/ Stay
 
     let print_level_tla = spec("PrintLevelBudget", "", "");
 
-    // the runners alone, as tier 0 has no memory budget to spill past
+    // the runners alone, as tier 0 has no memory budget to spill past, on the hashed table:
+    // a one-word model's dense bitmap would fit these budgets beside the packed frontier
     for b in ["jit", "rustc"] {
         // 1. Single-worker printing model stops with a capacity error at 96 KiB
         let _ = std::fs::remove_dir_all(&spill);
@@ -272,6 +273,7 @@ Next == Fan \\/ Stay
                 "98304",
                 "--auto-spill-dir",
                 arg(&spill),
+                "--no-dense-bitmap",
             ],
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -317,6 +319,7 @@ Next == Fan \\/ Stay
                 "2048",
                 "--auto-spill-dir",
                 arg(&spill),
+                "--no-dense-bitmap",
             ],
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -358,6 +361,7 @@ Next == Fan \\/ Stay
                 "98304",
                 "--auto-spill-dir",
                 arg(&spill),
+                "--no-dense-bitmap",
             ],
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
@@ -677,7 +681,8 @@ Inv == PrintT(<<\"inv\", x>>)
 ====
 ";
     let cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
-    // the runners alone, as tier 0 has no memory budget to spill past
+    // the runners alone, as tier 0 has no memory budget to spill past, on the hashed table:
+    // a one-word model's dense bitmap would fit these budgets beside the packed frontier
     for b in ["jit", "rustc"] {
         let _ = std::fs::remove_dir_all(&spill);
         std::fs::create_dir_all(&spill).expect("spill dir");
@@ -694,6 +699,7 @@ Inv == PrintT(<<\"inv\", x>>)
                 "4096",
                 "--auto-spill-dir",
                 arg(&spill),
+                "--no-dense-bitmap",
             ],
         );
         let stderr = String::from_utf8_lossy(&out.stderr);
