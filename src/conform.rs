@@ -263,23 +263,65 @@ fn run_into(opts: &ConformOptions, draft: &mut Draft) -> Result<Box<Run>, Stop> 
     let log = std::path::absolute(&opts.log)
         .map_err(|e| usage(format!("{}: {e}", opts.log.display())))?;
 
+    if opts.cpu_backend == CpuBackendChoice::Interp {
+        return run_interp(opts, draft, text, None);
+    }
+
     let check = check_options(opts);
     // conformance prints no counterexample, so what evaluates its traces goes unused
     let mut after = None;
     // the prepared check owns the scratch space a `--no-cache` model lives in, so it stays
     // until the runner is done
-    let ready: Box<Ready> = match check::prepare(
+    let prepared = check::prepare(
         &check,
         &mut crate::generator::CheckGenerator::default(),
         draft,
         &mut after,
         None,
-    )? {
-        Prep::Ready(r) => r,
+    );
+    let ready: Box<Ready> = match prepared {
+        Ok(Prep::Ready(r)) => r,
+        Ok(
+            Prep::Done(crate::outcome::Verdict::Stopped(stop))
+            | Prep::Settled(crate::outcome::Verdict::Stopped(stop)),
+        ) if stop.kind == StopKind::Generation
+            && opts.cpu_backend == CpuBackendChoice::Auto
+            && !crate::interp::disabled() =>
+        {
+            let reason = stop
+                .message
+                .lines()
+                .next()
+                .unwrap_or(&stop.message)
+                .to_string();
+            return match run_interp(opts, draft, text, Some(reason)) {
+                Ok(run) => Ok(run),
+                Err(istop) if istop.kind == StopKind::Usage => Err(istop),
+                Err(_) => Err(stop),
+            };
+        }
         // a false ASSUME, or anything else the spec stops on before a runner runs
-        Prep::Done(v) | Prep::Settled(v) => {
+        Ok(Prep::Done(v) | Prep::Settled(v)) => {
             return Err(Stop::new(StopKind::Generation, crate::report::describe(&v)));
         }
+        Err(stop)
+            if stop.kind == StopKind::Generation
+                && opts.cpu_backend == CpuBackendChoice::Auto
+                && !crate::interp::disabled() =>
+        {
+            let reason = stop
+                .message
+                .lines()
+                .next()
+                .unwrap_or(&stop.message)
+                .to_string();
+            return match run_interp(opts, draft, text, Some(reason)) {
+                Ok(run) => Ok(run),
+                Err(istop) if istop.kind == StopKind::Usage => Err(istop),
+                Err(_) => Err(stop),
+            };
+        }
+        Err(stop) => return Err(stop),
     };
     let plan = RunPlan {
         threads: 1,
@@ -300,6 +342,101 @@ fn run_into(opts: &ConformOptions, draft: &mut Draft) -> Result<Box<Run>, Stop> 
     let output = runner::run(&ready.exe, &plan)?;
     draft.timings.run_s = output.seconds;
     parse_output(&output.stdout, &output.stderr)
+}
+
+/// Runs `warpspec conform` directly on the tier-0 interpreter (`warpspec-interp`), used for
+/// `--cpu-backend interp` and as fallback when compiled codegen refuses a spec.
+fn run_interp(
+    opts: &ConformOptions,
+    draft: &mut Draft,
+    log_text: String,
+    fallback_reason: Option<String>,
+) -> Result<Box<Run>, Stop> {
+    let start = Instant::now();
+    let inputs = crate::check::Inputs::resolve(&opts.spec, Some(&opts.cfg))?;
+    let effects = if fallback_reason.is_some()
+        && draft
+            .generator_effects
+            .as_ref()
+            .is_some_and(|e| e.changed_world())
+    {
+        warpspec_interp::EffectPolicy::Performed
+    } else {
+        warpspec_interp::EffectPolicy::Perform
+    };
+    let iopts = warpspec_interp::Options {
+        lib_first: opts.generator.lib_first.clone(),
+        libs: opts.generator.libs.clone(),
+        skip_liveness: opts.generator.skip_liveness,
+        no_deadlock: true,
+        slots: None,
+        after_assigned: opts.generator.after_assigned,
+        max_set_size: opts
+            .generator
+            .max_set_size
+            .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE),
+        effects,
+        symmetry_liveness: warpspec_interp::SymmetryLiveness::Unreduced,
+        fp: opts.generator.fp.map(crate::generator::FpIndex::get),
+        seed: None,
+        workers: opts.generator.workers.get(),
+        coverage: false,
+        dump: None,
+        continue_search: false,
+        simulate_mode: false,
+    };
+    let copts = warpspec_interp::ConformOptions {
+        log_text,
+        hidden: opts.hidden,
+        stutter: opts.stutter,
+        invariants: opts.invariants,
+        max_frontier: opts.max_frontier,
+        nearest: opts.nearest,
+        behavior: opts.behavior,
+    };
+    let limits = warpspec_interp::Limits {
+        memory: crate::interp::memory_limit(),
+        ..Default::default()
+    };
+    let val = match warpspec_interp::conform(&inputs.spec, &inputs.cfg, &iopts, &copts, limits) {
+        Ok(v) => v,
+        Err(warpspec_interp::ConformStop::Log { line, message }) => {
+            return Err(log_stop(line, &message));
+        }
+        Err(warpspec_interp::ConformStop::Stop(warpspec_interp::Stop::Spec(m))) => {
+            return Err(Stop::new(StopKind::Spec, m));
+        }
+        Err(warpspec_interp::ConformStop::Stop(warpspec_interp::Stop::Config(m))) => {
+            return Err(Stop::new(StopKind::Config, m));
+        }
+        Err(warpspec_interp::ConformStop::Stop(warpspec_interp::Stop::Memory(m))) => {
+            return Err(Stop::new(StopKind::Capacity, m));
+        }
+        Err(warpspec_interp::ConformStop::Stop(warpspec_interp::Stop::Limit(m))) => {
+            return Err(Stop::new(StopKind::Usage, m));
+        }
+        Err(warpspec_interp::ConformStop::Stop(e)) => {
+            return Err(Stop::new(StopKind::Generation, e.message().to_string()));
+        }
+    };
+    let run: Run = serde_json::from_value(val).map_err(|e| {
+        Stop::new(
+            StopKind::Runner,
+            format!("the interpreter's conformance report did not parse: {e}"),
+        )
+    })?;
+    draft.spec = Some(inputs.spec);
+    draft.cfg = Some(inputs.cfg);
+    draft.backend = Some("cpu");
+    draft.cpu_backend = Some(crate::cpu_backend::CpuBackend::Interp);
+    draft.threads = Some(1);
+    draft.timings.run_s = start.elapsed().as_secs_f64();
+    if let Some(why) = fallback_reason {
+        draft.notes.push(format!(
+            "the compiled pipeline refused the spec ({why}); the interpreter checked conformance instead"
+        ));
+    }
+    Ok(Box::new(run))
 }
 
 /// The runner's report, from its stdout, or the error it stopped on, from its stderr

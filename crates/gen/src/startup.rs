@@ -329,6 +329,20 @@ fn tableau(
     if whole && live.tautology() {
         return Err(Rejected::Tautology.into());
     }
+    if liveness::Live::exceeds_tlc_dnf_limit(g, spec_temporal) {
+        let prop = cfg
+            .spec
+            .clone()
+            .or_else(|| cfg.properties.first().cloned())
+            .unwrap_or_else(|| "SPECIFICATION".to_string());
+        return Err(Rejected::Temporal {
+            property: prop,
+            error: liveness::TableauError::Eval(
+                "TLC cannot handle the temporal formula because it exceeds the maximum supported size in disjunctive normal form.".into(),
+            ),
+        }
+        .into());
+    }
     Ok(())
 }
 

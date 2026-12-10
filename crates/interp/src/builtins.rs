@@ -11,9 +11,17 @@ use crate::value::{
 
 /// TLC's integers are 32-bit, and leaving that range raises TLC's module `EvalException`
 fn int(n: i64, what: &str) -> R<Value> {
+    int_expr(n, || {
+        format!("the value of {what}: TLC's integers are 32-bit")
+    })
+}
+
+/// TLC's integers are 32-bit, raising TLC's exact `Overflow when computing <expr>` message
+fn int_expr(n: i64, expr: impl FnOnce() -> String) -> R<Value> {
     if n < i64::from(i32::MIN) || n > i64::from(i32::MAX) {
         return Err(Fault::overflow(format!(
-            "Overflow when computing the value of {what}: TLC's integers are 32-bit"
+            "Overflow when computing {}",
+            expr()
         )));
     }
     Ok(Value::Int(n))
@@ -121,7 +129,11 @@ impl Machine<'_> {
             ))
         };
         match name {
-            "mode" => Ok(Value::Str(i.atom("bfs"))),
+            "mode" => Ok(Value::Str(i.atom(if self.prog.simulate_mode {
+                "simulate"
+            } else {
+                "bfs"
+            }))),
             "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
             "worker" => Ok(Value::Int(self.prog.workers.into())),
             "seed" => self
@@ -232,15 +244,15 @@ impl<'p> Machine<'p> {
         match bi {
             Bi::Plus => {
                 let (a, b) = cast("IntValue", "Plus")?;
-                int(a + b, "+")
+                int_expr(a + b, || format!("{a}+{b}"))
             }
             Bi::Minus => {
                 let (a, b) = cast("IntValue", "Minus")?;
-                int(a - b, "-")
+                int_expr(a - b, || format!("{a}-{b}"))
             }
             Bi::Times => {
                 let (a, b) = cast("IntValue", "Times")?;
-                int(a * b, "*")
+                int_expr(a * b, || format!("{a}*{b}"))
             }
             Bi::Div => {
                 let (a, b) = cast("IntValue", "Divide")?;
@@ -254,7 +266,7 @@ impl<'p> Machine<'p> {
                         "Overflow when computing -2147483648 \\div -1",
                     ));
                 }
-                int(floor_div(a, b), "\\div")
+                int_expr(floor_div(a, b), || format!("{a} \\div {b}"))
             }
             Bi::Mod => {
                 let (a, b) = cast("IntValue", "Mod")?;
@@ -263,7 +275,7 @@ impl<'p> Machine<'p> {
                         "The second argument of % should be a positive number, but instead it is: {b}"
                     )));
                 }
-                int(a.rem_euclid(b), "%")
+                int_expr(a.rem_euclid(b), || format!("{a}%{b}"))
             }
             Bi::Pow => {
                 let (a, b) = cast("IntValue", "Expt")?;
@@ -278,12 +290,8 @@ impl<'p> Machine<'p> {
                 let r = u32::try_from(b)
                     .ok()
                     .and_then(|b| a.checked_pow(b))
-                    .ok_or_else(|| {
-                        Fault::overflow(
-                            "Overflow when computing the value of ^: TLC's integers are 32-bit",
-                        )
-                    })?;
-                int(r, "^")
+                    .ok_or_else(|| Fault::overflow(format!("Overflow when computing {a}^{b}")))?;
+                int_expr(r, || format!("{a}^{b}"))
             }
             Bi::Lt => ints().map(|(a, b)| Value::Bool(a < b)),
             Bi::Gt => ints().map(|(a, b)| Value::Bool(a > b)),
@@ -293,10 +301,10 @@ impl<'p> Machine<'p> {
                 let (a, b) = cast("IntervalValue", "DotDot")?;
                 Ok(Value::Lazy(Rc::new(Lazy::Interval(a, b))))
             }
-            Bi::Neg => int(
-                -cast_int(&ev(0)?, || int_method("IntValue", "Neg", 1))?,
-                "-",
-            ),
+            Bi::Neg => {
+                let a = cast_int(&ev(0)?, || int_method("IntValue", "Neg", 1))?;
+                int_expr(-a, || format!("-{a}"))
+            }
             Bi::Nat => Ok(Value::Lazy(Rc::new(Lazy::Nat))),
             Bi::IntSet => Ok(Value::Lazy(Rc::new(Lazy::Int))),
             // TLC holds Real as a placeholder, which fails as a set in its own words

@@ -2643,6 +2643,58 @@ impl<'a> Live<'a> {
         })
     }
 
+    /// Whether TLC's 32-bit `LNN.toDNF` overflows on the SPECIFICATION's strong fairness
+    /// constraints (`>= 31` `SF` conjuncts give `2^31 > i32::MAX` DNF clauses).
+    pub fn exceeds_tlc_dnf_limit(
+        g: &Gen<'a>,
+        spec_temporal: &[crate::act::SpecTemporal<'a>],
+    ) -> bool {
+        fn count<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, acc: &mut usize) -> bool {
+            if *acc >= 31 {
+                return true;
+            }
+            match a {
+                Ast::And(xs) => xs.iter().any(|x| count(g, x, env, acc)),
+                Ast::Quant(true, bounds, body) => {
+                    let Ok(instances) = Live::instances(g, env, bounds) else {
+                        return false;
+                    };
+                    instances.iter().any(|e| count(g, body, e, acc))
+                }
+                Ast::Bin("=>", p, q) if Live::level(g, p, env) == Level::State => {
+                    let mut cx = Cx::default();
+                    if let Ok(V::C(CV::Bool(c))) = g.ev(&mut cx, env, p)
+                        && cx.checks.is_empty()
+                        && cx.stmts.is_empty()
+                    {
+                        return c && count(g, q, env, acc);
+                    }
+                    false
+                }
+                Ast::Temporal("SF", xs) if xs.len() == 2 => {
+                    *acc += 1;
+                    *acc >= 31
+                }
+                Ast::Temporal("WF", xs) if xs.len() == 2 => false,
+                _ => match Live::unfold(g, a, env) {
+                    Ok(Some((b, e))) => count(g, b, &e, acc),
+                    _ => false,
+                },
+            }
+        }
+        let mut total = 0usize;
+        for t in spec_temporal {
+            let (a, env) = match t {
+                crate::act::SpecTemporal::Fair((a, e)) => (*a, e.clone()),
+                crate::act::SpecTemporal::Unsupported(a, _) => (*a, None),
+            };
+            if count(g, a, &env, &mut total) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Adds the SPECIFICATION fairness conjunct `a`
     fn fairness(&mut self, g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, out: &mut Vec<Fair>) -> R<()> {
         match a {

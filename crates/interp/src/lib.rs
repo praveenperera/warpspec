@@ -26,6 +26,8 @@ mod bundled;
 mod cbor;
 mod check;
 mod compile;
+mod conform;
+mod diag;
 mod early;
 mod error;
 mod eval;
@@ -38,6 +40,7 @@ mod live;
 mod load;
 mod memory;
 mod par;
+mod simulate;
 mod tlc_bin;
 mod value;
 
@@ -47,8 +50,14 @@ pub use check::{
     Cancel, InitCount, InitStep, InitTotals, InvariantErrorAt, Lasso, Limits, MemoryLimit,
     NextCause, PropertyKind, Pruner, Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
+pub use conform::{ConformOptions, ConformStop};
+pub use diag::{
+    ActionCoverage, ContinueFailure, ContinueKind, CoverageReport, DumpFormat, DumpOption,
+    DumpReport,
+};
 pub use java::EffectPolicy;
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options, SymmetryLiveness};
+pub use simulate::{SimOptions, SimReport, SimStats};
 
 /// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack
 /// deep enough for recursive definitions, or as deep as the address-space limit in `limits`
@@ -96,4 +105,96 @@ fn check_here(
 ) -> Result<Report, Stop> {
     let prog = load::load(spec, cfg, opts)?;
     check::run(&prog, limits, stack)
+}
+
+/// Runs random-walk simulation on tier 0 (`warpspec-interp`), on a dedicated thread with a
+/// stack sized to `limits.memory.address_space`.
+pub fn simulate(
+    spec: &Path,
+    cfg: &Path,
+    opts: &Options,
+    sim: &SimOptions,
+    limits: Limits,
+) -> Result<SimReport, Stop> {
+    let (spec, cfg, opts, sim) = (
+        spec.to_path_buf(),
+        cfg.to_path_buf(),
+        opts.clone(),
+        sim.clone(),
+    );
+    let stack = eval::stack_for(limits.memory.address_space);
+    let gate = memory::Gate::new(limits.memory);
+    if gate
+        .admit(stack as u64, || {
+            format!("no room for the interpreter's {} MiB stack", stack >> 20)
+        })
+        .is_err()
+        && let Some(why) = gate.stopped()
+    {
+        return Err(Stop::Memory(why));
+    }
+    let worker = std::thread::Builder::new()
+        .name("warpspec-interp-sim".into())
+        .stack_size(stack)
+        .spawn(move || {
+            let prog = load::load(&spec, &cfg, &opts)?;
+            simulate::run(&prog, &sim, limits, stack)
+        });
+    match worker {
+        Ok(h) => h.join().unwrap_or_else(|_| {
+            Err(Stop::Unsupported(
+                "the interpreter panicked during simulation, which is a bug in it".into(),
+            ))
+        }),
+        Err(e) => Err(Stop::Memory(format!(
+            "the interpreter's thread did not get its {} MiB stack: {e}",
+            stack >> 20
+        ))),
+    }
+}
+
+/// Runs trace conformance (`warpspec conform`) on tier 0 (`warpspec-interp`), returning the
+/// runner-schema JSON `Run` object on success.
+pub fn conform(
+    spec: &Path,
+    cfg: &Path,
+    opts: &Options,
+    conform: &ConformOptions,
+    limits: Limits,
+) -> Result<serde_json::Value, ConformStop> {
+    let (spec, cfg, opts, conform) = (
+        spec.to_path_buf(),
+        cfg.to_path_buf(),
+        opts.clone(),
+        conform.clone(),
+    );
+    let stack = eval::stack_for(limits.memory.address_space);
+    let gate = memory::Gate::new(limits.memory);
+    if gate
+        .admit(stack as u64, || {
+            format!("no room for the interpreter's {} MiB stack", stack >> 20)
+        })
+        .is_err()
+        && let Some(why) = gate.stopped()
+    {
+        return Err(ConformStop::Stop(Stop::Memory(why)));
+    }
+    let worker = std::thread::Builder::new()
+        .name("warpspec-interp-conform".into())
+        .stack_size(stack)
+        .spawn(move || {
+            let prog = load::load(&spec, &cfg, &opts).map_err(ConformStop::Stop)?;
+            conform::run(&prog, &conform, limits, stack)
+        });
+    match worker {
+        Ok(h) => h.join().unwrap_or_else(|_| {
+            Err(ConformStop::Stop(Stop::Unsupported(
+                "the interpreter panicked during conformance, which is a bug in it".into(),
+            )))
+        }),
+        Err(e) => Err(ConformStop::Stop(Stop::Memory(format!(
+            "the interpreter's thread did not get its {} MiB stack: {e}",
+            stack >> 20
+        )))),
+    }
 }

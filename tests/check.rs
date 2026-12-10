@@ -13344,19 +13344,73 @@ mod runtime_builtins {
         assert!(msg.contains("the order TLC explores states in"), "{v}");
     }
 
-    /// The labeled search behind --dump-dot and --coverage would run the runtime operators out
-    /// of TLC's order, so it refuses a model that calls them, on every CPU backend
+    /// Safety models with runtime operators run --dump-dot and --coverage in TLC's order on one
+    /// worker; liveness models with runtime operators are still refused so effects never run twice
     #[test]
-    fn dump_dot_and_coverage_refuse_the_runtime_operators() {
+    fn dump_dot_and_coverage_run_the_runtime_operators_in_order() {
+        let want_prints = runtime_print_tlc();
+        let dir = tempfile::tempdir().expect("temp dir");
         for backend in BACKENDS {
+            let dot = dir.path().join(format!("runtime-print-{backend}.dot"));
             let (out, v) = check(
                 "RuntimePrint",
-                &["--cpu", "--cpu-backend", backend, "--coverage"],
+                &[
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--coverage",
+                    "--dump-dot",
+                    dot.to_str().expect("utf-8 path"),
+                ],
             );
+            assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+            assert_eq!(counts(&v), (3, 3, 3), "{backend}: {v}");
+            assert_eq!(prints(&v), want_prints, "{backend}: {v}");
+            let cov = v["coverage"].as_array().expect("coverage");
+            assert_eq!(cov.len(), 2, "{backend}: {v}");
+            assert_eq!(cov[0]["action"], "Init", "{backend}: {v}");
+            assert_eq!(cov[0]["generated"], 1, "{backend}: {v}");
+            assert_eq!(cov[0]["distinct"], 1, "{backend}: {v}");
+            assert_eq!(cov[1]["action"], "Next", "{backend}: {v}");
+            assert_eq!(cov[1]["generated"], 2, "{backend}: {v}");
+            assert_eq!(cov[1]["distinct"], 2, "{backend}: {v}");
+            let dot_text = std::fs::read_to_string(&dot).expect("dot output");
+            assert!(dot_text.contains("digraph"), "{backend}: {dot_text}");
+        }
+
+        let tla = dir.path().join("RuntimePrintLive.tla");
+        let cfg = dir.path().join("RuntimePrintLive.cfg");
+        std::fs::write(
+            &tla,
+            "---- MODULE RuntimePrintLive ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == PrintT(x) /\\ x' = 1 - x\n\
+             Spec == Init /\\ [][Next]_x /\\ WF_x(Next)\n\
+             Live == <>(x = 1)\n\
+             ====\n",
+        )
+        .expect("write tla");
+        std::fs::write(&cfg, "SPECIFICATION Spec\nPROPERTY Live\n").expect("write cfg");
+        let tla_s = tla.to_str().expect("utf-8 path");
+        let cfg_s = cfg.to_str().expect("utf-8 path");
+        for backend in BACKENDS {
+            let out = run(&[
+                "check",
+                tla_s,
+                cfg_s,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--coverage",
+                "--json",
+            ]);
+            let v = json(&out);
             assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
             let msg = v["error"]["message"].as_str().expect("message");
-            assert!(msg.contains("--dump-dot and --coverage"), "{backend}: {v}");
             assert!(msg.contains("PrintT"), "{backend}: {v}");
+            assert!(msg.contains("liveness"), "{backend}: {v}");
         }
     }
 

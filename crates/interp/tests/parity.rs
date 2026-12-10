@@ -2299,6 +2299,180 @@ fn parallel_init_matches_single_worker() {
 }
 
 #[test]
+fn runtime_chisquare_and_bitwise_match_tlc() {
+    let tla = r#"---- MODULE RuntimeChiSquare ----
+EXTENDS Integers, Sequences, Statistics, Bitwise, Graphs
+
+VARIABLE step
+
+Init == step = 1
+Next == step < 3 /\ step' = step + 1
+
+G == [node |-> {1, 2, 3}, edge |-> {<<1, 2>>, <<2, 3>>}]
+
+InvChi ==
+    /\ ChiSquare(<<10, 10, 10>>, <<10, 10, 10>>, "0.05")
+    /\ ~ChiSquare(<<100, 100, 100>>, <<10, 100, 190>>, "0.05")
+    /\ ChiSquare([i \in 1..3 |-> 10 * step], [i \in 1..3 |-> 10 * step], "0.05")
+    /\ Not(5) = 2
+    /\ shiftR(16, 2) = 4
+    /\ (6 & 3) = 2
+    /\ (6 | 3) = 7
+    /\ (6 ^^ 3) = 5
+    /\ AreConnectedIn(1, 3, G)
+    /\ ~AreConnectedIn(3, 1, G)
+    /\ AreConnectedIn(2, 2, G)
+    /\ ~AreConnectedIn(9, 9, G)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT InvChi\nCHECK_DEADLOCK FALSE\n";
+    let r = check_temp(
+        "RuntimeChiSquare",
+        tla,
+        cfg,
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("RuntimeChiSquare checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(r.stats.distinct, 3);
+    assert_eq!(r.stats.generated, 3);
+}
+
+#[test]
+fn constructor_lazy_args_and_conformance_invariants() {
+    // 1. Parameterized function constructor keeps unused arguments lazy (no error or effect).
+    let lazy_tla = r#"---- MODULE LazyFuncCons ----
+EXTENDS Integers, TLC
+VARIABLE x
+F(unused) == [i \in {1} |-> 42]
+Init == x = 0
+Next == x' = x
+Inv == F(1 \div 0)[1] = 42 /\ F(PrintT("never"))[1] = 42
+====
+"#;
+    let r = check_temp(
+        "LazyFuncCons",
+        lazy_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("unused constructor arg must stay lazy");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert!(r.prints.is_empty(), "unused arg must not run PrintT");
+
+    let run_conform = |name: &str, tla: &str, cfg: &str, log: &str, max_frontier: u64| {
+        let dir =
+            std::env::temp_dir().join(format!("ws-conform-reg-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join(format!("{name}.tla"));
+        let cfg_p = dir.join(format!("{name}.cfg"));
+        std::fs::write(&spec, tla).unwrap();
+        std::fs::write(&cfg_p, cfg).unwrap();
+        let opts = warpspec_interp::ConformOptions {
+            log_text: log.to_string(),
+            hidden: 0,
+            stutter: false,
+            invariants: true,
+            max_frontier,
+            nearest: 3,
+            behavior: false,
+        };
+        let out =
+            warpspec_interp::conform(&spec, &cfg_p, &Options::default(), &opts, Limits::default());
+        let _ = std::fs::remove_dir_all(&dir);
+        out
+    };
+
+    // 2. Conformance restores TLCGet("level") to 0 between Init candidates.
+    let level_tla = r#"---- MODULE InitLevel ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == (x = 0) \/ (TLCGet("level") = 0 /\ x = 1)
+Next == x' = x
+====
+"#;
+    let level_res = run_conform(
+        "InitLevel",
+        level_tla,
+        "INIT Init\nNEXT Next\n",
+        "{\"x\": 1}\n",
+        16,
+    )
+    .expect("InitLevel conform runs");
+    assert_eq!(level_res["verdict"], "conforms", "{level_res}");
+
+    // 3. Conformance enforces --max-frontier while streaming Init instead of collecting all states.
+    let big_init_tla = r#"---- MODULE BigInit ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in 1..100000
+Next == x' = x
+====
+"#;
+    let big_res = run_conform("BigInit", big_init_tla, "INIT Init\nNEXT Next\n", "{}\n", 2);
+    assert!(
+        matches!(
+            big_res,
+            Err(warpspec_interp::ConformStop::Stop(Stop::Limit(_)))
+        ),
+        "expected Stop::Limit on streaming Init frontier overflow, got {big_res:?}"
+    );
+
+    // 4. Function #map and pair-array matchers require a 1-to-1 bijection of keys.
+    let map_tla = r#"---- MODULE MapBijection ----
+EXTENDS TLC
+CONSTANT m
+VARIABLE f
+Init == f = (m :> 0 @@ "m" :> 0)
+Next == f' = f
+====
+"#;
+    let map_cfg = "CONSTANT m = m\nINIT Init\nNEXT Next\n";
+    let bad_itf = run_conform(
+        "MapBijection",
+        map_tla,
+        map_cfg,
+        "{\"f\": {\"#map\": [[\"m\", 0], [\"unused\", 0]]}}\n",
+        16,
+    )
+    .expect("bad #map runs");
+    assert_eq!(bad_itf["verdict"], "init_mismatch", "{bad_itf}");
+
+    let bad_pairs = run_conform(
+        "MapBijection",
+        map_tla,
+        map_cfg,
+        "{\"f\": [[\"m\", 0], [\"unused\", 0]]}\n",
+        16,
+    )
+    .expect("bad pair-array runs");
+    assert_eq!(bad_pairs["verdict"], "init_mismatch", "{bad_pairs}");
+
+    let good_itf = run_conform(
+        "MapBijection",
+        map_tla,
+        map_cfg,
+        "{\"f\": {\"#map\": [[\"m\", 0], [\"m\", 0]]}}\n",
+        16,
+    )
+    .expect("good #map runs");
+    assert_eq!(good_itf["verdict"], "conforms", "{good_itf}");
+
+    let good_pairs = run_conform(
+        "MapBijection",
+        map_tla,
+        map_cfg,
+        "{\"f\": [[\"m\", 0], [\"m\", 0]]}\n",
+        16,
+    )
+    .expect("good pair-array runs");
+    assert_eq!(good_pairs["verdict"], "conforms", "{good_pairs}");
+}
+
+#[test]
 fn successor_liveness_atoms_run_after_parent_safety_checks() {
     let assert_same_report =
         |label: &str, r1: &warpspec_interp::Report, r4: &warpspec_interp::Report| {

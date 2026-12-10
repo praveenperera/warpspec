@@ -2,23 +2,38 @@
 
 `warpspec conform Spec.tla Spec.cfg log.jsonl` checks that a log of a real system's execution is a behavior of the spec. Each line of the log is a state the system was observed in, in full or in part, optionally with the action that took it there. The command answers with an exit code and, when the log does not conform, the first line no behavior of the spec explains, the spec states matched just before it and the spec states nearest to what the log says.
 
-The model is generated and compiled as `warpspec check --cpu` compiles it: in-process with Cranelift by default, or with rustc under `--cpu-backend rustc`, both cached the same way. The log is walked on one CPU thread with the model's own `Init` and `Next`. Unlike `warpspec check`, `conform` never falls back to the interpreter and never widens the model's encoding: a spec the generator refuses, such as one with a variable over `Nat` or `Seq(S)`, stops with the generator's error even where `warpspec check` would answer it on the interpreter.
+The model is generated and compiled as `warpspec check --cpu` compiles it: in-process with Cranelift by default, or with rustc under `--cpu-backend rustc`, both cached the same way. The log is walked on one CPU thread with the model's own `Init` and `Next`. Under `--cpu-backend auto` (the default), if the generator refuses a spec (such as one with variables over `Nat`, `Seq(S)`, or dynamic shapes), `warpspec conform` automatically falls back to the in-process tier-0 interpreter (`warpspec-interp`). Pass `--cpu-backend interp` to run conformance directly on the interpreter without code generation.
 
 ```sh
 warpspec conform specs/ewd998/EWD998.tla specs/ewd998/EWD998_N3_safety.cfg run.jsonl
-warpspec conform MCKVS.tla MCKVSSafetySmall.cfg commits.jsonl --hidden 2 --json
+warpspec conform MCKVS.tla MCKVSSafetySmall.cfg commits.jsonl --hidden 2 --behavior --json
+warpspec conform DynamicSpec.tla DynamicSpec.cfg trace.json --cpu-backend interp
 ```
+
+## Options
+
+| Flag | Default | Meaning |
+|---|---|---|
+| `--hidden N` | `0` | Allow up to `N` unobserved `Next` steps before each logged observation |
+| `--no-stutter` | off | Require each observation after the first to advance by a step of `Next` (disallow stuttering) |
+| `--no-invariants` | off | Skip invariants and initial-state / `[][A]_v` properties along the log |
+| `--behavior` | off | Print a full-state matching spec behavior when the log conforms (also populated in JSON `behavior`) |
+| `--max-frontier N` | `1048576` (`2^20`) | Maximum spec states one observation or hidden step may match before stopping with exit 1 |
+| `--nearest N` | `3` | Number of matched states and nearest candidate states shown on a mismatch |
+| `--skip-liveness` | off | Drop non-invariant `PROPERTIES` from the model |
+| `--cpu-backend <auto\|jit\|rustc\|interp>` | `auto` | Execution engine (`auto` compiles via Cranelift and falls back to `interp` if codegen refuses) |
+| `--json` | off | Print a single structured JSON object on stdout |
 
 ## The log
 
-The log is JSON Lines: one JSON object per line. Blank lines are skipped, but the line numbers in every report are those of the file. A line takes one of two forms:
+The log is either **JSON Lines** (one JSON object per non-blank line; blank lines are skipped while preserving file line numbers) or a single **JSON array** of JSON objects (`[{...}, {...}]`, numbered from `1`). Each observation takes one of two forms:
 
 ```json
 {"x": 1, "msgs": [], "action": "Send"}
-{"state": {"x": 1, "msgs": []}, "action": "Send"}
+{"state": {"x": 1, "msgs": []}, "action": "Send", "timestamp": 1700000001}
 ```
 
-In the flat form, every key is a variable of the spec, except `action`, which names the action unless the spec has a variable called `action`. The second form is an envelope: a line whose only keys are `state` (holding an object) and optionally `action`, for a spec with no variable named `state`. A spec with a variable named `state` reads every line in the flat form.
+In the flat form, every key is a variable of the spec, except `action`, which names the action unless the spec has a variable called `action`. The second form is an envelope: an object with a `"state"` object (for a spec with no variable named `state`) and an optional `"action"` string or `null`. Extra non-spec top-level metadata keys in an envelope (such as `"timestamp"` or `"trace_id"`) are ignored, while top-level keys naming a spec variable outside `"state"` or mistyping `"action"` (such as `"Action"`) are rejected so misplaced constraints never silently become wildcards. A spec with a variable named `state` reads every observation in the flat form.
 
 A variable a line leaves out matches any value, so a log may observe only part of the state: `{"token": {"pos": 0, "q": 0, "color": "black"}}` matches every state with that token. A line with no variables matches any state.
 
@@ -63,9 +78,9 @@ A spec that calls TLC's runtime operators runs as `check` runs it. The `ASSUMEs`
 
 ## Checks along the log
 
-The cfg's invariants are checked on every matched state and on every hidden state on any path of at most `--hidden` hidden steps to it. The initial-state `PROPERTIES` are checked on the first line's matches. The `[][A]_v` `PROPERTIES` are checked on every step of `Next` on those paths: when several states step to the same state, each of those steps is checked, not only the one on the path kept. So when two hidden paths reach a matched state and an invariant fails on one of them, the log fails, even though the other path would explain it. A line that pins down which path the system took avoids that.
+The cfg's invariants are checked on every matched state and on every hidden state on any path of at most `--hidden` hidden steps to it. The initial-state `PROPERTIES` are checked on the first line's matches. The `[][A]_v` `PROPERTIES` are checked on every step of `Next` on those paths.
 
-The first failure stops the command with exit code 22, as TLC stops at its first violation, with the behavior that leads to it. A state fails when it is consistent with the log up to its line, even when a later line would rule it out, as in TLC's trace validation.
+Under partial observations or hidden steps, a log prefix may be consistent with multiple spec behaviors where some satisfy all checks and others violate a check. `warpspec conform` reports a violation (exit code 22) only when **every** spec behavior consistent with the log up to that observation violates a check; if at least one consistent behavior remains clean, matching continues along both clean and violating paths and a conforming run emits a note naming the undecidable check. A line that pins down the hidden variables resolves the ambiguity.
 
 Temporal `PROPERTIES` (`<>P`, `~>`, fairness) are not checked: no finite log violates them. The report lists them under `unchecked_properties`. Each state's checks run in TLC's order. On an initial state, the temporal properties' state atoms come first, as TLC evaluates them when it adds the state, then the invariants, then the initial-state properties in cfg order. On a successor, the invariants come before the action properties. An error in a temporal property's state atom is therefore a failure (`property evaluation error`, exit 22), as it is in TLC, even when an invariant or an initial-state property also fails on that state. A `PROPERTY` of the form `[]P`, with `P` a state predicate, is an invariant to `warpspec`, as it is to TLC, so it is checked as one and stays checked under `--skip-liveness`. `--no-invariants` checks neither the invariants nor the `PROPERTIES`, and `--skip-liveness` drops the other `PROPERTIES` from the model, as for `check`.
 
@@ -102,6 +117,7 @@ When any state the previous line matched has a successor the model could not com
 | `unchecked_properties` | Temporal properties not checked |
 | `mismatch` | For exit 20 and 21: `line`, `expected` (`vars`, `action`), `nearest` (each with `distance`, `action`, `call`, `action_matches`, `steps`, `state`, `diff` and `from_line`), `init_states` or `last_matched` (`line`, `total`, `states`), `trace` and `notes` |
 | `violation` | For exit 22: `line`, `hidden` (whether the failing state was a hidden step before `line`), `kind` (`invariant`, `action property`, `initial-state property`, or an evaluation error), `name` and `trace` |
+| `behavior` | For exit 0 with `--behavior`: one full-state matching spec behavior (array of trace steps) |
 | `error` | For exit 1: `kind`, `message` and `hint` |
 | `notes`, `cache`, `timings` | As for `check` |
 

@@ -1652,7 +1652,13 @@ impl Builtins {
     }
 
     fn below(&mut self, n: u64) -> u64 {
-        self.next_u64() % n
+        let threshold = n.wrapping_neg() % n;
+        loop {
+            let r = self.next_u64();
+            if r >= threshold {
+                return r % n;
+            }
+        }
     }
 
     /// Records a print: kept with its frame, or noted as not shown outside every frame
@@ -3558,7 +3564,8 @@ impl Builtins {
     }
 
     /// RandomSubset(k, S): `k` members of finite set `S` drawn without replacement, or all
-    /// of them when `k` is larger
+    /// of them when `k` is larger; samples lazily over intervals, products, function sets,
+    /// record sets and power sets without enumerating them.
     fn random_subset(&mut self, k: &CV, s: &CV) -> R<CV> {
         let CV::Int(k) = k else {
             return Err(eval_error(format!(
@@ -3567,6 +3574,9 @@ impl Builtins {
         };
         if *k < 0 {
             return Err(eval_error(format!("RandomSubset of {k} elements")));
+        }
+        if let Some(sampled) = self.lazy_random_subset(*k as usize, s)? {
+            return Ok(sampled);
         }
         let mut xs = self.normalized_members(s, "RandomSubset")?;
         self.drawing("RandomSubset")?;
@@ -3578,6 +3588,91 @@ impl Builtins {
         }
         xs.truncate(k);
         Ok(CV::set(xs))
+    }
+
+    fn below_u128(&mut self, n: u128) -> u128 {
+        if n <= u128::from(u64::MAX) {
+            return u128::from(self.below(n as u64));
+        }
+        // Unbiased rejection sampling over 128 bits.
+        let threshold = n.wrapping_neg() % n;
+        loop {
+            let hi = u128::from(self.next_u64());
+            let lo = u128::from(self.next_u64());
+            let r = (hi << 64) | lo;
+            if r >= threshold {
+                return r % n;
+            }
+        }
+    }
+
+    fn lazy_random_subset(&mut self, k: usize, s: &CV) -> R<Option<CV>> {
+        let CV::Sym(sym) = s else {
+            return Ok(None);
+        };
+        if !matches!(
+            &**sym,
+            Sym::Interval(..)
+                | Sym::Product(_)
+                | Sym::FuncSet(..)
+                | Sym::RecSet(_)
+                | Sym::Subset(_)
+        ) {
+            return Ok(None);
+        }
+        if s.is_empty_set() {
+            self.drawing("RandomSubset")?;
+            return Ok(Some(CV::set(Vec::new())));
+        }
+        if !s.finite()? {
+            return Ok(None);
+        }
+        self.drawing("RandomSubset")?;
+        if k == 0 {
+            return Ok(Some(CV::set(Vec::new())));
+        }
+        match s.count() {
+            Some(0) => Ok(Some(CV::set(Vec::new()))),
+            Some(n) => {
+                let take = (k as u128).min(n);
+                if take > u128::from(self.max_set_size()) {
+                    return Err(eval_error(format!(
+                        "Attempted to construct a set with too many elements (>{}).",
+                        self.max_set_size()
+                    )));
+                }
+                let take = take as usize;
+                let mut chosen = std::collections::HashSet::with_capacity(take);
+                for j in (n - take as u128)..n {
+                    let t = self.below_u128(j + 1);
+                    if !chosen.insert(t) {
+                        chosen.insert(j);
+                    }
+                }
+                let mut out = Vec::with_capacity(take);
+                for idx in chosen {
+                    out.push(unrank_cv(s, idx)?);
+                }
+                Ok(Some(CV::set(out)))
+            }
+            None => {
+                // Finite set with cardinality > u128::MAX: draw directly with `self.draw`.
+                if (k as u64) > self.max_set_size() {
+                    return Err(eval_error(format!(
+                        "Attempted to construct a set with too many elements (>{}).",
+                        self.max_set_size()
+                    )));
+                }
+                let mut out: Vec<CV> = Vec::with_capacity(k);
+                while out.len() < k {
+                    let v = self.draw(s)?;
+                    if !out.contains(&v) {
+                        out.push(v);
+                    }
+                }
+                Ok(Some(CV::set(out)))
+            }
+        }
     }
 
     /// RandomSetOfSubsets(k, n, S): `k` subsets of `S`, each holding each member of `S` with
@@ -5534,6 +5629,76 @@ impl JvmProperties {
             (JvmProfile::Native, None) => None,
             (JvmProfile::Java, None) => Some("the Java command line did not set it".into()),
         }
+    }
+}
+
+/// Unranks the `idx`-th element (0-based) of finite constant set `s` without enumerating it.
+fn unrank_cv(s: &CV, idx: u128) -> R<CV> {
+    match s {
+        CV::Set(xs) => Ok(xs[idx as usize].clone()),
+        CV::Sym(sym) => match &**sym {
+            Sym::Interval(lo, _) => Ok(CV::Int((*lo as i128 + idx as i128) as i64)),
+            Sym::Product(ss) => {
+                let mut rem = idx;
+                let mut out = Vec::with_capacity(ss.len());
+                for comp in ss {
+                    let c = comp.count().ok_or_else(|| {
+                        format!("RandomSubset: component {comp} too large to unrank")
+                    })?;
+                    let sub = rem % c;
+                    rem /= c;
+                    out.push(unrank_cv(comp, sub)?);
+                }
+                Ok(CV::Tup(out))
+            }
+            Sym::FuncSet(dom, rng) => {
+                let keys = dom.elems()?;
+                if keys.is_empty() {
+                    return Ok(CV::Tup(Vec::new()));
+                }
+                let c_rng = rng
+                    .count()
+                    .ok_or_else(|| format!("RandomSubset: codomain {rng} too large to unrank"))?;
+                let mut rem = idx;
+                let mut kv = Vec::with_capacity(keys.len());
+                for k in keys {
+                    let sub = rem % c_rng;
+                    rem /= c_rng;
+                    kv.push((k, unrank_cv(rng, sub)?));
+                }
+                Ok(CV::fun(kv))
+            }
+            Sym::RecSet(fs) => {
+                let mut rem = idx;
+                let mut out = Vec::with_capacity(fs.len());
+                for (name, set) in fs {
+                    let c = set
+                        .count()
+                        .ok_or_else(|| format!("RandomSubset: field {name} too large to unrank"))?;
+                    let sub = rem % c;
+                    rem /= c;
+                    out.push((name.clone(), unrank_cv(set, sub)?));
+                }
+                Ok(CV::rec(out))
+            }
+            Sym::Subset(inner) => {
+                let elems = inner.elems()?;
+                let mut out = Vec::new();
+                for (i, x) in elems.into_iter().enumerate() {
+                    if (idx >> i) & 1 == 1 {
+                        out.push(x);
+                    }
+                }
+                Ok(CV::set(out))
+            }
+            _ => {
+                let xs = s.elems()?;
+                Ok(xs[idx as usize].clone())
+            }
+        },
+        _ => Err(eval_error(format!(
+            "RandomSubset of {s}, which is not a set"
+        ))),
     }
 }
 

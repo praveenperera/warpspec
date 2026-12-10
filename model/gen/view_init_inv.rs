@@ -10,7 +10,7 @@
 //! - steps: type inferred from Init and widened from Next (0..?)
 //! - x: no upper bound; encoded up to 31 (overflow is detected)
 //! - steps: no upper bound; encoded up to 31 (overflow is detected)
-//! - VIEW View: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which follows TLC's with one worker on the CPU but not with several threads or on the GPU, which fix no order
+//! - VIEW View: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which follows TLC's on the CPU (including across multiple threads in exact storage) but not on the GPU, which fixes no order
 //! - VIEW View: evaluating it on an initial state fails (evaluation error: 4 not in the domain of (0 :> 0 @@ 1 :> 10 @@ 2 :> 20 @@ 3 :> 30)), so the run stops there, as TLC does
 //!
 //! Layout, 1 words ([c] marks a bound from CONSTRAINT):

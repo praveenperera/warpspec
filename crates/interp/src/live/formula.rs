@@ -255,6 +255,13 @@ impl<'m, 'p> Build<'m, 'p> {
         if checks_tf.is_empty() {
             return Err(tautology());
         }
+        // TLC expands each SF into a 2-way disjunction in DNF using 32-bit int counts,
+        // so >= 31 SF conjuncts overflow 2^31 > i32::MAX and TLC exits 255.
+        if !checks_tf.is_empty() && fair.iter().filter(|f| f.strong).count() >= 31 {
+            return Err(Fault::eval(
+                "TLC cannot handle the temporal formula because it exceeds the maximum supported size in disjunctive normal form.",
+            ));
+        }
         let mut tableau_props: Vec<String> = Vec::new();
         for (name, f, ..) in &checks_tf {
             if !f.tableau_free() && !tableau_props.contains(name) {

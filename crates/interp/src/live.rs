@@ -18,6 +18,8 @@ mod formula;
 mod graph;
 mod product;
 
+pub(crate) use graph::eval_state_raw;
+
 use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Value as Json, json};

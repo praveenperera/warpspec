@@ -196,7 +196,7 @@ fn replays_after(opts: &CheckOptions, inputs: &Inputs) -> bool {
 }
 
 /// Whether tier 0 is turned off by `WARPSPEC_TIER0`
-fn disabled() -> bool {
+pub(crate) fn disabled() -> bool {
     std::env::var(ENV).is_ok_and(|v| {
         matches!(
             v.trim().to_ascii_lowercase().as_str(),
@@ -205,17 +205,21 @@ fn disabled() -> bool {
     })
 }
 
-/// Why the interpreter cannot run a check with these options, if it cannot
-fn unfit(opts: &CheckOptions) -> Option<&'static str> {
-    Some(if opts.simulate.is_some() {
+/// Why the interpreter cannot run a check with these options, if it cannot.
+/// `speculative` is true for cold/race checks before the compiled pipeline, which must
+/// never write dump files or run simulation/continue/diagnostics ahead of the compiled tier.
+fn unfit(opts: &CheckOptions, generate: bool, speculative: bool) -> Option<&'static str> {
+    Some(if generate {
+        "--generate"
+    } else if speculative && opts.simulate.is_some() {
         "--simulate"
     } else if opts.dfid.is_some() {
         "--dfid"
-    } else if opts.continue_search {
+    } else if speculative && opts.continue_search {
         "--continue"
     } else if opts.checkpoint.is_some() {
         "--checkpoint and --recover"
-    } else if opts.diagnostics.any() {
+    } else if speculative && opts.diagnostics.any() {
         "--coverage and --dump-dot"
     } else if opts.diagnostics.possible_log.is_some() {
         // the compiled search writes the log TLC counts the _POSSIBLE predicates over
@@ -228,8 +232,11 @@ fn unfit(opts: &CheckOptions) -> Option<&'static str> {
         "--build-only"
     } else if opts.generator.init == crate::generator::InitStates::All {
         "--all-init"
-    } else if opts.generator.init == crate::generator::InitStates::Emitted {
-        // tier 0 keeps one state per VIEW, not every state Init emits
+    } else if opts.generator.init == crate::generator::InitStates::Emitted
+        && opts.simulate.is_none()
+    {
+        // tier 0 BFS keeps one state per VIEW, not every state Init emits;
+        // tier 0 --simulate keeps every emitted initial state directly
         "--emitted-init"
     } else if opts.compact.is_some() {
         // tier 0 keeps every state it finds in memory, so it would pass a search the compact
@@ -253,7 +260,7 @@ fn unfit(opts: &CheckOptions) -> Option<&'static str> {
 /// The memory the interpreter's search may hold: under the process's address-space limit
 /// (`ulimit -v`), and three quarters of the memory available as it starts, so a search too
 /// large for either stops with a report rather than abort or swap
-fn memory_limit() -> warpspec_interp::MemoryLimit {
+pub(crate) fn memory_limit() -> warpspec_interp::MemoryLimit {
     warpspec_interp::MemoryLimit {
         address_space: address_space_limit(),
         resident_growth: warpspec_store::memory::available().map(|a| a / 4 * 3),
@@ -394,6 +401,7 @@ fn after_check(
 /// `None` for the pipeline to check the spec
 pub(crate) fn before(
     opts: &CheckOptions,
+    generate: bool,
     generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
@@ -402,7 +410,7 @@ pub(crate) fn before(
     if opts.backend == BackendChoice::Gpu || (!only && opts.cpu_backend != CpuBackendChoice::Auto) {
         return Ok(None);
     }
-    if let Some(flag) = unfit(opts) {
+    if let Some(flag) = unfit(opts, generate, !only) {
         return match only {
             true => Err(Stop::new(
                 StopKind::Usage,
@@ -437,7 +445,7 @@ pub(crate) fn before(
         },
     };
     let how = if only { Use::Only } else { Use::Cold };
-    run(opts, generator, report, after, &inputs, how, limits)
+    run(opts, generator, report, after, &inputs, how, limits, true)
 }
 
 /// A cold check that passed only its state or time limit, so the interpreter may still check
@@ -488,7 +496,16 @@ pub(crate) fn race(
         cancel: Some(ready),
         ..Default::default()
     };
-    run(opts, generator, report, after, &inputs, Use::Race, limits)
+    run(
+        opts,
+        generator,
+        report,
+        after,
+        &inputs,
+        Use::Race,
+        limits,
+        false,
+    )
 }
 
 /// Why the compiled pipeline's verdict `v` is one the interpreter may answer instead, and
@@ -571,6 +588,7 @@ impl Recheck {
 /// interpreter's verdict, which it reaches with no limit, else `v` as it was
 pub(crate) fn fallback(
     opts: &CheckOptions,
+    generate: bool,
     generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
@@ -595,7 +613,7 @@ pub(crate) fn fallback(
             opts.cpu_backend,
             CpuBackendChoice::Auto | CpuBackendChoice::Interp
         )
-        && unfit(opts).is_none()
+        && unfit(opts, generate, false).is_none()
         && !disabled();
     if !eligible {
         return v;
@@ -623,6 +641,8 @@ pub(crate) fn fallback(
             cancel: None,
         },
     };
+    // Bounded rechecks only verify which error TLC raises; never truncate/overwrite a dump
+    // file the compiled runner already wrote until the answer is ours (`!recheck.bounded()`).
     let found = run(
         opts,
         generator,
@@ -631,6 +651,7 @@ pub(crate) fn fallback(
         &inputs,
         Use::Fallback,
         limits,
+        !recheck.bounded(),
     );
     if recheck.bounded() {
         return match found {
@@ -807,10 +828,13 @@ fn adopt(report: &mut Draft, tried: Draft) {
     report.stopped_bfs = tried.stopped_bfs;
     report.timings.run_s = tried.timings.run_s;
     report.timings.search_s = tried.timings.search_s;
+    report.diagnostics = tried.diagnostics;
+    report.simulation = tried.simulation;
     report.notes.extend(tried.notes);
     report.tier0 = tried.tier0;
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run(
     opts: &CheckOptions,
     generator: &mut generator::CheckGenerator,
@@ -819,8 +843,29 @@ fn run(
     inputs: &Inputs,
     how: Use,
     limits: warpspec_interp::Limits,
+    allow_dump: bool,
 ) -> Result<Option<Verdict>, Stop> {
     let start = Instant::now();
+    let allow_modes = matches!(how, Use::Only | Use::Fallback);
+    let dump_opt = (allow_modes && allow_dump)
+        .then(|| {
+            opts.diagnostics.dump.as_ref().map(|d| {
+                let path = opts
+                    .diagnostics
+                    .dump_stage
+                    .as_deref()
+                    .unwrap_or(&d.path)
+                    .to_path_buf();
+                let format = match d.format {
+                    crate::runner::DumpFormat::Dot { labels, colorize } => {
+                        warpspec_interp::DumpFormat::Dot { labels, colorize }
+                    }
+                    crate::runner::DumpFormat::States => warpspec_interp::DumpFormat::States,
+                };
+                warpspec_interp::DumpOption { path, format }
+            })
+        })
+        .flatten();
     let iopts = warpspec_interp::Options {
         lib_first: opts.generator.lib_first.clone(),
         libs: opts.generator.libs.clone(),
@@ -842,7 +887,128 @@ fn run(
         fp: opts.generator.fp.map(crate::generator::FpIndex::get),
         seed: opts.seed,
         workers: opts.generator.workers.get(),
+        coverage: allow_modes && opts.diagnostics.coverage,
+        dump: dump_opt,
+        continue_search: allow_modes && opts.continue_search,
+        simulate_mode: allow_modes && opts.simulate.is_some(),
     };
+    if allow_modes && let Some(sim_plan) = &opts.simulate {
+        let sim_opts = warpspec_interp::SimOptions {
+            traces: sim_plan.traces,
+            depth: sim_plan.depth,
+            seed: sim_plan.rng_seed(),
+            replay: opts.replay,
+            refuse_draws: matches!(sim_plan.seed, crate::runner::SimSeed::Tlc(_)),
+            file: sim_plan.file.clone(),
+            workers: sim_plan.workers,
+            per_worker: sim_plan.num.map(|n| n.max(1).unsigned_abs()),
+        };
+        let res = warpspec_interp::simulate(&inputs.spec, &inputs.cfg, &iopts, &sim_opts, limits);
+        let seconds = start.elapsed().as_secs_f64();
+        let tier0 = |outcome, reason: Option<String>| Tier0 {
+            outcome,
+            reason,
+            seconds,
+            handed: None,
+        };
+        let r = match (res, how) {
+            (Ok(r), _) => r,
+            (Err(warpspec_interp::Stop::Spec(m)), _) => {
+                report.tier0 = Some(tier0(Outcome::Checked, None));
+                return Err(Stop::new(StopKind::Spec, m));
+            }
+            (Err(warpspec_interp::Stop::Config(m)), _) => {
+                report.tier0 = Some(tier0(Outcome::Checked, None));
+                return Err(Stop::new(StopKind::Config, m));
+            }
+            (Err(warpspec_interp::Stop::Memory(why)), Use::Only) => {
+                report.tier0 = Some(tier0(Outcome::Checked, None));
+                return Err(Stop::new(
+                    StopKind::Capacity,
+                    format!("the interpreter stopped short of the memory it may hold: {why}"),
+                ));
+            }
+            (Err(warpspec_interp::Stop::Unsupported(why)), Use::Only) => {
+                return Err(Stop::new(
+                    StopKind::Generation,
+                    format!("unsupported by the interpreter: {why}"),
+                )
+                .with_hint(
+                    "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
+                ));
+            }
+            (Err(e), _) => {
+                report.tier0 = Some(tier0(Outcome::Declined, Some(e.message().to_string())));
+                return Ok(None);
+            }
+        };
+        report.spec = Some(inputs.spec.clone());
+        report.cfg = Some(inputs.cfg.clone());
+        report.backend = Some("cpu");
+        report.cpu_backend = Some(CpuBackend::Interp);
+        report.threads = Some(1);
+        report.device = None;
+        report.prints = r
+            .prints
+            .iter()
+            .flat_map(|p| {
+                let line: Vec<String> = p.iter().map(|v| warpspec_host::rt::ppr(v)).collect();
+                line.join("  ")
+                    .lines()
+                    .map(str::to_string)
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        for n in r.notes {
+            crate::check::note_to(report, opts, n);
+        }
+        report.timings.run_s = seconds;
+        report.timings.search_s = r.stats.seconds;
+        report.tier0 = Some(tier0(
+            if how == Use::Fallback {
+                Outcome::Fallback
+            } else {
+                Outcome::Checked
+            },
+            None,
+        ));
+        report.simulation = Some(crate::report::Simulation {
+            plan: sim_plan.clone(),
+            run: Some(crate::outcome::SimRun {
+                traces_completed: r.stats.traces_completed,
+                states_generated: r.stats.states_generated,
+                max_depth_reached: r.stats.max_depth_reached,
+                mean_depth: r.stats.mean_depth,
+                failing_trace: r.stats.failing_trace,
+                seconds: r.stats.seconds,
+                states_per_s: r.stats.states_per_s,
+            }),
+        });
+        if let Some(t) = r.trace
+            && !opts.no_trace
+        {
+            report.trace = t.json.get("trace").cloned();
+            report.trace_text = Some(t.text);
+        }
+        let v = match r.verdict {
+            warpspec_interp::Verdict::Passed => Verdict::Simulated,
+            other => verdict(
+                other,
+                &warpspec_interp::Stats::default(),
+                opts.generator.ints,
+                opts.no_trace,
+            ),
+        };
+        *after = after_check(
+            opts,
+            generator,
+            inputs,
+            report.trace.is_some(),
+            &v,
+            r.changed_world,
+        )?;
+        return Ok(Some(v));
+    }
     let res = warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits);
     let seconds = start.elapsed().as_secs_f64();
     let tier0 = |outcome, reason: Option<String>| Tier0 {
@@ -953,7 +1119,8 @@ fn run(
         | warpspec_interp::Verdict::Violated { .. }
         | warpspec_interp::Verdict::PropertyViolated { .. }
         | warpspec_interp::Verdict::Deadlock
-        | warpspec_interp::Verdict::LivenessViolated { .. } => false,
+        | warpspec_interp::Verdict::LivenessViolated { .. }
+        | warpspec_interp::Verdict::Continued(_) => false,
         // without --tlc-ints the compiled pipeline reports an overflow as another error
         // the compiled runners trace an incomplete successor only up to the state it came
         // from, where TLC and the interpreter trace the successor too
@@ -979,7 +1146,8 @@ fn run(
         } => false,
         warpspec_interp::Verdict::InvariantError { .. }
         | warpspec_interp::Verdict::InitError { .. }
-        | warpspec_interp::Verdict::Assumption { .. } => true,
+        | warpspec_interp::Verdict::Assumption { .. }
+        | warpspec_interp::Verdict::TemporalError { .. } => true,
     };
     if matches!(how, Use::Cold | Use::Race) && handed {
         declined(
@@ -987,7 +1155,13 @@ fn run(
             Outcome::Declined,
             "it met an evaluation error, which the compiled pipeline reports".to_string(),
         )?;
-        let exit = verdict(r.verdict.clone(), &r.stats, opts.generator.ints).exit_code(report.mode);
+        let exit = verdict(
+            r.verdict.clone(),
+            &r.stats,
+            opts.generator.ints,
+            opts.no_trace,
+        )
+        .exit_code(report.mode);
         let totals = stopped(&r.verdict, &r.stats);
         // When tier 0 drew from an unseeded RandomElement, its error may depend on that draw,
         // whereas the compiled pipeline draws independently and both outcomes are valid TLC runs
@@ -1073,7 +1247,49 @@ fn run(
         crate::check::note_to(report, opts, format!("TLC's error: {message}"));
     }
     report.stopped_bfs = stopped(&r.verdict, &r.stats).map(StopTotals::Tier0);
-    let v = verdict(r.verdict, &r.stats, opts.generator.ints);
+    if let Some(cov) = r.coverage {
+        report.diagnostics.coverage = Some(crate::outcome::Coverage {
+            actions: cov
+                .actions
+                .into_iter()
+                .map(|a| crate::outcome::ActionCoverage {
+                    action: a.action,
+                    distinct: a.distinct,
+                    generated: a.generated,
+                })
+                .collect(),
+            constraint_pruned: cov.constraint_pruned,
+        });
+        crate::report::order_coverage(report);
+    }
+    if let Some(d) = r.dump {
+        match d {
+            warpspec_interp::DumpReport::Dot { path, nodes, edges } => {
+                let reported = opts
+                    .diagnostics
+                    .dump
+                    .as_ref()
+                    .map_or(path, |sd| sd.path.clone());
+                report.diagnostics.dump_dot = Some(crate::outcome::DumpDot {
+                    path: reported,
+                    nodes,
+                    edges,
+                });
+            }
+            warpspec_interp::DumpReport::States { path, states } => {
+                let reported = opts
+                    .diagnostics
+                    .dump
+                    .as_ref()
+                    .map_or(path, |sd| sd.path.clone());
+                report.diagnostics.dump_states = Some(crate::outcome::DumpStates {
+                    path: reported,
+                    states,
+                });
+            }
+        }
+    }
+    let v = verdict(r.verdict, &r.stats, opts.generator.ints, opts.no_trace);
     *after = after_check(
         opts,
         generator,
@@ -1091,7 +1307,12 @@ fn run(
 }
 
 /// The report's verdict for the interpreter's, under the check's `ints`
-fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats, ints: Ints) -> Verdict {
+fn verdict(
+    v: warpspec_interp::Verdict,
+    s: &warpspec_interp::Stats,
+    ints: Ints,
+    no_trace: bool,
+) -> Verdict {
     use warpspec_interp::Verdict as V;
     match v {
         V::Passed => Verdict::Passed(stats(s)),
@@ -1162,6 +1383,101 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats, ints: Ints) 
             }),
             stats: Some(Box::new(stats(s))),
         },
+        V::TemporalError { property, message } => Verdict::Error(EvalError::Temporal {
+            property,
+            failure: crate::outcome::TemporalFailure::Eval(message),
+        }),
+        V::Continued(failures) => {
+            let stop_at = failures
+                .iter()
+                .find(|f| f.stop_totals.is_some())
+                .map(|f| f.first_seq);
+            let found_list: Vec<crate::outcome::Found> = failures
+                .into_iter()
+                .map(|f| {
+                    let failure = match f.kind {
+                        warpspec_interp::ContinueKind::Invariant(name) => {
+                            crate::outcome::Failure::Invariant(name)
+                        }
+                        warpspec_interp::ContinueKind::InvariantError { name, initial } => {
+                            crate::outcome::Failure::Evaluation { name, initial }
+                        }
+                        warpspec_interp::ContinueKind::InitError { message } => {
+                            crate::outcome::Failure::Init(message)
+                        }
+                        warpspec_interp::ContinueKind::NextError { action, cause } => {
+                            if cause == warpspec_interp::NextCause::Incomplete {
+                                crate::outcome::Failure::Incomplete { action }
+                            } else {
+                                let stage = match cause.pruner() {
+                                    None => CheckStage::Next,
+                                    Some(warpspec_interp::Pruner::Constraint) => {
+                                        CheckStage::Constraint
+                                    }
+                                    Some(warpspec_interp::Pruner::ActionConstraint) => {
+                                        CheckStage::ActionConstraint
+                                    }
+                                };
+                                crate::outcome::Failure::Next {
+                                    action,
+                                    raised: if cause.assert() {
+                                        Raised::Assert
+                                    } else if cause.module() {
+                                        Raised::Module
+                                    } else {
+                                        Raised::Error
+                                    },
+                                    stage,
+                                }
+                            }
+                        }
+                        warpspec_interp::ContinueKind::Deadlock => {
+                            crate::outcome::Failure::Deadlock
+                        }
+                    };
+                    let placed = if let Some(st) = f.stop_totals {
+                        Some(crate::outcome::Placed::Stop(BfsTotals {
+                            depth: st.depth,
+                            generated: st.generated,
+                            distinct: st.distinct,
+                            queue: st.queue,
+                            init: st.init.map(init_totals),
+                        }))
+                    } else if let Some(cut) = stop_at {
+                        if f.first_seq < cut {
+                            Some(crate::outcome::Placed::Before)
+                        } else {
+                            Some(crate::outcome::Placed::After)
+                        }
+                    } else {
+                        None
+                    };
+                    let (trace_json, trace_text) = match f.trace {
+                        Some(t) if !no_trace => (t.json.get("trace").cloned(), Some(t.text)),
+                        _ => (None, None),
+                    };
+                    crate::outcome::Found {
+                        failure,
+                        states: f.states,
+                        depth: f.depth,
+                        trace: trace_json,
+                        trace_text,
+                        trace_error: None,
+                        first: Some(f.first),
+                        pruned_state: None,
+                        placed,
+                    }
+                })
+                .collect();
+            match crate::outcome::Violations::new(found_list) {
+                Some(found) => Verdict::Violations {
+                    found,
+                    stats: stats(s),
+                    after: crate::outcome::AfterContinue::Held,
+                },
+                None => Verdict::Passed(stats(s)),
+            }
+        }
     }
 }
 
@@ -1184,7 +1500,13 @@ fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<B
     };
     let at_init = match v {
         // a temporal property's violation carries its stats, as a pass does
-        V::Passed | V::Assumption { .. } | V::LivenessViolated { .. } => return None,
+        V::Passed
+        | V::Assumption { .. }
+        | V::LivenessViolated { .. }
+        | V::TemporalError { .. }
+        | V::Continued(_) => {
+            return None;
+        }
         // TLC prints no totals for a violation on an initial state
         V::Violated { .. } | V::PropertyViolated { .. } if s.init.is_none() => return None,
         V::InitError {

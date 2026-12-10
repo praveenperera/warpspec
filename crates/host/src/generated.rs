@@ -4062,9 +4062,9 @@ impl WithModel for CpuBfs<'_> {
             })
         };
         if diag.any() {
-            // the labeled search checks a level's successors once it is expanded and keeps no
-            // level, so it would run TLC's runtime operators out of TLC's order
-            if P::meta().runtime.is_some() {
+            // liveness + diagnostics runs the liveness pass and then the labeled search,
+            // which would run TLC's runtime operators twice; safety models run in-order on one worker
+            if P::meta().runtime.is_some() && P::meta().live.on && !args.skip_liveness {
                 bail!("{RUNTIME_OPERATORS}, which {}; run without them", diag.cannot_run());
             }
             return traced::<P>(crate::explore::run::<P>(args, threads, diag, &live), t, trace::PrunedChecks::Checked, threads);
@@ -4636,11 +4636,13 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         // one worker expands the level's states in order, and several take its blocks as they
         // come; either way the blocks before `from` are expanded, and those from `from` on hold
         // the states not yet expanded, a block a worker stopped partway through put back with
-        // its rest. Never run speculative parallel SYMMETRY batches on models with runtime
+        // its rest. Never run speculative parallel SYMMETRY or VIEW batches on models with runtime
         // effects (`Print`, `PrintT`, `TLCSet`), so effects never fire twice on
-        // table-growth/spill re-expansion or past an earlier failure.
-        let single = seed || threads == 1 || (P::meta().symmetry && P::meta().runtime.is_some());
-        let sym_par = !single && P::meta().symmetry;
+        // table-growth/spill re-expansion or past an earlier failure. Under VIEW or SYMMETRY,
+        // ordered-block commit keeps 1-worker frontier order across thread counts.
+        let ordered_par = P::meta().symmetry || P::meta().view;
+        let single = seed || threads == 1 || (ordered_par && P::meta().runtime.is_some());
+        let sym_par = !single && ordered_par;
         let nblocks = cur.blocks.len();
         let mut part = Part::<P::St>::default();
         let mut from = 0;

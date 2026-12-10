@@ -2101,12 +2101,14 @@ fn conds_disjoint(p: &[String], q: &[String]) -> bool {
 }
 
 /// Where a lazy binding was introduced: an expression LET caches a volatile read or effect
-/// once per evaluation (TLC's `LazyValue`), whereas an action LET or by-name operator
-/// argument re-evaluates at each use
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// once per evaluation (TLC's `LazyValue`), an action LET or by-name operator argument
+/// re-evaluates at each use, and `CallArg` memoizes a random-drawing operator argument
+/// call-by-need on first reference within one call (never evaluating if unused).
+#[derive(Clone)]
 pub enum LazyFrom {
     Expr,
     Action,
+    CallArg(Rc<RefCell<Option<V>>>),
 }
 
 /// What the cfg's substitutions make an operator's name stand for
@@ -16924,13 +16926,37 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     cx.fn_origins = f.origins.clone();
                     Ok(v)
                 }
+                Bind::Lazy(a, e, LazyFrom::CallArg(cell))
+                    if cx.fresh.is_some() && f.id <= cx.enabled_at =>
+                {
+                    if let Some(v) = cell.borrow().clone() {
+                        cx.lazy_dom = None;
+                        return Ok(v);
+                    }
+                    let was = cx.fresh.take();
+                    let v = self.ev(cx, &e, a);
+                    cx.fresh = was;
+                    let v = v?;
+                    *cell.borrow_mut() = Some(v.clone());
+                    Ok(v)
+                }
+                Bind::Lazy(a, e, LazyFrom::CallArg(cell)) => {
+                    if let Some(v) = cell.borrow().clone() {
+                        cx.lazy_dom = None;
+                        return Ok(v);
+                    }
+                    let v = self.scoped(cx, a, |cx| self.ev(cx, &e, a))?;
+                    *cell.borrow_mut() = Some(v.clone());
+                    Ok(v)
+                }
                 Bind::Lazy(a, e, from) if cx.fresh.is_some() && f.id <= cx.enabled_at => {
                     // written outside the ENABLED, where substitution reached its primes
                     let key = format!("L{:x}.{}.s", a as *const Ast as usize, frame_id(&e));
                     let cid = CacheId::Local(a as *const Ast as usize, frame_id(&e));
                     let was = cx.fresh.take();
-                    let v =
-                        self.memo_ev_with(cx, key, from == LazyFrom::Expr, |cx| self.ev(cx, &e, a));
+                    let v = self.memo_ev_with(cx, key, matches!(from, LazyFrom::Expr), |cx| {
+                        self.ev(cx, &e, a)
+                    });
                     cx.fresh = was;
                     let v = v?;
                     if self.ast_may_be_lazy_fn(&e, a, 0) {
@@ -16948,7 +16974,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let key = format!("L{:x}.{}", a as *const Ast as usize, frame_id(&e));
                     let cid = CacheId::Local(a as *const Ast as usize, frame_id(&e));
                     let v = self.scoped(cx, a, |cx| {
-                        self.memo_ev_with(cx, key, from == LazyFrom::Expr, |cx| self.ev(cx, &e, a))
+                        self.memo_ev_with(cx, key, matches!(from, LazyFrom::Expr), |cx| {
+                            self.ev(cx, &e, a)
+                        })
                     })?;
                     if self.ast_may_be_lazy_fn(&e, a, 0) {
                         self.apply_norm_to_lazy_dom(cx, &cid);
@@ -18548,7 +18576,49 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 return Ok(v);
             }
         }
-        if let Some((body, e)) = self.user_call(env, n, args)? {
+        if let Some((body, mut e)) = self.user_call(env, n, args)? {
+            // TLC is call-by-need: arguments are evaluated lazily on first reference and
+            // cached for the call, never evaluated if unused. Wrap any 0-arity argument
+            // reaching a Randomization/RandomElement draw in `LazyFrom::CallArg` so
+            // multiple references observe the same draw while unused arguments do not run.
+            if let Some(Bind::Op(ps, ar, _, _)) = self.op_named(env, n) {
+                for (i, (p, a)) in ps.iter().zip(args).enumerate() {
+                    if ar.map(|ar| ar[i] > 0).unwrap_or(false) {
+                        continue;
+                    }
+                    let draws = self.reaches(a, env, &|x| match x {
+                        Ast::Apply(op, cargs) => {
+                            if op == crate::bundled::JAVA_OVERRIDE
+                                && let Some(Ast::Str(s)) = cargs.first()
+                            {
+                                return s.starts_with("Randomization!");
+                            }
+                            let base = op.rsplit('!').next().unwrap_or(op);
+                            matches!(
+                                base,
+                                "RandomElement"
+                                    | "RandomSubset"
+                                    | "RandomSetOfSubsets"
+                                    | "TestRandomSetOfSubsets"
+                                    | "RandomSubsetSet"
+                                    | "RandomSetOfSubsetsSet"
+                            )
+                        }
+                        _ => false,
+                    });
+                    if draws {
+                        e = bind(
+                            &e,
+                            p,
+                            Bind::Lazy(
+                                a,
+                                env.clone(),
+                                LazyFrom::CallArg(Rc::new(RefCell::new(None))),
+                            ),
+                        );
+                    }
+                }
+            }
             let d = self.depth.get();
             if d >= MAX_CALL_DEPTH {
                 return Err(format!("{n}: calls nest past {MAX_CALL_DEPTH}"));
@@ -25717,7 +25787,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                     cid.label()
                                 )),
                                 NormStatus::Lazy => {
-                                    if *from == LazyFrom::Expr
+                                    if matches!(from, LazyFrom::Expr)
                                         && self.lazy_fn_setup_has_effects(e, a, 0)
                                     {
                                         return Err(
@@ -28182,7 +28252,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut env2 = env.clone();
         for d in defs {
             let b = if d.params.is_empty() {
-                Bind::Lazy(&d.body, env2.clone(), from)
+                Bind::Lazy(&d.body, env2.clone(), from.clone())
             } else {
                 Bind::Op(&d.params, Some(&d.op_arity), &d.body, env2.clone())
             };

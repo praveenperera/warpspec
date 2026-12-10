@@ -950,7 +950,7 @@ fn compile_staged(
                 view_code(&g, n, body, kept, (int_bits, args.seq_words), &mut notes)?;
             type_lines.push(line);
             notes.push(format!(
-                "VIEW {n}: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which follows TLC's with one worker on the CPU but not with several threads or on the GPU, which fix no order"
+                "VIEW {n}: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which follows TLC's on the CPU (including across multiple threads in exact storage) but not on the GPU, which fixes no order"
             ));
             Some(code)
         }

@@ -71,13 +71,15 @@ fn agrees(v: &Verdict, result: &str) -> bool {
         Verdict::InvariantError { invariant, .. } => {
             result == format!("evaluation error: {invariant}") || result == "evaluation error"
         }
-        Verdict::NextError { .. } | Verdict::InitError { .. } | Verdict::Assumption { .. } => {
-            result == "evaluation error"
-        }
+        Verdict::NextError { .. }
+        | Verdict::InitError { .. }
+        | Verdict::Assumption { .. }
+        | Verdict::TemporalError { .. } => result == "evaluation error",
         // TLC's result names the property only sometimes
         Verdict::LivenessViolated { property, .. } => {
             result == format!("liveness failure: {property}") || result == "liveness failure"
         }
+        Verdict::Continued(_) => false,
     }
 }
 

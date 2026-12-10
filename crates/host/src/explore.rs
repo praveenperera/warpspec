@@ -272,6 +272,169 @@ fn align<St: Copy + AsRef<[u64]>>(
     Ok(())
 }
 
+/// Sink for [`expand_one_rt`] that checks each new kept successor's invariants inline during
+/// `P::successors` (matching TLC's exact interleaved order for `Print`/`PrintT`/`TLCSet`) and
+/// halts further runtime effects at the first failure.
+struct RtRecord<'a, P: Spec> {
+    seen: &'a FpSet,
+    local_seen: FpSet,
+    kept: Vec<P::St>,
+    kept_at: Vec<u64>,
+    kept_fp: Vec<u64>,
+    kept_inv: Vec<u32>,
+    gen_all: u64,
+    failed: u64,
+    failed_at: Option<usize>,
+    failed_gen: Option<u64>,
+    pruned: Vec<(u32, u64)>,
+}
+
+impl<P: Spec> GenSink<P::St> for RtRecord<'_, P> {
+    fn generated(&mut self) {
+        self.gen_all += 1;
+    }
+
+    fn emit(&mut self, s: &P::St) {
+        let fp = P::fingerprint(s);
+        let inv = if self.seen.contains(&fp) || !self.local_seen.insert(fp) || crate::rt::halted() {
+            0
+        } else {
+            let code = P::invariants_hold(s);
+            if code != 0 {
+                crate::rt::halt();
+            }
+            code
+        };
+        self.kept.push(*s);
+        self.kept_at.push(self.gen_all);
+        self.kept_fp.push(fp);
+        self.kept_inv.push(inv);
+    }
+
+    fn overflow(&mut self) {
+        self.failed += 1;
+        self.failed_at.get_or_insert(self.kept.len());
+        self.failed_gen.get_or_insert(self.gen_all);
+        crate::rt::halt();
+    }
+
+    fn pruned(&mut self, code: u32) {
+        self.pruned.push((code, self.gen_all));
+        if code != 0 {
+            crate::rt::halt();
+        }
+    }
+}
+
+/// Expands a single state `s` in-order for a model with TLC runtime operators (`Print`,
+/// `PrintT`, `TLCGet`, `TLCSet`), running `successors` once with inline invariant checking
+/// and live effects (halting immediately on the first failure), then muting and restoring
+/// registers around `traced_successors` to recover action labels.
+fn expand_one_rt<P: Spec>(
+    s: &P::St,
+    seen: &FpSet,
+    inline: bool,
+    deadlock: bool,
+) -> Result<Chunk<P::St>> {
+    let mut chunk = Chunk {
+        states: Vec::with_capacity(1),
+        succ: Vec::new(),
+        pruned: Vec::new(),
+    };
+    let mut rec = RtRecord::<P> {
+        seen,
+        local_seen: FpSet::default(),
+        kept: Vec::new(),
+        kept_at: Vec::new(),
+        kept_fp: Vec::new(),
+        kept_inv: Vec::new(),
+        gen_all: 0,
+        failed: 0,
+        failed_at: None,
+        failed_gen: None,
+        pruned: Vec::new(),
+    };
+    let before = crate::rt::snapshot();
+    let n = P::successors(s, inline, &mut rec);
+    let after = crate::rt::snapshot();
+    let mut traced = Vec::new();
+    let rehearsed_after = {
+        let mut local_seen2 = FpSet::default();
+        let failed_at = rec.failed_at;
+        crate::rt::rehearse(|| {
+            crate::rt::restore(&before);
+            crate::rt::expand_begin();
+            if failed_at == Some(0) {
+                crate::rt::halt();
+            }
+            P::traced_successors(s, &mut |k, t| {
+                let fp = P::fingerprint(t);
+                if !seen.contains(&fp) && local_seen2.insert(fp) && !crate::rt::halted() {
+                    let code = P::invariants_hold(t);
+                    if code != 0 {
+                        crate::rt::halt();
+                    }
+                }
+                traced.push((k, *t));
+                if failed_at == Some(traced.len()) {
+                    crate::rt::halt();
+                }
+            });
+            crate::rt::snapshot()
+        })
+    };
+    crate::rt::restore(&after);
+    if rehearsed_after != after {
+        return Err(eyre!(
+            "checker error: runtime register state diverged while recovering action labels"
+        ));
+    }
+    let failed_at = rec.failed_at.unwrap_or(usize::MAX);
+    let mut at = 0;
+    align(&rec.kept, &rec.kept_at, &traced, |slot, mult, t| {
+        let first_idx = at;
+        let before_failure = failed_at.saturating_sub(at).min(mult as usize) as u32;
+        at += mult as usize;
+        let fp = rec.kept_fp[first_idx];
+        let inv = rec.kept_inv[first_idx..at].iter().copied().find(|&c| c != 0).unwrap_or(0);
+        chunk.succ.push(Succ {
+            slot,
+            at: rec.kept_at[first_idx],
+            mult,
+            before_failure,
+            t: *t,
+            fp,
+            inv,
+        });
+    })?;
+    let (mut pruned_err, mut pruned_inv) = (0, 0);
+    let mut i = 0;
+    while i < rec.pruned.len() {
+        let (code, end) = rec.pruned[i];
+        let run = rec.pruned[i..].iter().take_while(|&&(_, e)| e == end).count();
+        chunk.pruned.push((end + 1 - run as u64, code));
+        for &(c, _) in &rec.pruned[i..i + run] {
+            PrunedCheck::parse::<P>(c).fold_safety(&mut pruned_err, &mut pruned_inv);
+        }
+        i += run;
+    }
+    chunk.states.push(Expanded {
+        fp: P::fingerprint(s),
+        gen_all: rec.gen_all,
+        gen_in: rec.kept.len() as u64,
+        failed: rec.failed,
+        failed_gen: rec.failed_gen,
+        pruned_err,
+        pruned_inv,
+        dead: n == 0 && deadlock,
+        first: 0,
+        len: chunk.succ.len(),
+        pruned_first: 0,
+        pruned_len: chunk.pruned.len(),
+    });
+    Ok(chunk)
+}
+
 /// Expands `states`, one chunk of a level; `seen` is the visited set before the level, and
 /// `deadlock` whether a state with no successor deadlocks
 fn expand_chunk<P: Spec>(
@@ -894,6 +1057,15 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
         None
     };
 
+    // Only initialize the runtime when `explore::run` is the primary diagnostic search
+    // (`diag.any()`); post-stop placement replays (`generated.rs`) call `explore::run` with
+    // `DiagArgs::default()` inside `exploring_again`, which has already muted effects.
+    let rt_live = diag.any() && P::meta().runtime.is_some();
+    let threads = if rt_live {
+        crate::generated::rt_begin::<P>(1, crate::generated::InitEffects::InOrder)?
+    } else {
+        threads
+    };
     let mut cov = diag.coverage.then(Coverage::new::<P>);
     let mut dump = Dump {
         w: diag
@@ -907,6 +1079,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
         args.inline,
         args.deadlock::<P>(),
         threads,
+        rt_live,
         bound,
         BATCH_BYTES,
         args.trace.max_set_size,
@@ -993,6 +1166,7 @@ fn search<P: Spec>(
     inline: bool,
     deadlock: bool,
     threads: usize,
+    rt_live: bool,
     bound: Bound,
     budget: usize,
     max_set_size: u64,
@@ -1014,6 +1188,11 @@ fn search<P: Spec>(
     // whatever level an earlier search in this process stopped at
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
+    // TLC checks each initial state, kept or pruned, as Init generates it and stops at the
+    // first that fails (running Init's effects in order once when runtime operators are live)
+    let init_stop = crate::init_order::first_failure::<P>(PrunedChecks::Checked, crate::init_order::Candidates::Distinct);
+    let init_snap = rt_live.then(crate::rt::snapshot);
+    let init_mute = rt_live.then(|| crate::rt::mute(crate::rt::Mute::All));
     for s in P::init() {
         tot.gen_in += 1;
         let fp = P::fingerprint(s);
@@ -1028,10 +1207,12 @@ fn search<P: Spec>(
             init_failing += 1;
         }
     }
-
-    // TLC checks each initial state, kept or pruned, as Init generates it and stops at the
-    // first that fails
-    let init_stop = crate::init_order::first_failure::<P>(PrunedChecks::Checked, crate::init_order::Candidates::Distinct);
+    if let Some(snap) = init_snap {
+        crate::rt::restore(&snap);
+    }
+    if let Some(was) = init_mute {
+        crate::rt::mute(was);
+    }
     // a pruned initial state that fails an invariant, which the witness log cannot place
     let pruned = P::meta().init_pruned.iter().any(|&c| matches!(PrunedCheck::parse::<P>(c), PrunedCheck::Invariant { .. }));
     dump.first = match (init_stop, init_failing, pruned) {
@@ -1101,8 +1282,17 @@ fn search<P: Spec>(
         crate::progress::level(tot.depth, tot.gen_all, tot.distinct, level.len() as u64);
         let mut next = Vec::new();
         let mut pos = 0;
+        let rt_in_order = rt_live;
         while pos < level.len() {
-            let chunks = expand::<P>(&level[pos..], &seen, inline, deadlock, threads, budget)?;
+            if rt_in_order && !dump.first.clear() {
+                crate::rt::halt();
+                break;
+            }
+            let chunks = if rt_in_order {
+                vec![expand_one_rt::<P>(&level[pos], &seen, inline, deadlock)?]
+            } else {
+                expand::<P>(&level[pos..], &seen, inline, deadlock, threads, budget)?
+            };
             let mut src = pos;
             pos += chunks.iter().map(|c| c.states.len()).sum::<usize>();
             for chunk in chunks {
@@ -1592,7 +1782,7 @@ mod tests {
             first: FirstStop::Clear,
         };
         let Ended::Done(out) =
-            search::<P>(false, P::meta().check_deadlock, 4, Bound::default(), 1, crate::generated::TLC_MAX_SET_SIZE, Some(&mut cov), &mut dump).unwrap()
+            search::<P>(false, P::meta().check_deadlock, 4, false, Bound::default(), 1, crate::generated::TLC_MAX_SET_SIZE, Some(&mut cov), &mut dump).unwrap()
         else {
             panic!("ewd998big_n2 has no violation");
         };

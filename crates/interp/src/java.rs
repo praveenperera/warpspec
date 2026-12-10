@@ -120,6 +120,12 @@ pub enum Java {
     TestRandomSetOfSubsets,
     RandomSubsetSet,
     RandomSetOfSubsetsSet,
+    BitAnd,
+    BitOr,
+    BitXor,
+    BitNot,
+    BitShiftR,
+    AreConnectedIn,
 }
 
 /// What evaluating an operator does beyond computing its value
@@ -217,6 +223,12 @@ const TABLE: &[(&str, &str, Java, usize)] = &[
         Java::RandomSetOfSubsetsSet,
         4,
     ),
+    ("Bitwise", "&", Java::BitAnd, 2),
+    ("Bitwise", "|", Java::BitOr, 2),
+    ("Bitwise", "^^", Java::BitXor, 2),
+    ("Bitwise", "Not", Java::BitNot, 1),
+    ("Bitwise", "shiftR", Java::BitShiftR, 2),
+    ("Graphs", "AreConnectedIn", Java::AreConnectedIn, 3),
 ];
 
 impl Java {
@@ -257,7 +269,8 @@ impl Java {
         use Java::*;
         match self {
             Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | NodeOfRingNetwork | PointOnLine
-            | DyadicReduce | ConnectedComponents | LongestCommonPrefix | IsABag | TlcDefer => true,
+            | DyadicReduce | ConnectedComponents | LongestCommonPrefix | IsABag | TlcDefer
+            | BitAnd | BitOr | BitXor | BitNot | BitShiftR | AreConnectedIn => true,
             // these build strings the check may not have interned yet, or apply operators
             // that may, or depend on `-fp` / search state
             ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue
@@ -317,7 +330,8 @@ impl Java {
             Atoi | ToJson | ToJsonArray | ToJsonObject | ToCbor | FromCbor | SvgElemToString
             | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs | DyadicReduce
             | ConnectedComponents | CausalOrder | LongestCommonPrefix | IsABag | AssertError
-            | TlcDefer | TlcFp | CounterExample | ToTrace => Reach::Pure,
+            | TlcDefer | TlcFp | CounterExample | ToTrace | BitAnd | BitOr | BitXor | BitNot
+            | BitShiftR | AreConnectedIn => Reach::Pure,
         }
     }
 }
@@ -802,6 +816,26 @@ impl<'p> Machine<'p> {
             (Java::RandomSetOfSubsetsSet, [k, n, s, _t]) => {
                 self.random_set_of_subsets("RandomSetOfSubsetsSet", k, n, s)
             }
+            (Java::BitAnd, [Value::Int(a), Value::Int(b)]) => {
+                Ok(Value::Int(i64::from((*a as i32) & (*b as i32))))
+            }
+            (Java::BitOr, [Value::Int(a), Value::Int(b)]) => {
+                Ok(Value::Int(i64::from((*a as i32) | (*b as i32))))
+            }
+            (Java::BitXor, [Value::Int(a), Value::Int(b)]) => {
+                Ok(Value::Int(i64::from((*a as i32) ^ (*b as i32))))
+            }
+            (Java::BitNot, [Value::Int(a)]) => {
+                let x = *a as i32;
+                let shift = (x.leading_zeros() as i32).wrapping_sub(1) & 31;
+                let mask = i32::MAX >> shift;
+                Ok(Value::Int(i64::from((!x) & mask)))
+            }
+            (Java::BitShiftR, [Value::Int(n), Value::Int(pos)]) => {
+                let res = ((*n as i32 as u32) >> ((*pos as i32) & 31)) as i32;
+                Ok(Value::Int(i64::from(res)))
+            }
+            (Java::AreConnectedIn, [m, n, g]) => self.are_connected_in(m, n, g),
             (
                 Java::JsonSerialize
                 | Java::NdJsonSerialize
@@ -815,7 +849,12 @@ impl<'p> Machine<'p> {
                 | Java::CborDeserialize
                 | Java::ChiSquare
                 | Java::IoSerialize
-                | Java::IoDeserialize,
+                | Java::IoDeserialize
+                | Java::BitAnd
+                | Java::BitOr
+                | Java::BitXor
+                | Java::BitNot
+                | Java::BitShiftR,
                 _,
             ) => Err(typed()),
             _ => Err(Fault::unsupported(format!(
@@ -827,9 +866,9 @@ impl<'p> Machine<'p> {
     }
 
     /// Refuses an operator that changes what lies outside the spec where tier 0 does not
-    /// perform it: during the search, or under any [`EffectPolicy`] but `Perform`
+    /// perform it: during Init or Search, or under any [`EffectPolicy`] but `Perform`
     fn changes_world(&self, op: Java, what: &str) -> R<()> {
-        if self.stage.get() == Stage::Search {
+        if self.stage.get() != Stage::Startup {
             return Err(Fault::unsupported(format!(
                 "{} {what}, which TLC does each time it evaluates the call, for each state; the interpreter does it only in the definitions and ASSUMEs TLC evaluates once at startup",
                 op.name()
@@ -1038,6 +1077,85 @@ impl<'p> Machine<'p> {
             order.len(),
             order.into_iter().map(|i| xs[i].clone()),
         )?))
+    }
+
+    /// `Graphs!AreConnectedIn(m, n, G)` as CommunityModules' `Graphs.java` computes it:
+    /// checks membership of `m` and `n` in `G.node`, returns `TRUE` when `m = n`, else BFS
+    /// reachability along directed 2-tuple edges in `G.edge`.
+    fn are_connected_in(&self, m: &Value, n: &Value, g: &Value) -> R<Value> {
+        let budget = self.budget();
+        let node_k = self.prog.interner.atom("node");
+        let edge_k = self.prog.interner.atom("edge");
+        let Value::Rec(fs) = g else {
+            return Err(Fault::eval(format!(
+                "AreConnectedIn: third argument {g} is not a graph record"
+            )));
+        };
+        let nodes_val = fs
+            .iter()
+            .find(|(k, _)| *k == node_k)
+            .map(|(_, v)| v)
+            .ok_or_else(|| Fault::eval("AreConnectedIn: graph record missing 'node' field"))?;
+        let edges_val = fs
+            .iter()
+            .find(|(k, _)| *k == edge_k)
+            .map(|(_, v)| v)
+            .ok_or_else(|| Fault::eval("AreConnectedIn: graph record missing 'edge' field"))?;
+        let nodes = nodes_val.members(budget)?;
+        let mut m_idx = None;
+        let mut n_idx = None;
+        for (idx, v) in nodes.iter().enumerate() {
+            budget.tick()?;
+            if m_idx.is_none() && crate::value::eq(v, m, budget)? {
+                m_idx = Some(idx);
+            }
+            if n_idx.is_none() && crate::value::eq(v, n, budget)? {
+                n_idx = Some(idx);
+            }
+        }
+        let (Some(start), Some(goal)) = (m_idx, n_idx) else {
+            return Ok(Value::FALSE);
+        };
+        if start == goal {
+            return Ok(Value::TRUE);
+        }
+        let edges = edges_val.members(budget)?;
+        let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
+        for e in edges.iter() {
+            budget.tick()?;
+            let Value::Seq(xs, _) = e else {
+                continue;
+            };
+            if xs.len() != 2 {
+                continue;
+            }
+            let u = nodes
+                .iter()
+                .position(|v| crate::value::eq(v, &xs[0], budget).unwrap_or(false));
+            let v = nodes
+                .iter()
+                .position(|v| crate::value::eq(v, &xs[1], budget).unwrap_or(false));
+            if let (Some(u), Some(v)) = (u, v) {
+                adj[u].push(v);
+            }
+        }
+        let mut visited = vec![false; nodes.len()];
+        let mut queue = std::collections::VecDeque::new();
+        visited[start] = true;
+        queue.push_back(start);
+        while let Some(u) = queue.pop_front() {
+            budget.tick()?;
+            for &v in &adj[u] {
+                if v == goal {
+                    return Ok(Value::TRUE);
+                }
+                if !visited[v] {
+                    visited[v] = true;
+                    queue.push_back(v);
+                }
+            }
+        }
+        Ok(Value::FALSE)
     }
 
     fn connected_components(&self, g: &Value) -> R<Value> {
@@ -2402,11 +2520,11 @@ impl<'p> Machine<'p> {
         )))
     }
 
-    /// Ensures Randomization draws only run at startup without `-seed`, matching
+    /// Ensures Randomization draws only run at startup or Init without `-seed`, matching
     /// `Bi::RandomElement`'s soundness contract (seeded or per-state BFS draws depend on TLC's
     /// Java RandomGenerator and predecessor-fingerprint reseeding).
     fn check_randomization_allowed(&self, op: &str) -> R<()> {
-        if self.stage.get() != Stage::Startup || self.prog.seed.is_some() {
+        if !matches!(self.stage.get(), Stage::Startup | Stage::Init) || self.prog.seed.is_some() {
             return Err(Fault::unsupported(format!(
                 "{op}, which TLC computes from its Java RandomGenerator (seeded or per-state)"
             )));
@@ -2415,7 +2533,8 @@ impl<'p> Machine<'p> {
     }
 
     /// `Randomization!RandomSubset(k, S)`: draws `k` elements of finite set `S` without
-    /// replacement (or all of `S` if `k >= Cardinality(S)`).
+    /// replacement (or all of `S` if `k >= Cardinality(S)`), sampling lazily over intervals,
+    /// Cartesian products, function sets, record sets, and power sets without enumerating them.
     fn random_subset(&self, k: &Value, s: &Value) -> R<Value> {
         self.check_randomization_allowed("Randomization!RandomSubset")?;
         let Value::Int(k) = k else {
@@ -2424,11 +2543,20 @@ impl<'p> Machine<'p> {
             )));
         };
         if *k < 0 {
-            return Err(Fault::eval(format!("RandomSubset of {k} elements")));
+            return Err(Fault::eval(format!(
+                "Attempted to apply the operator overridden by the Java method\n\
+                 public static tlc2.value.impl.Value tlc2.module.Randomization.RandomSubset(tlc2.value.impl.Value,tlc2.value.impl.Value),\n\
+                 but it produced the following error:\n\
+                 {k}"
+            )));
         }
         let budget = self.budget();
+        let k_usize = *k as usize;
+        if let Some(sampled) = self.lazy_random_subset(k_usize, s, budget)? {
+            return Ok(sampled);
+        }
         let mut xs: Vec<Value> = s.members(budget)?.iter().cloned().collect();
-        let take = (*k as usize).min(xs.len());
+        let take = k_usize.min(xs.len());
         for i in 0..take {
             budget.tick()?;
             let j = i + self.draw_below((xs.len() - i) as u64) as usize;
@@ -2436,6 +2564,159 @@ impl<'p> Machine<'p> {
         }
         xs.truncate(take);
         Value::set(xs, budget, false)
+    }
+
+    /// Lazy exact uniform sampling without replacement of `k` elements from `s`, returning
+    /// `Ok(None)` when `s` should fall back to concrete enumeration.
+    fn lazy_random_subset(&self, k: usize, s: &Value, budget: Budget<'_>) -> R<Option<Value>> {
+        let Value::Lazy(l) = s else {
+            return Ok(None);
+        };
+        if !matches!(
+            **l,
+            crate::value::Lazy::Interval(..)
+                | crate::value::Lazy::Product(_)
+                | crate::value::Lazy::FunSet(..)
+                | crate::value::Lazy::RecSet(_)
+                | crate::value::Lazy::Subset(_)
+        ) {
+            return Ok(None);
+        }
+        let Some(card) = lazy_card_u128(s, budget)? else {
+            return Ok(None);
+        };
+        if k == 0 {
+            return Value::set(Vec::new(), budget, false).map(Some);
+        }
+        match card {
+            LazyCard::Exact(0) => Value::set(Vec::new(), budget, false).map(Some),
+            LazyCard::Exact(n) => {
+                let take = (k as u128).min(n);
+                if take > u128::from(self.prog.max_set_size) {
+                    return Err(Fault::eval(format!(
+                        "Attempted to construct a set with too many elements (>{}).",
+                        self.prog.max_set_size
+                    )));
+                }
+                let take = take as usize;
+                // Floyd's algorithm: exact uniform sample of `take` distinct indices in `0..n`.
+                let mut chosen = std::collections::HashSet::with_capacity(take);
+                for j in (n - take as u128)..n {
+                    budget.tick()?;
+                    let t = self.draw_below_u128(j + 1);
+                    if !chosen.insert(t) {
+                        chosen.insert(j);
+                    }
+                }
+                let mut out = Vec::with_capacity(take);
+                for idx in chosen {
+                    budget.tick()?;
+                    budget.push(&mut out, unrank_value(s, idx, budget)?)?;
+                }
+                Value::set(out, budget, false).map(Some)
+            }
+            LazyCard::Huge => {
+                if (k as u64) > self.prog.max_set_size {
+                    return Err(Fault::eval(format!(
+                        "Attempted to construct a set with too many elements (>{}).",
+                        self.prog.max_set_size
+                    )));
+                }
+                // |S| > 2^128, so independent uniform draws collide with negligible probability.
+                let mut out: Vec<Value> = Vec::with_capacity(k);
+                while out.len() < k {
+                    budget.tick()?;
+                    let v = self.draw_lazy_one(s, budget)?;
+                    let mut dup = false;
+                    for existing in &out {
+                        if crate::value::eq(existing, &v, budget)? {
+                            dup = true;
+                            break;
+                        }
+                    }
+                    if !dup {
+                        budget.push(&mut out, v)?;
+                    }
+                }
+                Value::set(out, budget, false).map(Some)
+            }
+        }
+    }
+
+    /// Draws one element uniformly at random from finite lazy set `s`.
+    fn draw_lazy_one(&self, s: &Value, budget: Budget<'_>) -> R<Value> {
+        match s {
+            Value::Set(xs) => {
+                if xs.is_empty() {
+                    return Err(Fault::eval("RandomSubset of an empty set"));
+                }
+                Ok(xs[self.draw_below(xs.len() as u64) as usize].clone())
+            }
+            Value::Lazy(l) => match &**l {
+                crate::value::Lazy::Interval(lo, hi) if hi >= lo => {
+                    let span = (*hi as i128 - *lo as i128 + 1) as u128;
+                    let off = self.draw_below_u128(span);
+                    Ok(Value::Int((*lo as i128 + off as i128) as i64))
+                }
+                crate::value::Lazy::Product(ss) => {
+                    let mut elems = Vec::with_capacity(ss.len());
+                    for comp in ss {
+                        budget.tick()?;
+                        elems.push(self.draw_lazy_one(comp, budget)?);
+                    }
+                    Ok(Value::tuple(budget.items(elems)?))
+                }
+                crate::value::Lazy::FunSet(dom, rng) => {
+                    let keys = dom.members(budget)?;
+                    if keys.is_empty() {
+                        return Ok(Value::empty_seq());
+                    }
+                    let mut pairs = Vec::with_capacity(keys.len());
+                    for k in keys.iter() {
+                        budget.tick()?;
+                        pairs.push((k.clone(), self.draw_lazy_one(rng, budget)?));
+                    }
+                    let dom_form = if matches!(
+                        dom,
+                        Value::Lazy(dl) if matches!(**dl, crate::value::Lazy::Interval(..))
+                    ) {
+                        crate::value::Dom::Interval
+                    } else {
+                        crate::value::Dom::Listed
+                    };
+                    Value::fun(pairs, dom_form, budget)
+                }
+                crate::value::Lazy::RecSet(fs) => {
+                    let mut pairs = Vec::with_capacity(fs.len());
+                    for (name, set) in fs {
+                        budget.tick()?;
+                        pairs.push((name.clone(), self.draw_lazy_one(set, budget)?));
+                    }
+                    Value::rec(pairs, budget)
+                }
+                crate::value::Lazy::Subset(inner) => {
+                    let elems = inner.members(budget)?;
+                    let mut out = Vec::new();
+                    for x in elems.iter() {
+                        budget.tick()?;
+                        if self.draw_u64() >> 63 == 1 {
+                            out.push(x.clone());
+                        }
+                    }
+                    Value::set(out, budget, false)
+                }
+                _ => {
+                    let xs = s.members(budget)?;
+                    if xs.is_empty() {
+                        return Err(Fault::eval("RandomSubset of an empty set"));
+                    }
+                    Ok(xs[self.draw_below(xs.len() as u64) as usize].clone())
+                }
+            },
+            _ => Err(Fault::eval(format!(
+                "RandomSubset of {s}, which is not a set"
+            ))),
+        }
     }
 
     /// `Randomization!RandomSetOfSubsets(k, n, S)`: draws `k` subsets of `S`, each including
@@ -3223,6 +3504,228 @@ fn is_a_bag(v: &Value) -> bool {
         Value::Rec(fs) => fs.iter().all(|(_, x)| pos_int(x)),
         Value::Fun(kv, _) => kv.iter().all(|(_, x)| pos_int(x)),
         _ => false,
+    }
+}
+
+/// Exact finite cardinality of a lazy set for `RandomSubset` unranking.
+#[derive(Clone, Copy, Debug)]
+enum LazyCard {
+    Exact(u128),
+    Huge,
+}
+
+fn lazy_card_u128(s: &Value, budget: Budget<'_>) -> R<Option<LazyCard>> {
+    match s {
+        Value::Set(xs) => Ok(Some(LazyCard::Exact(xs.len() as u128))),
+        Value::Lazy(l) => match &**l {
+            crate::value::Lazy::Interval(lo, hi) => {
+                if hi < lo {
+                    Ok(Some(LazyCard::Exact(0)))
+                } else {
+                    Ok(Some(LazyCard::Exact(
+                        (*hi as i128 - *lo as i128 + 1) as u128,
+                    )))
+                }
+            }
+            crate::value::Lazy::Product(ss) => {
+                let mut prod: u128 = 1;
+                let mut huge = false;
+                let mut unknown = false;
+                for comp in ss {
+                    budget.tick()?;
+                    match lazy_card_u128(comp, budget)? {
+                        Some(LazyCard::Exact(0)) => return Ok(Some(LazyCard::Exact(0))),
+                        None => unknown = true,
+                        Some(LazyCard::Exact(c)) => match prod.checked_mul(c) {
+                            Some(p) => prod = p,
+                            None => huge = true,
+                        },
+                        Some(LazyCard::Huge) => huge = true,
+                    }
+                }
+                if unknown {
+                    return Ok(None);
+                }
+                Ok(Some(if huge {
+                    LazyCard::Huge
+                } else {
+                    LazyCard::Exact(prod)
+                }))
+            }
+            crate::value::Lazy::FunSet(dom, rng) => {
+                let rng_card = lazy_card_u128(rng, budget)?;
+                if matches!(rng_card, Some(LazyCard::Exact(0))) {
+                    match lazy_card_u128(dom, budget)? {
+                        Some(LazyCard::Exact(0)) => return Ok(Some(LazyCard::Exact(1))),
+                        Some(_) => return Ok(Some(LazyCard::Exact(0))),
+                        None => {
+                            let nonempty = matches!(
+                                dom,
+                                Value::Lazy(dl)
+                                    if matches!(
+                                        **dl,
+                                        crate::value::Lazy::Nat
+                                            | crate::value::Lazy::Int
+                                            | crate::value::Lazy::Strings
+                                            | crate::value::Lazy::Seq(_)
+                                            | crate::value::Lazy::Subset(_)
+                                    )
+                            );
+                            return Ok(nonempty.then_some(LazyCard::Exact(0)));
+                        }
+                    }
+                }
+                let d_card = match lazy_card_u128(dom, budget)? {
+                    None => return Ok(None),
+                    Some(LazyCard::Exact(0)) => return Ok(Some(LazyCard::Exact(1))),
+                    Some(LazyCard::Exact(d)) => d,
+                    Some(LazyCard::Huge) => {
+                        return match rng_card {
+                            None => Ok(None),
+                            Some(LazyCard::Exact(0)) => Ok(Some(LazyCard::Exact(0))),
+                            Some(LazyCard::Exact(1)) => Ok(Some(LazyCard::Exact(1))),
+                            Some(_) => Ok(Some(LazyCard::Huge)),
+                        };
+                    }
+                };
+                match rng_card {
+                    None => Ok(None),
+                    Some(LazyCard::Exact(0)) => Ok(Some(LazyCard::Exact(0))),
+                    Some(LazyCard::Exact(1)) => Ok(Some(LazyCard::Exact(1))),
+                    Some(LazyCard::Huge) => Ok(Some(LazyCard::Huge)),
+                    Some(LazyCard::Exact(r)) => {
+                        if let Ok(exp) = u32::try_from(d_card)
+                            && let Some(p) = r.checked_pow(exp)
+                        {
+                            Ok(Some(LazyCard::Exact(p)))
+                        } else {
+                            Ok(Some(LazyCard::Huge))
+                        }
+                    }
+                }
+            }
+            crate::value::Lazy::RecSet(fs) => {
+                let mut prod: u128 = 1;
+                let mut huge = false;
+                let mut unknown = false;
+                for (_, set) in fs {
+                    budget.tick()?;
+                    match lazy_card_u128(set, budget)? {
+                        Some(LazyCard::Exact(0)) => return Ok(Some(LazyCard::Exact(0))),
+                        None => unknown = true,
+                        Some(LazyCard::Exact(c)) => match prod.checked_mul(c) {
+                            Some(p) => prod = p,
+                            None => huge = true,
+                        },
+                        Some(LazyCard::Huge) => huge = true,
+                    }
+                }
+                if unknown {
+                    return Ok(None);
+                }
+                Ok(Some(if huge {
+                    LazyCard::Huge
+                } else {
+                    LazyCard::Exact(prod)
+                }))
+            }
+            crate::value::Lazy::Subset(inner) => match lazy_card_u128(inner, budget)? {
+                None => Ok(None),
+                Some(LazyCard::Exact(n)) if n < 128 => Ok(Some(LazyCard::Exact(1u128 << n))),
+                Some(_) => Ok(Some(LazyCard::Huge)),
+            },
+            _ => Ok(None),
+        },
+        _ => Ok(None),
+    }
+}
+
+/// Unranks the `idx`-th element (0-based) of finite set `s` without enumerating `s`.
+fn unrank_value(s: &Value, idx: u128, budget: Budget<'_>) -> R<Value> {
+    match s {
+        Value::Set(xs) => Ok(xs[idx as usize].clone()),
+        Value::Lazy(l) => match &**l {
+            crate::value::Lazy::Interval(lo, _) => {
+                Ok(Value::Int((*lo as i128 + idx as i128) as i64))
+            }
+            crate::value::Lazy::Product(ss) => {
+                let mut rem = idx;
+                let mut elems = Vec::with_capacity(ss.len());
+                for comp in ss {
+                    budget.tick()?;
+                    let Some(LazyCard::Exact(c)) = lazy_card_u128(comp, budget)? else {
+                        return Err(Fault::eval(
+                            "RandomSubset: component cardinality unavailable",
+                        ));
+                    };
+                    let sub = rem % c;
+                    rem /= c;
+                    elems.push(unrank_value(comp, sub, budget)?);
+                }
+                Ok(Value::tuple(budget.items(elems)?))
+            }
+            crate::value::Lazy::FunSet(dom, rng) => {
+                let keys = dom.members(budget)?;
+                if keys.is_empty() {
+                    return Ok(Value::empty_seq());
+                }
+                let Some(LazyCard::Exact(c_rng)) = lazy_card_u128(rng, budget)? else {
+                    return Err(Fault::eval(
+                        "RandomSubset: codomain cardinality unavailable",
+                    ));
+                };
+                let mut rem = idx;
+                let mut pairs = Vec::with_capacity(keys.len());
+                for k in keys.iter() {
+                    budget.tick()?;
+                    let sub = rem % c_rng;
+                    rem /= c_rng;
+                    pairs.push((k.clone(), unrank_value(rng, sub, budget)?));
+                }
+                let dom_form = if matches!(
+                    dom,
+                    Value::Lazy(dl) if matches!(**dl, crate::value::Lazy::Interval(..))
+                ) {
+                    crate::value::Dom::Interval
+                } else {
+                    crate::value::Dom::Listed
+                };
+                Value::fun(pairs, dom_form, budget)
+            }
+            crate::value::Lazy::RecSet(fs) => {
+                let mut rem = idx;
+                let mut pairs = Vec::with_capacity(fs.len());
+                for (name, set) in fs {
+                    budget.tick()?;
+                    let Some(LazyCard::Exact(c)) = lazy_card_u128(set, budget)? else {
+                        return Err(Fault::eval(
+                            "RandomSubset: field set cardinality unavailable",
+                        ));
+                    };
+                    let sub = rem % c;
+                    rem /= c;
+                    pairs.push((name.clone(), unrank_value(set, sub, budget)?));
+                }
+                Value::rec(pairs, budget)
+            }
+            crate::value::Lazy::Subset(inner) => {
+                let elems = inner.members(budget)?;
+                let mut out = Vec::new();
+                for (i, x) in elems.iter().enumerate() {
+                    if (idx >> i) & 1 == 1 {
+                        out.push(x.clone());
+                    }
+                }
+                Value::set(out, budget, false)
+            }
+            _ => {
+                let xs = s.members(budget)?;
+                Ok(xs[idx as usize].clone())
+            }
+        },
+        _ => Err(Fault::eval(format!(
+            "RandomSubset of {s}, which is not a set"
+        ))),
     }
 }
 

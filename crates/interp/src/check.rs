@@ -41,7 +41,7 @@ pub struct Limits {
 
 impl Limits {
     /// Why a search that ran out of time stopped: given up, or past its time limit
-    fn passed(&self) -> String {
+    pub(crate) fn passed(&self) -> String {
         if self.cancel.as_ref().is_some_and(Cancel::cancelled) {
             "given up by its caller".to_string()
         } else {
@@ -140,6 +140,13 @@ pub enum Verdict {
         property: String,
         lasso: Lasso,
     },
+    /// TLC rejected the temporal formula before checking states (exit 255)
+    TemporalError {
+        property: String,
+        message: String,
+    },
+    /// `--continue` explored every reachable state and recorded one or more failure kinds
+    Continued(Vec<crate::diag::ContinueFailure>),
 }
 
 /// A liveness counterexample: a behavior that runs through `stem` states into a cycle of
@@ -260,7 +267,7 @@ impl Raised {
 
 /// What raised a [`Verdict::NextError`], which decides TLC's exit code and what its trace
 /// ends with
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum NextCause {
     /// An error evaluating Next (TLC's exit 75), traced up to the state it was expanding
     Eval,
@@ -293,7 +300,7 @@ pub enum NextCause {
 }
 
 /// Which of the cfg's checks on a successor raised an error, CONSTRAINT or ACTION_CONSTRAINT
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Pruner {
     Constraint,
     ActionConstraint,
@@ -390,6 +397,10 @@ pub struct Report {
     /// Whether this check made an unseeded `RandomElement` draw at startup, so a handoff's
     /// outcome may legitimately differ from the compiled pipeline's independent draw
     pub drew_random: bool,
+    /// Per-action coverage counts when `Options::coverage` was set
+    pub coverage: Option<crate::diag::CoverageReport>,
+    /// Dump summary when `Options::dump` was set
+    pub dump: Option<crate::diag::DumpReport>,
 }
 
 /// The temporal PROPERTIES of a spec whose cfg has a SYMMETRY, as the generator lists them
@@ -716,6 +727,12 @@ struct Search<'m, 'p> {
     live: Option<Recorder<'p>>,
     /// What the search checks
     checks: Checks,
+    /// Per-action coverage tracker (`--coverage`)
+    cov: Option<crate::diag::CoverageTracker>,
+    /// State/graph dump writer (`--dump-dot`, `--dump-states`)
+    dump: Option<crate::diag::DumpWriter>,
+    /// Failure collector (`--continue`)
+    cont: Option<crate::diag::ContinueTracker>,
 }
 
 /// What a search checks
@@ -759,7 +776,7 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
     // evaluation that gives up at the deadline passed the limit, whatever it was evaluating;
     // an unseeded RandomElement draw can steer execution onto a branch the compiled pipeline's
     // own independent draw does not take, so do not record a cross-backend dispute there
-    let (verdict, stats, trace, under_symmetry) = r.map_err(|e| match e {
+    let (verdict, stats, trace, under_symmetry, coverage, dump) = r.map_err(|e| match e {
         Stop::Unsupported(_) | Stop::MaybeEval(_) if m.expired() => Stop::Limit(limits.passed()),
         Stop::MaybeEval(why) if m.drew.get() => Stop::Unsupported(why),
         e => e,
@@ -773,10 +790,110 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
         changed_world: m.changed_world.get(),
         under_symmetry,
         drew_random: m.drew.get(),
+        coverage,
+        dump,
     })
 }
 
-type Found = (Verdict, Stats, Option<Trace>, Option<UnderSymmetry>);
+type Found = (
+    Verdict,
+    Stats,
+    Option<Trace>,
+    Option<UnderSymmetry>,
+    Option<crate::diag::CoverageReport>,
+    Option<crate::diag::DumpReport>,
+);
+
+/// Runs TLC's startup sequence (constant definitions, cfg substitutions, constant checks, and
+/// `ASSUME`s) on `m`; returns `Ok(Some(msg))` when an `ASSUME` fails, or `Ok(None)` when all
+/// startup checks pass.
+pub(crate) fn run_startup(m: &Machine<'_>, prog: &Program) -> Result<Option<String>, Stop> {
+    let startup = prog.startup.steps.iter().try_for_each(|step| {
+        m.startup_at.set(Some(step.at));
+        match &step.kind {
+            StartupKind::Define(id) => match m.call_global(*id, &[], &None, &Ctx::CONSTANT) {
+                Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
+                Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
+                _ => Ok(()),
+            },
+            StartupKind::Substitute { constant, by, op } => {
+                match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
+                    Ok(_) => Ok(()),
+                    Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
+                    Err(f) => Err(Stop::Unsupported(format!(
+                        "the cfg substitutes {by} for the constant {constant}, and computing {by} fails, which TLC reports as it reads the cfg: {}",
+                        f.message()
+                    ))),
+                }
+            }
+        }
+    });
+    m.startup_at.set(None);
+    startup?;
+    constant_checks(m, prog, CheckKind::Invariant)?;
+    for c in &prog.spec_checks {
+        let name = match c {
+            SpecConstant::False(n) => n,
+            SpecConstant::Def(n, op) => match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
+                Ok(Value::Bool(true)) => continue,
+                Ok(Value::Bool(false)) => n,
+                Ok(_)
+                | Err(
+                    Fault::Eval(_)
+                    | Fault::Sourced(_)
+                    | Fault::Module(_)
+                    | Fault::Overflow(_)
+                    | Fault::Assert(_),
+                ) => {
+                    return Err(Stop::Unsupported(format!(
+                        "the SPECIFICATION's conjunct {n}, a constant TLC does not read as \
+                         TRUE or FALSE"
+                    )));
+                }
+                Err(u) => return Err(stop(u)),
+            },
+            SpecConstant::Equals(n, v) => {
+                return Err(Stop::Config(format!(
+                    "The operator {n}, which equals {v}, cannot be used as a spec"
+                )));
+            }
+        };
+        return Err(Stop::Config(format!(
+            "The spec is trivially false because {name} is false."
+        )));
+    }
+    constant_checks(m, prog, CheckKind::Property)?;
+    if prog.init.is_none() {
+        return Err(Stop::Config(
+            "The configuration file did not specify the initial state predicate.".into(),
+        ));
+    }
+    constant_checks(m, prog, CheckKind::Constraint)?;
+    constant_checks(m, prog, CheckKind::ActionConstraint)?;
+    for (at, e) in &prog.assumes {
+        let message = match m.eval(e, &None, &Ctx::CONSTANT) {
+            Ok(Value::Bool(true)) => continue,
+            Ok(Value::Bool(false)) => format!("Assumption {at} is false"),
+            Ok(v) => {
+                let mut s = String::new();
+                v.write_tla(&mut s);
+                format!("ASSUME at {at}: its value {s} is not a Boolean")
+            }
+            Err(
+                Fault::Eval(why)
+                | Fault::Sourced(why)
+                | Fault::Module(why)
+                | Fault::Overflow(why)
+                | Fault::Assert(why),
+            ) => {
+                format!("ASSUME at {at}: {why}")
+            }
+            Err(u) => return Err(stop(u)),
+        };
+        return Ok(Some(message));
+    }
+    Ok(None)
+}
 
 /// An error outside the search's own handling: one the interpreter cannot rank as TLC does
 fn stop(f: Fault) -> Stop {
@@ -915,7 +1032,37 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     constant_checks(m, prog, CheckKind::ActionConstraint)?;
     // TLC builds the tableau, where it finds a tautology or a failing constant part, before
     // it checks the ASSUMEs
-    let plan = Plan::new(m).map_err(stop)?;
+    if prog.continue_search && !prog.temporal.is_empty() {
+        return Err(Stop::Unsupported(
+            "--continue does not check temporal liveness PROPERTIES; rerun with --skip-liveness"
+                .into(),
+        ));
+    }
+    let plan = match Plan::new(m) {
+        Ok(p) => p,
+        Err(Fault::Eval(message))
+            if message.contains("maximum supported size in disjunctive normal form") =>
+        {
+            let property = prog
+                .temporal
+                .first()
+                .map(|t| t.property.clone())
+                .unwrap_or_else(|| "SPECIFICATION".to_string());
+            return Ok((
+                Verdict::TemporalError { property, message },
+                Stats::default(),
+                None,
+                None,
+                None,
+                prog.dump
+                    .as_ref()
+                    .map(crate::diag::empty_dump)
+                    .transpose()
+                    .map_err(stop)?,
+            ));
+        }
+        Err(e) => return Err(stop(e)),
+    };
     let mut under_symmetry = prog
         .symmetry
         .as_ref()
@@ -948,6 +1095,12 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
             Stats::default(),
             None,
             under_symmetry,
+            None,
+            prog.dump
+                .as_ref()
+                .map(crate::diag::empty_dump)
+                .transpose()
+                .map_err(stop)?,
         ));
     }
     let perms = match &prog.symmetry {
@@ -980,6 +1133,18 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         Some(p) if !perms.is_empty() => (None, Some(p)),
         p => (p.map(|p| Recorder::new(p, prog.view.is_some())), None),
     };
+    let cov = prog
+        .coverage
+        .then(|| crate::diag::CoverageTracker::new(&crate::diag::next_action_names(prog)));
+    let dump = prog
+        .dump
+        .as_ref()
+        .map(crate::diag::DumpWriter::create)
+        .transpose()
+        .map_err(stop)?;
+    let cont = prog
+        .continue_search
+        .then(crate::diag::ContinueTracker::default);
     // what TLC computes once at startup is done; what follows it computes for each state
     m.stage.set(crate::eval::Stage::Search);
     let mut s = Search {
@@ -1000,6 +1165,9 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         all_initial: None,
         live,
         checks: Checks::All,
+        cov,
+        dump,
+        cont,
     };
     let r = s.search();
     if s.full {
@@ -1011,6 +1179,13 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         return Err(Stop::Limit(why));
     }
     let (mut verdict, trace) = r.map_err(stop)?;
+    let cov_report = s.cov.take().map(crate::diag::CoverageTracker::finish);
+    let dump_report = s
+        .dump
+        .take()
+        .map(crate::diag::DumpWriter::finish)
+        .transpose()
+        .map_err(stop)?;
     // the temporal properties are checked once the search found every state, and nothing
     // else, as TLC checks them
     if let (Verdict::Passed, Some(g)) = (&verdict, &s.live)
@@ -1027,7 +1202,14 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         verdict = Verdict::LivenessViolated { property, lasso };
     }
     stats.seconds = start.elapsed().as_secs_f64();
-    Ok((verdict, stats, trace, under_symmetry))
+    Ok((
+        verdict,
+        stats,
+        trace,
+        under_symmetry,
+        cov_report,
+        dump_report,
+    ))
 }
 
 /// The temporal PROPERTIES of `plan` checked over every state of a spec whose search by
@@ -1060,6 +1242,9 @@ fn unreduced_liveness<'p>(
         all_initial: None,
         live: Some(Recorder::new(plan, false)),
         checks: Checks::Temporal,
+        cov: None,
+        dump: None,
+        cont: None,
     };
     let was = m.effects.replace(crate::eval::Effects::Deferred(
         crate::eval::Deferral::Unreduced,
@@ -2106,6 +2291,9 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut fan = (self.checks == Checks::All
             && self.prog.view.is_none()
             && self.perms.is_empty()
+            && self.cov.is_none()
+            && self.dump.is_none()
+            && self.cont.is_none()
             && par::can_parallelize(self.prog, &self.limits, self.live.is_some()))
         .then(|| InitFan {
             m,
@@ -2177,7 +2365,10 @@ impl<'m, 'p> Search<'m, 'p> {
             let fork = fan
                 .as_mut()
                 .map(|f| crate::action::Fork::Fan(f as &mut dyn crate::action::Fanout));
-            enumerate_init(m, init, &mut next, &mut sink, fork)
+            m.stage.set(crate::eval::Stage::Init);
+            let out = enumerate_init(m, init, &mut next, &mut sink, fork);
+            m.stage.set(crate::eval::Stage::Search);
+            out
         };
         let reuse = fan.is_some_and(|f| !f.gave_up);
         // TLC queues each initial state it keeps as it keeps it, before checking it
@@ -2199,6 +2390,19 @@ impl<'m, 'p> Search<'m, 'p> {
                     let partial = f.partial.unwrap();
                     let last = (Rc::from(partial.vars), None, false);
                     let t = self.render_with(&[], Some(&last), Head::InitIncomplete);
+                    if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
+                        let mut snap = self.stats.clone();
+                        snap.depth = self.depth();
+                        let mut cont = self.cont.take().expect("checked Some");
+                        cont.record(
+                            crate::diag::ContinueKind::InitError { message },
+                            1,
+                            (0, self.stats.generated, 0),
+                            Some(snap),
+                            || Some(t),
+                        );
+                        return Ok((Verdict::Continued(cont.finish()), None));
+                    }
                     return Ok((
                         Verdict::InitError {
                             message,
@@ -2212,6 +2416,19 @@ impl<'m, 'p> Search<'m, 'p> {
                 | Fault::Module(message)
                 | Fault::Overflow(message)
                 | Fault::Assert(message) => {
+                    if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
+                        let mut snap = self.stats.clone();
+                        snap.depth = self.depth();
+                        let mut cont = self.cont.take().expect("checked Some");
+                        cont.record(
+                            crate::diag::ContinueKind::InitError { message },
+                            0,
+                            (0, self.stats.generated, 0),
+                            Some(snap),
+                            || None,
+                        );
+                        return Ok((Verdict::Continued(cont.finish()), None));
+                    }
                     let at = InitStep::Predicate;
                     return Ok((Verdict::InitError { message, at }, None));
                 }
@@ -2219,10 +2436,43 @@ impl<'m, 'p> Search<'m, 'p> {
             },
         }
         if let Some((message, raised)) = checking {
+            if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
+                let mut snap = self.stats.clone();
+                snap.depth = self.depth();
+                let mut cont = self.cont.take().expect("checked Some");
+                cont.record(
+                    crate::diag::ContinueKind::InitError { message },
+                    1,
+                    (0, self.stats.generated, 0),
+                    Some(snap),
+                    || None,
+                );
+                return Ok((Verdict::Continued(cont.finish()), None));
+            }
             let at = InitStep::State(raised.totals(self.stats.generated, self.all_initial));
             return Ok((Verdict::InitError { message, at }, None));
         }
         if let Some(f) = found {
+            if self.cont.as_ref().is_some_and(|c| !c.is_empty())
+                && let Failure::Invariant(k, _, Breach::Error { .. }) = &f
+            {
+                let name = self.prog.invariants[*k].0.clone();
+                let (_, trace) = self.failed(f)?;
+                let mut snap = self.stats.clone();
+                snap.depth = self.depth();
+                let mut cont = self.cont.take().expect("checked Some");
+                cont.record(
+                    crate::diag::ContinueKind::InvariantError {
+                        name,
+                        initial: true,
+                    },
+                    1,
+                    (0, self.stats.generated, 0),
+                    Some(snap),
+                    || trace,
+                );
+                return Ok((Verdict::Continued(cont.finish()), None));
+            }
             return self.failed(f);
         }
         self.end_of_level()?;
@@ -2230,12 +2480,31 @@ impl<'m, 'p> Search<'m, 'p> {
             generated: self.stats.generated,
             distinct: self.stats.distinct,
         });
+        if let Some(c) = &mut self.cov {
+            c.init(self.stats.generated, self.stats.distinct);
+        }
+        if self.dump.is_some() {
+            let budget = self.m.budget();
+            let fps: Vec<i64> = level
+                .iter()
+                .map(|&id| crate::diag::state_fp(self.prog, &self.nodes[id as usize].state, budget))
+                .collect::<R<_>>()?;
+            if let Some(w) = &mut self.dump {
+                for (&id, fp) in level.iter().zip(fps) {
+                    w.init(self.prog, fp, &self.nodes[id as usize].state)?;
+                }
+                w.rank_group()?;
+            }
+        }
         self.within_limits()?;
 
         let start: Rc<str> = Rc::from("Next");
         let mut buf = vec![None; self.prog.vars.len()];
         let mut depth = 0;
         let mut par_eligible = self.checks == Checks::All
+            && self.cov.is_none()
+            && self.dump.is_none()
+            && self.cont.is_none()
             && !self
                 .live
                 .as_ref()
@@ -2333,9 +2602,17 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
             }
             self.end_of_level()?;
+            if let Some(w) = &mut self.dump {
+                w.rank_group()?;
+            }
             level = next_level;
         }
         self.stats.queue = 0;
+        if let Some(cont) = self.cont.take()
+            && !cont.is_empty()
+        {
+            return Ok((Verdict::Continued(cont.finish()), None));
+        }
         Ok((Verdict::Passed, None))
     }
 
@@ -2406,25 +2683,99 @@ impl<'m, 'p> Search<'m, 'p> {
                 (Fault::Assert(why), _) => (why, NextCause::Assert),
             };
             let successor = f.partial.map(|p| (Rc::from(p.vars), p.label));
-            return self
-                .failed(Failure::Next(Broken {
-                    from: i,
-                    action: f.action,
-                    message,
-                    cause,
-                    successor,
-                }))
-                .map(Some);
+            let broken = Failure::Next(Broken {
+                from: i,
+                action: f.action.clone(),
+                message,
+                cause,
+                successor,
+            });
+            if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
+                let (_, trace) = self.failed(broken)?;
+                let mut snap = self.stats.clone();
+                snap.depth = self.depth();
+                let mut cont = self.cont.take().expect("checked Some");
+                cont.record(
+                    crate::diag::ContinueKind::NextError {
+                        action: f.action.map(|a| a.to_string()),
+                        cause,
+                    },
+                    self.nodes[i as usize].level,
+                    (depth, at as u64, count),
+                    Some(snap),
+                    || trace,
+                );
+                return Ok(Some((Verdict::Continued(cont.finish()), None)));
+            }
+            return self.failed(broken).map(Some);
         }
         if let Some(f) = found {
             let replay = match &f {
                 Failure::Invariant(_, _, Breach::Error { .. }) => self.replay(i, &s, depth, buf)?,
                 _ => Replay::Quiet,
             };
+            if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
+                match &f {
+                    Failure::Invariant(k, _, Breach::Error { .. }) => {
+                        let name = self.prog.invariants[*k].0.clone();
+                        let (_, trace) = self.failed_after(f, replay)?;
+                        let mut snap = self.stats.clone();
+                        snap.depth = self.depth();
+                        let mut cont = self.cont.take().expect("checked Some");
+                        cont.record(
+                            crate::diag::ContinueKind::InvariantError {
+                                name,
+                                initial: false,
+                            },
+                            depth + 1,
+                            (depth, at as u64, count),
+                            Some(snap),
+                            || trace,
+                        );
+                        return Ok(Some((Verdict::Continued(cont.finish()), None)));
+                    }
+                    Failure::Next(broken) => {
+                        let action = broken.action.as_ref().map(|a| a.to_string());
+                        let cause = broken.cause;
+                        let (_, trace) = self.failed_after(f, replay)?;
+                        let mut snap = self.stats.clone();
+                        snap.depth = self.depth();
+                        let mut cont = self.cont.take().expect("checked Some");
+                        cont.record(
+                            crate::diag::ContinueKind::NextError { action, cause },
+                            depth + 1,
+                            (depth, at as u64, count),
+                            Some(snap),
+                            || trace,
+                        );
+                        return Ok(Some((Verdict::Continued(cont.finish()), None)));
+                    }
+                    _ => {}
+                }
+            }
             return self.failed_after(f, replay).map(Some);
         }
         if count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
-            return self.failed(Failure::Deadlock(i)).map(Some);
+            if self.cont.is_some() {
+                let trace = self.render(&self.path(&At::Kept(i)), Head::Deadlock);
+                let d = self.nodes[i as usize].level;
+                let mut snap = self.stats.clone();
+                snap.depth = self.depth();
+                if let Some(cont) = &mut self.cont {
+                    cont.record(
+                        crate::diag::ContinueKind::Deadlock,
+                        d,
+                        (depth, at as u64, 0),
+                        Some(snap),
+                        || Some(trace),
+                    );
+                }
+            } else {
+                if let Some(w) = &mut self.dump {
+                    w.stop();
+                }
+                return self.failed(Failure::Deadlock(i)).map(Some);
+            }
         }
         // Match TLC (`ModelChecker.doNext` -> `LiveCheck.addNextState`): after every successor
         // passes safety and deadlock checks:
@@ -3441,7 +3792,49 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         // TLC checks a new initial state's invariants, then the PROPERTY's state predicates;
         // a worker evaluated the invariants of a parallel Init's state as this would
-        if invariants_hold {
+        if self.cont.is_some() {
+            // Under --continue, check every invariant on an initial state and keep going.
+            for (k, (name, inv)) in self.prog.invariants.iter().enumerate() {
+                self.m.level.set(1);
+                match self.m.eval(inv, &None, &Ctx::succ(None, St::Full(&t))) {
+                    Ok(Value::Bool(true)) => {}
+                    Ok(Value::Bool(false)) => {
+                        let name = name.clone();
+                        let step = (t.clone(), None, matches!(at, At::Pruned { .. }));
+                        let trace = self.render(&[step], Head::Violated(&name));
+                        if let Some(cont) = &mut self.cont {
+                            cont.record(
+                                crate::diag::ContinueKind::Invariant(name),
+                                1,
+                                (0, self.stats.generated.saturating_sub(1), k as u64),
+                                None,
+                                || Some(trace),
+                            );
+                        }
+                    }
+                    Ok(v) => {
+                        let breach = Breach::Error {
+                            message: format!(
+                                "The invariant {name} is not a Boolean: it is a {}",
+                                v.describe()
+                            ),
+                            raised: Raised::NotBoolean,
+                        };
+                        return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
+                    }
+                    Err(f) => {
+                        if let Some(raised) = Raised::of(&f) {
+                            let breach = Breach::Error {
+                                message: f.to_string(),
+                                raised,
+                            };
+                            return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
+                        }
+                        return Err(f);
+                    }
+                }
+            }
+        } else if invariants_hold {
             self.m.level.set(1);
         } else if let Some((k, breach)) = self.invariants(St::Full(&t), 1)? {
             return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
@@ -3558,11 +3951,47 @@ impl<'m, 'p> Search<'m, 'p> {
             match admitted {
                 Admitted::New(id) => {
                     next_level.push_within_capacity(id);
+                    if let Some(c) = &mut self.cov {
+                        c.step(&act.name, true);
+                    }
+                    if self.dump.is_some() {
+                        let budget = self.m.budget();
+                        let from_fp = crate::diag::state_fp(self.prog, s, budget)?;
+                        let to_fp = crate::diag::state_fp(
+                            self.prog,
+                            &self.nodes[id as usize].state,
+                            budget,
+                        )?;
+                        if let Some(w) = &mut self.dump {
+                            w.edge(from_fp, to_fp, &act.name)?;
+                            w.node(self.prog, to_fp, &self.nodes[id as usize].state)?;
+                        }
+                    }
                     Went::Kept(id)
                 }
-                Admitted::Seen(j) => Went::Seen(j),
+                Admitted::Seen(j) => {
+                    if let Some(c) = &mut self.cov {
+                        c.step(&act.name, false);
+                    }
+                    if self.dump.is_some() {
+                        let budget = self.m.budget();
+                        let from_fp = crate::diag::state_fp(self.prog, s, budget)?;
+                        let to_fp = crate::diag::state_fp(
+                            self.prog,
+                            &self.nodes[j as usize].state,
+                            budget,
+                        )?;
+                        if let Some(w) = &mut self.dump {
+                            w.edge(from_fp, to_fp, &act.name)?;
+                        }
+                    }
+                    Went::Seen(j)
+                }
             }
         } else {
+            if let Some(c) = &mut self.cov {
+                c.pruned();
+            }
             Went::Pruned
         };
         let at = |went: &Went| match *went {
@@ -3581,10 +4010,63 @@ impl<'m, 'p> Search<'m, 'p> {
         if self.checks != Checks::Temporal {
             // TLC checks the invariants of a state it has not seen, then the PROPERTY's
             // [][A]_v on every step it generates, at the level of the state the step leaves
-            if !matches!(went, Went::Seen(_))
-                && let Some((k, breach)) = self.invariants(t.st(), depth)?
-            {
-                return Ok(Some(Failure::Invariant(k, at(&went), breach)));
+            if !matches!(went, Went::Seen(_)) {
+                if self.cont.is_some() {
+                    // Under --continue, TLC stops at the first failing invariant on a successor
+                    // state (matching `InvariantScan::for_continue` in the compiled engine) and
+                    // keeps exploring.
+                    for (k, (name, inv)) in self.prog.invariants.iter().enumerate() {
+                        self.m.level.set(depth);
+                        match self.m.eval(inv, &None, &Ctx::succ(None, t.st())) {
+                            Ok(Value::Bool(true)) => {}
+                            Ok(Value::Bool(false)) => {
+                                let name = name.clone();
+                                let mut steps = self.path(&At::Kept(i));
+                                steps.push((
+                                    t.to_list(),
+                                    Some(act.label()),
+                                    matches!(went, Went::Pruned),
+                                ));
+                                let trace = self.render(&steps, Head::Violated(&name));
+                                if let Some(cont) = &mut self.cont {
+                                    cont.record(
+                                        crate::diag::ContinueKind::Invariant(name),
+                                        depth,
+                                        (depth - 1, u64::from(i), k as u64),
+                                        None,
+                                        || Some(trace),
+                                    );
+                                }
+                                break;
+                            }
+                            Ok(v) => {
+                                let breach = Breach::Error {
+                                    message: format!(
+                                        "The invariant {name} is not a Boolean: it is a {}",
+                                        v.describe()
+                                    ),
+                                    raised: Raised::NotBoolean,
+                                };
+                                return Ok(Some(Failure::Invariant(k, at(&went), breach)));
+                            }
+                            Err(f) => {
+                                if let Some(raised) = Raised::of(&f) {
+                                    let breach = Breach::Error {
+                                        message: f.to_string(),
+                                        raised,
+                                    };
+                                    return Ok(Some(Failure::Invariant(k, at(&went), breach)));
+                                }
+                                return Err(f);
+                            }
+                        }
+                    }
+                } else if let Some((k, breach)) = self.invariants(t.st(), depth)? {
+                    if let Some(w) = &mut self.dump {
+                        w.stop();
+                    }
+                    return Ok(Some(Failure::Invariant(k, at(&went), breach)));
+                }
             }
             let popped = if self.prog.uses_trace && !self.prog.action_props.is_empty() {
                 self.m.trace_prefix.borrow_mut().as_mut().and_then(Vec::pop)
@@ -3911,36 +4393,41 @@ impl<'m, 'p> Search<'m, 'p> {
             return Ok(());
         };
         let mut buf = vec![None; prog.vars.len()];
-        let want = self.key(&first.0, 1).map_err(recovered_fault)?;
-        let mut problem: Option<&'static str> = None;
-        let mut found = false;
-        m.level.set(0);
-        let res = {
-            let (problem, found) = (&mut problem, &mut found);
-            let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
-                let t = t.to_list();
-                let key = self.key(&t, 1)?;
-                m.level.set(0);
-                if key != want {
-                    return Ok(true);
-                }
-                if t != first.0 {
-                    *problem = Some("an earlier initial state that fingerprints alike");
-                }
-                *found = true;
-                Ok(false)
+        // When Init drew from unseeded randomness (e.g. RandomSubset in Init) and there is no
+        // VIEW/SYMMETRY aliasing, re-evaluating Init would draw fresh values; TLC keeps the
+        // initial state itself and only walks Next steps from it.
+        if !(m.drew.get() && prog.view.is_none() && self.perms.is_empty()) {
+            let want = self.key(&first.0, 1).map_err(recovered_fault)?;
+            let mut problem: Option<&'static str> = None;
+            let mut found = false;
+            m.level.set(0);
+            let res = {
+                let (problem, found) = (&mut problem, &mut found);
+                let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+                    let t = t.to_list();
+                    let key = self.key(&t, 1)?;
+                    m.level.set(0);
+                    if key != want {
+                        return Ok(true);
+                    }
+                    if t != first.0 {
+                        *problem = Some("an earlier initial state that fingerprints alike");
+                    }
+                    *found = true;
+                    Ok(false)
+                };
+                let mut sink = Sink::new(&mut emit);
+                enumerate_init(m, self.init, &mut buf, &mut sink, None)
             };
-            let mut sink = Sink::new(&mut emit);
-            enumerate_init(m, self.init, &mut buf, &mut sink, None)
-        };
-        if let Err(f) = res {
-            return Err(recovered_fault(f.fault));
-        }
-        if let Some(p) = problem {
-            return Err(recovery(p));
-        }
-        if !found {
-            return Err(recovery("an initial state Init does not give again"));
+            if let Err(f) = res {
+                return Err(recovered_fault(f.fault));
+            }
+            if let Some(p) = problem {
+                return Err(recovery(p));
+            }
+            if !found {
+                return Err(recovery("an initial state Init does not give again"));
+            }
         }
         let start: Rc<str> = Rc::from("Next");
         let cap = prog.max_set_size;

@@ -674,8 +674,9 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
         crate::rt::set_level(tot.depth);
         crate::progress::level(tot.depth, tot.gen_all, tot.distinct, width);
         let depth = tot.depth;
-        let single = seed || threads == 1 || (P::meta().symmetry && P::meta().runtime.is_some());
-        let sym_par = !single && P::meta().symmetry;
+        let ordered_par = P::meta().symmetry || P::meta().view;
+        let single = seed || threads == 1 || (ordered_par && P::meta().runtime.is_some());
+        let sym_par = !single && ordered_par;
         const SYM_CHUNK: usize = 256;
         let chunks = if single {
             Vec::new()

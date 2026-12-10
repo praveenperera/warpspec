@@ -478,6 +478,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
     loop {
         let mut draft = Draft::new(Some(&opts.spec));
         draft.mode = mode;
+        draft.continue_search = opts.continue_search;
         draft.pcal_warnings = pcal_warnings.clone();
         let mut after = None;
         let (mut verdict, compiled) = match run_into(
@@ -569,8 +570,14 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         // tier 0 answers what no compiled run settled, with no limit, and the overflow stands
         // only where it refuses the spec too
         if compiled {
-            verdict =
-                crate::interp::fallback(&opts, &mut generator, &mut draft, &mut after, verdict);
+            verdict = crate::interp::fallback(
+                &opts,
+                generate,
+                &mut generator,
+                &mut draft,
+                &mut after,
+                verdict,
+            );
             verdict = match crate::interp::agree(&mut draft, &mut after, verdict) {
                 crate::interp::Agreement::Agrees(v) => v,
                 crate::interp::Agreement::Disputed(v) => {
@@ -1300,7 +1307,7 @@ fn run_into(
     }
     let race = match cold {
         Cold::Pending => {
-            let first = crate::interp::before(opts, generator, report, after);
+            let first = crate::interp::before(opts, generate, generator, report, after);
             *cold = Cold::HandedOn(report.tier0.clone());
             match first {
                 Ok(Some(v)) => return Ran::Settled(v),

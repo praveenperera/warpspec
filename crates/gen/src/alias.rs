@@ -63,8 +63,11 @@ const MAX_PAD: usize = 1 << 16;
 pub struct Alias<'a> {
     name: String,
     /// The definition evaluated, through the cfg's substitutions; None when the cfg gives the
-    /// name a value, which TLC reports as a constant ALIAS
+    /// name a value (constant) or the operator is not defined in the spec
     def: Option<&'a Def>,
+    /// When the ALIAS name is not defined in the spec, TLC still runs the check and reports
+    /// this error in `_ALIASEvalError` on each state if a trace is printed
+    undefined: Option<String>,
     level: Level,
 }
 
@@ -254,6 +257,7 @@ impl<'a> Alias<'a> {
             return Ok(Self {
                 name: name.to_string(),
                 def: None,
+                undefined: None,
                 level: Level::Constant,
             });
         }
@@ -274,10 +278,14 @@ impl<'a> Alias<'a> {
         } else {
             format!("{name} (substituted by {op})")
         };
-        let def = *g
-            .defs
-            .get(op)
-            .ok_or_else(|| format!("ALIAS {named}: no operator {op} is defined"))?;
+        let Some(&def) = g.defs.get(op) else {
+            return Ok(Self {
+                name: name.to_string(),
+                def: None,
+                undefined: Some(op.to_string()),
+                level: Level::State,
+            });
+        };
         if !def.params.is_empty() {
             return Err(format!(
                 "ALIAS {named}: {op} takes parameters, and an ALIAS must not"
@@ -297,6 +305,7 @@ impl<'a> Alias<'a> {
         Ok(Self {
             name: name.to_string(),
             def: Some(def),
+            undefined: None,
             level,
         })
     }
@@ -316,6 +325,11 @@ impl<'a> Alias<'a> {
         next: &BTreeMap<String, CV>,
         levels: StepLevel,
     ) -> R<Aliased> {
+        if let Some(op) = &self.undefined {
+            return Ok(Aliased::EvalError(format!(
+                "The alias {op} specified in the configuration file\nis not defined in the specification."
+            )));
+        }
         let (Some(def), false) = (self.def, self.level == Level::Constant) else {
             return Ok(Aliased::EvalError(format!(
                 "The alias {} cannot be a constant.",

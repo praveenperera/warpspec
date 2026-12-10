@@ -433,7 +433,9 @@ pub(crate) struct Machine<'p> {
 pub enum Stage {
     /// The constant definitions, constant checks and ASSUMEs, each evaluated once
     Startup,
-    /// The states, from the initial predicate on
+    /// Computing initial states from Init
+    Init,
+    /// Exploring successor states from Next
     Search,
 }
 
@@ -570,8 +572,30 @@ impl<'p> Machine<'p> {
 
     /// A number drawn uniformly below `n`, which is not zero, from `rng`
     pub(crate) fn draw_below(&self, n: u64) -> u64 {
-        // the modulo bias is below 2^-32 for any set of fewer than 2^32 members
-        self.draw_u64() % n
+        let threshold = n.wrapping_neg() % n;
+        loop {
+            let r = self.draw_u64();
+            if r >= threshold {
+                return r % n;
+            }
+        }
+    }
+
+    /// A 128-bit number drawn uniformly below `n`, which is not zero, from `rng`
+    pub(crate) fn draw_below_u128(&self, n: u128) -> u128 {
+        if n <= u128::from(u64::MAX) {
+            return u128::from(self.draw_below(n as u64));
+        }
+        // Unbiased rejection sampling over 128 bits.
+        let threshold = n.wrapping_neg() % n;
+        loop {
+            let hi = u128::from(self.draw_u64());
+            let lo = u128::from(self.draw_u64());
+            let r = (hi << 64) | lo;
+            if r >= threshold {
+                return r % n;
+            }
+        }
     }
 
     /// A uniform double in `[0.0, 1.0)` drawn from `rng`
@@ -880,37 +904,7 @@ impl<'p> Machine<'p> {
             }
             Expr::FuncCons(binds, body) => {
                 let sets = self.bind_sets(binds, env, cx)?;
-                let mut kv = Vec::new();
-                let single = binds.len() == 1;
-                let mut keys: Vec<Value> = Vec::new();
-                self.each_binding_keys(binds, &sets, env, &mut keys, &mut |env, keys| {
-                    let k = if single {
-                        keys[0].clone()
-                    } else {
-                        // one key a bound name
-                        Value::tuple(Items::small(keys.to_vec()))
-                    };
-                    // an outer label or build keeps its own, stricter mode
-                    let was = self.effects.get();
-                    if was == Effects::Run {
-                        self.effects
-                            .set(Effects::Deferred(Deferral::FunctionEntries));
-                    }
-                    let v = self.eval(body, env, cx);
-                    self.effects.set(was);
-                    let entry = (k, lazily(v, "[x \\in S |-> e]'s e")?);
-                    self.budget().push(&mut kv, entry)?;
-                    Ok(true)
-                })?;
-                // TLC keeps the domain it built the function on: one interval as written, and
-                // the keys listed for any other set or for several bounds, and holds it unbuilt
-                // where a bound is neither a set enumeration nor an interval
-                let dom = match &sets[..] {
-                    _ if !sets.iter().all(value::is_reducible) => Dom::Unbuilt,
-                    [set] => Dom::of(set),
-                    _ => Dom::Listed,
-                };
-                Value::fun(kv, dom, self.budget())
+                self.build_func_cons(binds, &sets, body, env, cx)
             }
             Expr::FuncSet(d, r) => {
                 let d = self.eval(d, env, cx)?;
@@ -1587,10 +1581,55 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Materializes a function constructor `[binds |-> body]` from already-evaluated bound sets
+    /// `sets` in `env`.
+    fn build_func_cons(
+        &self,
+        binds: &'p [Bind],
+        sets: &[Value],
+        body: &'p Expr,
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        let mut kv = Vec::new();
+        let single = binds.len() == 1;
+        let mut keys: Vec<Value> = Vec::new();
+        self.each_binding_keys(binds, sets, env, &mut keys, &mut |env, keys| {
+            let k = if single {
+                keys[0].clone()
+            } else {
+                // one key a bound name
+                Value::tuple(Items::small(keys.to_vec()))
+            };
+            // an outer label or build keeps its own, stricter mode
+            let was = self.effects.get();
+            if was == Effects::Run {
+                self.effects
+                    .set(Effects::Deferred(Deferral::FunctionEntries));
+            }
+            let v = self.eval(body, env, cx);
+            self.effects.set(was);
+            let entry = (k, lazily(v, "[x \\in S |-> e]'s e")?);
+            self.budget().push(&mut kv, entry)?;
+            Ok(true)
+        })?;
+        // TLC keeps the domain it built the function on: one interval as written, and
+        // the keys listed for any other set or for several bounds, and holds it unbuilt
+        // where a bound is neither a set enumeration nor an interval
+        let dom = match sets {
+            _ if !sets.iter().all(value::is_reducible) => Dom::Unbuilt,
+            [set] => Dom::of(set),
+            _ => Dom::Listed,
+        };
+        Value::fun(kv, dom, self.budget())
+    }
+
     /// `f[args]` when `f` is a function constructor, written there or as the body of a
-    /// definition with no parameters: its body at the argument alone, as TLC applies a
-    /// `FcnLambdaValue` without building the rest of the function. `None` when `f` is no
-    /// constructor, or the argument is outside its domain, which building it reports
+    /// definition: its body at the argument alone, as TLC applies a `FcnLambdaValue` without
+    /// building the rest of the function. `None` only when `f` is no constructor (before any
+    /// argument or bound is evaluated). Once bounds and key are evaluated, a domain miss is
+    /// reported directly without falling back to `Expr::App`, avoiding double evaluation of
+    /// effects or eager construction on hits.
     fn apply_cons(
         &self,
         f: &'p Expr,
@@ -1600,11 +1639,25 @@ impl<'p> Machine<'p> {
     ) -> R<Option<Value>> {
         let (binds, body, fenv) = match f {
             Expr::FuncCons(binds, body) => (binds, body, env.clone()),
-            Expr::Call(id, a) if a.is_empty() => {
+            Expr::Call(id, a) => {
                 let op = &self.prog.ops[*id as usize];
                 match &op.body {
-                    Expr::FuncCons(binds, body) if op.params.is_empty() && !op.kept => {
+                    Expr::FuncCons(binds, body)
+                        if a.is_empty() && op.params.is_empty() && !op.kept =>
+                    {
                         (binds, body, None)
+                    }
+                    Expr::FuncCons(binds, body) if !a.is_empty() && a.len() == op.params.len() => {
+                        let slots = a
+                            .iter()
+                            .zip(&op.params)
+                            .zip(&op.read_once)
+                            .map(|((arg, &k), &once)| {
+                                let defer = if once { Defer::Once } else { Defer::FirstUse };
+                                self.arg_binding(arg, k, env, cx, defer)
+                            })
+                            .collect::<R<Vec<_>>>()?;
+                        (binds, body, push(&None, slots))
                     }
                     _ => return Ok(None),
                 }
@@ -1632,6 +1685,27 @@ impl<'p> Machine<'p> {
                 self.budget(),
             )?
         };
+        let domain_miss = |key: &Value| -> Fault {
+            let mut ks = String::new();
+            key.write_tla(&mut ks);
+            let ppr_k = crate::formats::ppr(&ks);
+            if let Ok(fv) = self.build_func_cons(binds, &sets, body, &fenv, cx) {
+                let mut fs = String::new();
+                fv.write_tla(&mut fs);
+                let ppr_f = crate::formats::ppr(&fs);
+                unbuilt_at(
+                    &fv,
+                    key,
+                    Fault::eval(format!(
+                        "In applying the function\n{ppr_f},\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
+                    )),
+                )
+            } else {
+                Fault::eval(format!(
+                    "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
+                ))
+            }
+        };
         // the key's part for each bound: the key itself for one, else its components
         // TLC takes one component of the key for each name, or tuple, it binds
         let names: usize = binds
@@ -1647,12 +1721,12 @@ impl<'p> Machine<'p> {
             }
             (1, k) => vec![k.clone()],
             (n, Value::Seq(xs, _)) if xs.len() == n => xs.to_vec(),
-            _ => return Ok(None),
+            _ => return Err(domain_miss(&key)),
         };
-        let mut inner = fenv;
+        let mut inner = fenv.clone();
         for ((b, part), set) in binds.iter().zip(&parts).zip(&sets) {
             if !value::member(part, set, self.budget())? {
-                return Ok(None);
+                return Err(domain_miss(&key));
             }
             inner = push(&inner, bind_slots(b, part)?);
         }

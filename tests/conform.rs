@@ -497,7 +497,7 @@ fn an_error_in_a_temporal_property_stops_the_run_before_initial_properties() {
     std::fs::write(&temp_only_cfg, "SPECIFICATION Spec\nPROPERTY Eventually\n").expect("write cfg");
     let temp_only = [TEMPORAL[0], temp_only_cfg.to_str().expect("UTF-8 cfg path")];
     let zero = log(dir.path(), "temp_only.jsonl", &[r#"{"x": 0}"#]);
-    for backend in ["jit", "rustc"] {
+    for backend in ["jit", "rustc", "interp"] {
         let (code, v) = conform_json(temp_only, &zero, &["--cpu-backend", backend]);
         assert_eq!(code, Some(22), "{backend}: {v}");
         assert_eq!(

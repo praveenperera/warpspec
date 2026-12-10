@@ -650,20 +650,32 @@ fn guarded<T>(m: &Machine<'_>, a: &Atom<'_>, f: impl FnOnce() -> R<T>) -> R<T> {
 }
 
 /// The value of state atom `a` on `s`
-fn eval_state<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
-    guarded(m, a, || {
-        let env = fresh(&a.env);
-        match a.kind {
-            AtomKind::Pred(e) => match m.eval(e, &env, &Ctx::succ(None, St::Full(s)))? {
-                Value::Bool(b) => Ok(b),
-                v => Err(Fault::eval(format!("its value is a {}", v.describe()))),
-            },
-            AtomKind::Enabled { act, sub } => enabled(m, act, sub, &env, s),
-            AtomKind::Angle { .. } | AtomKind::Square { .. } => {
-                unreachable!("a step atom among the state atoms")
-            }
+pub(crate) fn eval_state<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
+    guarded(m, a, || eval_state_body(m, a, s))
+}
+
+/// The value of state atom `a` on `s`, preserving the underlying evaluation fault (for
+/// conformance checking, which distinguishes ordinary property evaluation errors from
+/// interpreter refusals) while still deferring side effects.
+pub(crate) fn eval_state_raw<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
+    let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
+    let r = eval_state_body(m, a, s);
+    m.effects.set(was);
+    r
+}
+
+fn eval_state_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
+    let env = fresh(&a.env);
+    match a.kind {
+        AtomKind::Pred(e) => match m.eval(e, &env, &Ctx::succ(None, St::Full(s)))? {
+            Value::Bool(b) => Ok(b),
+            v => Err(Fault::eval(format!("its value is a {}", v.describe()))),
+        },
+        AtomKind::Enabled { act, sub } => enabled(m, act, sub, &env, s),
+        AtomKind::Angle { .. } | AtomKind::Square { .. } => {
+            unreachable!("a step atom among the state atoms")
         }
-    })
+    }
 }
 
 /// The value of step atom `a` on the step from `s` to `t`, in TLC's order: `<<A>>_v` compares

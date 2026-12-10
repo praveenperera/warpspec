@@ -135,6 +135,14 @@ pub struct Program {
     pub(crate) after_assigned: AfterAssigned,
     /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
     pub(crate) max_set_size: u64,
+    /// Collect per-action coverage counts (`--coverage`)
+    pub(crate) coverage: bool,
+    /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
+    pub(crate) dump: Option<crate::diag::DumpOption>,
+    /// Continue searching past invariant/deadlock violations (`--continue`)
+    pub(crate) continue_search: bool,
+    /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
+    pub(crate) simulate_mode: bool,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
 }
@@ -419,6 +427,14 @@ pub struct Options {
     pub seed: Option<u64>,
     /// TLC's `-workers`, which `TLCGet("config").worker` reports
     pub workers: u32,
+    /// Collect per-action coverage counts (`--coverage`)
+    pub coverage: bool,
+    /// Write explored states / state graph (`--dump-dot`, `--dump-states`)
+    pub dump: Option<crate::diag::DumpOption>,
+    /// Continue searching past invariant/deadlock violations (`--continue`)
+    pub continue_search: bool,
+    /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
+    pub simulate_mode: bool,
 }
 
 /// How the temporal PROPERTIES are checked under a SYMMETRY
@@ -449,6 +465,10 @@ impl Default for Options {
             fp: None,
             seed: None,
             workers: 1,
+            coverage: false,
+            dump: None,
+            continue_search: false,
+            simulate_mode: false,
         }
     }
 }
@@ -2449,8 +2469,13 @@ impl<'a> Loader<'a> {
         // print or set a register computing Init is left to the compiled tier. With no Init
         // TLC passes where the cfg lists no INVARIANT or PROPERTY and otherwise reads each by
         // its level, which the interpreter leaves to the compiled tier
+        let cfg_has_init = cfg.specification.is_some() || cfg.init.is_some();
         let (init, next) = if self.var_names.is_empty() {
-            if init.as_ref().is_some_and(has_effects) || ops.iter().any(|op| has_effects(&op.body))
+            if cfg_has_init
+                && init.as_ref().is_some_and(|e| {
+                    let fx = op_effects(&ops);
+                    has_effects(e) || expr_reaches(e, &fx, is_effect_bi)
+                })
             {
                 return Err(unsupported(
                     "an Init with effects on a spec with no variables",
@@ -2790,15 +2815,9 @@ impl<'a> Loader<'a> {
                 Ok(Expr::Call(id, Vec::new()))
             })
             .transpose()?;
-        // an ALIAS the cfg gives a value is an error TLC reports at each state it prints, as
-        // the check's ALIAS pass does, not a reason to stop
-        if let Some(n) = cfg
-            .alias
-            .as_ref()
-            .filter(|n| !self.consts.contains_key(n.as_str()))
-        {
-            named("ALIAS", n)?;
-        }
+        // TLC does not reject an undefined or constant ALIAS when reading the cfg: if no
+        // counterexample trace is printed the check passes, and when a trace is printed TLC
+        // reports the alias error in `_ALIASEvalError` on each state (handled by the ALIAS pass).
         if init.as_ref().is_some_and(|i| level(i) > 1) {
             return Err(unsupported(
                 "an initial predicate that is not a state predicate",
@@ -3012,6 +3031,10 @@ impl<'a> Loader<'a> {
             slots,
             after_assigned: opts.after_assigned,
             max_set_size: opts.max_set_size,
+            coverage: opts.coverage,
+            dump: opts.dump.clone(),
+            continue_search: opts.continue_search,
+            simulate_mode: opts.simulate_mode,
             notes,
         })
     }
@@ -3635,16 +3658,21 @@ fn has_effects(e: &Expr) -> bool {
     any
 }
 
+/// Whether `bi` is an operator with an effect [`op_effects`] looks for
+fn is_effect_bi(bi: &Bi) -> bool {
+    match bi {
+        Bi::Print | Bi::PrintT | Bi::TlcSet | Bi::TlcGetAndSet => true,
+        Bi::Java(j) => j.reach() != Reach::Pure,
+        _ => false,
+    }
+}
+
 /// Which operators may print, set TLC's registers, read or write a file, start a process or
 /// make a model value when evaluated, directly or through an operator they call or pass on,
 /// so a constant definition that prints through a helper is evaluated at startup as one that
 /// prints directly
 fn op_effects(ops: &[OpDef]) -> Vec<bool> {
-    ops_reaching(ops, |bi| match bi {
-        Bi::Print | Bi::PrintT | Bi::TlcSet | Bi::TlcGetAndSet => true,
-        Bi::Java(j) => j.reach() != Reach::Pure,
-        _ => false,
-    })
+    ops_reaching(ops, is_effect_bi)
 }
 
 /// Whether computing each operator once more may show, as TLC computes a cfg substitution
