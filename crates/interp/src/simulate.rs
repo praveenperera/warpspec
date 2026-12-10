@@ -955,13 +955,16 @@ fn render_sim_trace(
 ) -> Trace {
     let mut text = String::from(heading);
     text.push('\n');
-    if path.len() > 1 || kind == "deadlock" {
+    // TLC prints a lone initial state that fails a check as that state alone, but traces a
+    // deadlock or an error computing a successor as a behavior, even of one state
+    let behavior = path.len() > 1 || matches!(kind, "deadlock" | "next evaluation");
+    if behavior {
         text.push_str("Error: The behavior up to this point is:\n");
     }
     let mut steps = Vec::with_capacity(path.len());
     for (i, (st, label)) in path.iter().enumerate() {
         let action = label.as_ref().map_or("Initial predicate", |l| &*l.name);
-        if path.len() > 1 || kind == "deadlock" {
+        if behavior {
             text.push_str(&format!("State {}: <{action}>\n", i + 1));
         }
         let (shown, vars, tla) = show_state(prog, st.iter().map(Some));

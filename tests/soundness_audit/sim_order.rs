@@ -65,7 +65,7 @@ fn a_simulated_constraint_error_is_refused() {
     ] {
         let tla = SPEC.replace("SimOrder", name);
         write_spec(d, name, &tla, &format!("INIT Init\nNEXT Next\n{cfg}"));
-        for b in BACKENDS {
+        for b in ["interp"].into_iter().chain(BACKENDS) {
             let (code, text) = tlc(
                 d,
                 b,
