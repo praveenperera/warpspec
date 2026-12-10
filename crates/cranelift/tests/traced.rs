@@ -24,6 +24,9 @@ mod trace_constraint_fault;
 #[rustfmt::skip]
 #[path = "../../ptx/fixtures/pruning_fault.rs"]
 mod pruning_fault;
+#[rustfmt::skip]
+#[path = "../../ptx/fixtures/pruned_wrap.rs"]
+mod pruned_wrap;
 
 type Edges = Vec<(u32, Vec<u64>)>;
 
@@ -200,5 +203,37 @@ fn pruning_fault_matches_rustc() {
     assert_eq!(
         traced.first_failure_skipping(&[1], None, pruning_fault::FAULT_PRUNING),
         None
+    );
+}
+
+/// A value Next appends past its element range stops its slot with a Next fault, no pruning
+/// flag, before the CONSTRAINT reading it in slot 0 or the ACTION_CONSTRAINT pruning it in
+/// slot 1 runs, in Cranelift's build as in the generated Rust's: a rebuilt trace that skips
+/// the pruning checks still stops on it
+#[test]
+fn a_value_past_its_encoding_stops_before_pruning() {
+    let init: Vec<Vec<u64>> = pruned_wrap::INIT.iter().map(|s| s.to_vec()).collect();
+    let m = warpspec_lir::lower(include_str!("../../ptx/fixtures/pruned_wrap.rs")).expect("lower");
+    let traced = TracedModel::compile(&m).expect("compile");
+    let want = FirstFailure::Overflow {
+        slot: 0,
+        fault: Some(pruned_wrap::FAULT_OVERFLOW),
+        site: 2,
+        it: Vec::new(),
+    };
+    assert_eq!(traced.first_failure(&init[0], None), Some(want.clone()));
+    assert_eq!(
+        traced.first_failure_skipping(&init[0], None, pruned_wrap::FAULT_PRUNING),
+        Some(want)
+    );
+    let mut first = Vec::new();
+    let st: pruned_wrap::State = init[0].as_slice().try_into().expect("a state");
+    pruned_wrap::trace::overflows(&st, true, |k, f, site, _| first.push((k, f, site)));
+    assert_eq!(
+        first,
+        [
+            (0, pruned_wrap::FAULT_OVERFLOW, 2),
+            (1, pruned_wrap::FAULT_OVERFLOW, 2)
+        ]
     );
 }

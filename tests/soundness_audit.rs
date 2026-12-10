@@ -344,3 +344,6 @@ mod unfiltered_guard;
 
 #[path = "soundness_audit/check_order_table.rs"]
 mod check_order_table;
+
+#[path = "soundness_audit/pruned_encoding.rs"]
+mod pruned_encoding;

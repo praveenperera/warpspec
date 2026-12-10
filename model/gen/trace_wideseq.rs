@@ -199,9 +199,10 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v242: u64 = ((v13)[0] & 0x1f);
             let v243: [u64; 4] = w4_and(v13, [0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffu64]);
             let v244: [u64; 4] = v243;
-            if !((v6) && (v12)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !((v6)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !(v8 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
             if !(v8 <= 1023) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !((v12)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !(v242 <= 21) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             if !(v3 >= 0) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             if !(v3 <= 6) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
@@ -589,9 +590,9 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v243: [u64; 4] = w4_and(v13, [0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffu64]);
             let v244: [u64; 4] = v243;
             if !(v6) { break 'b FAULT_EVAL | FAULT_MODULE; }
-            if !(v12) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !(v8 >= 0) { break 'b FAULT_OVERFLOW; }
             if !(v8 <= 1023) { break 'b FAULT_OVERFLOW; }
+            if !(v12) { break 'b FAULT_EVAL | FAULT_MODULE; }
             if !(v242 <= 21) { break 'b FAULT_OVERFLOW; }
             if !(v3 >= 0) { break 'b FAULT_OVERFLOW; }
             if !(v3 <= 6) { break 'b FAULT_OVERFLOW; }
@@ -1010,9 +1011,10 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v242: u64 = ((v13)[0] & 0x1f);
             let v243: [u64; 4] = w4_and(v13, [0xffffffffffffffffu64, 0xffffffffffffffffu64, 0xffffffffffffffffu64, 0x7fffffu64]);
             let v244: [u64; 4] = v243;
-            if !((v6) && (v12)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
+            if !((v6)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !(v8 >= 0) { t[0] = 1; break 'b (1 << 2) | OVERFLOW; }
             if !(v8 <= 1023) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !((v12)) { t[0] = 0; break 'b (1 << 2) | OVERFLOW; }
             if !(v242 <= 21) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             if !(v3 >= 0) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
             if !(v3 <= 6) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }

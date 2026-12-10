@@ -45,6 +45,7 @@ mod rtfun;
 mod sparse;
 pub use repr::{Forms, Intv, Place, Repr, Seen};
 pub mod expr;
+mod narrow;
 pub mod temp;
 pub use expr::StageExpr;
 pub use sparse::SparseHelpers;
@@ -1121,6 +1122,9 @@ pub struct Cx {
     /// Each value an Append past its room cut short, so a guard that reads the value raises
     /// its check before it
     pub cut: Vec<Cut>,
+    /// For each `Gen::ev` in progress, innermost last, the checks its own operator raised,
+    /// whose encoding checks it registers as cuts on the value it stages (`narrow`)
+    pub(crate) narrowing: Vec<Vec<narrow::Raised>>,
     /// While Some, the variables read primed since it was set, through LET definitions and
     /// operator parameters alike, so a guard that folds to a constant tells which successor
     /// values it read
@@ -3129,6 +3133,62 @@ pub fn v_reads(stmts: &[Stmt], v: &V, t: &str) -> bool {
         }
         // a described set is ranged over or tested rather than read whole, so assume it does
         V::X(_) => true,
+    }
+}
+
+/// Each temp the code of value `v` reads directly, once, in order, which a described set
+/// holds none of, as it is ranged over or tested rather than read whole
+pub(crate) fn v_temps(v: &V, out: &mut Vec<Temp>) {
+    let mut code = |c: &str| {
+        for (_, t) in temp::refs(c) {
+            if !out.contains(&t) {
+                out.push(t);
+            }
+        }
+    };
+    let repr_code = |repr: &Repr, code: &mut dyn FnMut(&str)| {
+        if let Repr::Mixed(m) = repr {
+            for i in [&m.0, &m.1] {
+                if let Intv::Cond(c) = i {
+                    code(c);
+                }
+            }
+        }
+    };
+    match v {
+        V::C(_) | V::X(_) => {}
+        V::I(c) | V::B(c) | V::E(_, c) | V::H(c) => code(c),
+        V::Seq(_, c, repr) => {
+            code(c);
+            repr_code(repr, &mut code);
+        }
+        V::Set(_, ws) => ws.iter().for_each(|(c, _)| code(c)),
+        V::Sparse(_, n, ks) => {
+            code(n);
+            ks.iter().for_each(|k| code(k));
+        }
+        V::Var(_, c, fs) => {
+            code(c);
+            fs.iter().for_each(|(_, x)| v_temps(x, out));
+        }
+        V::Rec(fs) => fs.iter().for_each(|(_, x)| v_temps(x, out)),
+        V::Fun(kv) => kv.iter().for_each(|(_, x)| v_temps(x, out)),
+        V::Tup(xs) | V::Elems(xs) => xs.iter().for_each(|x| v_temps(x, out)),
+        V::Map {
+            dom, vals, repr, ..
+        } => {
+            dom.iter().for_each(|(c, _)| code(c));
+            repr_code(repr, &mut code);
+            vals.iter().for_each(|x| v_temps(x, out));
+        }
+        V::RtFun(dom, es) => {
+            v_temps(dom, out);
+            for (m, held, x) in es {
+                v_temps(m, out);
+                v_temps(held, out);
+                v_temps(x, out);
+            }
+        }
     }
 }
 
@@ -5842,6 +5902,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 cx.err_at[ei].0 = code;
             }
             cx.check_ix.insert(key, (i, g, err_ix));
+            Self::witness_raised(cx, i, ok, kind);
             return;
         }
         let code = render(&guard);
@@ -5859,6 +5920,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         cx.checks.push((code, kind));
         cx.check_ix.insert(key, (check_i, guard, err_ix));
+        Self::witness_raised(cx, check_i, ok, kind);
+    }
+
+    /// Records check `ix` as one the operator the innermost `Gen::ev` stages raised
+    fn witness_raised(cx: &mut Cx, ix: usize, ok: String, kind: Kind) {
+        if let Some(frame) = cx.narrowing.last_mut() {
+            frame.push(narrow::Raised { ix, ok, kind });
+        }
     }
 
     /// Records a check whose code already carries its guards, past the memo's log
@@ -12460,37 +12529,50 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     fn raise_cuts_matching(&self, cx: &mut Cx, matches: impl Fn(usize, &[Stmt], &str) -> bool) {
+        let hit: Vec<(usize, String, Kind)> = cx
+            .cut
+            .iter()
+            .enumerate()
+            .filter(|(idx, c)| matches(*idx, &cx.stmts, &c.value))
+            .map(|(_, c)| (c.ix, c.ok.clone(), c.kind))
+            .collect();
+        for (ix, ok, kind) in hit {
+            Self::raise_here(cx, ix, &ok, kind);
+        }
+    }
+
+    /// Moves check `ix`, of condition `ok`, which a cut of kind `cut_kind` holds, to `err_at`
+    /// at the current guard position unless it is there already: it then stops the run
+    /// wherever the guards before that position hold, as an error does
+    pub(crate) fn raise_here(cx: &mut Cx, ix: usize, ok: &str, cut_kind: Kind) {
         let pos = (
             cx.pre.len(),
             cx.post.len(),
             cx.family.len(),
             cx.effects.run().len(),
         );
-        for (idx, c) in cx.cut.iter().enumerate() {
-            let Some((code, kind)) = cx.checks.get(c.ix).cloned() else {
-                continue;
-            };
-            let key = (c.ok.clone(), c.kind.class());
-            // the condition's entry is this check's unless a later one took it over; then
-            // whether this one was raised shows in err_at
-            let entry = cx.check_ix.get(&key).cloned().filter(|e| e.0 == c.ix);
-            let raised = match &entry {
-                Some((_, _, err_ix)) => err_ix.is_some(),
-                None => cx
-                    .err_at
-                    .iter()
-                    .any(|e| e.0 == code && e.5.class() == kind.class()),
-            };
-            // a merged check keeps the first site of its class, so the classes are compared
-            if kind.class() != c.kind.class() || raised || !matches(idx, &cx.stmts, &c.value) {
-                continue;
-            }
-            if let Some((i, g, None)) = entry {
-                cx.check_ix.insert(key, (i, g, Some(cx.err_at.len())));
-            }
-            cx.err_at
-                .push((code, pos.0, pos.1, pos.2, pos.3, kind, c.ix));
+        let Some((code, kind)) = cx.checks.get(ix).cloned() else {
+            return;
+        };
+        let key = (ok.to_string(), cut_kind.class());
+        // the condition's entry is this check's unless a later one took it over; then
+        // whether this one was raised shows in err_at
+        let entry = cx.check_ix.get(&key).cloned().filter(|e| e.0 == ix);
+        let raised = match &entry {
+            Some((_, _, err_ix)) => err_ix.is_some(),
+            None => cx
+                .err_at
+                .iter()
+                .any(|e| e.0 == code && e.5.class() == kind.class()),
+        };
+        // a merged check keeps the first site of its class, so the classes are compared
+        if kind.class() != cut_kind.class() || raised {
+            return;
         }
+        if let Some((i, g, None)) = entry {
+            cx.check_ix.insert(key, (i, g, Some(cx.err_at.len())));
+        }
+        cx.err_at.push((code, pos.0, pos.1, pos.2, pos.3, kind, ix));
     }
 
     /// A packed sequence type's element type
@@ -22767,6 +22849,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // what `e` stages reads its value, but where `passing` says otherwise
         let at = STORED.with(|s| s.replace(false));
         let up = HERE.with(|h| h.replace(at));
+        // the checks `e`'s own operator raises, apart from those of the nodes inside it
+        cx.narrowing.push(Vec::new());
         let r = if HAS_STORE_UNIV.with(Cell::get) {
             let at_u = STORE_UNIV.with(|s| s.replace(None));
             let up_u = AT_STORE_UNIV.with(|a| a.replace(at_u.clone()));
@@ -22779,7 +22863,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         HERE.with(|h| h.set(up));
         STORED.with(|s| s.set(at));
-        r
+        let raised = cx.narrowing.pop().unwrap_or_default();
+        let v = r?;
+        self.witness_value(cx, &v, raised);
+        Ok(v)
     }
 
     /// The value [`Gen::with_known`] holds for node `e`, taken so a second evaluation of

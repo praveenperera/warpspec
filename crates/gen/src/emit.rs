@@ -11,7 +11,7 @@ use crate::stage::{Kind, Raise, SparseHelpers, StageExpr, Stmt, TlcOrder, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
 use crate::{InitFail, InitStop, Model, Pruned, Report, Slot};
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
@@ -158,6 +158,128 @@ fn check_site(sl: &crate::Slot, i: usize, k: Kind) -> u64 {
     }
 }
 
+/// The checks of the values a slot staged past their encoding (its overflow cuts, see
+/// `stage::Cut`) that no other rule places, each with the temps holding such a value, so
+/// `slot_body` can run each right before the first check or pruning that reads one
+struct Lossy<'s> {
+    stmts: &'s [Stmt],
+    left: BTreeMap<usize, Vec<Temp>>,
+    taken: Vec<usize>,
+}
+
+impl<'s> Lossy<'s> {
+    /// The overflow cuts of slot `sl` whose checks `free` says no other rule places
+    fn of(sl: &'s Slot, free: &dyn Fn(usize) -> bool) -> Self {
+        let mut left: BTreeMap<usize, Vec<Temp>> = BTreeMap::new();
+        for c in &sl.cx.cut {
+            let overflows = sl.cx.checks.get(c.ix).is_some_and(|(_, k)| k.overflows());
+            if !c.kind.overflows() || !overflows || !free(c.ix) {
+                continue;
+            }
+            if let Some(t) = Temp::of(&c.value) {
+                let ts = left.entry(c.ix).or_default();
+                if !ts.contains(&t) {
+                    ts.push(t);
+                }
+            }
+        }
+        Self {
+            stmts: &sl.cx.stmts,
+            left,
+            taken: Vec::new(),
+        }
+    }
+
+    /// Every temp `roots` read, directly or through the statements that define them; none
+    /// once no check is left to place
+    fn reach(&self, roots: &[&str]) -> HashSet<Temp> {
+        if self.left.is_empty() {
+            return HashSet::new();
+        }
+        reached(
+            self.stmts,
+            roots.iter().flat_map(|r| temp::refs(r).map(|(_, t)| t)),
+        )
+    }
+
+    /// The temps the checks TLC makes on slot `sl`'s pruned successor, and the trace that
+    /// prints that successor, read
+    fn pruned_reach(&self, sl: &Slot) -> HashSet<Temp> {
+        let mut out = HashSet::new();
+        if self.left.is_empty() {
+            return out;
+        }
+        if let Some(p) = &sl.pruned {
+            let mut roots: Vec<&str> = Vec::new();
+            for i in &p.invs {
+                roots.push(&i.holds);
+                roots.extend(i.errors.iter().map(String::as_str));
+                roots.extend(i.overflows.iter().map(String::as_str));
+            }
+            for (h, oks) in &p.actions {
+                roots.push(h);
+                roots.extend(oks.iter().map(|(c, _)| c.as_str()));
+            }
+            let refs = roots.iter().flat_map(|r| temp::refs(r).map(|(_, t)| t));
+            out.extend(reached(&p.stmts, refs));
+        }
+        if let Some(sh) = &sl.shown {
+            let mut temps = Vec::new();
+            for v in sh.vars.values().flatten() {
+                crate::stage::v_temps(v, &mut temps);
+            }
+            out.extend(reached(&sh.stmts, temps));
+        }
+        out
+    }
+
+    /// Takes the checks with an index in `range` that hold a value `reads` holds, in order
+    fn take(&mut self, range: std::ops::Range<usize>, reads: &HashSet<Temp>) -> Vec<usize> {
+        if reads.is_empty() {
+            return Vec::new();
+        }
+        let hit: Vec<usize> = self
+            .left
+            .range(range)
+            .filter(|(_, ts)| ts.iter().any(|t| reads.contains(t)))
+            .map(|(&i, _)| i)
+            .collect();
+        for i in &hit {
+            self.left.remove(i);
+        }
+        self.taken.extend(hit.iter().copied());
+        hit
+    }
+
+    /// The checks taken so far
+    fn taken(&self) -> impl Iterator<Item = usize> + '_ {
+        self.taken.iter().copied()
+    }
+}
+
+/// Every temp `roots` read, directly or through the statements of `stmts` that define them
+fn reached(stmts: &[Stmt], roots: impl IntoIterator<Item = Temp>) -> HashSet<Temp> {
+    let roots: Vec<Temp> = roots.into_iter().collect();
+    let mut out: HashSet<Temp> = roots.iter().copied().collect();
+    out.extend(needed_ix(stmts, roots).into_iter().map(|i| stmts[i].name()));
+    out
+}
+
+/// Where a check that stops the run runs: Next before building the successor, state
+/// CONSTRAINT on the successor Next built, or ACTION_CONSTRAINT on `(source, successor)`;
+/// fingerprinting's checks are Next's, as TLC fingerprints a successor again rebuilding a
+/// trace, where it evaluates neither constraint
+#[derive(Clone, Copy)]
+enum FaultStage {
+    Next,
+    Constraint,
+    ActionConstraint,
+}
+
+/// A check that stops the run where it fails: its condition, kind, the site it leaves in
+/// `t[0]`, and where it runs
+type Stop = (String, Kind, u64, FaultStage);
+
 /// The body of one slot's builder, a labeled block yielding what `body` says; `t` starts as a
 /// copy of `s`
 fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
@@ -169,16 +291,6 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     let ac_from = sl.ac_from.min(n_checks);
     let fp_from = sl.fp_from.clamp(ac_from, n_checks);
     let fp_to = sl.fp_to.clamp(fp_from, n_checks);
-    // a value an Append cut short is one warpspec cannot hold, so an error that reading it
-    // raises is the cut's, not one TLC would meet
-    let cut_at: BTreeSet<usize> = sl
-        .cx
-        .cut
-        .iter()
-        .filter(|c| c.kind.overflows())
-        .map(|c| c.ix)
-        .filter(|&i| sl.cx.checks.get(i).is_some_and(|(_, k)| k.overflows()))
-        .collect();
     let err_at_ix: BTreeSet<usize> = sl
         .cx
         .err_at
@@ -191,42 +303,59 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
                 .is_some_and(|(_, k)| k.overflows() || *k == Kind::Truncated)
         })
         .collect();
-    // each error check, each successor left incomplete, each check of a value cut short, and
-    // each early-stop overflow, in the order the conjunction evaluates them, so the first that
+    // each error check, each successor left incomplete, each check a guard raised, and each
+    // early-stop overflow, in the order the conjunction evaluates them, so the first that
     // fails names both the fault and the site, and a later error or pruning cannot precede a
     // value warpspec could not represent
     let stops_at = |i: usize| {
         let k = sl.cx.checks[i].1;
-        k.raises()
-            || k == Kind::Incomplete
-            || k.early_overflow()
-            || cut_at.contains(&i)
-            || err_at_ix.contains(&i)
+        k.raises() || k == Kind::Incomplete || k.early_overflow() || err_at_ix.contains(&i)
     };
     let early_ix: BTreeSet<usize> = sl
         .early_probes
         .iter()
         .flat_map(|ep| ep.checks.iter().map(|(_, _, ix)| *ix))
         .collect();
-    let pick_stops = |range: std::ops::Range<usize>| -> Vec<(String, Kind, u64)> {
+    // a check of Next, fingerprinting's among them, or of the ACTION_CONSTRAINT, by its index
+    let stop_of = |i: usize| -> Stop {
+        let (c, k) = &sl.cx.checks[i];
+        let stage = if (ac_from..fp_from).contains(&i) {
+            FaultStage::ActionConstraint
+        } else {
+            FaultStage::Next
+        };
+        (format!("({c})"), *k, check_site(sl, i, *k), stage)
+    };
+    let pick_stops = |range: std::ops::Range<usize>| -> Vec<usize> {
         range
             .filter(|&i| stops_at(i) && !early_ix.contains(&i))
-            .map(|i| {
-                let (c, k) = &sl.cx.checks[i];
-                (format!("({c})"), *k, check_site(sl, i, *k))
-            })
             .collect()
     };
-    let stops_next = pick_stops(0..ac_from);
-    let stops_action = pick_stops(ac_from..fp_from);
+    // a value staged past its encoding holds another value, so each check that says so stops
+    // the run right before the first check or pruning that reads the value, including the
+    // checks TLC makes on a pruned successor and the trace that prints it; one only the
+    // packing reads is checked with the rest of the packing
+    let mut lossy = Lossy::of(sl, &|i| {
+        !stops_at(i) && !early_ix.contains(&i) && !(fp_from..fp_to).contains(&i)
+    });
+    let pruned_roots: HashSet<Temp> = lossy.pruned_reach(sl);
+    // TLC evaluates the guards and errors of Next in order, so a value a check reads is
+    // checked right before it
+    let in_order = |lossy: &mut Lossy, from: std::ops::Range<usize>, stops: Vec<usize>| {
+        let mut out = Vec::new();
+        for i in stops {
+            let reads = lossy.reach(&[&stop_of(i).0]);
+            out.extend(lossy.take(from.clone(), &reads).into_iter().map(stop_of));
+            out.push(stop_of(i));
+        }
+        out
+    };
+    let mut stops_next = in_order(&mut lossy, 0..ac_from, pick_stops(0..ac_from));
     // fingerprint checks include overflow stops (such as an unevaluated lazy set under a VIEW)
     // so they run after every constraint, including runtime `constraint_status(t)`
-    let stops_fp: Vec<(String, Kind, u64)> = (fp_from..fp_to)
+    let stops_fp: Vec<Stop> = (fp_from..fp_to)
         .filter(|&i| sl.cx.checks[i].1.raises() || sl.cx.checks[i].1.overflows())
-        .map(|i| {
-            let (c, k) = &sl.cx.checks[i];
-            (format!("({c})"), *k, check_site(sl, i, *k))
-        })
+        .map(stop_of)
         .collect();
     let pick_prunes = |range: std::ops::Range<usize>| -> Vec<String> {
         range
@@ -237,25 +366,73 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     let cons = pick_prunes(0..ac_from);
     let action_cons = pick_prunes(ac_from..fp_from);
     let fp_cons = pick_prunes(fp_from..fp_to);
+    // the values a pruning reads, and on the first that may prune, those the checks on the
+    // pruned successor read
+    let mut pruning_pending = true;
+    let mut before_prune =
+        |lossy: &mut Lossy, from: std::ops::Range<usize>, roots: &[&str], prunes: bool| {
+            let mut reads = lossy.reach(roots);
+            if prunes && std::mem::take(&mut pruning_pending) {
+                reads.extend(pruned_roots.iter().copied());
+            }
+            lossy.take(from, &reads)
+        };
+    let cons_refs: Vec<&str> = cons.iter().map(String::as_str).collect();
+    let pre_cons = before_prune(&mut lossy, 0..ac_from, &cons_refs, !cons.is_empty());
+    stops_next.extend(pre_cons.into_iter().map(stop_of));
+    let pre_constraint: Vec<Stop> = match &sl.constraint {
+        Some(c) => {
+            let mut roots: Vec<&str> = c.checks.iter().map(|(s, _)| s.as_str()).collect();
+            roots.push(&c.holds);
+            before_prune(&mut lossy, 0..ac_from, &roots, c.holds != "true")
+                .into_iter()
+                .map(stop_of)
+                .collect()
+        }
+        None => Vec::new(),
+    };
+    let mut stops_action = in_order(&mut lossy, 0..fp_from, pick_stops(ac_from..fp_from));
+    let action_refs: Vec<&str> = action_cons.iter().map(String::as_str).collect();
+    let pre_action = before_prune(
+        &mut lossy,
+        0..fp_from,
+        &action_refs,
+        !action_cons.is_empty(),
+    );
+    stops_action.extend(pre_action.into_iter().map(stop_of));
+    // a runtime CONSTRAINT reads the packed successor before fingerprinting does, so the
+    // encoding checks all run before it, with the packing
+    let rt_constraint = m.rt.as_ref().is_some_and(|r| r.constraint.is_some());
+    let pre_fp: Vec<usize> = if rt_constraint {
+        Vec::new()
+    } else {
+        let fp_refs: Vec<&str> = fp_cons.iter().map(String::as_str).collect();
+        before_prune(&mut lossy, 0..fp_from, &fp_refs, !fp_cons.is_empty())
+    };
+    let stops_fp: Vec<Stop> = pre_fp.into_iter().map(stop_of).chain(stops_fp).collect();
+    let placed: BTreeSet<usize> = lossy.taken().collect();
     // any other encoding check only fails to pack a successor, which a pruned one never needs
-    let ovf: Vec<(String, Kind, u64)> = sl
+    let ovf: Vec<Stop> = sl
         .cx
         .checks
         .iter()
         .enumerate()
-        .filter(|&(i, (_, k))| k.overflows() && !stops_at(i) && !(fp_from..fp_to).contains(&i))
-        .map(|(i, (c, k))| (format!("({c})"), *k, check_site(sl, i, *k)))
+        .filter(|&(i, (_, k))| {
+            k.overflows() && !stops_at(i) && !placed.contains(&i) && !(fp_from..fp_to).contains(&i)
+        })
+        .map(|(i, _)| stop_of(i))
         .collect();
     let post: Vec<String> = sl.cx.post.iter().map(|c| format!("({c})")).collect();
     let mut roots: Vec<&str> = Vec::new();
     roots.extend(post.iter().map(|s| s.as_str()));
-    roots.extend(stops_next.iter().map(|(s, _, _)| s.as_str()));
+    roots.extend(stops_next.iter().map(|(s, _, _, _)| s.as_str()));
     roots.extend(cons.iter().map(|s| s.as_str()));
-    roots.extend(stops_action.iter().map(|(s, _, _)| s.as_str()));
+    roots.extend(stops_action.iter().map(|(s, _, _, _)| s.as_str()));
     roots.extend(action_cons.iter().map(|s| s.as_str()));
-    roots.extend(stops_fp.iter().map(|(s, _, _)| s.as_str()));
+    roots.extend(stops_fp.iter().map(|(s, _, _, _)| s.as_str()));
     roots.extend(fp_cons.iter().map(|s| s.as_str()));
-    roots.extend(ovf.iter().map(|(s, _, _)| s.as_str()));
+    roots.extend(ovf.iter().map(|(s, _, _, _)| s.as_str()));
+    roots.extend(pre_constraint.iter().map(|(s, _, _, _)| s.as_str()));
     if let Some(c) = &sl.constraint {
         roots.extend(c.checks.iter().map(|(s, _)| s.as_str()));
         roots.push(&c.holds);
@@ -406,24 +583,14 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     // hot path tells errors TLC raises apart only by their site, 0, COMPOSED_SITE or
     // GENERATED_SITE, so a run of them with one site is one branch, and each encoding check is
     // one of its own
-    // `stage`: where the checks run: Next before building the successor, state CONSTRAINT on
-    // the successor Next built, or ACTION_CONSTRAINT on `(source, successor)`; fingerprinting's
-    // checks are Next's, as TLC fingerprints a successor again rebuilding a trace, where it
-    // evaluates neither constraint
-    #[derive(Clone, Copy)]
-    enum FaultStage {
-        Next,
-        Constraint,
-        ActionConstraint,
-    }
-    let stop = |o: &mut String, xs: &[(String, Kind, u64)], stage: FaultStage| {
+    let stop = |o: &mut String, xs: &[Stop]| {
         if fault {
-            let flag = match stage {
-                FaultStage::Next => "",
-                FaultStage::Constraint => " | FAULT_CONSTRAINT",
-                FaultStage::ActionConstraint => " | FAULT_ACTION_CONSTRAINT",
-            };
-            for (c, k, _) in xs {
+            for (c, k, _, stage) in xs {
+                let flag = match stage {
+                    FaultStage::Next => "",
+                    FaultStage::Constraint => " | FAULT_CONSTRAINT",
+                    FaultStage::ActionConstraint => " | FAULT_ACTION_CONSTRAINT",
+                };
                 writeln!(
                     o,
                     "{ind}    if !{c} {{ break 'b {}{flag}; }}",
@@ -434,12 +601,13 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             return;
         }
         let raised = |k: Kind| k.stopping().raises();
-        for run in xs.chunk_by(|(_, a, sa), (_, b, sb)| sa == sb && raised(*a) && raised(*b)) {
+        for run in xs.chunk_by(|(_, a, sa, _), (_, b, sb, _)| sa == sb && raised(*a) && raised(*b))
+        {
             let site = run[0].2;
             let c = if raised(run[0].1) {
                 format!(
                     "({})",
-                    conj(&run.iter().map(|(c, _, _)| c.clone()).collect::<Vec<_>>())
+                    conj(&run.iter().map(|(c, _, _, _)| c.clone()).collect::<Vec<_>>())
                 )
             } else {
                 run[0].0.clone()
@@ -463,30 +631,34 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             writeln!(o, "{ind}    if !({}) {{ break 'b {r}; }}", conj(xs)).unwrap();
         }
     };
-    let rt_constraint = m.rt.as_ref().is_some_and(|r| r.constraint.is_some());
-    stop(&mut o, &stops_next, FaultStage::Next);
+    stop(&mut o, &stops_next);
     prune(&mut o, &cons);
+    // a value Next staged past its encoding that the CONSTRAINT reads
+    stop(&mut o, &pre_constraint);
     if let Some(c) = &sl.constraint {
         // an error evaluating the CONSTRAINT, which TLC raises too: the first check that fails
         // names it
         let checks: Vec<_> = c
             .checks
             .iter()
-            .map(|(c, k)| (c.clone(), *k, crate::stage::generated_site_of(k.stopping())))
+            .map(|(c, k)| {
+                let site = crate::stage::generated_site_of(k.stopping());
+                (c.clone(), *k, site, FaultStage::Constraint)
+            })
             .collect();
-        stop(&mut o, &checks, FaultStage::Constraint);
+        stop(&mut o, &checks);
         if c.holds != "true" {
             prune(&mut o, &[format!("({})", c.holds)]);
         }
     }
-    stop(&mut o, &stops_action, FaultStage::ActionConstraint);
+    stop(&mut o, &stops_action);
     prune(&mut o, &action_cons);
     if !rt_constraint {
-        stop(&mut o, &stops_fp, FaultStage::Next);
+        stop(&mut o, &stops_fp);
         prune(&mut o, &fp_cons);
     }
     if fault {
-        stop(&mut o, &ovf, FaultStage::Next);
+        stop(&mut o, &ovf);
         // the CONSTRAINT's runtime checks and the VIEW read the packed successor, which an
         // encoding check that passed lets them; deferred fingerprint checks run only after the
         // runtime CONSTRAINT keeps the successor
@@ -504,7 +676,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
                 "{ind}    let cf: u32 = constraint_fault(t);\n{ind}    if cf != 0 {{ break 'b cf | FAULT_CONSTRAINT; }}"
             )
             .unwrap();
-            stop(&mut o, &stops_fp, FaultStage::Next);
+            stop(&mut o, &stops_fp);
             prune(&mut o, &fp_cons);
         }
         // an error the VIEW raises is told apart from an overflow only by the run that stops
@@ -516,7 +688,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         }
         return o;
     }
-    stop(&mut o, &ovf, FaultStage::Next);
+    stop(&mut o, &ovf);
     for (w, off, width, raw) in &sl.writes {
         let mask = crate::stage::mask(*width) << off;
         writeln!(
@@ -542,7 +714,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         )
         .unwrap();
         // TLC fingerprints a successor only after the runtime CONSTRAINT keeps it
-        stop(&mut o, &stops_fp, FaultStage::Next);
+        stop(&mut o, &stops_fp);
         prune(&mut o, &fp_cons);
     }
     // TLC evaluates the VIEW only on a successor the constraints keep, and stops on its error;
