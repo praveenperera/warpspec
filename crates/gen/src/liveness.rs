@@ -160,7 +160,7 @@ impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
         match TlcGuard::of(self.g, c, env) {
             TlcGuard::Picks(b) => Ok(Some(b)),
             TlcGuard::Both => Ok(None),
-            TlcGuard::Runs => Err(TlcGuard::RUNS.to_string()),
+            TlcGuard::Refused(why) => Err(why.to_string()),
         }
     }
 
@@ -726,10 +726,9 @@ fn setup_walk<'a>(
         }
         Ast::If(c, x, y) => match TlcGuard::of(g, c, env) {
             TlcGuard::Picks(b) => walk(if b { x } else { y }, env),
-            TlcGuard::Runs => Err(SetupStop::Unsupported(format!(
-                "PROPERTY {name}: {}",
-                TlcGuard::RUNS
-            ))),
+            TlcGuard::Refused(why) => {
+                Err(SetupStop::Unsupported(format!("PROPERTY {name}: {why}")))
+            }
             TlcGuard::Both => {
                 let l = walk(c, env)?;
                 let l = l.max(walk(x, env)?);
@@ -876,34 +875,45 @@ enum TlcGuard {
     /// computes before it enumerates any, or it fails or is no Boolean: TLC's evaluation
     /// throws, so it translates the guard, which raises any error of a constant guard there
     Both,
-    /// The guard runs TLCGet, TLCSet, Print or PrintT as the generator stages it, an effect
-    /// TLC has as it builds the tableau and the generator cannot have there
-    Runs,
+    /// TLC's reading of the guard is one the generator cannot have, for this reason
+    Refused(&'static str),
 }
 
 impl TlcGuard {
     /// TLC's reading of the guard `c` in `env`, staged with no effect kept
     fn of<'a>(g: &Gen<'a>, c: &'a Ast, env: &Env<'a>) -> Self {
+        // TLC runs these as it evaluates the guard, so even one in a domain past an empty one
+        // or in a branch the guard never reaches may print, set or fail there
+        if g.reaches_rt_ops(c, env) {
+            return Self::Refused(
+                "an IF guard in a temporal formula calls TLCGet, TLCSet, Print or PrintT, \
+                 which TLC runs as it builds the tableau",
+            );
+        }
         // a temporal guard is evaluated too, as its short-circuit may never reach the
         // temporal part, as in `TRUE \/ <>P`
-        let before = g.state_reads.get();
+        let (reads, searches) = (g.state_reads.get(), g.enabled_staged.get());
         let mut cx = Cx::default();
-        let (r, runs) = g.rt.probe(|| g.ev(&mut cx, env, c));
-        if runs {
-            return Self::Runs;
+        let (r, _) = g.pure_probe(|p| p.ev(&mut cx, env, c));
+        let read_state = g.state_reads.get() != reads;
+        let clean = cx.checks.is_empty() && cx.stmts.is_empty();
+        let picked = match r {
+            Ok(V::C(CV::Bool(b))) if clean => Some(b),
+            _ => None,
+        };
+        // ENABLED's primed reads leave TLC's evaluation standing and its unprimed ones
+        // throw, which the generator's count of reads does not tell apart
+        if g.enabled_staged.get() != searches && (read_state || picked.is_none()) {
+            return Self::Refused(
+                "an IF guard in a temporal formula searches with ENABLED, which TLC computes \
+                 on no state as it builds the tableau",
+            );
         }
-        if g.state_reads.get() != before || !cx.checks.is_empty() || !cx.stmts.is_empty() {
-            return Self::Both;
-        }
-        match r {
-            Ok(V::C(CV::Bool(b))) => Self::Picks(b),
+        match picked {
+            Some(b) if !read_state => Self::Picks(b),
             _ => Self::Both,
         }
     }
-
-    /// Why a guard that runs an operator is refused
-    const RUNS: &str = "an IF guard in a temporal formula runs TLCGet, TLCSet, Print or PrintT, \
-                        which TLC runs as it builds the tableau";
 }
 
 /// The code of a staged boolean, a constant or a runtime one
@@ -1533,9 +1543,9 @@ impl<'a> Live<'a> {
             }
             Ast::If(c, t, e) => match TlcGuard::of(g, c, env) {
                 TlcGuard::Picks(b) => live(if b { t } else { e }, env),
-                // the translation refuses a guard that runs an operator, so the walk takes no
-                // branch here and raises nothing TLC may not
-                TlcGuard::Runs => Ok((None, Level::Temporal, Tf::State(0, true))),
+                // the translation refuses such a guard, so the walk takes no branch here and
+                // raises nothing TLC may not
+                TlcGuard::Refused(_) => Ok((None, Level::Temporal, Tf::State(0, true))),
                 // TLC builds the guard and both branches where it cannot compute the guard, and
                 // stops on a constant part of any that fails, as `IF x = 0 THEN TRUE ELSE 1 \div
                 // 0 = 0`, or on a constant guard that fails or is no Boolean

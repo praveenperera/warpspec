@@ -495,6 +495,42 @@ const REFUSED: &[(&str, &str, &str, i32)] = &[
         255,
     ),
     (
+        "an IF guard that stops TLC's search, which TLC runs as it builds the tableau",
+        "",
+        "IF TLCSet(\"exit\", TRUE) THEN <>TRUE ELSE <>(x = 2)",
+        0,
+    ),
+    (
+        "an IF guard that prints, which TLC prints as it builds the tableau",
+        "",
+        "IF PrintT(\"g\") THEN <>(x = 1) ELSE <>(x = 2)",
+        13,
+    ),
+    (
+        "an IF guard that reads TLCGet in a domain past an empty one",
+        "",
+        "IF (\\A i \\in {}, j \\in {TLCGet(1)} : TRUE) THEN <>TRUE ELSE <>(1 \\div 0 = 0)",
+        255,
+    ),
+    (
+        "an IF guard whose ENABLED reads only the state it tries",
+        "",
+        "IF ENABLED (x' = 0 /\\ x' = 1) THEN <>(1 \\div 0 = 0) ELSE <>(x = 1)",
+        13,
+    ),
+    (
+        "a state IF guard whose ENABLED reads only the state it tries",
+        "",
+        "[]((IF ENABLED (x' = 0 /\\ x' = 0) THEN TRUE ELSE x = 0) \\/ <>Bad)",
+        0,
+    ),
+    (
+        "an IF guard whose ENABLED reads the current state",
+        "",
+        "IF ENABLED Next THEN <>(x = 1) ELSE <>(x = 2)",
+        13,
+    ),
+    (
         "a temporal IF guard TLC short-circuits to TRUE, with a failing ELSE branch",
         "",
         "IF (TRUE \\/ <>(x = 0)) THEN <>(x = 1) ELSE <>(1 \\div 0 = 0)",
