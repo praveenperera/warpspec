@@ -92,6 +92,29 @@ fn the_table_doubles_from_a_tiny_start_and_keeps_tlc_counts() {
 }
 
 #[test]
+fn one_worker_doubles_in_place_spills_partway_through_a_block_and_keeps_tlc_counts() {
+    // one worker expands a level a packed block at a time and doubles the table in place,
+    // weighing the bytes it has packed; past the budget it stops partway through a block, puts
+    // the block's rest back and hands it over with the blocks after it
+    for (model, ram, want) in [("ewd998big_n2", "64K", EWD), ("lm_c6", "2M", LM), ("kvs_small", "8M", KVS)] {
+        let dir = spill_dir(&format!("one-{model}-{ram}"));
+        let r = host(&["gen-cpu-bfs", "--model", model, "--threads", "1", "--skip-liveness", "--auto-start", "16", "--auto-ram", ram, "--auto-spill-dir", dir.to_str().unwrap()]);
+        assert!(r.ok, "{model} {ram}: {}", r.stderr);
+        assert_eq!(counts(&r.json), want, "{model} {ram}");
+        let x = &r.json["extra"];
+        assert_eq!(x["auto"]["spilled"].as_bool(), Some(true), "{model} {ram}: {x}");
+        assert!(x["auto"]["grows"].as_u64().unwrap() > 0, "{model} {ram}: {x}");
+        assert!(x["auto"]["frontier_peak_bytes"].as_u64().unwrap() > 0, "{model} {ram}: {x}");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{model} {ram}: files left in {}", dir.display());
+    }
+
+    let r = host(&["gen-cpu-bfs", "--model", "lm_c6", "--threads", "1", "--skip-liveness", "--auto-start", "16"]);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(counts(&r.json), LM);
+    assert_eq!(r.json["extra"]["auto"]["spilled"].as_bool(), Some(false), "{}", r.json);
+}
+
+#[test]
 fn past_the_budget_the_search_spills_and_keeps_tlc_counts() {
     // budgets that leave the table a few doublings, so the search spills partway through
     for (model, ram, want) in [("ewd998big_n2", "64K", EWD), ("lm_c6", "2M", LM), ("lm_c6", "4M", LM), ("kvs_small", "8M", KVS)] {
@@ -109,6 +132,85 @@ fn past_the_budget_the_search_spills_and_keeps_tlc_counts() {
         assert!(s["found_in_runs"].as_u64().unwrap() > 0, "{model} {ram}: {s}");
         // the run's directory goes when it ends
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{model} {ram}: files left in {}", dir.display());
+    }
+}
+
+#[test]
+fn a_table_full_at_its_most_slots_keeps_its_keys_in_memory_and_tlc_counts() {
+    // a table that may not grow past 2^12 slots fills with most of the budget free: its keys go
+    // into a hot tier that may grow into that room, and with plenty of it nothing goes to files,
+    // while a tight budget flushes the hot tier into runs as before
+    for (model, ram, want, flushes) in [("lm_c6", "1G", LM, false), ("kvs_small", "1G", KVS, false), ("kvs_small", "24M", KVS, true)] {
+        let dir = spill_dir(&format!("{model}-max-{ram}"));
+        let r = gen_cpu(model, &["--auto-start", "1024", "--auto-max-slots", "4096", "--auto-ram", ram, "--auto-spill-dir", dir.to_str().unwrap()]);
+        assert!(r.ok, "{model} {ram}: {}", r.stderr);
+        assert_eq!(counts(&r.json), want, "{model} {ram}");
+        let x = &r.json["extra"];
+        assert_eq!(x["slots"].as_u64(), Some(4096), "{model} {ram}: {x}");
+        assert_eq!(x["auto"]["spilled"].as_bool(), Some(true), "{model} {ram}: {x}");
+        let held = x["auto"]["spill_states"].as_u64().unwrap();
+        assert_eq!(x["auto"]["hot_keys"].as_u64(), Some(held), "{model} {ram}: every key the table held went into the hot tier: {x}");
+        let s = &x["spill"];
+        assert_eq!(s["flushes"].as_u64().unwrap() > 0, flushes, "{model} {ram}: {s}");
+        if !flushes {
+            assert_eq!(s["file_runs"].as_u64(), Some(0), "{model} {ram}: {s}");
+            assert_eq!(s["file_chunks"].as_u64(), Some(0), "{model} {ram}: {s}");
+            // the hot tier starts in step with the keys it takes and grows as the search adds
+            // more, rather than taking the whole room at once
+            assert!(x["auto"]["hot_grows"].as_u64().unwrap() > 0, "{model} {ram}: {x}");
+            let hot = x["compact"]["bytes"].as_u64().unwrap();
+            assert!(hot < x["auto"]["hot_room_bytes"].as_u64().unwrap() / 4, "{model} {ram}: {x}");
+        }
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{model} {ram}: files left in {}", dir.display());
+    }
+
+    // --continue hands its full table over the same way
+    let dir = spill_dir("continue-lm_c6-max");
+    let r = gen_cpu("lm_c6", &["--continue", "--auto-start", "1024", "--auto-max-slots", "4096", "--auto-ram", "1G", "--auto-spill-dir", dir.to_str().unwrap()]);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(counts(&r.json), LM);
+    let x = &r.json["extra"];
+    assert_eq!(x["auto"]["hot_keys"], x["auto"]["spill_states"], "{x}");
+    // its engine grows the hot tier as the plain search's does
+    assert!(x["auto"]["hot_grows"].as_u64().unwrap() > 0, "{x}");
+    assert_eq!((x["spill"]["file_runs"].as_u64(), x["spill"]["file_chunks"].as_u64()), (Some(0), Some(0)), "{x}");
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "files left in {}", dir.display());
+
+    let r = gen_cpu("lm_c6", &["--auto-max-slots", "1000"]);
+    assert!(!r.ok && r.stderr.contains("--auto-max-slots takes a power of two"), "{}", r.stderr);
+}
+
+#[test]
+fn symmetry_multi_worker_packed_frontier_grows_spills_and_keeps_hot_tier_in_memory() {
+    // parallel SYMMETRY expansion reads packed blocks speculatively and frees them only on
+    // ordered commit, so table growth, tight spill and hot-tier handover preserve 1-worker counts
+    for (model, spill_ram, max_slots) in [("voting", "512", "64"), ("german_cmp", "4K", "512"), ("german_control", "4K", "512"), ("kvs_medium", "2M", "4096")] {
+        let one = host(&["gen-cpu-bfs", "--model", model, "--threads", "1", "--skip-liveness"]);
+        assert!(one.ok, "{model} 1-thread: {}", one.stderr);
+        let want = counts(&one.json);
+
+        let grown = gen_cpu(model, &["--auto-start", "16"]);
+        assert!(grown.ok, "{model} grown: {}", grown.stderr);
+        assert_eq!(counts(&grown.json), want, "{model} grown");
+        assert!(grown.json["extra"]["auto"]["grows"].as_u64().unwrap() > 0);
+        assert!(grown.json["extra"]["auto"]["frontier_peak_bytes"].as_u64().unwrap() > 0);
+
+        let dir_spill = spill_dir(&format!("sym-spill-{model}"));
+        let spilled = gen_cpu(model, &["--auto-start", "16", "--auto-ram", spill_ram, "--auto-spill-dir", dir_spill.to_str().unwrap()]);
+        assert!(spilled.ok, "{model} spilled: {}", spilled.stderr);
+        assert_eq!(counts(&spilled.json), want, "{model} spilled");
+        assert_eq!(spilled.json["extra"]["auto"]["spilled"].as_bool(), Some(true), "{model}: {}", spilled.json);
+        assert_eq!(std::fs::read_dir(&dir_spill).unwrap().count(), 0);
+
+        let dir_hot = spill_dir(&format!("sym-hot-{model}"));
+        let hot = gen_cpu(model, &["--auto-start", "16", "--auto-max-slots", max_slots, "--auto-ram", "1G", "--auto-spill-dir", dir_hot.to_str().unwrap()]);
+        assert!(hot.ok, "{model} hot: {}", hot.stderr);
+        assert_eq!(counts(&hot.json), want, "{model} hot");
+        assert_eq!(hot.json["extra"]["auto"]["spilled"].as_bool(), Some(true), "{model}: {}", hot.json);
+        assert_eq!(hot.json["extra"]["auto"]["hot_keys"], hot.json["extra"]["auto"]["spill_states"]);
+        assert_eq!(hot.json["extra"]["spill"]["file_runs"].as_u64(), Some(0));
+        assert_eq!(hot.json["extra"]["spill"]["file_chunks"].as_u64(), Some(0));
+        assert_eq!(std::fs::read_dir(&dir_hot).unwrap().count(), 0);
     }
 }
 

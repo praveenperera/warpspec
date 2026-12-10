@@ -1136,6 +1136,25 @@ pub(crate) fn put_states<P: Spec>(st: &mut Stage, cur: &[Vec<P::St>]) -> Result<
     })
 }
 
+/// Saves a packed level's states, `put_states` for the plain search's frontier; every block
+/// is whole, as a checkpoint is taken before a level is expanded
+pub(crate) fn put_packed<P: Spec>(st: &mut Stage, cur: &warpspec_store::packed::Level) -> Result<()> {
+    st.frontier(P::W, |out| {
+        let mut buf = Vec::with_capacity(BLOCK);
+        let mut one = vec![0u64; P::W];
+        for m in &cur.blocks {
+            let b = m.lock().unwrap_or_else(|e| e.into_inner());
+            b.each(P::W, &mut one, |s| buf.extend_from_slice(s));
+            if buf.len() >= BLOCK {
+                out.put(&buf)?;
+                buf.clear();
+            }
+        }
+
+        out.put(&buf)
+    })
+}
+
 /// Puts every saved fingerprint into the plain table
 pub(crate) fn restore_table<P: Spec>(l: &Loaded, t: &FpTable, threads: usize) -> Result<()> {
     for seg in l.segments() {
@@ -1195,6 +1214,39 @@ pub(crate) fn restore_cset(l: &Loaded, v: &CSet, threads: usize) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Stops `restore_packed` once the frontier it packs passes the bytes it may take
+#[derive(Debug)]
+struct PastBudget;
+
+impl std::fmt::Display for PastBudget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the checkpoint's frontier passes the memory budget")
+    }
+}
+
+impl std::error::Error for PastBudget {}
+
+/// The saved frontier packed as the plain search keeps its levels (`put_packed` saved it whole),
+/// or None once the bytes it packs to pass `most`, where reading it stops
+pub(crate) fn restore_packed<P: Spec>(l: &Loaded, most: u64) -> Result<Option<warpspec_store::packed::Level>> {
+    let mut p = warpspec_store::packed::Packer::new(P::W);
+    let read = l.read_frontier(P::W, |words| {
+        for s in words.chunks_exact(P::W) {
+            p.push(s);
+        }
+        if p.held() > most {
+            return Err(color_eyre::eyre::Report::new(PastBudget));
+        }
+
+        Ok(())
+    });
+    match read {
+        Ok(()) => Ok(Some(warpspec_store::packed::Level::new(p.finish().0))),
+        Err(e) if e.downcast_ref::<PastBudget>().is_some() => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// The saved frontier as one vector of states

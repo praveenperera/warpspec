@@ -941,6 +941,7 @@ impl Invocation {
             frontier: None,
             gpu_device: None,
             spill: None,
+            auto_ram: None,
             checkpoint,
             // TLC's integers are 32-bit, and an overflow is its error
             generator: GenFlags {

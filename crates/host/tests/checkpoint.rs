@@ -221,6 +221,27 @@ fn an_auto_sized_table_checkpoints_on_past_its_spill_point() {
 }
 
 #[test]
+fn a_full_table_whose_keys_went_into_the_hot_tier_checkpoints_and_resumes() {
+    // a table that may not grow past 2^12 slots fills with the budget free, so its keys go into
+    // the hot tier; each boundary then flushes the hot tier into the saved runs
+    let sp = fresh("auto-hot-spill-dir");
+    std::fs::create_dir_all(&sp).unwrap();
+    let mut flags = auto(Some("1G"), &sp);
+    flags.extend(["--auto-max-slots".to_string(), "4096".into()]);
+    let dir = fresh("auto-hot");
+    let o = run("lm_c6", Mode::Plain, &with_flags(&flags, &["--checkpoint", s(&dir), "--checkpoint-interval", "0"]), Some(40));
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    let v = json(&o);
+    assert_eq!((v["status"].as_str(), v["depth"].as_u64()), (Some("paused"), Some(40)), "{v}");
+    assert_eq!(v["checkpoint"]["mode"], "spill", "{v}");
+    assert_eq!(v["extra"]["auto"]["hot_keys"], v["extra"]["auto"]["spill_states"], "{v}");
+    let o = run("lm_c6", Mode::Plain, &with_flags(&flags, &["--recover", s(&dir)]), None);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert_eq!(counts(&json(&o)), LM);
+    assert_eq!(std::fs::read_dir(&sp).unwrap().count(), 0, "files left in {}", sp.display());
+}
+
+#[test]
 fn a_violation_past_the_spill_point_after_recovery_prints_the_whole_trace() {
     // trace_hanoi fails its invariant deep in the search, which a 256-byte budget spills at depth 6
     let sp = fresh("auto-violation-spill");

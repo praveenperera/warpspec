@@ -367,6 +367,112 @@ fn a_printing_model_stops_at_the_budget_rather_than_spill_out_of_order() {
     }
 }
 
+#[test]
+fn check_auto_ram_reaches_the_cpu_search_and_skips_tier0() {
+    // `--auto-ram` configures the compiled CPU search's budget (never silently bypassed by tier 0)
+    for backend in ["jit", "rustc"] {
+        let out = run(&[
+            "check",
+            "specs/regress/ViewHistory.tla",
+            "--cpu-backend",
+            backend,
+            "--auto-ram",
+            "128",
+            "--json",
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(!out.status.success(), "{backend}: {stderr}");
+        let v = json(&out);
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        let msg = v["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("a run under the cfg's VIEW cannot move to the compact set and spill"),
+            "{backend}: {v}"
+        );
+    }
+
+    // on a regular spec, --auto-ram reaches the runner and matches TLC's exact counts (5 / 5 / 3)
+    for backend in ["jit", "rustc"] {
+        let out = run(&[
+            "check",
+            "tests/specs/SpillPrint.tla",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "2",
+            "--auto-ram",
+            "16M",
+            "--json",
+        ]);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{backend}: {stderr}");
+        let v = json(&out);
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 5, "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 5, "{backend}: {v}");
+        assert_eq!(v["stats"]["depth"], 3, "{backend}: {v}");
+        assert_eq!(
+            v["runner"]["extra"]["auto"]["ram_budget"],
+            16u64 << 20,
+            "{backend}: {v}"
+        );
+
+        // with 1 worker and a 128 B budget, SpillPrint must stop at the budget rather than spill
+        // out of print order, proving --auto-ram reached the runner
+        let tight = run(&[
+            "check",
+            "tests/specs/SpillPrint.tla",
+            "--cpu-backend",
+            backend,
+            "--threads",
+            "1",
+            "--auto-ram",
+            "128",
+            "--json",
+        ]);
+        let t_stderr = String::from_utf8_lossy(&tight.stderr);
+        assert!(!tight.status.success(), "{backend}: {t_stderr}");
+        let tv = json(&tight);
+        let msg = tv["error"]["message"].as_str().unwrap_or("");
+        assert!(
+            msg.contains("the 128 B memory budget") && msg.contains("Print or PrintT"),
+            "{backend}: {tv}"
+        );
+    }
+
+    // --auto-ram conflicts with fixed-table / compact / GPU flags
+    for bad in [
+        &[
+            "check",
+            "tests/specs/MultiLabel.tla",
+            "--auto-ram",
+            "1M",
+            "--slots",
+            "1024",
+        ][..],
+        &[
+            "check",
+            "tests/specs/MultiLabel.tla",
+            "--auto-ram",
+            "1M",
+            "--compact",
+            "1024",
+        ][..],
+        &[
+            "check",
+            "tests/specs/MultiLabel.tla",
+            "--auto-ram",
+            "1M",
+            "--gpu",
+        ][..],
+    ] {
+        let out = run(bad);
+        assert!(!out.status.success(), "{bad:?}");
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(stderr.contains("cannot be used with"), "{bad:?}: {stderr}");
+    }
+}
+
 /// A `--continue` search that spills keeps where its one failure was raised: the spill tier
 /// checks a level's states apart from the states that generated them, so it cannot order two
 /// failures in a level, yet the first and only one it meets, `x = 500`'s pruned successor

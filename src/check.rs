@@ -209,6 +209,8 @@ pub struct CheckOptions {
     pub gpu_device: Option<usize>,
     /// `--spill`, which needs `compact`
     pub spill: Option<runner::Spill>,
+    /// `--auto-ram`: the memory budget of a CPU search without `--slots` or `--compact`
+    pub auto_ram: Option<u64>,
     /// `--checkpoint` and `--recover`, which run on the CPU
     pub checkpoint: Option<runner::Checkpoint>,
     pub generator: GenFlags,
@@ -1680,9 +1682,12 @@ fn prepare_with_generate(
     // usable one; the CPU's generation runs beside the probe, skipping the constants' prints
     // and writes, as the check may not be the CPU's, and is dropped when a GPU is found
     let mut speculative = None;
-    // checkpoints save the CPU search, so the default backend is the CPU's
-    let choice = match (backend_choice(opts, report)?, &opts.checkpoint) {
-        (BackendChoice::Auto, Some(_)) => BackendChoice::Cpu,
+    // checkpoints and --auto-ram size the CPU search, so the default backend is the CPU's
+    let choice = match (
+        backend_choice(opts, report)?,
+        opts.checkpoint.is_some() || opts.auto_ram.is_some(),
+    ) {
+        (BackendChoice::Auto, true) => BackendChoice::Cpu,
         (b, _) => b,
     };
     // a race with tier 0 runs the CPU's generation as the probe's does, beside it
@@ -3045,6 +3050,7 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
             frontier: opts.frontier,
             spill: opts.spill.clone(),
             auto_spill_dir: None,
+            auto_ram: opts.auto_ram,
             checkpoint: opts.checkpoint.clone(),
             gpu,
             trace_limit: opts.trace_limit,

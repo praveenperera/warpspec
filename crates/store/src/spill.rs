@@ -20,6 +20,7 @@ use serde_json::{Value, json};
 
 use self::pio::FileExt;
 use crate::cset;
+use crate::packed::{self, Packer};
 use eyre::{Report, Result, bail, eyre};
 
 /// Load past which the hot tier is flushed before a batch goes in; the compact set is designed
@@ -297,6 +298,12 @@ pub trait Engine {
     /// Calls `f` with every key in the hot tier, in pieces of at most `piece` keys, then
     /// empties it
     fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()>;
+    /// Moves the hot tier's keys into a bigger hot tier, when the engine has room for one, so
+    /// the level loop need not flush them into runs; `f` takes any keys the bigger tier finds
+    /// no entry for, which go to a run. False when it cannot grow
+    fn grow_hot(&mut self, _f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<bool> {
+        Ok(false)
+    }
 }
 
 /// Saving a search at level boundaries and resuming one, which the includer's checkpoint
@@ -370,14 +377,11 @@ enum Place {
     },
 }
 
-/// A frontier chunk of packed states
+/// A frontier chunk: its states as one buffer of packed blocks (`Packer::into_bytes`)
 enum Chunk {
-    Ram(Vec<u64>),
-    /// This many words at this byte offset of the frontier's file
-    File {
-        at: u64,
-        words: usize,
-    },
+    Ram { bytes: Vec<u8>, states: usize },
+    /// This many bytes at this offset of the frontier's file
+    File { at: u64, len: usize, states: usize },
 }
 
 /// The spilled runs and frontier chunks, and the host memory they take
@@ -425,13 +429,22 @@ impl Store {
         Ok(Self { dir, budget: cfg.ram, used: 0, seq: 0, runs: Vec::new(), threads: threads.max(1), stats: Stats::default() })
     }
 
+    /// Sets the host memory runs and frontier chunks may take from now on. What is held past
+    /// it stays where it is; later runs and chunks go to files until the store is back under it
+    pub fn set_budget(&mut self, ram: u64) {
+        self.budget = ram;
+    }
+
     /// Takes `bytes` of the host-memory budget if it has room
     fn reserve(&mut self, bytes: u64) -> bool {
-        if self.used + bytes > self.budget {
+        let Some(next) = self.used.checked_add(bytes) else {
+            return false;
+        };
+        if next > self.budget {
             return false;
         }
 
-        self.used += bytes;
+        self.used = next;
         self.stats.peak_ram = self.stats.peak_ram.max(self.used);
         true
     }
@@ -445,13 +458,13 @@ impl Store {
         Ok(file)
     }
 
-    /// Keeps a frontier chunk in host memory while the budget allows, else appends it to the
-    /// frontier's file, opened on first use
-    fn put_chunk(&mut self, mut words: Vec<u64>, file: &mut Option<(File, u64)>) -> Result<Chunk> {
+    /// Keeps a frontier chunk, `states` states packed into `bytes`, in host memory while the
+    /// budget allows, else appends it to the frontier's file, opened on first use
+    fn put_chunk(&mut self, mut bytes: Vec<u8>, states: usize, file: &mut Option<(File, u64)>) -> Result<Chunk> {
         // the budget counts what the chunk holds, so it may keep no spare capacity
-        words.shrink_to_fit();
-        if self.reserve(words.len() as u64 * 8) {
-            return Ok(Chunk::Ram(words));
+        bytes.shrink_to_fit();
+        if self.reserve(bytes.len() as u64) {
+            return Ok(Chunk::Ram { bytes, states });
         }
 
         if file.is_none() {
@@ -460,27 +473,32 @@ impl Store {
 
         let (f, end) = file.as_mut().expect("opened above");
         let at = *end;
-        f.write_all_at(as_bytes(&words), at)?;
-        *end += words.len() as u64 * 8;
+        f.write_all_at(&bytes, at)?;
+        *end += bytes.len() as u64;
         self.stats.file_chunks += 1;
-        self.stats.bytes_written += words.len() as u64 * 8;
-        Ok(Chunk::File { at, words: words.len() })
+        self.stats.bytes_written += bytes.len() as u64;
+        Ok(Chunk::File { at, len: bytes.len(), states })
     }
 
-    fn take_chunk(&mut self, c: Chunk, file: &Option<(File, u64)>) -> Result<Vec<u64>> {
+    /// A chunk's packed bytes and its states, its host memory given back
+    fn chunk_bytes(&mut self, c: Chunk, file: &Option<(File, u64)>) -> Result<(Vec<u8>, usize)> {
         match c {
-            Chunk::Ram(w) => {
-                self.used -= w.len() as u64 * 8;
-                Ok(w)
+            Chunk::Ram { bytes, states } => {
+                self.used -= bytes.len() as u64;
+                Ok((bytes, states))
             }
-            Chunk::File { at, words } => {
-                let (f, _) = file.as_ref().expect("a chunk in a file has its frontier's file");
-                let mut w = vec![0u64; words];
-                f.read_exact_at(as_bytes_mut(&mut w), at)?;
-                self.stats.bytes_read += words as u64 * 8;
-                Ok(w)
+            Chunk::File { at, len, states } => {
+                let bytes = read_chunk(file, at, len)?;
+                self.stats.bytes_read += len as u64;
+                Ok((bytes, states))
             }
         }
+    }
+
+    /// A chunk's states, `w` words each, as the engine expands them
+    fn take_chunk(&mut self, c: Chunk, w: usize, file: &Option<(File, u64)>) -> Result<Vec<u64>> {
+        let (bytes, states) = self.chunk_bytes(c, file)?;
+        Ok(unpack(&bytes, states, w))
     }
 
     /// Adds a sorted, duplicate-free run, then merges the last two runs while the newer is at
@@ -874,12 +892,34 @@ fn gallop(keys: &[u64], from: usize, x: u64) -> usize {
     lo + keys[lo..hi].partition_point(|&k| k < x)
 }
 
+/// A chunk's bytes from the frontier's file
+fn read_chunk(file: &Option<(File, u64)>, at: u64, len: usize) -> Result<Vec<u8>> {
+    let (f, _) = file.as_ref().expect("a chunk in a file has its frontier's file");
+    let mut bytes = vec![0u8; len];
+    f.read_exact_at(&mut bytes, at)?;
+    Ok(bytes)
+}
+
+/// The `states` states of `w` words each that `bytes`, a buffer of packed blocks, holds
+fn unpack(bytes: &[u8], states: usize, w: usize) -> Vec<u64> {
+    let cap = states.checked_mul(w).expect("unpacked frontier chunk exceeds addressable memory");
+    let mut words = Vec::with_capacity(cap);
+    let mut one = vec![0u64; w];
+    packed::each_in(bytes, w, &mut one, |s| words.extend_from_slice(s));
+    debug_assert_eq!(words.len(), cap);
+    words
+}
+
 /// A level's states as a queue of chunks, each in host memory or in the level's one file,
-/// which is written and read front to back
+/// which is written and read front to back. A chunk is packed (`crate::packed`) as its states
+/// come in, so the frontier takes a tenth or so of the states' `w` words in memory or on disk;
+/// the engine gets each chunk back as whole states
 struct Frontier {
     w: usize,
     chunk: usize,
-    open: Vec<u64>,
+    /// The chunk being filled, and its states
+    open: Packer,
+    open_states: usize,
     sealed: VecDeque<Chunk>,
     /// The unlinked file chunks past the memory budget go to, and its length in bytes
     file: Option<(File, u64)>,
@@ -888,27 +928,17 @@ struct Frontier {
 
 impl Frontier {
     fn new(w: usize, chunk: usize) -> Self {
-        Self { w, chunk, open: Vec::new(), sealed: VecDeque::new(), file: None, states: 0 }
+        Self { w, chunk, open: Packer::new(w), open_states: 0, sealed: VecDeque::new(), file: None, states: 0 }
     }
 
     /// Appends the states `words` holds
-    fn push(&mut self, st: &mut Store, mut words: &[u64]) -> Result<()> {
+    fn push(&mut self, st: &mut Store, words: &[u64]) -> Result<()> {
+        debug_assert!(self.w > 0 && words.len().is_multiple_of(self.w));
         self.states += (words.len() / self.w) as u64;
-        while !words.is_empty() {
-            let room = self.chunk * self.w - self.open.len();
-            let (a, b) = words.split_at(room.min(words.len()));
-            let need = self.open.len() + a.len();
-            if need > self.open.capacity() {
-                // grow by doubling, as push would, but never past one chunk
-                let cap = need.max(self.open.capacity() * 2).min(self.chunk * self.w);
-                self.open
-                    .try_reserve_exact(cap - self.open.len())
-                    .map_err(|e| eyre!("the spill queue's open chunk of {cap} words: {e}"))?;
-            }
-
-            self.open.extend_from_slice(a);
-            words = b;
-            if self.open.len() == self.chunk * self.w {
+        for s in words.chunks_exact(self.w) {
+            self.open.push(s);
+            self.open_states += 1;
+            if self.open_states == self.chunk {
                 self.seal(st)?;
             }
         }
@@ -918,8 +948,10 @@ impl Frontier {
 
     /// Stores the chunk being filled
     fn seal(&mut self, st: &mut Store) -> Result<()> {
-        if !self.open.is_empty() {
-            let c = st.put_chunk(std::mem::take(&mut self.open), &mut self.file)?;
+        if self.open_states > 0 {
+            let open = std::mem::replace(&mut self.open, Packer::new(self.w));
+            let c = st.put_chunk(open.into_bytes(), self.open_states, &mut self.file)?;
+            self.open_states = 0;
             self.sealed.push_back(c);
         }
 
@@ -927,25 +959,26 @@ impl Frontier {
     }
 
     fn pop(&mut self, st: &mut Store) -> Result<Option<Vec<u64>>> {
-        self.sealed.pop_front().map(|c| st.take_chunk(c, &self.file)).transpose()
+        self.sealed.pop_front().map(|c| st.take_chunk(c, self.w, &self.file)).transpose()
     }
 
     /// Saves the level's states, in order, as a checkpoint's frontier
     fn save(&self, st: &mut dyn Save) -> Result<()> {
-        st.frontier(self.w, &mut |out| {
+        let w = self.w;
+        st.frontier(w, &mut |out| {
             for c in &self.sealed {
-                match c {
-                    Chunk::Ram(w) => out.put(w)?,
-                    Chunk::File { at, words } => {
-                        let (f, _) = self.file.as_ref().expect("a chunk in a file has its frontier's file");
-                        let mut w = vec![0u64; *words];
-                        f.read_exact_at(as_bytes_mut(&mut w), *at)?;
-                        out.put(&w)?;
-                    }
-                }
+                let words = match c {
+                    Chunk::Ram { bytes, states } => unpack(bytes, *states, w),
+                    Chunk::File { at, len, states } => unpack(&read_chunk(&self.file, *at, *len)?, *states, w),
+                };
+                out.put(&words)?;
             }
 
-            out.put(&self.open)
+            let cap = self.open_states.checked_mul(w).expect("open frontier chunk exceeds addressable memory");
+            let mut words = Vec::with_capacity(cap);
+            let mut one = vec![0u64; w];
+            self.open.each(&mut one, |s| words.extend_from_slice(s));
+            out.put(&words)
         })
     }
 }
@@ -1141,7 +1174,7 @@ pub type Fill<'a> = Box<dyn FnOnce(&mut dyn Put) -> Result<()> + 'a>;
 
 /// A search another engine began and hands over partway through a level: the plain CPU search,
 /// once its auto-sized table can grow no further within its memory budget. Its visited states
-/// are already in the store's runs, and the hot tier is empty
+/// are already in the store's runs and the engine's hot tier, which holds `held` of them
 pub struct Handover<'a> {
     /// The levels before this one, with this one's depth and width counted
     pub tot: SpillTotals,
@@ -1159,6 +1192,8 @@ pub struct Handover<'a> {
     pub checked: Misses,
     /// What expanding the level's states before `cur` counted
     pub acc: Counts,
+    /// Keys the engine's hot tier holds already
+    pub held: u64,
 }
 
 /// Puts states into a frontier
@@ -1214,6 +1249,7 @@ pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, thre
 pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram: u64, threads: usize, h: Handover, ck: Option<&mut dyn Checkpoints>) -> Result<(SpillTotals, Value, bool)> {
     let w = shape.w;
     let mut s = Search::new(eng, shape, store, ram, threads);
+    s.held = h.held;
     let mut tot = h.tot;
     let mut cur = Frontier::new(w, s.chunk);
     (h.cur)(&mut Filling { f: &mut cur, store: &mut s.store })?;
@@ -1224,7 +1260,7 @@ pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram:
     (h.next)(&mut Filling { f: &mut next, store: &mut s.store })?;
     // the successors checked new are visited from now on, checked once
     s.commit(h.checked, &mut next)?;
-    // the waiting successors are misses of the empty hot tier
+    // the waiting successors are misses of the hot tier
     let (c, cur) = s.level(cur, next, h.pending, h.acc, h.seed, tot.depth)?;
     // `h.tot` counts Init's generated states already, and the seed level's engine counts none
     tot.gen_all += c.gen_all;
@@ -1572,16 +1608,20 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         self.insert(&fresh.words, &fresh.fps)
     }
 
-    /// Adds new states to the hot tier, flushing it whenever it would pass `limit`
+    /// Adds new states to the hot tier, growing or flushing it whenever it would pass `limit`
     fn insert(&mut self, words: &[u64], fps: &[u64]) -> Result<()> {
         let w = self.w;
         let mut i = 0;
         while i < fps.len() {
             if self.held >= self.limit {
-                self.flush()?;
+                self.make_room()?;
             }
 
-            let mut take = (fps.len() - i).min((self.limit - self.held) as usize);
+            let mut take = (fps.len() - i).min(self.limit.saturating_sub(self.held) as usize);
+            if take == 0 {
+                self.flush()?;
+                continue;
+            }
             loop {
                 let was = self.held;
                 self.held += take as u64;
@@ -1589,10 +1629,12 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                     break;
                 }
 
-                // what went in moves to a run with the rest of the hot tier, and the batch goes
-                // again into the empty set; a key both hold is dropped when their runs merge
-                self.flush()?;
-                if was == 0 {
+                // what went in moves to a run (or a bigger hot tier) with the rest of the hot
+                // tier, and the batch goes again: a key both a run and the hot tier hold is
+                // dropped when their runs merge, and one the hot tier holds twice takes an entry
+                // more but answers lookups alike, and a flush's sort drops the copy
+                let grew = self.make_room()?;
+                if was == 0 && !grew {
                     if take == 1 {
                         bail!("checker error: compact set full: an empty compact set of {} buckets found no entry for a state", self.eng.geo().nb);
                     }
@@ -1605,6 +1647,28 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         }
 
         Ok(())
+    }
+
+    /// Makes room in the hot tier: grows it when the engine can, else flushes it into runs;
+    /// whether it grew
+    fn make_room(&mut self) -> Result<bool> {
+        let (store, threads) = (&mut self.store, self.threads);
+        let mut lost = 0u64;
+        let grew = self.eng.grow_hot(&mut |mut keys| {
+            lost += keys.len() as u64;
+            par_sort(&mut keys, |&k| k, threads);
+            keys.dedup();
+            store.add_run(keys)
+        })?;
+        if grew {
+            let g = self.eng.geo();
+            self.limit = ((g.nb.saturating_mul(u64::from(g.per))) as f64 * FLUSH_LOAD).max(1.0) as u64;
+            self.held -= lost.min(self.held);
+            return Ok(true);
+        }
+
+        self.flush()?;
+        Ok(false)
     }
 
     /// Moves every key of the hot tier into runs, and empties it
@@ -2199,24 +2263,108 @@ mod tests {
         }
     }
 
+    /// The chunks of `words` (states of `w` words) packed `chunk` states each, as a frontier
+    /// seals them
+    fn packed_chunks(words: &[u64], w: usize, chunk: usize) -> Vec<Vec<u8>> {
+        words
+            .chunks(w * chunk)
+            .map(|c| {
+                let mut p = Packer::new(w);
+                c.chunks(w).for_each(|s| p.push(s));
+                p.into_bytes()
+            })
+            .collect()
+    }
+
     #[test]
     fn frontier_chunks_round_trip_through_files() {
-        // room for three chunks of 10 states of 2 words
-        let cfg = Config { dir: dir("frontier"), ram: 3 * 10 * 2 * 8 };
-        let mut st = Store::new(&cfg, 2).unwrap();
-        let mut f = Frontier::new(2, 10);
-        let words: Vec<u64> = (0..2 * 95).collect();
-        f.push(&mut st, &words[..30]).unwrap();
-        f.push(&mut st, &words[30..]).unwrap();
-        f.seal(&mut st).unwrap();
-        assert_eq!(f.states, 95);
-        assert_eq!(st.stats.file_chunks, 10 - 3);
-        let mut back = Vec::new();
-        while let Some(c) = f.pop(&mut st).unwrap() {
-            back.extend(c);
+        let mut r = rng(7);
+        // states of 3 words that change a little from one to the next, and now and then a lot
+        let mut s = [0u64; 3];
+        let words: Vec<u64> = (0..2000)
+            .flat_map(|i| {
+                s[i % 3] ^= 1 << (r() % 64);
+                if i % 97 == 0 {
+                    s = [r(), r(), r()];
+                }
+                s
+            })
+            .collect();
+        let sizes: Vec<u64> = packed_chunks(&words, 3, 128).iter().map(|c| c.len() as u64).collect();
+        // no room, room for the first three chunks, room for all
+        for (name, ram, in_files) in [("frontier-0", 0, sizes.len()), ("frontier-3", sizes[..3].iter().sum(), sizes.len() - 3), ("frontier-all", 1 << 30, 0)] {
+            let cfg = Config { dir: dir(name), ram };
+            let mut st = Store::new(&cfg, 2).unwrap();
+            let mut f = Frontier::new(3, 128);
+            f.push(&mut st, &words[..3 * 50]).unwrap();
+            f.push(&mut st, &words[3 * 50..]).unwrap();
+            f.seal(&mut st).unwrap();
+            assert_eq!(f.states, 2000);
+            assert_eq!(st.stats.file_chunks as usize, in_files, "{name}");
+            assert_eq!(st.used, ram.min(sizes.iter().sum()), "{name}: the chunks in memory take their packed bytes");
+            let mut back = Vec::new();
+            while let Some(c) = f.pop(&mut st).unwrap() {
+                back.extend(c);
+            }
+
+            assert_eq!(back, words, "{name}");
+            assert_eq!(st.used, 0);
         }
 
-        assert_eq!(back, words);
-        assert_eq!(st.used, 0);
+        // packed, a state takes less than half its words, even with a 3-word state's word mask
+        assert!(sizes.iter().sum::<u64>() * 2 < words.len() as u64 * 8, "{sizes:?}");
+    }
+
+    #[test]
+    fn frontier_save_unpacks_ram_file_and_open_chunks_in_order() {
+        struct Collector(Vec<u64>);
+        impl Put for Collector {
+            fn put(&mut self, words: &[u64]) -> Result<()> {
+                self.0.extend_from_slice(words);
+                Ok(())
+            }
+        }
+        struct CollectSave(Collector);
+        impl Save for CollectSave {
+            fn sorted(&mut self, _: &mut dyn FnMut(&mut dyn Put) -> Result<()>) -> Result<()> {
+                Ok(())
+            }
+            fn frontier(&mut self, _w: usize, f: &mut dyn FnMut(&mut dyn Put) -> Result<()>) -> Result<()> {
+                f(&mut self.0)
+            }
+        }
+
+        let mut r = rng(19);
+        let words: Vec<u64> = (0..3 * 300).map(|_| r()).collect();
+        let sizes: Vec<u64> = packed_chunks(&words, 3, 64).iter().map(|c| c.len() as u64).collect();
+        // room for 1 sealed chunk in RAM, leaving the next 3 sealed chunks in files and 44 states open
+        let cfg = Config { dir: dir("frontier-save"), ram: sizes[0] };
+        let mut st = Store::new(&cfg, 2).unwrap();
+        let mut f = Frontier::new(3, 64);
+        f.push(&mut st, &words).unwrap();
+        assert_eq!(f.open_states, 300 % 64);
+        assert!(st.stats.file_chunks > 0);
+        let mut save = CollectSave(Collector(Vec::new()));
+        f.save(&mut save).unwrap();
+        assert_eq!(save.0.0, words);
+    }
+
+    #[test]
+    fn store_set_budget_governs_later_chunks_and_runs() {
+        let cfg = Config { dir: dir("set-budget"), ram: 1 << 20 };
+        let mut st = Store::new(&cfg, 2).unwrap();
+        // fits initial 1 MiB budget
+        st.add_run((0..1000).collect()).unwrap();
+        assert_eq!(st.stats.file_runs, 0);
+        assert_eq!(st.used, 8000);
+        // lowering the budget keeps what is already in RAM and sends later runs to files
+        st.set_budget(1000);
+        st.add_run((1000..2000).collect()).unwrap();
+        assert!(st.stats.file_runs > 0);
+        // raising the budget lets later runs stay in RAM again
+        st.set_budget(1 << 20);
+        let before = st.stats.file_runs;
+        st.add_run((2000..2500).collect()).unwrap();
+        assert_eq!(st.stats.file_runs, before);
     }
 }

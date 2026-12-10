@@ -13,4 +13,5 @@ macro_rules! unroll_full {
 
 pub mod cset;
 pub mod memory;
+pub mod packed;
 pub mod spill;

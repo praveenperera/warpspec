@@ -347,6 +347,18 @@ struct CheckArgs {
     /// Host RAM limit before spilling to disk, e.g. 512M or 64G
     #[arg(long, value_name = "BYTES", requires = "spill", value_parser = check::parse_bytes)]
     spill_ram: Option<u64>,
+    /// CPU safety BFS without --slots or --compact: host memory the fingerprint table and the
+    /// frontier may take before the run moves to the compact set and spills to files, such as
+    /// 64G; the spill tier then keeps its runs and frontier in what is left of it beside its
+    /// own tables (liveness passes size their graph separately) [default: half the memory
+    /// available when the run starts]
+    #[arg(
+        long,
+        value_name = "BYTES",
+        value_parser = check::parse_bytes,
+        conflicts_with_all = ["gpu", "gpu_report", "slots", "compact", "dfid", "simulate", "generate", "dump_dot", "dump_states", "coverage"]
+    )]
+    auto_ram: Option<u64>,
     /// Save CPU BFS checkpoints to DIR; resume with --recover DIR
     ///
     /// Saves at level boundaries every --checkpoint-interval seconds and on Ctrl-C or SIGTERM,
@@ -864,6 +876,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             dir,
             ram: args.spill_ram,
         }),
+        auto_ram: args.auto_ram,
         checkpoint: (args.checkpoint.is_some() || args.recover.is_some()).then_some(
             runner::Checkpoint {
                 dir: args.checkpoint,

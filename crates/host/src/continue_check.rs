@@ -12,10 +12,13 @@
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::marker::PhantomData;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use color_eyre::eyre::{Result, bail};
 use serde_json::{Value, json};
+use warpspec_store::packed::{Block, Packer};
 
 use super::{ERR_TABLE_FULL, Totals, check_err};
 use crate::check_order::{
@@ -24,7 +27,7 @@ use crate::check_order::{
     rank_continue as rank, scan_invariants, walk_init_continue,
 };
 use crate::cset;
-use crate::generated::{Auto, ExpandFrom, FpTable, GenSink, InvFailure, Level, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, chunks_of_len, expand_from_at, grown, human_bytes, in_order, par_over, summary};
+use crate::generated::{Auto, ExpandFrom, FpTable, GenSink, InvFailure, Level, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, chunks_of_len, expand_from_at, grown, in_order, par_over, summary};
 use crate::spill::cpu::{Cpu, ExpandWork, SpillSink};
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, FpSet, PrunedChecks, Target};
@@ -312,12 +315,14 @@ impl<'a, P: Spec> Sink<'a, P> {
                 1 => {
                     self.fresh(s);
                     if self.table.should_proactive_grow(self.added) {
-                        let _ = self.table.try_grow::<P>(self.added, self.pending.len(), &mut self.probes, self.room);
+                        let front = self.front();
+                        let _ = self.table.try_grow::<P>(self.added, front, &mut self.probes, self.room);
                     }
                     return;
                 }
                 _ => {
-                    if self.table.try_grow::<P>(self.added, self.pending.len(), &mut self.probes, self.room) {
+                    let front = self.front();
+                    if self.table.try_grow::<P>(self.added, front, &mut self.probes, self.room) {
                         continue;
                     }
                     if self.table.failed() {
@@ -344,6 +349,11 @@ impl<'a, P: Spec> Sink<'a, P> {
                 }
             }
         }
+    }
+
+    /// Bytes of frontier the sink holds, its new and waiting states whole
+    fn front(&self) -> u64 {
+        self.added.saturating_add(self.pending.len() as u64).saturating_mul(std::mem::size_of::<P::St>() as u64)
     }
 
     /// Counts the new state `s`, notes its invariants and keeps it for the next level; the walk
@@ -685,15 +695,15 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
             let mut trip = u64::MAX;
             if let Some(a) = auto {
                 // the level being expanded stays in memory until it ends
-                let frontier = (width + part.added + part.pending.len() as u64) * st_bytes;
+                let frontier = (width + part.added + part.pending.len() as u64).saturating_mul(st_bytes);
                 let held = tot.distinct + part.added;
-                match Room::of(a, &table, held, frontier, part.waiting(), st_bytes) {
+                match Room::of(a, &table, held, frontier, part.waiting()) {
                     Room::Spill(why) => {
                         if let Some(order) = in_order::<P>(threads) {
-                            bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {order}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth);
+                            bail!("checker error: {why} at depth {} with {held} states; {order}, which the compact set and spilling do not, so the search stops here", tot.depth);
                         }
 
-                        eprintln!("{why} the {} memory budget at depth {} with {held} states; moving to the compact set and spilling to {}", human_bytes(a.ram), tot.depth, a.dir.display());
+                        eprintln!("{why} at depth {} with {held} states; moving to the compact set and spilling to {}", tot.depth, a.dir.display());
                         let mut x = extra(&table, grows, grow_s);
                         x["auto"]["spilled"] = json!(true);
                         x["auto"]["spill_depth"] = json!(tot.depth);
@@ -702,8 +712,11 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         let at = if single { cursor } else { chunks.get(from).copied().unwrap_or((cur.len(), 0)) };
                         let acc = Counts { gen_all: part.gen_all, gen_in: part.gen_in, ..Default::default() };
                         // the walk over Init noted Init's states, and a growth notes the
-                        // waiting successors, so none waits here noted
-                        let r = Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending.into_iter().map(|(s, _)| s).collect(), checked: Vec::new(), acc, deadlock };
+                        // waiting successors, so none waits here noted. The level's states
+                        // not yet expanded and the next level's go over packed, as the plain
+                        // search hands its blocks over
+                        let (cur, next) = (packed_from::<P>(cur, at, threads), packed_from::<P>(part.next, (0, 0), threads));
+                        let r = Handed::<P> { tot, seed, cur, next, pending: part.pending.into_iter().map(|(s, _)| s).collect(), checked: Vec::new(), acc, deadlock, held: 0 };
                         let (tot, notes) = spilled::<P>(inline, threads, table, r, a, deadlock, &mut x)?;
                         found.merge(notes);
                         return Ok((tot, found, x, end));
@@ -723,7 +736,8 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         part.take(sink)?;
                         continue;
                     }
-                    Room::Fill(t) => trip = t,
+                    // its states are whole
+                    Room::Fill { states, bytes } => trip = states.min(bytes / st_bytes.max(1)),
                 }
             }
 
@@ -732,8 +746,8 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
             }
 
             if single {
-                let base_states = width + part.added + part.pending.len() as u64;
-                let t_ref = TableRef::unique::<P>(&mut table, auto, tot.distinct + part.added, base_states, tot.depth, &mut grows, &mut grow_s);
+                let base_bytes = (width + part.added + part.pending.len() as u64).saturating_mul(st_bytes);
+                let t_ref = TableRef::unique(&mut table, auto, tot.distinct + part.added, base_bytes, tot.depth, &mut grows, &mut grow_s);
                 let mut sink = Sink::<P>::with_table(t_ref, depth + 1, room, !part.pending.is_empty());
                 let (mut g, mut j) = cursor;
                 let mut stop_now = false;
@@ -752,7 +766,8 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         }
                         j += 1;
                         place += 1;
-                        if sink.table.failed() || sink.waiting() || sink.table.must_spill::<P>(sink.added, sink.pending.len(), sink.waiting(), &mut sink.probes, sink.room) {
+                        let front = sink.front();
+                        if sink.table.failed() || sink.waiting() || sink.table.must_spill::<P>(sink.added, front, sink.waiting(), &mut sink.probes, sink.room) {
                             stop_now = true;
                             break;
                         }
@@ -892,8 +907,8 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                 });
                 batch.sort_by_key(|(k, _)| *k);
 
-                let base_states = width + part.added + part.pending.len() as u64;
-                let t_ref = TableRef::unique::<P>(&mut table, auto, tot.distinct + part.added, base_states, tot.depth, &mut grows, &mut grow_s);
+                let base_bytes = (width + part.added + part.pending.len() as u64).saturating_mul(st_bytes);
+                let t_ref = TableRef::unique(&mut table, auto, tot.distinct + part.added, base_bytes, tot.depth, &mut grows, &mut grow_s);
                 let mut sink = Sink::<P>::with_table(t_ref, depth + 1, room, !part.pending.is_empty());
                 for (k, chunk) in batch {
                     sink.gen_all += chunk.gen_all;
@@ -910,10 +925,11 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         sink.full = true;
                     }
                     from = k + 1;
+                    let front = sink.front();
                     if sink.table.failed()
                         || sink.full
                         || sink.waiting()
-                        || sink.table.must_spill::<P>(sink.added, sink.pending.len(), sink.waiting(), &mut sink.probes, sink.room)
+                        || sink.table.must_spill::<P>(sink.added, front, sink.waiting(), &mut sink.probes, sink.room)
                     {
                         break;
                     }
@@ -950,6 +966,34 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
 
     let x = extra(&table, grows, grow_s);
     Ok((tot, found, x, end))
+}
+
+/// The states of the segments `segs` from (segment, index) `at` on, packed in order, each
+/// segment packed on one of `threads` workers and freed once packed
+fn packed_from<P: Spec>(segs: Vec<Vec<P::St>>, at: (usize, usize), threads: usize) -> Vec<Block> {
+    let (g0, a0) = at;
+    let segs: Vec<Mutex<Vec<P::St>>> = segs.into_iter().skip(g0).map(Mutex::new).collect();
+    let packed: Vec<Mutex<Vec<Block>>> = segs.iter().map(|_| Mutex::new(Vec::new())).collect();
+    let idx = AtomicUsize::new(0);
+    let run = || {
+        loop {
+            let g = idx.fetch_add(1, Ordering::Relaxed);
+            let Some(seg) = segs.get(g) else { break };
+            let seg = std::mem::take(&mut *seg.lock().unwrap_or_else(|e| e.into_inner()));
+            let mut p = Packer::new(P::W);
+            for s in &seg[if g == 0 { a0.min(seg.len()) } else { 0 }..] {
+                p.push(s.as_ref());
+            }
+            drop(seg);
+            *packed[g].lock().unwrap_or_else(|e| e.into_inner()) = p.finish().0;
+        }
+    };
+    std::thread::scope(|sc| {
+        for _ in 0..threads.min(segs.len()).max(1) {
+            sc.spawn(run);
+        }
+    });
+    packed.into_iter().flat_map(|m| m.into_inner().unwrap_or_else(|e| e.into_inner())).collect()
 }
 
 /// The spill tier's CPU engine for `--continue`: the plain engine, noting the failures of
@@ -1032,17 +1076,19 @@ impl<P: Spec> Engine for NotingCpu<P> {
     fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
         self.cpu.flush_hot(piece, f)
     }
+
+    fn grow_hot(&mut self, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<bool> {
+        self.cpu.grow_hot(f)
+    }
 }
 
 /// Carries on in the compact set and the spill tier the search `r` hands over once `table`
 /// can grow no further within `a.ram`, as `spill::cpu::resume` carries on the plain search;
 /// the totals and the failures found from there, with the tier's fields added to `extra`
-fn spilled<P: Spec>(inline: bool, threads: usize, table: FpTable, r: Handed<P>, a: &Auto, deadlock: bool, extra: &mut Value) -> Result<(Totals, Found<P::St>)> {
-    let (store, ram, runs_s) = crate::spill::cpu::runs_of(table, a, threads)?;
-    let (_, cpu) = crate::spill::cpu::auto_engine::<P>(inline, threads, a)?;
+fn spilled<P: Spec>(inline: bool, threads: usize, table: FpTable, mut r: Handed<P>, a: &Auto, deadlock: bool, extra: &mut Value) -> Result<(Totals, Found<P::St>)> {
+    let (cpu, store, ram) = crate::spill::cpu::tier_of::<P>(inline, threads, table, &mut r, a, extra)?;
     let mut eng = NotingCpu { cpu, inline, deadlock, threads, depth: 0, found: Found::default() };
     let (tot, spill, _) = crate::spill::resume::<P, _>(&mut eng, store, ram, threads, r, None)?;
-    extra["auto"]["table_to_runs_s"] = json!(runs_s);
     crate::spill::cpu::tier_extra(&eng.cpu, spill, extra);
     Ok((tot, eng.found))
 }

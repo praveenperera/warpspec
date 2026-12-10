@@ -97,33 +97,52 @@ pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usi
 
 /// A search the plain CPU search began with an auto-sized table and hands over partway through
 /// a level, once its table can grow no further within the memory budget. Its visited states
-/// are the table's keys, which go to the spill tier's runs
+/// are the table's keys, which go to the spill tier's runs or its hot tier
 pub(crate) struct Handed<P: Spec> {
     /// The levels before this one, with this one's depth and width counted
     pub tot: Totals,
     /// Whether this level is Init's, whose states go through the emit site unexpanded
     pub seed: bool,
-    /// This level's states and the first of them not yet expanded: (segment, index)
-    pub cur: Vec<Vec<P::St>>,
-    pub at: (usize, usize),
-    /// The next level's states found so far, all in the table
-    pub next: Vec<Vec<P::St>>,
+    /// This level's states not yet expanded, packed
+    pub cur: Vec<warpspec_store::packed::Block>,
+    /// The next level's states found so far, all in the table, packed
+    pub next: Vec<warpspec_store::packed::Block>,
     /// Successors found so far that the table had no room for, which may be new or not
     pub pending: Vec<P::St>,
     /// Waiting successors the level's end found new, whose invariants it checked
     pub checked: Vec<P::St>,
-    /// What expanding the states before `at` counted, its errors as expansion errors
+    /// What expanding this level's states before `cur` counted, its errors as expansion errors
     pub acc: Counts,
     /// Whether the run reports a state with no successor as a deadlock
     pub deadlock: bool,
+    /// Keys the engine's hot tier holds already, the table's keys it took; the rest of the
+    /// visited states are in the store's runs
+    pub held: u64,
 }
 
-/// Carries on the search `r` hands over on `eng`, whose `store` holds every state visited so
-/// far in its runs while the hot tier is empty, checkpointing through `ck`; the totals, the
+impl<P: Spec> Handed<P> {
+    /// Bytes the frontier handed over holds: this level's packed blocks, the next level's so
+    /// far and the successors kept aside whole, waiting or checked
+    pub fn frontier_bytes(&self) -> u64 {
+        let blocks = self
+            .cur
+            .iter()
+            .chain(&self.next)
+            .map(warpspec_store::packed::Block::bytes)
+            .fold(0u64, u64::saturating_add);
+        let side = (self.pending.len() as u64)
+            .saturating_add(self.checked.len() as u64)
+            .saturating_mul(std::mem::size_of::<P::St>() as u64);
+        blocks.saturating_add(side)
+    }
+}
+
+/// Carries on the search `r` hands over on `eng`, whose `store`'s runs and hot tier (with
+/// `r.held` keys) hold every state visited so far, checkpointing through `ck`; the totals, the
 /// tier's report and whether the run paused at a checkpoint
 pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, threads: usize, r: Handed<P>, ck: Option<&mut Session>) -> Result<(Totals, Value, bool)> {
-    // the waiting successors are misses of the empty hot tier, whose invariants the tier checks
-    // once the runs show which are new
+    // the waiting successors are misses of the hot tier (the engine dropped those it holds),
+    // whose invariants the tier checks once the runs show which are new
     let mut pending = Misses::default();
     for st in &r.pending {
         pending.words.extend_from_slice(st.as_ref());
@@ -137,28 +156,18 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
         checked.fps.push(P::fingerprint(st));
     }
     drop(r.checked);
-    let (g0, a0) = r.at;
     let cur = r.cur;
     let next = r.next;
     let h = Handover {
         tot: spill_totals(&r.tot),
         seed: r.seed,
-        // each segment is freed once it is in the frontier
-        cur: Box::new(move |out| {
-            for (g, seg) in cur.into_iter().enumerate().skip(g0) {
-                put_states::<P>(out, &seg[if g == g0 { a0 } else { 0 }..])?;
-            }
-            Ok(())
-        }),
-        next: Box::new(move |out| {
-            for seg in next {
-                put_states::<P>(out, &seg)?;
-            }
-            Ok(())
-        }),
+        // each block is freed once it is in the frontier
+        cur: Box::new(move |out| put_blocks::<P>(out, cur)),
+        next: Box::new(move |out| put_blocks::<P>(out, next)),
         pending,
         checked,
         acc: r.acc,
+        held: r.held,
     };
     let level_gate = SpillLevelGate::new(r.seed, r.deadlock);
     // a later branch of Init that raises, or a VIEW that fails on the next initial state, stops
@@ -172,22 +181,27 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
     Ok((totals(&t), report, paused))
 }
 
-/// Puts `states` packed 2^16 at a time
 /// Whether one fingerprint of `P` stands for several states, under the cfg's SYMMETRY or VIEW
 fn orbits<P: Spec>() -> bool {
     P::meta().symmetry || P::meta().view
 }
 
-fn put_states<P: Spec>(out: &mut dyn Put, states: &[P::St]) -> Result<()> {
-    // cap the packing buffer at ~16 MiB so wide states (up to 512 words) stay bounded
+/// Puts the states of `blocks` up to 2^16 at a time, each block freed once its states are put
+fn put_blocks<P: Spec>(out: &mut dyn Put, blocks: Vec<warpspec_store::packed::Block>) -> Result<()> {
+    // cap the packing buffer at ~16 MiB so wide states (up to 512 words) stay bounded; a block of up to
+    // 1024 states may take it past that once
     let piece = ((16 << 20) / (P::W * 8).max(1)).clamp(1, 1 << 16);
-    let mut words = Vec::with_capacity(piece.min(states.len()) * P::W);
-    for part in states.chunks(piece) {
-        words.clear();
-        for st in part {
-            words.extend_from_slice(st.as_ref());
+    let mut words = Vec::with_capacity(piece.min(warpspec_store::packed::BLOCK) * P::W);
+    let mut one = vec![0u64; P::W];
+    for b in blocks {
+        b.each(P::W, &mut one, |s| words.extend_from_slice(s));
+        if words.len() >= piece * P::W {
+            out.put(&words)?;
+            words.clear();
         }
+    }
 
+    if !words.is_empty() {
         out.put(&words)?;
     }
 
