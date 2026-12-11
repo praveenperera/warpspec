@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::BufReader;
-use std::path::PathBuf;
+use std::path::Path;
 
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use serde::Deserialize;
@@ -203,23 +203,35 @@ enum Trace {
     Dump { counterexample: Dump },
 }
 
+#[derive(Deserialize)]
+pub(super) struct Recording {
+    pub(super) generate_spec_te: Option<bool>,
+    #[serde(flatten)]
+    trace: Trace,
+}
+
+impl Recording {
+    pub(super) fn read(file: &Path) -> Result<Self> {
+        serde_json::from_reader(BufReader::new(File::open(file)?))
+            .wrap_err_with(|| format!("invalid trace {}", file.display()))
+    }
+}
+
 pub(super) enum Mode {
     Live,
     Replay,
 }
 
 impl Mode {
-    pub(super) fn load(file: Option<PathBuf>, path: &mut PathRun<'_>) -> Result<Self> {
-        let Some(file) = file else {
+    pub(super) fn load(recording: Option<&Recording>, path: &mut PathRun<'_>) -> Result<Self> {
+        let Some(recording) = recording else {
             ensure!(
                 path.advance(Select::First).map_err(interp_error)?,
                 "no initial state"
             );
             return Ok(Self::Live);
         };
-        let trace: Trace = serde_json::from_reader(BufReader::new(File::open(&file)?))
-            .wrap_err_with(|| format!("invalid trace {}", file.display()))?;
-        match trace {
+        match &recording.trace {
             Trace::Safety { trace } => {
                 restore(path, trace)?;
             }
@@ -228,8 +240,8 @@ impl Mode {
                     !lasso.cycle.is_empty() && lasso.back_to.state == lasso.stem.len() + 1,
                     "invalid trace cycle"
                 );
-                restore(path, lasso.stem.into_iter().chain(lasso.cycle))?;
-                let close = lasso.back_to;
+                restore(path, lasso.stem.iter().chain(&lasso.cycle))?;
+                let close = &lasso.back_to;
                 path.close(
                     close.state - 1,
                     close.call.as_ref().unwrap_or(&close.action),
@@ -279,15 +291,15 @@ impl Mode {
     }
 }
 
-fn restore(path: &mut PathRun<'_>, states: impl IntoIterator<Item = State>) -> Result<()> {
+fn restore<'a>(path: &mut PathRun<'_>, states: impl IntoIterator<Item = &'a State>) -> Result<()> {
     for s in states {
         ensure!(s.state == path.count() + 1, "out-of-order trace state");
-        let vars = s.unaliased.map_or(s.tla, |u| u.tla);
+        let vars = s.unaliased.as_ref().map_or(&s.tla, |u| &u.tla);
         let values = vars
-            .into_iter()
+            .iter()
             .map(|(k, v)| {
-                let value = parse_value(&v).map_err(|e| eyre!("{e}"))?;
-                Ok((k, canonical(value)))
+                let value = parse_value(v).map_err(|e| eyre!("{e}"))?;
+                Ok((k.clone(), canonical(value)))
             })
             .collect::<Result<_>>()?;
         path.advance(Select::Recorded {

@@ -148,7 +148,9 @@ Generation stops with an error if a printed value is ambiguous. For example, the
 
 Run `warpspec check` or TLC on the printed path. Keep the matching `.cfg` beside it and the original module on the search path. Both files go beside the spec by default. The TLC command line accepts `-teSpecOutDir DIR` to select another directory relative to the spec or an absolute path.
 
-The module contains the full trace in `_trace` and an editable record in `_expression`. For example, add `position |-> _TEPosition` to that record. The config binds `_TETrace` to the recorded states and selects `_init` and `_next`. A separate position variable keeps repeated visits to the same state in order. A loop returns to `_TTraceLassoStart`. A stuttering trace ends at its last state with deadlock checking off.
+The module contains the full trace in `_trace` and an editable record in `_expression`. For example, add `position |-> _TTracePosition` to that record. The config binds `_TETrace` to the recorded states and selects `_init` and `_next`. A separate position variable keeps repeated visits to the same state in order. A loop returns to `_TTraceLassoStart`. A stuttering trace ends at its last state with deadlock checking off.
+
+If the spec already uses one of these names, warpspec adds underscores to the generated name. Use the names in the generated files. When a config replacement uses a local operator, the replay module includes the original local declarations.
 
 Warpspec writes the text module and a separate config on request. TLC also writes a binary trace and embeds a config that deliberately fails to show the behavior. The supplied warpspec config allows a clean replay. Uncomment `INVARIANT _inv` or `PROPERTY _prop` in the config to display the trace through `_expression`.
 
@@ -168,6 +170,8 @@ The config defaults to the spec's name with a `.cfg` extension. The adapter also
 After `initialize` and `launch`, send `configurationDone` to stop at the first allowed initial state. `next` and `stepIn` take the first allowed successor in interpreter order. `stepBack` selects the previous state. `continue` stops at a repeated state, a dead end, or after 1,000 steps. The adapter reports breakpoints as unverified. This follows one behavior. Use `check` for a verdict over the state graph.
 
 To replay a counterexample, save `warpspec check Count.tla --json > report.json` and add `"trace": "/path/to/report.json"` to the launch arguments. A `--dump-trace-json` file also works. The adapter matches each recorded state against the model. Use the report if the config has an `ALIAS` or converting values to JSON loses type information. The report retains the original variables even when the display hides them. In replay, `continue` selects the last recorded state.
+
+Reports record whether the check loaded TLC's trace module at startup. This can change the order of strings in `CHOOSE`. TLC JSON dumps omit this setting. For those dumps and older reports, the adapter tries the spec's default setting first and retries with the other setting if replay fails. If both settings produce the same states but different watch values, use `"generateSpecTE": false` in `launch` to skip the trace module or `true` to load it. An explicit launch setting takes precedence over the report.
 
 Use the State scope to inspect variables and the Trace scope to see the action, one-based step, history length, replay status, and loop target. Watches accept TLA+ expressions such as `x + 1`, `Len(queue)`, or a predicate from the spec. Primed variables read the following state when it is in the history, including the closing step of a replayed loop. The adapter uses the interpreter and disables file writes and process launches from the spec.
 

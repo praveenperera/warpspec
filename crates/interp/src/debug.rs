@@ -101,9 +101,13 @@ fn start(program: &Program) -> Result<Machine<'_>, Stop> {
 }
 
 impl Model {
-    /// Load a spec and config without searching the state space
-    pub fn open(spec: &Path, cfg: &Path) -> Result<Self, Stop> {
-        load(spec, cfg, &Options::default(), LoadMode::Conform).map(Self)
+    /// Load the spec with the recording's trace module setting, which affects CHOOSE order
+    pub fn open(spec: &Path, cfg: &Path, generate_spec_te: bool) -> Result<Self, Stop> {
+        let opts = Options {
+            generate_spec_te,
+            ..Options::default()
+        };
+        load(spec, cfg, &opts, LoadMode::Conform).map(Self)
     }
 
     /// Start before Init, with an empty history

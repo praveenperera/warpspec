@@ -1,7 +1,7 @@
 //! A replayable TLC trace exploration spec, with the expression and trace inlined so
 //! readers that load one module per file can use the same spec as TLC
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
@@ -67,7 +67,7 @@ impl Exploration {
             .as_deref()
             .ok_or_else(|| eyre!("missing config path"))?;
         // a runner can return JSON fields in key order instead of declaration order
-        let (module, _) =
+        let (module, src) =
             parse_module(spec).ok_or_else(|| eyre!("cannot read {}", spec.display()))?;
         let root = &module.name.name;
         let order: HashMap<_, _> = module
@@ -88,31 +88,55 @@ impl Exploration {
         }
         let dir = spec.parent().unwrap_or(Path::new(".")).join(&self.dir);
         fs::create_dir_all(&dir).wrap_err_with(|| dir.display().to_string())?;
-        let names = warpspec_syntax::tlc_interned_names(spec, &self.library);
-        let mut pos = "_TTracePosition".to_owned();
-        while names.contains(&pos) {
-            pos.push('_');
-        }
-        let (body, config) = render(
-            root,
-            &pos,
-            &cfg::parse_file(cfg).map_err(|e| eyre!("{e}"))?,
-            &trace,
-        )?;
-        draft.exploration = Some(save(&dir, root, &body, &config)?);
+        let cfg = cfg::parse_file(cfg).map_err(|e| eyre!("{e}"))?;
+        // EXTENDS hides local operators, including dependencies of a cfg replacement
+        let referenced = |name: &str| {
+            cfg.constants.iter().any(|c| {
+                let head = |n: &cfg::Name| n.as_str().split('!').next() == Some(name);
+                head(c.name()) || matches!(c, Constant::Replace {by,..} if head(by))
+            })
+        };
+        let needs_locals = module.units.iter().any(|unit| match unit {
+            Unit::Def(def) => def.local && referenced(&def.name.name),
+            Unit::Instance { local: true, .. } => cfg
+                .constants
+                .iter()
+                .any(|c| matches!(c, Constant::Replace { .. })),
+            _ => false,
+        });
+        let locals = if needs_locals {
+            warpspec_syntax::local_declarations(&module, &src)
+                .ok_or_else(|| eyre!("cannot read local definitions in {root}"))?
+        } else {
+            Vec::new()
+        };
+        let mut reserved: HashSet<_> =
+            warpspec_syntax::tlc_interned_names_with_spec_te(spec, &self.library, false)
+                .into_iter()
+                .collect();
+        ensure!(!reserved.is_empty(), "cannot resolve names in {root}");
+        let names = ReplayNames::reserve(&mut reserved);
+        let (body, config) = render(root, &names, &locals, &cfg, &trace)?;
+        draft.exploration = Some(save(&dir, root, &reserved, &body, &config)?);
         Ok(())
     }
 }
 
 // keep earlier traces when two checks finish in the same second
-fn save(dir: &Path, root: &str, body: &str, config: &str) -> Result<PathBuf> {
+fn save(
+    dir: &Path,
+    root: &str,
+    reserved: &HashSet<String>,
+    body: &str,
+    config: &str,
+) -> Result<PathBuf> {
     let mut stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs();
     loop {
         let name = format!("{root}_TTrace_{stamp}");
         let path = dir.join(format!("{name}.tla"));
         let cfg = path.with_extension("cfg");
         stamp += 1;
-        if cfg.exists() {
+        if reserved.contains(&name) || cfg.exists() {
             continue;
         }
         let mut file = match fs::File::create_new(&path) {
@@ -223,7 +247,67 @@ fn constants(cfg: &cfg::Config, config: &mut String) -> Result<()> {
     Ok(())
 }
 
-fn render(root: &str, pos: &str, cfg: &cfg::Config, trace: &Trace) -> Result<(String, String)> {
+struct ReplayNames {
+    pos: String,
+    expression: String,
+    trace: String,
+    binding: String,
+    init: String,
+    next: String,
+    inv: String,
+    prop: String,
+    start: String,
+    end: String,
+    toolbox: bool,
+}
+
+impl ReplayNames {
+    fn reserve(reserved: &mut HashSet<String>) -> Self {
+        // Toolbox exports both names. A spec can already define either of them
+        let toolbox = !reserved.contains("_TETrace") && !reserved.contains("_TEPosition");
+        let mut fresh = |base: &str| {
+            let mut name = base.to_owned();
+            while !reserved.insert(name.clone()) {
+                name.push('_');
+            }
+            name
+        };
+        Self {
+            pos: fresh("_TTracePosition"),
+            expression: fresh("_expression"),
+            trace: fresh("_trace"),
+            binding: fresh("_TETrace"),
+            init: fresh("_init"),
+            next: fresh("_next"),
+            inv: fresh("_inv"),
+            prop: fresh("_prop"),
+            start: fresh("_TTraceLassoStart"),
+            end: fresh("_TTraceLassoEnd"),
+            toolbox,
+        }
+    }
+}
+
+fn render(
+    root: &str,
+    names: &ReplayNames,
+    locals: &[&str],
+    cfg: &cfg::Config,
+    trace: &Trace,
+) -> Result<(String, String)> {
+    let ReplayNames {
+        pos,
+        expression,
+        trace: trace_name,
+        binding,
+        init,
+        next,
+        inv,
+        prop,
+        start,
+        end,
+        toolbox,
+    } = names;
     let states = &trace.states;
     let first = states.first().ok_or_else(|| eyre!("empty trace"))?;
     let vars = first
@@ -232,19 +316,25 @@ fn render(root: &str, pos: &str, cfg: &cfg::Config, trace: &Trace) -> Result<(St
         .map(|(k, _)| k.as_str())
         .collect::<Vec<_>>();
     ensure!(!vars.is_empty(), "missing trace variables");
-    let mut body =
-        format!("EXTENDS Sequences, TLCExt, {root}, Toolbox, Naturals, Integers, TLC\n\n");
+    let extra = if *toolbox { ", Toolbox" } else { "" };
+    let mut body = format!("EXTENDS Sequences, TLCExt, {root}{extra}, Naturals, Integers, TLC\n\n");
+    for local in locals {
+        writeln!(body, "{local}")?;
+    }
+    if !toolbox {
+        writeln!(body, "CONSTANT {binding}")?;
+    }
     let mut config = String::new();
     constants(cfg, &mut config)?;
     writeln!(body, "VARIABLE {pos}")?;
-    let expression = vars
+    let fields = vars
         .iter()
         .map(|k| format!("{k} |-> {k}"))
         .collect::<Vec<_>>()
         .join(", ");
     writeln!(
         body,
-        "_expression == [{expression}]\n----\n\n_trace ==\n    <<"
+        "{expression} == [{fields}]\n----\n\n{trace_name} ==\n    <<"
     )?;
     for (index, state) in states.iter().enumerate() {
         ensure!(
@@ -272,53 +362,52 @@ fn render(root: &str, pos: &str, cfg: &cfg::Config, trace: &Trace) -> Result<(St
     let close = trace.steps.last().filter(|step| step.to <= step.from);
     let lasso = close.filter(|step| step.to < step.from);
     if let Some(step) = lasso {
-        writeln!(body, "CONSTANTS _TTraceLassoStart, _TTraceLassoEnd")?;
+        writeln!(body, "CONSTANTS {start}, {end}")?;
         writeln!(
             config,
-            "CONSTANTS\n    _TTraceLassoStart = {}\n    _TTraceLassoEnd = {}",
+            "CONSTANTS\n    {start} = {}\n    {end} = {}",
             step.to + 1,
             states.len()
         )?;
     }
     // the same state can occur at several positions before the loop closes
     match close {
-        None => writeln!(body, "_inv == ~({pos} = Len(_TETrace))")?,
-        Some(_) if lasso.is_none() => writeln!(body, "_prop == ~<>[]({pos} = Len(_TETrace))")?,
+        None => writeln!(body, "{inv} == ~({pos} = Len({binding}))")?,
+        Some(_) if lasso.is_none() => writeln!(body, "{prop} == ~<>[]({pos} = Len({binding}))")?,
         Some(_) => writeln!(
             body,
-            "_prop == ~(([]<>({pos} = _TTraceLassoEnd)) /\\ ([]<>({pos} = _TTraceLassoStart)))"
+            "{prop} == ~(([]<>({pos} = {end})) /\\ ([]<>({pos} = {start})))"
         )?,
     }
-    writeln!(
-        config,
-        "\\* {}",
-        if close.is_some() {
-            "PROPERTY _prop"
-        } else {
-            "INVARIANT _inv"
-        }
-    )?;
-    body.push_str("----\n\n_init ==\n");
-    for v in &vars {
-        writeln!(body, "    /\\ {v} = _TETrace[1].{v}")?;
+    if close.is_some() {
+        writeln!(config, "\\* PROPERTY {prop}")?;
+    } else {
+        writeln!(config, "\\* INVARIANT {inv}")?;
     }
-    writeln!(body, "    /\\ {pos} = 1\n----\n\n_next ==")?;
+    writeln!(body, "----\n\n{init} ==")?;
+    for v in &vars {
+        writeln!(body, "    /\\ {v} = {binding}[1].{v}")?;
+    }
+    writeln!(body, "    /\\ {pos} = 1\n----\n\n{next} ==")?;
     if lasso.is_some() {
         writeln!(
             body,
-            "    /\\ {pos}' = IF {pos} = _TTraceLassoEnd THEN _TTraceLassoStart ELSE {pos} + 1"
+            "    /\\ {pos}' = IF {pos} = {end} THEN {start} ELSE {pos} + 1"
         )?;
     } else {
         writeln!(
             body,
-            "    /\\ {pos} < Len(_TETrace)\n    /\\ {pos}' = {pos} + 1"
+            "    /\\ {pos} < Len({binding})\n    /\\ {pos}' = {pos} + 1"
         )?;
     }
     for v in &vars {
-        writeln!(body, "    /\\ {v}' = _TETrace[{pos}'].{v}")?;
+        writeln!(body, "    /\\ {v}' = {binding}[{pos}'].{v}")?;
     }
-    config.push_str("CHECK_DEADLOCK FALSE\nINIT _init\nNEXT _next\n");
-    config.push_str("CONSTANT _TETrace <- _trace\nALIAS _expression\n");
+    writeln!(config, "CHECK_DEADLOCK FALSE\nINIT {init}\nNEXT {next}")?;
+    writeln!(
+        config,
+        "CONSTANT {binding} <- {trace_name}\nALIAS {expression}"
+    )?;
     body.push_str("====");
     Ok((body, config))
 }

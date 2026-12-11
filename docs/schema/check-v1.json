@@ -30,6 +30,7 @@
     "spec": { "type": ["string", "null"], "description": "The spec, absolute once it resolved" },
     "cfg": { "type": ["string", "null"] },
     "trace_exploration": { "type": "string", "description": "Path to the generated trace exploration module, when written" },
+    "generate_spec_te": { "type": "boolean", "description": "Whether the check loaded TLC's trace module at startup, for replay of a recorded trace" },
     "backend": { "enum": ["cpu", "gpu", "metal", null] },
     "cpu_backend": {
       "enum": ["jit", "interp", "c", "rustc", null],

@@ -371,6 +371,32 @@ pub fn module_end(src: &str) -> Option<usize> {
         .map(|t| t.start as usize)
 }
 
+/// Source of the outer module's LOCAL definitions and instances in declaration order
+pub fn local_declarations<'s>(module: &ast::Module, src: &'s str) -> Option<Vec<&'s str>> {
+    let tokens = lexer::lex(src).tokens;
+    module
+        .units
+        .iter()
+        .filter_map(|unit| match unit {
+            ast::Unit::Def(def) if def.local => Some(def.range),
+            ast::Unit::Instance {
+                local: true,
+                instance,
+            } => Some(instance.range),
+            _ => None,
+        })
+        .map(|r| {
+            let start = tokens
+                .partition_point(|t| (t.begin_line, t.begin_col) < (r.begin_line, r.begin_col));
+            let end =
+                tokens.partition_point(|t| (t.end_line, t.end_col) <= (r.end_line, r.end_col));
+            let first = tokens.get(start)?;
+            let last = tokens.get(end.checked_sub(1)?)?;
+            src.get(first.start as usize..last.end as usize)
+        })
+        .collect()
+}
+
 /// A file's tokens and string values in text order, from its first module's start through
 /// its last module's end. SANY's parser interns each token's text as it reads it, operator
 /// symbols, numbers and punctuation alike, except a string, whose value the semantic pass

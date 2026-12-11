@@ -874,3 +874,191 @@ Safe == y = 0
     assert!(report["trace_exploration"].is_null());
     assert!(report["trace"].is_null());
 }
+
+fn generate_and_recheck(
+    root: &Path,
+    spec: &str,
+    exit: i32,
+    generated: u64,
+    distinct: u64,
+) -> (String, String) {
+    let report: Value = serde_json::from_str(&run(
+        root,
+        &["check", spec, "--generate-spec-te", "--cpu", "--json"],
+        exit,
+    ))
+    .unwrap();
+    let file = report["trace_exploration"].as_str().unwrap();
+    let path = Path::new(file);
+    let result: Value =
+        serde_json::from_str(&run(root, &["check", file, "--cpu", "--json"], 0)).unwrap();
+    assert_eq!(result["stats"]["generated"], generated);
+    assert_eq!(result["stats"]["distinct"], distinct);
+    check_tlc(
+        root,
+        path.file_stem().unwrap().to_str().unwrap(),
+        0,
+        generated,
+        distinct,
+    );
+    (
+        fs::read_to_string(path).unwrap(),
+        fs::read_to_string(path.with_extension("cfg")).unwrap(),
+    )
+}
+
+#[test]
+fn replay_reserves_operators_constants_and_toolbox_names() {
+    let d = model("SPECIFICATION Spec PROPERTY Live");
+    let spec = d.path().join("Count.tla");
+    let original = fs::read_to_string(&spec).unwrap();
+    let extra = r#"_expression == 1
+_trace == 1
+_init == 1
+_next == 1
+_next_ == 1
+_inv == 1
+_prop == 1
+_TTracePosition == 1
+_TTraceLassoStart == 1
+_TTraceLassoEnd == 1
+_TETrace == 1
+_TEPosition == 1
+===="#;
+    fs::write(&spec, original.replace("====", extra)).unwrap();
+    let (body, cfg) = generate_and_recheck(d.path(), "Count.tla", 13, 5, 4);
+    assert!(body.contains("VARIABLE _TTracePosition_"));
+    assert!(body.contains("CONSTANTS _TTraceLassoStart_, _TTraceLassoEnd_"));
+    assert!(body.contains("_next__ =="));
+    assert!(body.contains("_prop_ =="));
+    assert!(
+        cfg.contains(
+            "INIT _init_\nNEXT _next__\nCONSTANT _TETrace_ <- _trace_\nALIAS _expression_"
+        )
+    );
+    assert!(cfg.contains("\\* PROPERTY _prop_"));
+    fs::write(
+        d.path().join("Count.cfg"),
+        "CONSTANT N = 3 INIT Init NEXT Next INVARIANT Safe",
+    )
+    .unwrap();
+    let (body, cfg) = generate_and_recheck(d.path(), "Count.tla", 12, 3, 3);
+    assert!(body.contains("_inv_ =="));
+    assert!(cfg.contains("\\* INVARIANT _inv_"));
+}
+
+#[test]
+fn replay_keeps_local_replacements_and_their_dependencies() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("Hidden.tla"),
+        r#"---- MODULE Hidden ----
+EXTENDS Naturals
+CONSTANT N
+LOCAL Base == 1
+LOCAL Limit ==
+    Base + 1
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1
+Safe == x < N
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("Hidden.cfg"),
+        "CONSTANT N <- Limit\nINIT Init NEXT Next INVARIANT Safe",
+    )
+    .unwrap();
+    let (body, cfg) = generate_and_recheck(d.path(), "Hidden.tla", 12, 3, 3);
+    assert!(body.contains("LOCAL Base == 1\nLOCAL Limit ==\n    Base + 1"));
+    assert!(cfg.contains("N <- Limit"));
+}
+
+#[test]
+fn replay_recovers_tlc_string_order_for_choose_and_watches() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("Order.tla"),
+        r#"---- MODULE Order ----
+VARIABLE x
+Pick == CHOOSE v \in {"open","state"} : TRUE
+Init == x = Pick
+Next == x' = x
+Safe == x = "none"
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("Order.cfg"),
+        "INIT Init NEXT Next INVARIANT Safe",
+    )
+    .unwrap();
+    for (flag, expected) in [
+        ("-tool", "\"open\""),
+        ("-noTE", "\"open\""),
+        ("-generateSpecTE", "\"state\""),
+    ] {
+        run(
+            d.path(),
+            &["tlc", flag, "-dumpTrace", "json", "dump.json", "Order"],
+            12,
+        );
+        let mut c = Client::start(d.path(), json!({"spec":"Order.tla","trace":"dump.json"}));
+        assert_eq!(c.eval("x"), expected);
+        assert_eq!(c.eval("Pick"), expected);
+        c.end("disconnect");
+    }
+}
+
+#[test]
+fn report_and_explicit_load_settings_control_watches_when_states_match_both_orders() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("Order_TTrace_1.tla"),
+        r#"---- MODULE Order_TTrace_1 ----
+VARIABLE x
+Pick == CHOOSE v \in {"open","state"} : TRUE
+Init == x = 1
+Next == x' = x
+Safe == x = 2
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("Order_TTrace_1.cfg"),
+        "INIT Init NEXT Next INVARIANT Safe",
+    )
+    .unwrap();
+    let report = run(
+        d.path(),
+        &[
+            "check",
+            "Order_TTrace_1.tla",
+            "--cpu",
+            "--json",
+            "--generate-spec-te",
+        ],
+        12,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&report).unwrap()["generate_spec_te"],
+        true
+    );
+    fs::write(d.path().join("report.json"), report).unwrap();
+    let mut c = Client::start(
+        d.path(),
+        json!({"spec":"Order_TTrace_1.tla","trace":"report.json"}),
+    );
+    assert_eq!(c.eval("Pick"), "\"state\"");
+    c.end("disconnect");
+    let mut c = Client::start(
+        d.path(),
+        json!({"spec":"Order_TTrace_1.tla","trace":"report.json","generateSpecTE":false}),
+    );
+    assert_eq!(c.eval("Pick"), "\"open\"");
+    c.end("disconnect");
+}

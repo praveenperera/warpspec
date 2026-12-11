@@ -128,6 +128,8 @@ struct Launch {
     cfg: Option<PathBuf>,
     #[serde(alias = "traceFile")]
     trace: Option<PathBuf>,
+    #[serde(rename = "generateSpecTE")]
+    generate_spec_te: Option<bool>,
 }
 
 struct Session<'p> {
@@ -148,7 +150,7 @@ enum Phase<'a> {
 fn serve(mut input: impl BufRead, stream: impl Write) -> Result<()> {
     let mut out = Output { stream, seq: 0 };
     let mut phase = Phase::New;
-    let mut model;
+    let mut models;
     while let Some(r) = read(&mut input)? {
         match (phase, r.command.as_str()) {
             (_, "disconnect" | "terminate") => {
@@ -168,34 +170,9 @@ fn serve(mut input: impl BufRead, stream: impl Write) -> Result<()> {
                 phase = Phase::Initialized;
             }
             (Phase::Initialized, "launch") => {
-                let launch = || -> Result<_> {
-                    let launch: Launch = serde_json::from_value(r.arguments.clone())?;
-                    let inputs = Inputs::resolve(&launch.spec, launch.cfg.as_deref())
-                        .map_err(|s| eyre!(s.message))?;
-                    let model = Model::open(&inputs.spec, &inputs.cfg).map_err(interp_error)?;
-                    Ok((model, inputs.spec, launch.trace))
-                };
+                models = [None, None];
                 phase = Phase::Initialized;
-                let (loaded, spec, trace) = match launch() {
-                    Ok(v) => v,
-                    Err(e) => {
-                        out.reply(&r, Err(e))?;
-                        continue;
-                    }
-                };
-                model = loaded;
-                let session = || -> Result<_> {
-                    let mut path = model.start().map_err(interp_error)?;
-                    let mode = replay::Mode::load(trace, &mut path)?;
-                    Ok(Session {
-                        path,
-                        info: SpecInfo::load(&spec, &[]),
-                        spec,
-                        mode,
-                        cursor: 0,
-                    })
-                };
-                match session() {
+                match Session::launch(&mut models, &r.arguments) {
                     Ok(s) => {
                         phase = Phase::Configuring(s);
                         out.reply(&r, Ok(json!({})))?;
@@ -254,7 +231,43 @@ fn variable(name: &str, value: impl ToString) -> Value {
     json!({"name":name,"value":value.to_string(),"variablesReference":0})
 }
 
-impl Session<'_> {
+impl<'p> Session<'p> {
+    fn launch(models: &'p mut [Option<Model>; 2], args: &Value) -> Result<Self> {
+        let launch: Launch = serde_json::from_value(args.clone())?;
+        let inputs =
+            Inputs::resolve(&launch.spec, launch.cfg.as_deref()).map_err(|s| eyre!(s.message))?;
+        let recording = launch
+            .trace
+            .as_deref()
+            .map(replay::Recording::read)
+            .transpose()?;
+        let setting = launch
+            .generate_spec_te
+            .or_else(|| recording.as_ref().and_then(|r| r.generate_spec_te));
+        let enabled = setting.unwrap_or_else(|| !warpspec_interp::is_te_spec_file(&inputs.spec));
+        let start = |slot: &'p mut Option<Model>, enabled| -> Result<Self> {
+            let model =
+                slot.insert(Model::open(&inputs.spec, &inputs.cfg, enabled).map_err(interp_error)?);
+            let mut path = model.start().map_err(interp_error)?;
+            let mode = replay::Mode::load(recording.as_ref(), &mut path)?;
+            Ok(Self {
+                path,
+                info: SpecInfo::load(&inputs.spec, &[]),
+                spec: inputs.spec.clone(),
+                mode,
+                cursor: 0,
+            })
+        };
+        // TLC dumps omit startup flags. Only accept an alternative that replays the entire trace
+        let [first, alternate] = models;
+        match start(first, enabled) {
+            Err(original) if recording.is_some() && setting.is_none() => {
+                start(alternate, !enabled).map_err(|_| original)
+            }
+            result => result,
+        }
+    }
+
     fn advance(&mut self) -> Result<bool> {
         if self.cursor + 1 == self.path.count()
             && (self.mode.is_replay() || !self.path.advance(Select::First).map_err(interp_error)?)
