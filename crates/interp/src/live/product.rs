@@ -1677,6 +1677,8 @@ mod tests {
             tableau_props: Vec::new(),
             tableau_atoms: Vec::new(),
             source_atoms: Vec::new(),
+            live_effects: false,
+            schedule: Default::default(),
         };
 
         // under VIEW without a tableau, two parallel edges 0 -> 1 carry different fairness bits
