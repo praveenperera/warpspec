@@ -12,6 +12,8 @@ pub use warpspec_modules::{all, source};
 /// module; those it computes as the Java does are in [`crate::java`]
 const REFUSED: &[(&str, &[&str])] = &[
     ("TLCExt", &["TLCEvalDefinition"]),
+    ("Graphs", &["IsStronglyConnected", "SimplePath"]),
+    ("UndirectedGraphs", &["AreConnectedIn", "SimplePath"]),
     // a Java layout library's coordinates
     ("SVG", &["NodesOfDirectedMultiGraph"]),
     ("ShiViz", &["Host", "Clock"]),

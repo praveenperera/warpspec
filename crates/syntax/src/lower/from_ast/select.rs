@@ -663,6 +663,7 @@ impl Lowerer<'_> {
                 op_arity,
                 body,
                 in_recursive: false,
+                origin: None,
             }));
         }
         Ok(out)

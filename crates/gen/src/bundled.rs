@@ -336,6 +336,7 @@ pub fn refuse_modified_java(m: &mut Module, differs: &[&str]) {
                     vec![Ast::Str(format!("{}!{}", m.name, d.name))],
                 ),
                 in_recursive: d.in_recursive,
+                origin: d.origin.clone(),
             });
         }
     }
@@ -503,12 +504,12 @@ pub fn refused(module: &str, op: &str) -> bool {
         .any(|(m, ops)| *m == module && ops.contains(&op))
 }
 
-/// Whether the Java of refused operator `op` (`Module!Op`) evaluates its arguments itself and
-/// catches their errors, as `AssertError(msg, e)` holds exactly when evaluating `e` fails with
-/// `msg`: an argument's error is then no error of the call, so the call is refused before its
-/// arguments are evaluated
+/// Whether the Java of refused operator `op` (`Module!Op`) catches or defers evaluating its
+/// arguments (as `AssertError(msg, e)` catches `e`'s error and `TLCDefer(e)` returns `TRUE`
+/// without evaluating `e` inline): an argument's error is then no error of the call, so the
+/// call is refused before its arguments are evaluated
 pub fn catches_argument_errors(op: &str) -> bool {
-    op == "TLCExt!AssertError"
+    matches!(op, "TLCExt!AssertError" | "TLCExt!TLCDefer")
 }
 
 const OVERRIDE_ERROR: &str = "is implemented by TLC in Java";
@@ -623,6 +624,7 @@ pub fn refuse_overrides(m: &mut Module) {
                 op_arity: d.op_arity.clone(),
                 body: Ast::Apply(JAVA_OVERRIDE.into(), args),
                 in_recursive: d.in_recursive,
+                origin: d.origin.clone(),
             });
         }
     }
@@ -656,6 +658,7 @@ pub fn refuse_qualified_natives(m: &mut Module, builtin_text: &HashSet<String>) 
                     vec![Ast::Str(format!("{om}!{on}"))],
                 ),
                 in_recursive: d.in_recursive,
+                origin: d.origin.clone(),
             });
         }
     }

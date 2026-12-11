@@ -105,6 +105,7 @@ fn plain(name: &str, body: Ast) -> Rc<Def> {
         op_arity: vec![],
         body,
         in_recursive: false,
+        origin: None,
     })
 }
 
@@ -566,6 +567,7 @@ Inner == LET H == /\ x > 0
                 op_arity: vec![0],
                 body: bin("+", id("b"), id("t")),
                 in_recursive: false,
+                origin: None,
             }),
         ]
     };

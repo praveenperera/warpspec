@@ -471,6 +471,7 @@ impl Lowerer<'_> {
                         op_arity: vec![],
                         body: e.clone(),
                         in_recursive: false,
+                        origin: None,
                     }));
                     self.add_selections(&Target::statement(n, expr), false, out)?;
                 }
@@ -492,6 +493,7 @@ impl Lowerer<'_> {
                         op_arity: vec![],
                         body,
                         in_recursive: false,
+                        origin: None,
                     }));
                     self.add_selections(&Target::statement(n, e), false, out)?;
                 }
@@ -556,6 +558,7 @@ impl Lowerer<'_> {
                 op_arity: params.iter().map(|p| p.arity).collect(),
                 body: self.expr(body)?,
                 in_recursive,
+                origin: None,
             })]),
             DefKind::Fcn { bounds, body } => {
                 let bounds = self.bounds(bounds)?;
@@ -1025,6 +1028,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
                     op_arity: vec![],
                     body: nth(&part(j), i),
                     in_recursive: false,
+                    origin: None,
                 }));
             }
         } else {
@@ -1034,6 +1038,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
                 op_arity: vec![],
                 body: part(j),
                 in_recursive: false,
+                origin: None,
             }));
         }
     }
@@ -1058,6 +1063,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
             op_arity: vec![0],
             body: app_body,
             in_recursive: false,
+            origin: None,
         }),
         Rc::new(Def {
             name,
@@ -1065,6 +1071,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
             op_arity: vec![],
             body: whole,
             in_recursive,
+            origin: None,
         }),
     ]
 }

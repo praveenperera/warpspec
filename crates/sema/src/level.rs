@@ -968,6 +968,7 @@ mod tests {
             op_arity: vec![0; params.len()],
             body,
             in_recursive: false,
+            origin: None,
         })
     }
 
@@ -991,6 +992,7 @@ mod tests {
                 op_arity: vec![1, 0],
                 body: app("F", vec![id("a")]),
                 in_recursive: false,
+                origin: None,
             }),
         ];
         Module {

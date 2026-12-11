@@ -551,6 +551,7 @@ fn load(
                     op_arity: vec![],
                     body: d.body.clone(),
                     in_recursive: d.in_recursive,
+                    origin: d.origin.clone(),
                 })
             })
         })
@@ -940,10 +941,11 @@ fn expand_let_instances(
                     skipped.push(inst.module.clone());
                     return Ok(Ast::Let(Vec::new(), Box::new(body)));
                 }
-                if !inst.name.is_empty() {
-                    for g in &mut group {
-                        bundled::refuse_qualified_natives(g, &uses.builtin_text);
-                    }
+                // local LET definitions from any LET INSTANCE (named or bare) shadow top-level
+                // native operators in staging, so refuse native overrides rather than staging
+                // their pure TLA+ definitions
+                for g in &mut group {
+                    bundled::refuse_qualified_natives(g, &uses.builtin_text);
                 }
                 let _ = rename_local_clashes(&mut group, uses, &inst.module, &HashSet::new());
                 let has_vars = group.iter().any(|g| !g.variables.is_empty());
@@ -1051,6 +1053,7 @@ fn expand_let_instances(
             op_arity: renamed.op_arity,
             in_recursive: renamed.in_recursive,
             body: walk(sources, &m_name, &renamed.body, uses, skipped)?,
+            origin: renamed.origin,
         }));
     }
     m.defs = defs;
@@ -1215,6 +1218,7 @@ fn standard_alias(name: String, d: &Def) -> Rc<Def> {
         op_arity: d.op_arity.clone(),
         body,
         in_recursive: d.in_recursive,
+        origin: d.origin.clone(),
     })
 }
 
@@ -1419,6 +1423,7 @@ fn rename_local_clashes(
                     op_arity: d.op_arity.clone(),
                     body: rename(&d.body, &x, &y)?,
                     in_recursive: d.in_recursive,
+                    origin: d.origin.clone(),
                 }))
             })
             .collect();
@@ -1954,6 +1959,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
                 op_arity: d.op_arity.clone(),
                 body: Ast::Ident(name.clone()),
                 in_recursive: d.in_recursive,
+                origin: d.origin.clone(),
             });
         }
         // a standard operator the root module's scope holds, such as Len, which no loaded
@@ -1969,6 +1975,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
                 params: (0..k).map(|i| format!("a{i}")).collect(),
                 body: Ast::Ident(name.clone()),
                 in_recursive: false,
+                origin: None,
             }));
             standard_values.push((n.clone(), def));
             found = true;
@@ -2287,6 +2294,7 @@ fn resolve_standard_substitutions(
                     params,
                     body,
                     in_recursive: false,
+                    origin: None,
                 }));
         }
     }
@@ -2467,6 +2475,7 @@ fn follow_internal_refs(
                         op_arity: d.op_arity.clone(),
                         body,
                         in_recursive: d.in_recursive,
+                        origin: d.origin.clone(),
                     });
                 }
                 (None, Some(m)) if !unread(&d.body) => bail!(
@@ -2542,6 +2551,7 @@ fn apply_body_overrides(
             op_arity: d.op_arity.clone(),
             body,
             in_recursive: d.in_recursive,
+            origin: d.origin.clone(),
         })
     };
     let mut applied = vec![false; winners.len()];
@@ -2652,6 +2662,7 @@ fn rename_standard_uses(
             op_arity: d.op_arity.clone(),
             body,
             in_recursive: d.in_recursive,
+            origin: d.origin.clone(),
         })
     };
     let sharing = scopes.sharing_body(body, shadowed);

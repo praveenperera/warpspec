@@ -366,3 +366,6 @@ mod replay_raise;
 
 #[path = "soundness_audit/gen_error_class.rs"]
 mod gen_error_class;
+
+#[path = "soundness_audit/let_instance_java.rs"]
+mod let_instance_java;

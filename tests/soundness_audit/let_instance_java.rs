@@ -1,0 +1,256 @@
+//! Java module overrides reached through `LET I == INSTANCE Mod` and `Graphs!AreConnectedIn`
+//! argument validation (TLC 2026.12.01 with CommunityModules). Expanding a `LET`-scoped
+//! `INSTANCE` into a local `LET` once dropped each expanded definition's `(origin_module,
+//! origin_name)`, so the interpreter evaluated the pure TLA+ body instead of TLC's Java
+//! override (failing `Graphs!AreConnectedIn` with `Seq(...) is not enumerable` exit 76 on
+//! `MCEWD687a` instead of checking `TreeWithRoot` and finding the temporal violation, or
+//! mis-evaluating `Bags!IsABag`, `BagsExt!FoldBag`, and `TLCExt!TLCDefer`). Unimplemented
+//! Java overrides (`Graphs!SimplePath`, `Graphs!IsStronglyConnected`, `UndirectedGraphs!SimplePath`,
+//! `UndirectedGraphs!AreConnectedIn`) must also be refused cleanly rather than falling back to
+//! their unenumerable `Seq(G.node)` definitions, and `Graphs!AreConnectedIn` validates both
+//! `node` and `edge` set fields up front as `AbstractGraphs.toGraph` does
+
+use crate::support::{Verdict, assert_verdict, assert_verdict_past};
+
+const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+/// `LET G == INSTANCE Graphs` dispatches `G!AreConnectedIn` (directly and inside
+/// `G!IsTreeWithRoot`) to TLC's Java override in the interpreter while the compiled tiers
+/// refuse qualified native operators cleanly (exit 1). Confirmed with TLC 2026.12.01:
+/// 2 distinct, 3 generated states (exit 0)
+#[test]
+fn let_instance_graphs_dispatches_are_connected_in() {
+    let tla = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \\/ (x = 0 /\\ x' = 1)
+        \\/ (x = 1 /\\ UNCHANGED x)
+Inv ==
+  LET G == INSTANCE Graphs
+      T == [node |-> {1, 2}, edge |-> {<<2, 1>>}]
+      Bad == [node |-> {1, 2}, edge |-> {}]
+  IN /\\ G!IsTreeWithRoot(T, 1)
+     /\\ ~G!IsTreeWithRoot(Bad, 1)
+     /\\ G!AreConnectedIn(2, 1, T)
+     /\\ ~G!AreConnectedIn(1, 2, T)
+====
+";
+    assert_verdict_past(
+        "LET G == INSTANCE Graphs",
+        tla,
+        CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::Ok(2, 3),
+    );
+}
+
+/// Nested `INSTANCE`: a helper module using `LET G == INSTANCE Graphs` instantiated by the
+/// root module preserves `Def.origin` across `lower::expand` rewrites. Confirmed with TLC
+/// 2026.12.01: 1 distinct, 2 generated states (exit 0)
+#[test]
+fn nested_instance_preserves_let_instance_java_origin() {
+    let helper = "---- MODULE Helper ----
+EXTENDS Naturals
+TreeCheck(g, r) ==
+  LET G == INSTANCE Graphs
+  IN G!IsTreeWithRoot(g, r)
+====
+";
+    let main = "---- MODULE M ----
+EXTENDS Naturals
+H == INSTANCE Helper
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == H!TreeCheck([node |-> {1, 2}, edge |-> {<<2, 1>>}], 1)
+====
+";
+    assert_verdict_past(
+        "nested INSTANCE of LET G == INSTANCE Graphs",
+        main,
+        CFG,
+        &[("Helper", helper)],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+}
+
+/// Value-level (`Bags!IsABag`), higher-order (`BagsExt!FoldBag`), and lazy-argument
+/// (`TLCExt!TLCDefer`) Java overrides all dispatch through `LET I == INSTANCE Mod` in the
+/// interpreter rather than evaluating the pure TLA+ bodies (where `IsABag(1)` fails on
+/// `DOMAIN 1`, `FoldBag` gives 34 instead of 14, and `TLCDefer(1 \div 0)` divides by zero).
+/// Confirmed with TLC 2026.12.01: each passes with 1 distinct, 2 generated states (exit 0)
+#[test]
+fn let_instance_dispatches_value_higher_order_and_lazy_java_overrides() {
+    let bags = "---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET B == INSTANCE Bags IN ~B!IsABag(1) /\\ B!IsABag(1 :> 2)
+====
+";
+    assert_verdict_past(
+        "LET B == INSTANCE Bags IsABag",
+        bags,
+        CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+
+    let fold_bag = "---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET B == INSTANCE BagsExt IN B!FoldBag(LAMBDA a, k : a + k, 10, (1 :> 2) @@ (2 :> 1)) = 14
+====
+";
+    assert_verdict_past(
+        "LET B == INSTANCE BagsExt FoldBag",
+        fold_bag,
+        CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+
+    let defer = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET E == INSTANCE TLCExt IN E!TLCDefer(1 \\div 0)
+====
+";
+    assert_verdict_past(
+        "LET E == INSTANCE TLCExt TLCDefer",
+        defer,
+        CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+}
+
+/// Unimplemented Java overrides (`Graphs!SimplePath`, `UndirectedGraphs!AreConnectedIn`) are
+/// refused cleanly (exit 1) both directly and via `LET I == INSTANCE Mod` on every backend,
+/// never falling through to `Seq(G.node)` (exit 76)
+#[test]
+fn unimplemented_graph_java_overrides_refuse_cleanly() {
+    let direct = "---- MODULE M ----
+EXTENDS Naturals, Graphs
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == SimplePath([node |-> {1, 2}, edge |-> {<<1, 2>>}]) # {}
+====
+";
+    assert_verdict(
+        "direct Graphs!SimplePath",
+        direct,
+        CFG,
+        &[],
+        Verdict::Refused,
+    );
+
+    let via_let = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET G == INSTANCE Graphs IN G!SimplePath([node |-> {1, 2}, edge |-> {<<1, 2>>}]) # {}
+====
+";
+    assert_verdict(
+        "LET G == INSTANCE Graphs SimplePath",
+        via_let,
+        CFG,
+        &[],
+        Verdict::Refused,
+    );
+
+    let undirected = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET U == INSTANCE UndirectedGraphs IN U!AreConnectedIn(1, 2, [node |-> {1, 2}, edge |-> {{1, 2}}])
+====
+";
+    assert_verdict(
+        "LET U == INSTANCE UndirectedGraphs AreConnectedIn",
+        undirected,
+        CFG,
+        &[],
+        Verdict::Refused,
+    );
+}
+
+/// `Graphs!AreConnectedIn` validates the graph record (`toGraph`, including both `node` and
+/// `edge` being sets) before checking `m = n` or membership, and accepts string-domain
+/// functions as graph records and `1..2`-domain functions as 2-tuple edges, matching
+/// CommunityModules' `AbstractGraphs.java`. Confirmed with TLC 2026.12.01: bad `edge` fails
+/// evaluation (exit 75), function-record + function-tuple edge passes (1 distinct, 2 generated)
+#[test]
+fn are_connected_in_matches_abstract_graphs_validation() {
+    let bad_edge = "---- MODULE M ----
+EXTENDS Naturals, Graphs
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == AreConnectedIn(1, 1, [node |-> {1}, edge |-> 42])
+====
+";
+    assert_verdict(
+        "AreConnectedIn non-set edge field",
+        bad_edge,
+        CFG,
+        &[],
+        Verdict::Error(75),
+    );
+
+    let fn_record = "---- MODULE M ----
+EXTENDS Naturals, Graphs
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv ==
+  LET g == [k \\in {\"node\", \"edge\"} |-> IF k = \"node\" THEN {1, 2} ELSE {[i \\in 1..2 |-> i]}]
+  IN AreConnectedIn(1, 2, g) /\\ ~AreConnectedIn(2, 1, g)
+====
+";
+    assert_verdict(
+        "AreConnectedIn function record and 1..2 function edge",
+        fn_record,
+        CFG,
+        &[],
+        Verdict::Ok(1, 2),
+    );
+}
+
+/// Unused `LET E == INSTANCE TLCExt` bindings (`E!Trace`, `E!CounterExample`) do not falsely
+/// mark a constant `VIEW` as state-level or trigger trace collection. Confirmed with TLC
+/// 2026.12.01: 1 distinct, 2 generated states (exit 0)
+#[test]
+fn unused_let_instance_tlcext_bindings_stay_inert() {
+    let tla = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET E == INSTANCE TLCExt IN E!TLCDefer(TRUE)
+====
+";
+    assert_verdict_past(
+        "unused LET E == INSTANCE TLCExt",
+        tla,
+        CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::Ok(1, 2),
+    );
+}

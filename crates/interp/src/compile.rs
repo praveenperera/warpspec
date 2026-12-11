@@ -107,6 +107,15 @@ enum Entry {
     OpParam,
     /// A LET definition with these parameter arities
     LetDef(Rc<[u32]>),
+    /// A LET-instantiated Java-overridden operator, inlined where applied like `Globals::natives`
+    LetNative {
+        bi: Bi,
+        arities: Rc<[u32]>,
+        refusal: Rc<str>,
+    },
+    /// A LET-instantiated Java operator the interpreter refuses, emitted only where referenced so
+    /// unused bindings pulled in by `LET I == INSTANCE Mod` do not trip startup reachability
+    LetRefused(Rc<str>),
 }
 
 /// One frame of names
@@ -254,6 +263,56 @@ pub(crate) fn java_body(bi: Bi, n: usize) -> Expr {
             .map(|idx| Expr::Local(Slot { depth: 0, idx }))
             .collect(),
     )
+}
+
+/// The compiled body (or refusal) for a definition whose origin `(om, on)` TLC overrides in Java,
+/// shared by module-level definitions and `LET`-expanded `INSTANCE` definitions. When
+/// `inline_nullary` is true, 0-arity `TLCExt!Trace` and `TLCExt!CounterExample` compile to their
+/// builtin node so module-level references stay volatile; inside `LET`, `Entry::LetNative` inlines
+/// them directly at each reference site so unused bindings do not trigger trace collection
+pub(crate) fn java_def_body(
+    om: &str,
+    on: &str,
+    params: &[u32],
+    inline_nullary: bool,
+) -> Option<Expr> {
+    let java = crate::bundled::refused(om, on)
+        || warpspec_sema::shadow::JAVA_DIFFERS
+            .iter()
+            .any(|(m, o)| *m == om && *o == on);
+    match java_override(om, on) {
+        _ if inline_nullary
+            && matches!(
+                Java::of(om, on),
+                Some((Java::TlcTrace | Java::CounterExample, 0))
+            )
+            && params.is_empty() =>
+        {
+            let (op, _) = Java::of(om, on).expect("matched Some");
+            Some(java_body(Bi::Java(op), 0))
+        }
+        _ if let Some((_, n)) = Java::of(om, on) => {
+            if n == params.len() {
+                Some(unsupported(format!(
+                    "{om}!{on} passed as an operator, which the interpreter computes only where it is applied"
+                )))
+            } else {
+                Some(unsupported(format!(
+                    "{om}!{on}, which TLC computes in Java, defined with other parameters"
+                )))
+            }
+        }
+        _ if java => Some(unsupported(format!(
+            "{om}!{on}, which TLC computes in Java"
+        ))),
+        Some((bi, arities)) if arities == params => Some(java_body(bi, arities.len())),
+        // TLC calls the method with the arguments a definition of another signature passes,
+        // which the interpreter does not model
+        Some(_) => Some(unsupported(format!(
+            "{om}!{on}, which TLC computes in Java, defined with other parameters"
+        ))),
+        None => None,
+    }
 }
 
 impl<'a> Compiler<'a> {
@@ -426,9 +485,16 @@ impl<'a> Compiler<'a> {
 
     fn ident(&mut self, name: &str) -> Expr {
         if let Some((slot, e)) = self.lookup(name) {
-            // an operator named without arguments is passed as one, a local all the same
-            let _ = e;
-            return Expr::Local(slot);
+            return match e {
+                Entry::LetNative { bi, arities, .. } if arities.is_empty() => {
+                    Expr::Builtin(bi, Vec::new())
+                }
+                Entry::LetNative { refusal, .. } | Entry::LetRefused(refusal) => {
+                    Expr::Unsupported(refusal)
+                }
+                // an operator named without arguments is passed as one, a local all the same
+                _ => Expr::Local(slot),
+            };
         }
         if let Some(fresh) = self.fresh_var(name) {
             return fresh;
@@ -490,8 +556,13 @@ impl<'a> Compiler<'a> {
         match a {
             Ast::Lambda(ps, body) => self.lambda(ps, body),
             Ast::Ident(n) => {
-                if let Some((slot, _)) = self.lookup(n) {
-                    return Expr::Local(slot);
+                if let Some((slot, e)) = self.lookup(n) {
+                    return match e {
+                        Entry::LetNative { refusal, .. } | Entry::LetRefused(refusal) => {
+                            Expr::Unsupported(refusal)
+                        }
+                        _ => Expr::Local(slot),
+                    };
                 }
                 if self.g.consts.contains_key(n) {
                     return unsupported(format!(
@@ -539,17 +610,55 @@ impl<'a> Compiler<'a> {
         }))
     }
 
+    fn apply_native(&mut self, bi: Bi, arities: &[u32], args: &[Ast]) -> Expr {
+        if bi == Bi::Java(Java::TlcCache) && args.len() == 2 {
+            let prev = self.hit_replace.replace(false);
+            let e0 = self.arg(&args[0], arities[0]);
+            let e0_replaced = self.hit_replace.get();
+            self.hit_replace.set(prev || e0_replaced);
+            if e0_replaced {
+                return unsupported(
+                    "TLCExt!TLCCache over an expression referencing a cfg-replaced operator, whose pre-replacement SANY level differs",
+                );
+            }
+            let e1 = self.arg(&args[1], arities[1]);
+            return Expr::Builtin(bi, vec![e0, e1]);
+        }
+        let args = args
+            .iter()
+            .zip(arities)
+            .map(|(a, &k)| self.arg(a, k))
+            .collect();
+        Expr::Builtin(bi, args)
+    }
+
     fn apply(&mut self, name: &str, args: &[Ast]) -> Expr {
         if let Some((slot, e)) = self.lookup(name) {
-            let args = match e {
-                Entry::LetDef(arities) => args
-                    .iter()
-                    .enumerate()
-                    .map(|(i, a)| self.arg(a, arities.get(i).copied().unwrap_or(0)))
-                    .collect(),
-                _ => args.iter().map(|a| self.arg_guess(a)).collect(),
-            };
-            return Expr::CallLocal(slot, args);
+            match e {
+                Entry::LetNative {
+                    bi,
+                    arities,
+                    refusal,
+                } => {
+                    if arities.len() == args.len() {
+                        return self.apply_native(bi, &arities, args);
+                    }
+                    return Expr::Unsupported(refusal);
+                }
+                Entry::LetRefused(refusal) => return Expr::Unsupported(refusal),
+                Entry::LetDef(arities) => {
+                    let args = args
+                        .iter()
+                        .enumerate()
+                        .map(|(i, a)| self.arg(a, arities.get(i).copied().unwrap_or(0)))
+                        .collect();
+                    return Expr::CallLocal(slot, args);
+                }
+                _ => {
+                    let args = args.iter().map(|a| self.arg_guess(a)).collect();
+                    return Expr::CallLocal(slot, args);
+                }
+            }
         }
         let target = match self.target(name) {
             Ok(t) => t,
@@ -564,25 +673,7 @@ impl<'a> Compiler<'a> {
         if let Some((bi, arities)) = self.g.natives.get(&target)
             && arities.len() == args.len()
         {
-            if *bi == Bi::Java(Java::TlcCache) && args.len() == 2 {
-                let prev = self.hit_replace.replace(false);
-                let e0 = self.arg(&args[0], arities[0]);
-                let e0_replaced = self.hit_replace.get();
-                self.hit_replace.set(prev || e0_replaced);
-                if e0_replaced {
-                    return unsupported(
-                        "TLCExt!TLCCache over an expression referencing a cfg-replaced operator, whose pre-replacement SANY level differs",
-                    );
-                }
-                let e1 = self.arg(&args[1], arities[1]);
-                return Expr::Builtin(*bi, vec![e0, e1]);
-            }
-            let args = args
-                .iter()
-                .zip(arities)
-                .map(|(a, &k)| self.arg(a, k))
-                .collect();
-            return Expr::Builtin(*bi, args);
+            return self.apply_native(*bi, arities, args);
         }
         if let Some(id) = global {
             let here = match self.op_here(id, name) {
@@ -630,6 +721,9 @@ impl<'a> Compiler<'a> {
                 match self.lookup(n) {
                     Some((slot, Entry::OpParam)) => return Expr::Local(slot),
                     Some((slot, Entry::LetDef(ar))) if !ar.is_empty() => return Expr::Local(slot),
+                    Some((_, Entry::LetNative { refusal, .. } | Entry::LetRefused(refusal))) => {
+                        return Expr::Unsupported(refusal);
+                    }
                     _ => {}
                 }
                 if self.lookup(n).is_none() {
@@ -875,24 +969,53 @@ impl<'a> Compiler<'a> {
     }
 
     fn let_in(&mut self, defs: &[Rc<Def>], body: &Ast) -> Expr {
-        let names: Vec<(String, Entry)> = defs
-            .iter()
-            .map(|d| {
-                let arities: Rc<[u32]> = d.op_arity.iter().map(|&a| a as u32).collect();
-                (d.name.clone(), Entry::LetDef(arities))
-            })
-            .collect();
+        let mut names: Vec<(String, Entry)> = Vec::with_capacity(defs.len());
+        let mut overrides: Vec<Option<Expr>> = Vec::with_capacity(defs.len());
+        for d in defs {
+            let arities: Rc<[u32]> = d.op_arity.iter().map(|&a| a as u32).collect();
+            let (entry, override_body) = match &d.origin {
+                Some((om, on)) => match java_def_body(om, on, &arities, false) {
+                    Some(Expr::Unsupported(why)) => {
+                        if unqualified(&d.name) == on.as_str()
+                            && let Some((op, n)) = Java::of(om, on)
+                            && n == arities.len()
+                        {
+                            (
+                                Entry::LetNative {
+                                    bi: Bi::Java(op),
+                                    arities,
+                                    refusal: why,
+                                },
+                                // every reference is inlined or refused directly by Entry::LetNative
+                                Some(Expr::Lit(Value::Bool(false))),
+                            )
+                        } else {
+                            // every reference is refused directly by Entry::LetRefused so unused
+                            // LET INSTANCE bindings do not trip startup reachability
+                            (Entry::LetRefused(why), Some(Expr::Lit(Value::Bool(false))))
+                        }
+                    }
+                    Some(body) => (Entry::LetDef(arities), Some(body)),
+                    None => (Entry::LetDef(arities), None),
+                },
+                None => (Entry::LetDef(arities), None),
+            };
+            names.push((d.name.clone(), entry));
+            overrides.push(override_body);
+        }
         self.frames.push(Frame { names });
         let group: Vec<LetDef> = defs
             .iter()
-            .map(|d| {
+            .zip(overrides)
+            .map(|(d, override_body)| {
+                let params: Vec<u32> = d.op_arity.iter().map(|&a| a as u32).collect();
                 let prev = self.hit_replace.replace(false);
-                let body = self.def(d);
+                let body = override_body.unwrap_or_else(|| self.def(d));
                 let def_replaced = self.hit_replace.get();
                 self.hit_replace.set(prev || def_replaced);
                 LetDef {
                     name: d.name.clone(),
-                    params: d.op_arity.iter().map(|&a| a as u32).collect(),
+                    params,
                     body,
                     memo: false,
                     uses_cfg_replace: def_replaced,

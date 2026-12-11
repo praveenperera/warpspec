@@ -1099,64 +1099,88 @@ impl<'p> Machine<'p> {
     }
 
     /// `Graphs!AreConnectedIn(m, n, G)` as CommunityModules' `Graphs.java` computes it:
-    /// checks membership of `m` and `n` in `G.node`, returns `TRUE` when `m = n`, else BFS
-    /// reachability along directed 2-tuple edges in `G.edge`.
+    /// validates `G` as a graph record with set `node` and `edge` fields (`toGraph`), checks
+    /// membership of `m` and `n` in `G.node`, returns `TRUE` when `m = n`, else BFS reachability
+    /// along directed 2-tuple edges in `G.edge`
     fn are_connected_in(&self, m: &Value, n: &Value, g: &Value) -> R<Value> {
         let budget = self.budget();
         let node_k = self.prog.interner.atom("node");
         let edge_k = self.prog.interner.atom("edge");
-        let Value::Rec(fs) = g else {
-            return Err(Fault::eval(format!(
-                "AreConnectedIn: third argument {g} is not a graph record"
-            )));
-        };
-        let nodes_val = fs
-            .iter()
-            .find(|(k, _)| *k == node_k)
-            .map(|(_, v)| v)
-            .ok_or_else(|| Fault::eval("AreConnectedIn: graph record missing 'node' field"))?;
-        let edges_val = fs
-            .iter()
-            .find(|(k, _)| *k == edge_k)
-            .map(|(_, v)| v)
-            .ok_or_else(|| Fault::eval("AreConnectedIn: graph record missing 'edge' field"))?;
-        let nodes = nodes_val.members(budget)?;
-        let mut m_idx = None;
-        let mut n_idx = None;
-        for (idx, v) in nodes.iter().enumerate() {
-            budget.tick()?;
-            if m_idx.is_none() && crate::value::eq(v, m, budget)? {
-                m_idx = Some(idx);
+        let g_mat;
+        let g = match g {
+            Value::LazyFun(id) => {
+                g_mat = budget.lazy_eval()?.fun_materialize(*id)?;
+                &g_mat
             }
-            if n_idx.is_none() && crate::value::eq(v, n, budget)? {
-                n_idx = Some(idx);
+            other => other,
+        };
+        fn lookup_field(g: &Value, key: crate::value::Atom) -> R<Option<&Value>> {
+            match g {
+                Value::Rec(fs) => Ok(fs.iter().find(|(k, _)| *k == key).map(|(_, v)| v)),
+                Value::Fun(es, _) if es.iter().all(|(k, _)| matches!(k, Value::Str(_))) => Ok(es
+                    .iter()
+                    .find(|(k, _)| matches!(k, Value::Str(a) if *a == key))
+                    .map(|(_, v)| v)),
+                _ => Err(Fault::eval(format!(
+                    "AreConnectedIn: third argument {g} is not a graph record"
+                ))),
             }
         }
-        let (Some(start), Some(goal)) = (m_idx, n_idx) else {
+        let nodes_val = lookup_field(g, node_k)?
+            .ok_or_else(|| Fault::eval("AreConnectedIn: graph record missing 'node' field"))?;
+        let edges_val = lookup_field(g, edge_k)?
+            .ok_or_else(|| Fault::eval("AreConnectedIn: graph record missing 'edge' field"))?;
+        // AbstractGraphs.toGraph validates both node and edge sets before membership/self checks
+        let nodes = nodes_val.members(budget)?;
+        let edges = edges_val.members(budget)?;
+        let find_node = |target: &Value| -> R<Option<usize>> {
+            for (idx, v) in nodes.iter().enumerate() {
+                budget.tick()?;
+                if crate::value::eq(v, target, budget)? {
+                    return Ok(Some(idx));
+                }
+            }
+            Ok(None)
+        };
+        let Some(start) = find_node(m)? else {
+            return Ok(Value::FALSE);
+        };
+        let Some(goal) = find_node(n)? else {
             return Ok(Value::FALSE);
         };
         if start == goal {
             return Ok(Value::TRUE);
         }
-        let edges = edges_val.members(budget)?;
         let mut adj: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
         for e in edges.iter() {
             budget.tick()?;
-            let Value::Seq(xs, _) = e else {
+            let e_mat;
+            let e = match e {
+                Value::LazyFun(id) => {
+                    e_mat = budget.lazy_eval()?.fun_materialize(*id)?;
+                    &e_mat
+                }
+                other => other,
+            };
+            let endpoints = match e {
+                Value::Seq(xs, _) if xs.len() == 2 => Some((&xs[0], &xs[1])),
+                Value::Fun(es, _)
+                    if es.len() == 2 && es[0].0 == Value::Int(1) && es[1].0 == Value::Int(2) =>
+                {
+                    Some((&es[0].1, &es[1].1))
+                }
+                _ => None,
+            };
+            let Some((from, to)) = endpoints else {
                 continue;
             };
-            if xs.len() != 2 {
+            let Some(u) = find_node(from)? else {
                 continue;
-            }
-            let u = nodes
-                .iter()
-                .position(|v| crate::value::eq(v, &xs[0], budget).unwrap_or(false));
-            let v = nodes
-                .iter()
-                .position(|v| crate::value::eq(v, &xs[1], budget).unwrap_or(false));
-            if let (Some(u), Some(v)) = (u, v) {
-                adj[u].push(v);
-            }
+            };
+            let Some(v) = find_node(to)? else {
+                continue;
+            };
+            adj[u].push(v);
         }
         let mut visited = vec![false; nodes.len()];
         let mut queue = std::collections::VecDeque::new();

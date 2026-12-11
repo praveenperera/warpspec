@@ -350,6 +350,7 @@ pub fn install_table(modules: &mut [Module], t: &Table) -> Result<String, CfgErr
         params,
         body: Ast::App(Box::new(Ast::Ident(name.clone())), vec![Ast::Tuple(args)]),
         in_recursive: false,
+        origin: None,
     }));
     Ok(format!("{name}()"))
 }
@@ -381,6 +382,7 @@ pub fn install_builtin_subst(modules: &mut [Module], x: &str, y: &str) -> Option
             params: vec![],
             body,
             in_recursive: false,
+            origin: None,
         }));
     }
     Some(name)

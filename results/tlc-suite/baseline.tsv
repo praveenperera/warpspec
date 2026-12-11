@@ -29,7 +29,7 @@ Bug279/InitStateBug	expected_unsupported	a constant set of 1048576 members meets
 Calculator	expected_unsupported	POSTCONDITION Stats is not supported
 CodePlexBug08/AgentRing790MC	match	
 CodePlexBug08/AgentRingMC	expected_unsupported	POSTCONDITION PostCondition is not supported
-CodePlexBug08/EWD840MC1	expected_unsupported	POSTCONDITION PostCondition is not supported
+CodePlexBug08/EWD840MC1	match	
 CodePlexBug08/EWD840MC2	match	
 CodePlexBug08/EWD840MC3	match	
 CodePlexBug08/EWD840MC4	match	
@@ -134,9 +134,9 @@ Github1455	match
 Github1487	expected_unsupported	no `fcns \in S` or `fcns \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: fcns: Init gives it a set with no finite l
 Github1487Infinite	expected_unsupported	nat: no TypeOK type, and Init does not enumerate before a layout: cannot enumerate the infinite set Nat
 Github1497	match	
-Github1515Enabled	expected_unsupported	invariant Inv: cannot enumerate the infinite set Nat
+Github1515Enabled	mismatch	TLC bug (tlaplus#1515): F[2] is TRUE, so ENABLED (F[2] /\ pc' = 1) holds and Inv is violated, as warpspec reports
 Github1515Initial	mismatch	TLC bug (tlaplus#1515): F[{1}] is TRUE, so pc = 0 is initial and A violates Inv, as warpspec reports
-Github1515Liveness	expected_unsupported	Prop: state predicate 0: cannot enumerate the infinite set Nat (--skip-liveness checks safety only)
+Github1515Liveness	mismatch	TLC bug (tlaplus#1515): F[2] is TRUE, so F[2] ~> FALSE is violated, as warpspec reports
 Github1515Nested	mismatch	TLC bug (tlaplus#1515): EXCEPT on a function over SUBSET; warpspec's violation is right
 Github1515Successor	mismatch	TLC bug (tlaplus#1515): EXCEPT on a function over SUBSET; warpspec's violation is right
 Github1521	match	
@@ -302,7 +302,7 @@ UserModuleOverrideAnnotation	expected_unsupported	Prop: state predicate 0: TLCGe
 UserModuleOverrideBase	match	
 ValueSemanticsAssume	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 26, col 8 to line 26, col 24 of module ValueSemanticsAssume (TLCExt!TLCFP is implemented by TLC in
 ViewMap	expected_unsupported	POSTCONDITION PostCondition is not supported
-VoteProof/MC	expected_unsupported	unsupported: the generator cannot evaluate the ASSUME at line 205, col 29 to line 207, col 57 of module VoteProof (unknown name $unbounded), and TLC checks ever
+VoteProof/MC	mismatch	exit code: TLC's 3s periodic liveness check (AbstractChecker.wait(3000)) finds TRUE ~> FALSE (13) before reaching depth-6 deadlock; with -lncheck final TLC finds the exact same 6-state deadlock (11) as warpspec
 cdot/ActionCompositionA	expected_unsupported	ACTION_CONSTRAINT ActionConstraint: temporal formula outside SPECIFICATION: Temporal("<<>>_", [Ident("Next"), Ident("x")])
 cdot/ActionCompositionB	expected_unsupported	ACTION_CONSTRAINT ActionConstraint: temporal formula outside SPECIFICATION: Temporal("<<>>_", [Ident("Next"), Ident("x")])
 cdot/ActionCompositionDistributiveA	expected_unsupported	\cdot followed by more conjuncts
@@ -362,7 +362,7 @@ examples/bcastFolklore/bcastFolklore	expected_unsupported	TLCGet("level") with a
 examples/braf/BufferedRandomAccessFile	expected_unsupported	POSTCONDITION Postcondition is not supported
 examples/cf1s-folklore/cf1s_folklore	expected_unsupported	TLCGet("level") with a CONSTRAINT or ACTION_CONSTRAINT is not supported where an invariant or property may fail on a successor it prunes: TLC checks it there, a
 examples/detector_chan96/EnvironmentController	expected_unsupported	inTransit: cannot enumerate the infinite set Int
-examples/ewd687a/MCEWD687a	expected_unsupported	POSTCONDITION PostCondition is not supported
+examples/ewd687a/MCEWD687a	match	
 examples/ewd840/EWD840	expected_unsupported	POSTCONDITION PostCondition is not supported
 examples/ewd840/SyncTerminationDetection	match	
 examples/ewd998/AsyncTerminationDetection	expected_unsupported	POSTCONDITION PostCondition is not supported
@@ -568,8 +568,8 @@ symmetry/MC	match
 symmetry/MCa	match	
 symmetry/May09MC	match	
 symmetry/May09dMC	mismatch	unconfirmed: TLC finds a liveness violation under SYMMETRY that warpspec does not; TLC documents liveness under SYMMETRY as possibly unsound
-symmetry/NQ/MC	expected_unsupported	expected an integer, got C(Rec([("data", Model("v1")), ("id", Model("i2"))]))
-symmetry/NQ/MCa	expected_unsupported	expected an integer, got C(Rec([("data", Model("v1")), ("id", Model("i2"))]))
+symmetry/NQ/MC	mismatch	TLC bug (SYMMETRY liveness): TLC finds a spurious liveness violation under SYMMETRY; without SYMMETRY both TLC and warpspec pass (631 distinct)
+symmetry/NQ/MCa	match	
 symmetry/NoSymmetryLivenessTableauMC	match	
 symmetry/OneBitMutex/OneBitMutexMC	match	
 symmetry/OneBitMutex/OneBitMutexNoSymmetryMC	expected_unsupported	POSTCONDITION PostCondition is not supported

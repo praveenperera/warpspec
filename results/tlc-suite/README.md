@@ -24,9 +24,9 @@ The classes of `CyclicRedefineOp`, `FingerprintExceptionNext`, `EmptySubsetEq`, 
 |---|---|
 | warpspec misses TLC's violation | `suite/test57` (ENABLED of an operator argument through `INSTANCE ... WITH`) |
 | warpspec reports a violation TLC does not (warpspec bug) | `suite/test27` (membership in `Seq(Data \X Addr)`), `BagsTest` (TLC's Java Bags) |
-| warpspec reports a violation TLC does not (TLC bug) | `Github1515Initial`, `Github1515Nested`, `Github1515Successor` (tlaplus#1515), and three `Unicode*Fingerprint` with 2 distinct states to TLC's 1 |
-| Unconfirmed, liveness under SYMMETRY | `symmetry/April22MC`, `April29dMC`, `May09dMC` (TLC finds a violation), `UnsymmetricMCB` (warpspec finds one) |
-| Exit code only | `AliasSafetyProp`, `Github971a`-`c` (12 vs 13), three `simulation/BasicMultiTrace` models (75 vs 76), and four failed Asserts in Next (`AssertExpressionStack`, `Github461`, `TESpecTest/TESpecPlusCalTest`, `TLCServerExitStatus/AssertNext`: TLC's 14, warpspec's 75) |
+| warpspec reports a violation TLC does not (TLC bug) | `Github1515Enabled`, `Github1515Initial`, `Github1515Liveness`, `Github1515Nested`, `Github1515Successor` (tlaplus#1515), and three `Unicode*Fingerprint` with 2 distinct states to TLC's 1 |
+| Unconfirmed, liveness under SYMMETRY | `symmetry/April22MC`, `April29dMC`, `May09dMC`, `NQ/MC` (TLC finds a spurious violation under SYMMETRY), `UnsymmetricMCB` (warpspec finds one) |
+| Exit code only | `AliasSafetyProp`, `Github971a`-`c` (12 vs 13), `VoteProof/MC` (11 vs 13: TLC's 3 s periodic liveness timer fires before depth-6 deadlock; `-lncheck final` matches warpspec's 11), three `simulation/BasicMultiTrace` models (75 vs 76), and four failed Asserts in Next (`AssertExpressionStack`, `Github461`, `TESpecTest/TESpecPlusCalTest`, `TLCServerExitStatus/AssertNext`: TLC's 14, warpspec's 75) |
 | Unconfirmed, invariant error vs encoding flag | `EvaluatingValueTest`, `TSnapShot/MC` (TLC 76, warpspec 75) |
 | TLC errors or rejects, warpspec checks | `Github742` (TLC's integer overflow sizing the temporal formula's disjunctive normal form, a limit of TLC's rather than an error in the spec) |
 | warpspec rejects a cfg TLC reads | seven `_POSSIBLE` models (151 where a refusal would be 1), `pcal/EvenOdd` |
