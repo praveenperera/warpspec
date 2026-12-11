@@ -3663,6 +3663,11 @@ fn bv(v: &V) -> R<String> {
     }
 }
 
+/// The condition a staged Boolean states, such as one `expect_bool` gave
+pub(crate) fn bool_cond(v: &V) -> R<Cond> {
+    bv(v).map(Cond::from)
+}
+
 /// The largest branch count `build` packs above its 2-bit outcome; a count past it packs as
 /// 0, which a consumer reads as one copy and a run stopped by an overflow
 pub const MULT_MAX: i64 = warpspec_abi::MULT_MAX_I64;
@@ -16558,6 +16563,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             ))),
             _ => Err(format!("expected a boolean, got {v:?}")),
         }
+    }
+
+    /// `expect_bool` of a value TLC expects to be a Boolean, such as an invariant, a
+    /// constraint or a guard, as the condition it states. A value that may or may not be a
+    /// Boolean, such as an IF whose arms are `TRUE` and `1`, raises TLC's error only where it
+    /// is no Boolean, after the checks staged before it
+    pub(crate) fn expect_cond(&self, cx: &mut Cx, v: V) -> R<Cond> {
+        let v = self.expect_bool(cx, v)?;
+        bool_cond(&v)
     }
 
     /// `ev_reached` of any evaluation `f`

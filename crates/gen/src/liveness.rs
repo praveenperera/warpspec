@@ -1760,21 +1760,19 @@ impl<'a> Live<'a> {
             // carries the checks of every value it reads, even one an earlier atom staged
             cx.check_owner = crate::stage::CheckOwner::Atom(k);
             let lowered = match at.kind {
-                AtomKind::Pred(ast) => match g.ev(&mut cx, &at.env, ast) {
-                    Ok(v) => {
-                        let mut oks: Vec<(String, Kind)> = cx.checks[first..]
+                // a value that is no Boolean is TLC's error evaluating the predicate, raised
+                // after earlier checks (such as encoding overflows) and only where it is none
+                AtomKind::Pred(ast) => match g
+                    .ev(&mut cx, &at.env, ast)
+                    .and_then(|v| g.expect_cond(&mut cx, v))
+                {
+                    Ok(holds) => {
+                        let oks: Vec<(String, Kind)> = cx.checks[first..]
                             .iter()
                             .filter(|(_, k)| *k != Kind::Constrained)
                             .map(|(c, k)| (format!("({c})"), *k))
                             .collect();
-                        // a value that is no Boolean is TLC's error evaluating the predicate;
-                        // keep earlier checks (such as encoding overflows) ahead of it
-                        if !crate::stage::may_be_bool(&v) {
-                            oks.push(("(false)".to_string(), Kind::Error(Raise::Core)));
-                            Ok(("true".to_string(), oks))
-                        } else {
-                            Ok((code(v)?, oks))
-                        }
+                        Ok((holds.code().to_string(), oks))
                     }
                     // an error TLC raises evaluating the predicate, which stops the run on the
                     // state where the predicate is evaluated; keep earlier checks ahead of it

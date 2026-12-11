@@ -368,7 +368,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 self.raise_folded_cuts_from(&mut br, &seen, cut_from);
                 self.guard(br, v)
             }
-            Some(v) => self.guard(br, v),
+            // TLC expects a Boolean, and raises its error where the guard is none
+            Some(v) => {
+                let mark = (br.checks.len(), br.err_at.len());
+                match self.expect_bool(&mut br, v) {
+                    Ok(v) => self.guard(br, v),
+                    Err(m) => {
+                        self.fail_branch(&mut br, mark, m)?;
+                        Ok(Some(br))
+                    }
+                }
+            }
             None => Ok(Some(br)),
         }
     }

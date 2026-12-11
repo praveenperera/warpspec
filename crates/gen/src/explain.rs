@@ -433,7 +433,8 @@ fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<boo
                 format!("{what} raises an error whose message the staging does not keep")
             }));
         }
-        match v {
+        // TLC expects a Boolean, and a value that is none is its error
+        match g.expect_bool(cx, v).map_err(from_err)? {
             // TLC evaluates the next only where this one holds
             V::C(CV::Bool(true)) => {}
             V::C(CV::Bool(false)) => return Ok(false),
@@ -501,7 +502,10 @@ fn invariant_error<'a>(
         when: rt::When::Successor,
         ..Default::default()
     };
-    let res = g.ev(&mut cx, &None, body);
+    // TLC expects a Boolean, and a value that is none is its error
+    let res = g
+        .ev(&mut cx, &None, body)
+        .and_then(|v| g.expect_bool(&mut cx, v));
     // a check recorded earlier (such as a false Assert on the left of `/\`) ran before any
     // later error returned by `g.ev`
     if let Some(found) = failed_check(&cx.checks) {

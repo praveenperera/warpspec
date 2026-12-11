@@ -508,6 +508,8 @@ LiveBadProp == <>InlineBadInv
     // Each case verifies that an unreachable error or non-boolean arm reached through a
     // cut-short sequence condition stops with encoding_overflow under --no-auto-widen (never
     // falsely exiting 75), and with auto-widen matches TLC's verdict or stays encoding_overflow.
+    // TLC (tla2tools.jar, -workers 1) exits 0 on every case but Memo and AC, which exit 12 on Inv:
+    // `Cut` is `16 > 15`, so the `ELSE` arms are never reached
     let cases = [
         (
             "Inv",
@@ -518,7 +520,7 @@ LiveBadProp == <>InlineBadInv
         (
             "BadInv",
             "INIT Init\nNEXT Stay\nINVARIANT TypeOK InlineBadInv\nCHECK_DEADLOCK FALSE\n",
-            None,
+            Some(0),
             None,
         ),
         (
@@ -554,7 +556,7 @@ LiveBadProp == <>InlineBadInv
         (
             "LiveBad",
             "INIT Init\nNEXT Stay\nINVARIANT TypeOK\nPROPERTY LiveBadProp\nCHECK_DEADLOCK FALSE\n",
-            None,
+            Some(0),
             None,
         ),
     ];
@@ -614,6 +616,205 @@ LiveBadProp == <>InlineBadInv
                     );
                 }
                 _ => unreachable!(),
+            }
+        }
+    }
+}
+
+/// A runtime check of the value `IF Cut \/ Len(s) < 14 THEN TRUE ELSE 1`, where `s` is a state
+/// variable, the CONSTRAINT, the ACTION_CONSTRAINT, Next's guard, an invariant on a successor
+/// the ACTION_CONSTRAINT prunes, or a liveness atom expects to be a Boolean
+const MIXED_BOOL: &str = r#"---- MODULE MixedBool ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES s
+TypeOK == s \in Seq(0..15)
+Init == s = [i \in 1..LEN |-> 1]
+Grow == Len(s) < 15 /\ s' = Append(s, 1)
+Stay == UNCHANGED s
+Cut == Len(Append(s, 1)) > 15
+Mixed == IF Cut \/ Len(s) < 14 THEN TRUE ELSE 1
+MixedGrow == Mixed /\ Grow
+MixedStay == Mixed /\ Stay
+Prune == Len(s') < 14
+LiveProp == <>Mixed
+====
+"#;
+
+/// What TLC (tla2tools.jar, `-workers 1`) reports on a [`MIXED_BOOL`] case
+enum MixedVerdict {
+    /// No error: `Cut` holds on every state, so the `ELSE 1` arm is never reached
+    Ok,
+    /// TLC's error with exit `code` on the state of a length-14 `s`, reported as `kind` after a
+    /// trace of `trace` states
+    Error {
+        code: i32,
+        kind: &'static str,
+        trace: usize,
+    },
+}
+
+#[test]
+fn mixed_boolean_value_is_tlc_error_only_where_reached() {
+    use MixedVerdict::{Error, Ok};
+    // (tag, Init's length of s, cfg, TLC's verdict, whether the interpreter refuses it)
+    let cases = [
+        (
+            "Inv",
+            13,
+            "NEXT Grow\nINVARIANT TypeOK Mixed",
+            Error {
+                code: 76,
+                kind: "evaluation",
+                trace: 2,
+            },
+            false,
+        ),
+        (
+            "Pruned",
+            13,
+            "NEXT Grow\nINVARIANT TypeOK Mixed\nACTION_CONSTRAINT Prune",
+            Error {
+                code: 75,
+                kind: "evaluation",
+                trace: 2,
+            },
+            true,
+        ),
+        (
+            "Con",
+            13,
+            "NEXT Grow\nINVARIANT TypeOK\nCONSTRAINT Mixed",
+            Error {
+                code: 75,
+                kind: "next_evaluation",
+                trace: 2,
+            },
+            false,
+        ),
+        (
+            "InitCon",
+            14,
+            "NEXT Grow\nINVARIANT TypeOK\nCONSTRAINT Mixed",
+            Error {
+                code: 75,
+                kind: "init_evaluation",
+                trace: 0,
+            },
+            false,
+        ),
+        (
+            "AC",
+            13,
+            "NEXT Grow\nINVARIANT TypeOK\nACTION_CONSTRAINT Mixed",
+            Error {
+                code: 75,
+                kind: "next_evaluation",
+                trace: 3,
+            },
+            false,
+        ),
+        (
+            "Guard",
+            13,
+            "NEXT MixedGrow\nINVARIANT TypeOK",
+            Error {
+                code: 75,
+                kind: "next_evaluation",
+                trace: 2,
+            },
+            false,
+        ),
+        (
+            "Live",
+            13,
+            "NEXT Grow\nINVARIANT TypeOK\nPROPERTY LiveProp",
+            Error {
+                code: 255,
+                kind: "liveness_evaluation",
+                trace: 1,
+            },
+            true,
+        ),
+        ("CutInv", 15, "NEXT Stay\nINVARIANT TypeOK Mixed", Ok, false),
+        (
+            "CutCon",
+            15,
+            "NEXT Stay\nINVARIANT TypeOK\nCONSTRAINT Mixed",
+            Ok,
+            false,
+        ),
+        (
+            "CutAC",
+            15,
+            "NEXT Stay\nINVARIANT TypeOK\nACTION_CONSTRAINT Mixed",
+            Ok,
+            false,
+        ),
+        (
+            "CutGuard",
+            15,
+            "NEXT MixedStay\nINVARIANT TypeOK",
+            Ok,
+            false,
+        ),
+        (
+            "CutLive",
+            15,
+            "NEXT Stay\nINVARIANT TypeOK\nPROPERTY LiveProp",
+            Ok,
+            true,
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (tag, len, cfg, tlc, interp_refuses) in cases {
+        let name = format!("MixedBool_{tag}");
+        let src = MIXED_BOOL
+            .replace("MixedBool", &name)
+            .replace("LEN", &len.to_string());
+        let cfg = format!("INIT Init\n{cfg}\nCHECK_DEADLOCK FALSE\n");
+        let (p, c) = write_spec(dir.path(), &name, &src, &cfg);
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+            let compiled = backend == "jit" || backend == "rustc";
+            for widen in [true, false] {
+                let mut extra = vec!["--no-cache".into(), "--seq-words".into(), "1".into()];
+                if !widen {
+                    extra.push("--no-auto-widen".into());
+                }
+                let (code, v) = check(&p, &c, backend, &extra);
+                let at = format!("{name} on {backend} (widen {widen}): {v}");
+                if backend == "interp" && interp_refuses {
+                    // the interpreter has no support for it, and stops rather than guess
+                    assert_eq!(code, Some(1), "{at}");
+                    assert_eq!(v["error"]["kind"], "generation", "{at}");
+                    continue;
+                }
+                match tlc {
+                    // a compiled check with no room to widen stops at the cut-short Append
+                    // in `Cut` before it decides the IF
+                    Ok if compiled && !widen => {
+                        assert_eq!(code, Some(1), "{at}");
+                        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
+                    }
+                    // tier 0 checks no liveness, so the compiled check behind it stops at the cut
+                    Ok if backend == AUTO_COLD && !widen && tag == "CutLive" => {
+                        assert_eq!(code, Some(1), "{at}");
+                        assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
+                    }
+                    Ok => {
+                        assert_eq!(code, Some(0), "{at}");
+                        assert_eq!(v["result"], "ok", "{at}");
+                    }
+                    Error {
+                        code: c,
+                        kind,
+                        trace,
+                    } => {
+                        assert_eq!(code, Some(c), "{at}");
+                        assert_eq!(v["error"]["kind"], kind, "{at}");
+                        let steps = v["trace"].as_array().map_or(0, Vec::len);
+                        assert_eq!(steps, trace, "{at}");
+                    }
+                }
             }
         }
     }
