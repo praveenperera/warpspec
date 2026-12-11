@@ -17,8 +17,6 @@
 //! loop or switch) with no lambdas, GNU statement expressions, or `goto`, so both CUDA/NVRTC
 //! and Apple Metal MSL compile them identically
 
-use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::gpu::Blocker;
@@ -108,6 +106,8 @@ impl Cxx {
     }
 
     fn array(self, elem: &str, n: u64) -> String {
+        // a zero-length C array cannot bind a reference, even for a comparison
+        let n = n.max(1);
         match self {
             Cxx::Msl => format!("array<{elem}, {n}>"),
             Cxx::Cuda => format!("ws_array<{elem}, {n}>"),
@@ -523,7 +523,7 @@ impl Emitter {
                 let mut dims = String::new();
                 let mut t = &c.ty;
                 while let Ty::Array(e, n) = t {
-                    write!(dims, "[{n}]").unwrap();
+                    write!(dims, "[{}]", (*n).max(1)).unwrap();
                     t = e;
                 }
                 let elem = self.ty(t)?;
@@ -615,21 +615,27 @@ struct LabelFrame {
     loop_depth: usize,
 }
 
-/// Whether `e` contains any `ExprKind::Block` subexpression.
-fn contains_block(e: &Expr) -> bool {
-    e.any(&|x| matches!(x.kind, ExprKind::Block { .. }))
+/// A comparison whose operands must be visited field by field
+fn composite(t: &Ty) -> bool {
+    matches!(t, Ty::Tuple(_) | Ty::Array(_, 0))
+        || t.array()
+            .is_some_and(|(e, _)| matches!(e, Ty::Array(..) | Ty::Tuple(_)))
 }
 
-/// Whether `p` has any index subexpression containing an `ExprKind::Block`.
-fn place_contains_block(p: &Place) -> bool {
-    p.any(&|x| matches!(x.kind, ExprKind::Block { .. }))
+/// An operand that can have effects or require statements in its evaluation scope
+fn staged(e: &Expr) -> bool {
+    e.has_call()
+        || e.any(&|x| match &x.kind {
+            ExprKind::Binary(op, l, _) => op.is_cmp() && composite(&l.ty),
+            ExprKind::Index(a, _) => x.ty.array().is_some() && const_rooted(a),
+            _ => false,
+        })
 }
 
-/// Whether `a` contains any `ExprKind::Block`.
-fn arg_contains_block(a: &Arg) -> bool {
+fn staged_arg(a: &Arg) -> bool {
     match a {
-        Arg::Value(x) => contains_block(x),
-        Arg::Place(p) => place_contains_block(p),
+        Arg::Value(x) => staged(x),
+        Arg::Place(p) => p.any(&staged),
     }
 }
 
@@ -711,8 +717,6 @@ struct FnEmitter<'a> {
     e: &'a mut Emitter,
     m: &'a Module,
     f: &'a Func,
-    /// Each reference local's root, the local it names through references to references
-    aliases: HashMap<u32, u32>,
     d: Cxx,
     out: String,
     ind: usize,
@@ -729,7 +733,6 @@ impl<'a> FnEmitter<'a> {
             e,
             m,
             f,
-            aliases: aliases(f),
             d,
             out: String::new(),
             ind: 1,
@@ -739,9 +742,13 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn fresh(&mut self, prefix: &str) -> String {
-        let id = self.tmp;
-        self.tmp += 1;
-        format!("{prefix}{id}")
+        loop {
+            let name = format!("{prefix}{}", self.tmp);
+            self.tmp += 1;
+            if !self.f.locals.iter().any(|l| l.name == name) {
+                return name;
+            }
+        }
     }
 
     fn run(mut self) -> R<String> {
@@ -823,7 +830,7 @@ impl<'a> FnEmitter<'a> {
             ExprKind::Block { label, body } => {
                 self.labeled_block(*label, BlockResult::UnitExpr, body)
             }
-            ExprKind::Select(c, x, y) if contains_block(x) || contains_block(y) => {
+            ExprKind::Select(c, x, y) if staged(x) || staged(y) => {
                 let cc = self.expr(c)?;
                 self.line(&format!("if ({cc}) {{"));
                 self.ind += 1;
@@ -870,19 +877,8 @@ impl<'a> FnEmitter<'a> {
                 self.line(&format!("{}{q}{t}& {n} = {p};", self.d.thread()));
             }
             Stmt::Assign { place, value } => {
-                if value.has_call() || place.any(&Expr::has_call) {
-                    let mut at = Touch::default();
-                    at.indices(self.m, place);
-                    self.ordered(&[Touch::of(self.m, value), at])?;
-                }
-                // Rust evaluates the RHS before the LHS place indices.
-                let mut v = self.expr(value)?;
-                if place_contains_block(place) && !is_trivial(value) {
-                    let t = self.e.ty(&value.ty)?;
-                    let tmp = self.fresh("ws_val");
-                    self.line(&format!("{t} {tmp} = {v};"));
-                    v = tmp;
-                }
+                // Rust evaluates the value before computing any destination indices
+                let v = self.expr_maybe_temp(value, value.has_call() || place.any(&staged))?;
                 let p = self.place(place)?;
                 self.line(&format!("{p} = {v};"));
             }
@@ -916,7 +912,7 @@ impl<'a> FnEmitter<'a> {
                     .labels
                     .last()
                     .is_some_and(|f| block_exits_label(f.label, body));
-                if contains_block(cond) {
+                if staged(cond) {
                     self.line("while (true) {");
                     self.ind += 1;
                     let c = self.expr(cond)?;
@@ -1122,16 +1118,13 @@ impl<'a> FnEmitter<'a> {
         }
     }
 
-    /// Evaluates a slice of expressions left-to-right, materializing any expression before a
-    /// later expression containing a hoisted block.
+    /// Save earlier values before a call can change a later read or vice versa
     fn expr_list(&mut self, xs: &[Expr]) -> R<Vec<String>> {
-        let last_block = xs.iter().rposition(contains_block);
-        let mut cs = Vec::with_capacity(xs.len());
-        for (k, x) in xs.iter().enumerate() {
-            let later_block = last_block.is_some_and(|last| k < last);
-            cs.push(self.expr_maybe_temp(x, later_block)?);
-        }
-        Ok(cs)
+        let sequence = xs.iter().any(staged);
+        xs.iter()
+            .enumerate()
+            .map(|(k, x)| self.expr_maybe_temp(x, sequence && k + 1 < xs.len()))
+            .collect()
     }
 
     fn place(&mut self, p: &Place) -> R<String> {
@@ -1142,13 +1135,8 @@ impl<'a> FnEmitter<'a> {
         Ok(match p {
             Place::Local(l) => self.name(*l)?.to_string(),
             Place::Index(b, i) => {
-                if i.has_call() || b.any(&Expr::has_call) {
-                    let mut t = Touch::default();
-                    t.indices(self.m, b);
-                    self.ordered(&[t, Touch::of(self.m, i)])?;
-                }
-                let base = self.place_with(b, materialize_indices || contains_block(i))?;
-                let idx = self.expr_maybe_temp(i, materialize_indices)?;
+                let base = self.place_with(b, materialize_indices || staged(i))?;
+                let idx = self.expr_maybe_temp(i, materialize_indices || i.has_call())?;
                 format!("{base}[{idx}]")
             }
             Place::Field(b, j) => format!("{}.f{j}", self.place_with(b, materialize_indices)?),
@@ -1165,7 +1153,7 @@ impl<'a> FnEmitter<'a> {
 
     /// A shift of `l` (type `i`) by `n`, masked to the width as Rust's release builds do
     fn shift(&mut self, right: bool, i: Int, l: &Expr, n: &Expr) -> R<String> {
-        let lc = self.expr_maybe_temp(l, contains_block(n))?;
+        let lc = self.expr_maybe_temp(l, l.has_call() || staged(n))?;
         let in_range = matches!(n.kind, ExprKind::Int(a) if (0..i128::from(i.bits())).contains(&a));
         // a constant amount in range shifts directly, except a signed value left, whose
         // overflow C++ leaves undefined
@@ -1242,48 +1230,25 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             ExprKind::Index(a, i) if e.ty.array().is_some() && const_rooted(a) => {
-                // a row of an array constant is a C array too, copied out element by element,
-                // which reads its indices once per element
-                if a.has_call() || i.has_call() {
-                    return Err("a call in the index of an array constant's row".into());
-                }
-                let c = format!("{}[{}]", self.indexed(a)?, self.expr(i)?);
+                // the row copy repeats its indices, so evaluate each once
+                let c = self.indexed_with(e, true)?;
                 self.const_array(&c, &e.ty)?
             }
             ExprKind::Index(a, i) => {
-                self.operands(&[a, i])?;
-                let base = self.indexed_with(a, contains_block(i))?;
+                let base = self.indexed_with(a, staged(i))?;
                 format!("{base}[{}]", self.expr(i)?)
             }
             ExprKind::Field(b, j) => format!("{}.f{j}", self.expr(b)?),
             ExprKind::Call { func, args, sink } => {
-                let calls = args.iter().any(|a| match a {
-                    Arg::Value(x) => x.has_call(),
-                    Arg::Place(p) => p.any(&Expr::has_call),
-                });
-                if calls {
-                    let ts = args
-                        .iter()
-                        .map(|a| match a {
-                            Arg::Value(x) => Touch::of(self.m, x),
-                            Arg::Place(p) => {
-                                let mut t = Touch::default();
-                                t.place(self.m, p);
-                                t
-                            }
-                        })
-                        .collect::<Vec<_>>();
-                    self.ordered(&ts)?;
-                }
+                let sequence = args.iter().any(staged_arg);
                 let params = self
                     .m
                     .func(func)
                     .map(|f| f.params.as_slice())
                     .unwrap_or(&[]);
-                let last_block = args.iter().rposition(arg_contains_block);
                 let mut cs = Vec::new();
                 for (k, a) in args.iter().enumerate() {
-                    let later_block = last_block.is_some_and(|last| k < last);
+                    let snapshot = sequence && k + 1 < args.len();
                     let pass = params.get(k).map(|p| p.pass).unwrap_or(Pass::Value);
                     cs.push(match a {
                         // `Arg::Value` passed to `Pass::Ref` (`const T&`) must bind to a snapshot
@@ -1291,11 +1256,17 @@ impl<'a> FnEmitter<'a> {
                         // if another argument mutates it.
                         Arg::Value(x) if pass == Pass::Ref => {
                             let ty = self.e.ty(&x.ty)?;
-                            let val = self.expr_maybe_temp(x, later_block)?;
+                            let val = self.expr_maybe_temp(x, snapshot)?;
                             format!("{ty}({val})")
                         }
-                        Arg::Value(x) => self.expr_maybe_temp(x, later_block)?,
-                        Arg::Place(p) => self.place_with(p, later_block)?,
+                        Arg::Value(x) => self.expr_maybe_temp(x, snapshot)?,
+                        Arg::Place(p) if pass == Pass::Value && snapshot => {
+                            let place = self.place(p)?;
+                            let tmp = self.fresh("ws_arg");
+                            self.line(&format!("auto {tmp} = {place};"));
+                            tmp
+                        }
+                        Arg::Place(p) => self.place_with(p, snapshot)?,
                     });
                 }
                 if *sink {
@@ -1332,7 +1303,7 @@ impl<'a> FnEmitter<'a> {
                 }
             }
             ExprKind::Select(c, x, y) => {
-                if contains_block(x) || contains_block(y) {
+                if staged(x) || staged(y) {
                     if e.ty == Ty::Unit {
                         return Err("a unit value".into());
                     }
@@ -1369,7 +1340,7 @@ impl<'a> FnEmitter<'a> {
             ExprKind::Fill(v) => {
                 let (et, n) = e.ty.array().ok_or("a fill of a non-array")?;
                 let et = self.e.ty(et)?;
-                format!("ws_fill<{et}, {n}>({})", self.expr(v)?)
+                format!("ws_fill<{et}, {}>({})", n.max(1), self.expr(v)?)
             }
             ExprKind::Tuple(parts) => {
                 if parts.is_empty() {
@@ -1413,64 +1384,24 @@ impl<'a> FnEmitter<'a> {
     /// `a` as the base of an index: an element of an array constant is read from its C array
     /// in place, checking operand order and materializing inner indices before any later hoisted
     /// block runs.
-    fn indexed(&mut self, a: &Expr) -> R<String> {
-        self.indexed_with(a, false)
-    }
-
     fn indexed_with(&mut self, a: &Expr, materialize_indices: bool) -> R<String> {
         match &a.kind {
             ExprKind::Const(n) => Ok(format!("m_{n}")),
             ExprKind::Index(b, i) => {
-                self.operands(&[b, i])?;
-                let base = self.indexed_with(b, materialize_indices || contains_block(i))?;
-                let idx = self.expr_maybe_temp(i, materialize_indices)?;
+                let base = self.indexed_with(b, materialize_indices || staged(i))?;
+                let idx = self.expr_maybe_temp(i, materialize_indices || i.has_call())?;
                 Ok(format!("{base}[{idx}]"))
             }
             ExprKind::Local(_) => self.expr(a),
-            _ => self.expr_maybe_temp(a, materialize_indices),
+            ExprKind::Field(b, j) => Ok(format!(
+                "{}.f{j}",
+                self.indexed_with(b, materialize_indices)?
+            )),
+            _ => self.expr_maybe_temp(a, materialize_indices || a.has_call()),
         }
     }
 
     /// The array value of `c`, an array constant's C array or an element of one, of type `t`
-    /// Refuses operands C++ evaluates in an order it leaves open, unlike Rust's left to
-    /// right, when one writes what another touches
-    fn operands(&self, xs: &[&Expr]) -> R<()> {
-        if xs.iter().any(|x| x.has_call()) {
-            let ts = xs.iter().map(|x| Touch::of(self.m, x)).collect::<Vec<_>>();
-            self.ordered(&ts)?;
-        }
-        Ok(())
-    }
-
-    fn ordered(&self, ts: &[Touch]) -> R<()> {
-        // a reference touches the local it names
-        let root = |l: &u32| {
-            let mut l = *l;
-            while let Some(r) = self.aliases.get(&l) {
-                l = *r;
-            }
-            l
-        };
-        let ts = ts
-            .iter()
-            .map(|t| Touch {
-                reads: t.reads.iter().map(root).collect(),
-                writes: t.writes.iter().map(root).collect(),
-                sink: t.sink,
-            })
-            .collect::<Vec<_>>();
-        for (k, a) in ts.iter().enumerate() {
-            if ts[k + 1..].iter().any(|b| a.clashes(b)) {
-                return Err(
-                    "operands whose order C++ leaves open, one writing what another \
-                     touches: bind one with a let first"
-                        .into(),
-                );
-            }
-        }
-        Ok(())
-    }
-
     fn const_array(&mut self, c: &str, t: &Ty) -> R<String> {
         let Some((et, n)) = t.array() else {
             return Ok(c.to_string());
@@ -1482,9 +1413,36 @@ impl<'a> FnEmitter<'a> {
         Ok(self.d.array_lit(&ty, &parts))
     }
 
+    /// The first unequal scalar determines the order, including inside an array of tuples
+    fn compare_fields(&mut self, ty: &Ty, a: &str, b: &str, cmp: &str) {
+        match ty {
+            Ty::Tuple(ts) => {
+                for (j, t) in ts.iter().enumerate() {
+                    self.compare_fields(t, &format!("{a}.f{j}"), &format!("{b}.f{j}"), cmp);
+                }
+            }
+            Ty::Array(_, 0) | Ty::Unit => {}
+            Ty::Array(t, n) => {
+                let i = self.fresh("ws_i");
+                self.line(&format!(
+                    "for (size_t {i} = 0; {cmp} == 0 && {i} < {n}; ++{i}) {{"
+                ));
+                self.ind += 1;
+                self.compare_fields(t, &format!("{a}[{i}]"), &format!("{b}[{i}]"), cmp);
+                self.ind -= 1;
+                self.line("}");
+            }
+            Ty::Bool | Ty::Int(_) => {
+                self.line(&format!(
+                    "if ({cmp} == 0 && {a} != {b}) {{ {cmp} = {a} < {b} ? -1 : 1; }}"
+                ));
+            }
+        }
+    }
+
     fn binary(&mut self, op: BinOp, l: &Expr, r: &Expr, e: &Expr) -> R<String> {
         let int = e.ty.int();
-        if matches!(op, BinOp::And | BinOp::Or) && contains_block(r) {
+        if matches!(op, BinOp::And | BinOp::Or) && staged(r) {
             let lc = self.expr(l)?;
             let tmp = self.fresh("ws_sc");
             self.line(&format!("bool {tmp} = {lc};"));
@@ -1501,22 +1459,28 @@ impl<'a> FnEmitter<'a> {
             self.line("}");
             return Ok(tmp);
         }
-        if !matches!(op, BinOp::And | BinOp::Or) {
-            self.operands(&[l, r])?;
-        }
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             let i = int.ok_or("a shift of a non-integer")?;
             return self.shift(op == BinOp::Shr, i, l, r);
         }
-        if op.is_cmp() {
-            // the preludes compare arrays of scalars, and C++ structs not at all
-            let aggregate = |t: &Ty| matches!(t, Ty::Array(..) | Ty::Tuple(_));
-            if matches!(&l.ty, Ty::Tuple(_)) || l.ty.array().is_some_and(|(e, _)| aggregate(e)) {
-                return Err(format!("unsupported comparison of {:?}", l.ty));
-            }
+        let fields = op.is_cmp() && composite(&l.ty);
+        let lc = self.expr_maybe_temp(l, fields || l.has_call() || staged(r))?;
+        let rc = self.expr_maybe_temp(r, fields)?;
+        if fields {
+            let cmp = self.fresh("ws_cmp");
+            self.line(&format!("int {cmp} = 0;"));
+            self.compare_fields(&l.ty, &lc, &rc, &cmp);
+            let test = match op {
+                BinOp::Eq => "==",
+                BinOp::Ne => "!=",
+                BinOp::Lt => "<",
+                BinOp::Gt => ">",
+                BinOp::Le => "<=",
+                BinOp::Ge => ">=",
+                _ => unreachable!(),
+            };
+            return Ok(format!("({cmp} {test} 0)"));
         }
-        let lc = self.expr_maybe_temp(l, contains_block(r))?;
-        let rc = self.expr(r)?;
         if op.is_cmp() && l.ty.array().is_some() {
             // arrays compare lexicographically, as Rust's do
             return Ok(match op {
@@ -1587,7 +1551,6 @@ impl<'a> FnEmitter<'a> {
         if args.len() != arity {
             return Err(format!("{k:?} with {} arguments", args.len()));
         }
-        self.operands(&args.iter().collect::<Vec<_>>())?;
         let arg_int = args[0]
             .ty
             .int()
@@ -1667,211 +1630,4 @@ fn const_rooted(e: &Expr) -> bool {
         ExprKind::Index(b, _) => const_rooted(b),
         _ => false,
     }
-}
-
-/// What evaluating an expression touches: the locals it reads and writes, a reference's
-/// writes counted against the local it names, and whether it calls the sink
-#[derive(Default)]
-struct Touch {
-    reads: BTreeSet<u32>,
-    writes: BTreeSet<u32>,
-    sink: bool,
-}
-
-impl Touch {
-    fn of(m: &Module, e: &Expr) -> Self {
-        let mut t = Touch::default();
-        t.expr(m, e);
-        t
-    }
-
-    /// Whether one writes what the other touches, or both call the sink, so the order they
-    /// run in decides the result
-    fn clashes(&self, o: &Touch) -> bool {
-        (self.sink && o.sink)
-            || self
-                .writes
-                .iter()
-                .any(|l| o.reads.contains(l) || o.writes.contains(l))
-            || o.writes.iter().any(|l| self.reads.contains(l))
-    }
-
-    fn expr(&mut self, m: &Module, e: &Expr) {
-        match &e.kind {
-            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Const(_) => {}
-            ExprKind::Local(l) => {
-                self.reads.insert(l.0);
-            }
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Field(x, _)
-            | ExprKind::Fill(x) => self.expr(m, x),
-            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
-                self.expr(m, a);
-                self.expr(m, b);
-            }
-            ExprKind::Select(c, a, b) => {
-                self.expr(m, c);
-                self.expr(m, a);
-                self.expr(m, b);
-            }
-            ExprKind::Intrinsic(_, xs)
-            | ExprKind::Array(xs)
-            | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs)
-            | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| self.expr(m, x)),
-            ExprKind::Call { func, args, sink } => {
-                self.sink |= *sink;
-                let params = m.func(func).map(|f| f.params.as_slice()).unwrap_or(&[]);
-                for (k, a) in args.iter().enumerate() {
-                    match a {
-                        Arg::Value(x) => self.expr(m, x),
-                        Arg::Place(p) => {
-                            self.place(m, p);
-                            // an unknown callee is taken to write
-                            if params.get(k).is_none_or(|q| q.pass == Pass::RefMut) {
-                                self.writes.insert(p.root().0);
-                            }
-                        }
-                    }
-                }
-            }
-            ExprKind::Sink(s) => {
-                self.sink = true;
-                if let SinkCall::Emit(x) | SinkCall::Pruned(x) = s {
-                    self.expr(m, x);
-                }
-            }
-            ExprKind::Block { body, .. } => self.block(m, body),
-        }
-    }
-
-    /// A place's local, read, and its indices
-    fn place(&mut self, m: &Module, p: &Place) {
-        self.reads.insert(p.root().0);
-        self.indices(m, p);
-    }
-
-    fn indices(&mut self, m: &Module, p: &Place) {
-        match p {
-            Place::Local(_) => {}
-            Place::Index(b, i) => {
-                self.indices(m, b);
-                self.expr(m, i);
-            }
-            Place::Field(b, _) => self.indices(m, b),
-        }
-    }
-
-    fn block(&mut self, m: &Module, b: &Block) {
-        b.stmts.iter().for_each(|s| self.stmt(m, s));
-    }
-
-    fn stmt(&mut self, m: &Module, s: &Stmt) {
-        match s {
-            Stmt::Let { init, .. } => self.expr(m, init),
-            Stmt::LetRef { place, mutable, .. } => {
-                self.place(m, place);
-                if *mutable {
-                    self.writes.insert(place.root().0);
-                }
-            }
-            Stmt::Assign { place, value } => {
-                self.expr(m, value);
-                self.place(m, place);
-                self.writes.insert(place.root().0);
-            }
-            Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::Exit { value: Some(e), .. } => {
-                self.expr(m, e)
-            }
-            Stmt::If { cond, then, els } => {
-                self.expr(m, cond);
-                self.block(m, then);
-                if let Some(els) = els {
-                    self.block(m, els);
-                }
-            }
-            Stmt::While { cond, body } => {
-                self.expr(m, cond);
-                self.block(m, body);
-            }
-            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                self.block(m, body)
-            }
-            Stmt::Switch { scrutinee, arms } => {
-                self.expr(m, scrutinee);
-                arms.iter().for_each(|a| self.block(m, &a.body));
-            }
-            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
-        }
-    }
-}
-
-/// Each reference local of `f` and the local its place lies in, from its `let`, in
-/// expression blocks too
-fn aliases(f: &Func) -> HashMap<u32, u32> {
-    fn block(b: &Block, out: &RefCell<HashMap<u32, u32>>) {
-        for s in &b.stmts {
-            match s {
-                Stmt::LetRef { local, place, .. } => {
-                    out.borrow_mut().insert(local.0, place.root().0);
-                    indices(place, out);
-                }
-                Stmt::Let { init: e, .. }
-                | Stmt::Expr(e)
-                | Stmt::Return(Some(e))
-                | Stmt::Exit { value: Some(e), .. } => {
-                    expr(e, out);
-                }
-                Stmt::Assign { place, value } => {
-                    indices(place, out);
-                    expr(value, out);
-                }
-                Stmt::If { cond, then, els } => {
-                    expr(cond, out);
-                    block(then, out);
-                    if let Some(els) = els {
-                        block(els, out);
-                    }
-                }
-                Stmt::While { cond, body } => {
-                    expr(cond, out);
-                    block(body, out);
-                }
-                Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
-                    block(body, out)
-                }
-                Stmt::Switch { scrutinee, arms } => {
-                    expr(scrutinee, out);
-                    arms.iter().for_each(|a| block(&a.body, out));
-                }
-                Stmt::Break
-                | Stmt::Continue
-                | Stmt::Return(None)
-                | Stmt::Exit { value: None, .. } => {}
-            }
-        }
-    }
-    fn indices(p: &Place, out: &RefCell<HashMap<u32, u32>>) {
-        match p {
-            Place::Local(_) => {}
-            Place::Index(b, i) => {
-                indices(b, out);
-                expr(i, out);
-            }
-            Place::Field(b, _) => indices(b, out),
-        }
-    }
-    // visits every expression block in `e`; always false, so `any` walks all of it
-    fn expr(e: &Expr, out: &RefCell<HashMap<u32, u32>>) -> bool {
-        e.any(&|x| {
-            if let ExprKind::Block { body, .. } = &x.kind {
-                block(body, out);
-            }
-            false
-        })
-    }
-    let out = RefCell::new(HashMap::new());
-    block(&f.body, &out);
-    out.into_inner()
 }

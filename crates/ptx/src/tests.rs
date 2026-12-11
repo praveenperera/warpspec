@@ -1273,8 +1273,8 @@ fn run_cases(cases: &[case::Case], tag: &str) -> (usize, usize, usize) {
         funcs.push(f);
     }
     // the division helpers, before the cases that call them
-    let mut all = wide::helper_funcs(&data.helpers);
-    let helpers = all.len();
+    let mut all = data.functions(&cx).expect("private helpers");
+    let helpers = data.helpers.len();
     all.extend(funcs);
     let target = Target::new(89).expect("sm_89");
     let p = Ptx {
@@ -1842,4 +1842,21 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     let cst2 = mc.mem.words(cm_stats2, 5);
     assert_eq!(cst2[2], 0, "retry adds 0 duplicate keys: {cst2:?}");
     assert_eq!(cst2[3], 0, "no retry error: {cst2:?}");
+}
+
+#[test]
+fn recursive_calls_and_large_constant_index_locals_match_the_interpreter() {
+    let cases = [
+        ("outlined", include_str!("../fixtures/calls/outlined.rs")),
+        ("spill", include_str!("../fixtures/calls/spill.rs")),
+    ]
+    .map(|(name, src)| case::Case {
+        name: name.into(),
+        src: src.into(),
+        params: vec![Int::U64],
+        ret: case::Ret::Int(Int::U64),
+        rows: vec![vec![0x1234], vec![0xfeed_1234], vec![i128::from(u64::MAX)]],
+    });
+    let (rows, _, _) = run_cases(&cases, "calls");
+    assert_eq!(rows, 6);
 }

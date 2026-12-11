@@ -661,7 +661,7 @@ pub(crate) struct Module {
     /// `.target sm_XX`
     pub sm: u32,
     pub data: Vec<Data>,
-    /// Functions in an order where each is declared before a call to it
+    /// Device functions and kernels, with forward declarations for call cycles
     pub funcs: Vec<Function>,
 }
 
@@ -689,6 +689,13 @@ impl Module {
             .unwrap();
         }
         out.push('\n');
+        // a recursive component has no definition order that puts every callee first
+        for f in &self.funcs {
+            if matches!(f.kind, Kind::Func { .. }) {
+                Printer::new(self, f).signature(&mut out);
+                out.push_str(";\n");
+            }
+        }
         for f in &self.funcs {
             Printer::new(self, f).run(&mut out);
             out.push('\n');
@@ -770,12 +777,12 @@ impl<'a> Printer<'a> {
         }
     }
 
-    fn run(&self, out: &mut String) {
+    fn signature(&self, out: &mut String) {
         let f = self.f;
         match &f.kind {
             Kind::Entry { params } => {
                 let ps: Vec<String> = params.iter().map(|p| format!(".param .u64 {p}")).collect();
-                writeln!(out, ".visible .entry {}({})", f.name, ps.join(", ")).unwrap();
+                write!(out, ".visible .entry {}({})", f.name, ps.join(", ")).unwrap();
             }
             Kind::Func { params, rets } => {
                 let ret = match rets.as_slice() {
@@ -788,11 +795,15 @@ impl<'a> Printer<'a> {
                     .enumerate()
                     .map(|(k, p)| format!(".reg .{} %a{k}", Self::class_name(p.class)))
                     .collect();
-                writeln!(out, ".func {ret}{}({})", f.name, ps.join(", ")).unwrap();
+                write!(out, ".func {ret}{}({})", f.name, ps.join(", ")).unwrap();
             }
         }
-        out.push_str("{\n");
-        let b = &f.body;
+    }
+
+    fn run(&self, out: &mut String) {
+        self.signature(out);
+        out.push_str("\n{\n");
+        let b = &self.f.body;
         for (c, pre) in [(Class::Pred, "p"), (Class::B32, "r"), (Class::B64, "rd")] {
             writeln!(
                 out,
@@ -993,12 +1004,12 @@ impl<'a> Printer<'a> {
             Inst::Call { rets, f, args } => {
                 let args: Vec<String> = args.iter().map(|a| self.reg(*a)).collect();
                 match rets.as_slice() {
-                    [] => format!("call {f}, ({});", args.join(", ")),
-                    [r] => format!("call ({}), {f}, ({});", self.reg(*r), args.join(", ")),
+                    [] => format!("call.uni {f}, ({});", args.join(", ")),
+                    [r] => format!("call.uni ({}), {f}, ({});", self.reg(*r), args.join(", ")),
                     rs => {
                         // the aggregate lives in a block of its own, as each call's must
                         let mut s = format!(
-                            "{{\n    .param .align 8 .b8 {GOT}[{}];\n    call ({GOT}), {f}, ({});",
+                            "{{\n    .param .align 8 .b8 {GOT}[{}];\n    call.uni ({GOT}), {f}, ({});",
                             8 * rs.len(),
                             args.join(", ")
                         );

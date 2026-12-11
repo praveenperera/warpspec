@@ -41,39 +41,19 @@ fn env_num(name: &str) -> Option<u64> {
     Some(parsed.unwrap_or_else(|_| panic!("{name}={v} is not a number")))
 }
 
-/// Which emitted dialects a batch runs on besides rustc and the interpreter
-#[derive(Clone, Copy, PartialEq)]
-enum Dialects {
-    All,
-    /// None, for operands whose order the C++ dialects leave open and refuse: rustc and the
-    /// interpreter alone
-    None,
-}
-
-/// Runs one batch on all five backends and gives every disagreement with rustc
+/// Compare each row with rustc on all backends
 fn differ(cases: &[Case], tag: &str) -> Vec<String> {
-    differ_on(cases, tag, Dialects::All)
-}
-
-fn differ_on(cases: &[Case], tag: &str, dialects: Dialects) -> Vec<String> {
     let names: HashSet<&str> = cases.iter().map(|c| c.name.as_str()).collect();
     assert_eq!(names.len(), cases.len(), "case names repeat");
     let src = device_source(cases);
     let dir = scratch(&format!("diff-{tag}"));
     std::fs::write(dir.join("device.rs"), &src).unwrap();
     let m = lower(&src).unwrap_or_else(|e| panic!("{tag}: the cases do not lower: {e}"));
-    let cxx = dialects == Dialects::All;
     let (want, emitted_rs, cuda, msl, it) = std::thread::scope(|s| {
         let want = s.spawn(|| rustc(cases, &dir));
         let emitted_rs = s.spawn(|| rust_emit(&m, cases, &dir));
-        let cuda = s.spawn(|| {
-            cxx.then(|| c_family(Dialect::Cuda, &m, cases, &dir))
-                .transpose()
-        });
-        let msl = s.spawn(|| {
-            cxx.then(|| c_family(Dialect::Msl, &m, cases, &dir))
-                .transpose()
-        });
+        let cuda = s.spawn(|| c_family(Dialect::Cuda, &m, cases, &dir));
+        let msl = s.spawn(|| c_family(Dialect::Msl, &m, cases, &dir));
         let it = interp(&m, cases);
         let opt = interp(&warpspec_lir::opt::optimize(&m), cases);
         (
@@ -98,20 +78,8 @@ fn differ_on(cases: &[Case], tag: &str, dialects: Dialects) -> Vec<String> {
                 ("interp", it.get(&(ci, k)).cloned()),
                 ("interp of the optimized IR", opt.get(&(ci, k)).cloned()),
                 ("rust_emit", emitted_rs.get(&(ci, k)).cloned()),
-                (
-                    "cuda",
-                    match &cuda {
-                        Some(cuda) => cuda.get(&(ci, k)).cloned(),
-                        None => w.clone(),
-                    },
-                ),
-                (
-                    "msl",
-                    match &msl {
-                        Some(msl) => msl.get(&(ci, k)).cloned(),
-                        None => w.clone(),
-                    },
-                ),
+                ("cuda", cuda.get(&(ci, k)).cloned()),
+                ("msl", msl.get(&(ci, k)).cloned()),
             ];
             for (who, g) in got {
                 if g != w && seen.insert(who) {
@@ -138,11 +106,7 @@ fn differ_on(cases: &[Case], tag: &str, dialects: Dialects) -> Vec<String> {
 }
 
 fn check(cases: &[Case], tag: &str) {
-    check_on(cases, tag, Dialects::All);
-}
-
-fn check_on(cases: &[Case], tag: &str, dialects: Dialects) {
-    let bad = differ_on(cases, tag, dialects);
+    let bad = differ(cases, tag);
     assert!(
         bad.is_empty(),
         "{} disagreement(s) with rustc (first 20):\n\n{}",
@@ -528,25 +492,6 @@ fn regression_match_arms_keep_rust_order() {
     );
 }
 
-/// Comparisons of nested arrays and of tuples have no C-family spelling in the preludes, so
-/// the emitter refuses them instead of writing C++ that does not compile; the interpreter
-/// still evaluates them
-#[test]
-fn regression_aggregate_comparisons_refused() {
-    let src = format!(
-        "{}\nfn nested(a: u64) -> bool {{ let g = [[a, 1], [2, a]]; g < [[a, 2], [0, 0]] }}\n",
-        case::PRELUDE
-    );
-    let m = lower(&src).expect("lowers");
-    for d in [Dialect::Msl, Dialect::Cuda] {
-        let err = emit(&m, d).unwrap_err().reason;
-        assert!(err.contains("unsupported comparison"), "{d:?}: {err}");
-    }
-    let it = Interp::new(&m).unwrap();
-    let call = |a: i128| it.call("nested", &mut [Value::Int(I::U64, a)], None);
-    assert_eq!(call(5), Ok(Value::Bool(true)));
-}
-
 /// Recursion without end overflowed the thread's stack before the interpreter's fuel ran
 /// out; nested calls and nested blocks now stop at a stack budget and report running out.
 /// Every statement and expression checks the budget, so an unoptimized build, whose frames are several times larger on
@@ -662,16 +607,6 @@ fn regression_array_constant_rows() {
         )],
         "reg-const-rows",
     );
-    // a row's index would be evaluated once per element, so one that calls is refused
-    let src = format!(
-        "{}\nfn step(i: &mut u64) -> u64 {{ *i += 1; *i }}\nfn row(a: u64) -> i16 {{ let mut i = a; let r = GRID[(step(&mut i) % 2) as usize]; r[0] }}\n",
-        case::PRELUDE
-    );
-    let m = lower(&src).expect("lowers");
-    for d in [Dialect::Msl, Dialect::Cuda] {
-        let err = emit(&m, d).unwrap_err().reason;
-        assert!(err.contains("array constant's row"), "{d:?}: {err}");
-    }
 }
 
 /// A compound assignment read and wrote its place through two copies of the place, so an
@@ -725,11 +660,9 @@ fn regression_side_effects_run_once() {
     );
 }
 
-/// C++ leaves open the order of a call's arguments and of most operators' operands, which
-/// GCC and Clang take differently, so operands where one writes what another touches are
-/// refused; Rust's order is still kept where they are independent
+/// Preserve the result when an earlier operand already has its own binding
 #[test]
-fn regression_open_operand_order_refused() {
+fn regression_operand_order() {
     let items = "fn bump(x: &mut u32) -> u32 {\n    *x = x.wrapping_mul(10).wrapping_add(1);\n    *x\n}\nfn pair(a: u32, b: u32) -> u32 {\n    a.wrapping_mul(10).wrapping_add(b)\n}";
     check(
         &[probe(
@@ -741,28 +674,6 @@ fn regression_open_operand_order_refused() {
         )],
         "reg-order",
     );
-    let refused = [
-        "pair(bump(&mut x), bump(&mut x))",
-        "x.wrapping_add(bump(&mut x))",
-        "bump(&mut x).min(x)",
-        "{ let mut q = [x; 3]; q[(x % 3) as usize] = bump(&mut x); q[0] }",
-        "pair(x, { x += 1; x })",
-        "let r = &x; pair(*r, bump(&mut x))",
-        "let r = &mut x; pair(bump(r), x)",
-        "let r = &mut x; pair(*r, bump(&mut x))",
-        "let mut g = [[x; 2]; 2]; g[(x % 2) as usize][(bump(&mut x) % 2) as usize] = 1; g[0][0]",
-    ];
-    for body in refused {
-        let src = format!(
-            "{}\n{items}\nfn f(a: u32) -> u32 {{ let mut x = a; {body} }}\n",
-            case::PRELUDE
-        );
-        let m = lower(&src).unwrap_or_else(|e| panic!("{body}: {e}"));
-        for d in [Dialect::Msl, Dialect::Cuda] {
-            let err = emit(&m, d).unwrap_err().reason;
-            assert!(err.contains("leaves open"), "{body} {d:?}: {err}");
-        }
-    }
 }
 
 /// Every checked-in model's code in each dialect it lowers to compiles as host C++
@@ -808,11 +719,22 @@ fn every_model_compiles_as_host_cpp() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// What the C++ dialects refuse for an operand order C++ leaves open, or for a comparison
-/// their preludes cannot spell, the interpreter evaluates in Rust's order, and compares nested
-/// arrays and tuples lexicographically
 #[test]
-fn interp_orders_and_compares_what_cxx_refuses() {
+fn shared_and_recursive_helpers_have_private_bodies() {
+    use warpspec_lir::analysis::{CallMode, call_modes};
+
+    let cases = random::cases(DEFAULT_SEED, 1, "probe", 1);
+    let m = lower(&device_source(&cases)).unwrap();
+    let modes = call_modes(&m);
+    assert_eq!(modes["probe0_step"], CallMode::Inline);
+    assert_eq!(modes["probe0_mix"], CallMode::Outlined);
+    assert_eq!(modes["probe0_wide"], CallMode::Outlined);
+    assert_eq!(modes["probe0_left"], CallMode::Outlined);
+}
+
+/// Preserve Rust's operand order and lexicographic comparisons in both dialects
+#[test]
+fn ordered_operands_and_aggregate_comparisons() {
     let items = "fn bump(x: &mut u32) -> u32 {\n    *x = x.wrapping_mul(10).wrapping_add(1);\n    *x\n}\nfn pair(a: u32, b: u32) -> u32 {\n    a.wrapping_mul(10).wrapping_add(b)\n}\nfn step(i: &mut u64) -> u64 {\n    *i = i.wrapping_mul(3).wrapping_add(1);\n    *i\n}";
     let bodies = [
         "let mut x = a; pair(bump(&mut x), bump(&mut x))",
@@ -836,7 +758,7 @@ fn interp_orders_and_compares_what_cxx_refuses() {
         .enumerate()
         .map(|(k, body)| {
             probe(
-                &format!("cxx_refused{k}"),
+                &format!("sequenced{k}"),
                 if k == 0 { items } else { "" },
                 &[I::U32],
                 case::Ret::Int(I::U32),
@@ -844,7 +766,7 @@ fn interp_orders_and_compares_what_cxx_refuses() {
             )
         })
         .collect();
-    check_on(&cases, "cxx-refused", Dialects::None);
+    check(&cases, "sequenced");
 }
 
 /// Empty arrays from a constant, a literal, a fill and a function's result copy, compare and
@@ -870,5 +792,5 @@ fn empty_arrays_agree_with_rustc() {
             )
         })
         .collect();
-    check_on(&cases, "empty", Dialects::None);
+    check(&cases, "empty");
 }

@@ -759,8 +759,69 @@ impl FnGen<'_> {
 pub fn cases(seed: u64, count: usize, prefix: &str, rows: usize) -> Vec<Case> {
     let mut rng = Rng::new(seed);
     (0..count)
-        .map(|k| one(&mut rng, &format!("{prefix}{k}"), rows))
+        .map(|k| {
+            let name = format!("{prefix}{k}");
+            if k.is_multiple_of(20) {
+                recursive(&mut rng, &name, rows)
+            } else {
+                one(&mut rng, &name, rows)
+            }
+        })
         .collect()
+}
+
+// a bounded call cycle with a by-value copy, a boolean and a multi-register result
+fn recursive(rng: &mut Rng, name: &str, rows: usize) -> Case {
+    let scale = rng.next() | 1;
+    let next = if rng.one_in(2) { "left" } else { "right" };
+    let src = format!(
+        r#"
+fn {name}_step(x: u64) -> u64 {{
+    x.wrapping_mul({scale}u64)
+}}
+fn {name}_mix(mut x: u64) -> u64 {{
+    x = {name}_step(x ^ (x >> 23));
+    x = {name}_step(x ^ (x >> 17));
+    x = {name}_step(x ^ (x >> 11));
+    x = {name}_step(x ^ (x >> 7));
+    x = {name}_step(x ^ (x >> 5));
+    x ^ (x >> 3)
+}}
+fn {name}_wide(x: u128, a: &[u64; 3], n: u32) -> u128 {{
+    if n == 0 {{ return x; }}
+    {name}_wide((x >> 7) ^ (a[0] as u128), a, n - 1)
+}}
+fn {name}_left(mut a: [u64; 3], n: u32, add: bool) -> (u64, bool) {{
+    if n == 0 {{ return (a[0] ^ a[2], add); }}
+    a[0] = {name}_mix(a[0]);
+    let r = {name}_{next}([a[1], a[2], a[0]], n - 1, !add);
+    (r.0.wrapping_add(a[0]), !r.1)
+}}
+fn {name}_right(a: [u64; 3], n: u32, add: bool) -> (u64, bool) {{
+    {name}_left([a[2], a[0], a[1]], n, !add)
+}}
+fn {name}(x: u64, y: u64) -> u64 {{
+    let a = [x, y, {name}_mix(x ^ y)];
+    let r = {name}_right(a, (x % 4) as u32, y > x);
+    let w = {name}_wide(((y as u128) << 64) | (x as u128), &a, (y % 3) as u32);
+    r.0 ^ a[0] ^ (r.1 as u64) ^ w as u64 ^ (w >> 64) as u64
+}}
+"#
+    );
+    Case {
+        name: name.into(),
+        src,
+        params: vec![Int::U64, Int::U64],
+        ret: Ret::Int(Int::U64),
+        rows: (0..rows)
+            .map(|k| {
+                vec![
+                    i128::from(rng.next() & !3) + (k % 4) as i128,
+                    rng.value(Int::U64),
+                ]
+            })
+            .collect(),
+    }
 }
 
 fn one(rng: &mut Rng, name: &str, nrows: usize) -> Case {

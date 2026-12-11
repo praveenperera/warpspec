@@ -17,7 +17,7 @@ pub fn leaf_count(t: &Ty) -> u64 {
         Ty::Bool | Ty::Int(_) => 1,
         Ty::Unit => 0,
         Ty::Array(e, n) => leaf_count(e).saturating_mul(*n),
-        Ty::Tuple(ts) => ts.iter().map(leaf_count).sum(),
+        Ty::Tuple(ts) => ts.iter().map(leaf_count).fold(0, u64::saturating_add),
     }
 }
 
@@ -277,4 +277,88 @@ fn safe_divisor(d: &Expr, i: Option<Int>) -> bool {
         (ExprKind::Int(v), Some(i)) => *v != 0 && !(i.signed() && *v == -1),
         _ => false,
     }
+}
+
+/// How a register backend enters a model function
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CallMode {
+    /// Bind references to the caller's places and expand the body in the caller
+    Inline,
+    /// Compile one private function with a value ABI
+    Outlined,
+}
+
+/// Choose call boundaries from expression counts, call sites and recursive components
+///
+/// A shared reference in a recursive call can be read after argument evaluation.
+/// Mutable references must stay aliases. A cycle with no value boundary is refused
+/// when lowering reaches a repeated inline frame
+pub fn call_modes(m: &Module) -> HashMap<&str, CallMode> {
+    let index: HashMap<_, _> = m
+        .funcs
+        .iter()
+        .enumerate()
+        .map(|(i, f)| (f.name.as_str(), i))
+        .collect();
+    let n = m.funcs.len();
+    let mut edges = vec![Vec::new(); n];
+    let mut callers = vec![Vec::new(); n];
+    let mut size = vec![0usize; n];
+    for (i, f) in m.funcs.iter().enumerate() {
+        crate::opt::on_exprs(&f.body, |e| {
+            size[i] += 1;
+            if let ExprKind::Call { func, .. } = &e.kind
+                && let Some(&j) = index.get(func.as_str())
+            {
+                edges[i].push(j);
+                callers[j].push(i);
+            }
+        });
+    }
+
+    // visit the reverse graph in decreasing finish order to find mutual recursion
+    let mut seen = vec![false; n];
+    let mut order = Vec::new();
+    for root in 0..n {
+        let mut todo = vec![(root, false)];
+        while let Some((i, done)) = todo.pop() {
+            if done {
+                order.push(i);
+            } else if !seen[i] {
+                seen[i] = true;
+                todo.push((i, true));
+                todo.extend(edges[i].iter().map(|&j| (j, false)));
+            }
+        }
+    }
+    let mut modes = HashMap::new();
+    for root in order.into_iter().rev() {
+        if !seen[root] {
+            continue;
+        }
+        let mut component = Vec::new();
+        let mut todo = vec![root];
+        while let Some(i) = todo.pop() {
+            if seen[i] {
+                seen[i] = false;
+                component.push(i);
+                todo.extend(&callers[i]);
+            }
+        }
+        let recursive = component.len() > 1 || edges[root].contains(&root);
+        for i in component {
+            let f = &m.funcs[i];
+            // avoid call overhead for small arithmetic helpers even on hot shared paths
+            let large = size[i] >= 128 || (size[i] >= 32 && callers[i].len() > 1);
+            let values = f.params.iter().all(|p| p.pass == Pass::Value);
+            let read_only = f.params.iter().all(|p| p.pass != Pass::RefMut);
+            let mode = if recursive && read_only || large && values {
+                CallMode::Outlined
+            } else {
+                CallMode::Inline
+            };
+            modes.insert(f.name.as_str(), mode);
+        }
+    }
+    modes
 }

@@ -128,7 +128,7 @@ fn every_model_assembles() {
 /// A model of `w` words, in the generator's form, with a slot per word that bumps that word
 /// through an index known only at run time, so the state lives in registers and in local
 /// memory both
-pub fn wide_model(w: u64) -> String {
+fn wide_model(w: u64, mix: &str) -> String {
     let init = vec!["0x0"; w as usize].join(", ");
     format!(
         r#"
@@ -223,7 +223,7 @@ pub fn fingerprint(s: &State) -> u64 {{
         h = (h ^ s[i]).wrapping_mul(0x0100_0000_01b3);
         i += 1;
     }}
-    h | 1
+    {mix} | 1
 }}
 "#
     )
@@ -238,10 +238,25 @@ fn every_width_assembles() {
     let dir = scratch("ptxas-widths");
     let failed: Vec<String> = (1..=64)
         .filter_map(|w| {
-            assemble(&ptxas, &dir, &format!("w{w}"), &wide_model(w))
+            assemble(&ptxas, &dir, &format!("w{w}"), &wide_model(w, "h"))
                 .err()
                 .map(|e| format!("W={w}: {e}"))
         })
         .collect();
     assert!(failed.is_empty(), "{}", failed.join("\n\n"));
+}
+
+#[test]
+fn kernels_with_recursive_calls_and_large_locals_assemble() {
+    let Some(ptxas) = ptxas() else { return };
+    let dir = scratch("ptxas-calls");
+    let src = format!(
+        "{}\n{}\n{}",
+        wide_model(1, "outlined(spill(h))"),
+        include_str!("../fixtures/calls/outlined.rs"),
+        include_str!("../fixtures/calls/spill.rs")
+    );
+    assemble(&ptxas, &dir, "calls", &src)
+        .expect("assemble recursive device calls and local stores");
+    std::fs::remove_dir_all(dir).unwrap();
 }

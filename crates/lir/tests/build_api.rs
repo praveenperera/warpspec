@@ -2306,8 +2306,7 @@ fn direct_module_lowering_enforces_gpu_and_cpu_soundness_guards() {
 fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
     use warpspec_lir::ir::{Block, Expr, ExprKind, Label, Stmt};
 
-    // 1. Nested constant-array indexing `GRID[k][{ k = 1; 0 }][0]` must be refused as an open
-    //    operand-order clash rather than silently reading the mutated `k`.
+    // the first index captures k before the second index writes it
     let mut mb = ModuleBuilder::new();
     mb.set_init(1, vec![0u64], 1);
     mb.set_check_deadlock(false);
@@ -2365,13 +2364,14 @@ fn c_emitter_handles_nested_array_index_blocks_and_unit_expr_block_exits() {
     })
     .unwrap();
     let clash_mod = mb.finish().unwrap();
+    let it = Interp::new(&clash_mod).unwrap();
+    assert_eq!(
+        it.call("clash_idx", &mut [], None),
+        Ok(Value::Int(Int::U64, 11))
+    );
     for d in [Dialect::Msl, Dialect::Cuda] {
-        let err = emit(&clash_mod, d).unwrap_err();
-        assert!(
-            err.reason.contains("leaves open"),
-            "{d:?}: expected operand-order refusal, got: {}",
-            err.reason
-        );
+        let code = emit(&clash_mod, d).expect("ordered indices");
+        assert!(code.contains("m_GRID[ws_op"), "{d:?}: {code}");
     }
 
     // 2. Non-clashing nested array indexing with a block index + unit-typed ExprKind::Block
