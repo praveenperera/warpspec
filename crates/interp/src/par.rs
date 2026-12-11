@@ -1393,6 +1393,12 @@ fn create_private_snapshot_dir(
     None
 }
 
+struct SharedCupRecDom {
+    op_idx: usize,
+    bound_idx: usize,
+    hits: Vec<(usize, String)>,
+}
+
 struct WorkerInit {
     root_spec_path: std::path::PathBuf,
     snapshot: WorkerSnapshot,
@@ -1404,6 +1410,9 @@ struct WorkerInit {
     /// `Machine::shared_cups`, records `(lazy_idx, name)` pairs in `visit_lazy_values`
     /// traversal order so workers re-register the corresponding decoded `Rc<Lazy>` handles.
     shared_cup_memos: Vec<(usize, Vec<(usize, String)>)>,
+    /// Same as `shared_cup_memos`, for each cached recursive-function domain set decoded from
+    /// `startup_rec_doms`
+    shared_cup_rec_doms: Vec<SharedCupRecDom>,
     made_models: Vec<String>,
     limits: Limits,
     deadline: Option<Instant>,
@@ -1685,13 +1694,33 @@ impl ParPool {
                 })
             })
             .collect();
+        let mut shared_cup_rec_doms = Vec::new();
         let startup_rec_doms: Vec<Option<Vec<Range<usize>>>> = prog
             .ops
             .iter()
-            .map(|op| {
+            .enumerate()
+            .map(|(idx, op)| {
                 op.rec_dom.borrow().as_ref().map(|sets| {
                     sets.iter()
-                        .map(|v| {
+                        .enumerate()
+                        .map(|(bidx, v)| {
+                            if has_shared_cups {
+                                let mut hits = Vec::new();
+                                let mut lazy_idx = 0usize;
+                                visit_lazy_values(v, &mut |l| {
+                                    if let Some(name) = m.shared_cup_direct(l) {
+                                        hits.push((lazy_idx, name));
+                                    }
+                                    lazy_idx += 1;
+                                });
+                                if !hits.is_empty() {
+                                    shared_cup_rec_doms.push(SharedCupRecDom {
+                                        op_idx: idx,
+                                        bound_idx: bidx,
+                                        hits,
+                                    });
+                                }
+                            }
                             let s = startup_memos_buf.len();
                             encode_value(&mut startup_memos_buf, v, base_ranked, &mut dummy_fresh);
                             s..startup_memos_buf.len()
@@ -1710,6 +1739,7 @@ impl ParPool {
             startup_memos,
             startup_rec_doms,
             shared_cup_memos,
+            shared_cup_rec_doms,
             made_models,
             limits: limits.clone(),
             deadline,
@@ -2022,6 +2052,30 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
     for (op_idx, hits) in &init.shared_cup_memos {
         if let Some(op) = prog.ops.get(*op_idx)
             && let Some(v) = op.memo.borrow().as_ref()
+        {
+            let mut lazy_idx = 0usize;
+            let mut next = 0usize;
+            visit_lazy_values(v, &mut |l| {
+                if let Some((target_idx, name)) = hits.get(next)
+                    && *target_idx == lazy_idx
+                {
+                    m.push_shared_cup(Rc::clone(l), name.clone());
+                    next += 1;
+                }
+                lazy_idx += 1;
+            });
+            debug_assert_eq!(next, hits.len());
+        }
+    }
+    for SharedCupRecDom {
+        op_idx,
+        bound_idx,
+        hits,
+    } in &init.shared_cup_rec_doms
+    {
+        if let Some(op) = prog.ops.get(*op_idx)
+            && let Some(sets) = op.rec_dom.borrow().as_ref()
+            && let Some(v) = sets.get(*bound_idx)
         {
             let mut lazy_idx = 0usize;
             let mut next = 0usize;

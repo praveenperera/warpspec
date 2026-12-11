@@ -955,7 +955,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     }
                     Binding::Let(d, ..) if d.params.is_empty() => {
                         let fenv = Some(frame.clone());
-                        let mut act = act.enter(&d.name);
+                        let mut act =
+                            act.enter(warpspec_syntax::lower::strip_hygiene_suffix(&d.name));
                         if d.substituted_copy {
                             act = act.fix();
                         }
@@ -1225,7 +1226,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         k: Option<&Cont<'_, 'p>>,
         act: &Act,
     ) -> R<bool> {
-        let mut act = act.enter(&d.name);
+        let mut act = act.enter(warpspec_syntax::lower::strip_hygiene_suffix(&d.name));
         if d.substituted_copy || !args.iter().all(|a| self.m.prog.is_constant(a, env)) {
             act = act.fix();
         } else if !act.fixed {

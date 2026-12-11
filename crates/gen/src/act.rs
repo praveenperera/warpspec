@@ -2610,8 +2610,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             let e2 = e2.clone();
             let mut br = br;
             if self.let_substituted_copies.contains(n) {
-                br.label.push(n.to_string());
-                br.act.enter(n);
+                let display = warpspec_syntax::lower::strip_hygiene_suffix(n);
+                br.label.push(display.to_string());
+                br.act.enter(display);
                 br.act.fixed = true;
                 self.note_action(&br);
             }

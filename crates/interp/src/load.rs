@@ -2612,6 +2612,170 @@ impl<'a> Loader<'a> {
                     .then(|| (name.clone(), (Bi::Java(op), op_params[id as usize].clone())))
             })
             .collect();
+        // Lowering a recursive function `f[i \in S] == ...` inlines `f`'s constructor into
+        // `f!app` wherever `f` appears as a value (e.g., `Apply0(f)` or `DOMAIN f`). Restore
+        // those self-value occurrences to `Ast::Ident(f)` so they go through `f`'s cached
+        // startup domain rather than re-evaluating `S` on every recursive step.
+        {
+            fn replace_self_whole(a: &Ast, target: &Ast, name: &str) -> Ast {
+                if a == target {
+                    return Ast::Ident(name.to_string());
+                }
+                let binds =
+                    |bs: &[lower::Bound]| bs.iter().any(|b| b.names.iter().any(|n| n == name));
+                match a {
+                    Ast::Let(defs, body) => {
+                        if defs.iter().any(|d| d.name == name) {
+                            return a.clone();
+                        }
+                        let new_defs = defs
+                            .iter()
+                            .map(|d| {
+                                if d.params.iter().any(|p| p == name) {
+                                    d.clone()
+                                } else {
+                                    Rc::new(Def {
+                                        name: d.name.clone(),
+                                        params: d.params.clone(),
+                                        op_arity: d.op_arity.clone(),
+                                        in_recursive: d.in_recursive,
+                                        body: replace_self_whole(&d.body, target, name),
+                                    })
+                                }
+                            })
+                            .collect();
+                        Ast::Let(new_defs, Box::new(replace_self_whole(body, target, name)))
+                    }
+                    Ast::Quant(k, bs, body) => {
+                        let new_bs = bs
+                            .iter()
+                            .map(|b| lower::Bound {
+                                names: b.names.clone(),
+                                tuple: b.tuple,
+                                set: replace_self_whole(&b.set, target, name),
+                                shares_set: b.shares_set,
+                            })
+                            .collect();
+                        let new_body = if binds(bs) {
+                            (**body).clone()
+                        } else {
+                            replace_self_whole(body, target, name)
+                        };
+                        Ast::Quant(*k, new_bs, Box::new(new_body))
+                    }
+                    Ast::SetMap(body, bs) => {
+                        let new_bs = bs
+                            .iter()
+                            .map(|b| lower::Bound {
+                                names: b.names.clone(),
+                                tuple: b.tuple,
+                                set: replace_self_whole(&b.set, target, name),
+                                shares_set: b.shares_set,
+                            })
+                            .collect();
+                        let new_body = if binds(bs) {
+                            (**body).clone()
+                        } else {
+                            replace_self_whole(body, target, name)
+                        };
+                        Ast::SetMap(Box::new(new_body), new_bs)
+                    }
+                    Ast::FuncCons(bs, body) => {
+                        let new_bs = bs
+                            .iter()
+                            .map(|b| lower::Bound {
+                                names: b.names.clone(),
+                                tuple: b.tuple,
+                                set: replace_self_whole(&b.set, target, name),
+                                shares_set: b.shares_set,
+                            })
+                            .collect();
+                        let new_body = if binds(bs) {
+                            (**body).clone()
+                        } else {
+                            replace_self_whole(body, target, name)
+                        };
+                        Ast::FuncCons(new_bs, Box::new(new_body))
+                    }
+                    Ast::Choose(b, body) => {
+                        let new_b = lower::Bound {
+                            names: b.names.clone(),
+                            tuple: b.tuple,
+                            set: replace_self_whole(&b.set, target, name),
+                            shares_set: b.shares_set,
+                        };
+                        let new_body = if b.names.iter().any(|n| n == name) {
+                            (**body).clone()
+                        } else {
+                            replace_self_whole(body, target, name)
+                        };
+                        Ast::Choose(Box::new(new_b), Box::new(new_body))
+                    }
+                    Ast::SetFilter(b, body) => {
+                        let new_b = lower::Bound {
+                            names: b.names.clone(),
+                            tuple: b.tuple,
+                            set: replace_self_whole(&b.set, target, name),
+                            shares_set: b.shares_set,
+                        };
+                        let new_body = if b.names.iter().any(|n| n == name) {
+                            (**body).clone()
+                        } else {
+                            replace_self_whole(body, target, name)
+                        };
+                        Ast::SetFilter(Box::new(new_b), Box::new(new_body))
+                    }
+                    Ast::Lambda(ps, body) => {
+                        if ps.iter().any(|p| p == name) {
+                            a.clone()
+                        } else {
+                            Ast::Lambda(
+                                ps.clone(),
+                                Box::new(replace_self_whole(body, target, name)),
+                            )
+                        }
+                    }
+                    _ => lower::map_children(a, &mut |c| replace_self_whole(c, target, name)),
+                }
+            }
+            let rewrites: Vec<(usize, Rc<Def>)> = (0..self.defs.len())
+                .filter_map(|owner_id| {
+                    let owner = &self.defs[owner_id];
+                    if !owner.params.is_empty()
+                        || !matches!(owner.body, Ast::FuncCons(..))
+                        || copy_ids.contains(&(owner_id as OpId))
+                        || self.replace.contains_key(&owner.name)
+                        || self.consts.contains_key(&owner.name)
+                        || self.ambiguous.contains_key(&owner.name)
+                    {
+                        return None;
+                    }
+                    let &app_id =
+                        self.index
+                            .get(&format!("{}{}", owner.name, lower::FUNCTION_APP))?;
+                    let app = &self.defs[app_id as usize];
+                    if app.params.len() != 1 {
+                        return None;
+                    }
+                    let new_body = replace_self_whole(&app.body, &owner.body, &owner.name);
+                    (new_body != app.body).then(|| {
+                        (
+                            app_id as usize,
+                            Rc::new(Def {
+                                name: app.name.clone(),
+                                params: app.params.clone(),
+                                op_arity: app.op_arity.clone(),
+                                in_recursive: app.in_recursive,
+                                body: new_body,
+                            }),
+                        )
+                    })
+                })
+                .collect();
+            for (app_idx, new_def) in rewrites {
+                self.defs[app_idx] = new_def;
+            }
+        }
         let (fresh_scopes, specials) = self.fresh_scopes();
         let mut fresh_names: Vec<(u32, String)> = fresh_scopes
             .slots
@@ -2742,7 +2906,8 @@ impl<'a> Loader<'a> {
                     && let Some(&app_id) =
                         self.index
                             .get(&format!("{}{}", op.name, lower::FUNCTION_APP))
-                    && expr_calls_op(&ops[app_id as usize].body, app_id)
+                    && (expr_calls_op(&ops[app_id as usize].body, app_id)
+                        || expr_calls_op(&ops[app_id as usize].body, i as OpId))
                 {
                     if i < self.defs.len() && !copy_ids.contains(&(i as OpId)) {
                         rec_dom_owners[app_id as usize] = Some(i as OpId);

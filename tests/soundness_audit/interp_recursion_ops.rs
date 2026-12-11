@@ -434,4 +434,24 @@ Inv == x = 0 \\/ f[1] = 1
         &[],
         Verdict::ErrorTrace(76, "x", &["0", "1"]),
     );
+
+    // First use of a constant recursive function as a complete value (`Init == x = f`)
+    // matches TLC across all backends (no RefCell borrow panic)
+    let tla_val = "\
+---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+f[i \\in 0..3] == IF i = 0 THEN 0 ELSE f[i - 1] + 1
+Init == x = f
+Next == UNCHANGED x
+Inv == x[3] = 3
+====
+";
+    assert_verdict(
+        "constant rec_fn complete value",
+        tla_val,
+        cfg,
+        &[],
+        Verdict::Ok(1, 2),
+    );
 }

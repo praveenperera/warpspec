@@ -584,6 +584,19 @@ fn fresh_shadow_name(orig: &str, next_id: &mut usize) -> String {
     format!("{orig}${id}")
 }
 
+/// Strips the `$<digits>` hygiene suffix added by [`alpha_rename_let_instance_shadows`] so
+/// user-facing action labels show the original TLA+ identifier
+pub fn strip_hygiene_suffix(name: &str) -> &str {
+    match name.rsplit_once('$') {
+        Some((orig, id))
+            if !orig.is_empty() && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) =>
+        {
+            orig
+        }
+        _ => name,
+    }
+}
+
 fn rename_ast_for_let_instances(
     a: &Ast,
     shadows: &HashSet<String>,

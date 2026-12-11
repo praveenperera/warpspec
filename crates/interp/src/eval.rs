@@ -2330,6 +2330,40 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Stores evaluated domain sets in `op.rec_dom` and registers any shared repeated unbuilt
+    /// unions in `self.shared_cups` (matching `op.memo`) so walking the domain refuses rather
+    /// than yielding duplicate members after an in-place build such as `Cardinality`
+    fn store_rec_dom(&self, op: &'p OpDef, sets: Vec<Value>) -> R<()> {
+        for v in &sets {
+            if let Value::Lazy(l) = v
+                && self.shared_cup_direct(l).is_none()
+                && self.shared_repeat(v)?
+            {
+                self.shared_cups
+                    .borrow_mut()
+                    .push((l.clone(), op.name.clone()));
+            }
+        }
+        *op.rec_dom.borrow_mut() = Some(sets);
+        Ok(())
+    }
+
+    /// Returns `op`'s cached domain sets if already stored, otherwise evaluates `binds` (under
+    /// `Ctx::CONSTANT` when `op.kept_rec_dom` is true) and caches them without holding a
+    /// `RefCell` borrow across `bind_sets` or `store_rec_dom`
+    fn get_or_eval_rec_dom(&self, op: &'p OpDef, binds: &'p [Bind], cx: &Ctx) -> R<Vec<Value>> {
+        let cached = op.rec_dom.borrow().clone();
+        if let Some(sets) = cached {
+            return Ok(sets);
+        }
+        let dom_cx = if op.kept_rec_dom { &Ctx::CONSTANT } else { cx };
+        let sets = self.bind_sets(binds, &None, dom_cx)?;
+        if op.kept_rec_dom {
+            self.store_rec_dom(op, sets.clone())?;
+        }
+        Ok(sets)
+    }
+
     /// Evaluates and caches the domain sets of a constant recursive function definition
     /// (`OPCODE_rfs`) at startup, matching TLC's `processConstantDefns` behavior of constructing
     /// a lazy `FcnLambdaValue` with its domain evaluated once while leaving entries unbuilt
@@ -2349,8 +2383,7 @@ impl<'p> Machine<'p> {
         {
             return Ok(());
         }
-        *op.rec_dom.borrow_mut() = Some(sets);
-        Ok(())
+        self.store_rec_dom(op, sets)
     }
 
     fn call_global_lazy(
@@ -2369,18 +2402,7 @@ impl<'p> Machine<'p> {
             if op.rec_fn
                 && let Expr::FuncCons(binds, body) = &op.body
             {
-                if let Some(sets) = op.rec_dom.borrow().clone() {
-                    return Ok(Callable::Lambda {
-                        binds,
-                        sets,
-                        body,
-                        env: None,
-                    });
-                }
-                let sets = self.bind_sets(binds, &None, cx)?;
-                if op.kept_rec_dom {
-                    *op.rec_dom.borrow_mut() = Some(sets.clone());
-                }
+                let sets = self.get_or_eval_rec_dom(op, binds, cx)?;
                 return Ok(Callable::Lambda {
                     binds,
                     sets,
@@ -2668,16 +2690,7 @@ impl<'p> Machine<'p> {
             if op.rec_fn
                 && let Expr::FuncCons(binds, body) = &op.body
             {
-                let sets = match op.rec_dom.borrow().clone() {
-                    Some(sets) => sets,
-                    None => {
-                        let sets = self.bind_sets(binds, &None, cx)?;
-                        if op.kept_rec_dom {
-                            *op.rec_dom.borrow_mut() = Some(sets.clone());
-                        }
-                        sets
-                    }
-                };
+                let sets = self.get_or_eval_rec_dom(op, binds, cx)?;
                 return self.build_func_cons(binds, &sets, body, &None, cx);
             }
             if let Some(memo) = &op.subst {
@@ -2753,14 +2766,7 @@ impl<'p> Machine<'p> {
             )));
         }
         let arg = self.eval(&args[0], env, cx)?;
-        let sets = match owner.rec_dom.borrow().clone() {
-            Some(sets) => sets,
-            None => {
-                let sets = self.bind_sets(binds, &None, &Ctx::CONSTANT)?;
-                *owner.rec_dom.borrow_mut() = Some(sets.clone());
-                sets
-            }
-        };
+        let sets = self.get_or_eval_rec_dom(owner, binds, &Ctx::CONSTANT)?;
         let budget = self.budget();
         let in_dom = if sets.len() == 1 {
             value::member(&arg, &sets[0], budget)?

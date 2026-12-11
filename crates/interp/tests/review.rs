@@ -2833,29 +2833,155 @@ fn let_instance_hygiene_action_labels_and_rec_fn_startup_domain() {
     let trace = r.trace.expect("trace");
     assert_eq!(trace.json["trace"][1]["action"], "I!N");
 
-    // Constant recursive function domain evaluates Print once at startup across 1 and 2 workers
+    // Constant recursive function domain evaluates Print once at startup (including self-value
+    // uses like `Apply0(f)` and `DOMAIN f`), complete function value works without RefCell borrow
+    // panic, and shared repeated unions in cached domains refuse across both 1 and 2 workers
     let rec_spec = dir.join("RecDom.tla");
     let rec_cfg = dir.join("RecDom.cfg");
     std::fs::write(
         &rec_spec,
-        "---- MODULE RecDom ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+        "---- MODULE RecDom ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE x\n\
+         Apply0(g) == g[0]\n\
          f[i \\in Print(\"dom\", 0..3)] == IF i = 0 THEN 0 ELSE f[i - 1] + 1\n\
-         Init == x = 0\nNext == x' = (x + 1) % 2\nInv == f[3] = 3 /\\ f[2] = 2\n====\n",
+         g[i \\in Print(\"self_param\", 0..3)] == IF i = 0 THEN 0 ELSE Apply0(g) + 1\n\
+         h[i \\in Print(\"self_dom\", 0..3)] == IF i = 0 THEN 0 ELSE Cardinality(DOMAIN h)\n\
+         Init == x = 0\nNext == x' = (x + 1) % 2\n\
+         Inv == f[3] = 3 /\\ f[2] = 2 /\\ g[1] = 1 /\\ h[1] = 4\n====\n",
     )
     .expect("write RecDom");
     std::fs::write(&rec_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write RecDom cfg");
+    let r =
+        check(&rec_spec, &rec_cfg, &Options::default(), Limits::default()).expect("check RecDom");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        r.prints,
+        vec![
+            vec!["\"dom\"".to_string(), "0..3".to_string()],
+            vec!["\"self_param\"".to_string(), "0..3".to_string()],
+            vec!["\"self_dom\"".to_string(), "0..3".to_string()],
+        ],
+        "each constant rec_fn domain Print must run once at startup"
+    );
+
+    // First use as complete function value (`Init == x = f`) must not panic on RefCell borrow
+    let rec_val_spec = dir.join("RecValue.tla");
+    let rec_val_cfg = dir.join("RecValue.cfg");
+    std::fs::write(
+        &rec_val_spec,
+        "---- MODULE RecValue ----\nEXTENDS Naturals\nVARIABLE x\n\
+         f[i \\in 0..3] == IF i = 0 THEN 0 ELSE f[i - 1] + 1\n\
+         Init == x = f\nNext == UNCHANGED x\nInv == x[3] = 3\n====\n",
+    )
+    .expect("write RecValue");
+    std::fs::write(&rec_val_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+        .expect("write RecValue cfg");
+    let r = check(
+        &rec_val_spec,
+        &rec_val_cfg,
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("check RecValue");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // Renamed local action enclosing a LET INSTANCE keeps its original source label (<Len>)
+    let label_spec = dir.join("LabelRename.tla");
+    let label_cfg = dir.join("LabelRename.cfg");
+    std::fs::write(
+        &label_spec,
+        "---- MODULE LabelRename ----\nEXTENDS Naturals\nVARIABLE x\n\
+         Init == x = 0\n\
+         Next == LET Len == x' = x + 1\n             I == INSTANCE SeqM WITH N <- 1\n         IN Len\n\
+         Inv == x < 1\n====\n",
+    )
+    .expect("write LabelRename");
+    std::fs::write(&label_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+        .expect("write LabelRename cfg");
+    let r = check(
+        &label_spec,
+        &label_cfg,
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("check LabelRename");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    let trace = r.trace.expect("trace");
+    assert_eq!(trace.json["trace"][1]["action"], "Len");
+
+    // Wide frontier (>= 40 states) actually exercises parallel worker pool transfer of cached
+    // rec_fn domains: both passing transfer and shared-union refusal match 1-worker behavior
+    let par_ok_spec = dir.join("ParRecOk.tla");
+    let par_ok_cfg = dir.join("ParRecOk.cfg");
+    std::fs::write(
+        &par_ok_spec,
+        "---- MODULE ParRecOk ----\nEXTENDS Naturals\nVARIABLE x, j\n\
+         f[i \\in 0..3] == IF i = 0 THEN 0 ELSE f[i - 1] + 1\n\
+         Init == x = 0 /\\ j \\in 1..40\n\
+         Next == x' = (x + 1) % 2 /\\ UNCHANGED j\n\
+         Inv == f[3] = 3 /\\ x \\in {0, 1}\n====\n",
+    )
+    .expect("write ParRecOk");
+    std::fs::write(&par_ok_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n")
+        .expect("write ParRecOk cfg");
     for workers in [1u32, 2] {
         let opts = Options {
             workers,
             ..Options::default()
         };
-        let r = check(&rec_spec, &rec_cfg, &opts, Limits::default()).expect("check RecDom");
+        let r = check(&par_ok_spec, &par_ok_cfg, &opts, Limits::default()).expect("check ParRecOk");
         assert_eq!(r.verdict, Verdict::Passed, "workers={workers}");
         assert_eq!(
-            r.prints,
-            vec![vec!["\"dom\"".to_string(), "0..3".to_string()]],
-            "workers={workers}: domain Print must run once"
+            (r.stats.distinct, r.stats.generated),
+            (80, 120),
+            "workers={workers}"
         );
+    }
+
+    for (name, src) in [
+        (
+            "RecDomDirect",
+            "---- MODULE RecDomDirect ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE x, j\n\
+             f[i \\in (SUBSET {0}) \\cup (SUBSET {0})] == IF i = {} THEN 0 ELSE f[{}]\n\
+             Warm == Print(\"warm\", f[{}])\n\
+             ASSUME Cardinality(DOMAIN f) = 2\n\
+             Init == x = {} /\\ j \\in 1..40\n\
+             Next == x' \\in DOMAIN f /\\ UNCHANGED j\n\
+             Inv == x \\in {{}, {0}}\n====\n",
+        ),
+        (
+            "RecDomWorkers",
+            "---- MODULE RecDomWorkers ----\nEXTENDS Naturals, FiniteSets, TLC\nVARIABLE x, j\n\
+             S == (SUBSET {0}) \\cup (SUBSET {0})\n\
+             f[i \\in S] == IF i = {} THEN 0 ELSE f[{}]\n\
+             Warm == Print(\"warm\", f[{}])\n\
+             ASSUME Cardinality(S) = 2\n\
+             Init == x = {} /\\ j \\in 1..40\n\
+             Next == x' \\in DOMAIN f /\\ UNCHANGED j\n\
+             Inv == x \\in {{}, {0}}\n====\n",
+        ),
+    ] {
+        let p = dir.join(format!("{name}.tla"));
+        let c = dir.join(format!("{name}.cfg"));
+        std::fs::write(&p, src).expect("write shared union rec_fn spec");
+        std::fs::write(&c, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
+        for workers in [1u32, 2] {
+            let opts = Options {
+                workers,
+                ..Options::default()
+            };
+            let err = check(&p, &c, &opts, Limits::default())
+                .expect_err("shared repeated union in cached rec_fn domain must refuse");
+            assert!(
+                matches!(err, Stop::Unsupported(ref m) if m.contains("unbuilt union")),
+                "{name} workers={workers}: {err:?}"
+            );
+        }
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
