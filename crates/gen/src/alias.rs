@@ -36,8 +36,17 @@ use warpspec_trace::Val;
 use crate::cv::{CV, R, Sym, eval_error};
 use crate::layout::value;
 use crate::stage::{
-    Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, SetX, StepLevels, V, lookup, lookup_scoped,
+    Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, SetX, StepLevels, Unreadable, V, lookup,
+    lookup_scoped,
 };
+
+/// The ALIAS's error where a check TLC raises fails evaluating it
+const ALIAS_CHECK_FAILS: &str =
+    "evaluating the ALIAS fails here: an Assert is FALSE, or a CASE has no true condition";
+
+/// Why the ALIAS is refused where a check of it is not constant
+const ALIAS_BEYOND: &str =
+    "its value depends on more than the state's variables and their successors";
 
 /// The levels of a trace step's state and of the state it steps to, as TLC numbers the
 /// states it prints: the next state of a trace's last state is the state itself
@@ -338,19 +347,16 @@ impl<'a> Alias<'a> {
                 self.name
             )));
         };
-        // each variable read as the model read it (`Gen::read_printed`); a state with one
-        // whose places the model's reps do not follow refuses the ALIAS
-        let consts = |s: &BTreeMap<String, CV>| -> R<BTreeMap<String, V>> {
-            s.iter()
-                .map(|(k, v)| Ok((k.clone(), g.read_printed(k, v.clone())?)))
-                .collect::<R<_>>()
-                .map_err(|m| self.refusal(&m))
-        };
+        // each variable read as the model read it (`Gen::read_printed`); the ALIAS refuses
+        // where it reads one whose places the model's reps do not follow
+        let (over, now) = g.read_printed_state(cur);
+        let (assigns, next) = g.read_printed_state(next);
         // the unprimed variables read `over`, as B's do in `A \cdot B`, and the primed ones
         // read the successor's values as assigned
         let mut cx = Cx {
-            over: Some(Rc::new(consts(cur)?)),
-            assigns: consts(next)?,
+            over: Some(Rc::new(over)),
+            assigns,
+            unreadable: Rc::new(Unreadable { now, next }),
             level: Some(levels.cur),
             step_levels: StepLevels {
                 now: 0,
@@ -359,11 +365,17 @@ impl<'a> Alias<'a> {
             ..Default::default()
         };
         let v = shaped(g, &mut cx, &None, &def.body, 0, false);
-        // where the model stops first, the value or error the staging went on to is not TLC's
-        if let Some(c) = placeholder_stop(&cx.checks) {
-            return Err(self.refusal(&format!(
-                "the model stops on its own limit evaluating it, past which TLC's value is unknown: {c}"
-            )));
+        // a check that stops the evaluation comes before the value or later error the staging
+        // went on to
+        match first_stop(&cx.checks) {
+            Some(FirstStop::Raises(_)) => return Ok(Aliased::EvalError(ALIAS_CHECK_FAILS.into())),
+            Some(FirstStop::Unsure(_)) => return Err(self.refusal(ALIAS_BEYOND)),
+            Some(FirstStop::Placeholder(c)) => {
+                return Err(self.refusal(&format!(
+                    "the model stops on its own limit evaluating it, past which TLC's value is unknown: {c}"
+                )));
+            }
+            None => {}
         }
         let v = match v {
             Ok(v) => v,
@@ -383,16 +395,9 @@ impl<'a> Alias<'a> {
             match (const_bool(code.code()), kind) {
                 (Some(true), _) => {}
                 (Some(false), Kind::Error(_) | Kind::Assert) => {
-                    return Ok(Aliased::EvalError(
-                        "evaluating the ALIAS fails here: an Assert is FALSE, or a CASE has no true condition"
-                            .into(),
-                    ));
+                    return Ok(Aliased::EvalError(ALIAS_CHECK_FAILS.into()));
                 }
-                _ => {
-                    return Err(self.refusal(
-                        "its value depends on more than the state's variables and their successors",
-                    ));
-                }
+                _ => return Err(self.refusal(ALIAS_BEYOND)),
             }
         }
         let Some(fields) = v.clone().fields() else {
@@ -739,15 +744,31 @@ fn is_interval<'a>(g: &Gen<'a>, env: &Env<'a>, b: &'a Bound, depth: u32) -> bool
     !b.tuple && walk(g, env, &b.set, depth)
 }
 
-/// The first check in `checks`, in evaluation order, on which the model stops where the
-/// staging went on with a placeholder (`Kind::early_overflow`), such as a membership test in
-/// a set whose TLC form the generator does not know, when no raising check that may fail comes
-/// before it: what TLC evaluates past it, and so any value or error that follows, is unknown
-pub fn placeholder_stop(checks: &[(crate::stage::Cond, Kind)]) -> Option<&crate::stage::Cond> {
+/// What stops an evaluation over a known state first, in evaluation order: the staging goes
+/// on past a failed check, so the value or later error it reaches is not TLC's
+pub enum FirstStop<'c> {
+    /// A check of this kind raising TLC's error fails
+    Raises(Kind),
+    /// A check raising TLC's error is not constant, so whether TLC raises it is unknown
+    Unsure(&'c crate::stage::Cond),
+    /// The model stops on its own limit where the staging went on with a placeholder
+    /// (`Kind::early_overflow`), such as a membership test in a set whose TLC form the
+    /// generator does not know: what TLC evaluates past it is unknown
+    Placeholder(&'c crate::stage::Cond),
+}
+
+/// The first check in `checks` that stops an evaluation over a known state, if any
+pub fn first_stop(checks: &[(crate::stage::Cond, Kind)]) -> Option<FirstStop<'_>> {
     let (c, k) = checks
         .iter()
         .find(|(c, k)| (k.raises() || k.early_overflow()) && const_bool(c.code()) != Some(true))?;
-    k.early_overflow().then_some(c)
+    Some(if k.early_overflow() {
+        FirstStop::Placeholder(c)
+    } else if const_bool(c.code()).is_none() {
+        FirstStop::Unsure(c)
+    } else {
+        FirstStop::Raises(*k)
+    })
 }
 
 /// The value of a check's condition the stager wrote over constants: `true` and `false`

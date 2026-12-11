@@ -25,10 +25,10 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use warpspec_syntax::lower::{Ast, Def};
 
-use crate::alias::{Aliased, const_bool, fold, placeholder_stop, print};
+use crate::alias::{Aliased, FirstStop, const_bool, first_stop, fold, print};
 use crate::const_eval::to_tlc_string;
 use crate::cv::CV;
-use crate::stage::{Cx, Gen, V};
+use crate::stage::{Cx, Gen, Unreadable, V};
 
 /// The cfg's VIEW, as `-view` prints a state through it
 pub struct View {
@@ -94,17 +94,21 @@ impl View {
     }
 
     fn text(&self, g: &Gen, state: &[(String, CV)]) -> Result<String, Unprinted> {
-        // each variable read as the model read it, its sets held as TLC holds them
-        let over: Rc<BTreeMap<String, V>> = Rc::new(
-            state
-                .iter()
-                .map(|(k, v)| Ok((k.clone(), g.read_printed(k, v.clone())?)))
-                .collect::<Result<_, String>>()
-                .map_err(Unprinted::Refused)?,
-        );
-        let v = self.eval(g, &over)?;
+        // each variable read as the model read it, its sets held as TLC holds them; the VIEW
+        // refuses where it reads one whose places the model's reps do not follow
+        let (over, now) = g.read_printed_state(state.iter().map(|(k, v)| (k, v)));
+        let over = Rc::new(over);
+        let unreadable = Rc::new(Unreadable {
+            now,
+            next: BTreeMap::new(),
+        });
+        let v = self.eval(g, &over, &unreadable)?;
         let body = &self.def.body;
-        let p = Printer { g, over };
+        let p = Printer {
+            g,
+            over,
+            unreadable,
+        };
         let unordered = || {
             Unprinted::Refused(format!(
                 "-view: VIEW {} gives a record whose fields TLC lists in the order it built them, which warpspec does not know",
@@ -146,20 +150,35 @@ impl View {
         }
     }
 
-    fn eval(&self, g: &Gen, over: &Rc<BTreeMap<String, V>>) -> Result<CV, Unprinted> {
+    fn eval(
+        &self,
+        g: &Gen,
+        over: &Rc<BTreeMap<String, V>>,
+        unreadable: &Rc<Unreadable>,
+    ) -> Result<CV, Unprinted> {
         let name = &self.name;
         let cannot =
             |why: &str| Unprinted::Refused(format!("-view: VIEW {name} cannot be printed: {why}"));
         let mut cx = Cx {
             over: Some(over.clone()),
+            unreadable: unreadable.clone(),
             ..Default::default()
         };
         let v = g.ev(&mut cx, &None, &self.def.body);
-        // where the model stops first, the value or error the staging went on to is not TLC's
-        if let Some(c) = placeholder_stop(&cx.checks) {
-            return Err(cannot(&format!(
-                "the model stops on its own limit evaluating it, past which TLC's value is unknown: {c}"
-            )));
+        // a check that stops the evaluation comes before the value or later error the staging
+        // went on to
+        match first_stop(&cx.checks) {
+            Some(FirstStop::Placeholder(c)) => {
+                return Err(cannot(&format!(
+                    "the model stops on its own limit evaluating it, past which TLC's value is unknown: {c}"
+                )));
+            }
+            Some(FirstStop::Raises(_) | FirstStop::Unsure(_)) => {
+                return Err(cannot(
+                    "evaluating it fails or depends on more than the state, where TLC's printing stops",
+                ));
+            }
+            None => {}
         }
         let v = v.map_err(|m| match crate::cv::eval_message(&m) {
             Some(m) => Unprinted::Fails(m.to_string()),
@@ -177,8 +196,7 @@ impl View {
                 "evaluating it fails or depends on more than the state, where TLC's printing stops",
             ));
         }
-        // TLC fingerprints the VIEW's value, which lists a set read from a variable however it
-        // holds it, before it prints
+        // a set read from a variable is its members, as the trace prints it
         fold(v).ok_or_else(|| cannot("its value depends on more than the state's variables"))
     }
 }
@@ -270,6 +288,7 @@ fn normalized(v: &CV) -> Option<String> {
 struct Printer<'g, 'a> {
     g: &'g Gen<'a>,
     over: Rc<BTreeMap<String, V>>,
+    unreadable: Rc<Unreadable>,
 }
 
 impl Printer<'_, '_> {
@@ -498,6 +517,7 @@ impl Printer<'_, '_> {
         };
         let mut cx = Cx {
             over: Some(self.over.clone()),
+            unreadable: self.unreadable.clone(),
             ..Default::default()
         };
         match self.g.ev(&mut cx, &None, &e) {

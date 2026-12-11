@@ -38,11 +38,11 @@ use serde_json::Value;
 use warpspec_syntax::lower::{Ast, Module};
 use warpspec_syntax::resolved::Level;
 
-use crate::alias::{const_bool, parse_value, placeholder_stop};
+use crate::alias::{FirstStop, const_bool, first_stop, parse_value};
 use crate::cfg::Base;
 use crate::cv::CV;
 use crate::rt;
-use crate::stage::{Cx, Gen, Kind, V};
+use crate::stage::{Cx, Gen, Kind, Unreadable, V};
 
 /// One `_POSSIBLE` predicate, as the cfg names it
 pub struct Pred<'a> {
@@ -273,7 +273,11 @@ pub fn count(
                     (false, None) => {}
                     (true, _) => {
                         let (from, to) = (state(&states, a)?, state(&states, b)?);
-                        let h = holds(g, pred, &from.vals, &to.assigns)?;
+                        let unreadable = Unreadable {
+                            now: from.unread.clone(),
+                            next: to.unread.clone(),
+                        };
+                        let h = holds(g, pred, &from.vals, &to.assigns, unreadable)?;
                         bump(&mut counts, p, h, m);
                     }
                 }
@@ -299,6 +303,7 @@ fn init_held(g: &Gen, cfg: &Base, preds: &[Pred]) -> Result<Vec<Vec<Option<bool>
         let mut s = State {
             assigns: (*vals).clone(),
             vals,
+            unread: BTreeMap::new(),
             held: None,
         };
         match held_in(g, preds, &mut s).map_err(Uncounted::at_init) {
@@ -378,6 +383,7 @@ fn at_init_violation(
         let mut s = State {
             assigns: (**vals).clone(),
             vals: vals.clone(),
+            unread: BTreeMap::new(),
             held: None,
         };
         match held_in(g, preds, &mut s).map_err(Uncounted::at_init) {
@@ -571,6 +577,8 @@ struct State {
     vals: Rc<BTreeMap<String, V>>,
     /// Its variables, as an action's primed variables read them
     assigns: BTreeMap<String, V>,
+    /// Its variables that cannot be read as the model holds them, with why
+    unread: BTreeMap<String, String>,
     held: Option<Vec<Option<bool>>>,
 }
 
@@ -579,22 +587,26 @@ impl State {
         let s = s
             .as_object()
             .ok_or("a witness log state is not an object")?;
-        let mut vals = BTreeMap::new();
+        let mut cvs = BTreeMap::new();
         for v in &g.vars {
             let text = s
                 .get(v)
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("a witness log state gives no TLA+ text for {v}"))?;
             let cv = parse_value(text, models).map_err(|m| format!("{v}: {m}"))?;
-            // read as the model read it, its sets held as TLC holds them
-            let x = g
-                .read_printed(v, cv)
-                .map_err(|m| format!("a witness log state's {v}: {m}"))?;
-            vals.insert(v.clone(), x);
+            cvs.insert(v.clone(), cv);
         }
+        // read as the model read it, its sets held as TLC holds them; a predicate refuses
+        // where it reads a variable whose places the model's reps do not follow
+        let (vals, unread) = g.read_printed_state(&cvs);
+        let unread = unread
+            .into_iter()
+            .map(|(v, m)| (v.clone(), format!("a witness log state's {v}: {m}")))
+            .collect();
         Ok(Self {
             assigns: vals.clone(),
             vals: Rc::new(vals),
+            unread,
             held: None,
         })
     }
@@ -628,12 +640,24 @@ fn held_in(g: &Gen, preds: &[Pred], s: &mut State) -> Result<Vec<Option<bool>>, 
     for p in preds {
         held.push(match p.action {
             true => None,
-            false => Some(holds(g, p, &s.vals, &BTreeMap::new())?),
+            false => {
+                let unreadable = Unreadable {
+                    now: s.unread.clone(),
+                    next: BTreeMap::new(),
+                };
+                Some(holds(g, p, &s.vals, &BTreeMap::new(), unreadable)?)
+            }
         });
     }
     s.held = Some(held.clone());
     Ok(held)
 }
+
+/// Why a predicate fails where an Assert in it is FALSE
+const ASSERT_FAILS: &str = "the first argument of Assert evaluated to FALSE";
+
+/// Why a predicate fails where a check of an error TLC raises fails
+const CHECK_FAILS: &str = "an evaluation error, such as a function applied outside its domain";
 
 /// Whether `pred` holds on the step from `cur` to `next`, which TLC evaluates as the
 /// condition of `_Track`'s IF
@@ -642,6 +666,7 @@ fn holds(
     pred: &Pred,
     cur: &Rc<BTreeMap<String, V>>,
     next: &BTreeMap<String, V>,
+    unreadable: Unreadable,
 ) -> Result<bool, Uncounted> {
     let fails = |why: &str| {
         Uncounted::Stops(Stop {
@@ -653,15 +678,24 @@ fn holds(
     let mut cx = Cx {
         over: Some(cur.clone()),
         assigns: next.clone(),
+        unreadable: Rc::new(unreadable),
         ..Default::default()
     };
     let skipped = g.builtins.skipped_prints();
     let v = g.ev(&mut cx, &None, pred.body);
-    // where the model stops first, the value or error the staging went on to is not TLC's
-    if let Some(c) = placeholder_stop(&cx.checks) {
-        return Err(unknown(&format!(
-            "the model stops on its own limit there, past which TLC's value is unknown: {c}"
-        )));
+    let beyond = "its value depends on more than a state's variables and its successor's";
+    // a check that stops the evaluation comes before the value or later error the staging
+    // went on to
+    match first_stop(&cx.checks) {
+        Some(FirstStop::Raises(Kind::Assert)) => return Err(fails(ASSERT_FAILS)),
+        Some(FirstStop::Raises(_)) => return Err(fails(CHECK_FAILS)),
+        Some(FirstStop::Unsure(_)) => return Err(unknown(beyond)),
+        Some(FirstStop::Placeholder(c)) => {
+            return Err(unknown(&format!(
+                "the model stops on its own limit there, past which TLC's value is unknown: {c}"
+            )));
+        }
+        None => {}
     }
     let v = v.map_err(|m| match crate::cv::eval_message(&m) {
         Some(m) => fails(m),
@@ -680,19 +714,12 @@ fn holds(
             cause: Cause::Effects,
         }));
     }
-    let beyond = "its value depends on more than a state's variables and its successor's";
     // over constants each check is a constant too, and one that fails is an error TLC raises
     for (code, kind) in &cx.checks {
         match (const_bool(code.code()), kind) {
             (Some(true), _) => {}
-            (Some(false), Kind::Assert) => {
-                return Err(fails("the first argument of Assert evaluated to FALSE"));
-            }
-            (Some(false), Kind::Error(_)) => {
-                return Err(fails(
-                    "an evaluation error, such as a function applied outside its domain",
-                ));
-            }
+            (Some(false), Kind::Assert) => return Err(fails(ASSERT_FAILS)),
+            (Some(false), Kind::Error(_)) => return Err(fails(CHECK_FAILS)),
             _ => return Err(unknown(beyond)),
         }
     }

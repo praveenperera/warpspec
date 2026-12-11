@@ -9,7 +9,7 @@
 use super::nested::NestedReps;
 use super::{Gen, ScalarKind, V, VarSetRep};
 use crate::cv::{CV, R};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use warpspec_trace::gen_meta::{PlaceKey, Places, ScalarBase, SetForm, StoredSets, VarSets};
 
 /// The record's form of a set held as `rep`: one constant lazy set, which a printed state
@@ -147,6 +147,35 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let x = self.tag_state_set(var, V::C(cv));
         self.tag_nested_sets(var, x)
     }
+
+    /// The variables of a printed state `state`, each read as [`Gen::read_printed`] does, and
+    /// those that cannot be, with why: the model stops only where it reads one, so an
+    /// evaluation refuses only where it does
+    pub(crate) fn read_printed_state<'s>(
+        &self,
+        state: impl IntoIterator<Item = (&'s String, &'s CV)>,
+    ) -> (BTreeMap<String, V>, BTreeMap<String, String>) {
+        let (mut vals, mut unread) = (BTreeMap::new(), BTreeMap::new());
+        for (var, cv) in state {
+            match self.read_printed(var, cv.clone()) {
+                Ok(x) => {
+                    vals.insert(var.clone(), x);
+                }
+                Err(why) => {
+                    unread.insert(var.clone(), why);
+                }
+            }
+        }
+        (vals, unread)
+    }
+}
+
+/// The variables of a printed state an evaluation stages as constants that cannot be read as
+/// the model holds them, each with why: `now` the unprimed ones, `next` the primed ones
+#[derive(Clone, Debug, Default)]
+pub struct Unreadable {
+    pub now: BTreeMap<String, String>,
+    pub next: BTreeMap<String, String>,
 }
 
 #[cfg(test)]

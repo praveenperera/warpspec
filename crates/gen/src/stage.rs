@@ -33,6 +33,7 @@ mod stored;
 use member::{Members, Search};
 pub(crate) use nested::NestedReps;
 use nested::join_nested;
+pub(crate) use stored::Unreadable;
 mod rec;
 mod set_build;
 mod words;
@@ -1282,6 +1283,9 @@ pub struct Cx {
     /// variables read (`src` is then None, so nothing staged over the first state is reused);
     /// also a known state staged as constants (`--eval-alias`, `--explain-error`)
     pub over: Option<Rc<BTreeMap<String, V>>>,
+    /// The variables of a known state staged as constants that cannot be read as the model
+    /// holds them, which `over` and `assigns` leave out: reading one refuses
+    pub unreadable: Rc<Unreadable>,
     /// in the second action of `A \\cdot B`, which may not compose again
     pub cdot_second: bool,
     /// The index in `checks` from which they are raised inside an action composition
@@ -14317,6 +14321,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if cx.primed {
             cx.used_prime = true;
             cx.invalidate_held(v);
+            if let Some(why) = cx.unreadable.next.get(v) {
+                return Err(why.clone());
+            }
             return cx
                 .assigns
                 .get(v)
@@ -14332,6 +14339,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 .ok_or_else(|| format!("{v} read before Init assigns it"));
         }
         if let Some(o) = &cx.over {
+            if let Some(why) = cx.unreadable.now.get(v) {
+                return Err(why.clone());
+            }
             let x = o.get(v).cloned().ok_or_else(|| {
                 format!(
                     "{v} read in the second action of \\cdot, which the first leaves unassigned"
