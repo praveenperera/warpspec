@@ -692,7 +692,7 @@ fn load_inner(
             None => config(d.to_string()),
         }
     })?;
-    let library = if let Some(mods) = snapshot_modules {
+    let base_library = if let Some(mods) = snapshot_modules {
         // Worker mode: resolve imports strictly from the coordinator's captured module texts
         // plus bundled modules, never re-reading user directories on disk.
         let lib = bundled::all().fold(
@@ -717,8 +717,8 @@ fn load_inner(
     // TLC parses the module it builds for the cfg's _POSSIBLE predicates after the spec,
     // extending the root module and `_Possible`, whose operators wrap them
     let library = match cfg.possible.is_empty() {
-        true => library,
-        false => library.beside(POSSIBLE_MODULE),
+        true => base_library.clone(),
+        false => base_library.clone().beside(POSSIBLE_MODULE),
     };
     let checked = check_file(spec, &library);
     if !checked.accepted() {
@@ -859,11 +859,22 @@ fn load_inner(
 
     let interner = match interner_names {
         Some(names) => Interner::with_order(names.iter().cloned()),
-        None => Interner::with_order(
-            cfg_names(&cfg)
+        None => {
+            // TLC parses and interns the spec's tokens and string literals before
+            // `SpecProcessor.processConfigPossible` loads `_Possible`, so `_Possible`'s
+            // names must come after the spec's own interned strings
+            let spec_names = warpspec_syntax::tlc_interned_names(spec, &base_library);
+            let possible_names = (!cfg.possible.is_empty())
+                .then(|| warpspec_syntax::tlc_interned_names(spec, &library))
                 .into_iter()
-                .chain(warpspec_syntax::tlc_interned_names(spec, &library)),
-        ),
+                .flatten();
+            Interner::with_order(
+                cfg_names(&cfg)
+                    .into_iter()
+                    .chain(spec_names)
+                    .chain(possible_names),
+            )
+        }
     };
     // TLC puts a standard module's Java methods into its cfg table over the root's own
     // definitions of the same names when an INSTANCE loads the module, which the one

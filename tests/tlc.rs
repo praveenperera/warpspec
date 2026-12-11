@@ -7450,4 +7450,34 @@ fn tier0_possible_matches_tlc_across_workers_and_edge_cases() {
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(v["stats"]["distinct"], 2, "{v}");
     assert_eq!(v["stats"]["generated"], 3, "{v}");
+
+    // 5. String interning order: `_Possible` is loaded after the spec's strings in TLC, so
+    //    `CHOOSE v \in {"z", "_Track"} : TRUE` picks `"z"`, matching TLC
+    std::fs::write(
+        d.join("PossibleOrder.tla"),
+        "---- MODULE PossibleOrder ----\n\
+         EXTENDS TLC\n\
+         VARIABLE x\n\
+         Init == x = CHOOSE v \\in {\"z\", \"_Track\"} : TRUE\n\
+         Next == UNCHANGED x\n\
+         Inv == x = \"z\"\n\
+         P == x = \"z\"\n\
+         ====\n",
+    )
+    .expect("write PossibleOrder.tla");
+    std::fs::write(
+        d.join("PossibleOrder.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE P\n",
+    )
+    .expect("write PossibleOrder.cfg");
+    for backend in ["auto", "interp", "jit"] {
+        let (code, v) = run_check(
+            "PossibleOrder.tla",
+            "PossibleOrder.cfg",
+            &["--cpu-backend", backend, "--threads", "2"],
+        );
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 2, "{backend}: {v}");
+    }
 }
