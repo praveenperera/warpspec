@@ -436,6 +436,10 @@ pub(crate) fn to_json_array(v: &Value, budget: Budget<'_>) -> R<String> {
         Value::Seq(xs, _) => write_json_array(&mut o, xs, budget)?,
         Value::Set(_) | Value::Lazy(_) => write_json_array(&mut o, &v.members(budget)?, budget)?,
         Value::Fun(..) => write_json_object(&mut o, v, budget)?,
+        Value::LazyFun(id) => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            return to_json_array(&mat, budget);
+        }
         _ => return Err(Fault::eval(format!("ToJsonArray of {v}"))),
     }
     Ok(o)
@@ -579,6 +583,10 @@ fn write_json_array(o: &mut String, xs: &[Value], budget: Budget<'_>) -> R<()> {
 /// A record or function as a JSON object: a key that is not a string is written as TLC
 /// prints it, and a tuple's keys are its 0-based positions, as `getObjectNode` writes them
 fn write_json_object(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
+    if let Value::LazyFun(id) = v {
+        let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+        return write_json_object(o, &mat, budget);
+    }
     let pairs: Vec<(String, &Value)> = match v {
         Value::Rec(fs) => fs
             .iter()
@@ -594,11 +602,12 @@ fn write_json_object(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
             .map(|(k, x)| {
                 let key = match k {
                     Value::Str(s) => s.as_str().to_string(),
+                    k if k.has_opaque_lazy() => k.to_tla_string(budget)?,
                     k => k.to_string(),
                 };
-                (key, x)
+                Ok((key, x))
             })
-            .collect(),
+            .collect::<R<Vec<_>>>()?,
         _ => return Err(Fault::eval(format!("{v} as a JSON object"))),
     };
     // Gson's object keeps one value for a key, and which one depends on the Java's order

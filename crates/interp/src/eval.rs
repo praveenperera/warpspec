@@ -1407,6 +1407,12 @@ impl<'p> Machine<'p> {
                     }
                     _ => self.eval(r, env, cx)?,
                 };
+                // TLC's `OPCODE_rs` calls `toRcd()`, which materializes `FcnLambdaValue` via
+                // `toFcnRcd()` before field lookup
+                let rv = match rv {
+                    Value::LazyFun(id) => value::LazyEval::fun_materialize(self, id)?,
+                    other => other,
+                };
                 if rv.is_fcn() {
                     match rv.apply(&Value::Str(a.clone()), self.budget())? {
                         Some(v) => Ok(v),
@@ -1564,6 +1570,8 @@ impl<'p> Machine<'p> {
             _ => match Members::of(&set, budget) {
                 Err(Fault::Unsupported(_))
                     if !reducible
+                        && !self.expired()
+                        && self.memory.stopped().is_none()
                         && !matches!(
                             &set,
                             Value::Lazy(l)
@@ -2088,10 +2096,23 @@ impl<'p> Machine<'p> {
         let all_reducible = sets.iter().all(value::is_reducible);
         if !all_reducible {
             let budget = self.budget();
-            let keep_lazy = sets.iter().any(|s| {
-                matches!(s, Value::Lazy(l) if value::is_unlisted(l))
-                    || matches!(Members::normalized(s, budget), Err(Fault::Unsupported(_)))
-            });
+            let mut keep_lazy = false;
+            for s in sets {
+                if !s.is_set() {
+                    continue;
+                }
+                if matches!(s, Value::Lazy(l) if value::is_unlisted(l)) {
+                    keep_lazy = true;
+                    break;
+                }
+                if let Err(e) = Members::normalized(s, budget) {
+                    if self.expired() || self.memory.stopped().is_some() {
+                        return Err(e);
+                    }
+                    keep_lazy = true;
+                    break;
+                }
+            }
             if keep_lazy {
                 return self.alloc_lazy_fun(LazyFunEntry {
                     binds,
@@ -3092,7 +3113,11 @@ impl<'p> Machine<'p> {
                 )));
             }
             if xs.len() < entry.binds.len() {
-                return Ok(None);
+                return Err(Fault::eval(format!(
+                    "Index {} out of bounds for length {}",
+                    xs.len(),
+                    xs.len()
+                )));
             }
             for ((b, part), set) in entry.binds.iter().zip(xs.iter()).zip(&entry.sets) {
                 if !value::member(part, set, budget).map_err(Fault::demote_module)? {

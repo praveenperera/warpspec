@@ -1422,6 +1422,12 @@ fn action_matches(want: &str, act_name: &str, call: Option<&str>) -> bool {
 /// Matches a `Value` against a JSON observation value (including ITF `#set`, `#tup`, `#map`,
 /// `#bigint` forms), following `docs/conform.md`.
 fn value_matches_json(val: &Value, expected: &Json, budget: Budget<'_>) -> bool {
+    if let Value::LazyFun(id) = val {
+        return budget
+            .lazy_eval()
+            .and_then(|ev| ev.fun_materialize(*id))
+            .is_ok_and(|mat| value_matches_json(&mat, expected, budget));
+    }
     match expected {
         Json::Bool(b) => matches!(val, Value::Bool(x) if x == b),
         Json::Number(n) => {

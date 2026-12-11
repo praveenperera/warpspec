@@ -749,7 +749,7 @@ impl<'p> Machine<'p> {
             }
             (Java::SetToSeqs, [s]) => self.set_to_seqs(s),
             (Java::LongestCommonPrefix, [s]) => self.longest_common_prefix(s),
-            (Java::IsABag, [v]) => Ok(Value::Bool(is_a_bag(v))),
+            (Java::IsABag, [v]) => Ok(Value::Bool(is_a_bag(v, self.budget())?)),
             (Java::IsInjective, [v]) => is_injective(v, budget).map(Value::Bool),
             (Java::TlcFp, [v]) => {
                 if self.prog.fp.is_none() {
@@ -1671,7 +1671,9 @@ impl<'p> Machine<'p> {
     /// built, unlike tier 0
     pub(crate) fn record_order_holds(&self, what: &str, v: &Value) -> R<()> {
         match &self.prog.record_order {
-            RecordOrder::MayDiffer(why) if crate::value::holds_multi_field_record(v) => {
+            RecordOrder::MayDiffer(why)
+                if crate::value::holds_multi_field_record(v) || v.has_opaque_lazy() =>
+            {
                 Err(Fault::unsupported(format!(
                     "{what} of a record, which TLC writes with its fields in the order it was built where nothing normalized it, while the interpreter holds only TLC's order of their names; this spec has {why}"
                 )))
@@ -1704,6 +1706,10 @@ impl<'p> Machine<'p> {
                     Value::Fun(cs, _) => cs
                         .iter()
                         .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?,
+                    Value::LazyFun(id) => {
+                        let mat = self.budget().lazy_eval()?.fun_materialize(*id)?;
+                        self.svg_attrs_order_holds(&mat)?;
+                    }
                     _ => {}
                 },
                 _ => {}
@@ -2070,7 +2076,7 @@ impl<'p> Machine<'p> {
     fn held_if_ambiguous(&self, v: &Value, e: &'p Expr, env: &Env<'p>) -> Held {
         match v {
             Value::Seq(..) | Value::Rec(_) => self.held(e, env, 0),
-            Value::Fun(..) => Held::Function,
+            Value::Fun(..) | Value::LazyFun(_) => Held::Function,
             _ => Held::Plain,
         }
     }
@@ -3102,13 +3108,17 @@ fn expr_mentions_op_with_env<'p>(
 
 /// `Bags!IsABag(v)`: `TRUE` iff `v` is a function (sequence, record, or general function)
 /// whose every image value is a positive integer (`n > 0`), and `FALSE` for any other value.
-fn is_a_bag(v: &Value) -> bool {
+fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
     let pos_int = |x: &Value| matches!(x, Value::Int(n) if *n > 0);
     match v {
-        Value::Seq(xs, _) => xs.iter().all(pos_int),
-        Value::Rec(fs) => fs.iter().all(|(_, x)| pos_int(x)),
-        Value::Fun(kv, _) => kv.iter().all(|(_, x)| pos_int(x)),
-        _ => false,
+        Value::Seq(xs, _) => Ok(xs.iter().all(pos_int)),
+        Value::Rec(fs) => Ok(fs.iter().all(|(_, x)| pos_int(x))),
+        Value::Fun(kv, _) => Ok(kv.iter().all(|(_, x)| pos_int(x))),
+        Value::LazyFun(id) => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            is_a_bag(&mat, budget)
+        }
+        _ => Ok(false),
     }
 }
 
@@ -3118,6 +3128,10 @@ fn is_a_bag(v: &Value) -> bool {
 /// which it meets in an order that depends on how it holds `v`; the interpreter refuses both
 /// rather than word TLC's error
 fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
+    if let Value::LazyFun(id) = v {
+        let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+        return is_injective(&mat, budget);
+    }
     let values: Vec<&Value> = match v {
         Value::Seq(xs, _) => xs.iter().collect(),
         Value::Rec(fs) => fs.iter().map(|(_, x)| x).collect(),

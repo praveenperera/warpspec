@@ -4325,8 +4325,9 @@ impl<'m, 'p> Search<'m, 'p> {
             InModel::Pruned => None,
             InModel::NotBoolean(_, why) => return Ok(Initial::Raised(why, Raised::NotBoolean)),
         };
-        let at = match kept {
+        let (at, t) = match kept {
             Some(derived) => {
+                let norm = derived.state.clone();
                 self.room(Some(level))?;
                 let admitted = self.admit(State::Built(&t), derived, None, || None, 1)?;
                 let Admitted::New(id) = admitted else {
@@ -4336,13 +4337,16 @@ impl<'m, 'p> Search<'m, 'p> {
                 if let Some(g) = &mut self.live {
                     g.init_state(self.m, id, &self.nodes[id as usize].state)?;
                 }
-                At::Kept(id)
+                (At::Kept(id), norm.unwrap_or(t))
             }
-            None => At::Pruned {
-                parent: None,
-                state: t.clone(),
-                action: None,
-            },
+            None => (
+                At::Pruned {
+                    parent: None,
+                    state: t.clone(),
+                    action: None,
+                },
+                t,
+            ),
         };
         if self.checks == Checks::Temporal {
             return Ok(Initial::Checked(None));
@@ -4504,9 +4508,11 @@ impl<'m, 'p> Search<'m, 'p> {
             Seen(u32),
             Kept(u32),
         }
+        let mut norm_t: Option<List<Value>> = None;
         let went = if kept {
             self.room(Some(next_level))?;
             let derived = self.derived_key(State::Held(t), depth)?;
+            norm_t = derived.state.clone();
             let admitted = self.admit(
                 State::Held(t),
                 derived,
@@ -4560,16 +4566,21 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Went::Pruned
         };
+        let eff_st = match &norm_t {
+            Some(v) => St::Full(v),
+            None => t.st(),
+        };
+        let eff_list = || norm_t.clone().unwrap_or_else(|| t.to_list());
         let at = |went: &Went| match *went {
             Went::Kept(id) => At::Kept(id),
             Went::Pruned => At::Pruned {
                 parent: Some(i),
-                state: t.to_list(),
+                state: eff_list(),
                 action: Some(act.label()),
             },
             Went::Seen(_) => At::Seen {
                 parent: i,
-                state: t.to_list(),
+                state: eff_list(),
                 action: act.label(),
             },
         };
@@ -4584,13 +4595,13 @@ impl<'m, 'p> Search<'m, 'p> {
                     for (k, inv) in self.props.invariants.iter().enumerate() {
                         self.m.level.set(depth);
                         let name = &inv.name;
-                        match self.m.eval(inv.expr, &inv.env, &Ctx::succ(None, t.st())) {
+                        match self.m.eval(inv.expr, &inv.env, &Ctx::succ(None, eff_st)) {
                             Ok(Value::Bool(true)) => {}
                             Ok(Value::Bool(false)) => {
                                 let name = name.clone();
                                 let mut steps = self.path(&At::Kept(i));
                                 steps.push((
-                                    t.to_list(),
+                                    eff_list(),
                                     Some(act.label()),
                                     matches!(went, Went::Pruned),
                                 ));
@@ -4630,7 +4641,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             }
                         }
                     }
-                } else if let Some((k, breach)) = self.invariants(t.st(), depth)? {
+                } else if let Some((k, breach)) = self.invariants(eff_st, depth)? {
                     if let Some(w) = &mut self.dump {
                         w.stop();
                     }
@@ -4643,7 +4654,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 None
             };
             let prop_res = self
-                .properties(PropertyKind::Action, Some(s), t.st(), depth - 1)
+                .properties(PropertyKind::Action, Some(s), eff_st, depth - 1)
                 .map(|opt| opt.map(|k| Failure::Property(PropertyKind::Action, k, at(&went))));
             if let Some(rec) = popped
                 && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()
@@ -4658,7 +4669,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // atoms are evaluated in `expand_parent_seq` once the whole parent passes safety and
         // deadlock checks, matching TLC (`ModelChecker.doNext`).
         if let (Went::Kept(to) | Went::Seen(to), Some(g)) = (went, &mut self.live) {
-            g.edge(self.m, i, to, act.label(), || t.to_list())?;
+            g.edge(self.m, i, to, act.label(), eff_list)?;
         }
         Ok(None)
     }
@@ -4812,10 +4823,12 @@ impl<'m, 'p> Search<'m, 'p> {
             self.room(None)?;
         }
         // TLC checks the invariants of a successor the constraints prune every time
+        let mut t = t;
         let unseen = !kept || {
             let derived = self
                 .derived_key(State::Built(&t), depth + 1)
                 .map_err(placed)?;
+            let norm = derived.state.clone();
             let admitted = self.admit(
                 State::Built(&t),
                 derived,
@@ -4823,6 +4836,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 || Some(label.clone()),
                 depth + 1,
             )?;
+            if let Some(norm) = norm {
+                t = norm;
+            }
             matches!(admitted, Admitted::New(_))
         };
         if unseen {

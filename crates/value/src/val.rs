@@ -1119,7 +1119,14 @@ impl Value {
             }
             Value::LazyFun(id) => match mode {
                 Writing::Strict(budget) => match budget.lazy_eval()?.fun_materialize(*id) {
-                    Ok(v) => v.write_as(out, Writing::Strict(budget))?,
+                    Ok(v) => {
+                        if holds_multi_field_record(&v) {
+                            return Err(Fault::unsupported(
+                                "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
+                            ));
+                        }
+                        v.write_as(out, Writing::Strict(budget))?
+                    }
                     Err(Fault::Unsupported(w)) => return Err(Fault::Unsupported(w)),
                     Err(_) => {
                         return Err(Fault::unsupported(
@@ -2274,7 +2281,14 @@ fn write_strict_lazy(out: &mut String, l: &Lazy, budget: Budget<'_>) -> R<()> {
             listed(out)
         }
         Lazy::Filter(id) => match budget.lazy_eval()?.filter_materialize(*id) {
-            Ok(v) => v.write_as(out, Writing::Strict(budget)),
+            Ok(v) => {
+                if holds_multi_field_record(&v) {
+                    return Err(Fault::unsupported(
+                        "ToString of a value holding a record of several fields, which TLC prints with its fields as built until it normalizes the record",
+                    ));
+                }
+                v.write_as(out, Writing::Strict(budget))
+            }
             Err(Fault::Unsupported(w)) => Err(Fault::Unsupported(w)),
             Err(_) => Err(Fault::unsupported(
                 "ToString of an infinite lazy filter, which TLC writes in its AST form",

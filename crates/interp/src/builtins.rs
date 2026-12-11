@@ -1576,6 +1576,9 @@ pub(crate) fn permute(
 /// `Int`, `STRING` and `Seq(S)`, which TLC never lists, stay as they are. Listing any other
 /// infinite set is TLC's error
 fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
+    if let Value::LazyFun(id) = v {
+        return budget.lazy_eval()?.fun_materialize(id);
+    }
     let Value::Lazy(l) = &v else {
         return Ok(v);
     };

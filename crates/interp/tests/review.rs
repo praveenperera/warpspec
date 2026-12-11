@@ -2677,3 +2677,97 @@ Inv == x \in s
         );
     }
 }
+
+#[test]
+fn lazy_fun_field_access_tlceval_short_except_and_large_non_reducible_domain_match_tlc() {
+    // Field access (`f.hello`) on `FcnLambdaValue` materializes via `toRcd()` in TLC and fails
+    // on an infinite domain instead of selecting `"hello"`
+    let rec_access = r#"---- MODULE LazyFunField ----
+EXTENDS Naturals
+f == [s \in STRING |-> s]
+VARIABLE x
+Init == x = f.hello
+Next == x' = x
+====
+"#;
+    let r = check_inline(
+        "LazyFunField",
+        rec_access,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+    )
+    .expect("LazyFunField reports TLC error");
+    assert!(
+        matches!(r.verdict, Verdict::InitError { .. }),
+        "LazyFunField must fail like TLC: {:?}",
+        r.verdict
+    );
+
+    // `TLCEval` materializes `FcnLambdaValue` and fails on an infinite domain
+    let tlc_eval = r#"---- MODULE LazyFunTlcEval ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = (TLCEval([n \in Nat |-> n])[0])
+Next == x' = x
+====
+"#;
+    let r = check_inline(
+        "LazyFunTlcEval",
+        tlc_eval,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+    )
+    .expect("LazyFunTlcEval reports TLC error");
+    assert!(
+        matches!(r.verdict, Verdict::InitError { .. }),
+        "LazyFunTlcEval must fail like TLC: {:?}",
+        r.verdict
+    );
+
+    // Short tuple key in multi-argument `EXCEPT` fails like TLC's `FcnLambdaValue.select`
+    let short_except = r#"---- MODULE LazyFunShortExcept ----
+EXTENDS Naturals
+f == [a \in Nat, b \in Nat |-> a + b]
+g == [f EXCEPT ![<<1>>] = 0]
+VARIABLE x
+Init == x = g[1, 2]
+Next == x' = x
+====
+"#;
+    let r = check_inline(
+        "LazyFunShortExcept",
+        short_except,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+    )
+    .expect("LazyFunShortExcept reports TLC error");
+    assert!(
+        matches!(r.verdict, Verdict::InitError { .. }),
+        "LazyFunShortExcept must fail like TLC: {:?}",
+        r.verdict
+    );
+
+    // Large non-reducible domain exceeding `-maxSetSize` stays lazy in TLC (`FcnLambdaValue`)
+    let large_dom = r#"---- MODULE LazyFunLargeDom ----
+EXTENDS Naturals
+f == [g \in [1..2 -> 1..2000] |-> 0]
+h == [f EXCEPT ![<<1, 1>>] = 42]
+VARIABLE x
+Init == x = (<<1, 1>> \in DOMAIN f /\ h[<<1, 1>>] = 42 /\ h[<<1, 2>>] = 0)
+Next == x' = x
+Inv == x = TRUE
+====
+"#;
+    let r = check_inline(
+        "LazyFunLargeDom",
+        large_dom,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+    )
+    .expect("LazyFunLargeDom passes like TLC");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
+    );
+}
