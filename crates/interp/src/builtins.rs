@@ -723,6 +723,7 @@ impl<'p> Machine<'p> {
                     k if let Some(r) = Register::of(&k) => {
                         let v = v.normalized(self.budget())?;
                         self.regs.borrow_mut().insert(r, v);
+                        self.reg_writes.set(self.reg_writes.get().wrapping_add(1));
                         Ok(Value::TRUE)
                     }
                     v => Err(Fault::unsupported(format!("TLCSet({v}, ...)"))),
@@ -881,6 +882,7 @@ impl<'p> Machine<'p> {
         let val = self.eval(&args[2], env, cx)?;
         let new = self.apply_closure(&op, vec![old.clone(), val], cx)?;
         self.regs.borrow_mut().insert(k, new);
+        self.reg_writes.set(self.reg_writes.get().wrapping_add(1));
         Ok(old)
     }
 

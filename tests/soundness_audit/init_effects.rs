@@ -493,3 +493,66 @@ Prop == <>[](Print(x, TLCGet("diameter")) >= 1)
     // x=0 expanded after x=1 kept (diameter=2); x=1 after x=2 kept (diameter=3); x=2 (diameter=3)
     assert_eq!(prints(&v), ["0  2", "1  3", "2  3"], "{at}");
 }
+
+/// Time-varying liveness atoms and order-dependent liveness effects must refuse cleanly
+/// instead of returning a verdict that differs from TLC:
+/// - `P == <>(x + TLCGet("diameter") = 1)` holds at init (diameter 1) then flips on stutter (diameter 2)
+/// - `P == <>(TLCGet("level") = x + 2)` on a self-loop is FALSE at init (level 1) and TRUE at level 2
+/// - `P == <>(TLCSet(0, 10*TLCGet(0) + x) /\ x = 1)` depends on TLC's `SetOfStates` hash order
+#[test]
+fn time_varying_and_order_dependent_liveness_effects_are_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    let cases = [
+        (
+            "DiaFlip",
+            "---- MODULE DiaFlip ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x' = 1\n\
+             P == <>(x + TLCGet(\"diameter\") = 1)\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nPROPERTY P\n",
+        ),
+        (
+            "SelfLoopLevel",
+            "---- MODULE SelfLoopLevel ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == UNCHANGED x\n\
+             P == <>(TLCGet(\"level\") = x + 2)\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nPROPERTY P\n",
+        ),
+        (
+            "NonCommReg",
+            "---- MODULE NonCommReg ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLE x\n\
+             ASSUME TLCSet(0, 0)\n\
+             Init == x = 0\n\
+             Next == x' = 1\n\
+             Spec == Init /\\ [][Next]_x /\\ WF_x(Next)\n\
+             P == <>(TLCSet(0, 10 * TLCGet(0) + x) /\\ x = 1)\n\
+             Post == TLCGet(0) = 101\n\
+             ====\n",
+            "SPECIFICATION Spec\nPROPERTY P\nPOSTCONDITION Post\n",
+        ),
+    ];
+
+    for (name, tla, cfg) in cases {
+        let (code, v) = check(
+            dir.path(),
+            name,
+            tla,
+            cfg,
+            crate::harness::AUTO_COLD,
+            &["--tlc-ints"],
+        );
+        let at = format!("{name}: {v}");
+        assert_eq!(code, Some(1), "{at}");
+        assert_eq!(v["result"], "stopped", "{at}");
+    }
+}

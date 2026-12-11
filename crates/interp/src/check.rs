@@ -21,7 +21,9 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Effects, Machine, St};
 use crate::ir::Expr;
 use crate::list::List;
-use crate::live::{self, AtomFault, Plan, PlanError, Recorder, ResolvedProps, resolve_props};
+use crate::live::{
+    self, AtomFault, Plan, PlanError, Recorder, ResolvedProps, ScheduleError, resolve_props,
+};
 use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, StartupKind};
 use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::par::{self, InvResult, ParPool, SendBreach, SendFault, SendRaised, SuccEntry};
@@ -3110,13 +3112,14 @@ impl<'m, 'p> Search<'m, 'p> {
                 g.admit_state(self.m, id, &self.nodes[id as usize].state, false)?;
             }
             let safety_hit = if g.use_tlc_schedule() {
-                let nodes = &self.nodes;
-                match g.expanded_schedule(self.m, i, |id| nodes[id as usize].level) {
+                let from_level = self.nodes[i as usize].level;
+                match g.expanded_schedule(self.m, i, from_level) {
                     Ok(hit) => hit,
-                    Err(e) => {
+                    Err(ScheduleError::Atom(e)) => {
                         let fresh = next_level[next_level_start..].to_vec();
                         return self.liveness_failed(i, &s, &fresh, e).map(Some);
                     }
+                    Err(ScheduleError::Refuse(e)) => return Err(e),
                 }
             } else if g.has_safety_temporal() {
                 g.expanded_with_safety(self.m, i, new_succs)?

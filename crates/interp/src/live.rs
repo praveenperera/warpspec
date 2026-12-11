@@ -18,7 +18,7 @@ mod formula;
 mod graph;
 mod product;
 
-pub(crate) use graph::{AtomFault, eval_state_raw};
+pub(crate) use graph::{AtomFault, ScheduleError, eval_state_raw};
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
