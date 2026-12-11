@@ -139,4 +139,22 @@ fn rl_reward_is_validated_at_startup_and_not_evaluated_in_bfs() {
             "RlRewardConstOverride on {backend}: {v}"
         );
     }
+
+    // `CONSTANT A = TRUE` combined with `CONSTANT A <- B` binds `A` to operator `B`, which
+    // TLC accepts for `_RL_REWARD A` without evaluating `B` during BFS.
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "RlRewardConstReplacedByOp",
+        "---- MODULE RlRewardConstReplacedByOp ----\nEXTENDS Integers\nVARIABLE x\nA == 0\nB == x \\div 0\nInit == x = 0\nNext == x' = 1 - x\n====\n",
+        "CONSTANT A = TRUE\nCONSTANT A <- B\nINIT Init\nNEXT Next\n_RL_REWARD A\n",
+    );
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        assert_report(
+            &format!("RlRewardConstReplacedByOp on {backend}"),
+            code,
+            v,
+            &Tlc::Passed((2, 3, 2)),
+        );
+    }
 }

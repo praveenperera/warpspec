@@ -391,7 +391,7 @@ pub(crate) fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
         {
             continue;
         }
-        if what == "_RL_REWARD" && cfg.constants.iter().any(|(c, _)| c == r || c == n) {
+        if what == "_RL_REWARD" && cfg.constants.iter().any(|(c, _)| c == r) {
             return Err(config_error(format!(
                 "The rlreward {n} cannot be a constant."
             )));
