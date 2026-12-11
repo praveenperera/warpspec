@@ -9,7 +9,7 @@
 use serde_json::{Value, json};
 
 use crate::harness::{json, run};
-use crate::support::{BACKENDS, arg, check_modes, write_spec};
+use crate::support::{BACKENDS, arg, assert_spill_refuses_prints, check_modes, write_spec};
 
 /// A Next over x and y, and TLC 2.19's answer with one worker and
 /// `-Dtlc2.tool.impl.Tool.cdot=true`: exit code, error kind, (generated, distinct, queue,
@@ -427,7 +427,8 @@ Next == x' = 0 /\ (A \cdot B)
 /// then evaluates B from each until one holds. warpspec once evaluated A and B as Booleans
 /// over the step before composing them, which ran B's `TLCSet` and print an extra time and
 /// dropped A's prints, so register invariants passed or failed where TLC's did not. Each case
-/// is TLC 2026.11.28 with one worker and `-Dtlc2.tool.impl.Tool.cdot=true`
+/// is TLC 2026.11.28 with one worker and `-Dtlc2.tool.impl.Tool.cdot=true`. `--spill` refuses
+/// the cases that print
 #[test]
 fn a_composition_after_every_variable_is_assigned_runs_b_until_one_holds() {
     struct AssignedCase {
@@ -552,6 +553,11 @@ Next == x = 0 /\ x' = 1 /\ (AP \cdot B)"#,
                 if !mode.ends_with("exact") && c.defs.contains("TLCSet") {
                     assert_eq!(code, Some(1), "{at}");
                     assert_eq!(v["error"]["kind"], "runner", "{at}");
+                    continue;
+                }
+                // the spill tier refuses a model that prints as it searches
+                if mode.ends_with(" spill") && c.defs.contains("PrintT") {
+                    assert_spill_refuses_prints(&format!("{} on {mode}", c.name), code, &v);
                     continue;
                 }
                 assert_eq!(code, Some(c.exit), "{at}");

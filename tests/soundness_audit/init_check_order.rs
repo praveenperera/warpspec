@@ -8,7 +8,7 @@
 use serde_json::Value;
 
 use crate::harness::{AUTO_COLD, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, arg, assert_spill_refuses_prints, write_spec};
 
 /// Every search mode TLC's verdict must hold in, with `SPILL` for the spill directory
 const MODES: [&[&str]; 6] = [
@@ -168,7 +168,7 @@ fn an_initial_property_is_checked_in_inits_order() {
 /// prints `0` alone and reports Inv with trace x = 0 (exit 12), never reaching x = 2's
 /// Assert. Its simulation checks x = 0's invariant before the CONSTRAINT and prints nothing
 /// (exit 12), and its `-continue` prints `0`, `1` and `2` and stops on x = 2's Assert, after
-/// Inv
+/// Inv. `--spill` refuses the model, as its CONSTRAINT prints
 #[test]
 fn an_initial_violation_stops_before_later_prints() {
     let tla = spec(
@@ -181,6 +181,10 @@ fn an_initial_violation_stops_before_later_prints() {
         for mode in &MODES[..6] {
             let at = format!("{b} {mode:?}");
             let (code, v) = check("InitEarlyPrint", &tla, cfg, b, mode);
+            if mode.contains(&"--spill") {
+                assert_spill_refuses_prints(&at, code, &v);
+                continue;
+            }
             assert_eq!(code, Some(12), "{at}: {v}");
             assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
             let prints: &[&str] = if mode.contains(&"--simulate") {

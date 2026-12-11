@@ -10,7 +10,8 @@ use serde_json::Value;
 
 use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{
-    BACKENDS, Verdict, arg, assert_verdict, assert_verdicts, check_modes, write_spec,
+    BACKENDS, Verdict, arg, assert_spill_refuses_prints, assert_verdict, assert_verdicts,
+    check_modes, write_spec,
 };
 
 /// The exit code and report of checking module `M` with `tla` and `cfg` beside `helper`
@@ -1083,7 +1084,9 @@ fn a_specification_temporal_conjunct_is_evaluated_only_with_a_tableau() {
 /// TLC computes a definition without parameters once at startup unless it reads the checker's
 /// state, as `TLCGet` does: then at each use. A declared constant named `Trace`, without
 /// TLCExt, is the cfg's value and no such operator. TLC 2026.11.28 prints once for the
-/// constant and once per distinct state for `TLCGet`
+/// constant and once per distinct state for `TLCGet`. The constant prints once at startup, so
+/// `--spill` checks it too, while `--spill` refuses the `TLCGet` model, whose invariant prints
+/// as the search runs
 #[test]
 fn a_constant_named_like_a_state_reading_operator_stays_constant() {
     let head = "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLES x\n";
@@ -1103,6 +1106,10 @@ fn a_constant_named_like_a_state_reading_operator_stays_constant() {
             );
         }
         for (at, (code, v)) in check_modes(&level, cfg, &[], b) {
+            if at.ends_with(" spill") {
+                assert_spill_refuses_prints(&format!("level {at}"), code, &v);
+                continue;
+            }
             assert_eq!(code, Some(0), "level {at}: {v}");
             assert_eq!(counts(&v), (3, 6, 1), "level {at}: {v}");
             assert_eq!(

@@ -10,22 +10,24 @@
 use serde_json::Value;
 
 use crate::harness::AUTO_COLD;
-use crate::support::{check, check_all_modes, write_spec};
+use crate::support::{check, check_all_modes, check_all_modes_printing, write_spec};
 
 /// Checks module `name` of `body` (after `EXTENDS Integers, Sequences, TLC`) with the cfg
 /// lines `cfg` after `INIT Init`/`NEXT Next`, wanting every compiled check to stop on the
 /// encoding and passing tier 0's exit code and JSON to `tier0`, which has no encoding to
-/// outgrow and gives TLC's answer
+/// outgrow and gives TLC's answer. A model that `prints` as it searches is refused by
+/// `--spill` instead
 fn assert_compiled_stop(
     name: &str,
     body: &str,
     cfg: &str,
+    prints: bool,
     tier0: impl Fn(&str, Option<i32>, &Value),
 ) {
     let dir = tempfile::tempdir().expect("a temp dir");
     let tla = format!("---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\n{body}\n====\n");
     let cfg = format!("INIT Init\nNEXT Next\n{cfg}\nCHECK_DEADLOCK FALSE\n");
-    check_all_modes(dir.path(), name, &tla, &cfg, |at, code, v| {
+    let assert_case = |at: &str, code: Option<i32>, v: &Value| {
         if at.split(' ').any(|w| w == AUTO_COLD) {
             tier0(at, code, v);
             return;
@@ -33,13 +35,18 @@ fn assert_compiled_stop(
         assert_eq!(code, Some(1), "{at}: {v}");
         assert_eq!(v["result"], "stopped", "{at}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
-    });
+    };
+    if prints {
+        check_all_modes_printing(dir.path(), name, &tla, &cfg, assert_case);
+    } else {
+        check_all_modes(dir.path(), name, &tla, &cfg, assert_case);
+    }
 }
 
 /// Checks module `name` as [`assert_compiled_stop`] does, wanting tier 0 to report TLC's
 /// violation of `inv` (exit 12)
 fn assert_stops_before_reading(name: &str, body: &str, cfg: &str, inv: &str) {
-    assert_compiled_stop(name, body, cfg, |at, code, v| {
+    assert_compiled_stop(name, body, cfg, false, |at, code, v| {
         assert_eq!(code, Some(12), "{at}: {v}");
         assert_eq!(v["violation"]["property"], inv, "{at}: {v}");
     });
@@ -48,7 +55,7 @@ fn assert_stops_before_reading(name: &str, body: &str, cfg: &str, inv: &str) {
 /// Checks module `name` as [`assert_compiled_stop`] does, wanting tier 0 to stop with TLC's
 /// exit `exit` and error `kind`
 fn assert_stops_before_raising(name: &str, body: &str, cfg: &str, exit: i32, kind: &str) {
-    assert_compiled_stop(name, body, cfg, |at, code, v| {
+    assert_compiled_stop(name, body, cfg, false, |at, code, v| {
         assert_eq!(code, Some(exit), "{at}: {v}");
         assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
     });
@@ -57,7 +64,7 @@ fn assert_stops_before_raising(name: &str, body: &str, cfg: &str, exit: i32, kin
 /// Checks module `name` as [`assert_stops_before_raising`] does, wanting tier 0's trace to
 /// end at the successor whose `s` TLC prints, unpacked, as `<<2>>`
 fn assert_stops_before_printing(name: &str, body: &str, cfg: &str, exit: i32, kind: &str) {
-    assert_compiled_stop(name, body, cfg, |at, code, v| {
+    assert_compiled_stop(name, body, cfg, false, |at, code, v| {
         assert_eq!(code, Some(exit), "{at}: {v}");
         assert_eq!(v["error"]["kind"], kind, "{at}: {v}");
         let trace: Vec<&str> = v["trace"]
@@ -314,7 +321,8 @@ fn an_effect_reads_no_value_past_its_encoding() {
     let tla =
         format!("---- MODULE EffectPrint ----\nEXTENDS Integers, Sequences, TLC\n{body}\n====\n");
     let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
-    check_all_modes(dir.path(), "EffectPrint", &tla, cfg, |at, code, v| {
+    // --spill refuses the model, as Next prints
+    check_all_modes_printing(dir.path(), "EffectPrint", &tla, cfg, |at, code, v| {
         if at.split(' ').any(|w| w == AUTO_COLD) {
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(prints(v), ["2"], "{at}: {v}");
@@ -322,8 +330,8 @@ fn an_effect_reads_no_value_past_its_encoding() {
         }
         assert_eq!(code, Some(1), "{at}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
-        // --compact and --spill still run a later slot's effects after an earlier slot
-        // stopped the run, whatever stopped it, so only the exact search prints in TLC's order
+        // --compact still runs a later slot's effects after an earlier slot stopped the run,
+        // whatever stopped it, so only the exact search prints in TLC's order
         if at.ends_with(" exact") {
             assert!(prints(v).is_empty(), "{at}: {v}");
         }
@@ -368,12 +376,16 @@ fn an_effects_condition_reads_no_value_past_its_encoding() {
          \x20   /\\ b' = (IF z = 0 THEN (1 \\div (s'[1] - (2 - z))) = 0 ELSE PrintT(s'[1]))\n\
          \x20   /\\ z' = z /\\ FALSE"
     );
-    assert_stops_before_raising(
+    // --spill refuses the model, as Next prints in the IF's other arm
+    assert_compiled_stop(
         "DivBesidePrint",
         &div,
         "INVARIANT TypeOK",
-        255,
-        "next_evaluation",
+        true,
+        |at, code, v| {
+            assert_eq!(code, Some(255), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+        },
     );
 }
 

@@ -14,8 +14,8 @@ use std::process::Command;
 
 use crate::harness::{AUTO_COLD, cache_dir, counts, gen_cmd, stdout};
 use crate::support::{
-    BACKENDS, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past, assert_verdicts,
-    check, modes, write_spec,
+    BACKENDS, Tlc, Verdict, assert_report, assert_verdict, assert_verdict_past,
+    assert_verdict_printing, assert_verdicts, check, modes, write_spec,
 };
 
 /// Module `M` with constant `Prune`, the variables `vars` and the definitions `defs`
@@ -430,7 +430,8 @@ fn a_union_with_a_filter_over_a_state_variable_lowers_for_the_gpu() {
 
 /// A named constant that folds an `IF` keeps the order TLC stores the arm it picks in: TLC
 /// 2026.11.28 intersects the literal `{<<2, 1>>, <<1, 1>>}` with a lazy filter in that order,
-/// printing `<<2, 1>>` before `<<1, 1>>`, with 2 distinct and 2 generated
+/// printing `<<2, 1>>` before `<<1, 1>>`, with 2 distinct and 2 generated. `--spill` refuses
+/// the model, as Next prints
 #[test]
 fn a_folded_condition_keeps_the_order_of_the_arm_it_picks() {
     let tla = module(
@@ -443,7 +444,7 @@ fn a_folded_condition_keeps_the_order_of_the_arm_it_picks() {
          TypeOK == n \\in 0..2 /\\ \\A q \\in t : q[1] \\in 0..3 /\\ q[2] \\in 0..3",
     );
     let cfg = cfg(false, "");
-    assert_verdict("FoldedArm", &tla, &cfg, &[], Verdict::Ok(2, 2));
+    assert_verdict_printing("FoldedArm", &tla, &cfg, &[], Verdict::Ok(2, 2));
     let dir = tempfile::tempdir().expect("a temp dir");
     let (tla, cfg) = write_spec(dir.path(), "M", &tla, &cfg);
     for backend in BACKENDS {

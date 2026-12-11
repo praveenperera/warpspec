@@ -480,12 +480,32 @@ pub enum Verdict {
     /// TLC stops with an error warpspec does not reproduce, so it refuses (exit 1) rather
     /// than answer
     Refused,
+    /// `--spill` refuses a model that prints as it searches ([`assert_spill_refuses_prints`])
+    SpillRefusesPrints,
 }
 
 /// Asserts checking module `M` with `tla` and `cfg` beside `others` gives `want` on every
 /// backend and storage mode, `what` naming the case
 pub fn assert_verdict(what: &str, tla: &str, cfg: &str, others: &[(&str, &str)], want: Verdict) {
     assert_verdicts(what, tla, cfg, others, want, want);
+}
+
+/// Asserts as [`assert_verdict`] does for a model that prints with Print or PrintT as it
+/// searches, which `--spill` refuses, wanting `want` from the exact and compact runs
+pub fn assert_verdict_printing(
+    what: &str,
+    tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+    want: Verdict,
+) {
+    assert_each(what, tla, cfg, others, |_, at| {
+        if at.ends_with(" spill") {
+            Verdict::SpillRefusesPrints
+        } else {
+            want
+        }
+    });
 }
 
 /// Asserts as [`assert_verdict`] does, wanting `exact` from the exact search, which checks
@@ -562,6 +582,7 @@ fn assert_each(
                     assert_eq!(trace, states, "{at}: {v}");
                 }
                 Verdict::Refused => assert_eq!(code, Some(1), "{at}: {v}"),
+                Verdict::SpillRefusesPrints => assert_spill_refuses_prints(&at, code, &v),
             }
         }
     }
@@ -612,6 +633,25 @@ pub fn check_all_modes(
             assert_case(&at, out.status.code(), &v);
         }
     }
+}
+
+/// Checks as [`check_all_modes`] does a model that prints with Print or PrintT as it searches,
+/// asserting `--spill` refuses it ([`assert_spill_refuses_prints`]) and `assert_case` on the
+/// exact and compact runs
+pub fn check_all_modes_printing(
+    dir: &Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    mut assert_case: impl FnMut(&str, Option<i32>, &Value),
+) {
+    check_all_modes(dir, name, tla, cfg, |at, code, v| {
+        if at.ends_with(" spill") {
+            assert_spill_refuses_prints(at, code, v);
+        } else {
+            assert_case(at, code, v);
+        }
+    });
 }
 
 /// Whether `at`, a run as [`check_all_modes`] names it, is the default check with tier 0 on,
@@ -741,4 +781,24 @@ pub fn stopped_counts(v: &Value) -> (u64, u64, u64) {
     };
     let n = |k: &str| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {v}"));
     (n("distinct"), n("generated"), n("depth"))
+}
+
+/// Asserts a `--spill` run refused a model that prints with Print or PrintT in Next, a
+/// CONSTRAINT or an invariant: the spill tier runs a span again when it overflows its level
+/// table and tells a new successor from a visited one only after the level is expanded, so it
+/// cannot stop the prints where TLC does. It exits 1 before it prints anything
+pub fn assert_spill_refuses_prints(at: &str, code: Option<i32>, v: &Value) {
+    assert_eq!(code, Some(1), "{at}: {v}");
+    assert_eq!(v["result"], "stopped", "{at}: {v}");
+    assert_eq!(v["error"]["kind"], "runner", "{at}: {v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("prints with Print or PrintT") && m.contains("--spill")),
+        "{at}: {v}"
+    );
+    assert!(
+        v["prints"].as_array().is_none_or(Vec::is_empty),
+        "{at}: no prints: {v}"
+    );
 }

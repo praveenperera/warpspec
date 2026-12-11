@@ -7,7 +7,7 @@ use serde_json::Value;
 use tempfile::tempdir;
 
 use crate::harness::{AUTO_COLD, json, run};
-use crate::support::{BACKENDS, arg, write_spec};
+use crate::support::{BACKENDS, arg, assert_spill_refuses_prints, write_spec};
 
 /// `Con` divides by zero at x = 1
 fn spec(name: &str, init: &str) -> String {
@@ -165,7 +165,7 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
 /// follows, reports that violation and then stops on the CONSTRAINT error, exiting 75 after 2
 /// states generated and 1 distinct. LateCut stops on the CONSTRAINT error (exit 75) after
 /// Init's and the CONSTRAINT's prints in Init's order, in each breadth-first mode here (exact,
-/// `--compact`, `--spill` and `--continue`). TLC's `-dfid` and `-simulate` compute all of
+/// `--compact` and `--continue`); `--spill` refuses it, as its CONSTRAINT prints. TLC's `-dfid` and `-simulate` compute all of
 /// Init first: TLC 2026.11 stops on LateError's Init Assert (exit 75 and 255) and prints
 /// LateCut's third Init line before the CONSTRAINT's, which the model leaves out, so the
 /// compiled engines refuse those modes. A cold default `--simulate` falls back to the
@@ -261,6 +261,9 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                             "{at}: {message}"
                         );
                         assert_eq!(v["prints"], serde_json::json!([]), "{at}: {v}");
+                    }
+                    ("LateCut", "spill") => {
+                        assert_spill_refuses_prints(&at, out.status.code(), &v);
                     }
                     ("LateError", _) => {
                         assert_eq!(out.status.code(), Some(12), "{at}: {v}");

@@ -9,7 +9,8 @@ use serde_json::{Value, json};
 
 use crate::harness::{counts, json, run};
 use crate::support::{
-    BACKENDS, Step, StepTlc as Tlc, arg, check_all_modes, steps_follow_tlc, write_spec,
+    BACKENDS, Step, StepTlc as Tlc, arg, check_all_modes, check_all_modes_printing,
+    steps_follow_tlc, write_spec,
 };
 
 /// The exit code and report of checking `Inv` over `VARIABLE v` with `init` and `next`, on
@@ -720,7 +721,8 @@ fn a_use_before_the_fingerprint_of_a_store_is_refused() {
 ///
 /// TLC 2.19 exits 76 on all of these when `[f EXCEPT ![m] = 1][{}] = 0` follows, whereas a
 /// 2+-element set `{f, f}` normalized by `PrintT({f, f})` or `\E x \in {f, f} : TRUE`
-/// normalizes `f` and exits 0 (2 distinct, 2 generated, depth 2)
+/// normalizes `f` and exits 0 (2 distinct, 2 generated, depth 2). `--spill` refuses the cases
+/// that print as the search checks `Inv`
 #[test]
 fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -746,22 +748,23 @@ fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
         ("PrintTArgLazy", r"PrintT(f)"),
     ];
     for (name, first) in stay_lazy {
-        check_all_modes(
-            dir.path(),
-            name,
-            &module(name, first),
-            cfg,
-            |at, code, v| {
-                assert_eq!(code, Some(76), "{at}: {v}");
-                assert_eq!(v["result"], "error", "{at}: {v}");
-                assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
-                assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
-                let trace = v["trace"].as_array().expect("trace");
-                assert_eq!(trace.len(), 2, "{at}: {v}");
-                assert_eq!(trace[0]["tla"]["v"], json!("0"), "{at}: {v}");
-                assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
-            },
-        );
+        let assert_case = |at: &str, code: Option<i32>, v: &Value| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[0]["tla"]["v"], json!("0"), "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
+        };
+        let tla = module(name, first);
+        // the Print cases print as the search checks Inv, which --spill refuses
+        if first.contains("Print") {
+            check_all_modes_printing(dir.path(), name, &tla, cfg, assert_case);
+        } else {
+            check_all_modes(dir.path(), name, &tla, cfg, assert_case);
+        }
     }
     // duplicate 2-element set literals `{f, f}` still trigger `SetEnumValue.normalize` in TLC
     for (name, first) in [
@@ -769,17 +772,17 @@ fn short_circuit_ops_and_print_keep_unreached_functions_lazy() {
         ("DupSetQuantNorm", r"\E x \in {f, f} : TRUE"),
         ("DupSetPrintTNorm", r"PrintT({f, f})"),
     ] {
-        check_all_modes(
-            dir.path(),
-            name,
-            &module(name, first),
-            cfg,
-            |at, code, v| {
-                assert_eq!(code, Some(0), "{at}: {v}");
-                assert_eq!(v["result"], "ok", "{at}: {v}");
-                assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
-            },
-        );
+        let assert_case = |at: &str, code: Option<i32>, v: &Value| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+        };
+        let tla = module(name, first);
+        if first.contains("Print") {
+            check_all_modes_printing(dir.path(), name, &tla, cfg, assert_case);
+        } else {
+            check_all_modes(dir.path(), name, &tla, cfg, assert_case);
+        }
     }
 }
 
@@ -897,7 +900,7 @@ fn container_projections_drop_unused_origins_and_view_normalizes_direct_function
 /// bounds the lazy application at a key outside the domain passes (2 distinct, 2 generated,
 /// depth 2). `PrintT({f, f})` in an earlier conjunct normalizes `f` first and passes. The
 /// generator once recorded the formatting before evaluating `val`, with both verdicts
-/// reversed
+/// reversed. `--spill` refuses each case, as `Inv` prints
 #[test]
 fn print_formats_its_first_argument_after_evaluating_its_second() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -911,7 +914,7 @@ fn print_formats_its_first_argument_after_evaluating_its_second() {
     let two = r"[i \in SUBSET {{1}}, j \in {1} |-> 0]";
     let name = "PrintArgumentOrder";
     let tla = module(name, one, r"Print({f, f}, [f EXCEPT ![m] = 1][{}] = 0)");
-    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+    check_all_modes_printing(dir.path(), name, &tla, cfg, |at, code, v| {
         assert_eq!(code, Some(76), "{at}: {v}");
         assert_eq!(v["result"], "error", "{at}: {v}");
         assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
@@ -932,7 +935,7 @@ fn print_formats_its_first_argument_after_evaluating_its_second() {
             r"PrintT({f, f}) /\ [f EXCEPT ![m] = 1][{}] = 0",
         ),
     ] {
-        check_all_modes(
+        check_all_modes_printing(
             dir.path(),
             name,
             &module(name, f, inv),

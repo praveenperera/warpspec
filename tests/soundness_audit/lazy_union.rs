@@ -8,7 +8,10 @@
 //! Unknown, recursive, or opaque set forms refuse cleanly instead of losing repeats or order
 
 use crate::harness::{AUTO_COLD, counts, run};
-use crate::support::{BACKENDS, arg, check, modes, stopped_counts, tier0_stops, write_spec};
+use crate::support::{
+    BACKENDS, arg, assert_spill_refuses_prints, check, modes, stopped_counts, tier0_stops,
+    write_spec,
+};
 
 fn spec(name: &str, vars: &str, defs: &str) -> String {
     format!("---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES {vars}\n{defs}\n====\n")
@@ -1496,7 +1499,8 @@ fn nested_lazy_intersection_respects_outer_enumerable_class() {
 /// TLC's `SetEnumValue.cup` returns `b` directly when `a` is empty (`{} \cup s'` aliases `s'`),
 /// normalizes `b` in place when `a` is non-empty (`{e} \cup s'`), and copies `a.elems` into a new
 /// `SetEnumValue` (`s' \cup {}` does not alias `s'`). Fingerprinting a sibling disjunct's
-/// successor also normalizes `s'` in place. Confirmed against TLC 2026.11.28
+/// successor also normalizes `s'` in place. Confirmed against TLC 2026.11.28. `--spill` refuses
+/// the passing models, which print as Next runs
 #[test]
 fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -1577,8 +1581,13 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
-                assert_eq!(code, Some(0), "{what}");
-                assert_eq!(counts(&v), (3, 3, 2), "{what}");
+                // the spill tier refuses a model that prints as it searches
+                if mode.iter().any(|a| a == "--spill") {
+                    assert_spill_refuses_prints(&what, code, &v);
+                } else {
+                    assert_eq!(code, Some(0), "{what}");
+                    assert_eq!(counts(&v), (3, 3, 2), "{what}");
+                }
                 let mut args = vec![
                     "check",
                     arg(&tla),
