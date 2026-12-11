@@ -2792,13 +2792,23 @@ fn stage_rt_constraint<
     for (a, env) in residual {
         // TLC expects each conjunct to be a Boolean, and raises its error only where it
         // evaluates the conjunct
-        let v = g
-            .reached_with(&mut cx, &acc, true, |cx| {
-                let v = g.ev(cx, env, a)?;
-                g.expect_bool(cx, v)
-            })
-            .map_err(e)?;
-        let v = v.unwrap_or(V::C(CV::Bool(false)));
+        let v = match g.reached_with(&mut cx, &acc, true, |cx| {
+            let v = g.ev(cx, env, a)?;
+            g.expect_bool(cx, v)
+        }) {
+            Ok(v) => v.unwrap_or(V::C(CV::Bool(false))),
+            // an error wherever TLC evaluates the conjunct, which the conjuncts before it
+            // never prune away, stops the run there
+            Err(m) if m.starts_with(EVAL_ERROR) => {
+                g.check(
+                    &mut cx,
+                    "false".into(),
+                    stage::Kind::Error(cv::raise_of(&m)),
+                );
+                break;
+            }
+            Err(m) => return Err(e(m)),
+        };
         acc = g.and(&mut cx, acc, v.clone()).map_err(e)?;
         match stage::bool_cond(&v).map_err(e)? {
             stage::Cond::Const(true) => {}

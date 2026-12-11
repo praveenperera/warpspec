@@ -1213,7 +1213,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     Ok(e) => e,
                     Err(err) => return self.raise_under(cx, &reach_p, err),
                 };
-                let Some(p) = self.member_ev(cx, &env2, &reach_p, pred)? else {
+                let Some(p) = self.member_bool(cx, &env2, &reach_p, pred)? else {
                     return Ok(V::C(CV::Bool(false)));
                 };
                 self.and(cx, in_base, p)
@@ -1749,6 +1749,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             b0.used_prime |= outer;
             return Ok(vec![(b0, None)]);
         };
+        let Some(cv) = self.branch_bool(&mut b0, cv)? else {
+            b0.used_prime |= outer;
+            return Ok(vec![(b0, None)]);
+        };
         if let V::C(CV::Bool(_)) = cv {
             self.raise_folded_cuts_from(&mut b0, &seen, cut_from);
         }
@@ -1798,6 +1802,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             let (cv, seen) =
                 crate::stage::without_store_univ(|| self.ev_watching(&mut b0, env, c))?;
             let Some(cv) = cv else {
+                b0.used_prime |= outer;
+                out.push((b0, None));
+                return Ok(out);
+            };
+            let Some(cv) = self.branch_bool(&mut b0, cv)? else {
                 b0.used_prime |= outer;
                 out.push((b0, None));
                 return Ok(out);
@@ -1891,7 +1900,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let mut kept = Vec::new();
                 for (m, g) in ms {
                     let env2 = self.bound_to(env, bound, &m)?;
-                    let Some(p) = self.member_ev(cx, &env2, &g, pred)? else {
+                    let Some(p) = self.member_bool(cx, &env2, &g, pred)? else {
                         continue;
                     };
                     let g = self.and(cx, g, p)?;
@@ -2243,7 +2252,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let mut kept = Vec::new();
                 for (m, g) in ms {
                     let env2 = self.bound_to(env, bound, &m)?;
-                    let Some(p) = self.member_ev(cx, &env2, &g, pred)? else {
+                    let Some(p) = self.member_bool(cx, &env2, &g, pred)? else {
                         continue;
                     };
                     let g = self.and(cx, g, p)?;
@@ -2333,7 +2342,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             let mut kept = Vec::new();
             for (m, g) in ms {
                 let env2 = self.bound_to(env, bound, &m)?;
-                let p = match self.member_ev(cx, &env2, &g, pred) {
+                let p = match self.member_bool(cx, &env2, &g, pred) {
                     Ok(Some(p)) => p,
                     Ok(None) => return Err(MAY_RAISE.into()),
                     Err(e) if e.starts_with(EVAL_ERROR) => return Err(MAY_RAISE.into()),
