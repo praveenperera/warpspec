@@ -489,9 +489,6 @@ impl<'a> Compiler<'a> {
     fn ident(&mut self, name: &str) -> Expr {
         if let Some((slot, e)) = self.lookup(name) {
             return match e {
-                Entry::LetNative { bi, arities, .. } if arities.is_empty() => {
-                    Expr::Builtin(bi, Vec::new())
-                }
                 Entry::LetNative { refusal, .. } | Entry::LetRefused(refusal) => {
                     Expr::Unsupported(refusal)
                 }

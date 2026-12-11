@@ -15,6 +15,10 @@ pub const JAVA_OVERRIDE: &str = "!java-override";
 /// reads it, which the evaluator's native operators do not reach
 pub const QUALIFIED_NATIVE: &str = "!qualified-native";
 
+/// The name a `LET`-instantiated operator's body is rewritten to call when a cfg entry
+/// overrides its origin declaration, which the generator does not apply inside `LET INSTANCE`
+pub const LET_CFG_OVERRIDE: &str = "!let-cfg-override";
+
 /// Operators TLC replaces with Java whose TLA+ definitions do not say what the Java does:
 /// they are placeholders (`TRUE`, `CHOOSE v : TRUE`) for I/O, randomness, the current trace
 /// or TLC's registers, TLCCache reuses a value TLC computed earlier, or they format or order
@@ -597,9 +601,21 @@ pub fn qualified_native_error(op: &str) -> String {
     format!("{op} {QUALIFIED_ERROR}")
 }
 
+const LET_CFG_OVERRIDE_ERROR: &str =
+    "is overridden in the cfg, which the generator does not apply inside a LET INSTANCE";
+
+/// The staging error for a call of `op` (`Module!Op`) inside a `LET INSTANCE` when a cfg
+/// entry overrides its origin declaration
+pub fn let_cfg_override_error(op: &str) -> String {
+    format!("{op} {LET_CFG_OVERRIDE_ERROR}")
+}
+
 /// Whether staging error `e` comes from a refused operator, which no fallback may hide
 pub fn is_override_error(e: &str) -> bool {
-    e.contains(OVERRIDE_ERROR) || e.contains(QUALIFIED_ERROR) || e.contains(MODIFIED_ERROR)
+    e.contains(OVERRIDE_ERROR)
+        || e.contains(QUALIFIED_ERROR)
+        || e.contains(MODIFIED_ERROR)
+        || e.contains(LET_CFG_OVERRIDE_ERROR)
 }
 
 /// Rewrites the body of each refused operator of `m` to call `JAVA_OVERRIDE` with its name

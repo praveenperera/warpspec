@@ -941,10 +941,10 @@ fn expand_let_instances(
                     skipped.push(inst.module.clone());
                     return Ok(Ast::Let(Vec::new(), Box::new(body)));
                 }
-                // local LET definitions from any LET INSTANCE (named or bare) shadow top-level
-                // native operators in staging, and TLC binds 0-arity LET definitions to their
-                // pure TLA+ bodies rather than Java overrides, so refuse both rather than
-                // staging mismatched bodies or host Java overrides
+                // local LET definitions from a LET INSTANCE shadow top-level native operators in
+                // staging, and 0-arity Java overrides in LET INSTANCE can diverge between TLC's
+                // expression and action evaluators, so refuse both rather than staging mismatched
+                // bodies or host Java overrides
                 for g in &mut group {
                     bundled::refuse_qualified_natives(g, &uses.builtin_text);
                     bundled::refuse_let_nullary_overrides(g);
@@ -1862,6 +1862,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         &uses.instance_params,
         &unscoped,
     )?;
+    refuse_cfg_overridden_let_instances(&mut modules, &cfg, &scoped_values);
     // the others read the body every override leaves, found where `MOD!OP` names it: the
     // spec's modules or the module's own scope beside the root, which no override reaches
     let postconditions_written: Vec<Option<Rc<Def>>> = postconditions_written
@@ -2491,6 +2492,85 @@ fn follow_internal_refs(
         }
     }
     Ok(())
+}
+
+/// Rewrites any `LET`-expanded `INSTANCE` definition in `modules` whose `(origin_module,
+/// origin_name)` matches an unscoped or module-scoped cfg override to fail staging if reached,
+/// matching the interpreter's refusal so compiled tiers never bypass cfg overrides inside `LET`
+fn refuse_cfg_overridden_let_instances(
+    modules: &mut [Module],
+    cfg: &cfg::Base,
+    scoped_values: &[cfg::ScopedValue],
+) {
+    let overrides: HashSet<(Option<String>, String)> = cfg
+        .constants
+        .iter()
+        .map(|(n, _)| (None, n.clone()))
+        .chain(cfg.substitutions.iter().map(|(n, _)| (None, n.clone())))
+        .chain(cfg.tables.iter().map(|t| (None, t.name.clone())))
+        .chain(
+            cfg.scoped_substitutions
+                .iter()
+                .map(|(m, n, _)| (Some(m.clone()), n.clone())),
+        )
+        .chain(
+            scoped_values
+                .iter()
+                .map(|s| (Some(s.module.clone()), s.name.clone())),
+        )
+        .collect();
+    if overrides.is_empty() {
+        return;
+    }
+    fn walk(a: &Ast, overrides: &HashSet<(Option<String>, String)>) -> Ast {
+        match a {
+            Ast::Let(defs, body) => {
+                let defs = defs
+                    .iter()
+                    .map(|d| {
+                        let body = match &d.origin {
+                            Some((om, on))
+                                if overrides.contains(&(None, on.clone()))
+                                    || overrides.contains(&(Some(om.clone()), on.clone())) =>
+                            {
+                                Ast::Apply(
+                                    bundled::LET_CFG_OVERRIDE.into(),
+                                    vec![Ast::Str(format!("{om}!{on}"))],
+                                )
+                            }
+                            _ => walk(&d.body, overrides),
+                        };
+                        Rc::new(Def {
+                            name: d.name.clone(),
+                            params: d.params.clone(),
+                            op_arity: d.op_arity.clone(),
+                            body,
+                            in_recursive: d.in_recursive,
+                            origin: d.origin.clone(),
+                        })
+                    })
+                    .collect();
+                Ast::Let(defs, Box::new(walk(body, overrides)))
+            }
+            _ => warpspec_syntax::lower::map_children(a, &mut |c| walk(c, overrides)),
+        }
+    }
+    for md in modules.iter_mut() {
+        for d in &mut md.defs {
+            let body = walk(&d.body, &overrides);
+            *d = Rc::new(Def {
+                name: d.name.clone(),
+                params: d.params.clone(),
+                op_arity: d.op_arity.clone(),
+                body,
+                in_recursive: d.in_recursive,
+                origin: d.origin.clone(),
+            });
+        }
+        for a in &mut md.assumes {
+            a.expr = walk(&a.expr, &overrides);
+        }
+    }
 }
 
 /// The winning module-scoped override per body via [`warpspec_sema::SpecProcessor`], ordered

@@ -256,9 +256,11 @@ Inv == LET E == INSTANCE TLCExt IN E!TLCDefer(TRUE)
 }
 
 /// TLC evaluates 0-arity Java-overridden `LET INSTANCE` definitions differently in expression
-/// context (`LetInKind` in `Tool.eval` binds their pure TLA+ bodies, so `E!Trace` is `TRUE`
-/// and `IO!IOEnv` fails on `[STRING -> STRING]`) vs action context (`getNextStates` skips that
-/// binding and dispatches `IO!IOEnv` to Java, where `"PATH" \in DOMAIN IO!IOEnv` passes).
+/// context vs action context (confirmed with TLC 2026.12.01):
+/// - `Inv` with `E!Trace`: TLC exits 12 (`E!Trace = TRUE`, pure TLA+ body)
+/// - `Inv` with `IO!IOEnv`: TLC exits 75 (`[STRING -> STRING]` not enumerable, pure TLA+ body)
+/// - `Next` with `"PATH" \in DOMAIN IO!IOEnv`: TLC exits 0 (2 generated, 1 distinct, via Java)
+///
 /// Every backend cleanly refuses referenced 0-arity Java-overridden `LET INSTANCE` definitions
 /// (exit 1) rather than diverging in either context
 #[test]
@@ -353,6 +355,48 @@ Inv == x = 0 /\\ (LET H == INSTANCE HelperBag IN H!Check # 34)
         scoped,
         &format!("{CFG}CONSTANT FoldBag <- [BagsExt] Replacement\n"),
         &[("HelperBag", helper)],
+        Verdict::Refused,
+    );
+
+    // plain (non-Java) definition overridden by a scoped or unscoped cfg entry: TLC violates
+    // `Inv` (exit 12); every backend (including compiled JIT/rustc and auto) must refuse (exit 1)
+    let plain_helper = "---- MODULE HelperPlain ----
+EXTENDS Naturals
+Foo == 1
+Check == Foo + 1
+====
+";
+    let plain_scoped = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Bar == 5
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET H == INSTANCE HelperPlain IN H!Check = 2
+====
+";
+    assert_verdict(
+        "plain LET INSTANCE with scoped cfg replacement",
+        plain_scoped,
+        &format!("{CFG}CONSTANT Foo <- [HelperPlain] Bar\n"),
+        &[("HelperPlain", plain_helper)],
+        Verdict::Refused,
+    );
+
+    let plain_unscoped = "---- MODULE M ----
+EXTENDS Naturals, HelperPlain
+VARIABLE x
+Bar == 5
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET H == INSTANCE HelperPlain IN H!Check = 2
+====
+";
+    assert_verdict(
+        "plain LET INSTANCE with unscoped cfg replacement",
+        plain_unscoped,
+        &format!("{CFG}CONSTANT Foo <- Bar\n"),
+        &[("HelperPlain", plain_helper)],
         Verdict::Refused,
     );
 }

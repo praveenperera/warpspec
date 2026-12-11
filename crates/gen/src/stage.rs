@@ -19978,6 +19978,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 };
                 return Err(crate::bundled::qualified_native_error(op));
             }
+            crate::bundled::LET_CFG_OVERRIDE => {
+                let op = match args {
+                    [Ast::Str(op)] => op.as_str(),
+                    _ => "an operator",
+                };
+                return Err(crate::bundled::let_cfg_override_error(op));
+            }
             // TLC's output and assertion operators: values only, checks for Assert. A print
             // TLC makes once, in an ASSUME or a constant definition, is printed when the model
             // is generated; one it makes for each state is not, and is noted
