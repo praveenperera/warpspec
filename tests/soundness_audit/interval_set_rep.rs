@@ -800,9 +800,12 @@ fn mixed_boolean_value_is_tlc_error_only_where_reached() {
                         assert_eq!(code, Some(1), "{at}");
                         assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}");
                     }
+                    // TLC: 2 states generated, 1 distinct
                     Ok => {
                         assert_eq!(code, Some(0), "{at}");
                         assert_eq!(v["result"], "ok", "{at}");
+                        assert_eq!(v["stats"]["generated"], 2, "{at}");
+                        assert_eq!(v["stats"]["distinct"], 1, "{at}");
                     }
                     Error {
                         code: c,
@@ -814,6 +817,91 @@ fn mixed_boolean_value_is_tlc_error_only_where_reached() {
                         let steps = v["trace"].as_array().map_or(0, Vec::len);
                         assert_eq!(steps, trace, "{at}");
                     }
+                }
+            }
+        }
+    }
+}
+
+/// A condition TLC expects to be a Boolean that is `TRUE` on the initial state and `1` on the
+/// next, read by a later CONSTRAINT conjunct, Next's IF and CASE, and an invariant's CASE and
+/// `<=>`
+const MIXED_CONDITION: &str = r#"---- MODULE MixedCondition ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+TypeOK == x \in 0..2
+Grow == x' = (IF x = 0 THEN 1 ELSE 2)
+Stay == UNCHANGED x
+Mixed == IF x = 0 THEN TRUE ELSE 1
+Keep == x # 1
+Effect == PrintT(x)
+IfNext == IF Mixed THEN Stay ELSE Grow
+CaseNext == CASE Mixed -> Stay [] OTHER -> Grow
+CaseInv == CASE Mixed -> x = 0 [] OTHER -> x = 1
+IffInv == Mixed <=> TRUE
+====
+"#;
+
+#[test]
+fn mixed_boolean_condition_is_checked_where_tlc_evaluates_it() {
+    use MixedVerdict::{Error, Ok};
+    // (tag, cfg, TLC's verdict), each from tla2tools.jar with -workers 1; a passing case
+    // generates 2 states, 1 distinct
+    let cases = [
+        // TLC never evaluates Mixed on x = 1, which Keep prunes first
+        (
+            "ConstraintOrder",
+            "NEXT Grow\nINVARIANT TypeOK Effect\nCONSTRAINT Keep Mixed",
+            Ok,
+        ),
+        ("IfNext", "NEXT IfNext\nINVARIANT TypeOK", Ok),
+        ("CaseNext", "NEXT CaseNext\nINVARIANT TypeOK", Ok),
+        (
+            "CaseInv",
+            "NEXT Grow\nINVARIANT TypeOK CaseInv",
+            Error {
+                code: 76,
+                kind: "evaluation",
+                trace: 2,
+            },
+        ),
+        (
+            "IffInv",
+            "NEXT Grow\nINVARIANT TypeOK IffInv",
+            Error {
+                code: 76,
+                kind: "evaluation",
+                trace: 2,
+            },
+        ),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (tag, cfg, tlc) in cases {
+        let name = format!("MixedCondition_{tag}");
+        let src = MIXED_CONDITION.replace("MixedCondition", &name);
+        let cfg = format!("INIT Init\n{cfg}\nCHECK_DEADLOCK FALSE\n");
+        let (p, c) = write_spec(dir.path(), &name, &src, &cfg);
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+            let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
+            let at = format!("{name} on {backend}: {v}");
+            match tlc {
+                Error {
+                    code: c,
+                    kind,
+                    trace,
+                } => {
+                    assert_eq!(code, Some(c), "{at}");
+                    assert_eq!(v["error"]["kind"], kind, "{at}");
+                    let steps = v["trace"].as_array().map_or(0, Vec::len);
+                    assert_eq!(steps, trace, "{at}");
+                    assert_eq!(v["trace"][1]["tla"]["x"], "1", "{at}");
+                }
+                Ok => {
+                    assert_eq!(code, Some(0), "{at}");
+                    assert_eq!(v["result"], "ok", "{at}");
+                    assert_eq!(v["stats"]["generated"], 2, "{at}");
+                    assert_eq!(v["stats"]["distinct"], 1, "{at}");
                 }
             }
         }

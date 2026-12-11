@@ -2298,7 +2298,7 @@ fn compile_staged(
         invariant_effects.push(cx.effects.run()[effects_from..].to_vec());
         each.push(Invariant {
             name: n,
-            holds: holds.into(),
+            holds,
             errors,
             overflows,
         });
@@ -2801,21 +2801,22 @@ fn stage_rt_constraint<
     for (a, env) in residual {
         // TLC stops at the first false conjunct, so a later one's effects need the earlier
         // ones to hold
-        // TLC expects each conjunct to be a Boolean, and stops where one is none
         let v = if short {
-            let v = g
-                .reached_with(&mut cx, &acc, true, |cx| {
-                    let v = g.ev(cx, env, a)?;
-                    g.expect_bool(cx, v)
-                })
-                .map_err(e)?;
-            let v = v.unwrap_or(V::C(CV::Bool(false)));
-            acc = g.and(&mut cx, acc, v.clone()).map_err(e)?;
-            v
+            g.reached_with(&mut cx, &acc, true, |cx| g.ev(cx, env, a))
+                .map_err(e)?
         } else {
-            let v = g.ev(&mut cx, env, a).map_err(e)?;
-            g.expect_bool(&mut cx, v).map_err(e)?
+            Some(g.ev(&mut cx, env, a).map_err(e)?)
         };
+        // TLC expects each conjunct to be a Boolean, and raises its error only where the
+        // conjuncts before it hold, as it evaluates none after a false one
+        let v = match v {
+            Some(v) => g
+                .reached_with(&mut cx, &acc, true, |cx| g.expect_bool(cx, v))
+                .map_err(e)?,
+            None => None,
+        };
+        let v = v.unwrap_or(V::C(CV::Bool(false)));
+        acc = g.and(&mut cx, acc, v.clone()).map_err(e)?;
         match stage::bool_cond(&v).map_err(e)? {
             stage::Cond::Const(true) => {}
             stage::Cond::Const(false) => parts.push("false".to_string()),
@@ -2889,7 +2890,7 @@ fn stage_pruned<'a>(
         let (errors, overflows) = invariant_checks(&cx.checks[first..]);
         each.push(Invariant {
             name: n.clone(),
-            holds: holds.into(),
+            holds,
             errors,
             overflows,
         });

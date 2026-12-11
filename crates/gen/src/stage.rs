@@ -6423,6 +6423,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if boolean(&a) && boolean(&b) {
             return self.eq(cx, &a, &b);
         }
+        // a side that may or may not be a Boolean is TLC's error on the states where it is
+        // none, once both sides are evaluated
+        if may_be_bool(&a) && may_be_bool(&b) {
+            let a = self.expect_bool(cx, a)?;
+            let b = self.expect_bool(cx, b)?;
+            return self.eq(cx, &a, &b);
+        }
         // a side of another class is TLC's error wherever this is evaluated
         let other = |v: &V| top(v).is_some_and(|c| c != Top::Bool);
         if other(&a) || other(&b) {
@@ -16675,7 +16682,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 none_before = C(CV::Bool(false));
                 break;
             };
-            let cv = self.unh_bool_reached(cx, &none_before, cv)?;
+            // TLC expects a Boolean condition, and raises its error where it is none
+            let Some(cv) =
+                self.reached_with(cx, &none_before, true, |cx| self.expect_bool(cx, cv))?
+            else {
+                failed = true;
+                none_before = C(CV::Bool(false));
+                break;
+            };
             let here = self.and(cx, none_before.clone(), cv.clone())?;
             taken.push((cv.clone(), here));
             let ncv = self.not(cx, cv)?;
