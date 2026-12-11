@@ -29,16 +29,17 @@ pub(crate) enum Binding<'p> {
     /// An argument an expression passes to an operator, evaluated where the body first uses
     /// it, as TLC passes a `LazyValue`, so one the body never reads never runs; its value is
     /// kept for the states it was computed in
-    Arg(&'p Expr, Env<'p>, Memo),
+    Arg(&'p Expr, Env<'p>, Memo<'p>),
     /// An operator argument
     Op(Closure<'p>),
     /// A LET definition of the group whose frame holds it, with how the frame was entered,
     /// and the value it keeps for the states it was computed in
-    Let(&'p LetDef, LetFrom, Memo),
+    Let(&'p LetDef, LetFrom, Memo<'p>),
 }
 
 /// The result of evaluating the function target of `f[args]` with TLC's `EvalControl.KeepLazy`:
 /// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
+#[derive(Clone)]
 enum Callable<'p> {
     Val(Value),
     Lambda {
@@ -71,27 +72,32 @@ enum Written<'p, 'e> {
     /// The value a LET definition keeps, which TLC keeps as it enumerated it
     Scanned(Value),
     /// The members to evaluate, where, and what keeps the set once it is built
-    Members(&'p [Expr], Env<'p>, Ctx<'e>, Option<Keep<'e>>),
+    Members(&'p [Expr], Env<'p>, Ctx<'e>, Option<Keep<'e, 'p>>),
 }
 
 /// What keeps a set enumeration's value once it is built
-enum Keep<'e> {
+enum Keep<'e, 'p> {
     /// A global definition's kept value, which TLC sorts as it pre-evaluates it
     Global(&'e RefCell<Option<Value>>),
     /// A LET definition's kept value, which TLC keeps unsorted
-    Let(&'e Memo),
+    Let(&'e Memo<'p>),
 }
 
-/// The value a lazy argument or LET definition keeps, as TLC's `LazyValue` caches one: with
-/// the states and control it was computed under, and reused only under the same control where
-/// each variable those states assigned holds the same value. So a value computed for one
-/// partial successor, or outside an ENABLED, is never read for another successor or inside
-/// an ENABLED's witness
-#[derive(Default)]
-pub(crate) struct Memo(RefCell<Option<Kept>>);
+/// The value (or lazy function closure) a lazy argument or LET definition keeps, as TLC's
+/// `LazyValue` caches one: with the states and control it was computed under, and reused only
+/// under the same control where each variable those states assigned holds the same value. So a
+/// value computed for one partial successor, or outside an ENABLED, is never read for another
+/// successor or inside an ENABLED's witness
+pub(crate) struct Memo<'p>(RefCell<Option<Kept<Callable<'p>>>>);
 
-struct Kept {
-    value: Value,
+impl Default for Memo<'_> {
+    fn default() -> Self {
+        Memo(RefCell::new(None))
+    }
+}
+
+struct Kept<T> {
+    value: T,
     enabled: bool,
     /// The variables of the current state, then of the next, `None` where unassigned, as TLC
     /// copies both states into a `LazyValue`'s cache; one allocation, as a value is kept at
@@ -136,9 +142,9 @@ fn width(st: St<'_>) -> usize {
     }
 }
 
-impl Kept {
+impl<T: Clone> Kept<T> {
     /// `v`, computed in `cx`, with the states and control it was computed under
-    fn of(cx: &Ctx, v: &Value) -> Self {
+    fn of(cx: &Ctx, v: &T) -> Self {
         let mut seen = Vec::with_capacity(width(cx.cur) + width(cx.next));
         snapshot(cx.cur, &mut seen);
         let split = seen.len();
@@ -153,17 +159,25 @@ impl Kept {
 
     /// The value, when it may be reused in `cx`: under the same control, where each
     /// variable it was computed with holds the same value
-    fn reuse(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Value> {
+    fn reuse(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<T> {
         let (cur, next) = self.seen.split_at(self.split);
         (self.enabled == cx.enabled && within(cur, cx.cur, budget) && within(next, cx.next, budget))
             .then(|| self.value.clone())
     }
 }
 
-impl Memo {
-    /// The value kept for evaluating in `cx`, if one may be reused there. TLC evaluates a
-    /// primed expression with no next state, where it never caches
+impl<'p> Memo<'p> {
+    /// The materialized value kept for evaluating in `cx`, if one may be reused there. TLC
+    /// evaluates a primed expression with no next state, where it never caches
     fn get(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Value> {
+        match self.get_callable(cx, budget)? {
+            Callable::Val(v) => Some(v),
+            Callable::Lambda { .. } => None,
+        }
+    }
+
+    /// The kept value or lazy function closure for evaluating in `cx`, if one may be reused there
+    fn get_callable(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Callable<'p>> {
         if cx.primed {
             return None;
         }
@@ -172,10 +186,16 @@ impl Memo {
 
     /// Keeps `v`, computed in `cx`, in place of any value kept before
     fn put(&self, cx: &Ctx, v: &Value) {
+        self.put_callable(cx, &Callable::Val(v.clone()));
+    }
+
+    /// Keeps `c` (either a materialized value or a lazy function closure), computed in `cx`,
+    /// in place of any value kept before
+    fn put_callable(&self, cx: &Ctx, c: &Callable<'p>) {
         if cx.primed {
             return;
         }
-        *self.0.borrow_mut() = Some(Kept::of(cx, v));
+        *self.0.borrow_mut() = Some(Kept::of(cx, c));
     }
 }
 
@@ -186,7 +206,7 @@ impl Memo {
 /// was computed under are: keeping it longer than TLC's `LazyValue` does, and primed, saves
 /// evaluations and changes no value, print or error
 #[derive(Default)]
-pub(crate) struct SubstMemo([RefCell<Option<Kept>>; 2]);
+pub(crate) struct SubstMemo([RefCell<Option<Kept<Value>>>; 2]);
 
 impl std::fmt::Debug for SubstMemo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1578,7 +1598,7 @@ impl<'p> Machine<'p> {
         &'e self,
         d: &'p LetDef,
         from: LetFrom,
-        memo: &'e Memo,
+        memo: &'e Memo<'p>,
         frame: &'e Rc<Frame<'p>>,
         cx: &Ctx<'e>,
         budget: value::Budget<'_>,
@@ -1615,8 +1635,19 @@ impl<'p> Machine<'p> {
             Binding::Val(v) => Ok(v.clone()),
             Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
             Binding::Arg(x, tenv, memo) => {
-                if let Some(v) = memo.get(cx, self.budget()) {
-                    return Ok(v);
+                match memo.get_callable(cx, self.budget()) {
+                    Some(Callable::Val(v)) => return Ok(v),
+                    Some(Callable::Lambda {
+                        binds,
+                        sets,
+                        body,
+                        env: lenv,
+                    }) => {
+                        let v = self.build_func_cons(binds, &sets, body, &lenv, cx)?;
+                        memo.put(cx, &v);
+                        return Ok(v);
+                    }
+                    None => {}
                 }
                 let v = self.eval(x, tenv, cx)?;
                 memo.put(cx, &v);
@@ -1629,8 +1660,21 @@ impl<'p> Machine<'p> {
                 // an expression's LET keeps every value, as TLC keeps it, effects and all;
                 // one an action walks keeps only a value that cannot differ between uses
                 let keep = d.memo || *from == LetFrom::Expression;
-                if keep && let Some(v) = memo.get(cx, self.budget()) {
-                    return Ok(v);
+                if keep {
+                    match memo.get_callable(cx, self.budget()) {
+                        Some(Callable::Val(v)) => return Ok(v),
+                        Some(Callable::Lambda {
+                            binds,
+                            sets,
+                            body,
+                            env: lenv,
+                        }) => {
+                            let v = self.build_func_cons(binds, &sets, body, &lenv, cx)?;
+                            memo.put(cx, &v);
+                            return Ok(v);
+                        }
+                        None => {}
+                    }
                 }
                 let fenv = Some(frame.clone());
                 let v = self.eval(&d.body, &fenv, cx)?;
@@ -1766,24 +1810,22 @@ impl<'p> Machine<'p> {
                 match b {
                     Binding::Thunk(x, tenv) => self.eval_lazy(x, tenv, cx),
                     Binding::Arg(x, tenv, memo) => {
-                        if let Some(v) = memo.get(cx, self.budget()) {
-                            return Ok(Callable::Val(v));
+                        if let Some(c) = memo.get_callable(cx, self.budget()) {
+                            return Ok(c);
                         }
                         let res = self.eval_lazy(x, tenv, cx)?;
-                        if let Callable::Val(v) = &res {
-                            memo.put(cx, v);
-                        }
+                        memo.put_callable(cx, &res);
                         Ok(res)
                     }
                     Binding::Let(d, from, memo) if d.params.is_empty() => {
                         let keep = d.memo || *from == LetFrom::Expression;
-                        if keep && let Some(v) = memo.get(cx, self.budget()) {
-                            return Ok(Callable::Val(v));
+                        if keep && let Some(c) = memo.get_callable(cx, self.budget()) {
+                            return Ok(c);
                         }
                         let fenv = Some(frame.clone());
                         let res = self.eval_lazy(&d.body, &fenv, cx)?;
-                        if keep && let Callable::Val(v) = &res {
-                            memo.put(cx, v);
+                        if keep {
+                            memo.put_callable(cx, &res);
                         }
                         Ok(res)
                     }
@@ -1808,8 +1850,30 @@ impl<'p> Machine<'p> {
     ) -> R<Callable<'p>> {
         let op = &self.prog.ops[id as usize];
         if op.params.is_empty() {
-            if op.kept || op.subst.is_some() || op.state_memo.is_some() {
+            if op.kept {
                 return self.call_global(id, args, env, cx).map(Callable::Val);
+            }
+            // use `subst` / `state_memo` only when already cached; never force an uncached
+            // function constructor eagerly, as TLC evaluates only the applied entry
+            if let Some(memo) = &op.subst {
+                if let Some(v) = memo.get(cx, self.budget()) {
+                    return Ok(Callable::Val(v));
+                }
+                let res = self.eval_lazy(&op.body, &None, cx)?;
+                if let Callable::Val(v) = &res {
+                    memo.put(cx, v);
+                }
+                return Ok(res);
+            }
+            if let Some(memo) = &op.state_memo {
+                if let Some(v) = memo.get(cx) {
+                    return Ok(Callable::Val(v));
+                }
+                let res = self.eval_lazy(&op.body, &None, cx)?;
+                if let Callable::Val(v) = &res {
+                    memo.put(cx, v);
+                }
+                return Ok(res);
             }
             return self.eval_lazy(&op.body, &None, cx);
         }

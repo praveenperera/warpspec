@@ -2238,12 +2238,12 @@ fn worker_derived_key(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn run_expand_job(
-    m: &Machine<'_>,
+fn run_expand_job<'p>(
+    m: &Machine<'p>,
     prog: &Program,
     props: &crate::live::ResolvedProps<'_>,
     perms: &[HashMap<Atom, Value>],
-    plan: Option<&Plan<'_>>,
+    plan: Option<&Plan<'p>>,
     atoms: &[Atom],
     base_ranked: usize,
     start_name: &Rc<str>,
@@ -2319,12 +2319,12 @@ fn run_expand_job(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn expand_one_parent(
-    m: &Machine<'_>,
+fn expand_one_parent<'p>(
+    m: &Machine<'p>,
     prog: &Program,
     props: &crate::live::ResolvedProps<'_>,
     perms: &[HashMap<Atom, Value>],
-    plan: Option<&Plan<'_>>,
+    plan: Option<&Plan<'p>>,
     atoms: &[Atom],
     base_ranked: usize,
     start_name: &Rc<str>,
@@ -2828,10 +2828,10 @@ fn run_inv_job(
     }
 }
 
-fn run_live_states_job(
-    m: &Machine<'_>,
+fn run_live_states_job<'p>(
+    m: &Machine<'p>,
     prog: &Program,
-    plan: &Plan<'_>,
+    plan: &Plan<'p>,
     atoms: &[Atom],
     base_ranked: usize,
     job: &LiveStatesJob,

@@ -1110,10 +1110,10 @@ fn state_kept(
     out
 }
 
-fn check_init_state(
-    m: &Machine<'_>,
-    props: &crate::live::ResolvedProps<'_>,
-    temporal_plan: Option<&crate::live::Plan<'_>>,
+fn check_init_state<'p>(
+    m: &Machine<'p>,
+    props: &crate::live::ResolvedProps<'p>,
+    temporal_plan: Option<&crate::live::Plan<'p>>,
     state: &[Value],
     level: u64,
 ) -> Result<Option<(&'static str, String)>, Fault> {

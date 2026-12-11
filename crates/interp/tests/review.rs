@@ -2083,3 +2083,52 @@ fn cyclic_subscript_lazy_rec_fn_temporal_next_prefix_ops_and_let_instance() {
         (5, 6, 5)
     );
 }
+
+#[test]
+fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
+    // A state-memoized function reading a subset of variables must stay lazy on application
+    // so unread entries (here `1 \div x` when `x = 0`) are not forced (TLC: exit 0, 1 distinct, 2 generated)
+    let r = run_inline(
+        "state-memo-lazy",
+        "StateMemoLazy",
+        "---- MODULE StateMemoLazy ----\nEXTENDS Naturals\nVARIABLE x, y\nInit == x = 0 /\\ y = 0\nNext == UNCHANGED <<x, y>>\nF == [i \\in 0..1 |-> IF i = 0 THEN x ELSE 1 \\div x]\nInv == F[0] = 0\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[],
+    )
+    .expect("state_memo function applies lazily");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // A LET definition or operator argument returning a lazy function constructor through IF
+    // caches the evaluated bounds on first use, matching TLC's LazyValue + FcnLambdaValue
+    // (TLC: exit 0, 1 distinct, 2 generated)
+    let r = run_inline(
+        "lazy-lambda-memo",
+        "LazyLambdaMemo",
+        "---- MODULE LazyLambdaMemo ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nApplyTwice(f) == f[TRUE] /\\ f[TRUE]\nInv ==\n    /\\ TLCSet(0, 0)\n    /\\ (LET f == IF TRUE THEN [i \\in {TLCSet(0, TLCGet(0) + 1), TRUE} |-> i] ELSE <<>>\n        IN f[TRUE] /\\ f[TRUE])\n    /\\ TLCGet(0) = 1\n    /\\ TLCSet(0, 0)\n    /\\ ApplyTwice(IF TRUE THEN [i \\in {TLCSet(0, TLCGet(0) + 1), TRUE} |-> i] ELSE <<>>)\n    /\\ TLCGet(0) = 1\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[],
+    )
+    .expect("lazy lambda bounds cached once");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // A finite 70-deep nested tuple subscript or non-recursive nested operator call is not a cycle
+    let mut sub = "x".to_string();
+    for _ in 0..70 {
+        sub = format!("<<{sub}>>");
+    }
+    let deep_tla = format!(
+        "---- MODULE DeepSub ----\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nWrap(a) == <<a>>\nSpec == Init /\\ [][Next]_(Wrap(Wrap({sub})))\n====\n"
+    );
+    let r = run_inline(
+        "deep-sub",
+        "DeepSub",
+        &deep_tla,
+        "SPECIFICATION Spec\n",
+        &[],
+    )
+    .expect("deep finite subscript passes");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+}

@@ -2676,7 +2676,7 @@ impl<'a> Loader<'a> {
                     _ => None,
                 };
                 if let Some((_, sub)) = next_sub
-                    && self.subscript_cycles(sub)
+                    && self.subscript_cycles(sub)?
                 {
                     spec_checks.push(SpecConstant::SubscriptCycle);
                 }
@@ -3549,86 +3549,156 @@ impl<'a> Loader<'a> {
         }
     }
 
-    /// Whether TLC's `SpecProcessor.SubscriptCollector` enters a cycle walking the subscript
-    /// `sub` of `[][Next]_sub`, where TLC unconditionally throws `StackOverflowError` (exit 255)
-    fn subscript_cycles(&self, sub: &Ast) -> bool {
+    /// Checks whether TLC's `SpecProcessor.SubscriptCollector` enters a confirmed cycle walking
+    /// the subscript `sub` of `[][Next]_sub`, where TLC unconditionally throws
+    /// `StackOverflowError` (exit 255). Structural nesting (tuples, labels, LET wrappers) does
+    /// not count toward the call depth bound; reaching the call depth limit without confirming a
+    /// cycle returns a refusal rather than a false exit 255.
+    fn subscript_cycles(&self, sub: &Ast) -> L<bool> {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum SubActive {
+            Op(OpId),
+            Let(*const Def),
+        }
+        enum SubFrame<'b> {
+            Param {
+                name: &'b str,
+                arg: &'b Ast,
+                arg_scope: SubScope<'b>,
+                caller_active: Rc<[SubActive]>,
+                up: SubScope<'b>,
+            },
+            Let(&'b [Rc<Def>], SubScope<'b>),
+        }
+        type SubScope<'b> = Option<Rc<SubFrame<'b>>>;
+
+        enum Found<'a, 'b> {
+            Param(&'b Ast, &'a SubScope<'b>, &'a Rc<[SubActive]>),
+            Let(&'b Rc<Def>, SubScope<'b>),
+        }
+
+        fn lookup<'a, 'b>(mut s: &'a SubScope<'b>, name: &str) -> Option<Found<'a, 'b>> {
+            while let Some(node) = s {
+                match &**node {
+                    SubFrame::Param {
+                        name: p,
+                        arg,
+                        arg_scope,
+                        caller_active,
+                        up,
+                    } => {
+                        if *p == name {
+                            return Some(Found::Param(arg, arg_scope, caller_active));
+                        }
+                        s = up;
+                    }
+                    SubFrame::Let(defs, up) => {
+                        if let Some(d) = defs.iter().rev().find(|d| d.name == name) {
+                            return Some(Found::Let(d, Some(node.clone())));
+                        }
+                        s = up;
+                    }
+                }
+            }
+            None
+        }
+
+        fn extend_active(active: &[SubActive], item: SubActive) -> Rc<[SubActive]> {
+            let mut next = Vec::with_capacity(active.len() + 1);
+            next.extend_from_slice(active);
+            next.push(item);
+            Rc::from(next)
+        }
+
         fn walk<'b>(
             loader: &'b Loader<'_>,
             a: &'b Ast,
-            scope: &SpecScope<'b>,
-            active: &mut Vec<OpId>,
-            active_lets: &mut Vec<*const Def>,
-            depth: u32,
-        ) -> bool {
-            if depth > MAX_SPLIT_DEPTH {
-                return true;
+            scope: &SubScope<'b>,
+            active: &Rc<[SubActive]>,
+            call_depth: u32,
+        ) -> L<bool> {
+            if call_depth > MAX_SPLIT_DEPTH {
+                return Err(cyclic("SPECIFICATION"));
             }
             match a {
-                Ast::Tuple(xs) => xs
-                    .iter()
-                    .any(|x| walk(loader, x, scope, active, active_lets, depth + 1)),
-                Ast::Label(body) => walk(loader, body, scope, active, active_lets, depth + 1),
+                Ast::Tuple(xs) => {
+                    for x in xs {
+                        if walk(loader, x, scope, active, call_depth)? {
+                            return Ok(true);
+                        }
+                    }
+                    Ok(false)
+                }
+                Ast::Label(body) => walk(loader, body, scope, active, call_depth),
                 Ast::Let(defs, body) => {
-                    let inner = spec_let(scope, defs);
-                    walk(loader, body, &inner, active, active_lets, depth + 1)
+                    let inner = Some(Rc::new(SubFrame::Let(defs, scope.clone())));
+                    walk(loader, body, &inner, active, call_depth)
                 }
                 Ast::Ident(n) => {
-                    if let Some(bound) = spec_lookup(scope, n) {
+                    if let Some(bound) = lookup(scope, n) {
                         return match bound {
-                            SpecBound::Param(_, arg, s) => {
-                                walk(loader, arg, s, active, active_lets, depth + 1)
+                            Found::Param(arg, s, caller_active) => {
+                                walk(loader, arg, s, caller_active, call_depth)
                             }
-                            SpecBound::Let(d, s) if d.params.is_empty() => {
-                                let ptr = Rc::as_ptr(d);
-                                if active_lets.contains(&ptr) {
-                                    return true;
+                            Found::Let(d, s) if d.params.is_empty() => {
+                                let key = SubActive::Let(Rc::as_ptr(d));
+                                if active.contains(&key) {
+                                    return Ok(true);
                                 }
-                                active_lets.push(ptr);
-                                let hit = walk(loader, &d.body, s, active, active_lets, depth + 1);
-                                active_lets.pop();
-                                hit
+                                let next_active = extend_active(active, key);
+                                walk(loader, &d.body, &s, &next_active, call_depth + 1)
                             }
-                            SpecBound::Let(..) => false,
+                            Found::Let(..) => Ok(false),
                         };
                     }
                     if loader.vars.contains_key(n) {
-                        return false;
+                        return Ok(false);
                     }
                     let Some((id, d)) = loader.def_named(n) else {
-                        return false;
+                        return Ok(false);
                     };
                     if !d.params.is_empty() {
-                        return false;
+                        return Ok(false);
                     }
-                    if active.contains(&id) {
-                        return true;
+                    let key = SubActive::Op(id);
+                    if active.contains(&key) {
+                        return Ok(true);
                     }
-                    active.push(id);
-                    let hit = walk(loader, &d.body, &None, active, active_lets, depth + 1);
-                    active.pop();
-                    hit
+                    let next_active = extend_active(active, key);
+                    walk(loader, &d.body, &None, &next_active, call_depth + 1)
                 }
                 Ast::Apply(n, args) => {
-                    let (d, s) = match spec_lookup(scope, n) {
-                        Some(SpecBound::Let(d, s)) => (*d, s.clone()),
-                        Some(SpecBound::Param(..)) => return false,
+                    let (d, s, key) = match lookup(scope, n) {
+                        Some(Found::Let(d, s)) => (d, s, SubActive::Let(Rc::as_ptr(d))),
+                        Some(Found::Param(..)) => return Ok(false),
                         None => match loader.def_named(n) {
-                            Some((_, d)) => (d, None),
-                            None => return false,
+                            Some((id, d)) => (d, None, SubActive::Op(id)),
+                            None => return Ok(false),
                         },
                     };
                     if d.params.len() != args.len() {
-                        return false;
+                        return Ok(false);
                     }
+                    if active.contains(&key) {
+                        return Ok(true);
+                    }
+                    let next_active = extend_active(active, key);
                     let inner = d.params.iter().zip(args).fold(s, |up, (p, arg)| {
-                        spec_bind(up, SpecBound::Param(p.as_str(), arg, scope.clone()))
+                        Some(Rc::new(SubFrame::Param {
+                            name: p.as_str(),
+                            arg,
+                            arg_scope: scope.clone(),
+                            caller_active: active.clone(),
+                            up,
+                        }))
                     });
-                    walk(loader, &d.body, &inner, active, active_lets, depth + 1)
+                    walk(loader, &d.body, &inner, &next_active, call_depth + 1)
                 }
-                _ => false,
+                _ => Ok(false),
             }
         }
-        walk(self, sub, &None, &mut Vec::new(), &mut Vec::new(), 0)
+        let empty: Rc<[SubActive]> = Rc::from([]);
+        walk(self, sub, &None, &empty, 0)
     }
 
     /// The conjunct `a` of a SPECIFICATION as `SpecProcessor.processConfigSpec` reads it: it
