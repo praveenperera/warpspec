@@ -546,11 +546,22 @@ fn handed_on(v: &Verdict, mode: Mode) -> Option<(String, FallbackTrigger)> {
             FallbackTrigger::EncodingOverflow,
         )),
         Verdict::Error(EvalError::Next {
-            raised: Raised::Error,
+            raised: Raised::Unknown,
+            keep_call_stack: KeepCallStack::Kept,
             ..
-        }) => Some((
-            "the compiled pipeline cannot tell a standard-module exception computing a \
-             successor (TLC's exit 255) from another error (exit 75)"
+        }) if mode == Mode::Exhaustive => Some((
+            "the compiled pipeline cannot tell whether TLC raises a standard-module exception \
+             (exit 255) or a core evaluation error (exit 75) computing this successor"
+                .to_string(),
+            FallbackTrigger::NextErrorClass,
+        )),
+        Verdict::Error(EvalError::ActionProperty {
+            raised: Raised::Unknown,
+            keep_call_stack: KeepCallStack::Kept,
+            ..
+        }) if mode == Mode::Exhaustive => Some((
+            "the compiled pipeline cannot tell whether TLC raises a standard-module exception \
+             (exit 255) or a core evaluation error (exit 75) evaluating this action property"
                 .to_string(),
             FallbackTrigger::NextErrorClass,
         )),
@@ -573,7 +584,16 @@ fn handed_on(v: &Verdict, mode: Mode) -> Option<(String, FallbackTrigger)> {
 /// TLC raises it
 fn same_error(trigger: FallbackTrigger, v: &Verdict, found: &Verdict) -> bool {
     match (trigger, v, found) {
-        (FallbackTrigger::NextErrorClass, _, Verdict::Error(EvalError::Next { .. })) => true,
+        (
+            FallbackTrigger::NextErrorClass,
+            Verdict::Error(EvalError::Next { .. }),
+            Verdict::Error(EvalError::Next { .. }),
+        ) => true,
+        (
+            FallbackTrigger::NextErrorClass,
+            Verdict::Error(EvalError::ActionProperty { property: p, .. }),
+            Verdict::Error(EvalError::ActionProperty { property: q, .. }),
+        ) => p == q,
         (
             FallbackTrigger::InvariantReplay,
             Verdict::Error(EvalError::Invariant { name: n, .. }),
@@ -1498,7 +1518,9 @@ fn verdict(
                                 cause: match raised {
                                     RaisedKind::Assert => PrunedCause::Assert,
                                     RaisedKind::Module => PrunedCause::Module,
-                                    RaisedKind::Core | RaisedKind::Undefined => PrunedCause::Eval,
+                                    RaisedKind::Core
+                                    | RaisedKind::Undefined
+                                    | RaisedKind::Unknown => PrunedCause::Eval,
                                 },
                             }
                         }

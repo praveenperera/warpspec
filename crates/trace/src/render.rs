@@ -45,6 +45,8 @@ pub enum Raised {
     Module,
     /// An unassigned identifier/prime error (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`)
     Undefined,
+    /// An evaluation error whose core vs module class the generator could not prove statically
+    Unknown,
 }
 
 impl Raised {
@@ -55,13 +57,25 @@ impl Raised {
             warpspec_abi::RaisedKind::Core => Some(Self::Error),
             warpspec_abi::RaisedKind::Module => Some(Self::Module),
             warpspec_abi::RaisedKind::Undefined => Some(Self::Undefined),
+            warpspec_abi::RaisedKind::Unknown => Some(Self::Unknown),
+        }
+    }
+
+    /// Its wire name in the trace's `violation.raised`
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Assert => warpspec_abi::RaisedKind::Assert.as_wire(),
+            Self::Error => warpspec_abi::RaisedKind::Core.as_wire(),
+            Self::Module => warpspec_abi::RaisedKind::Module.as_wire(),
+            Self::Undefined => warpspec_abi::RaisedKind::Undefined.as_wire(),
+            Self::Unknown => warpspec_abi::RaisedKind::Unknown.as_wire(),
         }
     }
 }
 
 /// The bits of a model's `fault` code that name its kind; the bits above flag the check stage
 /// that raised it (`FAULT_CONSTRAINT`, `FAULT_ACTION_CONSTRAINT`) and by what (`FAULT_MODULE`,
-/// `FAULT_UNDEFINED`)
+/// `FAULT_UNDEFINED`, `FAULT_UNKNOWN`)
 pub const FAULT_KIND: u32 = warpspec_abi::FAULT_KIND_MASK;
 
 /// The model's `FAULT_EVAL`: a check of an error TLC raises failed
@@ -75,6 +89,9 @@ pub const FAULT_MODULE: u32 = warpspec_abi::FAULT_MODULE;
 
 /// The model's `FAULT_UNDEFINED`: flags a `FAULT_EVAL` an unassigned primed variable raised
 pub const FAULT_UNDEFINED: u32 = warpspec_abi::FAULT_UNDEFINED;
+
+/// The model's `FAULT_UNKNOWN`: flags a `FAULT_EVAL` whose core vs module class is unknown
+pub const FAULT_UNKNOWN: u32 = warpspec_abi::FAULT_UNKNOWN;
 
 impl Failure {
     /// The state the trace search looks for
@@ -147,7 +164,7 @@ pub fn render(
                         "Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"
                     ),
                 ),
-                Raised::Error | Raised::Module | Raised::Undefined => (
+                Raised::Error | Raised::Module | Raised::Undefined | Raised::Unknown => (
                     warpspec_abi::FaultCause::EvalError.violation_kind(),
                     Some(a),
                     format!(
@@ -258,9 +275,13 @@ pub fn render(
         steps.push(step);
     }
     let mut violation = json!({"kind": kind, "name": name});
-    if let (Failure::Raised(Raised::Module), Value::Object(o)) = (failure, &mut violation) {
-        // the host runner flags a standard module's error the same way
-        o.insert("raised".into(), json!("module"));
+    if let (Failure::Raised(r), Value::Object(o)) = (failure, &mut violation) {
+        // the host runner names every raised evaluation error class and stage explicitly
+        o.insert("raised".into(), json!(r.as_wire()));
+        o.insert(
+            "stage".into(),
+            json!(warpspec_abi::FaultStage::Next.as_wire()),
+        );
     }
     if let (Some(at), Value::Object(o)) = (site, &mut violation) {
         // the CPU runner names an overflow's site the same way

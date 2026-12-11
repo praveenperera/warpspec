@@ -172,6 +172,7 @@ fn fault_code(kind: Kind) -> &'static str {
         Kind::Error(Raise::Core) => "FAULT_EVAL",
         Kind::Error(Raise::Module) => "FAULT_EVAL | FAULT_MODULE",
         Kind::Error(Raise::Undefined) => "FAULT_EVAL | FAULT_UNDEFINED",
+        Kind::Error(Raise::Unknown) => "FAULT_EVAL | FAULT_UNKNOWN",
         Kind::Overflow(_) | Kind::Incomplete | Kind::Truncated | Kind::Constrained => {
             "FAULT_OVERFLOW"
         }

@@ -345,6 +345,8 @@ pub enum Fault {
     /// An unassigned identifier/prime error (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`, exit
     /// 151 on an initial state's liveness atom)
     Undefined,
+    /// An evaluation error whose core vs standard-module class could not be proven statically
+    Unknown,
     /// An Assert whose first argument is FALSE, which TLC reports apart
     Assert,
 }
@@ -366,6 +368,9 @@ pub const FAULT_MODULE: u32 = warpspec_abi::FAULT_MODULE;
 /// Set beside an evaluation error's code where an unassigned primed variable raised
 /// `EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR` ([`Fault::Undefined`])
 pub const FAULT_UNDEFINED: u32 = warpspec_abi::FAULT_UNDEFINED;
+/// Set beside an evaluation error's code where core vs standard-module error class is unknown
+/// ([`Fault::Unknown`])
+pub const FAULT_UNKNOWN: u32 = warpspec_abi::FAULT_UNKNOWN;
 
 /// Where the check that stopped a slot ran, which decides what TLC generated before it stopped
 /// and which predicate explains a `--tlc-ints` overflow
@@ -435,6 +440,7 @@ impl Fault {
             warpspec_abi::FaultCause::EvalError => Some(Self::Eval),
             warpspec_abi::FaultCause::ModuleError => Some(Self::Module),
             warpspec_abi::FaultCause::UndefinedIdent => Some(Self::Undefined),
+            warpspec_abi::FaultCause::UnknownError => Some(Self::Unknown),
             warpspec_abi::FaultCause::AssertFalse => Some(Self::Assert),
         }
     }
@@ -446,18 +452,20 @@ impl Fault {
             Self::Eval => warpspec_abi::FaultCause::EvalError.to_base_code(),
             Self::Module => warpspec_abi::FaultCause::ModuleError.to_base_code(),
             Self::Undefined => warpspec_abi::FaultCause::UndefinedIdent.to_base_code(),
+            Self::Unknown => warpspec_abi::FaultCause::UnknownError.to_base_code(),
             Self::Assert => warpspec_abi::FaultCause::AssertFalse.to_base_code(),
         }
     }
 
-    /// The trace's `violation.kind` for a successor that failed this way; an evaluation error
-    /// a standard module raised says so in the violation's `raised` ([`Raised::Module`])
+    /// The trace's `violation.kind` for a successor that failed this way; every raised error
+    /// also carries its explicit `raised` class (`Raised::name`)
     pub fn kind(self) -> &'static str {
         match self {
             Self::Overflow => warpspec_abi::FaultCause::EncodingLimit.violation_kind(),
             Self::Eval => warpspec_abi::FaultCause::EvalError.violation_kind(),
             Self::Module => warpspec_abi::FaultCause::ModuleError.violation_kind(),
             Self::Undefined => warpspec_abi::FaultCause::UndefinedIdent.violation_kind(),
+            Self::Unknown => warpspec_abi::FaultCause::UnknownError.violation_kind(),
             Self::Assert => warpspec_abi::FaultCause::AssertFalse.violation_kind(),
         }
     }
@@ -465,13 +473,15 @@ impl Fault {
 
 /// An error TLC raises too, which it tells apart by its exit code: a false Assert, a standard
 /// module's error, which TLC's breadth-first search exits on with its generic code, an
-/// unassigned identifier/prime error, or any other, such as a function applied outside its domain
+/// unassigned identifier/prime error, an unknown core-vs-module error, or a core evaluator
+/// error such as a function applied outside its domain
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Raised {
     Assert,
     Error,
     Module,
     Undefined,
+    Unknown,
 }
 
 impl Raised {
@@ -482,6 +492,7 @@ impl Raised {
             Fault::Eval => Some(Self::Error),
             Fault::Module => Some(Self::Module),
             Fault::Undefined => Some(Self::Undefined),
+            Fault::Unknown => Some(Self::Unknown),
             Fault::Overflow => None,
         }
     }
@@ -493,6 +504,7 @@ impl Raised {
             Self::Error => "error",
             Self::Module => "module",
             Self::Undefined => "undefined",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -503,6 +515,7 @@ impl Raised {
             Self::Error => warpspec_abi::RaisedKind::Core,
             Self::Module => warpspec_abi::RaisedKind::Module,
             Self::Undefined => warpspec_abi::RaisedKind::Undefined,
+            Self::Unknown => warpspec_abi::RaisedKind::Unknown,
         }
     }
 }
@@ -521,14 +534,14 @@ impl Failed {
     /// The trace's `violation` for this failure, with no action named
     pub fn violation(self) -> Value {
         let mut v = serde_json::json!({ "kind": self.fault.kind(), "name": Value::Null });
-        if self.fault == Fault::Module {
-            v["raised"] = "module".into();
+        if let Some(r) = Raised::of(Some(self.fault)) {
+            v["raised"] = r.name().into();
+            v["stage"] = self.stage.as_str().into();
+        } else if self.stage.is_pruning() {
+            v["stage"] = self.stage.as_str().into();
         }
         if let Some(s) = self.site {
             v["site"] = s.into();
-        }
-        if self.stage.is_pruning() {
-            v["stage"] = self.stage.as_str().into();
         }
         v
     }

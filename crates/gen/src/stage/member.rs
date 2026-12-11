@@ -16,7 +16,9 @@ use super::{
     Clash, Cx, Gen, IntDomain, Kind, TlcOrder, Top, V, Why, bv, clash, clash_error, cv_tlc_eq,
     holds_map, overflow, sort_stops, top, top_cv,
 };
-use crate::cv::{CV, EVAL_ERROR, R, Sym, eval_error, model_type};
+use crate::cv::{
+    CV, EVAL_ERROR, R, Sym, demote_module_err, eval_error, model_type, module_error, raise_of,
+};
 use crate::stage::Raise;
 
 /// Whether `x` is an untyped model value, which TLC finds outside any set of another kind
@@ -396,12 +398,12 @@ fn cv_subset_in_as(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
         )));
     }
     if let Some(sorted) = ord.sort(&xs) {
-        return all_in_set(&sorted, b, ord);
+        return all_in_set(&sorted, b, ord).map_err(demote_module_err);
     }
     let m = Members::new(b);
     let (mut first_err, mut ambig, mut out) = (None, false, false);
     for e in &xs {
-        match m.test(e, ord) {
+        match m.test(e, ord).map_err(demote_module_err) {
             Ok(Some(true)) => {}
             Ok(Some(false)) => out = true,
             Ok(None) => ambig = true,
@@ -506,6 +508,18 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
             )))
         }
     };
+    // Nat, Int, STRING and Seq(S) are UserObj module sets whose member() throws EvalException
+    // directly (exit 255 in Next), whereas composite set values wrap inner exceptions in
+    // FingerprintException (exit 75 in Next)
+    let shapeless_module = |what: &str| -> R<Option<bool>> {
+        if untyped(x) {
+            Ok(Some(false))
+        } else {
+            Err(module_error(format!(
+                "Attempted to check if the {what} {x} is an element of {s}"
+            )))
+        }
+    };
     // `<<>>` may stand for an empty function whose form decides `toTuple()` and `toRcd()`,
     // which `CV::member` reads (`in_forms`); it has no members, so no order to follow
     if matches!(x, CV::Tup(xs) if xs.is_empty())
@@ -519,10 +533,12 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
     match sym {
         Sym::Seq(e) => match tuple_items(x) {
             Some(items) => all_in_set(&items, e, ord),
-            None => shapeless("non-sequence"),
+            None => shapeless_module("non-sequence"),
         },
         Sym::Product(ss) => match tuple_items(x) {
-            Some(items) if items.len() == ss.len() => all_in(items.iter().zip(ss), ord),
+            Some(items) if items.len() == ss.len() => {
+                all_in(items.iter().zip(ss), ord).map_err(demote_module_err)
+            }
             Some(_) => Ok(Some(false)),
             // a function on integers that is no tuple is outside (`SetOfTuplesValue.member`)
             None if int_keyed(x) => Ok(Some(false)),
@@ -533,7 +549,7 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
                 return shapeless("non-record");
             };
             let tests = field_tests(ord, rf, fs.clone())?;
-            match all_in(tests.pairs.iter().map(|(v, s)| (v, s)), ord)? {
+            match all_in(tests.pairs.iter().map(|(v, s)| (v, s)), ord).map_err(demote_module_err)? {
                 Some(true) if tests.differs => Ok(Some(false)),
                 other => Ok(other),
             }
@@ -544,45 +560,50 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
             };
             // TLC compares the domains first, which stops as any comparison of sets may
             let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
-            if !cv_tlc_eq(d, &dom, ord)? {
+            if !cv_tlc_eq(d, &dom, ord).map_err(demote_module_err)? {
                 return Ok(Some(false));
             }
             // TLC normalizes the function first, testing its values in its order of the keys
             let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
             match ord.members(&keys) {
-                Some(order) => all_in_set(order.into_iter().map(|i| &g[i].1), c, ord),
-                None => any_order_in_set(g.iter().map(|(_, v)| v), c, ord),
+                Some(order) => all_in_set(order.into_iter().map(|i| &g[i].1), c, ord)
+                    .map_err(demote_module_err),
+                None => {
+                    any_order_in_set(g.iter().map(|(_, v)| v), c, ord).map_err(demote_module_err)
+                }
             }
         }
         // TLC stops on anything but a set, a model value included
         Sym::Subset(b) => match x {
-            CV::Set(_) | CV::Sym(_) => cv_subset_in(x, b, ord),
+            CV::Set(_) | CV::Sym(_) => cv_subset_in(x, b, ord).map_err(demote_module_err),
             _ => Err(eval_error(format!(
                 "Attempted to check if the non-enumerable value {x} is an element of {s}"
             ))),
         },
         Sym::Cup(ss) => {
             for s in ss {
-                match cv_tlc_mem(x, s, ord)? {
+                match cv_tlc_mem(x, s, ord).map_err(demote_module_err)? {
                     Some(false) => {}
                     other => return Ok(other),
                 }
             }
             Ok(Some(false))
         }
-        Sym::Diff(a, b) => match cv_tlc_mem(x, a, ord)? {
-            Some(true) => Ok(cv_tlc_mem(x, b, ord)?.map(|o| !o)),
+        Sym::Diff(a, b) => match cv_tlc_mem(x, a, ord).map_err(demote_module_err)? {
+            Some(true) => Ok(cv_tlc_mem(x, b, ord)
+                .map_err(demote_module_err)?
+                .map(|o| !o)),
             other => Ok(other),
         },
-        // TLC tests these for an integer or a string, and stops on any other value but an
-        // untyped model value
+        // TLC tests these for an integer or a string, and stops with a module error on any
+        // other value but an untyped model value
         Sym::Nat | Sym::Int => match x {
             CV::Int(_) => x.member(s, ord).map(Some),
-            _ => shapeless("value"),
+            _ => shapeless_module("value"),
         },
         Sym::Str => match x {
             CV::Str(_) => Ok(Some(true)),
-            _ => shapeless("value"),
+            _ => shapeless_module("value"),
         },
         // an interval past -maxSetSize tests an integer by its bounds, as TLC does
         Sym::Interval(..) => x.member(s, ord).map(Some),
@@ -1197,8 +1218,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     /// that set: outside it, and TLC's error where it is reached, unless membership is quiet
     /// or `x` is an untyped model value, which TLC finds outside any such set
     pub(crate) fn shapeless(&self, cx: &mut Cx, x: &V) -> V {
+        self.shapeless_raising(cx, x, Raise::Core)
+    }
+
+    /// As [`Self::shapeless`], raising `raise` (`Raise::Module` for `Nat`, `Int`, `STRING`,
+    /// and `Seq(S)`)
+    pub(crate) fn shapeless_raising(&self, cx: &mut Cx, x: &V, raise: Raise) -> V {
         if self.raising() && !matches!(x, V::C(c) if untyped(c)) {
-            self.check(cx, "false".into(), Kind::Error(Raise::Core));
+            self.check(cx, "false".into(), Kind::Error(raise));
         }
         V::C(CV::Bool(false))
     }
@@ -1214,10 +1241,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 
     /// Runtime `x`, an index into the members of universe `u`, against described set `s`:
-    /// in it where the member it holds is, with TLC's error where testing that member
-    /// stops TLC and a stop where whether it does depends on TLC's order
+    /// in it where the member it holds is, with TLC's error (preserving core vs module class)
+    /// where testing that member stops TLC and a stop where whether it does depends on TLC's
+    /// order
     pub(crate) fn enum_mem(&self, cx: &mut Cx, x: &V, u: &[CV], s: &CV) -> R<V> {
-        let (mut inside, mut stop, mut odd) = (Vec::new(), Vec::new(), Vec::new());
+        let (mut inside, mut stop_core, mut stop_module, mut odd) =
+            (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         let m = Members::new(s);
         for v in u {
             let r = if self.raising() {
@@ -1229,12 +1258,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 Ok(Some(true)) => inside.push(v.clone()),
                 Ok(Some(false)) => {}
                 Ok(None) => odd.push(v.clone()),
-                Err(m) if m.starts_with(EVAL_ERROR) => stop.push(v.clone()),
+                Err(m) if m.starts_with(EVAL_ERROR) => match raise_of(&m) {
+                    Raise::Module => stop_module.push(v.clone()),
+                    _ => stop_core.push(v.clone()),
+                },
                 Err(m) => return Err(m),
             }
         }
         for (vs, kind) in [
-            (stop, Kind::Error(Raise::Core)),
+            (stop_core, Kind::Error(Raise::Core)),
+            (stop_module, Kind::Error(Raise::Module)),
             (
                 odd,
                 overflow(Why::Form, "\\in", "a set TLC may search in either order"),

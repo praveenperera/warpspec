@@ -26,8 +26,13 @@ pub const FAULT_MODULE: u32 = 16;
 /// `EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR` (exit 151 on an initial state's liveness atom).
 pub const FAULT_UNDEFINED: u32 = 32;
 
+/// Flag set beside [`FAULT_EVAL`] when the generator cannot tell whether TLC raises a core
+/// evaluator error (exit 75) or a standard-module `EvalException` (exit 255).
+pub const FAULT_UNKNOWN: u32 = 64;
+
 /// Mask of every defined bit in a wire `fault` code.
-pub const FAULT_VALID_MASK: u32 = FAULT_KIND_MASK | FAULT_PRUNING | FAULT_MODULE | FAULT_UNDEFINED;
+pub const FAULT_VALID_MASK: u32 =
+    FAULT_KIND_MASK | FAULT_PRUNING | FAULT_MODULE | FAULT_UNDEFINED | FAULT_UNKNOWN;
 
 /// Underlying cause of a fault, independent of which check stage raised it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -43,6 +48,9 @@ pub enum FaultCause {
     /// Unassigned identifier/prime error (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`, exit 151
     /// on an initial state's liveness atom, exit 75 in `Next`, exit 255 in non-initial liveness).
     UndefinedIdent,
+    /// TLC evaluation error whose class (core exit 75 vs standard-module exit 255) the
+    /// generator could not prove statically; BFS must settle or fail closed.
+    UnknownError,
 }
 
 impl FaultCause {
@@ -55,12 +63,13 @@ impl FaultCause {
             Self::AssertFalse => FAULT_ASSERT,
             Self::ModuleError => FAULT_EVAL | FAULT_MODULE,
             Self::UndefinedIdent => FAULT_EVAL | FAULT_UNDEFINED,
+            Self::UnknownError => FAULT_EVAL | FAULT_UNKNOWN,
         }
     }
 
     /// Parses the cause from a wire `fault` code, ignoring stage flags but rejecting unknown
-    /// bits or invalid bit combinations (such as `FAULT_MODULE` or `FAULT_UNDEFINED` without
-    /// `FAULT_EVAL`, or both set together).
+    /// bits or invalid bit combinations (such as `FAULT_MODULE`, `FAULT_UNDEFINED`, or
+    /// `FAULT_UNKNOWN` without `FAULT_EVAL`, or more than one set together).
     #[inline]
     pub const fn from_code(code: u32) -> Option<Self> {
         if code & !FAULT_VALID_MASK != 0 {
@@ -70,12 +79,14 @@ impl FaultCause {
             code & FAULT_KIND_MASK,
             code & FAULT_MODULE != 0,
             code & FAULT_UNDEFINED != 0,
+            code & FAULT_UNKNOWN != 0,
         ) {
-            (FAULT_OVERFLOW, false, false) => Some(Self::EncodingLimit),
-            (FAULT_EVAL, false, false) => Some(Self::EvalError),
-            (FAULT_EVAL, true, false) => Some(Self::ModuleError),
-            (FAULT_EVAL, false, true) => Some(Self::UndefinedIdent),
-            (FAULT_ASSERT, false, false) => Some(Self::AssertFalse),
+            (FAULT_OVERFLOW, false, false, false) => Some(Self::EncodingLimit),
+            (FAULT_EVAL, false, false, false) => Some(Self::EvalError),
+            (FAULT_EVAL, true, false, false) => Some(Self::ModuleError),
+            (FAULT_EVAL, false, true, false) => Some(Self::UndefinedIdent),
+            (FAULT_EVAL, false, false, true) => Some(Self::UnknownError),
+            (FAULT_ASSERT, false, false, false) => Some(Self::AssertFalse),
             _ => None,
         }
     }
@@ -89,6 +100,7 @@ impl FaultCause {
             Self::AssertFalse => Some(RaisedKind::Assert),
             Self::ModuleError => Some(RaisedKind::Module),
             Self::UndefinedIdent => Some(RaisedKind::Undefined),
+            Self::UnknownError => Some(RaisedKind::Unknown),
         }
     }
 
@@ -97,7 +109,9 @@ impl FaultCause {
     pub const fn violation_kind(self) -> &'static str {
         match self {
             Self::EncodingLimit => "encoding overflow",
-            Self::EvalError | Self::ModuleError | Self::UndefinedIdent => "evaluation error",
+            Self::EvalError | Self::ModuleError | Self::UndefinedIdent | Self::UnknownError => {
+                "evaluation error"
+            }
             Self::AssertFalse => "assert",
         }
     }
@@ -170,6 +184,8 @@ pub enum RaisedKind {
     Module,
     /// Unassigned identifier/prime error (exit 151 on initial liveness atom).
     Undefined,
+    /// TLC evaluation error whose core vs module class could not be proven statically.
+    Unknown,
 }
 
 impl RaisedKind {
@@ -180,6 +196,7 @@ impl RaisedKind {
             Self::Core => "error",
             Self::Module => "module",
             Self::Undefined => "undefined",
+            Self::Unknown => "unknown",
         }
     }
 
@@ -189,6 +206,7 @@ impl RaisedKind {
             "error" => Some(Self::Core),
             "module" => Some(Self::Module),
             "undefined" => Some(Self::Undefined),
+            "unknown" => Some(Self::Unknown),
             _ => None,
         }
     }
@@ -209,6 +227,8 @@ pub enum FaultKind {
     ModuleError,
     /// Unassigned identifier/prime error while evaluating `Next`.
     UndefinedIdent,
+    /// Unclassified TLC evaluation error (core vs module unknown) while evaluating `Next`.
+    UnknownError,
     /// Fault raised while evaluating a state `CONSTRAINT` on a built successor.
     ConstraintError(FaultCause),
     /// Fault raised while evaluating an `ACTION_CONSTRAINT` on `(source, successor)`.
@@ -226,6 +246,7 @@ impl FaultKind {
                 FaultCause::AssertFalse => Self::AssertFalse,
                 FaultCause::ModuleError => Self::ModuleError,
                 FaultCause::UndefinedIdent => Self::UndefinedIdent,
+                FaultCause::UnknownError => Self::UnknownError,
             },
             FaultStage::Constraint => Self::ConstraintError(cause),
             FaultStage::ActionConstraint => Self::ActionConstraintError(cause),
@@ -262,6 +283,7 @@ impl FaultKind {
             Self::AssertFalse => FaultCause::AssertFalse,
             Self::ModuleError => FaultCause::ModuleError,
             Self::UndefinedIdent => FaultCause::UndefinedIdent,
+            Self::UnknownError => FaultCause::UnknownError,
             Self::ConstraintError(c) | Self::ActionConstraintError(c) => c,
         }
     }
@@ -274,7 +296,8 @@ impl FaultKind {
             | Self::EvalError
             | Self::AssertFalse
             | Self::ModuleError
-            | Self::UndefinedIdent => FaultStage::Next,
+            | Self::UndefinedIdent
+            | Self::UnknownError => FaultStage::Next,
             Self::ConstraintError(_) => FaultStage::Constraint,
             Self::ActionConstraintError(_) => FaultStage::ActionConstraint,
         }

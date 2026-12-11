@@ -2713,7 +2713,7 @@ mod tests {
         };
         let want = run(&args(Some(P::meta().name), false));
         // the division by zero is an error TLC raises too, site 0
-        assert_eq!(want.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0}));
+        assert_eq!(want.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0, "stage": "next"}));
         unsafe { install(Bridge::<P>::vtable(true), None, P::meta().code) }.unwrap();
         let named = run(&args(None, true));
         assert_eq!(named.json["violation"], want.json["violation"]);
@@ -2728,7 +2728,7 @@ mod tests {
             install(vt, None, P::meta().code).unwrap();
         }
         let old = run(&args(None, true));
-        assert_eq!(old.json["violation"], json!({"kind": "evaluation error", "name": "Div"}));
+        assert_eq!(old.json["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "error", "stage": "next"}));
         assert_eq!(old.text, want.text);
         let unnamed = |edit: &dyn Fn(&mut ModelVTable)| {
             let vt = Bridge::<P>::vtable(true).cast_mut();

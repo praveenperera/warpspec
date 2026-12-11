@@ -815,11 +815,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             && self.tests_lazily(&c)?
         {
             let l = self.h_lazy(&c)?;
-            return Ok(V::B(self.h_call(
+            let raise = lazy_mem_raise(&c);
+            return Ok(V::B(self.h_call_raising(
                 cx,
                 "bool",
                 "mem_lazy",
                 &format!("{xh}, {l}"),
+                raise,
             )));
         }
         let sh = self.lift(cx, s)?;
@@ -1156,6 +1158,35 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     }
 }
 
+/// Which TLC error class `gm::mem_lazy` raises when testing a runtime handle against `c`:
+/// `Nat`, `Int`, `STRING` throw a standard-module `EvalException` (exit 255); `Seq(e)` throws
+/// a module error on a non-sequence and propagates `e`'s own error on elements (so `Seq(Nat)`
+/// is always `Module`, while `Seq(S)` for a non-module `S` can raise either `Module` or `Core`
+/// and is therefore `Unknown`); composite sets wrap inner exceptions in `FingerprintException`
+/// (exit 75, `Core`)
+fn lazy_mem_raise(c: &CV) -> Raise {
+    match c {
+        CV::Sym(s) => match &**s {
+            Sym::Nat | Sym::Int | Sym::Str => Raise::Module,
+            Sym::Seq(e) => match lazy_mem_raise(e) {
+                Raise::Module => Raise::Module,
+                _ => Raise::Unknown,
+            },
+            Sym::Unlisted(inner) => lazy_mem_raise(inner),
+            Sym::Subset(_)
+            | Sym::FuncSet(..)
+            | Sym::RecSet(_)
+            | Sym::Product(_)
+            | Sym::Cup(_)
+            | Sym::Diff(..)
+            | Sym::Interval(..)
+            | Sym::Perms(_)
+            | Sym::Any => Raise::Core,
+        },
+        _ => Raise::Core,
+    }
+}
+
 impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::GenCore<'a>>>
     Gen<'a, B, C>
 {
@@ -1189,6 +1220,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         if fold == Fold::Fun && bounds.len() > 1 {
             return Err("a function constructor with several bounds over interned sets".into());
+        }
+        if fold == Fold::Fun {
+            let eagerness = self.func_dom_eagerness(cx, env, bounds, &sets);
+            return self
+                .with_func_body(cx, eagerness, |cx| {
+                    self.h_nest(cx, env, &tlc_levels(bounds, hs), fold, body)
+                })
+                .map(Some);
         }
         // a filter's predicate raises its errors where TLC evaluates it, as `ev_set_filter`
         // stages them

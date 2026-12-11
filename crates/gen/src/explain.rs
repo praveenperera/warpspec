@@ -295,6 +295,11 @@ fn failed_check(checks: &[(crate::stage::Cond, Kind)]) -> Option<Found> {
             "a TLC module operator failed".to_string(),
             EvalErrorKind::Module,
         ),
+        Kind::Error(Raise::Unknown) => {
+            return Some(Found::Refused(
+                "cannot tell whether TLC raises a core or standard-module error here".to_string(),
+            ));
+        }
         _ => (
             "an evaluation error occurred".to_string(),
             EvalErrorKind::Core,
@@ -504,6 +509,10 @@ fn constraint_error<'a>(g: &Gen<'a>, constraints: &[&'a Ast], state: Over, level
         over: Some(Rc::new(state)),
         level: Some(level),
         when: rt::When::Successor,
+        // `-continue`'s own invariant error class comes from TLC's FastTool pass, which
+        // leaves `source` unset so `FcnLambdaValue.toFcnRcd` does not wrap Assert in
+        // FingerprintException
+        fast_tool: true,
         ..Default::default()
     };
     match holds(g, &mut cx, constraints, "a CONSTRAINT") {
@@ -541,6 +550,10 @@ fn invariant_error<'a>(g: &Gen<'a>, body: &'a Ast, state: Over, level: i64) -> F
         over: Some(Rc::new(state)),
         level: Some(level),
         when: rt::When::Successor,
+        // `-continue`'s own invariant error class comes from TLC's FastTool pass, which
+        // leaves `source` unset so `FcnLambdaValue.toFcnRcd` does not wrap Assert in
+        // FingerprintException
+        fast_tool: true,
         ..Default::default()
     };
     // TLC expects a Boolean, and a value that is none is its error

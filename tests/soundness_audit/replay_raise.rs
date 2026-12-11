@@ -466,16 +466,11 @@ fn continue_exits_with_the_errors_own_class() {
         ("OwnSubset", "{1} \\subseteq 1", (76, 255)),
         ("OwnString", "x = \"a\"", (76, 255)),
         ("OwnInfinite", "Cardinality(Nat) = 1", (76, 255)),
+        ("OwnNotBoolean", "1", (76, 255)),
     ];
     for (name, e, tlc) in errors {
         assert_case(&case(name, "x' = 1", &[e], tlc), Some((2, 2)));
     }
-    // an invariant whose value is no Boolean: the compiled pipeline refuses it
-    let not_boolean = Case {
-        runs: ("TTRRRR", "TTRR"),
-        ..case("OwnNotBoolean", "x' = 1", &["1"], (76, 255))
-    };
-    assert_case(&not_boolean, None);
 }
 
 /// The backends a `--dfid` case runs on: the interpreter runs no depth-first search

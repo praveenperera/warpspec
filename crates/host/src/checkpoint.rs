@@ -202,20 +202,22 @@ fn second_hash_item(rest: &[std::borrow::Cow<'_, [u8]>]) -> usize {
 /// it declares since it told a module's error from its evaluator's (generator contract 9),
 /// which `source_hash` leaves out so that a model that raises none keeps the identity it had
 /// before them
-const FAULT_STAGE_LINES: [&[u8]; 5] = [
+const FAULT_STAGE_LINES: [&[u8]; 6] = [
     b"pub const FAULT_CONSTRAINT: u32 = 4;",
     b"pub const FAULT_ACTION_CONSTRAINT: u32 = 8;",
     b"pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;",
     b"#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;",
     b"#[allow(dead_code)] pub const FAULT_UNDEFINED: u32 = 32;",
+    b"#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = 64;",
 ];
 
-/// The flags a `fault` code carries beside a standard module's or undefined-identifier
-/// evaluation error, which `source_hash` leaves out: they say how a fault is reported, never
-/// which states the search explores, and a search saves a checkpoint only at a level no fault
-/// stopped, so a model that differs from an older one only in them resumes that one's
-/// checkpoints
-const FAULT_EXTRA_FLAGS: [&[u8]; 2] = [b" | FAULT_MODULE", b" | FAULT_UNDEFINED"];
+/// The flags a `fault` code carries beside a standard module's, undefined-identifier, or
+/// unclassified evaluation error, which `source_hash` leaves out: they say how a fault is
+/// reported, never which states the search explores, and a search saves a checkpoint only at
+/// a level no fault stopped, so a model that differs from an older one only in them resumes
+/// that one's checkpoints
+const FAULT_EXTRA_FLAGS: [&[u8]; 3] =
+    [b" | FAULT_MODULE", b" | FAULT_UNDEFINED", b" | FAULT_UNKNOWN"];
 
 /// `line` without any [`FAULT_EXTRA_FLAGS`]
 fn without_module_flag(line: &[u8]) -> std::borrow::Cow<'_, [u8]> {

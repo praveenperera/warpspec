@@ -2227,17 +2227,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let intv = &repr.interval();
         let set = |c: &CV| V::C(c.clone());
         Ok(match sym {
-            Sym::FuncSet(d, c) => {
-                self.map_in_fns(cx, keys, dom, vals, &V::C(d.clone()), |_| Some(set(c)))?
-            }
-            Sym::Product(ss) => {
+            Sym::FuncSet(d, c) => self.demote_module(cx, |cx| {
+                self.map_in_fns(cx, keys, dom, vals, &V::C(d.clone()), |_| Some(set(c)))
+            })?,
+            Sym::Product(ss) => self.demote_module(cx, |cx| {
                 let parts: Vec<V> = ss.iter().map(set).collect();
-                self.map_in_product(cx, keys, dom, vals, &parts)?
-            }
-            Sym::RecSet(fs) => {
+                self.map_in_product(cx, keys, dom, vals, &parts)
+            })?,
+            Sym::RecSet(fs) => self.demote_module(cx, |cx| {
                 let fs: Vec<(String, V)> = fs.iter().map(|(n, c)| (n.clone(), set(c))).collect();
-                self.map_in_rec(cx, keys, dom, vals, intv, &fs)?
-            }
+                self.map_in_rec(cx, keys, dom, vals, intv, &fs)
+            })?,
             Sym::Seq(e) => {
                 // a sequence's domain is 1..n for some n: one of the prefixes of the keys
                 // 1, 2, ... the universe holds
@@ -2267,7 +2267,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 acc
             }
             // TLC tests the parts in order up to the first that holds the map
-            Sym::Cup(ss) => {
+            Sym::Cup(ss) => self.demote_module(cx, |cx| {
                 let mut acc = V::C(CV::Bool(false));
                 for s in ss {
                     let reached = self.not(cx, acc.clone())?;
@@ -2275,16 +2275,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                         self.test_reached(cx, &reached, |cx| self.mem(cx, x, &V::C(s.clone())))?;
                     acc = self.or(cx, acc, inside)?;
                 }
-                acc
-            }
+                Ok(acc)
+            })?,
             // and tests `b` only where `a` holds it
-            Sym::Diff(a, b) => {
+            Sym::Diff(a, b) => self.demote_module(cx, |cx| {
                 let inside = self.mem(cx, x, &V::C(a.clone()))?;
                 let t = V::C(CV::Bool(true));
                 let out = self.mem_reached(cx, &inside, &t, x, &V::C(b.clone()))?;
                 let out = self.not(cx, out)?;
-                self.and(cx, inside, out)?
-            }
+                self.and(cx, inside, out)
+            })?,
             // as for any runtime value, which the generator cannot test against bijections
             // it does not list
             Sym::Perms(_) => {
@@ -2297,7 +2297,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             // a lazy set TLC tests membership in without listing it, which its members decide
             Sym::Unlisted(inner) => self.mem(cx, x, &V::C(inner.clone()))?,
             // TLC stops on a function tested against a set of numbers, strings or sets
-            Sym::Nat | Sym::Int | Sym::Str | Sym::Interval(..) => self.shapeless(cx, x),
+            Sym::Nat | Sym::Int | Sym::Str => {
+                self.shapeless_raising(cx, x, crate::stage::Raise::Module)
+            }
+            Sym::Interval(..) => self.shapeless(cx, x),
             Sym::Subset(_) => self.non_set(cx),
         })
     }

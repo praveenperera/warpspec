@@ -58,7 +58,7 @@ fn site(verdict: &Verdict, tlc_ints: bool) -> Option<Site> {
         // may flag as a standard module's error
         Verdict::Error(EvalError::Next {
             action,
-            raised: Raised::Error | Raised::Module | Raised::Undefined,
+            raised: Raised::Error | Raised::Module | Raised::Undefined | Raised::Unknown,
             stage,
             ..
         }) if tlc_ints => match stage {

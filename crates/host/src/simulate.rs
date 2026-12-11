@@ -1148,6 +1148,7 @@ fn finish<P: Spec>(f: Failure<P::St>, initial: bool, traced: bool, mut summary: 
                 Raised::Module => "module",
                 Raised::Error => "error",
                 Raised::Undefined => "undefined",
+                Raised::Unknown => "unknown",
             });
             summary["violation"] = json!({"kind": "action property error", "name": property});
             if traced {
@@ -1349,7 +1350,7 @@ mod tests {
         let (cause, trace, _) = simulate("trace_overflow", 2, SimArgs { num_traces: 50, depth: 100, seed: Some(3), replay: None, refuse_draws: false }).expect_err("Div divides by zero at x = 2");
         assert_eq!(cause, Cause::Overflow);
         let trace = trace.expect("a trace");
-        assert_eq!(trace["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0}));
+        assert_eq!(trace["violation"], json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0, "stage": "next"}));
         // the walk may stutter through Div before x = 2, but it never goes down
         let xs: Vec<i64> = trace["trace"].as_array().expect("trace states").iter().map(|s| s["vars"]["x"].as_i64().expect("x")).collect();
         assert_eq!(xs.first(), Some(&0), "{trace}");

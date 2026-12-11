@@ -3,8 +3,8 @@
 
 use crate::fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
-    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FaultCause, FaultStage,
-    RaisedKind,
+    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_UNKNOWN, FaultCause,
+    FaultStage, RaisedKind,
 };
 use crate::packed::{
     BUILT, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, ERR_DEADLOCK, ERR_EDGES_FULL,
@@ -156,6 +156,7 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
 .write_u32(FAULT_PRUNING)
 .write_u32(FAULT_MODULE)
 .write_u32(FAULT_UNDEFINED)
+.write_u32(FAULT_UNKNOWN)
 // Wire string tags for typed stop, fault, invariant, and generator protocols
 .write_bytes(StopKind::Usage.as_wire().as_bytes())
 .write_bytes(StopKind::Spec.as_wire().as_bytes())
@@ -219,10 +220,12 @@ pub const ABI_SCHEMA_HASH: u64 = hash_widths(
 .write_bytes(FaultCause::AssertFalse.violation_kind().as_bytes())
 .write_bytes(FaultCause::ModuleError.violation_kind().as_bytes())
 .write_bytes(FaultCause::UndefinedIdent.violation_kind().as_bytes())
+.write_bytes(FaultCause::UnknownError.violation_kind().as_bytes())
 .write_bytes(RaisedKind::Assert.as_wire().as_bytes())
 .write_bytes(RaisedKind::Core.as_wire().as_bytes())
 .write_bytes(RaisedKind::Module.as_wire().as_bytes())
 .write_bytes(RaisedKind::Undefined.as_wire().as_bytes())
+.write_bytes(RaisedKind::Unknown.as_wire().as_bytes())
 .write_bytes(GenHintKind::MissingModule.as_wire().as_bytes())
 .write_bytes(GenHintKind::SkipLiveness.as_wire().as_bytes())
 .write_bytes(TemporalFailureKind::NotBoolean.as_wire().as_bytes())

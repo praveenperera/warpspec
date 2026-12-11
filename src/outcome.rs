@@ -392,6 +392,7 @@ impl EvalError {
                 (true, KeepCallStack::Kept, Raised::Assert) => 14,
                 (true, KeepCallStack::Kept, Raised::Error | Raised::Undefined) => 75,
                 (true, KeepCallStack::Kept, Raised::Module) | (false, ..) => 255,
+                (true, KeepCallStack::Kept, Raised::Unknown) => 1,
             },
             Self::ActionProperty {
                 raised,
@@ -404,11 +405,13 @@ impl EvalError {
                 (true, KeepCallStack::Kept, Raised::Assert) => 14,
                 (true, KeepCallStack::Kept, Raised::Error | Raised::Undefined) => 75,
                 (true, KeepCallStack::Kept, Raised::Module) => 255,
+                (true, KeepCallStack::Kept, Raised::Unknown) => 1,
                 (false, ..) => 13,
             },
             Self::LivenessAtom { raised, .. } => match raised {
                 Some(Raised::Assert) => 14,
-                Some(Raised::Error | Raised::Module | Raised::Undefined) | None => 255,
+                Some(Raised::Error | Raised::Module | Raised::Undefined | Raised::Unknown)
+                | None => 255,
             },
             Self::PrunedInvariant {
                 cause,
@@ -794,6 +797,9 @@ pub enum Raised {
     /// An unassigned identifier/prime error (`EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR`, exit 151
     /// on an initial state's liveness atom)
     Undefined,
+    /// An evaluation error whose core vs standard-module class the generator could not prove
+    /// statically; BFS must settle it with tier 0 or fail closed
+    Unknown,
 }
 
 impl Raised {
@@ -804,13 +810,52 @@ impl Raised {
             "error" => Some(Self::Error),
             "module" => Some(Self::Module),
             "undefined" => Some(Self::Undefined),
+            "unknown" => Some(Self::Unknown),
             _ => None,
         }
     }
 
-    /// The error a runner's `raised` field names, where a missing field is a core error
-    fn of_field(raised: Option<&str>) -> Self {
-        raised.and_then(Self::parse).unwrap_or(Self::Error)
+    /// Parses a required `raised` string field on `obj`, returning a runner stop on missing,
+    /// non-string, or unrecognized values
+    fn required_field(obj: &Value, context: &str) -> Result<Self, Stop> {
+        let Some(field) = obj.get("raised") else {
+            return Err(Stop::new(
+                StopKind::Runner,
+                format!("{context} missing required `raised` field: {obj}"),
+            ));
+        };
+        let Some(name) = field.as_str() else {
+            return Err(Stop::new(
+                StopKind::Runner,
+                format!("{context} has non-string `raised` field: {obj}"),
+            ));
+        };
+        Self::parse(name).ok_or_else(|| {
+            Stop::new(
+                StopKind::Runner,
+                format!("{context} has unrecognized `raised` value `{name}`: {obj}"),
+            )
+        })
+    }
+
+    /// Parses an optional `raised` string field on `obj`: absent yields `Ok(None)`, whereas a
+    /// present non-string or unrecognized value returns a runner stop
+    fn optional_field(obj: &Value, context: &str) -> Result<Option<Self>, Stop> {
+        let Some(field) = obj.get("raised") else {
+            return Ok(None);
+        };
+        let Some(name) = field.as_str() else {
+            return Err(Stop::new(
+                StopKind::Runner,
+                format!("{context} has non-string `raised` field: {obj}"),
+            ));
+        };
+        Self::parse(name).map(Some).ok_or_else(|| {
+            Stop::new(
+                StopKind::Runner,
+                format!("{context} has unrecognized `raised` value `{name}`: {obj}"),
+            )
+        })
     }
 
     /// The error of class `kind`, as the ABI's check order names it
@@ -820,6 +865,7 @@ impl Raised {
             RaisedKind::Core => Self::Error,
             RaisedKind::Module => Self::Module,
             RaisedKind::Undefined => Self::Undefined,
+            RaisedKind::Unknown => Self::Unknown,
         }
     }
 
@@ -830,6 +876,7 @@ impl Raised {
             Self::Error => RaisedKind::Core,
             Self::Module => RaisedKind::Module,
             Self::Undefined => RaisedKind::Undefined,
+            Self::Unknown => RaisedKind::Unknown,
         }
     }
 }
@@ -1019,7 +1066,7 @@ impl Failure {
                 ..
             } => "assert",
             Self::Next {
-                raised: Raised::Error | Raised::Module | Raised::Undefined,
+                raised: Raised::Error | Raised::Module | Raised::Undefined | Raised::Unknown,
                 ..
             } => "next_evaluation",
             Self::Composed { .. } => "composed_evaluation",
@@ -2020,22 +2067,34 @@ fn classify_runner_stop(stop: &Value, raw: Option<&Value>) -> (Verdict, bool) {
                             };
                             match raised_on {
                                 RaisedOn::Initial => Verdict::Error(EvalError::InitInvariant(name)),
-                                RaisedOn::Pruned => Verdict::Error(EvalError::PrunedInvariant {
-                                    name,
-                                    cause: PrunedCause::Eval,
-                                    keep_call_stack: keep_call_stack_of(raw),
-                                }),
-                                RaisedOn::Kept | RaisedOn::Unknown => {
-                                    Verdict::Error(EvalError::Invariant {
-                                        name,
-                                        replay: match keep_call_stack_of(raw) {
-                                            KeepCallStack::Cleared => InvariantReplay::Skipped,
-                                            KeepCallStack::Kept => InvariantReplay::of_runner(
+                                RaisedOn::Pruned => match keep_call_stack_of(raw) {
+                                    Ok(keep_call_stack) => {
+                                        Verdict::Error(EvalError::PrunedInvariant {
+                                            name,
+                                            cause: PrunedCause::Eval,
+                                            keep_call_stack,
+                                        })
+                                    }
+                                    Err(stop) => stop.into(),
+                                },
+                                RaisedOn::Kept | RaisedOn::Unknown => match keep_call_stack_of(raw)
+                                {
+                                    Ok(KeepCallStack::Cleared) => {
+                                        Verdict::Error(EvalError::Invariant {
+                                            name,
+                                            replay: InvariantReplay::Skipped,
+                                        })
+                                    }
+                                    Ok(KeepCallStack::Kept) => {
+                                        Verdict::Error(EvalError::Invariant {
+                                            name,
+                                            replay: InvariantReplay::of_runner(
                                                 raw.and_then(|r| r.get("replay")),
                                             ),
-                                        },
-                                    })
-                                }
+                                        })
+                                    }
+                                    Err(stop) => stop.into(),
+                                },
                             }
                         }
                         None => Stop::new(
@@ -2567,28 +2626,30 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             },
             // a temporal atom raised on an initial state, and TLC's second pass over Init
             // reported a false check with its state or none
-            "init_atom_error" => Verdict::Error(EvalError::InitTemporal {
-                atom: v
-                    .get("atom")
-                    .and_then(Value::as_str)
-                    .unwrap_or("?")
-                    .to_string(),
-                reported: match v.get("kind").and_then(Value::as_str) {
-                    Some("invariant") => Some(InitReported::Invariant(prop)),
-                    Some("initial") => Some(InitReported::Property(prop)),
-                    _ => None,
-                },
-                raised: v
-                    .get("raised")
-                    .and_then(Value::as_str)
-                    .and_then(Raised::parse),
-            }),
+            "init_atom_error" => match Raised::optional_field(v, "init_atom_error") {
+                Ok(raised) => Verdict::Error(EvalError::InitTemporal {
+                    atom: v
+                        .get("atom")
+                        .and_then(Value::as_str)
+                        .unwrap_or("?")
+                        .to_string(),
+                    reported: match v.get("kind").and_then(Value::as_str) {
+                        Some("invariant") => Some(InitReported::Invariant(prop)),
+                        Some("initial") => Some(InitReported::Property(prop)),
+                        _ => None,
+                    },
+                    raised,
+                }),
+                Err(stop) => stop.into(),
+            },
             // evaluating a [][A]_v conjunct, or a liveness atom as the search expanded a
             // state, raised an error, which TLC stops on with the behavior up to the step or
             // the state
-            "property_error" => {
-                let raised = Raised::of_field(v.get("raised").and_then(Value::as_str));
-                match v.get("kind").and_then(Value::as_str) {
+            "property_error" => match (
+                Raised::required_field(v, "property_error"),
+                keep_call_stack_of(Some(v)),
+            ) {
+                (Ok(raised), Ok(keep_call_stack)) => match v.get("kind").and_then(Value::as_str) {
                     Some("atom") => Verdict::Error(EvalError::LivenessAtom {
                         atom: prop,
                         raised: Some(raised),
@@ -2596,10 +2657,11 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                     _ => Verdict::Error(EvalError::ActionProperty {
                         property: prop,
                         raised,
-                        keep_call_stack: keep_call_stack_of(Some(v)),
+                        keep_call_stack,
                     }),
-                }
-            }
+                },
+                (Err(stop), _) | (_, Err(stop)) => stop.into(),
+            },
             other => Stop::new(StopKind::Runner, format!("runner status: {other}")).into(),
         };
         let lasso_trace = v.get("counterexample").cloned();
@@ -2662,10 +2724,17 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
     };
     let stopped_dfid = raw.as_ref().and_then(stats_of).filter(|s| s.dfid.is_some());
     let stopped_bfs = raw.as_ref().and_then(StopTotals::of);
-    let trace_rebuild = raw
-        .as_ref()
-        .and_then(|v| v["trace_rebuild"].as_str())
-        .and_then(TraceRebuild::parse);
+    let (verdict, trace_rebuild) = match trace_rebuild_of(raw.as_ref()) {
+        Ok(tr) => (verdict, tr),
+        Err(stop) => (
+            if matches!(verdict, Verdict::Stopped(_)) {
+                verdict
+            } else {
+                stop.into()
+            },
+            None,
+        ),
+    };
     RunnerOutcome {
         verdict,
         raw,
@@ -2684,33 +2753,91 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
 }
 
 /// Whether TLC's liveness step on the stopped state left its replay to run, as the runner's
-/// `keep_call_stack` field in `raw` says; an absent field means it did
-fn keep_call_stack_of(raw: Option<&Value>) -> KeepCallStack {
-    KeepCallStack::from_wire(
-        raw.and_then(|v| v.get("keep_call_stack"))
-            .and_then(Value::as_str),
-    )
-    .unwrap_or_default()
+/// `keep_call_stack` field in `raw` says: absent means kept (`KeepCallStack::Kept`), `"cleared"`
+/// means cleared, and any non-string or unrecognized value is a clean runner stop
+fn keep_call_stack_of(raw: Option<&Value>) -> Result<KeepCallStack, Stop> {
+    let Some(field) = raw.and_then(|v| v.get("keep_call_stack")) else {
+        return Ok(KeepCallStack::Kept);
+    };
+    let Some(s) = field.as_str() else {
+        return Err(Stop::new(
+            StopKind::Runner,
+            format!("runner output has non-string `keep_call_stack`: {field}"),
+        ));
+    };
+    KeepCallStack::from_wire(Some(s)).ok_or_else(|| {
+        Stop::new(
+            StopKind::Runner,
+            format!("runner output has unrecognized `keep_call_stack` value `{s}`"),
+        )
+    })
+}
+
+/// Parses an optional `trace_rebuild` field on `raw`: absent yields `Ok(None)`, whereas a
+/// present non-string or unrecognized value is a clean runner stop
+fn trace_rebuild_of(raw: Option<&Value>) -> Result<Option<TraceRebuild>, Stop> {
+    let Some(field) = raw.and_then(|v| v.get("trace_rebuild")) else {
+        return Ok(None);
+    };
+    let Some(s) = field.as_str() else {
+        return Err(Stop::new(
+            StopKind::Runner,
+            format!("runner output has non-string `trace_rebuild`: {field}"),
+        ));
+    };
+    TraceRebuild::parse(s).map(Some).ok_or_else(|| {
+        Stop::new(
+            StopKind::Runner,
+            format!("runner output has unrecognized `trace_rebuild` value `{s}`"),
+        )
+    })
+}
+
+/// Parses the required `stage` field of a `violation` object, returning a clean runner stop on
+/// missing, non-string, or unrecognized values
+fn stage_of(violation: &Value) -> Result<CheckStage, Stop> {
+    let Some(field) = violation.get("stage") else {
+        return Err(Stop::new(
+            StopKind::Runner,
+            format!("runner violation missing required `stage` field: {violation}"),
+        ));
+    };
+    let Some(s) = field.as_str() else {
+        return Err(Stop::new(
+            StopKind::Runner,
+            format!("runner violation has non-string `stage` field: {violation}"),
+        ));
+    };
+    CheckStage::parse(s).ok_or_else(|| {
+        Stop::new(
+            StopKind::Runner,
+            format!("runner violation has unrecognized `stage` value `{s}`: {violation}"),
+        )
+    })
 }
 
 /// The error computing a successor that the trace the runner printed with `raw` names: its
 /// action, and an Assert or another error TLC raises apart from an encoding overflow, which
-/// names the site of its failed check
+/// names the site of its failed check. Any missing or malformed wire field on a raised
+/// violation stops the check cleanly rather than guessing an exit code
 pub(crate) fn next_failure(raw: Option<&Value>) -> Verdict {
-    let violation = raw.map(|v| &v["violation"]);
-    let kind = violation.and_then(|v| v["kind"].as_str());
+    let Some(violation) = raw
+        .and_then(|v| v.get("violation"))
+        .filter(|v| !v.is_null())
+    else {
+        return Verdict::EncodingLimit(OverflowSite::Next {
+            action: None,
+            site: None,
+        });
+    };
+    let kind = violation.get("kind").and_then(Value::as_str);
     let action = || {
         violation
-            .and_then(|v| v["name"].as_str())
+            .get("name")
+            .and_then(Value::as_str)
             .map(str::to_string)
     };
-    let stage = || {
-        violation
-            .and_then(|v| v["stage"].as_str())
-            .and_then(CheckStage::parse)
-            .unwrap_or(CheckStage::Next)
-    };
-    let site = violation.and_then(|v| v["site"].as_u64());
+    let site = violation.get("site").and_then(Value::as_u64);
     const EVAL_KIND: &str = warpspec_abi::FaultCause::EvalError.violation_kind();
     const OVF_KIND: &str = warpspec_abi::FaultCause::EncodingLimit.violation_kind();
     const ASSERT_KIND: &str = warpspec_abi::FaultCause::AssertFalse.violation_kind();
@@ -2723,18 +2850,62 @@ pub(crate) fn next_failure(raw: Option<&Value>) -> Verdict {
         (Some(k), Some(INCOMPLETE_SITE)) if k == OVF_KIND => {
             EvalError::Incomplete { action: action() }
         }
-        (Some(k), _) if k == ASSERT_KIND => EvalError::Next {
-            action: action(),
-            raised: Raised::Assert,
-            stage: stage(),
-            keep_call_stack: keep_call_stack_of(raw),
-        },
-        (Some(k), _) if k == EVAL_KIND => EvalError::Next {
-            action: action(),
-            raised: Raised::of_field(violation.and_then(|v| v["raised"].as_str())),
-            stage: stage(),
-            keep_call_stack: keep_call_stack_of(raw),
-        },
+        (Some(k), _) if k == ASSERT_KIND => {
+            match Raised::optional_field(violation, "assert violation") {
+                Ok(Some(r)) if r != Raised::Assert => {
+                    return Stop::new(
+                        StopKind::Runner,
+                        format!("assert violation has contradictory `raised` value: {violation}"),
+                    )
+                    .into();
+                }
+                Err(stop) => return stop.into(),
+                Ok(_) => {}
+            }
+            let stage = match stage_of(violation) {
+                Ok(s) => s,
+                Err(stop) => return stop.into(),
+            };
+            let keep_call_stack = match keep_call_stack_of(raw) {
+                Ok(k) => k,
+                Err(stop) => return stop.into(),
+            };
+            EvalError::Next {
+                action: action(),
+                raised: Raised::Assert,
+                stage,
+                keep_call_stack,
+            }
+        }
+        (Some(k), _) if k == EVAL_KIND => {
+            let raised = match Raised::required_field(violation, "evaluation error violation") {
+                Ok(Raised::Assert) => {
+                    return Stop::new(
+                        StopKind::Runner,
+                        format!(
+                            "evaluation error violation has contradictory `raised: assert`: {violation}"
+                        ),
+                    )
+                    .into();
+                }
+                Ok(r) => r,
+                Err(stop) => return stop.into(),
+            };
+            let stage = match stage_of(violation) {
+                Ok(s) => s,
+                Err(stop) => return stop.into(),
+            };
+            let keep_call_stack = match keep_call_stack_of(raw) {
+                Ok(k) => k,
+                Err(stop) => return stop.into(),
+            };
+            EvalError::Next {
+                action: action(),
+                raised,
+                stage,
+                keep_call_stack,
+            }
+        }
         (Some(k), site) if k == OVF_KIND => {
             return Verdict::EncodingLimit(OverflowSite::Next {
                 action: action(),
@@ -2742,10 +2913,11 @@ pub(crate) fn next_failure(raw: Option<&Value>) -> Verdict {
             });
         }
         _ => {
-            return Verdict::EncodingLimit(OverflowSite::Next {
-                action: None,
-                site: None,
-            });
+            return Stop::new(
+                StopKind::Runner,
+                format!("unrecognized runner violation payload: {violation}"),
+            )
+            .into();
         }
     };
     Verdict::Error(error)
@@ -2786,7 +2958,9 @@ fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
             field("kind")
                 == Some(match raised {
                     Raised::Assert => ASSERT_KIND,
-                    Raised::Error | Raised::Module | Raised::Undefined => EVAL_KIND,
+                    Raised::Error | Raised::Module | Raised::Undefined | Raised::Unknown => {
+                        EVAL_KIND
+                    }
                 })
         }
         EvalError::ActionProperty { property, .. } => {
@@ -2922,7 +3096,7 @@ fn found_of(v: &Value) -> Option<Found> {
             }),
         },
         // the trace of a failure computing a successor tells an error TLC raises from an
-        // overflow
+        // overflow; a malformed violation stops the run cleanly via `None`
         ("encoding_overflow", None) => match next_failure(Some(v)) {
             Verdict::Error(EvalError::Next {
                 action,
@@ -2936,7 +3110,9 @@ fn found_of(v: &Value) -> Option<Found> {
             },
             Verdict::Error(EvalError::Composed { action }) => Failure::Composed { action },
             Verdict::Error(EvalError::Incomplete { action }) => Failure::Incomplete { action },
-            _ => Failure::EncodingOverflow(None),
+            Verdict::EncodingLimit(_) => Failure::EncodingOverflow(None),
+            Verdict::Stopped(_) => return None,
+            _ => return None,
         },
         ("encoding_overflow", n) => Failure::EncodingOverflow(n),
         ("deadlock", None) => Failure::Deadlock,
@@ -4168,5 +4344,219 @@ mod tests {
                 stats: Some(_),
             } if kind == "action" && property == "OnlyInc"
         ));
+    }
+
+    #[test]
+    fn malformed_runner_wire_fields_stop_cleanly() {
+        let is_runner_stop = |v: &Verdict| {
+            matches!(
+                v,
+                Verdict::Stopped(Stop {
+                    kind: StopKind::Runner,
+                    ..
+                })
+            )
+        };
+        let eval_stop = serde_json::json!({
+            "kind": "checker_stop",
+            "cause": {"kind": "encoding_overflow"},
+            "other_errors": 0,
+            "level_overflow": false,
+        });
+
+        // valid explicit evaluation error and assert payloads parse cleanly
+        let ok_eval = serde_json::json!({
+            "violation": {"kind": "evaluation error", "name": "Step", "raised": "module", "stage": "next"},
+            "runner_stop": eval_stop,
+        });
+        let parsed = parse_runner(false, &ok_eval.to_string(), "");
+        assert!(matches!(
+            parsed.verdict,
+            Verdict::Error(EvalError::Next {
+                raised: Raised::Module,
+                stage: CheckStage::Next,
+                keep_call_stack: KeepCallStack::Kept,
+                ..
+            })
+        ));
+        let ok_unknown = serde_json::json!({
+            "violation": {"kind": "evaluation error", "name": "Step", "raised": "unknown", "stage": "constraint"},
+            "keep_call_stack": "cleared",
+            "runner_stop": eval_stop,
+        });
+        let parsed = parse_runner(false, &ok_unknown.to_string(), "");
+        assert!(matches!(
+            parsed.verdict,
+            Verdict::Error(EvalError::Next {
+                raised: Raised::Unknown,
+                stage: CheckStage::Constraint,
+                keep_call_stack: KeepCallStack::Cleared,
+                ..
+            })
+        ));
+
+        // missing or malformed `raised`, `stage`, `keep_call_stack`, `trace_rebuild`, or `kind`
+        // must fail closed with StopKind::Runner instead of guessing an exit code
+        for (label, payload) in [
+            (
+                "missing raised on eval",
+                serde_json::json!({
+                    "violation": {"kind": "evaluation error", "name": "Step", "stage": "next"},
+                    "runner_stop": eval_stop,
+                }),
+            ),
+            (
+                "unknown raised on eval",
+                serde_json::json!({
+                    "violation": {"kind": "evaluation error", "name": "Step", "raised": "bogus", "stage": "next"},
+                    "runner_stop": eval_stop,
+                }),
+            ),
+            (
+                "non-string raised on eval",
+                serde_json::json!({
+                    "violation": {"kind": "evaluation error", "name": "Step", "raised": 75, "stage": "next"},
+                    "runner_stop": eval_stop,
+                }),
+            ),
+            (
+                "contradictory assert raised on eval",
+                serde_json::json!({
+                    "violation": {"kind": "evaluation error", "name": "Step", "raised": "assert", "stage": "next"},
+                    "runner_stop": eval_stop,
+                }),
+            ),
+            (
+                "contradictory module raised on assert",
+                serde_json::json!({
+                    "violation": {"kind": "assert", "name": "Step", "raised": "module", "stage": "next"},
+                    "runner_stop": eval_stop,
+                }),
+            ),
+            (
+                "missing stage on eval",
+                serde_json::json!({
+                    "violation": {"kind": "evaluation error", "name": "Step", "raised": "error"},
+                    "runner_stop": eval_stop,
+                }),
+            ),
+            (
+                "unknown stage on eval",
+                serde_json::json!({
+                    "violation": {"kind": "evaluation error", "name": "Step", "raised": "error", "stage": "bogus"},
+                    "runner_stop": eval_stop,
+                }),
+            ),
+            (
+                "non-string stage on assert",
+                serde_json::json!({
+                    "violation": {"kind": "assert", "name": "Step", "stage": 0},
+                    "runner_stop": eval_stop,
+                }),
+            ),
+            (
+                "unknown keep_call_stack on eval",
+                serde_json::json!({
+                    "violation": {"kind": "evaluation error", "name": "Step", "raised": "error", "stage": "next"},
+                    "keep_call_stack": "kept",
+                    "runner_stop": eval_stop,
+                }),
+            ),
+            (
+                "non-string keep_call_stack on eval",
+                serde_json::json!({
+                    "violation": {"kind": "evaluation error", "name": "Step", "raised": "error", "stage": "next"},
+                    "keep_call_stack": false,
+                    "runner_stop": eval_stop,
+                }),
+            ),
+            (
+                "unknown keep_call_stack on invariant",
+                serde_json::json!({
+                    "keep_call_stack": "bogus",
+                    "runner_stop": {
+                        "kind": "checker_stop",
+                        "cause": {"kind": "invariant", "invariant_kind": "eval_error", "name": "Inv", "raised_on": "kept"},
+                        "other_errors": 0,
+                        "level_overflow": false,
+                    },
+                }),
+            ),
+            (
+                "unknown trace_rebuild",
+                serde_json::json!({
+                    "violation": {"kind": "evaluation error", "name": "Step", "raised": "error", "stage": "next"},
+                    "trace_rebuild": "bogus",
+                    "runner_stop": eval_stop,
+                }),
+            ),
+            (
+                "unknown violation kind",
+                serde_json::json!({
+                    "violation": {"kind": "bogus", "name": "Step"},
+                    "runner_stop": eval_stop,
+                }),
+            ),
+            (
+                "property_error missing raised",
+                serde_json::json!({
+                    "status": "property_error",
+                    "kind": "action",
+                    "property": "P",
+                }),
+            ),
+            (
+                "property_error unknown raised",
+                serde_json::json!({
+                    "status": "property_error",
+                    "kind": "action",
+                    "property": "P",
+                    "raised": "bogus",
+                }),
+            ),
+            (
+                "property_error unknown keep_call_stack",
+                serde_json::json!({
+                    "status": "property_error",
+                    "kind": "action",
+                    "property": "P",
+                    "raised": "error",
+                    "keep_call_stack": "bogus",
+                }),
+            ),
+            (
+                "init_atom_error unknown raised",
+                serde_json::json!({
+                    "status": "init_atom_error",
+                    "atom": "A",
+                    "raised": "bogus",
+                }),
+            ),
+            (
+                "continue malformed next violation",
+                serde_json::json!({
+                    "status": "violations",
+                    "init": 1,
+                    "distinct": 1,
+                    "generated_all": 1,
+                    "depth": 1,
+                    "widest_level": 1,
+                    "seconds": 0.01,
+                    "violations": [{
+                        "kind": "encoding_overflow",
+                        "states": 1,
+                        "depth": 1,
+                        "violation": {"kind": "evaluation error", "name": "Step", "stage": "next"}
+                    }]
+                }),
+            ),
+        ] {
+            let out = parse_runner(false, &payload.to_string(), "");
+            assert!(
+                is_runner_stop(&out.verdict),
+                "{label}: expected StopKind::Runner, got {:?}",
+                out.verdict
+            );
+        }
     }
 }

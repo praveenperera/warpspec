@@ -673,7 +673,9 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
             pending = Some(Vec::new());
             verdict = Verdict::Stopped(stop);
         }
-        if let Some(stop) = unsettled_replay(&draft, &verdict) {
+        if let Some(stop) =
+            unsettled_replay(&draft, &verdict).or_else(|| unsettled_error_class(&draft, &verdict))
+        {
             draft.clear_verdict_outputs();
             pending = Some(Vec::new());
             verdict = Verdict::Stopped(stop);
@@ -1069,6 +1071,58 @@ fn unsettled_replay(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
             ),
         )
         .with_hint(hint),
+    )
+}
+
+/// The stop of a breadth-first check whose `Next` or `[][A]_v` action-property error has an
+/// unsettled class (`Raised::Unknown`, core exit 75 vs standard-module exit 255) after any
+/// bounded tier-0 recheck could not settle it: warpspec never guesses TLC's exit code
+fn unsettled_error_class(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
+    if draft.mode != Mode::Exhaustive {
+        return None;
+    }
+    let what = match verdict {
+        Verdict::Error(EvalError::Next {
+            action,
+            raised: crate::outcome::Raised::Unknown,
+            keep_call_stack: crate::outcome::KeepCallStack::Kept,
+            ..
+        }) => match action {
+            Some(a) => format!("evaluating action {a}"),
+            None => "computing a successor".to_string(),
+        },
+        Verdict::Error(EvalError::ActionProperty {
+            property,
+            raised: crate::outcome::Raised::Unknown,
+            keep_call_stack: crate::outcome::KeepCallStack::Kept,
+            ..
+        }) => format!("evaluating action property {property}"),
+        Verdict::Violations { found, .. }
+            if matches!(
+                found.primary().failure,
+                Failure::Next {
+                    raised: crate::outcome::Raised::Unknown,
+                    ..
+                }
+            ) =>
+        {
+            match found.primary().failure.name() {
+                Some(a) => format!("evaluating action {a}"),
+                None => "computing a successor".to_string(),
+            }
+        }
+        _ => return None,
+    };
+    Some(
+        Stop::new(
+            StopKind::Runner,
+            format!(
+                "{what} raised a TLC evaluation error whose class (core exit 75 vs \
+                 standard-module exit 255) could not be settled, so the check stops rather than \
+                 guess TLC's exit code"
+            ),
+        )
+        .with_hint("check this spec with --cpu-backend interp, or with TLC"),
     )
 }
 

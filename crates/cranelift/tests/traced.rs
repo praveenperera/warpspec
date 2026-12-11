@@ -151,6 +151,26 @@ fn overflow_slot_matches_rustc() {
             0
         )
     );
+    // FAULT_UNKNOWN round-trips identically through LIR lowering and Cranelift TracedModel
+    let unk_src = include_str!("../../ptx/fixtures/abi_faults.rs")
+        .replace(
+            "#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;",
+            "#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;\n#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = 64;",
+        )
+        .replace("FAULT_EVAL | FAULT_MODULE;", "FAULT_EVAL | FAULT_UNKNOWN;");
+    let unk_m = warpspec_lir::lower(&unk_src).expect("lower abi_faults with FAULT_UNKNOWN");
+    let unk_traced = TracedModel::compile(&unk_m).expect("compile abi_faults with FAULT_UNKNOWN");
+    let Some(FirstFailure::Overflow { fault, site, .. }) = unk_traced.first_failure(&[3], None)
+    else {
+        panic!("DoModule slot fails from x = 3");
+    };
+    assert_eq!(
+        (fault, site),
+        (
+            Some(warpspec_abi::FAULT_EVAL | warpspec_abi::FAULT_UNKNOWN),
+            0
+        )
+    );
 }
 
 /// Pruning faults carry FAULT_CONSTRAINT / FAULT_ACTION_CONSTRAINT and GENERATED_SITE in

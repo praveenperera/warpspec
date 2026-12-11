@@ -361,6 +361,8 @@ mod quantifier_bounds;
 
 #[path = "soundness_audit/replay_raise.rs"]
 mod replay_raise;
-
 #[path = "soundness_audit/interp_recursion_ops.rs"]
 mod interp_recursion_ops;
+
+#[path = "soundness_audit/gen_error_class.rs"]
+mod gen_error_class;

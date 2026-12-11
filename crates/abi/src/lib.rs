@@ -21,8 +21,8 @@ pub mod stop;
 pub use check_order::{InitPropCheck, check_init_props};
 pub use fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
-    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_VALID_MASK, FaultCause,
-    FaultKind, FaultStage, RaisedKind,
+    FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_UNKNOWN, FAULT_VALID_MASK,
+    FaultCause, FaultKind, FaultStage, RaisedKind,
 };
 pub use hash::{ABI_SCHEMA_HASH, ConstHasher, derive_contract_hash};
 pub use packed::{
@@ -130,6 +130,7 @@ mod tests {
             FaultCause::AssertFalse,
             FaultCause::ModuleError,
             FaultCause::UndefinedIdent,
+            FaultCause::UnknownError,
         ];
         let all_stages = [
             FaultStage::Next,
@@ -149,8 +150,8 @@ mod tests {
                 valid_codes.insert(code);
             }
         }
-        assert_eq!(valid_codes.len(), 15);
-        for code in 0u32..128 {
+        assert_eq!(valid_codes.len(), 18);
+        for code in 0u32..256 {
             if valid_codes.contains(&code) {
                 assert!(
                     FaultKind::from_code(code).is_some(),
@@ -325,6 +326,8 @@ mod tests {
             "pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;"
         ));
         assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;"));
+        assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_UNDEFINED: u32 = 32;"));
+        assert!(rust_model.contains("#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = 64;"));
 
         let mut rust_inv = String::new();
         codegen::emit_rust_inv_consts(&mut rust_inv).unwrap();

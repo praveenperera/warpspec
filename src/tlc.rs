@@ -2606,7 +2606,7 @@ fn failure(
                 ),
                 EvalError::ActionProperty {
                     property,
-                    raised: Raised::Error | Raised::Module | Raised::Undefined,
+                    raised: Raised::Error | Raised::Module | Raised::Undefined | Raised::Unknown,
                     ..
                 } => error(
                     2113,

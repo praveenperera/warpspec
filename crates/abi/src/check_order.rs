@@ -563,7 +563,10 @@ impl DoNextError {
             (Self::KeptInvariant | Self::PrunedInvariant, _) => 76,
             (Self::ActionProperty, _) => 13,
             (Self::Next, RaisedKind::Assert) => 14,
-            (Self::Next, RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined) => 255,
+            (
+                Self::Next,
+                RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined | RaisedKind::Unknown,
+            ) => 255,
         }
     }
 
@@ -706,7 +709,7 @@ pub const fn replay_exit(kind: RaisedKind) -> Option<u8> {
         RaisedKind::Core => Some(75),
         RaisedKind::Module => Some(255),
         RaisedKind::Assert => Some(14),
-        RaisedKind::Undefined => None,
+        RaisedKind::Undefined | RaisedKind::Unknown => None,
     }
 }
 
@@ -747,7 +750,9 @@ pub const fn later_invariant_error_exit(
         ErrorLatch::LatchFirst => Some(76),
         ErrorLatch::LastRaiseWins => match own {
             Some(RaisedKind::Assert) => Some(14),
-            Some(RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined) => Some(255),
+            Some(
+                RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined | RaisedKind::Unknown,
+            ) => Some(255),
             None => None,
         },
     };

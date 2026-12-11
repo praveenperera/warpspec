@@ -126,6 +126,33 @@ pub fn raise_of(m: &str) -> crate::stage::Raise {
     }
 }
 
+/// Demotes a standard-module `EvalException` string to a core `eval_error`, matching TLC's
+/// composite set values (`SubsetValue`, `SetOfFcnsValue`, `SetOfRcdsValue`, `SetOfTuplesValue`,
+/// `SetCupValue`, `SetDiffValue`) that wrap inner exceptions in `FingerprintException` (exit 75)
+pub(crate) fn demote_module_err(m: String) -> String {
+    if m.starts_with(EVAL_ERROR) && EvalErrorKind::of(&m) == EvalErrorKind::Module {
+        eval_error(unmarked(&m))
+    } else {
+        m
+    }
+}
+
+/// Demotes any TLC evaluation error (`Module`, `Assert`, `Undefined`, or `Core`) to a core
+/// `eval_error`, matching TLC's `FcnLambdaValue.toFcnRcd` wrapping any `RuntimeException` in
+/// `FingerprintException` (exit 75)
+pub(crate) fn demote_all_err(m: String) -> String {
+    if m.starts_with(EVAL_ERROR) {
+        let stripped = unmarked(&m);
+        if crate::stage::is_unassigned_prime_msg(&stripped) {
+            eval_error(format!("evaluating function body: {stripped}"))
+        } else {
+            eval_error(stripped)
+        }
+    } else {
+        m
+    }
+}
+
 /// The kind of the constant `c`
 pub fn top_cv(c: &CV) -> Top {
     match c {
@@ -282,11 +309,33 @@ impl CV {
         }
     }
 
+    /// As [`Self::wrong_kind`], for `Nat`, `Int`, `STRING`, and `Seq(S)` whose `member()`
+    /// throws a standard-module `EvalException` directly (exit 255 in Next)
+    pub(crate) fn wrong_kind_module(&self, s: &CV) -> R<bool> {
+        match self {
+            CV::Model(m) if model_type(m).is_none() => Ok(false),
+            _ => Err(module_error(format!(
+                "Attempted to check if the value {self} is an element of {s}"
+            ))),
+        }
+    }
+
     pub(crate) fn outside_fn_set(&self) -> R<bool> {
         match self {
             CV::Model(m) if model_type(m).is_none() => Ok(false),
             _ => Err(eval_error(format!(
                 "Attempted to check if the value {self} is an element of a set of functions"
+            ))),
+        }
+    }
+
+    /// As [`Self::outside_fn_set`], for `Seq(S)` whose `member()` throws a standard-module
+    /// `EvalException` directly (exit 255 in Next)
+    pub(crate) fn outside_seq_set(&self) -> R<bool> {
+        match self {
+            CV::Model(m) if model_type(m).is_none() => Ok(false),
+            _ => Err(module_error(format!(
+                "Attempted to check if the value {self} is an element of a set of sequences"
             ))),
         }
     }
@@ -1613,16 +1662,18 @@ impl CV {
                         "{self} compared with the members of {s}"
                     ))),
                 },
-                // TLC compares a model value with anything, and stops on any other value of
-                // the wrong kind
+                // Nat, Int, STRING and Seq(S) are UserObj module sets whose member() throws
+                // EvalException directly (exit 255 in Next), whereas composite set values wrap
+                // inner exceptions in FingerprintException (exit 75 in Next)
                 Sym::Nat | Sym::Int | Sym::Str => match (&**sym, self) {
                     (Sym::Nat, CV::Int(i)) => Ok(*i >= 0),
                     (Sym::Int, CV::Int(_)) | (Sym::Str, CV::Str(_)) => Ok(true),
                     // an untyped model value is in none of them, and a typed one stops TLC
                     // ("Attempted to check if the typed model value a_A is an element of")
-                    _ => self.wrong_kind(s),
+                    _ => self.wrong_kind_module(s),
                 },
-                // TLC takes only a function on 1..n, stopping on any other
+                // TLC takes only a function on 1..n, stopping with a module error on any other
+                // and propagating each element's own membership error without wrapping
                 Sym::Seq(e) => match self.tuple_graph() {
                     Some(xs) => {
                         for x in xs {
@@ -1632,20 +1683,20 @@ impl CV {
                         }
                         Ok(true)
                     }
-                    None => self.wrong_kind(s),
+                    None => self.wrong_kind_module(s),
                 },
                 Sym::FuncSet(d, c) => {
                     let Some(g) = self.graph() else {
                         return self.outside_fn_set();
                     };
                     let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
-                    if !fn_domain_eq(&dom, d, ord)? {
+                    if !fn_domain_eq(&dom, d, ord).map_err(demote_module_err)? {
                         return Ok(false);
                     }
                     let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
                     if let Some(order) = ord.members(&keys) {
                         for i in order {
-                            if !g[i].1.member(c, ord)? {
+                            if !g[i].1.member(c, ord).map_err(demote_module_err)? {
                                 return Ok(false);
                             }
                         }
@@ -1653,7 +1704,7 @@ impl CV {
                     }
                     let (mut failed, mut missing) = (None, false);
                     for (_, v) in &g {
-                        match v.member(c, ord) {
+                        match v.member(c, ord).map_err(demote_module_err) {
                             Ok(true) => {}
                             Ok(false) => missing = true,
                             Err(m) if m.starts_with(EVAL_ERROR) => {
@@ -1676,7 +1727,7 @@ impl CV {
                         CV::Set(xs) => xs,
                         // an interval past -maxSetSize is walked in its order, never listed
                         CV::Sym(i) if matches!(**i, Sym::Interval(..)) => {
-                            return self.subseteq_in(b, Some(ord));
+                            return self.subseteq_in(b, Some(ord)).map_err(demote_module_err);
                         }
                         // a described set, such as SUBSET (1..13), by its members, refused when it
                         // has too many to list
@@ -1697,7 +1748,7 @@ impl CV {
                     }
                     if let Some(sorted) = ord.sort(xs) {
                         for x in sorted {
-                            if !x.member(b, ord)? {
+                            if !x.member(b, ord).map_err(demote_module_err)? {
                                 return Ok(false);
                             }
                         }
@@ -1705,7 +1756,7 @@ impl CV {
                     }
                     let (mut failed, mut missing) = (None, false);
                     for x in xs {
-                        match x.member(b, ord) {
+                        match x.member(b, ord).map_err(demote_module_err) {
                             Ok(true) => {}
                             Ok(false) => missing = true,
                             Err(m) if m.starts_with(EVAL_ERROR) => {
@@ -1742,7 +1793,12 @@ impl CV {
                         if let (Some(ro), Some(fo)) = (ord.fields(&rf_names), ord.fields(&fs_names))
                         {
                             for (&ri, &fi) in ro.iter().zip(&fo) {
-                                if rf[ri].0 != fs[fi].0 || !rf[ri].1.member(&fs[fi].1, ord)? {
+                                if rf[ri].0 != fs[fi].0
+                                    || !rf[ri]
+                                        .1
+                                        .member(&fs[fi].1, ord)
+                                        .map_err(demote_module_err)?
+                                {
                                     return Ok(false);
                                 }
                             }
@@ -1756,7 +1812,7 @@ impl CV {
                                 missing = true;
                                 continue;
                             };
-                            match v.member(fset, ord) {
+                            match v.member(fset, ord).map_err(demote_module_err) {
                                 Ok(true) => {}
                                 Ok(false) => missing = true,
                                 Err(e) if e.starts_with(EVAL_ERROR) => {
@@ -1777,13 +1833,14 @@ impl CV {
                 },
                 Sym::Cup(ss) => {
                     for s in ss {
-                        if self.member(s, ord)? {
+                        if self.member(s, ord).map_err(demote_module_err)? {
                             return Ok(true);
                         }
                     }
                     Ok(false)
                 }
-                Sym::Diff(a, b) => Ok(self.member(a, ord)? && !self.member(b, ord)?),
+                Sym::Diff(a, b) => Ok(self.member(a, ord).map_err(demote_module_err)?
+                    && !self.member(b, ord).map_err(demote_module_err)?),
                 // a bijection on b: its domain is b and its values are b, each once
                 Sym::Perms(b) => {
                     let Some(g) = self.graph() else {
@@ -1798,7 +1855,7 @@ impl CV {
                 Sym::Product(ss) => match (self.tuple_graph(), self.graph()) {
                     (Some(xs), _) if xs.len() == ss.len() => {
                         for (x, s) in xs.iter().zip(ss) {
-                            if !x.member(s, ord)? {
+                            if !x.member(s, ord).map_err(demote_module_err)? {
                                 return Ok(false);
                             }
                         }

@@ -62,6 +62,8 @@
    primed variable raised EC.TLC_CONFIG_UNDEFINED_OR_NO_OPERATOR (exit 151 on initial liveness
    atoms) */
 #define WS_FAULT_UNDEFINED 32u
+/* beside an evaluation error (2): core vs standard-module error class is unknown statically */
+#define WS_FAULT_UNKNOWN 64u
 
 /* flags in a pruned state's code, beside an invariants_hold code or 1 + a property's index */
 #define WS_PRUNED_PROPERTY (1u << 28)

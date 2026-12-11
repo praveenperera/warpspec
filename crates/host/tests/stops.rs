@@ -99,7 +99,7 @@ fn error_in_next_prints_its_trace() {
         // dividing by zero is TLC's evaluation error, which the stop's model names
         assert!(stderr.contains("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\n"), "{name}: {stderr}");
         let t = trace(&stdout);
-        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0}), "{name}");
+        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": "Div", "raised": "module", "site": 0, "stage": "next"}), "{name}");
         let xs: Vec<i64> = t["trace"].as_array().unwrap().iter().map(|s| s["vars"]["x"].as_i64().unwrap()).collect();
         assert_eq!(xs, [0, 1, 2], "{name}");
 
@@ -109,7 +109,7 @@ fn error_in_next_prints_its_trace() {
         assert!(!ok, "{name}");
         let t = trace(&stdout);
         assert!(t["trace"].is_null(), "{name}: {stdout}");
-        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": null, "raised": "module", "site": 0}), "{name}: {stdout}");
+        assert_eq!(t["violation"], serde_json::json!({"kind": "evaluation error", "name": null, "raised": "module", "site": 0, "stage": "next"}), "{name}: {stdout}");
         assert_eq!(t["stopped_bfs"]["generated"], 6, "{name}: {stdout}");
     }
 }

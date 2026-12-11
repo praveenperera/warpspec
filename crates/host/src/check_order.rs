@@ -282,6 +282,7 @@ impl ActionFail {
                     Some(Fault::Eval) => "error",
                     Some(Fault::Module) => "module",
                     Some(Fault::Undefined) => "undefined",
+                    Some(Fault::Unknown) => "unknown",
                     Some(Fault::Overflow) => {
                         return Err(atom_overflow::<P>(
                             P::meta().live.state_atoms,
@@ -388,6 +389,7 @@ pub(crate) fn raised_name(fault: Option<Fault>) -> Option<&'static str> {
         Some(Fault::Eval) => Some("error"),
         Some(Fault::Module) => Some("module"),
         Some(Fault::Undefined) => Some("undefined"),
+        Some(Fault::Unknown) => Some("unknown"),
         Some(Fault::Overflow) | None => None,
     }
 }

@@ -523,6 +523,30 @@ fn trace_kernels_cover_all_abi_fault_kinds() {
             );
         }
     }
+
+    // Verify FAULT_UNKNOWN round-trips identically through LIR lowering, LIR interpreter, and PTX
+    // trace kernels alongside FAULT_MODULE.
+    let unk_src = include_str!("../../fixtures/abi_faults.rs")
+        .replace(
+            "#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;",
+            "#[allow(dead_code)] pub const FAULT_MODULE: u32 = 16;\n#[allow(dead_code)] pub const FAULT_UNKNOWN: u32 = 64;",
+        )
+        .replace("FAULT_EVAL | FAULT_MODULE;", "FAULT_EVAL | FAULT_UNKNOWN;");
+    let unk_m = warpspec_lir::lower(&unk_src).expect("lower abi_faults with FAULT_UNKNOWN");
+    let unk_it = Interp::new(&unk_m).expect("an interpreter");
+    let unk_p = ptx(&unk_m);
+    let s3 = [3u64];
+    let want3 = interp_traced(&unk_m, &unk_it, &s3).expect("interp x = 3");
+    let got3 = ptx_traced(&unk_p, unk_m.meta.words, 1, &s3).expect("ptx x = 3");
+    assert_eq!(got3, want3);
+    let mut args = [
+        state(&s3),
+        state(&s3),
+        Value::Int(Int::U32, i128::from(got3.over)),
+    ];
+    let code3 = scalar(&unk_it.call("fault", &mut args, None).expect("fault runs")) as u32;
+    assert_eq!(FaultKind::from_code(code3), Some(FaultKind::UnknownError));
+    assert_eq!(code3, FaultKind::UnknownError.to_code());
 }
 
 /// wide_fork from x = 0 and from x = 2 forks 2^30 copies of one successor, past what `build`
