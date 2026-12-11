@@ -90,17 +90,21 @@ both pass), `expected_unsupported` (warpspec refused it at generation, exit 1
 `harness_error` (TLC printed no `TLC2 Version` banner or no `Finished in` report, as when
 the JVM cannot load it, so there is no verdict). `--jobs` (2) models run at once, each
 warpspec run with `--threads` (4) workers and TLC with one, so the machine stays usable. TLC
-runs with `-seed 0 -fp 0`, and its runs that reached a verdict are cached under
-`target/tlc-suite-cache`, keyed by its full command line (bar the per-run `-metadir`), the
-`java -version`, the sha256 of both jars and of the Java classes under `test-model`, and every
-file in the model's directory (`--no-cache` reruns them). `--only` takes substrings of model
-names.
+runs with `-seed 0 -fp 0`, and its verdicts (and timeouts, tagged with their timeout
+duration) are cached under `target/tlc-suite-cache` (override with `--tlc-cache` or
+`TLC_SUITE_CACHE`) under a machine-portable key built from the pinned `TLAPLUS_REV`, the
+portable TLC flags, the Java `.class` overrides under `test-model`, the model's relative
+path, and the filenames and content hashes of every file in the model's directory
+(`--no-cache` reruns them). `tla2tools.jar`, `CommunityModules-deps.jar`, and Java are
+checked and invoked lazily on cache misses only (or up front under `--no-cache`), so a
+populated `--tlc-cache` satisfies hits without Java or TLC installed. `--only` takes
+substrings of model names.
 
 `results/tlc-suite/baseline.tsv` starts with a `# tlaplus <rev>` line. Before it runs
-anything the suite fails when that pin, the `TLAPLUS_REV` xtask is built with, the jar's
-manifest `X-Git-Revision` and the `test-model` checkout's git HEAD disagree (it only warns
-when the jar has no revision or `--test-model` is not in a tlaplus/tlaplus git checkout),
-and, on a run without `--only`, when the suite has models the baseline lacks or the baseline
+anything the suite fails when that pin, the `TLAPLUS_REV` xtask is built with, and the
+`test-model` checkout's git HEAD disagree (it only warns when `--test-model` is not in a
+tlaplus/tlaplus git checkout; the jar's manifest `X-Git-Revision` is checked lazily when
+TLC is needed), and, on a run without `--only`, when the suite has models the baseline lacks or the baseline
 lists models the suite lacks. It writes `results/tlc-suite/tlc-suite.tsv` (model, class,
 both exits, both distinct counts, detail) and exits nonzero on a regression against the
 baseline: a mismatch the baseline does not list, a baseline match that is now unsupported or

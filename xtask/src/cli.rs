@@ -561,6 +561,9 @@ pub struct TlcSuiteArgs {
     /// Rerun TLC even where target/tlc-suite-cache has its result
     #[arg(long)]
     pub no_cache: bool,
+    /// Where TLC's oracle results are cached (default target/tlc-suite-cache)
+    #[arg(long, env = "TLC_SUITE_CACHE")]
+    pub tlc_cache: Option<PathBuf>,
     /// Rewrite the baseline from this run instead of gating on it
     #[arg(long)]
     pub update_baseline: bool,
@@ -859,7 +862,12 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     (false, Some(d)) => util::absolute(&d)?,
                     (false, None) => tlc_suite::default_test_model(&root),
                 };
-                let tools = trace_validate::tools_dir(&root, a.tools)?;
+                let tools = util::absolute(&trace_validate::tools_dir(&root, a.tools)?)?;
+                let tlc_cache = a
+                    .tlc_cache
+                    .map(|d| util::absolute(&d))
+                    .transpose()?
+                    .unwrap_or_else(|| root.join("target/tlc-suite-cache"));
                 let opts = tlc_suite::SuiteOpts {
                     test_model,
                     jar: tools.join("tla2tools.jar"),
@@ -870,7 +878,7 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                     timeout: Duration::from_secs(a.timeout),
                     only: a.only,
                     no_cache: a.no_cache,
-                    tlc_cache: root.join("target/tlc-suite-cache"),
+                    tlc_cache,
                     tsv: a
                         .tsv
                         .unwrap_or(root.join("results/tlc-suite/tlc-suite.tsv")),

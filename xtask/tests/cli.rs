@@ -245,6 +245,22 @@ fn command_lines_parse_into_typed_options() {
 
     let cli = Cli::try_parse_from([
         "xtask",
+        "verify",
+        "tlc-suite",
+        "--tlc-cache",
+        "/tmp/tlc-oracle-cache",
+        "--jobs",
+        "4",
+    ])
+    .unwrap();
+    let Cmd::Verify(VerifyCmd::TlcSuite(a)) = cli.cmd else {
+        panic!("not tlc-suite")
+    };
+    assert_eq!(a.tlc_cache, Some(PathBuf::from("/tmp/tlc-oracle-cache")));
+    assert_eq!(a.jobs, 4);
+
+    let cli = Cli::try_parse_from([
+        "xtask",
         "fuzz",
         "matrix-plan",
         "--total-entries",

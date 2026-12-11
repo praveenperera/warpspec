@@ -1426,7 +1426,7 @@ fn temporal_spec(rng: &mut Rng) -> TextSpec {
                 format!("\\E i \\in {hit}..{hit} : <>(x = i)"),
                 "const_exists",
             ),
-            _ => (format!("\\A i \\in {{}} : <>(x = i)"), "forall_empty"),
+            _ => ("\\A i \\in {} : <>(x = i)".to_string(), "forall_empty"),
         },
         21..=23 => match rng.below(5) {
             0 => (format!("({raise} = 1) \\/ <>(x = {hit})"), "const_raise_or"),
