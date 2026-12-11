@@ -1004,8 +1004,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }
         cx.vars_read.extend(sub.vars_read);
         // one flag for each kind the body raises, so an overflow keeps its own site; flag 0 is
-        // reserved for `Raise::Core`, which `loop_int` and `loop_bool` clear
-        let mut oks: Vec<(Kind, bool)> = vec![(Kind::Error(crate::stage::Raise::Core), false)];
+        // reserved for `step_raise` (`Raise::Module` for `SelectSeq`, `Raise::Core` otherwise),
+        // which `loop_int` and `loop_bool` clear
+        let step_raise = if fold == Fold::Select {
+            crate::stage::Raise::Module
+        } else {
+            crate::stage::Raise::Core
+        };
+        let mut oks: Vec<(Kind, bool)> = vec![(Kind::Error(step_raise), false)];
         for (_, k) in &sub.checks {
             match oks.iter_mut().find(|(kind, _)| kind == k) {
                 Some((_, used)) => *used = true,
@@ -1106,12 +1112,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             ),
             _ => ("u32", out.to_string()),
         };
+        let has_post_check = !matches!(fold, Fold::All | Fold::Any | Fold::Sum | Fold::Prod(_));
         let flags = (0..oks.len()).map(|k| format!("ok{k}")).collect::<Vec<_>>();
         let t = self.fresh(
             cx,
-            &format!("({ty}, bool, {})", vec!["bool"; oks.len()].join(", ")),
+            &format!("({ty}, bool, bool, {})", vec!["bool"; oks.len()].join(", ")),
             format!(
-                "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; {} for ({it}, &{elem}) in {walk}.enumerate() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm && okr, {}) }}",
+                "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; {} for ({it}, &{elem}) in {walk}.enumerate() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm, okr, {}) }}",
                 flags
                     .iter()
                     .map(|f| format!("let mut {f} = true;"))
@@ -1120,7 +1127,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 flags.join(", ")
             ),
         );
-        self.check(cx, format!("{t}.1"), Kind::Error(crate::stage::Raise::Core));
+        // check in TLC's exact evaluation order:
+        // 1. opening the domain set/sequence (`okm`, before the loop)
+        // 2. the body's own checks (`ok0..`, raised during iteration before any post-loop sentinel)
+        // 3. post-loop finalization (`okr`: `CHOOSE` no-witness or `set_of`/`fun_of`/`seq_of`)
+        self.check(cx, format!("{t}.1"), Kind::Error(step_raise));
         // a step that reads a Boolean or an integer from a handle fails where the member's
         // value is not one, which is TLC's error too
         let step_raises = matches!(r, V::H(_)) && !matches!(fold, Fold::Map | Fold::Fun);
@@ -1128,8 +1139,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         // that can
         for (k, (kind, used)) in oks.iter().enumerate() {
             if *used || (k == 0 && step_raises) {
-                self.check(cx, format!("{t}.{}", k + 2), *kind);
+                self.check(cx, format!("{t}.{}", k + 3), *kind);
             }
+        }
+        if has_post_check {
+            self.check(cx, format!("{t}.2"), Kind::Error(crate::stage::Raise::Core));
         }
         // a product of instances that each yield at most one branch yields at most one
         let hi = match fold {

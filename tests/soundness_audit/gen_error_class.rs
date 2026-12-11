@@ -398,24 +398,40 @@ fn membership_error_class_and_unknown_fail_closed() {
         assert_eq!(xs(&v), [0, 1], "InternLt on {label}: {v}");
     }
 
-    // Quantifier loop over an interned set where a standard-module error (`e \in Nat`) precedes
-    // a core error (`CHOOSE` over `{}`): `h_loop` checks in evaluation order -> exit 255.
-    let loop_nat = "---- MODULE LoopNat ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES x, s\nInit == x = 0 /\\ s = <<>>\nTypeOK == s \\in Seq(Seq(Nat))\nNext == x < 3 /\\ x' = x + 1 /\\ s' = s /\\ (x = 1 => \\A e \\in {s} : (e \\in Nat) \\/ ((CHOOSE y \\in {} : TRUE) = 0))\n====\n";
-    let (p, f) = write_spec(dir.path(), "LoopNat", loop_nat, intern_lt_cfg);
-    for (label, backend, extra) in [
-        ("auto_cold", AUTO_COLD, Vec::new()),
-        ("interp", "interp", vec!["--no-cache".into()]),
-        ("jit", "jit", Vec::new()),
-        ("rustc", "rustc", Vec::new()),
+    // Quantifier, CHOOSE, and SelectSeq loops over interned values:
+    // - `LoopNat`: standard-module error (`e \in Nat`) precedes core error (`CHOOSE` over `{}`) -> 255
+    // - `ChooseNat`: CHOOSE predicate raises standard-module error (`e \in Nat`) before no-witness -> 255
+    // - `ChooseNoWitness`: CHOOSE predicate returns FALSE cleanly with no witness -> 75
+    // - `SelectNonBool`: SelectSeq predicate returns non-boolean -> 255
+    for (name, expr, want_exit) in [
+        (
+            "LoopNat",
+            "\\A e \\in {s} : (e \\in Nat) \\/ ((CHOOSE y \\in {} : TRUE) = 0)",
+            255,
+        ),
+        ("ChooseNat", "(CHOOSE e \\in {s} : e \\in Nat) = 0", 255),
+        ("ChooseNoWitness", "(CHOOSE e \\in {s} : FALSE) = 0", 75),
+        ("SelectNonBool", "SelectSeq(s, Id) = <<>>", 255),
     ] {
-        let (code, v) = check(&p, &f, backend, &extra);
-        assert_eq!(code, Some(255), "LoopNat on {label}: {v}");
-        assert_eq!(v["result"], "error", "LoopNat on {label}: {v}");
-        assert_eq!(
-            v["error"]["kind"], "next_evaluation",
-            "LoopNat on {label}: {v}"
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES x, s\nInit == x = 0 /\\ s = << <<>> >>\nTypeOK == s \\in Seq(Seq(Nat))\nId(e) == e\nNext == x < 3 /\\ x' = x + 1 /\\ s' = s /\\ (x = 1 => {expr})\n====\n"
         );
-        assert_eq!(xs(&v), [0, 1], "LoopNat on {label}: {v}");
+        let (p, f) = write_spec(dir.path(), name, &tla, intern_lt_cfg);
+        for (label, backend, extra) in [
+            ("auto_cold", AUTO_COLD, Vec::new()),
+            ("interp", "interp", vec!["--no-cache".into()]),
+            ("jit", "jit", Vec::new()),
+            ("rustc", "rustc", Vec::new()),
+        ] {
+            let (code, v) = check(&p, &f, backend, &extra);
+            assert_eq!(code, Some(want_exit), "{name} on {label}: {v}");
+            assert_eq!(v["result"], "error", "{name} on {label}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "next_evaluation",
+                "{name} on {label}: {v}"
+            );
+            assert_eq!(xs(&v), [0, 1], "{name} on {label}: {v}");
+        }
     }
 
     // Unsettled `Raise::Unknown` (interned handle tested against `Seq({1, 2})`):
