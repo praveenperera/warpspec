@@ -285,6 +285,9 @@ enum Raised {
     /// A standard module's error, such as `x \div 0`, which those operations never raise as a
     /// `FingerprintException`, as their operands are values already
     Module,
+    /// A standard module's integer overflow (`Fault::Overflow`), which only `--tlc-ints`
+    /// reports as a module error on a step
+    Overflow,
     /// A false `Assert`, which TLC raises with its own code (exit 14), and never as a
     /// `FingerprintException` either
     Assert,
@@ -300,7 +303,8 @@ impl Raised {
         match f {
             Fault::Eval(_) => Some(Raised::Tlc),
             Fault::Sourced(_) => Some(Raised::Sourced),
-            Fault::Module(_) | Fault::Overflow(_) => Some(Raised::Module),
+            Fault::Module(_) => Some(Raised::Module),
+            Fault::Overflow(_) => Some(Raised::Overflow),
             Fault::Assert(_) => Some(Raised::Assert),
             Fault::MaybeEval(_) | Fault::Unsupported(_) => None,
         }
@@ -311,7 +315,7 @@ impl Raised {
     fn kind(self) -> Option<RaisedKind> {
         match self {
             Raised::Tlc | Raised::Sourced => Some(RaisedKind::Core),
-            Raised::Module => Some(RaisedKind::Module),
+            Raised::Module | Raised::Overflow => Some(RaisedKind::Module),
             Raised::Assert => Some(RaisedKind::Assert),
             Raised::NotBoolean => None,
         }
@@ -321,7 +325,9 @@ impl Raised {
     /// `all` initial states, none when the interpreter could not compute them all
     fn totals(self, k: u64, all: Option<u64>) -> InitTotals {
         match (self, all) {
-            (Raised::Module | Raised::Assert | Raised::NotBoolean, _) => InitTotals::SoFar,
+            (Raised::Module | Raised::Overflow | Raised::Assert | Raised::NotBoolean, _) => {
+                InitTotals::SoFar
+            }
             (Raised::Sourced, Some(n)) => InitTotals::Replayed(n),
             // either reading gives the same count when the error is on the last state
             (Raised::Tlc, Some(n)) if n == k => InitTotals::SoFar,
@@ -331,7 +337,10 @@ impl Raised {
 
     /// Whether TLC's totals for this error may count the initial states past it
     fn counts_past(self) -> bool {
-        !matches!(self, Raised::Module | Raised::Assert | Raised::NotBoolean)
+        !matches!(
+            self,
+            Raised::Module | Raised::Overflow | Raised::Assert | Raised::NotBoolean
+        )
     }
 }
 
@@ -2031,6 +2040,7 @@ fn send_breach_to_breach(sb: SendBreach) -> Breach {
                 SendRaised::Tlc => Raised::Tlc,
                 SendRaised::Sourced => Raised::Sourced,
                 SendRaised::Module => Raised::Module,
+                SendRaised::Overflow => Raised::Overflow,
                 SendRaised::Assert => Raised::Assert,
                 SendRaised::NotBoolean => Raised::NotBoolean,
             },
@@ -4862,6 +4872,20 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         if let Err(f) = res {
             return match f.fault {
+                Fault::Eval(message) | Fault::Sourced(message) if f.partial.is_some() => {
+                    let partial = f.partial.unwrap();
+                    let last = (Rc::from(partial.vars), None, false);
+                    let t = self.render_with(&[], Some(&last), Head::InitIncomplete)?;
+                    // TLC's DoInitFunctor increments numOfGenStates before checking allAssigned()
+                    self.stats.generated = pass2_gen + 1;
+                    Ok((
+                        Verdict::InitError {
+                            message,
+                            at: InitStep::Incomplete,
+                        },
+                        Some(t),
+                    ))
+                }
                 Fault::Eval(msg)
                 | Fault::Sourced(msg)
                 | Fault::Module(msg)
@@ -5489,6 +5513,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let cause = match raised {
                     Raised::Assert => NextCause::Assert,
                     Raised::Module => NextCause::Module,
+                    Raised::Overflow => NextCause::Overflow,
                     Raised::Tlc | Raised::Sourced | Raised::NotBoolean => NextCause::Eval,
                 };
                 (

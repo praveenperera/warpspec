@@ -1451,9 +1451,11 @@ fn verdict(
             ..
         } => Verdict::Error(EvalError::ActionProperty {
             property,
+            // both TLC and the compiled pipeline emit 32-bit arithmetic overflow in a
+            // `[][A]_v` property as a module error (exit 255) regardless of `--tlc-ints`
             raised: if cause.assert() {
                 Raised::Assert
-            } else if cause.module() && (ints == Ints::Tlc || !cause.overflow()) {
+            } else if cause.module() {
                 Raised::Module
             } else {
                 Raised::Error

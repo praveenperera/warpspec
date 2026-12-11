@@ -667,4 +667,88 @@ Inv == TLCModelValue("B_a") \in v
         assert_eq!(v["result"], "error", "G696b {backend}: {v}");
         assert!(v["stopped_bfs"].is_null(), "G696b {backend}: {v}");
     }
+
+    // Incomplete initial state reached during Pass-2 replay after an initial liveness-atom error:
+    // TLC exits 255 with the partial initial state (`x = null`).
+    let replay_incomplete = r"---- MODULE ReplayIncomplete ----
+EXTENDS Sequences
+VARIABLE x
+Init == x = 0 \/ TRUE
+Next == UNCHANGED x
+Prop == <>(Head(<<>>) = x)
+====
+";
+    let (tla, conf) = write_spec(
+        dir.path(),
+        "ReplayIncomplete",
+        replay_incomplete,
+        "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["interp", AUTO_COLD] {
+        let out = run(&[
+            "check",
+            arg(&tla),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(255),
+            "ReplayIncomplete {backend}: {v}"
+        );
+        assert_eq!(v["result"], "error", "ReplayIncomplete {backend}: {v}");
+        let trace = v["trace"].to_string();
+        assert!(
+            trace.contains("null"),
+            "ReplayIncomplete {backend}: expected partial state trace, got {v}"
+        );
+    }
+
+    // Action property 32-bit overflow exits 255 on TLC and on both tier-0 and compiled
+    // backends under both default ints and --tlc-ints (no disagreement on auto-cold).
+    let act_ovf = r"---- MODULE ActPropOvf ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == x' = 2
+Prop == [][x' + 2147483647 = 0]_x
+====
+";
+    let (tla, conf) = write_spec(
+        dir.path(),
+        "ActPropOvf",
+        act_ovf,
+        "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for tlc_ints in [false, true] {
+        for backend in ["interp", AUTO_COLD] {
+            let mut args = vec![
+                "check",
+                arg(&tla),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ];
+            if tlc_ints {
+                args.push("--tlc-ints");
+            }
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(255),
+                "ActPropOvf tlc_ints={tlc_ints} {backend}: {v}"
+            );
+            assert_eq!(
+                v["result"], "error",
+                "ActPropOvf tlc_ints={tlc_ints} {backend}: {v}"
+            );
+        }
+    }
 }

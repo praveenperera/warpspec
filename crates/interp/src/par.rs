@@ -1212,6 +1212,7 @@ pub(crate) enum SendRaised {
     Tlc,
     Sourced,
     Module,
+    Overflow,
     Assert,
     NotBoolean,
 }
@@ -2191,7 +2192,8 @@ fn raised_of(f: &Fault) -> Option<SendRaised> {
     match f {
         Fault::Eval(_) => Some(SendRaised::Tlc),
         Fault::Sourced(_) => Some(SendRaised::Sourced),
-        Fault::Module(_) | Fault::Overflow(_) => Some(SendRaised::Module),
+        Fault::Module(_) => Some(SendRaised::Module),
+        Fault::Overflow(_) => Some(SendRaised::Overflow),
         Fault::Assert(_) => Some(SendRaised::Assert),
         Fault::MaybeEval(_) | Fault::Unsupported(_) => None,
     }

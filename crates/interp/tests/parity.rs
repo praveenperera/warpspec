@@ -5015,3 +5015,112 @@ Inv == \A y \in Int : TRUE
         r.verdict
     );
 }
+
+#[test]
+fn init_replay_incomplete_and_action_property_overflow_match_tlc() {
+    // 1. Incomplete initial state reached during Pass-2 replay after an initial liveness-atom
+    //    error must report InitStep::Incomplete with the partial-state trace and TLC's
+    //    generated-state count (2 for `x = 0 \/ TRUE`, 3 for `x = 0 \/ x = 0 \/ TRUE`).
+    for (name, init, want_gen) in [
+        ("ReplayIncomplete1", "x = 0 \\/ TRUE", 2u64),
+        ("ReplayIncomplete2", "x = 0 \\/ x = 0 \\/ TRUE", 3u64),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Sequences\nVARIABLE x\nInit == {init}\nNext == UNCHANGED x\nProp == <>(Head(<<>>) = x)\n====\n"
+        );
+        let r = check_temp(
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+            &Options::default(),
+            Limits::default(),
+        )
+        .expect("checked");
+        assert!(
+            matches!(
+                r.verdict,
+                Verdict::InitError {
+                    at: warpspec_interp::InitStep::Incomplete,
+                    ..
+                }
+            ),
+            "{name}: expected InitStep::Incomplete, got {:?}",
+            r.verdict
+        );
+        assert_eq!(r.stats.generated, want_gen, "{name} generated");
+        assert_eq!(r.stats.distinct, 1, "{name} distinct");
+        assert_eq!(r.stats.queue, 1, "{name} queue");
+        let trace = r.trace.as_ref().expect("partial-state trace");
+        assert!(
+            trace.text.contains("x = null"),
+            "{name}: expected partial state `x = null`, got:\n{}",
+            trace.text
+        );
+    }
+
+    // 2. Action property 32-bit overflow must stay NextCause::Overflow (distinct from
+    //    NextCause::Module) in both serial and parallel BFS (>32 initial states).
+    let overflow_tla = r#"---- MODULE ActPropOverflow ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in 1..40
+Next == x' = x + 1
+Prop == [][x' + 2147483647 = 0]_x
+====
+"#;
+    let module_tla = r#"---- MODULE ActPropModule ----
+EXTENDS Sequences, Integers
+VARIABLE x
+Init == x \in 1..40
+Next == x' = x + 1
+Prop == [][Head(<<>>) = x']_x
+====
+"#;
+    for workers in [1u32, 2u32] {
+        let opts = Options {
+            workers,
+            ..Options::default()
+        };
+        let r_ovf = check_temp(
+            "ActPropOverflow",
+            overflow_tla,
+            "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+            &opts,
+            Limits::default(),
+        )
+        .expect("checked overflow");
+        assert!(
+            matches!(
+                r_ovf.verdict,
+                Verdict::ActionPropertyError {
+                    ref property,
+                    cause: warpspec_interp::NextCause::Overflow,
+                    ..
+                } if property == "Prop"
+            ),
+            "workers={workers}: expected NextCause::Overflow, got {:?}",
+            r_ovf.verdict
+        );
+
+        let r_mod = check_temp(
+            "ActPropModule",
+            module_tla,
+            "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+            &opts,
+            Limits::default(),
+        )
+        .expect("checked module");
+        assert!(
+            matches!(
+                r_mod.verdict,
+                Verdict::ActionPropertyError {
+                    ref property,
+                    cause: warpspec_interp::NextCause::Module,
+                    ..
+                } if property == "Prop"
+            ),
+            "workers={workers}: expected NextCause::Module, got {:?}",
+            r_mod.verdict
+        );
+    }
+}
