@@ -477,3 +477,161 @@ fn continue_exits_with_the_errors_own_class() {
     };
     assert_case(&not_boolean, None);
 }
+
+/// The backends a `--dfid` case runs on: the interpreter runs no depth-first search
+const DFID: [&str; 3] = [AUTO_COLD, "jit", "rustc"];
+
+/// Checks `tla` under `--dfid depth` on each of [`DFID`]: TLC's exit `want` with the trace to
+/// x = 1, or where `want` is `None`, a stop warpspec cannot settle
+fn assert_dfid(name: &str, tla: &str, cfg: &str, depth: u32, want: Option<i32>) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (p, f) = write_spec(dir.path(), name, tla, cfg);
+    let extra = ["--dfid".to_string(), depth.to_string()];
+    for backend in DFID {
+        let at = format!("{name} --dfid {depth} on {backend}");
+        let (code, v) = check(&p, &f, backend, &extra);
+        let Some(want) = want else {
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_eq!(v["result"], "stopped", "{at}: {v}");
+            continue;
+        };
+        assert_eq!(code, Some(want), "{at}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+        assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+    }
+    let (code, v) = check(&p, &f, "interp", &extra);
+    assert_eq!(code, Some(1), "{name} --dfid on interp: {v}");
+}
+
+/// TLC's depth-first search replays the state an invariant raised beside at the top of the
+/// next level, with its stop cleared, so the first check that fails in the replay records its
+/// own code (`DFIDModelChecker.doNext`): 12 for a false invariant on a sibling, kept or pruned,
+/// 76 for one that raises, whatever its class, and 255 for any error computing a later action,
+/// a false `Assert` too. It ran no replay at its last level, which keeps 76, and an error
+/// later in the same action is met before any of that action's successors is checked, which
+/// the search refuses where it cannot tell the actions apart. TLC 2026.11.28, `-workers 1`,
+/// gave each code
+#[test]
+fn dfid_exits_with_the_first_check_its_replay_fails() {
+    for (name, defs, next, inv, cfg, want) in [
+        // a quiet replay keeps EC 2111
+        (
+            "DfidQuiet",
+            "",
+            "x' = 1",
+            format!("IF x = 1 THEN {CORE} ELSE TRUE"),
+            "",
+            Some(76),
+        ),
+        // a false invariant on the sibling records EC 2110
+        (
+            "DfidSiblingFalse",
+            "",
+            TWO,
+            format!("IF x = 1 THEN {CORE} ELSE x # 2"),
+            "",
+            Some(12),
+        ),
+        // and on a sibling the constraint prunes, which TLC checks all the same
+        (
+            "DfidPrunedFalse",
+            "Keep == x # 2",
+            TWO,
+            format!("IF x = 1 THEN {CORE} ELSE x # 2"),
+            "CONSTRAINT Keep\n",
+            Some(12),
+        ),
+        // the sibling's error records EC 2111 again, where BFS exits 14
+        (
+            "DfidSiblingAssert",
+            "",
+            TWO,
+            inv(&[CORE, ASSERT]),
+            "",
+            Some(76),
+        ),
+        (
+            "DfidSiblingModule",
+            "",
+            TWO,
+            inv(&[CORE, MODULE]),
+            "",
+            Some(76),
+        ),
+        // a later action that raises records EC 1000, whatever its class
+        (
+            "DfidNextModule",
+            "A1 == x' = 1\nA2 == x' = x \\div 0",
+            "A1 \\/ A2",
+            format!("IF x = 1 THEN {CORE} ELSE TRUE"),
+            "",
+            Some(255),
+        ),
+        (
+            "DfidNextAssert",
+            "A1 == x' = 1\nA2 == Assert(FALSE, \"boom\") /\\ x' = 2",
+            "A1 \\/ A2",
+            format!("IF x = 1 THEN {CORE} ELSE TRUE"),
+            "",
+            Some(255),
+        ),
+        // the sibling's invariant raises in another action, where BFS exits 255
+        (
+            "DfidOtherAction",
+            "A1 == x' = 1\nA2 == x' = 2",
+            "A1 \\/ A2",
+            inv(&[CORE, MODULE]),
+            "",
+            Some(76),
+        ),
+        // a false invariant before an error in the same action, which TLC computes first
+        // (exit 255): the slots, which share Next's name, do not tell
+        (
+            "DfidSameAction",
+            "",
+            "IF x = 0 THEN (x' = 1 \\/ x' = <<1>>[x + 2]) ELSE UNCHANGED x",
+            "x # 1".to_string(),
+            "",
+            None,
+        ),
+        // a CONSTRAINT raising on the sibling (exit 255), whose disjunct shares Next's name
+        (
+            "DfidConstraintRaise",
+            "Keep == IF x = 2 THEN <<1>>[2] = 1 ELSE TRUE",
+            TWO,
+            format!("IF x = 1 THEN {MODULE} ELSE TRUE"),
+            "CONSTRAINT Keep\n",
+            None,
+        ),
+    ] {
+        let c = Case {
+            defs,
+            inv,
+            cfg,
+            ..case(name, next, &[], (0, 0))
+        };
+        let (tla, cfg) = spec(&c);
+        assert_dfid(name, &tla, &cfg, 3, want);
+    }
+}
+
+/// The fuzzing find: A2 forces the lazy function A1 left unevaluated, which raises in TLC's
+/// replay of x = 0, so `-dfid 3` exits 255 (EC 1000); `-dfid 2` stops in its last level with
+/// no replay and exits 76. TLC 2026.11.28, `-workers 1`
+#[test]
+fn dfid_replay_forces_a_later_actions_lazy_function() {
+    let tla = "---- MODULE LazyReplay ----
+EXTENDS Integers, Sequences, FiniteSets, TLC
+VARIABLE x
+Init == x = 0
+A1 == x < 2 /\\ x' = [a |-> x + 1, b |-> [t \\in BOOLEAN |-> CHOOSE y \\in {} : TRUE]][\"a\"]
+A2 == x < 2 /\\ x' = [a |-> x + 1, b |-> [t \\in BOOLEAN |-> CHOOSE y \\in {} : TRUE]].a
+A3 == x < 2 /\\ x' = <<x, [t \\in 0..1 |-> IF t = 0 THEN x + 1 ELSE CHOOSE y \\in {} : TRUE]>>[2][0]
+Next == A1 \\/ A2 \\/ A3
+Inv == IF x = 1 THEN [t \\in BOOLEAN |-> CHOOSE y \\in {} : TRUE][TRUE] ELSE x + 1 <= 2 + 1
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    assert_dfid("LazyReplay", tla, cfg, 3, Some(255));
+    assert_dfid("LazyReplay", tla, cfg, 2, Some(76));
+}

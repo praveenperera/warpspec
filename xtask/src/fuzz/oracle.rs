@@ -1099,6 +1099,27 @@ mod tests {
             parse_warpspec(rebuild, Some(1), rustc).outcome,
             Outcome::Unanswered(Unanswered::Refused)
         );
+        // the replay and depth-first order stops where warpspec cannot tell TLC's exit
+        for message in [
+            format!(
+                "evaluating invariant Inv failed on a successor, and {}, which gives TLC's exit: two slots of action A",
+                warpspec_abi::UNSETTLED_REPLAY
+            ),
+            format!(
+                "{}: two slots of one action raise",
+                warpspec_abi::UNSETTLED_DFID_ORDER
+            ),
+        ] {
+            let report = serde_json::json!({
+                "result": "stopped",
+                "exit_code": 1,
+                "error": {"kind": "runner", "message": message},
+            });
+            assert_eq!(
+                parse_warpspec(&report.to_string(), Some(1), rustc).outcome,
+                Outcome::Unanswered(Unanswered::Refused)
+            );
+        }
         for fault in [
             "the compiled pipeline met `deadlock`, where the interpreter found `ok`; the two disagree, so the check gives neither",
             "run /c/models/k/runner: No such file or directory",

@@ -15,7 +15,8 @@ use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 pub use warpspec_abi::check_order::{
     CheckMode, ContinueExitPolicy, ErrorLatch, InitStep, InvariantScan, KeepCallStack, ParentStep,
-    PrunedCheck, PrunedRaise, ReplayCheck, ReplayFalse, SuccStep, is_fatal_invariant,
+    PrunedCheck, PrunedRaise, ReplayCheck, ReplayFalse, SuccStep, ViolatedCheck,
+    is_fatal_invariant,
 };
 use warpspec_abi::RaisedKind;
 
@@ -1714,7 +1715,7 @@ pub(crate) enum Replay<St> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ReplayEnd<St> {
     /// A false invariant or `[][A]_v` conjunct, where that ends it (`ReplayFalse::Ends`)
-    False,
+    False(ViolatedCheck),
     /// An invariant raised on a successor not yet seen that the constraints keep, with its code
     Invariant { code: u32, to: St },
     /// An invariant raised on a successor the constraints prune, with its pruned-check code
@@ -1750,8 +1751,12 @@ impl<St> Replay<St> {
 /// generator; a `[][A]_v` conjunct's or Next's the model names
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ReplaySeen {
-    /// The replay threw nothing
+    /// The replay ran through every successor and no check failed
     Quiet,
+    /// TLC ran no replay: a depth-first search stopped in its last level
+    Skipped,
+    /// The replay ended at a check that was false
+    Violated(ViolatedCheck),
     /// The replay threw at `check`, on a successor at TLC `level`
     Raised {
         check: ReplayCheck,
@@ -1772,6 +1777,8 @@ impl ReplaySeen {
     pub(crate) fn json(&self) -> Value {
         match self {
             Self::Quiet => json!({ "outcome": "quiet" }),
+            Self::Skipped => json!({ "outcome": "skipped" }),
+            Self::Violated(check) => json!({ "outcome": "violated", "check": check.as_wire() }),
             Self::Raised {
                 check,
                 kind,
@@ -1798,7 +1805,7 @@ const NEXT_AFTER_END: &str = "computing a later successor raised an error, which
 const NEXT_AFTER_NEW: &str = "computing a successor in TLC's replay raised an error after the replay kept a new state, which TLC keeps only where Next's split into actions puts that state's action first, and the model does not say";
 
 /// Why a replay's outcome is unknown when a successor left the state encoding there
-const REPLAY_OVERFLOW: &str = "a successor in TLC's replay left warpspec's state encoding, which TLC has no error for";
+pub(crate) const REPLAY_OVERFLOW: &str = "a successor in TLC's replay left warpspec's state encoding, which TLC has no error for";
 
 /// Why a replay's outcome is unknown when a `[][A]_v` conjunct on a pruned successor raised
 const PRUNED_PROPERTY: &str = "a PROPERTY's [][A]_v conjunct raised in TLC's replay, and the model does not name its error class";
@@ -2210,7 +2217,9 @@ where
                 let fault = Fault::from_code(P::step_fault(&self.cur, t));
                 self.end_replay(ReplayEnd::ActionProperty { index, fault });
             }
-            (ActionFail::Violated(_), ReplayFalse::Ends) => self.end_replay(ReplayEnd::False),
+            (ActionFail::Violated(_), ReplayFalse::Ends) => {
+                self.end_replay(ReplayEnd::False(ViolatedCheck::ActionProperty));
+            }
             (ActionFail::Violated(_), ReplayFalse::PassesOver) => {}
         }
     }
@@ -2231,7 +2240,7 @@ where
             P::meta().invariant_names.get(index).copied()
         };
         Some(match by {
-            ReplayEnd::False => ReplaySeen::Quiet,
+            ReplayEnd::False(check) => ReplaySeen::Violated(check),
             ReplayEnd::Overflow => ReplaySeen::Unknown(REPLAY_OVERFLOW),
             ReplayEnd::NextAfterNew => ReplaySeen::Unknown(NEXT_AFTER_NEW),
             ReplayEnd::Invariant { code, to } => match InvFailure::parse::<P>(code) {
@@ -2420,7 +2429,7 @@ where
                         }
                         (false, ReplayFalse::Ends) => {
                             self.unqueued += 1;
-                            self.end_replay(ReplayEnd::False);
+                            self.end_replay(ReplayEnd::False(ViolatedCheck::Invariant));
                             return;
                         }
                         // `-continue` reports it and queues the state as it goes on
@@ -2467,7 +2476,7 @@ where
                 }
                 (true, ActionFail::Violated(_), ReplayFalse::Ends) => {
                     self.unqueued += u64::from(added);
-                    self.end_replay(ReplayEnd::False);
+                    self.end_replay(ReplayEnd::False(ViolatedCheck::ActionProperty));
                     return;
                 }
                 (true, ActionFail::Violated(_), ReplayFalse::PassesOver) => {}
@@ -2539,14 +2548,16 @@ where
                             PrunedRaise::Assert | PrunedRaise::Overflow => Some(pruned_fault(raise)),
                         },
                     }),
-                    (true, None, ReplayFalse::Ends) => self.end_replay(ReplayEnd::False),
+                    (true, None, ReplayFalse::Ends) => {
+                        self.end_replay(ReplayEnd::False(ViolatedCheck::ActionProperty));
+                    }
                     (true, None, ReplayFalse::PassesOver) => {}
                 }
             }
             PrunedCheck::Invariant { code, fatal } => match (replaying, fatal) {
                 (true, true) => self.end_replay(ReplayEnd::PrunedInvariant { code }),
                 (true, false) => match self.cfg.replay_false {
-                    ReplayFalse::Ends => self.end_replay(ReplayEnd::False),
+                    ReplayFalse::Ends => self.end_replay(ReplayEnd::False(ViolatedCheck::Invariant)),
                     // a state the constraint drops is still checked, so `-continue` reports it
                     ReplayFalse::PassesOver => {
                         self.nonfatal_invs.insert(code);

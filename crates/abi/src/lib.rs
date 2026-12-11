@@ -37,8 +37,8 @@ pub use packed::{
     pack_build, saturating_copies_add,
 };
 pub use stop::{
-    CapacityKind, CheckerCauseKind, GenHintKind, RaisedOn, StopKind, StopReason,
-    TemporalFailureKind,
+    CapacityKind, CheckerCauseKind, GENERATION_STOP_HINT, GenHintKind, RaisedOn, StopKind,
+    StopReason, TemporalFailureKind, UNSETTLED_DFID_ORDER, UNSETTLED_REPLAY,
 };
 
 /// Current C model ABI table version (`ModelVTable::abi_version` and `host/include/model_abi.h`).

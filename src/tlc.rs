@@ -17,6 +17,7 @@ use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
 
+use warpspec_abi::GENERATION_STOP_HINT;
 use warpspec_abi::check_order::ContinueExitPolicy;
 use warpspec_interp::AfterAssigned;
 
@@ -1886,6 +1887,10 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             };
             if let Some(h) = &s.hint {
                 text.push_str(&format!("\nhint: {h}"));
+            }
+            // TLC has no generation step, so the hint marks the stop as warpspec's own
+            if s.kind == StopKind::Generation {
+                text.push_str(&format!("\nhint: {GENERATION_STOP_HINT}"));
             }
             out.push(Msg::new(code, Class::Error, text));
         }

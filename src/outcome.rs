@@ -10,7 +10,7 @@ use serde_json::Value;
 use warpspec_abi::RaisedKind;
 pub use warpspec_abi::check_order::KeepCallStack;
 use warpspec_abi::check_order::{
-    CheckMode, ContinueExitPolicy, DoNextError, ReplayCheck, ReplayOutcome,
+    CheckMode, ContinueExitPolicy, DoNextError, ReplayCheck, ReplayOutcome, ViolatedCheck,
     later_invariant_error_exit, replay_exit,
 };
 use warpspec_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
@@ -365,11 +365,12 @@ impl EvalError {
         };
         match self {
             Self::Assumption(_) => 10,
-            // TLC's "Evaluating invariant X failed", which only a breadth-first check's replay
-            // can replace
+            // TLC's "Evaluating invariant X failed", which a breadth-first or depth-first
+            // check's replay can replace; a simulation replays nothing
             Self::Invariant { replay, .. } => match mode {
                 Mode::Exhaustive => replay.exit(CheckMode::Bfs, None),
-                Mode::Dfid | Mode::Simulate => 76,
+                Mode::Dfid => replay.exit(CheckMode::Dfid, None),
+                Mode::Simulate => 76,
             },
             Self::ContinuedInvariant { raised, .. } => match mode {
                 Mode::Exhaustive => raised.replay.exit(CheckMode::Continue, raised.own),
@@ -542,14 +543,16 @@ impl IntError {
 }
 
 /// What TLC's replay met, of the state whose successor's invariant raised an error the
-/// search stopped at, which decides a breadth-first or `-continue` check's exit
+/// search stopped at, which decides a breadth-first, `-continue` or `-dfid` check's exit
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum InvariantReplay {
-    /// It raised no error: it ran through every successor, or ended at a false check
+    /// It ran through every successor and no check failed
     Quiet,
-    /// TLC ran none, as its liveness step on the state raised first
-    /// ([`KeepCallStack::Cleared`])
+    /// TLC ran none: its liveness step on the state raised first
+    /// ([`KeepCallStack::Cleared`]), or a depth-first search stopped in its last level
     Skipped,
+    /// It ended at this check, which was false
+    Violated(ViolatedCheck),
     /// It raised an error of this class first
     Raised {
         check: ReplayCheck,
@@ -563,6 +566,9 @@ pub enum InvariantReplay {
         invariant: String,
         state: Box<Value>,
     },
+    /// It raised first at `check`, in a class the run cannot tell, for the reason given,
+    /// which only a mode whose exit reads the class needs
+    Unclassed { check: ReplayCheck, why: String },
     /// The run cannot tell what it met, for the reason given
     Unknown(String),
 }
@@ -577,7 +583,15 @@ impl InvariantReplay {
         match o {
             ReplayOutcome::Quiet => Self::Quiet,
             ReplayOutcome::Skipped => Self::Skipped,
-            ReplayOutcome::Raised { check, kind } => Self::Raised { check, kind },
+            ReplayOutcome::Violated(check) => Self::Violated(check),
+            ReplayOutcome::Raised {
+                check,
+                kind: Some(kind),
+            } => Self::Raised { check, kind },
+            ReplayOutcome::Raised { check, kind: None } => Self::Unclassed {
+                check,
+                why: "the run does not tell the class of the error TLC's replay raised".into(),
+            },
         }
     }
 
@@ -594,6 +608,11 @@ impl InvariantReplay {
         let unparsed = || Self::Unknown(format!("the runner's replay record does not parse: {v}"));
         match v["outcome"].as_str() {
             Some("quiet") => Self::Quiet,
+            Some("skipped") => Self::Skipped,
+            Some("violated") => match v["check"].as_str().and_then(ViolatedCheck::from_wire) {
+                Some(check) => Self::Violated(check),
+                None => unparsed(),
+            },
             Some("raised") => {
                 let Some(check) = v["check"].as_str().and_then(ReplayCheck::from_wire) else {
                     return unparsed();
@@ -603,10 +622,11 @@ impl InvariantReplay {
                 match (kind, v["name"].as_str(), state) {
                     // a compiled model raises the same fault for a standard module's error
                     // computing a successor as for another, which TLC exits apart (255 and 75)
-                    (Some(RaisedKind::Core), _, _) if check == ReplayCheck::Next => Self::Unknown(
-                        "TLC's replay raised an error computing a successor, which the compiled model does not tell from a standard module's"
+                    (Some(RaisedKind::Core), _, _) if check == ReplayCheck::Next => Self::Unclassed {
+                        check,
+                        why: "TLC's replay raised an error computing a successor, which the compiled model does not tell from a standard module's"
                             .to_string(),
-                    ),
+                    },
                     (Some(kind), _, _) => Self::Raised { check, kind },
                     (None, Some(name), Some(state))
                         if matches!(check, ReplayCheck::Invariant | ReplayCheck::PrunedInvariant) =>
@@ -617,9 +637,11 @@ impl InvariantReplay {
                             state: Box::new(state.clone()),
                         }
                     }
-                    _ => Self::Unknown(
-                        "TLC's replay raised an error whose class the run does not name".to_string(),
-                    ),
+                    _ => Self::Unclassed {
+                        check,
+                        why: "TLC's replay raised an error whose class the run does not name"
+                            .to_string(),
+                    },
                 }
             }
             Some("unknown") => Self::Unknown(
@@ -632,29 +654,38 @@ impl InvariantReplay {
         }
     }
 
-    /// What it met, once the run or the generator told it
+    /// What it met, with the class of an error where the run or the generator told it
     pub fn outcome(&self) -> Option<ReplayOutcome> {
         match self {
             Self::Quiet => Some(ReplayOutcome::Quiet),
             Self::Skipped => Some(ReplayOutcome::Skipped),
+            Self::Violated(check) => Some(ReplayOutcome::Violated(*check)),
             Self::Raised { check, kind } => Some(ReplayOutcome::Raised {
                 check: *check,
-                kind: *kind,
+                kind: Some(*kind),
             }),
-            Self::Unclassified { .. } | Self::Unknown(_) => None,
+            Self::Unclassified { check, .. } | Self::Unclassed { check, .. } => {
+                Some(ReplayOutcome::Raised {
+                    check: *check,
+                    kind: None,
+                })
+            }
+            Self::Unknown(_) => None,
         }
     }
 
-    /// Why what it met is not known yet, if it is not
-    pub fn unsettled(&self) -> Option<String> {
+    /// Why what it met is not known yet as far as `mode`'s exit reads it, if it is not
+    pub fn unsettled(&self, mode: CheckMode) -> Option<String> {
+        let reads_class = mode.replay_rule().reads_class();
         match self {
-            Self::Quiet | Self::Skipped => None,
-            Self::Raised { kind, .. } => replay_exit(*kind).is_none().then(|| {
+            Self::Quiet | Self::Skipped | Self::Violated(_) => None,
+            Self::Raised { kind, .. } => (reads_class && replay_exit(*kind).is_none()).then(|| {
                 "TLC's replay raised an undefined name, whose exit no run has shown".to_string()
             }),
-            Self::Unclassified { invariant, .. } => Some(format!(
+            Self::Unclassified { invariant, .. } => reads_class.then(|| format!(
                 "TLC's replay raised an error evaluating invariant {invariant} on another successor, whose class no pass told"
             )),
+            Self::Unclassed { why, .. } => reads_class.then(|| why.clone()),
             Self::Unknown(why) => Some(why.clone()),
         }
     }
@@ -687,7 +718,7 @@ impl ContinuedRaise {
         if self.exit_known() {
             return None;
         }
-        Some(match self.replay.unsettled() {
+        Some(match self.replay.unsettled(CheckMode::Continue) {
             Some(why) => why,
             None => format!("the class of the error evaluating invariant {name} is not known"),
         })
@@ -3397,14 +3428,48 @@ mod tests {
         // never TLC's 76 for a replay no pass told, and the check stops before it reports
         assert_eq!(bfs(InvariantReplay::unreplayed()), 1);
         assert_eq!(bfs(raised(RaisedKind::Undefined)), 1);
-        assert!(raised(RaisedKind::Undefined).unsettled().is_some());
-        assert_eq!(raised(RaisedKind::Module).unsettled(), None);
-        // DFID prints the replay's error and drops it
-        let dfid = Verdict::Error(EvalError::Invariant {
-            name: "Inv".into(),
-            replay: raised(RaisedKind::Module),
-        });
-        assert_eq!(dfid.exit_code(Mode::Dfid), 76);
+        assert!(
+            raised(RaisedKind::Undefined)
+                .unsettled(CheckMode::Bfs)
+                .is_some()
+        );
+        assert_eq!(raised(RaisedKind::Module).unsettled(CheckMode::Bfs), None);
+        // a false check ends the breadth-first replay with no exit of its own
+        assert_eq!(bfs(InvariantReplay::Violated(ViolatedCheck::Invariant)), 76);
+        // TLC 2026.11.28 `-dfid 3`: the replay's first failed check records its own code,
+        // whatever the class of an error, and `-dfid 2` stops in its last level, with none
+        let dfid = |replay: InvariantReplay| {
+            Verdict::Error(EvalError::Invariant {
+                name: "Inv".into(),
+                replay,
+            })
+            .exit_code(Mode::Dfid)
+        };
+        assert_eq!(dfid(raised(RaisedKind::Module)), 76);
+        assert_eq!(dfid(InvariantReplay::Quiet), 76);
+        assert_eq!(dfid(InvariantReplay::Skipped), 76);
+        assert_eq!(
+            dfid(InvariantReplay::Violated(ViolatedCheck::Invariant)),
+            12
+        );
+        let next =
+            runner(serde_json::json!({"outcome": "raised", "check": "next", "kind": "error"}));
+        assert_eq!(dfid(next.clone()), 255);
+        assert_eq!(next.unsettled(CheckMode::Dfid), None);
+        // the breadth-first replay reads the class, which the compiled model does not tell
+        assert_eq!(bfs(next.clone()), 1);
+        assert!(next.unsettled(CheckMode::Bfs).is_some());
+        let unnamed =
+            runner(serde_json::json!({"outcome": "raised", "check": "invariant", "name": "Inv"}));
+        assert_eq!(dfid(unnamed.clone()), 76);
+        assert_eq!(bfs(unnamed), 1);
+        // a replay the run could not follow is refused in either
+        assert_eq!(dfid(InvariantReplay::unreplayed()), 1);
+        assert!(
+            InvariantReplay::unreplayed()
+                .unsettled(CheckMode::Dfid)
+                .is_some()
+        );
 
         // the runner names the class, or the successor whose class the generator tells
         assert_eq!(
@@ -3428,10 +3493,25 @@ mod tests {
             runner(serde_json::json!({"outcome": "quiet"})),
             InvariantReplay::Quiet
         );
+        assert_eq!(
+            runner(serde_json::json!({"outcome": "skipped"})),
+            InvariantReplay::Skipped
+        );
+        assert_eq!(
+            runner(serde_json::json!({"outcome": "violated", "check": "action_property"})),
+            InvariantReplay::Violated(ViolatedCheck::ActionProperty)
+        );
+        assert!(matches!(
+            runner(serde_json::json!({"outcome": "violated", "check": "next"})),
+            InvariantReplay::Unknown(_)
+        ));
         // a compiled model's evaluation error computing a successor may be a module's
         assert!(matches!(
             runner(serde_json::json!({"outcome": "raised", "check": "next", "kind": "error"})),
-            InvariantReplay::Unknown(_)
+            InvariantReplay::Unclassed {
+                check: ReplayCheck::Next,
+                ..
+            }
         ));
         assert!(matches!(
             runner(serde_json::json!({"outcome": "unknown", "why": "w"})),

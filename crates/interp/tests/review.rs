@@ -1831,7 +1831,7 @@ fn an_invariant_error_on_a_successor_follows_tlcs_replay_of_the_step() {
     // the state is queued (exit 76)
     let core = Replay::Raised {
         check: ReplayCheck::Invariant,
-        kind: RaisedKind::Core,
+        kind: Some(RaisedKind::Core),
     };
     for (module, replay, queue) in [
         ("ReplaySubset", core, 0),

@@ -1502,6 +1502,40 @@ pub fn pruned_init<St>(target: Target, j: usize) -> Path<St> {
     }
 }
 
+/// The slots of one expansion of a state, as a second expansion names them
+pub(crate) struct ExpansionSlots<St> {
+    /// Each successor the constraints keep, with the slot that built it, in the order
+    /// `successors` emits them and as many times
+    pub kept: Vec<(u32, St)>,
+    /// The slot and failure code of each pruned successor that fails a check TLC still makes
+    /// on it, in the order `successors` reports them
+    pub pruned: Vec<(u32, u32)>,
+    /// The action that overflows first, kept and pruned successors alike
+    pub overflow: Option<OverflowAction>,
+}
+
+/// The slots of the expansion of `s`, a state at TLC `level`, which the search just ran. None
+/// for a model that writes TLC's registers, whose second expansion would read them as the
+/// first left them
+pub(crate) fn expansion_slots<P: Spec>(s: &P::St, level: u64) -> Option<ExpansionSlots<P::St>> {
+    if crate::generated::writes_registers::<P>() {
+        return None;
+    }
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    crate::rt::set_thread_level(None);
+    crate::rt::set_level(level);
+    let mut kept = Vec::new();
+    crate::rt::expand_begin();
+    P::traced_successors(s, &mut |k, t| kept.push((k, *t)));
+    let mut pruned = Vec::new();
+    crate::rt::expand_begin();
+    P::traced_pruned(s, &mut |k, c, _| pruned.push((k, c)));
+    crate::rt::expand_begin();
+    let overflow = P::overflow_action(s, PrunedChecks::Checked);
+    crate::rt::mute(was);
+    Some(ExpansionSlots { kept, pruned, overflow })
+}
+
 /// The first slot that builds `to` from `from`, or None when no action of Next does
 fn slot_between<P: Spec>(from: &P::St, to: &P::St) -> Option<u32> {
     let mut slot = None;

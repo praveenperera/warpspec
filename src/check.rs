@@ -4,6 +4,7 @@ use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
+use warpspec_abi::UNSETTLED_REPLAY;
 use warpspec_abi::check_order::CheckMode;
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
@@ -1019,25 +1020,31 @@ fn simulated_constraint_error(
     .with_hint("check the spec without -simulate, whose search checks the constraints before the invariants as TLC's does"))
 }
 
-/// The stop of a breadth-first check whose invariant failed to evaluate on a successor where
-/// no pass told what TLC's replay of the step raises first, which gives TLC's exit: warpspec
-/// never reports TLC's 76 in its place
+/// The stop of a breadth-first or depth-first check whose invariant failed to evaluate on a
+/// successor where no pass told what TLC's replay of the step meets first, which gives
+/// TLC's exit: warpspec never reports TLC's 76 in its place
 fn unsettled_replay(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
     let Verdict::Error(EvalError::Invariant { name, replay }) = verdict else {
         return None;
     };
-    if draft.mode != Mode::Exhaustive {
-        return None;
-    }
-    let why = replay.unsettled()?;
+    let (mode, hint) = match draft.mode {
+        Mode::Exhaustive => (
+            CheckMode::Bfs,
+            "check this spec with --cpu-backend interp, or with TLC",
+        ),
+        // the interpreter runs no depth-first search
+        Mode::Dfid => (CheckMode::Dfid, "check this spec with TLC"),
+        Mode::Simulate => return None,
+    };
+    let why = replay.unsettled(mode)?;
     Some(
         Stop::new(
             StopKind::Runner,
             format!(
-                "evaluating invariant {name} failed on a successor, and warpspec cannot tell what TLC's replay of the step raises, which gives TLC's exit: {why}"
+                "evaluating invariant {name} failed on a successor, and {UNSETTLED_REPLAY}, which gives TLC's exit: {why}"
             ),
         )
-        .with_hint("check this spec with --cpu-backend interp, or with TLC"),
+        .with_hint(hint),
     )
 }
 

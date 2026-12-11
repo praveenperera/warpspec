@@ -12,7 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value as Json, json};
 use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::{
-    CheckMode, InvariantScan, KeepCallStack, ReplayCheck, ReplayFalse, ReplayRule,
+    CheckMode, InvariantScan, KeepCallStack, ReplayCheck, ReplayFalse, ReplayRule, ViolatedCheck,
 };
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
@@ -4449,7 +4449,7 @@ impl<'m, 'p> Search<'m, 'p> {
             return match (&phase, kind) {
                 (ReplayPhase::Checking { queued: 0 }, Some(kind)) => Ok(Replay::Raised {
                     check: ReplayCheck::Next,
-                    kind,
+                    kind: Some(kind),
                 }),
                 _ => Err(match f.fault {
                     u @ (Fault::Unsupported(_) | Fault::MaybeEval(_)) => u,
@@ -4535,7 +4535,7 @@ impl<'m, 'p> Search<'m, 'p> {
             match self.invariants(St::Full(&t), depth + 1).map_err(placed)? {
                 None => {}
                 Some((k, Breach::False)) => match on_false {
-                    ReplayFalse::Ends => return stop(Replay::Quiet),
+                    ReplayFalse::Ends => return stop(Replay::Violated(ViolatedCheck::Invariant)),
                     // `-continue` reports it and goes on, queueing the state
                     ReplayFalse::PassesOver => {
                         let name = self.prog.invariants[k].0.clone();
@@ -4559,7 +4559,10 @@ impl<'m, 'p> Search<'m, 'p> {
                             true => ReplayCheck::Invariant,
                             false => ReplayCheck::PrunedInvariant,
                         };
-                        return stop(Replay::Raised { check, kind });
+                        return stop(Replay::Raised {
+                            check,
+                            kind: Some(kind),
+                        });
                     }
                     None => return Err(refused(&message)),
                 },
@@ -4570,7 +4573,7 @@ impl<'m, 'p> Search<'m, 'p> {
             .is_some()
             && on_false == ReplayFalse::Ends
         {
-            return stop(Replay::Quiet);
+            return stop(Replay::Violated(ViolatedCheck::ActionProperty));
         }
         if kept && unseen {
             *queued += 1;
@@ -4588,7 +4591,7 @@ impl<'m, 'p> Search<'m, 'p> {
         match mode.replay_rule() {
             ReplayRule::Override { on_false } => on_false,
             // both modes replay to place the error
-            ReplayRule::PrintOnly | ReplayRule::Off => ReplayFalse::Ends,
+            ReplayRule::Recorded | ReplayRule::Off => ReplayFalse::Ends,
         }
     }
 
@@ -4674,7 +4677,9 @@ impl<'m, 'p> Search<'m, 'p> {
                         // replay that changes its exit is the one its liveness step skipped
                         keep_call_stack: match replay {
                             Replay::Skipped => KeepCallStack::Cleared,
-                            Replay::Quiet | Replay::Raised { .. } => KeepCallStack::Kept,
+                            Replay::Quiet | Replay::Violated(_) | Replay::Raised { .. } => {
+                                KeepCallStack::Kept
+                            }
                         },
                     },
                     Some(t),

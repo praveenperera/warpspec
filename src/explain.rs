@@ -25,6 +25,7 @@ use crate::outcome::{
 };
 use crate::report::{Draft, Mode, describe};
 use warpspec_abi::RaisedKind;
+use warpspec_abi::check_order::CheckMode;
 
 /// Where the check failed, for the generator's request
 enum Site {
@@ -383,13 +384,18 @@ pub fn apply(
             )
         );
         // TLC's integer overflow is the invariant's own error, and the exit of a replay that
-        // raised after it takes its message where warpspec has no verdict for both; only a
-        // breadth-first check's replay sets the exit, as DFID's prints and a simulation has
+        // replaced its code takes its message where warpspec has no verdict for both; a
+        // breadth-first or depth-first check's replay sets the exit, as a simulation has
         // none, and a pruned successor's replay raises that overflow again first, as the
         // siblings before it passed
+        let replay_mode = match draft.mode {
+            Mode::Exhaustive => Some(CheckMode::Bfs),
+            Mode::Dfid => Some(CheckMode::Dfid),
+            Mode::Simulate => None,
+        };
         if let Verdict::Error(EvalError::Invariant { replay, .. }) = verdict
-            && draft.mode == Mode::Exhaustive
-            && !matches!(replay, InvariantReplay::Quiet | InvariantReplay::Skipped)
+            && let Some(mode) = replay_mode
+            && replay.exit(mode, None) != InvariantReplay::Quiet.exit(mode, None)
             && !matches!(site, Site::Invariant { pruned: true, .. })
             && !pruned_end
         {

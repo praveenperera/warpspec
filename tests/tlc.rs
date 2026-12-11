@@ -4011,6 +4011,40 @@ fn refuses_errors_it_cannot_reproduce() {
     }
 }
 
+/// A generation stop prints the generator's reason and then a fixed hint, which tells it apart
+/// from a runner failure in TLC-format output: the generator refuses a value that may hold a
+/// set TLC cannot fingerprint
+#[test]
+fn a_generation_stop_carries_its_hint() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(
+        work.path().join("GenStop.tla"),
+        "---- MODULE GenStop ----\nEXTENDS Naturals, Sequences\nVARIABLE x\n\
+         Init == x \\in {<<{1}, {1, 2}>>, <<{{1}}, {}>>}\nNext == x' = SubSeq(x, 1, 1)\n====\n",
+    )
+    .expect("write the spec");
+    std::fs::write(work.path().join("GenStop.cfg"), "INIT Init\nNEXT Next\n")
+        .expect("write the cfg");
+    // -dfid keeps the check off the interpreter, which declines it
+    let out = tlc_in(work.path(), &["-dfid", "3", "GenStop.tla"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    let error = text
+        .lines()
+        .position(|l| l.starts_with("Error: "))
+        .unwrap_or_else(|| panic!("no error line:\n{text}"));
+    let lines: Vec<&str> = text.lines().collect();
+    assert!(
+        lines[error].contains("may hold a set TLC cannot fingerprint"),
+        "{text}"
+    );
+    assert_eq!(
+        lines.get(error + 1).copied(),
+        Some(format!("hint: {}", warpspec_abi::GENERATION_STOP_HINT).as_str()),
+        "{text}"
+    );
+}
+
 /// Under the cfg's VIEW, `warpspec tlc` checks in one worker's queue order, as TLC's default of
 /// one worker does, whether `-workers 1` is given or not: TLC 2026.11.28 passes
 /// ViewSharedFrontier with 4 states generated and 3 distinct, reports ViewFrontierFail's Inv

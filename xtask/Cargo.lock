@@ -923,6 +923,7 @@ dependencies = [
  "tar",
  "tempfile",
  "toml",
+ "warpspec-abi",
  "warpspec-lir",
  "warpspec-pcal",
  "warpspec-ptx",

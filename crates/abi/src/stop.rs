@@ -72,6 +72,21 @@ impl StopKind {
     }
 }
 
+/// Hint line `warpspec tlc` prints under every generation stop, so a caller that reads only
+/// TLC-format output can tell the generator's refusal from a runner failure without matching
+/// the generator's own wording
+pub const GENERATION_STOP_HINT: &str =
+    "warpspec stopped while generating its model of this spec; check it with TLC";
+
+/// Text of the runner stop warpspec gives when an invariant failed to evaluate on a
+/// successor and it cannot tell what TLC's replay of the step meets, which sets TLC's exit
+pub const UNSETTLED_REPLAY: &str = "warpspec cannot tell what TLC's replay of the step meets";
+
+/// Text of the runner stop warpspec gives when a depth-first search cannot tell which of a
+/// state's failures TLC's action-at-a-time expansion meets first
+pub const UNSETTLED_DFID_ORDER: &str =
+    "warpspec cannot tell which failure TLC's depth-first search meets first";
+
 /// Which capacity limit stopped a runner.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum CapacityKind {

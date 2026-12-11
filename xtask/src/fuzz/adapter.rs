@@ -23,6 +23,7 @@ use color_eyre::eyre::{Context, Result, eyre};
 use regex::Regex;
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
+use warpspec_abi::{GENERATION_STOP_HINT, UNSETTLED_DFID_ORDER, UNSETTLED_REPLAY};
 
 use super::corpus::Verdict;
 use crate::util::{self, Waited};
@@ -127,17 +128,23 @@ impl Outcome {
     }
 
     /// The adapter's output: the tag line, then, for a pass, TLC's statistics line, which
-    /// FuzzTLA reads into the entry's distinct-state count
+    /// FuzzTLA reads into the entry's distinct-state count, or, for a failure, TLC's `Error:`
+    /// line, which FuzzTLA reads into the entry's failure detail
     pub fn render(&self) -> String {
         let mut out = format!("{TAG} {self}\n");
-        if let Self::Passed {
-            generated,
-            distinct,
-        } = self
-        {
-            out.push_str(&format!(
+        match self {
+            Self::Passed {
+                generated,
+                distinct,
+            } => out.push_str(&format!(
                 "{generated} states generated, {distinct} distinct states found, 0 states left on queue.\n"
-            ));
+            )),
+            // FuzzTLA reads a TLC-style checker's failure detail from its first `Error:` line,
+            // which tells TLC's integer limit apart from the spec's own errors
+            Self::EvalError { message, .. } | Self::Rejected { message, .. } => {
+                out.push_str(&format!("Error: {message}\n"));
+            }
+            _ => {}
         }
         out
     }
@@ -395,7 +402,10 @@ impl Outcome {
                         reason: Refusal::Capacity,
                         message: msg,
                     }
-                } else if is_explicit_tlc_refusal(&msg.to_ascii_lowercase()) {
+                } else if is_explicit_tlc_refusal(&msg.to_ascii_lowercase())
+                    || generation_stop(&combined)
+                    || sound_runner_refusal(&msg)
+                {
                     Self::Refused {
                         reason: Refusal::Unsupported,
                         message: msg,
@@ -557,6 +567,15 @@ fn is_explicit_tlc_refusal(lower_error_line: &str) -> bool {
     .any(|needle| lower_error_line.contains(needle))
 }
 
+/// Whether `warpspec tlc`'s output marks its stop as the generator's: it prints
+/// [`GENERATION_STOP_HINT`] under every generation stop, whatever the generator's wording
+fn generation_stop(output: &str) -> bool {
+    output
+        .lines()
+        .filter_map(|l| l.trim().strip_prefix("hint:"))
+        .any(|h| h.trim() == GENERATION_STOP_HINT)
+}
+
 /// A generation stop's message that is a Rust panic, signal termination, or silent exit:
 /// warpspec writes `"no error message"`, `"the generator was killed by a signal: ..."`, or
 /// `"the generator stopped with exit code ..."` when the generator dies without a typed refusal
@@ -572,14 +591,17 @@ pub(crate) fn generator_crashed(message: &str) -> bool {
 /// A runner stop where warpspec declines to answer because it cannot tell what TLC would
 /// answer: whether TLC recovers or rebuilds the counterexample's earlier states (under VIEW or
 /// SYMMETRY with a CONSTRAINT), TLC's totals where the search stopped, a simulation whose
-/// constraint raised an error TLC checks in another order, or a storage mode the cfg's VIEW
-/// rules out. Every other runner stop, such as
+/// constraint raised an error TLC checks in another order, a storage mode the cfg's VIEW
+/// rules out, what TLC's replay of a step whose invariant raised meets, or which failure TLC's
+/// depth-first search meets first. Every other runner stop, such as
 /// the compiled pipeline and the interpreter disagreeing or a runner that died, is a fault
 pub(crate) fn sound_runner_refusal(message: &str) -> bool {
     (message.contains("whether TLC ") && message.contains(" is not known"))
         || message.contains("warpspec cannot give TLC's totals where its search stopped")
         || message.contains("so warpspec cannot answer as TLC does")
         || message.contains("under the cfg's VIEW is not supported")
+        || message.contains(UNSETTLED_REPLAY)
+        || message.contains(UNSETTLED_DFID_ORDER)
 }
 
 /// A generation stop on an initial value outside the range or shape warpspec inferred for its
@@ -1273,5 +1295,89 @@ mod tests {
             Outcome::from_tlc_output("", "killed", None),
             Outcome::Fault { kind, .. } if kind == "process"
         ));
+    }
+
+    #[test]
+    fn a_tlc_generation_stop_or_unsettled_replay_is_a_refusal() {
+        let refused = |out: &str| match Outcome::from_tlc_output(out, "", Some(1)) {
+            Outcome::Refused {
+                reason: Refusal::Unsupported,
+                message,
+            } => message,
+            other => panic!("{out:?} gave {other:?}"),
+        };
+        // the generator's own wording varies; the hint `warpspec tlc` prints under it does not
+        for why in [
+            "x: no TypeOK type, and Init does not enumerate before a layout: unbounded",
+            "no `x \\in S` or `x \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: x",
+            "a value of type Seq may hold a set TLC cannot fingerprint, which the generator does not check where a state stores it",
+            "SubSeq of a sequence whose element has no packed type: x",
+            "CASE with no arm that can hold, and its last arm does not stage: x",
+        ] {
+            let out = format!(
+                "warpspec 0.3.1\nStarting...\nError: {why}\nhint: {GENERATION_STOP_HINT}\nFinished in 53ms\n"
+            );
+            assert_eq!(refused(&out), why);
+            // without the hint the same text is no known refusal
+            assert!(matches!(
+                Outcome::from_tlc_output(&format!("Error: {why}\n"), "", Some(1)),
+                Outcome::Fault { kind, message } if kind == "process" && message.starts_with("unrecognized")
+            ));
+        }
+        // a generator that crashed is a fault even under the hint
+        assert!(matches!(
+            Outcome::from_tlc_output(
+                &format!("Error: no error message\nhint: {GENERATION_STOP_HINT}\n"),
+                "",
+                Some(1)
+            ),
+            Outcome::Fault { kind, .. } if kind == "process"
+        ));
+        let replay = format!(
+            "evaluating invariant Inv failed on a successor, and {UNSETTLED_REPLAY}, which gives TLC's exit: two slots of action A"
+        );
+        assert_eq!(
+            refused(&format!(
+                "Error: {replay}\nhint: check this spec with TLC\n"
+            )),
+            replay
+        );
+        let dfid = format!("{UNSETTLED_DFID_ORDER}: two slots of one action raise");
+        assert_eq!(refused(&format!("Error: {dfid}\n")), dfid);
+        // the same stops through `warpspec check --json`
+        for message in [replay, dfid] {
+            let report = serde_json::json!({
+                "result": "stopped",
+                "exit_code": 1,
+                "error": {"kind": "runner", "message": message, "hint": "check this spec with TLC"},
+            });
+            assert!(matches!(
+                Outcome::from_report(&report.to_string(), Some(1)),
+                Outcome::Refused {
+                    reason: Refusal::Unsupported,
+                    ..
+                }
+            ));
+        }
+    }
+
+    #[test]
+    fn a_failure_renders_tlcs_error_line_for_fuzztlas_detail() {
+        let too_big = Outcome::from_tlc_output(
+            "Error: TLC can't handle a number this big.\n",
+            "",
+            Some(255),
+        );
+        assert_eq!(
+            too_big.render(),
+            format!(
+                "{TAG} error exit=255 TLC can't handle a number this big.\nError: TLC can't handle a number this big.\n"
+            )
+        );
+        let refused = Outcome::Refused {
+            reason: Refusal::Unsupported,
+            message: "x".into(),
+        };
+        assert_eq!(refused.render(), format!("{TAG} refused unsupported: x\n"));
     }
 }

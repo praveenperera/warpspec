@@ -21,6 +21,18 @@
 //! When a successor fails an invariant, a state deadlocks or expanding it overflows, the stack
 //! holds the path from an initial state, which is a shortest one: that is the counterexample,
 //! with no second search
+//!
+//! TLC's worker computes Next one action at a time (`ITool.getNextStates(Action, TLCState)`)
+//! and checks an action's successors only once it has all of them, so an error computing a
+//! successor beats a failed check on an earlier successor of the same action, while this
+//! search checks the successors in the order Next emits them. A slot belongs to one of TLC's
+//! actions, and slots TLC names apart are in different actions, so where an error follows a
+//! failed check in another slot of the same name the search cannot tell which TLC meets first
+//! and stops. Where an invariant raised and a deeper level is left, TLC expands the state
+//! again and the first check that fails there gives the exit ([`ReplayRule::Recorded`],
+//! [`Search::replay`])
+//!
+//! [`ReplayRule::Recorded`]: warpspec_abi::check_order::ReplayRule::Recorded
 
 use std::collections::hash_map::Entry;
 use std::time::Instant;
@@ -30,11 +42,11 @@ use serde_json::{Value, json};
 
 use crate::Totals;
 use crate::check_order::{
-    Beside, DfidInitStop, PrunedCheck, check_pre_init_eval, deadlock_on_expansion,
-    overflow_beats_invariant, walk_init_dfid,
+    Beside, DfidInitStop, PrunedCheck, REPLAY_OVERFLOW, ReplayCheck, ReplaySeen, ViolatedCheck,
+    check_pre_init_eval, deadlock_on_expansion, overflow_beats_invariant, walk_init_dfid,
 };
-use crate::generated::{Cause, GenSink, InvFailure, RaisedOn, Spec, Stopped, summary};
-use crate::trace::{self, FpMap, Target};
+use crate::generated::{Cause, GenSink, InvFailure, OverflowAction, Raised, RaisedOn, Spec, Stopped, summary};
+use crate::trace::{self, ExpansionSlots, FpMap, FpSet, Target};
 
 /// What the search knows of one state
 #[derive(Clone, Copy, Debug)]
@@ -72,16 +84,18 @@ struct Collect<St> {
     /// The codes of the checks pruned successors fail, each with the number of kept
     /// successors Next emitted before it, so they keep Next's order
     pruned: Vec<(usize, u32)>,
+    /// How many successors failed to compute or left the encoding
+    overflows: u32,
 }
 
 impl<St> Collect<St> {
     fn new() -> Self {
-        Self { out: Vec::new(), gen_all: 0, gen_in: 0, overflow: false, overflow_at: None, gen_before_overflow: 0, pruned: Vec::new() }
+        Self { out: Vec::new(), gen_all: 0, gen_in: 0, overflow: false, overflow_at: None, gen_before_overflow: 0, pruned: Vec::new(), overflows: 0 }
     }
 
     fn clear(&mut self) {
         self.out.clear();
-        (self.gen_all, self.gen_in, self.overflow, self.overflow_at, self.gen_before_overflow) = (0, 0, false, None, 0);
+        (self.gen_all, self.gen_in, self.overflow, self.overflow_at, self.gen_before_overflow, self.overflows) = (0, 0, false, None, 0, 0);
         self.pruned.clear();
     }
 }
@@ -99,6 +113,7 @@ impl<St: Copy> GenSink<St> for Collect<St> {
 
     fn overflow(&mut self) {
         self.overflow = true;
+        self.overflows = self.overflows.saturating_add(1);
         if self.overflow_at.is_none() {
             self.overflow_at = Some(self.out.len());
             // `generated` already counted the successor that failed
@@ -115,12 +130,13 @@ impl<St: Copy> GenSink<St> for Collect<St> {
 enum Failure<St> {
     /// The last state of the path fails the invariant with this `invariants_hold` code;
     /// `beside` says whether a successor Next emitted before it overflowed, which may fail an
-    /// invariant first in a wider layout, as a level's overflow beside its failed invariant may
-    Invariant { code: u32, states: Vec<St>, beside: Beside },
+    /// invariant first in a wider layout, as a level's overflow beside its failed invariant may.
+    /// For an error, what TLC's replay of the state before it met, where TLC replays it
+    Invariant { code: u32, states: Vec<St>, beside: Beside, replay: Option<ReplaySeen> },
     /// A successor CONSTRAINT or ACTION_CONSTRAINT prunes from the last state of the path
-    /// fails the invariant with this code, which TLC checks on it all the same; `beside` as
-    /// for `Invariant`
-    PrunedInvariant { code: u32, states: Vec<St>, beside: Beside },
+    /// fails the invariant with this code, which TLC checks on it all the same; `beside` and
+    /// `replay` as for `Invariant`
+    PrunedInvariant { code: u32, states: Vec<St>, beside: Beside, replay: Option<ReplaySeen> },
     /// The initial state at this index of `SpecMeta::init_pruned` fails the invariant with this code
     PrunedInit(u32, usize),
     /// The last state of the path has no successor
@@ -129,6 +145,8 @@ enum Failure<St> {
     Encoding(Vec<St>),
     /// Init stopped after checking earlier initial states (a CONSTRAINT or VIEW error)
     InitStop(Report),
+    /// The search cannot tell which failure TLC meets first expanding the path's last state
+    Unsettled(&'static str),
 }
 
 /// The counts TLC reports when it stops on an error computing a successor: its depth-first
@@ -166,6 +184,251 @@ impl Replay {
             Self::No => 1,
             Self::CallStack => 2,
         }
+    }
+}
+
+/// A failed check of one expansion, by where Next emitted its successor
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Met {
+    /// The kept successor at this index of the expansion's successors
+    Kept(usize),
+    /// The pruned successor at this index of the failures the expansion reported
+    Pruned(usize),
+}
+
+/// Where a failed check falls in TLC's order of an expansion
+enum Order {
+    /// It is TLC's, with what TLC's replay met where it raised an error
+    Stands(Option<ReplaySeen>),
+    /// An error computing a later successor of the same action is TLC's, as TLC computes all
+    /// of an action's successors before it checks any
+    NextFirst,
+    /// Which of the two TLC meets first is unknown, for the reason given
+    Unknown(&'static str),
+}
+
+/// What comes first after an event of an expansion among the successors Next failed to
+/// compute and the pruned ones a slot cut short
+enum NextAfter {
+    /// None comes after it
+    Nothing,
+    /// The first left warpspec's encoding, which TLC computes, and none follows
+    Limit,
+    /// The first is an error TLC raises too, computing a successor in this slot
+    Raised { slot: u32 },
+    /// It is unknown, for the reason given
+    Unknown(&'static str),
+}
+
+/// Why the order is unknown where an error computing a successor follows a failed check in
+/// another slot TLC gives the same name
+const SAME_NAME: &str = "an error computing a successor follows a failed check of an earlier successor in a slot of the same name, and TLC, which computes all of an action's successors before it checks any under -dfid, meets the error first only where both are in one of its actions, which the model does not say";
+
+/// Why the order is unknown where the model cannot name the slots of an expansion
+const UNNAMED: &str = "an error computing a successor follows a failed check of an earlier successor, and the model cannot name their slots, which tell whether TLC, which computes all of an action's successors before it checks any under -dfid, meets the error first";
+
+/// Why the order is unknown where an error computing a successor and a pruned successor fail
+/// at the same place
+const TIED: &str = "an error computing a successor and a failed check of a pruned successor come at the same place among the successors, and the model does not say which TLC meets first";
+
+/// Why the order is unknown where more successors fail to compute past one left the encoding
+const PAST_LIMIT: &str = "a successor left warpspec's state encoding after a failed check, and another failed to compute after it, which TLC meets first where it is in the failed check's action";
+
+/// Why TLC's replay is unknown where the model writes TLC's registers
+const REGISTERS: &str = "the model writes TLC's registers, which TLC's replay of the step reads as the search left them";
+
+/// The name of the invariant check code `code` names
+fn inv_name<P: Spec>(code: u32) -> Option<&'static str> {
+    let index = (code & warpspec_abi::INV_CODE_MASK).checked_sub(1)? as usize;
+    P::meta().invariant_names.get(index).copied()
+}
+
+/// One expansion as the search collected it, and its slots once a second expansion named them
+struct Expansion<'a, P: Spec> {
+    s: &'a P::St,
+    /// TLC's level of `s`
+    level: u64,
+    out: &'a [P::St],
+    pruned: &'a [(usize, u32)],
+    /// How many kept successors Next emitted before the first it failed to compute
+    next_at: Option<usize>,
+    /// How many successors Next failed to compute
+    overflows: u32,
+    slots: Option<Option<ExpansionSlots<P::St>>>,
+}
+
+impl<P: Spec> Expansion<'_, P> {
+    /// Where `met` falls among the expansion's events: kept successor `i` after the pruned
+    /// ones and the failure Next reported with `i` kept successors before them
+    fn key(&self, met: Met) -> (usize, u8, usize) {
+        match met {
+            Met::Kept(i) => (i, 1, 0),
+            Met::Pruned(m) => (self.pruned[m].0, 0, m),
+        }
+    }
+
+    fn slots(&mut self) -> Option<&ExpansionSlots<P::St>> {
+        if self.slots.is_none() {
+            let named = trace::expansion_slots::<P>(self.s, self.level);
+            // the search's own level, which the checks after this one read
+            crate::rt::set_thread_level(Some(self.level));
+            self.slots = Some(named);
+        }
+        self.slots.as_ref().and_then(Option::as_ref)
+    }
+
+    /// The slot that built `met`'s successor, where a second expansion names the same one
+    fn slot(&mut self, met: Met) -> Option<u32> {
+        let (out, pruned) = (self.out, self.pruned);
+        let slots = self.slots()?;
+        match met {
+            Met::Kept(i) => {
+                let same = slots.kept.len() == out.len() && slots.kept.iter().zip(out).all(|((_, a), b)| a.as_ref() == b.as_ref());
+                same.then(|| slots.kept[i].0)
+            }
+            Met::Pruned(m) => {
+                let same = slots.pruned.len() == pruned.len() && slots.pruned.iter().zip(pruned).all(|((_, a), (_, b))| a == b);
+                same.then(|| slots.pruned[m].0)
+            }
+        }
+    }
+
+    /// The first error computing a successor, or pruned one cut short, after `met`, where
+    /// none comes before it
+    fn next_after(&mut self, met: Met) -> NextAfter {
+        let key = self.key(met);
+        // the first failure Next reported comes before kept successor `a`, beside the pruned
+        // ones reported with as many kept before them
+        let own = match self.next_at {
+            Some(a) if a > key.0 => Some(a),
+            Some(a) if a == key.0 && key.1 == 0 => return NextAfter::Unknown(TIED),
+            _ => None,
+        };
+        let cut: Vec<(usize, u8, usize)> = (0..self.pruned.len())
+            .filter(|&m| PrunedCheck::parse(self.pruned[m].1) == PrunedCheck::Truncated)
+            .map(|m| self.key(Met::Pruned(m)))
+            .filter(|c| *c > key)
+            .collect();
+        let after = cut.len() as u64 + own.map_or(0, |_| u64::from(self.overflows));
+        let own_first = match (own, cut.first()) {
+            (None, None) => return NextAfter::Nothing,
+            (Some(_), None) => true,
+            (None, Some(_)) => false,
+            (Some(a), Some(c)) if a == c.0 => return NextAfter::Unknown(TIED),
+            (Some(a), Some(c)) => a < c.0,
+        };
+        let limit = if after > 1 { NextAfter::Unknown(PAST_LIMIT) } else { NextAfter::Limit };
+        if !own_first {
+            return limit;
+        }
+        match self.slots().map(|x| x.overflow) {
+            Some(Some(OverflowAction::Slot { slot, fault, .. })) => match Raised::of(Some(fault)) {
+                Some(_) => NextAfter::Raised { slot },
+                None => limit,
+            },
+            _ => NextAfter::Unknown(UNNAMED),
+        }
+    }
+
+    /// Where failed check `met` falls in TLC's order, where nothing before it failed to
+    /// compute
+    fn order(&mut self, met: Met) -> Order {
+        match self.next_after(met) {
+            NextAfter::Nothing | NextAfter::Limit => Order::Stands(None),
+            NextAfter::Unknown(why) => Order::Unknown(why),
+            NextAfter::Raised { slot: e } => match self.slot(met) {
+                None => Order::Unknown(UNNAMED),
+                Some(f) if f == e => Order::NextFirst,
+                Some(f) => {
+                    let names = P::meta().slot_names;
+                    match (names.get(f as usize), names.get(e as usize)) {
+                        (Some(a), Some(b)) if a != b => Order::Stands(None),
+                        _ => Order::Unknown(SAME_NAME),
+                    }
+                }
+            },
+        }
+    }
+
+    /// What TLC's replay meets where failed check `met` ends it with `outcome`: that, unless an
+    /// error computing a later successor of the same action comes first
+    fn ended(&mut self, met: Met, outcome: ReplaySeen) -> ReplaySeen {
+        match self.order(met) {
+            Order::Stands(_) => outcome,
+            Order::NextFirst => self.next_raised(),
+            Order::Unknown(why) => ReplaySeen::Unknown(why),
+        }
+    }
+
+    /// TLC's replay meeting the error Next raised computing a successor, which it records as
+    /// EC 1000, whatever its class
+    fn next_raised(&mut self) -> ReplaySeen {
+        match self.slots().map(|x| x.overflow) {
+            Some(Some(OverflowAction::Slot { fault, .. })) => match Raised::of(Some(fault)) {
+                Some(raised) => ReplaySeen::Raised { check: ReplayCheck::Next, kind: Some(raised.kind()), name: None, state: None },
+                None => ReplaySeen::Unknown(REPLAY_OVERFLOW),
+            },
+            _ => ReplaySeen::Unknown(UNNAMED),
+        }
+    }
+
+    /// What TLC's replay of `s` meets past kept successor `j`, whose invariant raised, against
+    /// the fingerprints `marks` the search holds: TLC finds every successor up to `j` seen,
+    /// computes the rest action by action and checks each it has not seen, a pruned one every
+    /// time, until a check fails or Next raises (`DFIDModelChecker.doNext` with `done` clear)
+    fn replay(&mut self, j: usize, marks: &Marks<P::Fp>) -> ReplaySeen {
+        if crate::generated::writes_registers::<P>() {
+            return ReplaySeen::Unknown(REGISTERS);
+        }
+        let was = crate::rt::mute(crate::rt::Mute::All);
+        let met = self.replay_past(j, marks);
+        crate::rt::mute(was);
+        met
+    }
+
+    fn replay_past(&mut self, j: usize, marks: &Marks<P::Fp>) -> ReplaySeen {
+        let n = self.out.len();
+        let mut fresh: FpSet<P::Fp> = FpSet::default();
+        for p in (j + 1)..=n {
+            let here: Vec<usize> = (0..self.pruned.len()).filter(|&m| self.pruned[m].0 == p).collect();
+            if self.next_at == Some(p) {
+                if !here.is_empty() {
+                    return ReplaySeen::Unknown(TIED);
+                }
+                return self.next_raised();
+            }
+            for m in here {
+                let outcome = match PrunedCheck::parse(self.pruned[m].1) {
+                    PrunedCheck::Invariant { code, .. } => match InvFailure::parse::<P>(code) {
+                        Ok(InvFailure::Violated(_)) => ReplaySeen::Violated(ViolatedCheck::Invariant),
+                        Ok(InvFailure::EvalError(_)) => ReplaySeen::Raised { check: ReplayCheck::PrunedInvariant, kind: None, name: inv_name::<P>(code), state: None },
+                        Ok(InvFailure::Overflow(_)) | Err(_) => ReplaySeen::Unknown(REPLAY_OVERFLOW),
+                    },
+                    PrunedCheck::Truncated => return ReplaySeen::Unknown(REPLAY_OVERFLOW),
+                    // the search checks no `[][A]_v` conjunct under -dfid
+                    PrunedCheck::Property { .. } => continue,
+                };
+                return self.ended(Met::Pruned(m), outcome);
+            }
+            let Some(t) = self.out.get(p) else {
+                break;
+            };
+            let fp = P::fp(t);
+            if marks.contains_key(&fp) || !fresh.insert(fp) {
+                continue;
+            }
+            let code = P::invariants_hold(t);
+            if code == 0 {
+                continue;
+            }
+            let outcome = match InvFailure::parse::<P>(code) {
+                Ok(InvFailure::Violated(_)) => ReplaySeen::Violated(ViolatedCheck::Invariant),
+                Ok(InvFailure::EvalError(_)) => ReplaySeen::Raised { check: ReplayCheck::Invariant, kind: None, name: inv_name::<P>(code), state: None },
+                Ok(InvFailure::Overflow(_)) | Err(_) => ReplaySeen::Unknown(REPLAY_OVERFLOW),
+            };
+            return self.ended(Met::Kept(p), outcome);
+        }
+        ReplaySeen::Quiet
     }
 }
 
@@ -244,11 +507,13 @@ impl<P: Spec> Search<P> {
         // TLC's level of `s`, which Init's states start at 1
         crate::rt::set_thread_level(Some(u64::from(depth) + 1));
         let n = P::successors(&s, self.inline, &mut self.sink);
+        // the first successor Next failed to compute, before the pruned ones cut short join it
+        let next_at = self.sink.overflow_at;
         let pruned = std::mem::take(&mut self.sink.pruned);
         let mut failed_pruned = None;
-        for &(at, code) in &pruned {
+        for (i, &(at, code)) in pruned.iter().enumerate() {
             match PrunedCheck::parse(code) {
-                PrunedCheck::Invariant { code: c, .. } if failed_pruned.is_none() => failed_pruned = Some((at, c)),
+                PrunedCheck::Invariant { code: c, .. } if failed_pruned.is_none() => failed_pruned = Some((i, at, c)),
                 PrunedCheck::Truncated => {
                     self.sink.overflow = true;
                     let first = self.sink.overflow_at.get_or_insert(at);
@@ -280,13 +545,22 @@ impl<P: Spec> Search<P> {
             // an overflow at the same place may come before the pruned successor, so it is
             // taken to: that only costs a wider rerun
             let overflow_at = self.sink.overflow_at;
-            if let Some((at, code)) = failed_pruned
+            if let Some((i, at, code)) = failed_pruned
                 && at <= j
             {
                 let beside = Beside::of(overflow_at, at, true);
+                let replay = match self.in_tlc_order(&s, depth, k, &out, next_at, Met::Pruned(i), code, beside) {
+                    Order::Stands(replay) => replay,
+                    Order::NextFirst => {
+                        self.sink.out = out;
+                        self.note_fault(before, depth, new_past_fault, Replay::of(k, self.max_depth));
+                        return Err(Failure::Encoding(self.path(None)));
+                    }
+                    Order::Unknown(why) => return Err(Failure::Unsettled(why)),
+                };
                 self.sink.out = out;
                 self.note_fault(before, depth, new_past_fault, Replay::of(k, self.max_depth));
-                return Err(Failure::PrunedInvariant { code, states: self.path(None), beside });
+                return Err(Failure::PrunedInvariant { code, states: self.path(None), beside, replay });
             }
 
             let tf = P::fp(t);
@@ -298,8 +572,17 @@ impl<P: Spec> Search<P> {
                 let code = P::invariants_hold(t);
                 if code != 0 {
                     let beside = Beside::of(overflow_at, j, false);
+                    let replay = match self.in_tlc_order(&s, depth, k, &out, next_at, Met::Kept(j), code, beside) {
+                        Order::Stands(replay) => replay,
+                        Order::NextFirst => {
+                            self.sink.out = out;
+                            self.note_fault(before, depth, new_past_fault, Replay::of(k, self.max_depth));
+                            return Err(Failure::Encoding(self.path(None)));
+                        }
+                        Order::Unknown(why) => return Err(Failure::Unsettled(why)),
+                    };
                     self.note_fault(before, depth, new_past_fault, Replay::of(k, self.max_depth));
-                    return Err(Failure::Invariant { code, states: self.path(Some(*t)), beside });
+                    return Err(Failure::Invariant { code, states: self.path(Some(*t)), beside, replay });
                 }
             }
 
@@ -309,12 +592,22 @@ impl<P: Spec> Search<P> {
             }
         }
 
-        self.sink.out = out;
-        if let Some((at, code)) = failed_pruned {
+        if let Some((i, at, code)) = failed_pruned {
             let beside = Beside::of(self.sink.overflow_at, at, true);
+            let replay = match self.in_tlc_order(&s, depth, k, &out, next_at, Met::Pruned(i), code, beside) {
+                Order::Stands(replay) => replay,
+                Order::NextFirst => {
+                    self.sink.out = out;
+                    self.note_fault(before, depth, new_past_fault, Replay::of(k, self.max_depth));
+                    return Err(Failure::Encoding(self.path(None)));
+                }
+                Order::Unknown(why) => return Err(Failure::Unsettled(why)),
+            };
+            self.sink.out = out;
             self.note_fault(before, depth, new_past_fault, Replay::of(k, self.max_depth));
-            return Err(Failure::PrunedInvariant { code, states: self.path(None), beside });
+            return Err(Failure::PrunedInvariant { code, states: self.path(None), beside, replay });
         }
+        self.sink.out = out;
 
         if self.sink.overflow {
             self.note_fault(before, depth, new_past_fault, Replay::of(k, self.max_depth));
@@ -328,6 +621,35 @@ impl<P: Spec> Search<P> {
 
         self.stack.last_mut().expect("the state was pushed").kids = kids;
         Ok(())
+    }
+
+    /// Places failure `met`, with check code `code`, of the expansion of `s` at `depth` in
+    /// iteration `k` in TLC's order, where nothing Next emitted before it failed to compute
+    /// (`beside` is [`Beside::No`]; otherwise [`settled`] places it): it stands unless an
+    /// error computing a later successor of the same action comes first. For an invariant's
+    /// error that stands, what TLC's replay of `s` meets, which it runs only where a deeper
+    /// level is left ([`Replay::of`]); `next_at` is where Next first failed to compute
+    #[allow(clippy::too_many_arguments, reason = "the expansion's parts the search holds apart")]
+    fn in_tlc_order(&self, s: &P::St, depth: u32, k: u32, out: &[P::St], next_at: Option<usize>, met: Met, code: u32, beside: Beside) -> Order {
+        if beside != Beside::No {
+            return Order::Stands(None);
+        }
+        let mut x = Expansion::<P> { s, level: u64::from(depth) + 1, out, pruned: &self.sink.pruned, next_at, overflows: self.sink.overflows, slots: None };
+        match x.order(met) {
+            Order::Stands(_) => {}
+            other => return other,
+        }
+        let raised = matches!(InvFailure::parse::<P>(code), Ok(InvFailure::EvalError(_)));
+        if !raised {
+            return Order::Stands(None);
+        }
+        Order::Stands(Some(match (Replay::of(k, self.max_depth), met) {
+            (Replay::No, _) => ReplaySeen::Skipped,
+            // the replay finds every successor before this one passed or seen, and this one
+            // raises again
+            (Replay::CallStack, Met::Pruned(_)) => ReplaySeen::Raised { check: ReplayCheck::PrunedInvariant, kind: None, name: inv_name::<P>(code), state: None },
+            (Replay::CallStack, Met::Kept(j)) => x.replay(j, &self.marks),
+        }))
     }
 
     /// Records [`AtFault`] for the expansion of a state at `depth` that is failing, where it
@@ -411,7 +733,7 @@ impl<P: Spec> Search<P> {
         let roots = walk_init_dfid::<P>(|fp| self.discover(fp, 0).1, || gen_in += 1).map_err(|stop| {
             self.tot.gen_in += gen_in;
             match stop {
-                DfidInitStop::Invariant { code, state } => Failure::Invariant { code, states: vec![state], beside: Beside::No },
+                DfidInitStop::Invariant { code, state } => Failure::Invariant { code, states: vec![state], beside: Beside::No, replay: None },
                 DfidInitStop::PrunedInit { code, index } => Failure::PrunedInit(code, index),
                 DfidInitStop::InitStop(e) => Failure::InitStop(e),
             }
@@ -504,20 +826,23 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
     }
 
     let mut beside = Beside::No;
+    let mut replay = None;
     let invariant = |code: u32| InvFailure::parse::<P>(code).map(|failure| (Cause::Invariant { code, failure }, Target::Invariant(code)));
     let (cause, target, states, end) = match f {
         Failure::Encoding(states) => (Cause::Overflow, Target::Overflow, states, End::Kept),
         Failure::Deadlock(states) => (Cause::Deadlock, Target::Deadlock, states, End::Kept),
-        Failure::Invariant { code, states, beside: b } => match invariant(code) {
+        Failure::Invariant { code, states, beside: b, replay: r } => match invariant(code) {
             Ok((c, t)) => {
                 beside = b;
+                replay = r.map(|r| (code, r));
                 (c, t, states, End::Kept)
             }
             Err(e) => return e,
         },
-        Failure::PrunedInvariant { code, states, beside: b } => match invariant(code) {
+        Failure::PrunedInvariant { code, states, beside: b, replay: r } => match invariant(code) {
             Ok((c, t)) => {
                 beside = b;
+                replay = r.map(|r| (code, r));
                 (c, t, states, End::PrunedSuccessor(code))
             }
             Err(e) => return e,
@@ -527,6 +852,7 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
             Err(e) => return e,
         },
         Failure::InitStop(e) => return e,
+        Failure::Unsettled(why) => return color_eyre::eyre::eyre!("{}: {why}", warpspec_abi::UNSETTLED_DFID_ORDER),
     };
     let inv = match cause {
         Cause::Invariant { failure, .. } => Some(failure),
@@ -538,8 +864,8 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
         (Cause::Overflow, End::Kept) if !trace => trace::behavior_fault::<P>(&states, trace::PrunedChecks::Checked),
         _ => None,
     };
-    // TLC's DFID replay catches exceptions without replacing errorCode 2111, so a pruned
-    // successor's invariant evaluation error exits 76 just like a kept successor's
+    // TLC's DFID replay meets a pruned successor's invariant error again, recording EC 2111
+    // as for a kept successor's, so both report as a kept successor's with the replay's record
     let raised_on = match cause {
         Cause::Invariant { code, failure: InvFailure::EvalError(_) } if crate::generated::fails_initially::<P>(1, code) => RaisedOn::Initial,
         _ => RaisedOn::Kept,
@@ -547,7 +873,7 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
     // an overflow beside the failed invariant is named, as the breadth-first search names one
     // in its level, so `warpspec check` settles it with a wider layout
     let other = if beside == Beside::No { 0 } else { crate::ERR_ENCODING };
-    let mut stop = Stopped { cause, other, trace: None, fault, summary: Some(counted), raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default() };
+    let mut stop = Stopped { cause, other, trace: None, fault, summary: Some(counted), raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay, keep_call_stack: Default::default() };
     if trace {
         let path = match end {
             End::Kept => trace::path_through::<P>(target, states, None),

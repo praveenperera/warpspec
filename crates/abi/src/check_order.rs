@@ -16,7 +16,8 @@
 //! how many invariants a state's check evaluates ([`InvariantScan`]), which failure a
 //! `--continue` run exits with ([`ContinueExitPolicy`]), and the replay TLC runs once an
 //! error stops the search while it expands a state ([`ReplayRule`], [`ReplayOutcome`]),
-//! whose first raise can replace the error's exit code ([`later_invariant_error_exit`]), and
+//! whose first raise, or under `-dfid` its first failed check, can replace the error's exit
+//! code ([`later_invariant_error_exit`]), and
 //! which TLC skips where its liveness step on that state raises ([`KeepCallStack`]), leaving
 //! the code the error recorded ([`DoNextError::recorded_exit`]).
 
@@ -279,9 +280,14 @@ impl CheckMode {
             Self::Continue => ReplayRule::Override {
                 on_false: ReplayFalse::PassesOver,
             },
-            // `DFIDModelChecker.modelCheck` (offsets 385-456) replays `doNext(predErrState)`,
-            // prints any `Throwable` it throws with code 2103 and drops it, so the exit stands
-            Self::Dfid => ReplayRule::PrintOnly,
+            // `DFIDModelChecker.modelCheckImpl` clears `done` once `runTLC` returns (offset
+            // 517), then at the top of the next level's turn (385-456) replays
+            // `doNext(predErrState)` and prints and drops whatever it throws, so the replay's
+            // first failed check records its own code over the error's
+            // (`AbstractChecker.setErrState` takes it while `done` is clear) and
+            // `AbstractChecker.modelCheck` exits with that code. The last level ends the loop
+            // before any replay
+            Self::Dfid => ReplayRule::Recorded,
             // the simulator and conformance replay nothing
             Self::Simulate | Self::Generate | Self::Conform => ReplayRule::Off,
         }
@@ -493,9 +499,11 @@ pub enum ContinueExitPolicy {
 pub enum ReplayRule {
     /// No replay
     Off,
-    /// The state is expanded again only to print the call stack: whatever the replay throws
-    /// is printed and dropped, so the error's own exit stands
-    PrintOnly,
+    /// The state is expanded again with TLC's stop cleared, so the first check that fails in
+    /// the replay, false or raising, records its own code as the search's checks do, and
+    /// that code gives the exit whatever class an error had ([`recorded_replay_exit`]). The
+    /// replay ends there: the check returns, or the error it throws is printed and dropped
+    Recorded,
     /// The state is expanded again, and the first error the replay throws gives the exit
     Override {
         /// What a check that is false, rather than raising, does to the replay
@@ -503,11 +511,23 @@ pub enum ReplayRule {
     },
 }
 
+impl ReplayRule {
+    /// Whether the exit the replay gives depends on the Java class of the error it threw,
+    /// which a run must then tell before it reports
+    pub const fn reads_class(self) -> bool {
+        match self {
+            Self::Override { .. } => true,
+            Self::Recorded | Self::Off => false,
+        }
+    }
+}
+
 /// What a false invariant or `[][A]_v` conjunct does to TLC's replay
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReplayFalse {
-    /// It ends the replay with no exit of its own: `setErrState` is latched, so the check
-    /// returns at once and the replay throws nothing
+    /// It ends the replay ([`ReplayOutcome::Violated`]), which gives no exit of its own where
+    /// `setErrState` is latched ([`ReplayRule::Override`]) and its violation's under
+    /// [`ReplayRule::Recorded`]
     Ends,
     /// Under `-continue` it is reported and the replay goes on to the next successor
     PassesOver,
@@ -555,6 +575,34 @@ impl DoNextError {
         match self {
             Self::KeptInvariant => false,
             Self::PrunedInvariant | Self::ActionProperty | Self::Next => true,
+        }
+    }
+}
+
+/// Which check TLC's replay found false, which ended it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ViolatedCheck {
+    /// An invariant on a successor not yet seen, or on one a constraint prunes (EC 2110)
+    Invariant,
+    /// A `[][A]_v` conjunct on a step to any successor (EC 2112)
+    ActionProperty,
+}
+
+impl ViolatedCheck {
+    /// The name the runner's JSON report gives this check
+    pub const fn as_wire(self) -> &'static str {
+        match self {
+            Self::Invariant => "invariant",
+            Self::ActionProperty => "action_property",
+        }
+    }
+
+    /// Parses [`Self::as_wire`]
+    pub fn from_wire(s: &str) -> Option<Self> {
+        match s {
+            "invariant" => Some(Self::Invariant),
+            "action_property" => Some(Self::ActionProperty),
+            _ => None,
         }
     }
 }
@@ -633,16 +681,19 @@ impl KeepCallStack {
 /// What ended TLC's replay of the state an error stopped the search on
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReplayOutcome {
-    /// The replay ran through every successor, or ended at a false check, and threw nothing,
-    /// so the error's own exit stands
+    /// The replay ran through every successor and no check failed, so the error's own exit
+    /// stands
     Quiet,
-    /// TLC ran no replay, as its liveness step on the state raised first
-    /// ([`KeepCallStack::Cleared`]), so the error's own exit stands
+    /// TLC ran no replay, so the error's own exit stands: its liveness step on the state
+    /// raised first ([`KeepCallStack::Cleared`]), or a depth-first search stopped in its last
+    /// level, whose loop ends before the replay
     Skipped,
-    /// The replay threw this error first, whose class gives the exit
+    /// The replay ended at this check, which was false
+    Violated(ViolatedCheck),
+    /// The replay threw an error at `check` first, of class `kind` where the run tells it
     Raised {
         check: ReplayCheck,
-        kind: RaisedKind,
+        kind: Option<RaisedKind>,
     },
 }
 
@@ -659,13 +710,34 @@ pub const fn replay_exit(kind: RaisedKind) -> Option<u8> {
     }
 }
 
+/// TLC's exit where the first check that failed in a replay under [`ReplayRule::Recorded`]
+/// recorded its code, `stands` where none did. `DFIDModelChecker.doNext` records EC 2110
+/// (12) for a false invariant and EC 2111 (76) for one that raised, on a successor it had not
+/// seen or one a constraint prunes, EC 2112 or 2113 (13) for a false or raising `[][A]_v`
+/// conjunct, and EC 1000 (255) for any `Throwable` computing a successor or its constraints,
+/// a false `Assert` too, so the class of an error never matters
+pub const fn recorded_replay_exit(replay: ReplayOutcome, stands: u8) -> u8 {
+    match replay {
+        ReplayOutcome::Quiet | ReplayOutcome::Skipped => stands,
+        ReplayOutcome::Violated(ViolatedCheck::Invariant) => 12,
+        ReplayOutcome::Violated(ViolatedCheck::ActionProperty) => 13,
+        ReplayOutcome::Raised { check, .. } => match check {
+            ReplayCheck::Invariant | ReplayCheck::PrunedInvariant => 76,
+            ReplayCheck::ActionProperty => 13,
+            ReplayCheck::Next => 255,
+        },
+    }
+}
+
 /// TLC's exit for a run whose search stopped where an invariant raised on a successor both
 /// constraints keep ([`DoNextError::KeptInvariant`]), in `mode`. `own` is the class of that
 /// error, which only `-continue` reads: `ModelChecker.doNextEvalFailed` records EC 2111 (76)
 /// and rethrows, and `doNextFailed` records the exception again, which only takes where no
-/// error latches, with 14 for a false `Assert` and 255 for any other. Then the replay's first
-/// raise, where the mode lets it override, replaces either. `None` where the exit is not
-/// known: a class the caller could not tell, or an undefined name raised in the replay
+/// error latches, with 14 for a false `Assert` and 255 for any other. Then the replay, where
+/// the mode lets it, replaces either: under breadth-first search its first raise by its
+/// class, under `-dfid` its first failed check by the code it records. `None` where the exit
+/// is not known: a class the caller could not tell where the mode reads it, or an undefined
+/// name raised in a breadth-first replay
 pub const fn later_invariant_error_exit(
     mode: CheckMode,
     own: Option<RaisedKind>,
@@ -680,9 +752,22 @@ pub const fn later_invariant_error_exit(
         },
     };
     match (mode.replay_rule(), replay) {
-        (ReplayRule::Override { .. }, ReplayOutcome::Raised { kind, .. }) => replay_exit(kind),
-        (ReplayRule::Override { .. }, ReplayOutcome::Quiet | ReplayOutcome::Skipped)
-        | (ReplayRule::PrintOnly | ReplayRule::Off, _) => stands,
+        (
+            ReplayRule::Override { .. },
+            ReplayOutcome::Raised {
+                kind: Some(kind), ..
+            },
+        ) => replay_exit(kind),
+        (ReplayRule::Override { .. }, ReplayOutcome::Raised { kind: None, .. }) => None,
+        (
+            ReplayRule::Override { .. },
+            ReplayOutcome::Quiet | ReplayOutcome::Skipped | ReplayOutcome::Violated(_),
+        )
+        | (ReplayRule::Off, _) => stands,
+        (ReplayRule::Recorded, _) => match stands {
+            Some(stands) => Some(recorded_replay_exit(replay, stands)),
+            None => None,
+        },
     }
 }
 
@@ -1074,7 +1159,10 @@ mod tests {
     fn the_replay_overrides_the_exit_as_tlc_does_in_each_mode() {
         use RaisedKind::{Assert, Core, Module};
         use ReplayCheck::{ActionProperty, Invariant, Next, PrunedInvariant};
-        let raised = |check, kind| ReplayOutcome::Raised { check, kind };
+        let raised = |check, kind| ReplayOutcome::Raised {
+            check,
+            kind: Some(kind),
+        };
         let exit = later_invariant_error_exit;
         // TLC 2026.11.28, `-workers 1`: x = 0 steps to x = 1, whose invariant raises `own`,
         // then to its sibling x = 2, which raises in the replay
@@ -1115,12 +1203,17 @@ mod tests {
             Some(255)
         );
         assert_eq!(exit(CheckMode::Continue, None, ReplayOutcome::Quiet), None);
-        // DFID prints the replay's error and drops it
-        assert_eq!(
-            exit(CheckMode::Dfid, None, raised(Invariant, Module)),
-            Some(76)
-        );
-        assert_eq!(CheckMode::Dfid.replay_rule(), ReplayRule::PrintOnly);
+        // a breadth-first replay that ends at a false check records nothing, and one whose
+        // class no run told has no known exit
+        for violated in [ViolatedCheck::Invariant, ViolatedCheck::ActionProperty] {
+            assert_eq!(
+                exit(CheckMode::Bfs, None, ReplayOutcome::Violated(violated)),
+                Some(76)
+            );
+        }
+        let unclassed = |check| ReplayOutcome::Raised { check, kind: None };
+        assert_eq!(exit(CheckMode::Bfs, None, unclassed(Next)), None);
+        assert!(CheckMode::Bfs.replay_rule().reads_class());
         // an undefined name's exit in the replay is unknown, and the simulator replays
         // nothing, so its EC 2111 stands
         assert_eq!(
@@ -1159,6 +1252,53 @@ mod tests {
         }
         for c in [Invariant, PrunedInvariant, ActionProperty, Next] {
             assert_eq!(ReplayCheck::from_wire(c.as_wire()), Some(c));
+        }
+    }
+
+    #[test]
+    fn a_dfid_replay_records_its_first_failed_check_whatever_its_class() {
+        use ReplayCheck::{ActionProperty, Invariant, Next, PrunedInvariant};
+        let exit = |replay| later_invariant_error_exit(CheckMode::Dfid, None, replay);
+        assert_eq!(CheckMode::Dfid.replay_rule(), ReplayRule::Recorded);
+        assert!(!CheckMode::Dfid.replay_rule().reads_class());
+        // TLC 2026.11.28, `-workers 1 -dfid 3`: x = 0 steps to x = 1, whose invariant raises,
+        // then the replay meets its sibling x = 2 or a later action
+        assert_eq!(exit(ReplayOutcome::Quiet), Some(76));
+        // `-dfid 2` stops in its last level, which runs no replay
+        assert_eq!(exit(ReplayOutcome::Skipped), Some(76));
+        // a false invariant on the sibling, kept or pruned
+        assert_eq!(
+            exit(ReplayOutcome::Violated(ViolatedCheck::Invariant)),
+            Some(12)
+        );
+        // a false `[][A]_v` conjunct on the step to it, and one that raises
+        assert_eq!(
+            exit(ReplayOutcome::Violated(ViolatedCheck::ActionProperty)),
+            Some(13)
+        );
+        for kind in [
+            None,
+            Some(RaisedKind::Core),
+            Some(RaisedKind::Module),
+            Some(RaisedKind::Assert),
+            Some(RaisedKind::Undefined),
+        ] {
+            // the sibling's invariant raises EC 2111 again, whatever its class
+            for check in [Invariant, PrunedInvariant] {
+                assert_eq!(exit(ReplayOutcome::Raised { check, kind }), Some(76));
+            }
+            assert_eq!(
+                exit(ReplayOutcome::Raised {
+                    check: ActionProperty,
+                    kind
+                }),
+                Some(13)
+            );
+            // a later action that raises is EC 1000, a false `Assert` too
+            assert_eq!(exit(ReplayOutcome::Raised { check: Next, kind }), Some(255));
+        }
+        for c in [ViolatedCheck::Invariant, ViolatedCheck::ActionProperty] {
+            assert_eq!(ViolatedCheck::from_wire(c.as_wire()), Some(c));
         }
     }
 
