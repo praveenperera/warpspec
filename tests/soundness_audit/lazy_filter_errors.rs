@@ -255,6 +255,48 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
             view,
             Verdict::Refused,
         ),
+        // a filter over an `IF`-wrapped lazy base set: `held_as_written` cannot tell how TLC
+        // holds the base (`SetBuild::Unknown`), so compiled checks must not raise 255 where
+        // TLC's `SetPredValue.member` exits 75 ("Cannot decide if element")
+        (
+            "IfWrappedBase",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE n\nInit == n = 0\n\
+             Next == n = 0 /\\ n' = IF <<1, 0>> \\in {p \\in (IF n = 0 THEN {0, 1} \\X (0..1) \
+             ELSE {}) : 6 \\div (p[1] - 1) > 0} THEN 1 ELSE 2\n====\n",
+            &cfg,
+            Verdict::Refused,
+        ),
+        // same for a `CASE`-wrapped lazy base set (TLC: 75, "Cannot decide if element")
+        (
+            "CaseWrappedBase",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE n\nInit == n = 0\n\
+             Next == n = 0 /\\ n' = IF <<1, 0>> \\in {p \\in (CASE n = 0 -> {0, 1} \\X (0..1) \
+             [] OTHER -> {}) : 6 \\div (p[1] - 1) > 0} THEN 1 ELSE 2\n====\n",
+            &cfg,
+            Verdict::Refused,
+        ),
+        // a filter over a `Reducible` base (`Permutations(1..9)`, size 362,880 <= maxSetSize)
+        // that the generator cannot list: TLC evaluates the predicate eagerly as it builds the
+        // filter and exits 255 ("The second argument of \\div is 0"); compiled checks must not
+        // fall through to `SetPredValue.member` (exit 75)
+        (
+            "UnbuiltListedBaseMember",
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE n\nInit == n = 0\n\
+             Next == n = 0 /\\ n' = IF [i \\in 1..9 |-> i] \\in {f \\in Permutations(1..9) : \
+             6 \\div n > 0} THEN 1 ELSE 2\n====\n",
+            &cfg,
+            Verdict::Refused,
+        ),
+        // same filter tested with an element outside `Permutations(1..9)`: TLC still builds
+        // the filter eagerly and exits 255, so compiled checks must not skip P and pass (0)
+        (
+            "UnbuiltListedBaseOutside",
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE n\nInit == n = 0\n\
+             Next == n = 0 /\\ n' = IF 0 \\in {f \\in Permutations(1..9) : 6 \\div n > 0} \
+             THEN 1 ELSE 2\n====\n",
+            &cfg,
+            Verdict::Refused,
+        ),
     ];
     for (name, tla, cfg, want) in &cases {
         let dir = tempfile::tempdir().expect("a temp dir");
@@ -263,22 +305,41 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
             *name,
             "OverACallTheViewSkips" | "InternedTheViewSkips" | "BoundTheViewSkips"
         );
-        if tier0_passes {
+        let tier0_div0 = matches!(
+            *name,
+            "UnbuiltListedBaseMember" | "UnbuiltListedBaseOutside"
+        );
+        if tier0_passes || tier0_div0 {
             for b in BACKENDS {
                 for mode in modes(dir.path(), name) {
                     let (code, v) = check(&spec, &conf, b, &mode);
                     let at = format!("{name} on {b} {mode:?}: {v}");
                     if b == "auto-cold" && mode.is_empty() {
-                        assert_eq!(code, Some(0), "{at}");
-                        assert_eq!(v["result"], "ok", "{at}");
-                        assert_eq!(
-                            (
-                                v["stats"]["distinct"].as_u64(),
-                                v["stats"]["generated"].as_u64()
-                            ),
-                            (Some(2), Some(2)),
-                            "{at}"
-                        );
+                        if tier0_passes {
+                            assert_eq!(code, Some(0), "{at}");
+                            assert_eq!(v["result"], "ok", "{at}");
+                            assert_eq!(
+                                (
+                                    v["stats"]["distinct"].as_u64(),
+                                    v["stats"]["generated"].as_u64()
+                                ),
+                                (Some(2), Some(2)),
+                                "{at}"
+                            );
+                        } else {
+                            assert_eq!(code, Some(255), "{at}");
+                            assert_eq!(v["violation"], Value::Null, "{at}");
+                            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+                            let trace: Vec<&str> = v["trace"]
+                                .as_array()
+                                .unwrap_or_else(|| panic!("{at}: no trace"))
+                                .iter()
+                                .map(|s| s["tla"]["n"].as_str().unwrap_or_default())
+                                .collect();
+                            assert_eq!(trace, ["0"], "{at}");
+                            let (d, g, _) = stopped_counts(&v);
+                            assert_eq!((d, g), (1, 1), "{at}");
+                        }
                     } else {
                         assert_eq!(code, Some(1), "{at}");
                     }
@@ -291,6 +352,7 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
             "ReusedOutsideTheFilter" => 255,
             "NotABoolean" => 75,
             _ if tier0_passes => 0,
+            _ if tier0_div0 => 255,
             _ => 1,
         };
         assert_eq!(interp_exit(tla, cfg), Some(interp), "{name} on interp");

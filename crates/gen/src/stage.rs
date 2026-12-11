@@ -24958,7 +24958,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             set_build::Held::Unknown => SetBuild::Unknown,
             _ => SetBuild::Listed,
         };
-        let scope = if lazy_base || build == SetBuild::Lazy {
+        let scope = if lazy_base || build != SetBuild::Listed {
             PredRaise::Unplaced
         } else {
             PredRaise::Own
@@ -29379,9 +29379,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     {
                         return Err(m);
                     }
-                    // a filter the generator cannot build is still tested element by element,
-                    // unless TLC's build may stop past -maxSetSize
-                    Err(m) if self.past_bound(cx, env, &b.set) => return Err(m),
+                    // a filter the generator cannot build is only tested element by element
+                    // when TLC itself keeps its base set lazy (`SetPredValue`): over a
+                    // `Reducible` or unknown base, TLC evaluates P on every member as it
+                    // builds the filter, so skipping other members or demoting P's error
+                    // would answer unlike TLC
+                    Err(m) if !self.base_is_lazy(cx, env, &b.set) => return Err(m),
                     Err(_) => &b.set,
                 }
             }
@@ -29406,18 +29409,42 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
     }
 
-    /// Whether TLC may list a filter over the set `t` past its `ValueVec` bound: false where
-    /// the value is one TLC keeps lazy, such as `Nat`, and otherwise whether it has more
-    /// members than the bound, or a number the generator cannot tell
-    fn past_bound(&self, cx: &Cx, env: &Env<'a>, t: &'a Ast) -> bool {
+    /// Whether TLC keeps `t` lazy (not `Reducible`), so `{x \in t : P}` is TLC's lazy
+    /// `SetPredValue`, which evaluates `P` only where membership is tested rather than on
+    /// every member of `t` as the filter is built
+    fn base_is_lazy(&self, cx: &Cx, env: &Env<'a>, t: &'a Ast) -> bool {
+        self.base_is_lazy_at(cx, env, t, 0)
+    }
+
+    fn base_is_lazy_at(&self, cx: &Cx, env: &Env<'a>, t: &'a Ast, depth: u32) -> bool {
+        const MAX_DEPTH: u32 = 32;
+        if depth > MAX_DEPTH {
+            return false;
+        }
+        if self.held_written(env, t) == set_build::Held::Lazy {
+            return true;
+        }
+        match t {
+            Ast::SetFilter(b, _) => self.base_is_lazy_at(cx, env, &b.set, depth + 1),
+            Ast::Ident(n) => match lookup(env, n) {
+                Some(Bind::Lazy(body, benv, _)) => self.base_is_lazy_at(cx, benv, body, depth + 1),
+                None => match self.global_def(env, n) {
+                    Some(body) => self.base_is_lazy_at(cx, &None, body, depth + 1),
+                    None => self.probe_base_is_lazy(cx, env, t),
+                },
+                Some(_) => self.probe_base_is_lazy(cx, env, t),
+            },
+            _ => self.probe_base_is_lazy(cx, env, t),
+        }
+    }
+
+    fn probe_base_is_lazy(&self, cx: &Cx, env: &Env<'a>, t: &'a Ast) -> bool {
         let mut probe = cx.clone();
-        let (n, _) = self.pure_probe(|g| match g.ev(&mut probe, env, t) {
-            Ok(v) if Self::value_held(&v) == set_build::Held::Lazy => Some(0),
-            Ok(V::C(c)) => c.count(),
-            Ok(v) => g.domain_of(&mut probe, &v).ok().map(|d| d.len() as u128),
-            Err(_) => None,
-        });
-        n.is_none_or(|n| n > u128::from(self.value_vec_bound()))
+        self.pure_probe(|g| match g.ev(&mut probe, env, t) {
+            Ok(v) => g.held_of(env, t, &v) == set_build::Held::Lazy,
+            Err(_) => false,
+        })
+        .0
     }
 
     /// Whether TLC builds a filter over `t` when it evaluates it: when `t` is a set it lists,
@@ -29691,10 +29718,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 Ok(Some(self.mem(cx, x, &V::X(Box::new(SetX::Subset(yv))))?))
             }
-            // a filter with no value is TLC's lazy `SetPredValue`, whose `member` raises what
-            // its base or P raises as TLC's core error
-            Ast::SetFilter(b, pred) => cx
-                .in_pred_scope(PredRaise::Member, |cx| {
+            // a filter over a set TLC keeps lazy is TLC's `SetPredValue`, whose `member`
+            // raises what its base or P raises as TLC's core error; a filter over a listed
+            // base (built already in `ev_set_parts`) keeps its predicate's own error class
+            Ast::SetFilter(b, pred) => {
+                let lazy = self.base_is_lazy(cx, env, &b.set);
+                let scope = if lazy {
+                    PredRaise::Member
+                } else {
+                    PredRaise::Own
+                };
+                let r = cx.in_pred_scope(scope, |cx| {
                     let inside = mem_in(cx, env, x, &b.set)?;
                     if matches!(inside, V::C(CV::Bool(false))) {
                         return Ok(Some(inside));
@@ -29705,8 +29739,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         .member_bool(cx, &e2, &inside, pred)?
                         .unwrap_or(V::C(CV::Bool(false)));
                     Ok(Some(self.and(cx, inside, p)?))
-                })
-                .map_err(as_core_error),
+                });
+                if lazy { r.map_err(as_core_error) } else { r }
+            }
             Ast::FuncSet(d, c) => self
                 .demote_module(cx, |cx| self.mem_fn_set(cx, env, x, d, c, &mem_in))
                 .map(Some),
