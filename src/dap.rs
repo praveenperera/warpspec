@@ -204,6 +204,18 @@ fn serve(mut input: impl BufRead, stream: impl Write) -> Result<()> {
                     Err(e) => out.reply(&r, Err(e))?,
                 }
             }
+            (
+                current @ (Phase::Configuring(_) | Phase::Stopped(_)),
+                "setBreakpoints" | "setExceptionBreakpoints",
+            ) => {
+                phase = current;
+                let count = ["breakpoints", "lines", "filters"]
+                    .iter()
+                    .find_map(|k| r.arguments[*k].as_array())
+                    .map_or(0, Vec::len);
+                let unsupported = json!({"verified":false,"message":"Use stepping or trace replay to select a state"});
+                out.reply(&r, Ok(json!({"breakpoints":vec![unsupported; count]})))?;
+            }
             (Phase::Configuring(s), "configurationDone") => {
                 phase = Phase::Stopped(s);
                 out.reply(&r, Ok(json!({})))?;
@@ -328,7 +340,8 @@ impl Session<'_> {
                 } else {
                     self.cursor + 1000
                 };
-                while self.cursor < end && self.advance()? {
+                let start = self.cursor;
+                while self.cursor < end && self.advance().inspect_err(|_| self.cursor = start)? {
                     if !self.mode.is_replay() && self.path.repeated(self.cursor).is_some() {
                         break;
                     }

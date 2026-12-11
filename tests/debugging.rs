@@ -21,6 +21,7 @@ Next == x' = (x + 1) % N /\ tag' = "run"
 Inc == x < N /\ x' = x + 1 /\ tag' = "run"
 Safe == x < 2
 Live == <> (x = 4)
+Response == [](x = 2 => <>(x = 4))
 Display == [counter |-> x]
 Spec == Init /\ [][Next]_<<x, tag>> /\ WF_<<x, tag>>(Next)
 ====
@@ -79,8 +80,9 @@ fn replay(
     assert!(body.contains("_expression == [x |-> x, tag |-> tag]"));
     assert!(body.contains("_trace ==\n    <<\n    ([x |-> 0, tag |-> \"start\"])"));
     assert!(body.contains("_init ==\n    /\\ x = _TETrace[1].x\n    /\\ tag = _TETrace[1].tag"));
-    assert!(body.contains("_next ==\n    /\\ \\E i,j \\in DOMAIN _TETrace:"));
-    assert!(body.contains("/\\ tag' = _TETrace[j].tag"));
+    assert!(body.contains("VARIABLE _TTracePosition"));
+    assert!(body.contains("_next ==\n    /\\ _TTracePosition"));
+    assert!(body.contains("/\\ tag' = _TETrace[_TTracePosition'].tag"));
     assert!(cfg.starts_with("CONSTANTS\n    N = 3\n"));
     assert!(cfg.contains("CHECK_DEADLOCK FALSE\nINIT _init\nNEXT _next\n"));
     assert!(cfg.ends_with("CONSTANT _TETrace <- _trace\nALIAS _expression\n"));
@@ -88,8 +90,7 @@ fn replay(
         assert!(cfg.contains(&format!(
             "_TTraceLassoStart = {start}\n    _TTraceLassoEnd = {distinct}"
         )));
-        assert!(cfg.contains("VIEW _view"));
-        assert!(body.contains("/\\ j = _TTraceLassoStart"));
+        assert!(body.contains("IF _TTracePosition = _TTraceLassoEnd THEN _TTraceLassoStart"));
     } else {
         assert!(!cfg.contains("_TTraceLassoStart"));
     }
@@ -102,7 +103,7 @@ fn replay(
         }));
     } else {
         assert!(cfg.contains("\\* INVARIANT _inv"));
-        assert!(body.contains("_inv == ~(TLCGet(\"level\") = Len(_TETrace)"));
+        assert!(body.contains("_inv == ~(_TTracePosition = Len(_TETrace)"));
     }
     let result: Value = serde_json::from_str(&run(
         root,
@@ -112,6 +113,21 @@ fn replay(
     .unwrap();
     assert_eq!(result["stats"]["generated"], generated, "{result}");
     assert_eq!(result["stats"]["distinct"], distinct);
+    check_tlc(root, name, 0, generated, distinct);
+    fs::write(file.with_extension("cfg"), cfg.replace("\\* ", "")).unwrap();
+    let code = if exit == 13 { 13 } else { 12 };
+    let failed: Value = serde_json::from_str(&run(
+        root,
+        &["check", file.to_str().unwrap(), "--cpu", "--json"],
+        code,
+    ))
+    .unwrap();
+    let counts = if code == 13 { "stats" } else { "stopped_bfs" };
+    assert_eq!(failed[counts]["distinct"], distinct, "{failed}");
+    check_tlc(root, name, code, generated, distinct);
+}
+
+fn check_tlc(root: &Path, name: &str, exit: i32, generated: u64, distinct: u64) {
     let jar = std::env::var_os("TLA2TOOLS_JAR")
         .map(PathBuf::from)
         .unwrap_or_else(|| Path::new(env!("CARGO_MANIFEST_DIR")).join("tools/tla2tools.jar"));
@@ -123,7 +139,7 @@ fn replay(
             .args(["tlc2.TLC", "-workers", "1", name])
             .output()
             .unwrap();
-        assert_eq!(o.status.code(), Some(0), "{o:?}");
+        assert_eq!(o.status.code(), Some(exit), "{o:?}");
         assert!(
             String::from_utf8_lossy(&o.stdout).contains(&format!(
                 "{generated} states generated, {distinct} distinct states found"
@@ -173,6 +189,18 @@ fn lasso_exploration() {
         5,
         4,
         Some(2),
+    );
+}
+
+#[test]
+fn lasso_revisits_states_before_the_closing_step() {
+    replay(
+        "SPECIFICATION Spec PROPERTY Response",
+        &["check", "Count.tla", "--generate-spec-te", "--cpu"],
+        13,
+        6,
+        5,
+        Some(3),
     );
 }
 
@@ -236,6 +264,14 @@ impl Client {
         assert_eq!(c.cmd("initialize", json!({}))["supportsStepBack"], true);
         c.cmd("launch", args);
         c.event("initialized");
+        assert_eq!(
+            c.cmd("setExceptionBreakpoints", json!({"filters":[]}))["breakpoints"],
+            json!([])
+        );
+        assert_eq!(
+            c.cmd("setBreakpoints", json!({"breakpoints":[{"line":1}]}))["breakpoints"][0]["verified"],
+            false
+        );
         c.cmd("configurationDone", json!({}));
         assert_eq!(c.event("stopped")["reason"], "entry");
         c
@@ -438,4 +474,219 @@ fn alias_keeps_the_original_variables_for_replay() {
     c.step("continue");
     assert_eq!(c.eval("<<x,tag>>"), r#"<<2, "run">>"#);
     c.end("disconnect");
+}
+
+#[test]
+fn local_watches_see_the_selected_trace_prefix() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("WarpspecWatch.tla"),
+        r#"---- MODULE WarpspecWatch ----
+EXTENDS Naturals, TLCExt, Sequences
+VARIABLE x
+LOCAL Start == x = 1
+LOCAL _Watch == x + 5
+Next == x' = x + 1
+Kept == Len(Trace) = x
+Step == Len(Trace) = x /\ x' = x + 1
+====
+Postamble ====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("WarpspecWatch.cfg"),
+        "INIT Start NEXT Next CONSTRAINT Kept ACTION_CONSTRAINT Step",
+    )
+    .unwrap();
+    let mut c = Client::start(d.path(), json!({"spec":"WarpspecWatch.tla"}));
+    let stack = c.cmd("stackTrace", json!({"threadId":1}));
+    assert_eq!(stack["stackFrames"][0]["name"], "Start");
+    assert_eq!(stack["stackFrames"][0]["line"], 4);
+    assert_eq!(c.eval("_Watch"), "6");
+    c.step("next");
+    assert_eq!(c.eval("Trace[2].x + _Watch"), "9");
+    c.step("stepBack");
+    assert_eq!(c.eval("Len(Trace)"), "1");
+    c.end("disconnect");
+}
+
+#[test]
+fn failed_continue_preserves_the_selected_state() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("Fail.tla"),
+        r#"---- MODULE Fail ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = IF x = 2 THEN <<0>>[2] ELSE x + 1
+====
+"#,
+    )
+    .unwrap();
+    fs::write(d.path().join("Fail.cfg"), "INIT Init NEXT Next").unwrap();
+    let mut c = Client::start(d.path(), json!({"spec":"Fail.tla"}));
+    assert_eq!(
+        c.request("continue", json!({"threadId":1}))["success"],
+        false
+    );
+    assert_eq!(c.eval("x"), "0");
+    c.step("next");
+    assert_eq!(c.eval("x"), "1");
+    c.end("disconnect");
+}
+
+#[test]
+fn replay_matches_tlc_function_keys_and_equivalent_sets() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("Keys.tla"),
+        r#"---- MODULE Keys ----
+EXTENDS Naturals, TLC
+VARIABLES f, s
+Init == f = (<<1, 2>> :> 5) /\ s = 1..3
+Next == UNCHANGED <<f,s>>
+Safe == f[<<1,2>>] < 3
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("Keys.cfg"),
+        "INIT Init NEXT Next INVARIANT Safe",
+    )
+    .unwrap();
+    let mut report: Value = serde_json::from_str(&run(
+        d.path(),
+        &[
+            "check",
+            "Keys.tla",
+            "--cpu",
+            "--json",
+            "--dump-trace-json",
+            "dump.json",
+        ],
+        12,
+    ))
+    .unwrap();
+    report["trace"][0]["tla"]["s"] = json!("{3, 1, 2}");
+    fs::write(d.path().join("report.json"), report.to_string()).unwrap();
+    for file in ["report.json", "dump.json"] {
+        let mut c = Client::start(d.path(), json!({"spec":"Keys.tla","trace":file}));
+        assert_eq!(c.eval("f[<<1,2>>] + 1"), "6");
+        assert_eq!(c.eval("s = 1..3"), "TRUE");
+        c.end("disconnect");
+    }
+}
+
+#[test]
+fn exploration_handles_model_values_and_common_names() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("Names.tla"),
+        r#"---- MODULE Names ----
+EXTENDS TLCExt, Naturals
+CONSTANT Label
+VARIABLES i, j
+_TTracePosition == 0
+M == TLCModelValue("p1")
+Init == i = 0 /\ j = <<M, Label>>
+Next == i < 1 /\ i' = i + 1 /\ UNCHANGED j
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("Names.cfg"),
+        "CONSTANT Label = \"a\tb\" INIT Init NEXT Next",
+    )
+    .unwrap();
+    let failure: Value = serde_json::from_str(&run(
+        d.path(),
+        &[
+            "check",
+            "Names.tla",
+            "--cpu",
+            "--json",
+            "--generate-spec-te",
+        ],
+        11,
+    ))
+    .unwrap();
+    let file = failure["trace_exploration"].as_str().unwrap();
+    let body = fs::read_to_string(file).unwrap();
+    assert!(body.contains("VARIABLE _TTracePosition_"));
+    assert!(body.contains("TLCModelValue(\"p1\")"));
+    let replay: Value =
+        serde_json::from_str(&run(d.path(), &["check", file, "--cpu", "--json"], 0)).unwrap();
+    assert_eq!(replay["stats"]["distinct"], 2);
+    check_tlc(
+        d.path(),
+        Path::new(file).file_stem().unwrap().to_str().unwrap(),
+        0,
+        2,
+        2,
+    );
+}
+
+#[test]
+fn output_directory_obeys_tlc_generation_flags() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("StrOrder.tla"),
+        r#"---- MODULE StrOrder ----
+VARIABLE x
+Init == x = "open"
+Next == x' = x
+Inv == (CHOOSE v \in {x, "state"} : TRUE) = "state"
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("StrOrder.cfg"),
+        "INIT Init NEXT Next INVARIANT Inv",
+    )
+    .unwrap();
+    for flag in ["-tool", "-noGenerateSpecTE", "-noTE"] {
+        run(
+            d.path(),
+            &["tlc", "-teSpecOutDir", "out", flag, "StrOrder"],
+            12,
+        );
+        assert!(!d.path().join("out").exists());
+    }
+    run(
+        d.path(),
+        &[
+            "tlc",
+            "-generateSpecTE",
+            "nomonolith",
+            "-continue",
+            "StrOrder",
+        ],
+        0,
+    );
+}
+
+#[test]
+fn a_write_error_drops_the_counterexample() {
+    let d = model("INIT Init NEXT Next INVARIANT Safe");
+    let output = run(
+        d.path(),
+        &[
+            "tlc",
+            "-generateSpecTE",
+            "-teSpecOutDir",
+            "Count.cfg",
+            "Count",
+        ],
+        1,
+    );
+    assert!(
+        output.contains("cannot write trace exploration spec"),
+        "{output}"
+    );
+    assert!(!output.contains("State 1:"), "{output}");
 }

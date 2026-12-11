@@ -328,6 +328,7 @@ impl Draft {
         self.alias = None;
         self.postcondition = None;
         self.trace_dumps.clear();
+        self.exploration = None;
     }
 }
 

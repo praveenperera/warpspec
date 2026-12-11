@@ -5,12 +5,80 @@ use std::fs::File;
 use std::io::BufReader;
 use std::path::PathBuf;
 
-use color_eyre::eyre::{Result, WrapErr, ensure};
+use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use warpspec_interp::debug::{PathRun, RecordedValues, Select};
 
 use super::interp_error;
+use crate::trace_dump::{Tv, parse_value, tlc_json};
+
+// set order depends on the interner, and a runner can expand an interval in its report
+fn canonical(value: Tv) -> Tv {
+    match value {
+        Tv::Set(xs) => {
+            let mut xs: Vec<_> = xs.into_iter().map(canonical).collect();
+            xs.sort_unstable();
+            if let (Some(Tv::Int(lo)), Some(Tv::Int(hi))) = (xs.first(), xs.last())
+                && lo.abs_diff(*hi) == xs.len() as u64 - 1
+                && xs.windows(2).all(|p| p[0] != p[1])
+            {
+                return Tv::Interval(*lo, *hi);
+            }
+            Tv::Set(xs)
+        }
+        Tv::Seq(xs) => Tv::Seq(xs.into_iter().map(canonical).collect()),
+        Tv::Rec(fields) => {
+            let mut fields: Vec<_> = fields.into_iter().map(|(k, v)| (k, canonical(v))).collect();
+            fields.sort_unstable();
+            Tv::Rec(fields)
+        }
+        Tv::Fun(pairs) => {
+            let mut pairs: Vec<_> = pairs
+                .into_iter()
+                .map(|(_, k, v)| (String::new(), canonical(k), canonical(v)))
+                .collect();
+            pairs.sort_unstable();
+            Tv::Fun(pairs)
+        }
+        Tv::Interval(lo, hi) if lo > hi => Tv::Set(vec![]),
+        other => other,
+    }
+}
+
+struct ReportValues(BTreeMap<String, Tv>);
+
+impl RecordedValues for ReportValues {
+    fn matches(&self, vars: &[String], state: &[String]) -> bool {
+        vars.len() == self.0.len()
+            && vars.iter().zip(state).all(|(k, text)| {
+                self.0.get(k).is_some_and(|v| {
+                    parse_value(text).is_ok_and(|candidate| canonical(candidate) == *v)
+                })
+            })
+    }
+
+    fn lossy(&self) -> bool {
+        false
+    }
+}
+
+struct DumpValues<'a>(&'a Map<String, Value>);
+
+impl RecordedValues for DumpValues<'_> {
+    fn matches(&self, vars: &[String], state: &[String]) -> bool {
+        vars.len() == self.0.len()
+            && vars.iter().zip(state).all(|(k, text)| {
+                self.0.get(k).is_some_and(|v| {
+                    parse_value(text).is_ok_and(|candidate| tlc_json(&candidate) == *v)
+                })
+            })
+    }
+
+    fn lossy(&self) -> bool {
+        true
+    }
+}
 
 #[derive(Deserialize)]
 struct State {
@@ -116,7 +184,7 @@ impl Mode {
                     };
                     path.advance(Select::Recorded {
                         action,
-                        values: RecordedValues::Json(vars),
+                        values: &DumpValues(vars),
                     })
                     .map_err(interp_error)?;
                 }
@@ -140,9 +208,17 @@ impl Mode {
 fn restore(path: &mut PathRun<'_>, states: impl IntoIterator<Item = State>) -> Result<()> {
     for s in states {
         ensure!(s.state == path.count() + 1, "out-of-order trace state");
+        let vars = s.unaliased.map_or(s.tla, |u| u.tla);
+        let values = vars
+            .into_iter()
+            .map(|(k, v)| {
+                let value = parse_value(&v).map_err(|e| eyre!("{e}"))?;
+                Ok((k, canonical(value)))
+            })
+            .collect::<Result<_>>()?;
         path.advance(Select::Recorded {
             action: (s.state > 1).then_some(s.call.as_deref().unwrap_or(&s.action)),
-            values: RecordedValues::Tla(s.unaliased.as_ref().map_or(&s.tla, |u| &u.tla)),
+            values: &ReportValues(values),
         })
         .map_err(interp_error)?;
     }

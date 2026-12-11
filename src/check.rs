@@ -707,6 +707,7 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
         if draft.rebuild.is_none()
             && let Err(why) = trace_output.explore(&mut draft, &verdict)
         {
+            draft.clear_verdict_outputs();
             verdict = Verdict::Stopped(Stop::new(
                 StopKind::Runner,
                 format!("cannot write trace exploration spec: {why}"),

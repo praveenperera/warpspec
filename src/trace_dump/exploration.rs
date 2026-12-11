@@ -1,7 +1,7 @@
 //! A replayable TLC trace exploration spec, with the expression and trace inlined so
 //! readers that load one module per file can use the same spec as TLC
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use std::fs;
 use std::io::Write as _;
@@ -12,7 +12,9 @@ use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use warpspec_syntax::ast::Unit;
 use warpspec_syntax::cfg::{self, Constant, Value};
 
-use super::{Fields, Trace, TraceOutput, counterexample, one_line, parse_module};
+use super::{
+    Fields, Trace, TraceOutput, Tv, counterexample, parse_module, parse_value, tla_string,
+};
 use crate::outcome::Verdict;
 use crate::report::Draft;
 
@@ -55,8 +57,14 @@ impl TraceOutput {
         }
         let dir = spec.parent().unwrap_or(Path::new(".")).join(dir);
         fs::create_dir_all(&dir).wrap_err_with(|| dir.display().to_string())?;
+        let names = warpspec_syntax::tlc_interned_names(spec, &Default::default());
+        let mut pos = "_TTracePosition".to_owned();
+        while names.contains(&pos) {
+            pos.push('_');
+        }
         let (body, config) = render(
             root,
+            &pos,
             &cfg::parse_file(cfg).map_err(|e| eyre!("{e}"))?,
             &trace,
         )?;
@@ -95,47 +103,74 @@ fn save(dir: &Path, root: &str, body: &str, config: &str) -> Result<PathBuf> {
     }
 }
 
-fn model_names(value: &Value, names: &mut BTreeSet<String>) {
-    match value {
-        Value::Model(name) => {
-            names.insert(name.clone());
-        }
-        Value::Set(items) | Value::Tuple(items) => {
-            for item in items {
-                model_names(item, names);
+// config strings are literal. A tab written as a Rust escape is rejected by TLC
+fn cfg_value(v: &Value) -> String {
+    match v {
+        Value::Str(s) => format!("\"{s}\""),
+        Value::Set(xs) | Value::Tuple(xs) => {
+            let items = xs.iter().map(cfg_value).collect::<Vec<_>>().join(", ");
+            if matches!(v, Value::Set(_)) {
+                format!("{{{items}}}")
+            } else {
+                format!("<<{items}>>")
             }
         }
-        _ => {}
+        _ => v.to_string(),
+    }
+}
+
+// model values need not be declared in the config and can share a name with a definition
+fn literal(v: &Tv) -> String {
+    match v {
+        Tv::Int(n) => n.to_string(),
+        Tv::Bool(b) => b.to_string().to_uppercase(),
+        Tv::Str(s) => tla_string(s),
+        Tv::Model(name) => format!("TLCModelValue({})", tla_string(name)),
+        Tv::Interval(lo, hi) => format!("{lo}..{hi}"),
+        Tv::Set(xs) | Tv::Seq(xs) => {
+            let items = xs.iter().map(literal).collect::<Vec<_>>().join(", ");
+            if matches!(v, Tv::Set(_)) {
+                format!("{{{items}}}")
+            } else {
+                format!("<<{items}>>")
+            }
+        }
+        Tv::Rec(fs) => format!(
+            "[{}]",
+            fs.iter()
+                .map(|(k, v)| format!("{k} |-> {}", literal(v)))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+        Tv::Fun(kvs) => format!(
+            "({})",
+            kvs.iter()
+                .map(|(_, k, v)| format!("{} :> {}", literal(k), literal(v)))
+                .collect::<Vec<_>>()
+                .join(" @@ ")
+        ),
     }
 }
 
 // the original constraints, invariants, and postconditions must not run during replay
-fn constants(cfg: &cfg::Config, body: &mut String, config: &mut String) -> Result<()> {
+fn constants(cfg: &cfg::Config, config: &mut String) -> Result<()> {
     if cfg.constants.is_empty() {
         return Ok(());
     }
-    let mut models = BTreeSet::new();
     writeln!(config, "CONSTANTS")?;
     for c in &cfg.constants {
         write!(config, "    {}", c.name())?;
         if let Constant::Point { args, .. } = c {
-            for arg in args {
-                model_names(arg, &mut models);
-            }
             write!(
                 config,
                 "({})",
-                args.iter()
-                    .map(ToString::to_string)
-                    .collect::<Vec<_>>()
-                    .join(", ")
+                args.iter().map(cfg_value).collect::<Vec<_>>().join(", ")
             )?;
         }
         let (op, scope, rhs) = match c {
             Constant::Replace { module, by, .. } => ("<-", module, by.to_string()),
             Constant::Value { module, value, .. } | Constant::Point { module, value, .. } => {
-                model_names(value, &mut models);
-                ("=", module, value.to_string())
+                ("=", module, cfg_value(value))
             }
         };
         write!(config, " {op} ")?;
@@ -144,16 +179,10 @@ fn constants(cfg: &cfg::Config, body: &mut String, config: &mut String) -> Resul
         }
         writeln!(config, "{rhs}")?;
     }
-    for m in models {
-        if !cfg.constants.iter().any(|c| c.name().as_str() == m) {
-            writeln!(body, "CONSTANT {m}")?;
-            writeln!(config, "    {m} = {m}")?;
-        }
-    }
     Ok(())
 }
 
-fn render(root: &str, cfg: &cfg::Config, trace: &Trace) -> Result<(String, String)> {
+fn render(root: &str, pos: &str, cfg: &cfg::Config, trace: &Trace) -> Result<(String, String)> {
     let states = &trace.states;
     let first = states.first().ok_or_else(|| eyre!("empty trace"))?;
     let vars = first
@@ -165,7 +194,8 @@ fn render(root: &str, cfg: &cfg::Config, trace: &Trace) -> Result<(String, Strin
     let mut body =
         format!("EXTENDS Sequences, TLCExt, {root}, Toolbox, Naturals, Integers, TLC\n\n");
     let mut config = String::new();
-    constants(cfg, &mut body, &mut config)?;
+    constants(cfg, &mut config)?;
+    writeln!(body, "VARIABLE {pos}")?;
     let expression = vars
         .iter()
         .map(|k| format!("{k} |-> {k}"))
@@ -188,8 +218,11 @@ fn render(root: &str, cfg: &cfg::Config, trace: &Trace) -> Result<(String, Strin
         let fields = state
             .vars
             .iter()
-            .map(|(k, v)| format!("{k} |-> {}", one_line(v)))
-            .collect::<Vec<_>>()
+            .map(|(k, v)| {
+                let value = parse_value(v).map_err(|e| eyre!("{e}"))?;
+                Ok(format!("{k} |-> {}", literal(&value)))
+            })
+            .collect::<Result<Vec<_>>>()?
             .join(", ");
         let sep = if index + 1 == states.len() { "" } else { "," };
         writeln!(body, "    ([{fields}]){sep}")?;
@@ -206,25 +239,13 @@ fn render(root: &str, cfg: &cfg::Config, trace: &Trace) -> Result<(String, Strin
             states.len()
         )?;
     }
-    let tuple = vars.join(", ");
-    let at = |i: &str| {
-        vars.iter()
-            .map(|v| format!("_TETrace[{i}].{v}"))
-            .collect::<Vec<_>>()
-            .join(", ")
-    };
-    let last = at("Len(_TETrace)");
-    // TLC uses this check to redisplay the trace. Leave it opt-in for a clean replay
+    // the same state can occur at several positions before the loop closes
     match close {
-        None => writeln!(
-            body,
-            "_inv == ~(TLCGet(\"level\") = Len(_TETrace) /\\ <<{tuple}>> = <<{last}>>)"
-        )?,
-        Some(_) if lasso.is_none() => writeln!(body, "_prop == ~<>[](<<{tuple}>> = <<{last}>>)")?,
+        None => writeln!(body, "_inv == ~({pos} = Len(_TETrace))")?,
+        Some(_) if lasso.is_none() => writeln!(body, "_prop == ~<>[]({pos} = Len(_TETrace))")?,
         Some(_) => writeln!(
             body,
-            "_prop == ~(([]<>(<<{tuple}>> = <<{last}>>)) /\\ ([]<>(<<{tuple}>> = <<{}>>)))",
-            at("_TTraceLassoStart")
+            "_prop == ~(([]<>({pos} = _TTraceLassoEnd)) /\\ ([]<>({pos} = _TTraceLassoStart)))"
         )?,
     }
     writeln!(
@@ -240,34 +261,22 @@ fn render(root: &str, cfg: &cfg::Config, trace: &Trace) -> Result<(String, Strin
     for v in &vars {
         writeln!(body, "    /\\ {v} = _TETrace[1].{v}")?;
     }
-    body.push_str(
-        r#"----
-
-_next ==
-    /\ \E i,j \in DOMAIN _TETrace:
-        /\ \/ /\ j = i + 1
-              /\ i = TLCGet("level")
-"#,
-    );
+    writeln!(body, "    /\\ {pos} = 1\n----\n\n_next ==")?;
     if lasso.is_some() {
-        body.push_str(
-            "           \\/ /\\ i = _TTraceLassoEnd\n              /\\ j = _TTraceLassoStart\n",
-        );
+        writeln!(
+            body,
+            "    /\\ {pos}' = IF {pos} = _TTraceLassoEnd THEN _TTraceLassoStart ELSE {pos} + 1"
+        )?;
+    } else {
+        writeln!(
+            body,
+            "    /\\ {pos} < Len(_TETrace)\n    /\\ {pos}' = {pos} + 1"
+        )?;
     }
     for v in &vars {
-        writeln!(
-            body,
-            "        /\\ {v}  = _TETrace[i].{v}\n        /\\ {v}' = _TETrace[j].{v}"
-        )?;
+        writeln!(body, "    /\\ {v}' = _TETrace[{pos}'].{v}")?;
     }
     config.push_str("CHECK_DEADLOCK FALSE\nINIT _init\nNEXT _next\n");
-    if lasso.is_some() {
-        writeln!(
-            body,
-            "\n_view == <<{tuple}, IF TLCGet(\"level\") = _TTraceLassoEnd + 1 THEN _TTraceLassoStart ELSE TLCGet(\"level\")>>"
-        )?;
-        config.push_str("VIEW _view\n");
-    }
     config.push_str("CONSTANT _TETrace <- _trace\nALIAS _expression\n");
     body.push_str("====");
     Ok((body, config))

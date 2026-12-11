@@ -361,6 +361,16 @@ const SANY_OPERATORS: &[&str] = &[
     "⁺",
 ];
 
+/// Byte offset of the outer module's closing delimiter, excluding comments and postamble
+pub fn module_end(src: &str) -> Option<usize> {
+    lexer::lex(src)
+        .tokens
+        .iter()
+        .rev()
+        .find(|t| t.kind == lexer::Tk::EndModule)
+        .map(|t| t.start as usize)
+}
+
 /// A file's tokens and string values in text order, from its first module's start through
 /// its last module's end. SANY's parser interns each token's text as it reads it, operator
 /// symbols, numbers and punctuation alike, except a string, whose value the semantic pass

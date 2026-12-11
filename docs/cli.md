@@ -146,7 +146,7 @@ On a safety violation, deadlock, or liveness counterexample, warpspec prints the
 
 Run `warpspec check` or TLC on the printed path. Keep the matching `.cfg` beside it and the original module on the search path. Both files go beside the spec by default. The TLC command line accepts `-teSpecOutDir DIR` to select another directory relative to the spec or an absolute path.
 
-The module contains the full trace in `_trace` and an editable record in `_expression`. For example, add `position |-> _TEPosition` to that record. The config binds `_TETrace` to the recorded states and selects `_init` and `_next`. A loop returns to `_TTraceLassoStart`. A stuttering trace ends at its last state with deadlock checking off.
+The module contains the full trace in `_trace` and an editable record in `_expression`. For example, add `position |-> _TEPosition` to that record. The config binds `_TETrace` to the recorded states and selects `_init` and `_next`. A separate position variable keeps repeated visits to the same state in order. A loop returns to `_TTraceLassoStart`. A stuttering trace ends at its last state with deadlock checking off.
 
 Warpspec writes the text module and a separate config on request. TLC also writes a binary trace and embeds a config that deliberately fails to show the behavior. The supplied warpspec config allows a clean replay. Uncomment `INVARIANT _inv` or `PROPERTY _prop` in the config to display the trace through `_expression`.
 
@@ -163,7 +163,7 @@ Use `warpspec dap` as the debug adapter command in a DAP client. It reads and wr
 
 The config defaults to the spec's name with a `.cfg` extension. The adapter also accepts `program` for `spec` and `config` for `cfg`. Relative paths start in the adapter's working directory.
 
-After `initialize` and `launch`, send `configurationDone` to stop at the first allowed initial state. `next` and `stepIn` take the first allowed successor in interpreter order. `stepBack` selects the previous state. `continue` stops at a repeated state, a dead end, or after 1,000 steps. This follows one behavior. Use `check` for a verdict over the state graph.
+After `initialize` and `launch`, send `configurationDone` to stop at the first allowed initial state. `next` and `stepIn` take the first allowed successor in interpreter order. `stepBack` selects the previous state. `continue` stops at a repeated state, a dead end, or after 1,000 steps. The adapter reports breakpoints as unverified. This follows one behavior. Use `check` for a verdict over the state graph.
 
 To replay a counterexample, save `warpspec check Count.tla --json > report.json` and add `"trace": "/path/to/report.json"` to the launch arguments. A `--dump-trace-json` file also works. The adapter matches each recorded state against the model. Use the report if the config has an `ALIAS` or converting values to JSON loses type information. The report retains the original variables even when the display hides them. In replay, `continue` selects the last recorded state.
 

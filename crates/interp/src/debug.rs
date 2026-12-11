@@ -48,16 +48,29 @@ pub enum Select<'a> {
         /// Action name, absent for the initial state
         action: Option<&'a str>,
         /// Values by variable name
-        values: RecordedValues<'a>,
+        values: &'a dyn RecordedValues,
     },
 }
 
-/// Trace encodings accepted for replay
-pub enum RecordedValues<'a> {
-    /// The report's TLA+ text preserves all value types
-    Tla(&'a std::collections::BTreeMap<String, String>),
-    /// TLC's JSON encoding can map different TLA+ values to the same JSON value
-    Json(&'a serde_json::Map<String, serde_json::Value>),
+/// A recorded state compared with candidate values in TLA+ notation
+pub trait RecordedValues {
+    /// Check the variable count and every variable against the recorded state
+    fn matches(&self, vars: &[String], state: &[String]) -> bool;
+
+    /// Whether a lossy encoding requires checking for more than one possible match
+    fn lossy(&self) -> bool;
+}
+
+struct ClosingState(Vec<String>);
+
+impl RecordedValues for ClosingState {
+    fn matches(&self, _: &[String], state: &[String]) -> bool {
+        self.0 == state
+    }
+
+    fn lossy(&self) -> bool {
+        false
+    }
 }
 
 fn fault(f: Fault) -> Stop {
@@ -121,11 +134,11 @@ impl PathRun<'_> {
             let vars = self
                 .variables(index)
                 .expect("recorded state")
-                .map(|(k, v)| (k.to_owned(), v))
+                .map(|(_, v)| v)
                 .collect();
             let selected = self.select(Select::Recorded {
                 action: Some(action),
-                values: RecordedValues::Tla(&vars),
+                values: &ClosingState(vars),
             })?;
             if !matches!(selected, Some((_, true))) {
                 return Err(Stop::Spec("invalid closing action".into()));
@@ -172,38 +185,25 @@ impl PathRun<'_> {
             }
             let label = act.label();
             let action = if cur.is_none() {
-                "Init".into()
+                prog.spec_info
+                    .inits
+                    .as_deref()
+                    .and_then(|entries| entries.first())
+                    .map_or_else(|| "Init".into(), |entry| entry.name.clone())
             } else {
                 label.name.to_string()
             };
             let call = label.call();
             if let Select::Recorded {
                 action: want,
-                ref values,
+                values,
             } = select
             {
                 if want.is_some_and(|name| name != action && Some(name) != call.as_deref()) {
                     return Ok(true);
                 }
-                let matches = match values {
-                    RecordedValues::Tla(vars) => {
-                        vars.len() == state.len()
-                            && prog
-                                .vars
-                                .iter()
-                                .zip(&state)
-                                .all(|(k, v)| vars.get(k) == Some(&v.to_string()))
-                    }
-                    RecordedValues::Json(vars) => {
-                        vars.len() == state.len()
-                            && prog
-                                .vars
-                                .iter()
-                                .zip(&state)
-                                .all(|(k, v)| vars.get(k) == Some(&v.to_json()))
-                    }
-                };
-                if !matches {
+                let texts = state.iter().map(ToString::to_string).collect::<Vec<_>>();
+                if !values.matches(&prog.vars, &texts) {
                     return Ok(true);
                 }
                 if let Some((prev, was_kept)) = &selected
@@ -223,13 +223,7 @@ impl PathRun<'_> {
                 },
                 kept,
             ));
-            Ok(matches!(
-                select,
-                Select::Recorded {
-                    values: RecordedValues::Json(_),
-                    ..
-                }
-            ))
+            Ok(matches!(select, Select::Recorded { values, .. } if values.lossy()))
         };
         let mut sink = Sink::new(&mut emit);
         let mut buf = vec![None; prog.vars.len()];
@@ -293,27 +287,29 @@ impl PathRun<'_> {
     /// from strings and preventing watch effects from altering the running behavior
     pub fn evaluate(&self, index: usize, expression: &str, scratch: &Path) -> Result<String, Stop> {
         let original = self.machine.prog;
-        let mut snapshot = original
+        let snapshot = original
             .worker_snapshot
-            .clone()
+            .as_ref()
             .ok_or_else(|| Stop::Unsupported("missing module snapshot".into()))?;
-        let root = snapshot.root_file.trim_end_matches(".tla");
-        let path = scratch.join("WarpspecWatch.tla");
-        let source = format!(
-            "---- MODULE WarpspecWatch ----\nEXTENDS {root}\n_Watch == (\n{expression}\n)\n====\n"
-        );
+        // keep root-local definitions visible to both the watch and the original config
+        let mut name = String::from("_Watch");
+        while original.interner.get(&name).is_some() {
+            name.push('_');
+        }
+        let mut source = snapshot.root_text.clone();
+        let end = warpspec_syntax::module_end(&source)
+            .ok_or_else(|| Stop::Spec("missing module delimiter".into()))?;
+        source.insert_str(end, &format!("\n{name} == (\n{expression}\n)\n"));
+        let path = scratch.join(&snapshot.root_file);
         std::fs::write(&path, source).map_err(|e| Stop::Config(e.to_string()))?;
-        snapshot
-            .modules
-            .push((root.into(), snapshot.root_text.clone()));
-        let prog = load_for_worker(&path, &snapshot, &original.interner.names())?;
+        let prog = load_for_worker(&path, snapshot, &original.interner.names())?;
         if prog.vars != original.vars || index >= self.frames.len() {
             return Err(Stop::Spec("invalid watch context".into()));
         }
         let watch = prog
             .ops
             .iter()
-            .find(|op| op.name == "_Watch")
+            .find(|op| op.name == name)
             .ok_or_else(|| Stop::Spec("missing watch expression".into()))?;
         let m = start(&prog)?;
         m.stage.set(Stage::Search);

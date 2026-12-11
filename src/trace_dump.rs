@@ -892,9 +892,10 @@ fn tla_string(s: &str) -> String {
 }
 
 /// A value as TLC prints it, read back
-#[derive(Clone, Debug, PartialEq)]
-enum Tv {
+#[derive(Clone, Debug, PartialEq, Eq, Ord, PartialOrd)]
+pub(crate) enum Tv {
     Int(i64),
+    Interval(i64, i64),
     Bool(bool),
     Str(String),
     Model(String),
@@ -906,9 +907,10 @@ enum Tv {
 }
 
 /// The value as TLC's `Json` module converts it
-fn tlc_json(v: &Tv) -> Value {
+pub(crate) fn tlc_json(v: &Tv) -> Value {
     match v {
         Tv::Int(i) => json!(i),
+        Tv::Interval(lo, hi) => Value::Array((*lo..=*hi).map(Value::from).collect()),
         Tv::Bool(b) => json!(b),
         Tv::Str(s) | Tv::Model(s) => json!(s),
         Tv::Set(xs) | Tv::Seq(xs) => Value::Array(xs.iter().map(tlc_json).collect()),
@@ -928,7 +930,7 @@ fn tlc_json(v: &Tv) -> Value {
 }
 
 /// Reads `text`, a value as TLC prints it
-fn parse_value(text: &str) -> Result<Tv, String> {
+pub(crate) fn parse_value(text: &str) -> Result<Tv, String> {
     let mut p = ValueParser {
         s: text.as_bytes(),
         text,
@@ -1092,7 +1094,7 @@ impl ValueParser<'_> {
             let lo = self.int()?;
             if self.eat("..") {
                 let hi = self.int()?;
-                return Ok(Tv::Set((lo..=hi).map(Tv::Int).collect()));
+                return Ok(Tv::Interval(lo, hi));
             }
             return Ok(Tv::Int(lo));
         }

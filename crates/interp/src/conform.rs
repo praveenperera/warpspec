@@ -1088,7 +1088,7 @@ pub(crate) fn state_kept<'a>(
     level: u64,
 ) -> Result<bool, Fault> {
     let prev = m.level.get();
-    let out = (|| -> Result<bool, Fault> {
+    let state_constraints = || -> Result<bool, Fault> {
         m.level.set(level);
         for c in &prog.constraints {
             match m.eval(c, &None, &Ctx::succ(None, St::Full(next)))? {
@@ -1100,6 +1100,22 @@ pub(crate) fn state_kept<'a>(
                     )));
                 }
             }
+        }
+        Ok(true)
+    };
+    let out = (|| -> Result<bool, Fault> {
+        // state constraints see the candidate in Trace, action constraints see only its prefix
+        let extend = !prog.constraints.is_empty() && m.trace_prefix.borrow().is_some();
+        if extend {
+            let rec = m.state_record(next)?;
+            m.trace_prefix.borrow_mut().as_mut().unwrap().push(rec);
+        }
+        let kept = state_constraints();
+        if extend {
+            m.trace_prefix.borrow_mut().as_mut().unwrap().pop();
+        }
+        if !kept? {
+            return Ok(false);
         }
         if let Some(cur) = cur {
             m.level.set(level.saturating_sub(1));
