@@ -626,6 +626,11 @@ f[i \in BOOLEAN] == IF i THEN Assert(FALSE,"boom") ELSE f[~i]
         ),
         (r"m1 = f", 0, Some((1, 1, 1))),
         (
+            r#"([a \in {1} |-> <<42>>][IF m1 = [i \in {1} |-> Assert(FALSE, "boom")] THEN 2 ELSE 1])[1] = 42"#,
+            0,
+            Some((2, 3, 2)),
+        ),
+        (
             r"DOMAIN P(1)!f = BOOLEAN /\ <<f,1>>[2] = 1 /\ ([a |-> g]).a[FALSE] = 1 /\ (LET r == [a |-> f] IN r.a[FALSE] = 1)",
             0,
             Some((2, 3, 2)),
@@ -658,6 +663,63 @@ Next == x' = 1 /\ {expr}
                 assert_eq!(v["error"]["kind"], "assert");
                 assert_eq!(xs(&v), [0]);
             }
+        }
+    }
+}
+
+#[test]
+fn lazy_membership_and_conditional_domains_preserve_tlc_errors() {
+    use crate::support::{Tlc, assert_report};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCONSTANT m1 = m1\nCHECK_DEADLOCK FALSE\n";
+    let trace = [serde_json::json!({"x": 0})];
+    let error = Tlc::Successor(75, "next_evaluation", &trace);
+    let pass = Tlc::Passed((2, 3, 2));
+    for (expr, expected) in [
+        (
+            r"[i \in DOMAIN (IF x = 0 THEN <<1, 2>> ELSE <<3, 4>>) |-> i] = (m1 :> 1 @@ 2 :> 2)",
+            &error,
+        ),
+        (
+            r"[i \in DOMAIN (CASE x = 0 -> <<1, 2>> [] OTHER -> <<3, 4>>) |-> i] = (m1 :> 1 @@ 2 :> 2)",
+            &error,
+        ),
+        (r"f \in {[i \in BOOLEAN |-> TRUE]}", &error),
+        (
+            r#"(IF [i \in {1} |-> Assert(FALSE, "boom")] \in {[i \in {1} |-> 1]} THEN <<1>> ELSE <<2>>)[1] = 1"#,
+            &error,
+        ),
+        (
+            r#"([a \in {[i \in {1} |-> 1]} |-> <<42>>][[i \in {1} |-> Assert(FALSE, "boom")]])[1] = 42"#,
+            &error,
+        ),
+        (
+            r#"LET r == [a |-> g] IN r.a[FALSE] = 1 /\ DOMAIN r = {"a"}"#,
+            &pass,
+        ),
+    ] {
+        let spec = format!(
+            r#"---- MODULE M ----
+EXTENDS TLC
+CONSTANT m1
+VARIABLE x
+f[i \in BOOLEAN] == IF i THEN Assert(FALSE, "boom") ELSE f[~i]
+g[i \in BOOLEAN] == IF i THEN Assert(FALSE, "boom") ELSE 1
+Init == x = 0
+Next == x' = 1 /\ {expr}
+====
+"#
+        );
+        let (tla, conf) = write_spec(dir.path(), "M", &spec, cfg);
+        for backend in ALL_BACKENDS {
+            let (code, v) = check(&tla, &conf, backend, &[]);
+            // a compiled check can decline a forced comparison it cannot stage
+            let want = if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                &Tlc::Refused
+            } else {
+                expected
+            };
+            assert_report(&format!("{expr} on {backend}"), code, v, want);
         }
     }
 }

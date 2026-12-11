@@ -151,7 +151,7 @@ fn subbags_and_interleaved_bag_counts_match_tlc() {
 #[test]
 fn bag_cup_compares_from_the_right_key() {
     let dir = tempfile::tempdir().unwrap();
-    let cfg = "INIT Init\nNEXT Next\nCONSTANT m1 = m1\nCHECK_DEADLOCK FALSE\n";
+    let cfg = "INIT Init\nNEXT Next\nCONSTANT m1 = m1\nCONSTANT m2 = m2\nCHECK_DEADLOCK FALSE\n";
     let trace = [json!({"x": 0})];
     for (expr, want) in [
         (
@@ -166,9 +166,15 @@ fn bag_cup_compares_from_the_right_key() {
             r"(([i \in 1..0 |-> i] :> 1) (+) ([a |-> 1] :> 1))[[a |-> 1]] = 1",
             Tlc::Refused,
         ),
+        // TLC fails when lookup normalizes these keys. A sorted graph would
+        // answer the lookup without ever comparing the function to a model value
+        (
+            r"(([n \in Nat |-> n] :> 1) (+) ((m1 :> 1) @@ (m2 :> 1)))[m2] = 1",
+            Tlc::Refused,
+        ),
     ] {
         let spec = format!(
-            "---- MODULE M ----\nEXTENDS Naturals, TLC, Bags\nCONSTANT m1\nVARIABLE x\nInit == x = 0\nNext == x' = 1 /\\ {expr}\n====\n"
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, Bags\nCONSTANT m1, m2\nVARIABLE x\nInit == x = 0\nNext == x' = 1 /\\ {expr}\n====\n"
         );
         let (tla, conf) = write_spec(dir.path(), "M", &spec, cfg);
         for backend in ["interp", AUTO_COLD, "jit", "rustc"] {

@@ -845,6 +845,27 @@ impl Value {
         fun_sorted(kv, dom, budget)
     }
 
+    /// A merged graph must support comparisons in both directions before binary search
+    pub fn merged_function(entries: Vec<(Value, Value)>, budget: Budget<'_>) -> R<Value> {
+        for pair in entries.windows(2) {
+            budget.tick()?;
+            let [(a, _), (b, _)] = pair else {
+                unreachable!()
+            };
+            // TLC can defer normalization. A lazy key may fail to compare to a
+            // model value even when the model value compares to it successfully
+            let check = || {
+                if cmp(a, b, budget)? == Ordering::Less && cmp(b, a, budget)? == Ordering::Greater {
+                    Ok(())
+                } else {
+                    Err(Fault::unsupported("inconsistent function key order"))
+                }
+            };
+            unsorted(check(), "a merged function's keys")?;
+        }
+        fun_sorted(entries, Dom::Listed, budget)
+    }
+
     /// A record from its fields, in any order and distinct
     pub fn rec(mut fs: Vec<(Atom, Value)>, budget: Budget<'_>) -> R<Value> {
         for (_, v) in &mut fs {
@@ -4045,7 +4066,8 @@ pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
             let mut hi = xs.len();
             while lo < hi {
                 let mid = (lo + hi) / 2;
-                match cmp(&xs[mid], x, budget)? {
+                // SetEnumValue.member wraps faults from forcing a lazy comparison
+                match cmp(&xs[mid], x, budget).map_err(Fault::wrapped)? {
                     Ordering::Less => lo = mid + 1,
                     Ordering::Greater => hi = mid,
                     Ordering::Equal => return Ok(true),
@@ -4752,7 +4774,7 @@ fn unreduced_member(
         Origin::Enum => {
             for m in xs.iter() {
                 budget.tick()?;
-                if eq(m, x, budget)? {
+                if eq(m, x, budget).map_err(Fault::wrapped)? {
                     return Ok(true);
                 }
             }

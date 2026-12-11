@@ -2,6 +2,7 @@
 
 use super::{Binding, Cached, CachedEnv, Closure, Env, Frame, Machine, Memo, SnapCtx, SnapSt};
 use crate::error::{Fault, R};
+use crate::live::ResolvedProps;
 use crate::memory::{BudgetedVec, Gate};
 use crate::value::{Lazy, LazyFilterId, LazyFunId, Origin, Value};
 use std::collections::HashSet;
@@ -181,9 +182,13 @@ impl<'p> Reachable<'p> {
     }
 }
 
-impl Machine<'_> {
+impl<'p> Machine<'p> {
     /// A trace boundary has no active evaluation stack or pending successor
-    pub(crate) fn reclaim_closures(&self, initial: &[Vec<Value>]) -> R<()> {
+    pub(crate) fn reclaim_closures(
+        &self,
+        initial: &[Vec<Value>],
+        props: &ResolvedProps<'p>,
+    ) -> R<()> {
         let mut funs = self.lazy_funs.borrow_mut();
         let mut filters = self.lazy_filters.borrow_mut();
         let count = funs.len() + filters.len();
@@ -199,6 +204,18 @@ impl Machine<'_> {
             frames: HashSet::new(),
         };
         live.values(initial.iter().flatten());
+        // property quantifiers and LET bindings are resolved once for all traces
+        for prop in props
+            .invariants
+            .iter()
+            .chain(&props.init_props)
+            .chain(&props.action_props)
+        {
+            live.env(&prop.env);
+        }
+        for prop in &props.temporal {
+            live.env(&prop.env);
+        }
         live.values(self.regs.borrow().values());
         if let Some(regs) = self.init_regs.borrow().as_ref() {
             live.values(regs.values());

@@ -1578,6 +1578,15 @@ pub(crate) enum DomEagerness {
 }
 
 impl Cx {
+    /// KeepLazy applies to the whole target, including the inner key of `f[k][j]`
+    fn in_target<T>(&mut self, target: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.keep_lazy;
+        self.keep_lazy |= target;
+        let result = f(self);
+        self.keep_lazy = outer;
+        result
+    }
+
     /// The effective predicate scope of scopes entered since `depth`
     pub(crate) fn pred_raise_since(&self, depth: usize) -> PredRaise {
         self.pred_scopes[depth..]
@@ -2851,6 +2860,9 @@ enum LazyFn<'a> {
 /// with the scope of its arguments, as `g[a][b]` applies `g[a]` at `b`: TLC evaluates `b`
 /// after `g[a]`, keeping the function `g[a]` gives lazy
 type Then<'s, 'a> = &'s [(Env<'a>, &'a [Ast])];
+
+/// A choice arm that preserves the representation of a set or function domain
+type SetArm<'s, 'a> = dyn Fn(&mut Cx, &'a Ast) -> R<(V, Intv)> + 's;
 
 /// A [`LazyFn`] as `Gen::lazy_fn` finds it: the scope it is in, itself, the calls passed to
 /// reach it, and any global cached constant definitions traversed while staying lazy
@@ -26230,29 +26242,27 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if let Some((at, elems)) = picked(f, args) {
             return self.apply_picked(cx, fenv, at, &elems, then);
         }
-        // under KeepLazy a field projected from a record can itself be applied
-        // without forcing its other entries. Do not replay a cached record's effects
+        // bypass a cached record only when its member stays lazy in every context.
+        // Otherwise a later read of the record could rebuild the member eagerly
         if let Ast::Field(record, field) = f
             && let Some((Ast::Record(fields), scope)) = self.set_form_env(fenv, record)
             && let [(name, member)] = fields.as_slice()
             && name == field
+            && let Some((member_scope, LazyFn::Cons(cons), _, _)) =
+                self.lazy_fn(cx, &scope, member, 0)?
             && (matches!(**record, Ast::Record(_))
                 || matches!(&**record, Ast::Ident(n) if matches!(lookup(fenv, n), Some(Bind::Lazy(_, _, LazyFrom::Expr))))
+                    && self.recursive_entry(&member_scope, cons.body)
                     && !self.reaches_rt_ops(member, &scope))
-            && matches!(
-                self.lazy_fn(cx, &scope, member, 0)?,
-                Some((_, LazyFn::Cons(_), _, _))
-            )
         {
             return self.apply_then(cx, env, &scope, member, args, then);
         }
         let Some((lenv, lazy, hops, global_ids)) = self.lazy_fn(cx, fenv, f, 0)? else {
-            let was = std::mem::replace(&mut cx.keep_lazy, true);
-            let fv = self.ev(cx, fenv, f);
-            cx.keep_lazy = was;
-            let fv = fv?;
+            let fv = cx.in_target(true, |cx| self.ev(cx, fenv, f))?;
             let fv_orig = std::mem::take(&mut cx.fn_origins);
-            let (v, orig) = self.apply_args_with_orig(cx, env, &fv, args, &fv_orig)?;
+            let (v, orig) = cx.in_target(!then.is_empty(), |cx| {
+                self.apply_args_with_orig(cx, env, &fv, args, &fv_orig)
+            })?;
             let (out, orig) = self.apply_rest_with_orig(cx, v, then, orig)?;
             cx.fn_origins = orig;
             return Ok(out);
@@ -26273,12 +26283,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             cx.keep_lazy = true;
         }
         let r = match lazy {
-            LazyFn::Cons(cons) => {
-                self.key_values(cx, env, &lenv, cons.bounds, args)
-                    .and_then(|(sets, ks)| {
-                        self.apply_cons_at(cx, &lenv, cons, sets, ks, then, &global_ids)
-                    })
-            }
+            LazyFn::Cons(cons) => cx
+                .in_target(!then.is_empty(), |cx| {
+                    self.key_values(cx, env, &lenv, cons.bounds, args)
+                })
+                .and_then(|(sets, ks)| {
+                    self.apply_cons_at(cx, &lenv, cons, sets, ks, then, &global_ids)
+                }),
             LazyFn::If(c, a, b) => self.ev_if(cx, &lenv, c, a, b, &arm),
             LazyFn::Case(arms, other) => self.ev_case(cx, &lenv, arms, other, &arm),
             LazyFn::App(g, inner) => {
@@ -26567,7 +26578,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             self.depth.set(d + ghops);
             let r = (|| {
-                let (sets, ks) = self.key_values(cx, env, &genv, cons.bounds, inner)?;
+                let (sets, ks) = cx.in_target(true, |cx| {
+                    self.key_values(cx, env, &genv, cons.bounds, inner)
+                })?;
                 if let Some(parts) = lambda_parts(cons.bounds, sets.clone(), &ks)
                     && !parts
                         .iter()
@@ -26660,10 +26673,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 self.depth.set(d + hops);
                 let r = (|| {
-                    let mut ks = Vec::with_capacity(args.len());
-                    for a in *args {
-                        ks.push(self.ev(cx, aenv, a)?);
-                    }
+                    let ks = self.application_keys(cx, aenv, args, rest)?;
                     self.apply_cons_at(cx, &env, cons, sets, ks, rest, &global_ids)
                 })();
                 self.depth.set(d);
@@ -26865,6 +26875,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
                 }
                 self.depth.set(d + hops + 1);
+                if let Some(depth) = intv_depth {
+                    let arm = |cx: &mut Cx, x| self.domain_with_intv(cx, &scope, x, depth);
+                    let selected = match choice {
+                        LazyFn::If(c, a, b) => self.if_with_intv(cx, &scope, c, a, b, &arm),
+                        LazyFn::Case(arms, other) => {
+                            self.case_with_intv(cx, &scope, arms, other, &arm)
+                        }
+                        _ => unreachable!(),
+                    };
+                    self.depth.set(d);
+                    return selected.map(Some);
+                }
                 let arm = |cx: &mut Cx, x| self.ev_prefix(cx, &scope, "DOMAIN", x);
                 let selected = match choice {
                     LazyFn::If(c, a, b) => self.ev_if(cx, &scope, c, a, b, &arm),
@@ -26872,13 +26894,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     _ => unreachable!(),
                 };
                 self.depth.set(d);
-                let v = selected?;
-                let intv = if intv_depth.is_some() && may_be_empty_set(&v) {
-                    Intv::Unknown
-                } else {
-                    Intv::No
-                };
-                return Ok(Some((v, intv)));
+                return Ok(Some((selected?, Intv::No)));
             }
             _ => {}
         }
@@ -26910,8 +26926,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// The applications `then` of `v`, each of a built function
     fn apply_rest(&self, cx: &mut Cx, mut v: V, then: Then<'_, 'a>) -> R<V> {
-        for (aenv, args) in then {
-            v = self.apply_args(cx, aenv, &v, args)?;
+        for (i, (aenv, args)) in then.iter().enumerate() {
+            v = cx.in_target(i + 1 < then.len(), |cx| self.apply_args(cx, aenv, &v, args))?;
         }
         Ok(v)
     }
@@ -26923,8 +26939,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         then: Then<'_, 'a>,
         mut orig: OriginTree,
     ) -> R<(V, OriginTree)> {
-        for (aenv, args) in then {
-            let (next_v, next_orig) = self.apply_args_with_orig(cx, aenv, &v, args, &orig)?;
+        for (i, (aenv, args)) in then.iter().enumerate() {
+            let (next_v, next_orig) = cx.in_target(i + 1 < then.len(), |cx| {
+                self.apply_args_with_orig(cx, aenv, &v, args, &orig)
+            })?;
             v = next_v;
             orig = next_orig;
         }
@@ -27257,10 +27275,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             global_ids: g_globals,
             ..
         } = pe;
-        let mut ks = Vec::new();
-        for a in args {
-            ks.push(self.ev(cx, env, a)?);
-        }
+        let ks = self.application_keys(cx, env, args, then)?;
         let key = if ks.len() == 1 {
             ks[0].clone()
         } else {
@@ -27526,10 +27541,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     ConstructorUse::Value,
                 ),
                 Some(((aenv, aargs), rest)) => {
-                    let mut ks = Vec::with_capacity(aargs.len());
-                    for a in *aargs {
-                        ks.push(self.ev(cx, aenv, a)?);
-                    }
+                    let ks = self.application_keys(cx, aenv, aargs, rest)?;
                     self.apply_cons_at(cx, &env, cons, sets, ks, rest, &[])
                 }
             },
@@ -27801,8 +27813,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
     }
 
-    /// The sets of constructor `bounds`, in scope `fenv`, then `args` in `env`, each once,
-    /// in TLC's order: the function before its argument
+    fn application_keys(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        args: &'a [Ast],
+        then: Then<'_, 'a>,
+    ) -> R<Vec<V>> {
+        cx.in_target(!then.is_empty(), |cx| {
+            args.iter().map(|a| self.ev(cx, env, a)).collect()
+        })
+    }
+
+    /// The sets of constructor `bounds` in `fenv`, then `args` in `env`, each once
     fn key_values(
         &self,
         cx: &mut Cx,
@@ -27911,6 +27934,165 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
     }
 
+    fn domain_with_intv(&self, cx: &mut Cx, env: &Env<'a>, f: &'a Ast, depth: u32) -> R<(V, Intv)> {
+        if let Some(d) = self.picked_domain(cx, env, f, Some(depth + 1))? {
+            return Ok(d);
+        }
+        // `TupleValue.getDomain()` is always `IntervalValue(1, len)`; `FcnRcdValue`
+        // returns `this.intv` when non-null; `RecordValue` and `FcnRcdValue(domain)`
+        // return `SetEnumValue`
+        let fv = self.ev(cx, env, f)?;
+        let repr = self.fcn_repr(&fv);
+        let intv = self.domain_intv(cx, &repr)?;
+        let dom = match &fv {
+            V::H(h) => V::H(self.h_call(cx, "u32", "domain", h)),
+            V::Map { keys, dom, .. } => map_dom(keys, dom),
+            V::RtFun(dom, _) => (**dom).clone(),
+            V::Var(u, c, _) => {
+                if let Some(rec) = self.is_record(cx, &fv)
+                    && !matches!(rec, V::C(CV::Bool(true)))
+                {
+                    self.check(cx, bv(&rec)?, Kind::Error(Raise::Core));
+                }
+                V::E(u.clone(), c.clone())
+            }
+            V::Seq(t, c, _) => {
+                let len = self.seq_len(cx, t, c);
+                self.runtime_range(cx, &V::C(CV::Int(1)), &len)?
+            }
+            V::E(..) => self
+                .enum_domain(cx, &fv)?
+                .ok_or("DOMAIN of a non-function")?,
+            _ => V::C(CV::set(
+                graph(&fv)
+                    .ok_or("DOMAIN of a non-function")?
+                    .into_iter()
+                    .map(|(k, _)| k)
+                    .collect(),
+            )),
+        };
+        Ok((dom, intv))
+    }
+
+    fn if_with_intv(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        c: &'a Ast,
+        a: &'a Ast,
+        b: &'a Ast,
+        arm: &SetArm<'_, 'a>,
+    ) -> R<(V, Intv)> {
+        let cv = self.ev_cond_raising_cuts(cx, env, c)?;
+        match &cv {
+            V::C(CV::Bool(true)) => arm(cx, a),
+            V::C(CV::Bool(false)) => arm(cx, b),
+            V::B(_) => {
+                // TLC evaluates only the arm taken, so an arm's error is its error
+                // only where that arm is
+                let ta = self.reached_with(cx, &cv, true, |cx| arm(cx, a))?;
+                let tb = self.reached_with(cx, &cv, false, |cx| arm(cx, b))?;
+                match (ta, tb) {
+                    (Some((va, ia)), Some((vb, ib))) => {
+                        let val = self.select(cx, &cv, va, vb)?;
+                        let intv = self.select_intv(cx, &cv, ia, ib)?;
+                        Ok((val, intv))
+                    }
+                    (Some(pair), None) | (None, Some(pair)) => Ok(pair),
+                    (None, None) => Err(eval_error(
+                        "both arms of an IF fail to evaluate".to_string(),
+                    )),
+                }
+            }
+            _ => Err(eval_error(format!("IF condition {cv:?} is not a Boolean"))),
+        }
+    }
+
+    fn case_with_intv(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        arms: &'a [(Ast, Ast)],
+        other: Option<&'a Ast>,
+        arm: &SetArm<'_, 'a>,
+    ) -> R<(V, Intv)> {
+        let mut none_before = V::C(CV::Bool(true));
+        let mut taken = Vec::new();
+        let mut failed = false;
+        for (c, _) in arms {
+            if matches!(none_before, V::C(CV::Bool(false))) {
+                break;
+            }
+            // TLC expects a Boolean condition, and raises its error where it is none
+            let Some(cv) = self.ev_bool_reached_raising_cuts(cx, env, &none_before, true, c)?
+            else {
+                failed = true;
+                none_before = V::C(CV::Bool(false));
+                break;
+            };
+            let here = self.and(cx, none_before.clone(), cv.clone())?;
+            taken.push((cv.clone(), here));
+            let ncv = self.not(cx, cv)?;
+            none_before = self.and(cx, none_before, ncv)?;
+        }
+        let ev_arm = |cx: &mut Cx, cond: &V, a: &'a Ast| -> R<Option<(V, Intv)>> {
+            if matches!(cond, V::C(CV::Bool(false))) {
+                return Ok(None);
+            }
+            let res = match cond {
+                V::C(CV::Bool(true)) => arm(cx, a),
+                V::B(cs) => Self::under(cx, cs, true, |cx| arm(cx, a)),
+                _ => unreachable!(),
+            };
+            match res {
+                Ok(pair) => Ok(Some(pair)),
+                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                    let ok = self.not(cx, cond.clone())?;
+                    self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
+                    Ok(None)
+                }
+                Err(m) => Err(m),
+            }
+        };
+        let mut acc = match other {
+            _ if matches!(none_before, V::C(CV::Bool(false))) => None,
+            Some(o) => {
+                let v = passing(|| ev_arm(cx, &none_before, o))?;
+                failed |= v.is_none();
+                v
+            }
+            None => {
+                let ok = self.not(cx, none_before.clone())?;
+                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                None
+            }
+        };
+        for ((_, x), (c, here)) in arms.iter().zip(taken).rev() {
+            if matches!(here, V::C(CV::Bool(false))) {
+                continue;
+            }
+            let Some((v, iv)) = passing(|| ev_arm(cx, &here, x))? else {
+                failed = true;
+                continue;
+            };
+            acc = Some(match acc {
+                None => (v, iv),
+                Some((rest, ri)) => {
+                    let val = self.select(cx, &c, v, rest)?;
+                    let intv = self.select_intv(cx, &c, iv, ri)?;
+                    (val, intv)
+                }
+            });
+        }
+        acc.ok_or_else(|| {
+            if failed {
+                eval_error("every reachable CASE arm fails".into())
+            } else {
+                eval_error("no CASE arm holds".into())
+            }
+        })
+    }
+
     /// Evaluates set expression `s` once, returning both its value and whether TLC produces an
     /// `IntervalValue` for it (which decides `FcnRcdValue.intv != null` in `[x \in s |-> e]`
     /// and `DomIVEnumerator` in `[s -> R]`)
@@ -27943,152 +28125,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 };
                 Ok((cup, intv))
             }
-            Ast::Prefix("DOMAIN", f) => {
-                if let Some(d) = self.picked_domain(cx, env, f, Some(depth + 1))? {
-                    return Ok(d);
-                }
-                // `TupleValue.getDomain()` is always `IntervalValue(1, len)`; `FcnRcdValue`
-                // returns `this.intv` when non-null; `RecordValue` and `FcnRcdValue(domain)`
-                // return `SetEnumValue`
-                let fv = self.ev(cx, env, f)?;
-                let repr = self.fcn_repr(&fv);
-                let intv = self.domain_intv(cx, &repr)?;
-                let dom = match &fv {
-                    V::H(h) => V::H(self.h_call(cx, "u32", "domain", h)),
-                    V::Map { keys, dom, .. } => map_dom(keys, dom),
-                    V::RtFun(dom, _) => (**dom).clone(),
-                    V::Var(u, c, _) => {
-                        if let Some(rec) = self.is_record(cx, &fv)
-                            && !matches!(rec, V::C(CV::Bool(true)))
-                        {
-                            self.check(cx, bv(&rec)?, Kind::Error(Raise::Core));
-                        }
-                        V::E(u.clone(), c.clone())
-                    }
-                    V::Seq(t, c, _) => {
-                        let len = self.seq_len(cx, t, c);
-                        self.runtime_range(cx, &V::C(CV::Int(1)), &len)?
-                    }
-                    V::E(..) => self
-                        .enum_domain(cx, &fv)?
-                        .ok_or("DOMAIN of a non-function")?,
-                    _ => V::C(CV::set(
-                        graph(&fv)
-                            .ok_or("DOMAIN of a non-function")?
-                            .into_iter()
-                            .map(|(k, _)| k)
-                            .collect(),
-                    )),
-                };
-                Ok((dom, intv))
-            }
-            Ast::If(c, a, b) => {
-                let cv = self.ev_cond_raising_cuts(cx, env, c)?;
-                match &cv {
-                    V::C(CV::Bool(true)) => self.ev_set_with_intv(cx, env, a, depth + 1),
-                    V::C(CV::Bool(false)) => self.ev_set_with_intv(cx, env, b, depth + 1),
-                    V::B(_) => {
-                        // TLC evaluates only the arm taken, so an arm's error is its error
-                        // only where that arm is
-                        let ta = self.reached_with(cx, &cv, true, |cx| {
-                            self.ev_set_with_intv(cx, env, a, depth + 1)
-                        })?;
-                        let tb = self.reached_with(cx, &cv, false, |cx| {
-                            self.ev_set_with_intv(cx, env, b, depth + 1)
-                        })?;
-                        match (ta, tb) {
-                            (Some((va, ia)), Some((vb, ib))) => {
-                                let val = self.select(cx, &cv, va, vb)?;
-                                let intv = self.select_intv(cx, &cv, ia, ib)?;
-                                Ok((val, intv))
-                            }
-                            (Some(pair), None) | (None, Some(pair)) => Ok(pair),
-                            (None, None) => Err(eval_error(
-                                "both arms of an IF fail to evaluate".to_string(),
-                            )),
-                        }
-                    }
-                    _ => Err(eval_error(format!("IF condition {cv:?} is not a Boolean"))),
-                }
-            }
+            Ast::Prefix("DOMAIN", f) => self.domain_with_intv(cx, env, f, depth),
+            Ast::If(c, a, b) => self.if_with_intv(cx, env, c, a, b, &|cx, arm| {
+                self.ev_set_with_intv(cx, env, arm, depth + 1)
+            }),
             Ast::Case(arms, other) => {
-                let mut none_before = V::C(CV::Bool(true));
-                let mut taken = Vec::new();
-                let mut failed = false;
-                for (c, _) in arms {
-                    if matches!(none_before, V::C(CV::Bool(false))) {
-                        break;
-                    }
-                    // TLC expects a Boolean condition, and raises its error where it is none
-                    let Some(cv) =
-                        self.ev_bool_reached_raising_cuts(cx, env, &none_before, true, c)?
-                    else {
-                        failed = true;
-                        none_before = V::C(CV::Bool(false));
-                        break;
-                    };
-                    let here = self.and(cx, none_before.clone(), cv.clone())?;
-                    taken.push((cv.clone(), here));
-                    let ncv = self.not(cx, cv)?;
-                    none_before = self.and(cx, none_before, ncv)?;
-                }
-                let ev_arm = |cx: &mut Cx, cond: &V, a: &'a Ast| -> R<Option<(V, Intv)>> {
-                    if matches!(cond, V::C(CV::Bool(false))) {
-                        return Ok(None);
-                    }
-                    let res = match cond {
-                        V::C(CV::Bool(true)) => self.ev_set_with_intv(cx, env, a, depth + 1),
-                        V::B(cs) => Self::under(cx, cs, true, |cx| {
-                            self.ev_set_with_intv(cx, env, a, depth + 1)
-                        }),
-                        _ => unreachable!(),
-                    };
-                    match res {
-                        Ok(pair) => Ok(Some(pair)),
-                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                            let ok = self.not(cx, cond.clone())?;
-                            self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
-                            Ok(None)
-                        }
-                        Err(m) => Err(m),
-                    }
-                };
-                let mut acc = match other {
-                    _ if matches!(none_before, V::C(CV::Bool(false))) => None,
-                    Some(o) => {
-                        let v = passing(|| ev_arm(cx, &none_before, o))?;
-                        failed |= v.is_none();
-                        v
-                    }
-                    None => {
-                        let ok = self.not(cx, none_before.clone())?;
-                        self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
-                        None
-                    }
-                };
-                for ((_, x), (c, here)) in arms.iter().zip(taken).rev() {
-                    if matches!(here, V::C(CV::Bool(false))) {
-                        continue;
-                    }
-                    let Some((v, iv)) = passing(|| ev_arm(cx, &here, x))? else {
-                        failed = true;
-                        continue;
-                    };
-                    acc = Some(match acc {
-                        None => (v, iv),
-                        Some((rest, ri)) => {
-                            let val = self.select(cx, &c, v, rest)?;
-                            let intv = self.select_intv(cx, &c, iv, ri)?;
-                            (val, intv)
-                        }
-                    });
-                }
-                acc.ok_or_else(|| {
-                    if failed {
-                        eval_error("every reachable CASE arm fails".into())
-                    } else {
-                        eval_error("no CASE arm holds".into())
-                    }
+                self.case_with_intv(cx, env, arms, other.as_deref(), &|cx, arm| {
+                    self.ev_set_with_intv(cx, env, arm, depth + 1)
                 })
             }
             Ast::Let(defs, body) => {

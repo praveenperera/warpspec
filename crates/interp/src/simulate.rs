@@ -363,7 +363,7 @@ fn run_inner<'a>(
     let workers = u64::from(sim.workers.max(1));
 
     for trace_id in trace_range {
-        m.reclaim_closures(init_states.as_slice())
+        m.reclaim_closures(init_states.as_slice(), &props)
             .map_err(|f| Stop::Unsupported(f.message().to_string()))?;
         if m.expired() {
             return Err(Stop::Limit("simulation time limit reached".into()));
@@ -1073,8 +1073,8 @@ mod tests {
         assert_eq!(report.stats.states_generated, 2049);
         for size in [m.lazy_funs.borrow().len(), m.lazy_filters.borrow().len()] {
             assert!(
-                (2..=11).contains(&size),
-                "{size} slots for one constant and at most two closures per state"
+                (3..=12).contains(&size),
+                "{size} slots for a constant, a property and at most two closures per state"
             );
         }
     }

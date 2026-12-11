@@ -2000,7 +2000,7 @@ impl<'p> Machine<'p> {
         budget: value::Budget<'_>,
     ) -> R<bool> {
         for m in members {
-            if value::eq(m, x, budget)? {
+            if value::eq(m, x, budget).map_err(Fault::wrapped)? {
                 return Ok(true);
             }
         }
