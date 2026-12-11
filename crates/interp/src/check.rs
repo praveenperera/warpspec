@@ -5725,7 +5725,8 @@ impl<'m, 'p> Search<'m, 'p> {
         // VIEW/SYMMETRY aliasing, re-evaluating Init would draw fresh values; TLC keeps the
         // initial state itself and only walks Next steps from it.
         if !(m.drew.get() && prog.view.is_none() && self.perms.is_empty()) {
-            let want = self.key(&first.0, 1).map_err(recovered_fault)?;
+            let (want, want_norm) = self.key_and_state(&first.0, 1).map_err(recovered_fault)?;
+            let want_state = want_norm.as_ref().unwrap_or(&first.0);
             let mut problem: Option<&'static str> = None;
             let mut found = false;
             m.level.set(0);
@@ -5739,7 +5740,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         return Ok(true);
                     }
                     let effective = norm_t.as_ref().unwrap_or(&t);
-                    if effective != &first.0 {
+                    if effective != want_state {
                         *problem = Some("an earlier initial state that fingerprints alike");
                     }
                     *found = true;
@@ -5763,7 +5764,8 @@ impl<'m, 'p> Search<'m, 'p> {
         for (j, pair) in path.windows(2).enumerate() {
             let ((from, ..), (to, label, _)) = (&pair[0], &pair[1]);
             let depth = j as u64 + 1;
-            let want = self.key(to, depth + 1).map_err(recovered_fault)?;
+            let (want, want_norm) = self.key_and_state(to, depth + 1).map_err(recovered_fault)?;
+            let want_state = want_norm.as_ref().unwrap_or(to);
             // the action the match is in, once found
             let mut matched: Option<u64> = None;
             let mut action: Option<(u64, u64)> = None;
@@ -5809,7 +5811,7 @@ impl<'m, 'p> Search<'m, 'p> {
                             .as_ref()
                             .is_some_and(|l| l.name == act.name && l.args == act.label().args);
                         let effective = norm_t.as_ref().unwrap_or(&t);
-                        if effective != to || !named {
+                        if effective != want_state || !named {
                             *problem = Some("an earlier successor that fingerprints alike");
                             return Ok(false);
                         }

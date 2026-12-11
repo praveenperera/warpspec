@@ -1184,3 +1184,77 @@ fn mixed_boolean_condition_is_checked_where_tlc_evaluates_it() {
         }
     }
 }
+
+/// A constraint-pruned successor holding a lazy set (`{x + 1} \X {2}`) stays un-fingerprinted
+/// during search, and trace recovery compares both sides in the same normalized form so
+/// invariant violations on the pruned state report TLC's exit 12 and trace instead of failing
+/// recovery as a false fingerprint collision. Verified against `tools/tla2tools.jar`.
+#[test]
+fn pruned_lazy_successor_trace_recovery_matches_tlc() {
+    const VIOLATION_SPEC: &str = "\
+---- MODULE PrunedLazyTrace ----
+EXTENDS Naturals
+VARIABLES x, s
+Init == x = 0 /\\ s = {}
+Next == s' = ({x + 1} \\X {2}) /\\ x' = 1
+Con == x = 0
+Inv == x = 0
+====
+";
+    const PRUNED_INFINITE_SPEC: &str = "\
+---- MODULE PrunedInfiniteLazy ----
+EXTENDS Naturals
+VARIABLES x, s
+Init == x = 0 /\\ s = {}
+Next == s' = Nat /\\ x' = 1
+Con == x = 0
+====
+";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (p, c) = write_spec(
+        dir.path(),
+        "PrunedLazyTrace",
+        VIOLATION_SPEC,
+        "INIT Init\nNEXT Next\nCONSTRAINT Con\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        let (code, v) = check(&p, &c, backend, &["--no-cache".into()]);
+        assert_eq!(code, Some(12), "PrunedLazyTrace on {backend}: {v}");
+        assert_eq!(
+            v["result"], "violation",
+            "PrunedLazyTrace on {backend}: {v}"
+        );
+        assert_eq!(
+            v["violation"]["property"], "Inv",
+            "PrunedLazyTrace on {backend}: {v}"
+        );
+        assert_eq!(
+            v["trace"].as_array().map(|a| a.len()),
+            Some(2),
+            "PrunedLazyTrace on {backend}: {v}"
+        );
+        assert_eq!(v["trace"][1]["tla"]["x"], "1", "{backend}: {v}");
+        assert_eq!(v["trace"][1]["tla"]["s"], "{<<1, 2>>}", "{backend}: {v}");
+    }
+
+    // Pruned states holding non-enumerable lazy sets are still never fingerprinted during search
+    let (p2, c2) = write_spec(
+        dir.path(),
+        "PrunedInfiniteLazy",
+        PRUNED_INFINITE_SPEC,
+        "INIT Init\nNEXT Next\nCONSTRAINT Con\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["interp", AUTO_COLD] {
+        let (code, v) = check(&p2, &c2, backend, &["--no-cache".into()]);
+        assert_eq!(code, Some(0), "PrunedInfiniteLazy on {backend}: {v}");
+        assert_eq!(v["result"], "ok", "PrunedInfiniteLazy on {backend}: {v}");
+        assert_eq!(
+            v["stats"]["distinct"], 1,
+            "PrunedInfiniteLazy on {backend}: {v}"
+        );
+        assert_eq!(
+            v["stats"]["generated"], 2,
+            "PrunedInfiniteLazy on {backend}: {v}"
+        );
+    }
+}
