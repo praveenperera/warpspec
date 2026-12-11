@@ -15,11 +15,11 @@ use super::{Cont, Cx, Env, Gen, V, Walk, has_conj};
 use crate::cv::{
     CV, CapSide, EVAL_ERROR, R, Sym, TlcEnumerableClass, UNDECIDED_ORDER, cap_enumerated_side,
 };
-use crate::stage::Raise;
 use crate::stage::{
     AssignedHeld, AssignedSet, Bind, BuiltOrder, Kind, OriginTree, SetX, SharedBuilt, SharedSet,
     ViewNorm, bind, is_const, lookup, norm, op_scope_id, sort_stops,
 };
+use crate::stage::{PredRaise, Raise};
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
@@ -1203,8 +1203,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 env,
                 bound,
                 pred,
-            } => {
-                let in_base = self.held_member(cx, m, reach, base)?;
+            } => cx.in_pred_scope(PredRaise::Member, |cx| {
+                // `SetPredValue.member` raises an `EvalException` its base or predicate meets
+                // as its own core error
+                let in_base = self
+                    .held_member(cx, m, reach, base)
+                    .map_err(crate::stage::as_core_error)?;
                 if matches!(in_base, V::C(CV::Bool(false))) {
                     return Ok(V::C(CV::Bool(false)));
                 }
@@ -1213,11 +1217,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     Ok(e) => e,
                     Err(err) => return self.raise_under(cx, &reach_p, err),
                 };
-                let Some(p) = self.member_bool(cx, &env2, &reach_p, pred)? else {
+                let Some(p) = self.filter_pred_ev(cx, &env2, &reach_p, pred, PredRaise::Member)?
+                else {
                     return Ok(V::C(CV::Bool(false)));
                 };
                 self.and(cx, in_base, p)
-            }
+            }),
             Held::Product(ps) => {
                 // TLC's SetOfTuplesValue.member: a non-tuple is outside or TLC's error
                 let CV::Tup(xs) = m else {

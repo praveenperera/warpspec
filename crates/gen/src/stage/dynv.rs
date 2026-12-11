@@ -972,6 +972,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         sub.guard_tmps = HashMap::new();
         sub.raised = 0;
         sub.unlogged = 0;
+        // the loop raises the body's checks again in its own predicate scope, which maps them
+        sub.pred_scopes = Vec::new();
         // each iteration evaluates the body's effects again, so each has numbers of its own
         let it = format!("it{n}");
         sub.fx_salt = Some(match &cx.fx_salt {
@@ -1188,8 +1190,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if fold == Fold::Fun && bounds.len() > 1 {
             return Err("a function constructor with several bounds over interned sets".into());
         }
-        self.h_nest(cx, env, &tlc_levels(bounds, hs), fold, body)
-            .map(Some)
+        // a filter's predicate raises its errors where TLC evaluates it, as `ev_set_filter`
+        // stages them
+        let scope = match fold {
+            Fold::Filter => self.filter_held(env, &bounds[0].set, &sets[0]).2,
+            _ => PredRaise::Own,
+        };
+        let rt_before = self.rt.mark();
+        let r = cx.in_pred_scope(scope, |cx| {
+            match self.h_nest(cx, env, &tlc_levels(bounds, hs), fold, body) {
+                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => match cx.pred_raise().message(m) {
+                    Some(m) => Err(m),
+                    None => Err(
+                        "an error in the predicate of a filter TLC keeps lazy, which TLC raises \
+                         only where and if it lists or tests the set"
+                            .into(),
+                    ),
+                },
+                r => r,
+            }
+        })?;
+        self.refuse_unplaced_effects(scope, rt_before)?;
+        Ok(Some(r))
     }
 
     /// The number of branches `\E` (`all` false) or `\A` over `bounds` forks TLC's successor

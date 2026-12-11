@@ -218,6 +218,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 SetBuild::Tested | SetBuild::Unknown => Held::Unknown,
             },
             Ast::Apply(n, _) if n.strip_prefix(STANDARD).unwrap_or(n) == "Seq" => Held::Lazy,
+            // a call of a user operator holds what its body holds, its parameters read
+            // through the arguments
+            Ast::Apply(n, args) => match self.user_call_from(env, n, args, LazyFrom::Expr) {
+                Ok(Some((body, e))) => self.held_as_written(&e, body, depth + 1),
+                _ => Held::Unknown,
+            },
+            Ast::Let(defs, body) => {
+                self.held_as_written(&self.bind_let(env, defs), body, depth + 1)
+            }
             Ast::Ident(n)
                 if matches!(
                     n.strip_prefix(STANDARD).unwrap_or(n),

@@ -2570,7 +2570,8 @@ impl<'p> Machine<'p> {
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
-            let env2 = push(env, bind_slots(b, &x)?);
+            // TLC binds a tuple bound to the member as it evaluates P on it
+            let env2 = push(env, lazily(bind_slots(b, &x), "{x \\in S : P}'s bound")?);
             if lazily(self.bool(body, &env2, cx), "{x \\in S : P}'s P")? {
                 budget.push(out, x)?;
                 if reducible {

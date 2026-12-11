@@ -1,0 +1,293 @@
+//! Where and how TLC raises an error a filter's predicate raises. TLC keeps `{x \in S : P}`
+//! over a set `S` that is not `Reducible` as a lazy `SetPredValue`, which evaluates `P` only
+//! where something lists the set or tests a member: later in the step, as the successor is
+//! fingerprinted, or never, under a VIEW that leaves the set unread or in a step a later
+//! conjunct disables or leaves incomplete. Its exit there depends on what lists the set: its
+//! breadth-first replay gives each value it builds its source but copies a `SetPredValue`
+//! without one, and a sourced `\cup`, `\cap`, tuple or set of sets wraps the error in a
+//! `FingerprintException` (exit 75), where listing the filter itself keeps the error's own
+//! exit (255 for `\div` by zero). `SetPredValue.member` raises a standard module's error or a
+//! false Assert it meets as its own core error (exit 75, "Cannot decide if element").
+//!
+//! The compiled checks stage `P` on every member as they build the set, and raised its error
+//! there with its own exit, so they gave 255 where TLC 2026.11.28 gives 75, and an error where
+//! TLC never lists the set and passes. An error staged there now stops the run without an
+//! answer, as does a predicate that prints, and tier 0 declines such a filter, while a walk
+//! that tests membership in a lazy filter raises TLC's core error where TLC does
+
+use serde_json::Value;
+
+use crate::support::{
+    BACKENDS, Verdict, assert_verdict, check, modes, stopped_counts, tlc, write_spec,
+};
+
+/// Module `M` with variables `s`, `n` and `t`, `s` starting as the unbuilt union TLC keeps
+/// lazy, and the conjuncts `next` after `n = 0`
+fn module(next: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Integers, FiniteSets, TLC\nVARIABLES s, n, t\n\
+         View == <<n, t>>\n\
+         Init == s = {{<<0, 0>>}} \\cup ({{1}} \\X (0..1)) /\\ n = 0 /\\ t = 0\n\
+         Next == n = 0 /\\ {next}\n====\n"
+    )
+}
+
+/// The cfg, with `VIEW View` where `view`, which leaves `s` unfingerprinted
+fn cfg(view: bool) -> String {
+    format!(
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{}",
+        if view { "VIEW View\n" } else { "" }
+    )
+}
+
+/// The filter over `s` whose predicate divides by zero on `<<1, 0>>` and `<<1, 1>>`
+const DIV: &str = "{p \\in s : 6 \\div (p[1] - 1) > 0}";
+
+/// The filter over `s` whose predicate applies `<<1>>` outside its domain on `<<1, 1>>`
+const CORE: &str = "{p \\in s : <<1>>[p[2] + 1] = 1}";
+
+/// The interpreter's exit code on `tla` and `cfg`
+fn interp_exit(tla: &str, cfg: &str) -> Option<i32> {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (tla, cfg) = write_spec(dir.path(), "M", tla, cfg);
+    check(&tla, &cfg, "interp", &[]).0
+}
+
+/// Every run of a lazy filter whose predicate raises, or prints, where only the run would
+/// tell whether and how TLC raises it, stops without an answer: TLC 2026.11.28's verdict for
+/// each case is in its comment, and the compiled checks gave 255 or an error before
+#[test]
+fn an_error_in_a_lazy_filter_never_answers_otherwise_than_tlc() {
+    let cases: Vec<(&str, String, String)> = vec![
+        // the issue's spec: `Cardinality` lists the `\cap` holding the filter, whose
+        // FingerprintException exits 75 (TLC: 75, 1 distinct, 1 generated)
+        (
+            "CountedThroughCap",
+            module(&format!(
+                "n' = 1 /\\ s' = ({DIV} \\cup {{<<n, n>>}}) \\cap ((0..4) \\X (0..1)) \
+                 /\\ t' = Cardinality(s') % 5"
+            )),
+            cfg(true),
+        ),
+        // the minimized spec: TLC reports `n` and `t` unassigned before it lists `s'`
+        // (TLC: 75, "Successor state is not completely specified")
+        (
+            "Incomplete",
+            module(&format!(
+                "s' = ({DIV} \\cup {{<<n, n>>}}) \\cap ((0..4) \\X (0..1))"
+            )),
+            cfg(true),
+        ),
+        // the VIEW never reads `s`, so TLC never lists the filter (TLC: passes, 2 distinct,
+        // 2 generated)
+        (
+            "NeverListed",
+            module(&format!(
+                "n' = 1 /\\ s' = ({DIV} \\cup {{<<n, n>>}}) \\cap ((0..4) \\X (0..1)) /\\ t' = 0"
+            )),
+            cfg(true),
+        ),
+        // a core error the VIEW leaves unraised too (TLC: passes, 2 distinct, 2 generated)
+        (
+            "CoreNeverListed",
+            module(&format!(
+                "n' = 1 /\\ s' = ({CORE} \\cup {{<<n, n>>}}) \\cap ((0..4) \\X (0..1)) /\\ t' = 0"
+            )),
+            cfg(true),
+        ),
+        // a later conjunct disables the step first (TLC: passes, 1 distinct, 1 generated)
+        (
+            "Disabled",
+            module(&format!(
+                "n' = 1 /\\ s' = {DIV} \\cup {{<<9, 9>>}} /\\ t' = 0 /\\ n > 5"
+            )),
+            cfg(true),
+        ),
+        // `Cardinality` of the filter itself keeps `\div`'s own exit (TLC: 255)
+        (
+            "CountedAlone",
+            module(&format!("n' = 1 /\\ s' = {DIV} /\\ t' = Cardinality(s')")),
+            cfg(true),
+        ),
+        // TLC prints nothing, as it never lists the filter (TLC: passes, 2 distinct, 2
+        // generated, no output)
+        (
+            "PrintsNeverListed",
+            module(
+                "n' = 1 /\\ s' = ({p \\in s : PrintT(<<\"SIDE\", p>>) /\\ p[1] < 5} \
+                 \\cup {<<n, n>>}) \\cap ((0..4) \\X (0..1)) /\\ t' = 0",
+            ),
+            cfg(true),
+        ),
+    ];
+    for (name, tla, cfg) in &cases {
+        assert_verdict(name, tla, cfg, &[], Verdict::Refused);
+        assert_eq!(interp_exit(tla, cfg), Some(1), "{name} on interp");
+        // a stop without an answer prints nothing first
+        let dir = tempfile::tempdir().expect("a temp dir");
+        write_spec(dir.path(), "M", tla, cfg);
+        for b in BACKENDS.iter().copied().chain(["interp"]) {
+            let (code, text) = tlc(dir.path(), b, &["-config", "M.cfg", "M.tla"]);
+            assert_eq!(code, Some(1), "{name} on {b}:\n{text}");
+            assert!(!text.contains("SIDE"), "{name} on {b} printed:\n{text}");
+        }
+    }
+}
+
+/// Filters whose predicate's errors the compiled checks raised where TLC does not, or did not
+/// raise where TLC does: TLC 2026.11.28's exit for each is in its comment. Each backend gives
+/// TLC's exit where the generator knows where TLC raises the error, and stops without an
+/// answer where it does not
+#[test]
+fn a_filter_raises_its_predicate_errors_where_tlc_does() {
+    let cfg = cfg(false);
+    let view = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW View\n";
+    let cases: Vec<(&str, &str, &str, Verdict)> = vec![
+        // `Q` skipped inside the filter, which TLC tests a member of, divides by zero in the
+        // later conjunct, where it keeps `\div`'s own exit (TLC: 255)
+        (
+            "ReusedOutsideTheFilter",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES n, t\nQ == 6 \\div n > 0\n\
+             Init == n = 0 /\\ t = <<0, 0>>\n\
+             Next == /\\ n' = n + 1\n\
+             \x20       /\\ t' \\in ((0..4) \\X (0..1)) \\cap {p \\in ({0, 1} \\X (0..1)) : (n # 1 \\/ Q)}\n\
+             \x20       /\\ IF n = 0 THEN Q ELSE TRUE\n====\n",
+            &cfg,
+            Verdict::Error(255),
+        ),
+        // `Q` itself tests a member of a lazy filter over `Nat`; staged inside an outer lazy
+        // filter's membership test and reused outside, it keeps `SetPredValue.member`'s exit
+        // (TLC: 75)
+        (
+            "NestedMemberReusedOutsideTheFilter",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES n, t\n\
+             Q == 0 \\in {x \\in Nat : 6 \\div n > 0}\n\
+             Init == n = 0 /\\ t = <<0, 0>>\n\
+             Next == /\\ n' = n + 1\n\
+             \x20       /\\ t' \\in ((0..4) \\X (0..1)) \\cap {p \\in ({0, 1} \\X (0..1)) : (n # 1 \\/ Q)}\n\
+             \x20       /\\ IF n = 0 THEN Q ELSE TRUE\n====\n",
+            &cfg,
+            Verdict::Error(75),
+        ),
+        // membership in a filter over `Nat`, which TLC cannot list, is
+        // `SetPredValue.member`'s core error (TLC: 75, "Cannot decide if element")
+        (
+            "MemberOfALazyFilter",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE n\nInit == n = 0\n\
+             Next == n = 0 /\\ n' = IF n \\in {x \\in Nat : 6 \\div x > 0} THEN 1 ELSE 2\n====\n",
+            &cfg,
+            Verdict::Error(75),
+        ),
+        // a predicate whose value is no Boolean is TLC's core error (TLC: 75)
+        (
+            "NotABoolean",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE n\nInit == n = 0\n\
+             Next == n = 0 /\\ n' \\in {p \\in {1, 2} : 0}\n====\n",
+            &cfg,
+            Verdict::Error(75),
+        ),
+        // a filter over a set a call returns, which TLC keeps lazy, under a VIEW that never
+        // lists it (TLC: passes, 2 distinct, 2 generated)
+        (
+            "OverACallTheViewSkips",
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLES n, s\nView == n\n\
+             Init == n = 0 /\\ s = {}\nBase(k) == (1..k+2) \\cup UNION {1..1}\n\
+             Next == n = 0 /\\ s' = {i \\in Base(n) : Assert(i < 2, \"boom\")} /\\ n' = 1\n====\n",
+            view,
+            Verdict::Refused,
+        ),
+        // a filter over interned values the VIEW never lists (TLC: passes, 2 distinct, 2
+        // generated)
+        (
+            "InternedTheViewSkips",
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES q, n, s\n\
+             View == n\nInit == q = << <<0>>, <<0>> >> /\\ n = 0 /\\ s = [f |-> {}]\n\
+             TypeOK == q \\in Seq(Seq(Nat))\n\
+             Next == n = 0 /\\ s' = [f |-> {i \\in (DOMAIN q) \\cup UNION {1..1} : \
+             Assert(i < 2, \"boom\")}] /\\ q' = q /\\ n' = 1\n====\n",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW View\nINVARIANT TypeOK\n",
+            Verdict::Refused,
+        ),
+        // a tuple bound that cannot take a member apart, in a filter the VIEW never lists
+        // (TLC: passes, 2 distinct, 2 generated)
+        (
+            "BoundTheViewSkips",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLES s, n\nView == n\n\
+             Init == s = {} /\\ n = 0\n\
+             Next == n = 0 /\\ s' = {<<p, q, r>> \\in ({1} \\X {1}) : TRUE} /\\ n' = 1\n====\n",
+            view,
+            Verdict::Refused,
+        ),
+    ];
+    for (name, tla, cfg, want) in &cases {
+        assert_verdict(name, tla, cfg, &[], *want);
+        let interp = if *name == "ReusedOutsideTheFilter" {
+            255
+        } else {
+            1
+        };
+        assert_eq!(interp_exit(tla, cfg), Some(interp), "{name} on interp");
+    }
+}
+
+/// `t' \in A \cap F` walks the product `A` and tests each member in the lazy filter `F`,
+/// whose `member` raises the `\div` by zero or false Assert of its predicate as TLC's core
+/// error, exit 75, where walking the filter, alone or in a union, keeps the error's own exit,
+/// 255: TLC 2026.11.28's exits and (distinct, generated) counts, on every backend and storage
+/// mode. Tier 0 declines the filter, so the cold default check gives the compiled check's
+/// answer
+#[test]
+fn a_walk_tests_a_lazy_filter_as_tlc_does() {
+    let filter = |pred: &str| format!("{{p \\in ({{0, 1}} \\X (0..1)) : {pred}}}");
+    let div = filter("6 \\div (p[1] - 1) > 0");
+    let assert = filter("Assert(p[1] # 1, \"boom\")");
+    let cases: Vec<(&str, String, i32, (u64, u64))> = vec![
+        (
+            "TestedDiv",
+            format!("((0..4) \\X (0..1)) \\cap {div}"),
+            75,
+            (1, 1),
+        ),
+        (
+            "TestedAssert",
+            format!("((0..4) \\X (0..1)) \\cap {assert}"),
+            75,
+            (2, 3),
+        ),
+        ("WalkedAlone", div.clone(), 255, (1, 1)),
+        (
+            "WalkedInUnion",
+            format!("{div} \\cup {{<<9, 9>>}}"),
+            255,
+            (2, 2),
+        ),
+    ];
+    for (name, rhs, exit, (distinct, generated)) in &cases {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLES t\n\
+             Init == t = <<0, 0>>\nNext == t = <<0, 0>> /\\ t' \\in {rhs}\n====\n"
+        );
+        let cfg = cfg(false);
+        for b in BACKENDS {
+            let dir = tempfile::tempdir().expect("a temp dir");
+            let (spec, conf) = write_spec(dir.path(), "M", &tla, &cfg);
+            for mode in modes(dir.path(), name) {
+                let (code, v) = check(&spec, &conf, b, &mode);
+                let at = format!("{name} on {b} {mode:?}: {v}");
+                assert_eq!(code, Some(*exit), "{at}");
+                assert_eq!(v["violation"], Value::Null, "{at}");
+                assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+                let trace: Vec<&str> = v["trace"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{at}: no trace"))
+                    .iter()
+                    .map(|s| s["tla"]["t"].as_str().unwrap_or_default())
+                    .collect();
+                assert_eq!(trace, ["<<0, 0>>"], "{at}");
+                let (d, g, _) = stopped_counts(&v);
+                assert_eq!((d, g), (*distinct, *generated), "{at}");
+            }
+        }
+        assert_eq!(interp_exit(&tla, &cfg), Some(1), "{name} on interp");
+    }
+}

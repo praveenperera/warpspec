@@ -282,6 +282,7 @@ struct Outer {
     failed_check: Option<usize>,
     dead: bool,
     mult: usize,
+    pred_scopes: Vec<PredRaise>,
 }
 
 impl Outer {
@@ -312,6 +313,9 @@ impl Outer {
             failed_check: cx.failed_check,
             dead: cx.dead,
             mult: cx.mult.len(),
+            // the step's checks are raised again past the loop, which maps them by the
+            // predicate scope it is in, so the step raises them as they are
+            pred_scopes: std::mem::take(&mut cx.pred_scopes),
         };
         cx.check_floor = 0;
         cx.no_merge = false;
@@ -353,6 +357,7 @@ impl Outer {
         cx.failed_check = self.failed_check;
         cx.dead = self.dead;
         cx.mult.truncate(self.mult);
+        cx.pred_scopes = self.pred_scopes;
         (stmts.into_vec(), checks, clean)
     }
 }

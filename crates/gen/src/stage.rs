@@ -837,6 +837,70 @@ pub enum Raise {
     Undefined,
 }
 
+/// Where TLC raises an error a filter's predicate raises, by the form TLC holds the filter in.
+/// TLC keeps `{x \in S : P}` over a set `S` that is not `Reducible` as a `SetPredValue`, which
+/// evaluates `P` only where something lists it or tests a member, and its exit there depends
+/// on what does. Its breadth-first search takes the exit from a replay with the tool that
+/// gives each value it builds its source, except that it copies a `SetPredValue` it returns
+/// without one (`CallStackTool.evalAppl`). A sourced value wraps an error its `size`,
+/// `member`, `equals` or `fingerPrint` meets in a `FingerprintException`, which exits 75
+/// whatever raised it, where a walk of the filter itself, or of a set holding it through
+/// `elements()`, keeps the error's own exit (255 for `\div` by zero, 14 for a false `Assert`).
+/// `SetPredValue.member` raises an `EvalException` its base or `P` meets as a
+/// `RuntimeException` of its own ("Cannot decide if element ..."), exit 75. A step may also
+/// end before anything lists the set, or a `VIEW` may never read it, so TLC raises nothing
+/// at all. Variants are ordered so the most uncertain scope wins where they nest
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum PredRaise {
+    /// The predicate runs where TLC runs it, so its errors are raised as they are
+    #[default]
+    Own,
+    /// Testing a member of a lazy `SetPredValue`, whose `member` raises a standard module's
+    /// error or a false `Assert` from its base or predicate as TLC's core error
+    Member,
+    /// Staging the predicate of a filter TLC holds lazily as the filter is built, where TLC
+    /// raises its errors only where it lists the set, with an exit the generator does not
+    /// know: an error there stops the run, which then gives no answer
+    Unplaced,
+}
+
+impl PredRaise {
+    /// The kind a check of kind `kind` raised in this scope stops with
+    fn kind(self, kind: Kind) -> Kind {
+        if !kind.raises() {
+            return kind;
+        }
+        match self {
+            Self::Own => kind,
+            Self::Member => Kind::Error(Raise::Core),
+            Self::Unplaced => overflow(
+                Why::Form,
+                "{x \\in S : P}",
+                "an error in P, which TLC raises only where and if it lists or tests the lazy set",
+            ),
+        }
+    }
+
+    /// The message of a TLC error `m` raised in this scope, or None where it stops the run
+    /// without an answer
+    fn message(self, m: String) -> Option<String> {
+        match self {
+            Self::Own => Some(m),
+            Self::Member => Some(as_core_error(m)),
+            Self::Unplaced => None,
+        }
+    }
+}
+
+/// The TLC error `m` as TLC's core error, as `SetPredValue.member` raises a standard module's
+/// error it meets; any other message as it is
+pub(crate) fn as_core_error(m: String) -> String {
+    match crate::cv::eval_message(&m) {
+        Some(why) => crate::cv::eval_error(why.to_string()),
+        None => m,
+    }
+}
+
 /// What decides whether two checks of one condition merge into one: overflow sites of one
 /// kind do, keeping the first site, since either widens the same flag, so a condition checked
 /// for several such sites is evaluated once
@@ -1322,6 +1386,9 @@ pub struct Cx {
     /// the branch ends at a guard that is false wherever it is evaluated, after raising errors
     /// that hold under the guards before them, so it yields only those errors
     pub dead: bool,
+    /// Stack of predicate scopes currently entered, outermost first, which decides where and
+    /// how TLC raises checks' errors (`Gen::check`)
+    pub(crate) pred_scopes: Vec<PredRaise>,
     /// a slot that only raises errors under a prefix of a branch's guards, and never builds
     pub probe: bool,
     /// For a family slot, the loop levels its builder walks, outermost first
@@ -1415,6 +1482,33 @@ pub(crate) struct BranchSetReps {
 }
 
 impl Cx {
+    /// The effective predicate scope of scopes entered since `depth`
+    pub(crate) fn pred_raise_since(&self, depth: usize) -> PredRaise {
+        self.pred_scopes[depth..]
+            .iter()
+            .copied()
+            .max()
+            .unwrap_or(PredRaise::Own)
+    }
+
+    /// The effective predicate scope of all scopes currently entered
+    pub(crate) fn pred_raise(&self) -> PredRaise {
+        self.pred_raise_since(0)
+    }
+
+    /// Runs `f` with the checks it raises in `scope`, or in an enclosing scope where that one
+    /// is more uncertain
+    pub(crate) fn in_pred_scope<T>(&mut self, scope: PredRaise, f: impl FnOnce(&mut Cx) -> T) -> T {
+        if scope != PredRaise::Own {
+            self.pred_scopes.push(scope);
+        }
+        let r = f(self);
+        if scope != PredRaise::Own {
+            self.pred_scopes.pop();
+        }
+        r
+    }
+
     /// Starts `stage` of a slot's build: the checks raised from here on are its own, and
     /// none merges into an earlier stage's, which runs elsewhere
     pub(crate) fn enter_stage(&mut self, stage: CheckStage) {
@@ -1951,6 +2045,10 @@ pub type Logged = (Vec<String>, String, Kind);
 pub struct Log {
     /// how many conds were pushed when the staging began
     base: usize,
+    /// how many predicate scopes were entered when the staging began: checks raised inside
+    /// scopes entered during this staging are logged as those scopes raise them, while outer
+    /// scopes map them again at each reuse
+    scope_depth: usize,
     /// the checks, those of one condition merged into one entry
     entries: Vec<Logged>,
     /// each check's latest entry
@@ -2032,6 +2130,8 @@ pub struct Memo {
     checks: Vec<Logged>,
     /// the owner whose checks those were, so a reuse by another owner raises them again
     owner: CheckOwner,
+    /// the predicate scope staging it was in, which the kinds of `checks` are relative to
+    scope: PredRaise,
     /// the conds staging it was under, which guard those checks on the branch already
     conds: Vec<String>,
     /// whether staging it read a state variable
@@ -6251,12 +6351,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if ok == "true" {
             return;
         }
+        let raw = kind;
+        let kind = cx.pred_raise().kind(raw);
         // an error decided on a value cut short is one TLC may not raise, as it reads the
         // whole value: the cut stops the run first
         if kind.raises() {
             cx.raise_cuts_read_by(&ok);
         }
-        self.log_check(cx, &ok, kind);
+        self.log_check(cx, &ok, raw);
         // a check that one of its own guards states holds wherever it is evaluated
         if cx.conds.is_empty() || !cx.conds.contains(&ok) {
             let guard = self.conds_guard(cx);
@@ -6292,9 +6394,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// TLC's order of errors may (`Log::same_kind_since`): a staging that reuses others under
     /// several guards, as a liveness step does, would otherwise log each of their checks once
     /// per path, at every level. No check merges into an entry raised before a `Cx::mark_logs`
-    /// still held, since a staging whose checks are taken out must leave the log as it was
+    /// still held, since a staging whose checks are taken out must leave the log as it was.
+    /// `kind` is the check's kind before the current predicate scope maps it
     fn log_check(&self, cx: &mut Cx, ok: &str, kind: Kind) {
         for i in 0..cx.logs.len() {
+            // checks raised inside predicate scopes entered during this staging belong to it
+            // and keep those scopes' mapping, while scopes active before it began map them
+            // again at each reuse
+            let kind = cx.pred_raise_since(cx.logs[i].scope_depth).kind(kind);
             let inner = cx.conds[cx.logs[i].base..].to_vec();
             cx.logs[i].count += 1;
             let key = (ok.to_string(), kind);
@@ -16560,6 +16667,44 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         })
     }
 
+    /// Refuses a filter whose predicate ran a TLC runtime operator, such as `PrintT` or
+    /// `TLCGet`, since `rt_before`, where TLC runs it only where it lists the set
+    /// (`PredRaise::Unplaced`): staging runs it on every member now
+    fn refuse_unplaced_effects(&self, scope: PredRaise, rt_before: crate::rt::RtMark) -> R<()> {
+        if scope == PredRaise::Unplaced && self.rt.mark() != rt_before {
+            return Err(
+                "a filter TLC keeps lazy whose predicate runs TLC runtime operators: TLC runs them only where it lists the set or tests a member, which may be later in the step or never"
+                    .into(),
+            );
+        }
+        Ok(())
+    }
+
+    /// A filter's predicate `pred` for one member of its base, as `member_bool` evaluates it,
+    /// with its errors raised in `scope` (`PredRaise`): an error certain wherever the member
+    /// is reached stops the run without an answer in `PredRaise::Unplaced`, skipping the
+    /// member, and is TLC's core error in `PredRaise::Member`. A value of P that is no Boolean
+    /// is TLC's core error, as `Tool` raises it for a filter
+    pub(crate) fn filter_pred_ev(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        g: &V,
+        pred: &'a Ast,
+        scope: PredRaise,
+    ) -> R<Option<V>> {
+        cx.in_pred_scope(scope, |cx| match self.member_bool(cx, env, g, pred) {
+            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => match cx.pred_raise().message(m) {
+                Some(m) => Err(m),
+                None => {
+                    self.check(cx, "false".into(), Kind::Error(Raise::Core));
+                    Ok(None)
+                }
+            },
+            r => r,
+        })
+    }
+
     /// Evaluates `x` as `after_with` runs it. Where `x` fails as TLC's evaluation fails, such as a
     /// CHOOSE over an empty set, and `c` is known only at run time, that is TLC's error where
     /// `c` is `want`, the only place TLC evaluates `x`: it becomes a check, and the value is
@@ -17108,8 +17253,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // the checks staging raised must hold under this use's guards, as staging again
             // would make them; under the same guards or more they hold already for the same
             // owner, but a staging in progress must still log them for its own later uses.
-            // Another owner may run where the staging's owner did not, so it raises them
-            let held = cx.conds.starts_with(&m.conds) && m.owner == cx.check_owner;
+            // Another owner may run where the staging's owner did not, so it raises them, and
+            // another predicate scope raises them as it does
+            let held = cx.conds.starts_with(&m.conds)
+                && m.owner == cx.check_owner
+                && m.scope == cx.pred_raise();
             for (inner, c, k) in m.checks {
                 let n = cx.conds.len();
                 cx.conds.extend(inner);
@@ -17164,6 +17312,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let truncs = cx.truncs;
         cx.logs.push(Log {
             base: cx.conds.len(),
+            scope_depth: cx.pred_scopes.len(),
             ..Default::default()
         });
         let r = f(cx);
@@ -17222,6 +17371,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     v: v.clone(),
                     checks,
                     owner: cx.check_owner,
+                    scope: cx.pred_raise(),
                     conds: cx.conds.clone(),
                     read_state,
                     used_prime,
@@ -24578,6 +24728,26 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(norm(V::Elems(vs)))
     }
 
+    /// How TLC holds a filter over `set`, whose value is `s`: whether `s` is a set TLC keeps
+    /// lazy, how TLC builds the filter, and the scope its predicate's errors are raised in.
+    /// TLC lists a filter over a set enumeration or interval as it builds it, and keeps one
+    /// over any other set lazy, evaluating its predicate only where it lists the set or tests
+    /// a member, which the generator does not place: it stages P on each member now
+    fn filter_held(&self, env: &Env<'a>, set: &'a Ast, s: &V) -> (bool, SetBuild, PredRaise) {
+        let lazy_base = !self.v_set_rep(s).reducible();
+        let build = match self.held_of(env, set, s) {
+            set_build::Held::Lazy => SetBuild::Lazy,
+            set_build::Held::Unknown => SetBuild::Unknown,
+            _ => SetBuild::Listed,
+        };
+        let scope = if lazy_base || build == SetBuild::Lazy {
+            PredRaise::Unplaced
+        } else {
+            PredRaise::Own
+        };
+        (lazy_base, build, scope)
+    }
+
     /// A set filter `{x \in S : P}`
     #[inline(never)]
     fn ev_set_filter(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
@@ -24600,24 +24770,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             (self.ev(cx, env, &b.set)?, HashMap::new())
         };
         let s_orig = std::mem::take(&mut cx.fn_origins);
-        let lazy_base = !self.v_set_rep(&s).reducible();
-        // TLC lists a filter over a set enumeration or interval as it builds it, and keeps
-        // one over any other set lazy
-        let build = match self.held_of(env, &b.set, &s) {
-            set_build::Held::Lazy => SetBuild::Lazy,
-            set_build::Held::Unknown => SetBuild::Unknown,
-            _ => SetBuild::Listed,
-        };
+        let (lazy_base, build, scope) = self.filter_held(env, &b.set, &s);
+        let rt_before = self.rt.mark();
         let s = self.wide_elems(cx, &s)?.unwrap_or(s);
         // over a sparse set, each slot's member is kept where it satisfies P
         if matches!(s, V::Sparse(..)) {
             let mut keep = Vec::new();
             for (e2, g, _) in self.bindings(cx, env, std::slice::from_ref(&**b))? {
-                keep.push(match self.member_bool(cx, &e2, &g, pred)? {
+                keep.push(match self.filter_pred_ev(cx, &e2, &g, pred, scope)? {
                     Some(v) => self.and(cx, g, v)?,
                     None => C(CV::Bool(false)),
                 });
             }
+            self.refuse_unplaced_effects(scope, rt_before)?;
             let out = self.sp_keep(cx, &s, keep)?;
             cx.fn_origins = if holds_no_fn(&out) {
                 OriginTree::default()
@@ -24652,7 +24817,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     if b.tuple { None } else { mrep },
                 )?;
                 let g = self.and(cx, C(CV::Bool(true)), gx)?;
-                let Some(v) = self.member_bool(cx, &e2, &g, pred)? else {
+                let Some(v) = self.filter_pred_ev(cx, &e2, &g, pred, scope)? else {
                     continue;
                 };
                 let ok = self.and(cx, g, v)?;
@@ -24724,7 +24889,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     if b.tuple { None } else { mrep },
                 )?;
                 let g = self.and(cx, C(CV::Bool(true)), gx)?;
-                let Some(v) = self.member_bool(cx, &e2, &g, pred)? else {
+                let Some(v) = self.filter_pred_ev(cx, &e2, &g, pred, scope)? else {
                     continue;
                 };
                 let ok = self.and(cx, g, v)?;
@@ -24763,6 +24928,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
             }
         }
+        self.refuse_unplaced_effects(scope, rt_before)?;
         let filtered = if picked.is_empty() {
             let n = kept.len();
             C(self.built("{x \\in S : P}", build, CV::set(kept), n, None)?)
@@ -29155,18 +29321,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 Ok(Some(self.mem(cx, x, &V::X(Box::new(SetX::Subset(yv))))?))
             }
-            Ast::SetFilter(b, pred) => {
-                let inside = mem_in(cx, env, x, &b.set)?;
-                if matches!(inside, V::C(CV::Bool(false))) {
-                    return Ok(Some(inside));
-                }
-                let e2 = bind(env, &b.names[0], Bind::Val(x.clone()));
-                // P is TLC's to evaluate only where x is in T, its error a check there
-                let p = self
-                    .ev_reached(cx, &e2, &inside, true, pred)?
-                    .unwrap_or(V::C(CV::Bool(false)));
-                Ok(Some(self.and(cx, inside, p)?))
-            }
+            // a filter with no value is TLC's lazy `SetPredValue`, whose `member` raises what
+            // its base or P raises as TLC's core error
+            Ast::SetFilter(b, pred) => cx
+                .in_pred_scope(PredRaise::Member, |cx| {
+                    let inside = mem_in(cx, env, x, &b.set)?;
+                    if matches!(inside, V::C(CV::Bool(false))) {
+                        return Ok(Some(inside));
+                    }
+                    let e2 = bind(env, &b.names[0], Bind::Val(x.clone()));
+                    // P is TLC's to evaluate only where x is in T, its error a check there
+                    let p = self
+                        .member_bool(cx, &e2, &inside, pred)?
+                        .unwrap_or(V::C(CV::Bool(false)));
+                    Ok(Some(self.and(cx, inside, p)?))
+                })
+                .map_err(as_core_error),
             Ast::FuncSet(d, c) => self.mem_fn_set(cx, env, x, d, c, &mem_in).map(Some),
             Ast::Ident(n) => match self.global_set_def(env, n) {
                 Some(body) => self.mem_through(cx, &None, x, body),

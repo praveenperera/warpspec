@@ -265,6 +265,9 @@ mod intern_order;
 #[path = "soundness_audit/lazy_sets.rs"]
 mod lazy_sets;
 
+#[path = "soundness_audit/lazy_filter_errors.rs"]
+mod lazy_filter_errors;
+
 #[path = "soundness_audit/fresh_constants.rs"]
 mod fresh_constants;
 
