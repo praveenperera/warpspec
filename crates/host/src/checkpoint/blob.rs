@@ -40,7 +40,8 @@ impl Local {
             !key.is_empty() && Path::new(key).components().all(|c| matches!(c, Component::Normal(_))),
             "invalid checkpoint key"
         );
-        Ok(self.0.join(key))
+        let root = if self.0.as_os_str().is_empty() { Path::new(".") } else { &self.0 };
+        Ok(root.join(key))
     }
 }
 
@@ -94,5 +95,18 @@ impl BlobStore for Local {
         w.finish()?;
         let path = self.path(key)?;
         rename(&self.path(&tmp)?, &path, path.parent().expect("manifest has a parent"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_relative_manifest_syncs_the_current_directory() -> Result<()> {
+        let local = Local(PathBuf::new());
+        let path = local.path("shards.json")?;
+        assert_eq!(path.parent(), Some(Path::new(".")));
+        Ok(())
     }
 }

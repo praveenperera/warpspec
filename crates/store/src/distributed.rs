@@ -7,7 +7,7 @@ use crate::executor::Executor;
 use crate::fp::FpKey;
 use crate::partition::{Partitioner, ShardId};
 use crate::spill::{
-    Engine, Expanded, Faults, FrontierStore, Misses, SeedChecks, Shape, SpillTotals, VisitedStore, first_failure,
+    Engine, Expanded, Faults, FrontierStore, Misses, SeedChecks, Shape, Span, SpillTotals, VisitedStore, first_failure,
     par_sort_with,
 };
 use eyre::{Result, bail, ensure};
@@ -69,7 +69,7 @@ pub struct LevelDelta {
     pub inv: u32,
     /// First failed invariant after overflow
     pub late_inv: u32,
-    /// Nonzero if storage failed and later candidates could not be checked
+    /// Nonzero if a participant could not seal its next frontier
     pub blind: u32,
     /// Nonzero if a participant requests a checkpoint
     pub checkpoint_requested: u32,
@@ -100,6 +100,10 @@ impl LevelDelta {
             self.faults |= f.err;
             self.inv = first_failure(self.inv, f.inv);
         }
+    }
+
+    fn stopping(&self, shape: &Shape) -> bool {
+        self.overflow_bits != 0 || (self.faults != 0 && (shape.check)(self.faults, self.inv).is_err())
     }
 
     fn model_result(&self, shape: &Shape) -> Result<()> {
@@ -315,9 +319,9 @@ fn run<
             local.record(shape.init_faults, false);
             local.gen_all = shape.init_generated;
         }
-        let mut owner = Owner { next: F::empty(w, chunk), failed: None, delta: local, seed, rank };
+        let mut owner = Owner { next: F::empty(w, chunk), delta: local, seed, rank };
         let mut overflow = false;
-        let mut span = chunk;
+        let mut span = Span::new(chunk);
         loop {
             let blocks = cur.read_batch(store, job.executor, limit)?;
             if blocks.is_empty() {
@@ -327,7 +331,7 @@ fn run<
                 ensure!(block.len().is_multiple_of(w), "partial state in frontier");
                 let mut words = block.as_slice();
                 while !words.is_empty() {
-                    let mut len = (words.len() / w).min(span);
+                    let mut len = span.take(words.len() / w);
                     let mut data = Misses::default();
                     let late = overflow;
                     loop {
@@ -340,12 +344,13 @@ fn run<
                                 owner.delta.record(c.expand, late);
                                 owner.delta.record(c.reached, late);
                                 owner.delta.record(c.late, true);
+                                span.succeeded(chunk);
                                 break;
                             }
                             Expanded::Overflow(o) => {
+                                span.shrink(len);
                                 if len > 1 {
-                                    len /= 2;
-                                    span = len;
+                                    len = span.take(len);
                                 } else if !eng.grow_level()? {
                                     owner.delta.record(o.before, late);
                                     owner.delta.record(o.after, true);
@@ -365,10 +370,8 @@ fn run<
         }
         net.finish_exchange(&mut |buf| owner.ingest(T::unpack(buf)?, job, eng, store))?;
         eng.end_level()?;
-        let Owner { mut next, mut delta, mut failed, .. } = owner;
-        if failed.is_none() {
-            failed = next.seal(store).err();
-        }
+        let Owner { mut next, mut delta, .. } = owner;
+        let failed = if delta.stopping(shape) { None } else { next.seal(store).err() };
         delta.blind = u32::from(failed.is_some());
         delta.next_frontier_states = next.states();
         delta.checkpoint_requested = u32::from(net.checkpoint_requested());
@@ -437,7 +440,6 @@ fn route<K: FpKey>(
 
 struct Owner<F> {
     next: F,
-    failed: Option<eyre::Report>,
     delta: LevelDelta,
     seed: bool,
     rank: ShardId,
@@ -454,11 +456,8 @@ impl<F> Owner<F> {
     where
         F: FrontierStore<V>,
     {
-        let Self { next, failed, delta, seed, rank } = self;
+        let Self { next, delta, seed, rank } = self;
         let Batch::Candidates { data, late, origins: None } = batch else { bail!("expected safety candidates") };
-        if failed.is_some() {
-            return Ok(());
-        }
         let shape = job.model.0;
         let w = shape.w;
         ensure!(data.fps.len().checked_mul(w) == Some(data.words.len()), "candidate width mismatch");
@@ -483,14 +482,14 @@ impl<F> Owner<F> {
         if !*seed || shape.seed_checks == SeedChecks::Check {
             delta.record(eng.check_new(&fresh)?, late);
         }
-        delta.distinct_added = delta.distinct_added.saturating_add(keys.len() as u64);
-        if let Err(e) = store.insert_batch(keys).and_then(|()| next.push(store, &fresh)) {
-            // before a local stop, unchecked batches could change the global verdict
-            if delta.model_result(shape).is_ok() {
-                return Err(e);
-            }
-            eprintln!("write failed after a model failure, later candidates could not be checked: {e:#}");
-            *failed = Some(e);
+        // a stopped level needs no further writes, but every remaining batch
+        // can still report a higher-priority failure. Rechecking is safe here
+        // because packed safety models have no effects or orbit representatives
+        // a late copy must not hide a regular candidate still in transit
+        if !late && !delta.stopping(shape) {
+            delta.distinct_added = delta.distinct_added.saturating_add(keys.len() as u64);
+            store.insert_batch(keys)?;
+            next.push(store, &fresh)?;
         }
         Ok(())
     }

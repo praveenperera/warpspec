@@ -145,6 +145,7 @@ impl<K: FpKey> Engine<K> for Packed<K> {
         true
     }
     fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+        ensure!(words.len().is_multiple_of(self.width), "partial CUDA state");
         let mut faults = Faults::default();
         for part in words.chunks(self.chunk * self.width) {
             let (_, codes) = self.dev.eval(part, part.len() / self.width)?;
@@ -223,7 +224,7 @@ impl std::fmt::Display for LevelStop {
 
 impl std::error::Error for LevelStop {}
 
-/// Runs a wide CUDA safety check, spilling full keys to the configured directory
+/// Runs a wide CUDA safety check, spilling full keys to the required `opts.spill` directory
 pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     let dev = Driver::load()
         .and_then(|d| d.device(opts.device))
@@ -231,24 +232,21 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     run_on(kernels, opts, dev)
 }
 
-/// Searches on the supplied device with an optional framework stream
+/// Searches on the supplied device with an optional framework stream and required `opts.spill`
 pub fn run_on(kernels: &Kernels, opts: &Options, dev: Device) -> R<Searched> {
     let start = Instant::now();
     let name = dev.name().to_owned();
     let meta = &kernels.model().meta;
+    let spill = opts.spill.as_ref().ok_or_else(|| {
+        SearchError::Stopped("wide CUDA search requires a spill directory and memory budget".into())
+    })?;
+    let cfg = Config {
+        dir: spill.dir.clone(),
+        ram: spill.ram,
+    };
     let mut eng = Wide::open(dev, kernels, opts)?;
     let setup = start.elapsed().as_secs_f64();
     let start = Instant::now();
-    let cfg = match &opts.spill {
-        Some(s) => Config {
-            dir: s.dir.clone(),
-            ram: s.ram,
-        },
-        None => Config {
-            dir: std::env::temp_dir(),
-            ram: warpspec_store::memory::available().unwrap_or(512 << 20) / 2,
-        },
-    };
     let chunk = eng.chunk;
     let extra = |spill| json!({"fingerprint_bits":128,"spill":spill,"frontier":chunk});
     let (fps, codes) = eng.dev.eval(&meta.init, meta.init_states())?;

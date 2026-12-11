@@ -14,8 +14,9 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
-use std::time::Instant;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -521,7 +522,7 @@ impl<K: FpKey> Store<K> {
 
     /// Keeps a frontier chunk, `states` states packed into `bytes`, in host memory while the
     /// budget allows, else appends it to the frontier's file, opened on first use
-    fn put_chunk(&mut self, mut bytes: Vec<u8>, states: usize, file: &mut Option<(File, u64)>) -> Result<Chunk> {
+    fn put_chunk(&mut self, mut bytes: Vec<u8>, states: usize, file: &mut Option<(Arc<File>, u64)>) -> Result<Chunk> {
         // the budget counts what the chunk holds, so it may keep no spare capacity
         bytes.shrink_to_fit();
         if self.reserve(bytes.len() as u64) {
@@ -529,7 +530,7 @@ impl<K: FpKey> Store<K> {
         }
 
         if file.is_none() {
-            *file = Some((self.file()?, 0));
+            *file = Some((Arc::new(self.file()?), 0));
         }
 
         let (f, end) = file.as_mut().expect("opened above");
@@ -971,7 +972,7 @@ fn gallop<K: Ord + Copy>(len: usize, from: usize, x: K, key: impl Fn(usize) -> K
 }
 
 /// A chunk's bytes from the frontier's file
-fn read_chunk(file: &Option<(File, u64)>, at: u64, len: usize) -> Result<Vec<u8>> {
+fn read_chunk(file: &Option<(Arc<File>, u64)>, at: u64, len: usize) -> Result<Vec<u8>> {
     let (f, _) = file.as_ref().expect("a chunk in a file has its frontier's file");
     let mut bytes = vec![0u8; len];
     f.read_exact_at(&mut bytes, at)?;
@@ -1000,7 +1001,7 @@ pub struct Frontier {
     open_states: usize,
     sealed: VecDeque<Chunk>,
     /// The unlinked file chunks past the memory budget go to, and its length in bytes
-    file: Option<(File, u64)>,
+    file: Option<(Arc<File>, u64)>,
     states: u64,
 }
 
@@ -1247,7 +1248,7 @@ pub trait FrontierStore<V, State: Send = u64>: Sized {
 /// A packed block with ownership of its data or a handle to its file
 pub struct PackedChunk {
     chunk: Chunk,
-    file: Option<(File, u64)>,
+    file: Option<(Arc<File>, u64)>,
     width: usize,
 }
 
@@ -1285,7 +1286,7 @@ impl<K: FpKey> FrontierStore<Store<K>> for Frontier {
             Chunk::File { len, .. } => {
                 store.stats.bytes_read += *len as u64;
                 let (file, end) = self.file.as_ref().expect("file extent");
-                Some((file.try_clone()?, *end))
+                Some((Arc::clone(file), *end))
             }
         };
         Ok(Some(PackedChunk { chunk, file, width: self.w }))
@@ -1295,6 +1296,38 @@ impl<K: FpKey> FrontierStore<Store<K>> for Frontier {
     }
     fn save(&self, out: &mut dyn Save) -> Result<()> {
         self.save(out)
+    }
+}
+
+/// Expansion size shared by the local and partitioned level loops
+pub(crate) struct Span {
+    size: usize,
+    streak: u32,
+}
+
+impl Span {
+    pub(crate) fn new(chunk: usize) -> Self {
+        Self { size: chunk, streak: 0 }
+    }
+
+    pub(crate) fn take(&self, remaining: usize) -> usize {
+        remaining.min(self.size)
+    }
+
+    pub(crate) fn shrink(&mut self, attempted: usize) {
+        self.size = (attempted / 2).max(1);
+        self.streak = 0;
+    }
+
+    pub(crate) fn succeeded(&mut self, chunk: usize) {
+        const GROW_AFTER: u32 = 16;
+        if self.size < chunk {
+            self.streak += 1;
+            if self.streak == GROW_AFTER {
+                self.size = self.size.saturating_mul(2).min(chunk);
+                self.streak = 0;
+            }
+        }
     }
 }
 
@@ -1325,10 +1358,7 @@ struct Search<'e, K: FpKey, E: Engine<K> + ?Sized, V, X> {
     /// Keys in a flush piece
     piece: u64,
     chunk: usize,
-    /// States one expand call takes: a chunk, halved when the engine overflows and doubled back
-    /// after `GROW_AFTER` calls in a row that did not
-    span: usize,
-    streak: u32,
+    span: Span,
     exec: X,
     reruns: u64,
     batches: u64,
@@ -1485,8 +1515,7 @@ impl<'e, K: FpKey, E: Engine<K> + ?Sized, V: VisitedStore<K>, X: Executor> Searc
             batch: batch_len(w + K::WORDS - 1, chunk, ram),
             piece: (ram / 4 / K::BYTES).max(MIN_PIECE),
             chunk,
-            span: chunk,
-            streak: 0,
+            span: Span::new(chunk),
             exec, key: std::marker::PhantomData, batches: 0, flushes: 0, reruns: 0,
             levels: None,
             blind: None,
@@ -1594,12 +1623,11 @@ impl<'e, K: FpKey, E: Engine<K> + ?Sized, V: VisitedStore<K>, X: Executor> Searc
     /// level already stops the run, when they are dropped. Sets `full` when a single state's
     /// successors overflow the engine, which stops the run once the level is done
     fn expand<F: FrontierStore<V>>(&mut self, words: &[u64], seed: bool, out: &mut Misses<K>, acc: &mut Counts, next: &mut F, full: &mut bool) -> Result<()> {
-        const GROW_AFTER: u32 = 16;
         let w = self.w;
         let n = words.len() / w;
         let mut a = 0;
         while a < n {
-            let b = (a + self.span).min(n);
+            let b = a + self.span.take(n - a);
             let kept = out.fps.len();
             match self.eng.expand(&words[a * w..b * w], seed, out)? {
                 // under a SYMMETRY or VIEW a miss past the overflow may be a copy of a
@@ -1615,17 +1643,13 @@ impl<'e, K: FpKey, E: Engine<K> + ?Sized, V: VisitedStore<K>, X: Executor> Searc
                     acc.add(c);
                     a = b;
                     self.spanned(out, acc, next, *full)?;
-                    self.streak += 1;
-                    if self.streak >= GROW_AFTER && self.span < self.chunk {
-                        self.span = (self.span * 2).min(self.chunk);
-                        self.streak = 0;
-                    }
+                    self.span.succeeded(self.chunk);
                 }
                 Expanded::Overflow(_) if b - a == 1 && self.eng.grow_level()? => {
                     // the state runs again whole, its successors' faults found again
                     out.truncate(kept, w);
                     self.reruns += 1;
-                    self.streak = 0;
+                    self.span.shrink(1);
                 }
                 Expanded::Overflow(o) if b - a == 1 && *full && !self.orbits => {
                     self.past_overflow(o, out, kept, acc)?;
@@ -1647,8 +1671,7 @@ impl<'e, K: FpKey, E: Engine<K> + ?Sized, V: VisitedStore<K>, X: Executor> Searc
                 Expanded::Overflow(_) => {
                     out.truncate(kept, w);
                     self.reruns += 1;
-                    self.span = (b - a) / 2;
-                    self.streak = 0;
+                    self.span.shrink(b - a);
                 }
             }
         }
@@ -1891,6 +1914,21 @@ mod tests {
     use std::collections::{BTreeSet, HashSet};
 
     use super::*;
+
+    #[test]
+    fn expansion_recovers_after_a_high_fanout_state() {
+        let mut span = Span::new(3);
+        span.shrink(3);
+        assert_eq!(span.take(3), 1);
+        for _ in 0..16 {
+            span.succeeded(3);
+        }
+        assert_eq!(span.take(3), 2);
+        for _ in 0..16 {
+            span.succeeded(3);
+        }
+        assert_eq!(span.take(4), 3);
+    }
 
     fn rng(mut x: u64) -> impl FnMut() -> u64 {
         move || {

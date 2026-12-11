@@ -101,11 +101,12 @@ fn key(n: u64) -> Fp128 {
 struct Graph {
     hot: KeyCache<Fp128>,
     faults: bool,
+    bad_state: Option<u64>,
 }
 
 impl Graph {
     fn new(faults: bool) -> Self {
-        Self { hot: KeyCache::new(16).unwrap(), faults }
+        Self { hot: KeyCache::new(16).unwrap(), faults, bad_state: None }
     }
 }
 
@@ -124,6 +125,12 @@ impl Engine<Fp128> for Graph {
     }
     fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<Fp128>) -> Result<()>) -> Result<()> {
         self.hot.flush(piece, f)
+    }
+    fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+        if self.bad_state.is_some_and(|state| words.contains(&state)) {
+            return Ok(Faults { err: 1, inv: 1 });
+        }
+        Ok(Faults::default())
     }
     fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses<Fp128>) -> Result<Expanded> {
         let mut c = Counts::default();
@@ -215,8 +222,7 @@ fn local_spill_matches_one_and_four_owners() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn a_write_error_before_a_stopping_fault_aborts_the_exchange() -> Result<()> {
+fn lost_spill_directory(init: &[u64]) -> Result<String> {
     let net = Network {
         inbox: vec![Mutex::default()],
         deltas: Mutex::new(vec![LevelDelta::default()]),
@@ -224,18 +230,18 @@ fn a_write_error_before_a_stopping_fault_aborts_the_exchange() -> Result<()> {
     };
     let mut endpoint = Endpoint { net: &net, rank: 0, pause: true };
     let partition = Buckets::weighted(&[1], 0)?;
-    // the first parent reports a disabled check, the second a stopping failure
-    let shape = Shape { init: &[1, 0], init_generated: 2, check: &|bits, inv| check(bits & !16, inv), ..model() };
+    let shape = Shape { init, init_generated: 2, check: &|bits, inv| check(bits & !16, inv), ..model() };
     let job = Job {
         model: Safety::new(&shape, Features::default())?,
         partition: &partition,
         executor: &Threads(1),
         small_level: 0,
     };
-    let dir = std::env::temp_dir().join(format!("warpspec-failed-write-{}", std::process::id()));
+    let dir = std::env::temp_dir().join(format!("warpspec-failed-write-{}-{}", std::process::id(), init[0]));
     std::fs::create_dir(&dir)?;
     let mut store = Store::for_keys(&Config { dir: dir.clone(), ram: 1 << 16 })?;
     let mut engine = Graph::new(true);
+    engine.bad_state = Some(6);
     let boundary: Boundary<Frontier> = distributed::search(&job, &mut engine, &mut store, &mut endpoint, None)?;
     assert_eq!(boundary.width, 2);
     // the next write must open a local file in a directory that no longer exists
@@ -244,7 +250,21 @@ fn a_write_error_before_a_stopping_fault_aborts_the_exchange() -> Result<()> {
     store.set_budget(0);
     endpoint.pause = false;
     let err = distributed::search(&job, &mut engine, &mut store, &mut endpoint, Some(boundary)).err().unwrap();
-    assert!(err.to_string().contains(&dir.display().to_string()), "{err:#}");
+    Ok(err.to_string())
+}
+
+#[test]
+fn a_write_error_before_a_stopping_fault_aborts_the_exchange() -> Result<()> {
+    // the first parent reports a disabled check, the second a stopping failure
+    let err = lost_spill_directory(&[1, 0])?;
+    assert!(err.contains("warpspec-failed-write-"), "{err}");
+    Ok(())
+}
+
+#[test]
+fn a_stopping_fault_does_not_hide_a_later_candidate_failure() -> Result<()> {
+    // parent 0 fails invariant 3, then parent 2 reaches state 6 which fails invariant 1
+    assert_eq!(lost_spill_directory(&[0, 2])?, "bits 5, invariant 1");
     Ok(())
 }
 

@@ -550,7 +550,7 @@ pub fn stage(
         },
         CudaBuild::Oxide(_) => unreachable!("cuda-oxide builds return above"),
     };
-    match run(opts, report, &tc, &model, &traces, &compiled)? {
+    match run(opts, report, &tc, &model, &traces, &compiled, cache)? {
         Ok(stage) => Ok(stage),
         Err(unloadable) => match &tc.build {
             CudaBuild::Ptx(DirectPtx::Default(fallback)) => nvrtc_instead(
@@ -599,6 +599,7 @@ fn run(
     model: &Model,
     traces: &Traces,
     c: &Compiled,
+    cache: &Cache,
 ) -> Result<Result<Stage, Blocker>, Stop> {
     report.cache = Some(CacheInfo {
         key: c.kernels.key().to_string(),
@@ -643,7 +644,7 @@ fn run(
         };
         return simulate(opts, plan, model, &c.kernels, &sim, report).map(Ok);
     }
-    search(opts, report, tc, model, traces, &c.kernels, c.live.as_ref())
+    search(opts, report, tc, model, traces, c, cache)
 }
 
 /// The default backend's way past the direct PTX emitter: NVRTC compiles the model, for the
@@ -695,7 +696,7 @@ fn nvrtc_instead(
             why.reason
         ),
     );
-    match run(opts, report, &tc, model, traces, &compiled)? {
+    match run(opts, report, &tc, model, traces, &compiled, cache)? {
         Ok(stage) => Ok(stage),
         Err(b) => to_cpu(opts, report, vec![why, b]),
     }
@@ -911,10 +912,11 @@ fn search(
     tc: &GpuToolchain,
     model: &Model,
     traces: &Traces,
-    kernels: &warpspec_cuda::Kernels,
-    live: Option<&LiveKernels>,
+    compiled: &Compiled,
+    cache: &Cache,
 ) -> Result<Result<Stage, Blocker>, Stop> {
-    let search_opts = options(opts, &model.meta)?;
+    let (kernels, live) = (&compiled.kernels, compiled.live.as_ref());
+    let search_opts = search_options(opts, &model.meta, cache)?;
     if live.is_some()
         && let Some(b) = cuda_live::frontier_too_small(&model.meta, &search_opts)
     {
@@ -1234,24 +1236,34 @@ fn simulate(
 /// The search's options from the check's flags and the model's cfg. Without `--slots` or
 /// `--frontier` the plain search starts small and grows them; `--compact` and `--spill`
 /// keep the runner's fixed defaults
-fn options(opts: &CheckOptions, meta: &ModelMeta) -> Result<Options, Stop> {
+fn search_options(opts: &CheckOptions, meta: &ModelMeta, cache: &Cache) -> Result<Options, Stop> {
+    let budget = || {
+        warpspec_store::memory::available()
+            .map(|a| a / 2)
+            .ok_or_else(|| {
+                Stop::new(
+                    StopKind::Usage,
+                    "cannot read the memory available on this system",
+                )
+                .with_hint("pass --spill DIR and --spill-ram")
+            })
+    };
     let spill = match &opts.spill {
-        None => None,
         Some(s) => Some(SpillConfig {
             dir: s.dir.clone(),
-            ram: match s.ram {
-                Some(r) => r,
-                None => warpspec_store::memory::available()
-                    .map(|a| a / 2)
-                    .ok_or_else(|| {
-                        Stop::new(
-                            StopKind::Usage,
-                            "cannot read the memory available on this system",
-                        )
-                        .with_hint("pass --spill-ram")
-                    })?,
-            },
+            ram: s.ram.map_or_else(budget, Ok)?,
         }),
+        None if opts.fp128 => Some(SpillConfig {
+            dir: cache.verified_spill_dir().ok_or_else(|| {
+                Stop::new(
+                    StopKind::Usage,
+                    "cannot use the cache spill directory for --fp128 on CUDA",
+                )
+                .with_hint("pass --spill DIR")
+            })?,
+            ram: budget()?,
+        }),
+        None => None,
     };
     let grows = opts.compact.is_none();
     let (slots, max_slots) = match opts.slots {
@@ -1391,6 +1403,24 @@ mod tests {
             panic!("a check")
         };
         crate::check_options(*args, crate::cpu_backend::CpuBackendChoice::Auto)
+    }
+
+    fn options(opts: &CheckOptions, meta: &ModelMeta) -> Result<Options, Stop> {
+        search_options(opts, meta, &Cache::for_test("cache".into()))
+    }
+
+    #[test]
+    fn wide_search_uses_the_verified_cache_or_an_explicit_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::for_test(dir.path().to_owned());
+        let wide = check(&["--fp128"]);
+        let auto = search_options(&wide, &meta(true), &cache).unwrap();
+        assert_eq!(auto.spill.unwrap().dir, cache.spill_dir());
+        std::fs::write(cache.spill_dir(), b"occupied").unwrap();
+        assert!(search_options(&wide, &meta(true), &cache).is_err());
+        let explicit = check(&["--fp128", "--spill", "elsewhere"]);
+        let manual = search_options(&explicit, &meta(true), &cache).unwrap();
+        assert_eq!(manual.spill.unwrap().dir, Path::new("elsewhere"));
     }
 
     fn meta(check_deadlock: bool) -> ModelMeta {

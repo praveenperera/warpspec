@@ -841,7 +841,7 @@ A checkpoint of a 128-bit run records `"fingerprint_bits": 128` in its identity 
 
 A safety run with `--fp128 --spill DIR` keeps both words in the hot set, the sorted runs and checkpoints. An optional `--compact N` sets the hot set size in bucket units. Without explicit spill, the plain CPU table stops at its memory budget because the automatic handoff uses a 64-bit compact set. Tarjan can also spill its graph with 128-bit keys. Metal, the compact set alone, the coloring pass and simulation do not support this mode.
 
-With `--gpu --fp128`, CUDA counts and emits all successors of a packed safety model. The host computes the second word before it compares keys. This keeps successors that share the first word. The CUDA engine limits input batches by `--frontier` and `--slots`. It keeps the visited set on the host and uses the system temporary directory for overflow unless you specify `--spill DIR`. A violation goes to CPU replay for the full-width trace. This path excludes VIEW, SYMMETRY and liveness.
+With `--gpu --fp128`, CUDA counts and emits all successors of a packed safety model. The host computes the second word before it compares keys. This keeps successors that share the first word. The CUDA engine limits input batches by `--frontier` and `--slots`. It keeps the visited set on the host and uses the verified cache spill directory for overflow unless you specify `--spill DIR`. A violation goes to CPU replay for the full-width trace. This path excludes VIEW, SYMMETRY and liveness.
 
 ### Distributed search adapters
 

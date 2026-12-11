@@ -920,6 +920,8 @@ impl Device {
             call: "Device::on_stream",
             why: "attach a stream before allocating buffers or loading modules".into(),
         })?;
+        ctx.bind()?;
+        drop(ctx.allocate.take());
         ctx.stream = stream.as_ptr();
         ctx.allocate = allocate;
         Ok(self)
