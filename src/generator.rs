@@ -169,6 +169,10 @@ pub struct GenFlags {
     /// `TLCGet("config")` reports, which every generator run is given (`--simulate-num`,
     /// `--simulate-depth`); `check` sets it from the run's simulation
     pub simulate: Option<SimulateMode>,
+    /// TLC's `-dfid`: `DFIDModelChecker` inherits `AbstractChecker`'s `-1` counters for
+    /// `TLCGet("distinct" / "generated" / "queue" / "diameter")` during `ASSUME`s; `check`
+    /// sets it from `opts.dfid`
+    pub dfid: bool,
     /// TLC's `-fp` (`--fp`), which `TLCGet("config").fingerprint` reports; without it TLC
     /// picks one at random, so the generator refuses to read it
     pub fp: Option<FpIndex>,
@@ -279,6 +283,8 @@ fn push_run_settings(args: &mut Vec<OsString>, flags: &GenFlags) {
         }
         args.push(OsString::from("--simulate-depth"));
         args.push(OsString::from(sim.depth.to_string()));
+    } else if flags.dfid {
+        args.push(OsString::from("--dfid"));
     }
     if flags.no_deadlock {
         args.push(OsString::from("--no-deadlock"));
@@ -1377,7 +1383,7 @@ pub fn input_key(
         .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE);
     part(
         format!(
-            "{:?} {:?} {} {:?} {} {:?} {:?} {} {:?} {:?} {:?} {:?} {:?} {} {} {:?} {:?} {:?}",
+            "{:?} {:?} {} {:?} {} {:?} {:?} {} {:?} {:?} {:?} {:?} {} {:?} {} {} {:?} {:?} {:?}",
             flags.ints,
             flags.seq_words,
             flags.seq_cap_room,
@@ -1390,6 +1396,7 @@ pub fn input_key(
             flags.parsed_modules,
             flags.seed,
             flags.simulate,
+            flags.dfid,
             flags.fp.map(FpIndex::get),
             flags.workers.get(),
             flags.no_deadlock,

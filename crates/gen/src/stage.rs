@@ -7406,6 +7406,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     "equality on a set literal whose runtime elements have no known range: {a:?} = {b:?}"
                 ));
             }
+            (X(p), X(q)) if let (SetX::Subset(s), SetX::Subset(t)) = (&**p, &**q) => {
+                return self.eq_in(cx, s, t);
+            }
+            (X(p), C(CV::Sym(q))) if let (SetX::Subset(s), Sym::Subset(t)) = (&**p, &**q) => {
+                return self.eq_in(cx, s, &C(t.clone()));
+            }
+            (C(CV::Sym(p)), X(q)) if let (Sym::Subset(s), SetX::Subset(t)) = (&**p, &**q) => {
+                return self.eq_in(cx, &C(s.clone()), t);
+            }
             (X(_), _) | (_, X(_)) => {
                 let x = self.materialize(cx, a)?;
                 let y = self.materialize(cx, b)?;
@@ -7716,6 +7725,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 eq: self.eq_in(cx, a, b)?,
                 err: self.set_stops(cx, a, b)?,
             },
+            (X(p), X(q)) if let (SetX::Subset(s), SetX::Subset(t)) = (&**p, &**q) => {
+                return self.tri(cx, s, t);
+            }
+            (X(p), C(CV::Sym(q))) if let (SetX::Subset(s), Sym::Subset(t)) = (&**p, &**q) => {
+                return self.tri(cx, s, &C(t.clone()));
+            }
+            (C(CV::Sym(p)), X(q)) if let (Sym::Subset(s), SetX::Subset(t)) = (&**p, &**q) => {
+                return self.tri(cx, &C(s.clone()), t);
+            }
             (X(_), _) | (_, X(_)) => {
                 let x = self.materialize(cx, a)?;
                 let y = self.materialize(cx, b)?;
@@ -9397,6 +9415,120 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
     }
 
+    /// Whether staged set `v` is empty as TLC's `Value.isEmpty()` tells it: `Some(b)` when
+    /// statically decided, `None` when a runtime enumerated set whose `isEmpty()` never errors
+    /// decides it at run time, or an error when TLC fails or `isEmpty()` would force a lazy set
+    /// whose emptiness or error cannot be decided statically
+    fn tlc_is_empty_v(&self, v: &V) -> R<Option<bool>> {
+        let ord = Some(&self.order);
+        match v {
+            V::C(c) => c.tlc_is_empty_in(ord).map(Some),
+            V::Elems(xs) => Ok(Some(xs.is_empty())),
+            V::Set(..) | V::Sparse(..) => Ok(None),
+            V::X(sx) => match &**sx {
+                // TLC's SubsetValue.isEmpty() returns false without inspecting the base
+                SetX::Subset(_) => Ok(Some(false)),
+                SetX::Tagged { set, .. } => self.tlc_is_empty_v(set),
+                SetX::Guarded(_) => Ok(None),
+                SetX::Product(xs) => {
+                    let mut has_unknown = false;
+                    for x in xs {
+                        match self.tlc_is_empty_v(x) {
+                            Ok(Some(true)) if !has_unknown => return Ok(Some(true)),
+                            Ok(Some(true)) | Ok(None) => has_unknown = true,
+                            Ok(Some(false)) => {}
+                            Err(_) if has_unknown => {
+                                return Err(
+                                    "emptiness of a runtime product before an erroring component"
+                                        .into(),
+                                );
+                            }
+                            Err(e) => return Err(e),
+                        }
+                    }
+                    Ok((!has_unknown).then_some(false))
+                }
+                SetX::RecSet(fs) => {
+                    let names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
+                    if let Some(ix) = self.order.fields(&names) {
+                        let mut has_unknown = false;
+                        for i in ix {
+                            match self.tlc_is_empty_v(&fs[i].1) {
+                                Ok(Some(true)) if !has_unknown => return Ok(Some(true)),
+                                Ok(Some(true)) | Ok(None) => has_unknown = true,
+                                Ok(Some(false)) => {}
+                                Err(_) if has_unknown => {
+                                    return Err(
+                                        "emptiness of a runtime record set before an erroring field"
+                                            .into(),
+                                    );
+                                }
+                                Err(e) => return Err(e),
+                            }
+                        }
+                        Ok((!has_unknown).then_some(false))
+                    } else {
+                        let mut has_empty = false;
+                        let mut has_unknown = false;
+                        let mut first_err = None;
+                        for (_, x) in fs {
+                            match self.tlc_is_empty_v(x) {
+                                Ok(Some(true)) => has_empty = true,
+                                Ok(Some(false)) => {}
+                                Ok(None) => has_unknown = true,
+                                Err(e) => {
+                                    first_err.get_or_insert(e);
+                                }
+                            }
+                        }
+                        if let Some(e) = first_err {
+                            return Err(if has_empty || has_unknown {
+                                "emptiness of a record set whose field order decides whether an empty field masks an error"
+                                    .into()
+                            } else {
+                                e
+                            });
+                        }
+                        if has_empty {
+                            Ok(Some(true))
+                        } else if has_unknown {
+                            Ok(None)
+                        } else {
+                            Ok(Some(false))
+                        }
+                    }
+                }
+                SetX::FuncSet(d, r, _) => match self.tlc_is_empty_v(d)? {
+                    Some(true) => Ok(Some(false)),
+                    Some(false) => self.tlc_is_empty_v(r),
+                    None => match self.tlc_is_empty_v(r) {
+                        Ok(Some(false)) => Ok(Some(false)),
+                        Ok(_) => Ok(None),
+                        Err(_) => Err(
+                            "emptiness of a function set with a runtime domain before an erroring range"
+                                .into(),
+                        ),
+                    },
+                },
+                // TLC's isEmpty() on SetPredValue, SetCapValue, SetCupValue and SetDiffValue
+                // walks elements().nextElement(), which can run arbitrary predicates or fail
+                SetX::Filter(..) | SetX::Cap(..) | SetX::Cup(..) | SetX::Diff(..) => Err(
+                    "emptiness of a runtime lazy set, which TLC answers by enumerating it".into(),
+                ),
+            },
+            V::I(_)
+            | V::B(_)
+            | V::Tup(_)
+            | V::Rec(_)
+            | V::Fun(_)
+            | V::Seq(..)
+            | V::Map { .. }
+            | V::RtFun(..)
+            | V::Var(..) => Err(eval_error(format!("emptiness of non-set {v:?}"))),
+            _ => Err(format!("emptiness of non-set {v:?}")),
+        }
+    }
+
     /// Whether set `v` is finite, failing closed when a runtime set mixes with an infinite one
     fn is_finite_v(&self, v: &V) -> R<bool> {
         let ord = Some(&self.order);
@@ -9409,17 +9541,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 SetX::Subset(inner) => self.is_finite_v(inner),
                 SetX::Product(xs) => {
                     let mut all_finite = true;
-                    let mut has_runtime = false;
+                    let mut has_unknown = false;
                     for x in xs {
-                        match self.is_finite_v(x) {
-                            Ok(f) => {
-                                if f && matches!(x, V::C(c) if c.is_empty_set()) {
+                        let check = self.is_finite_v(x).and_then(|f| {
+                            if f {
+                                Ok((true, self.tlc_is_empty_v(x)?))
+                            } else {
+                                Ok((false, Some(false)))
+                            }
+                        });
+                        match check {
+                            Ok((f, empty)) => {
+                                if f && empty == Some(true) {
                                     return Ok(true);
                                 }
-                                has_runtime |= !matches!(x, V::C(_));
+                                has_unknown |= empty.is_none();
                                 all_finite &= f;
                             }
-                            Err(_) if has_runtime => {
+                            Err(_) if has_unknown => {
                                 return Err(
                                     "IsFiniteSet of a runtime product before an erroring component"
                                         .into(),
@@ -9430,7 +9569,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     if all_finite {
                         Ok(true)
-                    } else if has_runtime {
+                    } else if has_unknown {
                         Err("IsFiniteSet of a runtime-and-infinite product".into())
                     } else {
                         Ok(false)
@@ -9440,18 +9579,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     let names: Vec<&str> = fs.iter().map(|(n, _)| n.as_str()).collect();
                     if let Some(ix) = self.order.fields(&names) {
                         let mut all_finite = true;
-                        let mut has_runtime = false;
+                        let mut has_unknown = false;
                         for i in ix {
                             let x = &fs[i].1;
-                            match self.is_finite_v(x) {
-                                Ok(f) => {
-                                    if f && matches!(x, V::C(c) if c.is_empty_set()) {
+                            let check = self.is_finite_v(x).and_then(|f| {
+                                if f {
+                                    Ok((true, self.tlc_is_empty_v(x)?))
+                                } else {
+                                    Ok((false, Some(false)))
+                                }
+                            });
+                            match check {
+                                Ok((f, empty)) => {
+                                    if f && empty == Some(true) {
                                         return Ok(true);
                                     }
-                                    has_runtime |= !matches!(x, V::C(_));
+                                    has_unknown |= empty.is_none();
                                     all_finite &= f;
                                 }
-                                Err(_) if has_runtime => {
+                                Err(_) if has_unknown => {
                                     return Err(
                                         "IsFiniteSet of a runtime record set before an erroring field"
                                             .into(),
@@ -9462,7 +9608,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         }
                         if all_finite {
                             Ok(true)
-                        } else if has_runtime {
+                        } else if has_unknown {
                             Err("IsFiniteSet of a runtime-and-infinite record set".into())
                         } else {
                             Ok(false)
@@ -9470,15 +9616,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     } else {
                         let mut all_finite = true;
                         let mut has_const_empty = false;
-                        let mut has_runtime = false;
+                        let mut has_unknown = false;
                         let mut first_err = None;
                         for (_, x) in fs {
-                            match self.is_finite_v(x) {
-                                Ok(f) => {
-                                    if f && matches!(x, V::C(c) if c.is_empty_set()) {
+                            let check = self.is_finite_v(x).and_then(|f| {
+                                if f {
+                                    Ok((true, self.tlc_is_empty_v(x)?))
+                                } else {
+                                    Ok((false, Some(false)))
+                                }
+                            });
+                            match check {
+                                Ok((f, empty)) => {
+                                    if f && empty == Some(true) {
                                         has_const_empty = true;
                                     }
-                                    has_runtime |= !matches!(x, V::C(_));
+                                    has_unknown |= empty.is_none();
                                     all_finite &= f;
                                 }
                                 Err(e) => {
@@ -9487,7 +9640,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             }
                         }
                         if let Some(e) = first_err {
-                            return Err(if has_const_empty || has_runtime {
+                            return Err(if has_const_empty || has_unknown {
                                 "IsFiniteSet of a record set whose field order decides whether an empty field masks an error"
                                     .into()
                             } else {
@@ -9496,7 +9649,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         }
                         if all_finite || has_const_empty {
                             Ok(true)
-                        } else if has_runtime {
+                        } else if has_unknown {
                             Err("IsFiniteSet of a runtime-and-infinite record set".into())
                         } else {
                             Ok(false)
@@ -9505,18 +9658,58 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 SetX::FuncSet(a, b, _) => {
                     let fa = self.is_finite_v(a)?;
-                    if fa && matches!(a, V::C(c) if c.count() == Some(0)) {
+                    let ea = if fa {
+                        self.tlc_is_empty_v(a)?
+                    } else {
+                        Some(false)
+                    };
+                    if ea == Some(true) {
                         return Ok(true);
                     }
-                    let fb = self.is_finite_v(b)?;
-                    if (fa && fb)
-                        || (fb && matches!(b, V::C(c) if c.count().is_some_and(|n| n <= 1)))
-                    {
-                        Ok(true)
-                    } else if !matches!(a, V::C(_)) || !matches!(b, V::C(_)) {
-                        Err("IsFiniteSet of a runtime-and-infinite function set".into())
+                    let fb = match self.is_finite_v(b) {
+                        Ok(fb) => fb,
+                        Err(_) if ea.is_none() => {
+                            return Err(
+                                "IsFiniteSet of a function set with a runtime domain before an erroring range"
+                                    .into(),
+                            );
+                        }
+                        Err(e) => return Err(e),
+                    };
+                    let eb = if fb {
+                        match self.tlc_is_empty_v(b) {
+                            Ok(eb) => eb,
+                            Err(_) if ea.is_none() => {
+                                return Err(
+                                    "IsFiniteSet of a function set with a runtime domain before an erroring range"
+                                        .into(),
+                                );
+                            }
+                            Err(e) => return Err(e),
+                        }
                     } else {
-                        Ok(false)
+                        Some(false)
+                    };
+                    if eb == Some(true) {
+                        return Ok(true);
+                    }
+                    if fa && fb {
+                        return Ok(true);
+                    }
+                    if !fb {
+                        return if ea.is_none() {
+                            Err("IsFiniteSet of a runtime-and-infinite function set".into())
+                        } else {
+                            Ok(false)
+                        };
+                    }
+                    // Infinite domain (`!fa`, so `ea == Some(false)`) and finite range (`fb`)
+                    if eb.is_none() {
+                        return Err("IsFiniteSet of a runtime-and-infinite function set".into());
+                    }
+                    match b {
+                        V::C(c) => Ok(c.tlc_size_in(ord)? == 1),
+                        _ => Err("IsFiniteSet of a runtime-and-infinite function set".into()),
                     }
                 }
                 // TLC's SetCapValue.isFinite: true if either operand is finite, else error
@@ -9546,7 +9739,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         ))
                     }
                 }
-                SetX::Filter(_, filtered) => self.is_finite_v(filtered),
+                // TLC's SetPredValue.isFinite: checks inVal.isFinite() and fails if infinite
+                SetX::Filter(base, _) => {
+                    if !self.is_finite_v(base)? {
+                        return Err(crate::cv::eval_error(
+                            "Attempted to check if a filter over an infinite set is finite".into(),
+                        ));
+                    }
+                    Ok(true)
+                }
                 SetX::Tagged { set, .. } => self.is_finite_v(set),
             },
             V::I(_)
@@ -9700,7 +9901,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         match op {
             "\\cup" => {
-                if !x.finite_in(Some(&self.order))? || !y.finite_in(Some(&self.order))? {
+                if x.is_finite_shape() == Some(false) || y.is_finite_shape() == Some(false) {
                     return CV::cup(x.clone(), y.clone());
                 }
                 // TLC lists the union of two intervals as it builds it, and holds a union
@@ -10209,7 +10410,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     if !is_cap
                         && let (V::C(x), V::C(y)) = (a.as_ref(), b.as_ref())
-                        && !x.finite()?
+                        && x.is_finite_shape() == Some(false)
                         && y.elems().is_ok()
                     {
                         return Ok(V::C(CV::Sym(Box::new(Sym::Diff(x.clone(), y.clone())))));
@@ -10970,7 +11171,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     (a, b)
                 };
                 if let (V::C(x), V::C(y)) = (&first, &second)
-                    && (!x.finite()? || !y.finite()?)
+                    && (x.is_finite_shape() == Some(false) || y.is_finite_shape() == Some(false))
                 {
                     return Ok(V::C(CV::cup(x.clone(), y.clone())?));
                 }
@@ -10989,7 +11190,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Err(format!("difference of a non-set {a:?} and {b:?}"));
                 }
                 if let (V::C(x), V::C(y)) = (&a, &b)
-                    && !x.finite()?
+                    && x.is_finite_shape() == Some(false)
                     && y.elems().is_ok()
                 {
                     return Ok(V::C(CV::Sym(Box::new(Sym::Diff(x.clone(), y.clone())))));
@@ -11321,7 +11522,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let (rx, ry) = (SetRep::of(x), SetRep::of(y));
                 return Ok(V::C(self.cup_cv(cx, x.clone(), rx, y.clone(), ry)?));
             }
-            if op == "\\" && !x.finite_in(Some(&self.order))? && y.elems().is_ok() {
+            if op == "\\" && x.is_finite_shape() == Some(false) && y.elems().is_ok() {
                 return Ok(V::C(CV::Sym(Box::new(Sym::Diff(x.clone(), y.clone())))));
             }
             let (x0, y0) = (x, y);
@@ -13748,8 +13949,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             // a described set TLC lists to fingerprint, as it can when it is finite; one too
             // big to list here is left to `view_ty` to refuse
-            CV::Sym(_) => match c.finite() {
-                Ok(true) => c.elems().map_or(true, |xs| Self::printable(&CV::Set(xs))),
+            CV::Sym(_) => match c.is_finite_shape() {
+                Some(true) => c.elems().map_or(true, |xs| Self::printable(&CV::Set(xs))),
                 _ => false,
             },
             CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => true,
@@ -20111,6 +20312,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let v = self.ev(cx, env, &args[0])?;
                 let v_orig = std::mem::take(&mut cx.fn_origins);
                 self.record_print_norm(cx, &v, &v_orig)?;
+                if cx.always_raises().is_some() {
+                    return Ok(V::C(CV::Bool(true)));
+                }
                 if !self.read_builtins(|b| b.prints_here()) {
                     if self.with_effects(|b| b.print_skipped("PrintT")).is_none() {
                         return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
@@ -20137,6 +20341,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let v = self.ev(cx, env, &args[1])?;
                 let v_orig = std::mem::take(&mut cx.fn_origins);
                 let v_lazy = cx.lazy_dom.take();
+                if cx.always_raises().is_some() {
+                    cx.fn_origins = v_orig;
+                    cx.lazy_dom = v_lazy;
+                    return Ok(v);
+                }
                 let res = if !self.read_builtins(|b| b.prints_here()) {
                     if self.with_effects(|b| b.print_skipped("Print")).is_none() {
                         return Err(crate::const_eval::PURE_EFFECT_REFUSAL.to_string());
@@ -21090,8 +21299,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let need_codom = doms
                     .iter()
                     .any(|(dk, _)| dk.elems().is_ok_and(|ks| !ks.is_empty()));
-                let codom_is_set = matches!(c, V::C(x) if x.finite().is_ok())
-                    || matches!(c, V::Set(..) | V::Elems(_) | V::Sparse(..) | V::X(_));
+                let codom_is_set = matches!(
+                    c,
+                    V::C(CV::Set(_) | CV::Sym(_))
+                        | V::Set(..)
+                        | V::Elems(_)
+                        | V::Sparse(..)
+                        | V::X(_)
+                );
                 let dc = if need_codom || !codom_is_set {
                     self.domain_of(cx, c)?
                 } else {
@@ -21339,7 +21554,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let part = |v: &V| match self.const_cv(v) {
             Some(c) => {
                 c.tlc_enumerable_class() == TlcEnumerableClass::Enumerable
-                    && c.finite().unwrap_or(false)
+                    && c.is_finite_shape() == Some(true)
             }
             None => self.parts_enumerable(v),
         };
@@ -24297,7 +24512,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         });
         let out = match (op, v) {
             ("SUBSET", C(c)) => self.mk_powerset(c),
-            ("SUBSET", v @ (V::Set(..) | V::Elems(_) | V::H(_))) => V::X(Box::new(SetX::Subset(v))),
             // a lazy or described set: constant base stays lazy like C(c); runtime base lifts
             // on interned models or nests in SetX::Subset
             ("SUBSET", v @ V::X(_)) => {
@@ -24310,6 +24524,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     V::X(Box::new(SetX::Subset(v)))
                 }
             }
+            // TLC's new SubsetValue(val) does not check whether val is a set until elements are
+            // touched (`{} \in SUBSET x` and `(SUBSET x) = (SUBSET x)` succeed even for integer x)
+            ("SUBSET", v) => V::X(Box::new(SetX::Subset(v))),
             ("UNION", v) => {
                 let build = self.union_build(env, x);
                 self.union_of(cx, v, build)?
@@ -30233,14 +30450,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             let sv = match yv {
                 C(yc) => C(CV::Sym(Box::new(Sym::Subset(yc)))),
-                v @ (V::Set(..) | V::Elems(_) | V::H(_) | V::Sparse(..) | V::X(_)) => {
-                    V::X(Box::new(SetX::Subset(v)))
-                }
-                v @ V::E(..) => {
+                v @ V::E(..) if surely_set(&v) => {
                     let s = self.enum_as_set(cx, v)?;
                     V::X(Box::new(SetX::Subset(s)))
                 }
-                v => return Err(format!("SUBSET of {v:?}")),
+                v => V::X(Box::new(SetX::Subset(v))),
             };
             let r = self.mem(cx, &x, &sv)?;
             return if op == "\\in" { Ok(r) } else { self.not(cx, r) };

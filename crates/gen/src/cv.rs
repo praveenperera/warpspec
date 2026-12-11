@@ -615,9 +615,9 @@ impl CV {
             Sym::Nat | Sym::Int => true,
             Sym::RecSet(fs) => fs.iter().all(|(_, x)| x.infinite_in_ints()),
             Sym::Product(xs) | Sym::Cup(xs) => xs.iter().all(CV::infinite_in_ints),
-            Sym::FuncSet(d, c) => d.finite() == Ok(true) && c.infinite_in_ints(),
+            Sym::FuncSet(d, c) => d.is_finite_shape() == Some(true) && c.infinite_in_ints(),
             Sym::Unlisted(x) => x.infinite_in_ints(),
-            _ => self.finite() == Ok(true),
+            _ => self.is_finite_shape() == Some(true),
         }
     }
 
@@ -630,7 +630,7 @@ impl CV {
                 Sym::Interval(lo, hi) => lo <= hi,
                 Sym::Product(ss) => ss.iter().all(CV::is_nonempty),
                 Sym::RecSet(fs) => fs.iter().all(|(_, s)| s.is_nonempty()),
-                Sym::FuncSet(d, c) => d.count() == Some(0) || c.is_nonempty(),
+                Sym::FuncSet(d, c) => d.is_empty_set() || c.is_nonempty(),
                 Sym::Cup(ss) => ss.iter().any(CV::is_nonempty),
                 Sym::Unlisted(x) => x.is_nonempty(),
                 Sym::Perms(_) => true,
@@ -1365,7 +1365,7 @@ impl CV {
         let CV::Sym(s) = self else {
             return Ok(Box::new(self.elems()?.into_iter()));
         };
-        if matches!(&**s, Sym::FuncSet(..) | Sym::RecSet(_) | Sym::Product(_)) && self.too_many()? {
+        if matches!(&**s, Sym::FuncSet(..) | Sym::RecSet(_) | Sym::Product(_)) && self.too_many() {
             return Err(match self.count() {
                 Some(n) => format!(
                     "{} has {} members, too many to enumerate",
@@ -1417,11 +1417,11 @@ impl CV {
 
     /// Whether this finite described set has more than `MAX_LISTED` members, counted past
     /// `u128` too; false for an infinite one, which `elems` refuses for that instead
-    fn too_many(&self) -> R<bool> {
-        Ok(match self.count() {
+    fn too_many(&self) -> bool {
+        match self.count() {
             Some(n) => n > MAX_LISTED,
-            None => self.finite()?,
-        })
+            None => self.is_finite_shape() == Some(true),
+        }
     }
 
     /// The set written short for a message, as TLC writes an interval: `a..b` for a run of
@@ -1492,6 +1492,103 @@ impl CV {
         }
     }
 
+    /// Whether a constant set is mathematically finite, determined purely from its shape without
+    /// invoking TLC's `isEmpty()` or `size()` evaluation rules (so internal representation checks
+    /// never raise 32-bit interval overflow or `Seq` cardinality errors). Returns `None` for
+    /// non-sets or sets whose finiteness is indeterminate from shape alone
+    pub fn is_finite_shape(&self) -> Option<bool> {
+        match self {
+            CV::Set(_) => Some(true),
+            CV::Sym(sym) => match &**sym {
+                Sym::Nat | Sym::Int | Sym::Str | Sym::Any => Some(false),
+                Sym::Interval(..) | Sym::Unlisted(_) | Sym::Perms(_) => Some(true),
+                Sym::Seq(e) => {
+                    if e.is_empty_set() {
+                        Some(true)
+                    } else if e.is_nonempty() {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+                Sym::FuncSet(d, c) => {
+                    if d.is_empty_set() || c.is_empty_set() || c.count() == Some(1) {
+                        return Some(true);
+                    }
+                    match (d.is_finite_shape(), c.is_finite_shape()) {
+                        (Some(true), Some(true)) => Some(true),
+                        (Some(false), Some(false)) => Some(false),
+                        (_, Some(false)) if d.is_nonempty() => Some(false),
+                        (Some(false), Some(true)) if c.count().is_some_and(|n| n > 1) => {
+                            Some(false)
+                        }
+                        _ => None,
+                    }
+                }
+                Sym::Subset(b) => b.is_finite_shape(),
+                Sym::RecSet(fs) => {
+                    if fs.iter().any(|(_, x)| x.is_empty_set()) {
+                        return Some(true);
+                    }
+                    let mut all_finite = true;
+                    for (_, x) in fs {
+                        match x.is_finite_shape() {
+                            Some(true) => {}
+                            Some(false) => all_finite = false,
+                            None => return None,
+                        }
+                    }
+                    if all_finite {
+                        Some(true)
+                    } else if fs.iter().all(|(_, x)| x.is_nonempty()) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+                Sym::Product(xs) => {
+                    if xs.iter().any(CV::is_empty_set) {
+                        return Some(true);
+                    }
+                    let mut all_finite = true;
+                    for x in xs {
+                        match x.is_finite_shape() {
+                            Some(true) => {}
+                            Some(false) => all_finite = false,
+                            None => return None,
+                        }
+                    }
+                    if all_finite {
+                        Some(true)
+                    } else if xs.iter().all(CV::is_nonempty) {
+                        Some(false)
+                    } else {
+                        None
+                    }
+                }
+                Sym::Cup(xs) => {
+                    let mut all_finite = true;
+                    for x in xs {
+                        match x.is_finite_shape() {
+                            Some(true) => {}
+                            Some(false) => return Some(false),
+                            None => all_finite = false,
+                        }
+                    }
+                    if all_finite { Some(true) } else { None }
+                }
+                Sym::Diff(a, b) => match a.is_finite_shape()? {
+                    true => Some(true),
+                    false => match b.is_finite_shape()? {
+                        true => Some(false),
+                        false => None,
+                    },
+                },
+            },
+            _ => None,
+        }
+    }
+
     /// Whether a constant set is finite, as TLC's IsFiniteSet
     pub fn finite(&self) -> R<bool> {
         self.finite_in(None)
@@ -1504,18 +1601,22 @@ impl CV {
             CV::Sym(sym) => match &**sym {
                 Sym::Nat | Sym::Int | Sym::Str | Sym::Any => false,
                 Sym::Interval(..) | Sym::Unlisted(_) => true,
-                // only <<>> is a sequence over the empty set
-                Sym::Seq(e) => e.finite_in(ord)? && e.is_empty_set(),
+                // only <<>> is a sequence over the empty set; TLC's Sequences.isFinite checks
+                // range.isFinite() && range.isEmpty()
+                Sym::Seq(e) => e.finite_in(ord)? && e.tlc_is_empty_in(ord)?,
                 Sym::FuncSet(d, c) => {
                     let fd = d.finite_in(ord)?;
-                    if fd && d.count() == Some(0) {
+                    if fd && d.tlc_is_empty_in(ord)? {
                         return Ok(true);
                     }
                     let fc = c.finite_in(ord)?;
-                    if fc && c.count().is_some_and(|n| n <= 1) {
+                    if fc && c.tlc_is_empty_in(ord)? {
                         return Ok(true);
                     }
-                    fd && fc
+                    if fd && fc {
+                        return Ok(true);
+                    }
+                    fc && c.tlc_size_in(ord)? == 1
                 }
                 Sym::Subset(b) => b.finite_in(ord)?,
                 Sym::RecSet(fs) => {
@@ -1524,11 +1625,13 @@ impl CV {
                         let mut all = true;
                         for i in ix {
                             let x = &fs[i].1;
-                            let f = x.finite_in(ord)?;
-                            if f && x.is_empty_set() {
-                                return Ok(true);
+                            if x.finite_in(ord)? {
+                                if x.tlc_is_empty_in(ord)? {
+                                    return Ok(true);
+                                }
+                            } else {
+                                all = false;
                             }
-                            all &= f;
                         }
                         all
                     } else {
@@ -1538,11 +1641,16 @@ impl CV {
                         let mut any_empty = false;
                         let mut first_err = None;
                         for (_, x) in fs {
-                            match x.finite_in(ord) {
-                                Ok(f) => {
-                                    if f && x.is_empty_set() {
-                                        any_empty = true;
-                                    }
+                            let check = x.finite_in(ord).and_then(|f| {
+                                if f {
+                                    Ok((true, x.tlc_is_empty_in(ord)?))
+                                } else {
+                                    Ok((false, false))
+                                }
+                            });
+                            match check {
+                                Ok((f, empty)) => {
+                                    any_empty |= empty;
                                     all &= f;
                                 }
                                 Err(e) => {
@@ -1565,23 +1673,35 @@ impl CV {
                 Sym::Product(xs) => {
                     let mut all = true;
                     for x in xs {
-                        let f = x.finite_in(ord)?;
-                        if f && x.is_empty_set() {
-                            return Ok(true);
+                        if x.finite_in(ord)? {
+                            if x.tlc_is_empty_in(ord)? {
+                                return Ok(true);
+                            }
+                        } else {
+                            all = false;
                         }
-                        all &= f;
                     }
                     all
                 }
                 Sym::Cup(xs) => {
-                    let mut all = true;
                     for x in xs {
-                        all &= x.finite_in(ord)?;
+                        if !x.finite_in(ord)? {
+                            return Ok(false);
+                        }
                     }
-                    all
+                    true
                 }
-                // an infinite set less finitely many elements
-                Sym::Diff(..) => false,
+                Sym::Diff(a, b) => {
+                    if a.finite_in(ord)? {
+                        true
+                    } else if b.finite_in(ord)? {
+                        false
+                    } else {
+                        return Err(eval_error(format!(
+                            "Attempted to check if the set {self} is finite."
+                        )));
+                    }
+                }
                 Sym::Perms(_) => true,
             },
             _ => return Err(eval_error(format!("IsFiniteSet of a non-set {self}"))),
@@ -2040,8 +2160,8 @@ impl SortShape {
             CV::Set(xs) => SortShape::Set(Box::new(SortShape::all(xs.iter()))),
             // Java sets such as `Seq({})` compare only with their own kind even when finite
             CV::Sym(s) if java_set(s).is_some() => SortShape::Bad,
-            CV::Sym(_) => match (c.finite(), c.elems()) {
-                (Ok(true), Ok(xs)) => SortShape::of(&CV::Set(xs)),
+            CV::Sym(_) => match (c.is_finite_shape(), c.elems()) {
+                (Some(true), Ok(xs)) => SortShape::of(&CV::Set(xs)),
                 _ => SortShape::Bad,
             },
         }
@@ -2275,6 +2395,15 @@ pub fn set_eq(a: &CV, b: &CV) -> R<bool> {
         return Err(eval_error(
             "Attempted to compare ANY with the value\nANY".into(),
         ));
+    }
+    if let (CV::Sym(x), CV::Sym(y)) = (a, b)
+        && let (Sym::Subset(p), Sym::Subset(q)) = (&**x, &**y)
+    {
+        return Ok(if matches!(p, CV::Sym(_)) || matches!(q, CV::Sym(_)) {
+            set_eq(p, q)?
+        } else {
+            p == q
+        });
     }
     if a == b {
         return Ok(true);

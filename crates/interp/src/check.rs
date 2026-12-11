@@ -1365,8 +1365,10 @@ fn run_with<'a>(
         .map(|p| UnderSymmetry {
             tableau: p.tableau_props.clone(),
         });
-    // once TLC's ModelChecker exists (before ASSUMEs), TLCGet("diameter") starts at 1
+    // once TLC's ModelChecker exists (before ASSUMEs), TLCGet("diameter") starts at 1 and
+    // TLCGet("distinct") starts at 0
     m.diameter.set(Some(1));
+    m.distinct.set(Some(0));
     for (at, e) in &prog.assumes {
         let message = match m.eval(e, &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(true)) => continue,

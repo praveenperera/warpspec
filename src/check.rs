@@ -2201,6 +2201,7 @@ pub(crate) fn gen_flags(opts: &CheckOptions) -> GenFlags {
             num: s.num,
             depth: s.depth,
         }),
+        dfid: opts.dfid.is_some(),
         no_deadlock: opts.no_deadlock,
         ..opts.generator.clone()
     }

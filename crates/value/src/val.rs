@@ -97,6 +97,9 @@ pub trait LazyEval {
     /// Lists a lazy filter to a `Value::Set` (TLC's `SetPredValue.toSetEnum`), raising
     /// `Fault::Eval` when `S` is non-enumerable
     fn filter_materialize(&self, id: LazyFilterId) -> R<Value>;
+    /// Whether a lazy filter has no elements (TLC's `SetPredValue.isEmpty()`), evaluating
+    /// `P` only up to the first passing element and raising `Fault::Eval` on non-enumerable `S`
+    fn filter_is_empty(&self, id: LazyFilterId) -> R<bool>;
     /// `DOMAIN f` for a lazy function (TLC's `FcnLambdaValue.getDomain`)
     fn fun_domain(&self, id: LazyFunId) -> R<Value>;
     /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.select`): `Ok(None)` outside domain
@@ -1672,6 +1675,13 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                 ))),
             }
         }
+        // TLC's SubsetValue.compareTo(SubsetValue) compares the bases directly without
+        // enumerating either powerset, even when the base is not a set (`SUBSET 1`)
+        (Value::Lazy(x), Value::Lazy(y))
+            if let (Lazy::Subset(s), Lazy::Subset(t)) = (&**x, &**y) =>
+        {
+            cmp(s, t, budget)
+        }
         (Value::Lazy(_), _) | (_, Value::Lazy(_)) if a.is_set() && b.is_set() => {
             let (x, y) = (a.members(budget)?, b.members(budget)?);
             match x.len().cmp(&y.len()) {
@@ -2103,7 +2113,7 @@ pub fn is_unlisted(l: &Lazy) -> bool {
     match l {
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => true,
         Lazy::Interval(..) => false,
-        Lazy::Subset(s) => unlisted(s),
+        Lazy::Subset(s) => !s.is_set() || unlisted(s),
         Lazy::FunSet(d, r) => (unlisted(d) && !is_empty(r)) || (unlisted(r) && !is_empty(d)),
         Lazy::RecSet(fs) => {
             fs.iter().any(|(_, s)| unlisted(s)) && !fs.iter().any(|(_, s)| is_empty(s))
@@ -2149,21 +2159,21 @@ pub fn finite(l: &Lazy, budget: Budget<'_>) -> R<bool> {
     Ok(match l {
         Lazy::Nat | Lazy::Int | Lazy::Strings => false,
         Lazy::Interval(..) => true,
-        Lazy::Seq(s) => finite_val(s, budget)? && is_empty(s),
+        Lazy::Seq(s) => finite_val(s, budget)? && tlc_is_empty(s, budget)?,
         Lazy::Subset(s) => finite_val(s, budget)?,
         Lazy::FunSet(d, r) => {
             let fd = finite_val(d, budget)?;
-            if fd && is_empty(d) {
+            if fd && tlc_is_empty(d, budget)? {
                 return Ok(true);
             }
             let fr = finite_val(r, budget)?;
+            if fr && tlc_is_empty(r, budget)? {
+                return Ok(true);
+            }
             if fd && fr {
                 return Ok(true);
             }
-            if fr && set_len(r, budget)?.is_some_and(|n| n <= 1) {
-                return Ok(true);
-            }
-            false
+            fr && tlc_size(r, budget)? == 1
         }
         Lazy::RecSet(fs) => {
             // TLC normalizes SetOfRcdsValue by UniqueString token rank before checking each
@@ -2172,22 +2182,26 @@ pub fn finite(l: &Lazy, budget: Budget<'_>) -> R<bool> {
             ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
             let mut every = true;
             for (_, s) in ordered {
-                let f = finite_val(s, budget)?;
-                if f && is_empty(s) {
-                    return Ok(true);
+                if finite_val(s, budget)? {
+                    if tlc_is_empty(s, budget)? {
+                        return Ok(true);
+                    }
+                } else {
+                    every = false;
                 }
-                every &= f;
             }
             every
         }
         Lazy::Product(ss) => {
             let mut every = true;
             for s in ss {
-                let f = finite_val(s, budget)?;
-                if f && is_empty(s) {
-                    return Ok(true);
+                if finite_val(s, budget)? {
+                    if tlc_is_empty(s, budget)? {
+                        return Ok(true);
+                    }
+                } else {
+                    every = false;
                 }
-                every &= f;
             }
             every
         }
@@ -2211,7 +2225,14 @@ pub fn finite(l: &Lazy, budget: Budget<'_>) -> R<bool> {
             true
         }
         Lazy::Unreduced(..) | Lazy::Held(..) => true,
-        Lazy::FailedFilter(base, _, _) => finite_val(base, budget)?,
+        Lazy::FailedFilter(base, _, _) => {
+            if !finite_val(base, budget)? {
+                return Err(Fault::eval(format!(
+                    "Attempted to check if expression of form {{x \\in S : p(x)}} is a finite set, but cannot check if S:\n{base}\nis finite."
+                )));
+            }
+            true
+        }
         Lazy::Diff(a, b) => {
             if finite_val(a, budget)? {
                 true
@@ -2629,22 +2650,39 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
             let eb = tlc_is_empty(b, budget)?;
             Ok(ea && eb)
         }
-        Lazy::Filter(id) => {
-            let base = budget.lazy_eval()?.filter_base(*id)?;
-            if !walkable(&base) {
+        Lazy::Filter(id) => budget.lazy_eval()?.filter_is_empty(*id),
+        // TLC's SetCupValue/SetCapValue/SetDiffValue Enumerator constructors fail immediately
+        // when the required enumerable operand(s) are not Enumerable
+        Lazy::Cup(a, b) => {
+            if !walkable(a) || !walkable(b) {
                 return Err(Fault::eval(format!(
-                    "Attempted to enumerate {{x \\in S : p(x)}} when S:\n{base}\nis not enumerable"
+                    "Attempted to enumerate {v}, which is not enumerable"
                 )));
             }
             Err(Fault::maybe_eval(format!(
                 "checking whether {v} is empty, which TLC answers by listing it"
             )))
         }
-        // TLC asks a union, intersection or difference for its first member, which may list a
-        // side that is infinite or may not, depending on how TLC built it
-        Lazy::Cup(..) | Lazy::Cap(..) | Lazy::Diff(..) => Err(Fault::maybe_eval(format!(
-            "checking whether {v} is empty, which TLC answers by listing it"
-        ))),
+        Lazy::Cap(a, b) => {
+            if !walkable(a) && !walkable(b) {
+                return Err(Fault::eval(format!(
+                    "Attempted to enumerate {v}, which is not enumerable"
+                )));
+            }
+            Err(Fault::maybe_eval(format!(
+                "checking whether {v} is empty, which TLC answers by listing it"
+            )))
+        }
+        Lazy::Diff(a, _) => {
+            if !walkable(a) {
+                return Err(Fault::eval(format!(
+                    "Attempted to enumerate {v}, which is not enumerable"
+                )));
+            }
+            Err(Fault::maybe_eval(format!(
+                "checking whether {v} is empty, which TLC answers by listing it"
+            )))
+        }
     }
 }
 

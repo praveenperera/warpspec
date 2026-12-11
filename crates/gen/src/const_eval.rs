@@ -108,6 +108,10 @@ pub enum RunMode {
     /// TLC's breadth-first search, `bfs`
     #[default]
     Bfs,
+    /// TLC's depth-first iterative deepening (`DFIDModelChecker`): shares `AbstractChecker`'s
+    /// `"bfs"` config record, but inherits `AbstractChecker`'s `-1` defaults for
+    /// `distinct`, `generated`, `queue`, and `diameter`
+    Dfid,
     /// TLC's random simulation, `simulate`, of up to `depth` steps a behavior; `num` is its
     /// `-simulate num`, the Java long it parsed, or Long.MAX_VALUE when not given, and None
     /// when no TLC run walks the run's behaviors on its workers
@@ -1108,7 +1112,7 @@ impl Builtins {
                     Some(n) if n <= bound => Ok(()),
                     // an infinite set is TLC's error however TLC built it, which `op`
                     // raises itself
-                    None if !v.finite()? => Ok(()),
+                    None if v.is_finite_shape() == Some(false) => Ok(()),
                     n => refuse(n),
                 },
             },
@@ -2067,7 +2071,7 @@ impl Builtins {
                     let n = self.trace.as_ref().map_or(0, |b| b.span.len());
                     Ok(CV::Int(n as i64))
                 }
-                "level" | "diameter" | "distinct" | "generated" | "queue" | "duration" => {
+                "level" | "duration" => {
                     if !self.in_assume() {
                         return Err(per_state(
                             &format!("TLCGet(\"{s}\")"),
@@ -2075,8 +2079,43 @@ impl Builtins {
                         ));
                     }
                     self.volatile();
-                    // TLC computes no state before the ASSUMEs, so every count is 0
                     Ok(CV::Int(0))
+                }
+                "diameter" => {
+                    if !self.in_assume() {
+                        return Err(per_state(
+                            &format!("TLCGet(\"{s}\")"),
+                            "a count of the search TLC keeps as it explores",
+                        ));
+                    }
+                    self.volatile();
+                    // ModelChecker's ConcurrentTLCTrace.getLevel() starts at 1, DFIDModelChecker
+                    // inherits AbstractChecker.getProgress() == -1, and Simulator's main thread
+                    // (not a SimulationWorker) returns 0
+                    Ok(CV::Int(match self.config.mode {
+                        RunMode::Bfs => 1,
+                        RunMode::Dfid => -1,
+                        RunMode::Simulate { .. } => 0,
+                    }))
+                }
+                "distinct" | "generated" | "queue" => {
+                    if !self.in_assume() {
+                        return Err(per_state(
+                            &format!("TLCGet(\"{s}\")"),
+                            "a count of the search TLC keeps as it explores",
+                        ));
+                    }
+                    self.volatile();
+                    // ModelChecker starts all three at 0, DFIDModelChecker inherits
+                    // AbstractChecker's -1 defaults, and Simulator has TLCGlobals.mainChecker ==
+                    // null so TLCGetStringValue catches NPE and throws EvalException(2145)
+                    match self.config.mode {
+                        RunMode::Bfs => Ok(CV::Int(0)),
+                        RunMode::Dfid => Ok(CV::Int(-1)),
+                        RunMode::Simulate { .. } => {
+                            Err(eval_error(format!("TLCGet({s}) was undefined.")))
+                        }
+                    }
                 }
                 _ if s.starts_with("s:") => {
                     if !self.in_assume() {
@@ -2414,7 +2453,7 @@ impl Builtins {
             ("install", Err(Unknown::Install)),
         ];
         match self.config.mode {
-            RunMode::Bfs => f.extend([
+            RunMode::Bfs | RunMode::Dfid => f.extend([
                 ("mode", Ok(CV::Str("bfs".into()))),
                 (
                     "fingerprint",
@@ -3782,7 +3821,7 @@ impl Builtins {
             self.drawing("RandomSubset")?;
             return Ok(Some(CV::set(Vec::new())));
         }
-        if !s.finite()? {
+        if s.is_finite_shape() != Some(true) {
             return Ok(None);
         }
         self.drawing("RandomSubset")?;
@@ -4502,7 +4541,7 @@ fn java_parse_double(s: &str) -> Option<R<f64>> {
 }
 
 fn finite_members(s: &CV, op: &str) -> R<Vec<CV>> {
-    if !s.finite().unwrap_or(false) {
+    if s.is_finite_shape() != Some(true) {
         return Err(eval_error(format!(
             "{op} of {s}, which is not a finite set"
         )));
@@ -4938,7 +4977,7 @@ fn check_strict_string(v: &CV) -> R<()> {
         // TLC lists a union or difference to write it, which fails on an infinite side
         Sym::Cup(xs) => {
             for x in xs {
-                if !x.finite()? {
+                if x.is_finite_shape() != Some(true) {
                     return Err(eval_error(format!(
                         "Attempted to enumerate {v}, which TLC cannot list, to compute ToString"
                     )));

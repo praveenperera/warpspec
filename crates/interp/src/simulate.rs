@@ -137,6 +137,9 @@ fn run_inner<'a>(
     sim: &SimOptions,
     start: Instant,
 ) -> Result<SimReport, Stop> {
+    // On the main thread before simulation workers start (ASSUME, Init, initial-state checks),
+    // TLC's Simulator returns 0 for TLCGet("diameter")
+    m.diameter.set(Some(0));
     if let Some(fail) = run_startup(m, prog)? {
         return Ok(SimReport {
             verdict: fail.into_verdict(),
@@ -324,6 +327,9 @@ fn run_inner<'a>(
         }
     }
 
+    // Once trace workers start, TLCGet("diameter") returns the worker's trace count, which
+    // depends on worker scheduling; refuse cleanly during trace walks
+    m.diameter.set(None);
     if init_states.is_empty() {
         return Err(Stop::Unsupported(
             "no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk".into(),

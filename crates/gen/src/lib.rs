@@ -204,6 +204,10 @@ pub(crate) struct Args {
     /// `--simulate-num`
     #[arg(long, value_parser = clap::value_parser!(u64).range(0..=i32::MAX as u64))]
     pub(crate) simulate_depth: Option<u64>,
+    /// TLC's `-dfid`: `DFIDModelChecker` inherits `AbstractChecker`'s `-1` counters for
+    /// `TLCGet("distinct" / "generated" / "queue" / "diameter")`
+    #[arg(long, conflicts_with = "simulate_depth")]
+    pub(crate) dfid: bool,
     /// TLC's workers, which `TLCGet("config").worker` reports and each keep a copy of every
     /// register
     #[arg(long, default_value = "1", value_parser = parse_workers)]

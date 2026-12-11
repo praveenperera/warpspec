@@ -312,10 +312,13 @@ impl InternArena {
 
     /// `a \subseteq b`
     pub fn rt_is_subseteq(&self, a: Handle, b: Handle) -> Rt<bool> {
-        let (xs, ys) = (
-            self.set_members(a, "\\subseteq")?,
-            self.set_members(b, "\\subseteq")?,
-        );
+        let xs = self.set_members(a, "\\subseteq")?;
+        // TLC's EnumerableValue.isSubsetEq and SubsetValue.member walk `a` first, so an empty
+        // `a` succeeds vacuously without inspecting `b` (`{} \subseteq 1`, `{} \in SUBSET 1`)
+        if xs.is_empty() {
+            return Ok(true);
+        }
+        let ys = self.set_members(b, "\\subseteq")?;
         // member by member even when `a` is larger, as TLC tests it, so a member that does
         // not compare with `b`'s is an error
         for &x in xs {

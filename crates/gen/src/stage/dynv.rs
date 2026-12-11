@@ -842,7 +842,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             CV::Sym(s) if !matches!(&**s, Sym::Diff(..) | Sym::Perms(_) | Sym::Interval(..)) => {
                 Ok(true)
             }
-            _ => Ok(c.elems().is_err() || !c.finite()?),
+            _ => Ok(c.elems().is_err() || c.is_finite_shape() != Some(true)),
         }
     }
 

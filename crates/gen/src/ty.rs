@@ -424,7 +424,7 @@ impl Ty {
                 // integers `close` gives `--int-bits` bits, as it gives a scalar's, so a
                 // member past them stops the run as an overflow
                 Sym::Subset(b)
-                    if b.finite() == Ok(false)
+                    if b.is_finite_shape() == Some(false)
                         && b.infinite_in_ints()
                         && let Ok(elem) = Ty::of_set(b) =>
                 {

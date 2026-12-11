@@ -137,7 +137,10 @@ impl Machine<'_> {
                     .map(|s| long(s as i64))
                     .ok_or_else(|| unknown("seed", "-seed N")),
                 "sched" => Ok(Value::Str(i.atom("random"))),
-                "depth" | "traces" | "aril" | "install" => Err(Fault::unsupported(format!(
+                // Simulator.<init> initializes aril = 0L before createConfig(), formatted as a
+                // StringValue
+                "aril" => Ok(long(0)),
+                "depth" | "traces" | "install" => Err(Fault::unsupported(format!(
                     "TLCGet(\"config\").{name}, a field of the run's settings the interpreter does not report"
                 ))),
                 _ => Err(Fault::eval(format!(
@@ -729,6 +732,18 @@ impl<'p> Machine<'p> {
                             Err(Fault::unsupported(why))
                         }
                     }
+                }
+                // Under --simulate, TLCGlobals.mainChecker is null so TLCGetStringValue catches
+                // NPE and throws EvalException(2145) ("TLCGet(k) was undefined.") for distinct,
+                // generated, and queue
+                Value::Str(s)
+                    if self.prog.simulate_mode
+                        && matches!(s.as_str(), "distinct" | "generated" | "queue") =>
+                {
+                    Err(Fault::eval(format!(
+                        "TLCGet({}) was undefined.",
+                        s.as_str()
+                    )))
                 }
                 // TLC's `TLCGet("distinct")` reads `TLCGlobals.mainChecker.getDistinctStatesGenerated()`
                 // (`theFPSet.size()`), which is only available during a BFS model check
@@ -1640,13 +1655,9 @@ fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
     }
 }
 
-/// `SUBSET s`, held unlisted
+/// `SUBSET s`, held unlisted: TLC's `new SubsetValue(val)` does not check whether `val` is a
+/// set until an operation touches its elements (`{1} \in SUBSET 1`, `IsFiniteSet`, `size`,
+/// enumeration, etc.), so `{} \in SUBSET 1` and `(SUBSET 1) = (SUBSET 1)` both succeed
 pub(crate) fn subset_of(s: Value) -> R<Value> {
-    if !s.is_set() {
-        return Err(Fault::eval(format!(
-            "Attempted to compute SUBSET of {} {s}, which is not a set",
-            s.describe()
-        )));
-    }
     Ok(Value::Lazy(Rc::new(Lazy::Subset(s))))
 }

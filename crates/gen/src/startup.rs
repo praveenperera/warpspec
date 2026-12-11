@@ -1643,6 +1643,7 @@ pub(crate) fn builtins_config(
                 num: args.simulate_num,
                 depth,
             },
+            None if args.dfid => const_eval::RunMode::Dfid,
             None => const_eval::RunMode::Bfs,
         },
         jvm: jvm_properties(args)?,

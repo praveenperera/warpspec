@@ -822,7 +822,7 @@ fn bfs_counts(s: &Stats) -> (Value, Value) {
             "diameter": s.depth,
             "queue": 0,
             "duration": duration,
-            "initial": s.search.init.distinct,
+            "initial": s.search.init.generated,
             "worker": 0,
         }),
     )

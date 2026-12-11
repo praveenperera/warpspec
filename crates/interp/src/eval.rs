@@ -3428,6 +3428,37 @@ impl<'p> value::LazyEval for Machine<'p> {
         Value::set_unsized(out, budget, false)
     }
 
+    fn filter_is_empty(&self, id: value::LazyFilterId) -> R<bool> {
+        let _g = self.enter()?;
+        let entry = self.lazy_filters.borrow()[id.0 as usize].clone();
+        let budget = self.budget();
+        let non_enum = match &entry.set {
+            Value::Set(_) => false,
+            Value::Lazy(l) => matches!(&**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
+            _ => true,
+        };
+        if non_enum {
+            return Err(Fault::eval(format!(
+                "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
+                entry.set
+            )));
+        }
+        let members = Members::of(&entry.set, budget)?;
+        let cx = entry.ctx.as_ctx();
+        for i in 0..members.len() {
+            budget.tick()?;
+            let x = members.get(i, budget)?;
+            let env2 = push(&entry.env, bind_slots(entry.bind, &x)?);
+            if self
+                .bool(entry.body, &env2, &cx)
+                .map_err(Fault::demote_module)?
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
         let entry = &self.lazy_funs.borrow()[id.0 as usize];
         if entry.sets.len() == 1 {
