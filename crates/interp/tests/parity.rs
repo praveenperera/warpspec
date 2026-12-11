@@ -4005,6 +4005,34 @@ Next == A \cdot B \cdot C
         (r2.stats.generated, r2.stats.distinct, r2.stats.depth),
         (15, 3, 2)
     );
+
+    // 3. Right-nested `A \cdot (B \cdot C)`: TLC evaluates the right operand through an
+    //    anonymous `INextStateFunctor` whose `incrementStatesGenerated` is a no-op, so only
+    //    `A`'s intermediate states (2) count toward generated, not `B`'s (confirmed with
+    //    tla2tools.jar: 7 generated, 5 distinct, depth 2, exit 0)
+    let right_nested = r#"---- MODULE RightNestedCdot ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+A == x' \in {x + 1, x + 2}
+B == x' \in {x + 10, x + 20}
+C == x' = x + 100
+Next == x = 0 /\ (A \cdot (B \cdot C))
+====
+"#;
+    let r3 = check_temp(
+        "RightNestedCdot",
+        right_nested,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("right-nested cdot matches TLC");
+    assert_eq!(r3.verdict, Verdict::Passed);
+    assert_eq!(
+        (r3.stats.generated, r3.stats.distinct, r3.stats.depth),
+        (7, 5, 2)
+    );
 }
 
 #[test]
@@ -4030,6 +4058,62 @@ ASSUME \E r \in TLCGet("spec").actions : r.name = "Next" /\ "coverage" \notin DO
     .expect("TLCGet(\"spec\") checks");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (2, 2));
+
+    // Labeled `Next` (which TLC unwraps and may split), non-empty invariants (which TLC may
+    // drop if constant TRUE), and non-empty constraints (which TLC locates on the full OpDefNode)
+    // must be refused rather than return divergent metadata
+    let spec_labeled = r#"---- MODULE SpecLabeled ----
+EXTENDS Naturals, FiniteSets, TLC
+VARIABLE x
+Init == x = 0
+Next == L :: (x' = 1 \/ x' = 2)
+ASSUME Cardinality(TLCGet("spec").actions) = 2
+====
+"#;
+    let r = check_temp(
+        "SpecLabeled",
+        spec_labeled,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
+
+    let spec_const_inv = r#"---- MODULE SpecConstInv ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Always == TRUE
+ASSUME TLCGet("spec").invariants = {}
+====
+"#;
+    let r = check_temp(
+        "SpecConstInv",
+        spec_const_inv,
+        "INIT Init\nNEXT Next\nINVARIANT Always\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
+
+    let spec_constraint = r#"---- MODULE SpecConstraint ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+C == x = 0
+ASSUME TLCGet("spec").constraints # {}
+====
+"#;
+    let r = check_temp(
+        "SpecConstraint",
+        spec_constraint,
+        "INIT Init\nNEXT Next\nCONSTRAINT C\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
 
     // 2. TLCGet("config").sched fails evaluation in BFS mode (nonexistent field), not refusal
     let cfg_sched = r#"---- MODULE CfgSchedBfs ----

@@ -3033,40 +3033,41 @@ impl<'a> Loader<'a> {
                 let eff = self.replace.get(&n).map_or(n.as_str(), String::as_str);
                 let &id = self.index.get(eff)?;
                 let body = &self.defs[id as usize].body;
-                // Only report a single unsplit action when Next is not a disjunction, `\E`,
-                // LET, or wrapper call that TLC splits into multiple action/context records.
-                if matches!(
+                // Only report a single unsplit action for built-in forms where `Tool.getActions`
+                // emits one `Action(this, next, con, opDefNode)` without unwrapping (`Label`,
+                // `Let`, `SubstIn`, user-defined op calls) or splitting (`\/`, `\E`).
+                let unsplit = matches!(
                     body,
-                    Ast::Or(_)
-                        | Ast::Quant(false, ..)
-                        | Ast::Let(..)
-                        | Ast::Ident(_)
-                        | Ast::Apply(..)
-                ) {
+                    Ast::And(_)
+                        | Ast::Unchanged(_)
+                        | Ast::Not(_)
+                        | Ast::If(..)
+                        | Ast::Case(..)
+                        | Ast::Quant(true, ..)
+                        | Ast::BoxAction(..)
+                        | Ast::Bool(_)
+                        | Ast::Bin(
+                            "=" | "#" | "\\in" | "\\notin" | "\\subseteq" | "=>" | "<=>" | "\\cdot",
+                            _,
+                            _
+                        )
+                );
+                if !unsplit {
                     return None;
                 }
                 self.def_spec_entry(eff).map(|e| vec![e])
             }),
             temporals: fairness.is_empty().then_some(Vec::new()),
-            invariants: cfg
-                .invariants
-                .iter()
-                .map(|n| self.def_spec_entry(n.as_str()))
-                .collect::<Option<Vec<_>>>(),
+            // Non-empty invariants/constraints may be dropped by TLC when constant-TRUE, and
+            // constraint records use the full OpDefNode location rather than the body range,
+            // so refuse non-empty queries rather than diverge from TLC.
+            invariants: cfg.invariants.is_empty().then_some(Vec::new()),
             impliedinits: init_props.is_empty().then_some(Vec::new()),
             impliedactions: action_props.is_empty().then_some(Vec::new()),
             impliedtemporals: temporal.is_empty().then_some(Vec::new()),
             variables: self.var_names.is_empty().then_some(Vec::new()),
-            actionconstraints: cfg
-                .action_constraints
-                .iter()
-                .map(|n| self.def_spec_entry(n.as_str()))
-                .collect::<Option<Vec<_>>>(),
-            constraints: cfg
-                .constraints
-                .iter()
-                .map(|n| self.def_spec_entry(n.as_str()))
-                .collect::<Option<Vec<_>>>(),
+            actionconstraints: cfg.action_constraints.is_empty().then_some(Vec::new()),
+            constraints: cfg.constraints.is_empty().then_some(Vec::new()),
         };
 
         let Loader {
@@ -3213,9 +3214,15 @@ impl<'a> Loader<'a> {
     /// Source location metadata for operator definition `name` in `TLCGet("spec")`.
     fn def_spec_entry(&self, name: &str) -> Option<SpecEntry> {
         let eff = self.replace.get(name).map_or(name, String::as_str);
+        if eff.contains('!') {
+            return None;
+        }
         let &id = self.index.get(eff)?;
         let home = self.homes[id as usize]?;
         let m = &self.modules[home];
+        if m.origins.contains_key(eff) {
+            return None;
+        }
         let range = m.body_ranges.get(eff)?;
         Some(SpecEntry {
             name: eff.to_string(),
