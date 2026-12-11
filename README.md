@@ -10,7 +10,7 @@ An explicit-state model checker for TLA+ that runs on every CPU core, Apple sili
 
 `warpspec` matches TLC's distinct states, generated states, depth, traces, and exit codes. On `PaxosCommit`, with ~1.36 billion distinct states, search drops from 4 h 40 min in TLC to 74.9 s on a 24-core CPU and 3.65 s on an RTX 5090. See [docs/benchmarks.md](docs/benchmarks.md) for benchmarks and TLC parity results.
 
-Early alpha. The CLI and supported TLA+ subset are still changing.
+Beta. The CLI and supported TLA+ subset are still changing.
 
 ## Install
 
@@ -38,7 +38,7 @@ npx warpspec check Spec.tla
 
 No Java, Rust, or CUDA toolkit needed. Apple silicon GPUs require macOS 15+. Run `warpspec doctor` to check what your machine supports.
 
-For CI, use the [GitHub Action](docs/github-action.md) at `praveenperera/warpspec@v0.3.1`. `install.sh --skill-dir DIR` installs the [agent skill](skills/warpspec/SKILL.md).
+For CI, use the [GitHub Action](docs/github-action.md) at `praveenperera/warpspec@v0.4.0`. `install.sh --skill-dir DIR` installs the [agent skill](skills/warpspec/SKILL.md).
 
 ## Quickstart
 
@@ -47,7 +47,7 @@ warpspec check skills/warpspec/examples/Lock.tla
 ```
 
 ```
-warpspec 0.3.1: checking Lock.tla with Lock.cfg on the CPU (1 thread) with the interpreter
+warpspec 0.4.0: checking Lock.tla with Lock.cfg on the CPU (1 thread) with the interpreter
 Model checking completed. No error has been found.
 49 states generated, 20 distinct states found, 0 states left on queue.
 The depth of the complete state graph search is 5.

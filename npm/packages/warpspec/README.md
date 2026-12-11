@@ -1,6 +1,8 @@
 # warpspec
 
-Explicit-state model checking for TLA+ on every CPU core, an Apple silicon GPU or an NVIDIA GPU. `warpspec check` runs a small spec on its built-in interpreter or compiles a larger one into a native model, then explores every reachable state and reports TLC's distinct, generated and depth counts with TLC's exit codes. Early alpha.
+Explicit-state model checking for TLA+ on every CPU core, an Apple silicon GPU or an NVIDIA GPU. `warpspec check` runs a small spec on its built-in interpreter or compiles a larger one into a native model, then explores every reachable state and reports TLC's distinct, generated and depth counts with TLC's exit codes.
+
+Beta. The CLI and supported TLA+ subset are still changing.
 
 ```bash
 npx warpspec check Spec.tla            # the cfg defaults to Spec.cfg beside it

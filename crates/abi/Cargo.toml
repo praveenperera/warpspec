@@ -3,7 +3,7 @@ name = "warpspec-abi"
 description = "Shared no_std ABI constants, packed encodings, fault/stop types, and codegen constant emitters for warpspec"
 # spelled out rather than inherited from the workspace: the host runner crate, which builds
 # outside this workspace (`warpspec check` writes it under its cache), depends on it by path
-version = "0.3.1"
+version = "0.4.0"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/praveenperera/warpspec"

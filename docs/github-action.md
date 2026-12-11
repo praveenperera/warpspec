@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: praveenperera/warpspec@v0.3.1
+      - uses: praveenperera/warpspec@v0.4.0
         with:
           args: |
             pcal --check specs/Lock.tla
@@ -16,12 +16,11 @@ jobs:
             check specs/Queue.tla specs/Queue_small.cfg --cpu --threads 4
 ```
 
-To check one spec, name it with `spec`, and optionally its cfg with `config` and more flags with `check-args`. These inputs are new after v0.3.2, so an action pinned to v0.3.2 or earlier ignores them and checks nothing; until a later release is out, use `@master` with `version: latest`, or `args`:
+To check one spec, name it with `spec`, and optionally its cfg with `config` and more flags with `check-args`. These inputs require v0.4.0 or later. With an older action, use `args` to run the check.
 
 ```yaml
-      - uses: praveenperera/warpspec@master
+      - uses: praveenperera/warpspec@v0.4.0
         with:
-          version: latest
           spec: specs/Queue.tla
           config: specs/Queue_small.cfg
           check-args: --cpu --threads 4
@@ -33,7 +32,7 @@ Each non-empty line of `args` is one run, split on whitespace (no shell quoting)
 
 ```yaml
       - id: warpspec
-        uses: praveenperera/warpspec@v0.3.1
+        uses: praveenperera/warpspec@v0.4.0
       - run: warpspec check Spec.tla --cpu --json > result.json
       - run: echo "installed ${{ steps.warpspec.outputs.version }}"
 ```
@@ -42,7 +41,7 @@ Runners: Linux x64 and arm64, macOS on Apple silicon and Intel, and Windows x64.
 
 The install goes into the runner's tool cache (`RUNNER_TOOL_CACHE`, or `RUNNER_TEMP` where that is unset) under `warpspec/<tag>/`, so a later use of the action in the same job, or in a later job on a self-hosted runner, finds it there and downloads nothing. An install counts only once it has been checked and unpacked in full; one cut short is done again from the start. Each install unpacks into a directory of its own and is published by renaming its marker into place, so jobs sharing a tool cache never see a partial install and never remove one another is running from.
 
-To check whether a spec can run on a GPU without one on the runner, add `--gpu-report` to `check-args` or to a line of `args` ([cli.md](cli.md#can-it-run-on-the-gpu)). `--gpu-report` is new after v0.3.2, so it needs a later release's binary.
+To check whether a spec can run on a GPU without one on the runner, add `--gpu-report` to `check-args` or to a line of `args` ([cli.md](cli.md#can-it-run-on-the-gpu)). `--gpu-report` requires warpspec v0.4.0 or later.
 
 GitHub-hosted runners have no NVIDIA GPU, and their macOS virtual GPU may not be one the Metal backend accepts, so pass `--cpu` to keep a check on the CPU, as the examples do. Without it, warpspec still checks on the CPU when no GPU is usable, with a note saying why.
 
@@ -50,7 +49,7 @@ GitHub-hosted runners have no NVIDIA GPU, and their macOS virtual GPU may not be
 
 | Input | Default | Meaning |
 |---|---|---|
-| `version` | the action's version | The release to install: a tag such as `v0.3.0` (or `0.3.0`), or `latest`. By default it is the version of the commit the action runs from, so `@v0.3.1` installs v0.3.1; a ref whose version is not released yet (GitHub answers 404), such as a commit on master, installs the latest release with a warning, and any other failed lookup fails the step |
+| `version` | the action's version | The release to install: a tag such as `v0.4.0` (or `0.4.0`), or `latest`. By default it is the version of the commit the action runs from, so `@v0.4.0` installs v0.4.0; a ref whose version is not released yet (GitHub answers 404), such as a commit on master, installs the latest release with a warning, and any other failed lookup fails the step |
 | `args` | empty | warpspec arguments, one run per line, such as `check Spec.tla --cpu`. Empty only installs |
 | `spec` | empty | A root module to check after the `args` runs, as `warpspec check <spec> [<config>] <check-args>` |
 | `config` | the `.cfg` beside the spec | The cfg for `spec`; needs `spec` |
@@ -61,5 +60,5 @@ GitHub-hosted runners have no NVIDIA GPU, and their macOS virtual GPU may not be
 
 | Output | Meaning |
 |---|---|
-| `version` | The installed release tag, such as `v0.3.0` |
+| `version` | The installed release tag, such as `v0.4.0` |
 | `path` | Absolute path of the `warpspec` binary (with forward slashes on Windows) |

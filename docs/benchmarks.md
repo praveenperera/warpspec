@@ -1,6 +1,19 @@
 # Benchmarks and TLC parity
 
-Wherever TLC 1.8.0 (dev rev `c058b21` for headline timings; release `40a7882` in newer corpus logs) has a result, the generated model is checked for the same distinct-state count, generated-state count (TLC's "states generated") and search depth. Raw JSON for every run is in `results/`, and TLC's logs are in `results/tlc/`.
+Wherever TLC 1.8.0 (dev rev `c058b21` for headline timings, release `40a7882` in newer corpus logs) has a result, the generated model is checked for the same distinct-state count, generated-state count (TLC's "states generated") and search depth. See `results/` for benchmark data and `results/tlc/` for TLC logs.
+
+## v0.4.0 highlights
+
+On a Mac mini with Apple silicon, four CPU threads checked `EWD998` (N = 3, 1,520,618 distinct states) in **0.104 s** and `PaxosCommit` (1,321,761 distinct states) in **0.39 s**. For `EWD998` with N = 4, peak resident memory fell from **9.47 GB to 8.53 GB** compared with v0.3.2.
+
+Other CPU checks took **2.90 s** for `MCbtree` and **6.82 s** for `MCLiveWriteThroughCache` with the JIT. On an NVIDIA RTX 5090, the CUDA search of `MCKVSSafetyLarge` found **594,616,815 distinct states** and generated **13,385,471,536 states**. TLC has no published counts for that configuration.
+
+The Disruptor models ran on the default CPU backend with two threads.
+
+| Model | Distinct states | Generated | Depth | Time |
+|---|---:|---:|---:|---:|
+| `MCDisruptor_SPMC` | 8,496 | 28,049 | 82 | 0.032 s |
+| `MCDisruptor_MPMC` | 112,929 | 422,781 | 81 | 0.029 s |
 
 ## Speed
 
@@ -87,7 +100,7 @@ The CPU liveness pass keeps its state graph and each check's product within a me
 
 The in-memory pass would need about 30 GB for this graph and the larger check's product. N = 3 (1,520,618 states) with `--spill-ram 64M` peaks at 242 MB against 1.1 GB in memory, with the same counts and product.
 
-A property quantified over processes is many checks of one graph. `cli/tests/specs/ManyChecks.tla` with N = 6, M = 10 (1,000,000 states) and `PROPERTIES Back Leads` is 12 checks, each under 3 WF constraints. While the graph is in memory, the checks run on as many threads as the budget holds and reuse the arrays of those before them:
+A property quantified over processes is many checks of one graph. `tests/specs/ManyChecks.tla` with N = 6, M = 10 (1,000,000 states) and `PROPERTIES Back Leads` is 12 checks, each under 3 WF constraints. While the graph is in memory, the checks run on as many threads as the budget holds and reuse the arrays of those before them:
 
 | Threads | This pass, checks | Peak memory | Before, checks | Peak memory |
 |---:|---:|---:|---:|---:|
@@ -97,9 +110,28 @@ A property quantified over processes is many checks of one graph. `cli/tests/spe
 
 "Before" is the pass that stored each product and checked one property after another. Computing each product node's successors from the graph, instead of storing them, takes about twice as long on one thread and a quarter of the memory.
 
+## Conformance and parity suites (v0.4.0)
+
+| Suite | Result | Notes |
+|---|---:|---|
+| `jwriteclub/sany-conformance` | **9,514 / 9,514** | 100.00% verdict parity, 0 crashes |
+| TLC `test-model` | **546 / 579** | 544 matches with two threads and 2 more with one thread |
+| Stock FuzzTLA | **414 / 414** | 0 refusals, 0 disagreements |
+| `pstack` | **33 / 33** | 100% parity |
+| `tlaplus/Examples` | **190 / 191** | Uncapped (122 / 122 `≤ 5 s`), 0 wrong verdicts |
+| Differential fuzzing | **0 mismatches** | Across 12 families, including the random generator |
+
+The two-thread run of TLC’s `test-model` suite matched 544 models and refused 15 unsupported models. Two more checks, `Calculator` and `simulation/BenchmarkSpec/MCInv`, reached the limit for recounting states after an error. Both matched TLC with `--threads 1`.
+
+TLC timed out on 4 models. Another 14 had known differences in TLC behavior or settings. These included 5 `Github1515` cases, 3 Unicode fingerprint cases, 5 liveness checks with `SYMMETRY`, and the deadlock check in `VoteProof/MC`.
+
+Of the 561 models left after those exclusions, **546 matched TLC (97.3%)** and **15 stopped without a verdict**. There were no wrong verdicts in this group. No warpspec check timed out where TLC finished.
+
 ## tlaplus/Examples coverage
 
-Across all 191 exhaustive-search models listed in the `tlaplus/Examples` manifests (commit `ca16805`), **v0.3.0 matches TLC's exact verdict and counts on 174 / 191 models** on 4 CPU threads with a 120 s per-model cap, with **0 wrong verdicts or counts**:
+In v0.4.0, warpspec matches TLC on **122 / 122** `≤ 5 s` models and **190 / 191** uncapped across the 191 exhaustive-search models listed in the `tlaplus/Examples` manifests (commit `ca16805`), with **0 wrong verdicts**.
+
+In the earlier v0.3.0 4-thread run with a 120 s per-model cap, warpspec matched TLC's exact verdict and counts on 174 / 191 models, with **0 wrong verdicts or counts**:
 
 | Bucket | Matched TLC | Notes |
 |---|---:|---|

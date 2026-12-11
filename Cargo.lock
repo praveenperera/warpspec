@@ -1423,7 +1423,7 @@ checksum = "5c3082ca00d5a5ef149bb8b555a72ae84c9c59f7250f013ac822ac2e49b19c64"
 
 [[package]]
 name = "warpspec"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -1455,11 +1455,11 @@ dependencies = [
 
 [[package]]
 name = "warpspec-abi"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "warpspec-cachefile"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "libc",
  "tempfile",
@@ -1467,7 +1467,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-cranelift"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -1482,7 +1482,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-cuda"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "eyre",
  "libloading",
@@ -1499,7 +1499,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-gen"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -1519,7 +1519,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-gpu"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "eyre",
  "serde_json",
@@ -1532,7 +1532,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-host"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "clap",
  "color-eyre",
@@ -1548,11 +1548,11 @@ dependencies = [
 
 [[package]]
 name = "warpspec-intern"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "warpspec-interp"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "hashbrown 0.16.1",
  "serde_json",
@@ -1566,7 +1566,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-lir"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "quote",
  "serde",
@@ -1578,7 +1578,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-metal"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "eyre",
  "objc2",
@@ -1596,14 +1596,14 @@ dependencies = [
 
 [[package]]
 name = "warpspec-modules"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "warpspec-syntax",
 ]
 
 [[package]]
 name = "warpspec-pcal"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "eyre",
  "sha2",
@@ -1612,7 +1612,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-ptx"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "warpspec-abi",
  "warpspec-lir",
@@ -1620,7 +1620,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-sema"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "warpspec-modules",
  "warpspec-syntax",
@@ -1628,7 +1628,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-store"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "eyre",
  "serde_json",
@@ -1636,18 +1636,18 @@ dependencies = [
 
 [[package]]
 name = "warpspec-syntax"
-version = "0.3.1"
+version = "0.4.0"
 
 [[package]]
 name = "warpspec-tableau"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "warpspec-sema",
 ]
 
 [[package]]
 name = "warpspec-trace"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -1656,7 +1656,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-value"
-version = "0.3.1"
+version = "0.4.0"
 dependencies = [
  "serde_json",
  "warpspec-intern",
