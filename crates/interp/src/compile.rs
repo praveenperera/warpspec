@@ -990,9 +990,19 @@ impl<'a> Compiler<'a> {
                     // emit only where referenced so unused LET INSTANCE bindings stay inert
                     (Entry::LetRefused(why), Some(Expr::Lit(Value::Bool(false))))
                 }
-                // TLC's `LetInKind` binds every 0-arity LET definition as a LazyValue of its
-                // pure TLA+ body without looking up Java overrides; only parameterized operators
-                // dispatch through TLC's Java method table when applied
+                // TLC's `eval` binds 0-arity LET definitions to their pure TLA+ bodies while
+                // `getNextStates` skips that binding and dispatches through Java overrides;
+                // refuse referenced 0-arity Java-overridden LET INSTANCE definitions cleanly so
+                // neither expression nor action evaluation can diverge from TLC
+                Some((om, on))
+                    if arities.is_empty() && java_def_body(om, on, &arities, false).is_some() =>
+                {
+                    let why: Rc<str> = Rc::from(format!(
+                        "0-arity Java-overridden {om}!{on} inside a LET INSTANCE, where TLC's expression and action evaluators differ"
+                    ));
+                    (Entry::LetRefused(why), Some(Expr::Lit(Value::Bool(false))))
+                }
+                // Parameterized LET INSTANCE definitions dispatch through TLC's Java override table
                 Some((om, on)) if !arities.is_empty() => {
                     match java_def_body(om, on, &arities, false) {
                         Some(Expr::Unsupported(why)) => {

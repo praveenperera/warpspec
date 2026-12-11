@@ -255,13 +255,14 @@ Inv == LET E == INSTANCE TLCExt IN E!TLCDefer(TRUE)
     );
 }
 
-/// TLC's `LetInKind` binds every 0-arity `LET` definition as a lazy value of its pure TLA+
-/// body rather than dispatching through TLC's Java override table, so `LET E == INSTANCE TLCExt
-/// IN E!Trace` evaluates to `TRUE` (violating `ToString(E!Trace) # "TRUE"`, exit 12) and
-/// `LET IO == INSTANCE IOUtils IN IO!IOEnv` evaluates `CHOOSE f \in [STRING -> STRING] : TRUE`
-/// (exit 75). Confirmed with TLC 2026.12.01
+/// TLC evaluates 0-arity Java-overridden `LET INSTANCE` definitions differently in expression
+/// context (`LetInKind` in `Tool.eval` binds their pure TLA+ bodies, so `E!Trace` is `TRUE`
+/// and `IO!IOEnv` fails on `[STRING -> STRING]`) vs action context (`getNextStates` skips that
+/// binding and dispatches `IO!IOEnv` to Java, where `"PATH" \in DOMAIN IO!IOEnv` passes).
+/// Every backend cleanly refuses referenced 0-arity Java-overridden `LET INSTANCE` definitions
+/// (exit 1) rather than diverging in either context
 #[test]
-fn nullary_let_instance_uses_tla_body_not_java_override() {
+fn nullary_let_instance_java_overrides_refuse_cleanly() {
     let trace = "---- MODULE M ----
 EXTENDS Naturals, TLC
 VARIABLE x
@@ -270,16 +271,15 @@ Next == UNCHANGED x
 Inv == x = 0 /\\ (LET E == INSTANCE TLCExt IN ToString(E!Trace) # \"TRUE\")
 ====
 ";
-    assert_verdict_past(
-        "nullary LET E == INSTANCE TLCExt Trace",
+    assert_verdict(
+        "nullary LET E == INSTANCE TLCExt Trace in Inv",
         trace,
         CFG,
         &[],
         Verdict::Refused,
-        Verdict::Violated(12, "Inv"),
     );
 
-    let ioenv = "---- MODULE M ----
+    let ioenv_inv = "---- MODULE M ----
 EXTENDS Naturals, TLC
 VARIABLE x
 Init == x = 0
@@ -287,13 +287,27 @@ Next == UNCHANGED x
 Inv == x = 0 /\\ (LET IO == INSTANCE IOUtils IN IO!IOEnv = [k \\in {} |-> \"\"])
 ====
 ";
-    assert_verdict_past(
-        "nullary LET IO == INSTANCE IOUtils IOEnv",
-        ioenv,
+    assert_verdict(
+        "nullary LET IO == INSTANCE IOUtils IOEnv in Inv",
+        ioenv_inv,
         CFG,
         &[],
         Verdict::Refused,
-        Verdict::Error(75),
+    );
+
+    let ioenv_next = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (LET IO == INSTANCE IOUtils IN \"PATH\" \\in DOMAIN IO!IOEnv) /\\ UNCHANGED x
+====
+";
+    assert_verdict(
+        "nullary LET IO == INSTANCE IOUtils IOEnv in Next",
+        ioenv_next,
+        "INIT Init\nNEXT Next\n",
+        &[],
+        Verdict::Refused,
     );
 }
 
