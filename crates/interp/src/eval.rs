@@ -2807,7 +2807,7 @@ impl<'p> Machine<'p> {
         let Value::Lazy(l) = v else {
             return Ok(false);
         };
-        let Lazy::Cup(a, b) = &**l else {
+        let Lazy::Cup(a, b, _) = &**l else {
             return Ok(false);
         };
         if value::is_unlisted(l) {
@@ -2857,7 +2857,7 @@ impl<'p> Machine<'p> {
                 return Some(name.as_str());
             }
             match &**l {
-                Lazy::Cup(a, b) => find(a, shared).or_else(|| find(b, shared)),
+                Lazy::Cup(a, b, _) => find(a, shared).or_else(|| find(b, shared)),
                 Lazy::Product(ss) => ss.iter().find_map(|s| find(s, shared)),
                 _ => None,
             }
@@ -3729,7 +3729,10 @@ impl Members {
                         return Ok(Self::RecSet { fields, sets, len });
                     }
                 }
-                Lazy::Cup(a, b) => {
+                Lazy::Cup(a, b, listed) => {
+                    if listed.known() {
+                        return Ok(Self::Listed(set.members(budget)?));
+                    }
                     let ma = Self::of(a, budget)?;
                     let mb = Self::of(b, budget)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
@@ -3776,7 +3779,10 @@ impl Members {
                     Lazy::Unreduced(_, value::Walk::Elements, value::Origin::Union(_)) => {
                         return Err(value::union_walk_refused(set));
                     }
-                    Lazy::Cup(a, b) => {
+                    Lazy::Cup(a, b, listed) => {
+                        if listed.known() {
+                            return Ok(Self::Listed(xs.clone()));
+                        }
                         let ma = Self::of(a, budget)?;
                         let mb = Self::of(b, budget)?;
                         let total = ma.len().saturating_add(mb.len());

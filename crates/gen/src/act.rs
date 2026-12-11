@@ -432,6 +432,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             .iter()
             .any(|(_, _, _, _, _, k, _)| k.is_cut());
         let guarded = br.witness
+            || br.after_live
             || overflow
             || in_init
             || has_prior_cut
@@ -1305,12 +1306,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let Some((last, init)) = xs.split_last() else {
             return Ok(out.into());
         };
+        let mut had_live = br.after_live;
         for x in init {
             self.charge_clone(&br)?;
-            out.extend(self.force(self.enumerate_cont(x, env, br.clone(), cont)?)?);
+            let mut b = br.clone();
+            b.after_live = had_live;
+            let bs = self.force(self.enumerate_cont(x, env, b, cont)?)?;
+            had_live |= bs.iter().any(|b| !b.dead && b.failed.is_none());
+            out.extend(bs);
             self.within_cap(&out)?;
         }
-        Ok(Walk::after(out, self.enumerate_cont(last, env, br, cont)?))
+        let mut last_br = br;
+        last_br.after_live = had_live;
+        Ok(Walk::after(
+            out,
+            self.enumerate_cont(last, env, last_br, cont)?,
+        ))
     }
 
     /// `LET defs IN body`
@@ -2068,12 +2079,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         // that reads a variable throws there and keeps the action whole, whatever it folds to
         let stateless =
             b0.act.fixed || bounds.iter().all(|bd| self.reads_no_variable(&bd.set, env));
+        let mut had_live = b0.after_live;
         for (i, (e2, g, lab)) in combos.into_iter().enumerate() {
             self.charge_clone(&b0)?;
             let constant = stateless && matches!(g, V::C(CV::Bool(true)));
             let Some(mut b) = self.guard(b0.clone(), g)? else {
                 continue;
             };
+            b.after_live = had_live;
             if b.dead {
                 out.push(b);
                 self.within_cap(&out)?;
@@ -2086,7 +2099,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             if i + 1 == n {
                 return Ok(Walk::after(out, w));
             }
-            out.extend(self.force(w)?);
+            let bs = self.force(w)?;
+            had_live |= bs.iter().any(|b| !b.dead && b.failed.is_none());
+            out.extend(bs);
             self.within_cap(&out)?;
         }
         Ok(out.into())

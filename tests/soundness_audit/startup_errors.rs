@@ -44,24 +44,12 @@ fn constant_constraints_match_tlc_on_every_run() {
     assert_every_run(
         "StateConstraintInt",
         &[],
-        &Expect {
-            tier0: Tlc::InitEvaluation,
-            compiled: Tlc::Refused,
-            compact: Tlc::Refused,
-        },
+        &Expect::everywhere(Tlc::InitEvaluation),
     );
     assert_promoted("StateConstraintInt", &Tlc::InitEvaluation);
     let step = [json!({"x": 0}), json!({"x": 0})];
     let act_int = Tlc::Successor(75, "next_evaluation", &step);
-    assert_every_run(
-        "ActionConstraintInt",
-        &[],
-        &Expect {
-            tier0: act_int,
-            compiled: Tlc::Refused,
-            compact: Tlc::Refused,
-        },
-    );
+    assert_every_run("ActionConstraintInt", &[], &Expect::everywhere(act_int));
     assert_promoted("ActionConstraintInt", &act_int);
 }
 

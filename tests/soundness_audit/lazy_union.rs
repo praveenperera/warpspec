@@ -1108,11 +1108,13 @@ fn a_set_shared_by_an_alias_or_a_fork_is_walked_once() {
             "AssignedPlainAlias",
             "a, s, x",
             "Init == a = {} /\\ s = {} /\\ x = <<0,0>>\nNext == /\\ x = <<0,0>>\n        /\\ s' = ({1} \\X {0}) \\cup {<<1,0>>}\n        /\\ a' = s'\n        /\\ Cardinality(s') = 1\n        /\\ x' \\in a'",
+            (2, 2, 2),
         ),
         (
             "SharedAcrossForks",
             "s, x",
             "Init == s = {} /\\ x = <<0,0>>\nNext == /\\ x = <<0,0>>\n        /\\ s' = ({1} \\X {0}) \\cup {<<1,0>>}\n        /\\ (x' \\in s' \\/ x' \\in s')",
+            (2, 4, 2),
         ),
     ];
     let with_sets = |name: &str, vars: &str, defs: &str| {
@@ -1120,7 +1122,7 @@ fn a_set_shared_by_an_alias_or_a_fork_is_walked_once() {
             "---- MODULE {name} ----\nEXTENDS Naturals, FiniteSets\nVARIABLES {vars}\n{defs}\n====\n"
         )
     };
-    for (name, vars, defs) in refused {
+    for (name, vars, defs, tlc_counts) in refused {
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
@@ -1130,6 +1132,12 @@ fn a_set_shared_by_an_alias_or_a_fork_is_walked_once() {
         for backend in BACKENDS {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
+                // tier 0 tracks in-place SetCupValue conversion (`convertAndCache`), matching TLC's counts
+                if backend == AUTO_COLD && i == 0 {
+                    assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
+                    assert_eq!(counts(&v), tlc_counts, "{name} mode {i} {backend}: {v}");
+                    continue;
+                }
                 assert_eq!(code, Some(1), "{name} mode {i} {backend}: {v}");
                 assert_eq!(
                     v["error"]["kind"], "generation",
@@ -1446,6 +1454,12 @@ fn nested_lazy_intersection_respects_outer_enumerable_class() {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
+                // tier 0 respects the outer Enumerable class in SetCapValue and raises TLC's exit 75
+                if backend == AUTO_COLD && i == 0 {
+                    assert_eq!(code, Some(75), "{what}");
+                    assert_eq!(v["result"], "error", "{what}");
+                    continue;
+                }
                 assert_eq!(code, Some(1), "{what}");
                 assert_eq!(v["error"]["kind"], "generation", "{what}");
             }
@@ -1541,6 +1555,13 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         ),
     ];
+    // tier 0 tracks in-place SetCupValue conversion across empty-union aliases and forks,
+    // matching TLC's exact (distinct, generated, depth) = (3, 3, 2)
+    let tier0_lazy_aliases = [
+        "EmptyCupLazyAlias",
+        "LazyCupEmptyAlias",
+        "ForkLazyFingerprintTouch",
+    ];
     for (name, body, cfg_src) in refused {
         let (tla, cfg) = write_spec(
             dir.path(),
@@ -1552,6 +1573,11 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
             for (i, mode) in modes(dir.path(), name).iter().enumerate() {
                 let (code, v) = check(&tla, &cfg, backend, mode);
                 let what = format!("{name} mode {i} {backend}: {v}");
+                if backend == AUTO_COLD && i == 0 && tier0_lazy_aliases.contains(&name) {
+                    assert_eq!(code, Some(0), "{what}");
+                    assert_eq!(counts(&v), (3, 3, 2), "{what}");
+                    continue;
+                }
                 assert_eq!(code, Some(1), "{what}");
                 assert_eq!(v["error"]["kind"], "generation", "{what}");
             }

@@ -36,7 +36,7 @@ pub use val::{
     Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, cmp, eq, failed_filter_error,
     fingerprinted, finite, finite_val, fun_sorted, holds_multi_field_record, holds_unsorted,
     is_empty_reducible, is_reducible, is_unlisted, lazy_len, materialize, member, model_type, same,
-    set_len, sort_dedup_with, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_size,
-    try_sort_by, union_walk_refused, unsorted_enum, unsorted_error, write_str_lit,
+    set_len, sort_dedup_with, strictly_sorted, subset_at, subseteq, tlc_enumerable, tlc_is_empty,
+    tlc_size, try_sort_by, union_walk_refused, unsorted_enum, unsorted_error, write_str_lit,
 };
 pub use warpspec_sema::{Atom, Interner};

@@ -1163,7 +1163,7 @@ mod tests {
                 "ToCBOR cannot encode an infinite set:\nNat \\ {0}",
             ),
             (
-                lazy(Lazy::Cup(set(&[i(1)]), nat())),
+                lazy(Lazy::cup(set(&[i(1)]), nat())),
                 "ToCBOR cannot encode an infinite set:\n{1} \\cup Nat",
             ),
             (

@@ -838,10 +838,13 @@ fn packed_family_early_probe_reports_violation_before_later_member_error() {
     let spec = dir.path().join("PackedEarlyProbe.tla");
     let cfg_single = dir.path().join("Single.cfg");
     let cfg_nested = dir.path().join("Nested.cfg");
+    let cfg_rt_single = dir.path().join("RtSingle.cfg");
+    let cfg_rt_nested = dir.path().join("RtNested.cfg");
     let tla = r"---- MODULE PackedEarlyProbe ----
 EXTENDS Integers
 VARIABLES n, x
 Init == n = 20 /\ x = 0
+InitRuntime == n \in 19..20 /\ x = 0
 Single == \E i \in 0..n :
             /\ 1 \div (i - 10) /= 0
             /\ i = 0
@@ -866,8 +869,23 @@ Inv == x = 0
         "INIT Init\nNEXT Nested\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     )
     .unwrap();
+    std::fs::write(
+        &cfg_rt_single,
+        "INIT InitRuntime\nNEXT Single\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &cfg_rt_nested,
+        "INIT InitRuntime\nNEXT Nested\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .unwrap();
 
-    for (name, cfg) in [("single", &cfg_single), ("nested", &cfg_nested)] {
+    for (name, cfg) in [
+        ("single", &cfg_single),
+        ("nested", &cfg_nested),
+        ("runtime-single", &cfg_rt_single),
+        ("runtime-nested", &cfg_rt_nested),
+    ] {
         for backend in BACKENDS {
             let out = run(&[
                 "check",

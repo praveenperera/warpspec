@@ -36,16 +36,9 @@ fn a_false_conjunct_behind_let_or_an_application_stops_as_tlc_stops() {
             compact: Tlc::Refused,
         },
     );
-    // Id(3) is an initial predicate that is not a Boolean
-    assert_every_run(
-        "SpecIdNum",
-        &[],
-        &Expect {
-            tier0: Tlc::InitEvaluation,
-            compiled: Tlc::Refused,
-            compact: Tlc::Refused,
-        },
-    );
+    // Id(3) is an initial predicate that is not a Boolean, TLC's error computing the
+    // initial states on every run
+    assert_every_run("SpecIdNum", &[], &Expect::everywhere(Tlc::InitEvaluation));
     // the TRUE part is dropped and the state part joins Init
     assert_every_run(
         "SpecLetSplitTrue",

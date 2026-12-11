@@ -85,15 +85,7 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
     })
 }
 
-/// Whether TLC's class for `v` implements `Enumerable`: every set but `Nat`, `Int`,
-/// `STRING` and `Seq(S)`, which TLC holds as user values
-fn tlc_enumerable(v: &Value) -> bool {
-    match v {
-        Value::Set(_) => true,
-        Value::Lazy(l) => !matches!(**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
-        _ => false,
-    }
-}
+use warpspec_value::tlc_enumerable;
 
 /// SubSeq's first argument: a string's UTF-16 units, or a sequence's members
 enum Chars {
@@ -481,12 +473,19 @@ impl<'p> Machine<'p> {
                     }
                     return Value::set_unsized(xs, budget, false);
                 }
-                let (first, second) = if !is_reducible(&a) && is_reducible(&b) {
-                    (b, a)
-                } else {
-                    (a, b)
-                };
-                Ok(Value::Lazy(Rc::new(Lazy::Cup(first, second))))
+                // TLC's `SetEnumValue.cup` returns `b` directly when `this` is empty, and
+                // `OPCODE_cup` dispatches to `val2.cup(val1)` when only `val2` is Reducible, so
+                // `{} \cup s` and `s \cup {}` preserve `s`'s object identity (and `Listed` cell)
+                if !is_reducible(&a) && is_reducible(&b) {
+                    if matches!(&b, Value::Set(xs) if xs.is_empty()) && a.is_set() {
+                        return Ok(a);
+                    }
+                    return Ok(Value::Lazy(Rc::new(Lazy::cup(b, a))));
+                }
+                if matches!(&a, Value::Set(xs) if xs.is_empty()) && b.is_set() {
+                    return Ok(b);
+                }
+                Ok(Value::Lazy(Rc::new(Lazy::cup(a, b))))
             }
             Bi::Intersect => {
                 let (a, b) = (ev(0)?, ev(1)?);
@@ -1208,10 +1207,11 @@ impl<'p> Machine<'p> {
         let b_unlisted = matches!(&b, Value::Lazy(l) if is_unlisted(l));
         let red = |v: &Value| is_reducible(v) || value::unsorted_enum(v).is_some();
         let reducible = red(&a) || red(&b);
-        if (a_unlisted && b_unlisted)
-            || (!reducible
-                && (value::failed_filter_error(&a).is_some()
-                    || value::failed_filter_error(&b).is_some()))
+        if !reducible
+            && (a_unlisted
+                || b_unlisted
+                || value::failed_filter_error(&a).is_some()
+                || value::failed_filter_error(&b).is_some())
         {
             return Ok(Value::Lazy(Rc::new(Lazy::Cap(a, b))));
         }
@@ -1220,7 +1220,7 @@ impl<'p> Machine<'p> {
             (a, b)
         } else if red(&b) {
             (b, a)
-        } else if (!a_unlisted && tlc_enumerable(&a)) || (b_unlisted || !tlc_enumerable(&b)) {
+        } else if tlc_enumerable(&a) || !tlc_enumerable(&b) {
             (a, b)
         } else {
             (b, a)

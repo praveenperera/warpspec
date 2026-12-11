@@ -184,7 +184,7 @@ fn lazy_set_membership_matches_intern_arena() {
             InternLazy::Product(vec![InternLazy::Fin(fin_h.raw()), InternLazy::Nat]),
         ),
         (
-            Value::Lazy(Rc::new(Lazy::Cup(
+            Value::Lazy(Rc::new(Lazy::cup(
                 Value::Lazy(Rc::new(Lazy::Nat)),
                 Value::Lazy(Rc::new(Lazy::Strings)),
             ))),

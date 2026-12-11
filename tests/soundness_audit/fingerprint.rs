@@ -2,7 +2,7 @@
 //! `{1, TRUE}`, stops TLC with an error where a successor the search keeps holds it, and
 //! stops it computing the initial states where an initial state does
 
-use crate::support::{Verdict, assert_verdict};
+use crate::support::{Verdict, assert_verdict, assert_verdict_past};
 
 /// The module `M` with `vars`, `init` and `next`
 fn spec(vars: &str, init: &str, next: &str) -> String {
@@ -38,16 +38,18 @@ fn a_successor_holding_an_unordered_set_is_an_error() {
 }
 
 /// TLC: an initial state holding `{1, TRUE}` throws while it computes the initial states
-/// (exit 255), which the generator refuses rather than answer
+/// (exit 255): tier 0 reproduces TLC's exit 255, and the compiled checks refuse rather than
+/// answer
 #[test]
 fn an_initial_state_holding_an_unordered_set_is_refused() {
     for next in ["x' = x", "UNCHANGED x"] {
-        assert_verdict(
+        assert_verdict_past(
             next,
             &spec("x", "x = {1, TRUE}", next),
             CFG,
             &[],
             Verdict::Refused,
+            Verdict::Error(255),
         );
     }
 }

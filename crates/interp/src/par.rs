@@ -379,8 +379,9 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                         buf.push(LAZY_SEQ);
                         encode_value(buf, s, base_ranked, fresh);
                     }
-                    Lazy::Cup(a, b) => {
+                    Lazy::Cup(a, b, listed) => {
                         buf.push(LAZY_CUP);
+                        buf.push(u8::from(listed.known()));
                         encode_value(buf, a, base_ranked, fresh);
                         encode_value(buf, b, base_ranked, fresh);
                     }
@@ -712,9 +713,10 @@ impl<'a> WireReader<'a> {
                         Lazy::Seq(self.value_with_refs(atoms, interner, budget, succ_vars, intern)?)
                     }
                     LAZY_CUP => {
+                        let listed = Listed::of(self.u8() != 0);
                         let a = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                         let b = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
-                        Lazy::Cup(a, b)
+                        Lazy::Cup(a, b, listed)
                     }
                     LAZY_CAP => {
                         let a = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
@@ -1152,7 +1154,12 @@ fn skip_value(r: &mut WireReader<'_>) {
         TAG_LAZY_OTHER => match r.u8() {
             LAZY_NAT | LAZY_INT | LAZY_STRINGS => {}
             LAZY_SUBSET | LAZY_SEQ => skip_value(r),
-            LAZY_FUNSET | LAZY_CUP | LAZY_CAP | LAZY_DIFF => {
+            LAZY_CUP => {
+                let _ = r.u8();
+                skip_value(r);
+                skip_value(r);
+            }
+            LAZY_FUNSET | LAZY_CAP | LAZY_DIFF => {
                 skip_value(r);
                 skip_value(r);
             }
@@ -1476,7 +1483,7 @@ fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&Rc<Lazy>)) {
                         visit_lazy_values(s, f);
                     }
                 }
-                Lazy::Cup(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+                Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                     visit_lazy_values(a, f);
                     visit_lazy_values(b, f);
                 }
@@ -2219,7 +2226,7 @@ pub(crate) fn value_holds_opaque(v: &Value) -> bool {
             }
             Lazy::Held(xs, held) => value_holds_opaque(held) || xs.iter().any(value_holds_opaque),
             Lazy::Subset(s) | Lazy::Seq(s) => value_holds_opaque(s),
-            Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+            Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 value_holds_opaque(a) || value_holds_opaque(b)
             }
             Lazy::RecSet(fs) => fs.iter().any(|(_, s)| value_holds_opaque(s)),
@@ -2260,7 +2267,7 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
             Lazy::FailedFilter(s, passed, _) => {
                 value_holds_filter(s) || passed.iter().any(value_holds_filter)
             }
-            Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+            Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 value_holds_filter(a) || value_holds_filter(b)
             }
             Lazy::RecSet(fs) => fs.iter().any(|(_, s)| value_holds_filter(s)),
@@ -3550,7 +3557,7 @@ mod tests {
         let sub = Value::Lazy(Rc::new(Lazy::Subset(
             Value::set(vec![Value::Int(1)], budget, true).unwrap(),
         )));
-        let cup = Rc::new(Lazy::Cup(sub.clone(), sub));
+        let cup = Rc::new(Lazy::cup(sub.clone(), sub));
         let cup_val = Value::Lazy(Rc::clone(&cup));
         let prod = Value::Lazy(Rc::new(Lazy::Product(vec![
             cup_val.clone(),

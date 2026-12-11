@@ -2633,7 +2633,7 @@ impl CV {
                     let mut acc = first.to_value(interner, budget)?;
                     for p in it {
                         let rhs = p.to_value(interner, budget)?;
-                        acc = Value::Lazy(Rc::new(Lazy::Cup(acc, rhs)));
+                        acc = Value::Lazy(Rc::new(Lazy::cup(acc, rhs)));
                     }
                     Ok(acc)
                 }

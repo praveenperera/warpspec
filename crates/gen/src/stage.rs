@@ -1470,6 +1470,9 @@ pub struct Cx {
     /// stops at the first branch that yields a successor, so a branch that fails even with no
     /// guard fails only where no earlier branch witnessed the action
     pub witness: bool,
+    /// An earlier sibling branch in a disjunction or `\E` already produced a live branch, so
+    /// an evaluation error here may be preceded by that branch's invariant violation or stop
+    pub after_live: bool,
     /// Searching `ENABLED <<A>>_v` for a witness, whose subscript the step must change, as
     /// TLC tests it after each of A's witnesses before it takes the next (Tool.java enabled,
     /// CHANGED): a loop over the witnesses of A's last step compares it inside the loop
@@ -4088,17 +4091,28 @@ pub(crate) fn norm(v: V) -> V {
                 })
                 .collect(),
         )),
-        V::Fun(kv) if kv.iter().all(|(_, v)| is_const(v)) => V::C(CV::fun(
-            kv.into_iter()
-                .map(|(k, v)| {
-                    if let V::C(c) = v {
-                        (k, c)
-                    } else {
-                        unreachable!()
-                    }
-                })
-                .collect(),
-        )),
+        // keep constant `V::Fun` unfolded when `CV::fun` would collapse it into `CV::Rec`
+        // (`FcnRepr::Record`) or `CV::Tup` (`FcnRepr::Tuple`): TLC's `FcnRcdValue` from
+        // `@@`, `:>` or a non-interval `[x \in S |-> e]` compares as `DomainFcn`, never as
+        // a record (`toRcd()`) or interval-domain tuple
+        V::Fun(kv) if kv.iter().all(|(_, v)| is_const(v)) => {
+            let c = CV::fun(
+                kv.iter()
+                    .map(|(k, v)| {
+                        if let V::C(c) = v {
+                            (k.clone(), c.clone())
+                        } else {
+                            unreachable!()
+                        }
+                    })
+                    .collect(),
+            );
+            if matches!(c, CV::Fun(_)) {
+                V::C(c)
+            } else {
+                V::Fun(kv)
+            }
+        }
         V::Tup(xs) if xs.iter().all(is_const) => V::C(CV::Tup(
             xs.into_iter()
                 .map(|v| if let V::C(c) = v { c } else { unreachable!() })

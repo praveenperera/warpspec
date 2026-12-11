@@ -2346,12 +2346,21 @@ impl<'m, 'p> Search<'m, 'p> {
     /// The whole key built state `t` at TLC level `level` is told apart by: its
     /// [`Self::derived_key`], or the state itself
     fn key(&self, t: &List<Value>, level: u64) -> R<Value> {
+        Ok(self.key_and_state(t, level)?.0)
+    }
+
+    /// [`Self::key`] together with the effective (fingerprint-normalized) state stored by
+    /// [`Self::admit`], when fingerprinting normalized lazy values inside `t`
+    fn key_and_state(&self, t: &List<Value>, level: u64) -> R<(Value, Option<List<Value>>)> {
         let dk = self.derived_key(State::Built(t), level)?;
-        Ok(match dk.key {
+        let key = match dk.key {
             Some(k) => k,
             // one entry a variable
-            None => Value::tuple(Items::small_shared(dk.state.unwrap_or_else(|| t.clone()))),
-        })
+            None => Value::tuple(Items::small_shared(
+                dk.state.clone().unwrap_or_else(|| t.clone()),
+            )),
+        };
+        Ok((key, dk.state))
     }
 
     /// Keeps state `t` at TLC level `level`, keyed by `derived` ([`Self::derived_key`]),
@@ -5724,12 +5733,13 @@ impl<'m, 'p> Search<'m, 'p> {
                 let (problem, found) = (&mut problem, &mut found);
                 let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
                     let t = t.to_list();
-                    let key = self.key(&t, 1)?;
+                    let (key, norm_t) = self.key_and_state(&t, 1)?;
                     m.level.set(0);
                     if key != want {
                         return Ok(true);
                     }
-                    if t != first.0 {
+                    let effective = norm_t.as_ref().unwrap_or(&t);
+                    if effective != &first.0 {
                         *problem = Some("an earlier initial state that fingerprints alike");
                     }
                     *found = true;
@@ -5788,17 +5798,18 @@ impl<'m, 'p> Search<'m, 'p> {
                     }
                     let t = t.to_list();
                     let saved_rng = prog.uses_random_search.then(|| m.rng_state());
-                    let key_res = self.key(&t, depth + 1);
+                    let key_res = self.key_and_state(&t, depth + 1);
                     if let Some(r) = saved_rng {
                         m.set_rng_state(r);
                     }
-                    let key = key_res?;
+                    let (key, norm_t) = key_res?;
                     m.level.set(depth);
                     if key == want {
                         let named = label
                             .as_ref()
                             .is_some_and(|l| l.name == act.name && l.args == act.label().args);
-                        if t != *to || !named {
+                        let effective = norm_t.as_ref().unwrap_or(&t);
+                        if effective != to || !named {
                             *problem = Some("an earlier successor that fingerprints alike");
                             return Ok(false);
                         }
