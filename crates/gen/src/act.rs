@@ -467,7 +467,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         br.failed_check = Some(br.checks.len());
         br.checks
             .push(("false".into(), crate::stage::eval_error_check_kind(&m)));
-        br.failed = crate::cv::eval_message(&m).map(str::to_string);
+        br.failed = crate::stage::BranchFailure::from_eval(&m);
         Ok(())
     }
 
@@ -1275,7 +1275,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             if guarded {
                 br.failed_check = Some(br.checks.len());
                 br.checks.push(("false".into(), Kind::Error(Raise::Core)));
-                br.failed = Some(msg);
+                br.failed = Some(crate::stage::BranchFailure::core(msg));
                 return Ok(vec![br].into());
             }
             return Err(msg);
@@ -1833,10 +1833,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 b.forget_checks_from(n);
                 if !raised {
                     // an error that is no TLA+ one is a gap in the staging
-                    let Some(e) = crate::cv::eval_message(&m) else {
+                    let Some(f) = crate::stage::BranchFailure::from_eval(&m) else {
                         return Err(m);
                     };
-                    b.failed = Some(e.to_string());
+                    b.failed = Some(f);
                     b.failed_check = None;
                 }
                 Ok(None)

@@ -1225,6 +1225,50 @@ impl std::fmt::Display for Stmt {
         write!(f, "let {}: {} = {};", self.name, self.ty, self.expr)
     }
 }
+/// The TLC evaluation error that ended a staged branch, keeping its message and TLC exception
+/// class together so explain and witness passes never re-parse or default the class
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BranchFailure {
+    pub message: String,
+    pub kind: crate::cv::EvalErrorKind,
+}
+
+impl BranchFailure {
+    pub fn core(message: String) -> Self {
+        Self {
+            message,
+            kind: crate::cv::EvalErrorKind::Core,
+        }
+    }
+
+    pub fn from_eval(m: &str) -> Option<Self> {
+        Some(Self {
+            message: crate::cv::eval_message(m)?.to_string(),
+            kind: crate::cv::EvalErrorKind::of(m),
+        })
+    }
+
+    pub fn into_eval_error(self) -> String {
+        match self.kind {
+            crate::cv::EvalErrorKind::Module => crate::cv::module_error(self.message),
+            crate::cv::EvalErrorKind::Core | crate::cv::EvalErrorKind::Assert => {
+                crate::cv::eval_error(self.message)
+            }
+        }
+    }
+
+    pub fn check_kind(&self) -> Kind {
+        match self.kind {
+            crate::cv::EvalErrorKind::Assert => Kind::Assert,
+            crate::cv::EvalErrorKind::Module => Kind::Error(Raise::Module),
+            crate::cv::EvalErrorKind::Core if is_unassigned_prime_msg(&self.message) => {
+                Kind::Error(Raise::Undefined)
+            }
+            crate::cv::EvalErrorKind::Core => Kind::Error(Raise::Core),
+        }
+    }
+}
+
 /// One evaluation context: a block of statements, plus, in an action, the branch so far
 #[derive(Clone, Default)]
 pub struct Cx {
@@ -1360,7 +1404,7 @@ pub struct Cx {
     pub fn_depth: usize,
     /// the TLC evaluation error that ends the branch: its later conjuncts are never evaluated,
     /// and the slot stops the run once its guards so far hold
-    pub failed: Option<String>,
+    pub failed: Option<BranchFailure>,
     /// index in `checks` of the check pushed for `failed`, so `--explain-error` tells an
     /// earlier failing check apart from `failed`'s own
     pub failed_check: Option<usize>,
@@ -28428,10 +28472,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // over a state held as constants, a branch that fails wherever the search reaches
             // it is TLC's error here, which no check at run time is left to raise
             if known_state
-                && let Some(m) = &b.failed
+                && let Some(f) = &b.failed
                 && matches!(self.and(cx, g.clone(), open.clone())?, V::C(CV::Bool(true)))
             {
-                return Err(crate::cv::eval_error(m.clone()));
+                return Err(f.clone().into_eval_error());
             }
             for (c, k) in self.witness_checks(cx, &b, &g, &open)? {
                 self.push_check(cx, c, k);
@@ -28586,13 +28630,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             oks.push((format!("!({reached}) || ({ok})"), k.stopping()));
         }
         let all = bv(&self.and(out, gd.clone(), open.clone())?)?;
-        if let Some(m) = &b.failed {
-            let raise = if is_unassigned_prime_msg(m) {
-                Raise::Undefined
-            } else {
-                Raise::Core
-            };
-            oks.push((format!("!({all}) || (false)"), Kind::Error(raise)));
+        if let Some(f) = &b.failed {
+            oks.push((format!("!({all}) || (false)"), f.check_kind()));
         }
         for (ok, k) in &b.checks {
             if matches!(k, Kind::Overflow(_))

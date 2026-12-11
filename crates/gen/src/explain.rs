@@ -383,10 +383,10 @@ fn next_error<'a>(
                 "Next raises an error whose message the staging does not keep".into(),
             );
         }
-        if let Some(m) = b.failed {
+        if let Some(f) = b.failed {
             return Found::Error {
-                message: m,
-                kind: EvalErrorKind::Core,
+                message: f.message,
+                kind: f.kind,
             };
         }
         // A's successor in `A \cdot B` is not explored, so no constraint applies
@@ -482,10 +482,10 @@ fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<boo
             None => {}
         }
         let v = v.map_err(from_err)?;
-        if let Some(m) = cx.failed.take() {
+        if let Some(f) = cx.failed.take() {
             return Err(Found::Error {
-                message: m,
-                kind: EvalErrorKind::Core,
+                message: f.message,
+                kind: f.kind,
             });
         }
         // TLC expects a Boolean, and a value that is none is its error
@@ -509,10 +509,6 @@ fn constraint_error<'a>(g: &Gen<'a>, constraints: &[&'a Ast], state: Over, level
         over: Some(Rc::new(state)),
         level: Some(level),
         when: rt::When::Successor,
-        // `-continue`'s own invariant error class comes from TLC's FastTool pass, which
-        // leaves `source` unset so `FcnLambdaValue.toFcnRcd` does not wrap Assert in
-        // FingerprintException
-        fast_tool: true,
         ..Default::default()
     };
     match holds(g, &mut cx, constraints, "a CONSTRAINT") {
@@ -568,11 +564,10 @@ fn invariant_error<'a>(g: &Gen<'a>, body: &'a Ast, state: Over, level: i64) -> F
     if let Err(m) = res {
         return from_err(m);
     }
-    if let Some(m) = cx.failed.take() {
-        let kind = EvalErrorKind::of(&m);
+    if let Some(f) = cx.failed.take() {
         return Found::Error {
-            message: crate::cv::unmarked(&m),
-            kind,
+            message: f.message,
+            kind: f.kind,
         };
     }
     Found::Nothing

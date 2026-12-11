@@ -168,8 +168,8 @@ impl View {
             Some(m) => Unprinted::Fails(m.to_string()),
             None => cannot(&m),
         })?;
-        if let Some(m) = cx.failed.take() {
-            return Err(Unprinted::Fails(m));
+        if let Some(f) = cx.failed.take() {
+            return Err(Unprinted::Fails(f.message));
         }
         if !cx
             .checks

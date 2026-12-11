@@ -734,7 +734,7 @@ fn compile_staged(
                     // with no state to take a type from, TLC stops on Init's first error
                     if let Some(why) = brs
                         .iter()
-                        .map(|b| b.failed.as_deref())
+                        .map(|b| b.failed.as_ref().map(|f| f.message.as_str()))
                         .collect::<Option<Vec<_>>>()
                         .and_then(|f| f.first().copied())
                     {
@@ -1148,9 +1148,11 @@ fn compile_staged(
                 stage::Kind::Assert if c.is_false() => {
                     Some("the first argument of Assert evaluated to FALSE")
                 }
-                stage::Kind::Error(_) if c.is_false() => Some(b.failed.as_deref().unwrap_or(
-                    "an evaluation error, such as a function applied outside its domain",
-                )),
+                stage::Kind::Error(_) if c.is_false() => {
+                    Some(b.failed.as_ref().map(|f| f.message.as_str()).unwrap_or(
+                        "an evaluation error, such as a function applied outside its domain",
+                    ))
+                }
                 _ => None,
             });
             let Some(why) = raised else {
@@ -1668,7 +1670,7 @@ fn compile_staged(
             let mut b = cx.clone();
             b.checks
                 .push(("false".into(), stage::Kind::Error(Raise::Core)));
-            b.failed = Some(NO_NEXT.into());
+            b.failed = Some(stage::BranchFailure::core(NO_NEXT.into()));
             b.label.push("(no next-state action)".into());
             vec![b]
         } else {
@@ -1969,10 +1971,10 @@ fn compile_staged(
             // which also keeps it from being a deadlock; errors evaluating A come first
             writes.clear();
             b.checks.push(("false".into(), stage::Kind::Constrained));
-        } else if let Some(m) = &b.failed {
+        } else if let Some(f) = &b.failed {
             // TLC raises the error before the successor exists, so the slot writes nothing and
             // no ACTION_CONSTRAINT applies
-            failing.push(format!("{label} ({m})"));
+            failing.push(format!("{label} ({})", f.message));
             writes.clear();
         } else if !missing.is_empty() {
             // TLC reports a successor that leaves a variable unspecified as an error, so the

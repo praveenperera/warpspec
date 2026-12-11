@@ -278,7 +278,7 @@ struct Outer {
     no_merge: bool,
     raised: usize,
     unlogged: usize,
-    failed: Option<String>,
+    failed: Option<crate::stage::BranchFailure>,
     failed_check: Option<usize>,
     dead: bool,
     mult: usize,

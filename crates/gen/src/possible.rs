@@ -842,8 +842,8 @@ fn holds(
         Some(m) => fails(m),
         None => unknown(&m),
     })?;
-    if let Some(m) = cx.failed.take() {
-        return Err(fails(&m));
+    if let Some(f) = cx.failed.take() {
+        return Err(fails(&f.message));
     }
     // TLC prints, and sets its registers, as it explores, which a count after the run cannot
     if g.builtins.skipped_prints() > skipped

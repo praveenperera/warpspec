@@ -385,8 +385,8 @@ impl<'a> Alias<'a> {
                 };
             }
         };
-        if let Some(m) = cx.failed.take() {
-            return Ok(Aliased::EvalError(m));
+        if let Some(f) = cx.failed.take() {
+            return Ok(Aliased::EvalError(f.message));
         }
         // over constants each check the stager raised is a constant too: one that fails is an
         // error TLC raises on this state, such as a failed Assert under ENABLED
