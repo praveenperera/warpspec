@@ -20,6 +20,8 @@ warpspec check Spec.tla [Spec.cfg]
 
 The cfg defaults to the `.cfg` beside the spec. `CommunityModules`, `TLCExt` and `Randomization` are built in, and `--lib DIR` adds a directory of extra modules. The front end is a pure-Rust port of SANY ([syntax.md](syntax.md)), so a spec SANY rejects is reported with SANY's message and location, and no Java is needed.
 
+A bare `INSTANCE` keeps the Java overrides of the top-level module that defines each operator. A nested module with the same name uses its own definitions. In `Bags`, `BagIn` and `CopiesIn` check only the selected count. It must be an integer. `BagIn` is true only for a positive count. `BagCardinality` and `(+)` require all counts to be positive integers.
+
 Without `--cpu` or `--gpu`, a cold check first runs on the CPU on the built-in interpreter ([below](#the-interpreter-and-the-cpu-backends)), which answers a small model itself. A check the interpreter promotes, or a model already in the cache, runs on the GPU when there is one and the model can run there, and on the CPU's Cranelift JIT otherwise, with a note listing what kept it off the GPU. `--gpu` goes straight to the GPU, skipping the interpreter.
 
 ### What a check needs

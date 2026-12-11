@@ -28,7 +28,7 @@ use crate::eval::{
 use crate::ir::{Bi, Expr, PathEl};
 use crate::level::{self, Level, LevelSemantics, Outer};
 use crate::load::RecordOrder;
-use crate::value::{Atom, Budget, Lazy, Value};
+use crate::value::{Atom, Budget, Dom, Lazy, Value, eq};
 use crate::{cbor, formats};
 
 /// Whether a check may change what lies outside the spec: write files and start processes,
@@ -106,6 +106,10 @@ pub enum Java {
     /// normalizes it, where its definition CHOOSEs among every common prefix
     LongestCommonPrefix,
     IsABag,
+    BagIn,
+    CopiesIn,
+    BagCardinality,
+    BagCup,
     /// Functions' IsInjective, which TLC's Java also computes for a set of records `[a : S]`
     /// over the sets it lists, where the definition fails on `DOMAIN`
     IsInjective,
@@ -199,6 +203,10 @@ const TABLE: &[(&str, &str, Java, usize)] = &[
     ),
     ("VectorClocks", "CausalOrder", Java::CausalOrder, 4),
     ("Bags", "IsABag", Java::IsABag, 1),
+    ("Bags", "BagIn", Java::BagIn, 2),
+    ("Bags", "CopiesIn", Java::CopiesIn, 2),
+    ("Bags", "BagCardinality", Java::BagCardinality, 1),
+    ("Bags", "\\oplus", Java::BagCup, 2),
     ("Functions", "IsInjective", Java::IsInjective, 1),
     ("TLCExt", "AssertError", Java::AssertError, 2),
     ("TLCExt", "TLCDefer", Java::TlcDefer, 1),
@@ -291,8 +299,8 @@ impl Java {
         match self {
             Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | NodeOfRingNetwork | PointOnLine
             | DyadicReduce | ConnectedComponents | LongestCommonPrefix | IsABag | IsInjective
-            | TlcDefer | BitAnd | BitOr | BitXor | BitNot | BitShiftR | AreConnectedIn
-            | KSubset => true,
+            | BagIn | CopiesIn | BagCardinality | BagCup | TlcDefer | BitAnd | BitOr | BitXor
+            | BitNot | BitShiftR | AreConnectedIn | KSubset => true,
             // these build strings the check may not have interned yet, or apply operators
             // that may, or depend on `-fp` / search state
             ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue
@@ -352,8 +360,9 @@ impl Java {
             Atoi | ToJson | ToJsonArray | ToJsonObject | ToCbor | FromCbor | SvgElemToString
             | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs | DyadicReduce
             | ConnectedComponents | CausalOrder | LongestCommonPrefix | IsABag | IsInjective
-            | AssertError | TlcDefer | TlcFp | CounterExample | ToTrace | BitAnd | BitOr
-            | BitXor | BitNot | BitShiftR | AreConnectedIn | KSubset => Reach::Pure,
+            | BagIn | CopiesIn | BagCardinality | BagCup | AssertError | TlcDefer | TlcFp
+            | CounterExample | ToTrace | BitAnd | BitOr | BitXor | BitNot | BitShiftR
+            | AreConnectedIn | KSubset => Reach::Pure,
         }
     }
 }
@@ -760,6 +769,43 @@ impl<'p> Machine<'p> {
             (Java::SetToSeqs, [s]) => self.set_to_seqs(s),
             (Java::LongestCommonPrefix, [s]) => self.longest_common_prefix(s),
             (Java::IsABag, [v]) => Ok(Value::Bool(is_a_bag(v, self.budget())?)),
+            (Java::BagIn | Java::CopiesIn, [element, bag]) => {
+                let mut count = 0;
+                for (key, value) in bag.graph(budget)?.ok_or_else(typed)? {
+                    if eq(element, &key, budget)? {
+                        count = value.as_int()?;
+                        break;
+                    }
+                }
+                Ok(if op == Java::BagIn {
+                    Value::Bool(count > 0)
+                } else {
+                    Value::Int(count)
+                })
+            }
+            (Java::BagCardinality, [bag]) => {
+                let mut total = 0;
+                for (_, count) in bag.graph(budget)?.ok_or_else(typed)? {
+                    total = add_counts(total, count.as_int()?)?;
+                }
+                Ok(Value::Int(total))
+            }
+            (Java::BagCup, [left, right]) => {
+                if !is_a_bag(left, budget)? || !is_a_bag(right, budget)? {
+                    return Err(typed());
+                }
+                let mut entries = left.graph(budget)?.ok_or_else(typed)?;
+                'merge: for (key, count) in right.graph(budget)?.ok_or_else(typed)? {
+                    for (other, current) in &mut entries {
+                        if eq(&key, other, budget)? {
+                            *current = Value::Int(add_counts(current.as_int()?, count.as_int()?)?);
+                            continue 'merge;
+                        }
+                    }
+                    budget.push(&mut entries, (key, count))?;
+                }
+                Value::fun(entries, Dom::Listed, budget)
+            }
             (Java::IsInjective, [v]) => is_injective(v, budget).map(Value::Bool),
             (Java::TlcFp, [v]) => {
                 if self.prog.fp.is_none() {
@@ -3139,6 +3185,20 @@ fn expr_mentions_op_with_env<'p>(
             hit
         }
     }
+}
+
+fn add_counts(total: i64, count: i64) -> R<i64> {
+    if count <= 0 {
+        return Err(Fault::eval(format!(
+            "expected a positive bag count, got {count}"
+        )));
+    }
+    if count > i64::from(i32::MAX) - total {
+        return Err(Fault::eval(format!(
+            "Overflow when computing {total}+{count}"
+        )));
+    }
+    Ok(total + count)
 }
 
 /// `Bags!IsABag(v)`: `TRUE` iff `v` is a function (sequence, record, or general function)

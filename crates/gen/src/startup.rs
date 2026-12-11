@@ -1716,7 +1716,7 @@ pub(crate) struct CfgValues<'c> {
 
 /// The definitions of `modules` TLC computes in Java, by the module and name each was written
 /// as, wherever an EXTENDS or INSTANCE brought it
-fn java_defs(modules: &[Module]) -> HashSet<String> {
+fn java_defs(modules: &[Module], uses: &Uses) -> HashSet<String> {
     modules
         .iter()
         .flat_map(|m| {
@@ -1727,7 +1727,8 @@ fn java_defs(modules: &[Module]) -> HashSet<String> {
                     .map_or((m.name.as_str(), d.name.as_str()), |(om, on)| {
                         (om.as_str(), on.as_str())
                     });
-                crate::bundled::java_computed(om, on).then(|| d.name.clone())
+                (uses.java_modules.contains(om) && crate::bundled::java_computed(om, on))
+                    .then(|| d.name.clone())
             })
         })
         .collect()
@@ -1783,7 +1784,7 @@ pub(crate) fn new_gen<'a>(
         .map(|(m, _, _)| m.as_str())
         .chain(scoped_values.iter().map(|s| s.module.as_str()))
         .collect();
-    let natives = bundled::natives(modules, &uses.builtin_text, &substituted, &scoped);
+    let natives = bundled::natives(modules, uses, &substituted, &scoped);
     let evaluated = bundled::builtins(modules, &uses.builtin_text);
     // each final definition's fresh variables; a name two modules share is refused above
     let fresh_sets: HashMap<String, Rc<HashSet<String>>> = modules
@@ -1830,7 +1831,7 @@ pub(crate) fn new_gen<'a>(
             cfg_named: cfg.named().map(String::from).collect(),
             java_methods,
             skipped_defs,
-            java_defs: java_defs(modules),
+            java_defs: java_defs(modules, uses),
             cfg_hidden: HashSet::new(),
             abstract_vars: std::mem::take(&mut uses.abstract_vars),
             substituted_copies,
@@ -2012,7 +2013,7 @@ pub(crate) fn new_option_gen<'a>(
                 .map(|s| s.module.as_str()),
         )
         .collect();
-    let natives = bundled::natives(&opt.modules, &opt.uses.builtin_text, &substituted, &scoped);
+    let natives = bundled::natives(&opt.modules, &opt.uses, &substituted, &scoped);
     let evaluated = bundled::builtins(&opt.modules, &opt.uses.builtin_text);
     let fresh_sets: HashMap<String, Rc<HashSet<String>>> = opt
         .modules

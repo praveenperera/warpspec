@@ -19,6 +19,9 @@ mod multiplicity;
 #[path = "soundness_audit/shadowing.rs"]
 mod shadowing;
 
+#[path = "soundness_audit/bag_dispatch.rs"]
+mod bag_dispatch;
+
 #[path = "soundness_audit/invariant_order.rs"]
 mod invariant_order;
 

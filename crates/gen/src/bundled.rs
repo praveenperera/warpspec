@@ -7,9 +7,17 @@ use std::rc::Rc;
 use warpspec_modules::source;
 use warpspec_syntax::lower::{Ast, Decl, Def, Module};
 
+use crate::frontend::Uses;
+
 /// The name a refused operator's body is rewritten to call; it is not an identifier, so no
 /// module can define or write it
 pub const JAVA_OVERRIDE: &str = "!java-override";
+
+/// Integer conversion for the selected multiplicity of `BagIn` and `CopiesIn`
+pub const BAG_COUNT: &str = "!bag-count";
+
+/// Validate every input bag before evaluating `BagCardinality` or `(+)`
+pub const CHECK_BAGS: &str = "!check-bags";
 
 /// The name a natively computed operator's body is rewritten to call where a named instance
 /// reads it, which the evaluator's native operators do not reach
@@ -421,6 +429,19 @@ const BUILTIN: &[(&str, &str)] = &[
     ("FiniteSetsExt", "FoldSet"),
 ];
 
+fn owner_of<'a>(modules: &'a [Module], op: &str) -> Option<&'a str> {
+    let module = modules
+        .iter()
+        .rev()
+        .find(|module| module.defs.iter().any(|def| def.name == op))?;
+    Some(
+        module
+            .origins
+            .get(op)
+            .map_or(module.name.as_str(), |(origin, _)| origin.as_str()),
+    )
+}
+
 /// The operators of `BUILTIN` that mean their module's definition where the spec calls them:
 /// those no lowered module defines, and those whose last definition, as a later one replaces
 /// an earlier one, is their module's own with its built-in text (`builtin_text`). A spec's
@@ -430,18 +451,8 @@ pub fn builtins(modules: &[Module], builtin_text: &HashSet<String>) -> HashSet<&
     BUILTIN
         .iter()
         .filter(|(owner, op)| {
-            let last = modules
-                .iter()
-                .rev()
-                .find(|m| m.defs.iter().any(|d| d.name == *op));
-            last.is_none_or(|m| {
-                // a definition a bare INSTANCE brought in is its module of origin's
-                let origin = m
-                    .origins
-                    .get(*op)
-                    .map_or(m.name.as_str(), |(om, _)| om.as_str());
-                origin == *owner && builtin_text.contains(*owner)
-            })
+            owner_of(modules, op)
+                .is_none_or(|origin| origin == *owner && builtin_text.contains(*owner))
         })
         .map(|(_, op)| *op)
         .collect()
@@ -466,9 +477,9 @@ pub fn is_builtin_text(name: &str, src: &str) -> bool {
 /// names the modules whose source is the built-in text; a name in `substituted` (a cfg
 /// `x <- y`) and every operator of a module in `scoped` (a cfg `x <- [M] y`) is left to
 /// its replacement
-pub fn natives(
+pub(crate) fn natives(
     modules: &[Module],
-    builtin_text: &HashSet<String>,
+    uses: &Uses,
     substituted: &HashSet<&str>,
     scoped: &HashSet<&str>,
 ) -> HashSet<&'static str> {
@@ -477,12 +488,9 @@ pub fn natives(
         .filter(|(m, op, binding)| {
             !substituted.contains(op)
                 && !scoped.contains(m)
-                && (*binding == Binding::Operator || builtin_text.contains(*m))
-                && modules
-                    .iter()
-                    .rev()
-                    .find(|x| x.defs.iter().any(|d| d.name == *op))
-                    .is_some_and(|x| x.name == *m)
+                && uses.java_modules.contains(*m)
+                && (*binding == Binding::Operator || uses.builtin_text.contains(*m))
+                && owner_of(modules, op) == Some(*m)
         })
         .map(|(_, op, _)| *op)
         .collect()
@@ -624,13 +632,42 @@ pub fn is_override_error(e: &str) -> bool {
         || e.contains(LET_CFG_OVERRIDE_ERROR)
 }
 
-/// Rewrites the body of each refused operator of `m` to call `JAVA_OVERRIDE` with its name
+fn bag_body(def: &Def) -> Option<Ast> {
+    match (def.name.as_str(), def.params.as_slice()) {
+        ("BagIn" | "CopiesIn", [element, bag]) => {
+            let key = Ast::Ident(element.clone());
+            let bag = Ast::Ident(bag.clone());
+            let domain = Ast::Prefix("DOMAIN", Box::new(bag.clone()));
+            let present = Ast::Bin("\\in", Box::new(key.clone()), Box::new(domain));
+            let value = Ast::App(Box::new(bag), vec![key]);
+            let count = Ast::Apply(BAG_COUNT.into(), vec![value]);
+            let copies = Ast::If(Box::new(present), Box::new(count), Box::new(Ast::Num(0)));
+            Some(if def.name == "BagIn" {
+                Ast::Bin(">", Box::new(copies), Box::new(Ast::Num(0)))
+            } else {
+                copies
+            })
+        }
+        ("BagCardinality", [_]) | ("\\oplus", [_, _]) => {
+            let mut args: Vec<_> = def.params.iter().cloned().map(Ast::Ident).collect();
+            args.push(def.body.clone());
+            Some(Ast::Apply(CHECK_BAGS.into(), args))
+        }
+        _ => None,
+    }
+}
+
+/// Lowers bag count checks and rewrites each refused operator to call `JAVA_OVERRIDE` with its name
 /// and its value parameters, so the generator computes the Java's result on constant
 /// arguments where `const_eval` can, and otherwise refuses a model that evaluates it; one
 /// that never does still generates
-pub fn refuse_overrides(m: &mut Module) {
+pub fn lower_overrides(m: &mut Module) {
     for d in &mut m.defs {
-        if refused(&m.name, &d.name) {
+        let body = if m.name == "Bags"
+            && let Some(body) = bag_body(d)
+        {
+            body
+        } else if refused(&m.name, &d.name) {
             let op = format!("{}!{}", m.name, d.name);
             // an operator parameter is no value, so the call stays refused, but for the
             // operators the evaluator applies its operator arguments for
@@ -640,15 +677,18 @@ pub fn refuse_overrides(m: &mut Module) {
             if passed {
                 args.extend(d.params.iter().map(|p| Ast::Ident(p.clone())));
             }
-            *d = Rc::new(Def {
-                name: d.name.clone(),
-                params: d.params.clone(),
-                op_arity: d.op_arity.clone(),
-                body: Ast::Apply(JAVA_OVERRIDE.into(), args),
-                in_recursive: d.in_recursive,
-                origin: d.origin.clone(),
-            });
-        }
+            Ast::Apply(JAVA_OVERRIDE.into(), args)
+        } else {
+            continue;
+        };
+        *d = Rc::new(Def {
+            name: d.name.clone(),
+            params: d.params.clone(),
+            op_arity: d.op_arity.clone(),
+            body,
+            in_recursive: d.in_recursive,
+            origin: d.origin.clone(),
+        });
     }
 }
 
@@ -657,7 +697,7 @@ pub fn refuse_overrides(m: &mut Module) {
 /// binds its native operators by their unqualified names, and the definitions differ from
 /// the Java, as Bitwise's shiftR does for a negative argument. `builtin_text` names the
 /// modules whose source is the built-in text, without which a helper's Java does not apply
-pub fn refuse_qualified_natives(m: &mut Module, builtin_text: &HashSet<String>) {
+pub(crate) fn refuse_qualified_natives(m: &mut Module, uses: &Uses) {
     for d in &mut m.defs {
         // a definition a bare INSTANCE brought in is bound by the module that wrote it
         let (om, on) = m
@@ -665,11 +705,12 @@ pub fn refuse_qualified_natives(m: &mut Module, builtin_text: &HashSet<String>) 
             .get(&d.name)
             .cloned()
             .unwrap_or_else(|| (m.name.clone(), d.name.clone()));
-        let java = NATIVE.iter().any(|(module, op, binding)| {
-            *module == om
-                && *op == on
-                && (*binding == Binding::Operator || builtin_text.contains(&om))
-        });
+        let java = uses.java_modules.contains(&om)
+            && NATIVE.iter().any(|(module, op, binding)| {
+                *module == om
+                    && *op == on
+                    && (*binding == Binding::Operator || uses.builtin_text.contains(&om))
+            });
         if java {
             *d = Rc::new(Def {
                 name: d.name.clone(),

@@ -771,7 +771,11 @@ fn load_inner(
     // modules (or of any non-standard module they extend/instantiate) are refused; pure TLA+
     // bundled modules (such as `Relation`) not depended on by any loaded Java-backed module are
     // lowered from their actual local source, matching TLC
-    if let Some((owner, dep)) = modified_java_bundled_in(checked.sources(), bundled::source) {
+    if let Some((owner, dep)) =
+        modified_java_bundled_in(checked.sources(), bundled::source, |module, name| {
+            Java::of(module, name).is_some()
+        })
+    {
         let msg = if owner == dep {
             format!(
                 "the local copy of the module {owner}, which differs from the built-in one whose operators TLC computes in Java"
@@ -2215,7 +2219,7 @@ impl<'a> Loader<'a> {
     /// Whether definition `id` was written in a standard or library module warpspec bundles,
     /// some of whose operators TLC computes in Java rather than by their definitions
     fn library_def(&self, id: OpId) -> bool {
-        bundled::source(&self.origins[id as usize].0).is_some()
+        self.standard.library.contains(&self.origins[id as usize].0)
     }
 
     fn def_named(&self, n: &str) -> Option<(OpId, &Rc<Def>)> {
@@ -2373,7 +2377,7 @@ impl<'a> Loader<'a> {
                 {
                     // the built-in modules' definitions are TLC's, whose Java the generator
                     // shares the interpreter's refusal of where a spec reaches it
-                    if bundled::source(&m.name).is_none() {
+                    if !self.standard.library.contains(&m.name) {
                         if ops[e as usize].kept_rec_dom {
                             if let Expr::FuncCons(binds, _) = &ops[e as usize].body {
                                 for b in binds {
@@ -2642,7 +2646,7 @@ impl<'a> Loader<'a> {
                 // a definition a module sees alone keeps its Java under the name it took apart
                 let base = crate::compile::unqualified(name);
                 let written = self.renamed.get(base).map_or(base, |(_, x)| x.as_str());
-                if written != on.as_str() {
+                if written != on.as_str() || !self.standard.library.contains(om) {
                     return None;
                 }
                 let (op, n) = Java::of(om, on)?;
@@ -2825,6 +2829,7 @@ impl<'a> Loader<'a> {
         fresh_names.sort();
         let fresh_names: Vec<String> = fresh_names.into_iter().map(|(_, n)| n).collect();
         let g = Globals {
+            library: &self.standard.library,
             vars: &self.vars,
             consts: &self.consts,
             replace: &self.replace,
@@ -2850,7 +2855,7 @@ impl<'a> Loader<'a> {
             .map(|(id, apart): (usize, Option<Scope>)| {
                 let (d, (om, on), params) = (&self.defs[id], &self.origins[id], &op_params[id]);
                 let mut uses_cfg_replace = self.replaced_defs.contains(&(id as OpId));
-                let body = match crate::compile::java_def_body(om, on, params, true) {
+                let body = match crate::compile::java_def_body(g.library, om, on, params, true) {
                     Some(body) => body,
                     None => match apart {
                         Some(f) => {

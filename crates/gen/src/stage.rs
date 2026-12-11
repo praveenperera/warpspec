@@ -19915,6 +19915,28 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return r;
         }
         match n {
+            crate::bundled::CHECK_BAGS => {
+                let (body, bags) = args.split_last().expect("bag operation body");
+                let values = bags
+                    .iter()
+                    .map(|bag| self.ev(cx, env, bag))
+                    .collect::<R<Vec<_>>>()?;
+                let mut scope = env.clone();
+                for (bag, value) in bags.iter().zip(values) {
+                    let Ast::Ident(name) = bag else {
+                        return Err("expected a bag parameter".into());
+                    };
+                    let valid = self.is_a_bag(cx, &value)?;
+                    if matches!(valid, V::C(CV::Bool(false))) {
+                        return Err(crate::cv::eval_error(
+                            "expected a bag of positive counts".into(),
+                        ));
+                    }
+                    self.check(cx, bv(&valid)?, Kind::Error(Raise::Core));
+                    scope = bind(&scope, name, Bind::Val(value));
+                }
+                return self.ev(cx, &scope, body);
+            }
             crate::bundled::JAVA_OVERRIDE => {
                 let (op, params) = match args {
                     [Ast::Str(op), params @ ..] => (op.as_str(), params),
@@ -20486,6 +20508,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             ("Reduce", [r]) => self.dyadic_reduce(cx, r),
             ("IsABag", [b]) if self.natives.contains("IsABag") => self.is_a_bag(cx, b),
+            (crate::bundled::BAG_COUNT, [count]) => {
+                let count = self.int_in(cx, count.clone(), || Kind::Error(Raise::Core))?;
+                match count {
+                    V::C(CV::Int(_)) | V::I(_) => Ok(count),
+                    _ => Err(crate::cv::eval_error(
+                        "expected an integer bag count".into(),
+                    )),
+                }
+            }
             ("shiftR", [n, k]) if self.natives.contains("shiftR") => self.shift_r(cx, n, k),
             ("Not", [n]) if self.natives.contains("Not") => self.bit_not(cx, n),
             // an interned value is finite, and IsFiniteSet raises FiniteSets' module error on a

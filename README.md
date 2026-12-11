@@ -53,7 +53,7 @@ Model checking completed. No error has been found.
 The depth of the complete state graph search is 5.
 ```
 
-`warpspec check` picks up a matching `.cfg` beside the spec. A small spec finishes on the interpreter; a larger one runs on the GPU when the model fits there, and on the Cranelift JIT otherwise. `CommunityModules`, `TLCExt`, and `Randomization` are built in.
+`warpspec check` picks up a matching `.cfg` beside the spec. A small spec finishes on the interpreter; a larger one runs on the GPU when the model fits there, and on the Cranelift JIT otherwise. `Bags`, `CommunityModules`, `TLCExt`, and `Randomization` are built in. A nested module with the same name uses its own definitions.
 
 ## Commands
 

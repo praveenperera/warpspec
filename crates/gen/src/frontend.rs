@@ -30,6 +30,8 @@ pub(crate) struct Uses {
     pub(crate) substituted_copies: HashSet<(String, String)>,
     /// the modules whose source is the built-in text, wherever it was read from
     pub(crate) builtin_text: HashSet<String>,
+    /// Outermost modules eligible for Java overrides, including local copies
+    pub(crate) java_modules: HashSet<String>,
     /// per module read from a copy that is not the built-in text, the operators TLC
     /// replaces with Java that the copy may define otherwise (`bundled::java_differs`)
     pub(crate) java_differs: HashMap<String, Vec<&'static str>>,
@@ -210,6 +212,8 @@ fn load_option_scopes(
         let mut opt_modules = Vec::new();
         let mut opt_uses = Uses {
             builtin_text: spec_uses.builtin_text.clone(),
+            java_modules: spec_uses.java_modules.clone(),
+            java_differs: spec_uses.java_differs.clone(),
             standard_defs: spec_uses.standard_defs.clone(),
             ..Uses::default()
         };
@@ -429,6 +433,9 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
             }
             Loaded::Ignored(why) => bail!("{shown}: {why}"),
         }
+        if warpspec_sema::shadow::is_java_bundled(&file.name) {
+            uses.java_modules.insert(file.name.to_string());
+        }
         if bundled::is_builtin_text(&file.name, &file.text) {
             uses.builtin_text.insert(file.name.to_string());
         }
@@ -467,11 +474,11 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         }
         sources.add(&file.name, lowered)?;
     }
-    // Check every loaded Java-backed module (top-level and nested, local and built-in) against
+    // Check every loaded Java-backed module (local and built-in) against
     // its full resolved transitive import closure so a changed EXTENDS/INSTANCE or modified
     // imported helper cannot silently diverge from TLC's Java override
     let standard: HashSet<&str> = STANDARD.iter().copied().collect();
-    for name in sources.modules.keys() {
+    for name in &uses.java_modules {
         let differs =
             bundled::java_differs_in(name, &sources.modules, &standard, &uses.builtin_text);
         if !differs.is_empty() {
@@ -543,7 +550,9 @@ fn load(
         .filter(|i| !i.params.is_empty())
         .map(|i| (i.name.clone(), i.params.clone()))
         .collect();
-    bundled::refuse_overrides(&mut m);
+    if uses.java_modules.contains(name) {
+        bundled::lower_overrides(&mut m);
+    }
     if let Some(differs) = uses.java_differs.get(name) {
         bundled::refuse_modified_java(&mut m, differs);
     }
@@ -597,7 +606,7 @@ fn load(
         }
         if !inst.name.is_empty() {
             for g in &mut group {
-                bundled::refuse_qualified_natives(g, &uses.builtin_text);
+                bundled::refuse_qualified_natives(g, uses);
             }
         }
         // the modules whose names the INSTANCE sees: this one and those it extends
@@ -968,7 +977,7 @@ fn expand_let_instances(
                 // expression and action evaluators, so refuse both rather than staging mismatched
                 // bodies or host Java overrides
                 for g in &mut group {
-                    bundled::refuse_qualified_natives(g, &uses.builtin_text);
+                    bundled::refuse_qualified_natives(g, uses);
                     bundled::refuse_let_nullary_overrides(g);
                 }
                 let _ = rename_local_clashes(&mut group, uses, &inst.module, &HashSet::new());
@@ -1303,6 +1312,7 @@ fn rename_local_clashes(
         abstract_vars,
         instance_params,
         standard_defs,
+        java_modules,
         ..
     } = uses;
     // every distinct definition of each name, so copies of one module's definition are no clash
@@ -1386,7 +1396,7 @@ fn rename_local_clashes(
                 |r: std::ops::Range<usize>| m.defs[r].iter().filter(|e| e.name == *x).count() > 1;
             // a natively computed operator is bound by its module and name, which renaming loses;
             // ENABLED's scope is keyed by the module and name, which must stay one definition's
-            if bundled::has_native(&om, &on)
+            if java_modules.contains(&om) && bundled::has_native(&om, &on)
                 || nested_reads(&owner, x)
                 || twice(range)
                 || fresh.contains_key(&(m.name.clone(), x.clone())) && twice(0..m.defs.len())

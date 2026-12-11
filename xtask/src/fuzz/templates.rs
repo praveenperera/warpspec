@@ -367,6 +367,30 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
         }
     }
     let mut cfg_invs = vec!["TypeOK".to_string()];
+    let bag_case = match rng.below(16) {
+        0 => Some((
+            "nested_bags",
+            "---- MODULE Bags ----\nIsABag(B) == FALSE\n====\nINSTANCE Bags",
+            "~IsABag(<<1>>)",
+        )),
+        1 => Some(("bare_bags", "INSTANCE Bags", "~IsABag(1)")),
+        2 => Some((
+            "bag_lookup",
+            "INSTANCE Bags",
+            "BagIn(1, <<n>>) = (n > 0) /\\ CopiesIn(1, <<n>>) = n",
+        )),
+        3 => Some((
+            "bag_total",
+            "INSTANCE Bags",
+            "BagCardinality(<<n>> (+) <<1>>) = n + 1",
+        )),
+        _ => None,
+    };
+    if let Some((feature, module, predicate)) = bag_case {
+        features.insert(feature);
+        let _ = writeln!(body, "{module}\nBagCheck == n >= 0 /\\ {predicate}");
+        cfg_invs.push("BagCheck".into());
+    }
     for (i, (feature, text)) in sample_between(rng, &invs, 1, 3).into_iter().enumerate() {
         features.insert(feature);
         let name = format!("Inv{}", i + 1);
@@ -1606,6 +1630,10 @@ mod tests {
             "tuple_ne",
             "record_ne",
             "domain_drop",
+            "nested_bags",
+            "bare_bags",
+            "bag_lookup",
+            "bag_total",
         ] {
             assert!(o.contains(f), "override never reaches {f}");
         }

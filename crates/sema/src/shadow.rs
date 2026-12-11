@@ -205,10 +205,11 @@ pub fn is_java_bundled(name: &str) -> bool {
 /// text. Returns `Some((java_module, modified_module))` for the first mismatch found. Pure-TLA+
 /// bundled modules not depended on by any loaded `JAVA_BUNDLED` module (such as a local
 /// `Relation.tla` imported only by user code) are allowed and lowered from their own source,
-/// matching TLC.
+/// matching TLC. A standalone module consisting only of native operators needs no TLA+ bodies
 pub fn modified_java_bundled_in<'a>(
     files: &'a [SourceFile],
     bundled_source: impl Fn(&str) -> Option<&'static str>,
+    native: impl Fn(&str, &str) -> bool,
 ) -> Option<(&'a str, &'a str)> {
     use std::collections::{HashMap, HashSet};
 
@@ -216,6 +217,16 @@ pub fn modified_java_bundled_in<'a>(
     for owner in files {
         let owner_name = &*owner.name;
         if is_standard_module(owner_name) || !is_java_bundled(owner_name) {
+            continue;
+        }
+        if owner.module.extends.is_empty()
+            && owner.module.instantiated.is_empty()
+            && owner
+                .module
+                .units
+                .iter()
+                .all(|unit| matches!(unit, Unit::Def(def) if native(owner_name, &def.name.name)))
+        {
             continue;
         }
         let mut visited = HashSet::new();
@@ -557,7 +568,7 @@ mod tests {
         let checked = check_file(&user_path, &lib);
         assert!(checked.accepted(), "{:?}", checked.errors());
         assert_eq!(
-            modified_java_bundled_in(checked.sources(), warpspec_modules::source),
+            modified_java_bundled_in(checked.sources(), warpspec_modules::source, |_, _| false),
             None
         );
 
@@ -578,7 +589,7 @@ mod tests {
         let checked = check_file(&fn_user, &lib);
         assert!(checked.accepted(), "{:?}", checked.errors());
         assert_eq!(
-            modified_java_bundled_in(checked.sources(), warpspec_modules::source),
+            modified_java_bundled_in(checked.sources(), warpspec_modules::source, |_, _| false),
             Some(("Functions", "Folds"))
         );
 

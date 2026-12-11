@@ -16,6 +16,7 @@ use crate::value::{Interner, Value};
 
 /// What a global name means, apart from the locals in scope
 pub(crate) struct Globals<'a> {
+    pub library: &'a std::collections::HashSet<String>,
     pub vars: &'a HashMap<String, u32>,
     /// The cfg's `X = v` values, which take a constant's place or override a definition
     pub consts: &'a HashMap<String, Value>,
@@ -274,11 +275,15 @@ pub(crate) fn java_body(bi: Bi, n: usize) -> Expr {
 /// builtin node so module-level references stay volatile; inside `LET`, `Entry::LetNative` inlines
 /// them directly at each reference site so unused bindings do not trigger trace collection
 pub(crate) fn java_def_body(
+    library: &std::collections::HashSet<String>,
     om: &str,
     on: &str,
     params: &[u32],
     inline_nullary: bool,
 ) -> Option<Expr> {
+    if !library.contains(om) {
+        return None;
+    }
     let java = crate::bundled::refused(om, on)
         || warpspec_sema::shadow::JAVA_DIFFERS
             .iter()
@@ -992,7 +997,8 @@ impl<'a> Compiler<'a> {
                 // refuse referenced 0-arity Java-overridden LET INSTANCE definitions cleanly so
                 // neither expression nor action evaluation can diverge from TLC
                 Some((om, on))
-                    if arities.is_empty() && java_def_body(om, on, &arities, false).is_some() =>
+                    if arities.is_empty()
+                        && java_def_body(self.g.library, om, on, &arities, false).is_some() =>
                 {
                     let why: Rc<str> = Rc::from(format!(
                         "0-arity Java-overridden {om}!{on} inside a LET INSTANCE, where TLC's expression and action evaluators differ"
@@ -1001,7 +1007,7 @@ impl<'a> Compiler<'a> {
                 }
                 // Parameterized LET INSTANCE definitions dispatch through TLC's Java override table
                 Some((om, on)) if !arities.is_empty() => {
-                    match java_def_body(om, on, &arities, false) {
+                    match java_def_body(self.g.library, om, on, &arities, false) {
                         Some(Expr::Unsupported(why)) => {
                             if unqualified(&d.name) == on.as_str()
                                 && let Some((op, n)) = Java::of(om, on)
