@@ -657,16 +657,18 @@ pub(crate) struct StepFaults {
 pub(crate) enum AtomFault {
     /// Evaluating it raised, inside the evaluator, which leaves a call stack
     Raised(Fault),
-    /// Its value is not a Boolean, which TLC rejects once evaluation returns
-    /// (`LNStateAST.eval`, `LNAction.eval`), leaving none
-    NotBoolean(Fault),
+    /// TLC raised it once evaluation returned, leaving none: a predicate or `<<A>>_v`'s A
+    /// whose value is not a Boolean (`LNStateAST.eval`, `LNAction.eval`), or `<<A>>_v`'s two
+    /// values of v that cannot be compared. `[A]_v` is one action to TLC, `A \/ UNCHANGED
+    /// v`, so all of its errors are raised inside the evaluator
+    AfterEval(Fault),
 }
 
 impl AtomFault {
     /// The fault, whichever way the atom failed
     pub fn fault(&self) -> &Fault {
         match self {
-            Self::Raised(f) | Self::NotBoolean(f) => f,
+            Self::Raised(f) | Self::AfterEval(f) => f,
         }
     }
 }
@@ -772,7 +774,7 @@ fn state_atom<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, At
                 .map_err(AtomFault::Raised)?
             {
                 Value::Bool(b) => Ok(b),
-                v => Err(AtomFault::NotBoolean(Fault::eval(format!(
+                v => Err(AtomFault::AfterEval(Fault::eval(format!(
                     "its value is a {}",
                     v.describe()
                 )))),
@@ -819,25 +821,21 @@ fn step_atom<'p>(
 ) -> Result<bool, AtomFault> {
     let env = fresh(&a.env);
     let step = Ctx::succ(Some(s), St::Full(t));
-    let same = |sub| same(m, sub, &env, St::Full(s), St::Full(t)).map_err(AtomFault::Raised);
-    let act = |act| {
-        m.eval(act, &env, &step)
-            .map_err(AtomFault::Raised)?
-            .as_bool()
-            .map_err(AtomFault::NotBoolean)
-    };
+    let value = |e| m.eval(e, &env, &step).map_err(AtomFault::Raised);
     match a.kind {
         AtomKind::Angle { act: e, sub } => {
-            if same(sub)? {
+            let (u, v) =
+                values(m, sub, &env, St::Full(s), St::Full(t)).map_err(AtomFault::Raised)?;
+            if value::eq(&u, &v, m.budget()).map_err(AtomFault::AfterEval)? {
                 return Ok(false);
             }
-            act(e)
+            value(e)?.as_bool().map_err(AtomFault::AfterEval)
         }
         AtomKind::Square { act: e, sub } => {
-            if act(e)? {
+            if value(e)?.as_bool().map_err(AtomFault::Raised)? {
                 return Ok(true);
             }
-            same(sub)
+            same(m, sub, &env, St::Full(s), St::Full(t)).map_err(AtomFault::Raised)
         }
         // tier 0 checks a PROPERTY's top-level [][A]_v as an action property, never as an
         // atom
@@ -849,9 +847,21 @@ fn step_atom<'p>(
 
 /// Whether `sub` has one value on `s` and on `t`
 fn same<'p>(m: &Machine<'p>, sub: &'p Expr, env: &Env<'p>, s: St<'_>, t: St<'_>) -> R<bool> {
+    let (a, b) = values(m, sub, env, s, t)?;
+    value::eq(&a, &b, m.budget())
+}
+
+/// The values of `sub` on `s` and on `t`
+fn values<'p>(
+    m: &Machine<'p>,
+    sub: &'p Expr,
+    env: &Env<'p>,
+    s: St<'_>,
+    t: St<'_>,
+) -> R<(Value, Value)> {
     let a = m.eval(sub, env, &Ctx::succ(None, s))?;
     let b = m.eval(sub, env, &Ctx::succ(None, t))?;
-    value::eq(&a, &b, m.budget())
+    Ok((a, b))
 }
 
 /// `ENABLED <<act>>_sub` on `s`, as TLC's `enabled` computes it: each way `act` completes,

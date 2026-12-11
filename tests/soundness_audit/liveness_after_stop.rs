@@ -296,6 +296,51 @@ Live == []<>p
         counts: (2, 2, 0),
         trace: 2,
     },
+    // `[A]_v` is one action to TLC, `A \/ UNCHANGED v`, so an A that is not a Boolean on the
+    // stutter fails inside the evaluator, leaves a call stack and skips the replay
+    Whole {
+        name: "a [A]_v whose A is not a Boolean after an error computing a successor",
+        tla: "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+vars == <<x>>
+Init == x = 0
+Next == CASE x = 0 -> x' = 1
+Spec == Init /\\ [][Next]_vars
+A == IF x = 1 THEN x' ELSE TRUE
+Live == <>[][A]_x
+====
+",
+        cfg: "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
+        args: &[],
+        exits: exits(255, 255, 255, 255),
+        counts: (2, 2, 0),
+        trace: 2,
+    },
+    // `<<A>>_v` compares v's two values once both evaluations return (`LNAction.eval`), so
+    // values that cannot be compared leave no call stack, and TLC replays: 75
+    Whole {
+        name: "a <<A>>_v whose v cannot be compared across a kept step after an error",
+        tla: "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+vars == <<x>>
+Init == x = 0
+Next == \\/ x = 0 /\\ x' = 1
+        \\/ x = 1 /\\ x' = 2
+        \\/ x = 1 /\\ x' = CHOOSE v \\in {} : TRUE
+        \\/ x = 2 /\\ UNCHANGED x
+Spec == Init /\\ [][Next]_vars
+v == IF x = 2 THEN TRUE ELSE x
+Live == []<><<x > 5>>_v
+====
+",
+        cfg: "SPECIFICATION Spec\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
+        args: &[],
+        exits: exits(75, 75, 75, 75),
+        counts: (3, 3, 1),
+        trace: 2,
+    },
     // under a VIEW TLC reads the tableau on each successor Next generated: (2, 1) shares
     // (2, 0)'s view but raises, so TLC skips its replay. Tier 0 cannot tell whether TLC's
     // node reaches the atom, so it refuses
