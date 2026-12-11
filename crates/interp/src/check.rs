@@ -2771,6 +2771,26 @@ impl<'m, 'p> Search<'m, 'p> {
                 cont.stopped_raising(crate::diag::ContinueRaise { own, replay });
                 return Ok(Some((Verdict::Continued(cont.finish()), None)));
             }
+            // `-continue` reports the failures it met before an invariant's error on a pruned
+            // successor, which stops it with the error's own class, as without `-continue`
+            if self.cont.as_ref().is_some_and(|c| !c.is_empty())
+                && let Failure::Invariant(k, At::Pruned { .. }, Breach::Error { raised, .. }) = &f
+            {
+                let raised = raised.kind().unwrap_or(RaisedKind::Core);
+                let name = self.prog.invariants[*k].0.clone();
+                let (_, trace) = self.failed_after(f, replay)?;
+                let mut snap = self.stats.clone();
+                snap.depth = self.depth();
+                let mut cont = self.cont.take().expect("checked Some");
+                cont.record(
+                    crate::diag::ContinueKind::PrunedInvariantError { name, raised },
+                    depth + 1,
+                    (depth, at as u64, count),
+                    Some(snap),
+                    || trace,
+                );
+                return Ok(Some((Verdict::Continued(cont.finish()), None)));
+            }
             if self.cont.as_ref().is_some_and(|c| !c.is_empty())
                 && let Failure::Next(broken) = &f
             {

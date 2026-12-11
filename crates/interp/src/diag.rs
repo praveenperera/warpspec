@@ -380,6 +380,11 @@ pub enum ContinueKind {
         name: String,
         initial: bool,
     },
+    /// An invariant's error on a successor the constraints prune, with its class
+    PrunedInvariantError {
+        name: String,
+        raised: warpspec_abi::RaisedKind,
+    },
     InitError {
         message: String,
     },

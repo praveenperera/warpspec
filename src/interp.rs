@@ -34,11 +34,12 @@ use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, GenFlags, Ints, Lowering};
 use crate::outcome::{
     BfsTotals, CheckStage, ContinuedRaise, EvalError, EvaluatedOn, InitTotals, InvariantReplay,
-    Lasso, Raised, SearchStats, Stats, Stop, StopKind, StopTotals, Verdict,
+    Lasso, PrunedCause, Raised, SearchStats, Stats, Stop, StopKind, StopTotals, Verdict,
 };
 use crate::report::{Draft, Mode};
 use crate::runtime;
 use crate::symmetry_liveness::{SymmetryLiveness, SymmetryRun, UnderSymmetry};
+use warpspec_abi::RaisedKind;
 use warpspec_abi::check_order::CheckMode;
 use warpspec_interp::InvariantErrorAt;
 
@@ -1438,6 +1439,16 @@ fn verdict(
                                 },
                             }),
                         },
+                        warpspec_interp::ContinueKind::PrunedInvariantError { name, raised } => {
+                            crate::outcome::Failure::PrunedEvaluation {
+                                name,
+                                cause: match raised {
+                                    RaisedKind::Assert => PrunedCause::Assert,
+                                    RaisedKind::Module => PrunedCause::Module,
+                                    RaisedKind::Core | RaisedKind::Undefined => PrunedCause::Eval,
+                                },
+                            }
+                        }
                         warpspec_interp::ContinueKind::InitError { message } => {
                             crate::outcome::Failure::Init(message)
                         }

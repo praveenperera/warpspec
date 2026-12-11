@@ -282,6 +282,58 @@ fn continue_stops_at_a_pruned_successors_error_with_its_class() {
     }
 }
 
+/// `-continue` reports the violations it met before an invariant's error on a pruned
+/// successor, then stops with that error's own class, as TLC's does; `check --continue` keeps
+/// both and ranks the violation first
+#[test]
+fn continue_keeps_the_violations_before_a_pruned_successors_error() {
+    for (name, error, want) in [
+        ("EarlierCore", CORE, 75),
+        ("EarlierModule", MODULE, 255),
+        ("EarlierAssert", ASSERT, 14),
+    ] {
+        let c = Case {
+            defs: "Keep == x < 2",
+            inv: format!("IF x = 2 THEN {error} ELSE x # 1"),
+            cfg: "CONSTRAINT Keep\n",
+            ..case(name, "x' = x + 1", &[], (want, want))
+        };
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (tla, cfg) = spec(&c);
+        let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+        for backend in ["interp", "jit"] {
+            let (code, v) = check(&p, &f, backend, &["--continue".to_string()]);
+            let at = format!("{name} --continue on {backend}: {v}");
+            assert_eq!(code, Some(12), "{at}");
+            let found: Vec<(&str, Vec<i64>)> = v["violations"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{at}"))
+                .iter()
+                .map(|f| (f["kind"].as_str().unwrap_or_default(), xs(f)))
+                .collect();
+            assert_eq!(
+                found,
+                [("invariant", vec![0, 1]), ("evaluation", vec![0, 1, 2])],
+                "{at}"
+            );
+        }
+        for backend in CONTINUE {
+            let (code, text) = tlc(dir.path(), backend, &["-continue", c.name]);
+            let at = format!("{name} -continue on {backend}: {text}");
+            assert_eq!(code, Some(want), "{at}");
+            let violated = text.find("Error: Invariant Inv is violated.");
+            let failed = text.find("Error: Evaluating invariant Inv failed.");
+            assert!(violated.is_some() && violated < failed, "{at}");
+            assert!(
+                text.contains(
+                    "3 states generated, 2 distinct states found, 0 states left on queue."
+                ),
+                "{at}"
+            );
+        }
+    }
+}
+
 /// A sibling the replay finds seen, or one generated before the failing successor, raises
 /// nothing in it; a pruned sibling's invariant raises in it, as TLC checks those every time
 #[test]
