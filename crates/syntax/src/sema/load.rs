@@ -160,6 +160,8 @@ fn probe_paths(
         resolved_files: Vec::new(),
         searched_files: Vec::new(),
         skipped: Some(HashSet::new()),
+        validated_units: HashSet::new(),
+        validation_errors: Vec::new(),
     };
     let beside: Vec<&str> = library.beside_root().iter().map(String::as_str).collect();
     let extra: Vec<&str> = extra.into_iter().collect();
@@ -211,11 +213,12 @@ fn load_with(
         resolved_files: Vec::new(),
         searched_files: Vec::new(),
         skipped: None,
+        validated_units: HashSet::new(),
+        validation_errors: Vec::new(),
     };
     let beside: Vec<&str> = library.beside_root().iter().map(String::as_str).collect();
     let extra: Vec<&str> = extra.into_iter().collect();
     spec.load(&stem, path, root_src, &extra, &beside)
-        .map_err(|error| vec![error])
 }
 
 /// Reads a module file as SANY's reader does, decoding malformed UTF-8 to U+FFFD, which no
@@ -280,6 +283,10 @@ struct Spec {
     /// past such a module for every file the spec's other imports resolve to, holding the
     /// names it could not load, which no context binds
     skipped: Option<HashSet<Rc<str>>>,
+    /// Units already passed through `validate_pcal_unit`
+    validated_units: HashSet<usize>,
+    /// Non-aborting parse-phase errors from `SpecObj.validateParseUnit`, checked after `loadSpec`
+    validation_errors: Vec<Diagnostic>,
 }
 
 /// What the next pass of `loadSpec`'s loop resolves
@@ -296,8 +303,13 @@ impl Spec {
         root_src: String,
         extra: &[&str],
         beside: &[&str],
-    ) -> Result<Vec<SourceFile>, Diagnostic> {
-        let root_unit = self.parse_unit(root, Cow::Owned(root_src), false, Some(path.into()))?;
+    ) -> Result<Vec<SourceFile>, Vec<Diagnostic>> {
+        let root_unit = self
+            .parse_unit(root, Cow::Owned(root_src), false, Some(path.into()))
+            .map_err(|e| vec![e])?;
+        if self.skipped.is_none() {
+            self.validate_pcal_unit(root_unit);
+        }
         let root_mod = self.units[root_unit].root;
         // a module loaded beside the root is a dependency, so it loads first and a cycle
         // through it is refused, the root module itself named so included, as TLC refuses
@@ -344,13 +356,18 @@ impl Spec {
                             skipped.insert(name);
                             continue;
                         }
-                        None => return Err(e),
+                        None => return Err(vec![e]),
                     },
                 },
             };
             let referrer = self.mods[extender].unit;
             match next {
-                Next::Extension => self.units[referrer].extendees.push(unit),
+                Next::Extension => {
+                    if self.skipped.is_none() {
+                        self.validate_pcal_unit(unit);
+                    }
+                    self.units[referrer].extendees.push(unit);
+                }
                 Next::Instantiation => self.units[referrer].instancees.push(unit),
             }
             if let Err(e) = self.non_circularity(unit) {
@@ -359,7 +376,7 @@ impl Spec {
                         skipped.insert(name);
                         continue;
                     }
-                    None => return Err(e),
+                    None => return Err(vec![e]),
                 }
             }
             let unit_root = self.units[unit].root;
@@ -376,6 +393,9 @@ impl Spec {
                 }
             }
         }
+        if self.skipped.is_none() && !self.validation_errors.is_empty() {
+            return Err(std::mem::take(&mut self.validation_errors));
+        }
         let order = self.dependencies(root_unit);
         let mut units: Vec<Option<ParseUnit>> = std::mem::take(&mut self.units)
             .into_iter()
@@ -385,6 +405,32 @@ impl Spec {
             .into_iter()
             .filter_map(|unit| units[unit].take().map(|unit| unit.file))
             .collect())
+    }
+
+    /// SANY's `SpecObj.validateParseUnit` / `pcal.Validator.validate`: checks the parse-time
+    /// `ParseAlgorithm.uncomment` error condition (`ValidationResult.ERROR_ENCOUNTERED`), which
+    /// is the only validation outcome that turns into a parse-phase error rather than a warning
+    fn validate_pcal_unit(&mut self, unit: usize) {
+        if !self.validated_units.insert(unit) {
+            return;
+        }
+        let file = &self.units[unit].file;
+        let range = file.module.range;
+        if pcal_uncomment_fails(&file.text, range.begin_line, range.end_line) {
+            let diagnostic = Diagnostic::new(
+                Phase::Parse,
+                file.name.to_string(),
+                None,
+                format!(
+                    "An unexpected problem was encountered attempting to validate the specification for {}",
+                    file.name
+                ),
+            )
+            .in_file(file.path.clone());
+            if !self.validation_errors.contains(&diagnostic) {
+                self.validation_errors.push(diagnostic);
+            }
+        }
     }
 
     /// `findOrCreateParsedUnit` for a name no context resolves: the file `Name.tla` in the
@@ -835,4 +881,151 @@ fn is_module_header(line: &str, name: &str) -> bool {
     };
     let dashes = tail.trim_start_matches(space);
     dashes.len() >= 3 && dashes.chars().all(|c| c == '-')
+}
+
+/// Ports SANY's `pcal.Validator.validate` + `pcal.ParseAlgorithm.uncomment`: returns true iff
+/// `ParseAlgorithm.uncomment` throws `ParseAlgorithmException` (producing
+/// `ValidationResult.ERROR_ENCOUNTERED`), which `SpecObj.validateParseUnit` records as a
+/// parse-phase error
+fn pcal_uncomment_fails(text: &str, begin_line: u32, end_line: u32) -> bool {
+    let mut seen_algo = false;
+    let mut lines = Vec::new();
+    for (idx, line) in java_lines(text).enumerate() {
+        let line_no = (idx + 1) as u32;
+        if line_no < begin_line {
+            continue;
+        }
+        if line_no > end_line {
+            break;
+        }
+        // Validator.java: line.indexOf(PcalParams.BeginAlg.substring(2)) > 0
+        if line.find("algorithm").is_some_and(|pos| pos > 0) {
+            seen_algo = true;
+        }
+        lines.push(line);
+    }
+    if !seen_algo {
+        return false;
+    }
+
+    // pcal.trans.removeTabs: expand tabs to 8-col stops (UTF-16 units) and append one space
+    let detabbed: Vec<String> = lines
+        .iter()
+        .map(|old_line| {
+            let mut out = String::with_capacity(old_line.len() + 1);
+            let mut col = 0usize;
+            for ch in old_line.chars() {
+                if ch == '\t' {
+                    let add = 8 - (col % 8);
+                    for _ in 0..add {
+                        out.push(' ');
+                    }
+                    col += add;
+                } else {
+                    out.push(ch);
+                    col += ch.len_utf16();
+                }
+            }
+            out.push(' ');
+            out
+        })
+        .collect();
+
+    let mut alg_line = 0usize;
+    let mut alg_col = 0usize;
+    let mut found_begin = false;
+    while alg_line < detabbed.len() && !found_begin {
+        let line = &detabbed[alg_line];
+        if !line.is_empty() && line.bytes().all(|b| b == b'=') {
+            break;
+        }
+        if let Some(pos) = line.find("--algorithm") {
+            alg_col = line[..pos].chars().count() + "--algorithm".len();
+            found_begin = true;
+        } else if let Some(pos) = line.find("--fair") {
+            alg_col = line[..pos].chars().count() + "--fair".len();
+            found_begin = true;
+        } else {
+            alg_line += 1;
+        }
+    }
+
+    let translation_line = find_token_pair(&detabbed, 0, "BEGIN", "TRANSLATION");
+    let end_start = translation_line.map_or(0, |line| line + 1);
+    let end_translation_line = find_token_pair(&detabbed, end_start, "END", "TRANSLATION");
+    if translation_line.is_none() && end_translation_line.is_none() {
+        return false;
+    }
+    if !found_begin {
+        return false;
+    }
+
+    // ParseAlgorithm.uncomment: scan from (alg_line, alg_col) to the first unmatched `*)`
+    let mut line_idx = alg_line;
+    let mut col = alg_col;
+    let mut comment_depth = 0usize;
+    let mut not_done = true;
+    while not_done && line_idx < detabbed.len() {
+        let chars: Vec<char> = detabbed[line_idx].chars().collect();
+        let mut in_string = false;
+        while not_done && col < chars.len() {
+            let ch = chars[col];
+            if ch == '(' && !in_string && col + 1 < chars.len() && chars[col + 1] == '*' {
+                comment_depth += 1;
+                col += 2;
+            } else if ch == '*' && !in_string && col + 1 < chars.len() && chars[col + 1] == ')' {
+                if comment_depth == 0 {
+                    not_done = false;
+                } else {
+                    comment_depth -= 1;
+                }
+                col += 2;
+            } else if comment_depth == 0 {
+                if in_string {
+                    if ch == '"' {
+                        in_string = false;
+                        col += 1;
+                    } else if ch == '\\' && col + 1 < chars.len() {
+                        col += 2;
+                    } else {
+                        col += 1;
+                    }
+                } else if ch == '\\' && col + 1 < chars.len() && chars[col + 1] == '*' {
+                    break;
+                } else if ch == '"' {
+                    in_string = true;
+                    col += 1;
+                } else {
+                    col += 1;
+                }
+            } else {
+                col += 1;
+            }
+        }
+        if in_string {
+            return true;
+        }
+        col = 0;
+        line_idx += 1;
+    }
+    false
+}
+
+/// Ports `pcal.trans.findTokenPair`: first line at or after `from` where `tok1` is followed by
+/// zero or more spaces and `tok2` (at `tok2`'s first occurrence on that line)
+fn find_token_pair(lines: &[String], from: usize, tok1: &str, tok2: &str) -> Option<usize> {
+    for (i, line) in lines.iter().enumerate().skip(from) {
+        let Some(col) = line.find(tok1) else {
+            continue;
+        };
+        let bytes = line.as_bytes();
+        let mut next = col + tok1.len();
+        while next < bytes.len() && bytes[next] == b' ' {
+            next += 1;
+        }
+        if next < bytes.len() && line.find(tok2) == Some(next) {
+            return Some(i);
+        }
+    }
+    None
 }

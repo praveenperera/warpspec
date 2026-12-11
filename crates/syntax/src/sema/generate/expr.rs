@@ -86,7 +86,7 @@ impl Generator<'_> {
             }
             ExprKind::Name(gid) => {
                 if is_application(gid) {
-                    let sel = Selector::new(gid);
+                    let sel = Selector::new(gid, self);
                     self.selector_to_node(&sel, 0, false, false, cm)?
                 } else if let [elem] = gid.path.as_slice()
                     && let PathKind::Name(ident) = &elem.kind
@@ -109,7 +109,7 @@ impl Generator<'_> {
                         }
                     }
                 } else {
-                    let sel = Selector::new(gid);
+                    let sel = Selector::new(gid, self);
                     let node = self.selector_to_node(&sel, 0, false, false, cm)?;
                     self.recursion_check_appl(node);
                     node
@@ -655,7 +655,7 @@ impl Generator<'_> {
             }
             OpOrExpr::Expr(expr) => match general_id(expr) {
                 Some(gid) => {
-                    let sel = Selector::new(gid);
+                    let sel = Selector::new(gid, self);
                     self.selector_to_node(&sel, expected, false, false, cm)?
                 }
                 None => {

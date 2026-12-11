@@ -58,6 +58,26 @@ fn name(name: &str) -> String {
     spelling(name).unwrap_or(name).to_owned()
 }
 
+/// The lowered name of a formal parameter whose SANY symbol is `bound`: when SANY kept a
+/// non-canonical synonym spelling (`bound != canonical`), no operator use in SANY can resolve
+/// to it because every lookup resolves synonyms first, so lowering gives it a synthetic name
+/// that cannot shadow the canonical operator
+fn param_name(bound: &str, canonical: &str) -> String {
+    if bound != canonical {
+        format!("$syn:{bound}")
+    } else {
+        name(canonical)
+    }
+}
+
+fn op_param_name(p: &ast::Decl) -> String {
+    param_name(p.op_param_name(), &p.name.name)
+}
+
+fn instance_param_name(p: &ast::Decl) -> String {
+    param_name(p.instance_param_name(), &p.name.name)
+}
+
 /// One step from a lowered expression to a direct subexpression, for [`expr_range`]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AstStep {
@@ -401,7 +421,7 @@ impl Lowerer<'_> {
                 DefKind::Instance { params, instance } => {
                     let instance = self.instance(
                         def.name.name.to_string(),
-                        params.iter().map(|p| p.name.name.to_string()).collect(),
+                        params.iter().map(instance_param_name).collect(),
                         instance,
                         def.local,
                     )?;
@@ -533,7 +553,7 @@ impl Lowerer<'_> {
         match &def.kind {
             DefKind::Op { params, body } => Ok(vec![Rc::new(Def {
                 name: def_name,
-                params: params.iter().map(|p| name(&p.name.name)).collect(),
+                params: params.iter().map(op_param_name).collect(),
                 op_arity: params.iter().map(|p| p.arity).collect(),
                 body: self.expr(body)?,
                 in_recursive,
@@ -906,7 +926,7 @@ impl Lowerer<'_> {
                         if !cur_defs.is_empty() {
                             chunks.push(Chunk::Defs(std::mem::take(&mut cur_defs)));
                         }
-                        let ps: Vec<String> = params.iter().map(|p| name(&p.name.name)).collect();
+                        let ps: Vec<String> = params.iter().map(instance_param_name).collect();
                         let inst = self.instance(def.name.name.to_string(), ps, instance, false)?;
                         chunks.push(Chunk::Inst(inst));
                     }

@@ -22,6 +22,8 @@ const LL_SEL: i32 = -4;
 const COLON_SEL: i32 = -5;
 /// `AtSel`: `!@`
 const AT_SEL: i32 = -6;
+/// `UnknownSel`: an unexpected selector token such as `N_IdentifierTuple`
+const UNKNOWN_SEL: i32 = 0;
 
 /// SANY's `Selector`: one entry per `!`-separated element
 pub(super) struct Selector<'a> {
@@ -40,7 +42,7 @@ pub(super) struct Selector<'a> {
 
 impl<'a> Selector<'a> {
     /// `genIdToSelector`
-    pub(super) fn new(gid: &'a GeneralId) -> Self {
+    pub(super) fn new(gid: &'a GeneralId, generator: &mut Generator<'_>) -> Self {
         let mut sel = Selector {
             ops: Vec::new(),
             names: Vec::new(),
@@ -65,6 +67,10 @@ impl<'a> Selector<'a> {
                         "@" => (AT_SEL, s.clone(), range),
                         digits => (digits.parse().unwrap_or(-1), Rc::from("N_StructOp"), range),
                     }
+                }
+                PathKind::IdentTuple => {
+                    generator.error(Some(elem.range), "Unexpected token found.".to_owned());
+                    (UNKNOWN_SEL, Rc::from("N_IdentifierTuple"), elem.range)
                 }
             };
             sel.ops.push(code);

@@ -337,6 +337,8 @@ fn symbol_tokens() -> &'static [(&'static str, Tk)] {
             ("≜", Tk::Def),
             ("(", Tk::LParen),
             (")", Tk::RParen),
+            // SANY's internal DEFBREAK token is also a literal token in TLAplusParserConstants
+            ("-|-", Tk::DefBreak),
             ("[", Tk::LSb),
             ("]_", Tk::ArSb),
             ("]", Tk::RSb),

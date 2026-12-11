@@ -265,7 +265,14 @@ impl Generator<'_> {
         self.push_new_context();
         let params: Vec<NodeId> = params
             .iter()
-            .map(|p| self.formal_param(p.name.name.clone(), p.arity as i32, Some(p.range), true))
+            .map(|p| {
+                self.formal_param(
+                    p.op_param_name().clone(),
+                    p.arity as i32,
+                    Some(p.range),
+                    true,
+                )
+            })
             .collect();
         let name = def.name.name.clone();
         let mut odn = None;
@@ -722,7 +729,7 @@ impl Generator<'_> {
             self.push_new_context();
             for p in params {
                 args.push(self.formal_param(
-                    p.name.name.clone(),
+                    p.instance_param_name().clone(),
                     p.arity as i32,
                     Some(p.range),
                     true,
@@ -963,7 +970,7 @@ impl Generator<'_> {
                     );
                     return Ok(self.nulls().op_arg);
                 };
-                let sel = super::select::Selector::new(gid);
+                let sel = super::select::Selector::new(gid, self);
                 let node = self.selector_to_node(&sel, arity, false, false, cm)?;
                 if matches!(self.graph[node].kind, NodeKind::OpArg(_)) {
                     Ok(node)

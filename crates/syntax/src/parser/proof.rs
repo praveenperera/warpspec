@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use crate::ast::{
-    AssumeProve, AssumeProveOrExpr, Assumption, Decl, Ident, NewKind, NewSymb, Proof, Step,
-    StepBody, TakeOrPick, Theorem,
+    AssumeProve, AssumeProveOrExpr, Assumption, Decl, DeclKind, Ident, NewKind, NewSymb, Proof,
+    Step, StepBody, TakeOrPick, Theorem,
 };
 use crate::lexer::{Kw, StepKind, Tk, Token};
 
@@ -126,6 +126,8 @@ impl<'a> Parser<'a> {
                 range: span(start.range(), name.range),
                 decl: Decl {
                     range: name.range,
+                    raw_name: name.name.clone(),
+                    kind: DeclKind::Ident,
                     name,
                     arity: 0,
                 },
@@ -170,6 +172,8 @@ impl<'a> Parser<'a> {
         }
         Ok(Decl {
             range: span(name.range, end),
+            raw_name: name.name.clone(),
+            kind: DeclKind::Ident,
             name,
             arity,
         })

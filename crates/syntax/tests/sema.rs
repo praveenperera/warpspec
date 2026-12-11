@@ -739,3 +739,229 @@ fn a_diamond_of_extends_copies_assumptions_as_sany_does() {
         ]
     );
 }
+
+#[test]
+fn deeply_nested_except_at_does_not_blow_up_check() {
+    // chained `[... EXCEPT ![i] = @]` expressions expand exponentially in SANY's XML dump,
+    // so checking the spec must stay fast and bounded without computing the dump eagerly
+    let mut expr = "f".to_owned();
+    for i in 0..30 {
+        expr = format!("[{expr} EXCEPT ![{i}] = [@ EXCEPT ![0] = @]]");
+    }
+    let src = format!("---- MODULE DeepExcept ----\nCONSTANT f\nOp == {expr}\n====\n");
+    let dir = write_modules("sema-deep-except", &[("DeepExcept".to_owned(), src)]);
+    let start = std::time::Instant::now();
+    let checked = check_file(&dir.join("DeepExcept.tla"), &Library::new(Vec::new()));
+    let elapsed = start.elapsed();
+    assert!(checked.accepted(), "{:?}", checked.errors());
+    assert!(elapsed.as_secs() < 5, "took {elapsed:?}");
+}
+
+#[test]
+fn qualified_labels_follow_sany_is_label_rule() {
+    let cases: &[(&str, &str, Option<Phase>)] = &[
+        (
+            "QualLabelArgs",
+            "op == \\A x \\in {} : A!B!lbl(x) :: x",
+            None,
+        ),
+        (
+            "QualLabelAppliedPrefix",
+            "op == \\A x \\in {} : A(1)!B!lbl(x) :: x",
+            None,
+        ),
+        ("QualLabelBare", "op == A!lbl :: TRUE", Some(Phase::Parse)),
+        (
+            "QualLabelAt",
+            "op == \\A x \\in {} : A!B!@(x) :: x",
+            Some(Phase::Parse),
+        ),
+    ];
+    for &(name, body, expected) in cases {
+        let src = format!("---- MODULE {name} ----\n{body}\n====\n");
+        let dir = write_modules(&format!("sema-{name}"), &[(name.to_owned(), src)]);
+        let checked = check_file(&dir.join(format!("{name}.tla")), &Library::new(Vec::new()));
+        let got = checked.errors().first().map(|e| e.phase);
+        assert_eq!(got, expected, "{name}: {:?}", checked.errors());
+    }
+}
+
+#[test]
+fn defbreak_token_is_lexed_like_sany() {
+    let cases: &[(&str, &str, Option<Phase>)] = &[
+        ("DefBreakOp", "-|- x == \"s\"", None),
+        ("DefBreakLocal", "LOCAL -|- x == \"s\"", None),
+        ("DefBreakAssumption", "ASSUMPTION -|- x == \"s\"", None),
+        ("DefBreakFcn", "-|- x [ << >> \\in \"s\" ] == \"s\"", None),
+        ("DefBreakPlus", "-|- x ^+ == \"s\"", None),
+        ("DefBreakStar", "-|- x ^* == \"s\"", None),
+        ("DefBreakHash", "-|- x ^# == \"s\"", None),
+        ("DefBreakDouble", "-|- -|- x == \"s\"", Some(Phase::Parse)),
+    ];
+    for &(name, body, expected) in cases {
+        let src = format!("---- MODULE {name} ----\n{body}\n====\n");
+        let dir = write_modules(&format!("sema-{name}"), &[(name.to_owned(), src)]);
+        let checked = check_file(&dir.join(format!("{name}.tla")), &Library::new(Vec::new()));
+        let got = checked.errors().first().map(|e| e.phase);
+        assert_eq!(got, expected, "{name}: {:?}", checked.errors());
+    }
+}
+
+#[test]
+fn formal_operator_param_synonyms_match_sany() {
+    let cases: &[(&str, &str, Option<Phase>)] = &[
+        ("InstPrefixTilde", "M(~ _) == INSTANCE Naturals", None),
+        (
+            "InstPrefixLnot",
+            "M(\\lnot _) == INSTANCE Naturals",
+            Some(Phase::Semantic),
+        ),
+        ("InstInfixAnd", "M(_ /\\ _) == INSTANCE Naturals", None),
+        ("OpPrefixTilde", "Op(~ _) == TRUE", None),
+        ("OpInfixAnd", "Op(_ /\\ _) == TRUE", Some(Phase::Semantic)),
+        ("ConstPrefixTilde", "CONSTANT ~ _", Some(Phase::Semantic)),
+    ];
+    for &(name, body, expected) in cases {
+        let src = format!("---- MODULE {name} ----\n{body}\n====\n");
+        let dir = write_modules(&format!("sema-{name}"), &[(name.to_owned(), src)]);
+        let checked = check_file(&dir.join(format!("{name}.tla")), &Library::new(Vec::new()));
+        let got = checked.errors().first().map(|e| e.phase);
+        assert_eq!(got, expected, "{name}: {:?}", checked.errors());
+    }
+}
+
+#[test]
+fn set_enum_tuple_membership_fails_semantically_like_sany() {
+    let bad = "---- MODULE SetEnumTuple ----\n\
+               CONSTANTS a, e, S\n\
+               THEOREM {<<a, e>> \\in S} = {}\n\
+               OBVIOUS\n\
+               ====\n";
+    let dir = write_modules(
+        "sema-set-enum-tuple",
+        &[("SetEnumTuple".to_owned(), bad.to_owned())],
+    );
+    let checked = check_file(&dir.join("SetEnumTuple.tla"), &Library::new(Vec::new()));
+    let got: Vec<_> = checked
+        .errors()
+        .iter()
+        .map(|e| {
+            (
+                e.phase,
+                e.range
+                    .map(|r| (r.begin_line, r.begin_col, r.end_line, r.end_col)),
+                e.message.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        got,
+        [
+            (
+                Phase::Semantic,
+                Some((3, 10, 3, 17)),
+                "Unexpected token found."
+            ),
+            (
+                Phase::Semantic,
+                Some((3, 10, 3, 17)),
+                "Need name or step number here, not `N_IdentifierTuple'."
+            ),
+        ]
+    );
+
+    // subset-of with a tuple binder and single-ident set-enum membership stay accepted
+    let ok = "---- MODULE SetEnumTupleOk ----\n\
+              CONSTANTS a, S\n\
+              A == {<<x, y>> \\in S : x = y}\n\
+              B == {a \\in S}\n\
+              ====\n";
+    let dir = write_modules(
+        "sema-set-enum-tuple-ok",
+        &[("SetEnumTupleOk".to_owned(), ok.to_owned())],
+    );
+    let checked = check_file(&dir.join("SetEnumTupleOk.tla"), &Library::new(Vec::new()));
+    assert!(checked.accepted(), "{:?}", checked.errors());
+}
+
+#[test]
+fn pcal_uncomment_validation_matches_sany() {
+    let bad = "---- MODULE PcalBad ----\n\
+               x == \"--algorithm foo\"\n\
+               \\* BEGIN TRANSLATION\n\
+               y == x\n\
+               \\* END TRANSLATION\n\
+               ====\n";
+    let dir = write_modules("sema-pcal-bad", &[("PcalBad".to_owned(), bad.to_owned())]);
+    let checked = check_file(&dir.join("PcalBad.tla"), &Library::new(Vec::new()));
+    let errors: Vec<ErrorAt> = checked
+        .errors()
+        .iter()
+        .map(|e| {
+            (
+                e.phase,
+                e.module.as_str(),
+                e.range.map(|r| (r.begin_line, r.begin_col)),
+                e.message.as_str(),
+            )
+        })
+        .collect();
+    assert_eq!(
+        errors,
+        [(
+            Phase::Parse,
+            "PcalBad",
+            None,
+            "An unexpected problem was encountered attempting to validate the specification for PcalBad"
+        )]
+    );
+
+    // an EXTENDS dependency is validated too, while an INSTANCE dependency is not
+    let ext_root = "---- MODULE PcalExtRoot ----\nEXTENDS PcalBad\nz == y\n====\n";
+    let dir = write_modules(
+        "sema-pcal-ext",
+        &[
+            ("PcalBad".to_owned(), bad.to_owned()),
+            ("PcalExtRoot".to_owned(), ext_root.to_owned()),
+        ],
+    );
+    let checked = check_file(&dir.join("PcalExtRoot.tla"), &Library::new(Vec::new()));
+    assert!(!checked.accepted());
+    assert_eq!(checked.errors()[0].phase, Phase::Parse);
+    assert_eq!(checked.errors()[0].module, "PcalBad");
+
+    let inst_root = "---- MODULE PcalInstRoot ----\nI == INSTANCE PcalBad\nz == I!y\n====\n";
+    let dir = write_modules(
+        "sema-pcal-inst",
+        &[
+            ("PcalBad".to_owned(), bad.to_owned()),
+            ("PcalInstRoot".to_owned(), inst_root.to_owned()),
+        ],
+    );
+    let checked = check_file(&dir.join("PcalInstRoot.tla"), &Library::new(Vec::new()));
+    assert!(checked.accepted(), "{:?}", checked.errors());
+
+    // without translation markers or inside a valid comment, validation succeeds
+    let no_markers = "---- MODULE PcalNoMarkers ----\nx == \"--algorithm foo\"\n====\n";
+    let dir = write_modules(
+        "sema-pcal-no-markers",
+        &[("PcalNoMarkers".to_owned(), no_markers.to_owned())],
+    );
+    let checked = check_file(&dir.join("PcalNoMarkers.tla"), &Library::new(Vec::new()));
+    assert!(checked.accepted(), "{:?}", checked.errors());
+
+    let valid_comment = "---- MODULE PcalValid ----\n\
+                         (* --algorithm foo\n\
+                         begin skip;\n\
+                         end algorithm; *)\n\
+                         \\* BEGIN TRANSLATION\n\
+                         x == 1\n\
+                         \\* END TRANSLATION\n\
+                         ====\n";
+    let dir = write_modules(
+        "sema-pcal-valid",
+        &[("PcalValid".to_owned(), valid_comment.to_owned())],
+    );
+    let checked = check_file(&dir.join("PcalValid.tla"), &Library::new(Vec::new()));
+    assert!(checked.accepted(), "{:?}", checked.errors());
+}

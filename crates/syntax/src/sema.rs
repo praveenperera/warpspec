@@ -10,9 +10,10 @@ pub mod level;
 pub mod load;
 
 use std::path::Path;
+use std::sync::OnceLock;
 
 use crate::diag::{Diagnostic, Phase};
-use crate::{Checked, Library, dump};
+use crate::{Checked, Library};
 use graph::{Graph, Loc};
 
 /// SANY's `Errors`: the errors and warnings found so far; warnings do not reject a spec
@@ -69,7 +70,7 @@ pub fn check(path: &Path, library: &Library) -> Checked {
                 root,
                 diagnostics: errors,
                 warnings: Vec::new(),
-                dump: None,
+                dump: OnceLock::new(),
                 sources: Vec::new(),
                 resolved: None,
             };
@@ -99,12 +100,11 @@ pub fn check(path: &Path, library: &Library) -> Checked {
             .and_then(|f| f.path.clone());
     }
     let accepted = report.is_success();
-    let dump = accepted.then(|| dump::dump(&graph, &modules, &root));
     Checked {
         root,
         diagnostics: report.errors,
         warnings: report.warnings,
-        dump,
+        dump: OnceLock::new(),
         sources: files,
         resolved: accepted.then_some((graph, modules)),
     }

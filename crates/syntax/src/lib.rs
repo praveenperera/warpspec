@@ -500,7 +500,9 @@ pub struct Checked {
     root: String,
     diagnostics: Vec<Diagnostic>,
     warnings: Vec<Diagnostic>,
-    dump: Option<Vec<String>>,
+    /// Computed on demand so checking specs with deeply nested EXCEPT/@ chains does not
+    /// pay the exponential expansion cost of SANY's XML dump unless a caller asks for it
+    dump: std::sync::OnceLock<Vec<String>>,
     sources: Vec<SourceFile>,
     /// The semantic graph and each file's module node in analysis order, when accepted
     resolved: Option<(sema::graph::Graph, Vec<sema::graph::NodeId>)>,
@@ -530,7 +532,11 @@ impl Checked {
     /// The root module's semantic graph as sorted entry lines (see the `dump` module for the
     /// format), or `None` when the spec was rejected
     pub fn dump(&self) -> Option<&[String]> {
-        self.dump.as_deref()
+        let (graph, modules) = self.resolved.as_ref()?;
+        Some(
+            self.dump
+                .get_or_init(|| dump::dump(graph, modules, &self.root)),
+        )
     }
 
     /// The resolved spec, or `None` when it was rejected

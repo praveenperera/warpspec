@@ -30,15 +30,52 @@ pub struct Module {
     pub range: Range,
 }
 
+/// Syntactic form of a [`Decl`]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeclKind {
+    /// `N_IdentDecl`: `x` or `F(_, _)`
+    Ident,
+    /// `N_PrefixDecl`: `~ _`
+    Prefix,
+    /// `N_InfixDecl`: `_ + _`
+    Infix,
+    /// `N_PostfixDecl`: `_ ^+`
+    Postfix,
+}
+
 /// A declared operator's shape: an identifier with `arity` underscores, or an operator symbol
 #[derive(Clone, Debug)]
 pub struct Decl {
-    /// The declared name or symbol
+    /// The declared name or canonical operator symbol
     pub name: Ident,
+    /// The raw token spelling as written in the source (before synonym resolution), which SANY
+    /// keeps for prefix/postfix parameters of operator definitions and all operator parameters
+    /// of parameterized module definitions
+    pub raw_name: Rc<str>,
+    /// Which syntactic declaration form produced this entry
+    pub kind: DeclKind,
     /// How many arguments it takes
     pub arity: usize,
     /// The whole declaration, such as `F(_, _)` or `_ + _`
     pub range: Range,
+}
+
+impl Decl {
+    /// The symbol name SANY binds for this formal parameter in an operator definition
+    /// (`Generator.processOperator`): `N_InfixDecl` resolves synonyms, while `N_PrefixDecl`
+    /// and `N_PostfixDecl` keep the raw token spelling
+    pub fn op_param_name(&self) -> &Rc<str> {
+        match self.kind {
+            DeclKind::Prefix | DeclKind::Postfix => &self.raw_name,
+            DeclKind::Ident | DeclKind::Infix => &self.name.name,
+        }
+    }
+
+    /// The symbol name SANY binds for this formal parameter in a parameterized module
+    /// definition (`Generator.processModuleDefinition`): raw token spelling for every form
+    pub fn instance_param_name(&self) -> &Rc<str> {
+        &self.raw_name
+    }
 }
 
 /// One top-level item of a module body
@@ -425,6 +462,8 @@ pub enum PathKind {
     Args,
     /// `<<`, `>>`, `:`, `@` or a number selecting a subexpression
     Struct(Rc<str>),
+    /// `N_IdentifierTuple` wrapped in an `N_GeneralId` by SANY's `BraceCases` for `{<<a, b>> \in S}`
+    IdentTuple,
 }
 
 /// A possibly qualified name with optional arguments: `I!J!Op(a)`; the last element is the

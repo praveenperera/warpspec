@@ -13,8 +13,8 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use crate::ast::{
-    Decl, Def, DefKind, Fact, Ident, Instance, Lambda, Module, OpOrExpr, QuantBound, Subst, Unit,
-    UseKind, UseOrHide,
+    Decl, DeclKind, Def, DefKind, Fact, Ident, Instance, Lambda, Module, OpOrExpr, QuantBound,
+    Subst, Unit, UseKind, UseOrHide,
 };
 use crate::diag::{Phase, Range};
 use crate::lexer::{Bullet, Kw, OpClass, StepKind, Tk, Token, lex};
@@ -554,6 +554,8 @@ impl<'a> Parser<'a> {
                 }
                 Ok(Decl {
                     range: span(name.range, end),
+                    raw_name: name.name.clone(),
+                    kind: DeclKind::Ident,
                     name,
                     arity,
                 })
@@ -570,10 +572,13 @@ impl<'a> Parser<'a> {
                 class: OpClass::Prefix | OpClass::PrefixMinus,
                 ..
             } => {
+                let raw_name = Rc::from(self.text(tok));
                 let name = self.op_symbol();
                 let end = self.expect(Tk::Us, "_")?;
                 Ok(Decl {
                     name,
+                    raw_name,
+                    kind: DeclKind::Prefix,
                     arity: 1,
                     range: span(tok.range(), end.range()),
                 })
@@ -586,10 +591,13 @@ impl<'a> Parser<'a> {
                         class: OpClass::Infix,
                         ..
                     } => {
+                        let raw_name = Rc::from(self.text(op));
                         let name = self.op_symbol();
                         let end = self.expect(Tk::Us, "_")?;
                         Ok(Decl {
                             name,
+                            raw_name,
+                            kind: DeclKind::Infix,
                             arity: 2,
                             range: span(tok.range(), end.range()),
                         })
@@ -598,10 +606,13 @@ impl<'a> Parser<'a> {
                         class: OpClass::Postfix,
                         ..
                     } => {
+                        let raw_name = Rc::from(self.text(op));
                         let name = self.op_symbol();
                         Ok(Decl {
                             range: span(tok.range(), op.range()),
                             name,
+                            raw_name,
+                            kind: DeclKind::Postfix,
                             arity: 1,
                         })
                     }
@@ -772,6 +783,8 @@ impl<'a> Parser<'a> {
             }
             Ok(Decl {
                 range: span(name.range, end),
+                raw_name: name.name.clone(),
+                kind: DeclKind::Ident,
                 name,
                 arity,
             })
@@ -784,7 +797,7 @@ impl<'a> Parser<'a> {
     fn quant_bound(&mut self) -> PResult<QuantBound> {
         let start = self.peek().range();
         let (names, tuple) = if self.kind() == Tk::Lab {
-            (self.identifier_tuple()?, true)
+            (self.identifier_tuple()?.0, true)
         } else {
             let mut names = vec![self.identifier()?];
             while self.eat(Tk::Comma).is_some() {
@@ -805,9 +818,9 @@ impl<'a> Parser<'a> {
         })
     }
 
-    /// `<< x, y >>` of identifiers
-    fn identifier_tuple(&mut self) -> PResult<Vec<Ident>> {
-        self.expect(Tk::Lab, "<<")?;
+    /// `<< x, y >>` of identifiers, with its full range from `<<` to `>>`
+    fn identifier_tuple(&mut self) -> PResult<(Vec<Ident>, Range)> {
+        let open = self.expect(Tk::Lab, "<<")?;
         let mut names = Vec::new();
         if self.kind() == Tk::Ident {
             names.push(self.identifier()?);
@@ -815,8 +828,8 @@ impl<'a> Parser<'a> {
                 names.push(self.identifier()?);
             }
         }
-        self.expect(Tk::Rab, ">>")?;
-        Ok(names)
+        let close = self.expect(Tk::Rab, ">>")?;
+        Ok((names, span(open.range(), close.range())))
     }
 
     /// `Instantiation`: `INSTANCE M WITH a <- e, ...`
@@ -1036,6 +1049,8 @@ impl<'a> Parser<'a> {
 fn decl_of(ident: Ident) -> Decl {
     Decl {
         range: ident.range,
+        raw_name: ident.name.clone(),
+        kind: DeclKind::Ident,
         name: ident,
         arity: 0,
     }

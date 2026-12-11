@@ -21,7 +21,7 @@ use std::rc::Rc;
 
 use crate::ast::{self, DefKind, Expr, ExprKind, GeneralId, Ident, LetItem, OpOrExpr, PathKind};
 
-use super::{Ast, Def, Lowerer, R, name};
+use super::{Ast, Def, Lowerer, R, name, op_param_name};
 
 /// One `!`-separated element of a selector after the definition it starts from
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -53,6 +53,8 @@ impl Step {
                 "@" => Step::Body,
                 digits => Step::Operand(digits.parse().unwrap_or(0)),
             },
+            // SANY rejects PathKind::IdentTuple during semantic analysis before lowering
+            PathKind::IdentTuple => Step::Name("N_IdentifierTuple".to_owned()),
         }
     }
 
@@ -313,10 +315,7 @@ impl<'e> Target<'e> {
     pub(super) fn def(def: &'e ast::Def) -> Option<Target<'e>> {
         let (params, body) = match &def.kind {
             DefKind::Op { params, body } => (
-                params
-                    .iter()
-                    .map(|p| (name(&p.name.name), p.arity))
-                    .collect(),
+                params.iter().map(|p| (op_param_name(p), p.arity)).collect(),
                 Node::Expr(body),
             ),
             DefKind::Fcn { bounds, body } => (Vec::new(), Node::Fcn(def, bounds, body)),
@@ -646,7 +645,7 @@ impl Lowerer<'_> {
                             n,
                             params
                                 .iter()
-                                .map(|p| Ast::Ident(name(&p.name.name)))
+                                .map(|p| Ast::Ident(op_param_name(p)))
                                 .collect(),
                         ),
                         _ => Ast::Ident(n),

@@ -1258,6 +1258,43 @@ Read == -1 + 2^+
     assert_eq!(x.defs[0].body, id("C"));
 }
 
+#[test]
+fn raw_synonym_operator_params_do_not_shadow_canonical_ops() {
+    // SANY binds raw token spellings (not canonical names) for prefix/postfix parameters of
+    // operator definitions and for all parameters of parameterized INSTANCE definitions, so
+    // a synonym parameter like `_ ⁺` or `_ # _` cannot shadow `^+` or `/=` in the body
+    let m = lower_src(
+        "---- MODULE Test ----\n\
+         a ^+ == 1\n\
+         RawPost(_ ⁺) == 0 ^+\n\
+         CanonPost(_ ^+) == 0 ^+\n\
+         InfixSyn(_ (+) _) == 1 (+) 2\n\
+         M(_ # _) == INSTANCE Target WITH P <- #\n\
+         L == LET N(_ # _) == INSTANCE Target WITH P <- # IN N(1)!X\n\
+         ====\n",
+    );
+    let raw_post = m.defs.iter().find(|d| d.name == "RawPost").unwrap();
+    assert_eq!(raw_post.params, ["$syn:⁺"]);
+    assert_eq!(raw_post.op_arity, [1]);
+    assert_eq!(raw_post.body, Ast::Apply("^+".to_owned(), vec![num(0)]));
+
+    let canon_post = m.defs.iter().find(|d| d.name == "CanonPost").unwrap();
+    assert_eq!(canon_post.params, ["^+"]);
+    assert_eq!(canon_post.op_arity, [1]);
+
+    let infix_syn = m.defs.iter().find(|d| d.name == "InfixSyn").unwrap();
+    assert_eq!(infix_syn.params, ["\\oplus"]);
+    assert_eq!(infix_syn.op_arity, [2]);
+
+    let inst = m.instances.iter().find(|i| i.name == "M").unwrap();
+    assert_eq!(inst.params, ["$syn:#"]);
+
+    let Ast::LetInstance(let_inst, _) = body(&m, "L") else {
+        panic!("expected Ast::LetInstance");
+    };
+    assert_eq!(let_inst.params, ["$syn:#"]);
+}
+
 /// The modules SANY accepts in `results/syntax/sany-parity.tsv`, the parity harness's last run
 fn sany_accepted(root: &Path) -> Vec<PathBuf> {
     let tsv = root.join("results/syntax/sany-parity.tsv");

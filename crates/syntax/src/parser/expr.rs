@@ -211,7 +211,7 @@ impl<'a> Parser<'a> {
                 });
             }
         }
-        let range = span(name.range, body.range);
+        let range = span(label_range, body.range);
         self.stack.push(Elem::Expr(Expr {
             kind: ExprKind::Label {
                 name,
@@ -336,7 +336,7 @@ impl<'a> Parser<'a> {
             Tk::Kw(Kw::Choose) => {
                 self.bump();
                 let (names, tuple) = if self.kind() == Tk::Lab {
-                    (self.identifier_tuple()?, true)
+                    (self.identifier_tuple()?.0, true)
                 } else {
                     (vec![self.identifier()?], false)
                 };
@@ -515,10 +515,13 @@ impl<'a> Parser<'a> {
         let mut kind = None;
         if self.match_fcn_const_from(self.pos) {
             let start = self.peek().range();
-            let (names, tuple) = if self.kind() == Tk::Lab {
-                (self.identifier_tuple()?, true)
+            let (names, tuple, lhs_range) = if self.kind() == Tk::Lab {
+                let (names, range) = self.identifier_tuple()?;
+                (names, true, range)
             } else {
-                (vec![self.identifier()?], false)
+                let id = self.identifier()?;
+                let range = id.range;
+                (vec![id], false, range)
             };
             if !self.kind().is_op("\\in") {
                 return self.unexpected("\\in");
@@ -535,12 +538,20 @@ impl<'a> Parser<'a> {
                 };
                 kind = Some(ExprKind::SubsetOf(Box::new(bound), Box::new(pred)));
             } else {
-                // `{x \in S}` or `{x \in S, ...}`: the first element is the formula x \in S
+                // SANY's BraceCases wraps tn_0 (Identifier or IdentifierTuple) in an N_GeneralId
+                // as the LHS of N_InfixExpr; for IdentifierTuple this passes parsing and fails
+                // semantic analysis in Generator.Selector
                 let lhs = if tuple {
-                    let range = span(start, names.last().map_or(start, |n| n.range));
                     Expr {
-                        range,
-                        kind: ExprKind::Tuple(names.into_iter().map(name_expr).collect()),
+                        range: lhs_range,
+                        kind: ExprKind::Name(GeneralId {
+                            path: vec![PathElem {
+                                kind: PathKind::IdentTuple,
+                                args: None,
+                                range: lhs_range,
+                            }],
+                            range: lhs_range,
+                        }),
                     }
                 } else {
                     name_expr(names.into_iter().next().expect("one name"))
@@ -1175,13 +1186,17 @@ fn label_shape(expr: &Expr) -> Option<(Ident, Vec<Ident>)> {
     let ExprKind::Name(gid) = &expr.kind else {
         return None;
     };
-    let [elem] = gid.path.as_slice() else {
+    let last = gid.path.last()?;
+    // SANY's isLabel rejects a bare N_GeneralId with a non-empty IdPrefix (`A!lbl :: e`),
+    // but accepts any N_OpApplication whose arguments are simple names, ignoring any IdPrefix
+    // on the operator (`A!B!lbl(x) :: e` takes `lbl` as the label name)
+    if gid.path.len() > 1 && last.args.is_none() {
+        return None;
+    }
+    let PathKind::Name(name) = &last.kind else {
         return None;
     };
-    let PathKind::Name(name) = &elem.kind else {
-        return None;
-    };
-    let params = match &elem.args {
+    let params = match &last.args {
         None => Vec::new(),
         Some(args) => args
             .items

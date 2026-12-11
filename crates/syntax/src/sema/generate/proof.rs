@@ -590,7 +590,7 @@ impl Generator<'_> {
                 Fact::Expr(expr) => {
                     let node = match general_id(expr) {
                         Some(gid) => {
-                            let sel = Selector::new(gid);
+                            let sel = Selector::new(gid, self);
                             Some(self.selector_to_node(&sel, 0, true, false, cm)?)
                         }
                         None => self.generate_expression(expr, cm)?,
@@ -606,7 +606,7 @@ impl Generator<'_> {
                 Fact::Expr(expr) => {
                     let node = match general_id(expr) {
                         Some(gid) => {
-                            let sel = Selector::new(gid);
+                            let sel = Selector::new(gid, self);
                             Some(self.selector_to_node(&sel, -1, false, true, cm)?)
                         }
                         None => None,
