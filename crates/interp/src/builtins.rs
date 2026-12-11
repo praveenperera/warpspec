@@ -25,7 +25,7 @@ fn overflow(op: String) -> Fault {
 }
 
 /// The integer value of `v` for a standard-module operator, raising TLC's module `EvalException`
-fn mod_int(v: &Value) -> R<i64> {
+pub(crate) fn mod_int(v: &Value) -> R<i64> {
     v.as_int().map_err(|f| match f {
         Fault::Eval(m) => Fault::Module(m),
         other => other,

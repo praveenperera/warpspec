@@ -772,9 +772,7 @@ fn load_inner(
     // bundled modules (such as `Relation`) not depended on by any loaded Java-backed module are
     // lowered from their actual local source, matching TLC
     if let Some((owner, dep)) =
-        modified_java_bundled_in(checked.sources(), bundled::source, |module, name| {
-            Java::of(module, name).is_some()
-        })
+        modified_java_bundled_in(checked.sources(), bundled::source, Java::overrides)
     {
         let msg = if owner == dep {
             format!(
@@ -4797,9 +4795,12 @@ impl<'b> ModuleNames<'b> for &'b Loader<'_> {
         match self.def_named(n) {
             Some((id, d)) => {
                 let (m, on) = &self.origins[id as usize];
-                match JavaOp::in_module(m, on) {
-                    Some(op) => Global::Java(op),
-                    None => Global::Def(d),
+                if self.standard.library.contains(m)
+                    && let Some(op) = JavaOp::in_module(m, on)
+                {
+                    Global::Java(op)
+                } else {
+                    Global::Def(d)
                 }
             }
             None if self.consts.contains_key(n) => Global::Constant,

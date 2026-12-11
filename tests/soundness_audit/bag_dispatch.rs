@@ -99,3 +99,40 @@ fn bare_instances_keep_their_java_owner() {
         Tlc::Passed((1, 2, 1)),
     );
 }
+
+#[test]
+fn local_bitwise_infix_is_not_a_java_override() {
+    let dir = tempfile::tempdir().unwrap();
+    write_module(dir.path(), "Bitwise", "a & b == 42");
+    let spec = "---- MODULE M ----\nEXTENDS Integers\nINSTANCE Bitwise\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0 /\\ (1 & 2) = 42\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let (tla, conf) = write_spec(dir.path(), "M", spec, cfg);
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        let (code, report) = check(&tla, &conf, backend, &[]);
+        let expected = if backend == "interp" {
+            Tlc::Refused
+        } else {
+            Tlc::Passed((1, 2, 1))
+        };
+        assert_report(backend, code, report, &expected);
+    }
+}
+
+#[test]
+fn replay_preserves_bag_module_errors() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = r"---- MODULE M ----
+EXTENDS Integers, Bags
+VARIABLE x
+Init == x = 0
+Next == x' = 1 \/ (x' = 2 /\ BagCardinality([a \in {1} |-> 0]) = 0)
+Inv == x = 0 \/ (<<1>>[2] = 0)
+====";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let (tla, conf) = write_spec(dir.path(), "M", spec, cfg);
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        let (code, report) = check(&tla, &conf, backend, &[]);
+        let trace = [json!({"x": 0}), json!({"x": 1})];
+        assert_report(backend, code, report, &Tlc::InvReplay(255, &trace, (2, 0)));
+    }
+}

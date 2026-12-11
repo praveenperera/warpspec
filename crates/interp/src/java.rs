@@ -257,6 +257,20 @@ impl Java {
             .map(|&(_, _, j, n)| (j, n))
     }
 
+    /// Whether TLC replaces the operator itself rather than a helper its bundled body calls
+    pub(crate) fn overrides(module: &str, name: &str) -> bool {
+        Self::of(module, name).is_some_and(|(op, _)| {
+            !matches!(
+                op,
+                Self::BitAnd
+                    | Self::BitOr
+                    | Self::BitXor
+                    | Self::TestRandomSetOfSubsets
+                    | Self::RandomSetOfSubsetsSet
+            )
+        })
+    }
+
     /// Whether any Java-overridden operator in `TABLE` has name `op`
     pub fn has_op_name(op: &str) -> bool {
         TABLE.iter().any(|(_, o, ..)| *o == op)
@@ -771,9 +785,9 @@ impl<'p> Machine<'p> {
             (Java::IsABag, [v]) => Ok(Value::Bool(is_a_bag(v, self.budget())?)),
             (Java::BagIn | Java::CopiesIn, [element, bag]) => {
                 let mut count = 0;
-                for (key, value) in bag.graph(budget)?.ok_or_else(typed)? {
+                for (key, value) in bag.graph(budget)?.ok_or_else(not_a_bag)? {
                     if eq(element, &key, budget)? {
-                        count = value.as_int()?;
+                        count = crate::builtins::mod_int(&value)?;
                         break;
                     }
                 }
@@ -785,17 +799,17 @@ impl<'p> Machine<'p> {
             }
             (Java::BagCardinality, [bag]) => {
                 let mut total = 0;
-                for (_, count) in bag.graph(budget)?.ok_or_else(typed)? {
-                    total = add_counts(total, count.as_int()?)?;
+                for (_, count) in bag.graph(budget)?.ok_or_else(not_a_bag)? {
+                    total = add_counts(total, crate::builtins::mod_int(&count)?)?;
                 }
                 Ok(Value::Int(total))
             }
             (Java::BagCup, [left, right]) => {
                 if !is_a_bag(left, budget)? || !is_a_bag(right, budget)? {
-                    return Err(typed());
+                    return Err(not_a_bag());
                 }
-                let mut entries = left.graph(budget)?.ok_or_else(typed)?;
-                'merge: for (key, count) in right.graph(budget)?.ok_or_else(typed)? {
+                let mut entries = left.graph(budget)?.ok_or_else(not_a_bag)?;
+                'merge: for (key, count) in right.graph(budget)?.ok_or_else(not_a_bag)? {
                     for (other, current) in &mut entries {
                         if eq(&key, other, budget)? {
                             *current = Value::Int(add_counts(current.as_int()?, count.as_int()?)?);
@@ -3187,14 +3201,18 @@ fn expr_mentions_op_with_env<'p>(
     }
 }
 
+fn not_a_bag() -> Fault {
+    Fault::module("expected a bag of positive counts")
+}
+
 fn add_counts(total: i64, count: i64) -> R<i64> {
     if count <= 0 {
-        return Err(Fault::eval(format!(
+        return Err(Fault::module(format!(
             "expected a positive bag count, got {count}"
         )));
     }
     if count > i64::from(i32::MAX) - total {
-        return Err(Fault::eval(format!(
+        return Err(Fault::overflow(format!(
             "Overflow when computing {total}+{count}"
         )));
     }

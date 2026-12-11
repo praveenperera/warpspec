@@ -19927,12 +19927,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         return Err("expected a bag parameter".into());
                     };
                     let valid = self.is_a_bag(cx, &value)?;
+                    self.check(cx, bv(&valid)?, Kind::Error(Raise::Module));
                     if matches!(valid, V::C(CV::Bool(false))) {
-                        return Err(crate::cv::eval_error(
-                            "expected a bag of positive counts".into(),
-                        ));
+                        return Ok(V::C(if bags.len() == 1 {
+                            CV::Int(0)
+                        } else {
+                            CV::Tup(vec![])
+                        }));
                     }
-                    self.check(cx, bv(&valid)?, Kind::Error(Raise::Core));
                     scope = bind(&scope, name, Bind::Val(value));
                 }
                 return self.ev(cx, &scope, body);
@@ -20509,12 +20511,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             ("Reduce", [r]) => self.dyadic_reduce(cx, r),
             ("IsABag", [b]) if self.natives.contains("IsABag") => self.is_a_bag(cx, b),
             (crate::bundled::BAG_COUNT, [count]) => {
-                let count = self.int_in(cx, count.clone(), || Kind::Error(Raise::Core))?;
+                let count = self.int_of(cx, count.clone())?;
                 match count {
                     V::C(CV::Int(_)) | V::I(_) => Ok(count),
-                    _ => Err(crate::cv::eval_error(
-                        "expected an integer bag count".into(),
-                    )),
+                    _ => {
+                        self.check(cx, "false".into(), Kind::Error(Raise::Module));
+                        Ok(V::C(CV::Int(0)))
+                    }
                 }
             }
             ("shiftR", [n, k]) if self.natives.contains("shiftR") => self.shift_r(cx, n, k),
@@ -22818,6 +22821,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             match v {
                 V::C(CV::Int(n)) => Ok(V::C(CV::Bool(*n > 0))),
                 V::I(_) => g.arith(cx, ">", v.clone(), V::C(CV::Int(0))),
+                V::H(handle) => {
+                    let count = g.h_try(cx, "i64", "get_int", handle);
+                    Ok(V::B(format!("({count}.1 && {count}.0 > 0)")))
+                }
                 V::E(u, _) => {
                     let sub = u
                         .list
