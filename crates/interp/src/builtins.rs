@@ -699,6 +699,14 @@ impl<'p> Machine<'p> {
                     }),
                     None => Err(Fault::unsupported("TLCGet(\"distinct\")")),
                 },
+                // TLC's ConcurrentTLCTrace.getLevelForReporting: 1 once the model checker exists,
+                // then max(1, max kept state level)
+                Value::Str(s) if s.as_str() == "diameter" => match self.diameter.get() {
+                    Some(d) => int(d as i64, || "the value of TLCGet(\"diameter\")".to_string()),
+                    None => Err(Fault::unsupported(
+                        "TLCGet(\"diameter\") outside a breadth-first search",
+                    )),
+                },
                 v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
                 v => Err(invalid_get_key(&v)),
             },

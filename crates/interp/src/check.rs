@@ -450,6 +450,9 @@ pub struct Report {
     /// `_POSSIBLE`'s register on TLC's workers once the search is done; None when the cfg
     /// names no `_POSSIBLE`
     pub possible: Option<PossibleRegisters>,
+    /// Final values of numeric TLC registers (`TLCSet`/`TLCGet`) as TLA+ text, for
+    /// `POSTCONDITION` evaluation after the search finishes
+    pub regs: BTreeMap<i64, String>,
 }
 
 /// `_POSSIBLE`'s register `"s:_possible"` on TLC's workers once the search is done, in
@@ -854,6 +857,19 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
         Stop::MaybeEval(why) if m.drew.get() => Stop::Unsupported(why),
         e => e,
     })?;
+    let regs = m
+        .regs
+        .borrow()
+        .iter()
+        .filter_map(|(k, v)| match k {
+            crate::eval::Register::Index(id) => {
+                let mut s = String::new();
+                v.write_tla(&mut s);
+                Some((*id, s))
+            }
+            crate::eval::Register::Named(_) => None,
+        })
+        .collect();
     Ok(Report {
         verdict,
         stats,
@@ -866,6 +882,7 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
         coverage,
         dump,
         possible: prog.possible.then(|| possible_registers(&m)),
+        regs,
     })
 }
 
@@ -1243,6 +1260,8 @@ fn run_with<'a>(
         .map(|p| UnderSymmetry {
             tableau: p.tableau_props.clone(),
         });
+    // once TLC's ModelChecker exists (before ASSUMEs), TLCGet("diameter") starts at 1
+    m.diameter.set(Some(1));
     for (at, e) in &prog.assumes {
         let message = match m.eval(e, &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(true)) => continue,
@@ -1431,10 +1450,12 @@ fn unreduced_liveness<'p>(
     ));
     let was_distinct = m.distinct.replace(None);
     let regs = m.regs.borrow().clone();
+    let prev_diameter = m.diameter.replace(None);
     m.level.set(0);
     let r = s.search();
     *m.regs.borrow_mut() = regs;
     m.distinct.set(was_distinct);
+    m.diameter.set(prev_diameter);
     m.effects.set(was);
     if let Some(why) = s.limit.take() {
         return Err(Stop::Limit(why));
@@ -2382,10 +2403,13 @@ impl<'m, 'p> Search<'m, 'p> {
             }
         }
         let id = node_id(index)?;
+        let node_level = node.level;
         self.nodes.push_within_capacity(node);
         self.stats.distinct = self.nodes.len() as u64;
         if self.checks == Checks::All {
             self.m.distinct.set(Some(self.stats.distinct));
+            let d = self.m.diameter.get().unwrap_or(1).max(node_level);
+            self.m.diameter.set(Some(d));
         }
         Ok(id)
     }
@@ -3085,32 +3109,17 @@ impl<'m, 'p> Search<'m, 'p> {
             for &id in new_succs {
                 g.admit_state(self.m, id, &self.nodes[id as usize].state, false)?;
             }
-            if g.has_safety_temporal() {
-                if let Some((property, trace_ids)) = g.expanded_with_safety(self.m, i, new_succs)? {
-                    let mut steps: Vec<Step> = Vec::with_capacity(trace_ids.len());
-                    for (pos, &sid) in trace_ids.iter().enumerate() {
-                        let lbl = if pos == 0 {
-                            None
-                        } else {
-                            let prev = trace_ids[pos - 1];
-                            g.edge_between(prev, sid)
-                                .and_then(|e| g.labels[e].clone())
-                                .or_else(|| self.nodes[sid as usize].action.clone())
-                        };
-                        steps.push((self.nodes[sid as usize].state.clone(), lbl, false));
+            let safety_hit = if g.use_tlc_schedule() {
+                let nodes = &self.nodes;
+                match g.expanded_schedule(self.m, i, |id| nodes[id as usize].level) {
+                    Ok(hit) => hit,
+                    Err(e) => {
+                        let fresh = next_level[next_level_start..].to_vec();
+                        return self.liveness_failed(i, &s, &fresh, e).map(Some);
                     }
-                    let trace = self.render(
-                        &steps,
-                        Head::Property(PropertyKind::SafetyTemporal, &property),
-                    );
-                    return Ok(Some((
-                        Verdict::PropertyViolated {
-                            kind: PropertyKind::SafetyTemporal,
-                            property,
-                        },
-                        Some(trace),
-                    )));
                 }
+            } else if g.has_safety_temporal() {
+                g.expanded_with_safety(self.m, i, new_succs)?
             } else {
                 let res = g
                     .expanded(self.m, i)
@@ -3124,6 +3133,32 @@ impl<'m, 'p> Search<'m, 'p> {
                     let fresh = next_level[next_level_start..].to_vec();
                     return self.liveness_failed(i, &s, &fresh, e).map(Some);
                 }
+                None
+            };
+            if let Some((property, trace_ids)) = safety_hit {
+                let mut steps: Vec<Step> = Vec::with_capacity(trace_ids.len());
+                for (pos, &sid) in trace_ids.iter().enumerate() {
+                    let lbl = if pos == 0 {
+                        None
+                    } else {
+                        let prev = trace_ids[pos - 1];
+                        g.edge_between(prev, sid)
+                            .and_then(|e| g.labels[e].clone())
+                            .or_else(|| self.nodes[sid as usize].action.clone())
+                    };
+                    steps.push((self.nodes[sid as usize].state.clone(), lbl, false));
+                }
+                let trace = self.render(
+                    &steps,
+                    Head::Property(PropertyKind::SafetyTemporal, &property),
+                );
+                return Ok(Some((
+                    Verdict::PropertyViolated {
+                        kind: PropertyKind::SafetyTemporal,
+                        property,
+                    },
+                    Some(trace),
+                )));
             }
         }
         self.within_limits()?;

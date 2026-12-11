@@ -266,6 +266,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             possible::Replay::Stops(s) => Err(s.message()),
             possible::Replay::Unknown(why) => Err(why.clone()),
         }),
+        regs: parse_regs(&req["regs"], &models)?,
     });
 
     let mut results = Vec::new();
@@ -878,6 +879,31 @@ fn ints(v: &Value) -> Result<Vec<(String, CV)>> {
             Ok((k.clone(), CV::Int(i)))
         })
         .collect()
+}
+
+/// Final numeric TLC registers from the request (`{"42": "20"}`), parsed as TLA+ values;
+/// None when the run kept no registers (compiled or simulated runs)
+fn parse_regs(
+    v: &Value,
+    models: &HashSet<String>,
+) -> Result<Option<BTreeMap<i64, Result<CV, String>>>> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    let o = v
+        .as_object()
+        .ok_or_else(|| eyre!("the run's registers are not an object: {v}"))?;
+    let mut regs = BTreeMap::new();
+    for (k, val) in o {
+        let id = k
+            .parse::<i64>()
+            .map_err(|e| eyre!("register key {k} is not an integer: {e}"))?;
+        let text = val
+            .as_str()
+            .ok_or_else(|| eyre!("register {k} is not given as TLA+ text: {val}"))?;
+        regs.insert(id, alias::parse_value(text, models));
+    }
+    Ok(Some(regs))
 }
 
 /// TLC's record for action `name`: the name and where its right-hand side is, or Next's when

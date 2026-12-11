@@ -30,17 +30,37 @@ pub struct Fair {
     pub step: usize,
 }
 
+/// One entry of TLC's `OrderOfSolution.checkAction`, evaluated per `(s0, s1)` step
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ActionCheck {
+    /// A state predicate evaluated on `s0` (from `<>[]P`, `SF`'s `~ENABLED`, etc.)
+    State(usize),
+    /// An action predicate evaluated on `(s0, s1)` (from `[]<>A`, `<>[]A`, `SF`'s `<<A>>_v`)
+    Step(usize),
+    /// Weak fairness `WF_v(A)` = `~ENABLED <<A>>_v \/ <<A>>_v`: evaluates `enabled` on `s0`
+    /// first and short-circuits (skipping `step`) when `enabled` is FALSE
+    Wf { enabled: usize, step: usize },
+}
+
 /// One TLC `OrderOfSolution`, matching `Liveness.processLiveness` and `LiveCheck`: its
 /// `checkAction` atoms (`atom << 1 | step`, 0 for a state atom and 1 for a step atom), its
-/// `checkState` state atoms, and its particle tableau nodes (the first `init_nodes` initial),
-/// each its ordered state predicates as literals `atom << 1 | positive`, cut at its first
-/// constant FALSE. A literal's atom may be a [`Compound`]
+/// structured `action_checks` (preserving `WF`'s short-circuit), its `checkState` state atoms,
+/// and its particle tableau nodes (the first `init_nodes` initial), each its ordered state
+/// predicates as literals `atom << 1 | positive`, cut at its first constant FALSE. A literal's
+/// atom may be a [`Compound`]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Solution {
     pub action: Vec<u32>,
+    pub action_checks: Vec<ActionCheck>,
     pub state: Vec<u32>,
     pub init_nodes: usize,
     pub nodes: Vec<Vec<u32>>,
+    /// Total particles in TLC's `TBGraph` (0 when this solution has no tableau)
+    pub tableau_size: usize,
+    /// Non-empty particle predicate lists without deduplication, the first `raw_init_nodes`
+    /// initial, for faithful effect multiplicity in `TableauLiveChecker`
+    pub raw_init_nodes: usize,
+    pub raw_nodes: Vec<Vec<u32>>,
 }
 
 /// A conjunction (`and`) or disjunction of two state literals TLC evaluates as one tableau
@@ -492,6 +512,7 @@ pub fn build_solutions(
     let mut solutions = Vec::with_capacity(tfbin.len());
     for (tf, pems) in tfbin.into_iter().zip(pembin) {
         let mut action = Vec::new();
+        let mut action_checks = Vec::new();
         let mut state = Vec::new();
         // SPECIFICATION's WF/SF fairness precedes the property conjuncts in TLC's livespec /\ ~prop
         // each merge scans the atoms so far, so it ticks as the tableau's searches do
@@ -499,26 +520,48 @@ pub fn build_solutions(
             tick()?;
             push_uniq(&mut action, (f.enabled as u32) << 1);
             push_uniq(&mut action, ((f.step as u32) << 1) | 1);
+            if f.strong {
+                push_uniq(&mut action_checks, ActionCheck::State(f.enabled));
+                push_uniq(&mut action_checks, ActionCheck::Step(f.step));
+            } else {
+                push_uniq(
+                    &mut action_checks,
+                    ActionCheck::Wf {
+                        enabled: f.enabled,
+                        step: f.step,
+                    },
+                );
+            }
         }
         for pem in pems {
             for a in pem.ae_action.into_iter().chain(pem.ea_action) {
                 tick()?;
                 push_uniq(&mut action, a);
+                let check = if a & 1 != 0 {
+                    ActionCheck::Step((a >> 1) as usize)
+                } else {
+                    ActionCheck::State((a >> 1) as usize)
+                };
+                push_uniq(&mut action_checks, check);
             }
             for s in pem.ae_state {
                 tick()?;
                 push_uniq(&mut state, s);
             }
         }
-        let (init_nodes, nodes) = match tf {
+        let tn = match tf {
             Some(tf) => node_lits(&tf, &mut compounds, tick)?,
-            None => (0, Vec::new()),
+            None => TableauNodes::default(),
         };
         solutions.push(Solution {
             action,
+            action_checks,
             state,
-            init_nodes,
-            nodes,
+            init_nodes: tn.init_nodes,
+            nodes: tn.nodes,
+            tableau_size: tn.tableau_size,
+            raw_init_nodes: tn.raw_init_nodes,
+            raw_nodes: tn.raw_nodes,
         });
     }
     Ok(Schedule {
@@ -528,18 +571,31 @@ pub fn build_solutions(
     })
 }
 
+/// Particle tableau nodes extracted for one [`Solution`]
+#[derive(Default)]
+struct TableauNodes {
+    tableau_size: usize,
+    init_nodes: usize,
+    nodes: Vec<Vec<u32>>,
+    raw_init_nodes: usize,
+    raw_nodes: Vec<Vec<u32>>,
+}
+
 /// The particle tableau of `tf` as literal lists: each node's state predicates in particle
 /// order, a constant TRUE dropped and the list cut at the first constant FALSE, past which
-/// TLC reads nothing; a node that reads nothing, or the same literals as an earlier one, is
-/// left out, as evaluating it again raises nothing new. The initial nodes come first
+/// TLC reads nothing; a node that reads nothing is left out, and `nodes` deduplicates
+/// identical lists while `raw_nodes` keeps every non-empty particle. The initial nodes come first
 fn node_lits(
     tf: &Tf,
     compounds: &mut Compounds,
     tick: &mut dyn FnMut() -> R<()>,
-) -> R<(usize, Vec<Vec<u32>>)> {
+) -> R<TableauNodes> {
     let (init_cnt, pars) = tb_graph(tf, tick)?;
+    let tableau_size = pars.len();
     let mut nodes: Vec<Vec<u32>> = Vec::new();
     let mut init_nodes = 0usize;
+    let mut raw_nodes: Vec<Vec<u32>> = Vec::new();
+    let mut raw_init_nodes = 0usize;
     for (idx, preds) in pars.into_iter().enumerate() {
         let mut lits = Vec::new();
         for p in preds {
@@ -552,6 +608,10 @@ fn node_lits(
         }
         if lits.is_empty() {
             continue;
+        }
+        raw_nodes.push(lits.clone());
+        if idx < init_cnt {
+            raw_init_nodes += 1;
         }
         let mut seen = false;
         for n in &nodes {
@@ -569,7 +629,13 @@ fn node_lits(
             init_nodes += 1;
         }
     }
-    Ok((init_nodes, nodes))
+    Ok(TableauNodes {
+        tableau_size,
+        init_nodes,
+        nodes,
+        raw_init_nodes,
+        raw_nodes,
+    })
 }
 
 #[cfg(test)]
@@ -587,8 +653,29 @@ mod tests {
         let p = Tf::State(0, true);
         let q = Tf::State(1, true);
         let a = Tf::Step(0, true);
-        let one = |init_nodes, nodes: Vec<Vec<u32>>| Solution {
+        #[derive(Debug, PartialEq, Eq)]
+        struct Summary {
+            action: Vec<u32>,
+            action_checks: Vec<ActionCheck>,
+            state: Vec<u32>,
+            init_nodes: usize,
+            nodes: Vec<Vec<u32>>,
+        }
+        let summary = |checks: &[Tf]| -> Vec<Summary> {
+            solutions(checks)
+                .into_iter()
+                .map(|s| Summary {
+                    action: s.action,
+                    action_checks: s.action_checks,
+                    state: s.state,
+                    init_nodes: s.init_nodes,
+                    nodes: s.nodes,
+                })
+                .collect()
+        };
+        let one = |init_nodes, nodes: Vec<Vec<u32>>| Summary {
             action: vec![],
+            action_checks: vec![],
             state: vec![],
             init_nodes,
             nodes,
@@ -596,30 +683,31 @@ mod tests {
 
         // <>P \/ <>Q -> []~P /\ []~Q: single initial node [~P, ~Q]
         let short1 = Tf::or(vec![Tf::eventually(p.clone()), Tf::eventually(q.clone())]).neg();
-        assert_eq!(solutions(&[short1]), vec![one(1, vec![vec![0, 2]])]);
+        assert_eq!(summary(&[short1]), vec![one(1, vec![vec![0, 2]])]);
 
         // <>Q \/ <>P -> []~Q /\ []~P: keeps Q before P even though atom 0 < atom 1
         let short2 = Tf::or(vec![Tf::eventually(q.clone()), Tf::eventually(p.clone())]).neg();
-        assert_eq!(solutions(&[short2]), vec![one(1, vec![vec![2, 0]])]);
+        assert_eq!(summary(&[short2]), vec![one(1, vec![vec![2, 0]])]);
 
         // P ~> Q -> <>(P /\ []~Q): initial node [P, ~Q], non-initial node [~Q]
         let leads = Tf::eventually(Tf::and(vec![p.clone(), Tf::always(q.neg())]));
-        assert_eq!(solutions(&[leads]), vec![one(1, vec![vec![1, 2], vec![2]])]);
+        assert_eq!(summary(&[leads]), vec![one(1, vec![vec![1, 2], vec![2]])]);
 
         // <>P \/ (P ~> Q) -> []~P /\ <>(P /\ []~Q): P /\ ~P clashes, so Q appears in no node
         let short5 = Tf::and(vec![
             Tf::always(p.neg()),
             Tf::eventually(Tf::and(vec![p.clone(), Tf::always(q.neg())])),
         ]);
-        assert_eq!(solutions(&[short5]), vec![one(1, vec![vec![0]])]);
+        assert_eq!(summary(&[short5]), vec![one(1, vec![vec![0]])]);
 
         // []<>P and []<><<A>>_x -> both in solution 0 checkAction, P before A
         let state_goal = Tf::always(Tf::eventually(p.clone())).neg();
         let step_goal = Tf::always(Tf::eventually(a.clone())).neg();
         assert_eq!(
-            solutions(&[state_goal, step_goal.clone()]),
-            vec![Solution {
+            summary(&[state_goal, step_goal.clone()]),
+            vec![Summary {
                 action: vec![0, 1],
+                action_checks: vec![ActionCheck::State(0), ActionCheck::Step(0)],
                 state: vec![],
                 init_nodes: 0,
                 nodes: vec![],
@@ -629,11 +717,12 @@ mod tests {
         // <>P (solution 0 tableau) before []<><<A>>_x (solution 1 checkAction)
         let target_goal = Tf::eventually(p).neg();
         assert_eq!(
-            solutions(&[target_goal, step_goal]),
+            summary(&[target_goal, step_goal]),
             vec![
                 one(1, vec![vec![0]]),
-                Solution {
+                Summary {
                     action: vec![1],
+                    action_checks: vec![ActionCheck::Step(0)],
                     state: vec![],
                     init_nodes: 0,
                     nodes: vec![],

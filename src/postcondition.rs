@@ -442,6 +442,9 @@ pub fn replay_witnesses(
     if let Some(s) = &check.stored_sets {
         req["stored_sets"] = serde_json::json!(s);
     }
+    if let Some(regs) = &check.regs {
+        req["regs"] = json!(regs);
+    }
     req["witness_only"] = match scope {
         WitnessScope::InitialStates => "initial_states",
         WitnessScope::Search => "search",
@@ -503,6 +506,9 @@ pub fn apply_finalizers(
     // the witness log's states are read as the model read them
     if let Some(s) = &check.stored_sets {
         req["stored_sets"] = serde_json::json!(s);
+    }
+    if let Some(regs) = &check.regs {
+        req["regs"] = json!(regs);
     }
     req["dumps"] = dumps
         .iter()

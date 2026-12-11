@@ -29,7 +29,7 @@ use crate::level::{Level, Outer};
 use crate::load::{PropPart, SymmetryLiveness};
 use crate::value::Value;
 
-pub(crate) use warpspec_tableau::tlc_schedule::Fair;
+pub(crate) use warpspec_tableau::tlc_schedule::{ActionCheck, Fair, Schedule};
 
 /// What an atom tests
 pub(crate) type AtomKind<'p> = frontend::AtomKind<&'p Expr>;
@@ -62,6 +62,14 @@ pub(crate) struct Plan<'p> {
     /// and fairness `ENABLED`): those the checks and the fairness read, less
     /// [`Self::tableau_atoms`], matching TLC's `LiveCheck.addNextState` order
     pub source_atoms: Vec<usize>,
+    /// TLC's `OrderOfSolution[]` evaluation schedule, used to replay liveness atoms with
+    /// exact TLC order and multiplicity when the spec calls runtime operators (`Print`,
+    /// `PrintT`, `TLCSet`, `TLCGet`)
+    pub schedule: Schedule,
+    /// Whether liveness atom evaluation should follow `schedule` with effects enabled (when
+    /// the spec calls runtime operators, has no VIEW, and no solution has a multi-node
+    /// tableau whose back-edges TLC's `TableauLiveChecker` would re-expand)
+    pub live_effects: bool,
 }
 
 /// The refusal of PROPERTYs whose temporal conjuncts no behavior can violate
@@ -1291,6 +1299,9 @@ impl<'m, 'p> Build<'m, 'p> {
             .iter()
             .map(|&k| self.atoms.step[k].clone())
             .collect();
+        let live_effects = prog.live_runtime
+            && prog.view.is_none()
+            && plan.schedule.solutions.iter().all(|s| s.tableau_size <= 1);
         Ok(Plan {
             state,
             used_step: (0..step.len()).collect(),
@@ -1300,6 +1311,8 @@ impl<'m, 'p> Build<'m, 'p> {
             tableau_props: plan.tableau_props,
             tableau_atoms,
             source_atoms,
+            schedule: plan.schedule,
+            live_effects,
         })
     }
 }

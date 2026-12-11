@@ -33,7 +33,7 @@ use crate::value::{self, Value};
 
 use warpspec_tableau::SafetyTracker;
 
-use super::formula::{Atom, AtomKind, Plan};
+use super::formula::{ActionCheck, Atom, AtomKind, Plan};
 
 /// The graph as far as the search has gone, and the checks it is for
 pub(crate) struct Recorder<'p> {
@@ -110,6 +110,64 @@ impl<'p> Recorder<'p> {
 
     pub fn has_safety_temporal(&self) -> bool {
         self.has_safety
+    }
+
+    /// Whether this recorder evaluates liveness atoms using TLC's `OrderOfSolution` schedule
+    /// with effects enabled
+    pub fn use_tlc_schedule(&self) -> bool {
+        self.plan.live_effects
+    }
+
+    fn set_state_bit(&mut self, id: u32, atom: usize, val: bool) {
+        let word = &mut self.sbits[id as usize * self.sw + atom / 64];
+        let mask = 1u64 << (atom % 64);
+        if val {
+            *word |= mask;
+        } else {
+            *word &= !mask;
+        }
+    }
+
+    fn set_step_bit(&mut self, edge: usize, atom: usize, val: bool) {
+        let word = &mut self.ebits[edge * self.ew + atom / 64];
+        let mask = 1u64 << (atom % 64);
+        if val {
+            *word |= mask;
+        } else {
+            *word &= !mask;
+        }
+    }
+
+    /// Evaluates one tableau particle's state predicates `lits` on state `id` (`tv`) in
+    /// particle order, stopping at the first FALSE literal (`TBGraphNode.isConsistent`),
+    /// recording each evaluated real state atom's truth value in `self.sbits`
+    fn eval_node_lits(&mut self, m: &Machine<'p>, id: u32, tv: &[Value], lits: &[u32]) -> R<bool> {
+        for &lit in lits {
+            if !self.eval_schedule_lit(m, id, tv, lit)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn eval_schedule_lit(&mut self, m: &Machine<'p>, id: u32, tv: &[Value], lit: u32) -> R<bool> {
+        let atom = (lit >> 1) as usize;
+        let pos = lit & 1 != 0;
+        let first_compound = self.plan.schedule.first_compound;
+        let val = if atom < first_compound {
+            let b = eval_state_live(&self.plan.state[atom], m, tv)?;
+            self.set_state_bit(id, atom, b);
+            b
+        } else {
+            let c = self.plan.schedule.compounds[atom - first_compound];
+            let lhs = self.eval_schedule_lit(m, id, tv, c.parts[0])?;
+            if c.and {
+                lhs && self.eval_schedule_lit(m, id, tv, c.parts[1])?
+            } else {
+                lhs || self.eval_schedule_lit(m, id, tv, c.parts[1])?
+            }
+        };
+        Ok(val == pos)
     }
 
     /// Admits and fallibly reserves room across the recorder's budgeted vectors for `states`
@@ -231,10 +289,28 @@ impl<'p> Recorder<'p> {
     /// and initializes any safety-temporal trackers.
     pub fn init_state(&mut self, m: &Machine<'p>, id: u32, t: &List<Value>) -> R<()> {
         self.admit_state(m, id, t, true)?;
-        let at = id as usize * self.sw;
-        for &k in &self.plan.tableau_atoms {
-            if eval_state(m, &self.plan.state[k], t)? {
-                self.sbits[at + k / 64] |= 1 << (k % 64);
+        if self.plan.live_effects {
+            let prev_level = m.level.replace(1);
+            let n_sols = self.plan.schedule.solutions.len();
+            let mut res = Ok(());
+            'sols: for si in 0..n_sols {
+                let n_init = self.plan.schedule.solutions[si].raw_init_nodes;
+                for ni in 0..n_init {
+                    let lits = self.plan.schedule.solutions[si].raw_nodes[ni].clone();
+                    if let Err(e) = self.eval_node_lits(m, id, t, &lits) {
+                        res = Err(e);
+                        break 'sols;
+                    }
+                }
+            }
+            m.level.set(prev_level);
+            res?;
+        } else {
+            let at = id as usize * self.sw;
+            for &k in &self.plan.tableau_atoms {
+                if eval_state(m, &self.plan.state[k], t)? {
+                    self.sbits[at + k / 64] |= 1 << (k % 64);
+                }
             }
         }
         let sw = self.sw;
@@ -245,6 +321,165 @@ impl<'p> Recorder<'p> {
             });
         }
         Ok(())
+    }
+
+    /// Ends the expansion of `from` following TLC's `LiveCheck.addNextState` schedule
+    /// (`OrderOfSolution[]`) with effects enabled: for each solution, evaluates `checkAction`
+    /// on every deduplicated outgoing edge (stuttering included), then `checkState` on `from`,
+    /// then every tableau node's `isConsistent` on every outgoing target; finally advances any
+    /// safety-temporal trackers
+    pub fn expanded_schedule(
+        &mut self,
+        m: &Machine<'p>,
+        from: u32,
+        levels: impl Fn(u32) -> u64,
+    ) -> R<Option<(String, Vec<u32>)>> {
+        debug_assert!(!self.view);
+        debug_assert_eq!(from as usize + 1, self.off.len());
+        let kept_states = self.states.len();
+        let gen_succs = if self.has_safety {
+            let n_pending = self.pending.len();
+            let mut out = Vec::with_capacity(n_pending);
+            for i in 0..n_pending {
+                let to = self.pending[i].0;
+                if !out.contains(&to) {
+                    out.push(to);
+                }
+            }
+            out
+        } else {
+            Vec::new()
+        };
+        self.pending.push((from, None, None), Some(&m.memory), || {
+            format!("the liveness graph of {kept_states} states")
+        })?;
+        self.pending.sort_by_key_budgeted(
+            Some(&m.memory),
+            || format!("the liveness graph of {kept_states} states"),
+            |&(t, ..)| t,
+        )?;
+        self.pending.dedup_by_key(|&mut (t, ..)| t);
+        let edge_count = self.pending.len();
+        self.room(m, 1, edge_count)?;
+        let edge_start = self.dst.len();
+        for i in 0..edge_count {
+            let (t, label) = (self.pending[i].0, self.pending[i].1.take());
+            let at = self.ebits.len();
+            self.ebits.resize(at + self.ew, 0, Some(&m.memory), || {
+                format!("the liveness graph of {} states", self.states.len())
+            })?;
+            self.dst.push_within_capacity(t);
+            self.labels.push_within_capacity(label);
+        }
+
+        let s0 = self.states[from as usize].clone();
+        let from_level = levels(from);
+        let prev_level = m.level.get();
+        let n_sols = self.plan.schedule.solutions.len();
+        let mut res = Ok(());
+        'sols: for si in 0..n_sols {
+            // 1. oos.checkAction on every outgoing step (s0, s1) in nextStates
+            let n_act = self.plan.schedule.solutions[si].action_checks.len();
+            if n_act > 0 {
+                m.level.set(from_level);
+                for ei in 0..edge_count {
+                    let e = edge_start + ei;
+                    let t = self.dst[e];
+                    let tv = self.states[t as usize].clone();
+                    for ai in 0..n_act {
+                        let ac = self.plan.schedule.solutions[si].action_checks[ai];
+                        match ac {
+                            ActionCheck::State(k) => {
+                                match eval_state_live(&self.plan.state[k], m, &s0) {
+                                    Ok(b) => self.set_state_bit(from, k, b),
+                                    Err(err) => {
+                                        res = Err(err);
+                                        break 'sols;
+                                    }
+                                }
+                            }
+                            ActionCheck::Step(k) => {
+                                match eval_step_live(&self.plan.step[k], m, &s0, &tv) {
+                                    Ok(b) => self.set_step_bit(e, k, b),
+                                    Err(err) => {
+                                        res = Err(err);
+                                        break 'sols;
+                                    }
+                                }
+                            }
+                            ActionCheck::Wf { enabled, step } => {
+                                let en = match eval_state_live(&self.plan.state[enabled], m, &s0) {
+                                    Ok(b) => b,
+                                    Err(err) => {
+                                        res = Err(err);
+                                        break 'sols;
+                                    }
+                                };
+                                self.set_state_bit(from, enabled, en);
+                                if en {
+                                    match eval_step_live(&self.plan.step[step], m, &s0, &tv) {
+                                        Ok(b) => self.set_step_bit(e, step, b),
+                                        Err(err) => {
+                                            res = Err(err);
+                                            break 'sols;
+                                        }
+                                    }
+                                } else {
+                                    self.set_step_bit(e, step, false);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // 2. oos.checkState on s0
+            let n_state = self.plan.schedule.solutions[si].state.len();
+            if n_state > 0 {
+                m.level.set(from_level);
+                for ki in 0..n_state {
+                    let k = self.plan.schedule.solutions[si].state[ki] as usize;
+                    match eval_state_live(&self.plan.state[k], m, &s0) {
+                        Ok(b) => self.set_state_bit(from, k, b),
+                        Err(err) => {
+                            res = Err(err);
+                            break 'sols;
+                        }
+                    }
+                }
+            }
+            // 3. TableauLiveChecker: every tableau node's isConsistent on every s1 in nextStates
+            let n_nodes = self.plan.schedule.solutions[si].raw_nodes.len();
+            for ni in 0..n_nodes {
+                let lits = self.plan.schedule.solutions[si].raw_nodes[ni].clone();
+                for ei in 0..edge_count {
+                    let t = self.dst[edge_start + ei];
+                    let tv = self.states[t as usize].clone();
+                    m.level.set(levels(t));
+                    if let Err(err) = self.eval_node_lits(m, t, &tv, &lits) {
+                        res = Err(err);
+                        break 'sols;
+                    }
+                }
+            }
+        }
+        m.level.set(prev_level);
+        res?;
+        self.pending.clear();
+        self.off.push_within_capacity(self.dst.len());
+        if self.has_safety {
+            let sw = self.sw;
+            let sbits = &self.sbits;
+            for (ci, tr) in self.safety.iter_mut().enumerate() {
+                if let Some(tr) = tr
+                    && let Some(trace) = tr.add_next(from, &gen_succs, |st, a| {
+                        (sbits[st as usize * sw + a as usize / 64] >> (a % 64)) & 1 != 0
+                    })
+                {
+                    return Ok(Some((self.plan.checks[ci].property.clone(), trace)));
+                }
+            }
+        }
+        Ok(None)
     }
 
     /// Evaluates `plan.source_atoms` (`OrderOfSolution.checkState` and fairness `ENABLED`) on
@@ -696,17 +931,35 @@ impl<'p> Recorder<'p> {
         fresh: &[List<Value>],
     ) -> StepFaults {
         let mut out = StepFaults::default();
+        let saved = self
+            .plan
+            .live_effects
+            .then(|| (m.prints.borrow().len(), m.regs.borrow().clone()));
+        let eval_st = |a: &Atom<'p>, st: &[Value]| {
+            if self.plan.live_effects {
+                state_atom(m, a, st)
+            } else {
+                state_atom_raw(m, a, st)
+            }
+        };
+        let eval_sp = |a: &Atom<'p>, from: &[Value], to: &[Value]| {
+            if self.plan.live_effects {
+                step_atom(m, a, from, to)
+            } else {
+                step_atom_raw(m, a, from, to)
+            }
+        };
         for t in steps {
             for &k in &self.plan.used_step {
                 let a = &self.plan.step[k];
-                if let Err(f) = step_atom_raw(m, a, s, t) {
+                if let Err(f) = eval_sp(a, s, t) {
                     out.certain.push((a.label.clone(), f));
                 }
             }
         }
         for &k in &self.plan.source_atoms {
             let a = &self.plan.state[k];
-            if let Err(f) = state_atom_raw(m, a, s) {
+            if let Err(f) = eval_st(a, s) {
                 out.certain.push((a.label.clone(), f));
             }
         }
@@ -714,10 +967,14 @@ impl<'p> Recorder<'p> {
         for t in tableau_on {
             for &k in &self.plan.tableau_atoms {
                 let a = &self.plan.state[k];
-                if let Err(f) = state_atom_raw(m, a, t) {
+                if let Err(f) = eval_st(a, t) {
                     out.conditional.push((a.label.clone(), f));
                 }
             }
+        }
+        if let Some((prints, regs)) = saved {
+            m.prints.borrow_mut().truncate(prints);
+            *m.regs.borrow_mut() = regs;
         }
         out
     }
@@ -728,13 +985,29 @@ fn guarded<T>(m: &Machine<'_>, a: &Atom<'_>, f: impl FnOnce() -> R<T>) -> R<T> {
     let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
     let r = f();
     m.effects.set(was);
-    r.map_err(|e| {
+    guarded_live(a, || r)
+}
+
+/// Maps a liveness atom's evaluation error to an interpreter refusal so the caller's
+/// `liveness_failed` can classify it through `step_faults`
+fn guarded_live<T>(a: &Atom<'_>, f: impl FnOnce() -> R<T>) -> R<T> {
+    f().map_err(|e| {
         Fault::unsupported(format!(
             "an error evaluating the liveness atom {}, which TLC words its own way: {}",
             a.label,
             e.message()
         ))
     })
+}
+
+/// The value of state atom `a` on `s`, leaving `m.effects` unchanged
+fn eval_state_live<'p>(a: &Atom<'p>, m: &Machine<'p>, s: &[Value]) -> R<bool> {
+    guarded_live(a, || eval_state_body(m, a, s))
+}
+
+/// The value of step atom `a` on `(s, t)`, leaving `m.effects` unchanged
+fn eval_step_live<'p>(a: &Atom<'p>, m: &Machine<'p>, s: &[Value], t: &[Value]) -> R<bool> {
+    guarded_live(a, || eval_step_body(m, a, s, t))
 }
 
 /// The value of state atom `a` on `s`

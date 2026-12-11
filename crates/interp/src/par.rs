@@ -57,7 +57,7 @@ pub(crate) fn can_parallelize(prog: &Program, limits: &Limits, has_live: bool) -
     {
         return false;
     }
-    if has_live && prog.view.is_some() {
+    if has_live && (prog.view.is_some() || prog.live_runtime) {
         return false;
     }
     if limits

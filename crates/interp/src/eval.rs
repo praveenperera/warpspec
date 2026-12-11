@@ -616,6 +616,9 @@ pub(crate) struct Machine<'p> {
     /// The count of distinct states kept by the active BFS checker (`theFPSet.size()`),
     /// `Some(n)` during BFS search and `None` at startup, simulation, or unreduced liveness
     pub distinct: Cell<Option<u64>>,
+    /// The maximum state level kept so far by TLC's breadth-first search (`ConcurrentTLCTrace.getLevel`),
+    /// which `TLCGet("diameter")` reads (1 once the model checker exists); None outside BFS
+    pub diameter: Cell<Option<u64>>,
     depth: Cell<u32>,
     /// When evaluation gives up for the caller's time limit, checked every few thousand
     /// steps, so no one enumeration or closure outlasts the limit by much
@@ -785,6 +788,7 @@ impl<'p> Machine<'p> {
             init_regs: RefCell::new(None),
             level: Cell::new(0),
             distinct: Cell::new(None),
+            diameter: Cell::new(None),
             depth: Cell::new(0),
             cutoff,
             ticks: Cell::new(0),

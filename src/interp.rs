@@ -370,6 +370,7 @@ fn after_check(
     trace: bool,
     verdict: &Verdict,
     changed_world: bool,
+    regs: Option<std::collections::BTreeMap<i64, String>>,
 ) -> Result<Option<AfterCheck>, Stop> {
     // `-view` prints the trace as the cfg's VIEW of it, which the generator evaluates
     let view = || {
@@ -404,6 +405,7 @@ fn after_check(
         cache,
         assumed_io: None,
         stored_sets: None,
+        regs,
     }))
 }
 
@@ -1014,6 +1016,7 @@ fn run(
             report.trace.is_some(),
             &v,
             r.changed_world,
+            None,
         )?;
         return Ok(Some(v));
     }
@@ -1305,6 +1308,9 @@ fn run(
     }
     report.possible_registers = r.possible;
     let v = verdict(r.verdict, &r.stats, opts.generator.ints, opts.no_trace);
+    // Only pass final numeric registers when BFS completed cleanly with no trace recovery
+    // (TLC's trace recovery replays Next and may mutate registers before POSTCONDITION)
+    let regs = matches!(v, Verdict::Passed(_)).then_some(r.regs);
     *after = after_check(
         opts,
         generator,
@@ -1312,6 +1318,7 @@ fn run(
         report.trace.is_some() || report.lasso_trace.is_some(),
         &v,
         r.changed_world,
+        regs,
     )?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
     if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut report.trace_text) {

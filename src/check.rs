@@ -1743,6 +1743,7 @@ fn prepare_with_generate(
         cache: cache.clone(),
         assumed_io: None,
         stored_sets: None,
+        regs: None,
     });
 
     report.continue_search = opts.continue_search;

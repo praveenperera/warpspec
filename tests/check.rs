@@ -2697,7 +2697,9 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
 }
 
 /// A print in Next is refused with liveness PROPERTIES whose fairness evaluates Next again,
-/// where TLC's liveness checker prints once more for each evaluation
+/// The compiled pipeline refuses `PrintT` under `WF_x(Next)`, where TLC's liveness checker
+/// evaluates the action again; tier 0 follows TLC's exact `OrderOfSolution` schedule and
+/// reproduces all 4 prints per state before deadlock at `x = 2`
 #[test]
 fn printt_with_fairness_is_refused() {
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -2729,6 +2731,27 @@ fn printt_with_fairness_is_refused() {
             .contains("PrintT with liveness PROPERTIES is not supported"),
         "{v}"
     );
+
+    let t0_out = tier0(&[
+        "check",
+        spec.to_str().unwrap(),
+        cfg.to_str().unwrap(),
+        "--cpu",
+        "--no-cache",
+        "--json",
+    ])
+    .output()
+    .expect("run warpspec tier0");
+    assert_eq!(t0_out.status.code(), Some(11));
+    let tv = json(&t0_out);
+    assert_eq!(tv["result"], "deadlock", "{tv}");
+    let prints: Vec<&str> = tv["prints"]
+        .as_array()
+        .expect("prints")
+        .iter()
+        .map(|p| p.as_str().expect("print string"))
+        .collect();
+    assert_eq!(prints, ["0", "0", "0", "0", "1", "1", "1", "1"], "{tv}");
 }
 
 /// Tree and mutual recursion that walks a ledger the state holds, whose calls may reach

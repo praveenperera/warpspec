@@ -290,6 +290,9 @@ pub struct Finished {
     /// Why the named registers the search wrote are not known, when the spec may write one
     /// outside its ASSUMEs, which `TLCGet("all:named")` would read
     pub named_unknown: Option<String>,
+    /// Final numeric TLC registers (`TLCSet`/`TLCGet`) kept by an exhaustive interpreter run;
+    /// each entry holds the parsed value or why it could not be parsed
+    pub regs: Option<BTreeMap<i64, Result<CV, String>>>,
 }
 
 /// `TLCGet("stats")` of a finished run: each field of TLC's record, in no order, with its
@@ -2122,11 +2125,18 @@ impl Builtins {
             .ok_or("TLCGet in a POSTCONDITION evaluated with no finished run")?;
         let s = match GetKey::of(k) {
             GetKey::Name(s) => s,
-            GetKey::Register(_) => {
-                return Err(format!(
-                    "TLCGet({k}) in a POSTCONDITION reads TLC's registers as the run left them, which warpspec does not keep"
-                ));
-            }
+            GetKey::Register(i) => match &run.regs {
+                Some(regs) => match regs.get(&i) {
+                    Some(Ok(v)) => return Ok(v.clone()),
+                    Some(Err(why)) => return Err(format!("TLCGet({i}) in a POSTCONDITION: {why}")),
+                    None => return Err(eval_error(format!("TLCGet({i}) was undefined."))),
+                },
+                None => {
+                    return Err(format!(
+                        "TLCGet({k}) in a POSTCONDITION reads TLC's registers as the run left them, which warpspec does not keep"
+                    ));
+                }
+            },
             GetKey::Invalid => return Err(invalid_get_key(k)),
         };
         match s {
