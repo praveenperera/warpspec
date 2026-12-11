@@ -404,6 +404,7 @@ impl Report {
                     EvalError::InvariantLevel(n) => ("invariant_level", Some(n.clone())),
                     EvalError::Tautology => ("tautology", None),
                     EvalError::Temporal { .. } => ("temporal_evaluation", None),
+                    EvalError::Spec(_) => ("spec_evaluation", None),
                     EvalError::InitAtom(_) => ("property_evaluation", None),
                     EvalError::InitTemporal { atom, .. } => {
                         ("temporal_evaluation", Some(atom.clone()))
@@ -1261,6 +1262,7 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::InvariantLevel(n)) => format!("Error: The invariant {n} is not a state predicate (one with no primes or temporal operators)."),
         Verdict::Error(EvalError::Tautology) => "Error: Temporal formula is a tautology (its negation is unsatisfiable).".to_string(),
         Verdict::Error(EvalError::Temporal { property, failure }) => format!("Error: Evaluating a constant part of the temporal property {property} failed as TLC builds its tableau: {}", failure.message()),
+        Verdict::Error(EvalError::Spec(m)) => format!("Error: {m}"),
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::InitIncomplete(m)) => format!("Error: {m}"),
         Verdict::Error(EvalError::InitPossible { predicate, message }) => {
@@ -1370,7 +1372,8 @@ pub fn eval_hint(e: &EvalError) -> Option<String> {
         | EvalError::NumberTooBig { .. }
         | EvalError::InvariantLevel(_)
         | EvalError::Tautology
-        | EvalError::Temporal { .. } => None,
+        | EvalError::Temporal { .. }
+        | EvalError::Spec(_) => None,
     }
 }
 

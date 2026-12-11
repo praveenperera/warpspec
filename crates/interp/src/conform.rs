@@ -127,10 +127,15 @@ fn run_inner(
     start: Instant,
 ) -> Result<Json, ConformStop> {
     let gate = Some(&m.memory);
-    if let Some(message) = run_startup(m, prog).map_err(ConformStop::Stop)? {
-        return Err(ConformStop::Stop(Stop::Unsupported(format!(
-            "assumption failed: {message}"
-        ))));
+    if let Some(verdict) = run_startup(m, prog).map_err(ConformStop::Stop)? {
+        let msg = match verdict {
+            crate::check::Verdict::Assumption { message } => {
+                format!("assumption failed: {message}")
+            }
+            crate::check::Verdict::SpecError { message } => message,
+            other => format!("startup failed: {other:?}"),
+        };
+        return Err(ConformStop::Stop(Stop::Unsupported(msg)));
     }
     let Some(init_expr) = &prog.init else {
         return Err(ConformStop::Stop(Stop::Config(

@@ -739,9 +739,10 @@ fn error_message(v: &warpspec_interp::Verdict) -> String {
         V::InvariantError {
             invariant, message, ..
         } => format!("evaluating {invariant}: {message}"),
-        V::NextError { message, .. } | V::InitError { message, .. } | V::Assumption { message } => {
-            message.clone()
-        }
+        V::NextError { message, .. }
+        | V::InitError { message, .. }
+        | V::Assumption { message }
+        | V::SpecError { message } => message.clone(),
         v => format!("{v:?}"),
     }
 }
@@ -1126,6 +1127,7 @@ fn run(
         | warpspec_interp::Verdict::Deadlock
         | warpspec_interp::Verdict::LivenessViolated { .. }
         | warpspec_interp::Verdict::LivenessError { .. }
+        | warpspec_interp::Verdict::SpecError { .. }
         | warpspec_interp::Verdict::Continued(_) => false,
         // without --tlc-ints the compiled pipeline reports an overflow as another error
         // the compiled runners trace an incomplete successor only up to the state it came
@@ -1437,6 +1439,7 @@ fn verdict(
                 warpspec_interp::TableauError::Eval(m) => crate::outcome::TemporalFailure::Eval(m),
             },
         }),
+        V::SpecError { message } => Verdict::Error(EvalError::Spec(message)),
         V::Continued(failures) => {
             let stop_at = failures
                 .iter()
@@ -1590,6 +1593,7 @@ fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<B
         | V::Assumption { .. }
         | V::LivenessViolated { .. }
         | V::TemporalError { .. }
+        | V::SpecError { .. }
         | V::Continued(_) => {
             return None;
         }

@@ -2,7 +2,7 @@
 
 mod select;
 
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 
 use crate::ast::{
@@ -58,30 +58,6 @@ fn name(name: &str) -> String {
     spelling(name).unwrap_or(name).to_owned()
 }
 
-/// Adds the names `a` binds anywhere: LET definitions and their parameters, quantified and
-/// other bound names, and LAMBDA parameters
-fn bound_names(a: &Ast, out: &mut BTreeSet<String>) {
-    fn bounds(bs: &[Bound], out: &mut BTreeSet<String>) {
-        out.extend(bs.iter().flat_map(|b| b.names.iter().cloned()));
-    }
-    match a {
-        Ast::Let(defs, _) => {
-            for d in defs {
-                out.insert(d.name.clone());
-                out.extend(d.params.iter().cloned());
-                bound_names(&d.body, out);
-            }
-        }
-        Ast::Quant(_, bs, _) | Ast::SetMap(_, bs) | Ast::FuncCons(bs, _) => bounds(bs, out),
-        Ast::Choose(b, _) | Ast::SetFilter(b, _) => bounds(std::slice::from_ref(&**b), out),
-        Ast::Lambda(ps, _) => out.extend(ps.iter().cloned()),
-        _ => {}
-    }
-    for c in children(a) {
-        bound_names(c, out);
-    }
-}
-
 /// One step from a lowered expression to a direct subexpression, for [`expr_range`]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AstStep {
@@ -103,6 +79,21 @@ pub fn ast_path(root: &Ast, target: *const Ast) -> Option<Vec<AstStep>> {
             for d in defs {
                 out.push(AstStep::LetDef(d.name.clone()));
                 if go(&d.body, target, out) {
+                    return true;
+                }
+                out.pop();
+            }
+            out.push(AstStep::LetBody);
+            if go(body, target, out) {
+                return true;
+            }
+            out.pop();
+            return false;
+        }
+        if let Ast::LetInstance(inst, body) = cur {
+            for (i, (_, e)) in inst.subs.iter().enumerate() {
+                out.push(AstStep::Child(i));
+                if go(e, target, out) {
                     return true;
                 }
                 out.pop();
@@ -330,7 +321,6 @@ fn lower_in(
 ) -> R<Module> {
     let mut lowerer = Lowerer {
         module: module.name.name.to_string(),
-        hoisted: Vec::new(),
         outer,
         selections,
         wanted: Selections::default(),
@@ -342,44 +332,7 @@ fn lower_in(
         ..Module::default()
     };
     for unit in &module.units {
-        let (hoisted, defs, assumes) = (lowerer.hoisted.len(), out.defs.len(), out.assumes.len());
         lowerer.unit(unit, &mut out)?;
-        if lowerer.hoisted.len() > hoisted {
-            // the names bound anywhere in the unit, a superset of those around each LET
-            // instance in it, which implicit substitution could take
-            let mut bound = BTreeSet::new();
-            for def in &out.defs[defs..] {
-                bound.extend(def.params.iter().cloned());
-                bound_names(&def.body, &mut bound);
-            }
-            for a in &out.assumes[assumes..] {
-                bound_names(&a.expr, &mut bound);
-            }
-            for (inst, _) in &mut lowerer.hoisted[hoisted..] {
-                inst.bound = bound.iter().cloned().collect();
-            }
-        }
-    }
-    for (inst, range) in std::mem::take(&mut lowerer.hoisted) {
-        // at module level, two LET instances named alike share their `I!D` names, which is
-        // harmless only when they instantiate the same module
-        match out.instances.iter_mut().find(|i| i.name == inst.name) {
-            Some(other) if other.module == inst.module => {
-                let mut bound: BTreeSet<String> = other.bound.drain(..).collect();
-                bound.extend(inst.bound);
-                other.bound = bound.into_iter().collect();
-            }
-            Some(other) => {
-                return Err(lowerer.error(
-                    range,
-                    format!(
-                        "the INSTANCE {} of {} in a LET has the name of the INSTANCE of {}, which module level cannot tell apart",
-                        inst.name, inst.module, other.module
-                    ),
-                ));
-            }
-            None => out.instances.push(inst),
-        }
     }
     // an application of a symbol the module binds calls it, which SANY lets the module do only
     // where no standard module's operator of that symbol is in scope
@@ -403,8 +356,6 @@ fn lower_in(
 struct Lowerer<'s> {
     /// The module's name, for errors
     module: String,
-    /// The instances of LET expressions, brought to module level, with where each is
-    hoisted: Vec<(Instance, Range)>,
     /// The names the modules enclosing it declare or define
     outer: HashSet<String>,
     /// The selections to define, of whichever definitions are here
@@ -739,6 +690,25 @@ impl Lowerer<'_> {
                 }
             }
         }
+        if id.path.len() == 1
+            && applied
+            && let ast::PathKind::Name(op) = &id.path[0].kind
+            && let Some(symbol) = ops::get(&op.name)
+        {
+            if symbol.is_infix() && args.len() == 2 {
+                let r = args.pop().expect("two args");
+                let l = args.pop().expect("two args");
+                return self.infix(op, l, r);
+            }
+            if symbol.is_prefix() && args.len() == 1 {
+                let x = args.pop().expect("one arg");
+                return self.prefix(op, x);
+            }
+            if symbol.is_postfix() && args.len() == 1 {
+                let x = args.pop().expect("one arg");
+                return Ok(self.postfix(op, x));
+            }
+        }
         let joined = select::path_name(&steps);
         Ok(if applied {
             Ast::Apply(joined, args)
@@ -886,7 +856,10 @@ impl Lowerer<'_> {
                 };
                 Ast::Case(lowered, other)
             }
-            ExprKind::Let(items, body) => Ast::Let(self.let_defs(items)?, self.boxed(body)?),
+            ExprKind::Let(items, body) => {
+                let body = self.expr(body)?;
+                self.let_wrap(items, body)?
+            }
             ExprKind::Choose {
                 names,
                 tuple,
@@ -911,9 +884,15 @@ impl Lowerer<'_> {
         })
     }
 
-    /// A LET's definitions, each followed by its selections
-    fn let_defs(&mut self, items: &[LetItem]) -> R<Vec<Rc<Def>>> {
-        let mut defs = Vec::new();
+    /// Wraps `body` in `LET items IN body`, keeping any `INSTANCE` in sequential lexical scope as
+    /// [`Ast::LetInstance`] so implicit and explicit substitutions see earlier bindings
+    fn let_wrap(&mut self, items: &[LetItem], body: Ast) -> R<Ast> {
+        enum Chunk {
+            Defs(Vec<Rc<Def>>),
+            Inst(Instance),
+        }
+        let mut chunks: Vec<Chunk> = Vec::new();
+        let mut cur_defs: Vec<Rc<Def>> = Vec::new();
         let mut let_recursive = HashSet::new();
         for item in items {
             match item {
@@ -924,19 +903,34 @@ impl Lowerer<'_> {
                 }
                 LetItem::Def(def) => match &def.kind {
                     DefKind::Instance { params, instance } => {
-                        self.let_instance(def, params, instance)?
+                        if !cur_defs.is_empty() {
+                            chunks.push(Chunk::Defs(std::mem::take(&mut cur_defs)));
+                        }
+                        let ps: Vec<String> = params.iter().map(|p| name(&p.name.name)).collect();
+                        let inst = self.instance(def.name.name.to_string(), ps, instance, false)?;
+                        chunks.push(Chunk::Inst(inst));
                     }
                     _ => {
                         let in_recursive = let_recursive.remove(&name(&def.name.name));
-                        defs.extend(self.def(def, in_recursive)?);
+                        cur_defs.extend(self.def(def, in_recursive)?);
                         if let Some(target) = Target::def(def) {
-                            defs.extend(self.selections(&target)?);
+                            cur_defs.extend(self.selections(&target)?);
                         }
                     }
                 },
             }
         }
-        Ok(defs)
+        if !cur_defs.is_empty() || chunks.is_empty() {
+            chunks.push(Chunk::Defs(cur_defs));
+        }
+        let mut acc = body;
+        for chunk in chunks.into_iter().rev() {
+            acc = match chunk {
+                Chunk::Defs(defs) => Ast::Let(defs, Box::new(acc)),
+                Chunk::Inst(inst) => Ast::LetInstance(Box::new(inst), Box::new(acc)),
+            };
+        }
+        Ok(acc)
     }
 
     fn fields(&mut self, fields: &[(ast::Ident, ast::Expr)]) -> R<Vec<(String, Ast)>> {
@@ -944,26 +938,6 @@ impl Lowerer<'_> {
             .iter()
             .map(|(n, e)| Ok((n.name.to_string(), self.expr(e)?)))
             .collect()
-    }
-
-    /// `LET I == INSTANCE M IN e`: the instance is brought to module level, where its
-    /// definitions `I!D` collide with nothing; a WITH clause or parameters could name the
-    /// LET's own bound names, which module level cannot see
-    fn let_instance(
-        &mut self,
-        def: &ast::Def,
-        params: &[ast::Decl],
-        instance: &ast::Instance,
-    ) -> R<()> {
-        if !instance.substs.is_empty() || !params.is_empty() {
-            return Err(self.error(
-                def.range,
-                "an INSTANCE with WITH or parameters inside a LET is not supported".to_owned(),
-            ));
-        }
-        let lowered = self.instance(def.name.name.to_string(), Vec::new(), instance, false)?;
-        self.hoisted.push((lowered, def.range));
-        Ok(())
     }
 }
 

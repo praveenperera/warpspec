@@ -55,7 +55,7 @@ pub use from_ast::{
     AstStep, Selections, Step, ast_path, canonical_name, expr_range, locate, selection_name,
     spelling,
 };
-pub use instance::{Expanded, constant_arity, expand, operator_substitute};
+pub use instance::{Expanded, constant_arity, expand, expand_in_let, operator_substitute};
 pub use rename::rename;
 pub use symbols::{resolve_def_symbols, resolve_symbols};
 
@@ -119,6 +119,8 @@ pub enum Ast {
     Case(Vec<(Ast, Ast)>, Option<Box<Ast>>),
     /// `LET defs IN e`
     Let(Vec<Rc<Def>>, Box<Ast>),
+    /// `LET I(p) == INSTANCE M WITH ... IN e`, expanded into a local [`Ast::Let`] when `M` loads
+    LetInstance(Box<Instance>, Box<Ast>),
     /// `\A` (true) or `\E` (false) over the bounds
     Quant(bool, Vec<Bound>, Box<Ast>),
     /// `CHOOSE x \in S : P`
@@ -371,6 +373,33 @@ pub fn parse_module(name: &str, src: &str) -> Result<Module, Diagnostic> {
     lower(&crate::parse(name, src)?)
 }
 
+impl Module {
+    /// Every module name instantiated by this module, at top level or inside a `LET`
+    pub fn instantiated_modules(&self) -> Vec<&str> {
+        fn walk<'a>(a: &'a Ast, out: &mut Vec<&'a str>) {
+            if let Ast::LetInstance(inst, _) = a {
+                out.push(&inst.module);
+            }
+            for c in children(a) {
+                walk(c, out);
+            }
+        }
+        let mut out: Vec<&str> = self.instances.iter().map(|i| i.module.as_str()).collect();
+        for d in &self.defs {
+            walk(&d.body, &mut out);
+        }
+        for a in &self.assumes {
+            walk(&a.expr, &mut out);
+        }
+        for i in &self.instances {
+            for (_, e) in &i.subs {
+                walk(e, &mut out);
+            }
+        }
+        out
+    }
+}
+
 /// The direct subexpressions of `a`, in evaluation order: for a binder, the bounds' sets
 /// before the body
 pub fn children(a: &Ast) -> Vec<&Ast> {
@@ -400,6 +429,11 @@ pub fn children(a: &Ast) -> Vec<&Ast> {
         }
         Ast::Let(defs, body) => {
             let mut v: Vec<&Ast> = defs.iter().map(|d| &d.body).collect();
+            v.push(body);
+            v
+        }
+        Ast::LetInstance(inst, body) => {
+            let mut v: Vec<&Ast> = inst.subs.iter().map(|(_, e)| e).collect();
             v.push(body);
             v
         }
@@ -514,6 +548,16 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
                 })
                 .collect();
             Ast::Let(defs, b(f(body)))
+        }
+        Ast::LetInstance(inst, body) => {
+            let subs = inst.subs.iter().map(|(x, e)| (x.clone(), f(e))).collect();
+            Ast::LetInstance(
+                Box::new(Instance {
+                    subs,
+                    ..(**inst).clone()
+                }),
+                b(f(body)),
+            )
         }
         Ast::Quant(k, bs, body) => {
             let bs = bounds(bs, f);

@@ -304,6 +304,9 @@ pub(crate) enum SpecConstant {
     /// `[]P` in SPECIFICATION where `P` is a SANY `OpApplNode` at constant or state level
     /// (`SpecProcessor.processConfigSpec`, `EC.TLC_LIVE_CANNOT_HANDLE_FORMULA`, exit 255)
     CannotHandleFormula { spec: String, loc: String },
+    /// The subscript of `[][Next]_vars` forms a cycle in TLC's `SpecProcessor.SubscriptCollector`,
+    /// where TLC unconditionally throws `StackOverflowError` (exit 255) before checking states
+    SubscriptCycle,
 }
 
 /// How TLC reads a conjunct of the SPECIFICATION that is not temporal, through the LETs and
@@ -566,9 +569,14 @@ pub enum AfterAssigned {
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
 type L<T> = Result<T, Stop>;
 
-/// A SPECIFICATION's initial predicates, next-state action (or `None` when a `[]P` refusal
-/// stops `processConfigSpec` early), fairness conjuncts, and optional `[]P` refusal location
-type SpecParts<'b> = (Vec<&'b Ast>, Option<&'b Ast>, Vec<&'b Ast>, Option<String>);
+/// A SPECIFICATION's initial predicates, next-state action and subscript (or `None` when a `[]P`
+/// refusal stops `processConfigSpec` early), fairness conjuncts, and optional `[]P` refusal location
+type SpecParts<'b> = (
+    Vec<&'b Ast>,
+    Option<(&'b Ast, &'b Ast)>,
+    Vec<&'b Ast>,
+    Option<String>,
+);
 
 fn unsupported(why: impl Into<String>) -> Stop {
     Stop::Unsupported(why.into())
@@ -577,6 +585,23 @@ fn unsupported(why: impl Into<String>) -> Stop {
 /// An error in the cfg, which TLC reports before it checks anything (exit 151)
 fn config(why: impl Into<String>) -> Stop {
     Stop::Config(why.into())
+}
+
+/// Whether `e` calls or references global operator `target` directly
+fn expr_calls_op(e: &Expr, target: OpId) -> bool {
+    let mut hit = false;
+    fn walk(e: &Expr, target: OpId, hit: &mut bool) {
+        if *hit {
+            return;
+        }
+        if matches!(e, Expr::Call(id, _) | Expr::OpRef(id) if *id == target) {
+            *hit = true;
+            return;
+        }
+        e.each_child(&mut |c| walk(c, target, hit));
+    }
+    walk(e, target, &mut hit);
+    hit
 }
 
 /// The refusal of a SPECIFICATION or PROPERTY that names itself through its definitions
@@ -819,9 +844,9 @@ fn load_inner(
     // definitions of the same names when an INSTANCE loads the module, which the one
     // namespace does not model
     let instantiates_java = sources.values().filter_map(|m| m.as_ref().ok()).any(|m| {
-        m.instances
-            .iter()
-            .any(|i| STANDARD.contains(&i.module.as_str()) && !PROOF.contains(&i.module.as_str()))
+        m.instantiated_modules()
+            .into_iter()
+            .any(|i| STANDARD.contains(&i) && !PROOF.contains(&i))
     });
     if instantiates_java
         && let Some(n) = out
@@ -1160,8 +1185,93 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
     for a in &mut m.assumes {
         a.expr = lower::resolve_symbols(&a.expr, &user);
     }
+    expand_let_instances(scope, &mut m);
     out.push(m);
     Ok(())
+}
+
+/// Expands every `LET`-scoped [`Ast::LetInstance`] in `m` into a local [`Ast::Let`] in place,
+/// after `m`'s own operator symbols have been resolved and without touching module-level definitions
+fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
+    fn has_let_instance(a: &Ast) -> bool {
+        matches!(a, Ast::LetInstance(..)) || lower::children(a).into_iter().any(has_let_instance)
+    }
+    fn has_enabled_or_fairness(a: &Ast) -> bool {
+        matches!(a, Ast::Temporal("ENABLED" | "WF" | "SF", _))
+            || lower::children(a).into_iter().any(has_enabled_or_fairness)
+    }
+    fn walk(scope: &mut LoadScope<'_>, a: &Ast) -> Ast {
+        match a {
+            Ast::LetInstance(inst, body) => {
+                let subs = inst
+                    .subs
+                    .iter()
+                    .map(|(x, e)| (x.clone(), walk(scope, e)))
+                    .collect();
+                let inst = lower::Instance {
+                    subs,
+                    ..(**inst).clone()
+                };
+                let body = walk(scope, body);
+                let key = if inst.name.is_empty() {
+                    inst.module.clone()
+                } else {
+                    inst.name.clone()
+                };
+                let mut group = Vec::new();
+                if load_module(scope, &inst.module, &mut group).is_err() {
+                    scope.scoping.skipped.insert(key);
+                    return Ast::Let(Vec::new(), Box::new(body));
+                }
+                let has_vars = group.iter().any(|g| !g.variables.is_empty());
+                let expanded = if inst.params.is_empty() {
+                    lower::expand_in_let(&inst, &group)
+                } else if has_vars {
+                    Err(format!("INSTANCE {} declares variables", inst.module))
+                } else {
+                    lower::pinst::expand(&inst, &inst.params, &group)
+                };
+                match expanded {
+                    Ok(x)
+                        if !(has_vars
+                            && x.defs.iter().any(|d| has_enabled_or_fairness(&d.body))) =>
+                    {
+                        Ast::Let(x.defs, Box::new(body))
+                    }
+                    _ => {
+                        scope.scoping.skipped.insert(key);
+                        Ast::Let(Vec::new(), Box::new(body))
+                    }
+                }
+            }
+            _ => lower::map_children(a, &mut |c| walk(scope, c)),
+        }
+    }
+    if !m.defs.iter().any(|d| has_let_instance(&d.body))
+        && !m.assumes.iter().any(|a| has_let_instance(&a.expr))
+    {
+        return;
+    }
+    m.defs = m
+        .defs
+        .iter()
+        .map(|d| {
+            if !has_let_instance(&d.body) {
+                return d.clone();
+            }
+            Rc::new(Def {
+                name: d.name.clone(),
+                params: d.params.clone(),
+                op_arity: d.op_arity.clone(),
+                body: walk(scope, &d.body),
+            })
+        })
+        .collect();
+    for a in &mut m.assumes {
+        if has_let_instance(&a.expr) {
+            a.expr = walk(scope, &a.expr);
+        }
+    }
 }
 
 /// Whether `module` or any module it transitively EXTENDS declares a constant or variable,
@@ -2420,6 +2530,7 @@ impl<'a> Loader<'a> {
                     uses_cfg_replace,
                     recursive,
                     library,
+                    rec_fn: false,
                 }
             })
             .collect();
@@ -2441,12 +2552,26 @@ impl<'a> Loader<'a> {
         let makes_strings = op_makes_strings(&ops);
         let read_vars = op_read_vars(&ops);
         let total_vars = self.var_names.len();
+        let rec_fns: Vec<bool> = ops
+            .iter()
+            .map(|op| {
+                op.params.is_empty()
+                    && matches!(op.body, Expr::FuncCons(..))
+                    && self
+                        .index
+                        .get(&format!("{}{}", op.name, lower::FUNCTION_APP))
+                        .is_some_and(|&app_id| expr_calls_op(&ops[app_id as usize].body, app_id))
+            })
+            .collect();
         for (i, ((op, &l), &v)) in ops.iter_mut().zip(&levels).zip(&volatile).enumerate() {
+            op.rec_fn = rec_fns[i];
             op.constant = l == Level::Constant;
             // a copy reading variables apart is never computed at startup, as TLC computes
-            // the definition it copies
+            // the definition it copies; a recursive function definition (`OPCODE_rfs`) stays a
+            // lazy `FcnLambdaValue` at startup in TLC and is never eagerly built there
             op.kept = op.constant
                 && !v
+                && !op.rec_fn
                 && i < self.defs.len()
                 && !copy_ids.contains(&(i as OpId))
                 && (self.copied[i] || !fresh.contains(&self.origins[i].0));
@@ -2466,6 +2591,7 @@ impl<'a> Loader<'a> {
             // safely memoize its last value by those variables' identities.
             if op.subst.is_none()
                 && !op.constant
+                && !op.rec_fn
                 && op.params.is_empty()
                 && i < self.defs.len()
                 && !effectful[i]
@@ -2527,7 +2653,8 @@ impl<'a> Loader<'a> {
                             "the SPECIFICATION {s} named in the cfg, which the spec does not define"
                         ))
                     })?;
-                let (conjuncts, next, fair, spec_err) = self.spec_parts(&d.body)?;
+                let (conjuncts, next_sub, fair, spec_err) = self.spec_parts(&d.body)?;
+                let next = next_sub.map(|(n, _)| n);
                 fairness = fair.into_iter().map(top).collect();
                 let mut inits = Vec::new();
                 for a in conjuncts {
@@ -2548,6 +2675,11 @@ impl<'a> Loader<'a> {
                     Some(Ast::Ident(n)) => Some(n.clone()),
                     _ => None,
                 };
+                if let Some((_, sub)) = next_sub
+                    && self.subscript_cycles(sub)
+                {
+                    spec_checks.push(SpecConstant::SubscriptCycle);
+                }
                 if let Some(loc) = spec_err {
                     spec_checks.push(SpecConstant::CannotHandleFormula {
                         spec: s.name.clone(),
@@ -2980,9 +3112,9 @@ impl<'a> Loader<'a> {
                 "an initial predicate that is not a state predicate",
             ));
         }
-        if level(&next) > Level::Action {
-            return Err(unsupported("a next-state relation that is not an action"));
-        }
+        // TLC does not reject a temporal-level NEXT at config load time (`SpecProcessor.processConfigInitAndNext`):
+        // if Init yields no states or Next short-circuits before evaluating a temporal operator, TLC succeeds;
+        // otherwise reaching `Expr::Temporal` at runtime raises `EC.TLC_ENCOUNTERED_FORMULA_IN_PREDICATE` (exit 75).
 
         let mut assumes = Vec::new();
         for m in self.modules {
@@ -3317,8 +3449,8 @@ impl<'a> Loader<'a> {
         })
     }
 
-    /// The initial predicates, the next-state action and the fairness conjuncts of a
-    /// SPECIFICATION `Init /\ [][Next]_v /\ fairness`, through definitions without parameters
+    /// The initial predicates, the next-state action, its subscript, and the fairness conjuncts of
+    /// a SPECIFICATION `Init /\ [][Next]_v /\ fairness`, through definitions without parameters
     fn spec_parts<'b>(&'b self, body: &'b Ast) -> L<SpecParts<'b>> {
         let mut parts = (Vec::new(), None, Vec::new());
         let mut spec_err = None;
@@ -3333,7 +3465,7 @@ impl<'a> Loader<'a> {
     fn walk_spec<'b>(
         &'b self,
         a: &'b Ast,
-        parts: &mut (Vec<&'b Ast>, Option<&'b Ast>, Vec<&'b Ast>),
+        parts: &mut (Vec<&'b Ast>, Option<(&'b Ast, &'b Ast)>, Vec<&'b Ast>),
         spec_err: &mut Option<String>,
         depth: u32,
     ) -> L<()> {
@@ -3352,11 +3484,11 @@ impl<'a> Loader<'a> {
                 Ok(())
             }
             Ast::Temporal("[]", xs) => match xs.as_slice() {
-                [Ast::BoxAction(n, _)] => {
+                [Ast::BoxAction(n, sub)] => {
                     if next.is_some() {
                         return Err(unsupported("a SPECIFICATION with two [][Next]_vars parts"));
                     }
-                    *next = Some(&**n);
+                    *next = Some((&**n, &**sub));
                     Ok(())
                 }
                 // TLC rejects `[]P` in SPECIFICATION when `P` is a SANY `OpApplNode` at
@@ -3415,6 +3547,88 @@ impl<'a> Loader<'a> {
                 Ok(())
             }
         }
+    }
+
+    /// Whether TLC's `SpecProcessor.SubscriptCollector` enters a cycle walking the subscript
+    /// `sub` of `[][Next]_sub`, where TLC unconditionally throws `StackOverflowError` (exit 255)
+    fn subscript_cycles(&self, sub: &Ast) -> bool {
+        fn walk<'b>(
+            loader: &'b Loader<'_>,
+            a: &'b Ast,
+            scope: &SpecScope<'b>,
+            active: &mut Vec<OpId>,
+            active_lets: &mut Vec<*const Def>,
+            depth: u32,
+        ) -> bool {
+            if depth > MAX_SPLIT_DEPTH {
+                return true;
+            }
+            match a {
+                Ast::Tuple(xs) => xs
+                    .iter()
+                    .any(|x| walk(loader, x, scope, active, active_lets, depth + 1)),
+                Ast::Label(body) => walk(loader, body, scope, active, active_lets, depth + 1),
+                Ast::Let(defs, body) => {
+                    let inner = spec_let(scope, defs);
+                    walk(loader, body, &inner, active, active_lets, depth + 1)
+                }
+                Ast::Ident(n) => {
+                    if let Some(bound) = spec_lookup(scope, n) {
+                        return match bound {
+                            SpecBound::Param(_, arg, s) => {
+                                walk(loader, arg, s, active, active_lets, depth + 1)
+                            }
+                            SpecBound::Let(d, s) if d.params.is_empty() => {
+                                let ptr = Rc::as_ptr(d);
+                                if active_lets.contains(&ptr) {
+                                    return true;
+                                }
+                                active_lets.push(ptr);
+                                let hit = walk(loader, &d.body, s, active, active_lets, depth + 1);
+                                active_lets.pop();
+                                hit
+                            }
+                            SpecBound::Let(..) => false,
+                        };
+                    }
+                    if loader.vars.contains_key(n) {
+                        return false;
+                    }
+                    let Some((id, d)) = loader.def_named(n) else {
+                        return false;
+                    };
+                    if !d.params.is_empty() {
+                        return false;
+                    }
+                    if active.contains(&id) {
+                        return true;
+                    }
+                    active.push(id);
+                    let hit = walk(loader, &d.body, &None, active, active_lets, depth + 1);
+                    active.pop();
+                    hit
+                }
+                Ast::Apply(n, args) => {
+                    let (d, s) = match spec_lookup(scope, n) {
+                        Some(SpecBound::Let(d, s)) => (*d, s.clone()),
+                        Some(SpecBound::Param(..)) => return false,
+                        None => match loader.def_named(n) {
+                            Some((_, d)) => (d, None),
+                            None => return false,
+                        },
+                    };
+                    if d.params.len() != args.len() {
+                        return false;
+                    }
+                    let inner = d.params.iter().zip(args).fold(s, |up, (p, arg)| {
+                        spec_bind(up, SpecBound::Param(p.as_str(), arg, scope.clone()))
+                    });
+                    walk(loader, &d.body, &inner, active, active_lets, depth + 1)
+                }
+                _ => false,
+            }
+        }
+        walk(self, sub, &None, &mut Vec::new(), &mut Vec::new(), 0)
     }
 
     /// The conjunct `a` of a SPECIFICATION as `SpecProcessor.processConfigSpec` reads it: it

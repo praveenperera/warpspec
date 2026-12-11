@@ -1141,9 +1141,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     Ok(true)
                 }
             }
-            Expr::Temporal(t, _) => Err(Fault::unsupported(format!(
-                "the temporal formula {t:?} as an action"
-            ))),
+            Expr::Temporal(t, _) => Err(Fault::eval(crate::eval::temporal_formula_error(*t))),
             _ => self.guard(e, env, k, &act.fix()),
         }
     }

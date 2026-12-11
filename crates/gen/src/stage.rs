@@ -23850,6 +23850,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 passing(|| self.ev(cx, env, x))
             }),
             Ast::Let(defs, body) => self.ev_let(cx, env, defs, body),
+            Ast::LetInstance(_, body) => self.ev(cx, env, body),
             Ast::Quant(..) => self.ev_quant(cx, env, e),
             Ast::Choose(..) => self.ev_choose(cx, env, e),
             Ast::SetEnum(..) => self.ev_set_enum(cx, env, e),

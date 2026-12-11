@@ -825,7 +825,6 @@ Z == 0
     assert_eq!(*body(&m, "Pos"), pos);
     let assumed: Vec<&Ast> = m.assumes.iter().map(|a| &a.expr).collect();
     assert_eq!(assumed, [&bin(">", id("N"), num(0)), &pos]);
-    assert_eq!(*body(&m, "Uses"), Ast::Let(vec![], Box::new(id("J!Op"))));
     let inst =
         |name: &str, params: &[&str], module: &str, subs: Vec<(&str, Ast)>, local| Instance {
             name: name.to_owned(),
@@ -835,14 +834,20 @@ Z == 0
             local,
             bound: vec![],
         };
-    // the LET's instance comes last, brought to module level
+    assert_eq!(
+        *body(&m, "Uses"),
+        Ast::LetInstance(
+            Box::new(inst("J", &[], "Inner", vec![], false)),
+            Box::new(id("J!Op"))
+        )
+    );
+    // only module-level instances live in `m.instances`; LET instances stay in scope as Ast::LetInstance
     assert_eq!(
         m.instances,
         [
             inst("I", &[], "Inner", vec![("v", id("x"))], false),
             inst("", &[], "Other", vec![], true),
             inst("P", &["k"], "Inner", vec![("v", id("k"))], false),
-            inst("J", &[], "Inner", vec![], false),
         ]
     );
     let sym = |name: &str, local, var| Decl::Sym {
@@ -892,45 +897,20 @@ fn lowering_errors() {
         "the number 99999999999999999999 does not fit in 64 bits"
     );
     assert_eq!(err.range.map(|r| (r.begin_line, r.begin_col)), Some((2, 8)));
-    let err = parse_module(
-        "Test",
-        "---- MODULE Test ----\nVARIABLE x\nU == LET J == INSTANCE M WITH v <- x IN J!Op\n====",
-    )
-    .unwrap_err();
-    assert_eq!(err.phase, Phase::Lower);
-    assert_eq!(
-        err.message,
-        "an INSTANCE with WITH or parameters inside a LET is not supported"
-    );
-    // two LET instances of one name share their `I!D` names at module level, so they must
-    // instantiate the same module
-    let lets = |second: &str| {
-        format!(
-            "---- MODULE Test ----\nA1 == LET I == INSTANCE A IN I!F\nB1 == LET I == INSTANCE {second} IN I!F\n===="
-        )
-    };
-    let m = lower_src(&lets("A"));
-    assert_eq!(
-        m.instances
-            .iter()
-            .map(|i| (&*i.name, &*i.module))
-            .collect::<Vec<_>>(),
-        [("I", "A")]
-    );
-    // the one kept carries the names bound around either
+    // LET instances with WITH, or two LET instances with the same name for different modules,
+    // stay in their own LET scopes as Ast::LetInstance
     let m = lower_src(
-        "---- MODULE Test ----\nA1(x) == LET I == INSTANCE A IN I!F\nB1 == \\E y \\in {1} : LET I == INSTANCE A IN I!F\n====",
+        "---- MODULE Test ----\nVARIABLE x\nU == LET J == INSTANCE M WITH v <- x IN J!Op\n====",
     );
-    assert_eq!(m.instances[0].bound, ["x", "y"]);
-    let err = parse_module("Test", &lets("B")).unwrap_err();
-    assert_eq!(
-        err.message,
-        "the INSTANCE I of B in a LET has the name of the INSTANCE of A, which module level cannot tell apart"
+    assert!(
+        matches!(body(&m, "U"), Ast::LetInstance(inst, _) if inst.name == "J" && inst.subs.len() == 1)
     );
-    assert_eq!(
-        err.range.map(|r| (r.begin_line, r.begin_col)),
-        Some((3, 11))
+    let m = lower_src(
+        "---- MODULE Test ----\nA1 == LET I == INSTANCE A IN I!F\nB1 == LET I == INSTANCE B IN I!F\n====",
     );
+    assert!(matches!(body(&m, "A1"), Ast::LetInstance(inst, _) if inst.module == "A"));
+    assert!(matches!(body(&m, "B1"), Ast::LetInstance(inst, _) if inst.module == "B"));
+    assert_eq!(m.instantiated_modules(), ["A", "B"]);
     // a syntax error is the parser's
     let err = parse_module("Test", "---- MODULE Test ----\nX == \n====").unwrap_err();
     assert_eq!(err.phase, Phase::Parse);
@@ -1251,18 +1231,30 @@ Read == -1 + 2^+
         x.defs[2].body,
         bin("+", apply("-.", vec![num(1)]), apply("^+", vec![num(2)]))
     );
-    // a LET instance whose implicit substitution would take a name bound around it
+    // a LET instance whose implicit substitution captures a name bound around it expands via
+    // expand_in_let inside its LET scope, while module-level expand refuses an explicit bound
     let consts = lower_src("---- MODULE M ----\nCONSTANT C\nD == C\n====");
     let outer = lower_src(
         "---- MODULE Test ----\nA == LET C == 1 I == INSTANCE M IN I!D\nB == LET J == INSTANCE M IN J!D\n====",
     );
-    assert_eq!(outer.instances[0].bound, ["C"]);
+    let Ast::Let(_, inner) = body(&outer, "A") else {
+        panic!("expected Ast::Let");
+    };
+    let Ast::LetInstance(inst_a, _) = &**inner else {
+        panic!("expected Ast::LetInstance");
+    };
+    let x = lower::expand_in_let(inst_a, std::slice::from_ref(&consts)).unwrap();
+    assert_eq!(x.defs[0].body, id("C"));
+    let mut hoisted = (**inst_a).clone();
+    hoisted.bound = vec!["C".to_owned()];
     assert_eq!(
-        lower::expand(&outer.instances[0], std::slice::from_ref(&consts)).unwrap_err(),
+        lower::expand(&hoisted, std::slice::from_ref(&consts)).unwrap_err(),
         "INSTANCE M in a LET: C would be substituted by the C bound around it, which module level cannot see"
     );
-    // with nothing named C around it, C is the instantiating module's
-    let x = lower::expand(&outer.instances[1], std::slice::from_ref(&consts)).unwrap();
+    let Ast::LetInstance(inst_b, _) = body(&outer, "B") else {
+        panic!("expected Ast::LetInstance");
+    };
+    let x = lower::expand_in_let(inst_b, std::slice::from_ref(&consts)).unwrap();
     assert_eq!(x.defs[0].body, id("C"));
 }
 

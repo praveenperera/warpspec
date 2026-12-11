@@ -323,6 +323,9 @@ pub enum EvalError {
         property: String,
         failure: TemporalFailure,
     },
+    /// TLC stopped processing the specification before computing initial states (e.g. a
+    /// cyclic `[][Next]_vars` subscript causing `StackOverflowError`), exit 255
+    Spec(String),
 }
 
 /// A false check TLC reports, with the initial state that fails it, beside an error that
@@ -444,6 +447,7 @@ impl EvalError {
             Self::NumberTooBig { .. }
             | Self::Composed { .. }
             | Self::Temporal { .. }
+            | Self::Spec(_)
             | Self::InitTemporal { .. }
             | Self::SimInitInvariant(_) => 255,
         }
@@ -484,7 +488,8 @@ impl EvalError {
             | Self::NumberTooBig { .. }
             | Self::InvariantLevel(_)
             | Self::Tautology
-            | Self::Temporal { .. } => PossibleBefore::Nothing,
+            | Self::Temporal { .. }
+            | Self::Spec(_) => PossibleBefore::Nothing,
         }
     }
 }
@@ -2799,7 +2804,8 @@ fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
         | EvalError::LivenessAtom { raised: None, .. }
         | EvalError::InvariantLevel(_)
         | EvalError::Tautology
-        | EvalError::Temporal { .. } => false,
+        | EvalError::Temporal { .. }
+        | EvalError::Spec(_) => false,
     }
 }
 

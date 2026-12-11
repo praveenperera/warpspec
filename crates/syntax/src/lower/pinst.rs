@@ -32,6 +32,7 @@ fn bound_names(a: &Ast, out: &mut HashSet<String>) {
                 out.extend(d.params.iter().cloned());
             }
         }
+        Ast::LetInstance(inst, _) => out.extend(inst.params.iter().cloned()),
         _ => {}
     }
     for c in children(a) {

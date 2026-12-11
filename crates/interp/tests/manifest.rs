@@ -76,6 +76,7 @@ fn agrees(v: &Verdict, result: &str) -> bool {
         | Verdict::Assumption { .. }
         | Verdict::ActionPropertyError { .. }
         | Verdict::TemporalError { .. }
+        | Verdict::SpecError { .. }
         | Verdict::LivenessError { .. } => result == "evaluation error",
         // TLC's result names the property only sometimes
         Verdict::LivenessViolated { property, .. } => {

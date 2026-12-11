@@ -560,15 +560,31 @@ fn a_local_definition_never_reaches_an_importer() {
 
 #[test]
 fn a_function_built_in_full_runs_no_effect() {
-    // TLC applies F only at 1 through `Id(F)[1]`, so F[2]'s TLCSet never runs: TLCGet(0)
+    // TLC applies F lazily through `Id(F)[1]`, so F[2]'s TLCSet never runs: TLCGet(0)
     // is 1, Inv fails where it asks for 2 (exit 12) and holds where it asks for 1 (exit 0)
-    for name in ["LazyFalsePass", "LazyFalseFail"] {
-        let m = refused(name);
-        assert!(
-            m.contains("TlcSet in the entries of a function built in full"),
-            "{name}: {m}"
-        );
-    }
+    let r = run("LazyFalsePass").expect("LazyFalsePass checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(passed("LazyFalseFail"), (1, 2, 1));
+    // When a function with a TLCSet in its entries IS built in full (e.g. for equality),
+    // the interpreter still refuses rather than run deferred effects out of TLC's order
+    let err = run_inline(
+        "built-in-full-effect",
+        "BuiltInFullEffect",
+        "---- MODULE BuiltInFullEffect ----\nEXTENDS Naturals, TLC\nVARIABLE x\nF == [i \\in {1, 2} |-> TLCSet(0, i) /\\ x = x]\nInit == x = 0\nNext == UNCHANGED x\nInv == F = F\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[],
+    )
+    .expect_err("function built in full with TLCSet is refused");
+    assert!(
+        err.message()
+            .contains("TlcSet in the entries of a function built in full"),
+        "{err:?}"
+    );
 }
 
 #[test]
@@ -1960,4 +1976,110 @@ fn startup_computes_operators_and_parameterized_instances_but_no_theorem() {
     let r = run("ScopeParam").unwrap_or_else(|e| panic!("ScopeParam checks: {e:?}"));
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+}
+
+fn run_inline(
+    tag: &str,
+    main_name: &str,
+    main_tla: &str,
+    cfg: &str,
+    others: &[(&str, &str)],
+) -> Result<warpspec_interp::Report, Stop> {
+    let dir =
+        std::env::temp_dir().join(format!("warpspec-interp-test-{tag}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create tempdir");
+    for (name, body) in others {
+        std::fs::write(dir.join(format!("{name}.tla")), body).expect("write helper");
+    }
+    let spec_path = dir.join(format!("{main_name}.tla"));
+    let cfg_path = dir.join(format!("{main_name}.cfg"));
+    std::fs::write(&spec_path, main_tla).expect("write spec");
+    std::fs::write(&cfg_path, cfg).expect("write cfg");
+    let res = check(
+        &spec_path,
+        &cfg_path,
+        &Options::default(),
+        Limits::default(),
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
+fn cyclic_subscript_lazy_rec_fn_temporal_next_prefix_ops_and_let_instance() {
+    // 1. Cyclic [][Next]_vars subscript -> SpecError (TLC exit 255, no states)
+    let r = run_inline(
+        "cyclic-sub",
+        "CyclicSub",
+        "---- MODULE CyclicSub ----\nVARIABLE x, z\nvars == <<x>>\nReDefVars == <<vars, z>>\nInit == x = 0 /\\ z = 0\nNext == x' = x /\\ z' = z\nSpec == Init /\\ [][Next]_vars\n====\n",
+        "SPECIFICATION Spec\nCONSTANT vars <- ReDefVars\n",
+        &[],
+    )
+    .expect("cyclic subscript returns SpecError");
+    assert!(
+        matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!((r.stats.distinct, r.stats.generated), (0, 0));
+
+    // 2. Recursive function with a divergent unused entry: DOMAIN and applied terminating key
+    // both succeed lazily without forcing the divergent entry (matching TLC OPCODE_rfs)
+    let r = run_inline(
+        "rec-fn-partial",
+        "RecFnPartial",
+        "---- MODULE RecFnPartial ----\nEXTENDS Naturals\nVARIABLE x\nf[i \\in 0..3] == IF i = 0 THEN 42 ELSE f[i]\nInit == x = f[0]\nNext == UNCHANGED x\nInv == DOMAIN f = 0..3 /\\ x = 42\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[],
+    )
+    .expect("partial recursive function");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // 3. Temporal Next short-circuited by FALSE reaches Deadlock (TLC exit 11)
+    let r = run_inline(
+        "temporal-next-deadlock",
+        "TemporalNextDeadlock",
+        "---- MODULE TemporalNextDeadlock ----\nVARIABLE x\nInit == x = 0\nNext == FALSE /\\ [][FALSE /\\ x' = x]_<<x>>\n====\n",
+        "INIT Init\nNEXT Next\n",
+        &[],
+    )
+    .expect("short-circuited temporal Next");
+    assert_eq!(r.verdict, Verdict::Deadlock);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 1));
+
+    // 4. Temporal Next evaluated at runtime raises NextError (TLC exit 75)
+    let r = run_inline(
+        "temporal-next-eval",
+        "TemporalNextEval",
+        "---- MODULE TemporalNextEval ----\nVARIABLE x\nInit == x = 0\nNext == [][FALSE /\\ x' = x]_<<x>>\n====\n",
+        "INIT Init\nNEXT Next\n",
+        &[],
+    )
+    .expect("evaluated temporal Next");
+    assert!(
+        matches!(&r.verdict, Verdict::NextError { message, .. } if message.contains("temporal formula ([]A)")),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 1));
+
+    // 5. Prefix built-in operators and LET INSTANCE capture
+    let r = run_inline(
+        "let-inst-prefix",
+        "LetInstPrefix",
+        "---- MODULE LetInstPrefix ----\nEXTENDS Naturals\nVARIABLE y\nASSUME \\in(1, {1}) /\\ \\cup({1}, {2}) = {1, 2}\nInit == y = 0\nNext == LET x == y + 1 M == INSTANCE Helper IN y' = (M!xplus1 - 1) % 5\nSpec == Init /\\ [][Next]_y /\\ WF_y(Next)\nLiveness == []<>(y = 4)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Liveness\n",
+        &[(
+            "Helper",
+            "---- MODULE Helper ----\nEXTENDS Naturals\nVARIABLE x\nxplus1 == x + 1\n====\n",
+        )],
+    )
+    .expect("LET INSTANCE + prefix builtins");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (5, 6, 5)
+    );
 }

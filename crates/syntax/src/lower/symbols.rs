@@ -56,6 +56,24 @@ fn walk(a: &Ast, user: &dyn Fn(&str) -> bool, bound: &mut Vec<String>) -> Ast {
             bound.truncate(n);
             Ast::Let(defs, Box::new(body))
         }
+        Ast::LetInstance(inst, body) => {
+            let n = bound.len();
+            bound.extend(inst.params.iter().cloned());
+            let subs = inst
+                .subs
+                .iter()
+                .map(|(x, e)| (x.clone(), walk(e, user, bound)))
+                .collect();
+            bound.truncate(n);
+            let body = walk(body, user, bound);
+            Ast::LetInstance(
+                Box::new(super::Instance {
+                    subs,
+                    ..(**inst).clone()
+                }),
+                Box::new(body),
+            )
+        }
         _ => map_children(a, &mut |c| walk(c, user, bound)),
     }
 }

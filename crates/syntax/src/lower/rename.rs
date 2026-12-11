@@ -15,6 +15,7 @@ pub fn rename(a: &Ast, x: &str, y: &str) -> Result<Ast, String> {
         Ast::Let(ds, _) => ds
             .iter()
             .any(|d| named(&d.name) || d.params.iter().any(|p| named(p))),
+        Ast::LetInstance(inst, _) => inst.params.iter().any(|p| named(p)),
         _ => false,
     };
     if shadows {

@@ -645,6 +645,7 @@ impl<'a, C: AstLevelContext<'a>> LevelHost for AstHost<'a, C> {
             Ast::Temporal("ENABLED", xs) => Form::Enabled(xs.iter().map(kid).collect()),
             Ast::Temporal("<<>>_", xs) => Form::Action(xs.iter().map(kid).collect()),
             Ast::Temporal(..) | Ast::Bin("-+->", ..) => Form::Temporal,
+            Ast::LetInstance(_, body) => Form::Other(vec![kid(body)]),
             Ast::Let(defs, body) => match sem {
                 LevelSemantics::SanyLexical => Form::Let {
                     defs: Vec::new(),

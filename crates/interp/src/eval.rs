@@ -7,7 +7,7 @@ use std::rc::Rc;
 
 use crate::check::MemoryLimit;
 use crate::error::{Fault, R};
-use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot};
+use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot, Temporal};
 use crate::load::Program;
 use crate::memory::Gate;
 use crate::value::{self, Atom, Cutoff, Dom, Items, Lazy, Listed, Origin, Value};
@@ -35,6 +35,33 @@ pub(crate) enum Binding<'p> {
     /// A LET definition of the group whose frame holds it, with how the frame was entered,
     /// and the value it keeps for the states it was computed in
     Let(&'p LetDef, LetFrom, Memo),
+}
+
+/// The result of evaluating the function target of `f[args]` with TLC's `EvalControl.KeepLazy`:
+/// either a materialized value or an unbuilt function constructor closure (`FcnLambdaValue`)
+enum Callable<'p> {
+    Val(Value),
+    Lambda {
+        binds: &'p [Bind],
+        sets: Vec<Value>,
+        body: &'p Expr,
+        env: Env<'p>,
+    },
+}
+
+/// TLC's `EC.TLC_ENCOUNTERED_FORMULA_IN_PREDICATE` error message for evaluating a temporal
+/// operator as a predicate or action (`Tool.java`)
+pub(crate) fn temporal_formula_error(t: Temporal) -> String {
+    let sym = match t {
+        Temporal::Always => "[]A",
+        Temporal::Eventually => "<>A",
+        Temporal::LeadsTo => "a ~> b",
+        Temporal::Wf => "WF",
+        Temporal::Sf => "SF",
+        Temporal::Eexists => "\\EE",
+        Temporal::Aforall => "\\AA",
+    };
+    format!("TLC encountered a temporal formula ({sym}) when evaluating a predicate or action.")
 }
 
 /// A set enumeration a membership test reads as TLC holds it
@@ -979,28 +1006,11 @@ impl<'p> Machine<'p> {
                 Ok(v)
             }
             Expr::App(f, args) => {
-                if let Some(v) = self.apply_cons(f, args, env, cx)? {
-                    return Ok(v);
+                let target = self.eval_lazy(f, env, cx)?;
+                match self.apply_callable(target, args, env, cx, false)? {
+                    Callable::Val(v) => Ok(v),
+                    Callable::Lambda { .. } => unreachable!("keep_lazy is false"),
                 }
-                let fv = self.eval(f, env, cx)?;
-                // TLC checks it applies a function before it evaluates the argument
-                if !matches!(fv, Value::Fun(..) | Value::Seq(..) | Value::Rec(_)) {
-                    return Err(Fault::eval(format!(
-                        "A non-function ({} {fv}) was applied as a function.",
-                        fv.describe()
-                    )));
-                }
-                let k = if args.len() == 1 {
-                    self.eval(&args[0], env, cx)?
-                } else {
-                    Value::seq(
-                        args.iter()
-                            .map(|a| self.eval(a, env, cx))
-                            .collect::<R<Vec<_>>>()?,
-                        self.budget(),
-                    )?
-                };
-                apply(&fv, &k, self.budget())
             }
             Expr::Field(r, a) => {
                 let rv = match &**r {
@@ -1118,9 +1128,7 @@ impl<'p> Machine<'p> {
                     _ => Err(Fault::unsupported("ENABLED outside a state")),
                 }
             }
-            Expr::Temporal(t, _) => Err(Fault::unsupported(format!(
-                "the temporal formula {t:?} evaluated as a value"
-            ))),
+            Expr::Temporal(t, _) => Err(Fault::eval(temporal_formula_error(*t))),
         }
     }
 
@@ -1683,57 +1691,222 @@ impl<'p> Machine<'p> {
         Value::fun(kv, dom, self.budget())
     }
 
-    /// `f[args]` when `f` is a function constructor, written there or as the body of a
-    /// definition: its body at the argument alone, as TLC applies a `FcnLambdaValue` without
-    /// building the rest of the function. `None` only when `f` is no constructor (before any
-    /// argument or bound is evaluated). Once bounds and key are evaluated, a domain miss is
-    /// reported directly without falling back to `Expr::App`, avoiding double evaluation of
-    /// effects or eager construction on hits.
-    fn apply_cons(
+    /// The domain of a function constructor `[binds |-> body]` without building its entries,
+    /// matching TLC's `FcnLambdaValue.getDomain()` for recursive function definitions (`OPCODE_rfs`)
+    pub(crate) fn func_cons_domain(&self, binds: &'p [Bind], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let sets = self.bind_sets(binds, env, cx)?;
+        if sets.len() == 1 {
+            Ok(sets.into_iter().next().expect("one bound"))
+        } else {
+            Ok(Value::Lazy(Rc::new(Lazy::Product(sets))))
+        }
+    }
+
+    /// Evaluates `e` with TLC's `EvalControl.KeepLazy` set (for the function target of `f[args]`):
+    /// a function constructor returns [`Callable::Lambda`] without building all entries, so
+    /// nested and recursive applications like `f[i][j]` evaluate only the requested key
+    fn eval_lazy(&self, e: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Callable<'p>> {
+        let _g = self.enter()?;
+        match e {
+            Expr::FuncCons(binds, body) => {
+                let sets = self.bind_sets(binds, env, cx)?;
+                Ok(Callable::Lambda {
+                    binds,
+                    sets,
+                    body,
+                    env: env.clone(),
+                })
+            }
+            Expr::If(c, t, f) => {
+                if self.bool(c, env, cx)? {
+                    self.eval_lazy(t, env, cx)
+                } else {
+                    self.eval_lazy(f, env, cx)
+                }
+            }
+            Expr::Case(arms, other) => {
+                for (p, x) in arms {
+                    if self.bool(p, env, cx)? {
+                        return self.eval_lazy(x, env, cx);
+                    }
+                }
+                match other {
+                    Some(o) => self.eval_lazy(o, env, cx),
+                    None => Err(Fault::eval(
+                        "Attempted to evaluate a CASE with no conditions true",
+                    )),
+                }
+            }
+            Expr::Let(g, body) => {
+                let env = let_frame(g, env, LetFrom::Expression);
+                self.eval_lazy(body, &env, cx)
+            }
+            Expr::App(f, args) => {
+                let target = self.eval_lazy(f, env, cx)?;
+                self.apply_callable(target, args, env, cx, true)
+            }
+            Expr::Call(id, args) => self.call_global_lazy(*id, args, env, cx),
+            Expr::CallLocal(s, args) => {
+                let (b, frame) = lookup(env, *s);
+                match b {
+                    Binding::Op(c) => {
+                        let c = c.clone();
+                        self.call_closure_lazy(&c, args, env, cx)
+                    }
+                    Binding::Let(d, ..) => {
+                        let c = Closure::Let(d, frame.clone());
+                        self.call_closure_lazy(&c, args, env, cx)
+                    }
+                    Binding::Val(v) if args.is_empty() => Ok(Callable::Val(v.clone())),
+                    _ => Err(Fault::unsupported("applying a value as an operator")),
+                }
+            }
+            Expr::Local(s) => {
+                let (b, frame) = lookup(env, *s);
+                match b {
+                    Binding::Thunk(x, tenv) => self.eval_lazy(x, tenv, cx),
+                    Binding::Arg(x, tenv, memo) => {
+                        if let Some(v) = memo.get(cx, self.budget()) {
+                            return Ok(Callable::Val(v));
+                        }
+                        let res = self.eval_lazy(x, tenv, cx)?;
+                        if let Callable::Val(v) = &res {
+                            memo.put(cx, v);
+                        }
+                        Ok(res)
+                    }
+                    Binding::Let(d, from, memo) if d.params.is_empty() => {
+                        let keep = d.memo || *from == LetFrom::Expression;
+                        if keep && let Some(v) = memo.get(cx, self.budget()) {
+                            return Ok(Callable::Val(v));
+                        }
+                        let fenv = Some(frame.clone());
+                        let res = self.eval_lazy(&d.body, &fenv, cx)?;
+                        if keep && let Callable::Val(v) = &res {
+                            memo.put(cx, v);
+                        }
+                        Ok(res)
+                    }
+                    Binding::Op(Closure::Global(id))
+                        if self.prog.ops[*id as usize].params.is_empty() =>
+                    {
+                        self.call_global_lazy(*id, &[], env, cx)
+                    }
+                    _ => self.local(*s, env, cx).map(Callable::Val),
+                }
+            }
+            _ => self.eval(e, env, cx).map(Callable::Val),
+        }
+    }
+
+    fn call_global_lazy(
         &self,
-        f: &'p Expr,
+        id: OpId,
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
-    ) -> R<Option<Value>> {
-        let (binds, body, fenv) = match f {
-            Expr::FuncCons(binds, body) => (binds, body, env.clone()),
-            Expr::Call(id, a) => {
-                let op = &self.prog.ops[*id as usize];
-                match &op.body {
-                    Expr::FuncCons(binds, body)
-                        if a.is_empty() && op.params.is_empty() && !op.kept =>
-                    {
-                        (binds, body, None)
-                    }
-                    Expr::FuncCons(binds, body) if !a.is_empty() && a.len() == op.params.len() => {
-                        let slots = a
-                            .iter()
-                            .zip(&op.params)
-                            .zip(&op.read_once)
-                            .map(|((arg, &k), &once)| {
-                                let defer = if once { Defer::Once } else { Defer::FirstUse };
-                                self.arg_binding(arg, k, env, cx, defer)
-                            })
-                            .collect::<R<Vec<_>>>()?;
-                        (binds, body, push(&None, slots))
-                    }
-                    _ => return Ok(None),
-                }
+    ) -> R<Callable<'p>> {
+        let op = &self.prog.ops[id as usize];
+        if op.params.is_empty() {
+            if op.kept || op.subst.is_some() || op.state_memo.is_some() {
+                return self.call_global(id, args, env, cx).map(Callable::Val);
             }
-            Expr::Local(s) => match lookup(env, *s) {
-                (Binding::Let(d, ..), frame) if d.params.is_empty() => match &d.body {
-                    Expr::FuncCons(binds, body) => (binds, body, Some(frame.clone())),
-                    _ => return Ok(None),
-                },
-                _ => return Ok(None),
-            },
-            _ => return Ok(None),
+            return self.eval_lazy(&op.body, &None, cx);
+        }
+        if args.len() != op.params.len() {
+            return Err(Fault::unsupported(format!(
+                "{} applied to {} arguments",
+                op.name,
+                args.len()
+            )));
+        }
+        let slots = args
+            .iter()
+            .zip(&op.params)
+            .zip(&op.read_once)
+            .map(|((a, &k), &once)| {
+                let defer = if once { Defer::Once } else { Defer::FirstUse };
+                self.arg_binding(a, k, env, cx, defer)
+            })
+            .collect::<R<Vec<_>>>()?;
+        let fenv = push(&None, slots);
+        self.eval_lazy(&op.body, &fenv, cx)
+    }
+
+    fn call_closure_lazy(
+        &self,
+        c: &Closure<'p>,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Callable<'p>> {
+        match c {
+            Closure::Global(id) => self.call_global_lazy(*id, args, env, cx),
+            Closure::Lambda(l, lenv) => {
+                let slots = args
+                    .iter()
+                    .map(|a| self.arg_binding(a, 0, env, cx, Defer::FirstUse))
+                    .collect::<R<Vec<_>>>()?;
+                if slots.len() != l.params as usize {
+                    return Err(Fault::unsupported("a LAMBDA applied to the wrong arity"));
+                }
+                let fenv = push(lenv, slots);
+                self.eval_lazy(&l.body, &fenv, cx)
+            }
+            Closure::Let(d, frame) => {
+                let fenv = Some(frame.clone());
+                if d.params.is_empty() {
+                    return self.eval_lazy(&d.body, &fenv, cx);
+                }
+                let slots = args
+                    .iter()
+                    .zip(&d.params)
+                    .map(|(a, &k)| self.arg_binding(a, k, env, cx, Defer::FirstUse))
+                    .collect::<R<Vec<_>>>()?;
+                let fenv = push(&fenv, slots);
+                self.eval_lazy(&d.body, &fenv, cx)
+            }
+        }
+    }
+
+    /// Applies `target` to `args`, keeping the result lazy when `keep_lazy` is true (i.e. inside
+    /// another `(...)[args2]` application)
+    fn apply_callable(
+        &self,
+        target: Callable<'p>,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+        keep_lazy: bool,
+    ) -> R<Callable<'p>> {
+        let (binds, sets, body, fenv) = match target {
+            Callable::Val(fv) => {
+                // TLC checks it applies a function before it evaluates the argument
+                if !matches!(fv, Value::Fun(..) | Value::Seq(..) | Value::Rec(_)) {
+                    return Err(Fault::eval(format!(
+                        "A non-function ({} {fv}) was applied as a function.",
+                        fv.describe()
+                    )));
+                }
+                let k = if args.len() == 1 {
+                    self.eval(&args[0], env, cx)?
+                } else {
+                    Value::seq(
+                        args.iter()
+                            .map(|a| self.eval(a, env, cx))
+                            .collect::<R<Vec<_>>>()?,
+                        self.budget(),
+                    )?
+                };
+                return apply(&fv, &k, self.budget()).map(Callable::Val);
+            }
+            Callable::Lambda {
+                binds,
+                sets,
+                body,
+                env,
+            } => (binds, sets, body, env),
         };
-        // TLC builds the constructor, its bounds' sets included, before it evaluates the
-        // argument, so an error in a bound comes first; each set is in the scope around the
-        // constructor, as building it reads them
-        let sets = self.bind_sets(binds, &fenv, cx)?;
         let key = if args.len() == 1 {
             self.eval(&args[0], env, cx)?
         } else {
@@ -1789,7 +1962,11 @@ impl<'p> Machine<'p> {
             }
             inner = push(&inner, bind_slots(b, part)?);
         }
-        self.eval(body, &inner, cx).map(Some)
+        if keep_lazy {
+            self.eval_lazy(body, &inner, cx)
+        } else {
+            self.eval(body, &inner, cx).map(Callable::Val)
+        }
     }
 
     /// The binding an argument expression passes for a parameter of arity `arity`

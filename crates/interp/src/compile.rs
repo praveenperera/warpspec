@@ -607,6 +607,11 @@ impl<'a> Compiler<'a> {
         {
             return Expr::Builtin(bi, self.all(args));
         }
+        if args.len() == 2
+            && let Some(e) = self.bin_op(unqualified(&target), &args[0], &args[1])
+        {
+            return e;
+        }
         unsupported(format!(
             "the operator {name}, which no loaded definition defines"
         ))
@@ -729,30 +734,9 @@ impl<'a> Compiler<'a> {
             Ast::Neg(x) => Expr::Builtin(Bi::Neg, vec![self.expr(x)]),
             Ast::And(v) => Expr::And(self.all(v)),
             Ast::Or(v) => Expr::Or(self.all(v)),
-            Ast::Bin(op, x, y) => {
-                let (x, y) = (self.b(x), self.b(y));
-                match *op {
-                    "=" => Expr::Eq(x, y),
-                    "#" => Expr::Neq(x, y),
-                    "\\in" | "\\notin" if is_env_domain(&y) => {
-                        let has = Expr::Builtin(Bi::Java(Java::IoEnvHas), vec![*x]);
-                        if *op == "\\in" {
-                            has
-                        } else {
-                            Expr::Not(Box::new(has))
-                        }
-                    }
-                    "\\in" => Expr::In(x, y),
-                    "\\notin" => Expr::NotIn(x, y),
-                    "=>" => Expr::Implies(x, y),
-                    "<=>" => Expr::Equiv(x, y),
-                    "\\cdot" => Expr::Compose(x, y),
-                    op => match infix(op) {
-                        Some(bi) => Expr::Builtin(bi, vec![*x, *y]),
-                        None => unsupported(format!("the operator {op}")),
-                    },
-                }
-            }
+            Ast::Bin(op, x, y) => self
+                .bin_op(op, x, y)
+                .unwrap_or_else(|| unsupported(format!("the operator {op}"))),
             Ast::Product(v) => Expr::Product(self.all(v)),
             Ast::Prefix(k, x) => {
                 let x = self.expr(x);
@@ -771,6 +755,7 @@ impl<'a> Compiler<'a> {
                 other.as_deref().map(|o| self.b(o)),
             ),
             Ast::Let(defs, body) => self.let_in(defs, body),
+            Ast::LetInstance(_, body) => self.expr(body),
             Ast::Quant(forall, bs, body) => {
                 let (binds, body) = self.scoped(bs, |c| c.b(body));
                 Expr::Quant(*forall, binds, body)
@@ -854,6 +839,35 @@ impl<'a> Compiler<'a> {
                 Expr::Temporal(t, self.all(v))
             }
         }
+    }
+
+    fn bin_op(&mut self, op: &str, x: &Ast, y: &Ast) -> Option<Expr> {
+        let is_known = matches!(
+            op,
+            "=" | "#" | "\\in" | "\\notin" | "=>" | "<=>" | "\\cdot"
+        ) || infix(op).is_some();
+        if !is_known {
+            return None;
+        }
+        let (x, y) = (self.b(x), self.b(y));
+        Some(match op {
+            "=" => Expr::Eq(x, y),
+            "#" => Expr::Neq(x, y),
+            "\\in" | "\\notin" if is_env_domain(&y) => {
+                let has = Expr::Builtin(Bi::Java(Java::IoEnvHas), vec![*x]);
+                if op == "\\in" {
+                    has
+                } else {
+                    Expr::Not(Box::new(has))
+                }
+            }
+            "\\in" => Expr::In(x, y),
+            "\\notin" => Expr::NotIn(x, y),
+            "=>" => Expr::Implies(x, y),
+            "<=>" => Expr::Equiv(x, y),
+            "\\cdot" => Expr::Compose(x, y),
+            op => Expr::Builtin(infix(op).expect("checked above"), vec![*x, *y]),
+        })
     }
 
     fn let_in(&mut self, defs: &[Rc<Def>], body: &Ast) -> Expr {

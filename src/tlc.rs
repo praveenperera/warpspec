@@ -1763,6 +1763,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                     | EvalError::InvariantLevel(_)
                     | EvalError::Tautology
                     | EvalError::Temporal { .. }
+                    | EvalError::Spec(_)
             )
     );
     let dfid = draft.mode == Mode::Dfid;
@@ -2518,6 +2519,7 @@ fn failure(
                     failure: TemporalFailure::Eval(m),
                     ..
                 } => error(CODE_GENERAL, format!("{EVAL_EXCEPTION}: {m}")),
+                EvalError::Spec(m) => error(CODE_GENERAL, m.clone()),
                 EvalError::Int {
                     at: OverflowAt::Next { .. },
                     error: int,

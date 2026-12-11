@@ -655,7 +655,7 @@ impl Lowerer<'_> {
             };
             let mut body = body;
             for items in resolved.lets.iter().rev() {
-                body = Ast::Let(self.let_defs(items)?, Box::new(body));
+                body = self.let_wrap(items, body)?;
             }
             let (params, op_arity) = params.into_iter().unzip();
             out.push(Rc::new(Def {

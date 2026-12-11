@@ -134,9 +134,9 @@ fn run_inner(
     sim: &SimOptions,
     start: Instant,
 ) -> Result<SimReport, Stop> {
-    if let Some(message) = run_startup(m, prog)? {
+    if let Some(verdict) = run_startup(m, prog)? {
         return Ok(SimReport {
-            verdict: Verdict::Assumption { message },
+            verdict,
             stats: SimStats {
                 seconds: start.elapsed().as_secs_f64(),
                 ..Default::default()

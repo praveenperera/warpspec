@@ -190,6 +190,23 @@ impl Rewrite {
                 bound.truncate(n);
                 Ast::Let(defs, b(body))
             }
+            Ast::LetInstance(inst, body) => {
+                let n = bound.len();
+                bound.extend(inst.params.iter().cloned());
+                let subs = inst
+                    .subs
+                    .iter()
+                    .map(|(x, e)| (x.clone(), self.ast(e, bound)))
+                    .collect();
+                bound.truncate(n);
+                Ast::LetInstance(
+                    Box::new(Instance {
+                        subs,
+                        ..(**inst).clone()
+                    }),
+                    b(self.ast(body, bound)),
+                )
+            }
             Ast::Quant(forall, bs, body) => {
                 let (bs, body) = self.scoped(bs, body, bound);
                 Ast::Quant(*forall, bs, b(body))
@@ -296,6 +313,16 @@ pub fn operator_substitute(x: &str, arity: usize, e: &Ast) -> Option<(Vec<String
 /// substitutions would take a name bound around it ([`Instance::bound`]). The instance's parameters are not threaded through the definitions; a caller
 /// that supports parameterized instances adds them
 pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
+    expand_inner(inst, group, false)
+}
+
+/// Expands a `LET`-scoped `INSTANCE` over `group`, allowing implicit substitutions to capture
+/// names bound around the `LET` because the expanded definitions live inside the `LET`
+pub fn expand_in_let(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
+    expand_inner(inst, group, true)
+}
+
+fn expand_inner(inst: &Instance, group: &[Module], in_let: bool) -> Result<Expanded, String> {
     let prefix = if inst.name.is_empty() {
         String::new()
     } else {
@@ -311,11 +338,14 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
     } else {
         &inst.name
     };
-    // a LET instance's implicit substitutions would take the names bound around it
-    if let Some(x) = group
-        .iter()
-        .flat_map(|m| m.constants.iter().chain(m.variables.iter()))
-        .find(|x| inst.bound.binary_search(x).is_ok() && !inst.subs.iter().any(|(y, _)| y == *x))
+    // a LET instance hoisted to module level cannot capture names bound around it
+    if !in_let
+        && let Some(x) = group
+            .iter()
+            .flat_map(|m| m.constants.iter().chain(m.variables.iter()))
+            .find(|x| {
+                inst.bound.binary_search(x).is_ok() && !inst.subs.iter().any(|(y, _)| y == *x)
+            })
     {
         return Err(format!(
             "INSTANCE {} in a LET: {x} would be substituted by the {x} bound around it, which module level cannot see",

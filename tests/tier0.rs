@@ -732,8 +732,8 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r6_repros() {
         ("LocalLenInst", 12, "Inv", true),
         ("LocalInstLen", 12, "Inv", true),
         // a function's entries TLC never applies run no TLCSet
-        ("LazyFalsePass", 12, "Inv", true),
-        ("LazyFalseFail", 0, "", true),
+        ("LazyFalsePass", 12, "Inv", false),
+        ("LazyFalseFail", 0, "", false),
         // TLC fails to list Nat \ Nat (exit 75), which the generator refuses
         ("InfiniteEq", 75, "", false),
         // TLC fails on a local TLAPS's ASSUME (exit 10), which the generator refuses

@@ -616,13 +616,14 @@ impl<'a> Scopes<'a> {
             for n in md
                 .extends
                 .iter()
-                .chain(md.instances.iter().map(|i| &i.module))
+                .map(String::as_str)
+                .chain(md.instantiated_modules())
             {
                 if n == b {
                     return true;
                 }
-                if seen.insert(n.clone()) {
-                    stack.push(n.clone());
+                if seen.insert(n.to_string()) {
+                    stack.push(n.to_string());
                 }
             }
         }
@@ -718,7 +719,7 @@ pub fn unkept_modules(sources: &HashMap<String, Result<Module, String>>) -> Hash
     let instantiated: HashSet<&str> = sources
         .values()
         .filter_map(|m| m.as_ref().ok())
-        .flat_map(|m| m.instances.iter().map(|i| i.module.as_str()))
+        .flat_map(|m| m.instantiated_modules())
         .collect();
     instantiated
         .into_iter()
