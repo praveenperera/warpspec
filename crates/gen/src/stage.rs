@@ -6423,24 +6423,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if boolean(&a) && boolean(&b) {
             return self.eq(cx, &a, &b);
         }
-        // a side that may or may not be a Boolean is TLC's error on the states where it is
-        // none, once both sides are evaluated
-        if may_be_bool(&a) && may_be_bool(&b) {
-            let a = self.expect_bool(cx, a)?;
-            let b = self.expect_bool(cx, b)?;
-            return self.eq(cx, &a, &b);
-        }
-        // a side of another class is TLC's error wherever this is evaluated
-        let other = |v: &V| top(v).is_some_and(|c| c != Top::Bool);
-        if other(&a) || other(&b) {
+        // a side that is never a Boolean is TLC's error wherever this is evaluated
+        if !may_be_bool(&a) || !may_be_bool(&b) {
             return Err(crate::cv::eval_error(
                 "Attempted to evaluate an expression of form P <=> Q when P or Q was not a boolean."
                     .to_string(),
             ));
         }
-        Err(format!(
-            "<=> of values that may or may not be Booleans: {a:?} and {b:?}"
-        ))
+        // one that may or may not be is TLC's error on the states where it is none
+        let a = self.expect_bool(cx, a)?;
+        let b = self.expect_bool(cx, b)?;
+        self.eq(cx, &a, &b)
     }
 
     pub fn not(&self, cx: &mut Cx, a: V) -> R<V> {
@@ -12974,12 +12967,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(v)
     }
 
-    /// Evaluates a branch condition `c`, raising the cuts it read where it folds to a
-    /// constant Boolean (`raising_folded_cuts`)
+    /// Evaluates a branch condition `c` as the Boolean TLC expects (`expect_bool`), raising
+    /// the cuts it read where it folds to a constant Boolean (`raising_folded_cuts`)
     pub(crate) fn ev_cond_raising_cuts(&self, cx: &mut Cx, env: &Env<'a>, c: &'a Ast) -> R<V> {
         self.raising_folded_cuts(
             cx,
-            |cx| self.ev(cx, env, c),
+            |cx| {
+                let v = self.ev(cx, env, c)?;
+                self.expect_bool(cx, v)
+            },
             |v| matches!(v, V::C(CV::Bool(_))),
         )
     }
@@ -13003,23 +12999,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.expect_bool(cx, v)
                 })
             },
-            |v| matches!(v, Some(V::C(CV::Bool(_)))),
-        )
-    }
-
-    /// Evaluates `x` only where `c` is `want` (as `ev_reached` does), raising the cuts it read
-    /// where it folds to a constant Boolean (`raising_folded_cuts`)
-    pub(crate) fn ev_reached_raising_cuts(
-        &self,
-        cx: &mut Cx,
-        env: &Env<'a>,
-        c: &V,
-        want: bool,
-        x: &'a Ast,
-    ) -> R<Option<V>> {
-        self.raising_folded_cuts(
-            cx,
-            |cx| self.ev_reached(cx, env, c, want, x),
             |v| matches!(v, Some(V::C(CV::Bool(_)))),
         )
     }
@@ -16625,7 +16604,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         use V::*;
         // a condition read from the arena is TLC's error where it is no Boolean
         let cv = self.ev_cond_raising_cuts(cx, env, c)?;
-        let cv = self.expect_bool(cx, cv)?;
         Ok(match cv {
             C(CV::Bool(true)) => arm(cx, a)?,
             C(CV::Bool(false)) => arm(cx, b)?,
@@ -16676,16 +16654,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             if matches!(none_before, C(CV::Bool(false))) {
                 break;
             }
-            let Some(cv) = self.ev_reached_raising_cuts(cx, env, &none_before, true, c)? else {
-                // a condition that fails wherever it is reached ends the search there
-                failed = true;
-                none_before = C(CV::Bool(false));
-                break;
-            };
             // TLC expects a Boolean condition, and raises its error where it is none
-            let Some(cv) =
-                self.reached_with(cx, &none_before, true, |cx| self.expect_bool(cx, cv))?
+            let Some(cv) = self.ev_bool_reached_raising_cuts(cx, env, &none_before, true, c)?
             else {
+                // a condition that fails wherever it is reached ends the search there
                 failed = true;
                 none_before = C(CV::Bool(false));
                 break;
@@ -18165,7 +18137,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ast::If(c, a, b) => {
                 let cv = self.ev_cond_raising_cuts(cx, env, c)?;
-                let cv = self.unh_bool(cx, cv);
                 match cv {
                     C(CV::Bool(true)) => self.mult(cx, env, a)?,
                     C(CV::Bool(false)) => self.mult(cx, env, b)?,
@@ -18183,7 +18154,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let mut taken = Vec::new();
                 for (c, _) in arms {
                     let cv = self.ev_after(cx, env, &none_before, true, c)?;
-                    let cv = self.unh_bool_reached(cx, &none_before, cv)?;
+                    let cv = self.expect_bool_reached(cx, &none_before, cv)?;
                     let here = self.and(cx, none_before.clone(), cv.clone())?;
                     taken.push((cv.clone(), here));
                     let ncv = self.not(cx, cv)?;
@@ -25333,7 +25304,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     ) -> R<PickedVal<'a>> {
         use V::*;
         let cv = self.ev_cond_raising_cuts(cx, env, c)?;
-        let cv = self.unh_bool(cx, cv);
         match cv {
             C(CV::Bool(true)) => self.eval_picked(cx, env, a, true, keep_lazy_rhs),
             C(CV::Bool(false)) => self.eval_picked(cx, env, b, true, keep_lazy_rhs),
@@ -25383,7 +25353,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 none_before = C(CV::Bool(false));
                 break;
             };
-            let cv = self.unh_bool_reached(cx, &none_before, cv)?;
+            let cv = self.expect_bool_reached(cx, &none_before, cv)?;
             let here = self.and(cx, none_before.clone(), cv.clone())?;
             taken.push((x, here));
             let ncv = self.not(cx, cv)?;
@@ -26227,7 +26197,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let Some(cv) = self.ev_reached(cx, env, reached, true, c)? else {
             return Ok(None);
         };
-        let cv = self.unh_bool_reached(cx, reached, cv)?;
+        let cv = self.expect_bool_reached(cx, reached, cv)?;
         match cv {
             V::C(CV::Bool(true)) => self.ev_except_val(cx, env, reached, a, true),
             V::C(CV::Bool(false)) => self.ev_except_val(cx, env, reached, b, true),
@@ -26271,7 +26241,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 none_before = C(CV::Bool(false));
                 break;
             };
-            let cv = self.unh_bool_reached(cx, &cond_reach, cv)?;
+            let cv = self.expect_bool_reached(cx, &cond_reach, cv)?;
             let here = self.and(cx, cond_reach, cv.clone())?;
             taken.push((x, here));
             let ncv = self.not(cx, cv)?;
@@ -26819,7 +26789,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             Ast::If(c, a, b) => {
                 let cv = self.ev_cond_raising_cuts(cx, env, c)?;
-                let cv = self.unh_bool(cx, cv);
                 match &cv {
                     V::C(CV::Bool(true)) => self.ev_set_with_intv(cx, env, a, depth + 1),
                     V::C(CV::Bool(false)) => self.ev_set_with_intv(cx, env, b, depth + 1),
@@ -26845,7 +26814,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     if matches!(none_before, V::C(CV::Bool(false))) {
                         break;
                     }
-                    let Some(cv) = self.ev_reached(cx, env, &none_before, true, c)? else {
+                    // TLC expects a Boolean condition, and raises its error where it is none
+                    let Some(cv) =
+                        self.ev_bool_reached_raising_cuts(cx, env, &none_before, true, c)?
+                    else {
                         failed = true;
                         none_before = V::C(CV::Bool(false));
                         break;
@@ -29281,7 +29253,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         // short-circuit forms first: TLC evaluates `=>` lazily
         if op == "=>" {
             let x = self.ev_cond_raising_cuts(cx, env, a)?;
-            let x = self.expect_bool(cx, x)?;
             if matches!(x, C(CV::Bool(false))) {
                 return Ok(C(CV::Bool(true)));
             }

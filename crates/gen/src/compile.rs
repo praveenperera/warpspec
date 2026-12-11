@@ -1598,7 +1598,7 @@ fn compile_staged(
         .collect();
     let rt_checks = !residual.is_empty()
         && (inv_rt.iter().any(|&x| x) || {
-            let (res, used_rt) = g.pure_probe(|pg| stage_rt_constraint(pg, &residual, false));
+            let (res, used_rt) = g.pure_probe(|pg| stage_rt_constraint(pg, &residual));
             used_rt
                 || (matches!(res, Err(ref e) if e.to_string() == const_eval::PURE_EFFECT_REFUSAL)
                     && residual.iter().any(|(a, env)| g.reaches_rt_ops(a, env)))
@@ -2219,15 +2219,7 @@ fn compile_staged(
     }
     let mut rt_constraint_vars: BTreeSet<String> = BTreeSet::new();
     let rt_constraint = if rt_checks {
-        // conjuncts that run no effects and read no register stay staged apart, as they
-        // always were; a register read may fail where an earlier conjunct prunes the state
-        let reads = g.rt.reads();
-        let (mut cx, parts) = match stage_rt_constraint(&g, &residual, false)? {
-            (cx, _) if !cx.effects.run().is_empty() || g.rt.reads() > reads => {
-                stage_rt_constraint(&g, &residual, true)?
-            }
-            r => r,
-        };
+        let (mut cx, parts) = stage_rt_constraint(&g, &residual)?;
         rt_constraint_vars = cx.vars_read;
         // a check raised while evaluating the constraint stops the run, as TLC's error
         // would, rather than pruning the successor
@@ -2782,8 +2774,8 @@ fn stage_constraint<'a>(
 }
 
 /// The residual CONSTRAINT on the packed successor `t`, where TLC's operators it runs see the
-/// registers as the successor's slot left them; with `short`, a conjunct's effects run only
-/// where the conjuncts before it hold, as TLC stops at the first false one
+/// registers as the successor's slot left them. TLC stops at the first false conjunct, so each
+/// conjunct's checks and effects hold only where the conjuncts before it do
 fn stage_rt_constraint<
     'a,
     B: const_eval::BuiltinsAccess,
@@ -2791,7 +2783,6 @@ fn stage_rt_constraint<
 >(
     g: &Gen<'a, B, C>,
     residual: &[(&'a Ast, Env<'a>)],
-    short: bool,
 ) -> Result<(Cx, Vec<String>)> {
     let e = |m: String| eyre!(m);
     let mut cx = Cx::on("t");
@@ -2799,22 +2790,14 @@ fn stage_rt_constraint<
     let mut parts = Vec::new();
     let mut acc = V::C(CV::Bool(true));
     for (a, env) in residual {
-        // TLC stops at the first false conjunct, so a later one's effects need the earlier
-        // ones to hold
-        let v = if short {
-            g.reached_with(&mut cx, &acc, true, |cx| g.ev(cx, env, a))
-                .map_err(e)?
-        } else {
-            Some(g.ev(&mut cx, env, a).map_err(e)?)
-        };
-        // TLC expects each conjunct to be a Boolean, and raises its error only where the
-        // conjuncts before it hold, as it evaluates none after a false one
-        let v = match v {
-            Some(v) => g
-                .reached_with(&mut cx, &acc, true, |cx| g.expect_bool(cx, v))
-                .map_err(e)?,
-            None => None,
-        };
+        // TLC expects each conjunct to be a Boolean, and raises its error only where it
+        // evaluates the conjunct
+        let v = g
+            .reached_with(&mut cx, &acc, true, |cx| {
+                let v = g.ev(cx, env, a)?;
+                g.expect_bool(cx, v)
+            })
+            .map_err(e)?;
         let v = v.unwrap_or(V::C(CV::Bool(false)));
         acc = g.and(&mut cx, acc, v.clone()).map_err(e)?;
         match stage::bool_cond(&v).map_err(e)? {

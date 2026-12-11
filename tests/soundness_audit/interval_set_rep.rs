@@ -824,8 +824,8 @@ fn mixed_boolean_value_is_tlc_error_only_where_reached() {
 }
 
 /// A condition TLC expects to be a Boolean that is `TRUE` on the initial state and `1` on the
-/// next, read by a later CONSTRAINT conjunct, Next's IF and CASE, and an invariant's CASE and
-/// `<=>`
+/// next, read by a later CONSTRAINT conjunct, Next's IF and CASE, a branch count, an
+/// invariant's CASE and `<=>`, and a function's domain, application and EXCEPT
 const MIXED_CONDITION: &str = r#"---- MODULE MixedCondition ----
 EXTENDS Naturals, TLC
 VARIABLE x
@@ -838,14 +838,38 @@ Keep == x # 1
 Effect == PrintT(x)
 IfNext == IF Mixed THEN Stay ELSE Grow
 CaseNext == CASE Mixed -> Stay [] OTHER -> Grow
+IfReach == IF Mixed THEN Grow ELSE Stay
+CaseReach == CASE Mixed -> Grow [] OTHER -> Stay
 CaseInv == CASE Mixed -> x = 0 [] OTHER -> x = 1
 IffInv == Mixed <=> TRUE
+NeverBool == IF x = 0 THEN 1 ELSE "other"
+IffNever == x = 0 \/ (Mixed <=> NeverBool)
+Nested == CASE Mixed -> TRUE [] OTHER -> TRUE
+FoldIf == ((IF Mixed THEN TRUE ELSE FALSE) \/ FALSE) /\ Stay
+FoldCase == ((CASE Mixed -> TRUE [] OTHER -> FALSE) \/ FALSE) /\ Stay
+FoldImplies == (Mixed => TRUE) /\ Stay
+SetIf == IF Mixed THEN 1..2 ELSE 3..4
+SetCase == CASE Mixed -> 1..2 [] OTHER -> 3..4
+DomainIf == [i \in 1..2 |-> i] \in [SetIf -> 1..2]
+DomainCase == [i \in 1..2 |-> i] \in [SetCase -> 1..2]
+FunIf == IF Mixed THEN [i \in 1..2 |-> i] ELSE [i \in 3..4 |-> i]
+FunCase == CASE Mixed -> [i \in 1..2 |-> i] [] OTHER -> [i \in 3..4 |-> i]
+PickIf == <<FunIf>>[1][1] = 1
+PickCase == <<FunCase>>[1][1] = 1
+ExceptIf == [[i \in {1} |-> [j \in 1..2 |-> i]] EXCEPT ![1] = FunIf][1][1] = 1
+ExceptCase == [[i \in {1} |-> [j \in 1..2 |-> i]] EXCEPT ![1] = FunCase][1][1] = 1
 ====
 "#;
 
 #[test]
 fn mixed_boolean_condition_is_checked_where_tlc_evaluates_it() {
     use MixedVerdict::{Error, Ok};
+    // TLC's error on the state x = 1, after the initial state x = 0
+    let on_one = |code, kind| Error {
+        code,
+        kind,
+        trace: 2,
+    };
     // (tag, cfg, TLC's verdict), each from tla2tools.jar with -workers 1; a passing case
     // generates 2 states, 1 distinct
     let cases = [
@@ -855,26 +879,47 @@ fn mixed_boolean_condition_is_checked_where_tlc_evaluates_it() {
             "NEXT Grow\nINVARIANT TypeOK Effect\nCONSTRAINT Keep Mixed",
             Ok,
         ),
+        (
+            "Nested",
+            "NEXT Grow\nINVARIANT TypeOK Effect\nCONSTRAINT Keep Nested",
+            Ok,
+        ),
         ("IfNext", "NEXT IfNext\nINVARIANT TypeOK", Ok),
         ("CaseNext", "NEXT CaseNext\nINVARIANT TypeOK", Ok),
         (
+            "IfReach",
+            "NEXT IfReach\nINVARIANT TypeOK",
+            on_one(75, "next_evaluation"),
+        ),
+        (
+            "CaseReach",
+            "NEXT CaseReach\nINVARIANT TypeOK",
+            on_one(75, "next_evaluation"),
+        ),
+        (
             "CaseInv",
             "NEXT Grow\nINVARIANT TypeOK CaseInv",
-            Error {
-                code: 76,
-                kind: "evaluation",
-                trace: 2,
-            },
+            on_one(76, "evaluation"),
         ),
         (
             "IffInv",
             "NEXT Grow\nINVARIANT TypeOK IffInv",
-            Error {
-                code: 76,
-                kind: "evaluation",
-                trace: 2,
-            },
+            on_one(76, "evaluation"),
         ),
+        (
+            "IffNever",
+            "NEXT Grow\nINVARIANT TypeOK IffNever",
+            on_one(76, "evaluation"),
+        ),
+        ("FoldIf", "NEXT FoldIf\nINVARIANT TypeOK", Ok),
+        ("FoldCase", "NEXT FoldCase\nINVARIANT TypeOK", Ok),
+        ("FoldImplies", "NEXT FoldImplies\nINVARIANT TypeOK", Ok),
+        ("DomainIf", "NEXT Stay\nINVARIANT TypeOK DomainIf", Ok),
+        ("DomainCase", "NEXT Stay\nINVARIANT TypeOK DomainCase", Ok),
+        ("PickIf", "NEXT Stay\nINVARIANT TypeOK PickIf", Ok),
+        ("PickCase", "NEXT Stay\nINVARIANT TypeOK PickCase", Ok),
+        ("ExceptIf", "NEXT Stay\nINVARIANT TypeOK ExceptIf", Ok),
+        ("ExceptCase", "NEXT Stay\nINVARIANT TypeOK ExceptCase", Ok),
     ];
     let dir = tempfile::tempdir().unwrap();
     for (tag, cfg, tlc) in cases {
