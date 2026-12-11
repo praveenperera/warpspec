@@ -2105,7 +2105,7 @@ fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
     let r = run_inline(
         "lazy-lambda-memo",
         "LazyLambdaMemo",
-        "---- MODULE LazyLambdaMemo ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nApplyTwice(f) == f[TRUE] /\\ f[TRUE]\nInv ==\n    /\\ TLCSet(0, 0)\n    /\\ (LET f == IF TRUE THEN [i \\in {TLCSet(0, TLCGet(0) + 1), TRUE} |-> i] ELSE <<>>\n        IN f[TRUE] /\\ f[TRUE])\n    /\\ TLCGet(0) = 1\n    /\\ TLCSet(0, 0)\n    /\\ ApplyTwice(IF TRUE THEN [i \\in {TLCSet(0, TLCGet(0) + 1), TRUE} |-> i] ELSE <<>>)\n    /\\ TLCGet(0) = 1\n====\n",
+        "---- MODULE LazyLambdaMemo ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nApplyTwice(f) == f[TRUE] /\\ f[TRUE]\nInv ==\n    /\\ TLCSet(0, 0)\n    /\\ (LET f == IF TRUE THEN [i \\in {TLCSet(0, TLCGet(0) + 1), TRUE} |-> i] ELSE <<>>\n        IN f[TRUE] /\\ f[TRUE])\n    /\\ TLCGet(0) = 1\n    /\\ TLCSet(0, 0)\n    /\\ ApplyTwice(IF TRUE THEN [i \\in {TLCSet(0, TLCGet(0) + 1), TRUE} |-> i] ELSE <<>>)\n    /\\ TLCGet(0) = 1\n    /\\ TLCSet(0, 0)\n    /\\ (LET f == (LET a == TLCSet(0, TLCGet(0) + 1) IN [i \\in {0} |-> a])\n        IN f[0] /\\ f[0])\n    /\\ TLCGet(0) = 1\n====\n",
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         &[],
     )

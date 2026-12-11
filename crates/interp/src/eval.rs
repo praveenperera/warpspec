@@ -50,6 +50,91 @@ enum Callable<'p> {
     },
 }
 
+/// Environment stored inside a [`Memo`]'s cached lambda: [`CachedEnv::SelfFrame`] avoids
+/// storing a strong `Rc` back to the owning `LET` frame (breaking the direct `Rc` cycle)
+#[derive(Clone)]
+enum CachedEnv<'p> {
+    SelfFrame,
+    Env(Env<'p>),
+}
+
+/// Cached entry inside [`Memo`]: either a materialized [`Value`] or a lazy function closure
+/// whose direct back-reference to its owning `LET` frame is replaced by [`CachedEnv::SelfFrame`]
+#[derive(Clone)]
+enum Cached<'p> {
+    Val(Value),
+    Lambda {
+        binds: &'p [Bind],
+        sets: Vec<Value>,
+        body: &'p Expr,
+        env: CachedEnv<'p>,
+    },
+}
+
+impl<'p> Cached<'p> {
+    fn from_callable(c: &Callable<'p>, owner: Option<&Rc<Frame<'p>>>) -> Self {
+        match c {
+            Callable::Val(v) => Cached::Val(v.clone()),
+            Callable::Lambda {
+                binds,
+                sets,
+                body,
+                env,
+            } => {
+                let cached_env = match (env, owner) {
+                    (Some(f), Some(o)) if Rc::ptr_eq(f, o) => CachedEnv::SelfFrame,
+                    _ => CachedEnv::Env(env.clone()),
+                };
+                Cached::Lambda {
+                    binds,
+                    sets: sets.clone(),
+                    body,
+                    env: cached_env,
+                }
+            }
+        }
+    }
+
+    fn into_callable(self, owner: Option<&Rc<Frame<'p>>>) -> Callable<'p> {
+        match self {
+            Cached::Val(v) => Callable::Val(v),
+            Cached::Lambda {
+                binds,
+                sets,
+                body,
+                env,
+            } => {
+                let env = match env {
+                    CachedEnv::SelfFrame => owner.cloned(),
+                    CachedEnv::Env(e) => e,
+                };
+                Callable::Lambda {
+                    binds,
+                    sets,
+                    body,
+                    env,
+                }
+            }
+        }
+    }
+}
+
+/// Clears any cached `Cached::Lambda` entries from a `LET` frame's memos when the `LET` exits,
+/// breaking any indirect `Rc` cycle where an inner `LET` frame references this frame via `next`
+pub(crate) struct ClearLambdas<'a, 'p>(pub(crate) &'a Env<'p>);
+
+impl Drop for ClearLambdas<'_, '_> {
+    fn drop(&mut self) {
+        if let Some(frame) = self.0 {
+            for slot in &frame.slots {
+                if let Binding::Let(_, _, memo) = slot {
+                    memo.clear_lambda();
+                }
+            }
+        }
+    }
+}
+
 /// TLC's `EC.TLC_ENCOUNTERED_FORMULA_IN_PREDICATE` error message for evaluating a temporal
 /// operator as a predicate or action (`Tool.java`)
 pub(crate) fn temporal_formula_error(t: Temporal) -> String {
@@ -88,7 +173,7 @@ enum Keep<'e, 'p> {
 /// under the same control where each variable those states assigned holds the same value. So a
 /// value computed for one partial successor, or outside an ENABLED, is never read for another
 /// successor or inside an ENABLED's witness
-pub(crate) struct Memo<'p>(RefCell<Option<Kept<Callable<'p>>>>);
+pub(crate) struct Memo<'p>(RefCell<Option<Kept<Cached<'p>>>>);
 
 impl Default for Memo<'_> {
     fn default() -> Self {
@@ -170,32 +255,56 @@ impl<'p> Memo<'p> {
     /// The materialized value kept for evaluating in `cx`, if one may be reused there. TLC
     /// evaluates a primed expression with no next state, where it never caches
     fn get(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Value> {
-        match self.get_callable(cx, budget)? {
+        match self.get_callable(cx, budget, None)? {
             Callable::Val(v) => Some(v),
             Callable::Lambda { .. } => None,
         }
     }
 
     /// The kept value or lazy function closure for evaluating in `cx`, if one may be reused there
-    fn get_callable(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Callable<'p>> {
+    fn get_callable(
+        &self,
+        cx: &Ctx,
+        budget: value::Budget<'_>,
+        owner: Option<&Rc<Frame<'p>>>,
+    ) -> Option<Callable<'p>> {
         if cx.primed {
             return None;
         }
-        self.0.borrow().as_ref()?.reuse(cx, budget)
+        self.0
+            .borrow()
+            .as_ref()?
+            .reuse(cx, budget)
+            .map(|c| c.into_callable(owner))
     }
 
     /// Keeps `v`, computed in `cx`, in place of any value kept before
     fn put(&self, cx: &Ctx, v: &Value) {
-        self.put_callable(cx, &Callable::Val(v.clone()));
+        self.put_callable(cx, &Callable::Val(v.clone()), None);
     }
 
     /// Keeps `c` (either a materialized value or a lazy function closure), computed in `cx`,
     /// in place of any value kept before
-    fn put_callable(&self, cx: &Ctx, c: &Callable<'p>) {
+    fn put_callable(&self, cx: &Ctx, c: &Callable<'p>, owner: Option<&Rc<Frame<'p>>>) {
         if cx.primed {
             return;
         }
-        *self.0.borrow_mut() = Some(Kept::of(cx, c));
+        *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::from_callable(c, owner)));
+    }
+
+    /// Drops any cached `Cached::Lambda` (keeping materialized `Cached::Val` intact) to break
+    /// indirect `Rc` cycles through nested frames when a `LET` scope exits
+    fn clear_lambda(&self) {
+        let mut slot = self.0.borrow_mut();
+        if matches!(
+            slot.as_ref(),
+            Some(Kept {
+                value: Cached::Lambda { .. },
+                ..
+            })
+        ) {
+            *slot = None;
+        }
     }
 }
 
@@ -918,6 +1027,7 @@ impl<'p> Machine<'p> {
             }
             Expr::Let(g, body) => {
                 let env = let_frame(g, env, LetFrom::Expression);
+                let _clear = ClearLambdas(&env);
                 self.eval(body, &env, cx)
             }
             Expr::Quant(forall, binds, body) => {
@@ -1635,7 +1745,7 @@ impl<'p> Machine<'p> {
             Binding::Val(v) => Ok(v.clone()),
             Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
             Binding::Arg(x, tenv, memo) => {
-                match memo.get_callable(cx, self.budget()) {
+                match memo.get_callable(cx, self.budget(), None) {
                     Some(Callable::Val(v)) => return Ok(v),
                     Some(Callable::Lambda {
                         binds,
@@ -1661,7 +1771,7 @@ impl<'p> Machine<'p> {
                 // one an action walks keeps only a value that cannot differ between uses
                 let keep = d.memo || *from == LetFrom::Expression;
                 if keep {
-                    match memo.get_callable(cx, self.budget()) {
+                    match memo.get_callable(cx, self.budget(), Some(frame)) {
                         Some(Callable::Val(v)) => return Ok(v),
                         Some(Callable::Lambda {
                             binds,
@@ -1783,6 +1893,7 @@ impl<'p> Machine<'p> {
             }
             Expr::Let(g, body) => {
                 let env = let_frame(g, env, LetFrom::Expression);
+                let _clear = ClearLambdas(&env);
                 self.eval_lazy(body, &env, cx)
             }
             Expr::App(f, args) => {
@@ -1810,22 +1921,22 @@ impl<'p> Machine<'p> {
                 match b {
                     Binding::Thunk(x, tenv) => self.eval_lazy(x, tenv, cx),
                     Binding::Arg(x, tenv, memo) => {
-                        if let Some(c) = memo.get_callable(cx, self.budget()) {
+                        if let Some(c) = memo.get_callable(cx, self.budget(), None) {
                             return Ok(c);
                         }
                         let res = self.eval_lazy(x, tenv, cx)?;
-                        memo.put_callable(cx, &res);
+                        memo.put_callable(cx, &res, None);
                         Ok(res)
                     }
                     Binding::Let(d, from, memo) if d.params.is_empty() => {
                         let keep = d.memo || *from == LetFrom::Expression;
-                        if keep && let Some(c) = memo.get_callable(cx, self.budget()) {
+                        if keep && let Some(c) = memo.get_callable(cx, self.budget(), Some(frame)) {
                             return Ok(c);
                         }
                         let fenv = Some(frame.clone());
                         let res = self.eval_lazy(&d.body, &fenv, cx)?;
                         if keep {
-                            memo.put_callable(cx, &res);
+                            memo.put_callable(cx, &res, Some(frame));
                         }
                         Ok(res)
                     }
@@ -3096,4 +3207,77 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget
         }
         _ => unreachable!("only a function has a key in its domain"),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_let_group() -> LetGroup {
+        LetGroup {
+            defs: vec![LetDef {
+                name: "f".into(),
+                params: Vec::new(),
+                body: Expr::Lit(Value::Int(0)),
+                memo: true,
+                uses_cfg_replace: false,
+            }],
+        }
+    }
+
+    #[test]
+    fn memo_cached_lambda_breaks_direct_and_nested_rc_cycles() {
+        let g_outer = dummy_let_group();
+        let g_inner = dummy_let_group();
+        let binds: Vec<Bind> = Vec::new();
+        let body = Expr::Lit(Value::Int(0));
+
+        // 1. Direct self-frame cycle: Memo stores CachedEnv::SelfFrame, so dropping the outer
+        // handle frees the frame immediately without even needing ClearLambdas.
+        let weak_direct = {
+            let env = let_frame(&g_outer, &None, LetFrom::Expression);
+            let frame = env.as_ref().expect("let frame");
+            if let Binding::Let(_, _, memo) = &frame.slots[0] {
+                let lam = Callable::Lambda {
+                    binds: &binds,
+                    sets: Vec::new(),
+                    body: &body,
+                    env: env.clone(),
+                };
+                memo.put_callable(&Ctx::CONSTANT, &lam, Some(frame));
+                assert!(matches!(
+                    memo.get_callable(&Ctx::CONSTANT, value::Budget::OUTSIDE_EVAL, Some(frame)),
+                    Some(Callable::Lambda { env: Some(ref e), .. }) if Rc::ptr_eq(e, frame)
+                ));
+            }
+            Rc::downgrade(frame)
+        };
+        assert_eq!(weak_direct.strong_count(), 0);
+
+        // 2. Indirect nested-frame cycle: outer frame memo holds inner frame whose `next` points
+        // back to outer frame; ClearLambdas breaks the cycle when the outer LET exits.
+        let (weak_outer, weak_inner) = {
+            let outer = let_frame(&g_outer, &None, LetFrom::Expression);
+            let _clear_outer = ClearLambdas(&outer);
+            let inner = let_frame(&g_inner, &outer, LetFrom::Expression);
+            let outer_frame = outer.as_ref().expect("outer frame");
+            let inner_frame = inner.as_ref().expect("inner frame");
+            if let Binding::Let(_, _, memo) = &outer_frame.slots[0] {
+                let lam = Callable::Lambda {
+                    binds: &binds,
+                    sets: Vec::new(),
+                    body: &body,
+                    env: inner.clone(),
+                };
+                memo.put_callable(&Ctx::CONSTANT, &lam, Some(outer_frame));
+                assert!(matches!(
+                    memo.get_callable(&Ctx::CONSTANT, value::Budget::OUTSIDE_EVAL, Some(outer_frame)),
+                    Some(Callable::Lambda { env: Some(ref e), .. }) if Rc::ptr_eq(e, inner_frame)
+                ));
+            }
+            (Rc::downgrade(outer_frame), Rc::downgrade(inner_frame))
+        };
+        assert_eq!(weak_outer.strong_count(), 0);
+        assert_eq!(weak_inner.strong_count(), 0);
+    }
 }

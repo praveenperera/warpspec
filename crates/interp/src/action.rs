@@ -15,8 +15,8 @@ use std::rc::Rc;
 use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Defer, Effects, Env, LetFrom, Machine, Members, St, let_frame, lookup,
-    push,
+    Binding, ClearLambdas, Closure, Ctx, Defer, Effects, Env, LetFrom, Machine, Members, St,
+    let_frame, lookup, push,
 };
 use crate::ir::{Bi, Expr, OpId};
 use crate::list::List;
@@ -975,6 +975,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Expr::Label(x) => self.go(x, env, k, act),
             Expr::Let(g, body) => {
                 let env = let_frame(g, env, LetFrom::Action);
+                let _clear = ClearLambdas(&env);
                 self.go(body, &env, k, act)
             }
             Expr::Quant(false, binds, body) => {
