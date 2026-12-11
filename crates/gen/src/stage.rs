@@ -6707,12 +6707,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Records a check whose code already carries its guards, past the memo's log
     fn push_check(&self, cx: &mut Cx, c: String, kind: Kind) {
         cx.unlogged += 1;
-        self.add_check(cx, None, c, kind, false);
+        let check_kind = cx.demote_kind(kind, None);
+        if check_kind.raises() {
+            cx.raised_errors += 1;
+        }
+        self.add_check(cx, None, c, check_kind, false);
     }
 
     /// As [`Self::push_check`], returning the check's index in `cx.checks`
     fn push_check_ix(&self, cx: &mut Cx, c: String, kind: Kind) -> usize {
-        let key = (c.clone(), kind.class());
+        let check_kind = cx.demote_kind(kind, None);
+        let key = (c.clone(), check_kind.class());
         let before = cx.checks.len();
         self.push_check(cx, c, kind);
         if cx.checks.len() > before {
@@ -28138,7 +28143,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Some(match f {
             Ast::Tuple(_) | Ast::Bin("\\o", ..) => SetRep::Interval,
             Ast::Record(_) => SetRep::Enum,
-            Ast::Except(..) | Ast::Bin(":>" | "@@", ..) => SetRep::EnumOrInterval,
+            Ast::Bin(":>" | "@@", ..) => SetRep::EnumOrInterval,
+            Ast::Except(base, _) => self.fn_dom_rep_at(cx, &env, base, depth)?,
             Ast::FuncCons(bounds, _) => {
                 if bounds.iter().all(|b| {
                     self.set_rep_at(cx, &env, &b.set, depth)

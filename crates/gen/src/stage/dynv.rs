@@ -1003,36 +1003,39 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             return Err("an action inside a quantifier over a set of interned values".into());
         }
         cx.vars_read.extend(sub.vars_read);
-        // one flag for each kind the body raises, so an overflow keeps its own site; the
-        // error's is flag 0, which `loop_int` and `loop_bool` clear
-        let mut oks: Vec<(Kind, Vec<String>)> =
-            vec![(Kind::Error(crate::stage::Raise::Core), Vec::new())];
-        for (c, k) in &sub.checks {
+        // one flag for each kind the body raises, so an overflow keeps its own site; flag 0 is
+        // reserved for `Raise::Core`, which `loop_int` and `loop_bool` clear
+        let mut oks: Vec<(Kind, bool)> = vec![(Kind::Error(crate::stage::Raise::Core), false)];
+        for (_, k) in &sub.checks {
             match oks.iter_mut().find(|(kind, _)| kind == k) {
-                Some((_, cs)) => cs.push(format!("({c})")),
-                None => oks.push((*k, vec![format!("({c})")])),
+                Some((_, used)) => *used = true,
+                None => oks.push((*k, true)),
             }
         }
-        // a member failing several checks raises them in this order, as the loop's caller
-        // raises them
-        let rank = |k: &Kind| match k {
-            Kind::Error(_) => 0,
-            Kind::Overflow(_) | Kind::Incomplete => 1,
-            Kind::Constrained => 2,
-            Kind::Truncated => 3,
-            Kind::Assert => 4,
-        };
-        oks.sort_by_key(|(k, _)| rank(k));
+        // check in exact `sub.checks` evaluation order so the first failing check (e.g. a
+        // standard-module error before a core error, or an Assert before an error) breaks the
+        // loop and sets only its own flag
         let mut stmts = crate::stage::Stmt::join_rendered(&sub.stmts);
-        // the member's checks: the first member that fails one stops the loop
-        for (k, (_, cs)) in oks.iter().enumerate() {
-            if !cs.is_empty() {
+        let mut run_idx: Option<usize> = None;
+        let mut run_cs: Vec<String> = Vec::new();
+        let flush_run = |stmts: &mut String, idx: &mut Option<usize>, cs: &mut Vec<String>| {
+            if let Some(k) = idx.take() {
                 stmts.push_str(&format!(
                     " if !({}) {{ ok{k} = false; break; }}",
                     cs.join(" && ")
                 ));
+                cs.clear();
             }
+        };
+        for (c, k) in &sub.checks {
+            let idx = oks.iter().position(|(kind, _)| kind == k).unwrap();
+            if run_idx != Some(idx) {
+                flush_run(&mut stmts, &mut run_idx, &mut run_cs);
+                run_idx = Some(idx);
+            }
+            run_cs.push(format!("({c})"));
         }
+        flush_run(&mut stmts, &mut run_idx, &mut run_cs);
         let src = if fold == Fold::Select {
             "elems"
         } else {
@@ -1123,8 +1126,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let step_raises = matches!(r, V::H(_)) && !matches!(fold, Fold::Map | Fold::Fun);
         // only the kinds the body raises, so a slot that cannot prune is not taken for one
         // that can
-        for (k, (kind, cs)) in oks.iter().enumerate() {
-            if !cs.is_empty() || (k == 0 && step_raises) {
+        for (k, (kind, used)) in oks.iter().enumerate() {
+            if *used || (k == 0 && step_raises) {
                 self.check(cx, format!("{t}.{}", k + 2), *kind);
             }
         }

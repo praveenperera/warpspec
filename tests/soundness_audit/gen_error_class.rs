@@ -227,19 +227,30 @@ fn eager_func_cons_body_errors_exit_75_like_tlc() {
         }
     }
 
-    // Lazy domain (`SUBSET {1}`): TLC keeps FcnLambdaValue lazy and drops `source` on replay,
-    // so both tier 0 and the compiled pipeline refuse cleanly rather than guessing.
-    let lazy_tla = "---- MODULE LazySubsetBody ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1 /\\ (x = 1 => [i \\in SUBSET {1} |-> IF i = {1} THEN 1 \\div (x - x) ELSE 0] = [i \\in SUBSET {1} |-> 0])\n====\n";
-    let (p, f) = write_spec(dir.path(), "LazySubsetBody", lazy_tla, cfg);
-    for backend in ALL_BACKENDS {
-        let extra = if backend == "interp" {
-            vec!["--no-cache".to_string()]
-        } else {
-            Vec::new()
-        };
-        let (code, v) = check(&p, &f, backend, &extra);
-        assert_eq!(code, Some(1), "LazySubsetBody on {backend}: {v}");
-        assert_eq!(v["result"], "stopped", "LazySubsetBody on {backend}: {v}");
+    // Lazy domains (`SUBSET {1}` and `DOMAIN [f EXCEPT ...]` over a lazy `f`): TLC keeps
+    // FcnLambdaValue lazy and drops `source` on replay (or skips the body on `DOMAIN`), so
+    // both tier 0 and the compiled pipeline refuse cleanly rather than guessing.
+    for (name, tla) in [
+        (
+            "LazySubsetBody",
+            "---- MODULE LazySubsetBody ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1 /\\ (x = 1 => [i \\in SUBSET {1} |-> IF i = {1} THEN 1 \\div (x - x) ELSE 0] = [i \\in SUBSET {1} |-> 0])\n====\n",
+        ),
+        (
+            "DomExceptLazy",
+            "---- MODULE DomExceptLazy ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nF == [s \\in SUBSET {1} |-> 0]\nG == [F EXCEPT ![{}] = 1]\nNext == x < 3 /\\ x' = x + 1 /\\ (x = 1 => [y \\in DOMAIN G |-> IF y = {1} THEN 1 \\div (x - x) ELSE 0] = [y \\in DOMAIN G |-> 0])\n====\n",
+        ),
+    ] {
+        let (p, f) = write_spec(dir.path(), name, tla, cfg);
+        for backend in ALL_BACKENDS {
+            let extra = if backend == "interp" {
+                vec!["--no-cache".to_string()]
+            } else {
+                Vec::new()
+            };
+            let (code, v) = check(&p, &f, backend, &extra);
+            assert_eq!(code, Some(1), "{name} on {backend}: {v}");
+            assert_eq!(v["result"], "stopped", "{name} on {backend}: {v}");
+        }
     }
 }
 
@@ -385,6 +396,26 @@ fn membership_error_class_and_unknown_fail_closed() {
             "InternLt on {label}: {v}"
         );
         assert_eq!(xs(&v), [0, 1], "InternLt on {label}: {v}");
+    }
+
+    // Quantifier loop over an interned set where a standard-module error (`e \in Nat`) precedes
+    // a core error (`CHOOSE` over `{}`): `h_loop` checks in evaluation order -> exit 255.
+    let loop_nat = "---- MODULE LoopNat ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES x, s\nInit == x = 0 /\\ s = <<>>\nTypeOK == s \\in Seq(Seq(Nat))\nNext == x < 3 /\\ x' = x + 1 /\\ s' = s /\\ (x = 1 => \\A e \\in {s} : (e \\in Nat) \\/ ((CHOOSE y \\in {} : TRUE) = 0))\n====\n";
+    let (p, f) = write_spec(dir.path(), "LoopNat", loop_nat, intern_lt_cfg);
+    for (label, backend, extra) in [
+        ("auto_cold", AUTO_COLD, Vec::new()),
+        ("interp", "interp", vec!["--no-cache".into()]),
+        ("jit", "jit", Vec::new()),
+        ("rustc", "rustc", Vec::new()),
+    ] {
+        let (code, v) = check(&p, &f, backend, &extra);
+        assert_eq!(code, Some(255), "LoopNat on {label}: {v}");
+        assert_eq!(v["result"], "error", "LoopNat on {label}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "next_evaluation",
+            "LoopNat on {label}: {v}"
+        );
+        assert_eq!(xs(&v), [0, 1], "LoopNat on {label}: {v}");
     }
 
     // Unsettled `Raise::Unknown` (interned handle tested against `Seq({1, 2})`):
