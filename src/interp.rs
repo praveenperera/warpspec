@@ -400,7 +400,7 @@ fn after_check(
     Ok(Some(AfterCheck {
         spec: inputs.spec.clone(),
         cfg: inputs.cfg.clone(),
-        flags: opts.generator.clone(),
+        flags: crate::check::gen_flags(opts),
         bundled,
         cache,
         assumed_io: None,
@@ -927,6 +927,9 @@ fn run(
         continue_search: allow_modes && opts.continue_search,
         simulate_mode: allow_modes && opts.simulate.is_some(),
         jvm: opts.generator.jvm_properties.to_sema(),
+        generate_spec_te: opts.generator.generate_spec_te
+            && !opts.continue_search
+            && !warpspec_interp::is_te_spec_file(&opts.spec),
     };
     if allow_modes && let Some(sim_plan) = &opts.simulate {
         let sim_opts = warpspec_interp::SimOptions {

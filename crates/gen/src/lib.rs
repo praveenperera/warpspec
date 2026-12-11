@@ -94,6 +94,10 @@ pub(crate) struct Args {
     /// Booleans (Tool.java `getNextStatesAllAssigned`, `TLCGlobals.warn`)
     #[arg(long)]
     pub(crate) no_assigned_shortcut: bool,
+    /// Skip loading `_TLCTrace.tla` at startup, matching TLC's `-noGenerateSpecTE` / `-noTE` /
+    /// `-noGenerateSpecTEBin` / `-noTEBin` / `-tool` / `-continue` and `*_TTrace*` spec files
+    #[arg(long)]
+    pub(crate) no_generate_spec_te: bool,
     /// Words for a sequence whose type and constraints give no length bound: it holds as
     /// many elements as that many 64-bit words fit, 1 to 16. When not given, one word, or
     /// two when one holds fewer than 8 elements
@@ -968,7 +972,7 @@ fn meta_module_inputs(args: &Args, meta: &Path) -> Vec<PathBuf> {
     if !exists && !is_tla {
         return Vec::new();
     }
-    warpspec_syntax::searched_paths(&args.spec, &spec_library(args))
+    warpspec_syntax::searched_paths_with(&args.spec, &spec_library(args), !args.no_generate_spec_te)
 }
 
 /// Refuses a `--meta-out` that is the same file as an input, an imported module (or a search

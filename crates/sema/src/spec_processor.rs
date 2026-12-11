@@ -124,6 +124,12 @@ impl<'a> SpecProcessor<'a> {
                 name: sv.name.clone(),
                 at: Node::Written(sv.module.clone()),
             });
+            // In TLC's `SpecProcessor.processSpec`, module-scoped constant values (`modConstants`,
+            // `X = [M]v`) run before `processModuleOverrides`, so a Java module method overwrites
+            // `opDef.getBody()` on any Java-overridden operator.
+            if crate::shadow::is_java_override(body.at.origin_module(), &body.name) {
+                continue;
+            }
             let entry = OverrideEntry {
                 module: Some(sv.module.clone()),
                 name: sv.name.clone(),

@@ -386,6 +386,8 @@ fn run_interp(
         continue_search: false,
         simulate_mode: false,
         jvm: opts.generator.jvm_properties.to_sema(),
+        generate_spec_te: opts.generator.generate_spec_te
+            && !warpspec_interp::is_te_spec_file(&opts.spec),
     };
     let copts = warpspec_interp::ConformOptions {
         log_text,

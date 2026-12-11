@@ -194,6 +194,285 @@ pub const JAVA_BUNDLED: &[&str] = &[
     "_TLCTrace",
 ];
 
+/// Operators of non-[`STANDARD`] bundled modules that TLC or CommunityModules overrides with a
+/// Java method (`tlc2.module.*`, `TLCBuiltInOverrides`, or `tlc2.overrides.TLCOverrides`).
+///
+/// When one of these operators is NOT directly overridden in `.cfg`, TLC runs its Java method
+/// directly and never evaluates its TLA+ body, so `.cfg` overrides on other operators referenced
+/// inside the TLA+ body (such as `CONSTANT BagToSet <- Override` when calling `Bags!BagIn`) do
+/// not affect it. Direct overrides (`Op <- Override`, `Op = Val`, `Op <-[M] Override`) still
+/// override `Op`, while module-scoped constant values (`Op = [M] Val`) are overwritten by TLC's
+/// `processModuleOverrides`.
+pub const JAVA_OVERRIDES: &[(&str, &[&str])] = &[
+    ("AnySet", &["ANY"]),
+    (
+        "Bags",
+        &[
+            "EmptyBag",
+            "IsABag",
+            "BagCardinality",
+            "BagIn",
+            "CopiesIn",
+            "\\oplus",
+            "\\ominus",
+            "BagUnion",
+            "\\sqsubseteq",
+            "BagOfAll",
+            "BagToSet",
+            "SetToBag",
+        ],
+    ),
+    ("BagsExt", &["FoldBag"]),
+    ("Bitwise", &["And", "Or", "Xor", "Not", "shiftR"]),
+    (
+        "CBOR",
+        &["ToCBOR", "FromCBOR", "CBORSerialize", "CBORDeserialize"],
+    ),
+    (
+        "CSV",
+        &["CSVWriteRecord", "CSVWrite", "CSVRead", "CSVRecords"],
+    ),
+    ("Combinatorics", &["factorial", "choose"]),
+    ("DyadicRationals", &["Reduce"]),
+    ("FiniteSetsExt", &["Quantify", "kSubset", "FoldSet"]),
+    (
+        "Functions",
+        &[
+            "IsInjective",
+            "AntiFunction",
+            "FoldFunction",
+            "FoldFunctionOnSet",
+        ],
+    ),
+    ("GraphViz", &["DotDiGraph"]),
+    (
+        "Graphs",
+        &["SimplePath", "AreConnectedIn", "IsStronglyConnected"],
+    ),
+    (
+        "IOUtils",
+        &[
+            "IODeserialize",
+            "IOSerialize",
+            "Serialize",
+            "Deserialize",
+            "atoi",
+            "IOEnv",
+            "IOExec",
+            "IOEnvExec",
+            "IOExecTemplate",
+            "IOEnvExecTemplate",
+        ],
+    ),
+    (
+        "Json",
+        &[
+            "ToJson",
+            "ToJsonArray",
+            "ToJsonObject",
+            "ndJsonDeserialize",
+            "JsonDeserialize",
+            "ndJsonSerialize",
+            "JsonSerialize",
+        ],
+    ),
+    (
+        "Randomization",
+        &["RandomSubset", "RandomSetOfSubsets", "RandomSubsetSet"],
+    ),
+    (
+        "SVG",
+        &[
+            "SVGElemToString",
+            "NodeOfRingNetwork",
+            "NodesOfDirectedMultiGraph",
+            "PointOnLine",
+        ],
+    ),
+    (
+        "SequencesExt",
+        &[
+            "SetToSeq",
+            "SetToSeqs",
+            "Contains",
+            "LongestCommonPrefix",
+            "FoldSeq",
+            "FoldLeft",
+            "FoldRight",
+            "FoldLeftDomain",
+            "FoldRightDomain",
+            "IsPrefix",
+            "SelectInSeq",
+            "SelectInSubSeq",
+            "SelectLastInSeq",
+            "SelectLastInSubSeq",
+            "RemoveFirst",
+            "RemoveFirstMatch",
+            "Suffixes",
+            "AllSubSeqs",
+        ],
+    ),
+    ("Statistics", &["ChiSquare"]),
+    (
+        "TLCExt",
+        &[
+            "AssertError",
+            "PickSuccessor",
+            "ToTrace",
+            "CounterExample",
+            "Trace",
+            "TLCDefer",
+            "TLCNoOp",
+            "TLCModelValue",
+            "TLCCache",
+            "TLCFP",
+            "TLCEvalDefinition",
+            "TLCGetOrDefault",
+            "TLCGetAndSet",
+        ],
+    ),
+    ("TransitiveClosure", &["Warshall"]),
+    (
+        "UndirectedGraphs",
+        &["SimplePath", "AreConnectedIn", "ConnectedComponents"],
+    ),
+    ("VectorClocks", &["CausalOrder"]),
+    ("_JsonTrace", &["_TLCState"]),
+    ("_Possible", &["_Counts"]),
+    (
+        "_TLCTrace",
+        &["_TLCTraceSerialize", "_TLCTraceDeserialize", "_TLCState"],
+    ),
+];
+
+/// Operators of [`JAVA_STANDARD`] modules that TLC overrides with Java methods in `tlc2.module.*`.
+const JAVA_STANDARD_OVERRIDES: &[(&str, &[&str])] = &[
+    (
+        "Naturals",
+        &[
+            "Nat", "+", "-", "*", "<", "\\leq", ">", "\\geq", "..", "\\div", "%", "^",
+        ],
+    ),
+    (
+        "Integers",
+        &[
+            "Int", "Nat", "+", "-", "*", "<", "\\leq", ">", "\\geq", "..", "-.", "\\div", "%", "^",
+        ],
+    ),
+    (
+        "Sequences",
+        &[
+            "Seq",
+            "Len",
+            "Head",
+            "Tail",
+            "Append",
+            "\\o",
+            "SubSeq",
+            "SelectSeq",
+        ],
+    ),
+    ("FiniteSets", &["IsFiniteSet", "Cardinality"]),
+    (
+        "TLC",
+        &[
+            "Print",
+            "PrintT",
+            "ToString",
+            "Assert",
+            "JavaTime",
+            ":>",
+            "@@",
+            "SortSeq",
+            "Permutations",
+            "RandomElement",
+            "Any",
+            "TLCGet",
+            "TLCSet",
+            "TLCEval",
+        ],
+    ),
+];
+
+/// Whether TLC or CommunityModules overrides operator `op` of module `module` with a Java method.
+#[inline]
+pub fn is_java_override(module: &str, op: &str) -> bool {
+    JAVA_STANDARD_OVERRIDES
+        .iter()
+        .chain(JAVA_OVERRIDES.iter())
+        .any(|(m, ops)| *m == module && ops.contains(&op))
+}
+
+/// Whether `path` names a TLC trace-exploration spec file (`*_TTrace*`), matching
+/// `tlc2.TraceExplorationSpec.isTESpecFile`, for which TLC skips loading `_TLCTrace.tla`.
+pub fn is_te_spec_file(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|name| name.contains("_TTrace"))
+}
+
+/// Built-in modules TLC loads implicitly when trace-exploration spec generation is active:
+/// `_TLCTrace` and its transitive `LOCAL INSTANCE` / `EXTENDS` dependencies.
+const TLC_TRACE_MODULES: &[&str] = &[
+    "_TLCTrace",
+    "TLC",
+    "TLCExt",
+    "Sequences",
+    "FiniteSets",
+    "Naturals",
+    "Integers",
+];
+
+/// Checks whether a local file in `search_dirs` shadows `_TLCTrace.tla` (or any built-in module
+/// `_TLCTrace` transitively loads that is not already in `loaded`) with text differing from the
+/// built-in module per [`same_module_text`]. Returns `Some((module_name, path))` for the first
+/// shadowing file found.
+pub fn shadowed_tlc_trace(
+    loaded: &[SourceFile],
+    search_dirs: &[PathBuf],
+) -> Option<(&'static str, PathBuf)> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    for dir in search_dirs {
+        let candidate = if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir.to_path_buf()
+        };
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    }
+    for &name in TLC_TRACE_MODULES {
+        // Modules already loaded by the spec (other than `_TLCTrace` itself) are checked by
+        // `Loaded::of` / `modified_java_bundled_in` with their own diagnostics.
+        if name != "_TLCTrace" && loaded.iter().any(|f| &*f.name == name) {
+            continue;
+        }
+        let filename = format!("{name}.tla");
+        let Some(candidate) = dirs
+            .iter()
+            .map(|d| d.join(&filename))
+            .find(|p| std::fs::symlink_metadata(p).is_ok())
+        else {
+            continue;
+        };
+        let Ok(text) = std::fs::read_to_string(&candidate) else {
+            return Some((name, candidate));
+        };
+        let matches = [
+            warpspec_syntax::standard_source(name),
+            warpspec_modules::source(name),
+        ]
+        .into_iter()
+        .flatten()
+        .any(|b| same_module_text(b, &text));
+        if !matches {
+            return Some((name, candidate));
+        }
+    }
+    None
+}
+
 /// Whether `name` is a non-standard bundled module with Java overrides in TLC/CommunityModules.
 #[inline]
 pub fn is_java_bundled(name: &str) -> bool {
@@ -593,6 +872,35 @@ mod tests {
             Some(("Functions", "Folds"))
         );
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tlc_trace_modules_covers_transitive_closure() {
+        use std::collections::HashSet;
+
+        let dir = std::env::temp_dir().join(format!(
+            "warpspec-sema-tlctrace-closure-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let dummy = dir.join("EmptySpec.tla");
+        std::fs::write(
+            &dummy,
+            "---- MODULE EmptySpec ----\nEXTENDS _TLCTrace\n====\n",
+        )
+        .unwrap();
+        let checked = check_file(&dummy, &Library::default());
+        assert!(checked.accepted(), "{:?}", checked.errors());
+        let loaded: HashSet<&str> = checked
+            .sources()
+            .iter()
+            .map(|f| f.name.as_ref())
+            .filter(|&n| n != "EmptySpec")
+            .collect();
+        let expected: HashSet<&str> = TLC_TRACE_MODULES.iter().copied().collect();
+        assert_eq!(loaded, expected);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -396,7 +396,11 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
     });
     let mut sources = Sources {
         modules: HashMap::new(),
-        names: warpspec_syntax::tlc_interned_names(&args.spec, &library),
+        names: warpspec_syntax::tlc_interned_names_with_spec_te(
+            &args.spec,
+            &library,
+            !args.no_generate_spec_te,
+        ),
         levels,
         all_params,
         standard: HashMap::new(),
@@ -473,6 +477,15 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
             }
         }
         sources.add(&file.name, lowered)?;
+    }
+    if !args.no_generate_spec_te
+        && let Some((module, path)) =
+            warpspec_sema::shadowed_tlc_trace(checked.sources(), &search_dirs)
+    {
+        bail!(
+            "local copy {} shadows built-in {module}, which TLC loads implicitly at startup; remove it, keep it unmodified, or pass -noGenerateSpecTE",
+            path.display()
+        );
     }
     // Check every loaded Java-backed module (local and built-in) against
     // its full resolved transitive import closure so a changed EXTENDS/INSTANCE or modified
@@ -1729,7 +1742,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
     let shared = rename_local_clashes(&mut modules, &mut uses, &name, &replaced).shared;
     // external -postCondition modules load in their own isolated scopes, never mixed into
     // the spec's module list
-    let option_scopes = load_option_scopes(args, &sources, &modules, &uses)?;
+    let mut option_scopes = load_option_scopes(args, &sources, &modules, &uses)?;
     check_symbol_spellings(&cfg)?;
     let scopes = subst::Scopes::new(&sources.modules, &sources.standard, &name);
     scopes.check(&cfg).map_err(config_error)?;
@@ -1773,6 +1786,20 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         .map(str::to_string)
         .collect();
     refuse_written_reads(&modules, &cfg, &root_overridden, &sources.levels)?;
+    let has_op_override = !cfg.substitutions.is_empty()
+        || !cfg.scoped_substitutions.is_empty()
+        || !cfg.tables.is_empty()
+        || !scoped_values.is_empty()
+        || cfg
+            .constants
+            .iter()
+            .any(|(n, _)| !uses.declared.contains(n));
+    if has_op_override {
+        isolate_java_override_bodies(&mut modules, &uses);
+        for opt in &mut option_scopes {
+            isolate_java_override_bodies(&mut opt.modules, &opt.uses);
+        }
+    }
     let standard_substs =
         resolve_standard_substitutions(&mut modules, &scopes, &mut cfg, &uses.standard_defs)?;
     let java_methods = java_methods(&uses.standard_defs, standard_substs, &cfg.substitutions);
@@ -2343,6 +2370,13 @@ fn resolve_standard_substitutions(
             .defs
             .iter()
             .map(|d| {
+                if d.name.starts_with(bundled::JAVA_BUILTIN_PREFIX) {
+                    return d.clone();
+                }
+                let (om, on) = written_as(m, d);
+                if warpspec_sema::is_java_override(&om, &on) {
+                    return d.clone();
+                }
                 std::rc::Rc::new(match standard_copy(scopes, m, d) {
                     Some(_) => resolve_def_symbols(d, &copied),
                     None => resolve_def_symbols(d, &user),
@@ -2786,7 +2820,14 @@ fn rename_standard_uses(
     for md in modules.iter_mut() {
         for j in 0..md.defs.len() {
             let d = md.defs[j].clone();
-            if !sharing.contains(&written_as(md, &d).0) {
+            if d.name.starts_with(bundled::JAVA_BUILTIN_PREFIX) {
+                continue;
+            }
+            let (om, on) = written_as(md, &d);
+            if warpspec_sema::is_java_override(&om, &on) {
+                continue;
+            }
+            if !sharing.contains(&om) {
                 continue;
             }
             if d.params.iter().any(|p| p == x || p == y) {
@@ -2804,4 +2845,251 @@ fn rename_standard_uses(
         }
     }
     Ok(())
+}
+
+/// Isolates the TLA+ bodies of Java-overridden operators from `.cfg` overrides on other operators.
+///
+/// In TLC, when a Java-overridden operator such as `Bags!BagIn` is not directly overridden in
+/// `.cfg`, TLC runs `tlc2.module.Bags.BagIn` directly and never calls cfg-overridden operators
+/// like `BagToSet <- Override` referenced inside `Bags.tla`. Because the generator evaluates
+/// `JAVA_DEFINED` operators from their built-in TLA+ bodies, we clone any referenced definitions
+/// under un-overrideable `!jb!<module>!<op>` names before `.cfg` overrides mutate module bodies,
+/// and rewrite free operator references inside Java-overridden bodies (and their pristine helper
+/// copies) to call those pristine copies or `!standard!<op>`. Direct overrides of a Java-overridden
+/// operator itself (`BagIn <- Override`, `BagIn = TRUE`, `BagIn <-[Bags] Override`) still override
+/// the operator's top-level binding as in TLC, while operator parameters (such as `F` in
+/// `BagOfAll(F(_), B)`) stay bound to the caller's arguments.
+fn isolate_java_override_bodies(modules: &mut [Module], uses: &Uses) {
+    type DefEntry = (String, String, Rc<Def>);
+    let mut def_lookup: HashMap<String, DefEntry> = HashMap::new();
+    for md in modules.iter() {
+        for d in &md.defs {
+            let (om, on) = written_as(md, d);
+            def_lookup.insert(d.name.clone(), (om, on, d.clone()));
+        }
+    }
+
+    fn is_synthetic_refusal(body: &Ast) -> bool {
+        matches!(
+            body,
+            Ast::Apply(op, _)
+                if op == bundled::JAVA_OVERRIDE
+                    || op == bundled::MODIFIED_JAVA
+                    || op == bundled::QUALIFIED_NATIVE
+        )
+    }
+
+    fn rewrite_bound(
+        b: &warpspec_syntax::lower::Bound,
+        bound: &HashSet<String>,
+        def_lookup: &HashMap<String, DefEntry>,
+        queued: &mut HashSet<String>,
+        queue: &mut Vec<(String, Rc<Def>)>,
+    ) -> warpspec_syntax::lower::Bound {
+        warpspec_syntax::lower::Bound {
+            names: b.names.clone(),
+            tuple: b.tuple,
+            set: rewrite_ast(&b.set, bound, def_lookup, queued, queue),
+            shares_set: b.shares_set,
+        }
+    }
+
+    fn rewrite_name(
+        x: &str,
+        bound: &HashSet<String>,
+        def_lookup: &HashMap<String, DefEntry>,
+        queued: &mut HashSet<String>,
+        queue: &mut Vec<(String, Rc<Def>)>,
+    ) -> String {
+        if bound.contains(x)
+            || x.starts_with(bundled::JAVA_BUILTIN_PREFIX)
+            || x.starts_with(stage::STANDARD)
+        {
+            return x.to_string();
+        }
+        if let Some((tom, ton, tdef)) = def_lookup.get(x) {
+            if matches!(
+                (tom.as_str(), ton.as_str()),
+                ("Functions", "Range" | "FoldFunctionOnSet") | ("FiniteSetsExt", "FoldSet")
+            ) {
+                return format!("{}{ton}", stage::STANDARD);
+            }
+            let jb_name = format!("{}{tom}!{ton}", bundled::JAVA_BUILTIN_PREFIX);
+            if queued.insert(jb_name.clone()) {
+                queue.push((jb_name.clone(), tdef.clone()));
+            }
+            return jb_name;
+        }
+        if warpspec_sema::shadow::is_standard_op(x) {
+            return format!("{}{x}", stage::STANDARD);
+        }
+        x.to_string()
+    }
+
+    fn rewrite_ast(
+        a: &Ast,
+        bound: &HashSet<String>,
+        def_lookup: &HashMap<String, DefEntry>,
+        queued: &mut HashSet<String>,
+        queue: &mut Vec<(String, Rc<Def>)>,
+    ) -> Ast {
+        match a {
+            Ast::Ident(x) => Ast::Ident(rewrite_name(x, bound, def_lookup, queued, queue)),
+            Ast::Apply(x, args) => {
+                let new_args = args
+                    .iter()
+                    .map(|arg| rewrite_ast(arg, bound, def_lookup, queued, queue))
+                    .collect();
+                let new_x = rewrite_name(x, bound, def_lookup, queued, queue);
+                Ast::Apply(new_x, new_args)
+            }
+            Ast::Let(defs, body) => {
+                let mut inner = bound.clone();
+                for d in defs {
+                    inner.insert(d.name.clone());
+                }
+                let new_defs = defs
+                    .iter()
+                    .map(|d| {
+                        let mut db = inner.clone();
+                        db.extend(d.params.iter().cloned());
+                        Rc::new(Def {
+                            name: d.name.clone(),
+                            params: d.params.clone(),
+                            op_arity: d.op_arity.clone(),
+                            body: rewrite_ast(&d.body, &db, def_lookup, queued, queue),
+                            in_recursive: d.in_recursive,
+                            origin: d.origin.clone(),
+                        })
+                    })
+                    .collect();
+                Ast::Let(
+                    new_defs,
+                    Box::new(rewrite_ast(body, &inner, def_lookup, queued, queue)),
+                )
+            }
+            Ast::Quant(all, bs, body) => {
+                let new_bs: Vec<_> = bs
+                    .iter()
+                    .map(|b| rewrite_bound(b, bound, def_lookup, queued, queue))
+                    .collect();
+                let mut inner = bound.clone();
+                for b in bs {
+                    inner.extend(b.names.iter().cloned());
+                }
+                Ast::Quant(
+                    *all,
+                    new_bs,
+                    Box::new(rewrite_ast(body, &inner, def_lookup, queued, queue)),
+                )
+            }
+            Ast::SetMap(body, bs) => {
+                let new_bs: Vec<_> = bs
+                    .iter()
+                    .map(|b| rewrite_bound(b, bound, def_lookup, queued, queue))
+                    .collect();
+                let mut inner = bound.clone();
+                for b in bs {
+                    inner.extend(b.names.iter().cloned());
+                }
+                Ast::SetMap(
+                    Box::new(rewrite_ast(body, &inner, def_lookup, queued, queue)),
+                    new_bs,
+                )
+            }
+            Ast::FuncCons(bs, body) => {
+                let new_bs: Vec<_> = bs
+                    .iter()
+                    .map(|b| rewrite_bound(b, bound, def_lookup, queued, queue))
+                    .collect();
+                let mut inner = bound.clone();
+                for b in bs {
+                    inner.extend(b.names.iter().cloned());
+                }
+                Ast::FuncCons(
+                    new_bs,
+                    Box::new(rewrite_ast(body, &inner, def_lookup, queued, queue)),
+                )
+            }
+            Ast::Choose(b, body) => {
+                let new_b = rewrite_bound(b, bound, def_lookup, queued, queue);
+                let mut inner = bound.clone();
+                inner.extend(b.names.iter().cloned());
+                Ast::Choose(
+                    Box::new(new_b),
+                    Box::new(rewrite_ast(body, &inner, def_lookup, queued, queue)),
+                )
+            }
+            Ast::SetFilter(b, body) => {
+                let new_b = rewrite_bound(b, bound, def_lookup, queued, queue);
+                let mut inner = bound.clone();
+                inner.extend(b.names.iter().cloned());
+                Ast::SetFilter(
+                    Box::new(new_b),
+                    Box::new(rewrite_ast(body, &inner, def_lookup, queued, queue)),
+                )
+            }
+            Ast::Lambda(ps, body) => {
+                let mut inner = bound.clone();
+                inner.extend(ps.iter().cloned());
+                Ast::Lambda(
+                    ps.clone(),
+                    Box::new(rewrite_ast(body, &inner, def_lookup, queued, queue)),
+                )
+            }
+            _ => warpspec_syntax::lower::map_children(a, &mut |c| {
+                rewrite_ast(c, bound, def_lookup, queued, queue)
+            }),
+        }
+    }
+
+    let mut queued: HashSet<String> = HashSet::new();
+    let mut queue: Vec<(String, Rc<Def>)> = Vec::new();
+
+    for md in modules.iter_mut() {
+        for j in 0..md.defs.len() {
+            let d = md.defs[j].clone();
+            let (om, on) = written_as(md, &d);
+            if !(STANDARD.contains(&om.as_str()) || uses.java_modules.contains(&om))
+                || !warpspec_sema::is_java_override(&om, &on)
+                || uses.java_differs.contains_key(&om)
+                || is_synthetic_refusal(&d.body)
+            {
+                continue;
+            }
+            let bound: HashSet<String> = d.params.iter().cloned().collect();
+            let new_body = rewrite_ast(&d.body, &bound, &def_lookup, &mut queued, &mut queue);
+            if new_body != d.body {
+                md.defs[j] = Rc::new(Def {
+                    name: d.name.clone(),
+                    params: d.params.clone(),
+                    op_arity: d.op_arity.clone(),
+                    body: new_body,
+                    in_recursive: d.in_recursive,
+                    origin: d.origin.clone(),
+                });
+            }
+        }
+    }
+
+    let mut pristine_defs: Vec<Rc<Def>> = Vec::new();
+    let mut idx = 0;
+    while idx < queue.len() {
+        let (jb_name, orig_def) = queue[idx].clone();
+        idx += 1;
+        let bound: HashSet<String> = orig_def.params.iter().cloned().collect();
+        let new_body = rewrite_ast(&orig_def.body, &bound, &def_lookup, &mut queued, &mut queue);
+        pristine_defs.push(Rc::new(Def {
+            name: jb_name,
+            params: orig_def.params.clone(),
+            op_arity: orig_def.op_arity.clone(),
+            body: new_body,
+            in_recursive: orig_def.in_recursive,
+            origin: None,
+        }));
+    }
+
+    if let Some(root) = modules.last_mut() {
+        root.defs.extend(pristine_defs);
+    }
 }

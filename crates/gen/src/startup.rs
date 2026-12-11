@@ -1478,7 +1478,7 @@ pub(crate) fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
     modules
         .iter()
         .flat_map(|m| &m.defs)
-        .filter(|d| d.params.is_empty())
+        .filter(|d| d.params.is_empty() && !d.name.starts_with(bundled::JAVA_BUILTIN_PREFIX))
         // a definition a later module overrides is not the one TLC computes under its name
         .filter(|d| g.defs.get(&d.name).is_some_and(|x| std::ptr::eq(*x, &***d)))
         .filter(|d| reach_effects(&d.name, g, &mut seen) && !each_use.is(&d.name))
@@ -1778,15 +1778,42 @@ pub(crate) fn new_gen<'a>(
         }
         vars.extend(m.variables.iter().cloned());
     }
-    let substituted: HashSet<&str> = cfg.substitutions.iter().map(|(x, _)| x.as_str()).collect();
-    let scoped: HashSet<&str> = cfg
+    let substituted: HashSet<&str> = cfg
+        .substitutions
+        .iter()
+        .map(|(x, _)| x.as_str())
+        .chain(cfg.constants.iter().map(|(x, _)| x.as_str()))
+        .collect();
+    let is_java_def_name = |op: &str| {
+        modules
+            .iter()
+            .rev()
+            .find_map(|m| {
+                m.defs.iter().find(|d| d.name == op).map(|_| {
+                    let (om, on) = m
+                        .origins
+                        .get(op)
+                        .map_or((m.name.as_str(), op), |(om, on)| (om.as_str(), on.as_str()));
+                    (warpspec_sema::shadow::STANDARD.contains(&om)
+                        || uses.java_modules.contains(om))
+                        && warpspec_sema::is_java_override(om, on)
+                })
+            })
+            .unwrap_or(false)
+    };
+    let scoped_ops: HashSet<&str> = cfg
         .scoped_substitutions
         .iter()
-        .map(|(m, _, _)| m.as_str())
-        .chain(scoped_values.iter().map(|s| s.module.as_str()))
+        .map(|(_, x, _)| x.as_str())
+        .chain(
+            scoped_values
+                .iter()
+                .filter(|s| !is_java_def_name(&s.name))
+                .map(|s| s.name.as_str()),
+        )
         .collect();
-    let natives = bundled::natives(modules, uses, &substituted, &scoped);
-    let evaluated = bundled::builtins(modules, &uses.builtin_text);
+    let natives = bundled::natives(modules, uses, &substituted, &scoped_ops);
+    let evaluated = bundled::builtins(modules, &uses.builtin_text, &substituted, &scoped_ops);
     // each final definition's fresh variables; a name two modules share is refused above
     let fresh_sets: HashMap<String, Rc<HashSet<String>>> = modules
         .iter()
@@ -2001,21 +2028,47 @@ pub(crate) fn new_option_gen<'a>(
         })
         .cloned()
         .collect();
-    let substituted: HashSet<&str> = subst.keys().map(String::as_str).collect();
-    let scoped: HashSet<&str> = cfg
+    let substituted: HashSet<&str> = subst
+        .keys()
+        .map(String::as_str)
+        .chain(consts.keys().map(String::as_str))
+        .collect();
+    let is_java_def_name = |op: &str| {
+        opt.modules
+            .iter()
+            .rev()
+            .find_map(|m| {
+                m.defs.iter().find(|d| d.name == op).map(|_| {
+                    let (om, on) = m
+                        .origins
+                        .get(op)
+                        .map_or((m.name.as_str(), op), |(om, on)| (om.as_str(), on.as_str()));
+                    (warpspec_sema::shadow::STANDARD.contains(&om)
+                        || opt.uses.java_modules.contains(om))
+                        && warpspec_sema::is_java_override(om, on)
+                })
+            })
+            .unwrap_or(false)
+    };
+    let scoped_ops: HashSet<&str> = cfg
         .scoped_substitutions
         .iter()
         .filter(|(m, _, _)| has_module(&opt.modules, m))
-        .map(|(m, _, _)| m.as_str())
+        .map(|(_, x, _)| x.as_str())
         .chain(
             scoped_values
                 .iter()
-                .filter(|s| has_module(&opt.modules, &s.module))
-                .map(|s| s.module.as_str()),
+                .filter(|s| has_module(&opt.modules, &s.module) && !is_java_def_name(&s.name))
+                .map(|s| s.name.as_str()),
         )
         .collect();
-    let natives = bundled::natives(&opt.modules, &opt.uses, &substituted, &scoped);
-    let evaluated = bundled::builtins(&opt.modules, &opt.uses.builtin_text);
+    let natives = bundled::natives(&opt.modules, &opt.uses, &substituted, &scoped_ops);
+    let evaluated = bundled::builtins(
+        &opt.modules,
+        &opt.uses.builtin_text,
+        &substituted,
+        &scoped_ops,
+    );
     let fresh_sets: HashMap<String, Rc<HashSet<String>>> = opt
         .modules
         .iter()

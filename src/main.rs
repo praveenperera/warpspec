@@ -702,6 +702,7 @@ fn main() -> ExitCode {
                 // `-D` properties come only from a `java` command line (`warpspec java`)
                 jvm_properties: generator::JvmProperties::default(),
                 postconditions: Vec::new(),
+                generate_spec_te: !warpspec_interp::is_te_spec_file(&args.spec),
                 ..Default::default()
             };
             match check::gen_only(
@@ -963,6 +964,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
 /// Prints a finished check and gives its exit code
 fn run_conform(args: ConformArgs) -> ExitCode {
     let json = args.json;
+    let generate_spec_te = !warpspec_interp::is_te_spec_file(&args.spec);
     let env = std::env::var(cpu_backend::ENV).ok();
     let report = match CpuBackendChoice::resolve(args.cpu_backend, env.as_deref()) {
         Ok(cpu_backend) => conform::run(conform::ConformOptions {
@@ -992,6 +994,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 // `-D` properties come only from a `java` command line (`warpspec java`)
                 jvm_properties: generator::JvmProperties::default(),
                 postconditions: Vec::new(),
+                generate_spec_te,
                 ..Default::default()
             },
             cache_dir: args.cache_dir,

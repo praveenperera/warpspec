@@ -126,7 +126,7 @@ pub enum Lowering {
 }
 
 /// The generator flags `check` and `gen` share
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct GenFlags {
     pub libs: Vec<PathBuf>,
     pub ints: Ints,
@@ -184,6 +184,38 @@ pub struct GenFlags {
     pub no_deadlock: bool,
     /// The Java system properties `warpspec java` was given, which `TLCGet("-D...")` reads
     pub jvm_properties: JvmProperties,
+    /// Whether TLC loads `_TLCTrace.tla` at startup (`false` under `-noGenerateSpecTE` /
+    /// `-noTE` / `-noGenerateSpecTEBin` / `-noTEBin` / `-tool` / `-continue` and `*_TTrace*`)
+    pub generate_spec_te: bool,
+}
+
+impl Default for GenFlags {
+    fn default() -> Self {
+        Self {
+            libs: Vec::new(),
+            ints: Ints::default(),
+            lib_first: Vec::new(),
+            seq_words: None,
+            seq_cap_room: false,
+            set_cap: None,
+            skip_liveness: false,
+            max_code_mb: None,
+            max_temps: None,
+            init: InitStates::default(),
+            after_assigned: AfterAssigned::default(),
+            max_set_size: None,
+            postconditions: Vec::new(),
+            parsed_modules: Vec::new(),
+            seed: RunSeed::default(),
+            simulate: None,
+            dfid: false,
+            fp: None,
+            workers: TlcWorkers::default(),
+            no_deadlock: false,
+            jvm_properties: JvmProperties::default(),
+            generate_spec_te: true,
+        }
+    }
 }
 
 /// How many workers TLC runs, as `TLCGet("config").worker` reports them: 1 unless given, as
@@ -288,6 +320,9 @@ fn push_run_settings(args: &mut Vec<OsString>, flags: &GenFlags) {
     }
     if flags.no_deadlock {
         args.push(OsString::from("--no-deadlock"));
+    }
+    if !flags.generate_spec_te {
+        args.push(OsString::from("--no-generate-spec-te"));
     }
 }
 
@@ -1389,7 +1424,7 @@ pub fn input_key(
         .unwrap_or(warpspec_interp::DEFAULT_MAX_SET_SIZE);
     part(
         format!(
-            "{:?} {:?} {} {:?} {} {:?} {:?} {} {:?} {:?} {:?} {:?} {} {:?} {} {} {:?} {:?} {:?}",
+            "{:?} {:?} {} {:?} {} {:?} {:?} {} {:?} {:?} {:?} {:?} {} {:?} {} {} {} {:?} {:?} {:?}",
             flags.ints,
             flags.seq_words,
             flags.seq_cap_room,
@@ -1406,6 +1441,7 @@ pub fn input_key(
             flags.fp.map(FpIndex::get),
             flags.workers.get(),
             flags.no_deadlock,
+            flags.generate_spec_te,
             flags.jvm_properties,
             flags.max_code_mb,
             flags.max_temps

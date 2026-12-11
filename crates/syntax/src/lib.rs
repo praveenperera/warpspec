@@ -28,7 +28,9 @@ use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 
 pub use diag::{Diagnostic, Phase, Range};
-pub use sema::load::{SourceFile, resolved_paths, searched_paths, standard_source};
+pub use sema::load::{
+    SourceFile, resolved_paths, searched_paths, searched_paths_with, standard_source,
+};
 
 /// Parses the text of one module (and any modules nested in it) into a syntax tree
 ///
@@ -50,7 +52,17 @@ pub fn parse(module: &str, src: &str) -> Result<ast::Module, Diagnostic> {
 /// outside a file's modules are skipped, and a name is listed at each use; empty when the spec
 /// does not load
 pub fn tlc_interned_names(path: &Path, library: &Library) -> Vec<String> {
-    let Ok(files) = sema::load::load_for_tlc(path, library) else {
+    tlc_interned_names_with_spec_te(path, library, true)
+}
+
+/// Like [`tlc_interned_names`], controlling whether TLC loads `_TLCTrace` and its extensions
+/// (`generate_spec_te = false` matches `-noGenerateSpecTE` / `-noTE` / `-tool` / `-continue`)
+pub fn tlc_interned_names_with_spec_te(
+    path: &Path,
+    library: &Library,
+    generate_spec_te: bool,
+) -> Vec<String> {
+    let Ok(files) = sema::load::load_for_tlc_with(path, library, generate_spec_te) else {
         return Vec::new();
     };
     let lexed: Vec<(usize, Vec<String>, Vec<String>)> = files

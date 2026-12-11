@@ -2203,6 +2203,9 @@ pub(crate) fn gen_flags(opts: &CheckOptions) -> GenFlags {
         }),
         dfid: opts.dfid.is_some(),
         no_deadlock: opts.no_deadlock,
+        generate_spec_te: opts.generator.generate_spec_te
+            && !opts.continue_search
+            && !warpspec_interp::is_te_spec_file(&opts.spec),
         ..opts.generator.clone()
     }
 }

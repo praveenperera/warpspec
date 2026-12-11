@@ -524,6 +524,10 @@ pub struct Options {
     /// Java system properties (`-Dname=value`) and profile (`Native` vs `Java`), controlling
     /// `TLCGet("-D...")` and action composition (`\cdot`)
     pub jvm: warpspec_sema::JvmProperties,
+    /// Whether TLC loads `_TLCTrace.tla` at startup for trace-exploration spec generation
+    /// (`false` under `-noGenerateSpecTE` / `-noTE` / `-noGenerateSpecTEBin` / `-noTEBin` /
+    /// `-tool` / `-continue` or for `*_TTrace*` spec files)
+    pub generate_spec_te: bool,
 }
 
 /// How the temporal PROPERTIES are checked under a SYMMETRY
@@ -559,6 +563,7 @@ impl Default for Options {
             continue_search: false,
             simulate_mode: false,
             jvm: warpspec_sema::JvmProperties::default(),
+            generate_spec_te: true,
         }
     }
 }
@@ -807,6 +812,15 @@ fn load_inner(
                 class_path.display()
             )));
         }
+        if opts.generate_spec_te
+            && let Some((module, path)) =
+                warpspec_sema::shadowed_tlc_trace(checked.sources(), &search_dirs)
+        {
+            return Err(unsupported(format!(
+                "local copy {} shadows built-in {module}, which TLC loads implicitly at startup; remove it, keep it unmodified, or pass -noGenerateSpecTE",
+                path.display()
+            )));
+        }
     }
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
     // the selections every loaded module writes
@@ -913,9 +927,19 @@ fn load_inner(
             // TLC parses and interns the spec's tokens and string literals before
             // `SpecProcessor.processConfigPossible` loads `_Possible`, so `_Possible`'s
             // names must come after the spec's own interned strings
-            let spec_names = warpspec_syntax::tlc_interned_names(spec, &base_library);
+            let spec_names = warpspec_syntax::tlc_interned_names_with_spec_te(
+                spec,
+                &base_library,
+                opts.generate_spec_te,
+            );
             let possible_names = (!cfg.possible.is_empty())
-                .then(|| warpspec_syntax::tlc_interned_names(spec, &library))
+                .then(|| {
+                    warpspec_syntax::tlc_interned_names_with_spec_te(
+                        spec,
+                        &library,
+                        opts.generate_spec_te,
+                    )
+                })
                 .into_iter()
                 .flatten();
             Interner::with_order(
@@ -1970,7 +1994,9 @@ impl<'a> Loader<'a> {
                     self.consts.insert(name.name.clone(), v);
                 }
                 // TLC gives the value to module M's definition X, which every INSTANCE copy of
-                // it reads too, whatever the copy substitutes
+                // it reads too, whatever the copy substitutes. However, TLC's `processModuleOverrides`
+                // runs after `modConstants` and overwrites Java-overridden operators with their
+                // Java methods, so skip `self.consts` for Java-overridden targets.
                 Constant::Value {
                     name,
                     module: Some(m),
@@ -1981,8 +2007,11 @@ impl<'a> Loader<'a> {
                     // it does not for an unscoped value, which the interpreter tells apart
                     // only for a body of constant level, where the two agree
                     if targets.iter().any(|t| {
-                        let body = &self.defs[self.index[t] as usize].body;
-                        self.above_constant(body)
+                        let id = self.index[t] as usize;
+                        let (om, on) = &self.origins[id];
+                        !((STANDARD.contains(&om.as_str()) || self.standard.library.contains(om))
+                            && warpspec_sema::is_java_override(om, on))
+                            && self.above_constant(&self.defs[id].body)
                     }) {
                         return Err(unsupported(format!(
                             "the cfg entry for {name}, scoped to the module {m}, whose definition is above constant level, which TLC still checks it at"
@@ -1995,7 +2024,13 @@ impl<'a> Loader<'a> {
                     }
                     let v = self.cfg_value(value)?;
                     for t in targets {
-                        self.consts.insert(t, v.clone());
+                        let (om, on) = &self.origins[self.index[&t] as usize];
+                        if !((STANDARD.contains(&om.as_str())
+                            || self.standard.library.contains(om))
+                            && warpspec_sema::is_java_override(om, on))
+                        {
+                            self.consts.insert(t, v.clone());
+                        }
                     }
                 }
                 Constant::Replace {
@@ -2114,14 +2149,6 @@ impl<'a> Loader<'a> {
                 if is_symbol(n) || !self.standard.ops.contains(n) {
                     return Err(unsupported(format!(
                         "the cfg replaces the standard operator {n}"
-                    )));
-                }
-                if let Some((m, d)) = self.defs.iter().zip(&self.origins).find_map(|(d, (m, _))| {
-                    (self.standard.library.contains(m) && mentions(&d.body, n)).then_some((m, d))
-                }) {
-                    return Err(unsupported(format!(
-                        "the cfg replaces the standard operator {n}, which {m}!{} reads, an operator TLC may compute in Java without the replacement",
-                        d.name
                     )));
                 }
                 continue;
@@ -2577,6 +2604,11 @@ impl<'a> Loader<'a> {
     }
 
     fn finish(mut self, cfg: &Config, opts: &Options, fresh: &HashSet<String>) -> L<Program> {
+        // Snapshot the original un-overridden definition table before `push_copy` redirects
+        // `self.index` for cfg substitutions, so Java-overridden operators that the interpreter
+        // evaluates from their built-in TLA+ bodies never pick up cfg overrides on other operators
+        let orig_index = self.index.clone();
+        let orig_len = self.defs.len();
         // TLC computes a definition the cfg substitutes for a constant (`C <- D`) anew at each
         // use of the constant, keeping its value on `D` alone, so a use of `C` reads a value of
         // its own: `C` becomes a copy of `D` the interpreter does not keep. A definition the
@@ -2626,6 +2658,64 @@ impl<'a> Loader<'a> {
                 overrides.insert(x, by);
             }
         }
+        // When any cfg operator override is active, clone any non-Java helper definitions
+        // transitively referenced inside Java-overridden TLA+ bodies so Java-overridden bodies
+        // evaluate against un-overridden built-in helpers while user calls still see cfg overrides
+        let declared_consts: HashSet<&str> = self
+            .modules
+            .iter()
+            .flat_map(|m| m.constants.iter().map(String::as_str))
+            .collect();
+        let has_op_override = !self.replace.is_empty()
+            || !copy_ids.is_empty()
+            || self
+                .consts
+                .keys()
+                .any(|k| !declared_consts.contains(k.as_str()));
+        let mut java_index = orig_index.clone();
+        let mut java_clean_ids: HashSet<OpId> = HashSet::new();
+        if has_op_override {
+            let mut work: Vec<usize> = (0..orig_len)
+                .filter(|&id| {
+                    let (om, on) = &self.origins[id];
+                    (STANDARD.contains(&om.as_str()) || self.standard.library.contains(om))
+                        && warpspec_sema::is_java_override(om, on)
+                })
+                .collect();
+            let mut visited: HashSet<usize> = work.iter().copied().collect();
+            let mut helper_ids: Vec<usize> = Vec::new();
+            while let Some(id) = work.pop() {
+                let mut refs = HashSet::new();
+                collect_ast_names(&self.defs[id].body, &mut refs);
+                for r in refs {
+                    if let Some(&tid) = orig_index.get(r) {
+                        let tid = tid as usize;
+                        if tid < orig_len && visited.insert(tid) {
+                            let (tom, ton) = &self.origins[tid];
+                            if !((STANDARD.contains(&tom.as_str())
+                                || self.standard.library.contains(tom))
+                                && warpspec_sema::is_java_override(tom, ton))
+                            {
+                                helper_ids.push(tid);
+                            }
+                            work.push(tid);
+                        }
+                    }
+                }
+            }
+            helper_ids.sort_unstable();
+            for hid in helper_ids {
+                let clean_id = self.defs.len() as OpId;
+                let name = self.defs[hid].name.clone();
+                self.defs.push(self.defs[hid].clone());
+                self.origins.push(self.origins[hid].clone());
+                self.copied.push(false);
+                self.homes.push(None);
+                self.scopes.push(self.scopes[hid].clone());
+                java_index.insert(name, clean_id);
+                java_clean_ids.insert(clean_id);
+            }
+        }
         let op_params: Vec<Vec<u32>> = self
             .defs
             .iter()
@@ -2642,6 +2732,20 @@ impl<'a> Loader<'a> {
             .filter_map(|(name, &id)| {
                 let (om, on) = &self.origins[id as usize];
                 // a definition a module sees alone keeps its Java under the name it took apart
+                let base = crate::compile::unqualified(name);
+                let written = self.renamed.get(base).map_or(base, |(_, x)| x.as_str());
+                if written != on.as_str() || !self.standard.library.contains(om) {
+                    return None;
+                }
+                let (op, n) = Java::of(om, on)?;
+                (n == op_params[id as usize].len())
+                    .then(|| (name.clone(), (Bi::Java(op), op_params[id as usize].clone())))
+            })
+            .collect();
+        let java_natives: HashMap<String, (Bi, Vec<u32>)> = java_index
+            .iter()
+            .filter_map(|(name, &id)| {
+                let (om, on) = &self.origins[id as usize];
                 let base = crate::compile::unqualified(name);
                 let written = self.renamed.get(base).map_or(base, |(_, x)| x.as_str());
                 if written != on.as_str() || !self.standard.library.contains(om) {
@@ -2826,6 +2930,32 @@ impl<'a> Loader<'a> {
             .collect();
         fresh_names.sort();
         let fresh_names: Vec<String> = fresh_names.into_iter().map(|(_, n)| n).collect();
+        let java_consts: HashMap<String, Value> = self
+            .consts
+            .iter()
+            .filter(|(k, _)| declared_consts.contains(k.as_str()))
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect();
+        let empty_replace: HashMap<String, String> = HashMap::new();
+        let empty_replaced_consts: HashSet<String> = HashSet::new();
+        let empty_cfg_overrides: HashSet<(Option<String>, String)> = HashSet::new();
+        let java_g = Globals {
+            library: &self.standard.library,
+            vars: &self.vars,
+            consts: &java_consts,
+            replace: &empty_replace,
+            replaced_consts: &empty_replaced_consts,
+            cfg_overrides: &empty_cfg_overrides,
+            ops: &java_index,
+            op_params: &op_params,
+            ambiguous: &self.ambiguous,
+            natives: &java_natives,
+            skipped: &self.skipped,
+            interner: &self.interner,
+            fresh: &fresh_scopes,
+            let_inst_subs: &self.let_inst_subs,
+            let_substituted_copies: &self.let_substituted_copies,
+        };
         let g = Globals {
             library: &self.standard.library,
             vars: &self.vars,
@@ -2853,23 +2983,36 @@ impl<'a> Loader<'a> {
             .map(|(id, apart): (usize, Option<Scope>)| {
                 let (d, (om, on), params) = (&self.defs[id], &self.origins[id], &op_params[id]);
                 let mut uses_cfg_replace = self.replaced_defs.contains(&(id as OpId));
-                let body = match crate::compile::java_def_body(g.library, om, on, params, true) {
-                    Some(body) => body,
-                    None => match apart {
-                        Some(f) => {
-                            let mut c = Compiler::primed_apart(&g, f);
-                            let e = c.def(d);
-                            uses_cfg_replace |= c.used_replace();
-                            e
-                        }
-                        None => {
-                            let mut c = Compiler::new(&g);
-                            let e = c.def(d);
-                            uses_cfg_replace |= c.used_replace();
-                            e
-                        }
-                    },
-                };
+                let use_java_g = has_op_override
+                    && (java_clean_ids.contains(&(id as OpId))
+                        || (id < orig_len
+                            && !copy_ids.contains(&(id as OpId))
+                            && (STANDARD.contains(&om.as_str())
+                                || self.standard.library.contains(om))
+                            && warpspec_sema::is_java_override(om, on)));
+                let globals = if use_java_g { &java_g } else { &g };
+                let body =
+                    match crate::compile::java_def_body(globals.library, om, on, params, true) {
+                        Some(body) => body,
+                        None => match apart {
+                            Some(f) => {
+                                let mut c = Compiler::primed_apart(globals, f);
+                                let e = c.def(d);
+                                if !use_java_g {
+                                    uses_cfg_replace |= c.used_replace();
+                                }
+                                e
+                            }
+                            None => {
+                                let mut c = Compiler::new(globals);
+                                let e = c.def(d);
+                                if !use_java_g {
+                                    uses_cfg_replace |= c.used_replace();
+                                }
+                                e
+                            }
+                        },
+                    };
                 let read_once = crate::compile::read_once(&body, params);
                 let recursive = d.in_recursive;
                 let library = self.library_def(id as OpId);
@@ -2946,6 +3089,7 @@ impl<'a> Loader<'a> {
                 && !v
                 && i < self.defs.len()
                 && !copy_ids.contains(&(i as OpId))
+                && !java_clean_ids.contains(&(i as OpId))
                 && (self.copied[i] || !fresh.contains(&self.origins[i].0));
             op.kept = keepable && !op.rec_fn;
             op.kept_rec_dom = keepable && op.rec_fn;
@@ -4940,6 +5084,19 @@ fn mentions(a: &Ast, n: &str) -> bool {
     match a {
         Ast::Ident(x) | Ast::Apply(x, _) if x == n => true,
         _ => lower::children(a).into_iter().any(|c| mentions(c, n)),
+    }
+}
+
+/// Collects every identifier and applied operator name referenced inside `a`
+fn collect_ast_names<'a>(a: &'a Ast, out: &mut HashSet<&'a str>) {
+    match a {
+        Ast::Ident(x) | Ast::Apply(x, _) => {
+            out.insert(x);
+        }
+        _ => {}
+    }
+    for c in lower::children(a) {
+        collect_ast_names(c, out);
     }
 }
 

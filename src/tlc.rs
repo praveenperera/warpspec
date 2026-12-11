@@ -128,8 +128,9 @@ Options:
   -userFile FILE      Write Print and PrintT output to FILE
   -maxSetSize N       Maximum enumerated set size [default: 1000000]
   -lncheck WHEN       Accepts final, seqfinal, or off
-  -cleanup, -terse, -gzip, -fpbits N, -fpmem X, -noGenerateSpecTE,
-  -teSpecOutDir DIR
+  -noGenerateSpecTE, -noTE, -noGenerateSpecTEBin, -noTEBin
+                      Skip loading _TLCTrace.tla at startup
+  -cleanup, -terse, -gzip, -fpbits N, -fpmem X, -teSpecOutDir DIR
                       Ignored with a warning
   -generateSpecTE, -debugger
                       Unsupported; exits with an error
@@ -171,11 +172,6 @@ const IGNORED: &[(&str, Takes, &str)] = &[
         "warpspec prints values as TLC does without it",
     ),
     ("-gzip", Takes::Nothing, "warpspec compresses no checkpoint"),
-    (
-        "-noGenerateSpecTE",
-        Takes::Nothing,
-        "warpspec writes no trace-exploration spec",
-    ),
     (
         "-fpbits",
         Takes::Integer { min: 0, max: 30 },
@@ -292,6 +288,9 @@ pub struct Invocation {
     /// The Java system properties `warpspec java` takes from the command line, which
     /// `TLCGet("-D...")` reads
     pub jvm_properties: JvmProperties,
+    /// Whether TLC would load `_TLCTrace.tla` at startup unless disabled by `-noGenerateSpecTE`,
+    /// `-noTE`, `-noGenerateSpecTEBin`, `-noTEBin`, `-tool`, `-continue`, or a `*_TTrace*` file
+    pub generate_spec_te: bool,
 }
 
 /// Why a command line cannot run
@@ -382,6 +381,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         max_temps: None,
         lncheck_off: false,
         jvm_properties: JvmProperties::default(),
+        generate_spec_te: true,
     };
     let (mut simulate, mut generate, mut traces, mut sim_file, mut depth, mut seed, mut aril) =
         (false, false, None, None, None, None, None);
@@ -496,6 +496,10 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             }
             "-metadir" => inv.metadir = Some(PathBuf::from(value("-metadir")?)),
             "-tool" => inv.tool = true,
+            "-noGenerateSpecTE" | "-noGenerateSpecTEBin" => inv.generate_spec_te = false,
+            flag if flag.eq_ignore_ascii_case("-noTE") || flag.eq_ignore_ascii_case("-noTEBin") => {
+                inv.generate_spec_te = false;
+            }
             "-nowarning" => inv.no_warning = true,
             // double-dashed, as no TLC option is, so it cannot collide with one TLC adds
             "--sound-symmetry-liveness" => inv.sound_symmetry_liveness = true,
@@ -998,6 +1002,10 @@ impl Invocation {
                     .workers
                     .map_or_else(TlcWorkers::default, TlcWorkers::of),
                 jvm_properties: self.jvm_properties.clone(),
+                generate_spec_te: self.generate_spec_te
+                    && !self.tool
+                    && !self.continue_search
+                    && !warpspec_interp::is_te_spec_file(&self.spec),
                 max_code_mb: self.max_code_mb,
                 max_temps: self.max_temps,
                 ..GenFlags::default()

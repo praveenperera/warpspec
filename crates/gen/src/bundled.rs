@@ -27,6 +27,11 @@ pub const QUALIFIED_NATIVE: &str = "!qualified-native";
 /// overrides its origin declaration, which the generator does not apply inside `LET INSTANCE`
 pub const LET_CFG_OVERRIDE: &str = "!let-cfg-override";
 
+/// Prefix for pristine, un-overridden copies of bundled definitions referenced inside the TLA+
+/// bodies of Java-overridden operators, so `.cfg` overrides on other operators never bleed into
+/// a Java-overridden operator's evaluation
+pub const JAVA_BUILTIN_PREFIX: &str = "!jb!";
+
 /// Operators TLC replaces with Java whose TLA+ definitions do not say what the Java does:
 /// they are placeholders (`TRUE`, `CHOOSE v : TRUE`) for I/O, randomness, the current trace
 /// or TLC's registers, TLCCache reuses a value TLC computed earlier, or they format or order
@@ -444,13 +449,22 @@ fn owner_of<'a>(modules: &'a [Module], op: &str) -> Option<&'a str> {
 
 /// The operators of `BUILTIN` that mean their module's definition where the spec calls them:
 /// those no lowered module defines, and those whose last definition, as a later one replaces
-/// an earlier one, is their module's own with its built-in text (`builtin_text`). A spec's
-/// own `Range`, a local `Functions.tla` or a nested module `Functions` that changes it, or,
-/// without Sequences, a spec's own `Len` is staged as written, as TLC evaluates it
-pub fn builtins(modules: &[Module], builtin_text: &HashSet<String>) -> HashSet<&'static str> {
+/// an earlier one, is their module's own with its built-in text (`builtin_text`), and not
+/// directly overridden by a `.cfg` value or scoped override (`substituted`, `scoped_ops`). A
+/// spec's own `Range`, a local `Functions.tla` or a nested module `Functions` that changes it,
+/// or, without Sequences, a spec's own `Len` is staged as written, as TLC evaluates it
+pub fn builtins(
+    modules: &[Module],
+    builtin_text: &HashSet<String>,
+    substituted: &HashSet<&str>,
+    scoped_ops: &HashSet<&str>,
+) -> HashSet<&'static str> {
     BUILTIN
         .iter()
         .filter(|(owner, op)| {
+            if substituted.contains(op) || scoped_ops.contains(op) {
+                return false;
+            }
             owner_of(modules, op)
                 .is_none_or(|origin| origin == *owner && builtin_text.contains(*owner))
         })
@@ -474,20 +488,29 @@ pub fn is_builtin_text(name: &str, src: &str) -> bool {
 
 /// The operators of `NATIVE` whose definition in scope is their module's own: the last
 /// module defining the name, as a later definition replaces an earlier one. `builtin_text`
-/// names the modules whose source is the built-in text; a name in `substituted` (a cfg
-/// `x <- y`) and every operator of a module in `scoped` (a cfg `x <- [M] y`) is left to
-/// its replacement
+/// names the modules whose source is the built-in text; an operator overridden in `substituted`
+/// (an unscoped cfg `x <- y` or `x = v`) or in `scoped_ops` (a cfg `x <-[M] y`, or for a helper
+/// binding its underlying Java helper) is left to its replacement
 pub(crate) fn natives(
     modules: &[Module],
     uses: &Uses,
     substituted: &HashSet<&str>,
-    scoped: &HashSet<&str>,
+    scoped_ops: &HashSet<&str>,
 ) -> HashSet<&'static str> {
+    let helper_of = |m: &str, op: &str| match (m, op) {
+        ("Bitwise", "^^") => Some("Xor"),
+        ("Bitwise", "&") => Some("And"),
+        ("Bitwise", "|") => Some("Or"),
+        _ => None,
+    };
     NATIVE
         .iter()
         .filter(|(m, op, binding)| {
+            let helper_overridden =
+                helper_of(m, op).is_some_and(|h| substituted.contains(h) || scoped_ops.contains(h));
             !substituted.contains(op)
-                && !scoped.contains(m)
+                && !scoped_ops.contains(op)
+                && !helper_overridden
                 && uses.java_modules.contains(*m)
                 && (*binding == Binding::Operator || uses.builtin_text.contains(*m))
                 && owner_of(modules, op) == Some(*m)
@@ -499,7 +522,8 @@ pub(crate) fn natives(
 /// Whether TLC computes operator `op` of module `module` in Java, whose definition its lookup
 /// never hands back as one to unfold
 pub fn java_computed(module: &str, op: &str) -> bool {
-    has_native(module, op)
+    warpspec_sema::is_java_override(module, op)
+        || has_native(module, op)
         || refused(module, op)
         || JAVA_DEFINED
             .iter()

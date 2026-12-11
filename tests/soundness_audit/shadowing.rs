@@ -827,3 +827,332 @@ fn local_java_module_override_class_is_refused_and_invalidates_cache() {
         "expected override property in refusal message: {combined}"
     );
 }
+
+/// TLC loads `_TLCTrace.tla` at startup by default (interning `"state"` before the spec's
+/// `"open"`), and skips it under `-noGenerateSpecTE`, `-noTE`, `-noGenerateSpecTEBin`, `-noTEBin`,
+/// `-tool`, `-continue`, or `*_TTrace*` spec files (interning `"open"` before `"state"`).
+/// Cache keys must distinguish the two modes so switching flags never reuses a stale model.
+#[test]
+fn no_generate_spec_te_controls_tlc_trace_intern_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "StrOrder",
+        "---- MODULE StrOrder ----\nVARIABLE x\nInit == x = \"open\"\nNext == x' = x\nInv == (CHOOSE v \\in {x, \"state\"} : TRUE) = \"state\"\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+
+    // Default `warpspec check` loads `_TLCTrace.tla` (TLC default: exit 0)
+    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
+        assert_eq!(code, Some(0), "StrOrder default on {b}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "StrOrder default on {b}: {v}");
+    }
+
+    let run_tlc = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+            .arg("tlc")
+            .args(extra)
+            .args(["-config", arg(&cfg), arg(&spec)])
+            .output()
+            .expect("run warpspec tlc")
+    };
+
+    // `warpspec tlc` default passes (exit 0), while `-noGenerateSpecTE`, `-noTE`, `-note`,
+    // `-noGenerateSpecTEBin`, and `-tool` all skip `_TLCTrace.tla` and violate Inv (exit 12)
+    let default_out = run_tlc(&[]);
+    assert_eq!(
+        default_out.status.code(),
+        Some(0),
+        "warpspec tlc default: stdout={} stderr={}",
+        String::from_utf8_lossy(&default_out.stdout),
+        String::from_utf8_lossy(&default_out.stderr),
+    );
+    for flag in [
+        "-noGenerateSpecTE",
+        "-noTE",
+        "-note",
+        "-noGenerateSpecTEBin",
+        "-tool",
+    ] {
+        let out = run_tlc(&[flag]);
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "warpspec tlc {flag}: stdout={} stderr={}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr),
+        );
+    }
+
+    // Re-running default after `-noGenerateSpecTE` must still pass (distinct cache keys)
+    let again_out = run_tlc(&[]);
+    assert_eq!(
+        again_out.status.code(),
+        Some(0),
+        "warpspec tlc default after -noGenerateSpecTE: stdout={} stderr={}",
+        String::from_utf8_lossy(&again_out.stdout),
+        String::from_utf8_lossy(&again_out.stderr),
+    );
+}
+
+/// A modified local `_TLCTrace.tla` in the spec directory or module search path is loaded by TLC
+/// by default (failing with exit 255) and ignored under `-noGenerateSpecTE` / `-noTE` (exit 0).
+/// Every backend must refuse a modified local `_TLCTrace.tla` (exit 1) when SpecTE loading is
+/// active, invalidate warm caches when one is added, accept an unmodified comment-only copy, and
+/// ignore an unused local `_TLCTrace.tla` when `-noGenerateSpecTE` / `-noTE` is passed.
+#[test]
+fn local_tlctrace_shadowing_is_refused_unless_spec_te_disabled() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "Shadow",
+        "---- MODULE Shadow ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+
+    // Warm the jit cache cleanly before any local `_TLCTrace.tla` exists
+    let warm1 = run(&[
+        "check",
+        arg(&spec),
+        arg(&cfg),
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ]);
+    let w1 = json(&warm1);
+    assert_eq!(warm1.status.code(), Some(0), "warm before _TLCTrace: {w1}");
+    assert_eq!(counts(&w1), (1, 2, 1), "warm before _TLCTrace: {w1}");
+    let warm2 = run(&[
+        "check",
+        arg(&spec),
+        arg(&cfg),
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ]);
+    let w2 = json(&warm2);
+    assert_eq!(warm2.status.code(), Some(0), "cache hit: {w2}");
+    assert_eq!(w2["cache"]["hit"], true, "expected warm cache hit: {w2}");
+
+    // Adding a modified local `_TLCTrace.tla` must invalidate the warm cache and refuse across
+    // all backends and `warpspec tlc` default
+    let trace_file = dir.path().join("_TLCTrace.tla");
+    std::fs::write(
+        &trace_file,
+        "---- MODULE _TLCTrace ----\nASSUME FALSE\n====\n",
+    )
+    .unwrap();
+
+    let warm3 = run(&[
+        "check",
+        arg(&spec),
+        arg(&cfg),
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ]);
+    let w3 = json(&warm3);
+    assert_eq!(
+        warm3.status.code(),
+        Some(1),
+        "warm jit after _TLCTrace.tla: {w3}"
+    );
+    assert_eq!(
+        w3["result"], "stopped",
+        "warm jit after _TLCTrace.tla: {w3}"
+    );
+    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
+        assert_eq!(code, Some(1), "modified _TLCTrace.tla on {b}: {v}");
+        assert_eq!(v["result"], "stopped", "modified _TLCTrace.tla on {b}: {v}");
+    }
+    let run_tlc = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+            .arg("tlc")
+            .args(extra)
+            .args(["-config", arg(&cfg), arg(&spec)])
+            .output()
+            .expect("run warpspec tlc")
+    };
+    let tlc_default = run_tlc(&[]);
+    assert_eq!(
+        tlc_default.status.code(),
+        Some(1),
+        "warpspec tlc default with modified _TLCTrace.tla: stdout={} stderr={}",
+        String::from_utf8_lossy(&tlc_default.stdout),
+        String::from_utf8_lossy(&tlc_default.stderr),
+    );
+
+    // `-noGenerateSpecTE` and `-noTE` do not load `_TLCTrace.tla`, so they pass (TLC: exit 0)
+    for flag in ["-noGenerateSpecTE", "-noTE"] {
+        let tlc_note = run_tlc(&[flag]);
+        assert_eq!(
+            tlc_note.status.code(),
+            Some(0),
+            "warpspec tlc {flag} with modified _TLCTrace.tla: stdout={} stderr={}",
+            String::from_utf8_lossy(&tlc_note.stdout),
+            String::from_utf8_lossy(&tlc_note.stderr),
+        );
+    }
+
+    // Re-running default after `-noGenerateSpecTE` must still refuse (distinct cache keys)
+    let tlc_default_again = run_tlc(&[]);
+    assert_eq!(
+        tlc_default_again.status.code(),
+        Some(1),
+        "warpspec tlc default after -noGenerateSpecTE must still refuse",
+    );
+
+    // A comment-only copy of built-in `_TLCTrace.tla` matches `same_module_text` and passes
+    let builtin = warpspec_syntax::standard_source("_TLCTrace").expect("built-in _TLCTrace");
+    let header = builtin.find('\n').expect("module header") + 1;
+    let commented = format!(
+        "{}\\* comment-only local copy\n{}",
+        &builtin[..header],
+        &builtin[header..]
+    );
+    std::fs::write(&trace_file, commented).unwrap();
+    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
+        assert_eq!(code, Some(0), "unmodified _TLCTrace.tla on {b}: {v}");
+        assert_eq!(
+            counts(&v),
+            (1, 2, 1),
+            "unmodified _TLCTrace.tla on {b}: {v}"
+        );
+    }
+    std::fs::remove_file(&trace_file).unwrap();
+
+    // A modified `_TLCTrace.tla` in a `--lib` / `-DTLA-Library` directory is also refused when
+    // SpecTE is active and ignored under `-noGenerateSpecTE`
+    let lib_dir = tempfile::tempdir().expect("lib dir");
+    std::fs::write(
+        lib_dir.path().join("_TLCTrace.tla"),
+        "---- MODULE _TLCTrace ----\nASSUME FALSE\n====\n",
+    )
+    .unwrap();
+    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = crate::support::check(
+            &spec,
+            &cfg,
+            b,
+            &["--lib".to_string(), arg(lib_dir.path()).to_string()],
+        );
+        assert_eq!(code, Some(1), "lib _TLCTrace.tla on {b}: {v}");
+    }
+    let java_default = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+        .args([
+            "java",
+            &format!("-DTLA-Library={}", lib_dir.path().display()),
+            "tlc2.TLC",
+            "-config",
+            arg(&cfg),
+            arg(&spec),
+        ])
+        .output()
+        .expect("run warpspec java");
+    assert_eq!(
+        java_default.status.code(),
+        Some(1),
+        "warpspec java with -DTLA-Library _TLCTrace.tla should refuse",
+    );
+    let java_note = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+        .args([
+            "java",
+            &format!("-DTLA-Library={}", lib_dir.path().display()),
+            "tlc2.TLC",
+            "-noGenerateSpecTE",
+            "-config",
+            arg(&cfg),
+            arg(&spec),
+        ])
+        .output()
+        .expect("run warpspec java -noGenerateSpecTE");
+    assert_eq!(
+        java_note.status.code(),
+        Some(0),
+        "warpspec java -noGenerateSpecTE with -DTLA-Library _TLCTrace.tla should pass: stdout={} stderr={}",
+        String::from_utf8_lossy(&java_note.stdout),
+        String::from_utf8_lossy(&java_note.stderr),
+    );
+}
+
+/// `_TLCTrace.tla` transitively loads `Integers` through `TLCExt`'s `LOCAL INSTANCE Integers`.
+/// Even when the user spec has no `EXTENDS` or `INSTANCE`, a broken local `Integers.tla` fails in
+/// TLC by default (exit 150) and passes under `-noGenerateSpecTE` / `-noTE` (exit 0).
+#[test]
+fn local_integers_shadowing_tlc_trace_dependency_is_refused() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let spec = dir.path().join("NoImports.tla");
+    let cfg = dir.path().join("NoImports.cfg");
+    let integers_file = dir.path().join("Integers.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE NoImports ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == x = 0\n====\n",
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+
+    // Warm the cache cleanly before placing a broken local Integers.tla
+    let warm = run(&[
+        "check",
+        arg(&spec),
+        arg(&cfg),
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ]);
+    assert_eq!(warm.status.code(), Some(0), "warm jit before Integers.tla");
+
+    std::fs::write(
+        &integers_file,
+        "---- MODULE Integers ----\nASSUME FALSE\n====\n",
+    )
+    .unwrap();
+
+    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
+        assert_eq!(code, Some(1), "broken local Integers.tla on {b}: {v}");
+        assert_eq!(
+            v["result"], "stopped",
+            "broken local Integers.tla on {b}: {v}"
+        );
+    }
+
+    let run_tlc = |extra: &[&str]| {
+        std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+            .arg("tlc")
+            .args(extra)
+            .args(["-config", arg(&cfg), arg(&spec)])
+            .output()
+            .expect("run warpspec tlc")
+    };
+    let tlc_default = run_tlc(&[]);
+    assert_eq!(
+        tlc_default.status.code(),
+        Some(1),
+        "warpspec tlc default with broken local Integers.tla: stdout={} stderr={}",
+        String::from_utf8_lossy(&tlc_default.stdout),
+        String::from_utf8_lossy(&tlc_default.stderr),
+    );
+    for flag in ["-noGenerateSpecTE", "-noTE"] {
+        let tlc_note = run_tlc(&[flag]);
+        assert_eq!(
+            tlc_note.status.code(),
+            Some(0),
+            "warpspec tlc {flag} with broken local Integers.tla: stdout={} stderr={}",
+            String::from_utf8_lossy(&tlc_note.stdout),
+            String::from_utf8_lossy(&tlc_note.stderr),
+        );
+    }
+}

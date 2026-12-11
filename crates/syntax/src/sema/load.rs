@@ -101,13 +101,14 @@ pub fn load(path: &Path, library: &Library) -> Result<Vec<SourceFile>, Vec<Diagn
     load_with(path, library, None)
 }
 
-/// `load` as TLC loads a spec, with `_TLCTrace` and the modules it extends, which TLC adds as
-/// the root module's last extension
-pub(crate) fn load_for_tlc(
+/// `load` as TLC loads a spec, optionally with `_TLCTrace` and the modules it extends when
+/// `generate_spec_te` is true
+pub(crate) fn load_for_tlc_with(
     path: &Path,
     library: &Library,
+    generate_spec_te: bool,
 ) -> Result<Vec<SourceFile>, Vec<Diagnostic>> {
-    load_with(path, library, Some(TLC_TRACE))
+    load_with(path, library, generate_spec_te.then_some(TLC_TRACE))
 }
 
 /// All on-disk module file paths the spec at `path` imports with `library`: a module that is
@@ -118,12 +119,20 @@ pub fn resolved_paths(path: &Path, library: &Library) -> Vec<PathBuf> {
 }
 
 /// Every on-disk path the loader probes while resolving the imports of `path` with `library`
+/// (including `_TLCTrace` and its extensions when `generate_spec_te` is true, and empty
+/// search-path slots where creating a new file would shadow a later directory or a built-in
+/// module)
+pub fn searched_paths_with(path: &Path, library: &Library, generate_spec_te: bool) -> Vec<PathBuf> {
+    let (mut paths, searched) = probe_paths(path, library, generate_spec_te.then_some(TLC_TRACE));
+    paths.extend(searched);
+    paths
+}
+
+/// Every on-disk path the loader probes while resolving the imports of `path` with `library`
 /// (including `_TLCTrace` and its extensions, and empty search-path slots where creating a
 /// new file would shadow a later directory or a built-in module)
 pub fn searched_paths(path: &Path, library: &Library) -> Vec<PathBuf> {
-    let (mut paths, searched) = probe_paths(path, library, Some(TLC_TRACE));
-    paths.extend(searched);
-    paths
+    searched_paths_with(path, library, true)
 }
 
 fn probe_paths(
