@@ -454,6 +454,24 @@ fn unloadable(e: &str, kernels: &warpspec_cuda::Kernels) -> Blocker {
     .about(SubjectKind::Env, "WARPSPEC_ARCH")
 }
 
+/// The wide path uses raw packed states for the second hash and CPU replay for failures
+pub(crate) fn wide_blocker(opts: &CheckOptions, meta: &ModelMeta) -> Option<Blocker> {
+    use crate::capability::SpecFeature;
+    if !opts.fp128 {
+        return None;
+    }
+    let feature = if meta.symmetry {
+        SpecFeature::Symmetry
+    } else if meta.view {
+        SpecFeature::View
+    } else if meta.live() && !opts.generator.skip_liveness {
+        SpecFeature::Liveness
+    } else {
+        return None;
+    };
+    crate::check::fp128_blocker(feature)
+}
+
 /// Runs the CUDA search of a check on `backend`, from the generator's lowering at `cu` and,
 /// for the direct PTX emitter, its Rust model at `rs`, which the check's GPU eligibility
 /// already cleared. Kernels the compiler refuses, a machine whose driver or device the search
@@ -475,6 +493,9 @@ pub fn stage(
         _ => return Ok(Stage::Then(backend, None)),
     };
     let (model, layout) = load(cu)?;
+    if let Some(b) = wide_blocker(opts, &model.meta) {
+        return to_cpu(opts, report, vec![b]);
+    }
     let traces = Traces { layout, rs };
     if let Some(stop) =
         crate::eligibility::view_mode(opts, crate::eligibility::Gpu::Cuda, &model.meta)
@@ -876,7 +897,12 @@ fn search(
         return to_cpu(opts, report, vec![b]).map(Ok);
     }
     crate::progress::search_starts(report);
-    let ran = match warpspec_cuda::search::run(kernels, &search_opts) {
+    let run = if opts.fp128 {
+        warpspec_cuda::wide::run
+    } else {
+        warpspec_cuda::search::run
+    };
+    let ran = match run(kernels, &search_opts) {
         Ok(s) => match live {
             Some(lk) => match cuda_live::run(&model.meta, lk, tc, &search_opts, s)? {
                 cuda_live::Live::Ran(r) => r,
@@ -959,7 +985,8 @@ fn search(
         .as_ref()
         .is_some_and(|stop| crate::outcome::gpu_capacity_invalidates_verdict(&model.meta, stop));
     // and so does an invariant's error whose exit TLC's replay of the step decides
-    let ambiguous = same_level(&parsed.verdict, level_overflow)
+    let ambiguous = (opts.fp128 && violation)
+        || same_level(&parsed.verdict, level_overflow)
         || gpu_trace::replay_unsettled(&parsed.verdict, opts.simulate.is_some())
         || ran
             .stop

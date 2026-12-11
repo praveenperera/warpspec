@@ -48,6 +48,8 @@ pub struct Geo {
     pub rbits: u32,
     pub wbits: u32,
     pub per: u32,
+    prefix: u64,
+    prefix_bits: u32,
 }
 
 impl Geo {
@@ -57,7 +59,23 @@ impl Geo {
         // a wide table stores 36 bits even where fewer would do, so its layout is fixed
         let rbits = if nb >= WIDE_NB { WIDE_BITS - 4 } else { 64 - k };
         let wbits = rbits + 4;
-        Self { nb, rbits, wbits, per: ENTRY_BITS / wbits }
+        Self { nb, rbits, wbits, per: ENTRY_BITS / wbits, prefix: 0, prefix_bits: 0 }
+    }
+
+    /// Geometry for one fixed high-bit prefix. Each virtual bucket has its own table
+    pub fn partitioned(nb: u64, prefix: u32, bits: u32) -> Option<Self> {
+        if !(MIN_NB..=1 << 32).contains(&nb) || bits > 32 || u64::from(prefix) >= 1u64 << bits {
+            return None;
+        }
+        if bits == 0 { return Some(Self::new(nb)); }
+        let rbits = 64 - nb.ilog2() - bits;
+        let wbits = rbits + 4;
+        Some(Self { nb, rbits, wbits, per: ENTRY_BITS / wbits, prefix: u64::from(prefix) << (64 - bits), prefix_bits: bits })
+    }
+
+    /// Whether this table can represent the fingerprint
+    pub fn accepts(&self, fp: u64) -> bool {
+        fp & !mask(64 - self.prefix_bits) == self.prefix
     }
 
     /// Whether this is the fixed 40-bit, 12-entry layout
@@ -73,7 +91,7 @@ impl Geo {
     /// The key's first bucket
     #[inline(always)]
     pub fn home(&self, fp: u64) -> u64 {
-        ((fp >> 32) * self.nb) >> 32
+        (((fp << self.prefix_bits) >> 32) * self.nb) >> 32
     }
 
     #[inline(always)]
@@ -110,7 +128,7 @@ impl Geo {
         // the least top half t with (t * nb) >> 32 == h1; h1 < nb <= 2^32 keeps h1 << 32 in
         // range and t < 2^32
         let t = (h1 << 32).div_ceil(self.nb);
-        let lo = t << 32;
+        let lo = self.prefix | (t << (32 - self.prefix_bits));
         lo.wrapping_add(rem.wrapping_sub(lo) & mask(self.rbits))
     }
 
@@ -146,6 +164,17 @@ impl Geo {
     /// Whether the bucket `w` holds `want` among its first `n` entries
     #[inline(always)]
     pub fn find(&self, w: &[u64; WORDS], n: u32, want: u64) -> bool {
+        if self.wbits < 32 {
+            // a partition can fit more than two entries starting in one word
+            for i in 0..n {
+                let p = i * self.wbits;
+                let (a, sh) = ((p / 64) as usize, p % 64);
+                let mut v = w[a] >> sh;
+                if sh + self.wbits > 64 { v |= w[a+1] << (64-sh); }
+                if v & mask(self.wbits) == want { return true; }
+            }
+            return false;
+        }
         // the wide layout's width as a constant, so its shifts fold
         if self.wide() { scan(w, WIDE_BITS, n, want) } else { scan(w, self.wbits, n, want) }
     }
@@ -153,6 +182,7 @@ impl Geo {
     /// Whether `fp` is in the set; `load` reads bucket `j`'s words, with no insert running
     #[inline(always)]
     pub fn has(&self, load: impl Fn(u64) -> [u64; WORDS], fp: u64) -> bool {
+        if !self.accepts(fp) { return false; }
         let rem = self.rem(fp);
         let h1 = self.home(fp);
         let h2 = self.alt(h1, rem);
@@ -186,6 +216,7 @@ impl Geo {
     /// its next free entry, and `or` ORs bits into one of its words
     #[inline(always)]
     pub fn add(&self, peek: impl Fn(u64) -> u32, claim: impl Fn(u64) -> Option<u32>, or: impl Fn(u64, usize, u64), fp: u64) -> bool {
+        if !self.accepts(fp) { return false; }
         let rem = self.rem(fp);
         let h1 = self.home(fp);
         let h2 = self.alt(h1, rem);
@@ -302,6 +333,24 @@ mod tests {
                 mix(x)
             })
             .collect()
+    }
+
+    #[test]
+    fn shard_prefix_does_not_collapse_the_home_buckets() {
+        for bits in 1..=8 {
+            for prefix in 0..1 << bits {
+                let geo = Geo::partitioned(64, prefix, bits).unwrap();
+                assert_eq!(geo.rbits, 58 - bits);
+                let mut used = [0; 64];
+                for i in 0..256u64 {
+                    let key = (u64::from(prefix) << (64 - bits)) | (i << (56 - bits)) | 7;
+                    let home = geo.home(key);
+                    used[home as usize] += 1;
+                    assert_eq!(geo.key(home, Geo::entry(geo.rem(key), 0, 0)), key);
+                }
+                assert_eq!(used, [4; 64]);
+            }
+        }
     }
 
     #[test]

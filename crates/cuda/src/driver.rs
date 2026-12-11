@@ -6,8 +6,8 @@
 //! library and resolving its entry points calls none of them; the first call is `cuInit`,
 //! made once by [`Driver::device`] or [`Driver::device_count`]
 //!
-//! Every call runs on the legacy default stream, so a copy waits for the kernels launched
-//! before it and a download sees their writes without an explicit synchronize. A [`Device`]
+//! Calls use the default stream unless the runtime supplies a task stream. Host transfers
+//! complete before their borrowed slices are released. A [`Device`]
 //! and what it hands out are tied to the thread that made them (none is `Send`), because a
 //! context is current per thread; each call makes its device's context current first, so
 //! several devices can share a thread
@@ -165,7 +165,7 @@ type DeviceTotalMemFn = unsafe extern "system" fn(*mut usize, CuDevice) -> CuRes
 type PrimaryCtxRetainFn = unsafe extern "system" fn(*mut CuContext, CuDevice) -> CuResult;
 type PrimaryCtxReleaseFn = unsafe extern "system" fn(CuDevice) -> CuResult;
 type CtxSetCurrentFn = unsafe extern "system" fn(CuContext) -> CuResult;
-type CtxSynchronizeFn = unsafe extern "system" fn() -> CuResult;
+type StreamSynchronizeFn = unsafe extern "system" fn(CuStream) -> CuResult;
 type MemGetInfoFn = unsafe extern "system" fn(*mut usize, *mut usize) -> CuResult;
 type ModuleLoadDataFn = unsafe extern "system" fn(*mut CuModule, *const c_void) -> CuResult;
 type ModuleUnloadFn = unsafe extern "system" fn(CuModule) -> CuResult;
@@ -173,10 +173,13 @@ type ModuleGetFunctionFn =
     unsafe extern "system" fn(*mut CuFunction, CuModule, *const c_char) -> CuResult;
 type MemAllocFn = unsafe extern "system" fn(*mut CuDevicePtr, usize) -> CuResult;
 type MemFreeFn = unsafe extern "system" fn(CuDevicePtr) -> CuResult;
-type MemcpyHtoDFn = unsafe extern "system" fn(CuDevicePtr, *const c_void, usize) -> CuResult;
-type MemcpyDtoHFn = unsafe extern "system" fn(*mut c_void, CuDevicePtr, usize) -> CuResult;
-type MemcpyDtoDFn = unsafe extern "system" fn(CuDevicePtr, CuDevicePtr, usize) -> CuResult;
-type MemsetD8Fn = unsafe extern "system" fn(CuDevicePtr, u8, usize) -> CuResult;
+type MemcpyHtoDFn =
+    unsafe extern "system" fn(CuDevicePtr, *const c_void, usize, CuStream) -> CuResult;
+type MemcpyDtoHFn =
+    unsafe extern "system" fn(*mut c_void, CuDevicePtr, usize, CuStream) -> CuResult;
+type MemcpyDtoDFn =
+    unsafe extern "system" fn(CuDevicePtr, CuDevicePtr, usize, CuStream) -> CuResult;
+type MemsetD8Fn = unsafe extern "system" fn(CuDevicePtr, u8, usize, CuStream) -> CuResult;
 type LaunchKernelFn = unsafe extern "system" fn(
     CuFunction,
     c_uint,
@@ -204,7 +207,7 @@ struct Api {
     primary_ctx_retain: PrimaryCtxRetainFn,
     primary_ctx_release: PrimaryCtxReleaseFn,
     ctx_set_current: CtxSetCurrentFn,
-    ctx_synchronize: CtxSynchronizeFn,
+    stream_synchronize: StreamSynchronizeFn,
     mem_get_info: MemGetInfoFn,
     module_load_data: ModuleLoadDataFn,
     module_unload: ModuleUnloadFn,
@@ -250,17 +253,17 @@ impl Api {
             primary_ctx_retain: sym!("cuDevicePrimaryCtxRetain"),
             primary_ctx_release: sym!("cuDevicePrimaryCtxRelease_v2"),
             ctx_set_current: sym!("cuCtxSetCurrent"),
-            ctx_synchronize: sym!("cuCtxSynchronize"),
+            stream_synchronize: sym!("cuStreamSynchronize"),
             mem_get_info: sym!("cuMemGetInfo_v2"),
             module_load_data: sym!("cuModuleLoadData"),
             module_unload: sym!("cuModuleUnload"),
             module_get_function: sym!("cuModuleGetFunction"),
             mem_alloc: sym!("cuMemAlloc_v2"),
             mem_free: sym!("cuMemFree_v2"),
-            memcpy_htod: sym!("cuMemcpyHtoD_v2"),
-            memcpy_dtoh: sym!("cuMemcpyDtoH_v2"),
-            memcpy_dtod: sym!("cuMemcpyDtoD_v2"),
-            memset_d8: sym!("cuMemsetD8_v2"),
+            memcpy_htod: sym!("cuMemcpyHtoDAsync_v2"),
+            memcpy_dtoh: sym!("cuMemcpyDtoHAsync_v2"),
+            memcpy_dtod: sym!("cuMemcpyDtoDAsync_v2"),
+            memset_d8: sym!("cuMemsetD8Async"),
             launch_kernel: sym!("cuLaunchKernel"),
             get_error_name: sym!("cuGetErrorName"),
             get_error_string: sym!("cuGetErrorString"),
@@ -437,6 +440,8 @@ impl Driver {
             api: self.api.clone(),
             dev,
             ctx,
+            stream: std::ptr::null_mut(),
+            allocate: None,
         });
         ctx.bind()?;
         Ok(Device { ctx, info })
@@ -470,9 +475,29 @@ struct DeviceCtx {
     api: Arc<Api>,
     dev: CuDevice,
     ctx: CuContext,
+    stream: CuStream,
+    allocate: Option<Allocator>,
 }
 
+/// Backend allocation with a lease retained until the last use by this buffer
+pub struct Allocation {
+    /// Base address of the device region
+    pub ptr: u64,
+    /// Owner that releases the region in stream order
+    pub lease: Box<dyn std::any::Any>,
+}
+
+/// Allocates the requested number of u64 words on the current task stream
+pub type Allocator = Box<dyn Fn(usize) -> Result<Allocation, DriverError>>;
+
 impl DeviceCtx {
+    fn sync(&self) -> Result<(), DriverError> {
+        // SAFETY: the task stream is valid in the bound context
+        self.call("cuStreamSynchronize", unsafe {
+            (self.api.stream_synchronize)(self.stream)
+        })
+    }
+
     /// Makes the context current on this thread, which is cheap and needed only when this
     /// thread last used another device
     fn bind(&self) -> Result<(), DriverError> {
@@ -722,6 +747,7 @@ pub struct Buffer {
     // 0 for an empty buffer, which the driver refuses to allocate
     ptr: CuDevicePtr,
     words: usize,
+    lease: Option<Box<dyn std::any::Any>>,
 }
 
 impl fmt::Debug for Buffer {
@@ -732,7 +758,7 @@ impl fmt::Debug for Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        if self.ptr != 0 && self.ctx.bind().is_ok() {
+        if self.lease.is_none() && self.ptr != 0 && self.ctx.bind().is_ok() {
             // SAFETY: ptr came from cuMemAlloc_v2 and is freed once
             unsafe { (self.ctx.api.mem_free)(self.ptr) };
         }
@@ -782,13 +808,15 @@ impl Buffer {
         self.ctx.bind()?;
         // SAFETY: the range check keeps the copy inside the allocation, and data is valid for
         // its length in bytes
-        self.ctx.call("cuMemcpyHtoD_v2", unsafe {
+        self.ctx.call("cuMemcpyHtoDAsync_v2", unsafe {
             (self.ctx.api.memcpy_htod)(
                 self.ptr + (offset * 8) as u64,
                 data.as_ptr().cast(),
                 std::mem::size_of_val(data),
+                self.ctx.stream,
             )
-        })
+        })?;
+        self.ctx.sync()
     }
 
     /// Fills `out` from the start of the buffer
@@ -805,13 +833,15 @@ impl Buffer {
         self.ctx.bind()?;
         // SAFETY: the range check keeps the copy inside the allocation, and out is valid for
         // writes of its length in bytes
-        self.ctx.call("cuMemcpyDtoH_v2", unsafe {
+        self.ctx.call("cuMemcpyDtoHAsync_v2", unsafe {
             (self.ctx.api.memcpy_dtoh)(
                 out.as_mut_ptr().cast(),
                 self.ptr + (offset * 8) as u64,
                 std::mem::size_of_val(out),
+                self.ctx.stream,
             )
-        })
+        })?;
+        self.ctx.sync()
     }
 
     /// The buffer's first `n` words
@@ -838,8 +868,8 @@ impl Buffer {
         }
         self.ctx.bind()?;
         // SAFETY: both ranges lie inside their allocations, in this context
-        self.ctx.call("cuMemcpyDtoD_v2", unsafe {
-            (self.ctx.api.memcpy_dtod)(self.ptr, src.ptr, words * 8)
+        self.ctx.call("cuMemcpyDtoDAsync_v2", unsafe {
+            (self.ctx.api.memcpy_dtod)(self.ptr, src.ptr, words * 8, self.ctx.stream)
         })
     }
 
@@ -850,8 +880,8 @@ impl Buffer {
         }
         self.ctx.bind()?;
         // SAFETY: the allocation holds words * 8 bytes
-        self.ctx.call("cuMemsetD8_v2", unsafe {
-            (self.ctx.api.memset_d8)(self.ptr, 0, self.words * 8)
+        self.ctx.call("cuMemsetD8Async", unsafe {
+            (self.ctx.api.memset_d8)(self.ptr, 0, self.words * 8, self.ctx.stream)
         })
     }
 }
@@ -866,6 +896,31 @@ pub enum Arg<'a> {
 }
 
 impl Device {
+    /// Assigns a framework stream and optional region allocator before creating resources
+    ///
+    /// # Safety
+    /// The stream must belong to the retained primary context and outlive the device and
+    /// all its resources. Each allocation must grant exclusive, aligned access to the
+    /// requested words in this context. Its lease must defer reuse until queued work on
+    /// this stream completes
+    pub unsafe fn on_stream(
+        mut self,
+        stream: std::ptr::NonNull<c_void>,
+        allocate: Option<Allocator>,
+    ) -> Result<Self, DriverError> {
+        let ctx = Rc::get_mut(&mut self.ctx).ok_or_else(|| DriverError::Invalid {
+            call: "Device::on_stream",
+            why: "attach a stream before allocating buffers or loading modules".into(),
+        })?;
+        ctx.stream = stream.as_ptr();
+        ctx.allocate = allocate;
+        Ok(self)
+    }
+
+    /// Stream to use for backend completion events
+    pub fn stream(&self) -> *mut c_void {
+        self.ctx.stream
+    }
     /// The ordinal the device was opened with
     pub fn ordinal(&self) -> usize {
         self.info.ordinal
@@ -932,6 +987,21 @@ impl Device {
         let mut ptr: CuDevicePtr = 0;
         if bytes > 0 {
             self.ctx.bind()?;
+            if let Some(allocate) = &self.ctx.allocate {
+                let Allocation { ptr, lease } = allocate(words)?;
+                if ptr == 0 || !ptr.is_multiple_of(8) || ptr.checked_add(bytes as u64).is_none() {
+                    return Err(DriverError::Invalid {
+                        call: "Device::alloc",
+                        why: "invalid device region".into(),
+                    });
+                }
+                return Ok(Buffer {
+                    ctx: self.ctx.clone(),
+                    ptr,
+                    words,
+                    lease: Some(lease),
+                });
+            }
             // SAFETY: ptr is a valid out pointer; Buffer frees it on drop
             self.ctx.call("cuMemAlloc_v2", unsafe {
                 (self.ctx.api.mem_alloc)(&mut ptr, bytes)
@@ -941,10 +1011,11 @@ impl Device {
             ctx: self.ctx.clone(),
             ptr,
             words,
+            lease: None,
         })
     }
 
-    /// Launches `f` on `grid` blocks of `block` threads on the default stream, without
+    /// Launches `f` on `grid` blocks of `block` threads on the device stream, without
     /// waiting for it
     ///
     /// # Safety
@@ -1001,20 +1072,17 @@ impl Device {
                 1,
                 1,
                 0,
-                std::ptr::null_mut(),
+                self.ctx.stream,
                 params.as_mut_ptr(),
                 std::ptr::null_mut(),
             )
         })
     }
 
-    /// Waits for everything launched on this device, reporting a kernel's fault
+    /// Waits for work on this stream, reporting a kernel's fault
     pub fn synchronize(&self) -> Result<(), DriverError> {
         self.ctx.bind()?;
-        // SAFETY: no arguments, with this device's context current
-        self.ctx.call("cuCtxSynchronize", unsafe {
-            (self.ctx.api.ctx_synchronize)()
-        })
+        self.ctx.sync()
     }
 }
 

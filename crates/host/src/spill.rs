@@ -80,7 +80,7 @@ pub(crate) fn fingerprints<P: Spec<Fp = u64>>(words: &[u64], threads: usize) -> 
 /// Init's walk runs before the seed: with Init's effects, or muted, checking Init's pruned
 /// states when the engine checks the states CONSTRAINT prunes
 #[allow(clippy::too_many_arguments)]
-pub(crate) fn search<P: Spec<Fp = u64>, E: Engine>(eng: &mut E, cfg: &Config, threads: usize, levels: bool, ck: Option<&mut Session>, deadlock: bool, gate: crate::init_order::Gate) -> Result<(Totals, Value, bool)> {
+pub(crate) fn search<P: Spec, E: Engine<P::Fp>>(eng: &mut E, cfg: &Config, threads: usize, levels: bool, ck: Option<&mut Session>, deadlock: bool, gate: crate::init_order::Gate) -> Result<(Totals, Value, bool)> {
     let init: Vec<u64> = P::init().iter().flat_map(|x| x.as_ref().iter().copied()).collect();
     // the first level the tier checks is Init's, after which TLC stops where a later branch
     // of Init raises its error, or evaluating the VIEW of the next initial state fails
@@ -227,6 +227,9 @@ impl Checkpoints for Session {
 }
 
 impl Resume for Loaded {
+    fn key_words(&self) -> usize {
+        self.segments().first().map_or(1, |s| s.kind.key_words())
+    }
     fn totals(&self) -> SpillTotals {
         spill_totals(&self.tot)
     }
@@ -236,7 +239,7 @@ impl Resume for Loaded {
     }
 
     fn read_keys(&self, i: usize, threads: usize, f: &mut dyn FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        Loaded::read_keys(self, &Loaded::segments(self)[i], threads, f)
+        Loaded::read_keys_of(self, &Loaded::segments(self)[i], threads, f)
     }
 
     fn read_frontier(&self, w: usize, f: &mut dyn FnMut(&[u64]) -> Result<()>) -> Result<()> {
@@ -245,6 +248,9 @@ impl Resume for Loaded {
 }
 
 impl Save for Stage {
+    fn wide(&mut self, f: &mut dyn FnMut(&mut dyn Put) -> Result<()>) -> Result<()> {
+        self.visited(Kind::WideKeys, |out| f(out))
+    }
     fn sorted(&mut self, f: &mut dyn FnMut(&mut dyn Put) -> Result<()>) -> Result<()> {
         self.visited(Kind::Sorted, |out| f(out))
     }

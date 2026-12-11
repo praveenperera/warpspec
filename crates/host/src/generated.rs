@@ -4693,11 +4693,14 @@ impl WithModel for CpuBfs<'_> {
     fn run<P: Spec>(self) -> Result<Value> {
         let Self { args, threads, slots, compact, spill, auto, dense, live_dir, ck, diag } = self;
         let t = args.trace;
+        // a wide safety spill keeps full keys in the hot tier, sized in bucket units
+        let wide_spill = P::Fp::BITS == 128 && spill.spill.is_some()
+            && (args.skip_liveness || !P::meta().live.on);
+        let compact = compact.or_else(|| wide_spill.then_some(1 << 16));
         compact_view::<P>(compact)?;
-        // the compact set, the spill tier and the coloring pass hold 64-bit keys
         if P::Fp::BITS != 64 {
-            if compact.is_some() {
-                return Err(fp128_refused(if spill.spill.is_some() { "the spill tier (--compact with --spill)" } else { "the compact set (--compact)" }));
+            if compact.is_some() && spill.spill.is_none() {
+                return Err(fp128_refused("the compact set (--compact)"));
             }
             if !args.skip_liveness && P::meta().live.on && args.liveness_engine != crate::fair::LiveEngine::Tarjan {
                 return Err(fp128_refused("the coloring liveness pass (--liveness-engine coloring or cross)"));
@@ -4813,7 +4816,11 @@ impl WithModel for CpuBfs<'_> {
         match plan {
             SafetyPlan::Spill(nb, cfg) => {
                 let run = SpillSearch { inline: args.inline, threads, tables: crate::spill::cpu::Tables { slots: level, buckets: nb }, cfg: &cfg, ck, deadlock: args.deadlock::<P>(), gate };
-                let run = P::narrow(run).unwrap_or_else(|| Err(fp128_refused("the spill tier (--compact with --spill)")));
+                let run = if wide_spill {
+                    crate::spill::cpu::run_full::<P>(run.inline, run.threads, run.tables, run.cfg, run.ck, run.deadlock, run.gate)
+                } else {
+                    P::narrow(run).expect("narrow spill search")
+                };
                 traced::<P>(place_stop::<P>(run, args, threads, &live), t, trace::PrunedChecks::Checked, threads, ReplayArgs::of::<P>(args))
             }
             SafetyPlan::Compact(nb) => {
@@ -4854,7 +4861,7 @@ impl<P: Spec> Narrow<P> for CompactSearch<'_> {
     }
 }
 
-/// `--compact` with `--spill`: the search over the spill tier, which holds 64-bit keys
+/// Settings for the CPU spill search at either fingerprint width
 struct SpillSearch<'a> {
     inline: bool,
     threads: usize,
@@ -5296,9 +5303,9 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     bail!("the checkpoint's {} states and frontier reach the {} memory budget; {order}; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", l.tot.distinct, human_bytes(a.ram));
                 }
 
-                // the spill tier holds 64-bit keys
+                // the automatic handoff uses the compact set
                 if P::Fp::BITS != 64 {
-                    bail!("the checkpoint's {} states and frontier reach the {} memory budget, and a --fp128 run cannot move to the compact set and spill, which hold 64-bit keys; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", l.tot.distinct, human_bytes(a.ram));
+                    bail!("the checkpoint's {} states and frontier reach the {} memory budget, and automatic spill uses a 64-bit compact set. For safety checks use --fp128 with --spill DIR or set a larger fixed table with --slots", l.tot.distinct, human_bytes(a.ram));
                 }
 
                 eprintln!("the checkpoint's {} states and frontier reach the {} memory budget; resuming on the compact set and spilling to {}", l.tot.distinct, human_bytes(a.ram), a.dir.display());
@@ -5569,10 +5576,9 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                             return Err(Report::new(ToLiveness));
                         }
 
-                        // the spill tier holds 64-bit keys, which would merge states a 128-bit
-                        // run keeps apart
+                        // the automatic handoff uses the compact set
                         if P::Fp::BITS != 64 {
-                            bail!("{why} at depth {} with {held} states, and a --fp128 run cannot move to the compact set and spill, which hold 64-bit keys; set a fixed table large enough with --slots, or free memory for the budget, half of what is available", tot.depth);
+                            bail!("{why} at depth {} with {held} states, and automatic spill uses a 64-bit compact set. For safety checks use --fp128 with --spill DIR or set a larger fixed table with --slots", tot.depth);
                         }
 
                         eprintln!("{why} at depth {} with {held} states; moving to the compact set and spilling to {}", tot.depth, a.dir.display());

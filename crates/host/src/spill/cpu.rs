@@ -4,25 +4,32 @@
 use std::marker::PhantomData;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
+use warpspec_store::executor::{Executor, Threads};
+use warpspec_store::fp::FpKey;
+use warpspec_store::spill::{KeyCache, decode_with};
 
 use color_eyre::eyre::Result;
 use serde_json::{Value, json};
 
-use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Overflowed, Store, decode, par_sort, search};
+use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Overflowed, Store, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
-use crate::generated::{Auto, CSet, FpTable, GenSink, Halts, Inserted, Late, LevelSink, Spec, SymChunkSink, par_chunks_ordered, par_over, par_over_at, peak_rss, summary};
-use warpspec_store::dense::DenseKey;
+use crate::generated::{
+    Auto, CSet, FpTable, GenSink, Halts, Inserted, Late, LevelSink, Spec, SymChunkSink, par_over, par_over_at,
+    peak_rss, summary,
+};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
+use warpspec_store::dense::DenseKey;
 
 /// Probes after which a level-table insert overflows the span; linear probing at half load
 /// averages under three
 const PROBES: u32 = 64;
 
-pub(crate) struct Cpu<P: Spec<Fp = u64>> {
-    level: FpTable<u64>,
-    hot: CSet,
-    threads: usize,
+/// CPU spill engine scheduled by the supplied executor
+pub(crate) struct Cpu<P: Spec, X = Threads, H = CSet> {
+    level: FpTable<P::Fp>,
+    hot: H,
+    exec: X,
     inline: bool,
     chunk: usize,
     /// Whether the level table doubles when one state's successors overflow it, as a search
@@ -38,9 +45,9 @@ pub(crate) struct Cpu<P: Spec<Fp = u64>> {
 
 /// The filter's worker state: misses, packed, with their fingerprints
 #[derive(Default)]
-struct Fresh {
+struct Fresh<K> {
     words: Vec<u64>,
-    fps: Vec<u64>,
+    fps: Vec<K>,
 }
 
 /// Sink shared by [`Cpu::expand_by`]'s non-SYMMETRY (`LevelSink`) and ordered SYMMETRY
@@ -49,13 +56,13 @@ pub(crate) trait SpillSink<St>: GenSink<St> {
     fn deadlock(&mut self);
 }
 
-impl<P: Spec<Fp = u64>> SpillSink<P::St> for LevelSink<'_, P> {
+impl<P: Spec> SpillSink<P::St> for LevelSink<'_, P> {
     fn deadlock(&mut self) {
         LevelSink::deadlock(self);
     }
 }
 
-impl<P: Spec<Fp = u64>, V: Fn(u64) -> bool> SpillSink<P::St> for SymChunkSink<'_, P, V> {
+impl<P: Spec, V: Fn(P::Fp) -> bool> SpillSink<P::St> for SymChunkSink<'_, P, V> {
     fn deadlock(&mut self) {
         SymChunkSink::deadlock(self);
     }
@@ -63,7 +70,7 @@ impl<P: Spec<Fp = u64>, V: Fn(u64) -> bool> SpillSink<P::St> for SymChunkSink<'_
 
 /// Per-state expansion callback for [`Cpu::expand_by`], polymorphic over the sink so
 /// non-SYMMETRY runs keep monomorphized `LevelSink` with zero overhead
-pub(crate) trait ExpandWork<P: Spec<Fp = u64>>: Sync {
+pub(crate) trait ExpandWork<P: Spec>: Sync {
     type Extra: Default + Send;
     fn expand<S: SpillSink<P::St>>(&self, sink: &mut S, x: &mut Self::Extra, s: &P::St);
 }
@@ -72,7 +79,7 @@ struct SafetyWork {
     inline: bool,
 }
 
-impl<P: Spec<Fp = u64>> ExpandWork<P> for SafetyWork {
+impl<P: Spec> ExpandWork<P> for SafetyWork {
     type Extra = ();
     fn expand<S: SpillSink<P::St>>(&self, sink: &mut S, (): &mut (), s: &P::St) {
         if P::successors(s, self.inline, sink) == 0 && P::meta().check_deadlock {
@@ -81,18 +88,65 @@ impl<P: Spec<Fp = u64>> ExpandWork<P> for SafetyWork {
     }
 }
 
-impl<P: Spec<Fp = u64>> Cpu<P> {
+impl<P: Spec, X: Executor> Cpu<P, X, KeyCache<P::Fp>> {
+    /// Uses full fingerprints at both widths, with a caller-owned scheduler
+    pub fn new(exec: X, inline: bool, slots: u64, buckets: u64, chunk: usize) -> Result<Self> {
+        if !(1..=1 << 32).contains(&slots) || chunk == 0 {
+            color_eyre::eyre::bail!("invalid CPU level capacity")
+        }
+        Ok(Self {
+            level: FpTable::new(slots)?,
+            hot: KeyCache::new(buckets)?,
+            exec,
+            inline,
+            chunk,
+            grow: false,
+            hot_max: 0,
+            hot_grows: 0,
+            _p: PhantomData,
+        })
+    }
+}
+
+fn over<T: Sync, S: Send>(
+    exec: &impl Executor,
+    items: &[T],
+    init: impl Fn() -> S + Sync,
+    f: impl Fn(&mut S, &T) + Sync,
+) -> Vec<S> {
+    let len = items.len().div_ceil(exec.parallelism().max(1)).max(1024);
+    exec.par_chunks(items.chunks(len).collect(), |part| {
+        let mut out = init();
+        for t in part {
+            f(&mut out, t);
+        }
+        out
+    })
+}
+
+impl<P: Spec, X: Executor, H: Hot<P::Fp>> Cpu<P, X, H> {
     /// `Engine::expand`, with `work` expanding each state of a level past Init's into its
     /// worker's sink beside the worker's own `X`; with the workers' `X`s once the chunk ran
     /// whole, and none when it overflowed and runs again
-    pub(crate) fn expand_by<W: ExpandWork<P>>(&mut self, words: &[u64], seed: bool, out: &mut Misses, work: &W) -> Result<(Expanded, Vec<W::Extra>)> {
+    pub(crate) fn expand_by<W: ExpandWork<P>>(
+        &mut self,
+        words: &[u64],
+        seed: bool,
+        out: &mut Misses<P::Fp>,
+        work: &W,
+    ) -> Result<(Expanded, Vec<W::Extra>)> {
         let states = [words.chunks_exact(P::W).map(P::load).collect::<Vec<P::St>>()];
         // a span of one state has nowhere smaller to go, so it may probe the whole table
         let probes = if states[0].len() == 1 { MAX_PROBE } else { PROBES };
         let level = &self.level;
         let hot = &self.hot;
 
-        if P::meta().symmetry && !seed && self.threads > 1 && states[0].len() > 1 && P::meta().runtime.is_none() {
+        if P::meta().symmetry
+            && !seed
+            && self.exec.parallelism() > 1
+            && states[0].len() > 1
+            && P::meta().runtime.is_none()
+        {
             // Under SYMMETRY, expand bounded batches of indexed chunks in parallel against the
             // read-only hot set, capping each batch by both chunk count and candidate
             // memory/slots budget so high-fanout spans trigger overflow promptly without
@@ -100,11 +154,11 @@ impl<P: Spec<Fp = u64>> Cpu<P> {
             const CHUNK: usize = 256;
             let mut c = Counts::default();
             let mut full = false;
-            let mut ordered: Vec<(P::St, u64, usize)> = Vec::new();
+            let mut ordered: Vec<(P::St, P::Fp, usize)> = Vec::new();
             let mut xs = Vec::new();
             let n_chunks = states[0].len().div_ceil(CHUNK);
-            let max_chunks = (self.threads * 4).max(16);
-            let cand_bytes = std::mem::size_of::<(P::St, u64)>().max(1) as u64;
+            let max_chunks = (self.exec.parallelism() * 4).max(16);
+            let cand_bytes = std::mem::size_of::<(P::St, P::Fp)>().max(1) as u64;
             let slot_cap = level.cap() as usize;
             let cand_budget = (slot_cap as u64).min((64 << 20) / cand_bytes).max(1);
             let mut from = 0usize;
@@ -112,45 +166,36 @@ impl<P: Spec<Fp = u64>> Cpu<P> {
                 let batch_end = (from + max_chunks).min(n_chunks);
                 let idx = std::sync::atomic::AtomicUsize::new(from);
                 let held = std::sync::atomic::AtomicU64::new(0);
-                let workers = self.threads.min(batch_end - from).max(1);
-                let mut parts: Vec<(usize, crate::generated::SymChunkOf<P>, W::Extra)> = std::thread::scope(|sc| {
-                    let all = &states[0];
-                    let handles: Vec<_> = (0..workers)
-                        .map(|_| {
-                            sc.spawn(|| {
-                                let mut seen = crate::trace::FpSet::default();
-                                let mut mine = Vec::new();
-                                while held.load(Ordering::Relaxed) < cand_budget {
-                                    let k = idx.fetch_add(1, Ordering::Relaxed);
-                                    if k >= batch_end {
-                                        break;
-                                    }
-                                    let a = k * CHUNK;
-                                    let slice = &all[a..(a + CHUNK).min(all.len())];
-                                    let mut sink = SymChunkSink::<P, _>::capped(
-                                        |fp| hot.has(fp),
-                                        &mut seen,
-                                        slot_cap,
-                                    );
-                                    let mut x = W::Extra::default();
-                                    for s in slice {
-                                        if sink.overflowed {
-                                            break;
-                                        }
-                                        work.expand(&mut sink, &mut x, s);
-                                    }
-                                    held.fetch_add(sink.chunk.cands.len() as u64, Ordering::Relaxed);
-                                    mine.push((k, sink.chunk, x));
+                let workers = self.exec.parallelism().min(batch_end - from).max(1);
+                let mut parts: Vec<(usize, crate::generated::SymChunkOf<P>, W::Extra)> = self
+                    .exec
+                    .par_chunks((0..workers).collect(), |_| {
+                        let all = &states[0];
+                        let mut seen = crate::trace::FpSet::default();
+                        let mut mine = Vec::new();
+                        while held.load(Ordering::Relaxed) < cand_budget {
+                            let k = idx.fetch_add(1, Ordering::Relaxed);
+                            if k >= batch_end {
+                                break;
+                            }
+                            let a = k * CHUNK;
+                            let slice = &all[a..(a + CHUNK).min(all.len())];
+                            let mut sink = SymChunkSink::<P, _>::capped(|fp| hot.has(fp), &mut seen, slot_cap);
+                            let mut x = W::Extra::default();
+                            for s in slice {
+                                if sink.overflowed {
+                                    break;
                                 }
-                                mine
-                            })
-                        })
-                        .collect();
-                    handles
-                        .into_iter()
-                        .flat_map(|h| h.join().expect("spill symmetry worker panicked"))
-                        .collect()
-                });
+                                work.expand(&mut sink, &mut x, s);
+                            }
+                            held.fetch_add(sink.chunk.cands.len() as u64, Ordering::Relaxed);
+                            mine.push((k, sink.chunk, x));
+                        }
+                        mine
+                    })
+                    .into_iter()
+                    .flatten()
+                    .collect();
                 parts.sort_by_key(|(k, _, _)| *k);
                 for (k, chunk, x) in parts {
                     if full {
@@ -188,20 +233,29 @@ impl<P: Spec<Fp = u64>> Cpu<P> {
             }
             if full {
                 let spec = ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT;
-                return Ok((Expanded::Overflow(Overflowed { before: Faults { err: c.expand.err & spec, inv: c.expand.inv }, after: Faults { err: c.late.err & spec, inv: c.late.inv } }), Vec::new()));
+                return Ok((
+                    Expanded::Overflow(Overflowed {
+                        before: Faults { err: c.expand.err & spec, inv: c.expand.inv },
+                        after: Faults { err: c.late.err & spec, inv: c.late.inv },
+                    }),
+                    Vec::new(),
+                ));
             }
             return Ok((Expanded::Done(c), xs));
         }
 
-        let expand_threads = if P::meta().symmetry && P::meta().runtime.is_some() { 1 } else { self.threads };
+        let expand = |(sink, x): &mut (LevelSink<'_, P>, W::Extra), s: &P::St| work.expand(sink, x, s);
+        let init = || (LevelSink::<P>::bounded(level, probes, Halts::Never), W::Extra::default());
         let (sinks, xs): (Vec<LevelSink<'_, P>>, Vec<W::Extra>) = if seed {
             let mut s = LevelSink::<P>::bounded(level, probes, Halts::Never);
             for st in &states[0] {
                 s.emit(st);
             }
             (vec![s], Vec::new())
+        } else if P::meta().symmetry && P::meta().runtime.is_some() {
+            over(&Threads(1), &states[0], init, expand).into_iter().unzip()
         } else {
-            par_over(&states, expand_threads, || (LevelSink::<P>::bounded(level, probes, Halts::Never), W::Extra::default()), |(sink, x), s| work.expand(sink, x, s)).into_iter().unzip()
+            over(&self.exec, &states[0], init, expand).into_iter().unzip()
         };
 
         let mut c = Counts::default();
@@ -234,34 +288,26 @@ impl<P: Spec<Fp = u64>> Cpu<P> {
             // a pruned successor is never a miss, so the invariant it failed rides along here,
             // and the first failure past the full table after every kept successor's
             let spec = ERR_DEADLOCK | ERR_ENCODING | ERR_INVARIANT;
-            return Ok((Expanded::Overflow(Overflowed { before: Faults { err: c.expand.err & spec, inv: c.expand.inv }, after: Faults { err: c.late.err & spec, inv: c.late.inv } }), Vec::new()));
+            return Ok((
+                Expanded::Overflow(Overflowed {
+                    before: Faults { err: c.expand.err & spec, inv: c.expand.inv },
+                    after: Faults { err: c.late.err & spec, inv: c.late.inv },
+                }),
+                Vec::new(),
+            ));
         }
 
         // the misses' invariants are checked once the runs show which are new, in `check_new`.
         // A chunk of candidates is freed once filtered, so one state's many wide successors
         // are held about once, not as candidates, filtered copies and misses at the same time
         for c in cands {
-            let fresh = if P::meta().symmetry && self.threads > 1 {
-                par_chunks_ordered(&[&c[..]], 1024, self.threads, |(): &mut (), _, slice| {
-                    let mut f = Fresh::default();
-                    for &(s, fp, slot) in slice {
-                        level.clear(slot);
-                        if !hot.has(fp) {
-                            f.words.extend_from_slice(s.as_ref());
-                            f.fps.push(fp);
-                        }
-                    }
-                    f
-                })
-            } else {
-                par_over(&[&c[..]], self.threads, Fresh::default, |f, &(s, fp, slot)| {
-                    level.clear(slot);
-                    if !hot.has(fp) {
-                        f.words.extend_from_slice(s.as_ref());
-                        f.fps.push(fp);
-                    }
-                })
-            };
+            let fresh = over(&self.exec, &c, Fresh::default, |f, &(s, fp, slot)| {
+                level.clear(slot);
+                if !hot.has(fp) {
+                    f.words.extend_from_slice(s.as_ref());
+                    f.fps.push(fp);
+                }
+            });
             drop(c);
             for f in fresh {
                 if out.words.is_empty() {
@@ -278,13 +324,13 @@ impl<P: Spec<Fp = u64>> Cpu<P> {
     }
 }
 
-impl<P: Spec<Fp = u64>> Engine for Cpu<P> {
+impl<P: Spec, X: Executor, H: Hot<P::Fp>> Engine<P::Fp> for Cpu<P, X, H> {
     fn chunk(&self) -> usize {
         self.chunk
     }
 
     fn geo(&self) -> cset::Geo {
-        self.hot.g
+        self.hot.geo()
     }
 
     fn begin_level(&mut self, depth: u64) {
@@ -295,14 +341,14 @@ impl<P: Spec<Fp = u64>> Engine for Cpu<P> {
         crate::progress::level(depth, generated, distinct, queue);
     }
 
-    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
+    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses<P::Fp>) -> Result<Expanded> {
         let work = SafetyWork { inline: self.inline };
         let (e, _) = self.expand_by(words, seed, out, &work)?;
         Ok(e)
     }
 
     fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
-        let faults = par_over(&[words.chunks_exact(P::W).collect::<Vec<_>>()], self.threads, Faults::default, |f, w| {
+        let faults = over(&self.exec, &words.chunks_exact(P::W).collect::<Vec<_>>(), Faults::default, |f, w| {
             let code = P::invariants_hold(&P::load(w));
             if code != 0 {
                 f.add(Faults { err: ERR_INVARIANT, inv: code });
@@ -336,15 +382,60 @@ impl<P: Spec<Fp = u64>> Engine for Cpu<P> {
         Ok(())
     }
 
-    fn insert(&mut self, _words: &[u64], fps: &[u64]) -> Result<u64> {
-        let hot = &self.hot;
-        Ok(par_over(&[fps], self.threads, || 0u64, |lost, &fp| *lost += u64::from(!hot.add(fp))).into_iter().sum())
+    fn insert(&mut self, _words: &[u64], fps: &[P::Fp]) -> Result<u64> {
+        self.hot.insert(fps, &self.exec)
     }
+    fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<P::Fp>) -> Result<()>) -> Result<()> {
+        self.hot.flush(piece, f, &self.exec)
+    }
+    fn grow_hot(&mut self, f: &mut dyn FnMut(Vec<P::Fp>) -> Result<()>) -> Result<bool> {
+        let grew = self.hot.grow(self.hot_max, f, &self.exec)?;
+        if grew {
+            self.hot_grows = self.hot_grows.saturating_add(1);
+        }
+        Ok(grew)
+    }
+}
 
-    fn grow_hot(&mut self, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<bool> {
+pub(crate) trait Hot<K: FpKey>: Sync {
+    fn has(&self, key: K) -> bool;
+    fn geo(&self) -> cset::Geo;
+    fn insert(&mut self, keys: &[K], exec: &impl Executor) -> Result<u64>;
+    fn flush(&mut self, piece: u64, f: &mut dyn FnMut(Vec<K>) -> Result<()>, exec: &impl Executor) -> Result<()>;
+    fn grow(&mut self, _max: u64, _f: &mut dyn FnMut(Vec<K>) -> Result<()>, _exec: &impl Executor) -> Result<bool> {
+        Ok(false)
+    }
+}
+
+impl<K: FpKey> Hot<K> for KeyCache<K> {
+    fn has(&self, key: K) -> bool {
+        self.has(key)
+    }
+    fn geo(&self) -> cset::Geo {
+        self.geometry
+    }
+    fn insert(&mut self, keys: &[K], _: &impl Executor) -> Result<u64> {
+        self.insert(keys)
+    }
+    fn flush(&mut self, piece: u64, f: &mut dyn FnMut(Vec<K>) -> Result<()>, _: &impl Executor) -> Result<()> {
+        self.flush(piece, f)
+    }
+}
+
+impl Hot<u64> for CSet {
+    fn has(&self, key: u64) -> bool {
+        self.has(key)
+    }
+    fn geo(&self) -> cset::Geo {
+        self.g
+    }
+    fn insert(&mut self, keys: &[u64], exec: &impl Executor) -> Result<u64> {
+        Ok(over(exec, keys, || 0u64, |lost, &fp| *lost += u64::from(!self.add(fp))).into_iter().sum())
+    }
+    fn grow(&mut self, max: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>, exec: &impl Executor) -> Result<bool> {
         let bucket = cset::WORDS as u64 * 8;
-        let old = self.hot.g;
-        let room = (self.hot_max / bucket).min(1 << 32);
+        let old = self.g;
+        let room = (max / bucket).min(1 << 32);
         // twice the buckets, within the room, worth it only at half as many again. CSet::add
         // probes both `home` and a hash-offset `alt` bucket across the whole new table from the
         // first piece on, so both tiers can be resident simultaneously while keys move; budget
@@ -363,9 +454,10 @@ impl<P: Spec<Fp = u64>> Engine for Cpu<P> {
         let mut j = 0u64;
         while j < old.nb {
             let n = PIECE.min(old.nb - j);
-            let keys = decode(&old, j, n, |b| std::array::from_fn(|k| self.hot.word(b, k).load(Ordering::Relaxed)), self.threads);
+            let keys =
+                decode_with(&old, j, n, |b| std::array::from_fn(|k| self.word(b, k).load(Ordering::Relaxed)), exec);
             lost.extend(
-                par_over(&[&keys[..]], self.threads, Vec::new, |v, &k| {
+                over(exec, &keys, Vec::new, |v, &k| {
                     if !hot.add(k) {
                         v.push(k);
                     }
@@ -374,32 +466,35 @@ impl<P: Spec<Fp = u64>> Engine for Cpu<P> {
             );
             let lo = usize::try_from(j.saturating_mul(cset::WORDS as u64)).expect("hot tier slice start");
             let hi = usize::try_from((j + n).saturating_mul(cset::WORDS as u64)).expect("hot tier slice end");
-            release(&self.hot.w[lo..hi]);
+            release(&self.w[lo..hi]);
             j += n;
         }
 
-        self.hot = hot;
-        self.hot_grows = self.hot_grows.saturating_add(1);
-        eprintln!("compact set grown to {nb} buckets ({}) in {:.1} s", crate::generated::human_bytes(nb.saturating_mul(bucket)), t.elapsed().as_secs_f64());
+        *self = hot;
+        eprintln!(
+            "compact set grown to {nb} buckets ({}) in {:.1} s",
+            crate::generated::human_bytes(nb.saturating_mul(bucket)),
+            t.elapsed().as_secs_f64()
+        );
         if !lost.is_empty() {
             f(lost)?;
         }
         Ok(true)
     }
 
-    fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
-        let g = self.hot.g;
+    fn flush(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>, exec: &impl Executor) -> Result<()> {
+        let g = self.g;
         let step = (piece / g.per as u64).max(1);
-        let hot = &self.hot;
+        let hot = &*self;
         let mut j = 0;
         while j < g.nb {
             let n = step.min(g.nb - j);
-            f(decode(&g, j, n, |b| std::array::from_fn(|k| hot.word(b, k).load(Ordering::Relaxed)), self.threads))?;
+            f(decode_with(&g, j, n, |b| std::array::from_fn(|k| hot.word(b, k).load(Ordering::Relaxed)), exec))?;
             j += n;
         }
 
-        let words: &[_] = &self.hot.w;
-        par_over(&[words], self.threads, || (), |_, a| a.store(0, Ordering::Relaxed));
+        let words: &[_] = &self.w;
+        over(exec, words, || (), |_, a| a.store(0, Ordering::Relaxed));
         Ok(())
     }
 }
@@ -411,7 +506,7 @@ const CHUNK_BYTES: u64 = 16 << 20;
 
 /// States a frontier chunk of `P`'s states holds beside a level table of `slots` slots: an
 /// eighth of the slots, and no more than `CHUNK_BYTES` holds
-fn chunk_len<P: Spec<Fp = u64>>(slots: u64) -> usize {
+fn chunk_len<P: Spec>(slots: u64) -> usize {
     let state = 8 * (P::W as u64).max(1);
     (slots / 8).min(CHUNK_BYTES / state).max(1) as usize
 }
@@ -466,7 +561,7 @@ pub(crate) fn auto_engine<P: Spec<Fp = u64>>(inline: bool, threads: usize, a: &A
     let cfg = Config { dir: a.dir.clone(), ram: a.ram / 4 };
     let slots = level_slots(a);
     let nb = floor_pow2(a.ram / 4 / cset::WORDS as u64 / 8, cset::MIN_NB).min(1 << 32);
-    let eng = Cpu::<P> { level: FpTable::new(slots)?, hot: CSet::new(nb)?, threads, inline, chunk: chunk_len::<P>(slots), grow: true, hot_max: 0, hot_grows: 0, _p: PhantomData };
+    let eng = Cpu::<P> { level: FpTable::new(slots)?, hot: CSet::new(nb)?, exec:Threads(threads), inline, chunk: chunk_len::<P>(slots), grow: true, hot_max: 0, hot_grows: 0, _p: PhantomData };
     Ok((cfg, eng))
 }
 
@@ -604,7 +699,7 @@ fn hot_of<P: Spec<Fp = u64>>(inline: bool, threads: usize, table: FpTable<u64>, 
     extra["auto"]["table_to_hot_s"] = json!(t_hot.elapsed().as_secs_f64());
     extra["auto"]["hot_keys"] = json!(r.held);
     extra["auto"]["hot_room_bytes"] = json!(hot_max);
-    let eng = Cpu::<P> { level: FpTable::new(slots)?, hot, threads, inline, chunk, grow: true, hot_max, hot_grows: 0, _p: PhantomData };
+    let eng = Cpu::<P> { level: FpTable::new(slots)?, hot, exec:Threads(threads), inline, chunk, grow: true, hot_max, hot_grows: 0, _p: PhantomData };
     Ok((eng, store, sizing))
 }
 
@@ -713,12 +808,61 @@ pub(crate) struct Tables {
     pub buckets: u64,
 }
 
+/// Creates a CPU engine that uses the caller's scheduler for expansion and filtering
+pub fn cpu_engine<P: Spec, X: Executor>(exec: X, slots: u64, buckets: u64, chunk: usize) -> Result<impl Engine<P::Fp>> {
+    Cpu::<P, X, KeyCache<P::Fp>>::new(exec, false, slots, buckets, chunk)
+}
+
+/// Admits the generated model to the distributed level driver
+pub fn distributed_model<'a, P: Spec>(shape: &'a super::Shape<'a>) -> Result<warpspec_store::distributed::Safety<'a>> {
+    use warpspec_store::distributed::{Features, Safety};
+    let m = P::meta();
+    if shape.w != P::W {
+        color_eyre::eyre::bail!("distributed state width differs from model")
+    }
+    Safety::new(
+        shape,
+        Features {
+            intern: m.intern.is_some(),
+            runtime: m.runtime.is_some(),
+            liveness: m.live.on,
+            view: m.view,
+            symmetry: m.symmetry,
+        },
+    )
+}
+
+/// Runs spill storage with the model's full key, including both words under `--fp128`
+pub(crate) fn run_full<P: Spec>(
+    inline: bool,
+    threads: usize,
+    tables: Tables,
+    cfg: &Config,
+    ck: &CheckpointArgs,
+    deadlock: bool,
+    gate: crate::init_order::Gate,
+) -> Result<Value> {
+    let mut ck = Session::open::<P>(ck, Mode::Spill, deadlock)?;
+    let mut engine = Cpu::<P, _, KeyCache<P::Fp>>::new(
+        Threads(threads),
+        inline,
+        tables.slots,
+        tables.buckets,
+        chunk_len::<P>(tables.slots),
+    )?;
+    let start = Instant::now();
+    let (tot, spill, paused) = search::<P, _>(&mut engine, cfg, threads, false, ck.as_mut(), deadlock, gate)?;
+    let extra = json!({"threads":threads,"level_slots":tables.slots,"fingerprint_bits":P::Fp::BITS,"inline":inline,"spill":spill,"peak_rss":peak_rss()});
+    let out = summary::<P>("cpu", &tot, start.elapsed().as_secs_f64(), extra);
+    Ok(crate::checkpoint::reported(ck, out, paused))
+}
+
 /// `gen-cpu-bfs --compact <nb> --spill`, its tables sized by `tables`
 pub(crate) fn run<P: Spec<Fp = u64>>(inline: bool, threads: usize, tables: Tables, cfg: &Config, ck: &CheckpointArgs, deadlock: bool, gate: crate::init_order::Gate) -> Result<Value> {
     let Tables { slots, buckets: nb } = tables;
     let mut ck = Session::open::<P>(ck, Mode::Spill, deadlock)?;
     let t_alloc = Instant::now();
-    let mut eng = Cpu::<P> { level: FpTable::new(slots)?, hot: CSet::new(nb)?, threads, inline, chunk: chunk_len::<P>(slots), grow: false, hot_max: 0, hot_grows: 0, _p: PhantomData };
+    let mut eng = Cpu::<P> { level: FpTable::new(slots)?, hot: CSet::new(nb)?, exec:Threads(threads), inline, chunk: chunk_len::<P>(slots), grow: false, hot_max: 0, hot_grows: 0, _p: PhantomData };
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
     let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut(), deadlock, gate)?;
@@ -741,7 +885,7 @@ mod tests {
         let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../target/spill-tests").join(dir);
         std::fs::create_dir_all(&dir)?;
         let cfg = Config { dir, ram: 1 << 30 };
-        let mut eng = Cpu::<P> { level: FpTable::new(slots)?, hot: CSet::new(1 << 16)?, threads: 4, inline: false, chunk: 1024, grow, hot_max: 0, hot_grows: 0, _p: PhantomData };
+        let mut eng = Cpu::<P> { level: FpTable::new(slots)?, hot: CSet::new(1 << 16)?, exec: Threads(4), inline: false, chunk: 1024, grow, hot_max: 0, hot_grows: 0, _p: PhantomData };
         let (t, _, _) = search::<P, _>(&mut eng, &cfg, 4, false, None, P::meta().check_deadlock, crate::init_order::Gate::Muted(crate::trace::PrunedChecks::Checked))?;
         Ok((t.distinct, t.gen_all, t.depth))
     }
@@ -783,7 +927,7 @@ mod tests {
         let mut eng = Cpu::<lm_c6::Params> {
             level: FpTable::new(16).unwrap(),
             hot: CSet::new(32).unwrap(),
-            threads: 2,
+            exec:Threads(2),
             inline: false,
             chunk: 16,
             grow: true,
