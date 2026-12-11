@@ -9,7 +9,7 @@ use crate::check::MemoryLimit;
 use crate::error::{Fault, R};
 use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot, Temporal};
 use crate::load::Program;
-use crate::memory::Gate;
+use crate::memory::{BudgetedVec, Gate};
 use crate::value::{self, Atom, Cutoff, Dom, Items, Lazy, Listed, Origin, Value};
 
 /// The frames of local names, innermost first
@@ -774,9 +774,9 @@ pub(crate) struct Machine<'p> {
     /// lazy evaluation; drained when `lazy_depth` unwinds to 0 to break indirect `Rc` cycles
     cyclic_frames: RefCell<Vec<Weak<Frame<'p>>>>,
     /// Arena of lazy functions (`FcnLambdaValue`) referenced by [`value::LazyFunId`]
-    pub(crate) lazy_funs: RefCell<Vec<LazyFunEntry<'p>>>,
+    pub(crate) lazy_funs: RefCell<BudgetedVec<LazyFunEntry<'p>>>,
     /// Arena of lazy set filters (`SetPredValue`) referenced by [`value::LazyFilterId`]
-    pub(crate) lazy_filters: RefCell<Vec<LazyFilterEntry<'p>>>,
+    pub(crate) lazy_filters: RefCell<BudgetedVec<LazyFilterEntry<'p>>>,
 }
 
 /// What TLC is computing
@@ -909,8 +909,8 @@ impl<'p> Machine<'p> {
             drew: Cell::new(false),
             lazy_depth: Cell::new(0),
             cyclic_frames: RefCell::new(Vec::new()),
-            lazy_funs: RefCell::new(Vec::new()),
-            lazy_filters: RefCell::new(Vec::new()),
+            lazy_funs: RefCell::new(BudgetedVec::new()),
+            lazy_filters: RefCell::new(BudgetedVec::new()),
         }
     }
 
@@ -1027,21 +1027,48 @@ impl<'p> Machine<'p> {
         .with_eval(self)
     }
 
+    /// Estimates heap bytes directly owned by a captured state snapshot
+    fn snap_bytes(st: &SnapSt) -> u64 {
+        match st {
+            SnapSt::None => 0,
+            SnapSt::Full(vs) => (vs.len() * std::mem::size_of::<Value>()) as u64,
+            SnapSt::Partial(vs) => (vs.len() * std::mem::size_of::<Option<Value>>()) as u64,
+        }
+    }
+
     /// Stores a lazy function closure in the arena and returns its opaque value handle
     fn alloc_lazy_fun(&self, entry: LazyFunEntry<'p>) -> R<Value> {
+        let extra = Self::snap_bytes(&entry.ctx.cur)
+            .saturating_add(Self::snap_bytes(&entry.ctx.next))
+            .saturating_add((entry.sets.len() * std::mem::size_of::<Value>()) as u64)
+            .saturating_add((entry.excepts.len() * std::mem::size_of::<LazyExcept>()) as u64);
+        if extra > 0 {
+            self.memory
+                .admit_value_growth(extra, || "lazy function closure".to_string())?;
+        }
         let mut funs = self.lazy_funs.borrow_mut();
         let id = u32::try_from(funs.len())
             .map_err(|_| Fault::unsupported("too many lazy function closures"))?;
-        funs.push(entry);
+        funs.push(entry, Some(&self.memory), || {
+            "lazy function arena".to_string()
+        })?;
         Ok(Value::LazyFun(value::LazyFunId(id)))
     }
 
     /// Stores a lazy filter closure in the arena and returns its opaque lazy set value
     fn alloc_lazy_filter(&self, entry: LazyFilterEntry<'p>) -> R<Value> {
+        let extra =
+            Self::snap_bytes(&entry.ctx.cur).saturating_add(Self::snap_bytes(&entry.ctx.next));
+        if extra > 0 {
+            self.memory
+                .admit_value_growth(extra, || "lazy filter closure".to_string())?;
+        }
         let mut filters = self.lazy_filters.borrow_mut();
         let id = u32::try_from(filters.len())
             .map_err(|_| Fault::unsupported("too many lazy filter closures"))?;
-        filters.push(entry);
+        filters.push(entry, Some(&self.memory), || {
+            "lazy filter arena".to_string()
+        })?;
         Ok(Value::Lazy(Rc::new(Lazy::Filter(value::LazyFilterId(id)))))
     }
 

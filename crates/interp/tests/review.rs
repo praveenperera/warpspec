@@ -2643,3 +2643,37 @@ fn counterexample_trace_or_print_with_opaque_lazy_value_refuses_placeholder() {
         );
     }
 }
+
+#[test]
+fn parallel_view_with_lazy_cap_state_does_not_panic_in_wire_skip() {
+    // Reproduces multi-worker wire encoding/skipping of `Lazy::Cap` (`Int \cap Nat`) in a
+    // state under VIEW with >32 initial states and an invariant referencing both variables
+    let tla = r#"---- MODULE ParLazyCapView ----
+EXTENDS Naturals, Integers
+VARIABLES x, s
+Init == x \in 0..39 /\ s = (Int \cap Nat)
+Next == x < 40 /\ x' = x + 1 /\ s' = IF x % 2 = 0 THEN (Int \cap Nat) ELSE s
+View == x
+Inv == x \in s
+====
+"#;
+    for workers in [1u32, 4] {
+        let opts = Options {
+            workers,
+            ..Options::default()
+        };
+        let r = check_inline(
+            "ParLazyCapView",
+            tla,
+            "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &opts,
+        )
+        .unwrap_or_else(|e| panic!("ParLazyCapView workers={workers}: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Passed, "workers={workers}");
+        assert_eq!(
+            (r.stats.distinct, r.stats.generated, r.stats.depth),
+            (41, 80, 2),
+            "workers={workers}"
+        );
+    }
+}

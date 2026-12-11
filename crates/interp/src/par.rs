@@ -1103,7 +1103,7 @@ fn skip_value(r: &mut WireReader<'_>) {
         TAG_LAZY_OTHER => match r.u8() {
             LAZY_NAT | LAZY_INT | LAZY_STRINGS => {}
             LAZY_SUBSET | LAZY_SEQ => skip_value(r),
-            LAZY_FUNSET | LAZY_CUP | LAZY_DIFF => {
+            LAZY_FUNSET | LAZY_CUP | LAZY_CAP | LAZY_DIFF => {
                 skip_value(r);
                 skip_value(r);
             }
