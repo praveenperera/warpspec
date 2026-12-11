@@ -352,6 +352,15 @@ enum IntLimit {
     Arithmetic,
 }
 
+/// The exit a failure at an integer limit stands for: TLC exits 255, which FuzzTLA records as
+/// 75, so only that pair counts as one exit
+fn limit_code(code: Option<i64>) -> Option<i64> {
+    match code {
+        Some(75) => Some(255),
+        c => c,
+    }
+}
+
 /// Which integer limit a checker's failure names, a limit of TLC rather than an answer about
 /// the spec
 fn tlc_integer_limit(says: &str) -> Option<IntLimit> {
@@ -533,7 +542,10 @@ pub fn classify(e: &Entry) -> Class {
         Verdict::Fail => {
             let (tlc, warpspec) = (Failure::of(t.code), Failure::of(w.code));
             let limit = tlc_integer_limit(&t.says());
-            if tlc == warpspec && limit.is_some() && limit == tlc_integer_limit(&w.says()) {
+            if limit_code(t.code) == limit_code(w.code)
+                && limit.is_some()
+                && limit == tlc_integer_limit(&w.says())
+            {
                 // warpspec names TLC's limit only where it keeps TLC's 32-bit integers, so the
                 // same limit is TLC's answer (TLC's 255, which FuzzTLA records as 75)
                 Class::Agree(Basis::IntegerLimit)
@@ -1255,11 +1267,35 @@ mod tests {
                 Class::Disagree(m.clone())
             );
             assert_eq!(Class::Disagree(m).triage(), "tlc_integer_limit");
-            // `warpspec tlc` stopping on the same limit gives TLC's answer
+            // `warpspec tlc` stopping on the same limit gives TLC's answer, with TLC's 255
+            // where FuzzTLA records 75
             assert_eq!(
-                classify(&entry(overflow.clone(), overflow, None)),
+                classify(&entry(overflow.clone(), overflow.clone(), None)),
                 Class::Agree(Basis::IntegerLimit)
             );
+            let raw = StageRecord {
+                code: Some(255),
+                ..overflow.clone()
+            };
+            assert_eq!(
+                classify(&entry(overflow.clone(), raw, None)),
+                Class::Agree(Basis::IntegerLimit)
+            );
+            // but another evaluation exit beside the same limit is a disagreement
+            for code in [14, 76, 77] {
+                let other = StageRecord {
+                    code: Some(code),
+                    ..overflow.clone()
+                };
+                assert_eq!(
+                    classify(&entry(overflow.clone(), other, None)),
+                    Class::Disagree(Mismatch::Failure {
+                        tlc: Failure::Evaluation,
+                        warpspec: Failure::Evaluation,
+                        tlc_says: format!("75 {says}"),
+                    })
+                );
+            }
         }
         // a warpspec failure naming the other limit is no agreement
         {

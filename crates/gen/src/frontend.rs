@@ -24,6 +24,10 @@ pub(crate) struct Uses {
     /// definition, which INSTANCE produced, primes as variables of their own: those of each
     /// instance that encloses the statement (`Cx::fresh`)
     pub(crate) fresh: HashMap<(String, String), BTreeSet<String>>,
+    /// (module, definition) for each definition an INSTANCE with substitutions copied into
+    /// the module, whose body TLC never splits into actions (`Tool.getActions` on a
+    /// `SubstInNode`)
+    pub(crate) substituted_copies: HashSet<(String, String)>,
     /// the modules whose source is the built-in text, wherever it was read from
     pub(crate) builtin_text: HashSet<String>,
     /// per module read from a copy that is not the built-in text, the operators TLC
@@ -653,10 +657,19 @@ fn load(
                     .iter()
                     .map(|(x, _)| format!("{owner}!__sub_{x}"))
                     .collect();
+                // SANY substitutes each CONSTANT and VARIABLE the instantiated module declares,
+                // named in the WITH or not, and wraps each copy's body in the substitution
+                let substitutes = group
+                    .iter()
+                    .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
                 for d in &x.defs {
                     let Some(inner) = d.name.strip_prefix(&prefix) else {
                         continue;
                     };
+                    if substitutes {
+                        uses.substituted_copies
+                            .insert((m.name.clone(), d.name.clone()));
+                    }
                     // a substituted variable of an instance M makes stays one in each copy
                     if !prefix.is_empty() && uses.abstract_vars.contains(inner) {
                         uses.abstract_vars.insert(d.name.clone());
@@ -1029,6 +1042,7 @@ fn rename_local_clashes(
         locals,
         declared,
         fresh,
+        substituted_copies,
         abstract_vars,
         instance_params,
         standard_defs,
@@ -1258,6 +1272,12 @@ fn rename_local_clashes(
                 instance_params.remove(&key);
             }
             instance_params.insert((m.name.clone(), y.clone()), n);
+        }
+        if substituted_copies.contains(&key) {
+            if !keep {
+                substituted_copies.remove(&key);
+            }
+            substituted_copies.insert((m.name.clone(), y.clone()));
         }
         if let Some(set) = fresh.get(&key).cloned() {
             if !keep {

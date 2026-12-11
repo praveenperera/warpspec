@@ -3012,6 +3012,10 @@ pub struct GenCore<'a> {
     /// The definitions `I!__sub_x` INSTANCE adds for each substituted variable x of a module,
     /// which take a parameterized instance's parameters when x's substitution reads them
     pub abstract_vars: HashSet<String>,
+    /// The definitions an INSTANCE with substitutions copied, by their final names, which TLC
+    /// enters as one action without splitting their bodies (`Tool.getActions` on a
+    /// `SubstInNode`)
+    pub substituted_copies: HashSet<String>,
     /// Each piece of an instantiated module's code, by address, with the substituted
     /// variables of the instances that enclose it, which an `ENABLED` it states primes as its
     /// own (`Cx::fresh`, see `instance_scopes`)
@@ -17665,6 +17669,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// (`Tool.getActionsAppl`), whatever value `e` folds to or the cfg replaces a name in it with
     pub fn is_constant_level(&self, e: &'a Ast, env: &Env<'a>) -> bool {
         crate::level::DeclaredLevels(self).sany(e, env) == crate::level::Level::Constant
+    }
+
+    /// Whether `e` reaches no variable through any argument, LET definition or name the cfg
+    /// replaces, so TLC can evaluate it with no state, as it evaluates an argument or a
+    /// domain where it splits Next (`Tool.getActionsAppl`), and a throw keeps the action whole
+    pub fn reads_no_variable(&self, e: &'a Ast, env: &Env<'a>) -> bool {
+        crate::level::Levels(self).bound(e, env) == crate::level::Level::Constant
     }
 
     /// Whether `e` is at most a state predicate as SANY levels it with the arguments `env`

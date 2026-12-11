@@ -10,7 +10,7 @@ use crate::config_error;
 
 pub use warpspec_sema::cfg::{
     Cfg, CfgBase as Base, ScopedValue, Table, Value, def_value_name, install_builtin_subst,
-    table_name, value_name,
+    is_def_value_name, table_name, value_name,
 };
 
 /// A cfg as TLC reads it before it parses the spec, its entries not yet checked against what

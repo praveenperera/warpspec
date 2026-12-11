@@ -660,41 +660,149 @@ fn dfid_checks_a_successor_before_a_later_constraint_raises() {
     }
 }
 
-/// SANY levels the name the module declares, not the cfg's replacement for it, so a CONSTANT
-/// or a constant definition the cfg replaces with one that reads x still splits `Step(K)`
-/// into A1 and A2 (`Tool.getActionsAppl`), and A1's false invariant stops the search before
-/// A2 raises. TLC 2026.11.28, `-workers 1 -dfid 2` and `-dfid 3`: exit 12, trace x = 0, x = 1
+/// TLC splits Next into actions only through `\/`, `\E`, LET, a label, a call whose arguments
+/// SANY levels constant and TLC evaluates with no state, and an INSTANCE without substitutions
+/// (`Tool.getActions`, `getActionsAppl`); A2's error then comes first only inside the action
+/// that holds A1. Where the model cannot tell TLC's split, it keeps the action whole and the
+/// search refuses (`None`), here where TLC would split a call whose argument the cfg replaces
+/// with one that reads x but folds. TLC 2026.11.28, `-workers 1 -dfid 2` and `-dfid 3`
 #[test]
-fn dfid_splits_a_call_by_the_names_the_module_declares() {
-    for (name, defs) in [
+fn dfid_splits_next_as_tlc_does() {
+    let sub = "---- MODULE DfidSub ----\nEXTENDS Naturals, Sequences\nVARIABLE y\nA1 == y' = 1\nA2 == y' = <<1>>[y + 2]\nNext == A1 \\/ A2\n====\n";
+    for (name, defs, next, cfg, want) in [
+        // a CONSTANT replaced by a constant definition splits: exit 12
         (
-            "DfidReplacedConstant",
+            "DfidReplacedByConstant",
+            "CONSTANT K\nA1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2\nZero == 0",
+            "Step(K)",
+            "CONSTANT K <- Zero\n",
+            Some(12),
+        ),
+        // SANY levels K constant and TLC's evaluation folds the replacement, so TLC splits and
+        // exits 12, where the model cannot tell that evaluation from one that throws
+        (
+            "DfidReplacedReadingState",
             "CONSTANT K\nA1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2\nArg == IF TRUE THEN 0 ELSE x",
+            "Step(K)",
+            "CONSTANT K <- Arg\n",
+            None,
+        ),
+        // TLC's evaluation of the replacement reads x and throws: exit 255
+        (
+            "DfidReplacedThrowing",
+            "K == 0\nA1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2\nArg == Len(<<x>>)",
+            "Step(K)",
+            "CONSTANT K <- Arg\n",
+            None,
+        ),
+        // SANY levels the definition the cfg gives a value by its body: exit 255
+        (
+            "DfidValuedDefinition",
+            "K == x\nA1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2",
+            "Step(K)",
+            "CONSTANT K = 0\n",
+            None,
+        ),
+        // exit 255 for each: a form TLC never splits, or a domain that reads x
+        (
+            "DfidAngle",
+            "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]",
+            "<<A1 \\/ A2>>_x",
+            "",
+            None,
         ),
         (
-            "DfidReplacedDefinition",
-            "K == 0\nA1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2\nArg == IF TRUE THEN 0 ELSE x",
+            "DfidFunctionAction",
+            "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nf[i \\in {0}] == A1 \\/ A2",
+            "f[0]",
+            "",
+            None,
+        ),
+        (
+            "DfidOneBullet",
+            "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]",
+            "/\\ A1 \\/ A2",
+            "",
+            None,
+        ),
+        (
+            "DfidStateDomain",
+            "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]",
+            "\\E i \\in {Len(<<x>>)} : (A1 \\/ A2)",
+            "",
+            None,
+        ),
+        (
+            "DfidInstance",
+            "M == INSTANCE DfidSub WITH y <- x",
+            "M!Next",
+            "",
+            None,
+        ),
+        // a constant domain splits: exit 12
+        (
+            "DfidConstantDomain",
+            "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]",
+            "\\E i \\in {0} : (A1 \\/ A2)",
+            "",
+            Some(12),
         ),
     ] {
         let c = Case {
             defs,
             inv: "x # 1".to_string(),
-            cfg: "CONSTANT K <- Arg\n",
-            ..case(name, "Step(K)", &[], (0, 0))
+            cfg,
+            ..case(name, next, &[], (0, 0))
         };
         let (tla, cfg) = spec(&c);
         let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join("DfidSub.tla"), sub).expect("write the instantiated module");
         let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
         for depth in [2, 3] {
             let extra = ["--dfid".to_string(), depth.to_string()];
             for backend in DFID {
                 let at = format!("{name} --dfid {depth} on {backend}");
                 let (code, v) = check(&p, &f, backend, &extra);
-                assert_eq!(code, Some(12), "{at}: {v}");
+                let Some(want) = want else {
+                    assert_eq!(code, Some(1), "{at}: {v}");
+                    assert_eq!(v["result"], "stopped", "{at}: {v}");
+                    continue;
+                };
+                assert_eq!(code, Some(want), "{at}: {v}");
                 assert_eq!(v["result"], "violation", "{at}: {v}");
                 assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
                 assert_eq!(xs(&v), [0, 1], "{at}: {v}");
             }
+        }
+    }
+}
+
+/// TLC computes all of an action's successors before it checks any, so the division by zero
+/// at i = 2 stops the search before x = 1 from i = 1 of the same action is checked; the
+/// domain reads x, so TLC keeps the `\E` one action. TLC 2026.11.28, `-workers 1 -dfid 2`
+/// and `-dfid 3`: exit 255, trace x = 0
+#[test]
+fn dfid_meets_an_error_later_in_the_same_action_first() {
+    let c = Case {
+        inv: "x # 1".to_string(),
+        ..case(
+            "DfidSameActionLater",
+            "\\E i \\in 1..(IF x = 0 THEN 20 ELSE 1) : x' = 1 \\div (2 - i)",
+            &[],
+            (0, 0),
+        )
+    };
+    let (tla, cfg) = spec(&c);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+    for depth in [2, 3] {
+        let extra = ["--dfid".to_string(), depth.to_string()];
+        for backend in DFID {
+            let at = format!("{} --dfid {depth} on {backend}", c.name);
+            let (code, v) = check(&p, &f, backend, &extra);
+            assert_eq!(code, Some(255), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}: {v}");
+            assert_eq!(xs(&v), [0], "{at}: {v}");
         }
     }
 }

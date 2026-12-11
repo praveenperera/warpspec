@@ -1711,6 +1711,20 @@ fn java_defs(modules: &[Module]) -> HashSet<String> {
         .collect()
 }
 
+/// The final names of the definitions of `modules` an INSTANCE with substitutions copied
+fn substituted_copies(modules: &[Module], uses: &Uses) -> HashSet<String> {
+    modules
+        .iter()
+        .flat_map(|md| {
+            md.defs
+                .iter()
+                .map(move |d| (md.name.clone(), d.name.clone()))
+        })
+        .filter(|k| uses.substituted_copies.contains(k))
+        .map(|(_, d)| d)
+        .collect()
+}
+
 /// The stager over `modules`, with the cfg's constants and substitutions, which stops
 /// past `max_temps` temporaries
 #[allow(clippy::too_many_arguments)]
@@ -1763,6 +1777,7 @@ pub(crate) fn new_gen<'a>(
         })
         .collect();
     let inst_scope = stage::instance_scopes(&defs, &fresh_sets);
+    let substituted_copies = substituted_copies(modules, uses);
     Gen::new(
         stage::GenCore {
             defs,
@@ -1796,6 +1811,7 @@ pub(crate) fn new_gen<'a>(
             java_defs: java_defs(modules),
             cfg_hidden: HashSet::new(),
             abstract_vars: std::mem::take(&mut uses.abstract_vars),
+            substituted_copies,
             inst_scope,
             memo: Default::default(),
             uses: Default::default(),
@@ -1987,6 +2003,7 @@ pub(crate) fn new_option_gen<'a>(
         })
         .collect();
     let inst_scope = stage::instance_scopes(&defs, &fresh_sets);
+    let substituted_copies = substituted_copies(&opt.modules, &opt.uses);
     Gen::new(
         stage::GenCore {
             defs,
@@ -2006,6 +2023,7 @@ pub(crate) fn new_option_gen<'a>(
             subst,
             cfg_named: cfg.named().map(String::from).collect(),
             abstract_vars: opt.uses.abstract_vars.clone(),
+            substituted_copies,
             inst_scope,
             memo: Default::default(),
             uses: Default::default(),

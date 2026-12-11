@@ -1132,6 +1132,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         if br.init && self.all_assigned(&br) {
             return self.enumerate_guard(e, env, br, cont);
         }
+        // TLC splits Next into actions only through a label, `\/`, `\E`, LET and an operator
+        // call (Tool.getActions, getActionsAppl): any other form, a conjunction list of one
+        // included, is one action named for the operator the split last entered
+        let mut br = br;
+        if !matches!(
+            e,
+            Ast::Label(_)
+                | Ast::Or(_)
+                | Ast::Quant(false, ..)
+                | Ast::Let(..)
+                | Ast::Apply(..)
+                | Ast::Ident(_)
+        ) {
+            br.act.fixed = true;
+        }
         // every arm with locals of its own is a method, so a recursive action's frames stay
         // small even unoptimized, where each local and temporary keeps its own stack slot
         if let Some(folded) = self.enumerate_folded(e, env, &br)? {
@@ -1493,7 +1508,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         &self,
         xs: &'a [Ast],
         env: &Env<'a>,
-        mut br: Cx,
+        br: Cx,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
         // SANY nests an infix chain, so `A /\ B /\ C` is walked as its flat list of
@@ -1505,7 +1520,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         let Some((first, rest)) = xs.split_first() else {
             return self.run_cont(br, cont);
         };
-        br.act.fixed |= xs.len() > 1;
         let mut next = cont.clone();
         for x in rest.iter().rev() {
             next = Rc::new(Cont::Conj(x, env.clone(), next));
@@ -2028,9 +2042,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
         let mut out = Vec::new();
         let n = combos.len();
+        // TLC splits Next at an \E only where it computes the domain with no state, and one
+        // that reads a variable throws there and keeps the action whole, whatever it folds to
+        let stateless =
+            b0.act.fixed || bounds.iter().all(|bd| self.reads_no_variable(&bd.set, env));
         for (i, (e2, g, lab)) in combos.into_iter().enumerate() {
             self.charge_clone(&b0)?;
-            let constant = matches!(g, V::C(CV::Bool(true)));
+            let constant = stateless && matches!(g, V::C(CV::Bool(true)));
             let Some(mut b) = self.guard(b0.clone(), g)? else {
                 continue;
             };
@@ -2410,14 +2428,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     let out: Vec<Cx> = self.count_guard(b, env, e)?.into_iter().collect();
                     return self.run_cont_all(out, cont);
                 }
-                // TLC splits Next into a call only when SANY levels each argument constant,
-                // and the slot is named `Op(a,b)` with their values, which a trace prints as
-                // the bare operator, as TLC 1.7 does, and reports as the step's call; a
-                // call with any other argument is one action named for the operator, even
-                // one whose value folds to a constant, such as `IF TRUE THEN 0 ELSE x`
+                // TLC splits Next into a call only when SANY levels each argument constant
+                // and each evaluates with no state, and the slot is named `Op(a,b)` with
+                // their values, which a trace prints as the bare operator, as TLC 1.7 does,
+                // and reports as the step's call; a call with any other argument is one
+                // action named for the operator, even one whose value folds to a constant,
+                // such as `IF TRUE THEN 0 ELSE x`. An argument whose cfg replacement reads a
+                // variable may or may not throw there, so the call stays whole, and the
+                // depth-first search refuses where that decides which failure comes first
                 let splits = b.act.fixed
                     || (!argl.iter().any(|a| a == "_")
-                        && args.iter().all(|a| self.is_constant_level(a, env)));
+                        && args.iter().all(|a| {
+                            self.is_constant_level(a, env) && self.reads_no_variable(a, env)
+                        }));
                 if !splits {
                     b.act.enter(n);
                     b.act.fixed = true;
@@ -2426,6 +2449,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 } else {
                     b.act.enter(&format!("{n}({})", argl.join(",")));
                 }
+                // TLC never splits the body of a copy an INSTANCE with substitutions made
+                b.act.fixed |= self
+                    .substituted_copies
+                    .contains(self.subst.get(n).map_or(n, String::as_str));
                 self.note_action(&b);
                 b.label.push(format!("{n}({})", argl.join(", ")));
                 // a recursive operator's actions unroll only as deep as staging would;
@@ -2576,6 +2603,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 let mut b = br;
                 b.label.push(n.to_string());
                 b.act.enter(n);
+                // TLC never splits the body of a copy an INSTANCE with substitutions made
+                b.act.fixed |= self.substituted_copies.contains(n2);
                 self.note_action(&b);
                 let depth = self.depth.get();
                 if depth >= MAX_CALL_DEPTH {

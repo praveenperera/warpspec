@@ -16,6 +16,7 @@ use warpspec_syntax::lower::{Ast, Def};
 
 pub use warpspec_sema::level::{Level, LevelSemantics};
 
+use crate::cfg::is_def_value_name;
 use crate::stage::{Bind, Env, GenCore, STANDARD, lookup};
 
 /// A scope the level rules read a formula in: the evaluator's own, beneath the parameters
@@ -106,6 +107,13 @@ impl<'g, 'a> Levels<'g, 'a> {
         self.0.subst.contains_key(n) && !self.0.defs.contains_key(n)
     }
 
+    /// Whether `n` is a definition the cfg gives a value, whose body now reads that value: SANY
+    /// levels the body the module wrote, which the model no longer holds
+    fn valued_definition(self, n: &str) -> bool {
+        let reads_value = |d: &&Def| matches!(&d.body, Ast::Ident(v) if is_def_value_name(v));
+        self.0.defs.get(n).is_some_and(reads_value)
+    }
+
     /// The operator TLC implements in Java that `n` names under `names`, where the spec does
     /// not define, declare or substitute the name itself
     fn java_op(self, n: &'g str, names: Names) -> Option<JavaOp> {
@@ -131,6 +139,11 @@ impl<'g, 'a> Levels<'g, 'a> {
     /// What the name `n` stands for at the top of the module under `names`
     fn global(self, n: &'g str, names: Names) -> Global<'a> {
         let g = self.0;
+        // the walk takes a body it cannot read for one that reads a variable, so a call given
+        // it as an argument stays whole, as TLC keeps one SANY levels above constant
+        if names == Names::Declared && self.valued_definition(n) {
+            return Global::Opaque(Level::State);
+        }
         if let Some(op) = self.java_op(n, names) {
             return Global::Java(op);
         }

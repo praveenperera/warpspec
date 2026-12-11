@@ -290,9 +290,18 @@ pub fn value_name(module: &str, name: &str) -> String {
     format!("[{module}]{name}")
 }
 
+/// The prefix of [`def_value_name`], which no TLA+ name holds
+const DEF_VALUE: &str = "[=]";
+
 /// The name of the constant holding the value the cfg gives the definition `name`.
 pub fn def_value_name(name: &str) -> String {
-    format!("[=]{name}")
+    format!("{DEF_VALUE}{name}")
+}
+
+/// Whether `n` names the constant holding the value the cfg gives a definition, which the
+/// definition's body then reads in place of the body the module wrote
+pub fn is_def_value_name(n: &str) -> bool {
+    n.starts_with(DEF_VALUE)
 }
 
 /// The name of the constant that holds the table of the operator `name`, as a function from
