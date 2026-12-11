@@ -306,7 +306,10 @@
           "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/count" }],
           "description": "Distinct initial states, null when the search stopped computing them"
         },
-        "init_generated": { "$ref": "#/$defs/count" }
+        "init_generated": {
+          "$ref": "#/$defs/count",
+          "description": "Every state Init generated, repeats and pruned ones included; present whenever init is not null"
+        }
       }
     },
     "simulation": {

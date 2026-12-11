@@ -1755,7 +1755,9 @@ pub struct BfsTotals {
     pub init: Option<InitTotals>,
 }
 
-/// The totals, with `init` null while Init was not done
+/// The totals, with `init` null while Init was not done. Once it was, `init_generated` is
+/// written beside `init` even where they agree, as the compiled runner writes them, so a
+/// stop reads the same whichever tier counted it
 impl Serialize for BfsTotals {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(None)?;
@@ -1764,7 +1766,10 @@ impl Serialize for BfsTotals {
         m.serialize_entry("distinct", &self.distinct)?;
         m.serialize_entry("queue", &self.queue)?;
         match &self.init {
-            Some(i) => i.write(&mut m)?,
+            Some(i) => {
+                m.serialize_entry("init", &i.distinct)?;
+                m.serialize_entry("init_generated", &i.generated)?;
+            }
             None => m.serialize_entry("init", &None::<u64>)?,
         }
         m.end()
@@ -3119,6 +3124,25 @@ pub(crate) const FRONTIER_HINT: &str = "a GPU frontier or candidate buffer fille
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn stop_totals_write_init_generated_once_init_is_done() {
+        let at = |init| BfsTotals {
+            depth: 1,
+            generated: 3,
+            distinct: 1,
+            queue: 0,
+            init,
+        };
+        assert_eq!(
+            serde_json::to_value(at(Some(InitTotals::counted_once(1)))).unwrap(),
+            serde_json::json!({"depth": 1, "generated": 3, "distinct": 1, "queue": 0, "init": 1, "init_generated": 1})
+        );
+        assert_eq!(
+            serde_json::to_value(at(None)).unwrap(),
+            serde_json::json!({"depth": 1, "generated": 3, "distinct": 1, "queue": 0, "init": null})
+        );
+    }
 
     #[test]
     fn typed_runner_stops_classify_without_stderr_parsing() {
