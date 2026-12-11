@@ -135,7 +135,7 @@ impl Encoder<'_> {
                 self.function(&kv)?;
             }
             Value::LazyFun(id) => {
-                let mat = self.budget.lazy_eval()?.fun_materialize(*id)?;
+                let mat = self.budget.lazy_eval()?.fun_materialize(**id)?;
                 self.value(&mat)?;
             }
             Value::Set(xs) => self.set(xs)?,
@@ -705,11 +705,11 @@ fn tlc_cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             names.then_try(|| lex(fs.iter().map(|f| &f.1), gs.iter().map(|g| &g.1), budget))
         }
         (Value::LazyFun(id), _) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            let mat = budget.lazy_eval()?.fun_materialize(**id)?;
             tlc_cmp(&mat, b, budget)
         }
         (_, Value::LazyFun(id)) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            let mat = budget.lazy_eval()?.fun_materialize(**id)?;
             tlc_cmp(a, &mat, budget)
         }
         (Value::Fun(..), _) => fcn_cmp(a, b, budget),

@@ -29,7 +29,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::{Ast, Bound, Def, Instance, InternalRef, Module, PathEl};
+use super::{Ast, Bound, Def, Instance, InstanceRole, InternalRef, Module, PathEl};
 
 /// The definitions and assumptions an instance brings into the instantiating module
 #[derive(Debug)]
@@ -92,6 +92,7 @@ impl Rewrite {
         bound: &mut Vec<String>,
         name: String,
         origin: Option<(String, String)>,
+        instance: InstanceRole,
     ) -> Rc<Def> {
         let n = bound.len();
         bound.extend(d.params.iter().cloned());
@@ -103,6 +104,7 @@ impl Rewrite {
             op_arity: d.op_arity.clone(),
             body,
             in_recursive: d.in_recursive,
+            instance,
             origin,
         })
     }
@@ -191,7 +193,7 @@ impl Rewrite {
                 bound.extend(defs.iter().map(|d| d.name.clone()));
                 let defs = defs
                     .iter()
-                    .map(|d| self.def(d, bound, d.name.clone(), d.origin.clone()))
+                    .map(|d| self.def(d, bound, d.name.clone(), d.origin.clone(), d.instance))
                     .collect();
                 let body = self.ast(body, bound);
                 bound.truncate(n);
@@ -361,6 +363,7 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
             body,
             in_recursive: false,
             origin: None,
+            instance: InstanceRole::Substitution,
         }));
         subs.insert(x.clone(), name);
     }
@@ -413,7 +416,12 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
             if let Some(by) = m.wrapped_by.get(&d.name) {
                 wrapped_by.push((name.clone(), by.clone()));
             }
-            defs.push(rw.def(d, &mut Vec::new(), name.clone(), Some(origin)));
+            let role = if declared.is_empty() {
+                d.instance
+            } else {
+                InstanceRole::SubstitutedCopy
+            };
+            defs.push(rw.def(d, &mut Vec::new(), name.clone(), Some(origin), role));
             let mut reads: Vec<String> = rw.reads.borrow_mut().drain().collect();
             reads.sort();
             for n in reads {
@@ -667,6 +675,7 @@ fn rename_ast_for_let_instances(
                     op_arity: d.op_arity.clone(),
                     in_recursive: d.in_recursive,
                     body,
+                    instance: d.instance,
                     origin: d.origin.clone(),
                 }));
             }
@@ -837,6 +846,7 @@ pub fn alpha_rename_let_instance_shadows(
             op_arity: def.op_arity.clone(),
             in_recursive: def.in_recursive,
             body: def.body.clone(),
+            instance: def.instance,
             origin: def.origin.clone(),
         };
     }
@@ -865,6 +875,7 @@ pub fn alpha_rename_let_instance_shadows(
         op_arity: def.op_arity.clone(),
         in_recursive: def.in_recursive,
         body,
+        instance: def.instance,
         origin: def.origin.clone(),
     }
 }

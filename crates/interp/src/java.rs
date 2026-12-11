@@ -18,6 +18,7 @@
 //! Java hash map's order, a value the Java holds as a function where an equal tuple or
 //! record would pass) the operator is refused with the reason
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -28,7 +29,7 @@ use crate::eval::{
 use crate::ir::{Bi, Expr, PathEl};
 use crate::level::{self, Level, LevelSemantics, Outer};
 use crate::load::RecordOrder;
-use crate::value::{Atom, Budget, Dom, Lazy, Value, eq};
+use crate::value::{Atom, Budget, Dom, Lazy, Value, cmp, eq, fun_sorted};
 use crate::{cbor, formats};
 
 /// Whether a check may change what lies outside the spec: write files and start processes,
@@ -808,17 +809,34 @@ impl<'p> Machine<'p> {
                 if !is_a_bag(left, budget)? || !is_a_bag(right, budget)? {
                     return Err(not_a_bag());
                 }
-                let mut entries = left.graph(budget)?.ok_or_else(not_a_bag)?;
-                'merge: for (key, count) in right.graph(budget)?.ok_or_else(not_a_bag)? {
-                    for (other, current) in &mut entries {
-                        if eq(&key, other, budget)? {
-                            *current = Value::Int(add_counts(current.as_int()?, count.as_int()?)?);
-                            continue 'merge;
+                // graph keys are distinct and already in TLC order
+                let mut left = left
+                    .graph(budget)?
+                    .ok_or_else(not_a_bag)?
+                    .into_iter()
+                    .peekable();
+                let mut right = right
+                    .graph(budget)?
+                    .ok_or_else(not_a_bag)?
+                    .into_iter()
+                    .peekable();
+                let mut entries = Vec::new();
+                while let (Some((a, _)), Some((b, _))) = (left.peek(), right.peek()) {
+                    let entry = match cmp(a, b, budget)? {
+                        Ordering::Less => left.next().unwrap(),
+                        Ordering::Greater => right.next().unwrap(),
+                        Ordering::Equal => {
+                            let (key, l) = left.next().unwrap();
+                            let (_, r) = right.next().unwrap();
+                            (key, Value::Int(add_counts(l.as_int()?, r.as_int()?)?))
                         }
-                    }
-                    budget.push(&mut entries, (key, count))?;
+                    };
+                    budget.push(&mut entries, entry)?;
                 }
-                Value::fun(entries, Dom::Listed, budget)
+                for entry in left.chain(right) {
+                    budget.push(&mut entries, entry)?;
+                }
+                fun_sorted(entries, Dom::Listed, budget)
             }
             (Java::IsInjective, [v]) => is_injective(v, budget).map(Value::Bool),
             (Java::TlcFp, [v]) => {
@@ -1179,7 +1197,7 @@ impl<'p> Machine<'p> {
         let g_mat;
         let g = match g {
             Value::LazyFun(id) => {
-                g_mat = budget.lazy_eval()?.fun_materialize(*id)?;
+                g_mat = budget.lazy_eval()?.fun_materialize(**id)?;
                 &g_mat
             }
             other => other,
@@ -1227,7 +1245,7 @@ impl<'p> Machine<'p> {
             let e_mat;
             let e = match e {
                 Value::LazyFun(id) => {
-                    e_mat = budget.lazy_eval()?.fun_materialize(*id)?;
+                    e_mat = budget.lazy_eval()?.fun_materialize(**id)?;
                     &e_mat
                 }
                 other => other,
@@ -1801,7 +1819,7 @@ impl<'p> Machine<'p> {
                         .iter()
                         .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?,
                     Value::LazyFun(id) => {
-                        let mat = self.budget().lazy_eval()?.fun_materialize(*id)?;
+                        let mat = self.budget().lazy_eval()?.fun_materialize(**id)?;
                         self.svg_attrs_order_holds(&mat)?;
                     }
                     _ => {}
@@ -2795,7 +2813,7 @@ impl<'p> Machine<'p> {
                 crate::value::Lazy::FunSet(dom, rng) => {
                     let keys = dom.members(budget)?;
                     if keys.is_empty() {
-                        return Ok(Value::empty_seq());
+                        return fun_sorted(Vec::new(), Dom::of(dom), budget);
                     }
                     let mut pairs = Vec::with_capacity(keys.len());
                     for k in keys.iter() {
@@ -3228,7 +3246,7 @@ fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
         Value::Rec(fs) => Ok(fs.iter().all(|(_, x)| pos_int(x))),
         Value::Fun(kv, _) => Ok(kv.iter().all(|(_, x)| pos_int(x))),
         Value::LazyFun(id) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            let mat = budget.lazy_eval()?.fun_materialize(**id)?;
             is_a_bag(&mat, budget)
         }
         _ => Ok(false),
@@ -3242,7 +3260,7 @@ fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
 /// rather than word TLC's error
 fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
     if let Value::LazyFun(id) = v {
-        let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+        let mat = budget.lazy_eval()?.fun_materialize(**id)?;
         return is_injective(&mat, budget);
     }
     let values: Vec<&Value> = match v {
@@ -3446,7 +3464,7 @@ fn unrank_value(s: &Value, idx: u128, budget: Budget<'_>) -> R<Value> {
             crate::value::Lazy::FunSet(dom, rng) => {
                 let keys = dom.members(budget)?;
                 if keys.is_empty() {
-                    return Ok(Value::empty_seq());
+                    return fun_sorted(Vec::new(), Dom::of(dom), budget);
                 }
                 let Some(LazyCard::Exact(c_rng)) = lazy_card_u128(rng, budget)? else {
                     return Err(Fault::eval(

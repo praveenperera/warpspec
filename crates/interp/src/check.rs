@@ -2073,7 +2073,7 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
             budget,
         )?,
         Value::LazyFun(id) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            let mat = budget.lazy_eval()?.fun_materialize(**id)?;
             permute(&mat, p, budget)?
         }
         // an interval holds no model value, and a state keeps it as written

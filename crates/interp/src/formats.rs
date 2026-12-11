@@ -437,7 +437,7 @@ pub(crate) fn to_json_array(v: &Value, budget: Budget<'_>) -> R<String> {
         Value::Set(_) | Value::Lazy(_) => write_json_array(&mut o, &v.members(budget)?, budget)?,
         Value::Fun(..) => write_json_object(&mut o, v, budget)?,
         Value::LazyFun(id) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            let mat = budget.lazy_eval()?.fun_materialize(**id)?;
             return to_json_array(&mat, budget);
         }
         _ => return Err(Fault::eval(format!("ToJsonArray of {v}"))),
@@ -561,7 +561,7 @@ fn write_json(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
         Value::Set(_) | Value::Lazy(_) => write_json_array(o, &v.members(budget)?, budget)?,
         Value::Rec(_) | Value::Fun(..) => write_json_object(o, v, budget)?,
         Value::LazyFun(id) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            let mat = budget.lazy_eval()?.fun_materialize(**id)?;
             write_json(o, &mat, budget)?;
         }
     }
@@ -584,7 +584,7 @@ fn write_json_array(o: &mut String, xs: &[Value], budget: Budget<'_>) -> R<()> {
 /// prints it, and a tuple's keys are its 0-based positions, as `getObjectNode` writes them
 fn write_json_object(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
     if let Value::LazyFun(id) = v {
-        let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+        let mat = budget.lazy_eval()?.fun_materialize(**id)?;
         return write_json_object(o, &mat, budget);
     }
     let pairs: Vec<(String, &Value)> = match v {

@@ -2224,9 +2224,7 @@ fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
 
-    // DOMAIN on a non-recursive function constructor does not skip entry evaluation (TLC exits 75
-    // with division by zero; tier 0 builds the constructor and refuses on the deferred entry error
-    // rather than wrongly passing)
+    // TLC forces non-recursive entries before reading the domain
     let r = run_inline(
         "eager-nonrec-domain",
         "EagerNonrecDomain",
@@ -2234,10 +2232,11 @@ fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
         "INIT Init\nNEXT Next\nINVARIANT Inv\n",
         &[],
     );
+    let r = r.expect("eager function error");
     assert!(
-        matches!(&r, Err(Stop::Unsupported(message)) if message.contains("\\div is 0")),
-        "expected refusal on division-by-zero non-recursive DOMAIN, got {r:?}"
+        matches!(&r.verdict, Verdict::InvariantError { message, .. } if message.contains("\\div is 0"))
     );
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 1));
 
     // Finite higher-order subscript reduction: F(Wrap, x) -> Wrap(x) -> F(Id, x) -> Id(x) -> x
     // terminates in TLC (exit 0, 1 distinct, 2 generated) even though F appears twice on the stack
@@ -3515,4 +3514,37 @@ Inv ==
     );
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_early_cfg_read_does_not_replace_the_scheduled_domain_evaluation() {
+    let r = check_inline(
+        "EarlyDomain",
+        r#"---- MODULE EarlyDomain ----
+EXTENDS Naturals, TLC
+CONSTANT C
+VARIABLE x
+Early == Print("early", C)
+f[i \in Print("domain", 0..2)] == IF i = 0 THEN 0 ELSE f[i-1] + 1
+G == f[2]
+Init == x = Early
+Next == x' = x
+Inv == f[2] = 2
+===="#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTANT C <- G\n",
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+    let domain = vec!["\"domain\"".to_string(), "0..2".to_string()];
+    assert_eq!(
+        r.prints,
+        [
+            domain.clone(),
+            domain.clone(),
+            vec!["\"early\"".into(), "2".into()],
+            domain
+        ]
+    );
 }

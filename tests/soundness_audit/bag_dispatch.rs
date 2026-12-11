@@ -136,3 +136,14 @@ Inv == x = 0 \/ (<<1>>[2] = 0)
         assert_report(backend, code, report, &Tlc::InvReplay(255, &trace, (2, 0)));
     }
 }
+
+#[test]
+fn subbags_and_interleaved_bag_counts_match_tlc() {
+    verify(
+        "EXTENDS Integers, Bags, FiniteSets",
+        r#"Cardinality(SubBag([a \in {"S"} |-> 2])) = 3
+        /\ ([a \in {1,3} |-> 1] (+) [a \in {2,3} |-> 2]) = <<1,2,3>>"#,
+        &[],
+        Tlc::Passed((1, 2, 1)),
+    );
+}

@@ -127,12 +127,8 @@ pub struct LetDef {
     pub uses_cfg_replace: bool,
     /// Whether this LET definition reaches itself (directly or mutually within its LET group)
     pub recursive: bool,
-    /// Whether this definition is a `WITH` substitution (`I!__sub_x`) expanded from a `LET`
-    /// `INSTANCE`, where TLC evaluates a separate `SubstInNode` per instantiated definition
-    pub inst_sub: bool,
-    /// Whether this definition was copied by a `LET` `INSTANCE` whose module declares constants
-    /// or variables (`SubstInNode`), which TLC keeps as one action without splitting its body
-    pub substituted_copy: bool,
+    /// How the enclosing instance binds this definition
+    pub instance: warpspec_syntax::lower::InstanceRole,
 }
 
 /// `LAMBDA x, y : e`, or an operator symbol passed as an argument

@@ -9,10 +9,9 @@
 #            (trace validation and fuzz diff) need java and tla2tools.jar and stay out. It
 #            runs as parts side by side (scripts/ci_tests.py): the crates, warpspec's suites
 #            (with cache_eviction split into its own job so it runs beside cli), xtask, and
-#            shards of check.rs, which split it test by test so each test runs in exactly one;
-#            the test check passes once they all have. soundness_audit stays out of pull
-#            requests and pushes to master and runs before release (release.yml on v* tags,
-#            soundness-audit.yml, or a manual CI run with run_soundness_audit enabled)
+#            shards of check.rs, which split it test by test so each test runs in exactly one.
+#            Pull requests also run selected soundness tests. Only release and manual runs
+#            include the full soundness_audit shards.
 #   host     the host's unit tests and its chaos-sizing suite on Linux: every thread count and
 #            capacity must give the same counts and verdicts
 #   macos    on Apple silicon: the generator's tests, the cache-file crate's tests, warpspec's
@@ -208,6 +207,20 @@ jobs:
           rm -rf target/cli-test-cache target/cli-test-cache-build-target
           # shellcheck disable=SC2086 # an unsharded part has no shard
           python3 scripts/ci_tests.py run "$PART" $SHARD
+
+      - name: Check selected soundness cases
+        if: github.event_name == 'pull_request' && matrix.part == 'cli'
+        env:
+          WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
+        run: |
+          cases=(
+            bag_dispatch::subbags_and_interleaved_bag_counts_match_tlc
+            gen_error_class::assertion_exit_depends_on_when_tlc_forces_the_value
+            interp_recursion_ops::let_instance_action_splitting_and_labels_match_tlc
+          )
+          cargo test --locked -p warpspec --test soundness_audit -- --exact "${cases[@]}" \
+            --test-threads=1 | tee "$RUNNER_TEMP/soundness.log"
+          grep -F "test result: ok. ${#cases[@]} passed;" "$RUNNER_TEMP/soundness.log"
 
   # one check that passes only when every test job did, whatever the matrix holds
   test:

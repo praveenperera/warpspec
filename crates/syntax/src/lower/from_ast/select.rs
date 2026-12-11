@@ -664,6 +664,7 @@ impl Lowerer<'_> {
                 body,
                 in_recursive: false,
                 origin: None,
+                instance: Default::default(),
             }));
         }
         Ok(out)

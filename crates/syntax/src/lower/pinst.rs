@@ -222,6 +222,7 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
                 .collect(),
             body,
             in_recursive: d.in_recursive,
+            instance: d.instance,
             origin: d.origin.clone(),
         }));
     }
@@ -238,6 +239,7 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
                     op_arity: d.op_arity.clone(),
                     body: d.body.clone(),
                     in_recursive: d.in_recursive,
+                    instance: d.instance,
                     origin: d.origin.clone(),
                 })
             })

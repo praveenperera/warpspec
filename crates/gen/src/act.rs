@@ -13,11 +13,11 @@ use crate::stage::Raise;
 use crate::stage::{
     AssignedSet, Bind, CacheId, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN,
     Fresh, Gen, Kind, MAX_CALL_DEPTH, OriginTree, SetX, V, ViewNorm, WITNESS_ELEMS, bind,
-    bound_before_enabled, is_fresh, lookup,
+    bound_before_enabled, instance_role, is_fresh, lookup,
 };
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
-use warpspec_syntax::lower::{Ast, Bound, Def};
+use warpspec_syntax::lower::{Ast, Bound, Def, InstanceRole};
 
 pub(crate) mod listing;
 pub(crate) mod shared;
@@ -2481,21 +2481,24 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                         && args.iter().all(|a| {
                             self.is_constant_level(a, env) && self.reads_no_variable(a, env)
                         }));
+                let display = warpspec_syntax::lower::strip_hygiene_suffix(n);
                 if !splits {
-                    b.act.enter(n);
+                    b.act.enter(display);
                     b.act.fixed = true;
                 } else if argl.is_empty() {
-                    b.act.enter(n);
+                    b.act.enter(display);
                 } else {
-                    b.act.enter(&format!("{n}({})", argl.join(",")));
+                    b.act.enter(&format!("{display}({})", argl.join(",")));
                 }
                 // TLC never splits the body of a copy an INSTANCE with substitutions made
-                b.act.fixed |= self
-                    .substituted_copies
-                    .contains(self.subst.get(n).map_or(n, String::as_str))
-                    || self.let_substituted_copies.contains(n);
+                b.act.fixed |= match instance_role(env, n) {
+                    Some(role) => role == InstanceRole::SubstitutedCopy,
+                    None => self
+                        .substituted_copies
+                        .contains(self.subst.get(n).map_or(n, String::as_str)),
+                };
                 self.note_action(&b);
-                b.label.push(format!("{n}({})", argl.join(", ")));
+                b.label.push(format!("{display}({})", argl.join(", ")));
                 // a recursive operator's actions unroll only as deep as staging would;
                 // RestoreDepth ensures later conjuncts run at the outer call depth
                 let d = self.depth.get();
@@ -2624,7 +2627,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         if let Some(Bind::Lazy(a, e2, _)) = lookup(env, n) {
             let e2 = e2.clone();
             let mut br = br;
-            if self.let_substituted_copies.contains(n) {
+            if instance_role(env, n) == Some(InstanceRole::SubstitutedCopy) {
                 let display = warpspec_syntax::lower::strip_hygiene_suffix(n);
                 br.label.push(display.to_string());
                 br.act.enter(display);

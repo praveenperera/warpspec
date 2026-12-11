@@ -185,6 +185,18 @@ pub struct Bound {
     pub shares_set: bool,
 }
 
+/// The role of a definition in an instance expansion
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InstanceRole {
+    /// A regular definition whose body TLC can split into actions
+    #[default]
+    Plain,
+    /// A WITH expression evaluated for each use of the instance
+    Substitution,
+    /// A definition wrapped in a SubstInNode, which TLC treats as one action
+    SubstitutedCopy,
+}
+
 /// An operator definition
 #[derive(Debug)]
 pub struct Def {
@@ -201,6 +213,8 @@ pub struct Def {
     /// Original `(module, name)` when expanded from an `INSTANCE`, preserved across rewrites so
     /// Java module overrides still bind inside `LET` instances
     pub origin: Option<(String, String)>,
+    /// Instance provenance, retained when names or bodies are rewritten
+    pub instance: InstanceRole,
 }
 
 // Compare definitions by signature and body, excluding `origin` provenance metadata so a module
@@ -560,6 +574,7 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
                         op_arity: d.op_arity.clone(),
                         body: f(&d.body),
                         in_recursive: d.in_recursive,
+                        instance: d.instance,
                         origin: d.origin.clone(),
                     })
                 })

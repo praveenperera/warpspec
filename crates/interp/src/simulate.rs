@@ -363,6 +363,8 @@ fn run_inner<'a>(
     let workers = u64::from(sim.workers.max(1));
 
     for trace_id in trace_range {
+        m.lazy_funs.borrow_mut().reclaim();
+        m.lazy_filters.borrow_mut().reclaim();
         if m.expired() {
             return Err(Stop::Limit("simulation time limit reached".into()));
         }
@@ -1030,5 +1032,50 @@ fn mean(total: u64, count: u64) -> f64 {
         total as f64 / count as f64
     } else {
         0.0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::load::{LoadMode, Options, load};
+    use std::path::Path;
+
+    #[test]
+    fn simulation_reuses_dead_closures_and_keeps_constant_ones() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/SimClosures");
+        let prog = load(
+            &path.with_extension("tla"),
+            &path.with_extension("cfg"),
+            &Options::default(),
+            LoadMode::Simulate,
+        )
+        .unwrap();
+        let m = Machine::with_limits(
+            &prog,
+            Default::default(),
+            Default::default(),
+            crate::eval::stack_for(None),
+        );
+        let sim = SimOptions {
+            traces: 512,
+            depth: 4,
+            seed: 1,
+            replay: None,
+            refuse_draws: false,
+            file: None,
+            workers: 1,
+            per_worker: None,
+        };
+        let report = run_inner(&m, &prog, &sim, Instant::now()).unwrap();
+        assert_eq!(report.verdict, Verdict::Passed);
+        assert_eq!(report.stats.traces_completed, 512);
+        assert_eq!(report.stats.states_generated, 2049);
+        for size in [m.lazy_funs.borrow().len(), m.lazy_filters.borrow().len()] {
+            assert!(
+                (2..=6).contains(&size),
+                "{size} slots for one constant and four steps"
+            );
+        }
     }
 }

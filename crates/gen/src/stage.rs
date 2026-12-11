@@ -22,7 +22,7 @@ use std::cell::{Cell, RefCell};
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
-use warpspec_syntax::lower::{Ast, Bound, Def, PathEl};
+use warpspec_syntax::lower::{Ast, Bound, Def, InstanceRole, PathEl};
 
 mod cycle;
 pub mod dynv;
@@ -1556,6 +1556,8 @@ pub(crate) struct BranchSetReps {
 /// while `hasSource()` holds) or leaves it as a lazy `FcnLambdaValue`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DomEagerness {
+    /// Recursive functions bypass Tool.eval's eager conversion even over reducible sets
+    Recursive,
     /// Every bound set is statically known to be `Reducible` (`SetEnumValue` or
     /// `IntervalValue`), so TLC calls `toFcnRcd()` immediately with `hasSource() == true`
     Eager,
@@ -2761,6 +2763,7 @@ pub enum Bind<'a> {
 }
 
 pub struct Frame<'a> {
+    instance: InstanceRole,
     name: String,
     b: Bind<'a>,
     /// For a name bound to a set enumeration TLC cannot sort, its members in the order the
@@ -3148,11 +3151,19 @@ thread_local! {
 }
 
 pub fn bind<'a>(env: &Env<'a>, name: &str, b: Bind<'a>) -> Env<'a> {
-    bind_with_meta(env, name, b, OriginTree::default(), None, None)
+    bind_with_meta(
+        env,
+        name,
+        b,
+        OriginTree::default(),
+        None,
+        None,
+        InstanceRole::Plain,
+    )
 }
 
 fn bind_with_origins<'a>(env: &Env<'a>, name: &str, b: Bind<'a>, origins: OriginTree) -> Env<'a> {
-    bind_with_meta(env, name, b, origins, None, None)
+    bind_with_meta(env, name, b, origins, None, None, InstanceRole::Plain)
 }
 
 fn bind_at_val<'a>(env: &Env<'a>, v: V, deep_materialized: bool) -> Env<'a> {
@@ -3161,6 +3172,7 @@ fn bind_at_val<'a>(env: &Env<'a>, v: V, deep_materialized: bool) -> Env<'a> {
         n.get()
     });
     Some(Rc::new(Frame {
+        instance: InstanceRole::Plain,
         name: "@".to_string(),
         b: Bind::Val(v),
         written: None,
@@ -3179,12 +3191,14 @@ fn bind_with_meta<'a>(
     origins: OriginTree,
     set_rep: Option<SetRep>,
     written: Option<Rc<[CV]>>,
+    instance: InstanceRole,
 ) -> Env<'a> {
     let id = FRAMES.with(|n| {
         n.set(n.get() + 1);
         n.get()
     });
     Some(Rc::new(Frame {
+        instance,
         name: name.to_string(),
         b,
         written,
@@ -3234,6 +3248,10 @@ fn unassigned_prime(cx: &Cx, v: &str) -> String {
     } else {
         format!("{v}' read before it is assigned")
     }
+}
+
+pub(crate) fn instance_role(env: &Env<'_>, name: &str) -> Option<InstanceRole> {
+    lookup_frame(env, name).map(|f| f.instance)
 }
 
 pub fn lookup<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<&'e Bind<'a>> {
@@ -3361,11 +3379,6 @@ pub struct GenCore<'a> {
     /// enters as one action without splitting their bodies (`Tool.getActions` on a
     /// `SubstInNode`)
     pub substituted_copies: HashSet<String>,
-    /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
-    pub let_inst_subs: HashSet<String>,
-    /// Names of `LET` definitions copied by a `LET` `INSTANCE` whose module declares constants or
-    /// variables (`SubstInNode`), which TLC keeps as a single action without splitting their body
-    pub let_substituted_copies: HashSet<String>,
     /// Each piece of an instantiated module's code, by address, with the substituted
     /// variables of the instances that enclose it, which an `ENABLED` it states primes as its
     /// own (`Cx::fresh`, see `instance_scopes`)
@@ -6550,6 +6563,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         r.map_err(crate::cv::demote_module_err)
     }
 
+    /// TLC wraps all errors from an evaluating override or eager function conversion
+    fn demote_all<T>(&self, cx: &mut Cx, f: impl FnOnce(&mut Cx) -> R<T>) -> R<T> {
+        let prev = cx.demote_all_since;
+        cx.demote_all_since = prev.or(Some(cx.logs.len()));
+        let r = f(cx);
+        cx.demote_all_since = prev;
+        r.map_err(crate::cv::demote_all_err)
+    }
+
     /// How eagerly TLC evaluates `[x \in S |-> e]`'s body when constructing it outside a direct
     /// application (`!EvalControl.isKeepLazy`)
     pub(crate) fn func_dom_eagerness(
@@ -6601,16 +6623,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         f: impl FnOnce(&mut Cx) -> R<T>,
     ) -> R<T> {
         match eagerness {
-            DomEagerness::Eager => {
-                if cx.fast_tool {
-                    return f(cx);
-                }
-                let prev = cx.demote_all_since;
-                cx.demote_all_since = prev.or(Some(cx.logs.len()));
-                let r = f(cx);
-                cx.demote_all_since = prev;
-                r.map_err(crate::cv::demote_all_err)
-            }
+            DomEagerness::Recursive => f(cx),
+            DomEagerness::Eager if cx.fast_tool => f(cx),
+            DomEagerness::Eager => self.demote_all(cx, f),
             DomEagerness::Lazy | DomEagerness::Unknown => {
                 let raised_before = cx.raised_errors;
                 match f(cx) {
@@ -16292,9 +16307,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 _ => break,
             }
         }
-        let Ast::FuncCons(bounds, _) = cur else {
+        let Ast::FuncCons(bounds, entry) = cur else {
             return false;
         };
+        if self.recursive_entry(&None, entry) {
+            return false;
+        }
         if bounds
             .iter()
             .any(|b| self.set_rep(&None, &b.set) == Some(SetRep::Lazy))
@@ -18426,7 +18444,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 Bind::Lazy(a, e, from) if cx.fresh.is_some() && f.id <= cx.enabled_at => {
                     // written outside the ENABLED, where substitution reached its primes
-                    let is_let_inst_sub = self.let_inst_subs.contains(n);
+                    let is_let_inst_sub = f.instance == InstanceRole::Substitution;
                     let before = is_let_inst_sub.then(|| {
                         (
                             self.read_builtins(|b| b.uncached()),
@@ -18467,7 +18485,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Ok(v)
                 }
                 Bind::Lazy(a, e, from) => {
-                    let is_let_inst_sub = self.let_inst_subs.contains(n);
+                    let is_let_inst_sub = f.instance == InstanceRole::Substitution;
                     let before = is_let_inst_sub.then(|| {
                         (
                             self.read_builtins(|b| b.uncached()),
@@ -20644,7 +20662,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             _ => {}
         }
-        ev_args(cx, &mut a, &mut arg_origs)?;
+        if n == "TLCEval" {
+            // EvaluatingValue.eval catches even an Assert raised evaluating the argument
+            self.demote_all(cx, |cx| ev_args(cx, &mut a, &mut arg_origs))?;
+        } else {
+            ev_args(cx, &mut a, &mut arg_origs)?;
+        }
         if n == "ToString" {
             for (v, orig) in a.iter().zip(&arg_origs) {
                 self.record_print_norm(cx, v, orig)?;
@@ -22000,7 +22023,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             } else {
                 origins.clone()
             };
-            e2 = bind_with_meta(&e2, &b.names[gi], Bind::Val(x), x_orig, set_rep, written);
+            e2 = bind_with_meta(
+                &e2,
+                &b.names[gi],
+                Bind::Val(x),
+                x_orig,
+                set_rep,
+                written,
+                InstanceRole::Plain,
+            );
         }
         Ok(e2)
     }
@@ -25080,6 +25111,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                     origins,
                                     mrep,
                                     written,
+                                    InstanceRole::Plain,
                                 );
                                 (e2, g)
                             })
@@ -25652,7 +25684,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(out)
     }
 
-    /// A function constructor `[x \in S |-> e]`
+    fn recursive_entry(&self, env: &Env<'a>, body: &Ast) -> bool {
+        matches!(body, Ast::Apply(app, _) if app.ends_with(warpspec_syntax::lower::FUNCTION_APP)
+            && self.is_recursive_name(env, app))
+    }
+
+    fn constructor_eagerness(
+        &self,
+        env: &Env<'a>,
+        body: &'a Ast,
+        domain: DomEagerness,
+    ) -> DomEagerness {
+        if domain == DomEagerness::Eager && self.recursive_entry(env, body) {
+            DomEagerness::Recursive
+        } else {
+            domain
+        }
+    }
+
+    /// A function constructor outside direct application
     #[inline(never)]
     fn ev_func_cons(&self, cx: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<V> {
         let Ast::FuncCons(bounds, body) = e else {
@@ -25682,7 +25732,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let hi_v = if matches!(lo_v, V::C(CV::Int(1))) {
                 let n = self.int_of(cx, hi_v)?;
                 if matches!(n, V::I(_)) {
-                    let v = self.with_func_body(cx, DomEagerness::Eager, |cx| {
+                    let eagerness = self.constructor_eagerness(env, body, DomEagerness::Eager);
+                    let v = self.with_func_body(cx, eagerness, |cx| {
                         self.seq_cons_of(cx, env, name, n, body)
                     })?;
                     cx.lazy_dom = None;
@@ -25751,7 +25802,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     ) -> R<V> {
         use V::C;
         let one_group = matches!(bounds, [b] if b.tuple || b.names.len() == 1);
-        let eagerness = self.func_dom_eagerness(cx, env, bounds, &sets);
+        let eagerness =
+            self.constructor_eagerness(env, body, self.func_dom_eagerness(cx, env, bounds, &sets));
         let is_lazy = eagerness == DomEagerness::Lazy;
         let part_sets = || -> Vec<V> {
             let mut out = Vec::new();
@@ -26729,7 +26781,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         r
     }
 
-    /// `DOMAIN f` where `f` selects a function constructor from a tuple or record literal
+    /// `DOMAIN f` where `f` is recursive or selects a constructor from a tuple or record literal
     /// (see `picked`), including multi-variable bounds and nested selections: every member is
     /// evaluated once in order, those not selected for their errors and the one selected for
     /// its domain alone, which TLC's `FcnLambdaValue` returns without evaluating the body.
@@ -26741,6 +26793,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         f: &'a Ast,
         intv_depth: Option<u32>,
     ) -> R<Option<(V, Intv)>> {
+        if let Ast::Let(defs, body) = f {
+            return self.picked_domain(cx, &self.bind_let(env, defs), body, intv_depth);
+        }
+        if let Some((scope, LazyFn::Cons(cons), _, _)) = self.lazy_fn(cx, env, f, 0)?
+            && self.recursive_entry(&scope, cons.body)
+        {
+            let (v, intv, origins) = self.eval_picked_cons_domain(cx, env, f, intv_depth)?;
+            cx.fn_origins = origins;
+            return Ok(Some((v, intv)));
+        }
         let Ast::App(g, args) = f else {
             return Ok(None);
         };
@@ -28585,6 +28647,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         n.get()
                     });
                     fenv = Some(Rc::new(Frame {
+                        instance: InstanceRole::Plain,
                         name: name.clone(),
                         b: Bind::Val(V::C(CV::Bool(false))),
                         written: None,
@@ -30451,7 +30514,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             } else {
                 Bind::Op(&d.params, Some(&d.op_arity), &d.body, env2.clone())
             };
-            env2 = bind(&env2, &d.name, b);
+            env2 = bind_with_meta(
+                &env2,
+                &d.name,
+                b,
+                OriginTree::default(),
+                None,
+                None,
+                d.instance,
+            );
         }
         env2
     }
