@@ -26796,12 +26796,35 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if let Ast::Let(defs, body) = f {
             return self.picked_domain(cx, &self.bind_let(env, defs), body, intv_depth);
         }
-        if let Some((scope, LazyFn::Cons(cons), _, _)) = self.lazy_fn(cx, env, f, 0)?
-            && self.recursive_entry(&scope, cons.body)
-        {
-            let (v, intv, origins) = self.eval_picked_cons_domain(cx, env, f, intv_depth)?;
-            cx.fn_origins = origins;
-            return Ok(Some((v, intv)));
+        match self.lazy_fn(cx, env, f, 0)? {
+            Some((scope, LazyFn::Cons(cons), _, _)) if self.recursive_entry(&scope, cons.body) => {
+                let (v, intv, origins) = self.eval_picked_cons_domain(cx, env, f, intv_depth)?;
+                cx.fn_origins = origins;
+                return Ok(Some((v, intv)));
+            }
+            Some((scope, choice @ (LazyFn::If(..) | LazyFn::Case(..)), hops, _)) => {
+                // select the domain in each arm before a merge can force recursive entries
+                let d = self.depth.get();
+                if d + hops + 1 >= MAX_CALL_DEPTH {
+                    return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
+                }
+                self.depth.set(d + hops + 1);
+                let arm = |cx: &mut Cx, x| self.ev_prefix(cx, &scope, "DOMAIN", x);
+                let selected = match choice {
+                    LazyFn::If(c, a, b) => self.ev_if(cx, &scope, c, a, b, &arm),
+                    LazyFn::Case(arms, other) => self.ev_case(cx, &scope, arms, other, &arm),
+                    _ => unreachable!(),
+                };
+                self.depth.set(d);
+                let v = selected?;
+                let intv = if intv_depth.is_some() && may_be_empty_set(&v) {
+                    Intv::Unknown
+                } else {
+                    Intv::No
+                };
+                return Ok(Some((v, intv)));
+            }
+            _ => {}
         }
         let Ast::App(g, args) = f else {
             return Ok(None);

@@ -593,12 +593,12 @@ fn assertion_exit_depends_on_when_tlc_forces_the_value() {
         }
     }
     let tla = format!(
-        "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\n{rec}\nInit == x = 0\nNext == x' = 1 /\\ DOMAIN f = BOOLEAN\n====\n"
+        "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\n{rec}\nInit == x = 0\nNext == x' = 1 /\\ DOMAIN f = BOOLEAN /\\ DOMAIN (IF x = 0 THEN f ELSE <<>>) = BOOLEAN\n====\n"
     );
     let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
     for backend in ALL_BACKENDS {
         let (code, v) = check(&spec, &conf, backend, &[]);
         assert_eq!(code, Some(0), "{tla} on {backend}: {v}");
-        assert_eq!(crate::harness::counts(&v), (2, 3, 2));
+        assert_eq!(crate::harness::counts(&v), (2, 2, 2));
     }
 }
