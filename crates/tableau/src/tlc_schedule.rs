@@ -520,10 +520,7 @@ pub fn build_solutions(
             tick()?;
             push_uniq(&mut action, (f.enabled as u32) << 1);
             push_uniq(&mut action, ((f.step as u32) << 1) | 1);
-            if f.strong {
-                push_uniq(&mut action_checks, ActionCheck::State(f.enabled));
-                push_uniq(&mut action_checks, ActionCheck::Step(f.step));
-            } else {
+            if !f.strong {
                 push_uniq(
                     &mut action_checks,
                     ActionCheck::Wf {
@@ -533,16 +530,46 @@ pub fn build_solutions(
                 );
             }
         }
+        let to_check = |a: u32| {
+            if a & 1 != 0 {
+                ActionCheck::Step((a >> 1) as usize)
+            } else {
+                ActionCheck::State((a >> 1) as usize)
+            }
+        };
+        // In TLC's DNF (`LNConj.toDNF`) + `addToBin(AEAction); addToBin(EAAction)`:
+        // PEM 0 takes every SF's first disjunct (`<>[]~ENABLED`, in EAAction), so order is:
+        // WFs -> pems[0].ae_action -> SFs' ENABLED -> pems[0].ea_action -> pems[1..] -> SFs' steps (rightmost first)
+        if let Some(first) = pems.first() {
+            for &a in &first.ae_action {
+                tick()?;
+                push_uniq(&mut action_checks, to_check(a));
+            }
+        }
+        for f in fair.iter().filter(|f| f.strong) {
+            tick()?;
+            push_uniq(&mut action_checks, ActionCheck::State(f.enabled));
+        }
+        if let Some(first) = pems.first() {
+            for &a in &first.ea_action {
+                tick()?;
+                push_uniq(&mut action_checks, to_check(a));
+            }
+        }
+        for pem in pems.iter().skip(1) {
+            for &a in pem.ae_action.iter().chain(&pem.ea_action) {
+                tick()?;
+                push_uniq(&mut action_checks, to_check(a));
+            }
+        }
+        for f in fair.iter().rev().filter(|f| f.strong) {
+            tick()?;
+            push_uniq(&mut action_checks, ActionCheck::Step(f.step));
+        }
         for pem in pems {
             for a in pem.ae_action.into_iter().chain(pem.ea_action) {
                 tick()?;
                 push_uniq(&mut action, a);
-                let check = if a & 1 != 0 {
-                    ActionCheck::Step((a >> 1) as usize)
-                } else {
-                    ActionCheck::State((a >> 1) as usize)
-                };
-                push_uniq(&mut action_checks, check);
             }
             for s in pem.ae_state {
                 tick()?;
@@ -894,6 +921,26 @@ mod tests {
                 .iter()
                 .any(|n| n.contains(&compound_lit)),
             "{s:?}"
+        );
+    }
+
+    #[test]
+    fn strong_fairness_places_enabled_before_property_and_step_after() {
+        let sf = Fair {
+            strong: true,
+            enabled: 1,
+            step: 0,
+        };
+        // ~([]<>P) = <>[]~P: PEM 0 has EAAction [~ENABLED, ~P], PEM 1 adds AEAction [step]
+        let neg_prop = Tf::eventually(Tf::always(Tf::State(0, false)));
+        let s = build_solutions(&[sf], &[neg_prop], 2, &mut || Ok(())).unwrap();
+        assert_eq!(
+            s.solutions[0].action_checks,
+            vec![
+                ActionCheck::State(1),
+                ActionCheck::State(0),
+                ActionCheck::Step(0),
+            ]
         );
     }
 }

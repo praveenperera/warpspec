@@ -1301,6 +1301,7 @@ impl<'m, 'p> Build<'m, 'p> {
             .collect();
         let live_effects = prog.live_runtime
             && prog.view.is_none()
+            && !prog.uses_trace
             && plan.schedule.solutions.iter().all(|s| s.tableau_size <= 1);
         Ok(Plan {
             state,

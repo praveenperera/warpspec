@@ -509,6 +509,7 @@ impl<'p> Recorder<'p> {
                 m.level.set(from_level);
                 let prints_before = m.prints.borrow().len();
                 let reg_writes_before = m.reg_writes.get();
+                let cache_before = m.cache.borrow().len();
                 let saved_for_rev = (edge_count == 2).then(|| {
                     let fr = from as usize * self.sw..(from as usize + 1) * self.sw;
                     let er = edge_start * self.ew..(edge_start + edge_count) * self.ew;
@@ -539,6 +540,13 @@ impl<'p> Recorder<'p> {
                     }
                 }
                 if edge_count >= 2 {
+                    if m.cache.borrow().len() != cache_before {
+                        res = Err(ScheduleError::Refuse(Fault::unsupported(
+                            "TLCCache in a liveness atom over multiple successors depends on \
+                             TLC's fingerprint-table order",
+                        )));
+                        break 'sols;
+                    }
                     if m.reg_writes.get() != reg_writes_before {
                         let Some((regs_before, sb0, sbs0, eb0, ebs0)) = saved_for_rev else {
                             res = Err(ScheduleError::Refuse(Fault::unsupported(
@@ -622,6 +630,7 @@ impl<'p> Recorder<'p> {
                 let lits = self.plan.schedule.solutions[si].raw_nodes[ni].clone();
                 let prints_before = m.prints.borrow().len();
                 let reg_writes_before = m.reg_writes.get();
+                let cache_before = m.cache.borrow().len();
                 let saved_for_rev = (edge_count == 2).then(|| {
                     let t0 = self.dst[edge_start] as usize;
                     let t1 = self.dst[edge_start + 1] as usize;
@@ -657,6 +666,13 @@ impl<'p> Recorder<'p> {
                     }
                 }
                 if edge_count >= 2 {
+                    if m.cache.borrow().len() != cache_before {
+                        res = Err(ScheduleError::Refuse(Fault::unsupported(
+                            "TLCCache in a liveness atom over multiple successors depends on \
+                             TLC's fingerprint-table order",
+                        )));
+                        break 'sols;
+                    }
                     if m.reg_writes.get() != reg_writes_before {
                         let Some((regs_before, sb0, sbs0, sb1, sbs1)) = saved_for_rev else {
                             res = Err(ScheduleError::Refuse(Fault::unsupported(

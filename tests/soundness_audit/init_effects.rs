@@ -540,6 +540,44 @@ fn time_varying_and_order_dependent_liveness_effects_are_refused() {
              ====\n",
             "SPECIFICATION Spec\nPROPERTY P\nPOSTCONDITION Post\n",
         ),
+        (
+            "TraceInLive",
+            "---- MODULE TraceInLive ----\n\
+             EXTENDS Naturals, Sequences, TLC, TLCExt\n\
+             VARIABLE x\n\
+             Init == x = 0\n\
+             Next == x' = 1\n\
+             P == <>(x = 1 /\\ Len(Trace) = TLCGet(\"level\"))\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nPROPERTY P\n",
+        ),
+        (
+            "TlcCacheOrder",
+            "---- MODULE TlcCacheOrder ----\n\
+             EXTENDS Naturals, TLC, TLCExt\n\
+             VARIABLE x\n\
+             C(a) == TLCCache(a, 0)\n\
+             Init == x = 0\n\
+             Next == IF x = 0 THEN (x' = 2 \\/ x' = 1) ELSE x' = 1\n\
+             P == <>(x # 0 /\\ C(x) = x)\n\
+             ====\n",
+            "INIT Init\nNEXT Next\nPROPERTY P\n",
+        ),
+        (
+            "SfOrderDep",
+            "---- MODULE SfOrderDep ----\n\
+             EXTENDS Naturals, TLC\n\
+             VARIABLE x\n\
+             ASSUME TLCSet(0, 0)\n\
+             Init == x = 0\n\
+             A == x' = 1 - x /\\ TLCSet(0, x # x)\n\
+             Next == x' = 1 - x\n\
+             Spec == Init /\\ [][Next]_x /\\ SF_x(A)\n\
+             P == []<>(TLCSet(0, x = x) /\\ x = 1)\n\
+             Post == TLCGet(0) = FALSE\n\
+             ====\n",
+            "SPECIFICATION Spec\nPROPERTY P\nPOSTCONDITION Post\n",
+        ),
     ];
 
     for (name, tla, cfg) in cases {
