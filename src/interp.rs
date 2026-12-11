@@ -34,7 +34,8 @@ use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, GenFlags, Ints, Lowering};
 use crate::outcome::{
     BfsTotals, CheckStage, ContinuedRaise, EvalError, EvaluatedOn, InitTotals, InvariantReplay,
-    Lasso, PrunedCause, Raised, SearchStats, Stats, Stop, StopKind, StopTotals, Verdict,
+    KeepCallStack, Lasso, PrunedCause, Raised, SearchStats, Stats, Stop, StopKind, StopTotals,
+    Verdict,
 };
 use crate::report::{Draft, Mode};
 use crate::runtime;
@@ -1123,6 +1124,7 @@ fn run(
         | warpspec_interp::Verdict::PropertyViolated { .. }
         | warpspec_interp::Verdict::Deadlock
         | warpspec_interp::Verdict::LivenessViolated { .. }
+        | warpspec_interp::Verdict::LivenessError { .. }
         | warpspec_interp::Verdict::Continued(_) => false,
         // without --tlc-ints the compiled pipeline reports an overflow as another error
         // the compiled runners trace an incomplete successor only up to the state it came
@@ -1352,7 +1354,12 @@ fn verdict(
             cause: warpspec_interp::NextCause::Incomplete,
             ..
         } => Verdict::Error(EvalError::Incomplete { action }),
-        V::NextError { action, cause, .. } => Verdict::Error(EvalError::Next {
+        V::NextError {
+            action,
+            cause,
+            keep_call_stack,
+            ..
+        } => Verdict::Error(EvalError::Next {
             action,
             raised: if cause.assert() {
                 Raised::Assert
@@ -1366,6 +1373,12 @@ fn verdict(
                 Some(warpspec_interp::Pruner::Constraint) => CheckStage::Constraint,
                 Some(warpspec_interp::Pruner::ActionConstraint) => CheckStage::ActionConstraint,
             },
+            keep_call_stack,
+        }),
+        // TLC stops on the error its liveness step raised on a state it expanded
+        V::LivenessError { atom, raised } => Verdict::Error(EvalError::LivenessAtom {
+            atom,
+            raised: Some(Raised::of_kind(raised)),
         }),
         // TLC's error for an initial state that leaves a variable unassigned (exit 255, 2102)
         V::InitError {
@@ -1395,6 +1408,7 @@ fn verdict(
             } else {
                 Raised::Error
             },
+            keep_call_stack: KeepCallStack::Kept,
         }),
         V::TemporalError { property, message } => Verdict::Error(EvalError::Temporal {
             property,

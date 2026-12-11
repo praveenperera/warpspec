@@ -34,8 +34,9 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::check_order::{
-    LevelTotals, NextStateOutcome, OrderedStep, OrderedStop, PrunedCheck, PrunedSafety, StepConfig,
-    walk_next_state_solutions,
+    KeepCallStack, LevelTotals, NextStateOutcome, OrderedStep, OrderedStop, PrunedCheck, PrunedSafety,
+    SafetyStop, StepConfig, is_fatal_invariant, keep_call_stack_after, walk_next_state_solutions,
+    with_keep_call_stack,
 };
 pub(crate) use crate::check_order::{
     ActionFail, AtomRaised, InitFailure, StepTo, atom_error, atom_name, atom_overflow,
@@ -116,15 +117,39 @@ struct Expansion<St, K> {
     succ_err: u32,
     /// The first error reading the spilled runs, which ends the search
     io: Option<color_eyre::eyre::Report>,
+    /// What TLC's liveness step on the source state an ordered search halted on did to
+    /// `keepCallStack`
+    keep_call_stack: KeepCallStack,
 }
 
 impl<St, K: FpKey> Expansion<St, K> {
     fn new() -> Self {
-        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), dbits: Vec::new(), chash: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, halt: None, building: false, atom_err: 0, ordered_atom: None, succ_err: 0, io: None }
+        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), dbits: Vec::new(), chash: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, halt: None, building: false, atom_err: 0, ordered_atom: None, succ_err: 0, io: None, keep_call_stack: KeepCallStack::Kept }
     }
 
     fn bytes(&self) -> usize {
         self.runs.capacity() * size_of::<(u32, usize, usize)>() + (self.fps.capacity() * K::WORDS + self.ebits.capacity() + self.dbits.capacity() + self.chash.capacity()) * 8 + self.fresh_ix.capacity() * 4 + self.fresh.capacity() * size_of::<St>()
+    }
+}
+
+/// Whether the failure an ordered search halted at while expanding `s` from registers `from`,
+/// as `out` records it, is one TLC records with `keepCallStack` set, so it would replay `s`:
+/// an error computing a successor or in a constraint, an invariant's, or a `[][A]_v`
+/// conjunct's. A violation, a deadlock or a successor left outside the encoding is not
+fn halt_replays<P: Spec>(out: &Expansion<P::St, P::Fp>, s: &P::St, from: &crate::generated::ExpandFrom) -> bool {
+    match out.action {
+        Some((ActionFail::Error(_), ..)) => return true,
+        Some((ActionFail::Violated(_), ..)) => return false,
+        None => {}
+    }
+    if out.err & ERR_DEADLOCK != 0 {
+        false
+    } else if out.err & ERR_INVARIANT != 0 {
+        is_fatal_invariant(out.inv)
+    } else if out.err & ERR_ENCODING != 0 {
+        matches!(SafetyStop::of_overflow::<P>(s, from).0, SafetyStop::Raised)
+    } else {
+        false
     }
 }
 
@@ -268,6 +293,11 @@ impl<P: Spec> EdgeSink<'_, P> {
         // TLC checks a new successor's invariants as it generates it, before the `[][A]_v`
         // conjuncts on the step to it, and stops at the first that fails (Worker.addElement).
         // A state the map lacks may be one a run holds, which is not new
+        // TLC puts each kept successor in the state's `SetOfStates` before checking its
+        // invariants (`Worker.isSeenState`), so its liveness step reads one that fails them
+        if real && self.ordered && self.ordered_next_fps.insert(if P::meta().view { state_key::<P::Fp>(t.as_ref()) } else { fp }) {
+            self.ordered_next.push(*t);
+        }
         let mut ordered_added = false;
         if real && self.ordered && fresh && self.unspilled(fp) && self.checked.lock().unwrap_or_else(PoisonError::into_inner).insert(fp) {
             ordered_added = true;
@@ -278,9 +308,6 @@ impl<P: Spec> EdgeSink<'_, P> {
                 return;
             }
             self.ordered_fresh.push(*t);
-        }
-        if real && self.ordered && self.ordered_next_fps.insert(if P::meta().view { state_key::<P::Fp>(t.as_ref()) } else { fp }) {
-            self.ordered_next.push(*t);
         }
         let e = P::live_step(&self.cur, t, real && self.safety, &mut self.out.ebits[at..]);
         if e != 0 && self.out.atom_err == 0 {
@@ -411,6 +438,8 @@ struct Replayed<St> {
     /// The new states found that fail a check, which TLC adds before it checks them but
     /// never queues
     unqueued: u64,
+    /// What TLC's liveness step on the state whose expansion stopped did to `keepCallStack`
+    keep_call_stack: KeepCallStack,
 }
 
 /// Tracks one safety-temporal check's product with the explored state graph during BFS,
@@ -817,6 +846,7 @@ fn replay_level<P: Spec>(
     );
     let mut queue = 0u64;
     let mut safety_temporal = None;
+    let mut keep_call_stack = KeepCallStack::Kept;
     let mut a = lo;
     while a < hi && !step.stopped() && safety_temporal.is_none() {
         let b = (a + CHUNK).min(hi);
@@ -829,6 +859,8 @@ fn replay_level<P: Spec>(
             let n = P::successors(&s, false, &mut step);
             step.finish_state(&s, n, &from);
             if step.stopped() {
+                // TLC runs the state's liveness step whatever stopped its successors
+                keep_call_stack = step.keep_call_stack(&s, lo == 0)?;
                 queue = (hi - 1 - (a + i)) as u64 + step.added;
                 break;
             }
@@ -867,6 +899,7 @@ fn replay_level<P: Spec>(
         distinct: step.added,
         queue,
         unqueued: step.unqueued,
+        keep_call_stack,
     })
 }
 
@@ -1546,6 +1579,7 @@ fn explore<P: Spec>(
         let mut pruned = 0;
         let mut action = None;
         let mut halt = None;
+        let mut halt_keep = KeepCallStack::Kept;
         let mut atom_err = 0;
         let mut ordered_atom = None;
         let mut succ_err = 0;
@@ -1607,6 +1641,18 @@ fn explore<P: Spec>(
                         if sink.uncounted && crate::generated::overflow_counts::<P>(&s, &from) {
                             sink.out.gen_all += 1;
                         }
+                        // TLC's liveness step runs on the state whose expansion stopped, and
+                        // an error there leaves no replay of it to run
+                        if ordered && sink.out.halt.is_some_and(|h| h.src == id) && halt_replays::<P>(sink.out, &s, &from) {
+                            let fp0 = if P::meta().view { state_key::<P::Fp>(s.as_ref()) } else { nodes.fp::<P>(&s) };
+                            if sink.ordered_next_fps.insert(fp0) {
+                                sink.ordered_next.push(s);
+                            }
+                            match keep_call_stack_after::<P>(&s, lo == 0, &sink.ordered_next) {
+                                Ok(keep) => sink.out.keep_call_stack = keep,
+                                Err(e) => sink.out.io = sink.out.io.take().or(Some(e)),
+                            }
+                        }
                         // in an ordered search, finish this source state's atom checks before
                         // moving on to the next source state in the level, keeping each
                         // solution's action, source-state and tableau checks together
@@ -1666,6 +1712,9 @@ fn explore<P: Spec>(
                     atom_err = p.atom_err;
                 }
                 ordered_atom = ordered_atom.or(p.ordered_atom);
+                if p.halt.is_some() {
+                    halt_keep = p.keep_call_stack;
+                }
                 if succ_err == 0 {
                     succ_err = p.succ_err;
                 }
@@ -1816,6 +1865,8 @@ fn explore<P: Spec>(
         tot.distinct = g.states() as u64;
         let mut action_stop = None;
         let mut action_depth = None;
+        // what TLC's liveness step on the state whose step failed a `[][A]_v` conjunct did
+        let mut action_keep = KeepCallStack::Kept;
         // the depth an ordered search that halted reports, TLC's state-graph depth there
         let mut halt_depth = None;
         let report_safety_temporal = |prop: &'static str, trace_ids: Vec<u32>, reported: &Totals, stop_json: Option<Value>, g: Rec, text: Option<&mut Option<String>>| -> Result<Value> {
@@ -1873,13 +1924,14 @@ fn explore<P: Spec>(
             match r.stop {
                 Some(OrderedStop::Safety(stop)) => {
                     crate::progress::stopped(Some(at));
-                    stop.check::<P>(err | ierr, first_failure(iinv, pruned))?
+                    stop.check::<P>(err | ierr, first_failure(iinv, pruned)).map_err(|e| with_keep_call_stack(e, r.keep_call_stack))?
                 }
                 Some(OrderedStop::Action { fail: f, src_id: from, to, .. }) => {
                     action_depth = Some(depth);
                     crate::progress::stopped(Some(at));
                     action_stop = crate::progress::last_level();
                     action = Some((f, from, to));
+                    action_keep = r.keep_call_stack;
                 }
                 Some(OrderedStop::Atom { raised, src_id: src }) => {
                     crate::progress::stopped(Some(at));
@@ -1918,7 +1970,10 @@ fn explore<P: Spec>(
                     action_stop = crate::progress::last_level();
                 }
             }
-            check::<P>(err | ierr, first_failure(iinv, pruned))?;
+            check::<P>(err | ierr, first_failure(iinv, pruned)).map_err(|e| with_keep_call_stack(e, halt_keep))?;
+            if halt.is_some() {
+                action_keep = halt_keep;
+            }
         } else {
             // an error generating a successor (an overflow, say) leaves the graph without a
             // step; the invariants' verdicts and deadlock are the search by orbits'
@@ -1929,11 +1984,14 @@ fn explore<P: Spec>(
         if let Some((fail, from, to)) = action.filter(|_| safety) {
             let counts = (g.states(), g.edges());
             let g = g.finish(mem)?;
-            let (status, head) = fail.verdict::<P>(|| match to {
+            let (mut status, head) = fail.verdict::<P>(|| match to {
                 StepTo::Kept(t) => Fault::from_code(P::step_fault(&g.state::<P>(from), &t)),
                 // the pruned step's code says which error the conjunct raised
                 StepTo::Pruned { error, .. } => error,
             })?;
+            if action_keep == KeepCallStack::Cleared {
+                status["keep_call_stack"] = json!(KeepCallStack::CLEARED_WIRE);
+            }
             // keep `tot.depth` at the expanded level for `run_counted`'s caller (`explore`),
             // while reporting TLC's state-graph depth at the stop
             let reported = Totals { depth: action_depth.unwrap_or(tot.depth), ..*tot };

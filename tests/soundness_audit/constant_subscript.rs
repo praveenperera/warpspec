@@ -7,6 +7,8 @@
 //! Folding such an atom to its value once gave a liveness violation (exit 13) or a pass (exit
 //! 0) there, or a refusal where TLC decides. TLC's answers are from TLC 2026.11.28
 
+use serde_json::Value;
+
 use crate::harness::AUTO_COLD;
 use crate::support::{check, write_spec};
 
@@ -25,48 +27,47 @@ const fn exits(interp: i32, auto: i32, jit: i32, rustc: i32) -> Exits {
 
 /// PROPERTYs on which TLC stops with a division by zero (exit 255) on the first step it reads
 /// the atom on, after 2 states generated, 2 distinct and 1 left on the queue, its trace the
-/// initial state: the compiled engines raise it there as TLC does, and tier 0, which cannot
-/// word it as TLC does, refuses
+/// initial state: every engine raises it there as TLC does
 const FAILING: &[(&str, &str, Exits)] = &[
     (
         "angle over a failing subscript",
         "[]<><<Next>>_(1 \\div 0)",
-        exits(1, 255, 255, 255),
+        exits(255, 255, 255, 255),
     ),
     (
         "ENABLED over a failing subscript",
         "[]<>(ENABLED <<Next>>_(1 \\div 0))",
-        exits(1, 255, 255, 255),
+        exits(255, 255, 255, 255),
     ),
     (
         "WF over a failing subscript",
         "WF_(1 \\div 0)(Next) => []<>(x = 1)",
-        exits(1, 255, 255, 255),
+        exits(255, 255, 255, 255),
     ),
     (
         "SF over a failing subscript",
         "SF_(1 \\div 0)(Next) => []<>(x = 7)",
-        exits(1, 255, 255, 255),
+        exits(255, 255, 255, 255),
     ),
     (
         "square over a failing action",
         "<>[][Bad]_(0) /\\ <>(x = 0)",
-        exits(1, 255, 255, 255),
+        exits(255, 255, 255, 255),
     ),
     (
         "ENABLED over a failing action",
         "[]<>(ENABLED <<Bad>>_(0))",
-        exits(1, 255, 255, 255),
+        exits(255, 255, 255, 255),
     ),
     (
         "WF over a failing action",
         "WF_(0)(Bad) => []<>(x = 1)",
-        exits(1, 255, 255, 255),
+        exits(255, 255, 255, 255),
     ),
     (
         "SF over a failing action",
         "SF_(0)(Bad) => []<>(x = 1)",
-        exits(1, 255, 255, 255),
+        exits(255, 255, 255, 255),
     ),
 ];
 
@@ -125,7 +126,11 @@ fn run(cases: &[(&str, &str, Exits)]) {
                 }
                 255 => {
                     assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}: {v}");
-                    let bfs = &v["compiled_bfs"];
+                    // tier 0's totals where it stopped, the compiled search's otherwise
+                    let bfs = match &v["stopped_bfs"] {
+                        Value::Null => &v["compiled_bfs"],
+                        at => at,
+                    };
                     assert_eq!(
                         (&bfs["generated"], &bfs["distinct"], &bfs["queue"]),
                         (&2.into(), &2.into(), &1.into()),

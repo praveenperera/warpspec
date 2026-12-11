@@ -1220,6 +1220,7 @@ pub fn describe(v: &Verdict) -> String {
             action,
             raised,
             stage,
+            ..
         }) => {
             let with = action
                 .as_ref()
@@ -1251,7 +1252,9 @@ pub fn describe(v: &Verdict) -> String {
             Some(a) => format!("Error: Successor state is not completely specified by action {a} of the next-state relation."),
             None => "Error: Successor state is not completely specified by the next-state action.".to_string(),
         },
-        Verdict::Error(EvalError::ActionProperty { property, raised }) => match raised {
+        Verdict::Error(EvalError::ActionProperty {
+            property, raised, ..
+        }) => match raised {
             Raised::Assert => format!("Error: Evaluating action property {property} failed: the first argument of Assert evaluated to FALSE."),
             Raised::Error | Raised::Module | Raised::Undefined => format!("Error: Evaluating action property {property} failed."),
         },

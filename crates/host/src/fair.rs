@@ -18,7 +18,7 @@ use std::time::Instant;
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
-use crate::check_order::{ActionFail, OrderedStep, OrderedStop, StepConfig};
+use crate::check_order::{ActionFail, KeepCallStack, OrderedStep, OrderedStop, StepConfig, with_keep_call_stack};
 use crate::fairstep::{self, At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
     AtomAt, Fault, GenSink, LiveCheck, SPEC_ERRORS, SafetyStop, Spec, check, mask_deadlock, summary,
@@ -364,6 +364,8 @@ struct Firsts {
     /// then never reaches
     stopped: Option<SafetyStop>,
     atom: Option<FirstAtom>,
+    /// What TLC's liveness step on the state whose expansion stopped did to `keepCallStack`
+    keep_call_stack: KeepCallStack,
     /// The successors generated and emitted up to the first failure, and the new states met
     /// by then, the one that fails included, as TLC adds a state before it checks it
     gen_all: u64,
@@ -380,8 +382,9 @@ struct Firsts {
 /// on one host thread through [`OrderedStep`]. The sweeps record in no fixed order, so the
 /// pass replays the levels up to a failing one to report what the Tarjan pass would; this
 /// runs only when one fails. `checks` is the recording's, so the replay sees the pruned steps
-/// it saw
-fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
+/// it saw. An atom that leaves the encoding in the liveness step on the stopped state stops
+/// the run, as it does anywhere else in the pass
+fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Result<Firsts> {
     let mut seen = HashSet::new();
     let mut level: Vec<P::St> = P::init()
         .iter()
@@ -402,11 +405,16 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
         );
         let target = d + 1 == depth;
         let mut queue = 0u64;
+        let mut keep_call_stack = KeepCallStack::Kept;
         for (i, s) in level.iter().enumerate() {
             step.begin_state(*s, i as u32);
             let from = crate::generated::ExpandFrom::now::<P>();
             let n = P::successors(s, false, &mut step);
             step.finish_state(s, n, &from);
+            // TLC runs the state's liveness step whatever stopped its successors
+            if target && step.stopped() {
+                keep_call_stack = step.keep_call_stack(s, d == 0)?;
+            }
             step.check_next_state_atoms(s, d == 0);
             if target && step.stopped() {
                 queue = step.totals_at_stop(d + 1, 0, 0, (level.len() - 1 - i) as u64).queue;
@@ -440,11 +448,12 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
             distinct: step.added,
             queue,
             stop_new: step.unqueued > 0,
+            keep_call_stack,
         };
         level = step.next;
     }
 
-    f
+    Ok(f)
 }
 
 /// Stops on a full recording buffer, naming the flag that sizes it
@@ -588,7 +597,7 @@ pub fn run<P: Spec, D: Dev>(
         // so is the level after one whose new state raised an error TLC meets only as it
         // expands that state
         if err != 0 || any_live || pending {
-            let f = firsts::<P>(tot.depth, checks, deadlock);
+            let f = firsts::<P>(tot.depth, checks, deadlock)?;
             tot.gen_all = gen_all0 + f.gen_all;
             tot.gen_in = gen_in0 + f.gen_in;
             tot.distinct = hi + f.distinct;
@@ -602,7 +611,7 @@ pub fn run<P: Spec, D: Dev>(
             };
             if let Some(stop) = f.stopped {
                 crate::progress::stopped(Some(at));
-                stop.check::<P>(err, inv_code(c[ctl::INV]))?;
+                stop.check::<P>(err, inv_code(c[ctl::INV])).map_err(|e| with_keep_call_stack(e, f.keep_call_stack))?;
             }
             match f.action {
                 Some((k, true)) => {
@@ -633,6 +642,9 @@ pub fn run<P: Spec, D: Dev>(
                         let property = P::meta().live.action[k].0;
                         let mut v = json!({"status": "property_error", "kind": "action", "property": property, "raised": raised});
                         v["violation"] = json!({"kind": "action property error", "name": property});
+                        if f.keep_call_stack == KeepCallStack::Cleared {
+                            v["keep_call_stack"] = json!(KeepCallStack::CLEARED_WIRE);
+                        }
                         let mut out = report(&tot, v, c[ctl::EDGES], None);
                         if let Some(snap) = crate::progress::last_level() {
                             out["stopped_bfs"] = snap;
@@ -1926,7 +1938,7 @@ mod tests {
             failed("property_violated", "Second", 2, 2)
         );
         assert_eq!(
-            firsts::<live_action_order::Params>(1, PrunedChecks::Checked, true),
+            firsts::<live_action_order::Params>(1, PrunedChecks::Checked, true).expect("no atom leaves the encoding"),
             Firsts {
                 action: Some((1, true)),
                 gen_all: 1,
@@ -1943,7 +1955,7 @@ mod tests {
             failed("property_violated", "Prop", 2, 2)
         );
         assert_eq!(
-            firsts::<live_pure_order::Params>(1, PrunedChecks::Checked, true),
+            firsts::<live_pure_order::Params>(1, PrunedChecks::Checked, true).expect("no atom leaves the encoding"),
             Firsts {
                 action: Some((0, true)),
                 gen_all: 1,
@@ -1968,7 +1980,7 @@ mod tests {
         );
         // Second is the cfg's second invariant, code 2, met at the level's first successor
         assert_eq!(
-            firsts::<live_safety_order::Params>(1, PrunedChecks::Checked, true),
+            firsts::<live_safety_order::Params>(1, PrunedChecks::Checked, true).expect("no atom leaves the encoding"),
             Firsts {
                 stopped: Some(SafetyStop::Invariant(2)),
                 gen_all: 1,
@@ -2031,10 +2043,10 @@ mod tests {
         // steps must not name it, or it would report a failure the recording never saw
         type P = pruned_seq_prop::Params;
         let (depth, action) = (1..=16)
-            .find_map(|d| firsts::<P>(d, PrunedChecks::Checked, true).action.map(|a| (d, a)))
+            .find_map(|d| firsts::<P>(d, PrunedChecks::Checked, true).expect("no atom leaves the encoding").action.map(|a| (d, a)))
             .expect("the pruned step fails within 16 levels");
         assert_eq!(action, (0, false));
-        assert_eq!(firsts::<P>(depth, PrunedChecks::Unchecked, true).action, None);
+        assert_eq!(firsts::<P>(depth, PrunedChecks::Unchecked, true).expect("no atom leaves the encoding").action, None);
     }
 
     #[test]

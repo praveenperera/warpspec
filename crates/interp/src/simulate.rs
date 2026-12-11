@@ -9,6 +9,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Instant;
+use warpspec_abi::check_order::KeepCallStack;
 
 use serde_json::json;
 use warpspec_abi::check_order::{
@@ -476,6 +477,8 @@ fn run_inner(
                                 action: e.action.map(|a| a.to_string()),
                                 message: f.message().to_string(),
                                 cause,
+                                // the simulator runs no liveness step
+                                keep_call_stack: KeepCallStack::Kept,
                             },
                             stats: SimStats {
                                 traces_completed,
@@ -747,6 +750,7 @@ fn step_failure(
                     action: Some(act.name.to_string()),
                     message: f.message().to_string(),
                     cause,
+                    keep_call_stack: KeepCallStack::Kept,
                 },
                 render_sim_trace(
                     prog,

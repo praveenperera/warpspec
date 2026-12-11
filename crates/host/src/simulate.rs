@@ -1221,7 +1221,7 @@ fn stopped<P: Spec>(safety: crate::init_order::Safety, initial: bool, states: Ve
 
     // TLC's simulator stops on an initial state's invariant error with exit 255; marking
     // `initial` lets the CLI tell an initial-state error apart even under `--no-trace`
-    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), raised_on: if initial { RaisedOn::Initial } else { RaisedOn::Kept }, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None })
+    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), raised_on: if initial { RaisedOn::Initial } else { RaisedOn::Kept }, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default() })
 }
 
 // the tests run compiled-in generated models, which only a non-sweep build in the repository lists

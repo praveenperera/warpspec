@@ -1131,6 +1131,10 @@ pub struct Stopped {
     /// on and what TLC's replay of the state it was expanding met there, which may decide
     /// the exit ([`warpspec_abi::check_order::later_invariant_error_exit`])
     pub(crate) replay: Option<(u32, crate::check_order::ReplaySeen)>,
+    /// What TLC's liveness step on the state the search stopped expanding did to its
+    /// `keepCallStack`: a cleared flag skips TLC's replay, so the error's recorded code gives
+    /// the exit ([`warpspec_abi::check_order::KeepCallStack`])
+    pub keep_call_stack: crate::check_order::KeepCallStack,
 }
 
 /// What TLC had counted where an error stopped its breadth-first search
@@ -1225,7 +1229,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
             // `traced` settles where TLC meets an invariant's failure
             let raised_on = if matches!(cause, Cause::Invariant { .. }) { RaisedOn::Unknown } else { RaisedOn::Kept };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default() }))
         }
         None => check_err(err),
     }
@@ -1457,6 +1461,7 @@ pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init
                 init_item: Some(stop.item),
                 cutoff: cutoff.map(Cutoff::Init),
                 replay: None,
+                keep_call_stack: Default::default(),
             }))
         }
         None => check_err(stop.fail.err),
@@ -1734,8 +1739,11 @@ pub(crate) fn traced<P: Spec>(
     }
     // TLC expands the state again where an invariant raised on a kept successor, and the
     // first error that replay throws gives the exit; a breadth-first stop no one-worker search
-    // placed is placed now, with TLC's totals there, which count the states the replay keeps
+    // placed is placed now, with TLC's totals there, which count the states the replay keeps.
+    // Where its liveness step on the state raised first there is no replay, and the totals
+    // stand at the stop
     if stop.raised_on == RaisedOn::Kept
+        && stop.keep_call_stack == crate::check_order::KeepCallStack::Kept
         && let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause
         && !matches!(&stop.replay, Some((c, _)) if *c == code)
     {

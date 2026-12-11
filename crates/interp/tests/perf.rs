@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use warpspec_abi::check_order::KeepCallStack;
 use warpspec_interp::{Limits, NextCause, Options, Pruner, Report, Stop, Verdict, check};
 
 fn path(name: &str, ext: &str) -> PathBuf {
@@ -130,6 +131,7 @@ fn constraint_asked_before_the_successor_is_built_answers_as_tlc() {
             message: "The first argument of Assert evaluated to FALSE; the second argument was:\n\"x is too big\""
                 .into(),
             cause: NextCause::ConstraintAssert(Pruner::Constraint),
+            keep_call_stack: KeepCallStack::Kept,
         }
     );
     assert_eq!((d, g), (6, 11));
@@ -137,7 +139,7 @@ fn constraint_asked_before_the_successor_is_built_answers_as_tlc() {
     // TLC reports the action's error
     let (v, d, g) = early("EarlyConFailing");
     assert!(
-        matches!(&v, Verdict::NextError { action: Some(a), message, cause: NextCause::Eval }
+        matches!(&v, Verdict::NextError { action: Some(a), message, cause: NextCause::Eval, .. }
             if a == "Failing" && message.contains("CHOOSE")),
         "{v:?}"
     );

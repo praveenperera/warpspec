@@ -1178,6 +1178,10 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                 if let (Some(o), Some((_, r))) = (out.as_object_mut(), stop.replay.as_ref()) {
                     o.insert("replay".into(), r.json());
                 }
+                // a liveness step that raised on the stopped state, so TLC replays nothing
+                if let (Some(o), check_order::KeepCallStack::Cleared) = (out.as_object_mut(), stop.keep_call_stack) {
+                    o.insert("keep_call_stack".into(), check_order::KeepCallStack::CLEARED_WIRE.into());
+                }
                 // the error TLC raises printing the trace, after the states before its last
                 if let (Some(o), Some(r)) = (out.as_object_mut(), stop.rebuild) {
                     o.insert("trace_rebuild".into(), r.name().into());

@@ -14,8 +14,8 @@ use std::collections::{BTreeSet, HashSet};
 use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 pub use warpspec_abi::check_order::{
-    CheckMode, ContinueExitPolicy, ErrorLatch, InitStep, InvariantScan, ParentStep, PrunedCheck,
-    PrunedRaise, ReplayCheck, ReplayFalse, SuccStep, is_fatal_invariant,
+    CheckMode, ContinueExitPolicy, ErrorLatch, InitStep, InvariantScan, KeepCallStack, ParentStep,
+    PrunedCheck, PrunedRaise, ReplayCheck, ReplayFalse, SuccStep, is_fatal_invariant,
 };
 use warpspec_abi::RaisedKind;
 
@@ -606,6 +606,25 @@ pub(crate) fn first_next_state_atom_err<P: Spec>(
     match walk_next_state_solutions::<P, ()>(s0, s0_init, next_states, |_| Ok(None)) {
         Ok(NextStateOutcome::Atom(err)) => Some(err),
         _ => None,
+    }
+}
+
+/// What TLC's liveness step on `s0` does to `keepCallStack` once an error that kept it set
+/// stopped the expansion of `s0` ([`KeepCallStack`]): `LiveCheck.addNextState` over
+/// `next_states`, the successors TLC put in its `SetOfStates` before the stop in generation
+/// order, then `s0`. An atom that leaves the state encoding there stops the run as the pass
+/// stops on one anywhere else, as warpspec cannot tell whether TLC raises
+pub(crate) fn keep_call_stack_after<P: Spec>(
+    s0: &P::St,
+    s0_init: bool,
+    next_states: &[P::St],
+) -> Result<KeepCallStack> {
+    let Some(raised) = first_next_state_atom_err::<P>(s0, s0_init, next_states) else {
+        return Ok(KeepCallStack::Kept);
+    };
+    match Raised::of(raised.fault::<P>()) {
+        Some(_) => Ok(KeepCallStack::Cleared),
+        None => Err(atom_overflow::<P>(raised.base::<P>(), raised.code)),
     }
 }
 
@@ -1631,6 +1650,15 @@ pub(crate) fn with_replay(mut e: Report, stop: SafetyStop, replay: Option<Replay
     e
 }
 
+/// `e`, a stop the one-worker search placed, carrying what TLC's liveness step on the state
+/// it stopped expanding did to `keepCallStack`
+pub(crate) fn with_keep_call_stack(mut e: Report, keep: KeepCallStack) -> Report {
+    if let Some(s) = e.downcast_mut::<crate::generated::Stopped>() {
+        s.keep_call_stack = keep;
+    }
+    e
+}
+
 /// Shared level-boundary stop gate for the spill tier (`spill::search` and `spill::resume`):
 /// enforces Init check -> post-Init `init_error` on the seed level, then caches one-worker
 /// `recount_stop` across repeated checks of a later failing level.
@@ -2079,6 +2107,9 @@ pub(crate) struct OrderedStep<P: Spec, FNew, FFp, FNextFp> {
     pub stop_state: Option<P::St>,
     /// Whether TLC's replay kept a new state
     replay_kept: bool,
+    /// The new states counted and those never queued when TLC's replay began, which its
+    /// totals keep where its liveness step leaves no replay to run
+    pre_replay: Option<(u64, u64)>,
 }
 
 impl<P: Spec, FNew, FFp, FNextFp> OrderedStep<P, FNew, FFp, FNextFp>
@@ -2123,6 +2154,7 @@ where
             nonfatal_invs: BTreeSet::new(),
             stop_state: None,
             replay_kept: false,
+            pre_replay: None,
         }
     }
 
@@ -2287,6 +2319,39 @@ where
         }
     }
 
+    /// What TLC's liveness step on `s`, whose expansion stopped, does to `keepCallStack`
+    /// ([`keep_call_stack_after`]). Only an error TLC records with the flag set has a replay
+    /// for the step to skip: one computing a successor or in a constraint, an invariant's, or a
+    /// `[][A]_v` conjunct's; a violation or a deadlock keeps it as it stands
+    pub(crate) fn keep_call_stack(&mut self, s: &P::St, s_is_init: bool) -> Result<KeepCallStack> {
+        let replayed = match self.stop {
+            Some(OrderedStop::Safety(SafetyStop::Raised)) => true,
+            Some(OrderedStop::Safety(SafetyStop::Invariant(code))) => is_fatal_invariant(code),
+            Some(OrderedStop::Action { fail: ActionFail::Error(_), .. }) => true,
+            Some(
+                OrderedStop::Safety(SafetyStop::Deadlock | SafetyStop::Overflow)
+                | OrderedStop::Action { fail: ActionFail::Violated(_), .. }
+                | OrderedStop::Atom { .. },
+            )
+            | None => false,
+        };
+        if !replayed {
+            return Ok(KeepCallStack::Kept);
+        }
+        self.next_states_with_stutter(s);
+        let keep = keep_call_stack_after::<P>(s, s_is_init, &self.cur_next)?;
+        // TLC never runs the replay this machine ran past the stop, so its totals are the
+        // stop's
+        if keep == KeepCallStack::Cleared
+            && let Some((added, unqueued)) = self.pre_replay.take()
+        {
+            self.added = added;
+            self.unqueued = unqueued;
+            self.replay = Replay::Off;
+        }
+        Ok(keep)
+    }
+
     /// Computes TLC's exact BFS totals at this stop.
     #[inline]
     pub(crate) fn totals_at_stop(
@@ -2332,6 +2397,15 @@ where
         }
         let fp = (self.fp_of)(t);
         let added = (self.is_new)(fp);
+        // TLC puts every successor both constraints keep in the state's `SetOfStates` as it
+        // finds it seen or not (`Worker.isSeenState`), before its invariants and `[][A]_v`
+        // conjuncts, so one that fails them is among the steps its liveness step reads
+        if !replaying && self.cfg.collect_cur_next {
+            let nfp = (self.next_fp_of)(t, fp);
+            if self.cur_next_fps.insert(nfp) {
+                self.cur_next.push(*t);
+            }
+        }
         if added {
             self.added += 1;
             let c = P::invariants_hold(t);
@@ -2359,6 +2433,7 @@ where
                     self.stop = Some(OrderedStop::Safety(SafetyStop::Invariant(c)));
                     self.stop_state = Some(*t);
                     if self.cfg.replay_on_inv_eval_error {
+                        self.pre_replay = Some((self.added, self.unqueued));
                         self.replay = Replay::after::<P>(c);
                         self.replay_failing_step(t);
                     }
@@ -2401,16 +2476,8 @@ where
         if replaying && added {
             self.replay_kept = true;
         }
-        if !replaying {
-            if added && self.cfg.keep_next {
-                self.next.push(*t);
-            }
-            if self.cfg.collect_cur_next {
-                let nfp = (self.next_fp_of)(t, fp);
-                if self.cur_next_fps.insert(nfp) {
-                    self.cur_next.push(*t);
-                }
-            }
+        if !replaying && added && self.cfg.keep_next {
+            self.next.push(*t);
         }
     }
 

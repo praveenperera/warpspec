@@ -2579,6 +2579,7 @@ fn failure(
                 EvalError::ActionProperty {
                     property,
                     raised: Raised::Assert,
+                    ..
                 } => within(
                     2113,
                     format!("Evaluating action property {property} failed."),
@@ -2591,6 +2592,7 @@ fn failure(
                 EvalError::ActionProperty {
                     property,
                     raised: Raised::Error | Raised::Module | Raised::Undefined,
+                    ..
                 } => error(
                     2113,
                     format!("Evaluating action property {property} failed."),

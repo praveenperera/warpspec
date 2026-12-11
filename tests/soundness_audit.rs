@@ -78,6 +78,8 @@ mod assigned;
 #[path = "soundness_audit/startup_checks.rs"]
 mod startup_checks;
 
+#[path = "soundness_audit/liveness_after_stop.rs"]
+mod liveness_after_stop;
 #[path = "soundness_audit/liveness_atoms.rs"]
 mod liveness_atoms;
 

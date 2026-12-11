@@ -18,7 +18,9 @@
 use serde_json::{Value, json};
 
 use crate::generator::{GenFlags, Ints};
-use crate::outcome::{CheckStage, EvalError, Failure, OverflowSite, Raised, Verdict};
+use crate::outcome::{
+    CheckStage, EvalError, Failure, KeepCallStack, OverflowSite, Raised, Verdict,
+};
 
 /// The `--int-bits` the generator uses when it is not given
 pub const DEFAULT_INT_BITS: u32 = 5;
@@ -180,6 +182,7 @@ pub fn fingerprint_error(verdict: &Verdict, cause: Option<&Cause>) -> Option<Ver
                 action: action.clone(),
                 raised: Raised::Error,
                 stage: CheckStage::Next,
+                keep_call_stack: KeepCallStack::Kept,
             }))
         }
         _ => None,

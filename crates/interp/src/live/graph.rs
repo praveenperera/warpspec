@@ -8,8 +8,11 @@
 //! and a parent's outgoing step atoms, source-state atoms (`OrderOfSolution.checkState` and
 //! fairness `ENABLED`), and newly kept successors' tableau atoms (`TableauLiveChecker`) once
 //! all of the parent's successors pass their safety and deadlock checks, matching TLC
-//! (`ModelChecker.addElement` / `ModelChecker.doNext`); an error in one is TLC's, which it
-//! words its own way, so the interpreter declines the spec rather than word it
+//! (`ModelChecker.addElement` / `ModelChecker.doNext`). An error in one there is declined, as
+//! the search then asks [`Recorder::step_faults`] which atoms TLC's step raises in for
+//! certain: those give TLC's error, and one only a tableau atom on a new successor raises
+//! stays declined. TLC runs the same step on a state whose expansion an error stopped, which
+//! decides whether it replays the state
 //!
 //! Under a VIEW a node stands for every state of its view, the first the search kept, and a
 //! step to a state of a view already kept is an edge to that view's node. TLC keeps an edge
@@ -635,6 +638,65 @@ impl<'p> Recorder<'p> {
     }
 }
 
+/// The errors TLC's liveness step (`LiveCheck.addNextState`) may raise as it checks a state it
+/// expanded, each with the label of the atom that raised it
+#[derive(Default)]
+pub(crate) struct StepFaults {
+    /// Raised by an atom TLC evaluates there whatever the others give: a step atom on a step
+    /// (`OrderOfSolution.checkAction`) or a source atom on the state (`checkState`, with the
+    /// fairness `ENABLED`)
+    pub certain: Vec<(String, Fault)>,
+    /// Raised by a tableau atom on a new successor, which TLC evaluates only where the node's
+    /// literals before it hold
+    pub conditional: Vec<(String, Fault)>,
+}
+
+impl<'p> Recorder<'p> {
+    /// The successors of the state being expanded, as far as it went: each kept state with,
+    /// under a VIEW, the state the step reached
+    pub fn pending_steps(&self) -> Vec<(u32, Option<List<Value>>)> {
+        (0..self.pending.len())
+            .map(|i| (self.pending[i].0, self.pending[i].2.clone()))
+            .collect()
+    }
+
+    /// [`StepFaults`] of TLC's liveness step on `s`, expanded into the kept successors
+    /// `steps`, seen or new, with the stuttering step among them, of which `fresh` are new.
+    /// Every atom is evaluated, as tier 0 cannot tell which TLC reaches first
+    pub fn step_faults(
+        &self,
+        m: &Machine<'p>,
+        s: &List<Value>,
+        steps: &[List<Value>],
+        fresh: &[List<Value>],
+    ) -> StepFaults {
+        let mut out = StepFaults::default();
+        for t in steps {
+            for &k in &self.plan.used_step {
+                let a = &self.plan.step[k];
+                if let Err(f) = eval_step_raw(m, a, s, t) {
+                    out.certain.push((a.label.clone(), f));
+                }
+            }
+        }
+        for &k in &self.plan.source_atoms {
+            let a = &self.plan.state[k];
+            if let Err(f) = eval_state_raw(m, a, s) {
+                out.certain.push((a.label.clone(), f));
+            }
+        }
+        for t in fresh {
+            for &k in &self.plan.tableau_atoms {
+                let a = &self.plan.state[k];
+                if let Err(f) = eval_state_raw(m, a, t) {
+                    out.conditional.push((a.label.clone(), f));
+                }
+            }
+        }
+        out
+    }
+}
+
 /// An atom's evaluation, with no effect allowed and any error the interpreter's refusal
 fn guarded<T>(m: &Machine<'_>, a: &Atom<'_>, f: impl FnOnce() -> R<T>) -> R<T> {
     let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
@@ -683,29 +745,39 @@ fn eval_state_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
 /// evaluates A first and compares v only where A is false, so an error in A is met on every
 /// step
 fn eval_step<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -> R<bool> {
-    guarded(m, a, || {
-        let env = fresh(&a.env);
-        let step = Ctx::succ(Some(s), St::Full(t));
-        match a.kind {
-            AtomKind::Angle { act, sub } => {
-                if same(m, sub, &env, St::Full(s), St::Full(t))? {
-                    return Ok(false);
-                }
-                m.bool(act, &env, &step)
+    guarded(m, a, || eval_step_body(m, a, s, t))
+}
+
+/// [`eval_step`], keeping the fault it raised, with no effect allowed
+fn eval_step_raw<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -> R<bool> {
+    let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
+    let r = eval_step_body(m, a, s, t);
+    m.effects.set(was);
+    r
+}
+
+fn eval_step_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -> R<bool> {
+    let env = fresh(&a.env);
+    let step = Ctx::succ(Some(s), St::Full(t));
+    match a.kind {
+        AtomKind::Angle { act, sub } => {
+            if same(m, sub, &env, St::Full(s), St::Full(t))? {
+                return Ok(false);
             }
-            AtomKind::Square { act, sub } => {
-                if m.bool(act, &env, &step)? {
-                    return Ok(true);
-                }
-                same(m, sub, &env, St::Full(s), St::Full(t))
-            }
-            // tier 0 checks a PROPERTY's top-level [][A]_v as an action property, never as
-            // an atom
-            AtomKind::Pred(_) | AtomKind::Enabled { .. } | AtomKind::Implied { .. } => {
-                unreachable!("a state atom among the step atoms")
-            }
+            m.bool(act, &env, &step)
         }
-    })
+        AtomKind::Square { act, sub } => {
+            if m.bool(act, &env, &step)? {
+                return Ok(true);
+            }
+            same(m, sub, &env, St::Full(s), St::Full(t))
+        }
+        // tier 0 checks a PROPERTY's top-level [][A]_v as an action property, never as an
+        // atom
+        AtomKind::Pred(_) | AtomKind::Enabled { .. } | AtomKind::Implied { .. } => {
+            unreachable!("a state atom among the step atoms")
+        }
+    }
 }
 
 /// Whether `sub` has one value on `s` and on `t`

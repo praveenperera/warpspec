@@ -596,6 +596,7 @@ mod tests {
                 action: Some("Div".into()),
                 raised: Raised::Module,
                 stage: CheckStage::Next,
+                keep_call_stack: Default::default(),
             }),
         );
         let run = d.simulation.as_ref().unwrap().run.as_ref().unwrap();
@@ -674,6 +675,7 @@ mod tests {
                 action: Some("Step".into()),
                 raised: Raised::Error,
                 stage: CheckStage::Constraint,
+                keep_call_stack: Default::default(),
             }),
         );
         assert_eq!(

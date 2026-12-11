@@ -26,7 +26,8 @@
 //!   `<>[]P`, `[]<>P`, `P ~> Q`, `IF` and boolean absorption with undefined atoms and
 //!   constant-folding temporal branches, nested `IF`s with temporal arms, `WF` and `SF` inside
 //!   a property, constant quantifiers, constant parts that raise as TLC builds the tableau,
-//!   and labels, beside `Next` and `Inv` evaluation errors
+//!   labels, and `WF` and `SF` over an action whose `ENABLED` raises, beside `Next` and `Inv`
+//!   evaluation errors
 //! - `tlcget-key`: `TLCGet` of an argument that is no string or nonnegative integer, constant
 //!   or drawn from the state, in an invariant on a kept or a pruned successor, a CONSTRAINT,
 //!   an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on
@@ -1271,8 +1272,9 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
 /// Temporal properties covering phase/classification parity (`L :: []P` vs `[]P`, `[][](P)`,
 /// `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`, `<>[]P`, `[]<>P`, `P ~> Q`), constant-folding
 /// `IF` branches and boolean absorption with undefined atoms, nested `IF`s with temporal
-/// arms, fairness inside a property, constant quantifiers, constant parts that raise and
-/// labels, beside `Next` and `Inv` evaluation errors
+/// arms, fairness inside a property, constant quantifiers, constant parts that raise,
+/// labels, and fairness over an action whose `ENABLED` raises, beside `Next` and `Inv`
+/// evaluation errors
 fn temporal_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["temporal"]);
     let m = rng.range(3, 4);
@@ -1297,12 +1299,7 @@ fn temporal_spec(rng: &mut Rng) -> TextSpec {
     features.insert(next_feat);
     let _ = writeln!(body, "Next == {next}");
 
-    if rng.chance(1, 3) {
-        features.insert("weak_fairness");
-        let _ = writeln!(body, "Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)");
-    } else {
-        let _ = writeln!(body, "Spec == Init /\\ [][Next]_vars");
-    }
+    let weak = rng.chance(1, 3);
 
     let (inv, inv_feat) = match rng.below(10) {
         0..=5 => (format!("x < {}", m + 1), "inv_ok"),
@@ -1443,6 +1440,29 @@ fn temporal_spec(rng: &mut Rng) -> TextSpec {
     };
     features.insert(prop_feat);
     let _ = writeln!(body, "Prop == {prop}");
+
+    // fairness over an action whose ENABLED raises on the one state its CASE has no arm for,
+    // where Next may raise too: TLC's liveness step evaluates it on every state it expands,
+    // one an error stopped included. Drawn last, so the draws before it are the seed's own
+    let fairness = if weak {
+        features.insert("weak_fairness");
+        " /\\ WF_vars(Next)".to_string()
+    } else {
+        let raising = match rng.below(4) {
+            0 => Some(("WF", "wf_raising_enabled")),
+            1 => Some(("SF", "sf_raising_enabled")),
+            _ => None,
+        };
+        match raising {
+            Some((kind, feat)) => {
+                features.insert(feat);
+                let _ = writeln!(body, "Fair == CASE x # {} -> x' = 0", rng.range(1, 2));
+                format!(" /\\ {kind}_vars(Fair)")
+            }
+            None => String::new(),
+        }
+    };
+    let _ = writeln!(body, "Spec == Init /\\ [][Next]_vars{fairness}");
 
     TextSpec {
         module: wrap("", &body),
@@ -1661,6 +1681,8 @@ mod tests {
                     "labeled_dia",
                     "labeled_conjuncts",
                     "labeled_leads_to",
+                    "wf_raising_enabled",
+                    "sf_raising_enabled",
                 ][..],
             ),
             (

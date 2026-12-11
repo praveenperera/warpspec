@@ -25,8 +25,9 @@ struct Case {
     inv: &'static str,
     prop: &'static str,
     exit: i32,
-    /// Tier 0's exit: it refuses (1) where TLC stops with an error, as it cannot word it, and
-    /// where it reaches an atom error TLC's node short-circuits past
+    /// Tier 0's exit: TLC's error where an atom TLC evaluates on the state it expands raises
+    /// it, and a refusal (1) where it reaches an atom error TLC's node may short-circuit past
+    /// or cannot plan the PROPERTY
     tier0: i32,
     counts: (u64, u64, u64),
 }
@@ -193,7 +194,7 @@ const CASES: &[Case] = &[
         inv: "x < 4",
         prop: "[]((\\E i \\in {} : x = i) \\/ <>Bad)",
         exit: 255,
-        tier0: 1,
+        tier0: 255,
         counts: (2, 2, 1),
     },
     Case {
@@ -427,7 +428,12 @@ fn a_boolean_constant_beside_a_predicate_keeps_tlc_s_tableau_nodes() {
                             .contains(&v["error"]["kind"].as_str().unwrap_or_default()),
                         "{at}: {v}"
                     );
-                    &v["compiled_bfs"]
+                    // tier 0 stops itself, the compiled pipeline after a hand-off
+                    if v["stopped_bfs"].is_null() {
+                        &v["compiled_bfs"]
+                    } else {
+                        &v["stopped_bfs"]
+                    }
                 }
                 _ => &v["stats"],
             };

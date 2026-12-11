@@ -8,9 +8,10 @@ use serde::ser::{SerializeMap, Serializer};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use warpspec_abi::RaisedKind;
+pub use warpspec_abi::check_order::KeepCallStack;
 use warpspec_abi::check_order::{
-    CheckMode, ContinueExitPolicy, ReplayCheck, ReplayOutcome, later_invariant_error_exit,
-    replay_exit,
+    CheckMode, ContinueExitPolicy, DoNextError, ReplayCheck, ReplayOutcome,
+    later_invariant_error_exit, replay_exit,
 };
 use warpspec_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
 pub use warpspec_trace::gen_meta::TemporalFailure;
@@ -230,8 +231,14 @@ pub enum EvalError {
     InitInvariant(String),
     /// Evaluating the named invariant raised an error on a successor CONSTRAINT or
     /// ACTION_CONSTRAINT prunes; `cause` records which TLC exception class TLC's BFS
-    /// call-stack replay catches (`Assert` -> exit 14, `Module` -> exit 255, `Eval` -> exit 75)
-    PrunedInvariant { name: String, cause: PrunedCause },
+    /// call-stack replay catches (`Assert` -> exit 14, `Module` -> exit 255, `Eval` -> exit 75),
+    /// unless the liveness step on the state it came from cleared `keep_call_stack`, which
+    /// leaves the code TLC recorded for the invariant (exit 76)
+    PrunedInvariant {
+        name: String,
+        cause: PrunedCause,
+        keep_call_stack: KeepCallStack,
+    },
     /// Evaluating the named invariant raised an error on an initial state during simulation,
     /// where TLC exits 255 after generating all initial states
     SimInitInvariant(String),
@@ -240,11 +247,14 @@ pub enum EvalError {
     /// temporal state predicate as TLC computes Init again after another one raised
     InitAtom(String),
     /// Computing a successor raised an error TLC raises too, with the action the
-    /// counterexample trace names and the check stage where it ran
+    /// counterexample trace names and the check stage where it ran. A breadth-first check
+    /// exits as TLC's replay raises it again, unless the liveness step on the state cleared
+    /// `keep_call_stack`, which leaves the code TLC recorded for it
     Next {
         action: Option<String>,
         raised: Raised,
         stage: CheckStage,
+        keep_call_stack: KeepCallStack,
     },
     /// Computing a successor raised an error inside an action composition `A \cdot B`,
     /// which TLC raises as its general error (exit 255), with the action the trace names
@@ -252,8 +262,14 @@ pub enum EvalError {
     /// A successor of the named action leaves a variable unassigned, which TLC generates and
     /// then rejects: `Successor state is not completely specified` (its exit 75)
     Incomplete { action: Option<String> },
-    /// Evaluating a PROPERTY's `[][A]_v` conjunct on a step raised an error
-    ActionProperty { property: String, raised: Raised },
+    /// Evaluating a PROPERTY's `[][A]_v` conjunct on a step raised an error, which a
+    /// breadth-first check exits on as TLC's replay raises it again, unless the liveness step
+    /// on the state the step leaves cleared `keep_call_stack` (exit 13)
+    ActionProperty {
+        property: String,
+        raised: Raised,
+        keep_call_stack: KeepCallStack,
+    },
     /// Evaluating the named atom of a temporal PROPERTY or a fairness condition raised an
     /// error as the liveness checks evaluated it on a state or a step, while TLC's search
     /// expanded a state. With what it raised, TLC stops with that error and the behavior up to
@@ -363,25 +379,44 @@ impl EvalError {
             },
             Self::InvariantLevel(_) => 76,
             Self::Tautology => 77,
-            Self::Next { raised, .. } => match (bfs, raised) {
-                (true, Raised::Assert) => 14,
-                (true, Raised::Error | Raised::Undefined) => 75,
-                (true, Raised::Module) | (false, _) => 255,
+            Self::Next {
+                raised,
+                keep_call_stack,
+                ..
+            } => match (bfs, keep_call_stack, raised) {
+                (true, KeepCallStack::Cleared, _) => DoNextError::Next.recorded_exit(raised.kind()),
+                (true, KeepCallStack::Kept, Raised::Assert) => 14,
+                (true, KeepCallStack::Kept, Raised::Error | Raised::Undefined) => 75,
+                (true, KeepCallStack::Kept, Raised::Module) | (false, ..) => 255,
             },
-            Self::ActionProperty { raised, .. } => match (bfs, raised) {
-                (true, Raised::Assert) => 14,
-                (true, Raised::Error | Raised::Undefined) => 75,
-                (true, Raised::Module) => 255,
-                (false, _) => 13,
+            Self::ActionProperty {
+                raised,
+                keep_call_stack,
+                ..
+            } => match (bfs, keep_call_stack, raised) {
+                (true, KeepCallStack::Cleared, _) => {
+                    DoNextError::ActionProperty.recorded_exit(raised.kind())
+                }
+                (true, KeepCallStack::Kept, Raised::Assert) => 14,
+                (true, KeepCallStack::Kept, Raised::Error | Raised::Undefined) => 75,
+                (true, KeepCallStack::Kept, Raised::Module) => 255,
+                (false, ..) => 13,
             },
             Self::LivenessAtom { raised, .. } => match raised {
                 Some(Raised::Assert) => 14,
                 Some(Raised::Error | Raised::Module | Raised::Undefined) | None => 255,
             },
-            Self::PrunedInvariant { cause, .. } => match cause {
-                PrunedCause::Eval => 75,
-                PrunedCause::Assert => 14,
-                PrunedCause::Module => 255,
+            Self::PrunedInvariant {
+                cause,
+                keep_call_stack,
+                ..
+            } => match (keep_call_stack, cause) {
+                (KeepCallStack::Cleared, _) => {
+                    DoNextError::PrunedInvariant.recorded_exit(cause.kind())
+                }
+                (KeepCallStack::Kept, PrunedCause::Eval) => 75,
+                (KeepCallStack::Kept, PrunedCause::Assert) => 14,
+                (KeepCallStack::Kept, PrunedCause::Module) => 255,
             },
             Self::Init(_) | Self::InitInvariant(_) | Self::InitView => initial,
             // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL
@@ -512,6 +547,9 @@ impl IntError {
 pub enum InvariantReplay {
     /// It raised no error: it ran through every successor, or ended at a false check
     Quiet,
+    /// TLC ran none, as its liveness step on the state raised first
+    /// ([`KeepCallStack::Cleared`])
+    Skipped,
     /// It raised an error of this class first
     Raised {
         check: ReplayCheck,
@@ -538,6 +576,7 @@ impl InvariantReplay {
     pub fn of_outcome(o: ReplayOutcome) -> Self {
         match o {
             ReplayOutcome::Quiet => Self::Quiet,
+            ReplayOutcome::Skipped => Self::Skipped,
             ReplayOutcome::Raised { check, kind } => Self::Raised { check, kind },
         }
     }
@@ -597,6 +636,7 @@ impl InvariantReplay {
     pub fn outcome(&self) -> Option<ReplayOutcome> {
         match self {
             Self::Quiet => Some(ReplayOutcome::Quiet),
+            Self::Skipped => Some(ReplayOutcome::Skipped),
             Self::Raised { check, kind } => Some(ReplayOutcome::Raised {
                 check: *check,
                 kind: *kind,
@@ -608,7 +648,7 @@ impl InvariantReplay {
     /// Why what it met is not known yet, if it is not
     pub fn unsettled(&self) -> Option<String> {
         match self {
-            Self::Quiet => None,
+            Self::Quiet | Self::Skipped => None,
             Self::Raised { kind, .. } => replay_exit(*kind).is_none().then(|| {
                 "TLC's replay raised an undefined name, whose exit no run has shown".to_string()
             }),
@@ -676,6 +716,17 @@ pub enum PrunedCause {
     Module,
 }
 
+impl PrunedCause {
+    /// Its class as the ABI's check order names it
+    pub fn kind(self) -> RaisedKind {
+        match self {
+            Self::Eval => RaisedKind::Core,
+            Self::Assert => RaisedKind::Assert,
+            Self::Module => RaisedKind::Module,
+        }
+    }
+}
+
 /// Where TLC's integer overflow happened, which decides its exit code
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverflowAt {
@@ -723,6 +774,26 @@ impl Raised {
     /// The error a runner's `raised` field names, where a missing field is a core error
     fn of_field(raised: Option<&str>) -> Self {
         raised.and_then(Self::parse).unwrap_or(Self::Error)
+    }
+
+    /// The error of class `kind`, as the ABI's check order names it
+    pub fn of_kind(kind: RaisedKind) -> Self {
+        match kind {
+            RaisedKind::Assert => Self::Assert,
+            RaisedKind::Core => Self::Error,
+            RaisedKind::Module => Self::Module,
+            RaisedKind::Undefined => Self::Undefined,
+        }
+    }
+
+    /// Its class as the ABI's check order names it
+    pub fn kind(self) -> RaisedKind {
+        match self {
+            Self::Assert => RaisedKind::Assert,
+            Self::Error => RaisedKind::Core,
+            Self::Module => RaisedKind::Module,
+            Self::Undefined => RaisedKind::Undefined,
+        }
     }
 }
 
@@ -844,9 +915,11 @@ impl Failure {
                 name: name.clone(),
                 raised: Box::new(raised.clone()),
             }),
+            // a continued search runs no liveness step, so TLC's replay ran
             Self::PrunedEvaluation { name, cause } => Verdict::Error(EvalError::PrunedInvariant {
                 name: name.clone(),
                 cause: *cause,
+                keep_call_stack: KeepCallStack::Kept,
             }),
             Self::EncodingOverflow(n) => Verdict::EncodingLimit(match n {
                 Some(n) => OverflowSite::Invariant(n.clone()),
@@ -863,6 +936,7 @@ impl Failure {
                 action: action.clone(),
                 raised: *raised,
                 stage: *stage,
+                keep_call_stack: KeepCallStack::Kept,
             }),
             Self::Composed { action } => Verdict::Error(EvalError::Composed {
                 action: action.clone(),
@@ -1907,13 +1981,17 @@ fn classify_runner_stop(stop: &Value, raw: Option<&Value>) -> (Verdict, bool) {
                                 RaisedOn::Pruned => Verdict::Error(EvalError::PrunedInvariant {
                                     name,
                                     cause: PrunedCause::Eval,
+                                    keep_call_stack: keep_call_stack_of(raw),
                                 }),
                                 RaisedOn::Kept | RaisedOn::Unknown => {
                                     Verdict::Error(EvalError::Invariant {
                                         name,
-                                        replay: InvariantReplay::of_runner(
-                                            raw.and_then(|r| r.get("replay")),
-                                        ),
+                                        replay: match keep_call_stack_of(raw) {
+                                            KeepCallStack::Cleared => InvariantReplay::Skipped,
+                                            KeepCallStack::Kept => InvariantReplay::of_runner(
+                                                raw.and_then(|r| r.get("replay")),
+                                            ),
+                                        },
                                     })
                                 }
                             }
@@ -2476,6 +2554,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                     _ => Verdict::Error(EvalError::ActionProperty {
                         property: prop,
                         raised,
+                        keep_call_stack: keep_call_stack_of(Some(v)),
                     }),
                 }
             }
@@ -2562,6 +2641,16 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
     }
 }
 
+/// Whether TLC's liveness step on the stopped state left its replay to run, as the runner's
+/// `keep_call_stack` field in `raw` says; an absent field means it did
+fn keep_call_stack_of(raw: Option<&Value>) -> KeepCallStack {
+    KeepCallStack::from_wire(
+        raw.and_then(|v| v.get("keep_call_stack"))
+            .and_then(Value::as_str),
+    )
+    .unwrap_or_default()
+}
+
 /// The error computing a successor that the trace the runner printed with `raw` names: its
 /// action, and an Assert or another error TLC raises apart from an encoding overflow, which
 /// names the site of its failed check
@@ -2596,11 +2685,13 @@ pub(crate) fn next_failure(raw: Option<&Value>) -> Verdict {
             action: action(),
             raised: Raised::Assert,
             stage: stage(),
+            keep_call_stack: keep_call_stack_of(raw),
         },
         (Some(k), _) if k == EVAL_KIND => EvalError::Next {
             action: action(),
             raised: Raised::of_field(violation.and_then(|v| v["raised"].as_str())),
             stage: stage(),
+            keep_call_stack: keep_call_stack_of(raw),
         },
         (Some(k), site) if k == OVF_KIND => {
             return Verdict::EncodingLimit(OverflowSite::Next {
@@ -2794,6 +2885,7 @@ fn found_of(v: &Value) -> Option<Found> {
                 action,
                 raised,
                 stage,
+                ..
             }) => Failure::Next {
                 action,
                 raised,
@@ -3099,7 +3191,7 @@ mod tests {
         let pruned_inv = r#"{"runner_stop":{"kind":"checker_stop","cause":{"kind":"invariant","invariant_kind":"eval_error","name":"Inv","raised_on":"pruned"},"other_errors":0,"level_overflow":false}}"#;
         assert!(matches!(
             parse_typed_runner(false, pruned_inv, "").verdict,
-            Verdict::Error(EvalError::PrunedInvariant { ref name, cause: PrunedCause::Eval }) if name == "Inv"
+            Verdict::Error(EvalError::PrunedInvariant { ref name, cause: PrunedCause::Eval, .. }) if name == "Inv"
         ));
 
         // Malformed invariant/liveness stop records are rejected as Runner errors, never coerced
@@ -3522,24 +3614,41 @@ mod tests {
 
     /// TLC 1.8's exits, checked against its jar: a breadth-first check exits with the error's
     /// own code, while `-simulate` and `-dfid` raise any error computing a successor as their
-    /// generic error and file a `[][A]_v` conjunct's with liveness
+    /// generic error and file a `[][A]_v` conjunct's with liveness. When the breadth-first
+    /// search's liveness step on the stopped state raised, TLC skips its replay and exits with
+    /// the code it recorded at the stop
     #[test]
     fn exit_codes_follow_tlcs_search_mode() {
-        let next = |raised| EvalError::Next {
+        let next = |raised, keep_call_stack| EvalError::Next {
             action: None,
             raised,
             stage: CheckStage::Next,
+            keep_call_stack,
         };
-        let prop = |raised| EvalError::ActionProperty {
+        let prop = |raised, keep_call_stack| EvalError::ActionProperty {
             property: "P".into(),
             raised,
+            keep_call_stack,
         };
+        let pruned = |cause| EvalError::PrunedInvariant {
+            name: "Inv".into(),
+            cause,
+            keep_call_stack: KeepCallStack::Cleared,
+        };
+        use KeepCallStack::{Cleared, Kept};
         let cases = [
-            (next(Raised::Error), [75, 255, 255]),
-            (next(Raised::Module), [255, 255, 255]),
-            (next(Raised::Assert), [14, 255, 255]),
-            (prop(Raised::Error), [75, 13, 13]),
-            (prop(Raised::Module), [255, 13, 13]),
+            (next(Raised::Error, Kept), [75, 255, 255]),
+            (next(Raised::Module, Kept), [255, 255, 255]),
+            (next(Raised::Assert, Kept), [14, 255, 255]),
+            (prop(Raised::Error, Kept), [75, 13, 13]),
+            (prop(Raised::Module, Kept), [255, 13, 13]),
+            (next(Raised::Error, Cleared), [255, 255, 255]),
+            (next(Raised::Undefined, Cleared), [255, 255, 255]),
+            (next(Raised::Assert, Cleared), [14, 255, 255]),
+            (prop(Raised::Error, Cleared), [13, 13, 13]),
+            (prop(Raised::Assert, Cleared), [13, 13, 13]),
+            (pruned(PrunedCause::Eval), [76, 76, 76]),
+            (pruned(PrunedCause::Assert), [76, 76, 76]),
             (EvalError::Init("f[3]".into()), [75, 255, 75]),
         ];
         for (e, want) in cases {

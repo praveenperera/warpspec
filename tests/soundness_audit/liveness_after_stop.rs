@@ -1,0 +1,228 @@
+//! TLC runs a state's liveness step (`LiveCheck.addNextState`) even once an error stopped the
+//! state's expansion: `Worker.run` records the error, then evaluates the step atoms on the
+//! successors it kept so far and the stutter, the fairness `ENABLED` and other source atoms on
+//! the state, and the tableau atoms on the new successors. Where that step raises too, TLC
+//! clears `keepCallStack`, so it never replays the state, and exits with the code it recorded
+//! at the stop: 255 for an error computing a successor or in a CONSTRAINT (14 for a false
+//! Assert), 76 for an invariant's error, kept or pruned, with the totals at the stop, and 13
+//! for a `[][A]_v` conjunct's. A `WF_vars(A)` whose `ENABLED A` raises on the stopped state
+//! once gave the replay's exit (75) or its totals. TLC's answers are from TLC 2026.11.28
+
+use serde_json::Value;
+
+use crate::harness::AUTO_COLD;
+use crate::support::{check, write_spec};
+
+/// Each backend's exit: interp, a cold check, jit and rustc
+type Exits = [(&'static str, i32); 4];
+
+/// Every engine either gives TLC's verdict or refuses (exit 1)
+const fn exits(interp: i32, auto: i32, jit: i32, rustc: i32) -> Exits {
+    [
+        ("interp", interp),
+        (AUTO_COLD, auto),
+        ("jit", jit),
+        ("rustc", rustc),
+    ]
+}
+
+/// A spec with TLC's exit and its totals: generated, distinct and left on the queue. Each
+/// trace TLC prints is `x = 0` then `x = 1`
+struct Case {
+    name: &'static str,
+    /// The module's definitions after `VARIABLE x`, `vars` and `Init == x = 0`
+    defs: &'static str,
+    cfg: &'static str,
+    exits: Exits,
+    counts: (u64, u64, u64),
+}
+
+const LIVE: &str = "SPECIFICATION Spec\nPROPERTY Live\n";
+
+const CASES: &[Case] = &[
+    Case {
+        name: "an error computing a successor, with WF over the same action",
+        defs: "Next == CASE x = 0 -> x' = 1\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)\n\
+               Live == <>(x = 1)",
+        cfg: LIVE,
+        exits: exits(255, 255, 255, 255),
+        counts: (2, 2, 0),
+    },
+    Case {
+        name: "an error computing a successor, with SF over another action",
+        defs: "A == x < 3 /\\ x' = x + 1\n\
+               B == CASE x = 0 -> x' = 0\n\
+               Next == A \\/ B\n\
+               Spec == Init /\\ [][Next]_vars /\\ SF_vars(B)\n\
+               Live == <>(x = 3)",
+        cfg: LIVE,
+        exits: exits(255, 255, 255, 255),
+        counts: (4, 3, 1),
+    },
+    Case {
+        name: "a step atom raising only on a successor kept before the error",
+        defs: "A == x < 2 /\\ x' = x + 1\n\
+               B == CASE x = 0 -> x' = 0\n\
+               Next == A \\/ B\n\
+               D == x' = 2 /\\ (CASE x = 0 -> TRUE)\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(A)\n\
+               Live == []<><<D>>_vars",
+        cfg: LIVE,
+        exits: exits(255, 255, 255, 255),
+        counts: (4, 3, 1),
+    },
+    Case {
+        name: "an undefined primed variable computing a successor",
+        defs: "A == x < 1 /\\ x' = x + 1\n\
+               B == x = 1 /\\ x' > 3 /\\ x' = 0\n\
+               C == CASE x = 0 -> x' = 0\n\
+               Next == A \\/ B\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
+               Live == <>(x = 1)",
+        cfg: LIVE,
+        exits: exits(255, 255, 255, 255),
+        counts: (2, 2, 0),
+    },
+    Case {
+        name: "an error in a CONSTRAINT",
+        defs: "A == x < 1 /\\ x' = x + 1\n\
+               C == CASE x = 1 -> x' = 0\n\
+               Next == A\n\
+               Cons == CASE x = 0 -> TRUE\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
+               Live == <>(x = 1)",
+        cfg: "SPECIFICATION Spec\nCONSTRAINT Cons\nPROPERTY Live\n",
+        exits: exits(255, 255, 255, 255),
+        counts: (2, 1, 0),
+    },
+    Case {
+        name: "a false Assert computing a successor",
+        defs: "A == x < 1 /\\ x' = x + 1\n\
+               B == x = 1 /\\ Assert(FALSE, \"boom\") /\\ x' = 0\n\
+               C == CASE x = 0 -> x' = 0\n\
+               Next == A \\/ B\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
+               Live == <>(x = 1)",
+        cfg: LIVE,
+        exits: exits(14, 14, 14, 14),
+        counts: (2, 2, 0),
+    },
+    Case {
+        // the compiled models refuse a CONSTRAINT that gives no Boolean on a successor
+        name: "a CONSTRAINT that gives no Boolean",
+        defs: "A == x < 1 /\\ x' = x + 1\n\
+               C == CASE x = 1 -> x' = 0\n\
+               Next == A\n\
+               Cons == IF x = 0 THEN TRUE ELSE 3\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
+               Live == <>(x = 1)",
+        cfg: "SPECIFICATION Spec\nCONSTRAINT Cons\nPROPERTY Live\n",
+        exits: exits(255, 255, 1, 1),
+        counts: (2, 1, 0),
+    },
+    Case {
+        name: "an invariant's error on a pruned successor",
+        defs: "A == x < 1 /\\ x' = x + 1\n\
+               C == CASE x = 1 -> x' = 0\n\
+               Next == A\n\
+               Inv == CASE x = 0 -> TRUE\n\
+               Cons == x = 0\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
+               Live == <>(x = 1)",
+        cfg: "SPECIFICATION Spec\nINVARIANT Inv\nCONSTRAINT Cons\nPROPERTY Live\n",
+        exits: exits(76, 76, 76, 76),
+        counts: (2, 1, 0),
+    },
+    Case {
+        name: "an invariant's error on a kept successor, with no replay to keep the next",
+        defs: "Next == x < 3 /\\ x' \\in {1, 2}\n\
+               C == CASE x = 5 -> x' = 0\n\
+               Inv == CASE x # 1 -> TRUE\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
+               Live == <>(x = 2)",
+        cfg: "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Live\n",
+        exits: exits(76, 76, 76, 76),
+        counts: (2, 2, 0),
+    },
+    Case {
+        name: "an invariant's error on a kept successor, whose replay keeps the next",
+        defs: "Next == x < 3 /\\ x' \\in {1, 2}\n\
+               C == x = 5 /\\ x' = 0\n\
+               Inv == CASE x # 1 -> TRUE\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
+               Live == <>(x = 2)",
+        cfg: "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Live\n",
+        exits: exits(76, 76, 76, 76),
+        counts: (2, 3, 1),
+    },
+    Case {
+        // tier 0 refuses a `[][A]_v` conjunct's error in a breadth-first search
+        name: "an error in a [][A]_v conjunct",
+        defs: "A == x < 1 /\\ x' = x + 1\n\
+               C == CASE x = 1 -> x' = 0\n\
+               Next == A\n\
+               AP == [][CASE x' = 0 -> TRUE]_vars\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
+               Live == <>(x = 1)",
+        cfg: "SPECIFICATION Spec\nPROPERTY Live\nPROPERTY AP\n",
+        exits: exits(1, 13, 13, 13),
+        counts: (2, 2, 0),
+    },
+    Case {
+        name: "an error computing a successor, with no fairness to raise",
+        defs: "Next == CASE x = 0 -> x' = 1\n\
+               Spec == Init /\\ [][Next]_vars\n\
+               Live == <>(x = 1)",
+        cfg: LIVE,
+        exits: exits(75, 75, 75, 75),
+        counts: (2, 2, 0),
+    },
+    Case {
+        name: "an error computing a successor, with WF and no PROPERTY to check",
+        defs: "Next == CASE x = 0 -> x' = 1\n\
+               Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)",
+        cfg: "SPECIFICATION Spec\n",
+        exits: exits(75, 75, 75, 75),
+        counts: (2, 2, 0),
+    },
+];
+
+fn spec(defs: &str) -> String {
+    format!(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC\nVARIABLE x\nvars == <<x>>\nInit == x = 0\n{defs}\n====\n"
+    )
+}
+
+#[test]
+fn an_error_in_the_liveness_step_after_a_stop_skips_tlc_s_replay() {
+    for case in CASES {
+        for (backend, want) in case.exits {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (p, c) = write_spec(dir.path(), "M", &spec(case.defs), case.cfg);
+            let (code, v) = check(&p, &c, backend, &["--no-cache".to_string()]);
+            let at = format!("{} on {backend}", case.name);
+            assert_eq!(code, Some(want), "{at}: {v}");
+            if want == 1 {
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                continue;
+            }
+            // tier 0's totals where it stopped, the compiled search's otherwise
+            let bfs = match &v["stopped_bfs"] {
+                Value::Null => &v["compiled_bfs"],
+                at => at,
+            };
+            let (generated, distinct, queue) = case.counts;
+            assert_eq!(
+                (&bfs["generated"], &bfs["distinct"], &bfs["queue"]),
+                (&generated.into(), &distinct.into(), &queue.into()),
+                "{at}: {v}"
+            );
+            let xs: Vec<&Value> = v["trace"]
+                .as_array()
+                .map(|t| t.iter().map(|s| &s["vars"]["x"]).collect())
+                .unwrap_or_default();
+            assert_eq!(xs, [&Value::from(0), &Value::from(1)], "{at}: {v}");
+        }
+    }
+}

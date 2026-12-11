@@ -179,7 +179,17 @@ fn note_invariants<P: Spec>(found: &mut Found<P::St>, s: &P::St, depth: u64, at:
     let origin = if depth == 1 { RaisedOn::Initial } else { RaisedOn::Kept };
     scan_invariants::<P>(s, CheckMode::Continue.invariant_scan(depth == 1), |code, _| {
         found.note(Failure::Invariant(code), depth, at, origin, None);
+        halt_if_fatal::<P>(Failure::Invariant(code));
     });
+}
+
+/// Halts a model with TLC's runtime operators at a failure TLC's `-continue` stops on, as TLC
+/// stops there, so no later state prints or writes a register; the search goes on muted to
+/// place the failures it ranks
+fn halt_if_fatal<P: Spec>(f: Failure) {
+    if P::meta().runtime.is_some() && fatal(f) {
+        crate::rt::halt();
+    }
 }
 
 /// Hands a state's successors to `inner` and notes the failures TLC's -continue notes on them:
@@ -211,14 +221,21 @@ impl<P: Spec, K: GenSink<P::St>> GenSink<P::St> for Noting<'_, P, K> {
 
     fn overflow(&mut self) {
         self.overflowed = true;
+        halt_if_fatal::<P>(Failure::Overflow);
     }
 
     fn pruned(&mut self, code: u32) {
         let at = self.at;
         self.at.seq += 1;
         match PrunedCheck::parse(code) {
-            PrunedCheck::Invariant { code: c, .. } => self.found.note(Failure::Invariant(c), self.depth + 1, at, RaisedOn::Pruned, Some((self.parent, c))),
-            PrunedCheck::Truncated => self.overflowed = true,
+            PrunedCheck::Invariant { code: c, .. } => {
+                self.found.note(Failure::Invariant(c), self.depth + 1, at, RaisedOn::Pruned, Some((self.parent, c)));
+                halt_if_fatal::<P>(Failure::Invariant(c));
+            }
+            PrunedCheck::Truncated => {
+                self.overflowed = true;
+                halt_if_fatal::<P>(Failure::Overflow);
+            }
             PrunedCheck::Property { .. } => {}
         }
     }
@@ -231,6 +248,7 @@ fn expand_noting<P: Spec, K: GenSink<P::St>>(s: &P::St, inline: bool, deadlock: 
     let mut n = Noting::<P, K> { inner: sink, found: Found::default(), depth, parent: *s, at, overflowed: false, _p: PhantomData };
     if P::successors(s, inline, &mut n) == 0 && deadlock {
         n.found.note(Failure::Deadlock, depth, at, RaisedOn::Kept, None);
+        halt_if_fatal::<P>(Failure::Deadlock);
     }
 
     // TLC meets the state's successors' invariant failures before an error computing one of

@@ -896,3 +896,52 @@ I == PrintT(100 + x)
         assert!(prints(&v).is_empty(), "{b} spill: {v}");
     }
 }
+
+/// TLC's `-continue` stops at an error computing a successor as its stopping run does, so no
+/// state after the failing one prints. TLC (2026.11.28, `-workers 1`, with and without
+/// `-continue`) prints `<<"exp", 0>>` and `<<"exp", 1>>`, then fails on x = 1 with exit 75;
+/// the compiled `--continue` search once went on to print `<<"exp", 2>>`. TLC also prints
+/// `<<"exp", 1>>` again as it replays x = 1 for its error trace, which neither run here
+/// repeats
+#[test]
+fn continue_prints_nothing_past_an_error_computing_a_successor() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE ExpStop ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in {0, 1, 2}
+Next == /\\ PrintT(<<\"exp\", x>>)
+        /\\ x' = IF x = 1 THEN CHOOSE y \\in {} : TRUE ELSE x
+====
+";
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "ExpStop",
+        tla,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for b in BACKENDS {
+        for extra in [&[][..], &["--continue"][..]] {
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--threads",
+                "1",
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(75), "{b} {extra:?}: {v}");
+            assert_eq!(
+                prints(&v),
+                ["<<\"exp\", 0>>", "<<\"exp\", 1>>"],
+                "{b} {extra:?}: {v}"
+            );
+        }
+    }
+}

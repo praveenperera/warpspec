@@ -2767,28 +2767,27 @@ Prop == <>((x = 35 /\ y = 1) => (1 % (x - 35) = 0))
 ====
 "#;
     let earlier_sib_next_cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
-    let r1 = check_temp(
-        "LiveEarlierSiblingNextErr",
-        earlier_sib_next_tla,
-        earlier_sib_next_cfg,
-        &o1,
-        Limits::default(),
-    )
-    .expect("LiveEarlierSiblingNextErr w1 must report NextError");
-    let r4 = check_temp(
-        "LiveEarlierSiblingNextErr",
-        earlier_sib_next_tla,
-        earlier_sib_next_cfg,
-        &o4,
-        Limits::default(),
-    )
-    .expect("LiveEarlierSiblingNextErr w4 must report NextError");
-    assert!(
-        matches!(r1.verdict, Verdict::NextError { .. }),
-        "expected NextError, got {:?}",
-        r1.verdict
-    );
-    assert_same_report("LiveEarlierSiblingNextErr", &r1, &r4);
+    // TLC runs its liveness step on x = 35 after the Next error, and only the tableau atom on
+    // the new (35, 1) raises there, which TLC evaluates only where its node's literals before
+    // it hold, so whether TLC replays x = 35 is unknown and both worker counts decline
+    for o in [&o1, &o4] {
+        let e = check_temp(
+            "LiveEarlierSiblingNextErr",
+            earlier_sib_next_tla,
+            earlier_sib_next_cfg,
+            o,
+            Limits::default(),
+        )
+        .expect_err("LiveEarlierSiblingNextErr must decline");
+        let Stop::Unsupported(m) = e else {
+            panic!("expected Unsupported, got {e:?}");
+        };
+        assert!(
+            m.contains("on a new successor"),
+            "workers={}: {m}",
+            o.workers
+        );
+    }
 
     // 5. Deferred invariants (`TLCGet("level")`) with earlier sibling state-atom error.
     let deferred_inv_tla = r#"---- MODULE LiveDeferredInvEarlierSibling ----
@@ -2894,8 +2893,11 @@ Prop == <>((y = 1 /\ x = 5) => (1 \div (x - 5) = 0))
     let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
         panic!("expected Unsupported liveness atom error");
     };
-    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
-    assert_eq!(m1, m4);
+    // one worker declines the tableau atom TLC may not reach, four decline it from the
+    // parallel flush: both on parent x = 5's error, before x = 35's Inv
+    for m in [&m1, &m4] {
+        assert!(m.contains("The second argument of \\div is 0."), "{m}");
+    }
 
     // 8a. Init ordering with tableau (`<>(...)`): TLC calls `TableauLiveChecker.addInitState`
     //     before initial-state invariants, so the tableau atom error fires first.
@@ -3076,17 +3078,36 @@ Prop == []<>(phase # 1 \/ Len(ToString(2000 + phase)) = 4)
     }
 }
 
+/// Checks that parent 0's step-atom error (`\div 0` in `StepProp`) wins over later errors on
+/// both worker counts: one worker gives TLC's error, as TLC evaluates a step atom whatever the
+/// others give, and four decline it from the parallel flush, which cannot give the totals at
+/// the stop, on the same error. `counts` are TLC's distinct and generated at the stop
+fn step_error_first(name: &str, tla: &str, cfg: &str, counts: Option<(u64, u64)>) {
+    let opts = |workers| Options {
+        workers,
+        ..Options::default()
+    };
+    let r1 = check_temp(name, tla, cfg, &opts(1), Limits::default())
+        .unwrap_or_else(|e| panic!("{name} w1 must give TLC's liveness error: {e:?}"));
+    assert!(
+        matches!(&r1.verdict, Verdict::LivenessError { atom, .. } if atom.starts_with("StepProp")),
+        "{name} w1: {:?}",
+        r1.verdict
+    );
+    if let Some(c) = counts {
+        assert_eq!((r1.stats.distinct, r1.stats.generated), c, "{name} w1");
+    }
+    let Err(Stop::Unsupported(m4)) = check_temp(name, tla, cfg, &opts(4), Limits::default()) else {
+        panic!("{name} w4 must decline the liveness atom error");
+    };
+    assert!(
+        m4.contains("StepProp") && m4.contains("The second argument of \\div is 0."),
+        "{name} w4: {m4}"
+    );
+}
+
 #[test]
 fn parallel_liveness_flush_preserves_cross_parent_step_vs_state_error_order() {
-    let o1 = Options {
-        workers: 1,
-        ..Options::default()
-    };
-    let o4 = Options {
-        workers: 4,
-        ..Options::default()
-    };
-
     // 1. Parent 0 step-atom `\div 0` takes precedence over parent 1 state-atom `% 0` across
     //    a parallel window (>32 initial states), matching single-worker BFS and TLC.
     let cross_parent_tla = r#"---- MODULE LiveCrossParentStepVsState ----
@@ -3103,27 +3124,12 @@ StateProp == []<>(phase = 1 /\ x = 1 => (1 % (x - 1) = 0))
 ====
 "#;
     let cross_parent_cfg = "SPECIFICATION Spec\nPROPERTIES StepProp StateProp\n";
-    let e1 = check_temp(
+    step_error_first(
         "LiveCrossParentStepVsState",
         cross_parent_tla,
         cross_parent_cfg,
-        &o1,
-        Limits::default(),
-    )
-    .expect_err("w1 must refuse on parent 0 step atom");
-    let e4 = check_temp(
-        "LiveCrossParentStepVsState",
-        cross_parent_tla,
-        cross_parent_cfg,
-        &o4,
-        Limits::default(),
-    )
-    .expect_err("w4 must refuse on parent 0 step atom");
-    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
-        panic!("expected Unsupported liveness atom error");
-    };
-    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
-    assert_eq!(m1, m4, "w4 must match w1 step-vs-state error precedence");
+        Some((41, 41)),
+    );
 
     // 2. Within the same parent, TLC (`LiveCheck.addNextState`) evaluates `oos.checkAction`
     //    (`\div 0`) BEFORE `oos.checkState` (`% 0` on `phase = 1`, which is also source-only
@@ -3143,29 +3149,11 @@ StateProp == []<>(phase = 1 /\ x = 0 => (1 % x = 0))
 ====
 "#;
     let same_parent_cfg = "SPECIFICATION Spec\nPROPERTIES StepProp StateProp\n";
-    let e1 = check_temp(
+    step_error_first(
         "LiveSameParentStepBeforeState",
         same_parent_tla,
         same_parent_cfg,
-        &o1,
-        Limits::default(),
-    )
-    .expect_err("w1 must refuse on parent 0 step atom");
-    let e4 = check_temp(
-        "LiveSameParentStepBeforeState",
-        same_parent_tla,
-        same_parent_cfg,
-        &o4,
-        Limits::default(),
-    )
-    .expect_err("w4 must refuse on parent 0 step atom");
-    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
-        panic!("expected Unsupported liveness atom error");
-    };
-    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
-    assert_eq!(
-        m1, m4,
-        "w4 must match w1 within-parent step-before-state order"
+        None,
     );
 
     // 3. Recomputed step-atom error on a non-identical Seen duplicate target of parent 0 also
@@ -3186,27 +3174,12 @@ StateProp == []<>(phase = 1 /\ id = 1 => (1 % (id - 1) = 0))
 ====
 "#;
     let seen_non_id_cfg = "SPECIFICATION Spec\nPROPERTIES StepProp StateProp\n";
-    let e1 = check_temp(
+    step_error_first(
         "LiveSeenNonIdStepBeforeNextParentState",
         seen_non_id_tla,
         seen_non_id_cfg,
-        &o1,
-        Limits::default(),
-    )
-    .expect_err("w1 must refuse on parent 0 retained-state step atom");
-    let e4 = check_temp(
-        "LiveSeenNonIdStepBeforeNextParentState",
-        seen_non_id_tla,
-        seen_non_id_cfg,
-        &o4,
-        Limits::default(),
-    )
-    .expect_err("w4 must refuse on parent 0 retained-state step atom");
-    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
-        panic!("expected Unsupported liveness atom error");
-    };
-    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
-    assert_eq!(m1, m4, "w4 must match w1 on recomputed Seen step atom");
+        None,
+    );
 
     // 4. Parent 0 step-atom `\div 0` takes precedence over parent 1's unsupported Next fault in
     //    the same parallel window.
@@ -3224,29 +3197,11 @@ StepProp == []<><<phase = 0 /\ phase' = 1 /\ x = 0 /\ (1 \div x = 0)>>_vars
 ====
 "#;
     let step_vs_fault_cfg = "SPECIFICATION Spec\nPROPERTY StepProp\n";
-    let e1 = check_temp(
+    step_error_first(
         "LiveStepBeforeLaterFault",
         step_vs_fault_tla,
         step_vs_fault_cfg,
-        &o1,
-        Limits::default(),
-    )
-    .expect_err("w1 must refuse on parent 0 step atom before parent 1 fault");
-    let e4 = check_temp(
-        "LiveStepBeforeLaterFault",
-        step_vs_fault_tla,
-        step_vs_fault_cfg,
-        &o4,
-        Limits::default(),
-    )
-    .expect_err("w4 must refuse on parent 0 step atom before parent 1 fault");
-    let (Stop::Unsupported(m1), Stop::Unsupported(m4)) = (e1, e4) else {
-        panic!("expected Unsupported liveness atom error");
-    };
-    assert!(m1.contains("The second argument of \\div is 0."), "{m1}");
-    assert_eq!(
-        m1, m4,
-        "w4 must match w1 when a later parent hits an unsupported fault"
+        None,
     );
 }
 

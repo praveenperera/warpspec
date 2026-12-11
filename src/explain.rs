@@ -59,6 +59,7 @@ fn site(verdict: &Verdict, tlc_ints: bool) -> Option<Site> {
             action,
             raised: Raised::Error | Raised::Module | Raised::Undefined,
             stage,
+            ..
         }) if tlc_ints => match stage {
             CheckStage::Next => Site::Next {
                 action: action.clone(),
@@ -401,7 +402,7 @@ pub fn apply(
         }
         return Ok(());
     }
-    if let Verdict::Error(EvalError::PrunedInvariant { name, cause }) = verdict {
+    if let Verdict::Error(EvalError::PrunedInvariant { name, cause, .. }) = verdict {
         *cause = classified(name, &found)?;
         return Ok(());
     }

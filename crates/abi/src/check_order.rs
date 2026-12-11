@@ -16,7 +16,9 @@
 //! how many invariants a state's check evaluates ([`InvariantScan`]), which failure a
 //! `--continue` run exits with ([`ContinueExitPolicy`]), and the replay TLC runs once an
 //! error stops the search while it expands a state ([`ReplayRule`], [`ReplayOutcome`]),
-//! whose first raise can replace the error's exit code ([`later_invariant_error_exit`]).
+//! whose first raise can replace the error's exit code ([`later_invariant_error_exit`]), and
+//! which TLC skips where its liveness step on that state raises ([`KeepCallStack`]), leaving
+//! the code the error recorded ([`DoNextError::recorded_exit`]).
 
 use crate::fault::{FaultCause, RaisedKind};
 use crate::packed::{
@@ -523,11 +525,28 @@ pub enum DoNextError {
     PrunedInvariant,
     /// A `[][A]_v` conjunct raised, which TLC checks on every successor, a seen one too
     ActionProperty,
-    /// Computing a successor raised
+    /// Computing a successor raised, or a CONSTRAINT or ACTION_CONSTRAINT on one raised or
+    /// gave no Boolean
     Next,
 }
 
 impl DoNextError {
+    /// The exit for the code TLC records for this error of class `kind` (`setErrState`), which
+    /// is the run's exit where no replay overrides it ([`KeepCallStack::Cleared`]): EC 2111
+    /// (76) for an invariant's and EC 2113 (13) for a `[][A]_v` conjunct's, whatever raised
+    /// them (`Worker.doNextCheckInvariants` and `doNextCheckImplied` hand those codes to
+    /// `doNextEvalFailed`), and for an error computing a successor or in a constraint,
+    /// `ModelChecker.doNextFailed`'s: a false Assert's EC 2132 (14), else EC 1000 or a
+    /// standard module's own code (255)
+    pub const fn recorded_exit(self, kind: RaisedKind) -> u8 {
+        match (self, kind) {
+            (Self::KeptInvariant | Self::PrunedInvariant, _) => 76,
+            (Self::ActionProperty, _) => 13,
+            (Self::Next, RaisedKind::Assert) => 14,
+            (Self::Next, RaisedKind::Core | RaisedKind::Module | RaisedKind::Undefined) => 255,
+        }
+    }
+
     /// Whether the replay meets this same error again before anything else can raise. Every
     /// successor generated before the failing one passed its checks already, and the replay
     /// checks the same ones against a fingerprint set that only grew, so only an error the
@@ -576,12 +595,50 @@ impl ReplayCheck {
     }
 }
 
+/// TLC's `keepCallStack` once an error stopped its breadth-first search while it expanded a
+/// state, which decides whether TLC replays that state. `Worker.run` calls
+/// `doNextCheckLiveness` on the state whatever stopped its successors (offset 182, past the
+/// handler at 128 that records an error computing them), and so runs `LiveCheck.addNextState`
+/// over the successors it put in its `SetOfStates` so far (`Worker.isSeenState`, before their
+/// invariants) and the stuttering step. An error there clears `keepCallStack` (offset 164)
+/// before `Assert.fail` rethrows it, so `ModelChecker.modelCheckImpl` skips its replay (988)
+/// and `AbstractChecker.runTLC` returns the code the stop recorded (165-187):
+/// [`DoNextError::recorded_exit`]. Only a stop that recorded its error with `keepCallStack`
+/// set has a replay to skip: a violation, a deadlock and a successor Next left incomplete
+/// record their exit whatever the liveness step does
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
+pub enum KeepCallStack {
+    /// The flag stands, so TLC replays the state ([`CheckMode::replay_rule`]): the run checks
+    /// no temporal PROPERTY, or the liveness step raised nothing
+    #[default]
+    Kept,
+    /// The liveness step on the state raised an error, so TLC replays nothing
+    Cleared,
+}
+
+impl KeepCallStack {
+    /// The name the runner's JSON gives a cleared flag; a kept one is left out
+    pub const CLEARED_WIRE: &'static str = "cleared";
+
+    /// Parses the runner's `keep_call_stack` field, absent for a kept flag
+    pub fn from_wire(s: Option<&str>) -> Option<Self> {
+        match s {
+            None => Some(Self::Kept),
+            Some(Self::CLEARED_WIRE) => Some(Self::Cleared),
+            Some(_) => None,
+        }
+    }
+}
+
 /// What ended TLC's replay of the state an error stopped the search on
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum ReplayOutcome {
     /// The replay ran through every successor, or ended at a false check, and threw nothing,
     /// so the error's own exit stands
     Quiet,
+    /// TLC ran no replay, as its liveness step on the state raised first
+    /// ([`KeepCallStack::Cleared`]), so the error's own exit stands
+    Skipped,
     /// The replay threw this error first, whose class gives the exit
     Raised {
         check: ReplayCheck,
@@ -624,7 +681,7 @@ pub const fn later_invariant_error_exit(
     };
     match (mode.replay_rule(), replay) {
         (ReplayRule::Override { .. }, ReplayOutcome::Raised { kind, .. }) => replay_exit(kind),
-        (ReplayRule::Override { .. }, ReplayOutcome::Quiet)
+        (ReplayRule::Override { .. }, ReplayOutcome::Quiet | ReplayOutcome::Skipped)
         | (ReplayRule::PrintOnly | ReplayRule::Off, _) => stands,
     }
 }
@@ -1103,6 +1160,38 @@ mod tests {
         for c in [Invariant, PrunedInvariant, ActionProperty, Next] {
             assert_eq!(ReplayCheck::from_wire(c.as_wire()), Some(c));
         }
+    }
+
+    #[test]
+    fn a_liveness_error_on_the_stopped_state_leaves_the_recorded_exit() {
+        use RaisedKind::{Assert, Core, Module, Undefined};
+        // TLC 2026.11.28, `-workers 1`, with a WF whose ENABLED raises on the state the search
+        // stopped expanding: the replay never runs, and each stop exits with its own code
+        let recorded = DoNextError::recorded_exit;
+        // `CASE` with no arm in Next, an undefined prime, a CONSTRAINT's error or no Boolean
+        for kind in [Core, Undefined] {
+            assert_eq!(recorded(DoNextError::Next, kind), 255);
+        }
+        assert_eq!(recorded(DoNextError::Next, Module), 255);
+        assert_eq!(recorded(DoNextError::Next, Assert), 14);
+        // a pruned successor's invariant raises: EC 2111, where the replay would give 75
+        assert_eq!(recorded(DoNextError::PrunedInvariant, Core), 76);
+        assert_eq!(recorded(DoNextError::KeptInvariant, Module), 76);
+        // a `[][A]_v` conjunct raises: EC 2113, where the replay would give 75
+        assert_eq!(recorded(DoNextError::ActionProperty, Core), 13);
+        // a kept successor's invariant: the skipped replay overrides nothing
+        let exit = later_invariant_error_exit;
+        assert_eq!(exit(CheckMode::Bfs, None, ReplayOutcome::Skipped), Some(76));
+        assert_eq!(
+            exit(CheckMode::Continue, Some(Assert), ReplayOutcome::Skipped),
+            Some(14)
+        );
+        assert_eq!(KeepCallStack::from_wire(None), Some(KeepCallStack::Kept));
+        assert_eq!(
+            KeepCallStack::from_wire(Some(KeepCallStack::CLEARED_WIRE)),
+            Some(KeepCallStack::Cleared)
+        );
+        assert_eq!(KeepCallStack::from_wire(Some("kept")), None);
     }
 
     #[test]
