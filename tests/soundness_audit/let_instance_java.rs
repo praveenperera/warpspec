@@ -401,6 +401,96 @@ Inv == LET H == INSTANCE HelperPlain IN H!Check = 2
     );
 }
 
+/// A module-scoped cfg override naming an inheriting module (`Origin` defines `Foo == 1`,
+/// `Helper` extends or instantiates `Origin`, cfg sets `Foo = [Helper] 5` or
+/// `Foo <- [Helper] Five`) overrides `H!Foo` inside `LET H == INSTANCE Helper` in TLC
+/// (confirmed with TLC 2026.12.01: constant-level `Inv == LET H == INSTANCE Helper IN H!Foo = 1`
+/// exits 151, state-level `x = 0 /\ ...` exits 12). Because `H!Foo` has origin `(Origin, Foo)`,
+/// both the interpreter and generator must resolve `[Helper]` through `Scopes` to `(Origin, Foo)`
+/// and refuse cleanly (exit 1) across every backend rather than passing
+#[test]
+fn inherited_module_scoped_cfg_override_inside_let_instance_refuses() {
+    let origin = "---- MODULE Origin ----
+Foo == 1
+====
+";
+    let helper = "---- MODULE Helper ----
+EXTENDS Origin
+Check == Foo
+====
+";
+    let const_val = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == LET H == INSTANCE Helper IN H!Foo = 1
+====
+";
+    assert_verdict(
+        "inherited scoped value override in LET INSTANCE (constant-level Inv)",
+        const_val,
+        &format!("{CFG}CONSTANT Foo = [Helper] 5\n"),
+        &[("Origin", origin), ("Helper", helper)],
+        Verdict::Refused,
+    );
+
+    let state_val = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0 /\\ (LET H == INSTANCE Helper IN H!Foo = 1)
+====
+";
+    assert_verdict(
+        "inherited scoped value override in LET INSTANCE (state-level Inv)",
+        state_val,
+        &format!("{CFG}CONSTANT Foo = [Helper] 5\n"),
+        &[("Origin", origin), ("Helper", helper)],
+        Verdict::Refused,
+    );
+
+    let sub = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Five == 5
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0 /\\ (LET H == INSTANCE Helper IN H!Check = 1)
+====
+";
+    assert_verdict(
+        "inherited scoped replacement override in LET INSTANCE",
+        sub,
+        &format!("{CFG}CONSTANT Foo <- [Helper] Five\n"),
+        &[("Origin", origin), ("Helper", helper)],
+        Verdict::Refused,
+    );
+
+    // bare INSTANCE inheritance (`HelperInst` instantiates `Origin` rather than extending it)
+    let helper_inst = "---- MODULE HelperInst ----
+INSTANCE Origin
+Check == Foo
+====
+";
+    let via_inst = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0 /\\ (LET H == INSTANCE HelperInst IN H!Foo = 1)
+====
+";
+    assert_verdict(
+        "bare-INSTANCE inherited scoped value override in LET INSTANCE",
+        via_inst,
+        &format!("{CFG}CONSTANT Foo = [HelperInst] 5\n"),
+        &[("Origin", origin), ("HelperInst", helper_inst)],
+        Verdict::Refused,
+    );
+}
+
 /// Importing a module via both `EXTENDS Helper` (`origin: None`) and `INSTANCE Helper`
 /// (`origin: Some(...)`) keeps identical definitions equal rather than marking them ambiguous.
 /// Confirmed with TLC 2026.12.01: 1 distinct, 2 generated states (exit 0)

@@ -604,6 +604,37 @@ impl<'a> Scopes<'a> {
             .unwrap_or_default()
     }
 
+    /// Resolves cfg override entries `(module_scope, name)` through `EXTENDS` and bare
+    /// `INSTANCE` inheritance to the `(origin_module, origin_name)` targets they override,
+    /// for guarding `LET INSTANCE` definitions whose `origin` names the defining module rather
+    /// than an inheriting module named in `[Module]`.
+    pub fn let_instance_cfg_overrides<'b>(
+        &self,
+        entries: impl IntoIterator<Item = (Option<&'b str>, &'b str)>,
+    ) -> HashSet<(Option<String>, String)> {
+        let mut out = HashSet::new();
+        for (module, name) in entries {
+            let mut resolved = false;
+            let target_mod = module.unwrap_or_else(|| self.root_name());
+            for decl in self
+                .body_layers(target_mod, name)
+                .into_iter()
+                .chain(self.body(target_mod, name))
+                .chain(self.node(target_mod, name))
+            {
+                resolved = true;
+                out.insert((Some(decl.at.origin_module().to_string()), decl.name.clone()));
+                out.insert((Some(decl.at.owner_module().to_string()), decl.name));
+            }
+            if let Some(m) = module {
+                out.insert((Some(m.to_string()), name.to_string()));
+            } else if !resolved {
+                out.insert((None, name.to_string()));
+            }
+        }
+        out
+    }
+
     /// Whether module `a` reads module `b`, through EXTENDS and INSTANCE at any depth: SANY
     /// finishes `b` first, so TLC applies a cfg override scoped to `a` after one scoped to `b`.
     pub fn reads(&self, a: &str, b: &str) -> bool {
@@ -919,5 +950,28 @@ mod tests {
 
         assert_eq!(scopes.node("Root", "F"), scopes.node("Base", "F"));
         assert_eq!(scopes.body("Root", "F"), scopes.body("Base", "F"));
+    }
+
+    #[test]
+    fn let_instance_cfg_overrides_resolves_inherited_scopes() {
+        let origin = "---- MODULE Origin ----\nFoo == 1\n====\n";
+        let helper = "---- MODULE Helper ----\nEXTENDS Origin\nCheck == Foo\n====\n";
+        let other = "---- MODULE Other ----\nBar == 2\n====\n";
+        let root =
+            "---- MODULE Root ----\nBar == 9\nInv == LET H == INSTANCE Helper IN H!Foo\n====\n";
+        let user = load_modules(
+            "Root",
+            root,
+            &[("Origin", origin), ("Helper", helper), ("Other", other)],
+        );
+        let std = HashMap::new();
+        let scopes = Scopes::new(&user, &std, "Root");
+
+        let resolved = scopes.let_instance_cfg_overrides([(Some("Helper"), "Foo"), (None, "Bar")]);
+        assert!(resolved.contains(&(Some("Origin".into()), "Foo".into())));
+        assert!(resolved.contains(&(Some("Helper".into()), "Foo".into())));
+        assert!(resolved.contains(&(Some("Root".into()), "Bar".into())));
+        assert!(!resolved.contains(&(Some("Other".into()), "Bar".into())));
+        assert!(!resolved.contains(&(None, "Bar".into())));
     }
 }

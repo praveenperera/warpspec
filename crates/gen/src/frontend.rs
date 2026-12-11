@@ -1862,7 +1862,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
         &uses.instance_params,
         &unscoped,
     )?;
-    refuse_cfg_overridden_let_instances(&mut modules, &cfg, &scoped_values);
+    refuse_cfg_overridden_let_instances(&mut modules, &scopes, &cfg, &scoped_values);
     // the others read the body every override leaves, found where `MOD!OP` names it: the
     // spec's modules or the module's own scope beside the root, which no override reaches
     let postconditions_written: Vec<Option<Rc<Def>>> = postconditions_written
@@ -2495,30 +2495,32 @@ fn follow_internal_refs(
 }
 
 /// Rewrites any `LET`-expanded `INSTANCE` definition in `modules` whose `(origin_module,
-/// origin_name)` matches an unscoped or module-scoped cfg override to fail staging if reached,
-/// matching the interpreter's refusal so compiled tiers never bypass cfg overrides inside `LET`
+/// origin_name)` matches a resolved unscoped or module-scoped cfg override to fail staging if
+/// reached, matching the interpreter's refusal so compiled tiers never bypass cfg overrides
+/// inside `LET` (including overrides scoped to an inheriting module via `EXTENDS` or `INSTANCE`)
 fn refuse_cfg_overridden_let_instances(
     modules: &mut [Module],
+    scopes: &subst::Scopes,
     cfg: &cfg::Base,
     scoped_values: &[cfg::ScopedValue],
 ) {
-    let overrides: HashSet<(Option<String>, String)> = cfg
-        .constants
-        .iter()
-        .map(|(n, _)| (None, n.clone()))
-        .chain(cfg.substitutions.iter().map(|(n, _)| (None, n.clone())))
-        .chain(cfg.tables.iter().map(|t| (None, t.name.clone())))
-        .chain(
-            cfg.scoped_substitutions
-                .iter()
-                .map(|(m, n, _)| (Some(m.clone()), n.clone())),
-        )
-        .chain(
-            scoped_values
-                .iter()
-                .map(|s| (Some(s.module.clone()), s.name.clone())),
-        )
-        .collect();
+    let overrides = scopes.let_instance_cfg_overrides(
+        cfg.constants
+            .iter()
+            .map(|(n, _)| (None, n.as_str()))
+            .chain(cfg.substitutions.iter().map(|(n, _)| (None, n.as_str())))
+            .chain(cfg.tables.iter().map(|t| (None, t.name.as_str())))
+            .chain(
+                cfg.scoped_substitutions
+                    .iter()
+                    .map(|(m, n, _)| (Some(m.as_str()), n.as_str())),
+            )
+            .chain(
+                scoped_values
+                    .iter()
+                    .map(|s| (Some(s.module.as_str()), s.name.as_str())),
+            ),
+    );
     if overrides.is_empty() {
         return;
     }

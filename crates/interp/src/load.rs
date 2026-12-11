@@ -1714,6 +1714,9 @@ struct Loader<'a> {
     replaced_defs: HashSet<OpId>,
     /// Names whose cfg `CONSTANT X <- literal/const` replacement was folded into `self.consts`
     replaced_consts: HashSet<String>,
+    /// Resolved `(origin_module, origin_name)` targets overridden in `cfg.constants`, including
+    /// overrides scoped to inheriting modules, so `LET INSTANCE` bindings never bypass them
+    cfg_overrides: HashSet<(Option<String>, String)>,
     /// The parsed syntax trees of the loaded modules beyond the standard ones, nested ones
     /// too, by name, which say where a lowered expression is written ([`Self::locate`])
     parsed: HashMap<String, Rc<warpspec_syntax::ast::Module>>,
@@ -1742,6 +1745,14 @@ impl<'a> Loader<'a> {
         interner: Interner,
     ) -> L<Self> {
         let Scoping { skipped, renamed } = scoping;
+        let cfg_overrides =
+            scopes.let_instance_cfg_overrides(cfg.constants.iter().map(|c| match c {
+                Constant::Value { name, module, .. }
+                | Constant::Replace { name, module, .. }
+                | Constant::Point { name, module, .. } => {
+                    (module.as_ref().map(|m| m.name.as_str()), name.name.as_str())
+                }
+            }));
         let mut l = Loader {
             modules,
             defs: Vec::new(),
@@ -1768,6 +1779,7 @@ impl<'a> Loader<'a> {
             renamed,
             replaced_defs: HashSet::new(),
             replaced_consts: HashSet::new(),
+            cfg_overrides,
             parsed: HashMap::new(),
         };
         for (mi, m) in modules.iter().enumerate() {
@@ -2643,6 +2655,7 @@ impl<'a> Loader<'a> {
                                         op_arity: d.op_arity.clone(),
                                         in_recursive: d.in_recursive,
                                         body: replace_self_whole(&d.body, target, name),
+                                        origin: d.origin.clone(),
                                     })
                                 }
                             })
@@ -2770,6 +2783,7 @@ impl<'a> Loader<'a> {
                                 op_arity: app.op_arity.clone(),
                                 in_recursive: app.in_recursive,
                                 body: new_body,
+                                origin: app.origin.clone(),
                             }),
                         )
                     })
@@ -2787,23 +2801,12 @@ impl<'a> Loader<'a> {
             .collect();
         fresh_names.sort();
         let fresh_names: Vec<String> = fresh_names.into_iter().map(|(_, n)| n).collect();
-        let cfg_overrides: HashSet<(Option<String>, String)> = cfg
-            .constants
-            .iter()
-            .map(|c| match c {
-                Constant::Value { name, module, .. }
-                | Constant::Replace { name, module, .. }
-                | Constant::Point { name, module, .. } => {
-                    (module.as_ref().map(|m| m.name.clone()), name.name.clone())
-                }
-            })
-            .collect();
         let g = Globals {
             vars: &self.vars,
             consts: &self.consts,
             replace: &self.replace,
             replaced_consts: &self.replaced_consts,
-            cfg_overrides: &cfg_overrides,
+            cfg_overrides: &self.cfg_overrides,
             ops: &self.index,
             op_params: &op_params,
             ambiguous: &self.ambiguous,
