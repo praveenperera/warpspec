@@ -90,8 +90,17 @@ fn refuse(why: impl std::fmt::Display) -> Fault {
 #[derive(Clone)]
 pub(crate) struct ScopedProp<'p> {
     pub name: String,
+    pub property: String,
     pub expr: &'p Expr,
     pub env: Env<'p>,
+}
+
+impl ScopedProp<'_> {
+    /// The liveness atom an error evaluating an initial predicate names, as the compiled
+    /// pipeline labels it
+    pub(crate) fn atom(&self) -> String {
+        format!("{}: initial predicate", self.property)
+    }
 }
 
 /// A temporal PROPERTY conjunct ready for `Liveness.parseLiveness`, with its captured
@@ -146,6 +155,7 @@ pub(crate) fn resolve_props<'p>(m: &Machine<'p>) -> Result<ResolvedProps<'p>, St
             .iter()
             .map(|(n, e)| ScopedProp {
                 name: n.clone(),
+                property: n.clone(),
                 expr: e,
                 env: None,
             })
@@ -170,13 +180,19 @@ fn resolve_props_inner<'p>(m: &Machine<'p>, out: &mut ResolvedProps<'p>) -> Resu
         match part {
             PropPart::Always { name, expr } => out.invariants.push(ScopedProp {
                 name: name.clone(),
+                property: name.clone(),
                 expr,
                 env: None,
             }),
-            PropPart::Init { name, expr } => {
+            PropPart::Init {
+                property,
+                name,
+                expr,
+            } => {
                 if !skip {
                     out.init_props.push(ScopedProp {
                         name: name.clone(),
+                        property: property.clone(),
                         expr,
                         env: None,
                     });
@@ -186,6 +202,7 @@ fn resolve_props_inner<'p>(m: &Machine<'p>, out: &mut ResolvedProps<'p>) -> Resu
                 if !skip {
                     out.action_props.push(ScopedProp {
                         name: name.clone(),
+                        property: name.clone(),
                         expr,
                         env: None,
                     });
@@ -376,6 +393,7 @@ fn split_prop<'p>(
                     if !skip {
                         out.init_props.push(ScopedProp {
                             name: name.to_string(),
+                            property: property.to_string(),
                             expr: inner,
                             env: env.clone(),
                         });
@@ -644,6 +662,7 @@ fn split_prop<'p>(
                     if !skip {
                         out.action_props.push(ScopedProp {
                             name: name.to_string(),
+                            property: property.to_string(),
                             expr: &xs[0],
                             env: env.clone(),
                         });
@@ -655,6 +674,7 @@ fn split_prop<'p>(
                     let by = always_expr_name(prog, name, p, env);
                     out.invariants.push(ScopedProp {
                         name: by,
+                        property: property.to_string(),
                         expr: p,
                         env: env.clone(),
                     });
@@ -687,6 +707,7 @@ fn split_prop<'p>(
             if !skip {
                 out.init_props.push(ScopedProp {
                     name: name.to_string(),
+                    property: property.to_string(),
                     expr: e,
                     env: env.clone(),
                 });
@@ -1067,10 +1088,10 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         }
     }
 
-    /// The value of the IF guard `c` as TLC computes it on no state, which short-circuits as
-    /// evaluation does, so `TRUE \/ x = 0` is TRUE: None where it reads a variable, and
-    /// refused where it fails or is no Boolean without reading one, which TLC stops on as it
-    /// builds the tableau
+    /// The value of the IF guard `c` as TLC computes it on no state (`Liveness.astToLiveAppl`):
+    /// TLC evaluates `c` on `TLCState.Empty` inside `try { ... } catch (Exception e) {}` and
+    /// picks a branch only when the result is a Boolean; any exception (reading a variable or
+    /// any evaluation error) or non-Boolean falls through to keeping both branches
     fn guard(&self, c: &'p Expr, env: &Env<'p>) -> Result<Option<bool>, PlanError> {
         let m = self.m;
         let read = m.read_stateless.replace(false);
@@ -1080,14 +1101,15 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         }
         match r {
             Ok(Value::Bool(b)) => Ok(Some(b)),
-            Ok(v) => Err(PlanError::Fault(refuse(format!(
-                "an IF guard that is a {}, no Boolean, which TLC stops on as it builds the tableau",
-                v.describe()
-            )))),
-            Err(f) => Err(PlanError::Fault(refuse(format!(
-                "an IF guard TLC computes on no state as it builds the tableau, which fails: {}",
-                f.message()
-            )))),
+            Ok(_)
+            | Err(
+                Fault::Eval(_)
+                | Fault::Sourced(_)
+                | Fault::Module(_)
+                | Fault::Overflow(_)
+                | Fault::Assert(_),
+            ) => Ok(None),
+            Err(f) => Err(PlanError::Fault(f)),
         }
     }
 

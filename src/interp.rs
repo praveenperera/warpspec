@@ -34,8 +34,7 @@ use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, GenFlags, Ints, Lowering};
 use crate::outcome::{
     BfsTotals, CheckStage, ContinuedRaise, EvalError, EvaluatedOn, InitTotals, InvariantReplay,
-    KeepCallStack, Lasso, PrunedCause, Raised, SearchStats, Stats, Stop, StopKind, StopTotals,
-    Verdict,
+    Lasso, PrunedCause, Raised, SearchStats, Stats, Stop, StopKind, StopTotals, Verdict,
 };
 use crate::report::{Draft, Mode};
 use crate::runtime;
@@ -745,6 +744,12 @@ fn error_message(v: &warpspec_interp::Verdict) -> String {
         V::InvariantError {
             invariant, message, ..
         } => format!("evaluating {invariant}: {message}"),
+        V::InitPropertyError { atom, message, .. } | V::InitTemporalError { atom, message, .. } => {
+            format!("evaluating {atom}: {message}")
+        }
+        V::ActionPropertyError {
+            property, message, ..
+        } => format!("evaluating {property}: {message}"),
         V::NextError { message, .. }
         | V::InitError { message, .. }
         | V::Assumption { message }
@@ -1161,6 +1166,8 @@ fn run(
             ..
         } => false,
         warpspec_interp::Verdict::InvariantError { .. }
+        | warpspec_interp::Verdict::InitPropertyError { .. }
+        | warpspec_interp::Verdict::InitTemporalError { .. }
         | warpspec_interp::Verdict::InitError { .. }
         | warpspec_interp::Verdict::Assumption { .. }
         | warpspec_interp::Verdict::ActionPropertyError { .. }
@@ -1348,6 +1355,19 @@ fn verdict(
             stats: Some(Box::new(stats(s))),
         },
         // TLC raises an error on an initial state while it computes them, exiting 75
+        V::InitPropertyError { atom, .. } => Verdict::Error(EvalError::InitAtom(atom)),
+        V::InitTemporalError { atom, reported, .. } => Verdict::Error(EvalError::InitTemporal {
+            atom,
+            reported: reported.map(|r| match r {
+                warpspec_interp::InitReported::Invariant(n) => {
+                    crate::outcome::InitReported::Invariant(n)
+                }
+                warpspec_interp::InitReported::Property(n) => {
+                    crate::outcome::InitReported::Property(n)
+                }
+            }),
+            raised: None,
+        }),
         V::InvariantError {
             invariant,
             at: InvariantErrorAt::Initial(_),
@@ -1406,6 +1426,11 @@ fn verdict(
             message,
             at: warpspec_interp::InitStep::Incomplete,
         } => Verdict::Error(EvalError::InitIncomplete(message)),
+        // TLC's uncaught RuntimeException printing an unprintable initial state (exit 255)
+        V::InitError {
+            message,
+            at: warpspec_interp::InitStep::Unprintable,
+        } => Verdict::Error(EvalError::InitUnexpected(message)),
         // TLC's error computing the initial states (exit 75), in its words
         V::InitError { message, .. } => {
             Verdict::Error(EvalError::Init(message.trim_end_matches('.').to_string()))
@@ -1419,17 +1444,21 @@ fn verdict(
             }),
             stats: Some(Box::new(stats(s))),
         },
-        // TLC's simulator stops on the property's error with exit 13
         V::ActionPropertyError {
-            property, assert, ..
+            property,
+            cause,
+            keep_call_stack,
+            ..
         } => Verdict::Error(EvalError::ActionProperty {
             property,
-            raised: if assert {
+            raised: if cause.assert() {
                 Raised::Assert
+            } else if cause.module() && (ints == Ints::Tlc || !cause.overflow()) {
+                Raised::Module
             } else {
                 Raised::Error
             },
-            keep_call_stack: KeepCallStack::Kept,
+            keep_call_stack,
         }),
         V::TemporalError { property, failure } => Verdict::Error(EvalError::Temporal {
             property,
@@ -1613,13 +1642,15 @@ fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<B
         // TLC prints no totals for a violation on an initial state
         V::Violated { .. } | V::PropertyViolated { .. } if s.init.is_none() => return None,
         V::InitError {
-            at: InitStep::Incomplete,
+            at: InitStep::Incomplete | InitStep::Unprintable,
             ..
         } => return None,
         V::InvariantError {
             at: InvariantErrorAt::Initial(t),
             ..
         }
+        | V::InitPropertyError { totals: t, .. }
+        | V::InitTemporalError { totals: t, .. }
         | V::InitError {
             at: InitStep::State(t),
             ..

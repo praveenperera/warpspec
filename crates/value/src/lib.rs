@@ -20,8 +20,8 @@ pub mod memory;
 pub mod val;
 
 pub use error::{
-    EVAL_ERROR, EvalErrorKind, Fault, MODULE_MARK, R, eval_error, eval_message, module_error,
-    unmarked,
+    DeferredFault, EVAL_ERROR, EvalErrorKind, Fault, MODULE_MARK, R, eval_error, eval_message,
+    module_error, unmarked,
 };
 pub use kind::{
     Clash, DEFAULT_MAX_SET_SIZE, HasSetRep, LIST_LIMIT, LISTED_SUBSET_BASE, MAX_LISTED,
@@ -33,10 +33,10 @@ pub use memory::{
 };
 pub use val::{
     Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, LazyEval, LazyFilterId, LazyFunId, Listed,
-    Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, cmp, eq, fingerprinted, finite,
-    finite_val, fun_sorted, holds_multi_field_record, holds_unsorted, is_empty_reducible,
-    is_reducible, is_unlisted, lazy_len, materialize, member, model_type, same, set_len,
-    sort_dedup_with, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_size, try_sort_by,
-    union_walk_refused, unsorted_enum, write_str_lit,
+    Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, cmp, eq, failed_filter_error,
+    fingerprinted, finite, finite_val, fun_sorted, holds_multi_field_record, holds_unsorted,
+    is_empty_reducible, is_reducible, is_unlisted, lazy_len, materialize, member, model_type, same,
+    set_len, sort_dedup_with, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_size,
+    try_sort_by, union_walk_refused, unsorted_enum, unsorted_error, write_str_lit,
 };
 pub use warpspec_sema::{Atom, Interner};

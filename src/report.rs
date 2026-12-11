@@ -401,7 +401,9 @@ impl Report {
                         raised: Raised::Error | Raised::Module | Raised::Undefined,
                         ..
                     } => ("action_property_evaluation", None),
-                    EvalError::Init(_) | EvalError::InitIncomplete(_) => ("init_evaluation", None),
+                    EvalError::Init(_)
+                    | EvalError::InitIncomplete(_)
+                    | EvalError::InitUnexpected(_) => ("init_evaluation", None),
                     EvalError::InitPossible { .. } => ("possible_evaluation", None),
                     EvalError::InitView => ("view_evaluation", None),
                     EvalError::NoNextAction => ("no_next_action", None),
@@ -1268,7 +1270,9 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::Temporal { property, failure }) => format!("Error: Evaluating a constant part of the temporal property {property} failed as TLC builds its tableau: {}", failure.message()),
         Verdict::Error(EvalError::Spec(m)) => format!("Error: {m}"),
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
-        Verdict::Error(EvalError::InitIncomplete(m)) => format!("Error: {m}"),
+        Verdict::Error(EvalError::InitIncomplete(m) | EvalError::InitUnexpected(m)) => {
+            format!("Error: {m}")
+        }
         Verdict::Error(EvalError::InitPossible { predicate, message }) => {
             format!("Error: Evaluating _POSSIBLE {predicate} on an initial state failed: {message}.")
         }
@@ -1337,7 +1341,7 @@ pub fn eval_hint(e: &EvalError) -> Option<String> {
         EvalError::InitTemporal { .. } => Some(
             "TLC raises this error too as it adds the initial state to its liveness graph, such as a division by zero or a function applied outside its domain".to_string(),
         ),
-        EvalError::Init(_) | EvalError::InitIncomplete(_) => Some(
+        EvalError::Init(_) | EvalError::InitIncomplete(_) | EvalError::InitUnexpected(_) => Some(
             "TLC stops computing the initial states with this error too; fix the expression Init evaluates".to_string(),
         ),
         EvalError::InitPossible { .. } => Some(

@@ -120,15 +120,52 @@ fn an_error_in_a_lazy_filter_never_answers_otherwise_than_tlc() {
             cfg(true),
         ),
     ];
+    // Cases that tier 0 evaluates directly to TLC's exact verdict (via `Lazy::FailedFilter` +
+    // fingerprint-time normalization) while the compiled backends (`jit`, `rustc`) still refuse
+    let tier0_verdict = |name: &str| match name {
+        "Disabled" => Some((0, Some((1, 1)))),
+        "CountedAlone" => Some((255, None)),
+        _ => None,
+    };
     for (name, tla, cfg) in &cases {
-        assert_verdict(name, tla, cfg, &[], Verdict::Refused);
-        assert_eq!(interp_exit(tla, cfg), Some(1), "{name} on interp");
-        // a stop without an answer prints nothing first
         let dir = tempfile::tempdir().expect("a temp dir");
-        write_spec(dir.path(), "M", tla, cfg);
+        let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
+        for b in BACKENDS {
+            for mode in modes(dir.path(), name) {
+                let (code, v) = check(&spec, &conf, b, &mode);
+                let at = format!("{name} on {b} {mode:?}: {v}");
+                if b == "auto-cold"
+                    && mode.is_empty()
+                    && let Some((want_code, want_counts)) = tier0_verdict(name)
+                {
+                    assert_eq!(code, Some(want_code), "{at}");
+                    if let Some((d, g)) = want_counts {
+                        assert_eq!(v["result"], "ok", "{at}");
+                        assert_eq!(
+                            (
+                                v["stats"]["distinct"].as_u64(),
+                                v["stats"]["generated"].as_u64()
+                            ),
+                            (Some(d), Some(g)),
+                            "{at}"
+                        );
+                    }
+                } else {
+                    assert_eq!(code, Some(1), "{at}");
+                }
+            }
+        }
+        let want_interp = tier0_verdict(name).map_or(1, |(c, _)| c);
+        assert_eq!(interp_exit(tla, cfg), Some(want_interp), "{name} on interp");
+        // a stop without an answer prints nothing first
         for b in BACKENDS.iter().copied().chain(["interp"]) {
             let (code, text) = tlc(dir.path(), b, &["-config", "M.cfg", "M.tla"]);
-            assert_eq!(code, Some(1), "{name} on {b}:\n{text}");
+            let expected = if matches!(b, "auto-cold" | "interp") {
+                want_interp
+            } else {
+                1
+            };
+            assert_eq!(code, Some(expected), "{name} on {b}:\n{text}");
             assert!(!text.contains("SIDE"), "{name} on {b} printed:\n{text}");
         }
     }
@@ -220,11 +257,41 @@ fn a_filter_raises_its_predicate_errors_where_tlc_does() {
         ),
     ];
     for (name, tla, cfg, want) in &cases {
-        assert_verdict(name, tla, cfg, &[], *want);
-        let interp = if *name == "ReusedOutsideTheFilter" {
-            255
+        let dir = tempfile::tempdir().expect("a temp dir");
+        let (spec, conf) = write_spec(dir.path(), "M", tla, cfg);
+        let tier0_passes = matches!(
+            *name,
+            "OverACallTheViewSkips" | "InternedTheViewSkips" | "BoundTheViewSkips"
+        );
+        if tier0_passes {
+            for b in BACKENDS {
+                for mode in modes(dir.path(), name) {
+                    let (code, v) = check(&spec, &conf, b, &mode);
+                    let at = format!("{name} on {b} {mode:?}: {v}");
+                    if b == "auto-cold" && mode.is_empty() {
+                        assert_eq!(code, Some(0), "{at}");
+                        assert_eq!(v["result"], "ok", "{at}");
+                        assert_eq!(
+                            (
+                                v["stats"]["distinct"].as_u64(),
+                                v["stats"]["generated"].as_u64()
+                            ),
+                            (Some(2), Some(2)),
+                            "{at}"
+                        );
+                    } else {
+                        assert_eq!(code, Some(1), "{at}");
+                    }
+                }
+            }
         } else {
-            1
+            assert_verdict(name, tla, cfg, &[], *want);
+        }
+        let interp = match *name {
+            "ReusedOutsideTheFilter" => 255,
+            "NotABoolean" => 75,
+            _ if tier0_passes => 0,
+            _ => 1,
         };
         assert_eq!(interp_exit(tla, cfg), Some(interp), "{name} on interp");
     }
@@ -288,6 +355,14 @@ fn a_walk_tests_a_lazy_filter_as_tlc_does() {
                 assert_eq!((d, g), (*distinct, *generated), "{at}");
             }
         }
-        assert_eq!(interp_exit(&tla, &cfg), Some(1), "{name} on interp");
+        let want_interp = match *name {
+            "WalkedAlone" | "WalkedInUnion" => *exit,
+            _ => 1,
+        };
+        assert_eq!(
+            interp_exit(&tla, &cfg),
+            Some(want_interp),
+            "{name} on interp"
+        );
     }
 }

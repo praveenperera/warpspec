@@ -113,7 +113,7 @@ const CASES: &[Case] = &[
         inv: "x < 4",
         prop: "(<<x>>[2] = 1) \\/ []TRUE",
         exit: 255,
-        tier0: 1,
+        tier0: 255,
         counts: (1, 1, 1),
     },
     Case {

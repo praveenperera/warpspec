@@ -1084,15 +1084,14 @@ fn a_cyclic_definition_under_unchanged_is_refused() {
 }
 
 #[test]
-fn non_enumerable_subseteq_left_operands_are_refused() {
+fn non_enumerable_subseteq_left_operands_raise_tlc_eval_error() {
     // TLC exits 75 ("Attempted to evaluate an expression of form S \subseteq T, but S was not
-    // enumerable") on `Nat \subseteq Int`, `Nat \subseteq Nat`, and `Int \subseteq Int`;
-    // the interpreter refuses rather than answering TRUE
+    // enumerable") on `Nat \subseteq Int`, `Nat \subseteq Nat`, and `Int \subseteq Int`
     for name in ["NatSubsetInt", "NatSubsetNat", "IntSubsetInt"] {
-        let got = run(name);
+        let message = inv_error_on_init(name);
         assert!(
-            matches!(got, Err(Stop::Unsupported(_))),
-            "{name}: expected Unsupported, got {got:?}"
+            message.contains("non-enumerable"),
+            "{name}: unexpected message {message}"
         );
     }
 }
@@ -1101,10 +1100,19 @@ fn non_enumerable_subseteq_left_operands_are_refused() {
 fn seq_empty_stays_non_enumerable_while_keeping_membership_and_finiteness() {
     // TLC exits 75 on enumerating `Seq({})`, `Cardinality(Seq({}))`, and `Seq({}) = {<<>>}`,
     // while accepting `\in`, `IsFiniteSet`, `Seq(S) = Seq(T)`, and finite interval `\subseteq`
+    let r = run("SeqEmptyInit").expect("SeqEmptyInit matches TLC exit 75");
     assert!(
-        matches!(run("SeqEmptyInit"), Err(Stop::Unsupported(_))),
-        "SeqEmptyInit: expected Unsupported"
+        matches!(
+            r.verdict,
+            Verdict::InitError {
+                at: InitStep::Predicate,
+                ..
+            }
+        ),
+        "SeqEmptyInit: expected InitError(Predicate), got {:?}",
+        r.verdict
     );
+    assert_eq!(totals(&r), (None, 0, 0, 0, 0));
     let got = run("SeqEmptyEq");
     assert!(
         matches!(got, Err(Stop::MaybeEval(_))),

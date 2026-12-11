@@ -406,8 +406,15 @@ impl<'p> Recorder<'p> {
     }
 
     /// Records initial state `id`, evaluates its tableau atoms (`LiveCheck.addInitState`),
-    /// and initializes any safety-temporal trackers.
-    pub fn init_state(&mut self, m: &Machine<'p>, id: u32, t: &List<Value>) -> R<()> {
+    /// and initializes any safety-temporal trackers. Returns `Some((atom, fault))` when a
+    /// tableau initial-node state predicate raises a TLC error that `addInitState` is certain
+    /// to reach regardless of literal order; refuses conditional errors behind false literals.
+    pub fn init_state(
+        &mut self,
+        m: &Machine<'p>,
+        id: u32,
+        t: &List<Value>,
+    ) -> R<Option<(String, AtomFault)>> {
         self.admit_state(m, id, t, true)?;
         if self.plan.live_effects {
             let prev_level = m.level.replace(1);
@@ -427,13 +434,98 @@ impl<'p> Recorder<'p> {
             }
             m.level.set(prev_level);
             res?;
-        } else {
-            let at = id as usize * self.sw;
-            for &k in &self.plan.tableau_atoms {
-                if eval_state(m, &self.plan.state[k], t)? {
-                    self.sbits[at + k / 64] |= 1 << (k % 64);
+            let sw = self.sw;
+            let sbits = &self.sbits;
+            for tr in self.safety.iter_mut().flatten() {
+                tr.add_init(id, |a| {
+                    (sbits[id as usize * sw + a as usize / 64] >> (a % 64)) & 1 != 0
+                });
+            }
+            return Ok(None);
+        }
+        let at = id as usize * self.sw;
+        if self.plan.tableau_atoms.is_empty() {
+            let sw = self.sw;
+            let sbits = &self.sbits;
+            for tr in self.safety.iter_mut().flatten() {
+                tr.add_init(id, |a| {
+                    (sbits[id as usize * sw + a as usize / 64] >> (a % 64)) & 1 != 0
+                });
+            }
+            return Ok(None);
+        }
+        let mut results: Vec<Option<Result<bool, AtomFault>>> = vec![None; self.plan.state.len()];
+        let mut any_err: Option<(String, AtomFault)> = None;
+        for &k in &self.plan.tableau_atoms {
+            let r = state_atom_raw(m, &self.plan.state[k], t);
+            match &r {
+                Ok(true) => self.sbits[at + k / 64] |= 1 << (k % 64),
+                Ok(false) => {}
+                Err(f) => {
+                    if any_err.is_none() {
+                        any_err = Some((self.plan.state[k].label.clone(), f.clone()));
+                    }
                 }
             }
+            results[k] = Some(r);
+        }
+        if let Some((first_label, first_err)) = any_err {
+            // Check which erroring atoms TLC's `TableauLiveChecker.addInitState` is certain
+            // to reach: an init node with no false state literal must evaluate every state
+            // literal in it, so any erroring literal on that node is certain.
+            let mut certain: Vec<(usize, &AtomFault)> = Vec::new();
+            for check in &self.plan.checks {
+                for node in &check.tableau.nodes {
+                    if !node.init {
+                        continue;
+                    }
+                    let mut has_false = false;
+                    let mut node_errs = Vec::new();
+                    for &lit in &node.lits {
+                        if (lit & 2) != 0 {
+                            continue;
+                        }
+                        let atom = (lit >> 2) as usize;
+                        let pos = (lit & 1) != 0;
+                        match results.get(atom).and_then(Option::as_ref) {
+                            Some(Ok(val)) if *val != pos => {
+                                has_false = true;
+                                break;
+                            }
+                            Some(Err(f)) => node_errs.push((atom, f)),
+                            _ => {}
+                        }
+                    }
+                    if !has_false {
+                        certain.extend(node_errs);
+                    }
+                }
+            }
+            if certain.is_empty() {
+                return Err(Fault::unsupported(format!(
+                    "an error evaluating the liveness atom {first_label} on an initial state, \
+                     which TLC raises only where its tableau node's literals before it hold: {}",
+                    first_err.fault().message()
+                )));
+            }
+            let (atom0, err0) = certain[0];
+            for &(_, err) in &certain {
+                if matches!(err.fault(), Fault::Unsupported(_) | Fault::MaybeEval(_)) {
+                    return Err(err.fault().clone());
+                }
+            }
+            let sourced0 = matches!(err0.fault(), Fault::Sourced(_));
+            if let Some(&(other, _)) = certain
+                .iter()
+                .find(|(_, e)| matches!(e.fault(), Fault::Sourced(_)) != sourced0)
+            {
+                return Err(Fault::unsupported(format!(
+                    "errors evaluating the liveness atoms {} and {} on an initial state, whose \
+                     TLC replay behavior differs and which may be reached in either order",
+                    self.plan.state[atom0].label, self.plan.state[other].label
+                )));
+            }
+            return Ok(Some((self.plan.state[atom0].label.clone(), err0.clone())));
         }
         let sw = self.sw;
         let sbits = &self.sbits;
@@ -442,7 +534,7 @@ impl<'p> Recorder<'p> {
                 (sbits[id as usize * sw + a as usize / 64] >> (a % 64)) & 1 != 0
             });
         }
-        Ok(())
+        Ok(None)
     }
 
     /// Ends the expansion of `from` following TLC's `LiveCheck.addNextState` schedule
@@ -1422,7 +1514,7 @@ fn enabled<'p>(
     s: &[Value],
 ) -> R<bool> {
     let mut found = false;
-    witnesses(m, act, env, s, &mut |t| {
+    witnesses(m, act, env, St::Full(s), &mut |t| {
         let partial = matches!(t, St::Partial(next) if next.iter().any(Option::is_none));
         match same(m, sub, env, St::Full(s), t) {
             Ok(true) => Ok(true),

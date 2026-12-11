@@ -26,7 +26,7 @@ use crate::check::{
     Limits, NextCause, Pruner, check_view_symmetry_order, min_orbit, permutations_of,
 };
 use crate::early::{self, Decided, Known};
-use crate::error::{Fault, R};
+use crate::error::{DeferredFault, Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
 use crate::ir::{Bi, Expr};
 use crate::java::Reach;
@@ -196,6 +196,13 @@ const LAZY_CUP: u8 = 8;
 const LAZY_DIFF: u8 = 9;
 const LAZY_UNREDUCED: u8 = 10;
 const LAZY_CAP: u8 = 11;
+const LAZY_FAILED_FILTER: u8 = 12;
+
+const DEFERRED_EVAL: u8 = 0;
+const DEFERRED_SOURCED: u8 = 1;
+const DEFERRED_MODULE: u8 = 2;
+const DEFERRED_OVERFLOW: u8 = 3;
+const DEFERRED_ASSERT: u8 = 4;
 
 const ORIG_FILTER: u8 = 0;
 const ORIG_CAP: u8 = 1;
@@ -418,6 +425,24 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                             }
                             Origin::Enum => buf.push(ORIG_ENUM),
                         }
+                    }
+                    Lazy::FailedFilter(base, passed, err) => {
+                        buf.push(LAZY_FAILED_FILTER);
+                        encode_value(buf, base, base_ranked, fresh);
+                        write_u32(buf, passed.len() as u32);
+                        for x in passed.iter() {
+                            encode_value(buf, x, base_ranked, fresh);
+                        }
+                        let (tag, msg) = match err {
+                            DeferredFault::Eval(m) => (DEFERRED_EVAL, m.as_str()),
+                            DeferredFault::Sourced(m) => (DEFERRED_SOURCED, m.as_str()),
+                            DeferredFault::Module(m) => (DEFERRED_MODULE, m.as_str()),
+                            DeferredFault::Overflow(m) => (DEFERRED_OVERFLOW, m.as_str()),
+                            DeferredFault::Assert(m) => (DEFERRED_ASSERT, m.as_str()),
+                        };
+                        buf.push(tag);
+                        write_u32(buf, msg.len() as u32);
+                        buf.extend_from_slice(msg.as_bytes());
                     }
                     Lazy::Interval(..) | Lazy::Held(..) => unreachable!(),
                 }
@@ -737,6 +762,27 @@ impl<'a> WireReader<'a> {
                             _ => Origin::Enum,
                         };
                         Lazy::Unreduced(budget.items(xs)?, walk, origin)
+                    }
+                    LAZY_FAILED_FILTER => {
+                        let base =
+                            self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
+                        let plen = self.u32() as usize;
+                        let mut passed = budget.vec(plen)?;
+                        for _ in 0..plen {
+                            passed.push(
+                                self.value_with_refs(atoms, interner, budget, succ_vars, intern)?,
+                            );
+                        }
+                        let tag = self.u8();
+                        let msg = self.str_bytes().to_string();
+                        let err = match tag {
+                            DEFERRED_EVAL => DeferredFault::Eval(msg),
+                            DEFERRED_SOURCED => DeferredFault::Sourced(msg),
+                            DEFERRED_MODULE => DeferredFault::Module(msg),
+                            DEFERRED_OVERFLOW => DeferredFault::Overflow(msg),
+                            _ => DeferredFault::Assert(msg),
+                        };
+                        Lazy::FailedFilter(base, budget.items(passed)?, err)
                     }
                     other => unreachable!("invalid lazy subtag {other}"),
                 };
@@ -1135,6 +1181,16 @@ fn skip_value(r: &mut WireReader<'_>) {
                     _ => {}
                 }
             }
+            LAZY_FAILED_FILTER => {
+                skip_value(r);
+                let plen = r.u32() as usize;
+                for _ in 0..plen {
+                    skip_value(r);
+                }
+                r.pos += 1;
+                let mlen = r.u32() as usize;
+                r.pos += mlen;
+            }
             other => unreachable!("invalid lazy subtag {other}"),
         },
         other => unreachable!("invalid wire tag {other}"),
@@ -1193,7 +1249,7 @@ pub(crate) enum SuccEntry {
         inv_breach: Option<(usize, SendBreach)>,
         /// Result of action-property evaluation; stored as `Result` so an action-property
         /// error never preempts an invariant breach on the same newly discovered successor.
-        act_prop: Result<Option<usize>, SendFault>,
+        act_prop: Result<Option<(usize, SendBreach)>, SendFault>,
         /// Precomputed liveness step-atom bits for `(parent, succ)` when `has_live && !has_view`,
         /// evaluated after parent enumeration completes so step-atom errors never preempt safety.
         ebits: Option<Result<Vec<u64>, SendFault>>,
@@ -1202,7 +1258,7 @@ pub(crate) enum SuccEntry {
         state: Range<usize>,
         action: WireLabel,
         inv_breach: Option<(usize, SendBreach)>,
-        act_prop: Result<Option<usize>, SendFault>,
+        act_prop: Result<Option<(usize, SendBreach)>, SendFault>,
     },
     ConstraintBroken {
         action: String,
@@ -1386,6 +1442,12 @@ fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&Rc<Lazy>)) {
                     visit_lazy_values(held, f);
                 }
                 Lazy::Subset(s) | Lazy::Seq(s) => visit_lazy_values(s, f),
+                Lazy::FailedFilter(s, passed, _) => {
+                    visit_lazy_values(s, f);
+                    for x in passed.iter() {
+                        visit_lazy_values(x, f);
+                    }
+                }
                 Lazy::FunSet(d, r) => {
                     visit_lazy_values(d, f);
                     visit_lazy_values(r, f);
@@ -2065,6 +2127,9 @@ pub(crate) fn value_holds_opaque(v: &Value) -> bool {
             }
             Lazy::RecSet(fs) => fs.iter().any(|(_, s)| value_holds_opaque(s)),
             Lazy::Product(ss) => ss.iter().any(value_holds_opaque),
+            Lazy::FailedFilter(s, passed, _) => {
+                value_holds_opaque(s) || passed.iter().any(value_holds_opaque)
+            }
             Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
         },
     }
@@ -2095,6 +2160,9 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
             },
             Lazy::Held(xs, held) => value_holds_filter(held) || xs.iter().any(value_holds_filter),
             Lazy::Subset(s) | Lazy::Seq(s) => value_holds_filter(s),
+            Lazy::FailedFilter(s, passed, _) => {
+                value_holds_filter(s) || passed.iter().any(value_holds_filter)
+            }
             Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 value_holds_filter(a) || value_holds_filter(b)
             }
@@ -2168,31 +2236,31 @@ fn eval_action_props<'a>(
     s: &[Value],
     t: St<'_>,
     level: u64,
-) -> R<Option<usize>> {
+) -> R<Option<(usize, SendBreach)>> {
     if props.action_props.is_empty() {
         return Ok(None);
     }
     m.level.set(level);
     let cx = Ctx::succ(Some(s), t);
     for (k, prop) in props.action_props.iter().enumerate() {
-        match m.eval(prop.expr, &prop.env, &cx) {
-            Ok(Value::Bool(true)) => {}
-            Ok(Value::Bool(false)) => return Ok(Some(k)),
-            Ok(_)
-            | Err(
-                Fault::Eval(_)
-                | Fault::Sourced(_)
-                | Fault::Module(_)
-                | Fault::Overflow(_)
-                | Fault::Assert(_),
-            ) => {
+        let breach = match m.eval(prop.expr, &prop.env, &cx) {
+            Ok(Value::Bool(true)) => continue,
+            Ok(Value::Bool(false)) => SendBreach::False,
+            Ok(_) => {
                 return Err(Fault::unsupported(format!(
-                    "an error evaluating the PROPERTY {}, which TLC words its own way",
+                    "an action property {} that is not a Boolean, which TLC words its own way",
                     prop.name
                 )));
             }
-            Err(u) => return Err(u),
-        }
+            Err(f) => match raised_of(&f) {
+                Some(raised) => SendBreach::Error {
+                    message: f.to_string(),
+                    raised,
+                },
+                None => return Err(f),
+            },
+        };
+        return Ok(Some((k, breach)));
     }
     Ok(None)
 }
@@ -2261,14 +2329,22 @@ fn worker_derived_key<'a>(
     level: u64,
 ) -> R<(Option<Value>, Option<Vec<Value>>, u64)> {
     let budget = m.budget();
-    let sorts = |v: &Value| -> R<()> {
-        if value::holds_unsorted(v) {
-            return Err(Fault::maybe_eval(format!(
-                "fingerprinting {v}, which holds a set whose members TLC fails to sort"
-            )));
+    let check_unsorted = |v: &Value| -> R<()> {
+        if let Some(err) = value::unsorted_error(v, budget) {
+            return Err(err);
         }
         Ok(())
     };
+    let check_fp = |v: &Value| -> R<()> {
+        check_unsorted(v)?;
+        if let Some(err) = value::failed_filter_error(v) {
+            return Err(err);
+        }
+        Ok(())
+    };
+    // TLC's `TLCStateMut.fingerPrint()` calls `deepNormalize()` on every state variable even
+    // under VIEW, which normalizes (sorts) any unsorted `SetEnumValue`
+    t.iter().try_for_each(check_unsorted)?;
     if let Some(v) = &prog.view
         && perms.is_empty()
     {
@@ -2276,18 +2352,18 @@ fn worker_derived_key<'a>(
         let key = m
             .eval(v, &None, &Ctx::succ(None, t.st()))?
             .normalized_for_fingerprint(budget)?;
-        sorts(&key)?;
+        check_fp(&key)?;
         value::fingerprinted(&key);
         let h = key.hash64();
         return Ok((Some(key), None, h));
     }
-    t.iter().try_for_each(sorts)?;
+    t.iter().try_for_each(check_fp)?;
     if perms.is_empty() {
         if t.iter().any(Value::needs_fingerprint_norm) {
             let mut norm = Vec::with_capacity(prog.vars.len());
             for v in t.iter() {
                 let nv = v.clone().normalized_for_fingerprint(budget)?;
-                sorts(&nv)?;
+                check_fp(&nv)?;
                 value::fingerprinted(&nv);
                 norm.push(nv);
             }
@@ -2301,7 +2377,7 @@ fn worker_derived_key<'a>(
         let mut norm = Vec::with_capacity(prog.vars.len());
         for v in t.iter() {
             let nv = v.clone().normalized_for_fingerprint(budget)?;
-            sorts(&nv)?;
+            check_fp(&nv)?;
             norm.push(nv);
         }
         List::from(norm)
@@ -2317,7 +2393,7 @@ fn worker_derived_key<'a>(
             .and_then(|val| val.normalized_for_fingerprint(budget));
         m.level.set(level);
         let key = key_res?;
-        sorts(&key)?;
+        check_fp(&key)?;
         value::fingerprinted(&key);
         let h = key.hash64();
         return Ok((Some(key), Some(built.to_vec()), h));

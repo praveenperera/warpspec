@@ -156,13 +156,32 @@ pub enum Verdict {
         property: String,
         lasso: Lasso,
     },
-    /// Evaluating a `[][A]_v` conjunct of a PROPERTY on a simulated step raised an error,
-    /// which TLC's simulator reports as that property's failure (exit 13); `assert` when a
-    /// false Assert raised it
+    /// Evaluating a PROPERTY's state predicate, the named atom, on an initial state raised an
+    /// error TLC raises too, which stops it inside Init (exit 75) with TLC's totals there, as
+    /// an invariant's error does; TLC prints no state with it
+    InitPropertyError {
+        atom: String,
+        message: String,
+        totals: InitTotals,
+    },
+    /// Evaluating a temporal PROPERTY's state predicate, the named atom, on an initial state
+    /// raised an error (`LiveCheck.addInitState`), and TLC's second pass over Init finished
+    /// without raising another error, exiting 255 and optionally reporting a false check met
+    /// on the second pass
+    InitTemporalError {
+        atom: String,
+        message: String,
+        reported: Option<InitReported>,
+        totals: InitTotals,
+    },
+    /// Evaluating a `[][A]_v` conjunct of a PROPERTY on a step raised an error, which TLC
+    /// reports as that property's failure (exit 13 in simulation; in BFS, exits by `cause`
+    /// unless the liveness step cleared `keep_call_stack`)
     ActionPropertyError {
         property: String,
         message: String,
-        assert: bool,
+        cause: NextCause,
+        keep_call_stack: KeepCallStack,
     },
     /// TLC rejected the temporal formula before checking states (exit 255)
     TemporalError {
@@ -207,6 +226,16 @@ pub enum InvariantErrorAt {
 /// queueing it, and every step's `[][A]_v`, and the first error it raises gives the exit
 pub use warpspec_abi::check_order::ReplayOutcome as Replay;
 
+/// A false check TLC reports during its second pass over Init after a temporal state
+/// predicate raised an error in `LiveCheck.addInitState`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InitReported {
+    /// The named invariant
+    Invariant(String),
+    /// The named PROPERTY's initial-state conjunct
+    Property(String),
+}
+
 /// Where computing the initial states raised an error
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitStep {
@@ -215,6 +244,11 @@ pub enum InitStep {
     /// An initial state Init left with a variable unassigned, where TLC exits 255 with code
     /// 2102, the partial state (`null` where unassigned), and no closing totals
     Incomplete,
+    /// Checking an initial state whose value TLC cannot print (such as an unsorted set
+    /// enumeration whose members do not compare): `ModelChecker.modelCheck` calls
+    /// `errState.toString()`, throwing an uncaught `RuntimeException` with exit 255 and no
+    /// closing totals
+    Unprintable,
     /// Checking an initial state the predicate gave, its CONSTRAINT or VIEW, with TLC's
     /// totals there
     State(InitTotals),
@@ -2014,6 +2048,22 @@ enum Failure {
     Next(Broken),
     /// The index of the PROPERTY part that fails, into the program's list of its kind
     Property(PropertyKind, usize, At),
+    /// Evaluating the PROPERTY state predicate at this index into the program's list raised
+    /// an error TLC raises too, on an initial state
+    InitPropertyError {
+        k: usize,
+        at: At,
+        message: String,
+        raised: Raised,
+    },
+    /// Evaluating the `[][A]_v` action property at this index into `prog.action_props` raised
+    /// an error TLC raises too, on a step
+    ActionPropertyError {
+        k: usize,
+        at: At,
+        message: String,
+        raised: Raised,
+    },
     /// TLC's liveness step on kept state `from` raised an error evaluating `atom`
     Liveness {
         from: u32,
@@ -2030,7 +2080,9 @@ impl Failure {
     fn keeps_call_stack(&self) -> bool {
         match self {
             Failure::Next(b) => b.cause != NextCause::Incomplete,
-            Failure::Invariant(_, _, Breach::Error { .. }) => true,
+            Failure::Invariant(_, _, Breach::Error { .. })
+            | Failure::InitPropertyError { .. }
+            | Failure::ActionPropertyError { .. } => true,
             Failure::Invariant(_, _, Breach::False)
             | Failure::Deadlock(_)
             | Failure::Property(..)
@@ -2041,9 +2093,14 @@ impl Failure {
     /// The state it was met at when the search kept it, a new successor TLC never queues
     fn kept(&self) -> Option<u32> {
         match self {
-            Failure::Invariant(_, At::Kept(id), _) | Failure::Property(_, _, At::Kept(id)) => {
-                Some(*id)
+            Failure::Invariant(_, At::Kept(id), _)
+            | Failure::Property(_, _, At::Kept(id))
+            | Failure::InitPropertyError {
+                at: At::Kept(id), ..
             }
+            | Failure::ActionPropertyError {
+                at: At::Kept(id), ..
+            } => Some(*id),
             _ => None,
         }
     }
@@ -2076,6 +2133,16 @@ enum Initial {
     Checked(Option<Failure>),
     /// An error TLC raises checking it, in TLC's words, and its kind
     Raised(String, Raised),
+    /// An error fingerprinting a state whose variable holds an unsorted set enumeration that
+    /// TLC also fails to print (`errState.toString()` throws uncaught, exit 255)
+    Unprintable(String),
+    /// An error evaluating a temporal PROPERTY's tableau state predicate on this initial state
+    /// (`LiveCheck.addInitState`), which triggers TLC's second pass over Init
+    LiveError {
+        atom: String,
+        message: String,
+        raised: Raised,
+    },
 }
 
 /// How a successor fares with the CONSTRAINTs and ACTION_CONSTRAINTs
@@ -2101,14 +2168,22 @@ impl<'m, 'p> Search<'m, 'p> {
     /// value the key is taken from, listing any lazy values it holds
     fn derived_key(&self, t: State<'_>, level: u64) -> R<DerivedKey> {
         let budget = self.m.budget();
-        let sorts = |v: &Value| -> R<()> {
-            if value::holds_unsorted(v) {
-                return Err(Fault::maybe_eval(format!(
-                    "fingerprinting {v}, which holds a set whose members TLC fails to sort"
-                )));
+        let check_unsorted = |v: &Value| -> R<()> {
+            if let Some(err) = value::unsorted_error(v, budget) {
+                return Err(err);
             }
             Ok(())
         };
+        let check_fp = |v: &Value| -> R<()> {
+            check_unsorted(v)?;
+            if let Some(err) = value::failed_filter_error(v) {
+                return Err(err);
+            }
+            Ok(())
+        };
+        // TLC's `TLCStateMut.fingerPrint()` calls `deepNormalize()` on every state variable
+        // even under VIEW, normalizing (sorting) any unsorted `SetEnumValue`
+        t.values().try_for_each(check_unsorted)?;
         if let Some(v) = &self.prog.view
             && self.perms.is_empty()
         {
@@ -2117,20 +2192,20 @@ impl<'m, 'p> Search<'m, 'p> {
                 .m
                 .eval(v, &None, &Ctx::succ(None, t.st()))?
                 .normalized_for_fingerprint(budget)?;
-            sorts(&key)?;
+            check_fp(&key)?;
             value::fingerprinted(&key);
             return Ok(DerivedKey {
                 key: Some(key),
                 state: None,
             });
         }
-        t.values().try_for_each(sorts)?;
+        t.values().try_for_each(check_fp)?;
         if self.perms.is_empty() {
             if t.values().any(Value::needs_fingerprint_norm) {
                 let mut norm = Vec::with_capacity(self.prog.vars.len());
                 for v in t.values() {
                     let nv = v.clone().normalized_for_fingerprint(budget)?;
-                    sorts(&nv)?;
+                    check_fp(&nv)?;
                     value::fingerprinted(&nv);
                     norm.push(nv);
                 }
@@ -2150,7 +2225,7 @@ impl<'m, 'p> Search<'m, 'p> {
             let mut norm = Vec::with_capacity(self.prog.vars.len());
             for v in t.values() {
                 let nv = v.clone().normalized_for_fingerprint(budget)?;
-                sorts(&nv)?;
+                check_fp(&nv)?;
                 norm.push(nv);
             }
             List::from(norm)
@@ -2179,7 +2254,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             self.m.level.set(level);
             let key = key_res?;
-            sorts(&key)?;
+            check_fp(&key)?;
             value::fingerprinted(&key);
             return Ok(DerivedKey {
                 key: Some(key),
@@ -2296,41 +2371,61 @@ impl<'m, 'p> Search<'m, 'p> {
         Ok(None)
     }
 
-    /// The first PROPERTY part of `kind` that fails on the step from `s` to `t` (only `t`
-    /// for an initial state's), at TLC level `level`, `s`'s for a step. An error evaluating one is TLC's,
-    /// which it words its own way, so the interpreter declines rather than word it
-    fn properties(
-        &self,
-        kind: PropertyKind,
-        s: Option<&[Value]>,
-        t: St<'_>,
-        level: u64,
-    ) -> R<Option<usize>> {
-        let (parts, cx) = match (kind, s) {
-            (PropertyKind::Initial, _) => (&self.props.init_props, Ctx::succ(None, t)),
-            (PropertyKind::Action, Some(s)) => (&self.props.action_props, Ctx::succ(Some(s), t)),
-            (PropertyKind::Action, None) | (PropertyKind::SafetyTemporal, _) => return Ok(None),
-        };
+    /// The first state predicate of a PROPERTY that initial state `t` fails, as a code, with
+    /// why when it fails to evaluate. TLC checks them right after the invariants, in the same
+    /// step of `DoInitFunctor.addElement`, so an error evaluating one stops Init as an
+    /// invariant's does and closes with the totals of the same second pass over Init
+    fn init_properties(&self, t: St<'_>) -> R<Option<(usize, Breach)>> {
+        self.m.level.set(1);
+        let cx = Ctx::succ(None, t);
+        for (k, p) in self.props.init_props.iter().enumerate() {
+            let breach = match self.m.eval(p.expr, &p.env, &cx) {
+                Ok(Value::Bool(true)) => continue,
+                Ok(Value::Bool(false)) => Breach::False,
+                Ok(_) => {
+                    return Err(Fault::unsupported(format!(
+                        "a state predicate of the PROPERTY {} that is not a Boolean, which TLC \
+                         words its own way",
+                        p.property
+                    )));
+                }
+                Err(f) => match Raised::of(&f) {
+                    Some(raised) => Breach::Error {
+                        message: f.to_string(),
+                        raised,
+                    },
+                    None => return Err(f),
+                },
+            };
+            return Ok(Some((k, breach)));
+        }
+        Ok(None)
+    }
+
+    /// The first `[][A]_v` of a PROPERTY that fails on the step from `s` to `t`, at TLC level
+    /// `level`, `s`'s, with why when it fails to evaluate
+    fn action_properties(&self, s: &[Value], t: St<'_>, level: u64) -> R<Option<(usize, Breach)>> {
+        let (parts, cx) = (&self.props.action_props, Ctx::succ(Some(s), t));
         self.m.level.set(level);
         for (k, prop) in parts.iter().enumerate() {
-            match self.m.eval(prop.expr, &prop.env, &cx) {
-                Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => return Ok(Some(k)),
-                Ok(_)
-                | Err(
-                    Fault::Eval(_)
-                    | Fault::Sourced(_)
-                    | Fault::Module(_)
-                    | Fault::Overflow(_)
-                    | Fault::Assert(_),
-                ) => {
+            let breach = match self.m.eval(prop.expr, &prop.env, &cx) {
+                Ok(Value::Bool(true)) => continue,
+                Ok(Value::Bool(false)) => Breach::False,
+                Ok(_) => {
                     return Err(Fault::unsupported(format!(
-                        "an error evaluating the PROPERTY {}, which TLC words its own way",
+                        "an action property {} that is not a Boolean, which TLC words its own way",
                         prop.name
                     )));
                 }
-                Err(u) => return Err(u),
-            }
+                Err(f) => match Raised::of(&f) {
+                    Some(raised) => Breach::Error {
+                        message: f.to_string(),
+                        raised,
+                    },
+                    None => return Err(f),
+                },
+            };
+            return Ok(Some((k, breach)));
         }
         Ok(None)
     }
@@ -2618,12 +2713,25 @@ impl<'m, 'p> Search<'m, 'p> {
         });
         // an error checking an initial state, kept apart from one evaluating Init itself
         let mut checking: Option<(String, Raised)> = None;
+        // an error fingerprinting an initial state whose variable holds an unsorted set that
+        // TLC also fails to print (uncaught RuntimeException, exit 255, no totals)
+        let mut unprintable: Option<String> = None;
+        // an error evaluating a temporal PROPERTY's tableau state predicate during Init
+        // (`LiveCheck.addInitState`), which triggers TLC's second pass over Init
+        let mut live_init_err: Option<(String, String, Raised)> = None;
         // past an error checking an initial state whose totals may count every initial
         // state, Init's states counted so far, which are only counted from there
         let mut past: Option<u64> = None;
         let res = {
             let this = &mut *self;
-            let (found, level, checking, past) = (&mut found, &mut level, &mut checking, &mut past);
+            let (found, level, checking, unprintable, live_init_err, past) = (
+                &mut found,
+                &mut level,
+                &mut checking,
+                &mut unprintable,
+                &mut live_init_err,
+                &mut past,
+            );
             let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
                 // what a worker found of this state's invariants, and of no later one
                 let hold = invariants_hold.replace(false);
@@ -2647,6 +2755,20 @@ impl<'m, 'p> Search<'m, 'p> {
                 };
                 *found = match checked {
                     Initial::Checked(f) => f,
+                    Initial::Unprintable(message) => {
+                        *unprintable = Some(message);
+                        this.m.level.set(0);
+                        return Ok(false);
+                    }
+                    Initial::LiveError {
+                        atom,
+                        message,
+                        raised,
+                    } => {
+                        *live_init_err = Some((atom, message, raised));
+                        this.m.level.set(0);
+                        return Ok(false);
+                    }
                     Initial::Raised(message, raised) => {
                         *checking = Some((message, raised));
                         if raised.counts_past() {
@@ -2656,7 +2778,10 @@ impl<'m, 'p> Search<'m, 'p> {
                         return Ok(raised.counts_past());
                     }
                 };
-                if let Some(Failure::Invariant(_, _, Breach::Error { raised, .. })) = found
+                if let Some(
+                    Failure::Invariant(_, _, Breach::Error { raised, .. })
+                    | Failure::InitPropertyError { raised, .. },
+                ) = found
                     && raised.counts_past()
                 {
                     *past = Some(this.stats.generated);
@@ -2743,6 +2868,24 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 u => return Err(u),
             },
+        }
+        if let Some(message) = unprintable {
+            if self.cont.is_some() {
+                return Err(Fault::unsupported(format!(
+                    "fingerprinting an initial state that TLC cannot print under --continue: \
+                     {message}"
+                )));
+            }
+            return Ok((
+                Verdict::InitError {
+                    message,
+                    at: InitStep::Unprintable,
+                },
+                None,
+            ));
+        }
+        if let Some((atom, message, raised)) = live_init_err {
+            return self.replay_init_after_live_error(atom, message, raised, &mut level);
         }
         if let Some((message, raised)) = checking {
             if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
@@ -3920,7 +4063,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         }
                         match act_prop {
                             Ok(None) => {}
-                            Ok(Some(k)) => {
+                            Ok(Some((k, sb))) => {
                                 let at_fail = match went_id {
                                     Some(id) => At::Kept(id),
                                     None => At::Seen {
@@ -3945,10 +4088,20 @@ impl<'m, 'p> Search<'m, 'p> {
                                 self.stats.generated += committed_count;
                                 let queued = next_level.len() - usize::from(went_id.is_some());
                                 self.stats.queue = (level.len() - at - 1 + queued) as u64;
-                                early_stop = Some(EarlyStop::Failure(
-                                    Box::new(Failure::Property(PropertyKind::Action, k, at_fail)),
-                                    i,
-                                ));
+                                let fail = match send_breach_to_breach(sb) {
+                                    Breach::False => {
+                                        Failure::Property(PropertyKind::Action, k, at_fail)
+                                    }
+                                    Breach::Error { message, raised } => {
+                                        Failure::ActionPropertyError {
+                                            k,
+                                            at: at_fail,
+                                            message,
+                                            raised,
+                                        }
+                                    }
+                                };
+                                early_stop = Some(EarlyStop::Failure(Box::new(fail), i));
                                 break 'commit;
                             }
                             Err(sf) => {
@@ -4045,7 +4198,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         }
                         match act_prop {
                             Ok(None) => {}
-                            Ok(Some(k)) => {
+                            Ok(Some((k, sb))) => {
                                 let state_list = par::decode_state(
                                     &pbuf[state_r],
                                     Some(&parent_state),
@@ -4063,18 +4216,25 @@ impl<'m, 'p> Search<'m, 'p> {
                                 )?;
                                 self.stats.generated += committed_count;
                                 self.stats.queue = (level.len() - at - 1 + next_level.len()) as u64;
-                                early_stop = Some(EarlyStop::Failure(
-                                    Box::new(Failure::Property(
-                                        PropertyKind::Action,
-                                        k,
-                                        At::Pruned {
-                                            parent: Some(i),
-                                            state: state_list,
-                                            action: Some(lbl),
-                                        },
-                                    )),
-                                    i,
-                                ));
+                                let at_fail = At::Pruned {
+                                    parent: Some(i),
+                                    state: state_list,
+                                    action: Some(lbl),
+                                };
+                                let fail = match send_breach_to_breach(sb) {
+                                    Breach::False => {
+                                        Failure::Property(PropertyKind::Action, k, at_fail)
+                                    }
+                                    Breach::Error { message, raised } => {
+                                        Failure::ActionPropertyError {
+                                            k,
+                                            at: at_fail,
+                                            message,
+                                            raised,
+                                        }
+                                    }
+                                };
+                                early_stop = Some(EarlyStop::Failure(Box::new(fail), i));
                                 break 'commit;
                             }
                             Err(sf) => {
@@ -4319,9 +4479,17 @@ impl<'m, 'p> Search<'m, 'p> {
         invariants_hold: bool,
     ) -> R<Initial> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
-        // one computing Init does
+        // one computing Init does; an unsorted set in a state variable fails both
+        // `fingerPrint()` and `errState.toString()`, throwing uncaught (exit 255)
         let kept = match self.in_model(None, St::Full(&t), 1, &Known::NONE)? {
-            InModel::Kept => Some(self.derived_key(State::Built(&t), 1)?),
+            InModel::Kept => {
+                for v in t.iter() {
+                    if let Some(err) = value::unsorted_error(v, self.m.budget()) {
+                        return Ok(Initial::Unprintable(err.to_string()));
+                    }
+                }
+                Some(self.derived_key(State::Built(&t), 1)?)
+            }
             InModel::Pruned => None,
             InModel::NotBoolean(_, why) => return Ok(Initial::Raised(why, Raised::NotBoolean)),
         };
@@ -4335,7 +4503,18 @@ impl<'m, 'p> Search<'m, 'p> {
                 };
                 level.push_within_capacity(id);
                 if let Some(g) = &mut self.live {
-                    g.init_state(self.m, id, &self.nodes[id as usize].state)?;
+                    self.m.level.set(1);
+                    if let Some((atom, err)) =
+                        g.init_state(self.m, id, &self.nodes[id as usize].state)?
+                    {
+                        let message = err.fault().to_string();
+                        let raised = Raised::of(err.fault()).ok_or_else(|| err.fault().clone())?;
+                        return Ok(Initial::LiveError {
+                            atom,
+                            message,
+                            raised,
+                        });
+                    }
                 }
                 (At::Kept(id), norm.unwrap_or(t))
             }
@@ -4409,9 +4588,308 @@ impl<'m, 'p> Search<'m, 'p> {
         } else if let Some((k, breach)) = self.invariants(St::Full(&t), 1)? {
             return Ok(Initial::Checked(Some(Failure::Invariant(k, at, breach))));
         }
-        Ok(Initial::Checked(
-            self.properties(PropertyKind::Initial, None, St::Full(&t), 1)?
-                .map(|k| Failure::Property(PropertyKind::Initial, k, at)),
+        Ok(Initial::Checked(self.init_properties(St::Full(&t))?.map(
+            |(k, breach)| match breach {
+                Breach::False => Failure::Property(PropertyKind::Initial, k, at),
+                Breach::Error { message, raised } => Failure::InitPropertyError {
+                    k,
+                    at,
+                    message,
+                    raised,
+                },
+            },
+        )))
+    }
+
+    /// Runs TLC's second pass over Init (`doInit(callStackTool, true)`) after `LiveCheck.addInitState`
+    /// raised an error on an initial state during Pass 1. `self.seen` still holds every state
+    /// admitted in Pass 1 (including the state that threw in `addInitState`), so Pass 2 skips
+    /// `addInitState` on already-seen states while forcing invariants and initial properties on
+    /// every state and running `addInitState` on any later unseen initial states.
+    fn replay_init_after_live_error(
+        &mut self,
+        atom: String,
+        message: String,
+        _pass1_raised: Raised,
+        level: &mut BudgetedVec<u32>,
+    ) -> R<(Verdict, Option<Trace>)> {
+        enum Pass2 {
+            Unprintable(String),
+            InitError(String, Raised),
+            AtomError {
+                atom: String,
+                message: String,
+                raised: Raised,
+            },
+            InvError {
+                k: usize,
+                state: List<Value>,
+                pruned: bool,
+                message: String,
+                raised: Raised,
+            },
+            InitPropError {
+                k: usize,
+                message: String,
+                raised: Raised,
+            },
+        }
+        let (m, prog, init) = (self.m, self.prog, self.init);
+        let effects = (m.prints.borrow().len(), m.regs.borrow().clone());
+        let mut next = vec![None; prog.vars.len()];
+        let mut pass2_gen = 0u64;
+        let mut pass2_past: Option<u64> = None;
+        let mut pass2_stop: Option<Pass2> = None;
+        let mut reported: Option<InitReported> = None;
+        m.level.set(0);
+        let res = {
+            let this = &mut *self;
+            let (pass2_gen, pass2_past, pass2_stop, reported) = (
+                &mut pass2_gen,
+                &mut pass2_past,
+                &mut pass2_stop,
+                &mut reported,
+            );
+            let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
+                if let Some(n) = pass2_past {
+                    *n += 1;
+                    let late = this.out_of_time();
+                    if late {
+                        *pass2_past = None;
+                    }
+                    return Ok(!late);
+                }
+                let t = t.to_list();
+                *pass2_gen += 1;
+                if this.prog.uses_trace {
+                    let rec = this.m.state_record(&t)?;
+                    *this.m.trace_prefix.borrow_mut() = Some(vec![rec]);
+                }
+                let step_res = (|| -> R<bool> {
+                    let kept = match this.in_model(None, St::Full(&t), 1, &Known::NONE) {
+                        Ok(InModel::Kept) => true,
+                        Ok(InModel::Pruned) => false,
+                        Ok(InModel::NotBoolean(_, why)) => {
+                            *pass2_stop = Some(Pass2::InitError(why, Raised::NotBoolean));
+                            return Ok(false);
+                        }
+                        Err(f) => match Raised::of(&f) {
+                            Some(r) => {
+                                *pass2_stop = Some(Pass2::InitError(f.to_string(), r));
+                                if r.counts_past() {
+                                    *pass2_past = Some(*pass2_gen);
+                                    return Ok(true);
+                                }
+                                return Ok(false);
+                            }
+                            None => return Err(f),
+                        },
+                    };
+                    if kept {
+                        for v in t.iter() {
+                            if let Some(err) = value::unsorted_error(v, this.m.budget()) {
+                                *pass2_stop = Some(Pass2::Unprintable(err.to_string()));
+                                return Ok(false);
+                            }
+                        }
+                        let derived = match this.derived_key(State::Built(&t), 1) {
+                            Ok(d) => d,
+                            Err(f) => match Raised::of(&f) {
+                                Some(r) => {
+                                    *pass2_stop = Some(Pass2::InitError(f.to_string(), r));
+                                    if r.counts_past() {
+                                        *pass2_past = Some(*pass2_gen);
+                                        return Ok(true);
+                                    }
+                                    return Ok(false);
+                                }
+                                None => return Err(f),
+                            },
+                        };
+                        this.room(Some(level))?;
+                        let admitted = this.admit(State::Built(&t), derived, None, || None, 1)?;
+                        if let Admitted::New(new_id) = admitted {
+                            level.push_within_capacity(new_id);
+                            if let Some(g) = &mut this.live {
+                                this.m.level.set(1);
+                                if let Some((atom2, err2)) = g.init_state(
+                                    this.m,
+                                    new_id,
+                                    &this.nodes[new_id as usize].state,
+                                )? {
+                                    let message = err2.fault().to_string();
+                                    let raised = Raised::of(err2.fault())
+                                        .ok_or_else(|| err2.fault().clone())?;
+                                    *pass2_stop = Some(Pass2::AtomError {
+                                        atom: atom2,
+                                        message,
+                                        raised,
+                                    });
+                                    if raised.counts_past() {
+                                        *pass2_past = Some(*pass2_gen);
+                                        return Ok(true);
+                                    }
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
+                    // Pass 2 runs with `forceChecks = true`, checking invariants and
+                    // impliedInits on every state (seen or new, kept or pruned)
+                    if this.checks != Checks::Temporal {
+                        if let Some((k, breach)) = this.invariants(St::Full(&t), 1)? {
+                            match breach {
+                                Breach::False => {
+                                    *reported = Some(InitReported::Invariant(
+                                        this.props.invariants[k].name.clone(),
+                                    ));
+                                    return Ok(false);
+                                }
+                                Breach::Error { message, raised } => {
+                                    *pass2_stop = Some(Pass2::InvError {
+                                        k,
+                                        state: t.clone(),
+                                        pruned: !kept,
+                                        message,
+                                        raised,
+                                    });
+                                    if raised.counts_past() {
+                                        *pass2_past = Some(*pass2_gen);
+                                        return Ok(true);
+                                    }
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        if let Some((k, breach)) = this.init_properties(St::Full(&t))? {
+                            match breach {
+                                Breach::False => {
+                                    *reported = Some(InitReported::Property(
+                                        this.props.init_props[k].name.clone(),
+                                    ));
+                                    return Ok(false);
+                                }
+                                Breach::Error { message, raised } => {
+                                    *pass2_stop = Some(Pass2::InitPropError { k, message, raised });
+                                    if raised.counts_past() {
+                                        *pass2_past = Some(*pass2_gen);
+                                        return Ok(true);
+                                    }
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                    }
+                    this.within_limits()?;
+                    Ok(true)
+                })();
+                if this.prog.uses_trace {
+                    *this.m.trace_prefix.borrow_mut() = None;
+                }
+                this.m.level.set(0);
+                step_res
+            };
+            let mut sink = Sink::new(&mut emit);
+            m.stage.set(crate::eval::Stage::Init);
+            let out = enumerate_init(m, init, &mut next, &mut sink, None);
+            m.stage.set(crate::eval::Stage::Search);
+            out
+        };
+        if (m.prints.borrow().len(), m.regs.borrow().clone()) != effects {
+            return Err(Fault::unsupported(
+                "a print or register write in TLC's second pass over Init after a liveness atom \
+                 error, which TLC makes again",
+            ));
+        }
+        self.stats.queue = level.len() as u64;
+        if let Some(stop) = pass2_stop {
+            self.stats.generated = pass2_gen;
+            let all_initial = pass2_past.filter(|_| res.is_ok());
+            return Ok(match stop {
+                Pass2::Unprintable(message) => (
+                    Verdict::InitError {
+                        message,
+                        at: InitStep::Unprintable,
+                    },
+                    None,
+                ),
+                Pass2::InitError(message, r) => (
+                    Verdict::InitError {
+                        message,
+                        at: InitStep::State(r.totals(pass2_gen, all_initial)),
+                    },
+                    None,
+                ),
+                Pass2::AtomError {
+                    atom,
+                    message,
+                    raised,
+                } => (
+                    Verdict::InitPropertyError {
+                        atom,
+                        message,
+                        totals: raised.totals(pass2_gen, all_initial),
+                    },
+                    None,
+                ),
+                Pass2::InitPropError { k, message, raised } => (
+                    Verdict::InitPropertyError {
+                        atom: self.props.init_props[k].atom(),
+                        message,
+                        totals: raised.totals(pass2_gen, all_initial),
+                    },
+                    None,
+                ),
+                Pass2::InvError {
+                    k,
+                    state,
+                    pruned,
+                    message,
+                    raised,
+                } => {
+                    let name = self.props.invariants[k].name.clone();
+                    let t = self.render(&[(state, None, pruned)], Head::InvariantError(&name))?;
+                    (
+                        Verdict::InvariantError {
+                            invariant: name,
+                            message,
+                            at: InvariantErrorAt::Initial(raised.totals(pass2_gen, all_initial)),
+                        },
+                        Some(t),
+                    )
+                }
+            });
+        }
+        if let Err(f) = res {
+            return match f.fault {
+                Fault::Eval(msg)
+                | Fault::Sourced(msg)
+                | Fault::Module(msg)
+                | Fault::Overflow(msg)
+                | Fault::Assert(msg) => {
+                    self.stats.generated = pass2_gen;
+                    Ok((
+                        Verdict::InitError {
+                            message: msg,
+                            at: InitStep::Predicate,
+                        },
+                        None,
+                    ))
+                }
+                u => Err(u),
+            };
+        }
+        // TLC resets numberOfInitialStates before Pass 2 and increments it on every emitted
+        // initial state, including duplicates and CONSTRAINT-pruned states
+        self.stats.generated = pass2_gen;
+        Ok((
+            Verdict::InitTemporalError {
+                atom,
+                message,
+                reported,
+                totals: InitTotals::SoFar,
+            },
+            None,
         ))
     }
 
@@ -4653,9 +5131,17 @@ impl<'m, 'p> Search<'m, 'p> {
             } else {
                 None
             };
-            let prop_res = self
-                .properties(PropertyKind::Action, Some(s), eff_st, depth - 1)
-                .map(|opt| opt.map(|k| Failure::Property(PropertyKind::Action, k, at(&went))));
+            let prop_res = self.action_properties(s, eff_st, depth - 1).map(|opt| {
+                opt.map(|(k, breach)| match breach {
+                    Breach::False => Failure::Property(PropertyKind::Action, k, at(&went)),
+                    Breach::Error { message, raised } => Failure::ActionPropertyError {
+                        k,
+                        at: at(&went),
+                        message,
+                        raised,
+                    },
+                })
+            });
             if let Some(rec) = popped
                 && let Some(p) = self.m.trace_prefix.borrow_mut().as_mut()
             {
@@ -4878,12 +5364,22 @@ impl<'m, 'p> Search<'m, 'p> {
                 },
             }
         }
-        if self
-            .properties(PropertyKind::Action, Some(s), St::Full(&t), depth)?
-            .is_some()
-            && on_false == ReplayFalse::Ends
-        {
-            return stop(Replay::Violated(ViolatedCheck::ActionProperty));
+        if let Some((_, breach)) = self.action_properties(s, St::Full(&t), depth)? {
+            match breach {
+                Breach::False if on_false == ReplayFalse::Ends => {
+                    return stop(Replay::Violated(ViolatedCheck::ActionProperty));
+                }
+                Breach::Error { message, raised } => match raised.kind() {
+                    Some(kind) => {
+                        return stop(Replay::Raised {
+                            check: ReplayCheck::ActionProperty,
+                            kind: Some(kind),
+                        });
+                    }
+                    None => return Err(refused(&message)),
+                },
+                Breach::False => {}
+            }
         }
         if kept && unseen {
             *queued += 1;
@@ -4918,7 +5414,10 @@ impl<'m, 'p> Search<'m, 'p> {
             Failure::Deadlock(i) => (self.path(&At::Kept(*i)), false),
             Failure::Next(b) => (self.path(&At::Kept(b.from)), false),
             Failure::Liveness { from, .. } => (self.path(&At::Kept(*from)), false),
-            Failure::Invariant(_, at, _) | Failure::Property(_, _, at) => (self.path(at), true),
+            Failure::Invariant(_, at, _)
+            | Failure::Property(_, _, at)
+            | Failure::InitPropertyError { at, .. }
+            | Failure::ActionPropertyError { at, .. } => (self.path(at), true),
         };
         if !(held && recovered.len() == 1) {
             self.recovered(&recovered)?;
@@ -4968,6 +5467,44 @@ impl<'m, 'p> Search<'m, 'p> {
                 let property = parts[k].name.clone();
                 let t = self.render(&self.path(&at), Head::Property(kind, &property))?;
                 (Verdict::PropertyViolated { kind, property }, Some(t))
+            }
+            Failure::InitPropertyError {
+                k, message, raised, ..
+            } => (
+                Verdict::InitPropertyError {
+                    atom: self.props.init_props[k].atom(),
+                    message,
+                    totals: raised.totals(self.stats.generated, self.all_initial),
+                },
+                None,
+            ),
+            Failure::ActionPropertyError {
+                k,
+                at,
+                message,
+                raised,
+            } => {
+                let property = self.props.action_props[k].name.clone();
+                let t = self.render(&self.path(&at), Head::ActionPropertyError(&property))?;
+                let cause = match raised {
+                    Raised::Assert => NextCause::Assert,
+                    Raised::Module => NextCause::Module,
+                    Raised::Tlc | Raised::Sourced | Raised::NotBoolean => NextCause::Eval,
+                };
+                (
+                    Verdict::ActionPropertyError {
+                        property,
+                        message,
+                        cause,
+                        keep_call_stack: match replay {
+                            Replay::Skipped => KeepCallStack::Cleared,
+                            Replay::Quiet | Replay::Violated(_) | Replay::Raised { .. } => {
+                                KeepCallStack::Kept
+                            }
+                        },
+                    },
+                    Some(t),
+                )
             }
             Failure::Next(b) => {
                 let path = self.path(&At::Kept(b.from));
@@ -5457,6 +5994,11 @@ impl<'m, 'p> Search<'m, 'p> {
                 Some(x),
                 format!("Error: Action property {x} is violated"),
             ),
+            Head::ActionPropertyError(x) => (
+                "action property error",
+                Some(x),
+                format!("Error: Evaluating action property {x} failed."),
+            ),
             Head::Property(PropertyKind::SafetyTemporal, x) => (
                 "temporal",
                 Some(x),
@@ -5606,6 +6148,7 @@ enum Head<'a> {
     Violated(&'a str),
     InvariantError(&'a str),
     Property(PropertyKind, &'a str),
+    ActionPropertyError(&'a str),
     InitIncomplete,
     Next(Option<&'a str>, NextCause),
     /// An error evaluating the named liveness atom, `true` for a false Assert

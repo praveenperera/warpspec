@@ -375,7 +375,11 @@ pub(crate) enum PropPart {
     /// `[]P` for a state predicate P, checked on every state as an invariant
     Always { name: String, expr: Expr },
     /// A state predicate, checked on the initial states
-    Init { name: String, expr: Expr },
+    Init {
+        property: String,
+        name: String,
+        expr: Expr,
+    },
     /// `[A]_v` of a `[][A]_v`, checked on every transition
     Action { name: String, expr: Expr },
     /// A temporal conjunct checked over the state graph
@@ -3013,7 +3017,11 @@ impl<'a> Loader<'a> {
                         if level(&e) > Level::State {
                             return Err(liveness());
                         }
-                        prop_parts.push(PropPart::Init { name, expr: e });
+                        prop_parts.push(PropPart::Init {
+                            property: n.name.clone(),
+                            name,
+                            expr: e,
+                        });
                         n_inits += 1;
                     }
                     Part::Action(name, a) => {
@@ -4267,7 +4275,11 @@ impl<'a> Loader<'a> {
                 let (inner, x) = self.unfold_named(a);
                 self.safety_parts(inner.unwrap_or(name), x, whole, out, depth + 1)?
             }
-            Ast::Temporal(..) | Ast::BoxAction(..) => out.push(Part::Live(whole, false, a)),
+            // ENABLED is of state level whatever its action (`getLevelBound`), so TLC checks a
+            // conjunct that is one on the initial states, as any state predicate
+            Ast::Temporal(..) | Ast::BoxAction(..) if !self.state_level(a) => {
+                out.push(Part::Live(whole, false, a))
+            }
             // TLC splits a conjunction an applied operator holds into conjuncts, through its
             // arguments, and stops on one it holds as FALSE ("The spec is trivially false"),
             // which checking the application as one predicate would not
@@ -4404,6 +4416,10 @@ impl<'a> Loader<'a> {
                         {
                             (d, None)
                         }
+                        // an operator of a standard module that TLC computes in Java, whose
+                        // value it looks up rather than a definition to unfold, so the
+                        // application is the predicate, named as reached
+                        None if is_standard_op(n) => return Some(name.to_string()),
                         _ => return None,
                     },
                 };

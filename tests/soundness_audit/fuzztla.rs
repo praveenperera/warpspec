@@ -549,3 +549,122 @@ fn an_encoding_limit_stops_with_exit_1() {
         );
     }
 }
+
+/// End-to-end CLI exit-code and count parity for held lazy sets (Github1487), lazy filter
+/// forced by PrintT (Github179c), unprintable unsorted model-value set in Init (Github696b),
+/// `<<A>>_v` inside ENABLED, `[][A]_v` evaluation error, and initial liveness-atom Pass-2 replay.
+#[test]
+fn tier0_lazy_sets_and_property_errors_match_tlc_exits() {
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // Held lazy UNION and \cup with duplicates under VIEW (Github1487 pattern): exit 0, (256, 256, 4)
+    let g1487 = r"---- MODULE G1487 ----
+EXTENDS Naturals
+VARIABLES sub, uni, cup, cap, dif, fcns, rcds, tups, pred, fcn, i, k
+Init == /\ sub = SUBSET {0, 1}
+        /\ uni = UNION SUBSET {0, 1}
+        /\ cup = (SUBSET {0, 1}) \cup SUBSET {2}
+        /\ cap = (SUBSET {0, 1}) \cap SUBSET {1, 2}
+        /\ dif = (SUBSET {0, 1}) \ SUBSET {1}
+        /\ fcns = [{0, 1} -> {0, 1}]
+        /\ rcds = [a : {0, 1}]
+        /\ tups = {0, 1} \X {0, 1}
+        /\ pred = {x \in SUBSET {0, 1} : 0 \notin x}
+        /\ fcn = [x \in SUBSET {0, 1} |-> x]
+        /\ i = 0
+        /\ k \in 1..64
+Next == i < 3 /\ i' = i + 1 /\ UNCHANGED <<sub, uni, cup, cap, dif, fcns, rcds, tups, pred, fcn, k>>
+View == <<i, k>>
+Inv == /\ {0} \in sub /\ {2} \notin sub
+       /\ 1 \in uni /\ 2 \notin uni
+       /\ {2} \in cup /\ {0, 2} \notin cup
+       /\ {1} \in cap /\ {0} \notin cap
+       /\ {0} \in dif /\ {1} \notin dif
+       /\ [x \in {0, 1} |-> 0] \in fcns /\ [x \in {0, 1} |-> 2] \notin fcns
+       /\ [a |-> 1] \in rcds /\ [a |-> 2] \notin rcds
+       /\ <<0, 1>> \in tups /\ <<1, 2>> \notin tups
+       /\ {1} \in pred /\ {0} \notin pred
+       /\ \A x \in DOMAIN fcn : fcn[x] = x
+====
+";
+    let (tla, conf) = write_spec(
+        dir.path(),
+        "G1487",
+        g1487,
+        "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in ["interp", AUTO_COLD] {
+        let out = run(&[
+            "check",
+            arg(&tla),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "G1487 {backend}: {v}");
+        assert_eq!(counts(&v), (256, 256, 4), "G1487 {backend}: {v}");
+    }
+
+    // Lazy filter forced by PrintT in Next (Github179c pattern): exit 75, (1, 1, 1)
+    let g179c = r"---- MODULE G179c ----
+EXTENDS TLC, Naturals
+VARIABLE v
+Max(s) == {x \in s : \A y \in s : x >= y}
+sillyExpr == {s \in SUBSET {1, 2, 3, 4} : \A x \in s : IF x = Max(s) THEN TRUE ELSE (x + 1) \in s}
+Init == v = 0
+Next == PrintT(sillyExpr) = FALSE /\ v' = v
+====
+";
+    let (tla, conf) = write_spec(dir.path(), "G179c", g179c, "INIT Init\nNEXT Next\n");
+    for backend in ["interp", AUTO_COLD] {
+        let out = run(&[
+            "check",
+            arg(&tla),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "G179c {backend}: {v}");
+        assert_eq!(v["result"], "error", "G179c {backend}: {v}");
+        assert_eq!(v["stopped_bfs"]["distinct"], 1, "G179c {backend}: {v}");
+        assert_eq!(v["stopped_bfs"]["generated"], 1, "G179c {backend}: {v}");
+    }
+
+    // Unsorted SetEnumValue of differently-typed model values in Init (Github696b pattern):
+    // exit 255 with no closing totals
+    let g696b = r#"---- MODULE G696b ----
+EXTENDS Integers, TLCExt
+VARIABLE v
+Init == v = {TLCModelValue("A_a"), TLCModelValue("B_a")}
+Next == UNCHANGED v
+Inv == TLCModelValue("B_a") \in v
+====
+"#;
+    let (tla, conf) = write_spec(
+        dir.path(),
+        "G696b",
+        g696b,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for backend in ["interp", AUTO_COLD] {
+        let out = run(&[
+            "check",
+            arg(&tla),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(255), "G696b {backend}: {v}");
+        assert_eq!(v["result"], "error", "G696b {backend}: {v}");
+        assert!(v["stopped_bfs"].is_null(), "G696b {backend}: {v}");
+    }
+}

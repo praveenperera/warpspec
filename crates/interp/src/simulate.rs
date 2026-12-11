@@ -857,7 +857,12 @@ fn action_property_error(
         Verdict::ActionPropertyError {
             property: name,
             message,
-            assert,
+            cause: if assert {
+                crate::check::NextCause::Assert
+            } else {
+                crate::check::NextCause::Eval
+            },
+            keep_call_stack: warpspec_abi::check_order::KeepCallStack::Kept,
         },
         trace,
     ))

@@ -301,6 +301,10 @@ pub enum EvalError {
     /// EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL (2102), the partial state (`null`
     /// where unassigned), no closing totals, and exit 255
     InitIncomplete(String),
+    /// An initial state whose value TLC cannot fingerprint or print (such as an unsorted set
+    /// enumeration whose members do not compare): `ModelChecker.modelCheck` throws an uncaught
+    /// `RuntimeException` in `errState.toString()`, exiting 255 with no closing totals
+    InitUnexpected(String),
     /// Evaluating the cfg's `_POSSIBLE` predicate on an initial state failed with `message`,
     /// which TLC raises while it still computes the initial states, before its invariants
     /// and anything its search would find (TLC's exit 75)
@@ -423,8 +427,8 @@ impl EvalError {
                 (KeepCallStack::Kept, PrunedCause::Module) => 255,
             },
             Self::Init(_) | Self::InitInvariant(_) | Self::InitView => initial,
-            // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL
-            Self::InitIncomplete(_) => 255,
+            // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_INITIAL or uncaught RuntimeException
+            Self::InitIncomplete(_) | Self::InitUnexpected(_) => 255,
             Self::Incomplete { .. }
             | Self::InitPossible { .. }
             | Self::InitAtom(_)
@@ -481,7 +485,8 @@ impl EvalError {
             | Self::InitTemporal { .. }
             | Self::InitView
             | Self::Init(_)
-            | Self::InitIncomplete(_) => PossibleBefore::InitialStates,
+            | Self::InitIncomplete(_)
+            | Self::InitUnexpected(_) => PossibleBefore::InitialStates,
             // TLC refuses these before it computes a state
             Self::Assumption(_)
             | Self::InitPossible { .. }
@@ -2799,6 +2804,7 @@ fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
         EvalError::Assumption(_)
         | EvalError::Init(_)
         | EvalError::InitIncomplete(_)
+        | EvalError::InitUnexpected(_)
         | EvalError::InitPossible { .. }
         | EvalError::InitView
         | EvalError::NoNextAction

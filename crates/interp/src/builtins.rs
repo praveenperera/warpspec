@@ -642,9 +642,25 @@ impl<'p> Machine<'p> {
                         "Print of a lazy function or filter whose TLA+ text is not preserved",
                     ));
                 }
+                let fmt_val = |x: &Value| -> R<String> {
+                    match x.to_tla_string(self.budget()) {
+                        Ok(s) => Ok(s),
+                        Err(Fault::Unsupported(_)) => Ok(x.to_string()),
+                        // MethodValue.apply wraps Print's RuntimeException in EvalException(2154),
+                        // which TLC exits 75 for (matching Fault::Eval)
+                        Err(
+                            Fault::Eval(m)
+                            | Fault::Sourced(m)
+                            | Fault::Module(m)
+                            | Fault::Overflow(m)
+                            | Fault::Assert(m),
+                        ) => Err(Fault::eval(m)),
+                        Err(f) => Err(f),
+                    }
+                };
                 self.prints
                     .borrow_mut()
-                    .push(vec![out.to_string(), v.to_string()]);
+                    .push(vec![fmt_val(&out)?, fmt_val(&v)?]);
                 Ok(v)
             }
             Bi::PrintT => {
@@ -654,7 +670,19 @@ impl<'p> Machine<'p> {
                         "PrintT of a lazy function or filter whose TLA+ text is not preserved",
                     ));
                 }
-                self.prints.borrow_mut().push(vec![out.to_string()]);
+                let rendered = match out.to_tla_string(self.budget()) {
+                    Ok(s) => s,
+                    Err(Fault::Unsupported(_)) => out.to_string(),
+                    Err(
+                        Fault::Eval(m)
+                        | Fault::Sourced(m)
+                        | Fault::Module(m)
+                        | Fault::Overflow(m)
+                        | Fault::Assert(m),
+                    ) => return Err(Fault::eval(m)),
+                    Err(f) => return Err(f),
+                };
+                self.prints.borrow_mut().push(vec![rendered]);
                 Ok(Value::TRUE)
             }
             Bi::Assert => {
@@ -1177,11 +1205,15 @@ impl<'p> Machine<'p> {
     pub(crate) fn builtin_intersect_vals(&self, a: Value, b: Value) -> R<Value> {
         let a_unlisted = matches!(&a, Value::Lazy(l) if is_unlisted(l));
         let b_unlisted = matches!(&b, Value::Lazy(l) if is_unlisted(l));
-        if a_unlisted && b_unlisted {
-            return Ok(Value::Lazy(Rc::new(Lazy::Cap(a, b))));
-        }
         let red = |v: &Value| is_reducible(v) || value::unsorted_enum(v).is_some();
         let reducible = red(&a) || red(&b);
+        if (a_unlisted && b_unlisted)
+            || (!reducible
+                && (value::failed_filter_error(&a).is_some()
+                    || value::failed_filter_error(&b).is_some()))
+        {
+            return Ok(Value::Lazy(Rc::new(Lazy::Cap(a, b))));
+        }
         let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
         let (small, other) = if red(&a) {
             (a, b)
@@ -1196,12 +1228,17 @@ impl<'p> Machine<'p> {
         let written = value::unsorted_enum(&small).cloned();
         let ms = match &written {
             Some(xs) => Members::Walk(xs.clone()),
+            None if !reducible && matches!(&small, Value::Lazy(l) if is_unlisted(l)) => {
+                return Err(Fault::unsupported(format!(
+                    "listing S \\cap T over the non-enumerable set {small}"
+                )));
+            }
             None => listing(Members::of(&small, budget), reducible, "S \\cap T")?,
         };
         let mut out = Vec::new();
         for i in 0..ms.len() {
             budget.tick()?;
-            let x = ms.get(i, budget)?;
+            let x = listing(ms.get(i, budget), reducible, "S \\cap T")?;
             let r = value::member(&x, &other, budget).map_err(Fault::demote_module);
             if listing(r, reducible, "S \\cap T")? {
                 budget.push(&mut out, x)?;
@@ -1219,7 +1256,9 @@ impl<'p> Machine<'p> {
 
     /// `S \ T` on evaluated operands `a` and `b`
     pub(crate) fn builtin_set_minus_vals(&self, a: Value, b: Value) -> R<Value> {
-        if matches!(&a, Value::Lazy(l) if is_unlisted(l)) {
+        if matches!(&a, Value::Lazy(l) if is_unlisted(l))
+            || value::failed_filter_error(&a).is_some()
+        {
             return Ok(Value::Lazy(Rc::new(Lazy::Diff(a, b))));
         }
         let written = value::unsorted_enum(&a).cloned();
@@ -1232,7 +1271,7 @@ impl<'p> Machine<'p> {
         let mut out = Vec::new();
         for i in 0..ma.len() {
             budget.tick()?;
-            let x = ma.get(i, budget)?;
+            let x = listing(ma.get(i, budget), reducible, "S \\ T")?;
             let r = value::member(&x, &b, budget).map_err(Fault::demote_module);
             if !listing(r, reducible, "S \\ T")? {
                 budget.push(&mut out, x)?;
@@ -1254,19 +1293,28 @@ impl<'p> Machine<'p> {
     pub(crate) fn builtin_big_union_val(&self, s: Value) -> R<Value> {
         let budget = self.budget();
         let combine = matches!(&s, Value::Set(xs) if xs.iter().all(|m| matches!(m, Value::Set(_))));
-        let ms = Members::of(&s, budget)?;
+        let ms = listing(
+            Members::of(&s, budget),
+            combine || value::failed_filter_error(&s).is_none(),
+            "UNION S",
+        )?;
         let mut xs = Vec::new();
         let mut nonempty_sets = 0usize;
         for i in 0..ms.len() {
             budget.tick()?;
-            let m = ms.get(i, budget)?;
-            let mm = Members::of(&m, budget)?;
+            let m = listing(ms.get(i, budget), combine, "UNION S")?;
+            let mm = listing(
+                Members::of(&m, budget),
+                combine || value::failed_filter_error(&m).is_none(),
+                "UNION S",
+            )?;
             if mm.len() > 0 {
                 nonempty_sets += 1;
             }
             for j in 0..mm.len() {
                 budget.tick()?;
-                budget.push(&mut xs, mm.get(j, budget)?)?;
+                let x = listing(mm.get(j, budget), combine, "UNION S")?;
+                budget.push(&mut xs, x)?;
             }
         }
         if !combine {

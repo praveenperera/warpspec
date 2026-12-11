@@ -2652,6 +2652,7 @@ fn failure(
                 | EvalError::Composed { .. }
                 | EvalError::Next { .. }
                 | EvalError::Init(_)
+                | EvalError::InitUnexpected(_)
                 | EvalError::InitPossible { .. }
                 | EvalError::InitInvariant(_)
                 | EvalError::SimInitInvariant(_)
@@ -2673,7 +2674,9 @@ fn failure(
             if !steps.is_empty()
                 && !matches!(
                     e,
-                    EvalError::InitIncomplete(_) | EvalError::InitInvariant(_)
+                    EvalError::InitIncomplete(_)
+                        | EvalError::InitUnexpected(_)
+                        | EvalError::InitInvariant(_)
                 )
             {
                 if error_state_only {
@@ -2708,7 +2711,11 @@ fn failure(
     if (matches!(v, Verdict::Violated { .. }) && steps.len() == 1)
         || matches!(
             v,
-            Verdict::Error(EvalError::InitIncomplete(_) | EvalError::InitInvariant(_))
+            Verdict::Error(
+                EvalError::InitIncomplete(_)
+                    | EvalError::InitUnexpected(_)
+                    | EvalError::InitInvariant(_)
+            )
         )
     {
         return;

@@ -71,10 +71,14 @@ fn agrees(v: &Verdict, result: &str) -> bool {
         Verdict::InvariantError { invariant, .. } => {
             result == format!("evaluation error: {invariant}") || result == "evaluation error"
         }
+        Verdict::ActionPropertyError { property, .. } => {
+            result == format!("evaluation error: {property}") || result == "evaluation error"
+        }
         Verdict::NextError { .. }
         | Verdict::InitError { .. }
+        | Verdict::InitPropertyError { .. }
+        | Verdict::InitTemporalError { .. }
         | Verdict::Assumption { .. }
-        | Verdict::ActionPropertyError { .. }
         | Verdict::TemporalError { .. }
         | Verdict::SpecError { .. }
         | Verdict::LivenessError { .. } => result == "evaluation error",

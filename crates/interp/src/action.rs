@@ -277,10 +277,18 @@ enum Cont<'c, 'p> {
         items: &'c [(&'p Expr, Env<'p>)],
         next: Option<&'c Cont<'c, 'p>>,
     },
+    /// TLC's `ActionItemList.CHANGED` (`-3`), pushed by `<<A>>_v`: checks `v' # v` after `A`
+    Changed {
+        sub: &'p Expr,
+        env: Env<'p>,
+        next: Option<&'c Cont<'c, 'p>>,
+    },
 }
 
 struct Enum<'m, 'p, 's, 'k> {
     m: &'m Machine<'p>,
+    /// The state unprimed variables read: the state Next steps from, or the initial state
+    /// an ENABLED in Init reads as far as Init has assigned it
     s: St<'m>,
     next: &'m mut Vec<Option<Value>>,
     sink: &'k mut Sink<'s>,
@@ -453,19 +461,21 @@ pub(crate) fn enumerate_init<'p, 's, 'k>(
 }
 
 /// The witnesses of ENABLED `a` in state `s`, in TLC's order: each way the action completes,
-/// given to `found` as far as it assigned the successor, until `found` returns false
+/// given to `found` as far as it assigned the successor, until `found` returns false. In Init
+/// `s` is the initial state as far as Init has assigned it, which TLC's `enabled` reads as
+/// its `s0`: reading a variable Init has not assigned yet is TLC's undefined-identifier error
 pub(crate) fn witnesses<'p>(
     m: &Machine<'p>,
     a: &'p Expr,
     env: &Env<'p>,
-    s: &[Value],
+    s: St<'_>,
     found: &mut dyn FnMut(St<'_>) -> R<bool>,
 ) -> R<()> {
     // the variables an instance's ENABLED primes apart follow the state's own
     let mut next = vec![None; m.prog.vars.len() + m.prog.fresh.len()];
     let mut e = Enum {
         m,
-        s: St::Full(s),
+        s,
         next: &mut next,
         sink: &mut Sink::Witness(found),
         init: false,
@@ -490,20 +500,6 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             St::Partial(s) => s.get(i).and_then(Option::as_ref),
             St::None => None,
         }
-    }
-
-    fn cur_var(&self, i: u32) -> R<&Value> {
-        self.cur_opt(i as usize).ok_or_else(|| {
-            let name = self
-                .m
-                .prog
-                .vars
-                .get(i as usize)
-                .map_or("variable", String::as_str);
-            Fault::eval(format!(
-                "Attempted to read unassigned variable {name} in intermediate state"
-            ))
-        })
     }
 
     fn cx(&self) -> Ctx<'_> {
@@ -800,6 +796,28 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     self.go(x, env, Some(&node), act)
                 }
             },
+            Some(Cont::Changed { sub, env, next }) => {
+                let enabled = self.sink.witness();
+                let cx0 = Ctx {
+                    cur: self.s,
+                    next: St::None,
+                    primed: false,
+                    enabled,
+                };
+                let v0 = self.m.eval(sub, env, &cx0)?;
+                let cx1 = Ctx {
+                    cur: St::Partial(self.next),
+                    next: St::None,
+                    primed: false,
+                    enabled,
+                };
+                let v1 = self.m.eval(sub, env, &cx1)?;
+                if value::eq(&v0, &v1, self.m.budget())? {
+                    Ok(true)
+                } else {
+                    self.proceed(*next, act)
+                }
+            }
         }
     }
 
@@ -1115,7 +1133,18 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 self.flatten_unchanged(v, env, &mut parts)?;
                 self.unchanged(&parts, k, &act)
             }
-            Expr::AngleAct(..) => Err(Fault::unsupported("<<A>>_v as an action")),
+            Expr::AngleAct(a, v) => {
+                if self.init {
+                    return Err(Fault::unsupported("<<A>>_v in Init"));
+                }
+                let act = act.fix();
+                let node = Cont::Changed {
+                    sub: v,
+                    env: env.clone(),
+                    next: k,
+                };
+                self.go(a, env, Some(&node), &act)
+            }
             Expr::Compose(a, b) => {
                 if self.init {
                     self.guard(e, env, k, &act.fix())
@@ -1300,7 +1329,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 }
             }
             &Same::Var(i) => {
-                let now = self.cur_var(i)?.clone();
+                // TLC evaluates the variable before it looks at the successor, so one Init
+                // has not assigned is an error whether or not the action primed it
+                let now = self.m.var(self.s, i, false)?;
                 match &self.next[i as usize] {
                     None => {
                         self.next[i as usize] = Some(now);

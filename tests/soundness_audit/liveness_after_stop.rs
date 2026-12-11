@@ -160,7 +160,6 @@ const CASES: &[Case] = &[
         counts: (2, 3, 1),
     },
     Case {
-        // tier 0 refuses a `[][A]_v` conjunct's error in a breadth-first search
         name: "an error in a [][A]_v conjunct",
         defs: "A == x < 1 /\\ x' = x + 1\n\
                C == CASE x = 1 -> x' = 0\n\
@@ -169,7 +168,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
                Live == <>(x = 1)",
         cfg: "SPECIFICATION Spec\nPROPERTY Live\nPROPERTY AP\n",
-        exits: exits(1, 13, 13, 13),
+        exits: exits(13, 13, 13, 13),
         counts: (2, 2, 0),
     },
     Case {

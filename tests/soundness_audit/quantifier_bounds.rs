@@ -37,13 +37,13 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
     assert_bound(
         "PastEmptyNat",
         "\\A i \\in {}, j \\in Nat : TRUE",
-        &Tlc::Refused,
+        &Tlc::Evaluation,
         &stop,
     );
     assert_bound(
         "PastEmptyProduct",
         "\\A i \\in {}, j \\in {1} \\X Nat : TRUE",
-        &Tlc::Refused,
+        &Tlc::Evaluation,
         &stop,
     );
     // TLC sorts the members of a domain past the empty one too, and cannot compare 1 with "a"
@@ -54,13 +54,32 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
         &stop,
     );
     // a product built at run time fails TLC's enumeration or not by its parts in order,
-    // which the compiled checks do not settle, so they refuse it
-    assert_bound(
+    // which the compiled checks do not settle, so they refuse it while tier 0 (and
+    // AUTO_COLD falling back to tier 0) matches TLC's exit 75
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let tla = "---- MODULE PastEmptyRuntimeProduct ----\nEXTENDS Naturals\nVARIABLES x\n\
+               Init == x = 0\nNext == x' = 1 - x\n\
+               Inv == \\A i \\in {}, j \\in ({x} \\X Nat) : TRUE\n====\n";
+    let (spec, cfg) = write_spec(
+        dir.path(),
         "PastEmptyRuntimeProduct",
-        "\\A i \\in {}, j \\in ({x} \\X Nat) : TRUE",
-        &Tlc::Refused,
-        &Tlc::Refused,
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
     );
+    for (backend, want) in [
+        ("interp", &Tlc::Evaluation),
+        ("jit", &Tlc::Refused),
+        ("rustc", &Tlc::Refused),
+        (AUTO_COLD, &Tlc::Evaluation),
+    ] {
+        let (code, v): (Option<i32>, Value) = check(&spec, &cfg, backend, &[]);
+        assert_report(
+            &format!("PastEmptyRuntimeProduct on {backend}"),
+            code,
+            v,
+            want,
+        );
+    }
     // a finite domain past the empty one binds nothing, and TLC passes
     let passed = Tlc::Passed((2, 3, 2));
     assert_bound(

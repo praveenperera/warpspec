@@ -2923,24 +2923,34 @@ Prop == <>(1 \div x = 0)
 "#;
     let init_order_cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
     for (label, opts) in [("w1", &o1), ("w4", &o4)] {
-        let err = check_temp(
+        let r = check_temp(
             "LiveInitAtomBeforeInv",
             init_order_tla,
             init_order_cfg,
             opts,
             Limits::default(),
         )
-        .expect_err("Init state tableau atom must run before Init invariant");
-        match err {
-            Stop::Unsupported(msg) => {
-                assert!(
-                    msg.contains("liveness atom")
-                        && msg.contains("The second argument of \\div is 0."),
-                    "{label}: {msg}"
-                );
-            }
-            other => panic!("{label}: expected Unsupported, got {other:?}"),
-        }
+        .expect("Init state tableau atom matches TLC second-pass error");
+        assert_eq!(
+            r.verdict,
+            Verdict::InitTemporalError {
+                atom: "Prop: state predicate 0".into(),
+                message: "The second argument of \\div is 0.".into(),
+                reported: Some(warpspec_interp::InitReported::Invariant("Inv".into())),
+                totals: warpspec_interp::InitTotals::SoFar,
+            },
+            "{label}"
+        );
+        assert_eq!(
+            (
+                r.stats.generated,
+                r.stats.distinct,
+                r.stats.queue,
+                r.stats.depth
+            ),
+            (1, 1, 1, 1),
+            "{label}"
+        );
     }
 
     // 8b. Init ordering WITHOUT tableau (`[]<>(...)`, source-state only): TLC's
@@ -4351,5 +4361,657 @@ Next == x < 2 /\ x' = x + 1
     assert_eq!(
         (r.stats.distinct, r.stats.generated, r.stats.depth),
         (3, 3, 3)
+    );
+}
+
+#[test]
+fn enabled_in_partial_init_reads_assigned_and_rejects_unassigned() {
+    // Reading a variable Init already assigned succeeds inside ENABLED
+    let ok_tla = r#"---- MODULE EnabledInitAssigned ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 1 /\ ENABLED (x' = x + 1 /\ UNCHANGED y) /\ y = 0
+Next == UNCHANGED <<x, y>>
+====
+"#;
+    // y is not assigned yet when ENABLED evaluates UNCHANGED y, so TLC raises an error
+    let r = check_temp(
+        "EnabledInitAssigned",
+        ok_tla,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert!(
+        matches!(r.verdict, Verdict::InitError { .. }),
+        "expected InitError when UNCHANGED reads unassigned y in Init, got {:?}",
+        r.verdict
+    );
+
+    let pass_tla = r#"---- MODULE EnabledInitPass ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 1 /\ ENABLED (x' = x + 1) /\ y = 2
+Next == UNCHANGED <<x, y>>
+====
+"#;
+    let r = check_temp(
+        "EnabledInitPass",
+        pass_tla,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+}
+
+#[test]
+fn property_init_quantifier_and_enabled_and_standard_op_match_tlc() {
+    // State-level \A whose domain fails with a TLCRuntimeException (CASE with no true arm)
+    // is kept whole by SpecProcessor.processConfigProps and fails on the initial state
+    let quant_tla = r#"---- MODULE PropQuantCase ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Prop == \A k \in {CASE FALSE -> x} : k = 0
+====
+"#;
+    let r = check_temp(
+        "PropQuantCase",
+        quant_tla,
+        "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert!(
+        matches!(r.verdict, Verdict::InitPropertyError { .. }),
+        "expected InitPropertyError, got {:?}",
+        r.verdict
+    );
+
+    // State-level ENABLED used directly as PROPERTY is checked on the initial states
+    let enabled_tla = r#"---- MODULE PropEnabledInit ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Prop == ENABLED (x' = x + 1)
+====
+"#;
+    let r = check_temp(
+        "PropEnabledInit",
+        enabled_tla,
+        "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // Standard-module Java operator applied directly as a state-level PROPERTY
+    let std_tla = r#"---- MODULE PropStdOp ----
+EXTENDS Naturals, FiniteSets
+VARIABLE x
+Init == x = {1}
+Next == UNCHANGED x
+Prop == IsFiniteSet(x)
+====
+"#;
+    let r = check_temp(
+        "PropStdOp",
+        std_tla,
+        "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+}
+
+#[test]
+fn liveness_init_atom_error_follows_tlc_second_pass() {
+    // Pass 1 fails in addInitState on the sole initial state; Pass 2 skips addInitState on
+    // the seen state, Inv passes -> InitTemporalError (TLC exit 255)
+    let pass2_clean = r#"---- MODULE LiveInitClean ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0
+Prop == <>(Head(<<>>) = x)
+====
+"#;
+    let r = check_temp(
+        "LiveInitClean",
+        pass2_clean,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert!(
+        matches!(r.verdict, Verdict::InitTemporalError { reported: None, .. }),
+        "expected InitTemporalError without reported violation, got {:?}",
+        r.verdict
+    );
+
+    // Pass 2 hits a failing invariant on the already-seen initial state -> InvariantError (exit 75)
+    let pass2_inv_err = r#"---- MODULE LiveInitInvErr ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == <<1>>[x] = 1
+Prop == <>(Head(<<>>) = x)
+====
+"#;
+    let r = check_temp(
+        "LiveInitInvErr",
+        pass2_inv_err,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::InvariantError {
+                ref invariant,
+                at: warpspec_interp::InvariantErrorAt::Initial(_),
+                ..
+            } if invariant == "Inv"
+        ),
+        "expected initial InvariantError from Pass 2, got {:?}",
+        r.verdict
+    );
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.queue),
+        (1, 1, 1)
+    );
+
+    // Pass 2 skips seen state 1 and hits the atom error on unseen state 2 -> InitPropertyError
+    // (exit 75, 2 distinct, 2 queue; Module error stops Pass 2 immediately at generated = 2)
+    let pass2_second_state = r#"---- MODULE LiveInitSecondState ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x \in {0, 1, 2}
+Next == UNCHANGED x
+Inv == TRUE
+Prop == <>(Head(<<>>) = x)
+====
+"#;
+    let r = check_temp(
+        "LiveInitSecondState",
+        pass2_second_state,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::InitPropertyError {
+                totals: warpspec_interp::InitTotals::SoFar,
+                ..
+            }
+        ),
+        "expected InitPropertyError with SoFar, got {:?}",
+        r.verdict
+    );
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.queue),
+        (2, 2, 2)
+    );
+
+    // Duplicate initial states: Pass 2 generates both copies and skips liveness checks on
+    // the seen state -> TLC reports 2 generated, 1 distinct, 1 queue
+    let pass2_dups = r#"---- MODULE LiveInitDups ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0 \/ x = 0
+Next == UNCHANGED x
+Spec == Init /\ [][Next]_x
+Prop == <>(Head(<<>>) = x)
+====
+"#;
+    let r = check_temp(
+        "LiveInitDups",
+        pass2_dups,
+        "SPECIFICATION Spec\nPROPERTY Prop\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert!(
+        matches!(r.verdict, Verdict::InitTemporalError { reported: None, .. }),
+        "expected InitTemporalError on duplicate Init states, got {:?}",
+        r.verdict
+    );
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.queue),
+        (1, 2, 1)
+    );
+
+    // Duplicate + CONSTRAINT-pruned initial states: Pass 2 counts every emitted initial
+    // state -> TLC reports 3 generated, 1 distinct, 1 queue
+    let pass2_pruned = r#"---- MODULE LiveInitPruned ----
+EXTENDS Naturals, Sequences
+VARIABLE x
+Init == x = 0 \/ x = 1 \/ x = 0
+Next == UNCHANGED x
+Spec == Init /\ [][Next]_x
+C == x = 0
+Prop == <>(Head(<<>>) = x)
+====
+"#;
+    let r = check_temp(
+        "LiveInitPruned",
+        pass2_pruned,
+        "SPECIFICATION Spec\nCONSTRAINT C\nPROPERTY Prop\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert!(
+        matches!(r.verdict, Verdict::InitTemporalError { reported: None, .. }),
+        "expected InitTemporalError on pruned Init states, got {:?}",
+        r.verdict
+    );
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.queue),
+        (1, 3, 1)
+    );
+}
+
+#[test]
+fn action_property_error_and_liveness_if_guard_and_angle_action_match_tlc() {
+    // `[][A]_v` error on a step in both 1-worker and multi-worker BFS
+    let ap_tla = r#"---- MODULE ActPropErr ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = 1
+Prop == [][<<1>>[0] = x']_x
+====
+"#;
+    for workers in [1, 2] {
+        let opts = Options {
+            workers,
+            ..Options::default()
+        };
+        let r = check_temp(
+            "ActPropErr",
+            ap_tla,
+            "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+            &opts,
+            Limits::default(),
+        )
+        .expect("checked");
+        assert!(
+            matches!(
+                r.verdict,
+                Verdict::ActionPropertyError {
+                    ref property,
+                    cause: warpspec_interp::NextCause::Eval,
+                    ..
+                } if property == "Prop"
+            ),
+            "workers={workers}: expected ActionPropertyError(Eval), got {:?}",
+            r.verdict
+        );
+    }
+
+    // Liveness IF guard whose constant evaluation raises a CASE error falls through to
+    // keeping both branches, matching TLC's `Liveness.astToLiveAppl`
+    let guard_tla = r#"---- MODULE LiveIfGuardErr ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Prop == <>(x = 1) ~> (IF (CASE FALSE -> x) = 0 THEN <>(x = 1) ELSE TRUE)
+====
+"#;
+    let r = check_temp(
+        "LiveIfGuardErr",
+        guard_tla,
+        "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert!(
+        matches!(r.verdict, Verdict::InitTemporalError { .. }),
+        "expected InitTemporalError after IF guard fallthrough, got {:?}",
+        r.verdict
+    );
+
+    // `<<A>>_v` inside ENABLED and as a Next action
+    let angle_tla = r#"---- MODULE AngleAction ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == <<x < 2 /\ x' \in {x, x + 1}>>_x
+Inv == ENABLED (<<x' = x + 1>>_x) /\ ~ENABLED (<<x' = x>>_x)
+====
+"#;
+    let r = check_temp(
+        "AngleAction",
+        angle_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (3, 3, 3)
+    );
+}
+
+#[test]
+fn lazy_held_sets_failed_filters_unsorted_enums_and_non_enumerable_match_tlc() {
+    // Held lazy UNION and \cup with duplicates succeed when only tested for membership
+    let held_tla = r#"---- MODULE HeldLazySets ----
+EXTENDS Naturals
+VARIABLES uni, cup, i
+Init == /\ uni = UNION SUBSET {0, 1}
+        /\ cup = (SUBSET {0, 1}) \cup SUBSET {2}
+        /\ i = 0
+Next == i < 2 /\ i' = i + 1 /\ UNCHANGED <<uni, cup>>
+View == i
+Inv == 1 \in uni /\ 2 \notin uni /\ {2} \in cup /\ {0, 2} \notin cup
+====
+"#;
+    let r = check_temp(
+        "HeldLazySets",
+        held_tla,
+        "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (3, 3, 3)
+    );
+
+    // Lazy SetPredValue whose predicate fails on a later element: unforced succeeds,
+    // PrintT forces it and raises Eval, and ENABLED stops at an earlier witness
+    let lazy_filter_tla = r#"---- MODULE LazyFilterPrint ----
+EXTENDS TLC, Naturals
+VARIABLE v
+Max(s) == {x \in s : \A y \in s : x >= y}
+Silly == {s \in SUBSET {1, 2} : \A x \in s : IF x = Max(s) THEN TRUE ELSE (x + 1) \in s}
+Init == v = 0
+Next == PrintT(Silly) = FALSE /\ v' = v
+====
+"#;
+    let r = check_temp(
+        "LazyFilterPrint",
+        lazy_filter_tla,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::NextError {
+                cause: warpspec_interp::NextCause::Eval,
+                ..
+            }
+        ),
+        "expected NextError(Eval) forcing lazy filter in PrintT, got {:?}",
+        r.verdict
+    );
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 1, 1)
+    );
+
+    // Lazy failed filter with a passing prefix member: `Value.isEmpty()` reads only the
+    // first passing member, so empty-range function sets, products, record sets,
+    // cardinalities, and comparisons match TLC without triggering the later filter error;
+    // `ToString([F -> {}])` and an empty-prefix failed filter still raise the error
+    let prefix_tla = r#"---- MODULE FailedFilterPrefix ----
+EXTENDS Naturals, Sequences, FiniteSets, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+F == {s \in SUBSET {1} : IF s = {} THEN TRUE ELSE Head(<<>>) = x}
+F0 == {s \in SUBSET {1} : Head(<<>>) = x}
+U == {t \in (({1} \X {1}) \cup ({"a"} \X {1})) : TRUE}
+InvPass ==
+    /\ Cardinality([F -> {}]) = 0
+    /\ Cardinality([F -> {1}]) = 1
+    /\ [F -> {}] = {}
+    /\ Cardinality({[F -> {}], [{} -> {}]}) = 2
+    /\ (F \X {}) = {}
+    /\ Cardinality(F \X {}) = 0
+    /\ [a : F, b : {}] = {}
+    /\ Cardinality([a : F, b : {}]) = 0
+    /\ [U -> {}] = {}
+    /\ [({0} \cup F0) -> {}] = {}
+    /\ IsFiniteSet(F \ {})
+    /\ IsFiniteSet(F \cap SUBSET {1})
+    /\ IsFiniteSet((SUBSET {1}) \cap F)
+    /\ IsFiniteSet({y \in F : TRUE})
+    /\ IsFiniteSet(F \cup {})
+    /\ IsFiniteSet(SUBSET F)
+    /\ IsFiniteSet([{0} -> F])
+    /\ IsFiniteSet(DOMAIN [y \in F |-> 0])
+InvFalse == [F -> {}] = [{} -> {}]
+InvToString == ToString([F -> {}]) = "{}"
+InvEmptyPrefix == Cardinality([F0 -> {}]) = 0
+InvBadNestedDom == [[1 -> {0}] -> {}] = {}
+InvBadProdDom == [(1 \X {}) -> {0}] = {<<>>}
+InvF0CupEnabled == ~ENABLED (x' \in [(F0 \cup F0) -> {}])
+InvBadCupEnabled == ~ENABLED (x' \in [({0} \cup [1 -> {0}]) -> {}])
+InvBadCupEq == [({0} \cup [1 -> {0}]) -> {}] = {}
+InvBigIntvEnabled == ~ENABLED (x' \in [(0..2147483647) -> {}])
+InvCardDiff == Cardinality(F \ {}) = 0
+InvSetMap == {y : y \in F} = {}
+InvEnabledDirect ==
+    /\ ENABLED (x' \in F)
+    /\ ENABLED (x' \in (F \cup {0}))
+    /\ ~ENABLED (x' \in [F -> {}])
+    /\ ~ENABLED (x' \in (F \X {}))
+    /\ ~ENABLED (x' \in [a : F, b : {}])
+    /\ ~ENABLED (x' \in [({0} \cup F0) -> {}])
+InvEnabledProd == ENABLED (x' \in ({0} \X F))
+InvEnabledRec == ENABLED (x' \in [a : {0}, b : F])
+InvEnabledFun == ENABLED (x' \in [{0} -> F])
+InvEnabledFunDom == ENABLED (x' \in [F -> {0}])
+InvCapRed == IsFiniteSet(F \cap {{}})
+InvUnionFin == IsFiniteSet(UNION {F})
+InvUnionSubsetFin == IsFiniteSet(UNION {SUBSET F})
+InvFilterSubsetFin == IsFiniteSet({y \in SUBSET F : TRUE})
+InvWalkDiff == ENABLED (x' \in (F \ {}))
+====
+"#;
+    for inv in ["InvPass", "InvEnabledDirect"] {
+        let r = check_temp(
+            "FailedFilterPrefix",
+            prefix_tla,
+            &format!("INIT Init\nNEXT Next\nINVARIANT {inv}\nCHECK_DEADLOCK FALSE\n"),
+            &Options::default(),
+            Limits::default(),
+        )
+        .expect("checked");
+        assert_eq!(r.verdict, Verdict::Passed, "{inv}");
+    }
+
+    let r = check_temp(
+        "FailedFilterPrefix",
+        prefix_tla,
+        "INIT Init\nNEXT Next\nINVARIANT InvFalse\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "InvFalse".into()
+        }
+    );
+
+    for inv in [
+        "InvToString",
+        "InvEmptyPrefix",
+        "InvBadNestedDom",
+        "InvBadProdDom",
+        "InvF0CupEnabled",
+        "InvBadCupEnabled",
+        "InvBadCupEq",
+        "InvBigIntvEnabled",
+        "InvCardDiff",
+        "InvSetMap",
+        "InvEnabledFunDom",
+    ] {
+        let r = check_temp(
+            "FailedFilterPrefix",
+            prefix_tla,
+            &format!("INIT Init\nNEXT Next\nINVARIANT {inv}\nCHECK_DEADLOCK FALSE\n"),
+            &Options::default(),
+            Limits::default(),
+        )
+        .expect("checked");
+        assert!(
+            matches!(
+                r.verdict,
+                Verdict::InvariantError {
+                    ref invariant,
+                    at: warpspec_interp::InvariantErrorAt::Initial(_),
+                    ..
+                } if invariant == inv
+            ),
+            "{inv}: expected initial InvariantError, got {:?}",
+            r.verdict
+        );
+    }
+
+    for inv in [
+        "InvEnabledProd",
+        "InvEnabledRec",
+        "InvEnabledFun",
+        "InvCapRed",
+        "InvUnionFin",
+        "InvUnionSubsetFin",
+        "InvFilterSubsetFin",
+        "InvWalkDiff",
+    ] {
+        let err = check_temp(
+            "FailedFilterPrefix",
+            prefix_tla,
+            &format!("INIT Init\nNEXT Next\nINVARIANT {inv}\nCHECK_DEADLOCK FALSE\n"),
+            &Options::default(),
+            Limits::default(),
+        )
+        .expect_err("lazy set builder over failed filter must refuse rather than raise");
+        assert!(
+            matches!(err, Stop::Unsupported(_) | Stop::MaybeEval(_)),
+            "{inv}: expected Unsupported or MaybeEval, got {err:?}"
+        );
+    }
+
+    // Unsorted SetEnumValue in an initial state exits with InitStep::Unprintable (exit 255)
+    // even under VIEW, matching TLC's `TLCStateMut.fingerPrint()` + `errState.toString()`
+    let unsorted_tla = r#"---- MODULE UnsortedInit ----
+EXTENDS Integers, TLCExt
+VARIABLES v, x
+Init == v = {TLCModelValue("A_a"), TLCModelValue("B_a")} /\ x = 0
+Next == UNCHANGED <<v, x>>
+View == x
+====
+"#;
+    let r = check_temp(
+        "UnsortedInit",
+        unsorted_tla,
+        "INIT Init\nNEXT Next\nVIEW View\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::InitError {
+                at: warpspec_interp::InitStep::Unprintable,
+                ..
+            }
+        ),
+        "expected InitStep::Unprintable, got {:?}",
+        r.verdict
+    );
+
+    // Reducible filter `{x \in BOOLEAN : P}` evaluates P eagerly
+    let eager_filter_tla = r#"---- MODULE EagerFilter ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == {b \in BOOLEAN : 0 ^ 0 = 0} = {}
+====
+"#;
+    let r = check_temp(
+        "EagerFilter",
+        eager_filter_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::InvariantError {
+                at: warpspec_interp::InvariantErrorAt::Initial(_),
+                ..
+            }
+        ),
+        "expected initial InvariantError on eager BOOLEAN filter, got {:?}",
+        r.verdict
+    );
+
+    // Non-enumerable quantifier bound `Int` raises an evaluation error
+    let int_quant_tla = r#"---- MODULE IntQuant ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == \A y \in Int : TRUE
+====
+"#;
+    let r = check_temp(
+        "IntQuant",
+        int_quant_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("checked");
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::InvariantError {
+                at: warpspec_interp::InvariantErrorAt::Initial(_),
+                ..
+            }
+        ),
+        "expected initial InvariantError on Int quantifier, got {:?}",
+        r.verdict
     );
 }

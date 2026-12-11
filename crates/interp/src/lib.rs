@@ -48,9 +48,9 @@ mod value;
 use std::path::{Path, PathBuf};
 
 pub use check::{
-    Cancel, InitCount, InitStep, InitTotals, InvariantErrorAt, Lasso, Limits, MemoryLimit,
-    NextCause, POSSIBLE_REGISTER, PossibleRegisters, PropertyKind, Pruner, Replay, Report, Stats,
-    Stop, Trace, UnderSymmetry, Verdict,
+    Cancel, InitCount, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso, Limits,
+    MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, PropertyKind, Pruner, Replay,
+    Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 pub use conform::{ConformOptions, ConformStop};
 pub use diag::{

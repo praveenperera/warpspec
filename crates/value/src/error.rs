@@ -68,7 +68,7 @@ pub fn unmarked(m: &str) -> String {
 
 /// Why evaluation did not produce a value: an error TLC raises too, or a construct the
 /// evaluator does not decide.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Fault {
     /// TLC stops on this too, with this message (TLC's `TLCRuntimeException` / `Assert.fail` /
     /// `FingerprintException`, exit 75 in Next).
@@ -95,6 +95,42 @@ pub enum Fault {
     MaybeEval(String),
     /// The evaluator does not decide this, so it gives no answer rather than a guess.
     Unsupported(String),
+}
+
+/// A TLC evaluation fault held inside a lazy set (`SetPredValue`) until TLC forces it.
+/// Excludes `MaybeEval` and `Unsupported` by construction.
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum DeferredFault {
+    Eval(String),
+    Sourced(String),
+    Module(String),
+    Overflow(String),
+    Assert(String),
+}
+
+impl DeferredFault {
+    /// Captures a TLC evaluation fault, returning `None` for refusals (`MaybeEval`/`Unsupported`).
+    pub fn of(f: &Fault) -> Option<Self> {
+        Some(match f {
+            Fault::Eval(m) => Self::Eval(m.clone()),
+            Fault::Sourced(m) => Self::Sourced(m.clone()),
+            Fault::Module(m) => Self::Module(m.clone()),
+            Fault::Overflow(m) => Self::Overflow(m.clone()),
+            Fault::Assert(m) => Self::Assert(m.clone()),
+            Fault::MaybeEval(_) | Fault::Unsupported(_) => return None,
+        })
+    }
+
+    /// Reconstructs the underlying [`Fault`] when the lazy set is forced.
+    pub fn to_fault(&self) -> Fault {
+        match self {
+            Self::Eval(m) => Fault::Eval(m.clone()),
+            Self::Sourced(m) => Fault::Sourced(m.clone()),
+            Self::Module(m) => Fault::Module(m.clone()),
+            Self::Overflow(m) => Fault::Overflow(m.clone()),
+            Self::Assert(m) => Fault::Assert(m.clone()),
+        }
+    }
 }
 
 /// An evaluation's result.

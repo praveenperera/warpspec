@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::rc::{Rc, Weak};
 
 use crate::check::MemoryLimit;
-use crate::error::{Fault, R};
+use crate::error::{DeferredFault, Fault, R};
 use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot, Temporal};
 use crate::load::Program;
 use crate::memory::{BudgetedVec, Gate};
@@ -1490,22 +1490,21 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::FALSE)
             }
-            Expr::Enabled(a) => {
-                if cx.primed {
-                    return Err(Fault::unsupported("ENABLED inside a prime"));
+            // TLC's `enabled` reads unprimed variables from its `s0`: the state, the next
+            // state inside `e'` (which TLC evaluates with the next state as `s0`), or the
+            // initial state as far as Init has assigned it, where a variable not yet assigned
+            // is TLC's undefined-identifier error
+            Expr::Enabled(a) => match cx.cur {
+                St::Full(_) => self.enabled(a, env, cx.cur).map(Value::Bool),
+                // a successor checked where the enumeration holds it, an ENABLED's witness or
+                // the initial state being built; never a witness that holds variables an
+                // instance's ENABLED primes apart past the state's own, which the action
+                // would read in place of the expressions they stand for
+                St::Partial(p) if p.len() == self.prog.vars.len() => {
+                    self.enabled(a, env, cx.cur).map(Value::Bool)
                 }
-                match cx.cur {
-                    St::Full(s) => self.enabled(a, env, s).map(Value::Bool),
-                    // a successor checked where the enumeration holds it, never a witness
-                    St::Partial(p)
-                        if p.len() == self.prog.vars.len() && p.iter().all(Option::is_some) =>
-                    {
-                        let s: Vec<Value> = p.iter().flatten().cloned().collect();
-                        self.enabled(a, env, &s).map(Value::Bool)
-                    }
-                    _ => Err(Fault::unsupported("ENABLED outside a state")),
-                }
-            }
+                _ => Err(Fault::unsupported("ENABLED outside a state")),
+            },
             Expr::Temporal(t, _) => Err(Fault::eval(temporal_formula_error(*t))),
         }
     }
@@ -1568,10 +1567,11 @@ impl<'p> Machine<'p> {
                 Members::Walk(xs.clone())
             }
             _ => match Members::of(&set, budget) {
-                Err(Fault::Unsupported(_))
+                Err(Fault::Unsupported(_) | Fault::Eval(_) | Fault::Sourced(_))
                     if !reducible
                         && !self.expired()
                         && self.memory.stopped().is_none()
+                        && set.is_set()
                         && !matches!(
                             &set,
                             Value::Lazy(l)
@@ -1589,7 +1589,14 @@ impl<'p> Machine<'p> {
                         ctx: SnapCtx::from_ctx(cx),
                     });
                 }
-                Err(Fault::MaybeEval(why)) if !reducible => {
+                Err(
+                    Fault::MaybeEval(why)
+                    | Fault::Eval(why)
+                    | Fault::Sourced(why)
+                    | Fault::Module(why)
+                    | Fault::Overflow(why)
+                    | Fault::Assert(why),
+                ) if !reducible && set.is_set() => {
                     return Err(Fault::unsupported(format!(
                         "a filter TLC keeps lazy over a set it lists only where it must: {why}"
                     )));
@@ -1606,7 +1613,20 @@ impl<'p> Machine<'p> {
         }
         let walked = self.filter_members((b, body), &members, reducible, env, cx, &mut out);
         self.effects.set(was);
-        walked?;
+        match walked {
+            Ok(_) => {}
+            Err(f) if !reducible => match DeferredFault::of(&f) {
+                Some(err) => {
+                    return Ok(Value::Lazy(Rc::new(Lazy::FailedFilter(
+                        set,
+                        budget.items(out)?,
+                        err,
+                    ))));
+                }
+                None => return Err(f),
+            },
+            Err(f) => return Err(f),
+        }
         if reducible {
             return members.subset(out, budget);
         }
@@ -2139,7 +2159,8 @@ impl<'p> Machine<'p> {
         let mut kv = Vec::new();
         let single = binds.len() == 1;
         let mut keys: Vec<Value> = Vec::new();
-        self.each_binding_keys(binds, sets, env, &mut keys, &mut |env, keys| {
+        let all_reducible = sets.iter().all(value::is_reducible);
+        let walked = self.each_binding_keys(binds, sets, env, &mut keys, &mut |env, keys| {
             let k = if single {
                 keys[0].clone()
             } else {
@@ -2157,12 +2178,28 @@ impl<'p> Machine<'p> {
             let entry = (k, lazily(v, "[x \\in S |-> e]'s e")?);
             self.budget().push(&mut kv, entry)?;
             Ok(true)
-        })?;
+        });
+        match walked {
+            Ok(_) => {}
+            Err(
+                Fault::Eval(why)
+                | Fault::Sourced(why)
+                | Fault::Module(why)
+                | Fault::Overflow(why)
+                | Fault::Assert(why)
+                | Fault::MaybeEval(why),
+            ) if !all_reducible => {
+                return Err(Fault::unsupported(format!(
+                    "a function TLC keeps lazy over a domain it lists only where it must: {why}"
+                )));
+            }
+            Err(f) => return Err(f),
+        }
         // TLC keeps the domain it built the function on: one interval as written, and
         // the keys listed for any other set or for several bounds, and holds it unbuilt
         // where a bound is neither a set enumeration nor an interval
         let dom = match sets {
-            _ if !sets.iter().all(value::is_reducible) => Dom::Unbuilt,
+            _ if !all_reducible => Dom::Unbuilt,
             [set] => Dom::of(set),
             _ => Dom::Listed,
         };
@@ -2802,9 +2839,10 @@ impl<'p> Machine<'p> {
         for i in 0..members.len() {
             budget.tick()?;
             let x = members.get(i, budget)?;
-            // TLC binds a tuple bound to the member as it evaluates P on it
-            let env2 = push(env, lazily(bind_slots(b, &x), "{x \\in S : P}'s bound")?);
-            if lazily(self.bool(body, &env2, cx), "{x \\in S : P}'s P")? {
+            // TLC binds a tuple bound to the member as it evaluates P on it; for non-reducible
+            // sets `filter` captures any DeferredFault into `Lazy::FailedFilter`
+            let env2 = push(env, bind_slots(b, &x)?);
+            if self.bool(body, &env2, cx)? {
                 budget.push(out, x)?;
                 if reducible {
                     budget.check_set_size(out.len() as u64)?;
@@ -2971,7 +3009,7 @@ impl<'p> Machine<'p> {
     }
 
     /// Whether action `a` has a successor from state `s`
-    pub(crate) fn enabled(&self, a: &'p Expr, env: &Env<'p>, s: &[Value]) -> R<bool> {
+    pub(crate) fn enabled(&self, a: &'p Expr, env: &Env<'p>, s: St<'_>) -> R<bool> {
         let mut found = false;
         crate::action::witnesses(self, a, env, s, &mut |_| {
             found = true;
@@ -3403,29 +3441,35 @@ pub(crate) enum Members {
     /// Members in TLC's `elements()` order, unsorted and with repeats, as a filter,
     /// intersection or difference built over a lazy union meets them
     Walk(Items<Value>),
+    /// A lazy filter's prefix of passing members before the element whose predicate raised
+    /// `fault`: yields `passed` on demand and raises `fault` only if walked past `passed`
+    PrefixFault {
+        passed: Items<Value>,
+        fault: DeferredFault,
+    },
 }
 
-/// Mirrors TLC's `Value.isEmpty()` (`Value.java:150-245`): checks factors left-to-right
-/// (so `1 \X {}` raises an error on `1` while `Nat \X [f : {}]` and `{} \X Nat` return `true`
-/// without enumerating `Nat`).
+/// Mirrors TLC's `Value.isEmpty()` (`Value.java:150-245`): delegates all non-`Cup`/`Diff`
+/// leaf sets to [`value::tlc_is_empty`] so interval bounds, unreduced sets, and failed
+/// filters stay owned in one place, while checking `Cup` via `Members::of` + element `0`
+/// (matching `SetCupValue$Enumerator.<init>()` + `nextElement() == null`).
 fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> R<bool> {
-    match v {
-        Value::Set(xs) => Ok(xs.is_empty()),
-        Value::Lazy(l) => match &**l {
-            Lazy::Interval(a, b) => Ok(b < a),
-            Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Subset(_) => Ok(false),
-            Lazy::FunSet(d, r) => Ok(!value_is_empty(d, budget)? && value_is_empty(r, budget)?),
+    if let Value::Lazy(l) = v {
+        match &**l {
+            Lazy::FunSet(d, r) => {
+                return Ok(!value_is_empty(d, budget)? && value_is_empty(r, budget)?);
+            }
             Lazy::RecSet(fs) => {
-                // TLC's `SetOfRcdsValue` sorts fields by `UniqueString` intern order (`Atom::rank`)
+                // TLC's `SetOfRcdsValue` sorts fields by `UniqueString` intern order (`Atom::cmp`)
                 // on construction, so `isEmpty()` inspects fields in interned order, not written order.
                 let mut order: Vec<usize> = (0..fs.len()).collect();
-                order.sort_by_key(|&i| fs[i].0.rank());
+                order.sort_by(|&i, &j| fs[i].0.cmp(&fs[j].0));
                 for i in order {
                     if value_is_empty(&fs[i].1, budget)? {
                         return Ok(true);
                     }
                 }
-                Ok(false)
+                return Ok(false);
             }
             Lazy::Product(ss) => {
                 for s in ss {
@@ -3433,21 +3477,23 @@ fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> R<bool> {
                         return Ok(true);
                     }
                 }
-                Ok(false)
+                return Ok(false);
             }
-            Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => Ok(xs.is_empty()),
-            Lazy::Cup(a, b) => {
-                Ok(Members::of(a, budget)?.len() == 0 && Members::of(b, budget)?.len() == 0)
+            Lazy::Cup(..) => {
+                let m = Members::of(v, budget)?;
+                if m.len() == 0 {
+                    return Ok(true);
+                }
+                let _ = m.get(0, budget)?;
+                return Ok(false);
             }
             Lazy::Cap(..) | Lazy::Diff(..) | Lazy::Filter(_) => {
-                Ok(v.members_for_enum(budget)?.is_empty())
+                return Ok(v.members_for_enum(budget)?.is_empty());
             }
-        },
-        _ => Err(Fault::eval(format!(
-            "Attempted to enumerate {} {v}, which is not a set",
-            v.describe()
-        ))),
+            _ => {}
+        }
     }
+    value::tlc_is_empty(v, budget)
 }
 
 impl Members {
@@ -3473,20 +3519,11 @@ impl Members {
                     }
                 }
                 Lazy::FunSet(d, r) => {
-                    // Check empty range without listing an infinite/unlisted domain (`[Nat -> {}]`).
-                    if value::is_empty_reducible(r) {
-                        let known_nonempty = match d {
-                            Value::Set(xs) => !xs.is_empty(),
-                            Value::Lazy(dl) => match &**dl {
-                                Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => true,
-                                Lazy::Interval(a, b) => a <= b,
-                                _ => false,
-                            },
-                            _ => false,
-                        };
-                        if known_nonempty {
-                            return Ok(Self::Listed(Items::small(Vec::new())));
-                        }
+                    // Check `isEmpty()` first (`SetOfFcnsValue.elements()` checks domain then range,
+                    // handling `[Nat -> {}]` and `[F -> {}]` without enumerating domain while
+                    // raising errors on invalid domains such as `[[1 -> {0}] -> {}]`).
+                    if value_is_empty(set, budget)? {
+                        return Ok(Self::Listed(Items::small(Vec::new())));
                     }
                     let dom = d.members_for_enum(budget)?;
                     if dom.is_empty() {
@@ -3495,6 +3532,12 @@ impl Members {
                     let rng = Self::of(r, budget)?;
                     if rng.len() == 0 {
                         return Ok(Self::Listed(Items::small(Vec::new())));
+                    }
+                    if rng.has_prefix_fault() {
+                        return Err(Fault::unsupported(
+                            "enumerating a function set whose range is a lazy filtered set whose \
+                             predicate fails, whose lookahead order depends on TLC's enumerator",
+                        ));
                     }
                     if let Ok(exp) = u32::try_from(dom.len())
                         && let Some(len) = rng.len().checked_pow(exp)
@@ -3508,15 +3551,27 @@ impl Members {
                     }
                 }
                 Lazy::RecSet(fs) => {
-                    let mut pairs: Vec<(Atom, Members)> = Vec::with_capacity(fs.len());
-                    for (a, s) in fs {
+                    if value_is_empty(set, budget)? {
+                        return Ok(Self::Listed(Items::small(Vec::new())));
+                    }
+                    // Sort fields by `UniqueString` intern order before calling `Members::of`,
+                    // matching `SetOfRcdsValue$Enumerator.<init>()`.
+                    let mut ordered: Vec<&(Atom, Value)> = fs.iter().collect();
+                    ordered.sort_by(|(a, _), (b, _)| a.cmp(b));
+                    let mut pairs: Vec<(Atom, Members)> = Vec::with_capacity(ordered.len());
+                    for (a, s) in ordered {
                         let m = Self::of(s, budget)?;
                         if m.len() == 0 {
                             return Ok(Self::Listed(Items::small(Vec::new())));
                         }
+                        if m.has_prefix_fault() {
+                            return Err(Fault::unsupported(
+                                "enumerating a record set containing a lazy filtered set whose \
+                                 predicate fails, whose lookahead order depends on TLC's enumerator",
+                            ));
+                        }
                         pairs.push((a.clone(), m));
                     }
-                    pairs.sort_by(|(a, _), (b, _)| a.cmp(b));
                     let len = pairs
                         .iter()
                         .try_fold(1u128, |acc, (_, s)| acc.checked_mul(s.len()));
@@ -3544,6 +3599,13 @@ impl Members {
                         if m.len() == 0 {
                             return Ok(Self::Listed(Items::small(Vec::new())));
                         }
+                        if m.has_prefix_fault() {
+                            return Err(Fault::unsupported(
+                                "enumerating a Cartesian product containing a lazy filtered set \
+                                 whose predicate fails, whose lookahead order depends on TLC's \
+                                 enumerator",
+                            ));
+                        }
                         factors.push(m);
                     }
                     if let Some(len) = factors
@@ -3560,6 +3622,46 @@ impl Members {
                 }
                 Lazy::Unreduced(xs, value::Walk::Elements, _) => {
                     return Ok(Self::Walk(xs.clone()));
+                }
+                Lazy::Held(xs, Value::Lazy(hl)) => match &**hl {
+                    Lazy::Unreduced(_, value::Walk::Elements, value::Origin::Union(_)) => {
+                        return Err(value::union_walk_refused(set));
+                    }
+                    Lazy::Cup(a, b) => {
+                        let ma = Self::of(a, budget)?;
+                        let mb = Self::of(b, budget)?;
+                        let total = ma.len().saturating_add(mb.len());
+                        let mut same = total == xs.len() as u128;
+                        if same {
+                            let mut idx = 0usize;
+                            for side in [&ma, &mb] {
+                                for j in 0..side.len() {
+                                    if side.get(j, budget)? != xs[idx] {
+                                        same = false;
+                                        break;
+                                    }
+                                    idx += 1;
+                                }
+                                if !same {
+                                    break;
+                                }
+                            }
+                        }
+                        if !same {
+                            return Err(Fault::unsupported(format!(
+                                "the union {set} kept inside a value or state, which TLC \
+                                 walks as written and with repeats until it converts it \
+                                 in place"
+                            )));
+                        }
+                    }
+                    _ => {}
+                },
+                Lazy::FailedFilter(_, passed, err) => {
+                    return Ok(Self::PrefixFault {
+                        passed: passed.clone(),
+                        fault: err.clone(),
+                    });
                 }
                 _ => {}
             }
@@ -3618,13 +3720,28 @@ impl Members {
         ))
     }
 
+    /// Whether this enumeration wraps a lazy failed filter (`PrefixFault`) whose lookahead
+    /// advance order inside compound enumerators (`FunSet`, `RecSet`, `Product`) differs from
+    /// on-demand single-element indexing
+    fn has_prefix_fault(&self) -> bool {
+        match self {
+            Self::PrefixFault { .. } => true,
+            Self::Pair(a, b) => a.has_prefix_fault() || b.has_prefix_fault(),
+            Self::FunSet { rng, .. } => rng.has_prefix_fault(),
+            Self::RecSet { sets, .. } | Self::Product { sets, .. } => {
+                sets.iter().any(Self::has_prefix_fault)
+            }
+            Self::Listed(_) | Self::Walk(_) | Self::Interval(_, _) | Self::Subset(_, _) => false,
+        }
+    }
+
     /// Whether the members are in TLC's order without repeats
     fn sorted(&self) -> bool {
         match self {
             Self::Interval(..) | Self::Subset(..) | Self::Listed(_) => true,
             Self::FunSet { rng, .. } => rng.sorted(),
             Self::RecSet { sets, .. } | Self::Product { sets, .. } => sets.iter().all(Self::sorted),
-            Self::Pair(..) | Self::Walk(_) => false,
+            Self::Pair(..) | Self::Walk(_) | Self::PrefixFault { .. } => false,
         }
     }
 
@@ -3637,6 +3754,7 @@ impl Members {
             | Self::Product { len: n, .. } => *n,
             Self::Pair(a, b) => a.len().saturating_add(b.len()),
             Self::Listed(xs) | Self::Walk(xs) => xs.len() as u128,
+            Self::PrefixFault { passed, .. } => passed.len() as u128 + 1,
         }
     }
 
@@ -3703,6 +3821,14 @@ impl Members {
                 }
             }
             Self::Listed(xs) | Self::Walk(xs) => xs[i as usize].clone(),
+            Self::PrefixFault { passed, fault } => {
+                let idx = i as usize;
+                if idx < passed.len() {
+                    passed[idx].clone()
+                } else {
+                    return Err(fault.to_fault());
+                }
+            }
         })
     }
 }
