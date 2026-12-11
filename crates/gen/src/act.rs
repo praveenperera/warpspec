@@ -2410,11 +2410,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                     let out: Vec<Cx> = self.count_guard(b, env, e)?.into_iter().collect();
                     return self.run_cont_all(out, cont);
                 }
-                // TLC splits Next into a call only when its arguments are constants, and
-                // the slot is named `Op(a,b)` with their values, which a trace prints as
+                // TLC splits Next into a call only when SANY levels each argument constant,
+                // and the slot is named `Op(a,b)` with their values, which a trace prints as
                 // the bare operator, as TLC 1.7 does, and reports as the step's call; a
-                // call with any other argument is one action named for the operator
-                if argl.iter().any(|a| a == "_") {
+                // call with any other argument is one action named for the operator, even
+                // one whose value folds to a constant, such as `IF TRUE THEN 0 ELSE x`
+                let splits = b.act.fixed
+                    || (!argl.iter().any(|a| a == "_")
+                        && args.iter().all(|a| self.is_constant_level(a, env)));
+                if !splits {
                     b.act.enter(n);
                     b.act.fixed = true;
                 } else if argl.is_empty() {

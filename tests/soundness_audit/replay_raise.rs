@@ -506,7 +506,8 @@ fn assert_dfid(name: &str, tla: &str, cfg: &str, depth: u32, want: Option<i32>) 
 /// TLC's depth-first search replays the state an invariant raised beside at the top of the
 /// next level, with its stop cleared, so the first check that fails in the replay records its
 /// own code (`DFIDModelChecker.doNext`): 12 for a false invariant on a sibling, kept or pruned,
-/// 76 for one that raises, whatever its class, and 255 for any error computing a later action,
+/// 76 for one that raises, whatever its class, and 255 for any error computing a later action
+/// or evaluating a CONSTRAINT on a later successor,
 /// a false `Assert` too. It ran no replay at its last level, which keeps 76, and an error
 /// later in the same action is met before any of that action's successors is checked, which
 /// the search refuses where it cannot tell the actions apart. TLC 2026.11.28, `-workers 1`,
@@ -594,13 +595,25 @@ fn dfid_exits_with_the_first_check_its_replay_fails() {
             "",
             None,
         ),
-        // a CONSTRAINT raising on the sibling (exit 255), whose disjunct shares Next's name
+        // a CONSTRAINT raising on the sibling, which TLC evaluates after it checked the
+        // successors before it, ends the replay (exit 255)
         (
             "DfidConstraintRaise",
             "Keep == IF x = 2 THEN <<1>>[2] = 1 ELSE TRUE",
             TWO,
             format!("IF x = 1 THEN {MODULE} ELSE TRUE"),
             "CONSTRAINT Keep\n",
+            Some(255),
+        ),
+        // a call whose argument folds to 0 but reads x is one TLC action (`Tool.getActionsAppl`
+        // splits only where SANY levels every argument constant), so the error computing its
+        // second successor comes first (exit 255); its slots share the operator's name
+        (
+            "DfidStateArgument",
+            "A1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2",
+            "Step(IF TRUE THEN 0 ELSE x)",
+            "x # 1".to_string(),
+            "",
             None,
         ),
     ] {
@@ -612,6 +625,38 @@ fn dfid_exits_with_the_first_check_its_replay_fails() {
         };
         let (tla, cfg) = spec(&c);
         assert_dfid(name, &tla, &cfg, 3, want);
+    }
+}
+
+/// TLC evaluates the CONSTRAINT on each successor of an action in turn, after it checked the
+/// ones before it, so the invariant x = 1 violates stops the search before the CONSTRAINT
+/// raises on x = 2 of the same action. TLC 2026.11.28, `-workers 1 -dfid 2`: exit 12, trace
+/// x = 0, x = 1
+#[test]
+fn dfid_checks_a_successor_before_a_later_constraint_raises() {
+    let c = Case {
+        defs: "Keep == IF x = 2 THEN 1 \\div 0 = 1 ELSE TRUE",
+        inv: "x # 1".to_string(),
+        cfg: "CONSTRAINT Keep\n",
+        ..case(
+            "DfidLateConstraint",
+            "\\E i \\in 1..(IF x = 0 THEN 10 ELSE 1) : x' = i",
+            &[],
+            (0, 0),
+        )
+    };
+    let (tla, cfg) = spec(&c);
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+    for depth in [2, 3] {
+        let extra = ["--dfid".to_string(), depth.to_string()];
+        for backend in DFID {
+            let at = format!("{} --dfid {depth} on {backend}", c.name);
+            let (code, v) = check(&p, &f, backend, &extra);
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+        }
     }
 }
 

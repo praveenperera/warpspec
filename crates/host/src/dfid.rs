@@ -45,7 +45,7 @@ use crate::check_order::{
     Beside, DfidInitStop, PrunedCheck, REPLAY_OVERFLOW, ReplayCheck, ReplaySeen, ViolatedCheck,
     check_pre_init_eval, deadlock_on_expansion, overflow_beats_invariant, walk_init_dfid,
 };
-use crate::generated::{Cause, GenSink, InvFailure, OverflowAction, Raised, RaisedOn, Spec, Stopped, summary};
+use crate::generated::{Cause, GenSink, InvFailure, OverflowAction, Raised, RaisedOn, Spec, Stage, Stopped, summary};
 use crate::trace::{self, ExpansionSlots, FpMap, FpSet, Target};
 
 /// What the search knows of one state
@@ -234,6 +234,9 @@ const TIED: &str = "an error computing a successor and a failed check of a prune
 /// Why the order is unknown where more successors fail to compute past one left the encoding
 const PAST_LIMIT: &str = "a successor left warpspec's state encoding after a failed check, and another failed to compute after it, which TLC meets first where it is in the failed check's action";
 
+/// Why the order is unknown where more successors fail past a CONSTRAINT's error
+const PAST_CONSTRAINT: &str = "a CONSTRAINT failed on a successor after a failed check, and another successor failed after it, which TLC meets first where Next failed to compute it in the failed check's action";
+
 /// Why TLC's replay is unknown where the model writes TLC's registers
 const REGISTERS: &str = "the model writes TLC's registers, which TLC's replay of the step reads as the search left them";
 
@@ -304,6 +307,14 @@ impl<P: Spec> Expansion<'_, P> {
             Some(a) if a == key.0 && key.1 == 0 => return NextAfter::Unknown(TIED),
             _ => None,
         };
+        // TLC evaluates a CONSTRAINT or ACTION_CONSTRAINT on each successor in turn, after it
+        // computed the whole action and checked the successors before it, so an error there
+        // comes after `met` (`DFIDWorker.doNext` calls isInModel past getNextStates)
+        let own = match own {
+            Some(_) if self.pruning_raised() && self.overflows > 1 => return NextAfter::Unknown(PAST_CONSTRAINT),
+            Some(_) if self.pruning_raised() => None,
+            own => own,
+        };
         let cut: Vec<(usize, u8, usize)> = (0..self.pruned.len())
             .filter(|&m| PrunedCheck::parse(self.pruned[m].1) == PrunedCheck::Truncated)
             .map(|m| self.key(Met::Pruned(m)))
@@ -328,6 +339,15 @@ impl<P: Spec> Expansion<'_, P> {
             },
             _ => NextAfter::Unknown(UNNAMED),
         }
+    }
+
+    /// Whether the first error the expansion met is a CONSTRAINT's or an ACTION_CONSTRAINT's
+    /// on a successor Next built, rather than Next's computing one
+    fn pruning_raised(&mut self) -> bool {
+        matches!(
+            self.slots().map(|x| x.overflow),
+            Some(Some(OverflowAction::Slot { stage: Stage::Constraint | Stage::ActionConstraint, .. }))
+        )
     }
 
     /// Where failed check `met` falls in TLC's order, where nothing before it failed to

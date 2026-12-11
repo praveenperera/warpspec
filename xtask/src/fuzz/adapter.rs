@@ -578,7 +578,9 @@ fn generation_stop(output: &str) -> bool {
 
 /// A generation stop's message that is a Rust panic, signal termination, or silent exit:
 /// warpspec writes `"no error message"`, `"the generator was killed by a signal: ..."`, or
-/// `"the generator stopped with exit code ..."` when the generator dies without a typed refusal
+/// `"the generator stopped with exit code ..."` when the generator dies without a typed refusal,
+/// and names `__gen` when it exits without the record of its run, or with one this warpspec
+/// cannot read
 pub(crate) fn generator_crashed(message: &str) -> bool {
     message.is_empty()
         || message == "no error message"
@@ -586,6 +588,9 @@ pub(crate) fn generator_crashed(message: &str) -> bool {
         || message.contains("panicked at")
         || message.contains("the generator was killed by a signal")
         || message.contains("the generator stopped with exit code")
+        || message.contains(" __gen exited without a valid contract ")
+        || message.contains(" __gen wrote a --meta-out record that does not parse")
+        || message.contains(" __gen wrote ABI schema hash ")
 }
 
 /// A runner stop where warpspec declines to answer because it cannot tell what TLC would
@@ -1324,15 +1329,22 @@ mod tests {
                 Outcome::Fault { kind, message } if kind == "process" && message.starts_with("unrecognized")
             ));
         }
-        // a generator that crashed is a fault even under the hint
-        assert!(matches!(
-            Outcome::from_tlc_output(
-                &format!("Error: no error message\nhint: {GENERATION_STOP_HINT}\n"),
-                "",
-                Some(1)
-            ),
-            Outcome::Fault { kind, .. } if kind == "process"
-        ));
+        // a generator that crashed, or left no record of its run, is a fault even under the hint
+        for crash in [
+            "no error message",
+            "/w/warpspec __gen exited without a valid contract 9 --meta-out record",
+            "/w/warpspec __gen wrote a --meta-out record that does not parse",
+            "/w/warpspec __gen wrote ABI schema hash 0x1, expected 0x2",
+        ] {
+            assert!(matches!(
+                Outcome::from_tlc_output(
+                    &format!("Error: {crash}\nhint: {GENERATION_STOP_HINT}\n"),
+                    "",
+                    Some(1)
+                ),
+                Outcome::Fault { kind, .. } if kind == "process"
+            ));
+        }
         let replay = format!(
             "evaluating invariant Inv failed on a successor, and {UNSETTLED_REPLAY}, which gives TLC's exit: two slots of action A"
         );
