@@ -366,6 +366,55 @@ Live == <>((y = 1) => (1 \\div (y - 1) = 0))
         counts: (3, 2, 1),
         trace: 1,
     },
+    // under a SYMMETRY TLC still runs its liveness step on the stopped state, where WF's
+    // ENABLED raises. Tier 0 checks the temporal PROPERTIES by a second search over every
+    // state, so it records no graph to run that step on and refuses
+    Whole {
+        name: "WF raising after an error computing a successor, under a SYMMETRY",
+        tla: "---- MODULE M ----
+EXTENDS TLC
+CONSTANTS a, b
+VARIABLES x, y
+vars == <<x, y>>
+Sym == Permutations({a, b})
+Init == x = a /\\ y = 0
+Next == \\/ y = 0 /\\ x' = b /\\ y' = 1
+        \\/ y = 1 /\\ (CASE x = a -> x' = a /\\ y' = 2)
+C == CASE y = 0 -> x' = a /\\ y' = 0
+Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)
+Live == <>(y = 1)
+====
+",
+        cfg: "CONSTANTS a = a b = b\nSPECIFICATION Spec\nPROPERTY Live\nSYMMETRY Sym\nCHECK_DEADLOCK FALSE\n",
+        args: &[],
+        exits: exits(1, 255, 255, 255),
+        counts: (2, 2, 0),
+        trace: 2,
+    },
+    // TLC's integer overflow evaluating the invariant on a pruned successor, where WF's
+    // ENABLED raises in the liveness step after it: the step clears the call stack, so no
+    // replay raises the overflow again and TLC reports the invariant
+    Whole {
+        name: "an invariant's integer overflow on a pruned successor with WF raising, under --tlc-ints",
+        tla: "---- MODULE M ----
+EXTENDS Integers
+VARIABLE x
+vars == <<x>>
+Init == x = 0
+Next == x < 1 /\\ x' = x + 1
+C == CASE x = 1 -> x' = 0
+Cons == x = 0
+Inv == x = 0 \\/ (2147483647 + x > 0)
+Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)
+Live == <>(x = 1)
+====
+",
+        cfg: "SPECIFICATION Spec\nINVARIANT Inv\nCONSTRAINT Cons\nPROPERTY Live\nCHECK_DEADLOCK FALSE\n",
+        args: &["--tlc-ints"],
+        exits: exits(76, 76, 76, 76),
+        counts: (2, 1, 0),
+        trace: 2,
+    },
 ];
 
 #[test]

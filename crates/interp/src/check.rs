@@ -754,6 +754,9 @@ struct Search<'m, 'p> {
     all_initial: Option<u64>,
     /// The state graph the liveness checks search, recorded when the program has any
     live: Option<Recorder<'p>>,
+    /// Whether a second search over every state checks the temporal PROPERTIES (a SYMMETRY
+    /// without VIEW), so this one records no graph to run TLC's liveness step on
+    live_deferred: bool,
     /// What the search checks
     checks: Checks,
     /// Per-action coverage tracker (`--coverage`)
@@ -1205,6 +1208,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         since_measured: 0,
         all_initial: None,
         live,
+        live_deferred: unreduced.is_some(),
         checks: Checks::All,
         cov,
         dump,
@@ -1282,6 +1286,7 @@ fn unreduced_liveness<'p>(
         since_measured: 0,
         all_initial: None,
         live: Some(Recorder::new(plan, false)),
+        live_deferred: false,
         checks: Checks::Temporal,
         cov: None,
         dump: None,
@@ -3038,7 +3043,19 @@ impl<'m, 'p> Search<'m, 'p> {
         steps: &[List<Value>],
         fresh: &[u32],
     ) -> R<Replay> {
-        if self.live.is_none() || self.cont.is_some() || !f.keeps_call_stack() {
+        if self.cont.is_some() || !f.keeps_call_stack() {
+            return Ok(Replay::Quiet);
+        }
+        if self.live.is_none() {
+            if self.live_deferred {
+                return Err(Fault::unsupported(
+                    "an error that stops the search by orbits under the SYMMETRY, after which \
+                     TLC's liveness step on the stopped state may raise and set its exit; the \
+                     interpreter checks the temporal PROPERTIES by a second search over every \
+                     state, so it does not run that step"
+                        .to_string(),
+                ));
+            }
             return Ok(Replay::Quiet);
         }
         Ok(match self.live_step(s, steps, fresh, true)? {

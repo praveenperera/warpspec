@@ -427,10 +427,10 @@ impl EvalError {
             | Self::NoNextAction => 75,
             Self::Int { at, .. } => match at {
                 OverflowAt::Init | OverflowAt::Invariant { initial: true, .. } => initial,
-                OverflowAt::Invariant { pruned: true, .. } => 255,
+                OverflowAt::Invariant { replayed: true, .. } => 255,
                 OverflowAt::Invariant {
                     initial: false,
-                    pruned: false,
+                    replayed: false,
                     ..
                 } => 76,
                 // TLC raises it as a general error while it computes a successor
@@ -735,13 +735,14 @@ pub enum OverflowAt {
     /// Computing a successor (TLC's exit 255), with the action the counterexample names
     Next { action: Option<String> },
     /// Evaluating the named invariant: on an initial state TLC is still computing the initial
-    /// states (exit 75), on a pruned successor in BFS TLC's call-stack replay catches the
-    /// module `EvalException` (exit 255), and on a kept successor it reports the invariant
-    /// (exit 76)
+    /// states (exit 75), where TLC's call-stack replay runs it catches the module
+    /// `EvalException` (exit 255), and otherwise TLC reports the invariant (exit 76)
     Invariant {
         name: String,
         initial: bool,
-        pruned: bool,
+        /// Whether TLC replays the step under its call stack: on a pruned successor in BFS,
+        /// unless its liveness step after the stop cleared the call stack
+        replayed: bool,
     },
 }
 

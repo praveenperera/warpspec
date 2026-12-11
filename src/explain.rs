@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
     CheckStage, ContinuedRaise, EvalError, EvaluatedOn, Failure, IntError, InvariantReplay,
-    OverflowAt, OverflowSite, PrunedCause, Raised, Stop, StopKind, Verdict,
+    KeepCallStack, OverflowAt, OverflowSite, PrunedCause, Raised, Stop, StopKind, Verdict,
 };
 use crate::report::{Draft, Mode, describe};
 use warpspec_abi::RaisedKind;
@@ -368,6 +368,20 @@ pub fn apply(
         // successor where the replay told its class, its trace ending in the pruned one; DFID
         // exits 76 for either
         let pruned_end = draft.mode == Mode::Exhaustive && ends_pruned(draft.trace.as_ref());
+        // TLC's liveness step after the stop cleared its call stack, so no replay runs and the
+        // invariant's error stands
+        let cleared = matches!(
+            verdict,
+            Verdict::Error(
+                EvalError::PrunedInvariant {
+                    keep_call_stack: KeepCallStack::Cleared,
+                    ..
+                } | EvalError::Invariant {
+                    replay: InvariantReplay::Skipped,
+                    ..
+                }
+            )
+        );
         // TLC's integer overflow is the invariant's own error, and the exit of a replay that
         // raised after it takes its message where warpspec has no verdict for both; only a
         // breadth-first check's replay sets the exit, as DFID's prints and a simulation has
@@ -375,7 +389,7 @@ pub fn apply(
         // siblings before it passed
         if let Verdict::Error(EvalError::Invariant { replay, .. }) = verdict
             && draft.mode == Mode::Exhaustive
-            && *replay != InvariantReplay::Quiet
+            && !matches!(replay, InvariantReplay::Quiet | InvariantReplay::Skipped)
             && !matches!(site, Site::Invariant { pruned: true, .. })
             && !pruned_end
         {
@@ -391,7 +405,7 @@ pub fn apply(
             Site::Invariant { name, pruned } => OverflowAt::Invariant {
                 name,
                 initial,
-                pruned: pruned || pruned_end,
+                replayed: (pruned || pruned_end) && !cleared,
             },
         };
         *verdict = Verdict::Error(EvalError::Int { at, error });
