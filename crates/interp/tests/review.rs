@@ -2220,4 +2220,45 @@ fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
         matches!(&r, Err(Stop::Unsupported(message)) if message.contains("\\div is 0")),
         "expected refusal on division-by-zero non-recursive DOMAIN, got {r:?}"
     );
+
+    // Finite higher-order subscript reduction: F(Wrap, x) -> Wrap(x) -> F(Id, x) -> Id(x) -> x
+    // terminates in TLC (exit 0, 1 distinct, 2 generated) even though F appears twice on the stack
+    // with different operator arguments (and likewise through an intermediate LET operator).
+    let r = run_inline(
+        "ho-finite-sub",
+        "HoFiniteSub",
+        "---- MODULE HoFiniteSub ----\nVARIABLE x\nId(t) == t\nF(Op(_), t) == Op(t)\nWrap(t) == F(Id, t)\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_(F(Wrap, x))\n====\n",
+        "SPECIFICATION Spec\n",
+        &[],
+    )
+    .expect("finite higher-order subscript passes");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    let r = run_inline(
+        "ho-finite-let-sub",
+        "HoFiniteLetSub",
+        "---- MODULE HoFiniteLetSub ----\nVARIABLE x\nId(t) == t\nF(Op(_), t) == LET G(u) == Op(u) IN G(t)\nWrap(t) == F(Id, t)\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_(F(Wrap, x))\n====\n",
+        "SPECIFICATION Spec\n",
+        &[],
+    )
+    .expect("finite higher-order subscript through LET passes");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // Repeating a higher-order operator with the same operator argument is a confirmed cycle
+    // (TLC: exit 255, StackOverflowError).
+    let r = run_inline(
+        "ho-loop-sub",
+        "HoLoopSub",
+        "---- MODULE HoLoopSub ----\nVARIABLE x\nId(t) == t\nRECURSIVE Loop(_, _)\nLoop(Op(_), t) == Loop(Op, t)\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_(Loop(Id, x))\n====\n",
+        "SPECIFICATION Spec\n",
+        &[],
+    )
+    .expect("cyclic higher-order subscript with identical op arg hits SpecError");
+    assert!(
+        matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
+        "expected StackOverflowError, got {:?}",
+        r.verdict
+    );
 }

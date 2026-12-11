@@ -3309,6 +3309,7 @@ mod tests {
                 body: Expr::Lit(Value::Int(0)),
                 memo: true,
                 uses_cfg_replace: false,
+                recursive: false,
                 inst_sub: false,
             }],
         }

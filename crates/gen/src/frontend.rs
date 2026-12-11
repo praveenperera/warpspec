@@ -988,6 +988,7 @@ fn expand_let_instances(
             name: d.name.clone(),
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
+            in_recursive: d.in_recursive,
             body: walk(sources, &m_name, &d.body, uses, skipped)?,
         }));
     }

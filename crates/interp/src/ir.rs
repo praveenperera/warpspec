@@ -388,6 +388,7 @@ impl Expr {
             }
             Expr::Fresh(v) => f(&mut v.sub),
             Expr::Prime(x)
+            | Expr::Label(x)
             | Expr::Not(x)
             | Expr::Field(x, _)
             | Expr::Unchanged(x)
