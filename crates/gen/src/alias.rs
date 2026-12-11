@@ -36,8 +36,7 @@ use warpspec_trace::Val;
 use crate::cv::{CV, R, Sym, eval_error};
 use crate::layout::value;
 use crate::stage::{
-    Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, SetX, StepLevels, Unreadable, V, lookup,
-    lookup_scoped,
+    Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, SetX, StepLevels, V, lookup, lookup_scoped,
 };
 
 /// The ALIAS's error where a check TLC raises fails evaluating it
@@ -349,14 +348,14 @@ impl<'a> Alias<'a> {
         };
         // each variable read as the model read it (`Gen::read_printed`); the ALIAS refuses
         // where it reads one whose places the model's reps do not follow
-        let (over, now) = g.read_printed_state(cur);
-        let (assigns, next) = g.read_printed_state(next);
+        let cur = g.read_printed_state(cur);
+        let next = g.read_printed_state(next);
         // the unprimed variables read `over`, as B's do in `A \cdot B`, and the primed ones
         // read the successor's values as assigned
         let mut cx = Cx {
-            over: Some(Rc::new(over)),
-            assigns,
-            unreadable: Rc::new(Unreadable { now, next }),
+            over: Some(Rc::new(cur)),
+            assigns: next.vals,
+            unreadable_next: Rc::new(next.unreadable),
             level: Some(levels.cur),
             step_levels: StepLevels {
                 now: 0,

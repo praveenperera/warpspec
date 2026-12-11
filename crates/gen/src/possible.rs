@@ -42,7 +42,7 @@ use crate::alias::{FirstStop, const_bool, first_stop, parse_value};
 use crate::cfg::Base;
 use crate::cv::CV;
 use crate::rt;
-use crate::stage::{Cx, Gen, Kind, Unreadable, V};
+use crate::stage::{Cx, Gen, Kind, Over, V};
 
 /// One `_POSSIBLE` predicate, as the cfg names it
 pub struct Pred<'a> {
@@ -273,11 +273,7 @@ pub fn count(
                     (false, None) => {}
                     (true, _) => {
                         let (from, to) = (state(&states, a)?, state(&states, b)?);
-                        let unreadable = Unreadable {
-                            now: from.unread.clone(),
-                            next: to.unread.clone(),
-                        };
-                        let h = holds(g, pred, &from.vals, &to.assigns, unreadable)?;
+                        let h = holds(g, pred, &from.over, &to.over.vals, &to.unreadable_next)?;
                         bump(&mut counts, p, h, m);
                     }
                 }
@@ -299,11 +295,10 @@ fn init_held(g: &Gen, cfg: &Base, preds: &[Pred]) -> Result<Vec<Vec<Option<bool>
     let copies = init_copies(g, cfg)?;
     let mut held = Vec::new();
     let mut failed: Option<Stop> = None;
-    for vals in copies.kept {
+    for over in copies.kept {
         let mut s = State {
-            assigns: (*vals).clone(),
-            vals,
-            unread: BTreeMap::new(),
+            over,
+            unreadable_next: Rc::default(),
             held: None,
         };
         match held_in(g, preds, &mut s).map_err(Uncounted::at_init) {
@@ -379,11 +374,10 @@ fn at_init_violation(
     }
     let mut failed: Option<Stop> = None;
     let mut held = Vec::new();
-    for vals in &copies.kept {
+    for over in &copies.kept {
         let mut s = State {
-            assigns: (**vals).clone(),
-            vals: vals.clone(),
-            unread: BTreeMap::new(),
+            over: over.clone(),
+            unreadable_next: Rc::default(),
             held: None,
         };
         match held_in(g, preds, &mut s).map_err(Uncounted::at_init) {
@@ -415,7 +409,10 @@ fn at_init_violation(
     if !placed {
         return Err(Uncounted::Inexact(why.to_string()));
     }
-    let one_state = copies.kept.iter().all(|v| same_state(v, &copies.kept[0]));
+    let one_state = copies
+        .kept
+        .iter()
+        .all(|v| same_state(&v.vals, &copies.kept[0].vals));
     let never = held.iter().flatten().all(|h| *h != Some(true));
     if !one_state && !never {
         return Err(unknown());
@@ -445,7 +442,7 @@ fn same_state(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -> bool {
 struct InitCopies {
     /// Each copy TLC evaluates the predicates on, in order: every state of each of Init's
     /// branches the cfg's own CONSTRAINTs keep, repeats included
-    kept: Vec<Rc<BTreeMap<String, V>>>,
+    kept: Vec<Rc<Over>>,
     /// Whether the CONSTRAINTs pruned any
     pruned: bool,
 }
@@ -501,7 +498,7 @@ fn init_copies(g: &Gen, cfg: &Base) -> Result<InitCopies, Uncounted> {
                     _ => return Err(format!("Init leaves {v} unassigned or not constant").into()),
                 };
             }
-            let vals = Rc::new(vals);
+            let vals = Rc::new(Over::vals(vals));
             // TLC evaluates the CONSTRAINTs in order up to the first that is false, and the
             // _POSSIBLE predicates, which follow them, only on a state they all keep
             let mut kept = true;
@@ -573,12 +570,10 @@ fn fields(preds: &[Pred], counts: &Counts) -> Vec<(String, CV)> {
 
 /// A state of the witness log, and whether each state predicate holds in it, once evaluated
 struct State {
-    /// Its variables, as the unprimed variables read them
-    vals: Rc<BTreeMap<String, V>>,
-    /// Its variables, as an action's primed variables read them
-    assigns: BTreeMap<String, V>,
-    /// Its variables that cannot be read as the model holds them, with why
-    unread: BTreeMap<String, String>,
+    /// Its variables and any that cannot be read as the model holds them
+    over: Rc<Over>,
+    /// Its unreadable variables, shared when this state is the primed target of an action
+    unreadable_next: Rc<BTreeMap<String, String>>,
     held: Option<Vec<Option<bool>>>,
 }
 
@@ -598,15 +593,15 @@ impl State {
         }
         // read as the model read it, its sets held as TLC holds them; a predicate refuses
         // where it reads a variable whose places the model's reps do not follow
-        let (vals, unread) = g.read_printed_state(&cvs);
-        let unread = unread
+        let mut over = g.read_printed_state(&cvs);
+        let unreadable: BTreeMap<String, String> = std::mem::take(&mut over.unreadable)
             .into_iter()
             .map(|(v, m)| (v.clone(), format!("a witness log state's {v}: {m}")))
             .collect();
+        over.unreadable = unreadable.clone();
         Ok(Self {
-            assigns: vals.clone(),
-            vals: Rc::new(vals),
-            unread,
+            over: Rc::new(over),
+            unreadable_next: Rc::new(unreadable),
             held: None,
         })
     }
@@ -636,17 +631,13 @@ fn held_in(g: &Gen, preds: &[Pred], s: &mut State) -> Result<Vec<Option<bool>>, 
     if let Some(h) = &s.held {
         return Ok(h.clone());
     }
+    let empty_next = BTreeMap::new();
+    let empty_unreadable = Rc::new(BTreeMap::new());
     let mut held = Vec::with_capacity(preds.len());
     for p in preds {
         held.push(match p.action {
             true => None,
-            false => {
-                let unreadable = Unreadable {
-                    now: s.unread.clone(),
-                    next: BTreeMap::new(),
-                };
-                Some(holds(g, p, &s.vals, &BTreeMap::new(), unreadable)?)
-            }
+            false => Some(holds(g, p, &s.over, &empty_next, &empty_unreadable)?),
         });
     }
     s.held = Some(held.clone());
@@ -664,9 +655,9 @@ const CHECK_FAILS: &str = "an evaluation error, such as a function applied outsi
 fn holds(
     g: &Gen,
     pred: &Pred,
-    cur: &Rc<BTreeMap<String, V>>,
+    cur: &Rc<Over>,
     next: &BTreeMap<String, V>,
-    unreadable: Unreadable,
+    unreadable_next: &Rc<BTreeMap<String, String>>,
 ) -> Result<bool, Uncounted> {
     let fails = |why: &str| {
         Uncounted::Stops(Stop {
@@ -678,7 +669,7 @@ fn holds(
     let mut cx = Cx {
         over: Some(cur.clone()),
         assigns: next.clone(),
-        unreadable: Rc::new(unreadable),
+        unreadable_next: unreadable_next.clone(),
         ..Default::default()
     };
     let skipped = g.builtins.skipped_prints();

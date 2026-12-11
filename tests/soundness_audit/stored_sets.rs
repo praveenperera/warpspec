@@ -467,6 +467,71 @@ Inv == IF v = 0 THEN TRUE ELSE (2 \in s) \/ Assert(FALSE, "later")"#
             }
         });
     }
+
+    // ENABLED inside an ALIAS over a state holding an interval, a SUBSET, or a nested
+    // SUBSET accepts the tagged constant state without discarding its set representation
+    for (name, init, alias) in [
+        (
+            "AliasEnabledInterval",
+            "s = 1..2",
+            r"A == [ok |-> ENABLED (v' = v + 1), v |-> v]",
+        ),
+        (
+            "AliasEnabledSubset",
+            r"s = SUBSET {1}",
+            r"A == [ok |-> ENABLED (v' = v + 1 /\ {1} \in s), v |-> v]",
+        ),
+        (
+            "AliasEnabledNestedSubset",
+            r"s = [a |-> SUBSET {1}]",
+            r"A == [ok |-> ENABLED (v' = v + 1 /\ {1} \in s.a), v |-> v]",
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLES v, s\nInit == v = 0 /\\ {init}\nNext == v = 0 /\\ v' = 1 /\\ s' = s\nInv == v = 0\n{alias}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            // tier 0 prints an interval as `1..2`, which `--eval-alias` does not parse yet
+            if name == "AliasEnabledInterval" && at.contains(AUTO_COLD) {
+                assert!(v["alias"]["error"].is_string(), "{at}: {v}");
+                return;
+            }
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            assert!(v["alias"]["error"].is_null(), "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(
+                trace[0]["tla"],
+                json!({"ok": "TRUE", "v": "0"}),
+                "{at}: {v}"
+            );
+            assert_eq!(
+                trace[1]["tla"],
+                json!({"ok": "TRUE", "v": "1"}),
+                "{at}: {v}"
+            );
+        });
+    }
+
+    // reading a SUBSET variable inside ENABLED keeps its SubsetValue tag: testing a model
+    // value against it raises TLC's evaluation error (`_ALIASEvalError`) rather than FALSE
+    let name = "AliasEnabledSubsetTypeError";
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS Integers\nCONSTANTS m\nVARIABLES v, s\nInit == v = 0 /\\ s = SUBSET {{1}}\nNext == v = 0 /\\ v' = 1 /\\ s' = s\nInv == v = 0\nA == [ok |-> ENABLED (v' = 1 /\\ m \\in s), v |-> v]\n====\n"
+    );
+    let m_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\nCONSTANTS\n  m = m\n";
+    check_all_modes(dir.path(), name, &tla, m_cfg, |at, code, v| {
+        if at.contains(AUTO_COLD) {
+            return;
+        }
+        assert_eq!(code, Some(12), "{at}: {v}");
+        assert_eq!(v["result"], "violation", "{at}: {v}");
+        assert!(v["alias"]["error"].is_null(), "{at}: {v}");
+        let trace = v["trace"].as_array().expect("trace");
+        assert_eq!(trace.len(), 2, "{at}: {v}");
+        assert!(trace[0]["tla"]["_ALIASEvalError"].is_string(), "{at}: {v}");
+    });
 }
 
 /// Where the model stops on its own limit reading a variable that holds the constant lazy
@@ -645,6 +710,38 @@ C == v = 0"#
         assert_eq!(v["result"], "error", "{at}: {v}");
         assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
     });
+
+    // in `A \cdot B`, A overwrites the unreadable source variable `s` with a known value
+    // that B reads before overflowing 32-bit integers: `--explain-error` clears the source
+    // state's unreadable entries when switching to A's intermediate state, so B reports
+    // TLC's integer overflow (exit 255) rather than refusing on the source state's `s`
+    let name = "UnreadCdot";
+    write_module(
+        d,
+        name,
+        &format!(
+            "{vars}\n{}",
+            r#"A == v = 0 /\ v' = 1 /\ s' = [x \in {0} |-> {1}]
+B == v = 1 /\ v' = (IF s[0] = {1} THEN 2147483647 + 1 ELSE 2) /\ s' = s
+Next == (A \cdot B) \/ (v = 2 /\ v' = 3 /\ s' = [x \in {v} |-> SUBSET {1}])"#
+        ),
+    );
+    let cfg_path = d.join(format!("{name}.cfg"));
+    std::fs::write(&cfg_path, "INIT Init\nNEXT Next\nINVARIANT TypeOK\n").expect("write the cfg");
+    for backend in BACKENDS {
+        for (mode, extra) in ["exact", "compact", "spill"].iter().zip(modes(d, name)) {
+            if backend == AUTO_COLD && *mode != "exact" {
+                continue;
+            }
+            let mut extra = extra.clone();
+            extra.push("--tlc-ints".into());
+            let (code, v) = check(&d.join(format!("{name}.tla")), &cfg_path, backend, &extra);
+            let at = format!("{name} {backend} {mode}");
+            assert_eq!(code, Some(255), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "int_overflow", "{at}: {v}");
+        }
+    }
 }
 
 /// A variable whose stored set representations join to `TaggedSet::Unknown` (such as `{}`

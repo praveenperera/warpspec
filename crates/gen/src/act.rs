@@ -461,6 +461,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 br.checks[i].0 = "true".into();
             }
         }
+        br.failed_check = Some(br.checks.len());
         br.checks
             .push(("false".into(), Kind::Error(crate::cv::raise_of(&m))));
         br.failed = crate::cv::eval_message(&m).map(str::to_string);
@@ -1269,6 +1270,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 || br.when == crate::rt::When::Init
                 || !(br.pre.is_empty() && br.post.is_empty() && br.family.is_empty());
             if guarded {
+                br.failed_check = Some(br.checks.len());
                 br.checks.push(("false".into(), Kind::Error(Raise::Core)));
                 br.failed = Some(msg);
                 return Ok(vec![br].into());
@@ -1667,6 +1669,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         br.no_family = true;
         br.act.fixed = true;
         let before = std::mem::take(&mut br.assigns);
+        let before_unreadable_next = std::mem::take(&mut br.unreadable_next);
         let before_sets = br.assigned_sets.clone();
         let mut pinned = BTreeMap::new();
         for v in before.keys() {
@@ -1744,8 +1747,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         for t in mids {
             let mut b0 = t;
             let mid = std::mem::replace(&mut b0.assigns, before.clone());
+            b0.unreadable_next = before_unreadable_next.clone();
             b0.assigned_sets = before_sets.clone();
-            b0.over = Some(Rc::new(mid));
+            b0.over = Some(Rc::new(crate::stage::Over::vals(mid)));
             b0.over_keeps = std::mem::take(&mut b0.keeps);
             b0.cdot_second = true;
             b0.walk = walk;
@@ -1830,6 +1834,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                         return Err(m);
                     };
                     b.failed = Some(e.to_string());
+                    b.failed_check = None;
                 }
                 Ok(None)
             }

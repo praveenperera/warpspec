@@ -279,6 +279,7 @@ struct Outer {
     raised: usize,
     unlogged: usize,
     failed: Option<String>,
+    failed_check: Option<usize>,
     dead: bool,
     mult: usize,
 }
@@ -308,6 +309,7 @@ impl Outer {
             raised: cx.raised,
             unlogged: cx.unlogged,
             failed: cx.failed.clone(),
+            failed_check: cx.failed_check,
             dead: cx.dead,
             mult: cx.mult.len(),
         };
@@ -348,6 +350,7 @@ impl Outer {
         cx.raised = self.raised;
         cx.unlogged = self.unlogged;
         cx.failed = self.failed;
+        cx.failed_check = self.failed_check;
         cx.dead = self.dead;
         cx.mult.truncate(self.mult);
         (stmts.into_vec(), checks, clean)

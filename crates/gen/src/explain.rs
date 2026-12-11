@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::alias::{FirstStop, const_bool, first_stop, model_values, parse_value};
 use crate::cv::{CV, EvalErrorKind};
-use crate::stage::{Cx, Gen, Kind, Raise, Unreadable, V};
+use crate::stage::{Cx, Gen, Kind, Over, Raise, V};
 use crate::{Args, CfgValues, Front, builtins_config, const_eval, front, new_gen, rt};
 use warpspec_syntax::lower::Ast;
 
@@ -132,7 +132,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
     // not follow cannot be read as the model did: each is left out of the state, so the
     // staging refuses the check only where it reads it
     let mut unknown: Vec<String> = Vec::new();
-    let mut parse_state = |field: &str| -> Result<Known> {
+    let mut parse_state = |field: &str| -> Result<Over> {
         let s = req[field]
             .as_object()
             .ok_or_else(|| eyre!("no {field} in {}", input.display()))?;
@@ -144,7 +144,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             );
         }
         let mut cvs = BTreeMap::new();
-        let mut unread = BTreeMap::new();
+        let mut unreadable = BTreeMap::new();
         for v in &g.vars {
             let named = || match field {
                 "state" => v.clone(),
@@ -152,7 +152,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             };
             if s[v].is_null() {
                 unknown.push(named());
-                unread.insert(v.clone(), format!("{} could not be printed", named()));
+                unreadable.insert(v.clone(), format!("{} could not be printed", named()));
                 continue;
             }
             let text = s[v]
@@ -163,19 +163,20 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
                 parse_value(text, &models).map_err(|m| eyre!("{v}: {m}"))?,
             );
         }
-        let (vals, unreadable) = g.read_printed_state(&cvs);
-        for (v, why) in unreadable {
+        let mut over = g.read_printed_state(&cvs);
+        for (v, why) in std::mem::take(&mut over.unreadable) {
             let named = match field {
                 "state" => v.clone(),
                 _ => format!("{field}.{v}"),
             };
-            unread.insert(
+            unreadable.insert(
                 v,
                 format!("{named} cannot be read as the model holds it: {why}"),
             );
             unknown.push(named);
         }
-        Ok(Known { vals, unread })
+        over.unreadable = unreadable;
+        Ok(over)
     };
     let state = parse_state("state")?;
     let level = req["level"]
@@ -253,23 +254,6 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
     Ok(())
 }
 
-/// A printed state's variables staged as constants, and those the staging leaves out, with
-/// why: one the runner could not print, or one that cannot be read as the model holds it
-struct Known {
-    vals: BTreeMap<String, V>,
-    unread: BTreeMap<String, String>,
-}
-
-impl Known {
-    /// Its left-out variables, as the unprimed variables of an evaluation over it
-    fn now(&self) -> Rc<Unreadable> {
-        Rc::new(Unreadable {
-            now: self.unread.clone(),
-            next: BTreeMap::new(),
-        })
-    }
-}
-
 /// A staging error: TLC's error when it is one, else what the staging could not do
 fn from_err(m: String) -> Found {
     match crate::cv::eval_message(&m) {
@@ -336,14 +320,12 @@ fn next_error<'a>(
     (next, next_env): crate::act::Scoped<'a>,
     state_constraints: &[&'a Ast],
     action_constraints: &[&'a Ast],
-    state: Known,
+    state: Over,
     level: i64,
 ) -> Found {
-    let unreadable = state.now();
-    let state = Rc::new(state.vals);
+    let state = Rc::new(state);
     let base = Cx {
         over: Some(state.clone()),
-        unreadable,
         level: Some(level),
         when: rt::When::Next,
         // every error ends its branch rather than the staging, and quantifiers are
@@ -382,8 +364,13 @@ fn next_error<'a>(
         if !held {
             continue;
         }
-        // a failed check came before the error that ended the branch
-        if b.checks
+        // a failed check recorded before the error that ended the branch (excluding the check
+        // pushed for `b.failed` itself) ran first
+        let earlier = match b.failed_check {
+            Some(i) => &b.checks[..i.min(b.checks.len())],
+            None => &b.checks[..],
+        };
+        if earlier
             .iter()
             .any(|(c, k)| k.raises() && const_bool(c.code()) == Some(false))
         {
@@ -421,7 +408,7 @@ fn next_error<'a>(
 fn successor_error<'a>(
     g: &Gen<'a>,
     b: &mut Cx,
-    state: &Rc<BTreeMap<String, V>>,
+    state: &Rc<Over>,
     state_constraints: &[&'a Ast],
     action_constraints: &[&'a Ast],
     level: i64,
@@ -446,6 +433,7 @@ fn successor_error<'a>(
     b.memo_clear();
     b.checks.clear();
     b.failed = None;
+    b.failed_check = None;
     match holds(g, b, action_constraints, "an ACTION_CONSTRAINT") {
         Ok(true) => {}
         Ok(false) => return None,
@@ -511,10 +499,9 @@ fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<boo
 }
 
 /// The error the CONSTRAINT raises on the generated successor `state`, at `level`
-fn constraint_error<'a>(g: &Gen<'a>, constraints: &[&'a Ast], state: Known, level: i64) -> Found {
+fn constraint_error<'a>(g: &Gen<'a>, constraints: &[&'a Ast], state: Over, level: i64) -> Found {
     let mut cx = Cx {
-        unreadable: state.now(),
-        over: Some(Rc::new(state.vals)),
+        over: Some(Rc::new(state)),
         level: Some(level),
         when: rt::When::Successor,
         ..Default::default()
@@ -530,17 +517,14 @@ fn constraint_error<'a>(g: &Gen<'a>, constraints: &[&'a Ast], state: Known, leve
 fn action_constraint_error<'a>(
     g: &Gen<'a>,
     constraints: &[&'a Ast],
-    from: Known,
-    state: Known,
+    from: Over,
+    state: Over,
     level: i64,
 ) -> Found {
     let mut cx = Cx {
-        unreadable: Rc::new(Unreadable {
-            now: from.unread,
-            next: state.unread,
-        }),
-        over: Some(Rc::new(from.vals)),
+        over: Some(Rc::new(from)),
         assigns: state.vals,
+        unreadable_next: Rc::new(state.unreadable),
         level: Some(level),
         when: rt::When::Next,
         ..Default::default()
@@ -552,10 +536,9 @@ fn action_constraint_error<'a>(
 }
 
 /// The error invariant `body` raises on `state`, at `level`
-fn invariant_error<'a>(g: &Gen<'a>, body: &'a Ast, state: Known, level: i64) -> Found {
+fn invariant_error<'a>(g: &Gen<'a>, body: &'a Ast, state: Over, level: i64) -> Found {
     let mut cx = Cx {
-        unreadable: state.now(),
-        over: Some(Rc::new(state.vals)),
+        over: Some(Rc::new(state)),
         level: Some(level),
         when: rt::When::Successor,
         ..Default::default()

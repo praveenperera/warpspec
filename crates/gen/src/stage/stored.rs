@@ -154,28 +154,39 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
     pub(crate) fn read_printed_state<'s>(
         &self,
         state: impl IntoIterator<Item = (&'s String, &'s CV)>,
-    ) -> (BTreeMap<String, V>, BTreeMap<String, String>) {
-        let (mut vals, mut unread) = (BTreeMap::new(), BTreeMap::new());
+    ) -> Over {
+        let mut out = Over::default();
         for (var, cv) in state {
             match self.read_printed(var, cv.clone()) {
                 Ok(x) => {
-                    vals.insert(var.clone(), x);
+                    out.vals.insert(var.clone(), x);
                 }
                 Err(why) => {
-                    unread.insert(var.clone(), why);
+                    out.unreadable.insert(var.clone(), why);
                 }
             }
         }
-        (vals, unread)
+        out
     }
 }
 
-/// The variables of a printed state an evaluation stages as constants that cannot be read as
-/// the model holds them, each with why: `now` the unprimed ones, `next` the primed ones
+/// A known unprimed state staged as constants (from a printed state or the first action of
+/// `\cdot`), with any variables that cannot be read as the model holds them left out of
+/// `vals` and recorded in `unreadable` so reading one refuses
 #[derive(Clone, Debug, Default)]
-pub struct Unreadable {
-    pub now: BTreeMap<String, String>,
-    pub next: BTreeMap<String, String>,
+pub struct Over {
+    pub vals: BTreeMap<String, V>,
+    pub unreadable: BTreeMap<String, String>,
+}
+
+impl Over {
+    /// A known state whose every variable is readable
+    pub(crate) fn vals(vals: BTreeMap<String, V>) -> Self {
+        Self {
+            vals,
+            unreadable: BTreeMap::new(),
+        }
+    }
 }
 
 #[cfg(test)]
