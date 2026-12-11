@@ -364,8 +364,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         args: &str,
         raise: crate::stage::Raise,
     ) -> String {
+        self.h_call_kind(cx, ty, f, args, Kind::Error(raise))
+    }
+
+    /// [`Self::h_call`] recording a check of explicit `kind` (evaluation error or encoding limit)
+    pub fn h_call_kind(&self, cx: &mut Cx, ty: &str, f: &str, args: &str, kind: Kind) -> String {
         let t = self.h_try(cx, ty, f, args);
-        self.check(cx, format!("{t}.1"), Kind::Error(raise));
+        self.check(cx, format!("{t}.1"), kind);
         self.t(cx, ty, format!("{t}.0"))
     }
 
@@ -934,9 +939,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         Ok(V::H(self.h_call(cx, "u32", f, &format!("{x}, {y}"))))
     }
 
-    /// The integer a handle holds
-    pub fn h_int(&self, cx: &mut Cx, h: &str) -> V {
-        let i = self.h_call(cx, "i64", "get_int", h);
+    /// The integer a handle holds, raising `kind` if the handle is not an integer
+    pub fn h_int_with(&self, cx: &mut Cx, h: &str, kind: Kind) -> V {
+        let i = self.h_call_kind(cx, "i64", "get_int", h, kind);
         // its range is unknown, as an arithmetic result's can be, so storing it into a packed
         // variable widens that variable from what Next is seen to reach rather than to all
         // of TLC's integers
@@ -1221,23 +1226,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         if fold == Fold::Fun && bounds.len() > 1 {
             return Err("a function constructor with several bounds over interned sets".into());
         }
-        if fold == Fold::Fun {
-            let eagerness = self.func_dom_eagerness(cx, env, bounds, &sets);
-            return self
-                .with_func_body(cx, eagerness, |cx| {
-                    self.h_nest(cx, env, &tlc_levels(bounds, hs), fold, body)
-                })
-                .map(Some);
-        }
         // a filter's predicate raises its errors where TLC evaluates it, as `ev_set_filter`
         // stages them
         let scope = match fold {
             Fold::Filter => self.filter_held(env, &bounds[0].set, &sets[0]).2,
             _ => PredRaise::Own,
         };
+        let eagerness =
+            (fold == Fold::Fun).then(|| self.func_dom_eagerness(cx, env, bounds, &sets));
         let rt_before = self.rt.mark();
         let r = cx.in_pred_scope(scope, |cx| {
-            match self.h_nest(cx, env, &tlc_levels(bounds, hs), fold, body) {
+            match self.h_nest(cx, env, &tlc_levels(bounds, hs), fold, body, eagerness) {
                 Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => match cx.pred_raise().message(m) {
                     Some(m) => Err(m),
                     None => Err(
@@ -1347,10 +1346,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         }))
     }
 
-    /// An integer operand's code, read from the arena when it is a handle
+    /// An integer operand's code for a standard-module sequence op, read from the arena when it
+    /// is a handle
     fn h_int_code(&self, cx: &mut Cx, v: &V) -> R<String> {
         match v {
-            V::H(h) => iv(&self.h_int(cx, h)),
+            V::H(h) => iv(&self.h_int_with(cx, h, Kind::Error(crate::stage::Raise::Module))),
             v => iv(v),
         }
     }
@@ -1495,6 +1495,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         levels: &[(&'a Bound, String)],
         fold: Fold,
         body: &'a Ast,
+        eagerness: Option<crate::stage::DomEagerness>,
     ) -> R<V> {
         let ((b, s), rest) = levels.split_first().unwrap();
         let inner_fold = match fold {
@@ -1505,9 +1506,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         let r = self.h_loop(cx, s, inner_fold, |sub, x| {
             let env2 = self.h_bind(sub, env, b, &x)?;
             if rest.is_empty() {
-                self.ev(sub, &env2, body)
+                if let Some(eagerness) = eagerness {
+                    self.with_func_body(sub, eagerness, |sub| self.ev(sub, &env2, body))
+                } else {
+                    self.ev(sub, &env2, body)
+                }
             } else {
-                self.h_nest(sub, &env2, rest, fold, body)
+                self.h_nest(sub, &env2, rest, fold, body, eagerness)
             }
         })?;
         if fold == Fold::Map && !rest.is_empty() {

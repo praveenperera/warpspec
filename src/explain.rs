@@ -364,7 +364,10 @@ pub fn apply(
             return Ok(());
         }
     };
-    if tlc_ints && let Some(error) = found["error"].as_str().and_then(IntError::parse) {
+    if tlc_ints
+        && raised_kind(&found) == Some(RaisedKind::Module)
+        && let Some(error) = found["error"].as_str().and_then(IntError::parse)
+    {
         // a breadth-first check reports an invariant's error on a pruned successor as on any
         // successor where the replay told its class, its trace ending in the pruned one; DFID
         // exits 76 for either

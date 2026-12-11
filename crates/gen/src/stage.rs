@@ -9087,7 +9087,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// on an argument that is no integer
     fn int_in(&self, cx: &mut Cx, v: V, not_int: impl FnOnce() -> Kind) -> R<V> {
         if let V::H(h) = &v {
-            return Ok(self.h_int(cx, h));
+            return Ok(self.h_int_with(cx, h, not_int()));
         }
         let V::E(u, c) = &v else { return Ok(v) };
         // an inferred universe nothing is stored into yet, as a sequence's elements are while
@@ -18996,7 +18996,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 } else {
                     c.clone()
                 };
-                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                 Ok(V::C(CV::Int(1)))
             }
             Err(m)
@@ -22074,7 +22074,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Ok(raw) => raw,
             Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
                 let ok = self.not(cx, inside)?;
-                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                 return Ok(V::Seq(t.clone(), c.to_string(), repr.clone()));
             }
             Err(m) => return Err(m),
@@ -23836,7 +23836,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Ok(upd) => self.select(cx, hit, upd, old),
                     Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
                         let ok = self.not(cx, hit.clone())?;
-                        self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                        self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                         Ok(old)
                     }
                     Err(m) => Err(m),
@@ -27408,7 +27408,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         Ok(pair) => Ok(Some(pair)),
                         Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
                             let ok = self.not(cx, cond.clone())?;
-                            self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                            self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                             Ok(None)
                         }
                         Err(m) => Err(m),
@@ -28824,7 +28824,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 } else {
                     c.clone()
                 };
-                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                 Ok(Operand::One(
                     Held::Listed,
                     UnionSide::Val(V::C(CV::Set(vec![]))),
@@ -28882,7 +28882,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     self.mem(cx, x, &v)
                 }
             },
-            UnionSide::Cup(l, r, swap) => {
+            UnionSide::Cup(l, r, swap) => self.demote_module(cx, |cx| {
                 let (first, second) = if *swap { (r, l) } else { (l, r) };
                 let m1 = self.mem_union_side(cx, x, first)?;
                 if matches!(m1, V::C(CV::Bool(true))) {
@@ -28891,13 +28891,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let miss = self.not(cx, m1.clone())?;
                 let m2 = self.test_reached(cx, &miss, |cx| self.mem_union_side(cx, x, second))?;
                 self.or(cx, m1, m2)
-            }
-            UnionSide::Diff(a, b) => {
+            }),
+            UnionSide::Diff(a, b) => self.demote_module(cx, |cx| {
                 let ma = self.mem_union_side(cx, x, a)?;
                 let mb = self.test_reached(cx, &ma, |cx| self.mem_union_side(cx, x, b))?;
                 let nb = self.not(cx, mb)?;
                 self.and(cx, ma, nb)
-            }
+            }),
             UnionSide::Arms(c, t, f) => {
                 let mt = self.test_reached(cx, c, |cx| self.mem_union_side(cx, x, t))?;
                 let nc = self.not(cx, c.clone())?;
@@ -29508,7 +29508,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // TLC's error where the element is reached, and the test stops there
                 Err(m) if m.starts_with(crate::cv::EVAL_ERROR) && matches!(reach, V::B(_)) => {
                     let ok = self.not(cx, reach)?;
-                    self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                    self.check(cx, bv(&ok)?, Self::eval_error_check_kind(&m));
                     V::C(CV::Bool(false))
                 }
                 Err(m) => return Err(m),
@@ -29543,7 +29543,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         }
         let side = self.eval_cup_side(cx, (s1, &senv), (s2, &senv))?;
         let V::C(p) = &x else {
-            return self.all_inside(cx, &x, |cx, e| self.mem_union_side(cx, e, &side).map(Some));
+            return self.demote_module(cx, |cx| {
+                self.all_inside(cx, &x, |cx, e| self.mem_union_side(cx, e, &side).map(Some))
+            });
         };
         // TLC sorts `a` first, which stops on two elements it cannot compare
         let ps = p.elems()?;
@@ -29556,11 +29558,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 "{p} \\subseteq a union: the order TLC tests its elements in is not known"
             ));
         };
-        let mut acc = V::C(CV::Bool(true));
-        for e in sorted {
-            let m = self.test_reached(cx, &acc, |cx| self.mem_union_side(cx, &V::C(e), &side))?;
-            acc = self.and(cx, acc, m)?;
-        }
+        let acc = self.demote_module(cx, |cx| {
+            let mut acc = V::C(CV::Bool(true));
+            for e in sorted {
+                let m =
+                    self.test_reached(cx, &acc, |cx| self.mem_union_side(cx, &V::C(e), &side))?;
+                acc = self.and(cx, acc, m)?;
+            }
+            Ok(acc)
+        })?;
         Ok(Some(acc))
     }
 
@@ -29575,7 +29581,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             Some(pair) => pair,
             None => return Ok(None),
         };
-        let r = self.all_inside(cx, &x, |cx, e| self.mem_through(cx, env, e, s))?;
+        let r = self.demote_module(cx, |cx| {
+            self.all_inside(cx, &x, |cx, e| self.mem_through(cx, env, e, s))
+        })?;
         if r.is_some() && !x_orig.is_empty() && !self.is_const_empty(&x) {
             self.record_set_sort_norm(cx, &x, &x_orig)?;
             self.record_fn_norm(cx, &x_orig.flatten_conditional())?;
@@ -29626,8 +29634,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         match s {
             Ast::Prefix("SUBSET", y) => {
                 if self.set_syntax(env, y) {
-                    // every element of x is in y
-                    return self.all_inside(cx, x, |cx, e| mem_in(cx, env, e, y).map(Some));
+                    // every element of x is in y (`SubsetValue.member` demotes inner module errors)
+                    return self.demote_module(cx, |cx| {
+                        self.all_inside(cx, x, |cx, e| mem_in(cx, env, e, y).map(Some))
+                    });
                 }
                 // x \in SUBSET y is a SubsetValue test, keeping non-set and sort checks
                 let yv = self.ev(cx, env, y)?;
@@ -29652,7 +29662,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Ok(Some(self.and(cx, inside, p)?))
                 })
                 .map_err(as_core_error),
-            Ast::FuncSet(d, c) => self.mem_fn_set(cx, env, x, d, c, &mem_in).map(Some),
+            Ast::FuncSet(d, c) => self
+                .demote_module(cx, |cx| self.mem_fn_set(cx, env, x, d, c, &mem_in))
+                .map(Some),
             Ast::Ident(n) => match self.global_set_def(env, n) {
                 Some(body) => self.mem_through(cx, &None, x, body),
                 None => Ok(None),
@@ -30546,6 +30558,7 @@ pub(crate) fn eval_error_check_kind(m: &str) -> Kind {
     match crate::cv::EvalErrorKind::of(m) {
         crate::cv::EvalErrorKind::Assert => Kind::Assert,
         crate::cv::EvalErrorKind::Module => Kind::Error(Raise::Module),
+        crate::cv::EvalErrorKind::Core if is_unassigned_prime(m) => Kind::Error(Raise::Undefined),
         crate::cv::EvalErrorKind::Core => Kind::Error(Raise::Core),
     }
 }

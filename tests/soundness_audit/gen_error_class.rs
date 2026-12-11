@@ -198,6 +198,35 @@ fn eager_func_cons_body_errors_exit_75_like_tlc() {
         }
     }
 
+    // Under `--tlc-ints`, integer arithmetic errors (`0^0`, 32-bit overflow) inside an eager
+    // function constructor body still take TLC's fingerprint class (exit 75, not `EvalError::Int`
+    // exit 255).
+    for (name, body_arm) in [("PowInFn", "0 ^ 0"), ("OvfInFn", "2147483647 + x")] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1 /\\ (x = 1 => [i \\in {{1,2}} |-> IF i = 2 THEN {body_arm} ELSE 0] = {zero_fn})\n====\n"
+        );
+        let (p, f) = write_spec(dir.path(), name, &tla, cfg);
+        for backend in ALL_BACKENDS {
+            let mut extra = vec!["--tlc-ints".to_string()];
+            if backend == "interp" {
+                extra.push("--no-cache".to_string());
+            }
+            let (code, v) = check(&p, &f, backend, &extra);
+            if backend == "interp" {
+                assert_eq!(code, Some(1), "{name} on interp: {v}");
+                assert_eq!(v["result"], "stopped", "{name} on interp: {v}");
+            } else {
+                assert_eq!(code, Some(75), "{name} on {backend}: {v}");
+                assert_eq!(v["result"], "error", "{name} on {backend}: {v}");
+                assert_eq!(
+                    v["error"]["kind"], "next_evaluation",
+                    "{name} on {backend}: {v}"
+                );
+                assert_eq!(xs(&v), [0, 1], "{name} on {backend}: {v}");
+            }
+        }
+    }
+
     // Lazy domain (`SUBSET {1}`): TLC keeps FcnLambdaValue lazy and drops `source` on replay,
     // so both tier 0 and the compiled pipeline refuse cleanly rather than guessing.
     let lazy_tla = "---- MODULE LazySubsetBody ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1 /\\ (x = 1 => [i \\in SUBSET {1} |-> IF i = {1} THEN 1 \\div (x - x) ELSE 0] = [i \\in SUBSET {1} |-> 0])\n====\n";
@@ -234,6 +263,13 @@ fn membership_error_class_and_unknown_fail_closed() {
         ("MemSeqNonSeq", "\"a\" \\in Seq(Nat)", 255),
         ("MemSubsetSeqNat", "{<<\"a\">>} \\in SUBSET Seq(Nat)", 75),
         ("MemCupNat", "\"a\" \\in Nat \\cup {1}", 75),
+        ("MemCupNatInt", "\"a\" \\in (Nat \\cup Int)", 75),
+        ("MemFilterNat", "\"a\" \\in {n \\in Nat : n > 0}", 75),
+        (
+            "MemFilterAssert",
+            "1 \\in {n \\in Nat : Assert(FALSE, \"boom\")}",
+            75,
+        ),
         ("MemRecSetNat", "[a |-> \"a\"] \\in [a : Nat]", 75),
         (
             "MemFuncSetNat",
@@ -261,6 +297,11 @@ fn membership_error_class_and_unknown_fail_closed() {
             ("dfid", "jit", dfid.clone(), 255),
         ] {
             let (code, v) = check(&p, &f, backend, &extra);
+            if name == "MemFilterAssert" && label == "interp" {
+                assert_eq!(code, Some(1), "{name} on {label}: {v}");
+                assert_eq!(v["result"], "stopped", "{name} on {label}: {v}");
+                continue;
+            }
             assert_eq!(code, Some(want), "{name} on {label}: {v}");
             assert_eq!(v["result"], "error", "{name} on {label}: {v}");
             assert_eq!(
@@ -309,6 +350,41 @@ fn membership_error_class_and_unknown_fail_closed() {
             v["error"]["kind"], "next_evaluation",
             "MemNatPast50k on {label}: {v}"
         );
+    }
+
+    // Interned non-integer passed to a standard-module integer operator (`<`): `int_in`
+    // propagates `Raise::Module` (exit 255) on every backend and storage mode.
+    let intern_lt = "---- MODULE InternLt ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES x, v\nInit == x = 0 /\\ v = <<>>\nTypeOK == v \\in Seq(Seq(Nat))\nNext == x < 3 /\\ x' = x + 1 /\\ v' = (IF x = 0 THEN Append(v, <<>>) ELSE v) /\\ (x = 1 => v < 1)\n====\n";
+    let intern_lt_cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    let (p, f) = write_spec(dir.path(), "InternLt", intern_lt, intern_lt_cfg);
+    let spill_lt = [
+        compact.clone(),
+        vec![
+            "--spill".into(),
+            dir.path()
+                .join("spill_intern_lt")
+                .to_string_lossy()
+                .into_owned(),
+        ],
+    ]
+    .concat();
+    for (label, backend, extra) in [
+        ("auto_cold", AUTO_COLD, Vec::new()),
+        ("interp", "interp", vec!["--no-cache".into()]),
+        ("jit", "jit", Vec::new()),
+        ("compact", "jit", compact.clone()),
+        ("spill", "jit", spill_lt),
+        ("rustc", "rustc", Vec::new()),
+        ("dfid", "jit", dfid.clone()),
+    ] {
+        let (code, v) = check(&p, &f, backend, &extra);
+        assert_eq!(code, Some(255), "InternLt on {label}: {v}");
+        assert_eq!(v["result"], "error", "InternLt on {label}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "next_evaluation",
+            "InternLt on {label}: {v}"
+        );
+        assert_eq!(xs(&v), [0, 1], "InternLt on {label}: {v}");
     }
 
     // Unsettled `Raise::Unknown` (interned handle tested against `Seq({1, 2})`):

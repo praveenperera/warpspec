@@ -466,7 +466,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         }
         br.failed_check = Some(br.checks.len());
         br.checks
-            .push(("false".into(), Kind::Error(crate::cv::raise_of(&m))));
+            .push(("false".into(), crate::stage::eval_error_check_kind(&m)));
         br.failed = crate::cv::eval_message(&m).map(str::to_string);
         Ok(())
     }

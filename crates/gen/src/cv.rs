@@ -131,19 +131,25 @@ pub fn raise_of(m: &str) -> crate::stage::Raise {
 /// `SetCupValue`, `SetDiffValue`) that wrap inner exceptions in `FingerprintException` (exit 75)
 pub(crate) fn demote_module_err(m: String) -> String {
     if m.starts_with(EVAL_ERROR) && EvalErrorKind::of(&m) == EvalErrorKind::Module {
-        eval_error(unmarked(&m))
+        let stripped = unmarked(&m);
+        if crate::stage::is_int_error(&stripped) {
+            eval_error(format!("evaluating set membership: {stripped}"))
+        } else {
+            eval_error(stripped)
+        }
     } else {
         m
     }
 }
 
 /// Demotes any TLC evaluation error (`Module`, `Assert`, `Undefined`, or `Core`) to a core
-/// `eval_error`, matching TLC's `FcnLambdaValue.toFcnRcd` wrapping any `RuntimeException` in
-/// `FingerprintException` (exit 75)
+/// `eval_error`, matching TLC's `FcnLambdaValue.toFcnRcd` and `SetPredValue.member` wrapping
+/// inner exceptions in `FingerprintException` / core `EvalException` (exit 75)
 pub(crate) fn demote_all_err(m: String) -> String {
     if m.starts_with(EVAL_ERROR) {
         let stripped = unmarked(&m);
-        if crate::stage::is_unassigned_prime_msg(&stripped) {
+        if crate::stage::is_unassigned_prime_msg(&stripped) || crate::stage::is_int_error(&stripped)
+        {
             eval_error(format!("evaluating function body: {stripped}"))
         } else {
             eval_error(stripped)
