@@ -45,6 +45,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -52,6 +53,7 @@ use std::sync::{LazyLock, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use color_eyre::eyre::{Context, Result, bail, eyre};
+use flate2::read::DeflateDecoder;
 use rayon::prelude::*;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
@@ -670,20 +672,115 @@ fn checkout_rev(test_model: &Path) -> Option<String> {
     git(&["rev-parse", "HEAD"])
 }
 
-/// The `X-Git-Revision` of the jar's manifest, read with `unzip`
-fn jar_rev(jar: &Path) -> Option<String> {
-    let out = Command::new("unzip")
-        .arg("-p")
-        .arg(jar)
-        .arg("META-INF/MANIFEST.MF")
-        .output()
-        .ok()
-        .filter(|o| o.status.success())?;
-    manifest_rev(&String::from_utf8_lossy(&out.stdout))
+/// The `X-Git-Revision` of the jar's `META-INF/MANIFEST.MF`, read directly from the ZIP
+/// archive without invoking external tools such as `unzip`
+fn jar_rev(jar: &Path) -> Result<Option<String>> {
+    let bytes = fs::read(jar).wrap_err_with(|| format!("read {}", jar.display()))?;
+    let Some(manifest) = read_zip_entry(&bytes, "META-INF/MANIFEST.MF")
+        .wrap_err_with(|| format!("read manifest from {}", jar.display()))?
+    else {
+        return Ok(None);
+    };
+    Ok(manifest_rev(&String::from_utf8_lossy(&manifest)))
+}
+
+/// Reads a single stored (method 0) or deflated (method 8) entry from a ZIP archive via its
+/// central directory
+fn read_zip_entry(zip: &[u8], target: &str) -> Result<Option<Vec<u8>>> {
+    const EOCD_SIG: u32 = 0x0605_4b50;
+    const CD_SIG: u32 = 0x0201_4b50;
+    const LOCAL_SIG: u32 = 0x0403_4b50;
+    const EOCD_MIN: usize = 22;
+
+    if zip.len() < EOCD_MIN {
+        bail!("not a valid ZIP archive (truncated)");
+    }
+    let min_eocd = zip.len().saturating_sub(EOCD_MIN + u16::MAX as usize);
+    let eocd = (min_eocd..=zip.len() - EOCD_MIN)
+        .rev()
+        .find(|&i| {
+            read_u32_le(zip, i) == Some(EOCD_SIG)
+                && read_u16_le(zip, i + 20)
+                    .is_some_and(|comment_len| i + EOCD_MIN + usize::from(comment_len) == zip.len())
+        })
+        .ok_or_else(|| eyre!("not a valid ZIP archive (missing end-of-central-directory)"))?;
+
+    let cd_size = read_u32_le(zip, eocd + 12).ok_or_else(|| eyre!("truncated ZIP EOCD"))?;
+    let cd_offset = read_u32_le(zip, eocd + 16).ok_or_else(|| eyre!("truncated ZIP EOCD"))?;
+    if cd_size == u32::MAX || cd_offset == u32::MAX {
+        bail!("ZIP64 archives are not supported");
+    }
+    let cd_start = cd_offset as usize;
+    let cd_end = cd_start
+        .checked_add(cd_size as usize)
+        .filter(|&end| end <= eocd)
+        .ok_or_else(|| eyre!("ZIP central directory out of bounds"))?;
+
+    let mut pos = cd_start;
+    while pos < cd_end {
+        if pos + 46 > cd_end || read_u32_le(zip, pos) != Some(CD_SIG) {
+            bail!("malformed ZIP central directory header");
+        }
+        let method = read_u16_le(zip, pos + 10).unwrap();
+        let comp_size = read_u32_le(zip, pos + 20).unwrap() as usize;
+        let name_len = usize::from(read_u16_le(zip, pos + 28).unwrap());
+        let extra_len = usize::from(read_u16_le(zip, pos + 30).unwrap());
+        let comment_len = usize::from(read_u16_le(zip, pos + 32).unwrap());
+        let local_offset = read_u32_le(zip, pos + 42).unwrap() as usize;
+
+        let name_start = pos + 46;
+        let name_end = name_start + name_len;
+        let next = name_end + extra_len + comment_len;
+        if next > cd_end {
+            bail!("ZIP central directory entry exceeds directory bounds");
+        }
+        if &zip[name_start..name_end] == target.as_bytes() {
+            if local_offset + 30 > zip.len() || read_u32_le(zip, local_offset) != Some(LOCAL_SIG) {
+                bail!("malformed ZIP local file header for {target}");
+            }
+            let local_name_len = usize::from(read_u16_le(zip, local_offset + 26).unwrap());
+            let local_extra_len = usize::from(read_u16_le(zip, local_offset + 28).unwrap());
+            let data_start = local_offset
+                .checked_add(30)
+                .and_then(|o| o.checked_add(local_name_len))
+                .and_then(|o| o.checked_add(local_extra_len))
+                .ok_or_else(|| eyre!("ZIP entry offset overflow"))?;
+            let data_end = data_start
+                .checked_add(comp_size)
+                .filter(|&end| end <= zip.len())
+                .ok_or_else(|| eyre!("ZIP entry {target} exceeds archive bounds"))?;
+            let compressed = &zip[data_start..data_end];
+            return match method {
+                0 => Ok(Some(compressed.to_vec())),
+                8 => {
+                    let mut out = Vec::new();
+                    DeflateDecoder::new(compressed)
+                        .read_to_end(&mut out)
+                        .wrap_err_with(|| format!("inflate {target}"))?;
+                    Ok(Some(out))
+                }
+                other => bail!("unsupported ZIP compression method {other} for {target}"),
+            };
+        }
+        pos = next;
+    }
+    Ok(None)
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Option<u16> {
+    let slice: [u8; 2] = bytes.get(offset..offset + 2)?.try_into().ok()?;
+    Some(u16::from_le_bytes(slice))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Option<u32> {
+    let slice: [u8; 4] = bytes.get(offset..offset + 4)?.try_into().ok()?;
+    Some(u32::from_le_bytes(slice))
 }
 
 fn manifest_rev(manifest: &str) -> Option<String> {
-    manifest
+    // unfold JAR manifest continuation lines (CRLF/LF followed by a single space)
+    let unfolded = manifest.replace("\r\n ", "").replace("\n ", "");
+    unfolded
         .lines()
         .find_map(|l| l.strip_prefix("X-Git-Revision:"))
         .map(|r| r.trim().to_string())
@@ -864,18 +961,21 @@ impl<'a> Oracle<'a> {
                 ));
             }
             match jar_rev(self.jar) {
-                Some(rev) if rev == TLAPLUS_REV => {}
-                Some(rev) => {
+                Ok(Some(rev)) if rev == TLAPLUS_REV => {}
+                Ok(Some(rev)) => {
                     return Err(format!(
                         "{} was built from tlaplus {rev}, not {TLAPLUS_REV}",
                         self.jar.display()
                     ));
                 }
-                None => {
+                Ok(None) => {
                     return Err(format!(
                         "{} names no X-Git-Revision in its manifest; refusing to run an unverified jar under pinned revision {TLAPLUS_REV}",
                         self.jar.display()
                     ));
+                }
+                Err(err) => {
+                    return Err(format!("{err:#}"));
                 }
             }
             fs::create_dir_all(self.meta).map_err(|e| format!("create {}: {e}", self.meta.display()))?;
@@ -1810,11 +1910,24 @@ mod tests {
         !crc
     }
 
-    /// Writes a minimal uncompressed ZIP archive containing a single entry at `name`
-    fn write_store_zip(path: &Path, name: &str, data: &[u8]) {
+    /// Writes a minimal ZIP archive containing a single entry at `name`, either stored (method 0)
+    /// or deflated (method 8)
+    fn write_test_zip(path: &Path, name: &str, data: &[u8], deflate: bool) {
+        use flate2::Compression;
+        use flate2::write::DeflateEncoder;
+        use std::io::Write;
+
         let crc = crc32(data);
+        let (method, payload): (u16, Vec<u8>) = if deflate {
+            let mut enc = DeflateEncoder::new(Vec::new(), Compression::default());
+            enc.write_all(data).unwrap();
+            (8, enc.finish().unwrap())
+        } else {
+            (0, data.to_vec())
+        };
         let name_bytes = name.as_bytes();
-        let size = data.len() as u32;
+        let comp_size = payload.len() as u32;
+        let uncomp_size = data.len() as u32;
         let name_len = name_bytes.len() as u16;
 
         let mut out = Vec::new();
@@ -1822,16 +1935,16 @@ mod tests {
         out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed
         out.extend_from_slice(&0u16.to_le_bytes()); // flags
-        out.extend_from_slice(&0u16.to_le_bytes()); // method: store
+        out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // mod time
         out.extend_from_slice(&0u16.to_le_bytes()); // mod date
         out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
         out.extend_from_slice(name_bytes);
-        out.extend_from_slice(data);
+        out.extend_from_slice(&payload);
 
         let cd_offset = out.len() as u32;
         // central directory header
@@ -1839,12 +1952,12 @@ mod tests {
         out.extend_from_slice(&20u16.to_le_bytes()); // version made by
         out.extend_from_slice(&20u16.to_le_bytes()); // version needed
         out.extend_from_slice(&0u16.to_le_bytes()); // flags
-        out.extend_from_slice(&0u16.to_le_bytes()); // method: store
+        out.extend_from_slice(&method.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // mod time
         out.extend_from_slice(&0u16.to_le_bytes()); // mod date
         out.extend_from_slice(&crc.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
-        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&comp_size.to_le_bytes());
+        out.extend_from_slice(&uncomp_size.to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(&0u16.to_le_bytes()); // extra len
         out.extend_from_slice(&0u16.to_le_bytes()); // comment len
@@ -1882,7 +1995,12 @@ mod tests {
         let meta = tmp.path().join("meta");
 
         // jar with no X-Git-Revision is refused so unverified jars cannot populate pinned keys
-        write_store_zip(&jar, "META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n");
+        write_test_zip(
+            &jar,
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\n",
+            false,
+        );
         let oracle = Oracle::new(
             &jar,
             &deps,
@@ -1897,10 +2015,11 @@ mod tests {
         assert!(err.contains("names no X-Git-Revision"), "{err}");
 
         // jar with a mismatched revision is refused
-        write_store_zip(
+        write_test_zip(
             &jar,
             "META-INF/MANIFEST.MF",
             b"Manifest-Version: 1.0\r\nX-Git-Revision: 0000000000000000000000000000000000000000\r\n",
+            true,
         );
         let oracle = Oracle::new(
             &jar,
@@ -1915,12 +2034,8 @@ mod tests {
         let err = oracle.ensure_tlc_ready().unwrap_err().to_string();
         assert!(err.contains("was built from tlaplus"), "{err}");
 
-        // jar matching TLAPLUS_REV is accepted
-        write_store_zip(
-            &jar,
-            "META-INF/MANIFEST.MF",
-            format!("Manifest-Version: 1.0\r\nX-Git-Revision: {TLAPLUS_REV}\r\n").as_bytes(),
-        );
+        // corrupt/non-ZIP jar reports an archive read error instead of a missing header
+        fs::write(&jar, b"not a zip archive").unwrap();
         let oracle = Oracle::new(
             &jar,
             &deps,
@@ -1931,7 +2046,31 @@ mod tests {
             Duration::from_secs(120),
         )
         .unwrap();
-        oracle.ensure_tlc_ready().unwrap();
+        let err = oracle.ensure_tlc_ready().unwrap_err().to_string();
+        assert!(err.contains("not a valid ZIP archive"), "{err}");
+
+        // both stored and deflated jars matching TLAPLUS_REV are accepted directly in Rust
+        // without needing external tools such as unzip
+        let manifest = format!(
+            "Manifest-Version: 1.0\r\nX-Git-Revision: {}\r\n {}\r\n",
+            &TLAPLUS_REV[..16],
+            &TLAPLUS_REV[16..]
+        );
+        for deflate in [false, true] {
+            write_test_zip(&jar, "META-INF/MANIFEST.MF", manifest.as_bytes(), deflate);
+            assert_eq!(jar_rev(&jar).unwrap().as_deref(), Some(TLAPLUS_REV));
+            let oracle = Oracle::new(
+                &jar,
+                &deps,
+                &root,
+                &cache,
+                &meta,
+                false,
+                Duration::from_secs(120),
+            )
+            .unwrap();
+            oracle.ensure_tlc_ready().unwrap();
+        }
     }
 
     #[test]
