@@ -46,10 +46,11 @@ impl Intv {
         }
     }
 
-    pub fn reads(&self, r: &impl Fn(&str) -> bool) -> bool {
+    /// The Boolean code the flag reads at run time, if it is one
+    pub fn cond(&self) -> Option<&str> {
         match self {
-            Self::Cond(c) => r(c),
-            _ => false,
+            Self::Cond(c) => Some(c),
+            _ => None,
         }
     }
 
@@ -124,11 +125,13 @@ impl Repr {
         Forms::of(self).union(Forms::of(o)).repr()
     }
 
-    pub fn reads(&self, r: &impl Fn(&str) -> bool) -> bool {
-        match self {
-            Repr::Mixed(m) => m.0.reads(r) || m.1.reads(r),
-            _ => false,
-        }
+    /// The Boolean code its flags read at run time
+    pub fn conds(&self) -> impl Iterator<Item = &str> {
+        let flags = match self {
+            Repr::Mixed(m) => [Some(&m.0), Some(&m.1)],
+            _ => [None, None],
+        };
+        flags.into_iter().flatten().filter_map(Intv::cond)
     }
 }
 

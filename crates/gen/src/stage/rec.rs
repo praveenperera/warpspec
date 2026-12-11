@@ -260,7 +260,7 @@ struct Step {
 
 /// What staging a loop body saves of the context around it
 struct Outer {
-    stmts: Vec<crate::stage::Stmt>,
+    stmts: crate::stage::Stmts,
     checks: Vec<(Cond, Kind)>,
     check_ix: HashMap<(String, CheckClass), CheckIx>,
     err_at: Vec<(Cond, usize, usize, usize, usize, Kind, usize)>,
@@ -350,7 +350,7 @@ impl Outer {
         cx.failed = self.failed;
         cx.dead = self.dead;
         cx.mult.truncate(self.mult);
-        (stmts, checks, clean)
+        (stmts.into_vec(), checks, clean)
     }
 }
 

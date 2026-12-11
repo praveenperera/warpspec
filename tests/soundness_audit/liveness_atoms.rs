@@ -1263,8 +1263,10 @@ fn a_shared_predicate_keeps_its_checks_in_every_atom() {
 /// errors in unreachable disjuncts and `\E` witnesses (including runtime ranges > 256),
 /// guarding interned Boolean reads under their disjuncts, keeping `\cdot` intermediate-state
 /// guards on evaluation errors, checking non-Boolean operands before folding `\/ TRUE`, and
-/// never merging or reordering checks across disjuncts or repeated operator calls.
-/// Verified against TLC 2026.11.28 (`-workers 1`, with `-Dtlc2.tool.impl.Tool.cdot=true` for `\cdot`).
+/// never moving a check across disjuncts or repeated operator calls past a check of another
+/// kind; a reused definition's repeated checks merge only where nothing of another kind lies
+/// between them. Verified against TLC 2026.11.28 (`-workers 1`, with
+/// `-Dtlc2.tool.impl.Tool.cdot=true` for `\cdot`); the `StepMemo` cases against TLC 2026.12.06.
 #[test]
 fn step_atoms_preserve_tlc_left_to_right_error_order() {
     struct Case {
@@ -1381,6 +1383,80 @@ P == [][\\/ (x' = x /\\ 1 \\div x > 0) \\/ (Assert(FALSE, \"first\") /\\ FALSE) 
 ",
             cfg: "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
             exit: 14,
+            pass_counts: None,
+        },
+        // a reused definition replays the checks it logged: the two `1 \div x` checks of Body
+        // may not merge across the Assert between them, which TLC raises first (exit 14)
+        Case {
+            name: "StepMemoAssertBetween",
+            tla: "---- MODULE StepMemoAssertBetween ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1 - x
+D == 1 \\div x > 0
+Body == \\/ (x = 1 /\\ D) \\/ (Assert(FALSE, \"first\") /\\ FALSE) \\/ D
+P == [][(x' = x /\\ Body) \\/ Body]_x
+====
+",
+            cfg: "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            exit: 14,
+            pass_counts: None,
+        },
+        // only a division check of the same kind lies between the two `1 \div x` checks, so
+        // they merge, under either one's conds, and the division by zero before the Assert is
+        // still TLC's error (exit 255)
+        Case {
+            name: "StepMemoSameKind",
+            tla: "---- MODULE StepMemoSameKind ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == x' = 1 - x /\\ y' = 1 - y
+D == 1 \\div x > 0
+F == 1 \\div y > 0
+Body == \\/ (x = 1 /\\ D) \\/ (x = 1 /\\ F) \\/ D \\/ Assert(FALSE, \"late\")
+P == [][(x' = x /\\ Body) \\/ Body]_<<x, y>>
+====
+",
+            cfg: "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            exit: 255,
+            pass_counts: None,
+        },
+        Case {
+            name: "StepMemoSameKindPass",
+            tla: "---- MODULE StepMemoSameKindPass ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 1
+Next == x' = 3 - x
+D == 2 \\div x > 0
+B1 == IF x = 1 THEN D ELSE D /\\ x > 0
+B2 == IF x = 2 THEN B1 ELSE B1 /\\ D
+P == [][(x' = x /\\ B2) \\/ (B2 /\\ (B1 \\/ D))]_x
+====
+",
+            cfg: "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            exit: 0,
+            pass_counts: Some((2, 3, 2)),
+        },
+        // a reused definition folds the run of its two division checks into one check where
+        // the run stood, never past the Assert after it, which TLC does not reach (exit 255)
+        Case {
+            name: "StepMemoFoldRun",
+            tla: "---- MODULE StepMemoFoldRun ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+Init == x = 0 /\\ y = 0
+Next == x' = 1 - x /\\ y' = 1 - y
+Body == \\/ (x = 1 /\\ 1 \\div y > 0)
+        \\/ 1 \\div x > 0
+        \\/ Assert(FALSE, \"late\")
+P == [][(x' = x /\\ Body) \\/ Body]_<<x, y>>
+====
+",
+            cfg: "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n",
+            exit: 255,
             pass_counts: None,
         },
         Case {

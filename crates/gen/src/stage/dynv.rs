@@ -971,7 +971,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
         self.tmp.set(n + 1);
         let elem = crate::stage::temp::Temp(n).to_string();
         let mut sub = cx.clone();
-        sub.stmts = Vec::new();
+        sub.stmts = Stmts::default();
         sub.checks = Vec::new();
         sub.narrowing = Vec::new();
         sub.check_ix = HashMap::new();

@@ -18,22 +18,40 @@ use std::rc::Rc;
 /// The indices in `stmts` of the statements `roots` depend on, in order: those whose temps
 /// the roots read, and those the read statements' own expressions read
 fn needed_ix(stmts: &[Stmt], roots: impl IntoIterator<Item = Temp>) -> Vec<usize> {
+    let def = defs(stmts);
+    let mut idx: Vec<usize> = walk(stmts, |t| def.get(&t).copied(), roots)
+        .into_iter()
+        .collect();
+    idx.sort();
+    idx
+}
+
+/// The first statement of `stmts` defining each temp
+fn defs(stmts: &[Stmt]) -> HashMap<Temp, usize> {
     let mut def: HashMap<Temp, usize> = HashMap::new();
     for (i, s) in stmts.iter().enumerate() {
         def.entry(s.name()).or_insert(i);
     }
+    def
+}
+
+/// The indices in `stmts` of the statements `roots` depend on, finding the statement that
+/// defines a temp by `def`
+fn walk(
+    stmts: &[Stmt],
+    def: impl Fn(Temp) -> Option<usize>,
+    roots: impl IntoIterator<Item = Temp>,
+) -> HashSet<usize> {
     let mut want: HashSet<usize> = HashSet::new();
     let mut stack: Vec<Temp> = roots.into_iter().collect();
     while let Some(t) = stack.pop() {
-        if let Some(&i) = def.get(&t)
+        if let Some(i) = def(t)
             && want.insert(i)
         {
             stack.extend(stmts[i].deps().iter().copied());
         }
     }
-    let mut idx: Vec<usize> = want.into_iter().collect();
-    idx.sort();
-    idx
+    want
 }
 
 /// The statements of `stmts` that `roots` depend on, in order: those whose temps the roots
@@ -99,16 +117,33 @@ impl Block {
     }
 }
 
-/// Whether `root`, through the statements it depends on, reads temp `t`
-pub fn reads(stmts: &[Stmt], root: &str, t: &str) -> bool {
-    let Some(t) = Temp::of(t) else {
-        return false;
-    };
-    let roots: Vec<Temp> = temp::refs(root).map(|(_, r)| r).collect();
-    roots.contains(&t)
-        || needed_ix(stmts, roots)
+/// The temps some staged code reads, directly or through the statements of one list that
+/// define them
+///
+/// Built in one walk over what the code reads, so a caller that tests many temps against the
+/// same code, such as each cut against a guard, walks it once rather than once per temp.
+/// `stage::Stmts::reads` builds one from a context's statements and the index it keeps of them
+#[derive(Debug, Default)]
+pub struct Reads(HashSet<Temp>);
+
+impl Reads {
+    /// What the code of `roots` reads, through the statements of `stmts` that define its temps,
+    /// with `def` naming the first statement that defines a temp
+    pub(crate) fn through<'c>(
+        stmts: &[Stmt],
+        def: impl Fn(Temp) -> Option<usize>,
+        roots: impl IntoIterator<Item = &'c str>,
+    ) -> Self {
+        let roots = roots
             .into_iter()
-            .any(|i| stmts[i].name() == t)
+            .flat_map(|r| temp::refs(r).map(|(_, t)| t));
+        Self(reached_by(stmts, def, roots))
+    }
+
+    /// Whether the code reads `t`, which only a temp's token can name
+    pub fn temp(&self, t: &str) -> bool {
+        Temp::of(t).is_some_and(|t| self.0.contains(&t))
+    }
 }
 
 fn conj(xs: &[String]) -> String {
@@ -269,9 +304,20 @@ impl<'s> Lossy<'s> {
 
 /// Every temp `roots` read, directly or through the statements of `stmts` that define them
 fn reached(stmts: &[Stmt], roots: impl IntoIterator<Item = Temp>) -> HashSet<Temp> {
+    let def = defs(stmts);
+    reached_by(stmts, |t| def.get(&t).copied(), roots)
+}
+
+/// Every temp `roots` read, directly or through the statements of `stmts` that define them,
+/// which `def` finds
+fn reached_by(
+    stmts: &[Stmt],
+    def: impl Fn(Temp) -> Option<usize>,
+    roots: impl IntoIterator<Item = Temp>,
+) -> HashSet<Temp> {
     let roots: Vec<Temp> = roots.into_iter().collect();
     let mut out: HashSet<Temp> = roots.iter().copied().collect();
-    out.extend(needed_ix(stmts, roots).into_iter().map(|i| stmts[i].name()));
+    out.extend(walk(stmts, def, roots).into_iter().map(|i| stmts[i].name()));
     out
 }
 
@@ -3762,9 +3808,9 @@ fn fmix_hi(mut x: u64) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::{Block, needed, reads};
+    use super::{Block, needed};
     use crate::stage::temp::{Temp, spell};
-    use crate::stage::{StageExpr, Stmt};
+    use crate::stage::{StageExpr, Stmt, Stmts};
     use crate::text;
 
     #[test]
@@ -3817,8 +3863,21 @@ mod tests {
         let keep = needed(&stmts, &[&t[5].to_string()]);
         let names: Vec<Temp> = keep.iter().map(|s| s.name()).collect();
         assert_eq!(names, [t[1], t[2], t[5]]);
-        assert!(reads(&stmts, &t[2].to_string(), &t[1].to_string()));
-        assert!(!reads(&stmts, &t[2].to_string(), &t[0].to_string()));
-        assert!(!reads(&stmts, &lit, &t[1].to_string()));
+        let indexed = Stmts::from(stmts.clone());
+        let of = |roots: &[&str]| indexed.reads(roots.iter().copied());
+        let v2 = of(&[&t[2].to_string()]);
+        assert!(v2.temp(&t[2].to_string()) && v2.temp(&t[1].to_string()));
+        assert!(!v2.temp(&t[0].to_string()) && !v2.temp(&t[5].to_string()));
+        // code that is no temp's token is read by nothing
+        assert!(!v2.temp(&format!("{} + 1", t[1])));
+        assert!(!of(&[&lit]).temp(&t[1].to_string()));
+        // several roots read what each of them reads
+        let both = of(&[&t[0].to_string(), &t[5].to_string()]);
+        for (i, read) in [true, true, true, false, false, true]
+            .into_iter()
+            .enumerate()
+        {
+            assert_eq!(both.temp(&t[i].to_string()), read, "temp {i}");
+        }
     }
 }

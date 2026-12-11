@@ -47,10 +47,12 @@ pub use repr::{Forms, Intv, Place, Repr, Seen};
 pub mod cond;
 pub mod expr;
 mod narrow;
+mod stmts;
 pub mod temp;
 pub use cond::Cond;
 pub use expr::StageExpr;
 pub use sparse::SparseHelpers;
+pub use stmts::Stmts;
 pub use words::Word;
 pub use words::{
     Helpers as WordHelpers, emitting as emitting_word_helpers, names as word_helper_names,
@@ -1156,7 +1158,7 @@ impl std::fmt::Display for Stmt {
 /// One evaluation context: a block of statements, plus, in an action, the branch so far
 #[derive(Clone, Default)]
 pub struct Cx {
-    pub stmts: Vec<Stmt>,
+    pub stmts: Stmts,
     /// the state array the unprimed variables are read from
     pub src: Option<&'static str>,
     /// state variables read from `src` in this context
@@ -1455,11 +1457,11 @@ impl Cx {
         if let Some(k) = self.cut.iter().find(|k| k.value == c) {
             return k.len.clone().map_or(CutLen::Lost, CutLen::Held);
         }
-        if self
-            .cut
-            .iter()
-            .any(|k| crate::emit::reads(&self.stmts, c, &k.value))
-        {
+        if self.cut.is_empty() {
+            return CutLen::Whole;
+        }
+        let reads = self.stmts.reads([c]);
+        if self.cut.iter().any(|k| reads.temp(&k.value)) {
             return CutLen::Lost;
         }
         CutLen::Whole
@@ -1467,28 +1469,37 @@ impl Cx {
 
     /// Raises the check of each cut whose value `c` reads (`raise_check_here`)
     pub(crate) fn raise_cuts_read_by(&mut self, c: &str) {
-        self.raise_cuts_matching(|_, stmts, t| crate::emit::reads(stmts, c, t));
+        if self.cut.is_empty() {
+            return;
+        }
+        let reads = self.stmts.reads([c]);
+        self.raise_cuts_matching(|_, t| reads.temp(t));
     }
 
     /// Raises the check of every cut created at index `>= cut_from`, while staging a
     /// condition that folded to a constant Boolean, or read through a primed variable in
     /// `seen` (`raise_check_here`)
     pub(crate) fn raise_folded_cuts_from(&mut self, seen: &BTreeSet<String>, cut_from: usize) {
+        if self.cut.is_empty() {
+            return;
+        }
         let held: Vec<V> = seen
             .iter()
             .filter_map(|n| self.assigns.get(n).cloned())
             .collect();
-        self.raise_cuts_matching(|idx, stmts, t| {
-            idx >= cut_from || held.iter().any(|v| v_reads(stmts, v, t))
+        // only a cut created before `cut_from` asks what the held values read
+        let held = (cut_from > 0 && !held.is_empty()).then(|| VReads::of(&self.stmts, &held));
+        self.raise_cuts_matching(|idx, t| {
+            idx >= cut_from || held.as_ref().is_some_and(|r| r.temp(t))
         });
     }
 
-    fn raise_cuts_matching(&mut self, matches: impl Fn(usize, &[Stmt], &str) -> bool) {
+    fn raise_cuts_matching(&mut self, matches: impl Fn(usize, &str) -> bool) {
         let hit: Vec<(usize, String, Kind)> = self
             .cut
             .iter()
             .enumerate()
-            .filter(|(idx, c)| matches(*idx, &self.stmts, &c.value))
+            .filter(|(idx, c)| matches(*idx, &c.value))
             .map(|(_, c)| (c.ix, c.ok.clone(), c.kind))
             .collect();
         for (ix, ok, kind) in hit {
@@ -1538,6 +1549,45 @@ impl Cx {
             .iter()
             .find(|(c, k)| k.raises() && c.is_false())
             .map(|(_, k)| *k)
+    }
+
+    /// Marks where each memoized staging's log stands before staging checks that
+    /// `rewind_logs` takes back out. Until then no check merges into an entry raised before
+    /// the mark, so dropping the entries raised since leaves the log as it was
+    pub(crate) fn mark_logs(&mut self) -> LogMark {
+        LogMark(
+            self.logs
+                .iter_mut()
+                .map(|l| {
+                    let at = LogAt {
+                        len: l.entries.len(),
+                        count: l.count,
+                        run_from: l.run_from,
+                        floor: l.floor,
+                        shadowed: l.shadowed.len(),
+                    };
+                    l.floor = l.entries.len();
+                    at
+                })
+                .collect(),
+        )
+    }
+
+    /// Returns each log to where `mark_logs` found it
+    pub(crate) fn rewind_logs(&mut self, mark: LogMark) {
+        for (l, at) in self.logs.iter_mut().zip(mark.0) {
+            l.entries.truncate(at.len);
+            l.ix.retain(|_, j| *j < at.len);
+            // the oldest last, as a check pushed again under nested marks shadows twice
+            for (key, j) in l.shadowed.drain(at.shadowed..).rev() {
+                if j < at.len {
+                    l.ix.insert(key, j);
+                }
+            }
+            l.count = at.count;
+            l.run_from = at.run_from;
+            l.floor = at.floor;
+        }
     }
 
     /// Forgets everything that names a check from index `n` on, which the caller dropped
@@ -1886,9 +1936,62 @@ pub struct Log {
     base: usize,
     /// the checks, those of one condition merged into one entry
     entries: Vec<Logged>,
+    /// each check's latest entry
     ix: HashMap<(String, Kind), usize>,
+    /// where the trailing run of entries of the last entry's kind starts
+    run_from: usize,
+    /// the first entry a check may merge into: those before it were raised before a staging
+    /// whose checks `Cx::rewind_logs` takes back out, which must find them as they were
+    floor: usize,
+    /// each entry before `floor` whose check a later entry replaced in `ix`, for a rewind to
+    /// point `ix` back at, as it did when the log was marked
+    shadowed: Vec<((String, Kind), usize)>,
     /// how many checks were raised into it, merged or not
     count: usize,
+}
+
+impl Log {
+    /// Whether a check raised again may merge into its entry `j`
+    fn merges_into(&self, j: usize) -> bool {
+        j >= self.floor
+    }
+
+    /// Whether entry `j` of `kind` and every entry after it are of `kind`. Raising a check
+    /// again into such an entry, under the disjunction of their conds, keeps TLC's order:
+    /// where either fails, the first failure from `j` on is of `kind` with or without the
+    /// merge, and every check of another kind stays where it was
+    fn same_kind_since(&self, j: usize, kind: Kind) -> bool {
+        j >= self.run_from && self.entries.last().is_some_and(|e| e.2 == kind)
+    }
+
+    /// Appends a check, the latest of its condition and kind
+    fn push(&mut self, entry: Logged) {
+        if self.entries.last().is_none_or(|e| e.2 != entry.2) {
+            self.run_from = self.entries.len();
+        }
+        if let Some(was) = self
+            .ix
+            .insert((entry.1.clone(), entry.2), self.entries.len())
+            && was < self.floor
+        {
+            self.shadowed.push(((entry.1.clone(), entry.2), was));
+        }
+        self.entries.push(entry);
+    }
+}
+
+/// Where the memoized stagings' logs stood at `Cx::mark_logs`, which `Cx::rewind_logs`
+/// returns them to
+#[must_use]
+pub(crate) struct LogMark(Vec<LogAt>);
+
+/// One log's place at a `LogMark`
+struct LogAt {
+    len: usize,
+    count: usize,
+    run_from: usize,
+    floor: usize,
+    shadowed: usize,
 }
 
 /// Who runs the checks a staging raises. Consumers that run in a fixed order, as the
@@ -3381,35 +3484,79 @@ pub fn mask(width: u32) -> u64 {
     }
 }
 
-/// Whether the code of value `v` reads temp `t`, through the statements that define it
-pub fn v_reads(stmts: &[Stmt], v: &V, t: &str) -> bool {
-    let r = |c: &str| crate::emit::reads(stmts, c, t);
+/// The temps the code of some values reads, through the statements that define them
+pub enum VReads {
+    /// A described set is ranged over or tested rather than read whole, so it is taken to
+    /// read every temp
+    Every,
+    /// What the code of values with no described set reads
+    Temps(crate::emit::Reads),
+}
+
+impl VReads {
+    /// What the code of `vs` reads, through the statements of `stmts` that define its temps
+    pub fn of(stmts: &Stmts, vs: &[V]) -> Self {
+        let mut codes = Vec::new();
+        if vs.iter().all(|v| v_codes(v, &mut codes)) {
+            Self::Temps(stmts.reads(codes))
+        } else {
+            Self::Every
+        }
+    }
+
+    /// Whether the code reads temp `t`
+    pub fn temp(&self, t: &str) -> bool {
+        match self {
+            Self::Every => true,
+            Self::Temps(r) => r.temp(t),
+        }
+    }
+}
+
+/// Pushes each piece of code of value `v` onto `out`; false, leaving `out` partial, where `v`
+/// holds a described set, which has no code that says all it reads
+fn v_codes<'v>(v: &'v V, out: &mut Vec<&'v str>) -> bool {
     match v {
-        V::C(_) => false,
-        V::I(c) | V::B(c) | V::E(_, c) => r(c),
-        V::Seq(_, c, repr) => r(c) || repr.reads(&r),
-        V::Rec(fs) => fs.iter().any(|(_, x)| v_reads(stmts, x, t)),
-        V::Fun(kv) => kv.iter().any(|(_, x)| v_reads(stmts, x, t)),
-        V::Tup(xs) | V::Elems(xs) => xs.iter().any(|x| v_reads(stmts, x, t)),
-        V::Set(_, ws) => ws.iter().any(|(c, _)| r(c)),
-        V::Var(_, c, fs) => r(c) || fs.iter().any(|(_, x)| v_reads(stmts, x, t)),
-        V::Sparse(_, n, ks) => r(n) || ks.iter().any(|k| r(k)),
+        V::C(_) => true,
+        V::I(c) | V::B(c) | V::E(_, c) | V::H(c) => {
+            out.push(c);
+            true
+        }
+        V::Seq(_, c, repr) => {
+            out.push(c);
+            out.extend(repr.conds());
+            true
+        }
+        V::Rec(fs) => fs.iter().all(|(_, x)| v_codes(x, out)),
+        V::Fun(kv) => kv.iter().all(|(_, x)| v_codes(x, out)),
+        V::Tup(xs) | V::Elems(xs) => xs.iter().all(|x| v_codes(x, out)),
+        V::Set(_, ws) => {
+            out.extend(ws.iter().map(|(c, _)| c.as_str()));
+            true
+        }
+        V::Var(_, c, fs) => {
+            out.push(c);
+            fs.iter().all(|(_, x)| v_codes(x, out))
+        }
+        V::Sparse(_, n, ks) => {
+            out.push(n);
+            out.extend(ks.iter().map(String::as_str));
+            true
+        }
         V::Map {
             dom, vals, repr, ..
         } => {
-            dom.iter().any(|(c, _)| r(c))
-                || vals.iter().any(|x| v_reads(stmts, x, t))
-                || repr.reads(&r)
+            out.extend(dom.iter().map(|(c, _)| c.as_str()));
+            out.extend(repr.conds());
+            vals.iter().all(|x| v_codes(x, out))
         }
-        V::H(h) => r(h),
         V::RtFun(dom, es) => {
-            v_reads(stmts, dom, t)
-                || es.iter().any(|(m, held, x)| {
-                    v_reads(stmts, m, t) || v_reads(stmts, held, t) || v_reads(stmts, x, t)
-                })
+            v_codes(dom, out)
+                && es
+                    .iter()
+                    .all(|(m, held, x)| v_codes(m, out) && v_codes(held, out) && v_codes(x, out))
         }
-        // a described set is ranged over or tested rather than read whole, so assume it does
-        V::X(_) => true,
+        V::X(_) => false,
     }
 }
 
@@ -6097,14 +6244,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     }
 
     /// Records a check raised under the current conds in every memoized staging in
-    /// progress, so a later use of that staging raises it again under its own guards
+    /// progress, so a later use of that staging raises it again under its own guards. A
+    /// check raised again merges into its entry, which with `no_merge` only one that keeps
+    /// TLC's order of errors may (`Log::same_kind_since`): a staging that reuses others under
+    /// several guards, as a liveness step does, would otherwise log each of their checks once
+    /// per path, at every level. No check merges into an entry raised before a `Cx::mark_logs`
+    /// still held, since a staging whose checks are taken out must leave the log as it was
     fn log_check(&self, cx: &mut Cx, ok: &str, kind: Kind) {
         for i in 0..cx.logs.len() {
             let inner = cx.conds[cx.logs[i].base..].to_vec();
             cx.logs[i].count += 1;
             let key = (ok.to_string(), kind);
             match cx.logs[i].ix.get(&key).copied() {
-                Some(j) if !cx.no_merge => {
+                Some(j)
+                    if cx.logs[i].merges_into(j)
+                        && (!cx.no_merge || cx.logs[i].same_kind_since(j, kind)) =>
+                {
                     // either set of conds raises it: one cond, their disjunction
                     let conj = |c: &[String]| {
                         if c.is_empty() {
@@ -6124,11 +6279,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         cx.logs[i].entries[j].0 = either;
                     }
                 }
-                _ => {
-                    let l = &mut cx.logs[i];
-                    l.ix.insert(key, l.entries.len());
-                    l.entries.push((inner, ok.to_string(), kind));
-                }
+                _ => cx.logs[i].push((inner, key.0, kind)),
             }
         }
         cx.raised += 1;
@@ -11074,8 +11225,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let ne = cx.err_at.len();
                 let nc = cx.cut.len();
                 let raised = cx.raised;
-                let logged: Vec<(usize, usize)> =
-                    cx.logs.iter().map(|l| (l.entries.len(), l.count)).collect();
+                let logged = cx.mark_logs();
                 // nor does it ask an inferred universe to widen for them
                 let widen = WIDEN.with(|w| w.borrow().len());
                 let was = std::mem::replace(&mut cx.no_merge, true);
@@ -11092,11 +11242,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                 }
                 cx.raised = raised;
-                for (l, (k, count)) in cx.logs.iter_mut().zip(logged) {
-                    l.entries.truncate(k);
-                    l.ix.retain(|_, j| *j < k);
-                    l.count = count;
-                }
+                cx.rewind_logs(logged);
                 r
             }
         }
@@ -16677,8 +16823,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let ne = cx.err_at.len();
         let nc = cx.cut.len();
         let raised = cx.raised;
-        let logged: Vec<(usize, usize)> =
-            cx.logs.iter().map(|l| (l.entries.len(), l.count)).collect();
+        let logged = cx.mark_logs();
         let was = std::mem::replace(&mut cx.no_merge, true);
         let r = f(cx);
         cx.no_merge = was;
@@ -16692,11 +16837,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
         }
         cx.raised = raised;
-        for (l, (k, count)) in cx.logs.iter_mut().zip(logged) {
-            l.entries.truncate(k);
-            l.ix.retain(|_, j| *j < k);
-            l.count = count;
-        }
+        cx.rewind_logs(logged);
         let v = r?;
         let mut errs = Vec::new();
         let mut ambigs = Vec::new();
@@ -16811,8 +16952,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let ne = cx.err_at.len();
         let nc = cx.cut.len();
         let raised = cx.raised;
-        let logged: Vec<(usize, usize)> =
-            cx.logs.iter().map(|l| (l.entries.len(), l.count)).collect();
+        let logged = cx.mark_logs();
         let was = std::mem::replace(&mut cx.no_merge, true);
         let r = f(cx);
         cx.no_merge = was;
@@ -16826,11 +16966,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
         }
         cx.raised = raised;
-        for (l, (k, count)) in cx.logs.iter_mut().zip(logged) {
-            l.entries.truncate(k);
-            l.ix.retain(|_, j| *j < k);
-            l.count = count;
-        }
+        cx.rewind_logs(logged);
         let v = r?;
         for e in added_err_at {
             if e.6 < n && !e.5.raises() {
@@ -17023,7 +17159,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// own, as recursion does, would raise them all again at every level
     fn fold_errors(&self, cx: &mut Cx, checks: Vec<Logged>) -> Vec<Logged> {
         if cx.no_merge {
-            return checks;
+            return self.fold_error_runs(cx, checks);
         }
         let mut rest = Vec::new();
         let mut stops: Vec<(Kind, Vec<Logged>)> = Vec::new();
@@ -17038,21 +17174,50 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
         }
         for (kind, cs) in stops {
-            if cs.len() < 2 {
-                rest.extend(cs);
-                continue;
-            }
-            let fails: Vec<String> = cs
-                .into_iter()
-                .map(|(mut inner, ok, _)| {
-                    inner.push(format!("!({ok})"));
-                    format!("({})", inner.join(" && "))
-                })
-                .collect();
-            let any = self.t(cx, "bool", fails.join(" | "));
-            rest.push((vec![], format!("!{any}"), kind));
+            self.fold_stops(cx, kind, cs, &mut rest);
         }
         rest
+    }
+
+    /// `fold_errors` for a staging that keeps TLC's order of errors (`no_merge`): only a run
+    /// of consecutive checks of one stopping kind folds, into one check where the run stood,
+    /// so the first that fails is of the same kind and every other check keeps its place
+    fn fold_error_runs(&self, cx: &mut Cx, checks: Vec<Logged>) -> Vec<Logged> {
+        let mut out = Vec::new();
+        let mut run: Vec<Logged> = Vec::new();
+        for c in checks {
+            if run.first().is_some_and(|r| r.2 != c.2) {
+                let kind = run[0].2;
+                self.fold_stops(cx, kind, std::mem::take(&mut run), &mut out);
+            }
+            if matches!(c.2, Kind::Error(_) | Kind::Overflow(_)) {
+                run.push(c);
+            } else {
+                out.push(c);
+            }
+        }
+        if let Some(kind) = run.first().map(|r| r.2) {
+            self.fold_stops(cx, kind, run, &mut out);
+        }
+        out
+    }
+
+    /// Appends checks of one stopping kind to `out`, two or more as one that fails where
+    /// any of them does
+    fn fold_stops(&self, cx: &mut Cx, kind: Kind, cs: Vec<Logged>, out: &mut Vec<Logged>) {
+        if cs.len() < 2 {
+            out.extend(cs);
+            return;
+        }
+        let fails: Vec<String> = cs
+            .into_iter()
+            .map(|(mut inner, ok, _)| {
+                inner.push(format!("!({ok})"));
+                format!("({})", inner.join(" && "))
+            })
+            .collect();
+        let any = self.t(cx, "bool", fails.join(" | "));
+        out.push((vec![], format!("!{any}"), kind));
     }
 
     /// The value of `n`, which the cfg substitutes by `r`
@@ -18344,11 +18509,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     return Ok(());
                 }
             };
-            if cx
-                .family
-                .iter()
-                .any(|l| crate::emit::reads(&probe.stmts, &code, &l.cur))
-            {
+            let reads = probe.stmts.reads([code.as_str()]);
+            if cx.family.iter().any(|l| reads.temp(&l.cur)) {
                 cx.collapsed = true;
                 return Ok(());
             }
@@ -23992,7 +24154,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let end = format!("qe{id}");
         self.ibounds.borrow_mut().insert(it.clone(), (alo, bhi));
         let mut sub = cx.clone();
-        sub.stmts = Vec::new();
+        sub.stmts = Stmts::default();
         sub.checks = Vec::new();
         sub.narrowing = Vec::new();
         sub.check_ix = HashMap::new();
@@ -27488,7 +27650,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         let known_state = over.is_some();
         let base = Cx {
-            stmts: Vec::new(),
+            stmts: Stmts::default(),
             src: cx.src,
             over,
             cache: cx.cache.clone(),
@@ -27584,7 +27746,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return Err("\\cdot outside an action".into());
         }
         let base = Cx {
-            stmts: Vec::new(),
+            stmts: Stmts::default(),
             src: cx.src,
             cache: cx.cache.clone(),
             memo: cx.memo_filtered(|_, m| !m.used_prime),
@@ -29815,5 +29977,52 @@ impl<'s, 'a> HeldScope<'s, 'a> {
                     function: p.function,
                 }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Cx, Kind, Log, Raise};
+
+    fn entry(ok: &str) -> (Vec<String>, String, Kind) {
+        (vec![], ok.to_string(), Kind::Error(Raise::Core))
+    }
+
+    #[test]
+    fn a_rewound_log_is_the_log_it_was_marked_at() {
+        let mut cx = Cx::default();
+        cx.logs.push(Log::default());
+        cx.logs[0].push(entry("a"));
+        cx.logs[0].count = 1;
+        assert!(cx.logs[0].merges_into(0));
+
+        let outer = cx.mark_logs();
+        // an entry from before the mark must still be there, unwidened, at the rewind, so
+        // `a` raised again is a new entry
+        assert!(!cx.logs[0].merges_into(0));
+        cx.logs[0].push(entry("b"));
+        cx.logs[0].push(entry("a"));
+        cx.logs[0].count = 3;
+        assert!(cx.logs[0].merges_into(2));
+        assert!(cx.logs[0].same_kind_since(1, Kind::Error(Raise::Core)));
+
+        let inner = cx.mark_logs();
+        cx.logs[0].push(entry("a"));
+        cx.rewind_logs(inner);
+        assert_eq!(cx.logs[0].ix[&key("a")], 2);
+
+        cx.rewind_logs(outer);
+        let log = &cx.logs[0];
+        assert_eq!(log.entries, [entry("a")]);
+        assert_eq!(log.count, 1);
+        // `a` raised after the rewind merges into its entry again, not a copy
+        assert_eq!(log.ix.len(), 1);
+        assert_eq!(log.ix[&key("a")], 0);
+        assert!(log.merges_into(0));
+        assert!(log.same_kind_since(0, Kind::Error(Raise::Core)));
+    }
+
+    fn key(ok: &str) -> (String, Kind) {
+        (ok.to_string(), Kind::Error(Raise::Core))
     }
 }

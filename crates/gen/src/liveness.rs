@@ -1818,7 +1818,7 @@ impl<'a> Live<'a> {
             };
             state.push(lowered.map_err(|m| format!("{}: {m}", at.label))?);
         }
-        let state_stmts = cx.stmts;
+        let state_stmts = cx.stmts.into_vec();
 
         let lay = g
             .layout
@@ -1843,7 +1843,7 @@ impl<'a> Live<'a> {
             let mut seen = Default::default();
             let (h, oks) = action(g, at, v, base, form, &mut acc_cx, &mut seen)
                 .map_err(|m| format!("{}: {m}", at.label))?;
-            step.push((acc_cx.stmts, h, oks));
+            step.push((acc_cx.stmts.into_vec(), h, oks));
         }
 
         let temporal: Vec<(String, Tf)> = self

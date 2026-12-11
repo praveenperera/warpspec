@@ -2049,11 +2049,60 @@ struct Binding {
     ty: T,
 }
 
+/// The Rust names in scope in one function: the names each open block bound, innermost last,
+/// and each name's bindings, innermost last, so a name resolves without scanning every
+/// binding in scope, of which a generated model's liveness code has tens of thousands
+struct Scopes {
+    blocks: Vec<Vec<String>>,
+    names: HashMap<String, Vec<Binding>>,
+}
+
+impl Default for Scopes {
+    /// The function's own block, open
+    fn default() -> Self {
+        Self {
+            blocks: vec![Vec::new()],
+            names: HashMap::new(),
+        }
+    }
+}
+
+impl Scopes {
+    /// The innermost binding of `n`
+    fn get(&self, n: &str) -> Option<&Binding> {
+        self.names.get(n).and_then(|bs| bs.last())
+    }
+
+    /// Binds `n` in the innermost block, shadowing any binding of it
+    fn bind(&mut self, n: &str, b: Binding) {
+        self.blocks.last_mut().unwrap().push(n.to_string());
+        self.names.entry(n.to_string()).or_default().push(b);
+    }
+
+    /// Opens a block
+    fn open(&mut self) {
+        self.blocks.push(Vec::new());
+    }
+
+    /// Closes the innermost block, which unbinds what it bound
+    fn close(&mut self) {
+        for n in self.blocks.pop().unwrap() {
+            // a block's bindings are the innermost of each name it bound
+            if let Some(bs) = self.names.get_mut(&n) {
+                bs.pop();
+                if bs.is_empty() {
+                    self.names.remove(&n);
+                }
+            }
+        }
+    }
+}
+
 /// Lowers one function. It runs twice: the first pass only infers the integer types of
 /// untyped `let`s (`vars`), the second builds the IR with them
 struct FnCx<'m> {
     m: &'m ModuleCx,
-    scopes: Vec<Vec<(String, Binding)>>,
+    scopes: Scopes,
     used: HashMap<String, u32>,
     /// Every local's name and type so far; the types of untyped ones are fixed at the end
     locals: Vec<(String, T)>,
@@ -2074,7 +2123,7 @@ impl<'m> FnCx<'m> {
         for infer in [true, false] {
             let mut cx = FnCx {
                 m,
-                scopes: vec![Vec::new()],
+                scopes: Scopes::default(),
                 used: HashMap::new(),
                 locals: Vec::new(),
                 labels: 0,
@@ -2132,22 +2181,14 @@ impl<'m> FnCx<'m> {
     }
 
     fn lookup(&self, n: &str) -> Option<&Binding> {
-        self.scopes
-            .iter()
-            .rev()
-            .flat_map(|s| s.iter().rev())
-            .find(|(k, _)| k == n)
-            .map(|(_, b)| b)
+        self.scopes.get(n)
     }
 
     /// A new local for a binding of `n`: Rust shadows freely, C forbids redeclaring in one
     /// scope and C++ resolves `T& t = t` to the new `t`, so every binding gets its own name
     fn bind(&mut self, n: &str, ty: T) -> Local {
         let local = self.fresh(n, ty.clone());
-        self.scopes
-            .last_mut()
-            .unwrap()
-            .push((n.to_string(), Binding { local, ty }));
+        self.scopes.bind(n, Binding { local, ty });
         local
     }
 
@@ -2169,13 +2210,13 @@ impl<'m> FnCx<'m> {
 
     /// Binds `n` to a parameter that has no local of its own (Params, the sink)
     fn bind_marker(&mut self, n: &str, ty: T) {
-        self.scopes.last_mut().unwrap().push((
-            n.to_string(),
+        self.scopes.bind(
+            n,
             Binding {
                 local: Local(u32::MAX),
                 ty,
             },
-        ));
+        );
     }
 
     fn label(&mut self) -> Label {
@@ -2365,7 +2406,7 @@ impl<'m> FnCx<'m> {
 
     /// Lowers `b` as a function's or expression block's body whose value has type `ret`
     fn block_tail(&mut self, b: &SynBlock, ret: &T) -> R<Block> {
-        self.scopes.push(Vec::new());
+        self.scopes.open();
         let n = b.stmts.len();
         let mut out = Block::default();
         let yield_unit = *ret == T::Unit && self.inside_value_block();
@@ -2382,7 +2423,7 @@ impl<'m> FnCx<'m> {
         if yield_unit && !yielded {
             out.stmts.push(self.yield_(Some(unit())));
         }
-        self.scopes.pop();
+        self.scopes.close();
         Ok(out)
     }
 
@@ -2499,7 +2540,7 @@ impl<'m> FnCx<'m> {
             let reachable = !has_default && (default || !cases.is_empty());
             has_default |= default;
             let mut body = Block::default();
-            self.scopes.push(Vec::new());
+            self.scopes.open();
             // Because `unit_switch` wraps its `Switch` in a synthetic `Stmt::Labeled`, control
             // flow inside an arm may not cross that boundary via `return`, `break`, `continue`,
             // or an outer labeled `break 'done` (which `Interp` and C-family lambdas reject).
@@ -2516,7 +2557,7 @@ impl<'m> FnCx<'m> {
                 e => self.stmt_expr(e, fn_ret, &mut body),
             };
             self.frames.pop();
-            self.scopes.pop();
+            self.scopes.close();
             r?;
             body.stmts.push(Stmt::Exit { label, value: None });
             if reachable {
@@ -2562,11 +2603,11 @@ impl<'m> FnCx<'m> {
             let reachable = !has_default && (default || !cases.is_empty());
             has_default |= default;
             let mut body = Block::default();
-            self.scopes.push(Vec::new());
+            self.scopes.open();
             self.frames.push(Frame::Switch);
             let r = self.tail(&arm.body, ret, &mut body);
             self.frames.pop();
-            self.scopes.pop();
+            self.scopes.close();
             r?;
             if reachable {
                 arms.push(Arm {
@@ -2948,13 +2989,13 @@ impl<'m> FnCx<'m> {
     }
 
     fn block_unit(&mut self, b: &SynBlock, fn_ret: &T) -> R<Block> {
-        self.scopes.push(Vec::new());
+        self.scopes.open();
         let mut out = Block::default();
         let r = b
             .stmts
             .iter()
             .try_for_each(|s| self.stmt(s, fn_ret, &mut out));
-        self.scopes.pop();
+        self.scopes.close();
         r.map(|_| out)
     }
 
@@ -3018,10 +3059,10 @@ impl<'m> FnCx<'m> {
             ret: ret.clone(),
             stmt: false,
         });
-        self.scopes.push(Vec::new());
+        self.scopes.open();
         let mut b = Block::default();
         let r = body(self, &mut b);
-        self.scopes.pop();
+        self.scopes.close();
         self.frames.pop();
         r?;
         Ok((

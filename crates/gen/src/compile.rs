@@ -1829,9 +1829,11 @@ fn compile_staged(
             // a family slot's guards over a loop level hold for some iterations only, so
             // they leave the enabled mask for the builder
             if !p.family.is_empty() {
-                let (dep, pre): (Vec<String>, Vec<String>) = std::mem::take(&mut p.pre)
-                    .into_iter()
-                    .partition(|c| p.family.iter().any(|l| emit::reads(&p.stmts, c, &l.cur)));
+                let (dep, pre): (Vec<String>, Vec<String>) =
+                    std::mem::take(&mut p.pre).into_iter().partition(|c| {
+                        let reads = p.stmts.reads([c.as_str()]);
+                        p.family.iter().any(|l| reads.temp(&l.cur))
+                    });
                 p.pre = pre;
                 p.post.splice(0..0, dep);
             }
@@ -1955,17 +1957,17 @@ fn compile_staged(
                 }))
                 .collect();
             loop {
+                // a cut one kept check reads is one all of them, read together, read
+                let kept = keep
+                    .iter()
+                    .filter_map(|&i| b.checks.get(i))
+                    .map(|(ok, _)| ok.code());
+                let reads = b.stmts.reads(kept);
                 let read: Vec<usize> = b
                     .cut
                     .iter()
                     .filter(|c| c.kind.overflows() && !keep.contains(&c.ix))
-                    .filter(|c| {
-                        keep.iter().any(|&i| {
-                            b.checks
-                                .get(i)
-                                .is_some_and(|(ok, _)| emit::reads(&b.stmts, ok.code(), &c.value))
-                        })
-                    })
+                    .filter(|c| reads.temp(&c.value))
                     .map(|c| c.ix)
                     .collect();
                 if read.is_empty() {
@@ -2048,7 +2050,9 @@ fn compile_staged(
                     .iter()
                     .any(|(_, k)| k.raises());
             if pruned.is_some() || raises {
-                let after = pruned.as_ref().map_or(&b.stmts, |p: &Pruned| &p.stmts);
+                let after = pruned
+                    .as_ref()
+                    .map_or(&b.stmts[..], |p: &Pruned| &p.stmts[..]);
                 shown = Some(stage_shown(&g, &b, after));
             }
             // TLC fingerprints a successor both constraints keep, which evaluates any lazy
@@ -2138,7 +2142,11 @@ fn compile_staged(
             let mut dep = Vec::new();
             let mut pre = Vec::new();
             for (i, c) in std::mem::take(&mut b.pre).into_iter().enumerate() {
-                if i >= min_pre || b.family.iter().any(|l| emit::reads(&b.stmts, &c, &l.cur)) {
+                let reads_level = || {
+                    let reads = b.stmts.reads([c.as_str()]);
+                    b.family.iter().any(|l| reads.temp(&l.cur))
+                };
+                if i >= min_pre || reads_level() {
                     dep.push(c);
                 } else {
                     pre.push(c);
@@ -2225,7 +2233,7 @@ fn compile_staged(
         };
         let effects = cx.effects.take_run();
         Some(rt::RtConstraint {
-            stmts: cx.stmts,
+            stmts: cx.stmts.into_vec(),
             holds: expr,
             checks: ovf,
             effects,
@@ -2415,7 +2423,7 @@ fn compile_staged(
         ));
     }
     let invariants = Invariants {
-        stmts: cx.stmts,
+        stmts: cx.stmts.into_vec(),
         each,
     };
 
@@ -2688,6 +2696,7 @@ fn with_witnesses(b: &Cx, oks: Errs) -> Errs {
     let mut placed: BTreeSet<usize> = oks.iter().map(|o| o.3).collect();
     let mut out = Vec::with_capacity(oks.len());
     for ok in oks {
+        let mut reads: Option<emit::Reads> = None;
         for c in &b.cut {
             let Some((cond, k)) = b.checks.get(c.ix) else {
                 continue;
@@ -2695,7 +2704,9 @@ fn with_witnesses(b: &Cx, oks: Errs) -> Errs {
             if c.kind.overflows()
                 && k.overflows()
                 && !placed.contains(&c.ix)
-                && emit::reads(&b.stmts, ok.0.code(), &c.value)
+                && reads
+                    .get_or_insert_with(|| b.stmts.reads([ok.0.code()]))
+                    .temp(&c.value)
             {
                 placed.insert(c.ix);
                 let composed = b.composed_from.is_some_and(|f| f <= c.ix);
@@ -2902,7 +2913,7 @@ fn stage_pruned<'a>(
         ));
     }
     Ok(Pruned {
-        stmts: cx.stmts,
+        stmts: cx.stmts.into_vec(),
         invs: each,
         actions,
     })
@@ -2913,7 +2924,7 @@ fn stage_pruned<'a>(
 fn stage_shown(g: &Gen, b: &Cx, after: &[stage::Stmt]) -> ShownSuccessor {
     let mut cx = Cx {
         src: b.src,
-        stmts: after.to_vec(),
+        stmts: after.to_vec().into(),
         assigns: b.assigns.clone(),
         primed: true,
         no_family: true,
@@ -2930,7 +2941,7 @@ fn stage_shown(g: &Gen, b: &Cx, after: &[stage::Stmt]) -> ShownSuccessor {
     }
     ShownSuccessor {
         vars,
-        stmts: cx.stmts,
+        stmts: cx.stmts.into_vec(),
     }
 }
 

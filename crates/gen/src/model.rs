@@ -1304,7 +1304,7 @@ pub(crate) fn view_code<'a>(
     Ok((
         ViewCode {
             name: n.to_string(),
-            stmts: cx.stmts,
+            stmts: cx.stmts.into_vec(),
             ok: if ok.is_empty() {
                 stage::Cond::Const(true)
             } else {

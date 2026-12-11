@@ -3943,6 +3943,45 @@ fn a_property_call_is_named_by_the_operator_called() {
     assert!(model.live.checks.is_empty());
 }
 
+/// A liveness step keeps its checks in TLC's order, and each reuse of a definition replays the
+/// checks its staging logged. A check logged again with nothing of another kind between merges
+/// into its entry, so a chain of definitions, each reusing the last under both arms of an IF,
+/// stages a step that grows with the chain rather than with its 3^n paths, which once ran the
+/// generator out of memory past a dozen levels
+#[test]
+fn a_liveness_step_over_reused_definitions_grows_with_their_number() {
+    let staged = |depth: usize| {
+        let mut body = String::from(
+            "EXTENDS Naturals\nVARIABLES f, k\nInit == f = [i \\in 1..2 |-> 0] /\\ k = 1\nA0 == f[k]\n",
+        );
+        for i in 1..=depth {
+            let p = i - 1;
+            body += &format!(
+                "A{i} == IF f[1] = {} THEN A{p} + A{p} ELSE A{p} + 1\n",
+                i % 2
+            );
+        }
+        body += &format!(
+            "Next == \\/ k' = 1 /\\ f' = [f EXCEPT ![1] = A{depth} % 2]\n        \\/ k' = 2 /\\ f' = [f EXCEPT ![2] = A{depth} % 2]\nSpec == Init /\\ [][Next]_<<f, k>>\nStep == k' \\in 1..2 /\\ A{depth} >= 0\nProp == [][Step]_<<f, k>>\n"
+        );
+        let (model, _) = generate_with(
+            "reusedstep",
+            &[("Main", &body)],
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            &[],
+        )
+        .unwrap();
+        model
+            .live
+            .step
+            .iter()
+            .map(|(stmts, _, oks)| stmts.len() + oks.len())
+            .sum::<usize>()
+    };
+    let (small, large) = (staged(6), staged(10));
+    assert!(small > 0 && large < 2 * small, "{small} -> {large}");
+}
+
 /// An integer Next steps below its Init values gets the `2^N - 1` values of room an
 /// explicit `--int-bits N` promises past those values on each side, above the greatest too
 #[test]
