@@ -55,7 +55,10 @@ pub use from_ast::{
     AstStep, Selections, Step, ast_path, canonical_name, expr_range, locate, selection_name,
     spelling,
 };
-pub use instance::{Expanded, constant_arity, expand, expand_in_let, operator_substitute};
+pub use instance::{
+    Expanded, alpha_rename_let_instance_shadows, alpha_rename_let_instance_shadows_ast,
+    constant_arity, declared_params, expand, free_external_names, operator_substitute,
+};
 pub use rename::rename;
 pub use symbols::{resolve_def_symbols, resolve_symbols};
 
@@ -209,10 +212,6 @@ pub struct Instance {
     pub subs: Vec<(String, Ast)>,
     /// Whether it is LOCAL
     pub local: bool,
-    /// For an instance brought from a LET, the names bound in the definition around it,
-    /// sorted: a superset of the local names its implicit substitutions could take, which
-    /// module level cannot see, so [`expand`] refuses one; empty for any other instance
-    pub bound: Vec<String>,
 }
 
 /// A module-level declaration, in source order, as SANY adds it to the module's symbol table

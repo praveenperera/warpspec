@@ -7,7 +7,7 @@ use std::rc::{Rc, Weak};
 
 use crate::check::MemoryLimit;
 use crate::error::{DeferredFault, Fault, R};
-use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot, Temporal};
+use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpDef, OpId, PathEl, Slot, Temporal};
 use crate::load::Program;
 use crate::memory::{BudgetedVec, Gate};
 use crate::value::{self, Atom, Cutoff, Dom, Items, Lazy, Listed, Origin, Value};
@@ -2330,6 +2330,29 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// Evaluates and caches the domain sets of a constant recursive function definition
+    /// (`OPCODE_rfs`) at startup, matching TLC's `processConstantDefns` behavior of constructing
+    /// a lazy `FcnLambdaValue` with its domain evaluated once while leaving entries unbuilt
+    pub(crate) fn cache_rec_fn_domain(&self, id: OpId) -> R<()> {
+        let op = &self.prog.ops[id as usize];
+        if !op.kept_rec_dom || op.rec_dom.borrow().is_some() {
+            return Ok(());
+        }
+        let Expr::FuncCons(binds, _) = &op.body else {
+            return Ok(());
+        };
+        let sets = self.bind_sets(binds, &None, &Ctx::CONSTANT)?;
+        if self
+            .startup_at
+            .get()
+            .is_some_and(|at| !self.prog.startup.keeps(id, at))
+        {
+            return Ok(());
+        }
+        *op.rec_dom.borrow_mut() = Some(sets);
+        Ok(())
+    }
+
     fn call_global_lazy(
         &self,
         id: OpId,
@@ -2342,6 +2365,28 @@ impl<'p> Machine<'p> {
         if op.params.is_empty() {
             if op.kept {
                 return self.call_global(id, args, env, cx).map(Callable::Val);
+            }
+            if op.rec_fn
+                && let Expr::FuncCons(binds, body) = &op.body
+            {
+                if let Some(sets) = op.rec_dom.borrow().clone() {
+                    return Ok(Callable::Lambda {
+                        binds,
+                        sets,
+                        body,
+                        env: None,
+                    });
+                }
+                let sets = self.bind_sets(binds, &None, cx)?;
+                if op.kept_rec_dom {
+                    *op.rec_dom.borrow_mut() = Some(sets.clone());
+                }
+                return Ok(Callable::Lambda {
+                    binds,
+                    sets,
+                    body,
+                    env: None,
+                });
             }
             let body_mode = if op.rec_fn { LazyMode::KeepAll } else { mode };
             // use `subst` / `state_memo` only when already cached; never force an uncached
@@ -2367,6 +2412,12 @@ impl<'p> Machine<'p> {
                 return Ok(res);
             }
             return self.eval_lazy_mode(&op.body, &None, cx, body_mode);
+        }
+        if let Some(owner_id) = op.rec_dom_owner {
+            let owner = &self.prog.ops[owner_id as usize];
+            if owner.kept_rec_dom {
+                return self.eval_rec_fn_app(op, owner, args, env, cx, Some(mode));
+            }
         }
         if args.len() != op.params.len() {
             return Err(Fault::unsupported(format!(
@@ -2614,6 +2665,21 @@ impl<'p> Machine<'p> {
                 *op.memo.borrow_mut() = Some(v.clone());
                 return Ok(v);
             }
+            if op.rec_fn
+                && let Expr::FuncCons(binds, body) = &op.body
+            {
+                let sets = match op.rec_dom.borrow().clone() {
+                    Some(sets) => sets,
+                    None => {
+                        let sets = self.bind_sets(binds, &None, cx)?;
+                        if op.kept_rec_dom {
+                            *op.rec_dom.borrow_mut() = Some(sets.clone());
+                        }
+                        sets
+                    }
+                };
+                return self.build_func_cons(binds, &sets, body, &None, cx);
+            }
             if let Some(memo) = &op.subst {
                 if let Some(v) = memo.get(cx, self.budget()) {
                     return Ok(v);
@@ -2631,6 +2697,15 @@ impl<'p> Machine<'p> {
                 return Ok(v);
             }
             return self.eval(&op.body, &None, cx);
+        }
+        if let Some(owner_id) = op.rec_dom_owner {
+            let owner = &self.prog.ops[owner_id as usize];
+            if owner.kept_rec_dom {
+                return match self.eval_rec_fn_app(op, owner, args, env, cx, None)? {
+                    Callable::Val(v) => Ok(v),
+                    Callable::Lambda { .. } => unreachable!("non-lazy rec_fn_app returns Val"),
+                };
+            }
         }
         if args.len() != op.params.len() {
             return Err(Fault::unsupported(format!(
@@ -2650,6 +2725,66 @@ impl<'p> Machine<'p> {
             .collect::<R<Vec<_>>>()?;
         let fenv = push(&None, slots);
         self.eval(&op.body, &fenv, cx)
+    }
+
+    /// Evaluates a constant recursive function's `f!app($arg)` helper by checking membership
+    /// against `owner`'s cached domain (`owner.rec_dom`) rather than re-evaluating the domain
+    /// expressions on every recursive step
+    fn eval_rec_fn_app(
+        &self,
+        op: &'p OpDef,
+        owner: &'p OpDef,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+        lazy: Option<LazyMode>,
+    ) -> R<Callable<'p>> {
+        let (Expr::Case(arms, None), Expr::FuncCons(binds, _)) = (&op.body, &owner.body) else {
+            return Err(Fault::unsupported(format!(
+                "unexpected recursive function body for {}",
+                op.name
+            )));
+        };
+        if args.len() != 1 || arms.len() != 1 {
+            return Err(Fault::unsupported(format!(
+                "{} applied to {} arguments",
+                op.name,
+                args.len()
+            )));
+        }
+        let arg = self.eval(&args[0], env, cx)?;
+        let sets = match owner.rec_dom.borrow().clone() {
+            Some(sets) => sets,
+            None => {
+                let sets = self.bind_sets(binds, &None, &Ctx::CONSTANT)?;
+                *owner.rec_dom.borrow_mut() = Some(sets.clone());
+                sets
+            }
+        };
+        let budget = self.budget();
+        let in_dom = if sets.len() == 1 {
+            value::member(&arg, &sets[0], budget)?
+        } else {
+            let mut ok = true;
+            for (j, s) in sets.iter().enumerate() {
+                let part = apply(&arg, &Value::Int(j as i64 + 1), budget)?;
+                if !value::member(&part, s, budget)? {
+                    ok = false;
+                    break;
+                }
+            }
+            ok
+        };
+        if !in_dom {
+            return Err(Fault::eval(
+                "Attempted to evaluate a CASE with no conditions true",
+            ));
+        }
+        let fenv = push(&None, vec![Binding::Val(arg)]);
+        match lazy {
+            Some(mode) => self.eval_lazy_mode(&arms[0].1, &fenv, cx, mode),
+            None => self.eval(&arms[0].1, &fenv, cx).map(Callable::Val),
+        }
     }
 
     /// Whether both sides of the unbuilt union `v` hold a member, which TLC's `SetCupValue`
@@ -4013,6 +4148,7 @@ mod tests {
                 uses_cfg_replace: false,
                 recursive: false,
                 inst_sub: false,
+                substituted_copy: false,
             }],
         }
     }

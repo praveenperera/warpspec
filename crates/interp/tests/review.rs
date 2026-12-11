@@ -2779,3 +2779,83 @@ Inv == x = TRUE
         (1, 2, 1)
     );
 }
+
+#[test]
+fn let_instance_hygiene_action_labels_and_rec_fn_startup_domain() {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec-interp-let-inst-hygiene-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    std::fs::write(
+        dir.join("SeqM.tla"),
+        "---- MODULE SeqM ----\nEXTENDS Sequences\nCONSTANT N\nF == Len(<<N, N>>)\n====\n",
+    )
+    .expect("write SeqM");
+    let spec = dir.join("Hygiene.tla");
+    let cfg = dir.join("Hygiene.cfg");
+    std::fs::write(
+        &spec,
+        "---- MODULE Hygiene ----\nEXTENDS Naturals\nVARIABLE x\n\
+         Op(N) == LET Len(s) == 100\n             I == INSTANCE SeqM\n         IN I!F\n\
+         Init == x = Op(1)\nNext == UNCHANGED x\nInv == x = 2\n====\n",
+    )
+    .expect("write Hygiene");
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
+    let r = check(&spec, &cfg, &Options::default(), Limits::default()).expect("check Hygiene");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // Substituted LET INSTANCE keeps <I!N> as a single unsplit action like TLC
+    std::fs::write(
+        dir.join("ActH.tla"),
+        "---- MODULE ActH ----\nEXTENDS Naturals\nVARIABLE v\n\
+         A == v' = v + 1\nB == v' = v + 2\nN == A \\/ B\n====\n",
+    )
+    .expect("write ActH");
+    let act_spec = dir.join("ActS.tla");
+    let act_cfg = dir.join("ActS.cfg");
+    std::fs::write(
+        &act_spec,
+        "---- MODULE ActS ----\nEXTENDS Naturals\nVARIABLE y\nInit == y = 0\n\
+         Next == LET I == INSTANCE ActH WITH v <- y IN I!N\nInv == y < 2\n====\n",
+    )
+    .expect("write ActS");
+    std::fs::write(&act_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write ActS cfg");
+    let r = check(&act_spec, &act_cfg, &Options::default(), Limits::default()).expect("check ActS");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    let trace = r.trace.expect("trace");
+    assert_eq!(trace.json["trace"][1]["action"], "I!N");
+
+    // Constant recursive function domain evaluates Print once at startup across 1 and 2 workers
+    let rec_spec = dir.join("RecDom.tla");
+    let rec_cfg = dir.join("RecDom.cfg");
+    std::fs::write(
+        &rec_spec,
+        "---- MODULE RecDom ----\nEXTENDS Naturals, TLC\nVARIABLE x\n\
+         f[i \\in Print(\"dom\", 0..3)] == IF i = 0 THEN 0 ELSE f[i - 1] + 1\n\
+         Init == x = 0\nNext == x' = (x + 1) % 2\nInv == f[3] = 3 /\\ f[2] = 2\n====\n",
+    )
+    .expect("write RecDom");
+    std::fs::write(&rec_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write RecDom cfg");
+    for workers in [1u32, 2] {
+        let opts = Options {
+            workers,
+            ..Options::default()
+        };
+        let r = check(&rec_spec, &rec_cfg, &opts, Limits::default()).expect("check RecDom");
+        assert_eq!(r.verdict, Verdict::Passed, "workers={workers}");
+        assert_eq!(
+            r.prints,
+            vec![vec!["\"dom\"".to_string(), "0..3".to_string()]],
+            "workers={workers}: domain Print must run once"
+        );
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}

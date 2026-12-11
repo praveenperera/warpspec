@@ -1399,6 +1399,7 @@ struct WorkerInit {
     interner_names: Vec<String>,
     startup_memos_buf: Vec<u8>,
     startup_memos: Vec<Option<Range<usize>>>,
+    startup_rec_doms: Vec<Option<Vec<Range<usize>>>>,
     /// For each startup memo (`op_idx`) containing any `Value::Lazy` handle registered in
     /// `Machine::shared_cups`, records `(lazy_idx, name)` pairs in `visit_lazy_values`
     /// traversal order so workers re-register the corresponding decoded `Rc<Lazy>` handles.
@@ -1635,11 +1636,14 @@ impl ParPool {
         }
         // Constant memos containing opaque lazy closures (`LazyFun` / `Lazy::Filter`) are
         // bound to the coordinator's arena and cannot be transferred to worker threads.
-        if prog
-            .ops
-            .iter()
-            .any(|op| op.memo.borrow().as_ref().is_some_and(value_holds_opaque))
-        {
+        if prog.ops.iter().any(|op| {
+            op.memo.borrow().as_ref().is_some_and(value_holds_opaque)
+                || op
+                    .rec_dom
+                    .borrow()
+                    .as_ref()
+                    .is_some_and(|sets| sets.iter().any(value_holds_opaque))
+        }) {
             return None;
         }
         // Create an exclusive, owner-only temporary directory with a random nonce so no
@@ -1681,6 +1685,21 @@ impl ParPool {
                 })
             })
             .collect();
+        let startup_rec_doms: Vec<Option<Vec<Range<usize>>>> = prog
+            .ops
+            .iter()
+            .map(|op| {
+                op.rec_dom.borrow().as_ref().map(|sets| {
+                    sets.iter()
+                        .map(|v| {
+                            let s = startup_memos_buf.len();
+                            encode_value(&mut startup_memos_buf, v, base_ranked, &mut dummy_fresh);
+                            s..startup_memos_buf.len()
+                        })
+                        .collect()
+                })
+            })
+            .collect();
         let made_models = m.made_models_order.borrow().clone();
 
         let init = Arc::new(WorkerInit {
@@ -1689,6 +1708,7 @@ impl ParPool {
             interner_names,
             startup_memos_buf,
             startup_memos,
+            startup_rec_doms,
             shared_cup_memos,
             made_models,
             limits: limits.clone(),
@@ -1978,6 +1998,25 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
                 return;
             };
             *op.memo.borrow_mut() = Some(v);
+        }
+    }
+    for (op, ranges) in prog.ops.iter().zip(&init.startup_rec_doms) {
+        if let Some(ranges) = ranges {
+            let mut sets = Vec::with_capacity(ranges.len());
+            for range in ranges {
+                let Ok(v) = decode_value(
+                    &init.startup_memos_buf[range.clone()],
+                    &atoms,
+                    &prog.interner,
+                    m.budget(),
+                ) else {
+                    mark_init(&shared, true);
+                    guard.armed = false;
+                    return;
+                };
+                sets.push(v);
+            }
+            *op.rec_dom.borrow_mut() = Some(sets);
         }
     }
     for (op_idx, hits) in &init.shared_cup_memos {

@@ -979,21 +979,54 @@ type Found = (
 
 const SUBSCRIPT_STACK_OVERFLOW: &str = "This was a Java StackOverflowError. It was probably the result\nof an incorrect recursive function definition that caused TLC to enter\nan infinite loop when trying to compute the function or its application\nto an element in its putative domain.";
 
+/// Failures [`run_startup`] can produce before initial states are generated
+#[derive(Debug)]
+pub(crate) enum StartupFail {
+    /// An `ASSUME` failed or did not evaluate to a Boolean
+    Assumption { message: String },
+    /// Processing the `SPECIFICATION` failed (for example, a cyclic subscript stack overflow)
+    SpecError { message: String },
+}
+
+impl StartupFail {
+    pub(crate) fn into_verdict(self) -> Verdict {
+        match self {
+            StartupFail::Assumption { message } => Verdict::Assumption { message },
+            StartupFail::SpecError { message } => Verdict::SpecError { message },
+        }
+    }
+}
+
 /// Runs TLC's startup sequence (constant definitions, cfg substitutions, constant checks, and
-/// `ASSUME`s) on `m`; returns `Ok(Some(verdict))` when a spec-processing error or `ASSUME`
+/// `ASSUME`s) on `m`; returns `Ok(Some(fail))` when a spec-processing error or `ASSUME`
 /// fails, or `Ok(None)` when all startup checks pass.
-pub(crate) fn run_startup<'a>(m: &Machine<'a>, prog: &'a Program) -> Result<Option<Verdict>, Stop> {
+pub(crate) fn run_startup<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
+) -> Result<Option<StartupFail>, Stop> {
     let startup = prog.startup.steps.iter().try_for_each(|step| {
         m.startup_at.set(Some(step.at));
         match &step.kind {
-            StartupKind::Define(id) => match m.call_global(*id, &[], &None, &Ctx::CONSTANT) {
-                Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
-                Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
-                _ => Ok(()),
-            },
+            StartupKind::Define(id) => {
+                let res = if prog.ops[*id as usize].rec_fn {
+                    m.cache_rec_fn_domain(*id)
+                } else {
+                    m.call_global(*id, &[], &None, &Ctx::CONSTANT).map(|_| ())
+                };
+                match res {
+                    Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
+                    Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
+                    _ => Ok(()),
+                }
+            }
             StartupKind::Substitute { constant, by, op } => {
-                match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
-                    Ok(_) => Ok(()),
+                let res = if prog.ops[*op as usize].rec_fn {
+                    m.cache_rec_fn_domain(*op)
+                } else {
+                    m.call_global(*op, &[], &None, &Ctx::CONSTANT).map(|_| ())
+                };
+                match res {
+                    Ok(()) => Ok(()),
                     Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
                     Err(f) => Err(Stop::Unsupported(format!(
                         "the cfg substitutes {by} for the constant {constant}, and computing {by} fails, which TLC reports as it reads the cfg: {}",
@@ -1038,7 +1071,7 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, prog: &'a Program) -> Result<Opti
                 )));
             }
             SpecConstant::SubscriptCycle => {
-                return Ok(Some(Verdict::SpecError {
+                return Ok(Some(StartupFail::SpecError {
                     message: SUBSCRIPT_STACK_OVERFLOW.into(),
                 }));
             }
@@ -1075,7 +1108,7 @@ pub(crate) fn run_startup<'a>(m: &Machine<'a>, prog: &'a Program) -> Result<Opti
             }
             Err(u) => return Err(stop(u)),
         };
-        return Ok(Some(Verdict::Assumption { message }));
+        return Ok(Some(StartupFail::Assumption { message }));
     }
     Ok(None)
 }
@@ -1155,16 +1188,28 @@ fn run_with<'a>(
     let startup = prog.startup.steps.iter().try_for_each(|step| {
         m.startup_at.set(Some(step.at));
         match &step.kind {
-            StartupKind::Define(id) => match m.call_global(*id, &[], &None, &Ctx::CONSTANT) {
-                Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
-                Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
-                _ => Ok(()),
-            },
+            StartupKind::Define(id) => {
+                let res = if prog.ops[*id as usize].rec_fn {
+                    m.cache_rec_fn_domain(*id)
+                } else {
+                    m.call_global(*id, &[], &None, &Ctx::CONSTANT).map(|_| ())
+                };
+                match res {
+                    Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
+                    Err(Fault::MaybeEval(w)) => Err(Stop::MaybeEval(w)),
+                    _ => Ok(()),
+                }
+            }
             // TLC refuses the cfg where computing a definition it substitutes for a constant
             // fails; the compiled pipeline reports that in TLC's words
             StartupKind::Substitute { constant, by, op } => {
-                match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
-                    Ok(_) => Ok(()),
+                let res = if prog.ops[*op as usize].rec_fn {
+                    m.cache_rec_fn_domain(*op)
+                } else {
+                    m.call_global(*op, &[], &None, &Ctx::CONSTANT).map(|_| ())
+                };
+                match res {
+                    Ok(()) => Ok(()),
                     Err(Fault::Unsupported(w)) => Err(Stop::Unsupported(w)),
                     Err(f) => Err(Stop::Unsupported(format!(
                         "the cfg substitutes {by} for the constant {constant}, and computing {by} fails, which TLC reports as it reads the cfg: {}",

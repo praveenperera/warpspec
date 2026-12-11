@@ -130,6 +130,9 @@ pub struct LetDef {
     /// Whether this definition is a `WITH` substitution (`I!__sub_x`) expanded from a `LET`
     /// `INSTANCE`, where TLC evaluates a separate `SubstInNode` per instantiated definition
     pub inst_sub: bool,
+    /// Whether this definition was copied by a `LET` `INSTANCE` whose module declares constants
+    /// or variables (`SubstInNode`), which TLC keeps as one action without splitting its body
+    pub substituted_copy: bool,
 }
 
 /// `LAMBDA x, y : e`, or an operator symbol passed as an argument
@@ -181,6 +184,14 @@ pub struct OpDef {
     /// Whether this zero-argument definition is a recursive function definition (`f[x \in S] == e`),
     /// which TLC represents as a lazy `FcnLambdaValue` (`OPCODE_rfs`) and never eagerly builds at startup
     pub rec_fn: bool,
+    /// Whether a constant recursive function definition caches its evaluated domain sets at startup
+    /// (matching TLC's `FcnLambdaValue` startup domain evaluation while keeping entries lazy)
+    pub kept_rec_dom: bool,
+    /// The domain sets evaluated once for a constant recursive function definition (`kept_rec_dom`)
+    pub(crate) rec_dom: RefCell<Option<Vec<Value>>>,
+    /// For a recursive function's application helper (`f!app`), the `OpId` of `f` so it reuses
+    /// `f`'s cached domain instead of re-evaluating the domain expression on every recursive call
+    pub(crate) rec_dom_owner: Option<OpId>,
 }
 
 /// A variable of an instantiated module that an `ENABLED` the module states primes as a
@@ -252,7 +263,7 @@ pub enum Expr {
     NotIn(Box<Expr>, Box<Expr>),
     If(Box<Expr>, Box<Expr>, Box<Expr>),
     Case(Vec<(Expr, Expr)>, Option<Box<Expr>>),
-    Let(Rc<LetGroup>, Box<Expr>),
+    Let(Box<LetGroup>, Box<Expr>),
     /// `\A` (true) or `\E` (false); each bound opens one frame, outermost first
     Quant(bool, Vec<Bind>, Box<Expr>),
     Choose(Box<Bind>, Box<Expr>),
@@ -430,10 +441,8 @@ impl Expr {
                 }
             }
             Expr::Let(g, body) => {
-                if let Some(g) = Rc::get_mut(g) {
-                    for d in &mut g.defs {
-                        f(&mut d.body);
-                    }
+                for d in &mut g.defs {
+                    f(&mut d.body);
                 }
                 f(body);
             }

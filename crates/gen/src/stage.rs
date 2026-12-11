@@ -3332,6 +3332,9 @@ pub struct GenCore<'a> {
     pub substituted_copies: HashSet<String>,
     /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
     pub let_inst_subs: HashSet<String>,
+    /// Names of `LET` definitions copied by a `LET` `INSTANCE` whose module declares constants or
+    /// variables (`SubstInNode`), which TLC keeps as a single action without splitting their body
+    pub let_substituted_copies: HashSet<String>,
     /// Each piece of an instantiated module's code, by address, with the substituted
     /// variables of the instances that enclose it, which an `ENABLED` it states primes as its
     /// own (`Cx::fresh`, see `instance_scopes`)

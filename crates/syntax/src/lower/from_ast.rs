@@ -543,7 +543,6 @@ impl Lowerer<'_> {
             module: instance.module.name.to_string(),
             subs,
             local,
-            bound: Vec::new(),
         })
     }
 

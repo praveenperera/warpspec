@@ -2,7 +2,8 @@
 //! function definitions, temporal-level `NEXT` formulas, prefix built-in operators, and
 //! `LET`-scoped `INSTANCE` expansion (all confirmed against TLC 2026.12.01).
 
-use crate::support::{Verdict, assert_verdict, assert_verdict_past};
+use crate::harness::{AUTO_COLD, json, run};
+use crate::support::{BACKENDS, Verdict, arg, assert_verdict, assert_verdict_past, write_spec};
 
 /// TLC: a cyclic cfg override on the subscript of `[][Next]_vars` (`vars <- ReDefVars` where
 /// `ReDefVars == <<vars, z>>`) overflows `SpecProcessor.SubscriptCollector` before computing
@@ -213,5 +214,224 @@ Liveness == []<>(y = 4)
         cfg,
         &[("Helper", helper)],
         Verdict::Ok(5, 6),
+    );
+}
+
+/// TLC: a `LET`-scoped `INSTANCE` expands hygienically without capturing caller local bindings
+/// that shadow standard or imported operators (`LET Len(s) == 100`, `\E Len \in {7}`, operator
+/// parameters, or parameterized instance parameters), while still preserving implicit capture
+/// for a sibling `LET INSTANCE` that declares that same name as a `CONSTANT` (exit 0, 1
+/// distinct, 2 generated on every backend).
+#[test]
+fn let_instance_does_not_capture_shadowed_standard_operators() {
+    let helper = "\
+---- MODULE SeqHelper ----
+EXTENDS Sequences
+CONSTANT N
+F == Len(<<N, N>>)
+====
+";
+    let cap_helper = "\
+---- MODULE CapHelper ----
+CONSTANT Len
+Val == Len
+====
+";
+    let tla = "\
+---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+OpLet(N) ==
+    LET Len(s) == 100
+        I == INSTANCE SeqHelper
+    IN  I!F + Len(<<1>>)
+OpQuant ==
+    \\E Len \\in {7} :
+        LET I == INSTANCE SeqHelper WITH N <- 1
+            J == INSTANCE CapHelper
+        IN  I!F = 2 /\\ J!Val = 7
+OpParam(Len) ==
+    LET I == INSTANCE SeqHelper WITH N <- Len
+    IN  I!F + Len
+OpPInst ==
+    LET I(Len) == INSTANCE SeqHelper WITH N <- Len
+    IN  I(5)!F
+Init == x = OpLet(1)
+Next == UNCHANGED x
+Inv ==
+    /\\ x = 102
+    /\\ OpQuant
+    /\\ OpParam(4) = 6
+    /\\ OpPInst = 2
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    assert_verdict(
+        "LET INSTANCE standard op hygiene",
+        tla,
+        cfg,
+        &[("SeqHelper", helper), ("CapHelper", cap_helper)],
+        Verdict::Ok(1, 2),
+    );
+}
+
+/// TLC: a `LET`-scoped `INSTANCE` of a module declaring constants or variables wraps its
+/// expanded definitions in a `SubstInNode`, so TLC keeps `I!N` as one action rather than
+/// splitting `I!N == A \/ B` into `<I!B>` (or losing the name to `<Next>`), for both explicit
+/// `WITH` and implicit variable capture; an unsubstituted module without declarations keeps
+/// `<Next>`.
+#[test]
+fn let_instance_action_splitting_and_labels_match_tlc() {
+    let helper = "\
+---- MODULE H ----
+EXTENDS Naturals
+VARIABLE v
+A == v' = v + 1
+B == v' = v + 2
+N == A \\/ B
+====
+";
+    let helper_no_decl = "\
+---- MODULE H2 ----
+Two == 2
+====
+";
+    let explicit_with = "\
+---- MODULE M ----
+EXTENDS Naturals
+VARIABLE y
+Init == y = 0
+Next == LET I == INSTANCE H WITH v <- y IN I!N
+Inv == y < 2
+====
+";
+    let implicit_var = "\
+---- MODULE M ----
+EXTENDS Naturals
+VARIABLE v
+Init == v = 0
+Next == LET I == INSTANCE H IN I!N
+Inv == v < 2
+====
+";
+    let unsubstituted = "\
+---- MODULE M ----
+EXTENDS Naturals
+VARIABLE y
+Init == y = 0
+Next == LET k == 1
+            I == INSTANCE H2
+            m == 0
+        IN  \\/ y' = y + k + m
+            \\/ y' = y + I!Two
+Inv == y < 2
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let cases = [
+        ("explicit WITH", explicit_with, "H", helper, "I!N"),
+        ("implicit var", implicit_var, "H", helper, "I!N"),
+        ("unsubstituted", unsubstituted, "H2", helper_no_decl, "Next"),
+    ];
+    for (label, tla, h_name, h_src, want_action) in cases {
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(dir.path().join(format!("{h_name}.tla")), h_src).expect("write helper");
+        let (spec, cfg_path) = write_spec(dir.path(), "M", tla, cfg);
+        for backend in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&cfg_path),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--tlc-ints",
+                "--json",
+                "--no-cache",
+            ]);
+            assert_eq!(
+                out.status.code(),
+                Some(12),
+                "{label} ({backend}): {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let report = json(&out);
+            let trace = report["trace"].as_array().expect("trace array");
+            assert_eq!(trace.len(), 2, "{label} ({backend}): {trace:?}");
+            assert_eq!(
+                trace[1]["action"].as_str(),
+                Some(want_action),
+                "{label} ({backend}): wrong action label in {trace:?}"
+            );
+        }
+    }
+}
+
+/// TLC: a constant recursive function definition evaluates its domain once at startup as a lazy
+/// `FcnLambdaValue` (printing `Print` in the domain once, not per application or recursive step),
+/// while deferring a domain evaluation error until the function is first applied (exit 76).
+#[test]
+fn constant_recursive_function_domain_runs_once_at_startup() {
+    let tla_print = "\
+---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+f[i \\in Print(\"dom\", 0..3)] == IF i = 0 THEN 0 ELSE f[i - 1] + 1
+Init == x = 0
+Next == x' = (x + 1) % 2
+Inv == f[3] = 3 /\\ f[2] = 2
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, cfg_path) = write_spec(dir.path(), "M", tla_print, cfg);
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&cfg_path),
+        "--cpu",
+        "--cpu-backend",
+        AUTO_COLD,
+        "--tlc-ints",
+        "--json",
+        "--no-cache",
+    ]);
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "rec_fn print: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let report = json(&out);
+    assert_eq!(report["stats"]["distinct"].as_u64(), Some(2));
+    assert_eq!(report["stats"]["generated"].as_u64(), Some(3));
+    let prints: Vec<&str> = report["prints"]
+        .as_array()
+        .expect("prints array")
+        .iter()
+        .filter_map(|v| v.as_str())
+        .collect();
+    assert_eq!(
+        prints,
+        vec!["\"dom\"  0..3"],
+        "domain Print must run once at startup like TLC"
+    );
+
+    let tla_err = "\
+---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+f[i \\in 0..\"a\"] == IF i = 0 THEN 0 ELSE f[i - 1] + 1
+Init == x = 0
+Next == x' = (x + 1) % 2
+Inv == x = 0 \\/ f[1] = 1
+====
+";
+    assert_verdict(
+        "constant rec_fn domain error deferred to first use",
+        tla_err,
+        cfg,
+        &[],
+        Verdict::ErrorTrace(76, "x", &["0", "1"]),
     );
 }

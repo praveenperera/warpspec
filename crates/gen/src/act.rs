@@ -2477,7 +2477,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
                 // TLC never splits the body of a copy an INSTANCE with substitutions made
                 b.act.fixed |= self
                     .substituted_copies
-                    .contains(self.subst.get(n).map_or(n, String::as_str));
+                    .contains(self.subst.get(n).map_or(n, String::as_str))
+                    || self.let_substituted_copies.contains(n);
                 self.note_action(&b);
                 b.label.push(format!("{n}({})", argl.join(", ")));
                 // a recursive operator's actions unroll only as deep as staging would;
@@ -2607,6 +2608,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     ) -> R<Walk<'a>> {
         if let Some(Bind::Lazy(a, e2, _)) = lookup(env, n) {
             let e2 = e2.clone();
+            let mut br = br;
+            if self.let_substituted_copies.contains(n) {
+                br.label.push(n.to_string());
+                br.act.enter(n);
+                br.act.fixed = true;
+                self.note_action(&br);
+            }
             if !bound_before_enabled(env, n, &br) {
                 return self.enumerate_cont(a, &e2, br, cont);
             }
@@ -2614,7 +2622,6 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
             // ENABLED sees it, primes included, so `LET d == A IN ENABLED d` and `B(A)` with
             // `B(d) == ENABLED d` in an instance prime the substitutes, while `ENABLED A`
             // stated there, or a LET written inside it, primes the instance's own variables
-            let mut br = br;
             let was = br.fresh.take();
             let next = Rc::new(Cont::RestoreFresh(was, cont.clone()));
             return self.enumerate_cont(a, &e2, br, &next);

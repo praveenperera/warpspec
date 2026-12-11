@@ -308,21 +308,11 @@ pub fn operator_substitute(x: &str, arity: usize, e: &Ast) -> Option<(Vec<String
 /// ([`resolve_symbols`](super::resolve_symbols))
 ///
 /// Fails when WITH substitutes a name that no module of the group declares as a constant or
-/// variable, when it substitutes an operator constant that the group applies or passes on,
-/// other than by itself (`F <- F`) or as [`operator_substitute`] allows, and when the instance comes from a LET and its implicit
-/// substitutions would take a name bound around it ([`Instance::bound`]). The instance's parameters are not threaded through the definitions; a caller
-/// that supports parameterized instances adds them
+/// variable, or when it substitutes an operator constant that the group applies or passes on,
+/// other than by itself (`F <- F`) or as [`operator_substitute`] allows. The instance's
+/// parameters are not threaded through the definitions; a caller that supports parameterized
+/// instances adds them
 pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
-    expand_inner(inst, group, false)
-}
-
-/// Expands a `LET`-scoped `INSTANCE` over `group`, allowing implicit substitutions to capture
-/// names bound around the `LET` because the expanded definitions live inside the `LET`
-pub fn expand_in_let(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
-    expand_inner(inst, group, true)
-}
-
-fn expand_inner(inst: &Instance, group: &[Module], in_let: bool) -> Result<Expanded, String> {
     let prefix = if inst.name.is_empty() {
         String::new()
     } else {
@@ -338,20 +328,6 @@ fn expand_inner(inst: &Instance, group: &[Module], in_let: bool) -> Result<Expan
     } else {
         &inst.name
     };
-    // a LET instance hoisted to module level cannot capture names bound around it
-    if !in_let
-        && let Some(x) = group
-            .iter()
-            .flat_map(|m| m.constants.iter().chain(m.variables.iter()))
-            .find(|x| {
-                inst.bound.binary_search(x).is_ok() && !inst.subs.iter().any(|(y, _)| y == *x)
-            })
-    {
-        return Err(format!(
-            "INSTANCE {} in a LET: {x} would be substituted by the {x} bound around it, which module level cannot see",
-            inst.module
-        ));
-    }
     let mut subs = HashMap::new();
     let mut callable = HashSet::new();
     let mut defs = Vec::new();
@@ -488,4 +464,398 @@ fn expand_inner(inst: &Instance, group: &[Module], in_let: bool) -> Result<Expan
         wrapped_by,
         internal_refs,
     })
+}
+
+/// All `CONSTANT` and `VARIABLE` names declared by any module in `group`
+pub fn declared_params(group: &[Module]) -> HashSet<String> {
+    group
+        .iter()
+        .flat_map(|m| m.constants.iter().chain(m.variables.iter()))
+        .cloned()
+        .collect()
+}
+
+/// Free names referenced by definitions of `group` that are neither defined in `group` nor
+/// declared as a `CONSTANT` or `VARIABLE` of `group` (typically standard or imported operators
+/// such as `Len`). Expanding a `LET`-scoped `INSTANCE` must not let surrounding caller locals
+/// capture these names.
+pub fn free_external_names(group: &[Module]) -> HashSet<String> {
+    let own_defs: HashSet<&str> = group
+        .iter()
+        .flat_map(|m| m.defs.iter().map(|d| d.name.as_str()))
+        .collect();
+    let declared: HashSet<&str> = group
+        .iter()
+        .flat_map(|m| m.constants.iter().chain(m.variables.iter()))
+        .map(String::as_str)
+        .collect();
+
+    fn walk(
+        a: &Ast,
+        own_defs: &HashSet<&str>,
+        declared: &HashSet<&str>,
+        bound: &mut Vec<String>,
+        out: &mut HashSet<String>,
+    ) {
+        let mut record = |n: &str| {
+            if !bound.iter().any(|b| b == n) && !own_defs.contains(n) && !declared.contains(n) {
+                out.insert(n.to_string());
+            }
+        };
+        match a {
+            Ast::Ident(n) => record(n),
+            Ast::Apply(n, args) => {
+                record(n);
+                for arg in args {
+                    walk(arg, own_defs, declared, bound, out);
+                }
+            }
+            Ast::Let(defs, body) => {
+                let n = bound.len();
+                bound.extend(defs.iter().map(|d| d.name.clone()));
+                for d in defs {
+                    let m = bound.len();
+                    bound.extend(d.params.iter().cloned());
+                    walk(&d.body, own_defs, declared, bound, out);
+                    bound.truncate(m);
+                }
+                walk(body, own_defs, declared, bound, out);
+                bound.truncate(n);
+            }
+            Ast::Quant(_, bs, body) | Ast::SetMap(body, bs) | Ast::FuncCons(bs, body) => {
+                for b in bs {
+                    walk(&b.set, own_defs, declared, bound, out);
+                }
+                let n = bound.len();
+                for b in bs {
+                    bound.extend(b.names.iter().cloned());
+                }
+                walk(body, own_defs, declared, bound, out);
+                bound.truncate(n);
+            }
+            Ast::Choose(b, body) | Ast::SetFilter(b, body) => {
+                walk(&b.set, own_defs, declared, bound, out);
+                let n = bound.len();
+                bound.extend(b.names.iter().cloned());
+                walk(body, own_defs, declared, bound, out);
+                bound.truncate(n);
+            }
+            Ast::Lambda(ps, body) => {
+                let n = bound.len();
+                bound.extend(ps.iter().cloned());
+                walk(body, own_defs, declared, bound, out);
+                bound.truncate(n);
+            }
+            _ => {
+                for c in super::children(a) {
+                    walk(c, own_defs, declared, bound, out);
+                }
+            }
+        }
+    }
+
+    let mut out = HashSet::new();
+    let mut bound = Vec::new();
+    for m in group {
+        for d in &m.defs {
+            bound.clear();
+            bound.extend(d.params.iter().cloned());
+            walk(&d.body, &own_defs, &declared, &mut bound, &mut out);
+        }
+    }
+    out
+}
+
+fn has_let_instance(a: &Ast) -> bool {
+    matches!(a, Ast::LetInstance(..)) || super::children(a).into_iter().any(has_let_instance)
+}
+
+fn lookup_rename<'a>(renames: &'a [(String, String)], name: &str) -> Option<&'a str> {
+    renames
+        .iter()
+        .rev()
+        .find(|(k, _)| k == name)
+        .map(|(_, v)| v.as_str())
+}
+
+fn fresh_shadow_name(orig: &str, next_id: &mut usize) -> String {
+    let id = *next_id;
+    *next_id += 1;
+    format!("{orig}${id}")
+}
+
+fn rename_ast_for_let_instances(
+    a: &Ast,
+    shadows: &HashSet<String>,
+    inst_declared: &HashMap<String, HashSet<String>>,
+    renames: &mut Vec<(String, String)>,
+    next_id: &mut usize,
+) -> Ast {
+    match a {
+        Ast::Ident(n) => {
+            let n2 = lookup_rename(renames, n).unwrap_or(n);
+            Ast::Ident(n2.to_string())
+        }
+        Ast::Apply(n, args) => {
+            let n2 = lookup_rename(renames, n).unwrap_or(n).to_string();
+            let args = args
+                .iter()
+                .map(|x| rename_ast_for_let_instances(x, shadows, inst_declared, renames, next_id))
+                .collect();
+            Ast::Apply(n2, args)
+        }
+        Ast::Let(defs, body) => {
+            let encloses = has_let_instance(body) || defs.iter().any(|d| has_let_instance(&d.body));
+            let mark = renames.len();
+            let mut new_names = Vec::with_capacity(defs.len());
+            for d in defs {
+                if encloses && shadows.contains(&d.name) {
+                    let f = fresh_shadow_name(&d.name, next_id);
+                    renames.push((d.name.clone(), f.clone()));
+                    new_names.push(f);
+                } else {
+                    if lookup_rename(renames, &d.name).is_some() {
+                        renames.push((d.name.clone(), d.name.clone()));
+                    }
+                    new_names.push(d.name.clone());
+                }
+            }
+            let mut new_defs = Vec::with_capacity(defs.len());
+            for (d, name) in defs.iter().zip(new_names) {
+                let d_encloses = has_let_instance(&d.body);
+                let pmark = renames.len();
+                let mut new_params = Vec::with_capacity(d.params.len());
+                for p in &d.params {
+                    if d_encloses && shadows.contains(p) {
+                        let f = fresh_shadow_name(p, next_id);
+                        renames.push((p.clone(), f.clone()));
+                        new_params.push(f);
+                    } else {
+                        if lookup_rename(renames, p).is_some() {
+                            renames.push((p.clone(), p.clone()));
+                        }
+                        new_params.push(p.clone());
+                    }
+                }
+                let body =
+                    rename_ast_for_let_instances(&d.body, shadows, inst_declared, renames, next_id);
+                renames.truncate(pmark);
+                new_defs.push(Rc::new(Def {
+                    name,
+                    params: new_params,
+                    op_arity: d.op_arity.clone(),
+                    in_recursive: d.in_recursive,
+                    body,
+                }));
+            }
+            let body = rename_ast_for_let_instances(body, shadows, inst_declared, renames, next_id);
+            renames.truncate(mark);
+            Ast::Let(new_defs, Box::new(body))
+        }
+        Ast::Quant(forall, bs, body) => {
+            let (bs, body) = rename_scoped(bs, body, shadows, inst_declared, renames, next_id);
+            Ast::Quant(*forall, bs, Box::new(body))
+        }
+        Ast::SetMap(body, bs) => {
+            let (bs, body) = rename_scoped(bs, body, shadows, inst_declared, renames, next_id);
+            Ast::SetMap(Box::new(body), bs)
+        }
+        Ast::FuncCons(bs, body) => {
+            let (bs, body) = rename_scoped(bs, body, shadows, inst_declared, renames, next_id);
+            Ast::FuncCons(bs, Box::new(body))
+        }
+        Ast::Choose(b, body) => {
+            let (mut bs, body) = rename_scoped(
+                std::slice::from_ref(b.as_ref()),
+                body,
+                shadows,
+                inst_declared,
+                renames,
+                next_id,
+            );
+            Ast::Choose(Box::new(bs.remove(0)), Box::new(body))
+        }
+        Ast::SetFilter(b, body) => {
+            let (mut bs, body) = rename_scoped(
+                std::slice::from_ref(b.as_ref()),
+                body,
+                shadows,
+                inst_declared,
+                renames,
+                next_id,
+            );
+            Ast::SetFilter(Box::new(bs.remove(0)), Box::new(body))
+        }
+        Ast::Lambda(ps, body) => {
+            let encloses = has_let_instance(body);
+            let mark = renames.len();
+            let mut new_ps = Vec::with_capacity(ps.len());
+            for p in ps {
+                if encloses && shadows.contains(p) {
+                    let f = fresh_shadow_name(p, next_id);
+                    renames.push((p.clone(), f.clone()));
+                    new_ps.push(f);
+                } else {
+                    if lookup_rename(renames, p).is_some() {
+                        renames.push((p.clone(), p.clone()));
+                    }
+                    new_ps.push(p.clone());
+                }
+            }
+            let body = rename_ast_for_let_instances(body, shadows, inst_declared, renames, next_id);
+            renames.truncate(mark);
+            Ast::Lambda(new_ps, Box::new(body))
+        }
+        Ast::LetInstance(inst, body) => {
+            let mark = renames.len();
+            let mut new_params = Vec::with_capacity(inst.params.len());
+            for p in &inst.params {
+                if shadows.contains(p) {
+                    let f = fresh_shadow_name(p, next_id);
+                    renames.push((p.clone(), f.clone()));
+                    new_params.push(f);
+                } else {
+                    if lookup_rename(renames, p).is_some() {
+                        renames.push((p.clone(), p.clone()));
+                    }
+                    new_params.push(p.clone());
+                }
+            }
+            let mut new_subs: Vec<(String, Ast)> = inst
+                .subs
+                .iter()
+                .map(|(x, e)| {
+                    (
+                        x.clone(),
+                        rename_ast_for_let_instances(e, shadows, inst_declared, renames, next_id),
+                    )
+                })
+                .collect();
+            // If an enclosing local or instance parameter matching a declared parameter of this
+            // instance was renamed for hygiene (because a sibling instance uses the same name as
+            // an external operator), preserve its implicit capture as an explicit WITH
+            // substitution to the renamed local.
+            if let Some(declared) = inst_declared.get(&inst.module) {
+                let mut implicit: Vec<&String> = declared
+                    .iter()
+                    .filter(|c| !new_subs.iter().any(|(y, _)| y == *c))
+                    .collect();
+                implicit.sort();
+                for c in implicit {
+                    if let Some(renamed) = lookup_rename(renames, c)
+                        && renamed != c.as_str()
+                    {
+                        new_subs.push((c.clone(), Ast::Ident(renamed.to_string())));
+                    }
+                }
+            }
+            renames.truncate(mark);
+            let new_inst = Instance {
+                params: new_params,
+                subs: new_subs,
+                ..(**inst).clone()
+            };
+            let body = rename_ast_for_let_instances(body, shadows, inst_declared, renames, next_id);
+            Ast::LetInstance(Box::new(new_inst), Box::new(body))
+        }
+        _ => super::map_children(a, &mut |c| {
+            rename_ast_for_let_instances(c, shadows, inst_declared, renames, next_id)
+        }),
+    }
+}
+
+fn rename_scoped(
+    bs: &[Bound],
+    body: &Ast,
+    shadows: &HashSet<String>,
+    inst_declared: &HashMap<String, HashSet<String>>,
+    renames: &mut Vec<(String, String)>,
+    next_id: &mut usize,
+) -> (Vec<Bound>, Ast) {
+    let encloses = has_let_instance(body);
+    let mut new_bs = Vec::with_capacity(bs.len());
+    for b in bs {
+        let set = rename_ast_for_let_instances(&b.set, shadows, inst_declared, renames, next_id);
+        new_bs.push(Bound {
+            names: b.names.clone(),
+            tuple: b.tuple,
+            set,
+            shares_set: b.shares_set,
+        });
+    }
+    let mark = renames.len();
+    for b in &mut new_bs {
+        for n in &mut b.names {
+            if encloses && shadows.contains(n.as_str()) {
+                let f = fresh_shadow_name(n, next_id);
+                renames.push((n.clone(), f.clone()));
+                *n = f;
+            } else if lookup_rename(renames, n).is_some() {
+                renames.push((n.clone(), n.clone()));
+            }
+        }
+    }
+    let body = rename_ast_for_let_instances(body, shadows, inst_declared, renames, next_id);
+    renames.truncate(mark);
+    (new_bs, body)
+}
+
+/// Alpha-renames local bindings in `def` that enclose an [`Ast::LetInstance`] and shadow any
+/// name in `shadows` (free external names used by instantiated modules), preserving implicit
+/// parameter capture via `inst_declared`
+pub fn alpha_rename_let_instance_shadows(
+    def: &Def,
+    shadows: &HashSet<String>,
+    inst_declared: &HashMap<String, HashSet<String>>,
+) -> Def {
+    if shadows.is_empty() || !has_let_instance(&def.body) {
+        return Def {
+            name: def.name.clone(),
+            params: def.params.clone(),
+            op_arity: def.op_arity.clone(),
+            in_recursive: def.in_recursive,
+            body: def.body.clone(),
+        };
+    }
+    let mut renames = Vec::new();
+    let mut next_id = 0usize;
+    let mut new_params = Vec::with_capacity(def.params.len());
+    for p in &def.params {
+        if shadows.contains(p) {
+            let f = fresh_shadow_name(p, &mut next_id);
+            renames.push((p.clone(), f.clone()));
+            new_params.push(f);
+        } else {
+            new_params.push(p.clone());
+        }
+    }
+    let body = rename_ast_for_let_instances(
+        &def.body,
+        shadows,
+        inst_declared,
+        &mut renames,
+        &mut next_id,
+    );
+    Def {
+        name: def.name.clone(),
+        params: new_params,
+        op_arity: def.op_arity.clone(),
+        in_recursive: def.in_recursive,
+        body,
+    }
+}
+
+/// Alpha-renames local bindings in an `ASSUME` expression that enclose an [`Ast::LetInstance`]
+/// and shadow any name in `shadows`
+pub fn alpha_rename_let_instance_shadows_ast(
+    expr: &Ast,
+    shadows: &HashSet<String>,
+    inst_declared: &HashMap<String, HashSet<String>>,
+) -> Ast {
+    if shadows.is_empty() || !has_let_instance(expr) {
+        return expr.clone();
+    }
+    let mut renames = Vec::new();
+    let mut next_id = 0usize;
+    rename_ast_for_let_instances(expr, shadows, inst_declared, &mut renames, &mut next_id)
 }

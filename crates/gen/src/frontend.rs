@@ -54,6 +54,9 @@ pub(crate) struct Uses {
     pub(crate) instance_params: HashMap<(String, String), usize>,
     /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
     pub(crate) let_inst_subs: HashSet<String>,
+    /// Names of `LET` definitions copied by a `LET` `INSTANCE` whose module declares constants or
+    /// variables (`SubstInNode`), which TLC keeps as a single action without splitting their body
+    pub(crate) let_substituted_copies: HashSet<String>,
 }
 
 /// A module's LOCAL scoping, which the generator's one namespace would read as global
@@ -874,6 +877,42 @@ fn expand_let_instances(
                 .into_iter()
                 .any(has_enabled_or_fairness)
     }
+    fn collect_inst_info(
+        sources: &Sources,
+        a: &Ast,
+        uses: &mut Uses,
+        skipped: &mut Vec<String>,
+        groups: &mut HashMap<String, Vec<Module>>,
+        shadows: &mut HashSet<String>,
+        inst_declared: &mut HashMap<String, HashSet<String>>,
+    ) -> Result<()> {
+        if let Ast::LetInstance(inst, body) = a {
+            for (_, e) in &inst.subs {
+                collect_inst_info(sources, e, uses, skipped, groups, shadows, inst_declared)?;
+            }
+            if !groups.contains_key(&inst.module) {
+                let mut group = Vec::new();
+                match load(sources, &inst.module, &mut group, uses, skipped) {
+                    Ok(()) => {
+                        groups.insert(inst.module.clone(), group);
+                    }
+                    Err(e) if e.downcast_ref::<NotLowered>().is_some() => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            if let Some(group) = groups.get(&inst.module) {
+                shadows.extend(warpspec_syntax::lower::free_external_names(group));
+                inst_declared
+                    .entry(inst.module.clone())
+                    .or_insert_with(|| warpspec_syntax::lower::declared_params(group));
+            }
+            return collect_inst_info(sources, body, uses, skipped, groups, shadows, inst_declared);
+        }
+        for c in warpspec_syntax::lower::children(a) {
+            collect_inst_info(sources, c, uses, skipped, groups, shadows, inst_declared)?;
+        }
+        Ok(())
+    }
     fn walk(
         sources: &Sources,
         m_name: &str,
@@ -908,9 +947,12 @@ fn expand_let_instances(
                 }
                 let _ = rename_local_clashes(&mut group, uses, &inst.module, &HashSet::new());
                 let has_vars = group.iter().any(|g| !g.variables.is_empty());
+                let substitutes = group
+                    .iter()
+                    .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
                 let expanded = if inst.params.is_empty() {
                     pinst::check_group(&inst, &group)
-                        .and_then(|()| warpspec_syntax::lower::expand_in_let(&inst, &group))
+                        .and_then(|()| warpspec_syntax::lower::expand(&inst, &group))
                 } else {
                     match pinst::variable_params(&inst, &inst.params, &group) {
                         Ok((with_vars, ps)) => {
@@ -933,6 +975,11 @@ fn expand_let_instances(
                         }
                         for d in x.defs.iter().take(inst.subs.len()) {
                             uses.let_inst_subs.insert(d.name.clone());
+                        }
+                        if substitutes {
+                            for d in x.defs.iter().skip(inst.subs.len()) {
+                                uses.let_substituted_copies.insert(d.name.clone());
+                            }
                         }
                         Ok(Ast::Let(x.defs, Box::new(body)))
                     }
@@ -978,24 +1025,54 @@ fn expand_let_instances(
         return Ok(());
     }
     let m_name = m.name.clone();
+    let mut groups: HashMap<String, Vec<Module>> = HashMap::new();
     let mut defs = Vec::with_capacity(m.defs.len());
     for d in &m.defs {
         if !has_let_instance(&d.body) {
             defs.push(d.clone());
             continue;
         }
+        let mut shadows = HashSet::new();
+        let mut inst_declared = HashMap::new();
+        collect_inst_info(
+            sources,
+            &d.body,
+            uses,
+            skipped,
+            &mut groups,
+            &mut shadows,
+            &mut inst_declared,
+        )?;
+        let renamed =
+            warpspec_syntax::lower::alpha_rename_let_instance_shadows(d, &shadows, &inst_declared);
         defs.push(Rc::new(Def {
-            name: d.name.clone(),
-            params: d.params.clone(),
-            op_arity: d.op_arity.clone(),
-            in_recursive: d.in_recursive,
-            body: walk(sources, &m_name, &d.body, uses, skipped)?,
+            name: renamed.name,
+            params: renamed.params,
+            op_arity: renamed.op_arity,
+            in_recursive: renamed.in_recursive,
+            body: walk(sources, &m_name, &renamed.body, uses, skipped)?,
         }));
     }
     m.defs = defs;
     for a in &mut m.assumes {
         if has_let_instance(&a.expr) {
-            a.expr = walk(sources, &m_name, &a.expr, uses, skipped)?;
+            let mut shadows = HashSet::new();
+            let mut inst_declared = HashMap::new();
+            collect_inst_info(
+                sources,
+                &a.expr,
+                uses,
+                skipped,
+                &mut groups,
+                &mut shadows,
+                &mut inst_declared,
+            )?;
+            let renamed = warpspec_syntax::lower::alpha_rename_let_instance_shadows_ast(
+                &a.expr,
+                &shadows,
+                &inst_declared,
+            );
+            a.expr = walk(sources, &m_name, &renamed, uses, skipped)?;
         }
     }
     Ok(())

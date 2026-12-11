@@ -832,7 +832,6 @@ Z == 0
             module: module.to_owned(),
             subs: subs.into_iter().map(|(x, e)| (x.to_owned(), e)).collect(),
             local,
-            bound: vec![],
         };
     assert_eq!(
         *body(&m, "Uses"),
@@ -1027,7 +1026,6 @@ C == INSTANCE Inner WITH ctr <- c, Max <- 2
         module: "Inner".into(),
         subs: vec![("ctr".into(), id("c"))],
         local: false,
-        bound: vec![],
     };
     let x = lower::expand(&bare, std::slice::from_ref(&inner)).unwrap();
     assert_eq!(x.defs[0].name, "Inner!__sub_ctr");
@@ -1057,7 +1055,6 @@ Shadow(F) == F
         module: "Ops".into(),
         subs: vec![("F".into(), e)],
         local: false,
-        bound: vec![],
     };
     let x = lower::expand(&with(id("G")), std::slice::from_ref(&ops)).unwrap();
     assert_eq!(x.defs[0].name, "I!__sub_F");
@@ -1100,7 +1097,6 @@ Post == 4^#
         module: module.into(),
         subs: vec![(x.into(), id("G"))],
         local: false,
-        bound: vec![],
     };
     let x = lower::expand(&sub("Symbols", "++"), std::slice::from_ref(&symbols)).unwrap();
     assert_eq!(x.defs[0].name, "I!__sub_++");
@@ -1171,7 +1167,6 @@ Read == 1 (+) 2
         module: "Defines".into(),
         subs: vec![],
         local: false,
-        bound: vec![],
     };
     let x = lower::expand(&named, std::slice::from_ref(&defines)).unwrap();
     assert_eq!(x.defs[0].name, "I!\\oplus");
@@ -1231,8 +1226,9 @@ Read == -1 + 2^+
         x.defs[2].body,
         bin("+", apply("-.", vec![num(1)]), apply("^+", vec![num(2)]))
     );
-    // a LET instance whose implicit substitution captures a name bound around it expands via
-    // expand_in_let inside its LET scope, while module-level expand refuses an explicit bound
+    // a LET instance expands inside its LET scope so implicit substitutions capture names bound
+    // around the LET, while alpha_rename_let_instance_shadows prevents caller locals from
+    // shadowing external operators used by the instantiated module
     let consts = lower_src("---- MODULE M ----\nCONSTANT C\nD == C\n====");
     let outer = lower_src(
         "---- MODULE Test ----\nA == LET C == 1 I == INSTANCE M IN I!D\nB == LET J == INSTANCE M IN J!D\n====",
@@ -1243,18 +1239,12 @@ Read == -1 + 2^+
     let Ast::LetInstance(inst_a, _) = &**inner else {
         panic!("expected Ast::LetInstance");
     };
-    let x = lower::expand_in_let(inst_a, std::slice::from_ref(&consts)).unwrap();
+    let x = lower::expand(inst_a, std::slice::from_ref(&consts)).unwrap();
     assert_eq!(x.defs[0].body, id("C"));
-    let mut hoisted = (**inst_a).clone();
-    hoisted.bound = vec!["C".to_owned()];
-    assert_eq!(
-        lower::expand(&hoisted, std::slice::from_ref(&consts)).unwrap_err(),
-        "INSTANCE M in a LET: C would be substituted by the C bound around it, which module level cannot see"
-    );
     let Ast::LetInstance(inst_b, _) = body(&outer, "B") else {
         panic!("expected Ast::LetInstance");
     };
-    let x = lower::expand_in_let(inst_b, std::slice::from_ref(&consts)).unwrap();
+    let x = lower::expand(inst_b, std::slice::from_ref(&consts)).unwrap();
     assert_eq!(x.defs[0].body, id("C"));
 }
 
@@ -1428,4 +1418,68 @@ Taken == \E Sum2 \in {1} : Sum2 = 1
     // a binder of the old name or of the new one would change what a use names
     assert!(lower::rename(body(&m, "Bound"), "Sum", "Sum2").is_err());
     assert!(lower::rename(body(&m, "Taken"), "Sum", "Sum2").is_err());
+}
+
+#[test]
+fn alpha_rename_let_instance_shadows_protects_external_ops_and_preserves_implicit_capture() {
+    let seq_m = lower_src(
+        r#"---- MODULE SeqM ----
+EXTENDS Sequences
+CONSTANT N
+F == Len(<<N, N>>)
+===="#,
+    );
+    let cap_m = lower_src(
+        r#"---- MODULE CapM ----
+CONSTANT Len
+Val == Len
+===="#,
+    );
+    let caller = lower_src(
+        r#"---- MODULE Caller ----
+Op == LET Len(s) == 100
+          I == INSTANCE SeqM WITH N <- 1
+          J == INSTANCE CapM
+      IN  I!F + Len(<<1>>) + J!Val
+PInst == LET I(Len) == INSTANCE SeqM WITH N <- Len
+         IN  I(2)!F
+===="#,
+    );
+    let shadows = lower::free_external_names(&[seq_m]);
+    assert!(shadows.contains("Len"));
+    assert!(!shadows.contains("N"));
+    let mut inst_declared = std::collections::HashMap::new();
+    inst_declared.insert("CapM".to_string(), lower::declared_params(&[cap_m]));
+
+    let renamed =
+        lower::alpha_rename_let_instance_shadows(def(&caller, "Op"), &shadows, &inst_declared);
+    let Ast::Let(defs, body) = &renamed.body else {
+        panic!("expected outer LET: {:?}", renamed.body);
+    };
+    assert_eq!(defs[0].name, "Len$0");
+    let Ast::LetInstance(_, inner) = body.as_ref() else {
+        panic!("expected SeqM LetInstance: {body:?}");
+    };
+    let Ast::LetInstance(cap_inst, _) = inner.as_ref() else {
+        panic!("expected CapM LetInstance: {inner:?}");
+    };
+    assert!(
+        cap_inst
+            .subs
+            .iter()
+            .any(|(c, e)| c == "Len" && *e == id("Len$0")),
+        "implicit capture of renamed local must become explicit WITH: {:?}",
+        cap_inst.subs
+    );
+
+    let renamed_pinst =
+        lower::alpha_rename_let_instance_shadows(def(&caller, "PInst"), &shadows, &inst_declared);
+    let Ast::LetInstance(pinst, _) = &renamed_pinst.body else {
+        panic!(
+            "expected parameterized LetInstance: {:?}",
+            renamed_pinst.body
+        );
+    };
+    assert_eq!(pinst.params, ["Len$0"]);
+    assert_eq!(pinst.subs, vec![("N".to_string(), id("Len$0"))]);
 }

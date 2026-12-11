@@ -841,6 +841,7 @@ fn load_inner(
         substitutions: HashSet::new(),
         instance_params: HashMap::new(),
         let_inst_subs: HashSet::new(),
+        let_substituted_copies: HashSet::new(),
     };
     if !cfg.possible.is_empty() {
         load_module(&mut scope, POSSIBLE_MODULE, &mut out)?;
@@ -851,6 +852,7 @@ fn load_inner(
     let substitutions = scope.substitutions;
     let instance_params = scope.instance_params;
     let let_inst_subs = scope.let_inst_subs;
+    let let_substituted_copies = scope.let_substituted_copies;
     let scopes = Scopes::new(&sources, &standard_mods, checked.root());
     // Follow TLC's per-declaration scoping for unscoped cfg overrides: an INSTANCE copy's
     // internal reference reads the override exactly when it stands for the root's declaration
@@ -956,6 +958,7 @@ fn load_inner(
     loader.sany_levels = sany_levels(&checked);
     loader.substitutions = substitutions;
     loader.let_inst_subs = let_inst_subs;
+    loader.let_substituted_copies = let_substituted_copies;
     loader.parsed = parsed_modules(&checked);
     let mut prog = loader.finish(&cfg, opts, &fresh)?;
     if interner_names.is_none()
@@ -1039,6 +1042,9 @@ struct LoadScope<'s> {
     instance_params: HashMap<(String, String), usize>,
     /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
     let_inst_subs: HashSet<String>,
+    /// Names of `LET` `INSTANCE` expanded definitions whose instantiated module declares
+    /// constants or variables (which TLC wraps in a `SubstInNode` and does not split as actions)
+    let_substituted_copies: HashSet<String>,
 }
 
 /// Which names of the loaded modules do not mean what they say in the one namespace
@@ -1267,36 +1273,72 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
         matches!(a, Ast::Temporal("ENABLED" | "WF" | "SF", _))
             || lower::children(a).into_iter().any(has_enabled_or_fairness)
     }
-    fn walk(scope: &mut LoadScope<'_>, a: &Ast) -> Ast {
+    fn load_group<'g>(
+        scope: &mut LoadScope<'_>,
+        groups: &'g mut HashMap<String, Option<Vec<Module>>>,
+        module: &str,
+    ) -> Option<&'g [Module]> {
+        if !groups.contains_key(module) {
+            let mut group = Vec::new();
+            let loaded = load_module(scope, module, &mut group).ok().map(|()| group);
+            groups.insert(module.to_string(), loaded);
+        }
+        groups.get(module).and_then(|g| g.as_deref())
+    }
+    fn collect_inst_info(
+        scope: &mut LoadScope<'_>,
+        groups: &mut HashMap<String, Option<Vec<Module>>>,
+        a: &Ast,
+        ext_names: &mut HashSet<String>,
+        decl_params: &mut HashMap<String, HashSet<String>>,
+    ) {
+        if let Ast::LetInstance(inst, _) = a
+            && !decl_params.contains_key(&inst.module)
+            && let Some(group) = load_group(scope, groups, &inst.module)
+        {
+            ext_names.extend(lower::free_external_names(group));
+            decl_params.insert(inst.module.clone(), lower::declared_params(group));
+        }
+        for c in lower::children(a) {
+            collect_inst_info(scope, groups, c, ext_names, decl_params);
+        }
+    }
+    fn walk(
+        scope: &mut LoadScope<'_>,
+        groups: &mut HashMap<String, Option<Vec<Module>>>,
+        a: &Ast,
+    ) -> Ast {
         match a {
             Ast::LetInstance(inst, body) => {
                 let subs = inst
                     .subs
                     .iter()
-                    .map(|(x, e)| (x.clone(), walk(scope, e)))
+                    .map(|(x, e)| (x.clone(), walk(scope, groups, e)))
                     .collect();
                 let inst = lower::Instance {
                     subs,
                     ..(**inst).clone()
                 };
-                let body = walk(scope, body);
+                let body = walk(scope, groups, body);
                 let key = if inst.name.is_empty() {
                     inst.module.clone()
                 } else {
                     inst.name.clone()
                 };
-                let mut group = Vec::new();
-                if load_module(scope, &inst.module, &mut group).is_err() {
+                let Some(group) = load_group(scope, groups, &inst.module) else {
                     scope.scoping.skipped.insert(key);
                     return Ast::Let(Vec::new(), Box::new(body));
-                }
+                };
                 let has_vars = group.iter().any(|g| !g.variables.is_empty());
+                let substitutes = group
+                    .iter()
+                    .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
                 let expanded = if inst.params.is_empty() {
-                    lower::expand_in_let(&inst, &group)
+                    lower::expand(&inst, group)
                 } else if has_vars {
                     Err(format!("INSTANCE {} declares variables", inst.module))
                 } else {
-                    lower::pinst::expand(&inst, &inst.params, &group)
+                    lower::pinst::expand(&inst, &inst.params, group)
                 };
                 match expanded {
                     Ok(x)
@@ -1307,6 +1349,11 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                         for d in x.defs.iter().take(inst.subs.len()) {
                             scope.let_inst_subs.insert(d.name.clone());
                         }
+                        if substitutes {
+                            for d in x.defs.iter().skip(inst.subs.len()) {
+                                scope.let_substituted_copies.insert(d.name.clone());
+                            }
+                        }
                         Ast::Let(x.defs, Box::new(body))
                     }
                     _ => {
@@ -1315,13 +1362,38 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                     }
                 }
             }
-            _ => lower::map_children(a, &mut |c| walk(scope, c)),
+            _ => lower::map_children(a, &mut |c| walk(scope, groups, c)),
         }
     }
     if !m.defs.iter().any(|d| has_let_instance(&d.body))
         && !m.assumes.iter().any(|a| has_let_instance(&a.expr))
     {
         return;
+    }
+    let mut groups: HashMap<String, Option<Vec<Module>>> = HashMap::new();
+    let mut ext_names = HashSet::new();
+    let mut decl_params = HashMap::new();
+    for d in &m.defs {
+        if has_let_instance(&d.body) {
+            collect_inst_info(
+                scope,
+                &mut groups,
+                &d.body,
+                &mut ext_names,
+                &mut decl_params,
+            );
+        }
+    }
+    for a in &m.assumes {
+        if has_let_instance(&a.expr) {
+            collect_inst_info(
+                scope,
+                &mut groups,
+                &a.expr,
+                &mut ext_names,
+                &mut decl_params,
+            );
+        }
     }
     m.defs = m
         .defs
@@ -1330,18 +1402,21 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
             if !has_let_instance(&d.body) {
                 return d.clone();
             }
+            let cleaned = lower::alpha_rename_let_instance_shadows(d, &ext_names, &decl_params);
             Rc::new(Def {
-                name: d.name.clone(),
-                params: d.params.clone(),
-                op_arity: d.op_arity.clone(),
-                in_recursive: d.in_recursive,
-                body: walk(scope, &d.body),
+                name: cleaned.name,
+                params: cleaned.params,
+                op_arity: cleaned.op_arity,
+                in_recursive: cleaned.in_recursive,
+                body: walk(scope, &mut groups, &cleaned.body),
             })
         })
         .collect();
     for a in &mut m.assumes {
         if has_let_instance(&a.expr) {
-            a.expr = walk(scope, &a.expr);
+            let cleaned =
+                lower::alpha_rename_let_instance_shadows_ast(&a.expr, &ext_names, &decl_params);
+            a.expr = walk(scope, &mut groups, &cleaned);
         }
     }
 }
@@ -1621,6 +1696,9 @@ struct Loader<'a> {
     substitutions: HashSet<String>,
     /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
     let_inst_subs: HashSet<String>,
+    /// Names of `LET` `INSTANCE` expanded definitions whose instantiated module declares
+    /// constants or variables
+    let_substituted_copies: HashSet<String>,
     standard: StandardScope,
     interner: Interner,
     /// SANY's level of each zero-argument definition, by the loaded module it is in scope of
@@ -1681,6 +1759,7 @@ impl<'a> Loader<'a> {
             proof: false,
             substitutions: HashSet::new(),
             let_inst_subs: HashSet::new(),
+            let_substituted_copies: HashSet::new(),
             standard,
             interner,
             sany_levels: HashMap::new(),
@@ -2252,11 +2331,26 @@ impl<'a> Loader<'a> {
                         .filter(|&b| self.defs[b as usize].params.is_empty()),
                     None => Some(id as OpId),
                 };
-                if let Some(e) = effective.filter(|&e| ops[e as usize].kept) {
+                if let Some(e) =
+                    effective.filter(|&e| ops[e as usize].kept || ops[e as usize].kept_rec_dom)
+                {
                     // the built-in modules' definitions are TLC's, whose Java the generator
                     // shares the interpreter's refusal of where a spec reaches it
                     if bundled::source(&m.name).is_none() {
-                        refuse_unevaluated(e)?;
+                        if ops[e as usize].kept_rec_dom {
+                            if let Expr::FuncCons(binds, _) = &ops[e as usize].body {
+                                for b in binds {
+                                    if let Some(why) = expr_unevaluated(&b.set, &unevaluated) {
+                                        return Err(unsupported(format!(
+                                            "the definition {}, whose domain TLC computes at startup, reaches {why}",
+                                            ops[e as usize].name
+                                        )));
+                                    }
+                                }
+                            }
+                        } else {
+                            refuse_unevaluated(e)?;
+                        }
                     }
                     let keep = &mut startup.keeps_at[e as usize];
                     *keep = (*keep).min(at);
@@ -2539,6 +2633,7 @@ impl<'a> Loader<'a> {
             interner: &self.interner,
             fresh: &fresh_scopes,
             let_inst_subs: &self.let_inst_subs,
+            let_substituted_copies: &self.let_substituted_copies,
         };
         // each definition, then each copy an instance's ENABLED reads its variables apart in
         let compiled = (0..self.defs.len()).map(|id| (id, None)).chain(
@@ -2605,7 +2700,9 @@ impl<'a> Loader<'a> {
                     body,
                     constant: false,
                     kept: false,
+                    kept_rec_dom: false,
                     memo: RefCell::new(None),
+                    rec_dom: RefCell::new(None),
                     least_level: 0,
                     subst: None,
                     state_memo: None,
@@ -2613,6 +2710,7 @@ impl<'a> Loader<'a> {
                     recursive,
                     library,
                     rec_fn: false,
+                    rec_dom_owner: None,
                 }
             })
             .collect();
@@ -2634,29 +2732,42 @@ impl<'a> Loader<'a> {
         let makes_strings = op_makes_strings(&ops);
         let read_vars = op_read_vars(&ops);
         let total_vars = self.var_names.len();
+        let mut rec_dom_owners: Vec<Option<OpId>> = vec![None; ops.len()];
         let rec_fns: Vec<bool> = ops
             .iter()
-            .map(|op| {
-                op.params.is_empty()
+            .enumerate()
+            .map(|(i, op)| {
+                if op.params.is_empty()
                     && matches!(op.body, Expr::FuncCons(..))
-                    && self
-                        .index
-                        .get(&format!("{}{}", op.name, lower::FUNCTION_APP))
-                        .is_some_and(|&app_id| expr_calls_op(&ops[app_id as usize].body, app_id))
+                    && let Some(&app_id) =
+                        self.index
+                            .get(&format!("{}{}", op.name, lower::FUNCTION_APP))
+                    && expr_calls_op(&ops[app_id as usize].body, app_id)
+                {
+                    if i < self.defs.len() && !copy_ids.contains(&(i as OpId)) {
+                        rec_dom_owners[app_id as usize] = Some(i as OpId);
+                    }
+                    true
+                } else {
+                    false
+                }
             })
             .collect();
         for (i, ((op, &l), &v)) in ops.iter_mut().zip(&levels).zip(&volatile).enumerate() {
             op.rec_fn = rec_fns[i];
+            op.rec_dom_owner = rec_dom_owners[i];
             op.constant = l == Level::Constant;
             // a copy reading variables apart is never computed at startup, as TLC computes
-            // the definition it copies; a recursive function definition (`OPCODE_rfs`) stays a
-            // lazy `FcnLambdaValue` at startup in TLC and is never eagerly built there
-            op.kept = op.constant
+            // the definition it copies; a recursive function definition (`OPCODE_rfs`) builds
+            // a lazy `FcnLambdaValue` at startup in TLC, evaluating its domain once without
+            // eagerly computing its entries
+            let keepable = op.constant
                 && !v
-                && !op.rec_fn
                 && i < self.defs.len()
                 && !copy_ids.contains(&(i as OpId))
                 && (self.copied[i] || !fresh.contains(&self.origins[i].0));
+            op.kept = keepable && !op.rec_fn;
+            op.kept_rec_dom = keepable && op.rec_fn;
             // a substitution by a variable, or by a constant, costs less to read than to keep
             op.subst = (!op.constant
                 && op.params.is_empty()
@@ -4887,32 +4998,35 @@ fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
         .map_or(RecordOrder::Interned, RecordOrder::MayDiffer)
 }
 
+/// Why `e` reaches a part the interpreter does not evaluate (`Expr::Unsupported`), directly
+/// or through an operator already marked in `hit`
+fn expr_unevaluated(e: &Expr, hit: &[Option<Rc<str>>]) -> Option<Rc<str>> {
+    match e {
+        Expr::Unsupported(why) => Some(why.clone()),
+        Expr::Call(id, _) | Expr::OpRef(id) if hit[*id as usize].is_some() => {
+            hit[*id as usize].clone()
+        }
+        _ => {
+            let mut why = None;
+            e.each_child(&mut |c| {
+                if why.is_none() {
+                    why = expr_unevaluated(c, hit);
+                }
+            });
+            why
+        }
+    }
+}
+
 /// Why each operator reaches a part the interpreter does not evaluate (`Expr::Unsupported`),
 /// directly or through an operator it calls or passes on, or none where it reaches none
 fn op_unevaluated(ops: &[OpDef]) -> Vec<Option<Rc<str>>> {
-    fn reaches(e: &Expr, hit: &[Option<Rc<str>>]) -> Option<Rc<str>> {
-        match e {
-            Expr::Unsupported(why) => Some(why.clone()),
-            Expr::Call(id, _) | Expr::OpRef(id) if hit[*id as usize].is_some() => {
-                hit[*id as usize].clone()
-            }
-            _ => {
-                let mut why = None;
-                e.each_child(&mut |c| {
-                    if why.is_none() {
-                        why = reaches(c, hit);
-                    }
-                });
-                why
-            }
-        }
-    }
     let mut hit: Vec<Option<Rc<str>>> = vec![None; ops.len()];
     loop {
         let mut changed = false;
         for (i, op) in ops.iter().enumerate() {
             if hit[i].is_none() {
-                hit[i] = reaches(&op.body, &hit);
+                hit[i] = expr_unevaluated(&op.body, &hit);
                 changed |= hit[i].is_some();
             }
         }
@@ -4981,9 +5095,7 @@ fn refuse_effectful_let_inst_subs(e: &mut Expr, effectful: &[bool]) {
         });
         hit
     }
-    if let Expr::Let(g, _) = e
-        && let Some(g) = Rc::get_mut(g)
-    {
+    if let Expr::Let(g, _) = e {
         for d in &mut g.defs {
             if d.inst_sub && reaches_effect(&d.body, effectful) {
                 d.body =

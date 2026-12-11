@@ -955,7 +955,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     }
                     Binding::Let(d, ..) if d.params.is_empty() => {
                         let fenv = Some(frame.clone());
-                        let act = act.enter(&d.name);
+                        let mut act = act.enter(&d.name);
+                        if d.substituted_copy {
+                            act = act.fix();
+                        }
                         self.go(&d.body, &fenv, k, &act)
                     }
                     Binding::Op(Closure::Global(id))
@@ -1223,7 +1226,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         act: &Act,
     ) -> R<bool> {
         let mut act = act.enter(&d.name);
-        if !args.iter().all(|a| self.m.prog.is_constant(a, env)) {
+        if d.substituted_copy || !args.iter().all(|a| self.m.prog.is_constant(a, env)) {
             act = act.fix();
         } else if !act.fixed {
             act.args = self.arg_values(args, env);
