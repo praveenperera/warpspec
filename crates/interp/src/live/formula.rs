@@ -269,6 +269,9 @@ fn always_expr_name<'p>(
     p: &'p Expr,
     env: &Env<'p>,
 ) -> String {
+    if let Some(n) = prog.prop_call_names.get(&(p as *const Expr as usize)) {
+        return n.clone();
+    }
     match p {
         Expr::Lit(Value::Bool(true)) => "TRUE".to_string(),
         Expr::Lit(Value::Bool(false)) => "FALSE".to_string(),
@@ -276,11 +279,6 @@ fn always_expr_name<'p>(
         Expr::Call(id, args) if args.is_empty() => prog.ops[*id as usize].name.clone(),
         Expr::Local(s) => match lookup(env, *s).0 {
             Binding::Let(d, ..) => d.name.clone(),
-            Binding::Op(_) => prog
-                .prop_call_names
-                .get(&(p as *const Expr as usize))
-                .cloned()
-                .unwrap_or_else(|| fallback.to_string()),
             _ => fallback.to_string(),
         },
         _ => fallback.to_string(),
@@ -849,6 +847,7 @@ impl<'m, 'p> Host<'m, 'p> {
         }
         let d = depth + 1;
         match e {
+            Expr::Label(x) => self.probe(name, x, env, d),
             Expr::And(xs) | Expr::Or(xs) => xs.iter().try_for_each(|x| self.probe(name, x, env, d)),
             Expr::Not(x) => self.probe(name, x, env, d),
             Expr::Implies(p, q) => {

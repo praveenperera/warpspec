@@ -190,6 +190,8 @@ pub struct Def {
     pub op_arity: Vec<usize>,
     /// The right-hand side
     pub body: Ast,
+    /// Whether this definition had a matching `RECURSIVE` declaration (`OpDefNode.getInRecursive`)
+    pub in_recursive: bool,
 }
 
 /// `I(p) == INSTANCE M WITH x <- e, ...`, or a bare `INSTANCE M` (`name` empty)
@@ -507,6 +509,7 @@ pub fn map_children(a: &Ast, f: &mut dyn FnMut(&Ast) -> Ast) -> Ast {
                         params: d.params.clone(),
                         op_arity: d.op_arity.clone(),
                         body: f(&d.body),
+                        in_recursive: d.in_recursive,
                     })
                 })
                 .collect();

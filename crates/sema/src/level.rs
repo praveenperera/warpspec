@@ -966,6 +966,7 @@ mod tests {
             params: params.iter().map(|p| p.to_string()).collect(),
             op_arity: vec![0; params.len()],
             body,
+            in_recursive: false,
         })
     }
 
@@ -988,6 +989,7 @@ mod tests {
                 params: vec!["F".into(), "a".into()],
                 op_arity: vec![1, 0],
                 body: app("F", vec![id("a")]),
+                in_recursive: false,
             }),
         ];
         Module {

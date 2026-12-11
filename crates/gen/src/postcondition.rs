@@ -584,6 +584,7 @@ fn unbound_params(d: &Def) -> Ast {
                 .collect(),
             op_arity: vec![0; *n],
             body: Ast::Ident(format!("{UNBOUND}{a}")),
+            in_recursive: false,
         })
     });
     Ast::Let(unbound.collect(), Box::new(d.body.clone()))

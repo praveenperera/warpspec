@@ -220,6 +220,7 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
                 .chain(d.op_arity.iter().copied())
                 .collect(),
             body,
+            in_recursive: d.in_recursive,
         }));
     }
     // `P(x)!Thm` for a theorem `Thm == e` of M is e; the front end names the statement `Thm!:`
@@ -234,6 +235,7 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
                     params: d.params.clone(),
                     op_arity: d.op_arity.clone(),
                     body: d.body.clone(),
+                    in_recursive: d.in_recursive,
                 })
             })
         })

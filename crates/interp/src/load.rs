@@ -985,6 +985,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
                     params: vec![],
                     op_arity: vec![],
                     body: d.body.clone(),
+                    in_recursive: d.in_recursive,
                 })
             })
         })
@@ -1301,6 +1302,7 @@ fn follow_internal_refs(
                         params: d.params.clone(),
                         op_arity: d.op_arity.clone(),
                         body,
+                        in_recursive: d.in_recursive,
                     });
                 }
                 (None, Some(m)) if !unread(&d.body) => {
@@ -2137,6 +2139,7 @@ impl<'a> Loader<'a> {
             params: of.params.clone(),
             op_arity: of.op_arity.clone(),
             body: of.body.clone(),
+            in_recursive: of.in_recursive,
         };
         self.defs.push(Rc::new(d));
         let origin = self.origins[by as usize].clone();
@@ -2401,7 +2404,7 @@ impl<'a> Loader<'a> {
                     },
                 };
                 let read_once = crate::compile::read_once(&body, params);
-                let recursive = self.reaches(&d.name, &d.body, &mut HashSet::new(), 0);
+                let recursive = d.in_recursive;
                 let library = self.library_def(id as OpId);
                 OpDef {
                     name: d.name.clone(),
@@ -3478,17 +3481,14 @@ impl<'a> Loader<'a> {
                     // TLC leaves a RECURSIVE operator and an operator of the standard modules
                     // whole, so they are a state predicate or nothing TLC can check
                     None => match self.def_named(n) {
-                        Some((_, d))
-                            if !is_standard_op(n)
-                                && !n.contains('!')
-                                && !self.reaches(n, &d.body, &mut HashSet::new(), 0) =>
-                        {
-                            (d, None)
-                        }
+                        Some((_, d)) if !is_standard_op(n) && !n.contains('!') => (d, None),
                         _ => return leaf(out),
                     },
                 };
-                if d.params.len() != args.len() || d.op_arity.iter().any(|&k| k > 0) {
+                if d.in_recursive
+                    || d.params.len() != args.len()
+                    || d.op_arity.iter().any(|&k| k > 0)
+                {
                     return leaf(out);
                 }
                 let inner = d.params.iter().zip(args).fold(s, |up, (p, arg)| {
@@ -3562,34 +3562,6 @@ impl<'a> Loader<'a> {
             &LexScope::new(scope.clone()),
             LevelSemantics::SanyLexical,
         )
-    }
-
-    /// Whether `a` names the definition `target`, directly or through the definitions it
-    /// names, so the definition is recursive
-    fn reaches<'b>(
-        &'b self,
-        target: &str,
-        a: &'b Ast,
-        seen: &mut HashSet<&'b str>,
-        depth: u32,
-    ) -> bool {
-        if depth > 256 {
-            return true;
-        }
-        if let Ast::Ident(n) | Ast::Apply(n, _) = a {
-            if n == target {
-                return true;
-            }
-            if let Some((_, d)) = self.def_named(n)
-                && seen.insert(n.as_str())
-                && self.reaches(target, &d.body, seen, depth + 1)
-            {
-                return true;
-            }
-        }
-        lower::children(a)
-            .into_iter()
-            .any(|c| self.reaches(target, c, seen, depth + 1))
     }
 
     fn spec_def(&self, n: &str) -> Option<&Rc<Def>> {
@@ -3748,7 +3720,7 @@ impl<'a> Loader<'a> {
                     self.record_prop_meta(arg, e_arg, locs, call_names);
                 }
             }
-            (Ast::Ident(n), Expr::Local(_)) => {
+            (Ast::Ident(n), _) => {
                 call_names.insert(e as *const Expr as usize, n.clone());
             }
             (Ast::Apply(_, args), Expr::Call(_, e_args)) => {
@@ -3823,8 +3795,8 @@ impl<'a> Loader<'a> {
                 if d.params.len() != args.len() || d.op_arity.iter().any(|&k| k > 0) {
                     return None;
                 }
-                // TLC leaves a RECURSIVE operator whole
-                if self.reaches(n, &d.body, &mut HashSet::new(), 0) {
+                // TLC leaves a RECURSIVE operator whole (`OpDefNode.getInRecursive`)
+                if d.in_recursive {
                     return Some(name.to_string());
                 }
                 let inner = d.params.iter().zip(args).fold(up, |up, (p, arg)| {

@@ -101,7 +101,7 @@ fn gen_recursive_call_key<'a>(g: &Gen<'a>, e: &'a Ast, env: &Env<'a>) -> Option<
     let Some(Bind::Op(params, op_arity, body, def_env)) = g.op_named(env, n) else {
         return None;
     };
-    if !g.is_recursive_name(env, n)
+    if !g.is_declared_recursive(env, n)
         || params.len() != args.len()
         || op_arity.is_some_and(|a| a.iter().any(|&k| k > 0))
         || crate::level::Levels(g).bound(e, env) != warpspec_sema::level::Level::Temporal
@@ -1049,7 +1049,7 @@ impl<'a> Live<'a> {
                 }
             },
             Ast::Apply(n, args) => {
-                if g.is_recursive_name(env, n) && Self::bound(g, a, env) < Level::Temporal {
+                if g.is_declared_recursive(env, n) && Self::bound(g, a, env) < Level::Temporal {
                     None
                 } else {
                     g.user_call(env, n, args)?
@@ -1315,7 +1315,7 @@ impl<'a> Live<'a> {
                 let java = matches!(a, Ast::Ident(n) | Ast::Apply(n, _)
                     if lookup(env, n).is_none()
                         && g.java_defs.contains(g.subst.get(n).unwrap_or(n)));
-                let rec = matches!(a, Ast::Apply(n, _) if g.is_recursive_name(env, n));
+                let rec = matches!(a, Ast::Apply(n, _) if g.is_declared_recursive(env, n));
                 if !java
                     && !rec
                     && let Some((b, e)) = Self::unfold(g, a, env)?

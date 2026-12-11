@@ -335,6 +335,7 @@ pub fn refuse_modified_java(m: &mut Module, differs: &[&str]) {
                     MODIFIED_JAVA.into(),
                     vec![Ast::Str(format!("{}!{}", m.name, d.name))],
                 ),
+                in_recursive: d.in_recursive,
             });
         }
     }
@@ -621,6 +622,7 @@ pub fn refuse_overrides(m: &mut Module) {
                 params: d.params.clone(),
                 op_arity: d.op_arity.clone(),
                 body: Ast::Apply(JAVA_OVERRIDE.into(), args),
+                in_recursive: d.in_recursive,
             });
         }
     }
@@ -653,6 +655,7 @@ pub fn refuse_qualified_natives(m: &mut Module, builtin_text: &HashSet<String>) 
                     QUALIFIED_NATIVE.into(),
                     vec![Ast::Str(format!("{om}!{on}"))],
                 ),
+                in_recursive: d.in_recursive,
             });
         }
     }

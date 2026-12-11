@@ -345,6 +345,7 @@ pub fn install_table(modules: &mut [Module], t: &Table) -> Result<String, CfgErr
         op_arity: vec![0; t.arity],
         params,
         body: Ast::App(Box::new(Ast::Ident(name.clone())), vec![Ast::Tuple(args)]),
+        in_recursive: false,
     }));
     Ok(format!("{name}()"))
 }
@@ -375,6 +376,7 @@ pub fn install_builtin_subst(modules: &mut [Module], x: &str, y: &str) -> Option
             op_arity: vec![],
             params: vec![],
             body,
+            in_recursive: false,
         }));
     }
     Some(name)

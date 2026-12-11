@@ -3137,6 +3137,8 @@ pub struct GenCore<'a> {
     pub h_rec: Cell<u32>,
     /// whether an operator (by name and body) calls itself
     pub rec_cache: RefCell<HashMap<(String, usize), bool>>,
+    /// Body addresses of `LET` definitions declared with `RECURSIVE` (`OpDefNode.getInRecursive`)
+    pub let_recursive: RefCell<HashSet<usize>>,
     /// The loops recursive operators called on runtime values are lowered to (`rec`)
     pub rec: rec::Loops,
     /// The recursive operator bodies read as folds over a runtime set (`fold`)
@@ -18562,6 +18564,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.select(cx, &v, V::C(CV::Int(1)), V::C(CV::Int(0)))
     }
 
+    /// Whether operator `n` in `env` was declared with `RECURSIVE` (`OpDefNode.getInRecursive`)
+    pub(crate) fn is_declared_recursive(&self, env: &Env<'a>, n: &str) -> bool {
+        match self.op_named(env, n) {
+            Some(Bind::Op(_, _, body, _)) => {
+                if self
+                    .let_recursive
+                    .borrow()
+                    .contains(&(body as *const Ast as usize))
+                {
+                    return true;
+                }
+                self.defs
+                    .values()
+                    .any(|d| std::ptr::eq(&d.body, body) && d.in_recursive)
+            }
+            _ => false,
+        }
+    }
+
     pub(crate) fn is_recursive_name(&self, env: &Env<'a>, n: &str) -> bool {
         match self.op_named(env, n) {
             Some(Bind::Op(params, _, body, _)) => {
@@ -29054,6 +29075,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     fn bind_let_from(&self, env: &Env<'a>, defs: &'a [Rc<Def>], from: LazyFrom) -> Env<'a> {
         let mut env2 = env.clone();
         for d in defs {
+            if d.in_recursive {
+                self.let_recursive
+                    .borrow_mut()
+                    .insert(&d.body as *const Ast as usize);
+            }
             let b = if d.params.is_empty() {
                 Bind::Lazy(&d.body, env2.clone(), from.clone())
             } else {

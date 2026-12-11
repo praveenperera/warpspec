@@ -334,6 +334,7 @@ fn lower_in(
         outer,
         selections,
         wanted: Selections::default(),
+        recursive_decls: HashSet::new(),
     };
     let mut out = Module {
         name: module.name.name.to_string(),
@@ -410,6 +411,8 @@ struct Lowerer<'s> {
     selections: &'s Selections,
     /// The selectors the module writes
     wanted: Selections,
+    /// Names declared `RECURSIVE` at module level and awaiting their definitions
+    recursive_decls: HashSet<String>,
 }
 
 impl Lowerer<'_> {
@@ -438,7 +441,9 @@ impl Lowerer<'_> {
             }
             Unit::Recursive(decls) => {
                 for d in decls {
-                    out.decls.push(sym(name(&d.name.name), false, false));
+                    let n = name(&d.name.name);
+                    out.decls.push(sym(n.clone(), false, false));
+                    self.recursive_decls.insert(n);
                 }
             }
             Unit::Def(def) => match &def.kind {
@@ -457,10 +462,12 @@ impl Lowerer<'_> {
                     out.instances.push(instance);
                 }
                 _ => {
+                    let def_name = name(&def.name.name);
                     if let DefKind::Op { body, .. } = &def.kind {
-                        out.body_ranges.insert(name(&def.name.name), body.range);
+                        out.body_ranges.insert(def_name.clone(), body.range);
                     }
-                    let defs = self.def(def)?;
+                    let in_recursive = self.recursive_decls.remove(&def_name);
+                    let defs = self.def(def, in_recursive)?;
                     let last = defs.last().expect("a definition lowers to at least one");
                     out.decls.push(sym(last.name.clone(), def.local, false));
                     out.defs.extend(defs);
@@ -492,6 +499,7 @@ impl Lowerer<'_> {
                         params: vec![],
                         op_arity: vec![],
                         body: e.clone(),
+                        in_recursive: false,
                     }));
                     self.add_selections(&Target::statement(n, expr), false, out)?;
                 }
@@ -512,6 +520,7 @@ impl Lowerer<'_> {
                         params: vec![],
                         op_arity: vec![],
                         body,
+                        in_recursive: false,
                     }));
                     self.add_selections(&Target::statement(n, e), false, out)?;
                 }
@@ -568,7 +577,7 @@ impl Lowerer<'_> {
     }
 
     /// An operator or function definition; a recursive function is two (see [`super::lower`])
-    fn def(&mut self, def: &ast::Def) -> R<Vec<Rc<Def>>> {
+    fn def(&mut self, def: &ast::Def, in_recursive: bool) -> R<Vec<Rc<Def>>> {
         let def_name = name(&def.name.name);
         match &def.kind {
             DefKind::Op { params, body } => Ok(vec![Rc::new(Def {
@@ -576,11 +585,12 @@ impl Lowerer<'_> {
                 params: params.iter().map(|p| name(&p.name.name)).collect(),
                 op_arity: params.iter().map(|p| p.arity).collect(),
                 body: self.expr(body)?,
+                in_recursive,
             })]),
             DefKind::Fcn { bounds, body } => {
                 let bounds = self.bounds(bounds)?;
                 let body = self.expr(body)?;
-                Ok(function_def(def_name, bounds, body))
+                Ok(function_def(def_name, bounds, body, in_recursive))
             }
             DefKind::Instance { .. } => Err(self.error(
                 def.range,
@@ -904,15 +914,21 @@ impl Lowerer<'_> {
     /// A LET's definitions, each followed by its selections
     fn let_defs(&mut self, items: &[LetItem]) -> R<Vec<Rc<Def>>> {
         let mut defs = Vec::new();
+        let mut let_recursive = HashSet::new();
         for item in items {
             match item {
-                LetItem::Recursive(_) => {}
+                LetItem::Recursive(decls) => {
+                    for d in decls {
+                        let_recursive.insert(name(&d.name.name));
+                    }
+                }
                 LetItem::Def(def) => match &def.kind {
                     DefKind::Instance { params, instance } => {
                         self.let_instance(def, params, instance)?
                     }
                     _ => {
-                        defs.extend(self.def(def)?);
+                        let in_recursive = let_recursive.remove(&name(&def.name.name));
+                        defs.extend(self.def(def, in_recursive)?);
                         if let Some(target) = Target::def(def) {
                             defs.extend(self.selections(&target)?);
                         }
@@ -952,7 +968,7 @@ impl Lowerer<'_> {
 }
 
 /// `f[x \in S, ...] == e`, as [`super::lower`] describes
-fn function_def(name: String, bounds: Vec<Bound>, body: Ast) -> Vec<Rc<Def>> {
+fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool) -> Vec<Rc<Def>> {
     fn mentions(a: &Ast, n: &str) -> bool {
         match a {
             Ast::Ident(x) | Ast::Apply(x, _) if x == n => true,
@@ -1015,6 +1031,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast) -> Vec<Rc<Def>> {
                     params: vec![],
                     op_arity: vec![],
                     body: nth(&part(j), i),
+                    in_recursive: false,
                 }));
             }
         } else {
@@ -1023,6 +1040,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast) -> Vec<Rc<Def>> {
                 params: vec![],
                 op_arity: vec![],
                 body: part(j),
+                in_recursive: false,
             }));
         }
     }
@@ -1046,12 +1064,14 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast) -> Vec<Rc<Def>> {
             params: vec![FUNCTION_ARG.to_owned()],
             op_arity: vec![0],
             body: app_body,
+            in_recursive: false,
         }),
         Rc::new(Def {
             name,
             params: vec![],
             op_arity: vec![],
             body: whole,
+            in_recursive,
         }),
     ]
 }

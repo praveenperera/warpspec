@@ -1236,3 +1236,135 @@ fn nonstandard_specification_shapes_and_tlcget_distinct_match_tlc() {
         );
     }
 }
+
+/// Regression tests verified directly against `tools/tla2tools.jar`:
+/// - A labeled subformula inside a temporal property still has its constant parts probed before
+///   search (division by zero exits 255 even when an earlier disjunct holds on every state).
+/// - A `RECURSIVE`-declared operator whose body does not call itself (`RECURSIVE R(_)`,
+///   `R(n) == FALSE /\ x = n`, top-level and inside `LET`) is left whole by `processConfigProps`
+///   and checked as an initial-state property (exit 13), not split into a trivially false config
+///   error (exit 151).
+/// - `G(p) == []p` with `Prop == G(x = 0)` names the violated invariant `p` (not `G`).
+#[test]
+fn labeled_probe_declared_recursive_and_boxed_param_name_match_tlc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let (lbl_tla, lbl_cfg) = write_spec(
+        dir.path(),
+        "LabeledDivZero",
+        "---- MODULE LabeledDivZero ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nProp == <>((x = 0) \\/ (L :: (x = 1 \\/ (1 \\div 0 = 0))))\n====\n",
+        "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+    );
+    for backend in [AUTO_COLD, "jit"] {
+        let out = run(&[
+            "check",
+            arg(&lbl_tla),
+            arg(&lbl_cfg),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(255),
+            "LabeledDivZero [{backend}]: {v}"
+        );
+        assert_eq!(
+            v["error"]["kind"], "temporal_evaluation",
+            "LabeledDivZero [{backend}]: {v}"
+        );
+    }
+    // Tier-0 alone must refuse (not falsely pass exit 0) when probing the labeled division by zero.
+    let out_interp = run(&[
+        "check",
+        arg(&lbl_tla),
+        arg(&lbl_cfg),
+        "--cpu",
+        "--threads",
+        "1",
+        "--cpu-backend",
+        "interp",
+        "--json",
+    ]);
+    assert_ne!(
+        out_interp.status.code(),
+        Some(0),
+        "LabeledDivZero [interp] must not falsely pass: {}",
+        String::from_utf8_lossy(&out_interp.stdout)
+    );
+
+    let (rec_top_tla, rec_top_cfg) = write_spec(
+        dir.path(),
+        "DeclaredRecTop",
+        "---- MODULE DeclaredRecTop ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nRECURSIVE R(_)\nR(n) == FALSE /\\ x = n\nProp == R(0)\n====\n",
+        "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+    );
+    let (rec_let_tla, rec_let_cfg) = write_spec(
+        dir.path(),
+        "DeclaredRecLet",
+        "---- MODULE DeclaredRecLet ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nProp == LET RECURSIVE R(_)\n            R(n) == FALSE /\\ x = n\n        IN R(0)\n====\n",
+        "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+    );
+    for (name, tla_p, cfg_p) in [
+        ("DeclaredRecTop", &rec_top_tla, &rec_top_cfg),
+        ("DeclaredRecLet", &rec_let_tla, &rec_let_cfg),
+    ] {
+        for backend in [AUTO_COLD, "interp", "jit"] {
+            let out = run(&[
+                "check",
+                arg(tla_p),
+                arg(cfg_p),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(13), "{name} [{backend}]: {v}");
+            assert_eq!(v["result"], "violation", "{name} [{backend}]: {v}");
+            assert_eq!(
+                v["violation"]["property"], "Prop",
+                "{name} [{backend}]: {v}"
+            );
+        }
+    }
+
+    let (box_p_tla, box_p_cfg) = write_spec(
+        dir.path(),
+        "BoxedParamName",
+        "---- MODULE BoxedParamName ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nG(p) == []p\nProp == G(x = 0)\n====\n",
+        "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+    );
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            arg(&box_p_tla),
+            arg(&box_p_cfg),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(12),
+            "BoxedParamName [{backend}]: {v}"
+        );
+        assert_eq!(
+            v["violation"]["property"], "p",
+            "BoxedParamName [{backend}]: {v}"
+        );
+        let totals = crate::support::stop_totals(&v);
+        assert_eq!(totals["distinct"], 2, "BoxedParamName [{backend}]: {v}");
+        assert_eq!(totals["generated"], 2, "BoxedParamName [{backend}]: {v}");
+    }
+}

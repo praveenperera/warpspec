@@ -104,6 +104,7 @@ fn plain(name: &str, body: Ast) -> Rc<Def> {
         params: vec![],
         op_arity: vec![],
         body,
+        in_recursive: false,
     })
 }
 
@@ -564,6 +565,7 @@ Inner == LET H == /\ x > 0
                 params: vec!["b".to_owned()],
                 op_arity: vec![0],
                 body: bin("+", id("b"), id("t")),
+                in_recursive: false,
             }),
         ]
     };

@@ -237,6 +237,7 @@ fn applied(g: &Gen, scope: &[Rc<Def>], n: &str, args: &[Ast]) -> Option<(Ast, Ve
             params: Vec::new(),
             op_arity: Vec::new(),
             body,
+            in_recursive: false,
         }));
     }
     Some((d.body.clone(), inner))

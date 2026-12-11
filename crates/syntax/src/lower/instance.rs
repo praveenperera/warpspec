@@ -96,6 +96,7 @@ impl Rewrite {
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
             body,
+            in_recursive: d.in_recursive,
         })
     }
 
@@ -345,6 +346,7 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
             op_arity: vec![0; params.len()],
             params,
             body,
+            in_recursive: false,
         }));
         subs.insert(x.clone(), name);
     }

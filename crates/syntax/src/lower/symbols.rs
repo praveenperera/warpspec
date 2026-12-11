@@ -36,6 +36,7 @@ fn def(d: &Def, user: &dyn Fn(&str) -> bool, bound: &mut Vec<String>) -> Def {
         params: d.params.clone(),
         op_arity: d.op_arity.clone(),
         body,
+        in_recursive: d.in_recursive,
     }
 }
 

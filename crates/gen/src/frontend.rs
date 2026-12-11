@@ -545,6 +545,7 @@ fn load(
                     params: vec![],
                     op_arity: vec![],
                     body: d.body.clone(),
+                    in_recursive: d.in_recursive,
                 })
             })
         })
@@ -986,6 +987,7 @@ fn standard_alias(name: String, d: &Def) -> Rc<Def> {
         params,
         op_arity: d.op_arity.clone(),
         body,
+        in_recursive: d.in_recursive,
     })
 }
 
@@ -1189,6 +1191,7 @@ fn rename_local_clashes(
                     params: d.params.clone(),
                     op_arity: d.op_arity.clone(),
                     body: rename(&d.body, &x, &y)?,
+                    in_recursive: d.in_recursive,
                 }))
             })
             .collect();
@@ -1723,6 +1726,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
                 params: d.params.clone(),
                 op_arity: d.op_arity.clone(),
                 body: Ast::Ident(name.clone()),
+                in_recursive: d.in_recursive,
             });
         }
         // a standard operator the root module's scope holds, such as Len, which no loaded
@@ -1737,6 +1741,7 @@ pub(crate) fn front(args: &Args) -> Result<Front> {
                 op_arity: vec![0; k],
                 params: (0..k).map(|i| format!("a{i}")).collect(),
                 body: Ast::Ident(name.clone()),
+                in_recursive: false,
             }));
             standard_values.push((n.clone(), def));
             found = true;
@@ -2054,6 +2059,7 @@ fn resolve_standard_substitutions(
                     op_arity: vec![0; params.len()],
                     params,
                     body,
+                    in_recursive: false,
                 }));
         }
     }
@@ -2233,6 +2239,7 @@ fn follow_internal_refs(
                         params: d.params.clone(),
                         op_arity: d.op_arity.clone(),
                         body,
+                        in_recursive: d.in_recursive,
                     });
                 }
                 (None, Some(m)) if !unread(&d.body) => bail!(
@@ -2307,6 +2314,7 @@ fn apply_body_overrides(
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
             body,
+            in_recursive: d.in_recursive,
         })
     };
     let mut applied = vec![false; winners.len()];
@@ -2416,6 +2424,7 @@ fn rename_standard_uses(
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
             body,
+            in_recursive: d.in_recursive,
         })
     };
     let sharing = scopes.sharing_body(body, shadowed);

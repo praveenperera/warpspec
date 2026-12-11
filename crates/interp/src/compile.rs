@@ -878,90 +878,17 @@ impl<'a> Compiler<'a> {
                     body,
                     memo: false,
                     uses_cfg_replace: def_replaced,
-                    recursive: false,
+                    recursive: d.in_recursive,
                 }
             })
             .collect();
         let body = self.b(body);
         self.frames.pop();
         let mut group = LetGroup { defs: group };
-        // Mark LET definitions that reach themselves (directly or mutually within the group).
-        let n_defs = group.defs.len();
-        let mut adj = vec![Vec::new(); n_defs];
-        for (i, d) in group.defs.iter().enumerate() {
-            let depth = u32::from(!d.params.is_empty());
-            collect_group_refs(&d.body, depth, &mut adj[i]);
-        }
-        for i in 0..n_defs {
-            let mut visited = vec![false; n_defs];
-            let mut stack = adj[i].clone();
-            while let Some(u) = stack.pop() {
-                if u == i {
-                    group.defs[i].recursive = true;
-                    break;
-                }
-                if u < n_defs && !visited[u] {
-                    visited[u] = true;
-                    stack.extend_from_slice(&adj[u]);
-                }
-            }
-        }
         for d in &mut group.defs {
             d.memo = d.params.is_empty() && !reads_beyond_values(&d.body, 0);
         }
         Expr::Let(Rc::new(group), body)
-    }
-}
-
-/// Collects indices of LET definitions in the enclosing `LetGroup` (at `target_depth` frames out)
-/// referenced anywhere in `e`
-fn collect_group_refs(e: &Expr, target_depth: u32, out: &mut Vec<usize>) {
-    match e {
-        Expr::Local(s) => {
-            if s.depth == target_depth {
-                out.push(s.idx as usize);
-            }
-        }
-        Expr::CallLocal(s, args) => {
-            if s.depth == target_depth {
-                out.push(s.idx as usize);
-            }
-            for a in args {
-                collect_group_refs(a, target_depth, out);
-            }
-        }
-        Expr::Let(g, body) => {
-            for d in &g.defs {
-                let extra = u32::from(!d.params.is_empty());
-                collect_group_refs(&d.body, target_depth + 1 + extra, out);
-            }
-            collect_group_refs(body, target_depth + 1, out);
-        }
-        Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
-            for b in bs {
-                collect_group_refs(&b.set, target_depth, out);
-            }
-            collect_group_refs(body, target_depth + bs.len() as u32, out);
-        }
-        Expr::Choose(b, body) | Expr::SetFilter(b, body) => {
-            collect_group_refs(&b.set, target_depth, out);
-            collect_group_refs(body, target_depth + 1, out);
-        }
-        Expr::Lambda(l) => collect_group_refs(&l.body, target_depth + 1, out),
-        Expr::Except(f, ups) => {
-            collect_group_refs(f, target_depth, out);
-            for (path, x) in ups {
-                for el in path {
-                    if let PathEl::Idx(ix) = el {
-                        for i in ix {
-                            collect_group_refs(i, target_depth, out);
-                        }
-                    }
-                }
-                collect_group_refs(x, target_depth + 1, out);
-            }
-        }
-        _ => e.each_child(&mut |c| collect_group_refs(c, target_depth, out)),
     }
 }
 
