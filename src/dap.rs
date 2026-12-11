@@ -156,7 +156,15 @@ fn serve(mut input: impl BufRead, stream: impl Write) -> Result<()> {
                 return out.event("terminated", json!({}));
             }
             (Phase::New, "initialize") => {
-                out.reply(&r,Ok(json!({"supportsConfigurationDoneRequest":true,"supportsStepBack":true,"supportsTerminateRequest":true,"supportsEvaluateForHovers":true})))?;
+                out.reply(
+                    &r,
+                    Ok(json!({
+                        "supportsConfigurationDoneRequest": true,
+                        "supportsStepBack": true,
+                        "supportsTerminateRequest": true,
+                        "supportsEvaluateForHovers": true
+                    })),
+                )?;
                 phase = Phase::Initialized;
             }
             (Phase::Initialized, "launch") => {
@@ -258,7 +266,11 @@ impl Session<'_> {
                 );
                 let (line, column) =
                     location.map_or((1, 1), |l| (l.range.begin_line, l.range.begin_col));
-                json!({"stackFrames":[{"id":1,"name":call.unwrap_or(action),"source":{"path":path,"name":path.file_name().and_then(|n|n.to_str())},"line":line,"column":column}],"totalFrames":1})
+                json!({"stackFrames":[{
+                    "id":1, "name":call.unwrap_or(action),
+                    "source":{"path":path,"name":path.file_name().and_then(|n|n.to_str())},
+                    "line":line, "column":column
+                }],"totalFrames":1})
             }
             "scopes" => json!({"scopes":[
                 {"name":"State","variablesReference":1,"expensive":false},
@@ -279,8 +291,8 @@ impl Session<'_> {
                             variable("length", self.path.count()),
                             variable("replay", self.mode.is_replay()),
                         ];
-                        if let Some(n) = self.mode.back_to() {
-                            fields.push(variable("backTo", n));
+                        if let Some(n) = self.path.loop_target() {
+                            fields.push(variable("backTo", n + 1));
                         }
                         fields
                     }

@@ -231,7 +231,9 @@ impl TraceOutput {
         if self.no_dumps() {
             return Vec::new();
         }
-        let (Some(trace), Some(spec)) = (counterexample(draft, verdict), &draft.spec) else {
+        let (Some(trace), Some(spec)) =
+            (counterexample(draft, verdict, Fields::Display), &draft.spec)
+        else {
             return Vec::new();
         };
         let info = SpecInfo::load(spec, libs);
@@ -280,15 +282,25 @@ impl TraceOutput {
     }
 }
 
+/// TLC dumps the ALIAS fields, but replay must assign the actual variables
+#[derive(Clone, Copy)]
+enum Fields {
+    Display,
+    Variables,
+}
+
 /// The counterexample TLC would dump for `verdict`: a violation's or a deadlock's, not an
 /// evaluation error's, nor any of a `--continue` search, which TLC writes no file for
-fn counterexample(draft: &Draft, verdict: &Verdict) -> Option<Trace> {
+fn counterexample(draft: &Draft, verdict: &Verdict, fields: Fields) -> Option<Trace> {
     match verdict {
-        Verdict::LivenessViolated { .. } => draft.lasso_trace.as_ref().and_then(Trace::lasso),
+        Verdict::LivenessViolated { .. } => Trace::lasso(draft.lasso_trace.as_ref()?, fields),
+        Verdict::Violations { found, .. } if matches!(fields, Fields::Variables) => {
+            counterexample(draft, &found.primary().failure.verdict(), fields)
+        }
         Verdict::Violated { .. } | Verdict::Deadlock | Verdict::PropertyViolated { .. } => {
             match &draft.lasso_trace {
-                Some(l) => Trace::lasso(l),
-                None => draft.trace.as_ref().and_then(Trace::safety),
+                Some(l) => Trace::lasso(l, fields),
+                None => Trace::safety(draft.trace.as_ref()?, fields),
             }
         }
         _ => None,
@@ -420,9 +432,12 @@ pub struct Trace {
 impl Trace {
     /// A safety counterexample from the report's `trace`: its states, each stepped to from
     /// the one before by its `action`
-    pub fn safety(v: &Value) -> Option<Self> {
-        let states: Vec<(State, StepAction)> =
-            v.as_array()?.iter().map(state).collect::<Option<_>>()?;
+    fn safety(v: &Value, fields: Fields) -> Option<Self> {
+        let states: Vec<(State, StepAction)> = v
+            .as_array()?
+            .iter()
+            .map(|s| state(s, fields))
+            .collect::<Option<_>>()?;
         let steps = (1..states.len())
             .map(|i| Step {
                 from: i - 1,
@@ -439,10 +454,10 @@ impl Trace {
     /// A liveness counterexample from the report's `lasso_trace`: its stem and cycle, and the
     /// step that closes it, back into the cycle or, when it stutters, from its last state to
     /// itself, recorded as TLC records it with the action that reached that state
-    pub fn lasso(v: &Value) -> Option<Self> {
+    fn lasso(v: &Value, fields: Fields) -> Option<Self> {
         let list = |k: &str| v.get(k)?.as_array().cloned();
         let all: Vec<Value> = list("stem")?.into_iter().chain(list("cycle")?).collect();
-        let mut trace = Self::safety(&Value::Array(all))?;
+        let mut trace = Self::safety(&Value::Array(all), fields)?;
         let back = v.get("back_to")?;
         let action = back.get("action")?.as_str()?;
         let last = trace.states.len().checked_sub(1)?;
@@ -470,13 +485,16 @@ impl Trace {
 }
 
 /// A trace state's number, variables and the action that reached it
-fn state(v: &Value) -> Option<(State, StepAction)> {
-    let vars = v
-        .get("tla")?
-        .as_object()?
-        .iter()
-        .map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
-        .collect::<Option<_>>()?;
+fn state(v: &Value, fields: Fields) -> Option<(State, StepAction)> {
+    let vars = match fields {
+        Fields::Display => v,
+        Fields::Variables => v.get("unaliased").unwrap_or(v),
+    }
+    .get("tla")?
+    .as_object()?
+    .iter()
+    .map(|(k, v)| Some((k.clone(), v.as_str()?.to_string())))
+    .collect::<Option<_>>()?;
     let s = State {
         n: v.get("state")?.as_u64()?,
         vars,
@@ -1252,7 +1270,7 @@ mod tests {
             ],
             "back_to": {"state": 2, "action": "Back"}
         });
-        let t = Trace::lasso(&v).expect("a lasso");
+        let t = Trace::lasso(&v, Fields::Display).expect("a lasso");
         assert_eq!(t.states.len(), 3);
         assert_eq!(
             t.steps.last(),
@@ -1271,11 +1289,14 @@ mod tests {
         // action that reached it, or by no action on an initial state
         let stutter = json!({"stem": [], "cycle": [{"state": 1, "tla": {"a": "0"}, "action": "Initial predicate"}], "back_to": {"state": 1, "action": "Stuttering"}});
         assert_eq!(
-            to_tla(&Trace::lasso(&stutter).expect("a lasso"), &info),
+            to_tla(
+                &Trace::lasso(&stutter, Fields::Display).expect("a lasso"),
+                &info
+            ),
             "[action |-> {<<<<1, [a |-> 0]>>, [name |-> \"UnnamedAction\", location |-> [beginLine |-> 0, beginColumn |-> 0, endLine |-> 0, endColumn |-> 0, module |-> \"--TLA+ BUILTINS--\"]], <<1, [a |-> 0]>>>>}, state |-> {<<1, [a |-> 0]>>}]"
         );
         let later = json!({"stem": [{"state": 1, "tla": {"a": "0"}, "action": "Initial predicate"}], "cycle": [{"state": 2, "tla": {"a": "1"}, "action": "Step", "call": "Step(1)"}], "back_to": {"state": 2, "action": "Stuttering"}});
-        let t = Trace::lasso(&later).expect("a lasso");
+        let t = Trace::lasso(&later, Fields::Display).expect("a lasso");
         assert_eq!(
             t.steps.last(),
             Some(&Step {

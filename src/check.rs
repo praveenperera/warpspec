@@ -413,6 +413,11 @@ pub fn run_generate(opts: CheckOptions) -> Report {
 
 fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
     let start = Instant::now();
+    // both the interpreter and generator must intern TLC's trace module in the same runs
+    opts.generator.generate_spec_te = opts.trace_output.exploration.is_some()
+        || (opts.generator.generate_spec_te
+            && !opts.continue_search
+            && !warpspec_interp::is_te_spec_file(&opts.spec));
     if generate {
         // Probabilistic single-successor generation runs on the CPU driver
         opts.backend = BackendChoice::Cpu;
@@ -2211,9 +2216,6 @@ pub(crate) fn gen_flags(opts: &CheckOptions) -> GenFlags {
         }),
         dfid: opts.dfid.is_some(),
         no_deadlock: opts.no_deadlock,
-        generate_spec_te: opts.generator.generate_spec_te
-            && !opts.continue_search
-            && !warpspec_interp::is_te_spec_file(&opts.spec),
         ..opts.generator.clone()
     }
 }

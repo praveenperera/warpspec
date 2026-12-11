@@ -130,7 +130,8 @@ Options:
   -lncheck WHEN       Accepts final, seqfinal, or off
   -noGenerateSpecTE, -noTE, -noGenerateSpecTEBin, -noTEBin
                       Skip loading _TLCTrace.tla at startup
-  -generateSpecTE     Write a runnable trace exploration spec and config
+  -generateSpecTE [nomonolith]
+                      Write a runnable trace exploration spec and config
   -teSpecOutDir DIR   Write the trace exploration spec under DIR
   -cleanup, -terse, -gzip, -fpbits N, -fpmem X
                       Ignored with a warning
@@ -278,8 +279,7 @@ pub struct Invocation {
     /// The Java system properties `warpspec java` takes from the command line, which
     /// `TLCGet("-D...")` reads
     pub jvm_properties: JvmProperties,
-    /// Whether TLC would load `_TLCTrace.tla` at startup unless disabled by `-noGenerateSpecTE`,
-    /// `-noTE`, `-noGenerateSpecTEBin`, `-noTEBin`, `-tool`, `-continue`, or a `*_TTrace*` file
+    /// Whether TLC loads `_TLCTrace.tla` at startup for this invocation
     pub generate_spec_te: bool,
 }
 
@@ -341,6 +341,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         .map(|a| a.to_string_lossy().into_owned())
         .peekable();
     let mut spec: Option<String> = None;
+    let mut force_te = false;
+    let mut te_dir = None;
     let mut inv = Invocation {
         spec: PathBuf::new(),
         config: None,
@@ -487,9 +489,11 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             "-metadir" => inv.metadir = Some(PathBuf::from(value("-metadir")?)),
             "-tool" => inv.tool = true,
             "-generateSpecTE" => {
-                inv.trace_output.exploration.get_or_insert_default();
+                // the text module always resolves its original spec through EXTENDS
+                args.next_if(|s| s == "nomonolith");
+                force_te = true;
             }
-            "-teSpecOutDir" => inv.trace_output.exploration = Some(value("-teSpecOutDir")?.into()),
+            "-teSpecOutDir" => te_dir = Some(PathBuf::from(value("-teSpecOutDir")?)),
             "-noGenerateSpecTE" | "-noGenerateSpecTEBin" => inv.generate_spec_te = false,
             flag if flag.eq_ignore_ascii_case("-noTE") || flag.eq_ignore_ascii_case("-noTEBin") => {
                 inv.generate_spec_te = false;
@@ -611,6 +615,14 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     } else {
         PathBuf::from(format!("{spec}.tla"))
     };
+    inv.generate_spec_te = force_te
+        || (inv.generate_spec_te
+            && !inv.tool
+            && !inv.continue_search
+            && !warpspec_interp::is_te_spec_file(&inv.spec));
+    if force_te || (inv.generate_spec_te && te_dir.is_some()) {
+        inv.trace_output.exploration = Some(te_dir.unwrap_or_default());
+    }
     if simulate && generate {
         return Err(ArgError::Conflict {
             flag: "-generate",
@@ -993,11 +1005,7 @@ impl Invocation {
                     .workers
                     .map_or_else(TlcWorkers::default, TlcWorkers::of),
                 jvm_properties: self.jvm_properties.clone(),
-                generate_spec_te: self.trace_output.exploration.is_some()
-                    || self.generate_spec_te
-                        && !self.tool
-                        && !self.continue_search
-                        && !warpspec_interp::is_te_spec_file(&self.spec),
+                generate_spec_te: self.generate_spec_te,
                 max_code_mb: self.max_code_mb,
                 max_temps: self.max_temps,
                 ..GenFlags::default()
@@ -2960,6 +2968,29 @@ mod tests {
 
     fn parsed(argv: &[&str]) -> Result<Invocation, ArgError> {
         parse(&args(argv))
+    }
+
+    #[test]
+    fn explicit_exploration_overrides_automatic_suppression() {
+        let implicit = parsed(&["-noTE", "-teSpecOutDir", "traces", "S"]).unwrap();
+        assert_eq!(implicit.trace_output.exploration, None);
+        assert!(!implicit.generate_spec_te);
+        let explicit = parsed(&[
+            "-teSpecOutDir",
+            "traces",
+            "-generateSpecTE",
+            "nomonolith",
+            "-tool",
+            "-noTE",
+            "S",
+        ])
+        .unwrap();
+        assert_eq!(
+            explicit.trace_output.exploration,
+            Some(PathBuf::from("traces"))
+        );
+        assert!(explicit.generate_spec_te);
+        assert_eq!(explicit.spec, PathBuf::from("S.tla"));
     }
 
     #[test]

@@ -23,6 +23,13 @@ pub struct Model(Program);
 pub struct PathRun<'p> {
     machine: Machine<'p>,
     frames: Vec<Frame>,
+    end: End,
+}
+
+enum End {
+    Open,
+    Pruned,
+    Loop(usize),
 }
 
 /// One state and the action that reached it
@@ -78,6 +85,7 @@ impl Model {
         Ok(PathRun {
             machine: start(&self.0)?,
             frames: Vec::new(),
+            end: End::Open,
         })
     }
 }
@@ -85,6 +93,60 @@ impl Model {
 impl PathRun<'_> {
     /// Append a state, returning false at a dead end and an error for unmatched replay data
     pub fn advance(&mut self, select: Select<'_>) -> Result<bool, Stop> {
+        let Some((frame, kept)) = self.select(select)? else {
+            return Ok(false);
+        };
+        let m = &self.machine;
+        if m.prog.uses_trace {
+            let rec = m.state_record(&frame.state).map_err(fault)?;
+            m.trace_prefix
+                .borrow_mut()
+                .get_or_insert_default()
+                .push(rec);
+        }
+        self.frames.push(frame);
+        if !kept {
+            self.end = End::Pruned;
+        }
+        Ok(true)
+    }
+
+    /// Validate a recorded closing action and use its zero-based target for primed watches
+    pub fn close(&mut self, index: usize, action: &str) -> Result<(), Stop> {
+        if !matches!(self.end, End::Open) || index >= self.count() {
+            return Err(Stop::Spec("invalid trace cycle".into()));
+        }
+        // TLC also records implicit stuttering, which needs no enabled action
+        if index + 1 != self.count() {
+            let vars = self
+                .variables(index)
+                .expect("recorded state")
+                .map(|(k, v)| (k.to_owned(), v))
+                .collect();
+            let selected = self.select(Select::Recorded {
+                action: Some(action),
+                values: RecordedValues::Tla(&vars),
+            })?;
+            if !matches!(selected, Some((_, true))) {
+                return Err(Stop::Spec("invalid closing action".into()));
+            }
+        }
+        self.end = End::Loop(index);
+        Ok(())
+    }
+
+    /// Zero-based target of a replay's closing step
+    pub fn loop_target(&self) -> Option<usize> {
+        match self.end {
+            End::Loop(index) => Some(index),
+            _ => None,
+        }
+    }
+
+    fn select(&self, select: Select<'_>) -> Result<Option<(Frame, bool)>, Stop> {
+        if !matches!(self.end, End::Open) {
+            return Err(Stop::Spec("trace extends beyond its last state".into()));
+        }
         let m = &self.machine;
         let prog = m.prog;
         let level = self.frames.len() as u64;
@@ -100,10 +162,12 @@ impl PathRun<'_> {
         {
             m.seed_state_rng(state);
         }
-        let mut selected: Option<Frame> = None;
+        let mut selected: Option<(Frame, bool)> = None;
         let mut emit = |t: Succ<'_>, act: &Act, _: &Known| {
             let state: Vec<_> = t.iter().cloned().collect();
-            if !state_kept(m, prog, cur, &state, level + 1)? {
+            // TLC checks invariants on pruned states, so a replay can end at one
+            let kept = state_kept(m, prog, cur, &state, level + 1)?;
+            if !kept && matches!(select, Select::First) {
                 return Ok(true);
             }
             let label = act.label();
@@ -142,8 +206,8 @@ impl PathRun<'_> {
                 if !matches {
                     return Ok(true);
                 }
-                if let Some(prev) = &selected
-                    && prev.state != state
+                if let Some((prev, was_kept)) = &selected
+                    && (prev.state != state || *was_kept != kept || prev.call != call)
                 {
                     return Err(Fault::unsupported("ambiguous state in replay trace"));
                 }
@@ -151,11 +215,14 @@ impl PathRun<'_> {
             if state.iter().any(value_holds_opaque) {
                 return Err(Fault::unsupported("debugging an opaque lazy value"));
             }
-            selected = Some(Frame {
-                state,
-                action,
-                call,
-            });
+            selected = Some((
+                Frame {
+                    state,
+                    action,
+                    call,
+                },
+                kept,
+            ));
             Ok(matches!(
                 select,
                 Select::Recorded {
@@ -179,24 +246,13 @@ impl PathRun<'_> {
             }
         }
         .map_err(|e| fault(e.fault))?;
-        let Some(frame) = selected else {
-            return match select {
-                Select::First => Ok(false),
-                Select::Recorded { .. } => Err(Stop::Spec(format!(
-                    "trace state {} does not match this spec",
-                    level + 1
-                ))),
-            };
-        };
-        if prog.uses_trace {
-            let rec = m.state_record(&frame.state).map_err(fault)?;
-            m.trace_prefix
-                .borrow_mut()
-                .get_or_insert_default()
-                .push(rec);
+        if selected.is_none() && matches!(select, Select::Recorded { .. }) {
+            return Err(Stop::Spec(format!(
+                "trace state {} does not match this spec",
+                level + 1
+            )));
         }
-        self.frames.push(frame);
-        Ok(true)
+        Ok(selected)
     }
 
     /// Number of recorded states, including any past the selected frame
@@ -276,7 +332,12 @@ impl PathRun<'_> {
             .map_err(fault)
         };
         let state = copy(&self.frames[index])?;
-        let next = self.frames.get(index + 1).map(copy).transpose()?;
+        let next = self
+            .frames
+            .get(index + 1)
+            .or_else(|| self.loop_target().map(|target| &self.frames[target]))
+            .map(copy)
+            .transpose()?;
         let cx = Ctx {
             cur: St::Full(&state),
             next: next.as_deref().map_or(St::None, St::Full),

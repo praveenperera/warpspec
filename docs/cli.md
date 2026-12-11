@@ -165,9 +165,9 @@ The config defaults to the spec's name with a `.cfg` extension. The adapter also
 
 After `initialize` and `launch`, send `configurationDone` to stop at the first allowed initial state. `next` and `stepIn` take the first allowed successor in interpreter order. `stepBack` selects the previous state. `continue` stops at a repeated state, a dead end, or after 1,000 steps. This follows one behavior. Use `check` for a verdict over the state graph.
 
-To replay a counterexample, save `warpspec check Count.tla --json > report.json` and add `"trace": "/path/to/report.json"` to the launch arguments. A `--dump-trace-json` file also works. The adapter matches each recorded state against the model. Use the report if converting values to JSON loses type information. In replay, `continue` selects the last recorded state.
+To replay a counterexample, save `warpspec check Count.tla --json > report.json` and add `"trace": "/path/to/report.json"` to the launch arguments. A `--dump-trace-json` file also works. The adapter matches each recorded state against the model. Use the report if the config has an `ALIAS` or converting values to JSON loses type information. The report retains the original variables even when the display hides them. In replay, `continue` selects the last recorded state.
 
-Use the State scope to inspect variables and the Trace scope to see the action, one-based step, history length, replay status, and loop target. Watches accept TLA+ expressions such as `x + 1`, `Len(queue)`, or a predicate from the spec. Primed variables read the following state when it is in the history. The adapter uses the interpreter and disables file writes and process launches from the spec.
+Use the State scope to inspect variables and the Trace scope to see the action, one-based step, history length, replay status, and loop target. Watches accept TLA+ expressions such as `x + 1`, `Len(queue)`, or a predicate from the spec. Primed variables read the following state when it is in the history, including the closing step of a replayed loop. The adapter uses the interpreter and disables file writes and process launches from the spec.
 
 ## `warpspec tlc`
 

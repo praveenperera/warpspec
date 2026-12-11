@@ -21,6 +21,7 @@ Next == x' = (x + 1) % N /\ tag' = "run"
 Inc == x < N /\ x' = x + 1 /\ tag' = "run"
 Safe == x < 2
 Live == <> (x = 4)
+Display == [counter |-> x]
 Spec == Init /\ [][Next]_<<x, tag>> /\ WF_<<x, tag>>(Next)
 ====
 "#,
@@ -353,8 +354,88 @@ fn replay_reports_and_tlc_dumps() {
         assert_eq!(meta["variables"][1]["value"], "4");
         assert_eq!(meta["variables"][4]["value"], "2");
         assert_eq!(c.eval("x"), "0");
+        assert_eq!(c.eval("x'"), "1");
         c.step("stepBack");
         assert_eq!(c.eval("x"), "2");
         c.end("terminate");
     }
+}
+
+#[test]
+fn replay_reaches_a_pruned_failure_on_another_branch() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("Branch.tla"),
+        r#"---- MODULE Branch ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Pick(i) == x' = i
+Next == \E i \in {1, 2}: Pick(i)
+Safe == x < 2
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("Branch.cfg"),
+        "INIT Init NEXT Next INVARIANT Safe CONSTRAINT Safe",
+    )
+    .unwrap();
+    let report = run(
+        d.path(),
+        &[
+            "check",
+            "Branch.tla",
+            "--cpu",
+            "--json",
+            "--dump-trace-json",
+            "dump.json",
+        ],
+        12,
+    );
+    let v: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(v["trace"][1]["pruned"], true);
+    fs::write(d.path().join("report.json"), report).unwrap();
+    let mut c = Client::start(d.path(), json!({"spec":"Branch.tla"}));
+    c.step("next");
+    assert_eq!(c.eval("x"), "1");
+    c.end("disconnect");
+    for file in ["report.json", "dump.json"] {
+        let mut c = Client::start(d.path(), json!({"spec":"Branch.tla","trace":file}));
+        c.step("next");
+        assert_eq!(c.eval("x"), "2");
+        assert_eq!(
+            c.cmd("stackTrace", json!({"threadId":1}))["stackFrames"][0]["name"],
+            "Pick(2)"
+        );
+        c.end("disconnect");
+    }
+}
+
+#[test]
+fn alias_keeps_the_original_variables_for_replay() {
+    let d = model("INIT Init NEXT Next INVARIANT Safe ALIAS Display");
+    let report = run(
+        d.path(),
+        &[
+            "check",
+            "Count.tla",
+            "--cpu",
+            "--json",
+            "--generate-spec-te",
+        ],
+        12,
+    );
+    let v: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(v["trace"][2]["tla"], json!({"counter":"2"}));
+    let module = v["trace_exploration"].as_str().unwrap();
+    let rerun: Value =
+        serde_json::from_str(&run(d.path(), &["check", module, "--cpu", "--json"], 0)).unwrap();
+    assert_eq!(rerun["stats"]["distinct"], 3);
+    fs::write(d.path().join("report.json"), report).unwrap();
+    let mut c = Client::start(d.path(), json!({"spec":"Count.tla","trace":"report.json"}));
+    c.step("continue");
+    assert_eq!(c.eval("<<x,tag>>"), r#"<<2, "run">>"#);
+    c.end("disconnect");
 }

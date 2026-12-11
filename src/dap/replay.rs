@@ -17,6 +17,12 @@ struct State {
     state: usize,
     action: String,
     call: Option<String>,
+    unaliased: Option<Original>,
+    tla: BTreeMap<String, String>,
+}
+
+#[derive(Deserialize)]
+struct Original {
     tla: BTreeMap<String, String>,
 }
 
@@ -30,6 +36,8 @@ struct Lasso {
 #[derive(Deserialize)]
 struct Closing {
     state: usize,
+    action: String,
+    call: Option<String>,
 }
 
 type Numbered = (usize, Map<String, Value>);
@@ -55,7 +63,7 @@ enum Trace {
 
 pub(super) enum Mode {
     Live,
-    Replay { back_to: Option<usize> },
+    Replay,
 }
 
 impl Mode {
@@ -69,10 +77,9 @@ impl Mode {
         };
         let trace: Trace = serde_json::from_reader(BufReader::new(File::open(&file)?))
             .wrap_err_with(|| format!("invalid trace {}", file.display()))?;
-        let back_to = match trace {
+        match trace {
             Trace::Safety { trace } => {
                 restore(path, trace)?;
-                None
             }
             Trace::Lasso { lasso_trace: lasso } => {
                 ensure!(
@@ -80,7 +87,12 @@ impl Mode {
                     "invalid trace cycle"
                 );
                 restore(path, lasso.stem.into_iter().chain(lasso.cycle))?;
-                Some(lasso.back_to.state)
+                let close = lasso.back_to;
+                path.close(
+                    close.state - 1,
+                    close.call.as_deref().unwrap_or(&close.action),
+                )
+                .map_err(interp_error)?;
             }
             Trace::Dump {
                 counterexample: dump,
@@ -108,29 +120,20 @@ impl Mode {
                     })
                     .map_err(interp_error)?;
                 }
-                if let Some((from, _, to)) = dump.action.get(len - 1) {
+                if let Some((from, label, to)) = dump.action.get(len - 1) {
                     ensure!(
                         from == &dump.state[len - 1] && dump.state.contains(to),
                         "invalid trace cycle"
                     );
-                    Some(to.0)
-                } else {
-                    None
+                    path.close(to.0 - 1, &label.name).map_err(interp_error)?;
                 }
             }
         };
-        Ok(Self::Replay { back_to })
+        Ok(Self::Replay)
     }
 
     pub(super) fn is_replay(&self) -> bool {
-        matches!(self, Self::Replay { .. })
-    }
-
-    pub(super) fn back_to(&self) -> Option<usize> {
-        match self {
-            Self::Live => None,
-            Self::Replay { back_to } => *back_to,
-        }
+        matches!(self, Self::Replay)
     }
 }
 
@@ -139,7 +142,7 @@ fn restore(path: &mut PathRun<'_>, states: impl IntoIterator<Item = State>) -> R
         ensure!(s.state == path.count() + 1, "out-of-order trace state");
         path.advance(Select::Recorded {
             action: (s.state > 1).then_some(s.call.as_deref().unwrap_or(&s.action)),
-            values: RecordedValues::Tla(&s.tla),
+            values: RecordedValues::Tla(s.unaliased.as_ref().map_or(&s.tla, |u| &u.tla)),
         })
         .map_err(interp_error)?;
     }

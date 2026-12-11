@@ -12,7 +12,7 @@ use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use warpspec_syntax::ast::Unit;
 use warpspec_syntax::cfg::{self, Constant, Value};
 
-use super::{Trace, TraceOutput, counterexample, one_line, parse_module};
+use super::{Fields, Trace, TraceOutput, counterexample, one_line, parse_module};
 use crate::outcome::Verdict;
 use crate::report::Draft;
 
@@ -22,7 +22,7 @@ impl TraceOutput {
         let Some(dir) = &self.exploration else {
             return Ok(());
         };
-        let Some(mut trace) = counterexample(draft, verdict) else {
+        let Some(mut trace) = counterexample(draft, verdict, Fields::Variables) else {
             return Ok(());
         };
         let spec = draft
