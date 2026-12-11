@@ -5761,8 +5761,8 @@ State 6: <Send>
 
     /// Capacity overflow beside a deadlock or Next evaluation error on Metal must never report
     /// the secondary deadlock/error when dropped successors skipped an invariant check: compact,
-    /// spill (plain and under SYMMETRY), and plain fixed-table/frontier runs all settle to TLC's
-    /// invariant violation (or fail closed with Capacity when VIEW hits a full table first).
+    /// spill, and plain fixed-table/frontier runs all settle to TLC's invariant violation, while
+    /// SYMMETRY span overflows and VIEW runs that hit a full table first fail closed with Capacity.
     #[test]
     fn capacity_overflow_beside_fault_on_metal_settles_to_tlc_verdict() {
         let dir = tempfile::tempdir().expect("temp dir");
@@ -5883,8 +5883,6 @@ State 6: <Send>
             (det_dl.as_str(), compact, true),
             (det_dl.as_str(), compact_quiet, false),
             (det_dl.as_str(), spilled, true),
-            (sym_dl.as_str(), compact, true),
-            (sym_dl.as_str(), spilled, true),
             (det_enc.as_str(), compact, true),
             (
                 plain_dl.as_str(),
@@ -5920,6 +5918,20 @@ State 6: <Send>
                 );
             }
         }
+
+        // A SYMMETRY state whose successors overflow one span cannot be checked against a
+        // partial orbit, so compact and spill runs stop with Capacity (exit 1) instead of
+        // checking what fit, and never report the secondary Deadlock (exit 11)
+        for extra in [compact, spilled] {
+            let mut args = vec!["check", sym_dl.as_str()];
+            args.extend_from_slice(extra);
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{args:?}: {v}");
+            assert_eq!(v["backend"], "metal", "{args:?}: {v}");
+            assert_eq!(v["error"]["kind"], "capacity", "{args:?}: {v}");
+        }
+        assert_eq!(std::fs::read_dir(&spill).expect("spill dir").count(), 0);
 
         // Under VIEW when the CPU rerun also hits the fixed table limit before reaching the late
         // invariant violation, fail closed with Capacity (exit 1), never Deadlock (exit 11).
