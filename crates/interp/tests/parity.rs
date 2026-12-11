@@ -4842,7 +4842,7 @@ InvFilterSubsetFin == IsFiniteSet({y \in SUBSET F : TRUE})
 InvWalkDiff == ENABLED (x' \in (F \ {}))
 ====
 "#;
-    for inv in ["InvPass", "InvEnabledDirect"] {
+    for inv in ["InvPass", "InvEnabledDirect", "InvUnionFin"] {
         let r = check_temp(
             "FailedFilterPrefix",
             prefix_tla,
@@ -4909,7 +4909,6 @@ InvWalkDiff == ENABLED (x' \in (F \ {}))
         "InvEnabledRec",
         "InvEnabledFun",
         "InvCapRed",
-        "InvUnionFin",
         "InvUnionSubsetFin",
         "InvFilterSubsetFin",
         "InvWalkDiff",

@@ -1335,44 +1335,57 @@ impl<'p> Machine<'p> {
     /// `UNION s` on evaluated operand `s`
     pub(crate) fn builtin_big_union_val(&self, s: Value) -> R<Value> {
         let budget = self.budget();
-        let combine = matches!(&s, Value::Set(xs) if xs.iter().all(|m| matches!(m, Value::Set(_))));
-        let ms = listing(
-            Members::of(&s, budget),
-            combine || value::failed_filter_error(&s).is_none(),
-            "UNION S",
-        )?;
+        // TLC's `UnionValue.union` combines a `SetEnumValue` of `SetEnumValue`s eagerly and
+        // returns a lazy `UnionValue` for every other operand without inspecting or listing it
+        let Some(outer) = value::set_enum_items(&s) else {
+            return Ok(Value::Lazy(Rc::new(Lazy::Union(s))));
+        };
+        if !outer.iter().all(value::is_set_enum) {
+            return Ok(Value::Lazy(Rc::new(Lazy::Union(s))));
+        }
         let mut xs = Vec::new();
-        let mut nonempty_sets = 0usize;
-        for i in 0..ms.len() {
+        let mut has_lazy = !matches!(&s, Value::Set(_));
+        for m in outer.iter() {
             budget.tick()?;
-            let m = listing(ms.get(i, budget), combine, "UNION S")?;
-            let mm = listing(
-                Members::of(&m, budget),
-                combine || value::failed_filter_error(&m).is_none(),
-                "UNION S",
-            )?;
-            if mm.len() > 0 {
-                nonempty_sets += 1;
+            if !matches!(m, Value::Set(_)) {
+                has_lazy = true;
             }
-            for j in 0..mm.len() {
+            let inner = value::set_enum_items(m).expect("checked is_set_enum");
+            for x in inner.iter() {
                 budget.tick()?;
-                let x = listing(mm.get(j, budget), combine, "UNION S")?;
-                budget.push(&mut xs, x)?;
+                if matches!(x, Value::Lazy(_)) || x.needs_fingerprint_norm() {
+                    has_lazy = true;
+                }
+                budget.push(&mut xs, x.clone())?;
             }
         }
-        if !combine {
-            let sorted = value::strictly_sorted(&xs, budget)?;
-            return Ok(Value::unreduced_walk(
-                budget.items(xs)?,
-                sorted,
-                Origin::Union(s),
-            ));
+        if !has_lazy {
+            let union = Value::set_unsized(xs, budget, true)?;
+            if let Value::Set(u) = &union {
+                budget.check_set_size(u.len() as u64)?;
+            }
+            return Ok(union);
         }
-        let union = Value::set_unsized(xs, budget, nonempty_sets >= 2)?;
-        if let Value::Set(u) = &union {
-            budget.check_set_size(u.len() as u64)?;
+        // `UnionValue.union` inserts each element into an unnormalized `SetEnumValue`, testing
+        // `!result.member(elem)` via `equals` rather than `compareTo`, so elements that compare
+        // unequal lazily (such as `SUBSET Nat` vs `SUBSET Int`) succeed without being listed
+        let mut res: Vec<Value> = Vec::new();
+        for elem in xs {
+            budget.tick()?;
+            let mut present = false;
+            for existing in &res {
+                budget.tick()?;
+                if value::eq(existing, &elem, budget).map_err(Fault::demote_module)? {
+                    present = true;
+                    break;
+                }
+            }
+            if !present {
+                budget.push(&mut res, elem)?;
+                budget.check_set_size(res.len() as u64)?;
+            }
         }
-        Ok(union)
+        Value::enumeration(res, budget)
     }
 
     /// TLC's `foldFunctionOnSet`: `op(fun[k], acc)` for each key `k` of `keys` in turn, each
@@ -1675,9 +1688,9 @@ fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
     };
     match &**l {
         Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Ok(v),
-        l if is_unlisted(l) => Err(Fault::eval(format!(
-            "Attempted to enumerate the non-enumerable set {v} computing TLCEval"
-        ))),
+        l if is_unlisted(l) && value::definitely_non_enumerable(&v, budget)? => Err(Fault::eval(
+            format!("Attempted to enumerate the non-enumerable set {v} computing TLCEval"),
+        )),
         l => value::materialize(l, budget),
     }
 }

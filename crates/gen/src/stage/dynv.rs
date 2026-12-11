@@ -753,6 +753,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
                 SetX::Cap(a, b) | SetX::Diff(a, b) | SetX::Cup(a, b) => {
                     Self::holds_h(a) || Self::holds_h(b)
                 }
+                SetX::Union(s) => Self::holds_h(s),
                 _ => false,
             },
             _ => false,

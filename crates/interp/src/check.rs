@@ -4573,7 +4573,16 @@ impl<'m, 'p> Search<'m, 'p> {
                         return Ok(Initial::Unprintable(err.to_string()));
                     }
                 }
-                Some(self.derived_key(State::Built(&t), 1)?)
+                match self.derived_key(State::Built(&t), 1) {
+                    Ok(d) => Some(d),
+                    Err(f)
+                        if Raised::of(&f).is_some()
+                            && t.iter().any(value::holds_unlisted_union) =>
+                    {
+                        return Ok(Initial::Unprintable(f.to_string()));
+                    }
+                    Err(f) => return Err(f),
+                }
             }
             InModel::Pruned => None,
             InModel::NotBoolean(_, why) => return Ok(Initial::Raised(why, Raised::NotBoolean)),
@@ -4779,6 +4788,13 @@ impl<'m, 'p> Search<'m, 'p> {
                         }
                         let derived = match this.derived_key(State::Built(&t), 1) {
                             Ok(d) => d,
+                            Err(f)
+                                if Raised::of(&f).is_some()
+                                    && t.iter().any(value::holds_unlisted_union) =>
+                            {
+                                *pass2_stop = Some(Pass2::Unprintable(f.to_string()));
+                                return Ok(false);
+                            }
                             Err(f) => match Raised::of(&f) {
                                 Some(r) => {
                                     *pass2_stop = Some(Pass2::InitError(f.to_string(), r));

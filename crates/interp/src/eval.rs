@@ -1597,18 +1597,30 @@ impl<'p> Machine<'p> {
             _ => false,
         };
         let members = match (&set, fresh_union) {
-            (Value::Lazy(l), true)
-                if matches!(
-                    &**l,
-                    Lazy::Unreduced(_, value::Walk::Elements, Origin::Union(_))
-                ) =>
-            {
-                let Lazy::Unreduced(xs, _, _) = &**l else {
-                    unreachable!()
-                };
-                Members::Walk(xs.clone())
+            (Value::Lazy(l), true) if let Lazy::Union(s) = &**l => {
+                match Members::of_union(&set, s, budget, true) {
+                    Err(Fault::Unsupported(_))
+                        if !self.expired() && self.memory.stopped().is_none() =>
+                    {
+                        return self.alloc_lazy_filter(LazyFilterEntry {
+                            bind: b,
+                            set,
+                            body,
+                            env: env.clone(),
+                            ctx: SnapCtx::from_ctx(cx),
+                        });
+                    }
+                    r => r?,
+                }
             }
             _ => match Members::of(&set, budget) {
+                Err(Fault::Unsupported(why))
+                    if !reducible
+                        && matches!(&set, Value::Lazy(l) if matches!(&**l, Lazy::Union(_)))
+                        && why.starts_with("walking ") =>
+                {
+                    return Err(Fault::Unsupported(why));
+                }
                 Err(
                     Fault::Unsupported(_)
                     | Fault::Eval(_)
@@ -1617,15 +1629,7 @@ impl<'p> Machine<'p> {
                 ) if !reducible
                     && !self.expired()
                     && self.memory.stopped().is_none()
-                    && set.is_set()
-                    && !matches!(
-                        &set,
-                        Value::Lazy(l)
-                            if matches!(
-                                &**l,
-                                Lazy::Unreduced(_, value::Walk::Elements, Origin::Union(_))
-                            )
-                    ) =>
+                    && set.is_set() =>
                 {
                     return self.alloc_lazy_filter(LazyFilterEntry {
                         bind: b,
@@ -1916,17 +1920,9 @@ impl<'p> Machine<'p> {
             Expr::Builtin(Bi::BigUnion, args) if args.len() == 1 => {
                 let s = self.eval(&args[0], env, cx)?;
                 let combine =
-                    matches!(&s, Value::Set(xs) if xs.iter().all(|m| matches!(m, Value::Set(_))));
+                    value::set_enum_items(&s).is_some_and(|xs| xs.iter().all(value::is_set_enum));
                 if !combine {
-                    let ms = Members::of(&s, budget)?;
-                    for i in 0..ms.len() {
-                        budget.tick()?;
-                        let m = ms.get(i, budget)?;
-                        if value::member(x, &m, budget).map_err(Fault::demote_module)? {
-                            return Ok(true);
-                        }
-                    }
-                    return Ok(false);
+                    return value::union_member(x, &s, budget);
                 }
                 let u = self.builtin_big_union_val(s)?;
                 return value::member(x, &u, budget);
@@ -2901,6 +2897,7 @@ impl<'p> Machine<'p> {
             match &**l {
                 Lazy::Cup(a, b, _) => find(a, shared).or_else(|| find(b, shared)),
                 Lazy::Product(ss) => ss.iter().find_map(|s| find(s, shared)),
+                Lazy::Union(s) => find(s, shared),
                 _ => None,
             }
         }
@@ -3840,17 +3837,25 @@ impl Members {
                         return Ok(Self::Product { sets: factors, len });
                     }
                 }
+                Lazy::Union(s) => {
+                    return Self::of_union(set, s, budget, false);
+                }
                 // TLC sorts an unsorted set enumeration to walk it
                 Lazy::Unreduced(_, _, value::Origin::Enum) => {}
-                Lazy::Unreduced(_, value::Walk::Elements, value::Origin::Union(_)) => {
-                    return Err(value::union_walk_refused(set));
-                }
                 Lazy::Unreduced(xs, value::Walk::Elements, _) => {
                     return Ok(Self::Walk(xs.clone()));
                 }
                 Lazy::Held(xs, Value::Lazy(hl)) => match &**hl {
-                    Lazy::Unreduced(_, value::Walk::Elements, value::Origin::Union(_)) => {
-                        return Err(value::union_walk_refused(set));
+                    Lazy::Union(s) => {
+                        let raw = Self::of_union(set, s, budget, false)?;
+                        if raw.len() != xs.len() as u128 {
+                            return Err(value::union_walk_refused(set));
+                        }
+                        for j in 0..raw.len() {
+                            if raw.get(j, budget)? != xs[j as usize] {
+                                return Err(value::union_walk_refused(set));
+                            }
+                        }
                     }
                     Lazy::Cup(a, b, listed) => {
                         if listed.known() {
@@ -3895,6 +3900,74 @@ impl Members {
             }
         }
         Ok(Self::Listed(set.members_for_enum(budget)?))
+    }
+
+    /// Walks `UNION s` in TLC's `UnionValue.elements()` order, accepting a strictly sorted
+    /// duplicate-free walk unconditionally, a raw walk when `allow_unsorted` is set (freshly
+    /// constructed `UNION`), and refusing otherwise because TLC's walk order changes once it
+    /// converts the `UnionValue` in place
+    fn of_union(
+        set: &Value,
+        s: &Value,
+        budget: value::Budget<'_>,
+        allow_unsorted: bool,
+    ) -> R<Self> {
+        if !value::walkable(s) {
+            return Err(Fault::Sourced(format!(
+                "Attempted to enumerate the non-enumerable set {set}"
+            )));
+        }
+        let ms = if let Value::Lazy(sl) = s
+            && let Lazy::Unreduced(xs, value::Walk::Elements, Origin::Enum) = &**sl
+        {
+            // `SetEnumValue.elements()` calls `normalize()` first, raising TLC's comparison error
+            match Value::set_unsized(budget.vec_of(xs)?, budget, true)? {
+                Value::Set(sorted) => Self::Listed(sorted),
+                _ => unreachable!("set_unsized returns a Set"),
+            }
+        } else {
+            Self::of(s, budget)?
+        };
+        if ms.has_prefix_fault() {
+            return Err(Fault::unsupported(
+                "enumerating UNION over a lazy filtered set whose predicate fails, whose \
+                 lookahead order depends on TLC's enumerator",
+            ));
+        }
+        let mut xs = Vec::new();
+        for i in 0..ms.len() {
+            budget.tick()?;
+            let m = ms.get(i, budget)?;
+            if !value::walkable(&m) {
+                return Err(Fault::Sourced(format!(
+                    "Attempted to enumerate {set}, but member {m} is non-enumerable"
+                )));
+            }
+            let mm = Self::of(&m, budget)?;
+            if mm.has_prefix_fault() {
+                return Err(Fault::unsupported(
+                    "enumerating UNION containing a lazy filtered set whose predicate fails, \
+                     whose lookahead order depends on TLC's enumerator",
+                ));
+            }
+            let next_total = (xs.len() as u128).saturating_add(mm.len());
+            if next_total > value::LIST_LIMIT as u128 {
+                return Err(Fault::unsupported(format!(
+                    "listing a set of {next_total} members, more than the interpreter lists"
+                )));
+            }
+            for j in 0..mm.len() {
+                budget.tick()?;
+                budget.push(&mut xs, mm.get(j, budget)?)?;
+            }
+        }
+        if ms.sorted() && value::strictly_sorted(&xs, budget)? {
+            return Ok(Self::Listed(budget.items(xs)?));
+        }
+        if allow_unsorted && ms.sorted() {
+            return Ok(Self::Walk(budget.items(xs)?));
+        }
+        Err(value::union_walk_refused(set))
     }
 
     /// The members in TLC's `Ordering.NORMALIZED`, sorted and without repeats, as

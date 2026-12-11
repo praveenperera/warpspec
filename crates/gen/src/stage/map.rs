@@ -2326,7 +2326,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<super::Gen
             SetX::RecSet(fs) => self.map_in_rec(cx, keys, dom, vals, intv, fs)?,
             SetX::Subset(_) => self.non_set(cx),
             SetX::Guarded(_) => return self.mem_guarded(cx, x, sx),
-            SetX::Cap(..) | SetX::Diff(..) | SetX::Cup(..) => {
+            SetX::Cap(..) | SetX::Diff(..) | SetX::Cup(..) | SetX::Union(_) => {
                 unreachable!("handled in mem_x before map_in_x")
             }
             SetX::Filter(base, filtered) => {

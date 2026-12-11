@@ -404,7 +404,9 @@ fn same_const_set(a: &V, b: &V) -> bool {
     match (a, b) {
         (V::C(x), V::C(y)) => x == y,
         (V::X(x), V::X(y)) => match (&**x, &**y) {
-            (SetX::Subset(p), SetX::Subset(q)) => same_const_set(p, q),
+            (SetX::Subset(p), SetX::Subset(q)) | (SetX::Union(p), SetX::Union(q)) => {
+                same_const_set(p, q)
+            }
             (SetX::Cup(a1, b1), SetX::Cup(a2, b2))
             | (SetX::Cap(a1, b1), SetX::Cap(a2, b2))
             | (SetX::Diff(a1, b1), SetX::Diff(a2, b2))
@@ -457,6 +459,10 @@ pub enum SetX {
     /// `A \ B` kept lazy as TLC's `SetDiffValue(A, B)` until membership, finiteness,
     /// enumeration, or state fingerprinting forces it: membership tests `A` then `!(B)`
     Diff(Box<V>, Box<V>),
+    /// `UNION S` kept lazy as TLC's `UnionValue(S)` when `S` is a constant set whose members
+    /// TLC fails to normalize once walked (such as `UNION {{}, Nat}`), so unused values stay
+    /// valid while finiteness, membership, sizing or enumeration raises TLC's error
+    Union(V),
     /// TLC's `SetPredValue(base, pred)` over a lazy `base` whose filtered elements are `filtered`
     Filter(Box<V>, Box<V>),
     /// A set read from a state variable whose TLC representation is not plain `SetEnumValue`
@@ -6018,6 +6024,38 @@ pub(crate) fn sort_stops(xs: &[CV], ord: &TlcOrder) -> bool {
         .any(|(is, js)| is.iter().any(|i| js.iter().any(|j| i != j)))
 }
 
+/// Whether TLC stops sorting the outer set `xs` of a lazy `UNION xs` (`SetEnumValue.normalize`):
+/// distinguishes pairs TLC always fails on (such as `Nat` vs `{}`) from pairs TLC orders (such
+/// as `Nat` vs `Int`) and pairs whose comparison depends on values
+fn union_outer_stops(xs: &[CV], ord: &TlcOrder) -> Stops {
+    let user_kind = |c: &CV| match c {
+        CV::Sym(s) => match &**s {
+            Sym::Nat | Sym::Int => Some(0u8),
+            Sym::Str => Some(1),
+            Sym::Seq(_) => Some(2),
+            _ => None,
+        },
+        _ => None,
+    };
+    let mut out = Stops::Never;
+    for (i, a) in xs.iter().enumerate() {
+        for b in &xs[i + 1..] {
+            let s = match (user_kind(a), user_kind(b)) {
+                (Some(0), Some(0)) | (Some(1), Some(1)) => Stops::Never,
+                (Some(2), Some(2)) => Stops::Depends,
+                (Some(_), _) | (_, Some(_)) => Stops::Always,
+                (None, None) => sig_stops(&sig(a, ord), &sig(b, ord), ord).0,
+            };
+            match s {
+                Stops::Always => return Stops::Always,
+                Stops::Depends => out = Stops::Depends,
+                Stops::Never => {}
+            }
+        }
+    }
+    out
+}
+
 /// Positions of variant record `shapes` in TLC's order: fewer fields first, then field names
 /// sorted in TLC's interning order, or None where any needed field name's interning is unknown
 fn var_shape_order(shapes: &Univ, ord: &TlcOrder) -> Option<Vec<usize>> {
@@ -9529,6 +9567,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 SetX::Filter(..) | SetX::Cap(..) | SetX::Cup(..) | SetX::Diff(..) => Err(
                     "emptiness of a runtime lazy set, which TLC answers by enumerating it".into(),
                 ),
+                SetX::Union(s) => Err(self.union_outer_fault(s)),
             },
             V::I(_)
             | V::B(_)
@@ -9762,6 +9801,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                     Ok(true)
                 }
+                SetX::Union(s) => Err(self.union_outer_fault(s)),
                 SetX::Tagged { set, .. } => self.is_finite_v(set),
             },
             V::I(_)
@@ -10274,6 +10314,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     }
                 }
                 SetX::Filter(_, filtered) => self.const_cv(filtered),
+                SetX::Union(_) => None,
                 SetX::Tagged { set, .. } => self.const_cv(set),
                 SetX::Guarded(ms) => {
                     let mut out = Vec::new();
@@ -10321,6 +10362,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 | SetX::Cup(..)
                 | SetX::Cap(..)
                 | SetX::Diff(..)
+                | SetX::Union(_)
                 | SetX::Filter(..)
                 | SetX::Product(_)
                 | SetX::FuncSet(..)
@@ -12172,6 +12214,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let not_b = self.not(cx, in_b)?;
             return self.and(cx, in_a, not_b);
         }
+        if let SetX::Union(s) = sx {
+            return Err(self.union_outer_fault(s));
+        }
         if let Map { .. } = x {
             return self.map_in_x(cx, x, sx);
         }
@@ -12227,8 +12272,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             SetX::RecSet(fs) => self.mem_fcn_set(cx, x, FcnSet::Rcds(fs)),
             SetX::Subset(_) if !surely_set(x) => Ok(self.non_set(cx)),
             SetX::Subset(s) => self.subseteq(cx, x, s),
-            // `Cap`, `Diff` and `Cup` are tested before any value's shape is looked at
-            SetX::Guarded(_) | SetX::Cap(..) | SetX::Diff(..) | SetX::Cup(..) => unreachable!(),
+            // `Cap`, `Diff`, `Cup` and `Union` are tested before any value's shape is looked at
+            SetX::Guarded(_) | SetX::Cap(..) | SetX::Diff(..) | SetX::Cup(..) | SetX::Union(_) => {
+                unreachable!()
+            }
             SetX::Filter(base, filtered) => {
                 let in_base = self.mem(cx, x, base)?;
                 let in_filt = self.test_reached(cx, &in_base, |cx| self.holds(cx, x, filtered))?;
@@ -12998,6 +13045,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         Ok(acc)
     }
 
+    /// Error raised when a lazy `SetX::Union(s)` is inspected (finiteness, membership, sizing
+    /// or enumeration): TLC's `UnionValue` normalizes its outer set `s` before walking it
+    fn union_outer_fault(&self, s: &V) -> String {
+        if let V::C(CV::Set(members)) = s
+            && union_outer_stops(members, &self.order) == Stops::Always
+        {
+            return eval_error("Attempted to compare elements of mixed kinds in UNION".into());
+        }
+        "UNION over members of mixed kinds".into()
+    }
+
     /// UNION of a set of sets, which TLC builds as `build` says
     fn union_of(&self, cx: &mut Cx, v: V, build: SetBuild) -> R<V> {
         match v {
@@ -13007,6 +13065,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // lists the union, on the members it holds so far, as it adds each one it lacks
             V::C(c) => {
                 let members = c.elems()?;
+                if sort_stops(&members, &self.order) {
+                    if build == SetBuild::Lazy {
+                        return Ok(V::X(Box::new(SetX::Union(V::C(CV::Set(members))))));
+                    }
+                    if build == SetBuild::Unknown {
+                        return Err(SetBuild::unknown("UNION", "over members of mixed kinds"));
+                    }
+                }
                 if build != SetBuild::Listed
                     && let Ok(lists) = members.iter().map(CV::elems).collect::<R<Vec<_>>>()
                 {
@@ -13019,6 +13085,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(acc)
             }
             V::Elems(xs) => {
+                if let Some(cs) = xs
+                    .iter()
+                    .map(|x| match x {
+                        V::C(c) => Some(c.clone()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<CV>>>()
+                    && sort_stops(&cs, &self.order)
+                {
+                    if build == SetBuild::Lazy {
+                        return Ok(V::X(Box::new(SetX::Union(V::C(CV::Set(cs))))));
+                    }
+                    if build == SetBuild::Unknown {
+                        return Err(SetBuild::unknown("UNION", "over members of mixed kinds"));
+                    }
+                }
                 let mut acc = V::C(CV::Set(vec![]));
                 for x in xs {
                     acc = self.set_op_as(cx, "\\cup", acc, x, build)?;
@@ -13026,9 +13108,21 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(acc)
             }
             V::Set(u, ws) => {
+                let outer_mixed = self.sort_stop(cx, &V::Set(u.clone(), ws.clone()))?;
+                if !matches!(outer_mixed, V::C(CV::Bool(false))) {
+                    if build == SetBuild::Lazy {
+                        return Ok(V::X(Box::new(SetX::Union(V::Set(u, ws)))));
+                    }
+                    if build == SetBuild::Unknown {
+                        return Err(SetBuild::unknown("UNION", "over members of mixed kinds"));
+                    }
+                }
                 // element e is in the union when some present member holds it
                 let mut elems = Vec::new();
-                for m in &u.list {
+                for (i, m) in u.list.iter().enumerate() {
+                    if ws[i / 64].1 >> (i % 64) & 1 == 0 {
+                        continue;
+                    }
                     elems.extend(m.elems()?);
                 }
                 let CV::Set(list) = CV::set(elems) else {
@@ -13050,11 +13144,43 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 for gs in from {
                     bits.push(self.any(cx, gs)?);
                 }
-                self.bits_to_set(cx, w, bits)
+                let out = self.bits_to_set(cx, w, bits)?;
+                let inner_mixed = self.sort_stop(cx, &out)?;
+                if !matches!(inner_mixed, V::C(CV::Bool(false))) {
+                    match build {
+                        SetBuild::Listed | SetBuild::Tested => {
+                            let ok = self.not(cx, inner_mixed)?;
+                            self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                        }
+                        SetBuild::Lazy => {
+                            return Ok(V::X(Box::new(SetX::Union(V::Set(u, ws)))));
+                        }
+                        SetBuild::Unknown => {
+                            return Err(SetBuild::unknown("UNION", "of mixed kinds"));
+                        }
+                    }
+                }
+                Ok(out)
             }
             sp @ V::Sparse(..) => {
                 let sets = self.sp_members(cx, &sp)?;
-                self.union_guarded(cx, sets)
+                let out = self.union_guarded(cx, sets)?;
+                let inner_mixed = self.sort_stop(cx, &out)?;
+                if !matches!(inner_mixed, V::C(CV::Bool(false))) {
+                    match build {
+                        SetBuild::Listed | SetBuild::Tested => {
+                            let ok = self.not(cx, inner_mixed)?;
+                            self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                        }
+                        SetBuild::Lazy => {
+                            return Ok(V::X(Box::new(SetX::Union(sp))));
+                        }
+                        SetBuild::Unknown => {
+                            return Err(SetBuild::unknown("UNION", "of mixed kinds"));
+                        }
+                    }
+                }
+                Ok(out)
             }
             V::X(sx) => match *sx {
                 SetX::Subset(s) => Ok(s),
@@ -15175,7 +15301,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 SetX::FuncSet(d, c, r) => {
                     Forms::of(r).union(self.forms_in(d)).union(self.forms_in(c))
                 }
-                SetX::Subset(x) => self.forms_in(x),
+                SetX::Subset(x) | SetX::Union(x) => self.forms_in(x),
                 SetX::RecSet(fs) => all(&mut fs.iter().map(|(_, x)| x)),
                 SetX::Guarded(ms) => all(&mut ms.iter().map(|(x, _)| x)),
                 SetX::Cup(a, b) | SetX::Cap(a, b) | SetX::Diff(a, b) | SetX::Filter(a, b) => {
@@ -21475,6 +21601,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(out)
             }
             SetX::Filter(_, filtered) => self.domain_of(cx, filtered),
+            SetX::Union(s) => Err(self.union_outer_fault(s)),
             SetX::Tagged { set, .. } => self.domain_of(cx, set),
         }
     }
@@ -21611,6 +21738,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 SetX::Product(vs) => vs.iter().all(part),
                 SetX::FuncSet(d, c, _) => part(d) && part(c),
                 SetX::Subset(v) => part(v),
+                SetX::Union(_) => false,
                 SetX::RecSet(fs) => fs.iter().all(|(_, v)| part(v)),
                 SetX::Guarded(_) => true,
                 SetX::Cup(a, b) | SetX::Cap(a, b) | SetX::Diff(a, b) | SetX::Filter(a, b) => {
@@ -22672,6 +22800,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         match v {
             V::X(sx) => match &**sx {
                 SetX::Cap(..) | SetX::Diff(..) => !self.const_lazy_evaluates(v),
+                SetX::Union(_) => true,
                 SetX::Cup(a, b) => deferred(a) || deferred(b),
                 SetX::Product(xs) => xs.iter().any(deferred),
                 SetX::FuncSet(d, c, _) => deferred(d) || deferred(c),
@@ -22712,7 +22841,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 SetX::FuncSet(d, c, _) => {
                     Self::is_const_or_deferred(d) && Self::is_const_or_deferred(c)
                 }
-                SetX::Subset(s) => Self::is_const_or_deferred(s),
+                SetX::Subset(s) | SetX::Union(s) => Self::is_const_or_deferred(s),
                 SetX::RecSet(fs) => fs.iter().all(|(_, x)| Self::is_const_or_deferred(x)),
                 SetX::Guarded(ms) => ms
                     .iter()
@@ -22746,7 +22875,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // enumerate the outer intersection or difference lazily via `domain_x` and
                 // `mem` without forcing nested right-hand operands when the enumerated side
                 // yields no element or membership short-circuits
-                SetX::Cap(..) | SetX::Diff(..) | SetX::Cup(..) => self.materialize(cx, &V::X(sx)),
+                SetX::Cap(..) | SetX::Diff(..) | SetX::Cup(..) | SetX::Union(_) => {
+                    self.materialize(cx, &V::X(sx))
+                }
                 SetX::Product(xs) => {
                     let mut out = Vec::with_capacity(xs.len());
                     for x in xs {

@@ -197,6 +197,7 @@ const LAZY_DIFF: u8 = 9;
 const LAZY_UNREDUCED: u8 = 10;
 const LAZY_CAP: u8 = 11;
 const LAZY_FAILED_FILTER: u8 = 12;
+const LAZY_UNION: u8 = 13;
 
 const DEFERRED_EVAL: u8 = 0;
 const DEFERRED_SOURCED: u8 = 1;
@@ -208,8 +209,7 @@ const DEFERRED_UNDEFINED: u8 = 5;
 const ORIG_FILTER: u8 = 0;
 const ORIG_CAP: u8 = 1;
 const ORIG_DIFF: u8 = 2;
-const ORIG_UNION: u8 = 3;
-const ORIG_ENUM: u8 = 4;
+const ORIG_ENUM: u8 = 3;
 
 #[inline]
 fn dom_to_u8(d: Dom) -> u8 {
@@ -379,6 +379,10 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                         buf.push(LAZY_SEQ);
                         encode_value(buf, s, base_ranked, fresh);
                     }
+                    Lazy::Union(s) => {
+                        buf.push(LAZY_UNION);
+                        encode_value(buf, s, base_ranked, fresh);
+                    }
                     Lazy::Cup(a, b, listed) => {
                         buf.push(LAZY_CUP);
                         buf.push(u8::from(listed.known()));
@@ -420,10 +424,6 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                                 buf.push(ORIG_DIFF);
                                 encode_value(buf, a, base_ranked, fresh);
                                 encode_value(buf, b, base_ranked, fresh);
-                            }
-                            Origin::Union(s) => {
-                                buf.push(ORIG_UNION);
-                                encode_value(buf, s, base_ranked, fresh);
                             }
                             Origin::Enum => buf.push(ORIG_ENUM),
                         }
@@ -712,6 +712,9 @@ impl<'a> WireReader<'a> {
                     LAZY_SEQ => {
                         Lazy::Seq(self.value_with_refs(atoms, interner, budget, succ_vars, intern)?)
                     }
+                    LAZY_UNION => Lazy::Union(
+                        self.value_with_refs(atoms, interner, budget, succ_vars, intern)?,
+                    ),
                     LAZY_CUP => {
                         let listed = Listed::of(self.u8() != 0);
                         let a = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
@@ -760,9 +763,6 @@ impl<'a> WireReader<'a> {
                                     .value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                                 Origin::Diff(a, b)
                             }
-                            ORIG_UNION => Origin::Union(
-                                self.value_with_refs(atoms, interner, budget, succ_vars, intern)?,
-                            ),
                             _ => Origin::Enum,
                         };
                         Lazy::Unreduced(budget.items(xs)?, walk, origin)
@@ -1153,7 +1153,7 @@ fn skip_value(r: &mut WireReader<'_>) {
         }
         TAG_LAZY_OTHER => match r.u8() {
             LAZY_NAT | LAZY_INT | LAZY_STRINGS => {}
-            LAZY_SUBSET | LAZY_SEQ => skip_value(r),
+            LAZY_SUBSET | LAZY_SEQ | LAZY_UNION => skip_value(r),
             LAZY_CUP => {
                 let _ = r.u8();
                 skip_value(r);
@@ -1183,7 +1183,7 @@ fn skip_value(r: &mut WireReader<'_>) {
                     skip_value(r);
                 }
                 match r.u8() {
-                    ORIG_FILTER | ORIG_UNION => skip_value(r),
+                    ORIG_FILTER => skip_value(r),
                     ORIG_CAP | ORIG_DIFF => {
                         skip_value(r);
                         skip_value(r);
@@ -1462,7 +1462,7 @@ fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&Rc<Lazy>)) {
                     }
                     visit_lazy_values(held, f);
                 }
-                Lazy::Subset(s) | Lazy::Seq(s) => visit_lazy_values(s, f),
+                Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => visit_lazy_values(s, f),
                 Lazy::FailedFilter(s, passed, _) => {
                     visit_lazy_values(s, f);
                     for x in passed.iter() {
@@ -1492,7 +1492,7 @@ fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&Rc<Lazy>)) {
                         visit_lazy_values(x, f);
                     }
                     match origin {
-                        Origin::Filter(s, _) | Origin::Union(s) => visit_lazy_values(s, f),
+                        Origin::Filter(s, _) => visit_lazy_values(s, f),
                         Origin::Cap(a, b) | Origin::Diff(a, b) => {
                             visit_lazy_values(a, f);
                             visit_lazy_values(b, f);
@@ -2217,7 +2217,7 @@ pub(crate) fn value_holds_opaque(v: &Value) -> bool {
             Lazy::Unreduced(xs, _, origin) => {
                 xs.iter().any(value_holds_opaque)
                     || match origin {
-                        Origin::Filter(s, _) | Origin::Union(s) => value_holds_opaque(s),
+                        Origin::Filter(s, _) => value_holds_opaque(s),
                         Origin::Cap(a, b) | Origin::Diff(a, b) => {
                             value_holds_opaque(a) || value_holds_opaque(b)
                         }
@@ -2225,7 +2225,7 @@ pub(crate) fn value_holds_opaque(v: &Value) -> bool {
                     }
             }
             Lazy::Held(xs, held) => value_holds_opaque(held) || xs.iter().any(value_holds_opaque),
-            Lazy::Subset(s) | Lazy::Seq(s) => value_holds_opaque(s),
+            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => value_holds_opaque(s),
             Lazy::FunSet(a, b) | Lazy::Cup(a, b, _) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 value_holds_opaque(a) || value_holds_opaque(b)
             }
@@ -2259,11 +2259,10 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
                         || value_holds_filter(b)
                         || xs.iter().any(value_holds_filter)
                 }
-                Origin::Union(s) => value_holds_filter(s) || xs.iter().any(value_holds_filter),
                 Origin::Enum => xs.iter().any(value_holds_filter),
             },
             Lazy::Held(xs, held) => value_holds_filter(held) || xs.iter().any(value_holds_filter),
-            Lazy::Subset(s) | Lazy::Seq(s) => value_holds_filter(s),
+            Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => value_holds_filter(s),
             Lazy::FailedFilter(s, passed, _) => {
                 value_holds_filter(s) || passed.iter().any(value_holds_filter)
             }

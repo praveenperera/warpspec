@@ -2985,7 +2985,6 @@ fn let_instance_hygiene_action_labels_and_rec_fn_startup_domain() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
-
 #[test]
 fn cdot_and_enabled_match_tlc_state_levels_and_fairness_subscript() {
     let dir = std::env::temp_dir().join(format!(
@@ -3175,6 +3174,344 @@ fn cdot_and_enabled_match_tlc_state_levels_and_fairness_subscript() {
             "<<\"AC\", 0, 2, 1, 2>>",
         ],
         "F2AC"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn lazy_union_operations_errors_and_parallel_view_match_tlc() {
+    let dir = std::env::temp_dir().join(format!("warpspec_lazy_union_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+
+    let run_inline = |name: &str, tla: &str, cfg: &str, workers: u32| {
+        let p = dir.join(format!("{name}.tla"));
+        let c = dir.join(format!("{name}.cfg"));
+        std::fs::write(&p, tla).expect("write tla");
+        std::fs::write(&c, cfg).expect("write cfg");
+        let opts = Options {
+            workers,
+            ..Options::default()
+        };
+        check(&p, &c, &opts, Limits::default())
+    };
+
+    // Core Lazy::Union operations verified against TLC (all pass: 1 distinct, 2 generated, depth 1)
+    let pass_tla = r#"---- MODULE LazyUnionPass ----
+EXTENDS Naturals, Integers, Sequences, FiniteSets, TLC
+CONSTANTS NULL, M
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+UInt == UNION { Int }
+UNat == UNION { Nat }
+UEmpty == UNION { 1..0 }
+UOne == UNION { 1..1 }
+UFin == UNION { 1..3, 2..4 }
+URing == [
+    slots: UNION { [0..3 -> Int \cup {NULL}] },
+    readers: UNION { [0..3 -> SUBSET {"r1", "r2"}] },
+    writers: UNION { [0..3 -> SUBSET {"w1"}] }
+]
+RingVal == [
+    slots |-> [i \in 0..3 |-> IF i = 0 THEN NULL ELSE i],
+    readers |-> [i \in 0..3 |-> {"r1"}],
+    writers |-> [i \in 0..3 |-> {}]
+]
+Inv ==
+    /\ RingVal \in URing
+    /\ 1 \in UInt
+    /\ -5 \in UInt
+    /\ ~(-1 \in UNat)
+    /\ UFin = {1, 2, 3, 4}
+    /\ Cardinality(UFin) = 4
+    /\ Cardinality(UEmpty) = 0
+    /\ ~IsFiniteSet(UInt)
+    /\ IsFiniteSet(UFin)
+    /\ IsFiniteSet(UEmpty)
+    /\ IsFiniteSet(Seq(UEmpty))
+    /\ IsFiniteSet([UEmpty -> Nat])
+    /\ IsFiniteSet([Nat -> UOne])
+    /\ IsFiniteSet([a : UEmpty, b : Nat])
+    /\ IsFiniteSet(UEmpty \X Nat)
+    /\ {1, 2} \in SUBSET UInt
+    /\ <<1, 2>> \in Seq(UInt)
+    /\ {1} \subseteq UInt
+    /\ (UInt \cap {1, 2}) = {1, 2}
+    /\ 1 \in (UInt \cap UNat)
+    /\ ~(-1 \in (UInt \cap UNat))
+    /\ 1 \in (UInt \ {2})
+    /\ ~(2 \in (UInt \ {2}))
+    /\ 1 \in (UInt \cup {1})
+    /\ [a |-> 1] \in [a : UInt]
+    /\ [i \in 0..1 |-> i] \in [0..1 -> UInt]
+    /\ <<1, 2>> \in (UInt \X UInt)
+    /\ Cardinality([{} -> UInt]) = 1
+    /\ [{} -> UInt] = {<<>>}
+    /\ [UEmpty -> Int] = {<<>>}
+    /\ 1 \in UNION ({ Int } \cup SUBSET {1})
+    /\ ~(M = UInt)
+    /\ <<UNION 1>> # <<>>
+    /\ <<UNION { 1 }>> # <<>>
+    /\ <<UNION { Int }>> # <<>>
+    /\ LET f == [y \in UInt |-> y + 1] IN f[5] = 6 /\ 5 \in DOMAIN f
+====
+"#;
+    let pass_cfg =
+        "INIT Init\nNEXT Next\nCONSTANTS NULL = NULL\nM = M\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let r = run_inline("LazyUnionPass", pass_tla, pass_cfg, 1).expect("LazyUnionPass checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
+    );
+
+    // TLC raises an evaluation error (exit 75) whenever an unlisted UNION is forced, sized,
+    // formatted, compared on the left against a model value, or combined with incomparable sets
+    for (name, inv_expr) in [
+        ("CardUnionInt", "Cardinality(UNION { Int }) = 0"),
+        ("CardUnionNonSet", "Cardinality(UNION { 1 }) = 0"),
+        ("CardUnionScalar", "Cardinality(UNION 1) = 0"),
+        ("FinUnionNonSet", "IsFiniteSet(UNION { 1 })"),
+        ("FinUnionScalar", "IsFiniteSet(UNION 1)"),
+        ("MemUnionNonSet", "1 \\in UNION { 1 }"),
+        ("MemUnionScalar", "1 \\in UNION 1"),
+        ("SubseteqUnionInt", "(UNION { Int }) \\subseteq Int"),
+        ("ToStringUnionInt", "ToString(UNION { Int }) # \"\""),
+        ("LeftModelUnionInt", "(UNION { Int }) = M"),
+        (
+            "CupReducibleFirst",
+            "1 \\in ((UNION { Int }) \\cup {\"a\"})",
+        ),
+        ("CombineIncompTwo", "<<UNION { {1}, {\"a\"} }>> # <<>>"),
+        ("CombineIncompOne", "<<UNION { {1, \"a\"} }>> # <<>>"),
+        ("UnsortedOuterScalar", "1 \\in UNION { {1}, 2 }"),
+        ("UnsortedOuterInt", "1 \\in UNION { {1}, Int }"),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, Integers, Sequences, FiniteSets, TLC\n\
+             CONSTANT M\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {inv_expr}\n====\n"
+        );
+        let r = run_inline(
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nCONSTANT M = M\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            1,
+        )
+        .unwrap_or_else(|e| panic!("{name}: expected InvariantError, got {e:?}"));
+        assert!(
+            matches!(
+                r.verdict,
+                Verdict::InvariantError {
+                    ref invariant,
+                    at: warpspec_interp::InvariantErrorAt::Initial(_),
+                    ..
+                } if invariant == "Inv"
+            ),
+            "{name}: expected initial InvariantError, got {:?}",
+            r.verdict
+        );
+    }
+
+    // Comparing an unlisted UNION against another set declines with MaybeEval (like Nat = {})
+    for (name, inv_expr) in [
+        ("EqUnionSelf", "(UNION { Int }) = (UNION { Int })"),
+        ("EqUnionEmpty", "(UNION { Int }) = {}"),
+        ("EqEmptyUnion", "{} = (UNION { Int })"),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLE x\n\
+             Init == x = 0\nNext == UNCHANGED x\nInv == {inv_expr}\n====\n"
+        );
+        let err = run_inline(
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            1,
+        )
+        .expect_err("unlisted UNION set equality must decline with MaybeEval");
+        assert!(
+            matches!(err, Stop::MaybeEval(_)),
+            "{name}: expected MaybeEval, got {err:?}"
+        );
+    }
+
+    // Storing an unlisted UNION in an initial state variable fails fingerprinting and then
+    // `UnionValue.toString` throws uncaught (exit 255 / InitStep::Unprintable), while storing
+    // one in a successor state fails fingerprinting with NextError (exit 75)
+    let fp_tla = "---- MODULE UnionFp ----\nEXTENDS Integers\nVARIABLE x\n\
+                  Init == x = UNION { Int }\nNext == UNCHANGED x\n====\n";
+    let r = run_inline(
+        "UnionFp",
+        fp_tla,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        1,
+    )
+    .expect("UnionFp checks");
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::InitError {
+                at: warpspec_interp::InitStep::Unprintable,
+                ..
+            }
+        ),
+        "UnionFp: expected InitError(Unprintable), got {:?}",
+        r.verdict
+    );
+
+    let next_fp_tla = "---- MODULE UnionNextFp ----\nEXTENDS Integers\nVARIABLE x\n\
+                       Init == x = 0\nNext == x' = UNION { Int }\n====\n";
+    let r = run_inline(
+        "UnionNextFp",
+        next_fp_tla,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        1,
+    )
+    .expect("UnionNextFp checks");
+    assert!(
+        matches!(r.verdict, Verdict::NextError { .. }),
+        "UnionNextFp: expected NextError, got {:?}",
+        r.verdict
+    );
+
+    // Keeping an unlisted UNION in a state variable omitted from VIEW succeeds in both serial
+    // and multi-worker search (exercising wire encode/decode and skip_value for LAZY_UNION)
+    let view_tla = "---- MODULE UnionViewPar ----\nEXTENDS Naturals, Integers\n\
+                    VARIABLES u, j\n\
+                    Init == u = UNION { [0..1 -> Int] } /\\ j \\in 1..40\n\
+                    Next == u' = u /\\ j' = IF j < 40 THEN j + 1 ELSE 1\n\
+                    View == j\n\
+                    Inv == [i \\in 0..1 |-> j] \\in u\n====\n";
+    let view_cfg = "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for workers in [1u32, 2] {
+        let r = run_inline("UnionViewPar", view_tla, view_cfg, workers)
+            .unwrap_or_else(|e| panic!("UnionViewPar workers={workers}: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Passed, "workers={workers}");
+        assert_eq!(
+            (r.stats.distinct, r.stats.generated, r.stats.depth),
+            (40, 80, 1),
+            "workers={workers}"
+        );
+    }
+
+    // TLC's `UnionValue.deepNormalize` normalizes its outer set even under VIEW, so an
+    // unsorted outer set like `UNION {1, "a"}` fails with InitStep::Unprintable (exit 255)
+    let view_unsorted_tla = "---- MODULE UnionViewUnsorted ----\nEXTENDS Integers\n\
+                             VARIABLES u, x\n\
+                             Init == u = UNION {1, \"a\"} /\\ x = 0\n\
+                             Next == UNCHANGED <<u, x>>\n\
+                             View == x\n====\n";
+    let r = run_inline(
+        "UnionViewUnsorted",
+        view_unsorted_tla,
+        "INIT Init\nNEXT Next\nVIEW View\nCHECK_DEADLOCK FALSE\n",
+        1,
+    )
+    .expect("UnionViewUnsorted checks");
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::InitError {
+                at: warpspec_interp::InitStep::Unprintable,
+                ..
+            }
+        ),
+        "UnionViewUnsorted: expected InitError(Unprintable), got {:?}",
+        r.verdict
+    );
+
+    // Eager `UnionValue.union` compares elements via `equals` rather than `compareTo`, so
+    // `UNION {{SUBSET Nat, SUBSET Int}}` and `UNION {{[1..2 -> Nat], [1..2 -> Int]}}` succeed
+    // without listing the powersets or function sets
+    let eager_eq_tla = "---- MODULE UnionEagerEq ----\nEXTENDS Integers\nVARIABLE x\n\
+                        Init == x = 0\nNext == UNCHANGED x\n\
+                        Inv == x = 0\n\
+                            /\\ <<UNION {{SUBSET Nat, SUBSET Int}}>> # <<>>\n\
+                            /\\ <<UNION {{[1..2 -> Nat], [1..2 -> Int]}}>> # <<>>\n====\n";
+    let r = run_inline(
+        "UnionEagerEq",
+        eager_eq_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        1,
+    )
+    .expect("UnionEagerEq checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    // `1 \in UNION ({{1}} \cup F)` returns TRUE from `{{1}}` without evaluating `F`'s failing
+    // predicate (`SetPredValue.elements()` does not run the predicate in its constructor), whereas
+    // `SUBSET F` lists `F` and `UNION F` advances `F` by one element in their enumerator
+    // constructors, so `SUBSET F` and `UNION F` raise the `Head` fault even before `{{1}}` runs;
+    // when `F`'s first element succeeds, `UNION F`'s constructor stops there and `{{1}}` matches
+    let early_cup_tla = "---- MODULE UnionCupEarly ----\nEXTENDS Naturals, Sequences\n\
+                         VARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n\
+                         F == {s \\in SUBSET {1} : Head(<<>>) = x}\n\
+                         FPass == {s \\in SUBSET {1} : IF s = {} THEN TRUE ELSE Head(<<>>) = x}\n\
+                         Inv == 1 \\in UNION ({{1}} \\cup F)\n\
+                             /\\ 1 \\in UNION ({{1}} \\cup UNION FPass)\n====\n";
+    let r = run_inline(
+        "UnionCupEarly",
+        early_cup_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        1,
+    )
+    .expect("UnionCupEarly checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    for (name, rhs) in [
+        ("UnionCupSubsetF", "SUBSET F"),
+        ("UnionCupNestedUnionF", "UNION F"),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, Sequences\n\
+             VARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n\
+             F == {{s \\in SUBSET {{1}} : Head(<<>>) = x}}\n\
+             Inv == 1 \\in UNION ({{{{1}}}} \\cup {rhs})\n====\n"
+        );
+        let r = run_inline(
+            name,
+            &tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            1,
+        )
+        .unwrap_or_else(|e| panic!("{name}: expected InvariantError, got {e:?}"));
+        assert!(
+            matches!(
+                r.verdict,
+                Verdict::InvariantError {
+                    ref invariant,
+                    at: warpspec_interp::InvariantErrorAt::Initial(_),
+                    ..
+                } if invariant == "Inv"
+            ),
+            "{name}: expected initial InvariantError, got {:?}",
+            r.verdict
+        );
+    }
+
+    // `IsFiniteSet(UNION F)` in Next wraps the outer filter's module fault in TLC's
+    // `FingerprintException` (`NextCause::Eval`, exit 75) rather than `NextCause::Module` (255)
+    let outer_filt_next_tla = "---- MODULE UnionOuterFiltNext ----\nEXTENDS Naturals, Sequences, FiniteSets\n\
+         VARIABLE x\nInit == x = 0\n\
+         Next == x' = IF IsFiniteSet(UNION {s \\in SUBSET {1} : Head(<<>>) = x}) THEN 1 ELSE 2\n====\n";
+    let r = run_inline(
+        "UnionOuterFiltNext",
+        outer_filt_next_tla,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        1,
+    )
+    .expect("UnionOuterFiltNext checks");
+    assert!(
+        matches!(
+            r.verdict,
+            Verdict::NextError {
+                cause: warpspec_interp::NextCause::Eval,
+                ..
+            }
+        ),
+        "UnionOuterFiltNext: expected NextError(Eval), got {:?}",
+        r.verdict
     );
 
     let _ = std::fs::remove_dir_all(&dir);

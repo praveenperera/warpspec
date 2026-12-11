@@ -428,3 +428,152 @@ fn choose_over_nat_and_int_sets_matches_tlc() {
         );
     }
 }
+
+/// TLC keeps `UNION S` lazy (`UnionValue`) unless `S` is a `SetEnumValue` of `SetEnumValue`s:
+/// membership in a record set holding `UNION { [0..3 -> Int \cup {NULL}] }` (as in Disruptor's
+/// `RingBuffer.tla`) succeeds without enumerating `Int`, while forcing an unlisted `UNION`
+/// (`Cardinality(UNION { Int })`, `1 \in UNION { 1 }`, `IsFiniteSet(UNION { 1 })`) raises TLC's
+/// exit 75 evaluation error (confirmed with TLC 2026.11.28)
+#[test]
+fn lazy_union_over_infinite_function_sets_and_refusals_match_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (ring_spec, ring_cfg) = crate::support::write_spec(
+        dir.path(),
+        "LazyUnionRingBuffer",
+        "---- MODULE LazyUnionRingBuffer ----\n\
+         EXTENDS Integers\n\
+         CONSTANTS NULL, Readers, Writers\n\
+         VARIABLE ringbuffer\n\
+         Init == ringbuffer = [\n\
+             slots |-> [i \\in 0..3 |-> NULL],\n\
+             readers |-> [i \\in 0..3 |-> {}],\n\
+             writers |-> [i \\in 0..3 |-> {}]\n\
+         ]\n\
+         Next == ringbuffer' = [ringbuffer EXCEPT !.slots[0] = IF @ = NULL THEN 1 ELSE NULL]\n\
+         TypeOk == ringbuffer \\in [\n\
+             slots: UNION { [0..3 -> Int \\cup {NULL}] },\n\
+             readers: UNION { [0..3 -> SUBSET Readers] },\n\
+             writers: UNION { [0..3 -> SUBSET Writers] }\n\
+         ]\n\
+         ====\n",
+        "INIT Init\nNEXT Next\nCONSTANTS NULL = NULL\nReaders = {r1, r2}\nWriters = {w1}\nINVARIANT TypeOk\nCHECK_DEADLOCK FALSE\n",
+    );
+    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = crate::support::check(&ring_spec, &ring_cfg, b, &[]);
+        assert_eq!(code, Some(0), "LazyUnionRingBuffer on {b}: {v}");
+        assert_eq!(
+            crate::harness::counts(&v),
+            (2, 3, 2),
+            "LazyUnionRingBuffer on {b}: {v}"
+        );
+    }
+
+    for (name, inv_expr) in [
+        ("UnionCardInt", "Cardinality(UNION { Int }) = 0"),
+        ("UnionMemNonSet", "1 \\in UNION { 1 }"),
+        ("UnionFinNonSet", "IsFiniteSet(UNION { 1 })"),
+        ("UnionScalarMem", "1 \\in UNION 1"),
+        ("UnionCombineIncomp", "<<UNION { {1}, {\"a\"} }>> # <<>>"),
+    ] {
+        let (spec, cfg) = crate::support::write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\n\
+                 EXTENDS Integers, FiniteSets\n\
+                 VARIABLE x\n\
+                 Init == x = 0\n\
+                 Next == UNCHANGED x\n\
+                 Inv == {inv_expr}\n\
+                 ====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        for b in [crate::harness::AUTO_COLD, "interp"] {
+            let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
+            assert_eq!(code, Some(75), "{name} on {b}: {v}");
+        }
+    }
+
+    // `~IsFiniteSet(UNION {Nat})` and unused `<<UNION {{}, Nat}>> # <<>>` pass in TLC (exit 0),
+    // while `~IsFiniteSet(UNION {{}, Nat})` exits 75 when `UnionValue.isFinite()` normalizes
+    // `{{}, Nat}`, across every CPU backend (`auto-cold`, `interp`, `jit`, `rustc`)
+    for (name, inv_expr, want_exit) in [
+        (
+            "UnionFinSingletonNat",
+            "x = 0 /\\ ~IsFiniteSet(UNION {Nat})",
+            0,
+        ),
+        (
+            "UnionFinMixedEmptyNat",
+            "x = 0 /\\ ~IsFiniteSet(UNION {{}, Nat})",
+            75,
+        ),
+        (
+            "UnionUnusedMixedEmptyNat",
+            "x = 0 /\\ <<UNION {{}, Nat}>> # <<>>",
+            0,
+        ),
+    ] {
+        let (spec, cfg) = crate::support::write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\n\
+                 EXTENDS Integers, FiniteSets\n\
+                 VARIABLE x\n\
+                 Init == x = 0\n\
+                 Next == x' = x\n\
+                 Inv == {inv_expr}\n\
+                 ====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+            let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
+            assert_eq!(code, Some(want_exit), "{name} on {b}: {v}");
+            if want_exit == 0 {
+                assert_eq!(crate::harness::counts(&v), (1, 2, 1), "{name} on {b}: {v}");
+            }
+        }
+    }
+
+    // `UNION (IF x = 0 THEN {{1}, {"a"}} ELSE {{1}, {"a"}})` (and the different-sized variant
+    // `{{1}, {"a", "b"}}` where outer sets compare by length) have unknown static representation
+    // in compiled staging and exit 75 in TLC (mixed-kind equality during eager `UnionValue.union`);
+    // compiled backends must refuse cleanly (exit 1, kind "generation") rather than pass
+    for (name, inv_expr) in [
+        (
+            "UnionUnknownIfMixed",
+            "x = 0 /\\ <<UNION (IF x = 0 THEN {{1}, {\"a\"}} ELSE {{1}, {\"a\"}})>> # <<>>",
+        ),
+        (
+            "UnionUnknownIfInnerMixed",
+            "x = 0 /\\ <<UNION (IF x = 0 THEN {{1}, {\"a\", \"b\"}} ELSE {{1}, {\"a\", \"b\"}})>> # <<>>",
+        ),
+    ] {
+        let (if_spec, if_cfg) = crate::support::write_spec(
+            dir.path(),
+            name,
+            &format!(
+                "---- MODULE {name} ----\n\
+                 EXTENDS Integers\n\
+                 VARIABLE x\n\
+                 Init == x = 0\n\
+                 Next == x' = x\n\
+                 Inv == {inv_expr}\n\
+                 ====\n"
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        );
+        for b in [crate::harness::AUTO_COLD, "interp"] {
+            let (code, v) = crate::support::check(&if_spec, &if_cfg, b, &[]);
+            assert_eq!(code, Some(75), "{name} on {b}: {v}");
+        }
+        for b in ["jit", "rustc"] {
+            let (code, v) = crate::support::check(&if_spec, &if_cfg, b, &[]);
+            assert_eq!(code, Some(1), "{name} on {b}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{name} on {b}: {v}");
+        }
+    }
+}
