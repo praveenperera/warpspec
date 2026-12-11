@@ -3033,8 +3033,7 @@ impl<'a> Loader<'a> {
             .iter()
             .enumerate()
             .map(|(i, op)| {
-                if op.params.is_empty()
-                    && matches!(op.body, Expr::FuncCons(..))
+                if matches!(op.body, Expr::FuncCons(..))
                     && let Some(&app_id) =
                         self.index
                             .get(&format!("{}{}", op.name, lower::FUNCTION_APP))
@@ -3065,7 +3064,7 @@ impl<'a> Loader<'a> {
                 && !java_clean_ids.contains(&(i as OpId))
                 && (self.copied[i] || !fresh.contains(&self.origins[i].0));
             op.kept = keepable && !op.rec_fn;
-            op.kept_rec_dom = keepable && op.rec_fn;
+            op.kept_rec_dom = keepable && op.rec_fn && op.params.is_empty();
             // a substitution by a variable, or by a constant, costs less to read than to keep
             op.subst = (!op.constant
                 && op.params.is_empty()

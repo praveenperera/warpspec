@@ -602,3 +602,62 @@ fn assertion_exit_depends_on_when_tlc_forces_the_value() {
         assert_eq!(crate::harness::counts(&v), (2, 2, 2));
     }
 }
+
+#[test]
+fn application_targets_and_parameterized_functions_stay_lazy_until_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("PM.tla"),
+        r#"---- MODULE PM ----
+EXTENDS TLC
+CONSTANT a
+f[i \in BOOLEAN] == IF i THEN Assert(FALSE,"boom") ELSE f[~i]
+====
+"#,
+    )
+    .unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCONSTANT m1 = m1\nCHECK_DEADLOCK FALSE\n";
+    for (expr, want, counts) in [
+        (r"P(1)!f = [i \in {TRUE} |-> TRUE]", 14, None),
+        (
+            r#"(IF [i \in {1} |-> Assert(FALSE, "boom")] = <<1>> THEN <<1>> ELSE <<2>>)[1] = 1"#,
+            14,
+            None,
+        ),
+        (r"m1 = f", 0, Some((1, 1, 1))),
+        (
+            r"DOMAIN P(1)!f = BOOLEAN /\ <<f,1>>[2] = 1 /\ ([a |-> g]).a[FALSE] = 1 /\ (LET r == [a |-> f] IN r.a[FALSE] = 1)",
+            0,
+            Some((2, 3, 2)),
+        ),
+    ] {
+        let spec = format!(
+            r#"---- MODULE M ----
+EXTENDS TLC
+CONSTANT m1
+VARIABLE x
+P(a) == INSTANCE PM
+f[i \in BOOLEAN] == IF i THEN Assert(FALSE,"boom") ELSE IF FALSE THEN f[~i] ELSE 1
+g[i \in BOOLEAN] == IF i THEN Assert(FALSE,"boom") ELSE 1
+Init == x = 0
+Next == x' = 1 /\ {expr}
+====
+"#
+        );
+        let (tla, conf) = write_spec(dir.path(), "M", &spec, cfg);
+        for backend in ALL_BACKENDS {
+            let (code, v) = check(&tla, &conf, backend, &[]);
+            assert_eq!(code, Some(want), "{expr} on {backend}: {v}");
+            if let Some(expected) = counts {
+                assert_eq!(
+                    crate::harness::counts(&v),
+                    expected,
+                    "{expr} on {backend}: {v}"
+                );
+            } else {
+                assert_eq!(v["error"]["kind"], "assert");
+                assert_eq!(xs(&v), [0]);
+            }
+        }
+    }
+}

@@ -147,3 +147,39 @@ fn subbags_and_interleaved_bag_counts_match_tlc() {
         Tlc::Passed((1, 2, 1)),
     );
 }
+
+#[test]
+fn bag_cup_compares_from_the_right_key() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCONSTANT m1 = m1\nCHECK_DEADLOCK FALSE\n";
+    let trace = [json!({"x": 0})];
+    for (expr, want) in [
+        (
+            r"IsABag((m1 :> 1) (+) ([n \in Nat |-> n] :> 1))",
+            Tlc::Successor(75, "next_evaluation", &trace),
+        ),
+        (
+            r"IsABag(([n \in Nat |-> n] :> 1) (+) (m1 :> 1))",
+            Tlc::Passed((2, 3, 2)),
+        ),
+        (
+            r"(([i \in 1..0 |-> i] :> 1) (+) ([a |-> 1] :> 1))[[a |-> 1]] = 1",
+            Tlc::Refused,
+        ),
+    ] {
+        let spec = format!(
+            "---- MODULE M ----\nEXTENDS Naturals, TLC, Bags\nCONSTANT m1\nVARIABLE x\nInit == x = 0\nNext == x' = 1 /\\ {expr}\n====\n"
+        );
+        let (tla, conf) = write_spec(dir.path(), "M", &spec, cfg);
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+            let (code, v) = check(&tla, &conf, backend, &[]);
+            // compiled checks decline infinite domains and ambiguous empty functions
+            let expected = if matches!(backend, "jit" | "rustc") {
+                &Tlc::Refused
+            } else {
+                &want
+            };
+            assert_report(&format!("{expr} on {backend}"), code, v, expected);
+        }
+    }
+}

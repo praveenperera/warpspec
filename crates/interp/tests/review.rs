@@ -3548,3 +3548,57 @@ Inv == f[2] = 2
         ]
     );
 }
+
+#[test]
+fn escaped_sibling_keeps_let_effects_memoized() {
+    let r = check_inline(
+        "Escaped",
+        r#"---- MODULE Escaped ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLE x
+Init == x = 0 /\ TLCSet(1, 0)
+Next == x' = x
+Inv == LET r == LET a == [f |-> IF TLCSet(1, TLCGet(1) + 1) THEN [i \in Nat |-> i + x] ELSE <<>>]
+                    g == [j \in Nat |-> a.f[j] + 1]
+                IN <<a.f[1], g>>
+       IN Head(r) + Head(Tail(r))[1] = 2 * x + 3 /\ TLCGet(1) = 1
+===="#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+}
+
+#[test]
+fn fresh_cfg_references_do_not_share_the_recursive_calls_domain() {
+    let r = check_inline(
+        "FreshDomain",
+        r#"---- MODULE FreshDomain ----
+EXTENDS Naturals, TLC
+CONSTANT C(_)
+VARIABLE x
+Early == Print("early", C(2))
+f[i \in Print("domain", 0..2)] == IF i = 0 THEN 0 ELSE C(0) + f[i-1] + 1
+H(k) == f[k]
+Init == x = Early
+Next == x' = x
+===="#,
+        "INIT Init\nNEXT Next\nCONSTANT C <- H\n",
+        &Options::default(),
+    )
+    .unwrap();
+    assert_eq!(r.verdict, Verdict::Passed);
+    let domain = vec!["\"domain\"".to_string(), "0..2".to_string()];
+    assert_eq!(
+        r.prints,
+        [
+            domain.clone(),
+            domain.clone(),
+            domain.clone(),
+            vec!["\"early\"".into(), "2".into()],
+            domain,
+        ]
+    );
+}

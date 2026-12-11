@@ -9,12 +9,12 @@
 //! enabled mask), guards that read primed variables, and the primed assignments
 
 use crate::cv::{CV, EVAL_ERROR, R};
-use crate::stage::Raise;
 use crate::stage::{
     AssignedSet, Bind, CacheId, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN,
     Fresh, Gen, Kind, MAX_CALL_DEPTH, OriginTree, SetX, V, ViewNorm, WITNESS_ELEMS, bind,
     bound_before_enabled, instance_role, is_fresh, lookup,
 };
+use crate::stage::{LazyFrom, Raise};
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def, InstanceRole};
@@ -2624,14 +2624,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
         br: Cx,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
-        if let Some(Bind::Lazy(a, e2, _)) = lookup(env, n) {
+        if let Some(Bind::Lazy(a, e2, from)) = lookup(env, n) {
             let e2 = e2.clone();
             let mut br = br;
-            if instance_role(env, n) == Some(InstanceRole::SubstitutedCopy) {
+            let substituted = instance_role(env, n) == Some(InstanceRole::SubstitutedCopy);
+            if substituted || matches!(from, LazyFrom::ActionLet) {
                 let display = warpspec_syntax::lower::strip_hygiene_suffix(n);
                 br.label.push(display.to_string());
                 br.act.enter(display);
-                br.act.fixed = true;
+                br.act.fixed |= substituted;
                 self.note_action(&br);
             }
             if !bound_before_enabled(env, n, &br) {

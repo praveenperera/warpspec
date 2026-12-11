@@ -1428,7 +1428,7 @@ fn value_matches_json(val: &Value, expected: &Json, budget: Budget<'_>) -> bool 
     if let Value::LazyFun(id) = val {
         return budget
             .lazy_eval()
-            .and_then(|ev| ev.fun_materialize(**id))
+            .and_then(|ev| ev.fun_materialize(*id))
             .is_ok_and(|mat| value_matches_json(&mat, expected, budget));
     }
     match expected {

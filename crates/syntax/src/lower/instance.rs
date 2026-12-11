@@ -416,7 +416,7 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
             if let Some(by) = m.wrapped_by.get(&d.name) {
                 wrapped_by.push((name.clone(), by.clone()));
             }
-            let role = if declared.is_empty() {
+            let role = if declared.is_empty() || d.instance == InstanceRole::Substitution {
                 d.instance
             } else {
                 InstanceRole::SubstitutedCopy

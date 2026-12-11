@@ -330,6 +330,22 @@ Inv == y < 2
     let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
     let cases = [
         (
+            "renamed zero-argument local",
+            r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE y
+Init == y = 0
+Next == LET Len == y' = y + 2
+            I == INSTANCE SeqM WITH N <- 1
+        IN Len
+Inv == y < 2
+====
+"#,
+            "SeqM",
+            "---- MODULE SeqM ----\nEXTENDS Sequences\nCONSTANT N\nF == Len(<<N, N>>)\n====\n",
+            "Len",
+        ),
+        (
             "renamed local",
             r#"---- MODULE M ----
 EXTENDS Naturals

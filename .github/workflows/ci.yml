@@ -213,6 +213,7 @@ jobs:
         env:
           WARPSPEC_TEST_CACHE_DIR: ${{ runner.temp }}/cli-test-cache
         run: |
+          set -o pipefail
           cases=(
             bag_dispatch::subbags_and_interleaved_bag_counts_match_tlc
             gen_error_class::assertion_exit_depends_on_when_tlc_forces_the_value

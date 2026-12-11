@@ -822,9 +822,11 @@ impl<'p> Machine<'p> {
                     .peekable();
                 let mut entries = Vec::new();
                 while let (Some((a, _)), Some((b, _))) = (left.peek(), right.peek()) {
-                    let entry = match cmp(a, b, budget)? {
-                        Ordering::Less => left.next().unwrap(),
-                        Ordering::Greater => right.next().unwrap(),
+                    // TLC calls equals on the right key. Conversion can fail on
+                    // that side alone, for example a lazy key and a model value
+                    let entry = match cmp(b, a, budget)? {
+                        Ordering::Greater => left.next().unwrap(),
+                        Ordering::Less => right.next().unwrap(),
                         Ordering::Equal => {
                             let (key, l) = left.next().unwrap();
                             let (_, r) = right.next().unwrap();
@@ -1197,7 +1199,7 @@ impl<'p> Machine<'p> {
         let g_mat;
         let g = match g {
             Value::LazyFun(id) => {
-                g_mat = budget.lazy_eval()?.fun_materialize(**id)?;
+                g_mat = budget.lazy_eval()?.fun_materialize(*id)?;
                 &g_mat
             }
             other => other,
@@ -1245,7 +1247,7 @@ impl<'p> Machine<'p> {
             let e_mat;
             let e = match e {
                 Value::LazyFun(id) => {
-                    e_mat = budget.lazy_eval()?.fun_materialize(**id)?;
+                    e_mat = budget.lazy_eval()?.fun_materialize(*id)?;
                     &e_mat
                 }
                 other => other,
@@ -1819,7 +1821,7 @@ impl<'p> Machine<'p> {
                         .iter()
                         .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?,
                     Value::LazyFun(id) => {
-                        let mat = self.budget().lazy_eval()?.fun_materialize(**id)?;
+                        let mat = self.budget().lazy_eval()?.fun_materialize(*id)?;
                         self.svg_attrs_order_holds(&mat)?;
                     }
                     _ => {}
@@ -3246,7 +3248,7 @@ fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
         Value::Rec(fs) => Ok(fs.iter().all(|(_, x)| pos_int(x))),
         Value::Fun(kv, _) => Ok(kv.iter().all(|(_, x)| pos_int(x))),
         Value::LazyFun(id) => {
-            let mat = budget.lazy_eval()?.fun_materialize(**id)?;
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             is_a_bag(&mat, budget)
         }
         _ => Ok(false),
@@ -3260,7 +3262,7 @@ fn is_a_bag(v: &Value, budget: Budget<'_>) -> R<bool> {
 /// rather than word TLC's error
 fn is_injective(v: &Value, budget: Budget<'_>) -> R<bool> {
     if let Value::LazyFun(id) = v {
-        let mat = budget.lazy_eval()?.fun_materialize(**id)?;
+        let mat = budget.lazy_eval()?.fun_materialize(*id)?;
         return is_injective(&mat, budget);
     }
     let values: Vec<&Value> = match v {

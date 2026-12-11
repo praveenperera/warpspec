@@ -1323,6 +1323,8 @@ pub struct Cx {
     /// parts are then tested against its domain sets, as TLC tests them without sorting
     /// those sets
     pub(crate) applied_at_key: Option<*const Bound>,
+    /// TLC keeps constructors inside an application target lazy, including in its guards
+    pub(crate) keep_lazy: bool,
     /// Binding the domain sets of a constructor TLC applies at a key without building it,
     /// so it never sorts a set literal among them
     pub(crate) unsorted_domains: bool,
@@ -1552,12 +1554,19 @@ pub(crate) struct BranchSetReps {
     nested: HashMap<String, NestedReps>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConstructorUse {
+    Value,
+    AtKey,
+    Compare,
+}
+
 /// Whether TLC's `Tool.eval` eagerly materializes a `[x \in S |-> e]` constructor (`toFcnRcd`
 /// while `hasSource()` holds) or leaves it as a lazy `FcnLambdaValue`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DomEagerness {
-    /// Recursive functions bypass Tool.eval's eager conversion even over reducible sets
-    Recursive,
+    /// A comparison forces a lazy function after Tool.eval has returned it
+    Forced,
     /// Every bound set is statically known to be `Reducible` (`SetEnumValue` or
     /// `IntervalValue`), so TLC calls `toFcnRcd()` immediately with `hasSource() == true`
     Eager,
@@ -2731,6 +2740,8 @@ fn conds_disjoint(p: &[String], q: &[String]) -> bool {
 pub enum LazyFrom {
     Expr,
     Action,
+    /// An action definition has a display name even when it takes no arguments
+    ActionLet,
     CallArg(Rc<RefCell<Option<V>>>),
 }
 
@@ -6623,7 +6634,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         f: impl FnOnce(&mut Cx) -> R<T>,
     ) -> R<T> {
         match eagerness {
-            DomEagerness::Recursive => f(cx),
+            DomEagerness::Forced => f(cx),
             DomEagerness::Eager if cx.fast_tool => f(cx),
             DomEagerness::Eager => self.demote_all(cx, f),
             DomEagerness::Lazy | DomEagerness::Unknown => {
@@ -24793,6 +24804,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         use V::C;
         // binders over sets of interned values loop at run time
         if self.interned()
+            && !matches!(e, Ast::FuncCons(_, body) if cx.keep_lazy || self.recursive_entry(env, body))
             && matches!(
                 e,
                 Ast::Quant(..)
@@ -25691,12 +25703,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     fn constructor_eagerness(
         &self,
+        cx: &Cx,
         env: &Env<'a>,
         body: &'a Ast,
         domain: DomEagerness,
     ) -> DomEagerness {
-        if domain == DomEagerness::Eager && self.recursive_entry(env, body) {
-            DomEagerness::Recursive
+        if cx.keep_lazy || self.recursive_entry(env, body) {
+            DomEagerness::Lazy
         } else {
             domain
         }
@@ -25732,7 +25745,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let hi_v = if matches!(lo_v, V::C(CV::Int(1))) {
                 let n = self.int_of(cx, hi_v)?;
                 if matches!(n, V::I(_)) {
-                    let eagerness = self.constructor_eagerness(env, body, DomEagerness::Eager);
+                    let eagerness = self.constructor_eagerness(cx, env, body, DomEagerness::Eager);
                     let v = self.with_func_body(cx, eagerness, |cx| {
                         self.seq_cons_of(cx, env, name, n, body)
                     })?;
@@ -25755,7 +25768,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         } else {
             self.bound_sets(cx, env, bounds)?
         };
-        self.build_func_cons(cx, env, bounds, body, sets, intv, applied_at_key)
+        let usage = if applied_at_key {
+            ConstructorUse::AtKey
+        } else {
+            ConstructorUse::Value
+        };
+        self.build_func_cons(cx, env, bounds, body, sets, intv, usage)
     }
 
     /// Each bound's set, evaluated once per set written: a bound that shares the set of the
@@ -25798,12 +25816,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         body: &'a Ast,
         sets: Vec<V>,
         mut intv: Intv,
-        applied_at_key: bool,
+        usage: ConstructorUse,
     ) -> R<V> {
         use V::C;
         let one_group = matches!(bounds, [b] if b.tuple || b.names.len() == 1);
-        let eagerness =
-            self.constructor_eagerness(env, body, self.func_dom_eagerness(cx, env, bounds, &sets));
+        let domain = self.func_dom_eagerness(cx, env, bounds, &sets);
+        let eagerness = if usage == ConstructorUse::Compare && domain == DomEagerness::Eager {
+            DomEagerness::Forced
+        } else {
+            self.constructor_eagerness(cx, env, body, domain)
+        };
         let is_lazy = eagerness == DomEagerness::Lazy;
         let part_sets = || -> Vec<V> {
             let mut out = Vec::new();
@@ -25819,7 +25841,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             out
         };
         let mut kv = Vec::new();
-        let sorted = std::mem::replace(&mut cx.unsorted_domains, applied_at_key);
+        let sorted = std::mem::replace(&mut cx.unsorted_domains, usage == ConstructorUse::AtKey);
         let combos = self.bindings_of_sets(cx, env, bounds, &sets, false);
         cx.unsorted_domains = sorted;
         let combos = combos?;
@@ -26208,8 +26230,27 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if let Some((at, elems)) = picked(f, args) {
             return self.apply_picked(cx, fenv, at, &elems, then);
         }
+        // under KeepLazy a field projected from a record can itself be applied
+        // without forcing its other entries. Do not replay a cached record's effects
+        if let Ast::Field(record, field) = f
+            && let Some((Ast::Record(fields), scope)) = self.set_form_env(fenv, record)
+            && let [(name, member)] = fields.as_slice()
+            && name == field
+            && (matches!(**record, Ast::Record(_))
+                || matches!(&**record, Ast::Ident(n) if matches!(lookup(fenv, n), Some(Bind::Lazy(_, _, LazyFrom::Expr))))
+                    && !self.reaches_rt_ops(member, &scope))
+            && matches!(
+                self.lazy_fn(cx, &scope, member, 0)?,
+                Some((_, LazyFn::Cons(_), _, _))
+            )
+        {
+            return self.apply_then(cx, env, &scope, member, args, then);
+        }
         let Some((lenv, lazy, hops, global_ids)) = self.lazy_fn(cx, fenv, f, 0)? else {
-            let fv = self.ev(cx, fenv, f)?;
+            let was = std::mem::replace(&mut cx.keep_lazy, true);
+            let fv = self.ev(cx, fenv, f);
+            cx.keep_lazy = was;
+            let fv = fv?;
             let fv_orig = std::mem::take(&mut cx.fn_origins);
             let (v, orig) = self.apply_args_with_orig(cx, env, &fv, args, &fv_orig)?;
             let (out, orig) = self.apply_rest_with_orig(cx, v, then, orig)?;
@@ -26221,7 +26262,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return Err(format!("calls nest past {MAX_CALL_DEPTH}"));
         }
         self.depth.set(d + hops);
-        let arm = |cx: &mut Cx, x: &'a Ast| self.apply_then(cx, env, &lenv, x, args, then);
+        let outer = cx.keep_lazy;
+        let arm = |cx: &mut Cx, x: &'a Ast| {
+            cx.keep_lazy = outer;
+            let v = self.apply_then(cx, env, &lenv, x, args, then);
+            cx.keep_lazy = true;
+            v
+        };
+        if matches!(lazy, LazyFn::If(..) | LazyFn::Case(..)) {
+            cx.keep_lazy = true;
+        }
         let r = match lazy {
             LazyFn::Cons(cons) => {
                 self.key_values(cx, env, &lenv, cons.bounds, args)
@@ -26250,6 +26300,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 self.apply_except_val(cx, ev_val.clone(), &more)
             }
         };
+        cx.keep_lazy = outer;
         self.depth.set(d);
         r
     }
@@ -26688,6 +26739,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 for elem in elems {
                     self.ev_unforced(cx, env, elem)?;
                 }
+            }
+            _ if let Some((scope, LazyFn::Cons(cons), _, _)) = self.lazy_fn(cx, env, x, 0)?
+                && self.recursive_entry(&scope, cons.body) =>
+            {
+                self.bound_sets(cx, &scope, cons.bounds)?;
             }
             _ => {
                 self.ev(cx, env, x)?;
@@ -27460,7 +27516,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 sets,
                 intv,
             } => match then.split_first() {
-                None => self.build_func_cons(cx, &env, cons.bounds, cons.body, sets, intv, false),
+                None => self.build_func_cons(
+                    cx,
+                    &env,
+                    cons.bounds,
+                    cons.body,
+                    sets,
+                    intv,
+                    ConstructorUse::Value,
+                ),
                 Some(((aenv, aargs), rest)) => {
                     let mut ks = Vec::with_capacity(aargs.len());
                     for a in *aargs {
@@ -30521,7 +30585,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     /// Binds a `LET` walked as an action, whose zero-arg definitions re-evaluate volatile
     /// register reads and effects at each use (matching TLC's `getNextStates`)
     pub fn bind_action_let(&self, env: &Env<'a>, defs: &'a [Rc<Def>]) -> Env<'a> {
-        self.bind_let_from(env, defs, LazyFrom::Action)
+        self.bind_let_from(env, defs, LazyFrom::ActionLet)
     }
 
     fn bind_let_from(&self, env: &Env<'a>, defs: &'a [Rc<Def>], from: LazyFrom) -> Env<'a> {
@@ -30653,6 +30717,22 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             ));
         }
         Ok(V::Set(u, ws))
+    }
+
+    /// A lambda whose left-hand equals method forces it after the right operand is evaluated
+    fn comparison_lambda(
+        &self,
+        cx: &Cx,
+        env: &Env<'a>,
+        operand: &'a Ast,
+    ) -> Option<(Env<'a>, Cons<'a>)> {
+        if let Ast::Let(defs, inner) = operand {
+            return self.comparison_lambda(cx, &self.bind_let(env, defs), inner);
+        }
+        let (scope, LazyFn::Cons(cons), _, _) = self.lazy_fn(cx, env, operand, 0).ok()?? else {
+            return None;
+        };
+        (cx.keep_lazy || self.recursive_entry(&scope, cons.body)).then_some((scope, cons))
     }
 
     fn bin(&self, cx: &mut Cx, env: &Env<'a>, op: &str, a: &'a Ast, b: &'a Ast) -> R<V> {
@@ -30796,9 +30876,44 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             let y_lazy = cx.lazy_dom.take();
             let y_orig = std::mem::take(&mut cx.fn_origins);
             (x, x_orig, y, y_lazy, y_orig)
+        } else if matches!(op, "=" | "#" | "/=")
+            && let Some((scope, cons)) = self.comparison_lambda(cx, env, a)
+        {
+            let (sets, intv) = if let [bound] = cons.bounds
+                && (bound.tuple || bound.names.len() == 1)
+            {
+                let (set, intv) = self.ev_set_with_intv(cx, &scope, &bound.set, 0)?;
+                (vec![set], intv)
+            } else {
+                (self.bound_sets(cx, &scope, cons.bounds)?, Intv::No)
+            };
+            let y = self.ev(cx, env, b)?;
+            let y_lazy = cx.lazy_dom.take();
+            let y_orig = std::mem::take(&mut cx.fn_origins);
+            let x = self.build_func_cons(
+                cx,
+                &scope,
+                cons.bounds,
+                cons.body,
+                sets,
+                intv,
+                ConstructorUse::Compare,
+            )?;
+            let x_orig = std::mem::take(&mut cx.fn_origins);
+            cx.lazy_dom = None;
+            (x, x_orig, y, y_lazy, y_orig)
         } else {
             let x = self.ev(cx, env, a)?;
             let x_orig = std::mem::take(&mut cx.fn_origins);
+            if matches!(op, "=" | "#" | "/=")
+                && matches!(&x, C(CV::Model(m)) if model_type(m).is_none())
+                && let Some((scope, cons)) = self.comparison_lambda(cx, env, b)
+            {
+                self.bound_sets(cx, &scope, cons.bounds)?;
+                cx.lazy_dom = None;
+                cx.fn_origins = OriginTree::default();
+                return Ok(C(CV::Bool(op != "=")));
+            }
             let y = self.ev(cx, env, b)?;
             let y_lazy = cx.lazy_dom.take();
             let y_orig = std::mem::take(&mut cx.fn_origins);

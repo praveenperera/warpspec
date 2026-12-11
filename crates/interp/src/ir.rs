@@ -177,7 +177,7 @@ pub struct OpDef {
     /// Whether this operator was written in a bundled standard or library module, some of whose
     /// operators TLC computes in Java rather than unfolding in `processConfigProps`
     pub library: bool,
-    /// Whether this zero-argument definition is a recursive function definition (`f[x \in S] == e`),
+    /// Whether this definition is a recursive function, including parameterized instances,
     /// which TLC represents as a lazy `FcnLambdaValue` (`OPCODE_rfs`) and never eagerly builds at startup
     pub rec_fn: bool,
     /// Whether a constant recursive function definition caches its evaluated domain sets at startup

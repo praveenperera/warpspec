@@ -1684,7 +1684,7 @@ pub(crate) fn permute(
 /// infinite set is TLC's error
 fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
     if let Value::LazyFun(id) = v {
-        return budget.lazy_eval()?.fun_materialize(*id);
+        return budget.lazy_eval()?.fun_materialize(id);
     }
     let Value::Lazy(l) = &v else {
         return Ok(v);

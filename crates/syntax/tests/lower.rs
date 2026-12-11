@@ -1507,3 +1507,24 @@ fn same_named_instance_copies_keep_their_own_substitution_scope() {
     assert_eq!(copies[0].instance, InstanceRole::SubstitutedCopy);
     assert_eq!(copies[1].instance, InstanceRole::Plain);
 }
+
+#[test]
+fn nested_instance_preserves_substitution_bindings() {
+    use lower::InstanceRole;
+    let inner = lower_src("---- MODULE Test ----\nCONSTANT c\nA == c\n====\n");
+    let mut outer = lower_src("---- MODULE Test ----\nCONSTANT x\n====\n");
+    let inst = |name: &str, param: &str, value| Instance {
+        name: name.into(),
+        params: Vec::new(),
+        module: "Test".into(),
+        subs: vec![(param.into(), value)],
+        local: true,
+    };
+    outer.defs = lower::expand(&inst("J", "c", id("x")), &[inner])
+        .unwrap()
+        .defs;
+    let out = lower::expand(&inst("I", "x", Ast::Num(1)), &[outer]).unwrap();
+    assert_eq!(out.defs[1].name, "I!J!__sub_c");
+    assert_eq!(out.defs[1].instance, InstanceRole::Substitution);
+    assert_eq!(out.defs[2].instance, InstanceRole::SubstitutedCopy);
+}

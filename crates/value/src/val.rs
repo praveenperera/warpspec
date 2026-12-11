@@ -509,7 +509,7 @@ pub enum Value {
     /// [`Dom::Interval`] only when its keys are consecutive integers
     Fun(Items<(Value, Value)>, Dom),
     /// A function TLC keeps unbuilt (`FcnLambdaValue`), held as an opaque evaluator handle
-    LazyFun(Rc<LazyFunId>),
+    LazyFun(LazyFunId),
     /// A set not listed
     Lazy(Rc<Lazy>),
 }
@@ -590,7 +590,7 @@ pub enum Lazy {
     /// must (to size, compare, write, enumerate or fingerprint it)
     Union(Value),
     /// `{x \in S : P}` kept lazy (`SetPredValue`) as an opaque evaluator handle
-    Filter(Rc<LazyFilterId>),
+    Filter(LazyFilterId),
     /// A set TLC keeps lazy until it must normalize it (`{x \in S : P}` over an `S` that is
     /// no set enumeration or interval, `S \cap T` with neither one, and `S \ T` with `S` no
     /// one), listed as the interpreter built it, in the order [`Walk`] says, with the sets
@@ -988,7 +988,7 @@ impl Value {
             Value::Fun(kv, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
                 budget.items_from(kv.len(), kv.iter().map(|(k, _)| k.clone()))?,
             )),
-            Value::LazyFun(id) => budget.lazy_eval()?.fun_domain(**id),
+            Value::LazyFun(id) => budget.lazy_eval()?.fun_domain(*id),
             v => Err(Fault::eval(format!(
                 "Attempted to compute the domain of {} {}, which is not a function",
                 v.describe(),
@@ -1009,7 +1009,7 @@ impl Value {
                 budget.collect(fs.iter().map(|(a, v)| (Value::Str(a.clone()), v.clone())))?
             }
             Value::Fun(kv, _) => budget.vec_of(kv)?,
-            Value::LazyFun(id) => return budget.lazy_eval()?.fun_materialize(**id)?.graph(budget),
+            Value::LazyFun(id) => return budget.lazy_eval()?.fun_materialize(*id)?.graph(budget),
             _ => return Ok(None),
         }))
     }
@@ -1055,7 +1055,7 @@ impl Value {
                 }
                 Ok(None)
             }
-            Value::LazyFun(id) => budget.lazy_eval()?.fun_select(**id, k),
+            Value::LazyFun(id) => budget.lazy_eval()?.fun_select(*id, k),
             v => Err(Fault::eval(format!(
                 "Attempted to apply {} {v} to an argument, which is not a function",
                 v.describe()
@@ -1145,7 +1145,7 @@ impl Value {
                 out.push(')');
             }
             Value::LazyFun(id) => match mode {
-                Writing::Strict(budget) => match budget.lazy_eval()?.fun_materialize(**id) {
+                Writing::Strict(budget) => match budget.lazy_eval()?.fun_materialize(*id) {
                     Ok(v) => {
                         if holds_multi_field_record(&v) {
                             return Err(Fault::unsupported(
@@ -1586,7 +1586,7 @@ fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Opt
             let _ = tlc_size(a, budget)?;
             Ok(None)
         }
-        Lazy::Filter(id) => budget.lazy_eval()?.filter_materialize(**id).map(Some),
+        Lazy::Filter(id) => budget.lazy_eval()?.filter_materialize(*id).map(Some),
         Lazy::FailedFilter(_, _, err) => Err(err.to_fault()),
         Lazy::Subset(_) => {
             let _ = tlc_size(a, budget)?;
@@ -1638,15 +1638,15 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
         // comparing `[n \in Nat |-> n]` against an untyped model value raises, whereas the
         // reverse dispatches `ModelValue.compareTo` and returns `Less`
         (Value::LazyFun(id), _) => {
-            let mat = budget.lazy_eval()?.fun_materialize(**id)?;
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             cmp(&mat, b, budget)
         }
         // TLC's `SetPredValue.compareTo` converts `this` before inspecting `obj`
         (Value::Lazy(l), _) if !b.is_set() && matches!(**l, Lazy::Filter(_)) => {
-            let Lazy::Filter(id) = &**l else {
+            let Lazy::Filter(id) = **l else {
                 unreachable!()
             };
-            let mat = budget.lazy_eval()?.filter_materialize(**id)?;
+            let mat = budget.lazy_eval()?.filter_materialize(id)?;
             cmp(&mat, b, budget)
         }
         (Value::Lazy(l), Value::Model(m)) if left_lazy_converts_before_model(l) => {
@@ -1740,7 +1740,7 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             Ok(Ordering::Equal)
         }
         (_, Value::LazyFun(id)) if a.is_fcn() => {
-            let mat = budget.lazy_eval()?.fun_materialize(**id)?;
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             cmp(a, &mat, budget)
         }
         _ if a.is_fcn() && b.is_fcn() => {
@@ -1856,15 +1856,15 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         // `[n \in Nat |-> n] = M` raises even when `M` is an untyped model value, whereas
         // `M = [n \in Nat |-> n]` dispatches `ModelValue.equals` and returns `FALSE`
         (Value::LazyFun(id), _) => {
-            let mat = budget.lazy_eval()?.fun_materialize(**id)?;
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             eq(&mat, b, budget)
         }
         // TLC's `SetPredValue.equals` converts `this` before inspecting `obj`
         (Value::Lazy(l), _) if !b.is_set() && matches!(**l, Lazy::Filter(_)) => {
-            let Lazy::Filter(id) = &**l else {
+            let Lazy::Filter(id) = **l else {
                 unreachable!()
             };
-            let mat = budget.lazy_eval()?.filter_materialize(**id)?;
+            let mat = budget.lazy_eval()?.filter_materialize(id)?;
             eq(&mat, b, budget)
         }
         (Value::Lazy(l), Value::Model(m)) if left_lazy_converts_before_model(l) => {
@@ -1925,7 +1925,7 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             Ok(true)
         }
         (_, Value::LazyFun(id)) if a.is_fcn() => {
-            let mat = budget.lazy_eval()?.fun_materialize(**id)?;
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             eq(a, &mat, budget)
         }
         _ if a.is_fcn() && b.is_fcn() => {
@@ -2008,15 +2008,15 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
         _ => false,
     };
     if let Value::Lazy(x) = a
-        && let Lazy::Filter(id) = &**x
+        && let Lazy::Filter(id) = **x
     {
-        let ma = budget.lazy_eval()?.filter_materialize(**id)?;
+        let ma = budget.lazy_eval()?.filter_materialize(id)?;
         return eq(&ma, b, budget);
     }
     if let Value::Lazy(y) = b
-        && let Lazy::Filter(id) = &**y
+        && let Lazy::Filter(id) = **y
     {
-        let mb = budget.lazy_eval()?.filter_materialize(**id)?;
+        let mb = budget.lazy_eval()?.filter_materialize(id)?;
         return eq(a, &mb, budget);
     }
     match (a, b) {
@@ -2312,7 +2312,7 @@ pub fn finite(l: &Lazy, budget: Budget<'_>) -> R<bool> {
             true
         }
         Lazy::Filter(id) => {
-            let base = budget.lazy_eval()?.filter_base(**id)?;
+            let base = budget.lazy_eval()?.filter_base(*id)?;
             if !finite_val(&base, budget)? {
                 return Err(Fault::eval(format!(
                     "Attempted to check if expression of form {{x \\in S : p(x)}} is a finite set, but cannot check if S:\n{base}\nis finite."
@@ -2448,7 +2448,7 @@ fn write_strict_lazy(out: &mut String, l: &Lazy, budget: Budget<'_>) -> R<()> {
             }
             listed(out)
         }
-        Lazy::Filter(id) => match budget.lazy_eval()?.filter_materialize(**id) {
+        Lazy::Filter(id) => match budget.lazy_eval()?.filter_materialize(*id) {
             Ok(v) => {
                 if holds_multi_field_record(&v) {
                     return Err(Fault::unsupported(
@@ -2640,7 +2640,7 @@ pub fn tlc_size(v: &Value, budget: Budget<'_>) -> R<u64> {
         }
         Lazy::Filter(id) => Ok(budget
             .lazy_eval()?
-            .filter_materialize(**id)?
+            .filter_materialize(*id)?
             .members(budget)?
             .len() as u64),
         Lazy::Subset(s) => match tlc_size(s, budget)? {
@@ -2767,7 +2767,7 @@ pub fn tlc_is_empty(v: &Value, budget: Budget<'_>) -> R<bool> {
             let eb = tlc_is_empty(b, budget)?;
             Ok(ea && eb)
         }
-        Lazy::Filter(id) => budget.lazy_eval()?.filter_is_empty(**id),
+        Lazy::Filter(id) => budget.lazy_eval()?.filter_is_empty(*id),
         // TLC's SetCupValue/SetCapValue/SetDiffValue Enumerator constructors fail immediately
         // when the required enumerable operand(s) are not Enumerable
         Lazy::Cup(a, b, _) => {
@@ -3090,7 +3090,7 @@ pub fn definitely_non_enumerable(v: &Value, budget: Budget<'_>) -> R<bool> {
             Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => Ok(true),
             Lazy::Interval(..) | Lazy::Unreduced(..) | Lazy::Held(..) => Ok(false),
             Lazy::Filter(id) => {
-                let base = budget.lazy_eval()?.filter_base(**id)?;
+                let base = budget.lazy_eval()?.filter_base(*id)?;
                 definitely_non_enumerable(&base, budget)
             }
             Lazy::Subset(s) => definitely_non_enumerable(s, budget),
@@ -3231,7 +3231,7 @@ fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
             Ok(())
         }
         Value::LazyFun(id) => {
-            let mut built = budget.lazy_eval()?.fun_materialize(**id)?;
+            let mut built = budget.lazy_eval()?.fun_materialize(*id)?;
             normalize_for_fingerprint(&mut built, budget)?;
             *v = built;
             Ok(())
@@ -3267,7 +3267,7 @@ fn normalize_for_fingerprint(v: &mut Value, budget: Budget<'_>) -> R<()> {
                     )));
                 }
                 Lazy::Filter(id) => {
-                    let mut listed = budget.lazy_eval()?.filter_materialize(**id)?;
+                    let mut listed = budget.lazy_eval()?.filter_materialize(*id)?;
                     normalize_for_fingerprint(&mut listed, budget)?;
                     let Value::Set(xs) = listed else {
                         unreachable!("a lazy filter lists to a set");
@@ -3691,7 +3691,7 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         return Ok(Value::Set(xs.clone()));
     }
     if let Lazy::Filter(id) = l {
-        return budget.lazy_eval()?.filter_materialize(**id);
+        return budget.lazy_eval()?.filter_materialize(*id);
     }
     if let Lazy::FailedFilter(_, _, err) = l {
         return Err(err.to_fault());
@@ -4126,7 +4126,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             if let Value::LazyFun(id) = x {
                 let mat = budget
                     .lazy_eval()?
-                    .fun_materialize(**id)
+                    .fun_materialize(*id)
                     .map_err(Fault::demote_module)?;
                 return lazy_member(&mat, l, s, budget);
             }
@@ -4147,7 +4147,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             Value::LazyFun(id) => {
                 let mat = budget
                     .lazy_eval()?
-                    .fun_materialize(**id)
+                    .fun_materialize(*id)
                     .map_err(Fault::demote_module)?;
                 lazy_member(&mat, l, s, budget)
             }
@@ -4187,7 +4187,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             && !member(x, b, budget).map_err(Fault::demote_module)?),
         Lazy::Filter(id) => budget
             .lazy_eval()?
-            .filter_member(**id, x)
+            .filter_member(*id, x)
             .map_err(Fault::demote_module),
         Lazy::Unreduced(xs, walk, origin) => unreduced_member(x, xs, *walk, origin, s, budget),
         Lazy::Union(sets) => union_member(x, sets, budget),
@@ -4205,7 +4205,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             Value::LazyFun(id) => {
                 let mat = budget
                     .lazy_eval()?
-                    .fun_materialize(**id)
+                    .fun_materialize(*id)
                     .map_err(Fault::demote_module)?;
                 lazy_member(&mat, l, s, budget)
             }
@@ -4229,7 +4229,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
         },
         Lazy::Seq(s) => match x {
             Value::LazyFun(id) => {
-                let mat = budget.lazy_eval()?.fun_materialize(**id)?;
+                let mat = budget.lazy_eval()?.fun_materialize(*id)?;
                 lazy_member(&mat, l, s, budget)
             }
             Value::Seq(xs, _) => {
@@ -4308,7 +4308,7 @@ fn check_enumerator_init(v: &Value, budget: Budget<'_>) -> R<()> {
         Lazy::Unreduced(..) => Ok(()),
         Lazy::FailedFilter(base, _, _) => check_enumerator_init(base, budget),
         Lazy::Filter(id) => {
-            let base = budget.lazy_eval()?.filter_base(**id)?;
+            let base = budget.lazy_eval()?.filter_base(*id)?;
             check_enumerator_init(&base, budget)
         }
         Lazy::Cup(a, b, _) => {
@@ -4446,9 +4446,9 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
                 }
             }
             Lazy::Filter(id) => {
-                let base = budget.lazy_eval()?.filter_base(**id)?;
+                let base = budget.lazy_eval()?.filter_base(*id)?;
                 check_enumerator_init(&base, budget)?;
-                let m = budget.lazy_eval()?.filter_materialize(**id)?;
+                let m = budget.lazy_eval()?.filter_materialize(*id)?;
                 let Value::Set(xs) = m else {
                     unreachable!("filter_materialize yields Value::Set")
                 };

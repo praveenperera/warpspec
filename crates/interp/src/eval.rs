@@ -1,6 +1,9 @@
 //! Evaluating resolved expressions to values, as TLC evaluates them: left to right, with
 //! `/\`, `\/`, `=>`, IF and CASE short-circuiting, and TLC's errors
 
+mod closures;
+
+use closures::Closures;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::{Rc, Weak};
@@ -9,7 +12,7 @@ use crate::check::MemoryLimit;
 use crate::error::{DeferredFault, Fault, R};
 use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpDef, OpId, PathEl, Slot, Temporal};
 use crate::load::Program;
-use crate::memory::{BudgetedVec, Gate};
+use crate::memory::Gate;
 use crate::value::{self, Atom, Cutoff, Dom, Items, Lazy, Listed, Origin, Value};
 
 /// The frames of local names, innermost first
@@ -141,11 +144,11 @@ enum FunctionBuild {
 }
 
 /// An early application shares its domain only with its own recursive calls
-struct EarlyDomain<'a>(&'a RefCell<Option<Vec<Value>>>);
+struct EarlyDomain<'a>(&'a RefCell<Vec<(OpId, Vec<Value>)>>);
 
 impl Drop for EarlyDomain<'_> {
     fn drop(&mut self) {
-        self.0.take();
+        self.0.borrow_mut().pop();
     }
 }
 
@@ -366,17 +369,9 @@ impl<'p> Memo<'p> {
         *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::from_callable(c, owner)));
     }
 
-    /// A lazy value can point back to this frame through its captured environment
+    /// Breaks a cached lambda cycle without evicting memoized values used by escaped closures
     fn clear_cyclic_lambda(&self, owner: &Rc<Frame<'p>>) {
         let mut slot = self.0.borrow_mut();
-        if let Some(Kept {
-            value: Cached::Val(v),
-            ..
-        }) = slot.as_ref()
-            && v.has_opaque_lazy()
-        {
-            *slot = None;
-        }
         if let Some(Kept {
             value:
                 Cached::Lambda {
@@ -711,66 +706,6 @@ pub(crate) const NAMED_PREFIX: &str = "s:";
 
 /// Cache key for `TLCExt!TLCCache` constant-level entries: `(expr_site, closure_val)`.
 pub(crate) type TlcCacheKey = (usize, Value);
-/// A closure can outlive its trace through a register, initial state or memo.
-/// Only the values pointing into this arena keep their slots live
-pub(crate) struct Closures<I, T> {
-    slots: BudgetedVec<Option<(Weak<I>, T)>>,
-    next: usize,
-}
-
-impl<I, T> Default for Closures<I, T> {
-    fn default() -> Self {
-        Self {
-            slots: BudgetedVec::new(),
-            next: 0,
-        }
-    }
-}
-
-impl<I, T> Closures<I, T> {
-    fn insert(&mut self, entry: T, id: fn(u32) -> I, gate: &Gate) -> R<Rc<I>> {
-        while self.next < self.len() && self.slots[self.next].is_some() {
-            self.next += 1;
-        }
-        let index =
-            u32::try_from(self.next).map_err(|_| Fault::unsupported("too many lazy closures"))?;
-        let handle = Rc::new(id(index));
-        let slot = Some((Rc::downgrade(&handle), entry));
-        if self.next == self.slots.len() {
-            self.slots
-                .push(slot, Some(gate), || "lazy closure arena".into())?;
-        } else {
-            self.slots[self.next] = slot;
-        }
-        self.next += 1;
-        Ok(handle)
-    }
-
-    pub(crate) fn reclaim(&mut self) {
-        // newer closures often hold older ones through their captured environments
-        for slot in self.slots.iter_mut().rev() {
-            if slot
-                .as_ref()
-                .is_some_and(|(handle, _)| handle.strong_count() == 0)
-            {
-                *slot = None;
-            }
-        }
-        self.next = 0;
-    }
-
-    pub(crate) fn len(&self) -> usize {
-        self.slots.len()
-    }
-}
-
-impl<I, T> std::ops::Index<usize> for Closures<I, T> {
-    type Output = T;
-
-    fn index(&self, index: usize) -> &T {
-        &self.slots[index].as_ref().expect("live closure handle").1
-    }
-}
 
 /// Evaluates a program's expressions
 pub(crate) struct Machine<'p> {
@@ -818,6 +753,7 @@ pub(crate) struct Machine<'p> {
     /// The step of TLC's startup being computed ([`crate::load::Startup`]), where a
     /// definition may make a new string, or `None` outside startup
     pub(crate) startup_at: Cell<Option<u32>>,
+    early_domains: RefCell<Vec<(OpId, Vec<Value>)>>,
     /// Whether TLC is still computing what it computes once at startup, where a file write
     /// or a process runs once, or searching, where it would run for each state
     pub stage: Cell<Stage>,
@@ -861,9 +797,9 @@ pub(crate) struct Machine<'p> {
     /// lazy evaluation; drained when `lazy_depth` unwinds to 0 to break indirect `Rc` cycles
     cyclic_frames: RefCell<Vec<Weak<Frame<'p>>>>,
     /// Arena of lazy functions (`FcnLambdaValue`) referenced by [`value::LazyFunId`]
-    pub(crate) lazy_funs: RefCell<Closures<value::LazyFunId, LazyFunEntry<'p>>>,
+    pub(crate) lazy_funs: RefCell<Closures<LazyFunEntry<'p>>>,
     /// Arena of lazy set filters (`SetPredValue`) referenced by [`value::LazyFilterId`]
-    pub(crate) lazy_filters: RefCell<Closures<value::LazyFilterId, LazyFilterEntry<'p>>>,
+    pub(crate) lazy_filters: RefCell<Closures<LazyFilterEntry<'p>>>,
 }
 
 /// What TLC is computing
@@ -983,6 +919,7 @@ impl<'p> Machine<'p> {
             effects: Cell::new(Effects::Run),
             shared_cups: RefCell::default(),
             startup_at: Cell::new(None),
+            early_domains: RefCell::default(),
             stage: Cell::new(Stage::Startup),
             made_models: RefCell::new(std::collections::HashSet::new()),
             made_models_order: RefCell::new(Vec::new()),
@@ -1513,7 +1450,7 @@ impl<'p> Machine<'p> {
                 // TLC's `OPCODE_rs` calls `toRcd()`, which materializes `FcnLambdaValue` via
                 // `toFcnRcd()` before field lookup
                 let rv = match rv {
-                    Value::LazyFun(id) => value::LazyEval::fun_materialize(self, *id)?,
+                    Value::LazyFun(id) => value::LazyEval::fun_materialize(self, id)?,
                     other => other,
                 };
                 if rv.is_fcn() {
@@ -2312,11 +2249,8 @@ impl<'p> Machine<'p> {
                             if d.recursive && d.name.ends_with(warpspec_syntax::lower::FUNCTION_APP)),
                         _ => false,
                     };
-                    if recursive {
+                    if recursive || self.keep_lazy.get() {
                         return Ok(false);
-                    }
-                    if self.keep_lazy.get() {
-                        return lazily(Err(f), "an application target");
                     }
                     // an indirect domain can have lost its lazy form during materialization
                     if !binds.iter().all(|b| matches!(b.set, Expr::SetEnum(_) | Expr::Builtin(Bi::Boolean | Bi::Range, _))) {
@@ -2507,8 +2441,8 @@ impl<'p> Machine<'p> {
         if !op.kept_rec_dom || op.rec_dom.borrow().is_some() {
             return None;
         }
-        op.rec_dom.replace(Some(sets.to_vec()));
-        Some(EarlyDomain(&op.rec_dom))
+        self.early_domains.borrow_mut().push((owner, sets.to_vec()));
+        Some(EarlyDomain(&self.early_domains))
     }
 
     /// Stores evaluated domain sets in `op.rec_dom` and registers any shared repeated unbuilt
@@ -2642,6 +2576,7 @@ impl<'p> Machine<'p> {
             })
             .collect::<R<Vec<_>>>()?;
         let fenv = push(&None, slots);
+        let mode = if op.rec_fn { LazyMode::KeepAll } else { mode };
         self.eval_lazy_mode(&op.body, &fenv, cx, mode)
     }
 
@@ -2711,7 +2646,7 @@ impl<'p> Machine<'p> {
                     )?
                 };
                 if let Value::LazyFun(id) = fv {
-                    return self.lazy_fun_apply(*id, &k).map(Callable::Val);
+                    return self.lazy_fun_apply(id, &k).map(Callable::Val);
                 }
                 return apply(&fv, &k, self.budget()).map(Callable::Val);
             }
@@ -2952,7 +2887,19 @@ impl<'p> Machine<'p> {
             )));
         }
         let arg = self.eval(&args[0], env, cx)?;
-        let sets = self.get_or_eval_rec_dom(owner_id, binds, &Ctx::CONSTANT)?;
+        // only the lowered recursive call uses this activation's domain. A cfg
+        // substitution that reads the function again constructs a fresh lambda
+        let active = self
+            .early_domains
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(id, _)| *id == owner_id)
+            .map(|(_, sets)| sets.clone());
+        let sets = match active {
+            Some(sets) => sets,
+            None => self.get_or_eval_rec_dom(owner_id, binds, &Ctx::CONSTANT)?,
+        };
         let budget = self.budget();
         let in_dom = if sets.len() == 1 {
             value::member(&arg, &sets[0], budget)?
@@ -3350,7 +3297,7 @@ impl<'p> Machine<'p> {
     /// when `k` is outside `v`'s domain and TLC leaves the function unchanged
     fn select_for_except(&self, v: &Value, k: &Value) -> R<Option<Value>> {
         if let Value::LazyFun(id) = v {
-            return self.lazy_fun_select(**id, k);
+            return self.lazy_fun_select(*id, k);
         }
         let found = v.apply(k, self.budget()).map_err(|f| unbuilt_at(v, k, f))?;
         if found.is_some() {
