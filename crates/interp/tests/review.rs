@@ -1620,12 +1620,22 @@ fn the_configured_set_bound_reaches_every_listing_and_intervals_stay_walkable() 
             "{name}"
         );
     }
-    // TLC keeps the product in the state unlisted and fails to fingerprint it, with
-    // 1 generated and 0 distinct, which the interpreter does not reproduce, so it declines
-    match run_with("StateProductBound", "StateProductBound", &bound11) {
-        Err(Stop::MaybeEval(why)) => assert!(why.contains("too many elements (>11)"), "{why}"),
-        other => panic!("StateProductBound: expected MaybeEval, got {other:?}"),
-    }
+    // TLC keeps the product in the state unlisted and fails to fingerprint it with
+    // 1 generated, 0 distinct, 0 queued, depth 1 (exit 75)
+    let r = run_with("StateProductBound", "StateProductBound", &bound11)
+        .expect("StateProductBound checks");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::InitError {
+                message,
+                at: InitStep::State(InitTotals::SoFar),
+            } if message.contains("too many elements (>11)")
+        ),
+        "StateProductBound: {:?}",
+        r.verdict
+    );
+    assert_eq!(totals(&r), (None, 1, 0, 0, 1));
     // TLC walks an interval past the bound without listing it: (1..12) \subseteq Nat passes
     let r = run_with("RangeBound", "RangeBound", &bound11).expect("RangeBound checks");
     assert_eq!(r.verdict, Verdict::Passed);
@@ -2260,5 +2270,275 @@ fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
         matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
         "expected StackOverflowError, got {:?}",
         r.verdict
+    );
+}
+
+fn check_inline(name: &str, tla: &str, cfg_src: &str, opts: &Options) -> Result<Report, Stop> {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec-interp-lazy-{name}-{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let sp = dir.join(format!("{name}.tla"));
+    let cp = dir.join(format!("{name}.cfg"));
+    std::fs::write(&sp, tla).expect("write spec");
+    std::fs::write(&cp, cfg_src).expect("write cfg");
+    let res = check(&sp, &cp, opts, Limits::default());
+    let _ = std::fs::remove_dir_all(&dir);
+    res
+}
+
+#[test]
+fn lazy_functions_except_domain_and_primed_capture_match_tlc() {
+    let tla = r#"---- MODULE LazyFunOps ----
+EXTENDS Integers, TLC
+VARIABLES x, y
+f1[i \in Int] == i + 2
+f3[i, j \in Int, <<k, l>> \in Int \X Int, m \in {5, 7, 8}] ==
+    i + 2*j + 3*k + 4*l + 5*m
+f4[i, j \in Int] == [a |-> i, b |-> j]
+fp[i \in Nat] == x' + x + 2*i
+
+Init == x = 1 /\ y = 1
+Next ==
+    \/ /\ x = 1 /\ x' = 2
+       /\ fp[1] = 5
+       /\ fp[x'] = 7
+       /\ [fp EXCEPT ![x'] = x' + x + 3][2] = 6
+       /\ [fp EXCEPT ![2] = x' + x + 3][x'] = 6
+       /\ y' = 1
+    \/ UNCHANGED <<x, y>>
+
+Inv ==
+    LET r == [a |-> f1, b |-> f4]
+        nested == [i \in Nat |-> [j \in Nat |-> 2*i + j]]
+        multi == [i \in Nat, j \in STRING |-> <<i + 1, j>>]
+    IN /\ r.a[3] = 5
+       /\ f3[1, 2, <<3, 4>>, 5] = 55
+       /\ f3[<<1, 2, <<3, 4>>, 5>>] = 55
+       /\ [nested EXCEPT ![5][3] = @ + 1, ![5][3] = @ + 2][5][3] = 16
+       /\ [nested EXCEPT ![5][4] = @ + 2, ![5][3] = @ + 1][5][4] = 16
+       /\ [f1 EXCEPT ![3] = [i \in Int |-> @ + i], ![3][6] = 44][3][6] = 44
+       /\ [f1 EXCEPT ![3] = [i \in Int |-> @ + i], ![3][6] = 44][3][7] = 12
+       /\ [f4 EXCEPT ![3, 4].b = 17, ![3, 4].a = 18, ![<<3, 4>>].b = @ + 5][3, 4].b = 22
+       /\ [f4 EXCEPT ![3, 4].b = 17, ![3, 4].a = 18][3, 4].a = 18
+       /\ [multi EXCEPT ![22, "d"] = @[1]][22, "d"] = 23
+       /\ [multi EXCEPT ![22, "c"] = 15][22, "b"] = <<23, "b">>
+       /\ 5 \in DOMAIN f1
+       /\ {1, 2, 3} \in DOMAIN [T \in SUBSET Int |-> T \cup {1}]
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let r = check_inline("LazyFunOps", tla, cfg, &Options::default()).expect("LazyFunOps checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (2, 4, 2)
+    );
+}
+
+#[test]
+fn lazy_filters_and_infinite_set_ops_match_tlc() {
+    let tla = r#"---- MODULE LazyFilterOps ----
+EXTENDS Integers, Sequences, FiniteSets
+VARIABLE x
+Init == x = TRUE
+Next == UNCHANGED x
+Inv ==
+    LET S1 == [l1 : Int, l2 : [{1, 2} -> {i \in Int : i > 5}]]
+        S2(j) == [l1 : {1, 3}, l2 : {f \in [{1, 2} -> 1..10] : f[1] > j /\ f[2] > j}]
+        C == Int \cap Nat
+    IN /\ ({1, 2, 3, 4} \cap {i \in Int : i > 2}) = {3, 4}
+       /\ ({1, 2, 3, 4} \ {i \in Int : i > 2}) = {1, 2}
+       /\ ~({1, 2, 3} \subseteq {i \in Int : i < 3})
+       /\ [l1 |-> 1, l2 |-> [i \in {1, 2} |-> i + 5]] \in S1
+       /\ [l1 |-> 1, l2 |-> [i \in {1, 2} |-> i + 4]] \notin S1
+       /\ (S2(5) \subseteq S1)
+       /\ ~(S2(4) \subseteq S1)
+       /\ <<1, 2>> \in Seq({n \in Int : n < 22})
+       /\ <<1, 2>> \notin Seq({n \in Int : n > 22})
+       /\ 3 \in C /\ -1 \notin C
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let r = check_inline("LazyFilterOps", tla, cfg, &Options::default()).expect("LazyFilterOps");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
+    );
+}
+
+#[test]
+fn infinite_state_values_under_view_pass_serial_and_parallel() {
+    let tla = r#"---- MODULE InfiniteView ----
+EXTENDS Integers
+VARIABLES nat, sub, fcn, pred, i, k
+Init == /\ nat = Nat
+        /\ sub = SUBSET Nat
+        /\ fcn = [n \in Nat |-> n]
+        /\ pred = {n \in Nat : n > 0}
+        /\ i = 0
+        /\ k \in 1..8
+Next == /\ i < 3
+        /\ i' = i + 1
+        /\ UNCHANGED <<nat, sub, fcn, pred, k>>
+View == <<i, k>>
+Inv == /\ 1 \in nat /\ -1 \notin nat
+       /\ {0, 1} \in sub /\ {-1} \notin sub
+       /\ fcn[42] = 42
+       /\ 1 \in pred /\ 0 \notin pred
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for workers in [1, 2] {
+        let opts = Options {
+            workers,
+            ..Options::default()
+        };
+        let r = check_inline("InfiniteView", tla, cfg, &opts)
+            .unwrap_or_else(|e| panic!("InfiniteView workers={workers}: {e:?}"));
+        assert_eq!(r.verdict, Verdict::Passed);
+        assert_eq!(
+            (r.stats.distinct, r.stats.generated, r.stats.depth),
+            (32, 32, 4)
+        );
+    }
+}
+
+#[test]
+fn fingerprint_time_listing_raises_on_unfingerprintable_states_and_skips_pruned() {
+    // SUBSET(SUBSET(1..36)) overflows TLC's 32-bit SubsetValue.size() when fingerprinting Init
+    let fp_init = r#"---- MODULE FpOverflowInit ----
+EXTENDS Integers
+VARIABLE x
+Init == x = SUBSET (SUBSET (1..36))
+Next == UNCHANGED x
+====
+"#;
+    let r = check_inline(
+        "FpOverflowInit",
+        fp_init,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+    )
+    .expect("FpOverflowInit checks");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::InitError {
+                message,
+                at: InitStep::State(InitTotals::SoFar),
+            } if message.contains("Overflow")
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(totals(&r), (None, 1, 0, 0, 1));
+
+    // Infinite values (Nat, LazyFun, LazyFilter) in Init without VIEW fail fingerprinting
+    for (tag, expr) in [
+        ("Nat", "Nat"),
+        ("Fun", "[n \\in Nat |-> n]"),
+        ("Filter", "{n \\in Nat : n > 0}"),
+    ] {
+        let tla = format!(
+            "---- MODULE FpInf{tag} ----\nEXTENDS Integers\nVARIABLE x\nInit == x = {expr}\nNext == UNCHANGED x\n====\n"
+        );
+        let r = check_inline(
+            &format!("FpInf{tag}"),
+            &tla,
+            "INIT Init\nNEXT Next\n",
+            &Options::default(),
+        )
+        .unwrap_or_else(|e| panic!("FpInf{tag}: {e:?}"));
+        assert!(
+            matches!(
+                &r.verdict,
+                Verdict::InitError {
+                    at: InitStep::State(InitTotals::SoFar),
+                    ..
+                }
+            ),
+            "FpInf{tag}: {:?}",
+            r.verdict
+        );
+        assert_eq!(totals(&r), (None, 1, 0, 0, 1), "FpInf{tag}");
+    }
+
+    // A pruned successor holding Nat is never fingerprinted, so the check passes
+    let pruned = r#"---- MODULE FpPrunedNat ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = {}
+Next == x = 0 /\ x' = 1 /\ y' = Nat
+Keep == x = 0
+====
+"#;
+    let r = check_inline(
+        "FpPrunedNat",
+        pruned,
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+    )
+    .expect("FpPrunedNat checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
+    );
+}
+
+#[test]
+fn subset_subseteq_subset_avoids_powerset_enumeration() {
+    let tla = r#"---- MODULE SubsetEqLazy ----
+EXTENDS Integers
+VARIABLE b
+Init == b = TRUE
+Next == b' = /\ (SUBSET (1..23) \subseteq SUBSET (1..42))
+             /\ ~(SUBSET (1..42) \subseteq SUBSET (1..23))
+             /\ (SUBSET (2..42) \subseteq SUBSET (1..42))
+             /\ (SUBSET {1} \subseteq SUBSET Int)
+             /\ (SUBSET {1} \subseteq SUBSET Nat)
+Inv == b = TRUE
+====
+"#;
+    let r = check_inline(
+        "SubsetEqLazy",
+        tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &Options::default(),
+    )
+    .expect("SubsetEqLazy checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
+    );
+
+    // TLC refuses `SUBSET Nat \subseteq SUBSET Int` because `Nat` is not `Enumerable`;
+    // warpspec must not silently accept it as TRUE
+    let non_enum = r#"---- MODULE SubsetEqNat ----
+EXTENDS Integers
+VARIABLE b
+Init == b = (SUBSET Nat \subseteq SUBSET Int)
+Next == UNCHANGED b
+====
+"#;
+    let r = check_inline(
+        "SubsetEqNat",
+        non_enum,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+    );
+    assert!(
+        !matches!(
+            r,
+            Ok(Report {
+                verdict: Verdict::Passed,
+                ..
+            })
+        ),
+        "SUBSET Nat \\subseteq SUBSET Int must not pass: {r:?}"
     );
 }

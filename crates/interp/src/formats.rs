@@ -556,6 +556,10 @@ fn write_json(o: &mut String, v: &Value, budget: Budget<'_>) -> R<()> {
         Value::Seq(xs, _) => write_json_array(o, xs, budget)?,
         Value::Set(_) | Value::Lazy(_) => write_json_array(o, &v.members(budget)?, budget)?,
         Value::Rec(_) | Value::Fun(..) => write_json_object(o, v, budget)?,
+        Value::LazyFun(id) => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            write_json(o, &mat, budget)?;
+        }
     }
     Ok(())
 }

@@ -134,6 +134,10 @@ impl Encoder<'_> {
                 let kv: Vec<(Value, &Value)> = kv.iter().map(|(k, v)| (k.clone(), v)).collect();
                 self.function(&kv)?;
             }
+            Value::LazyFun(id) => {
+                let mat = self.budget.lazy_eval()?.fun_materialize(*id)?;
+                self.value(&mat)?;
+            }
             Value::Set(xs) => self.set(xs)?,
             Value::Lazy(l) => match &**l {
                 // TLC holds these as special constants, which it never enumerates, even
@@ -699,6 +703,14 @@ fn tlc_cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                     .unwrap_or(Ordering::Equal)
             });
             names.then_try(|| lex(fs.iter().map(|f| &f.1), gs.iter().map(|g| &g.1), budget))
+        }
+        (Value::LazyFun(id), _) => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            tlc_cmp(&mat, b, budget)
+        }
+        (_, Value::LazyFun(id)) => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            tlc_cmp(a, &mat, budget)
         }
         (Value::Fun(..), _) => fcn_cmp(a, b, budget),
         (Value::Set(_) | Value::Lazy(_), _) => {

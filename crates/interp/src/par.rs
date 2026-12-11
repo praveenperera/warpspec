@@ -195,6 +195,7 @@ const LAZY_SEQ: u8 = 7;
 const LAZY_CUP: u8 = 8;
 const LAZY_DIFF: u8 = 9;
 const LAZY_UNREDUCED: u8 = 10;
+const LAZY_CAP: u8 = 11;
 
 const ORIG_FILTER: u8 = 0;
 const ORIG_CAP: u8 = 1;
@@ -316,6 +317,12 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                 encode_value(buf, x, base_ranked, fresh);
             }
         }
+        // Opaque lazy function handles are local to one Machine; mark fresh to fall back
+        // to sequential evaluation on the coordinator.
+        Value::LazyFun(_) => {
+            *fresh = true;
+            buf.push(TAG_FALSE);
+        }
         Value::Lazy(l) => match &**l {
             Lazy::Interval(a, b) => {
                 buf.push(TAG_INTERVAL);
@@ -369,10 +376,19 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                         encode_value(buf, a, base_ranked, fresh);
                         encode_value(buf, b, base_ranked, fresh);
                     }
+                    Lazy::Cap(a, b) => {
+                        buf.push(LAZY_CAP);
+                        encode_value(buf, a, base_ranked, fresh);
+                        encode_value(buf, b, base_ranked, fresh);
+                    }
                     Lazy::Diff(a, b) => {
                         buf.push(LAZY_DIFF);
                         encode_value(buf, a, base_ranked, fresh);
                         encode_value(buf, b, base_ranked, fresh);
+                    }
+                    Lazy::Filter(_) => {
+                        *fresh = true;
+                        buf.push(LAZY_NAT);
                     }
                     Lazy::Unreduced(xs, walk, origin) => {
                         buf.push(LAZY_UNREDUCED);
@@ -672,6 +688,11 @@ impl<'a> WireReader<'a> {
                         let a = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                         let b = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
                         Lazy::Cup(a, b)
+                    }
+                    LAZY_CAP => {
+                        let a = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
+                        let b = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
+                        Lazy::Cap(a, b)
                     }
                     LAZY_DIFF => {
                         let a = self.value_with_refs(atoms, interner, budget, succ_vars, intern)?;
@@ -1353,10 +1374,11 @@ fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&Rc<Lazy>)) {
                 visit_lazy_values(x, f);
             }
         }
+        Value::LazyFun(_) => {}
         Value::Lazy(l) => {
             f(l);
             match &**l {
-                Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => {}
+                Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => {}
                 Lazy::Held(xs, held) => {
                     for x in xs.iter() {
                         visit_lazy_values(x, f);
@@ -1378,7 +1400,7 @@ fn visit_lazy_values(v: &Value, f: &mut impl FnMut(&Rc<Lazy>)) {
                         visit_lazy_values(s, f);
                     }
                 }
-                Lazy::Cup(a, b) | Lazy::Diff(a, b) => {
+                Lazy::Cup(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                     visit_lazy_values(a, f);
                     visit_lazy_values(b, f);
                 }
@@ -1546,6 +1568,15 @@ impl ParPool {
         let snapshot = prog.worker_snapshot.as_ref()?.clone();
         let workers = (prog.workers as usize).max(1);
         if workers <= 1 {
+            return None;
+        }
+        // Constant memos containing opaque lazy closures (`LazyFun` / `Lazy::Filter`) are
+        // bound to the coordinator's arena and cannot be transferred to worker threads.
+        if prog
+            .ops
+            .iter()
+            .any(|op| op.memo.borrow().as_ref().is_some_and(value_holds_opaque))
+        {
             return None;
         }
         // Create an exclusive, owner-only temporary directory with a random nonce so no
@@ -2004,11 +2035,48 @@ fn mark_init(shared: &Shared, failed: bool) {
     }
 }
 
+/// Whether `v` contains an opaque lazy function or lazy filter handle bound to a single
+/// `Machine` arena (cannot be serialized across worker threads).
+pub(crate) fn value_holds_opaque(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+        Value::LazyFun(_) => true,
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(value_holds_opaque),
+        Value::Rec(fs) => fs.iter().any(|(_, x)| value_holds_opaque(x)),
+        Value::Fun(kv, _) => kv
+            .iter()
+            .any(|(k, x)| value_holds_opaque(k) || value_holds_opaque(x)),
+        Value::Lazy(l) => match &**l {
+            Lazy::Filter(_) => true,
+            Lazy::Unreduced(xs, _, origin) => {
+                xs.iter().any(value_holds_opaque)
+                    || match origin {
+                        Origin::Filter(s, _) | Origin::Union(s) => value_holds_opaque(s),
+                        Origin::Cap(a, b) | Origin::Diff(a, b) => {
+                            value_holds_opaque(a) || value_holds_opaque(b)
+                        }
+                        Origin::Enum => false,
+                    }
+            }
+            Lazy::Held(xs, held) => value_holds_opaque(held) || xs.iter().any(value_holds_opaque),
+            Lazy::Subset(s) | Lazy::Seq(s) => value_holds_opaque(s),
+            Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+                value_holds_opaque(a) || value_holds_opaque(b)
+            }
+            Lazy::RecSet(fs) => fs.iter().any(|(_, s)| value_holds_opaque(s)),
+            Lazy::Product(ss) => ss.iter().any(value_holds_opaque),
+            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
+        },
+    }
+}
+
 /// Whether `v` contains an `Origin::Filter` (directly or inside `Lazy::Held` / compounds),
 /// whose `Listed` flag under `VIEW` depends on whether `VIEW` fingerprinted that exact filter.
 pub(crate) fn value_holds_filter(v: &Value) -> bool {
     match v {
-        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) | Value::LazyFun(_) => {
+            false
+        }
         Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(value_holds_filter),
         Value::Rec(fs) => fs.iter().any(|(_, x)| value_holds_filter(x)),
         Value::Fun(kv, _) => kv
@@ -2027,12 +2095,12 @@ pub(crate) fn value_holds_filter(v: &Value) -> bool {
             },
             Lazy::Held(xs, held) => value_holds_filter(held) || xs.iter().any(value_holds_filter),
             Lazy::Subset(s) | Lazy::Seq(s) => value_holds_filter(s),
-            Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Diff(a, b) => {
+            Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 value_holds_filter(a) || value_holds_filter(b)
             }
             Lazy::RecSet(fs) => fs.iter().any(|(_, s)| value_holds_filter(s)),
             Lazy::Product(ss) => ss.iter().any(value_holds_filter),
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
+            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Filter(_) => false,
         },
     }
 }
@@ -2191,7 +2259,8 @@ fn worker_derived_key<'a>(
     perms: &[HashMap<Atom, Value>],
     t: Succ<'_>,
     level: u64,
-) -> R<(Option<Value>, u64)> {
+) -> R<(Option<Value>, Option<Vec<Value>>, u64)> {
+    let budget = m.budget();
     let sorts = |v: &Value| -> R<()> {
         if value::holds_unsorted(v) {
             return Err(Fault::maybe_eval(format!(
@@ -2206,36 +2275,57 @@ fn worker_derived_key<'a>(
         m.level.set(level);
         let key = m
             .eval(v, &None, &Ctx::succ(None, t.st()))?
-            .normalized(m.budget())?;
+            .normalized_for_fingerprint(budget)?;
         sorts(&key)?;
         value::fingerprinted(&key);
         let h = key.hash64();
-        return Ok((Some(key), h));
+        return Ok((Some(key), None, h));
     }
     t.iter().try_for_each(sorts)?;
     if perms.is_empty() {
+        if t.iter().any(Value::needs_fingerprint_norm) {
+            let mut norm = Vec::with_capacity(prog.vars.len());
+            for v in t.iter() {
+                let nv = v.clone().normalized_for_fingerprint(budget)?;
+                sorts(&nv)?;
+                value::fingerprinted(&nv);
+                norm.push(nv);
+            }
+            let h = Value::seq_hash(norm.iter());
+            return Ok((None, Some(norm), h));
+        }
         t.iter().for_each(value::fingerprinted);
-        return Ok((None, t.hash64()));
+        return Ok((None, None, t.hash64()));
     }
-    let built = t.to_list();
-    let orbit = min_orbit(&built, perms, m.budget())?;
+    let built = if t.iter().any(Value::needs_fingerprint_norm) {
+        let mut norm = Vec::with_capacity(prog.vars.len());
+        for v in t.iter() {
+            let nv = v.clone().normalized_for_fingerprint(budget)?;
+            sorts(&nv)?;
+            norm.push(nv);
+        }
+        List::from(norm)
+    } else {
+        t.to_list()
+    };
+    let orbit = min_orbit(&built, perms, budget)?;
     if let Some(v) = &prog.view {
         check_view_symmetry_order(prog, &built, &orbit)?;
         m.level.set(if orbit.changed { 1 } else { level });
         let key_res = m
             .eval(v, &None, &Ctx::succ(None, St::Full(&orbit.state)))
-            .and_then(|val| val.normalized(m.budget()));
+            .and_then(|val| val.normalized_for_fingerprint(budget));
         m.level.set(level);
         let key = key_res?;
         sorts(&key)?;
         value::fingerprinted(&key);
         let h = key.hash64();
-        return Ok((Some(key), h));
+        return Ok((Some(key), Some(built.to_vec()), h));
     }
     built.iter().for_each(value::fingerprinted);
     let best = Value::tuple(Items::small_shared(orbit.state));
     let h = best.hash64();
-    Ok((Some(best), h))
+    Ok((Some(best), Some(built.to_vec()), h))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2460,9 +2550,13 @@ fn expand_one_parent<'p>(
             let action_lbl = encode_label(&mut wbuf, &act.label(), base_ranked, &mut fresh);
             let mut stop_now = false;
             if kept {
-                let (derived, hash) = worker_derived_key(m, prog, perms, t, depth + 1)?;
+                let (derived, norm_t, hash) = worker_derived_key(m, prog, perms, t, depth + 1)?;
+                let eff_st = match &norm_t {
+                    Some(v) => St::Full(v),
+                    None => t.st(),
+                };
                 let inv_breach = if check_invs_on_kept {
-                    eval_invariants(m, props, t.st(), depth + 1)?
+                    eval_invariants(m, props, eff_st, depth + 1)?
                 } else {
                     None
                 };
@@ -2470,12 +2564,15 @@ fn expand_one_parent<'p>(
                 // evaluating an action property must not discard an earlier `inv_breach` on a
                 // newly discovered state, so store the `Result` and resolve order at commit.
                 let act_prop =
-                    eval_action_props(m, props, &s, t.st(), depth).map_err(|f| fault_to_send(m, f));
+                    eval_action_props(m, props, &s, eff_st, depth).map_err(|f| fault_to_send(m, f));
                 if !matches!(act_prop, Ok(None)) {
                     stop_now = true;
                     stopped_early = true;
                 }
-                let state = encode_succ_state(&mut wbuf, &s, t, base_ranked, &mut fresh);
+                let state = match &norm_t {
+                    Some(v) => encode_state(&mut wbuf, v, base_ranked, &mut fresh),
+                    None => encode_succ_state(&mut wbuf, &s, t, base_ranked, &mut fresh),
+                };
                 if prog.view.is_some() && t.iter().any(value_holds_filter) {
                     fresh = true;
                     return Ok(false);
@@ -2704,8 +2801,11 @@ fn init_member<'a>(
                 return Ok(false);
             }
             let vals: Vec<Value> = t.iter().cloned().collect();
-            // fingerprinting a state marks the filters it lists, which later evaluation reads
-            if vals.iter().any(value_holds_filter) {
+            // fingerprinting a state marks the filters it lists, and lazy/opaque state values
+            // are normalized at fingerprint time on the coordinator
+            if vals.iter().any(|v| {
+                value_holds_filter(v) || value_holds_opaque(v) || v.needs_fingerprint_norm()
+            }) {
                 gave_up = true;
                 return Ok(false);
             }

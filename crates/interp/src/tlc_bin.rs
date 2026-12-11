@@ -208,6 +208,10 @@ fn encode_val(
                 }
             }
         }
+        Value::LazyFun(id) => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            encode_val(&mat, model_index, budget, depth + 1, out)?;
+        }
         Value::Lazy(l) => match &**l {
             Lazy::Interval(lo, hi) => {
                 let (Ok(lo32), Ok(hi32)) = (i32::try_from(*lo), i32::try_from(*hi)) else {

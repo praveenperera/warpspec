@@ -1063,7 +1063,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 if let Some(i) = self.target(lhs, env)? {
                     let v = {
                         let cx = self.cx();
-                        self.m.eval(rhs, env, &cx)?.normalized(self.m.budget())?
+                        self.m.eval(rhs, env, &cx)?
                     };
                     return self.assign(i, v, k, &act);
                 }
@@ -1280,7 +1280,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Same::Fresh(i, sub, env) => {
                 let now = {
                     let cx = self.cx();
-                    self.m.eval(sub, env, &cx)?.normalized(self.m.budget())?
+                    self.m.eval(sub, env, &cx)?
                 };
                 let i = *i as usize;
                 match &self.next[i] {

@@ -14,12 +14,17 @@ use std::marker::PhantomData;
 use std::ops::Deref;
 use std::ptr::NonNull;
 
-/// What a part of a list contributes to the list's hash and model flag.
+/// What a part of a list contributes to the list's hash, model flag, and fingerprint flag.
 pub trait Part {
     /// The part's structural hash, equal for equal parts.
     fn part_hash(&self) -> u64;
     /// Whether a model value is in the part, at any depth.
     fn part_model(&self) -> bool;
+    /// Whether the part holds an unlisted lazy value or lazy function that must be normalized
+    /// at fingerprint time.
+    fn part_needs_fp(&self) -> bool {
+        false
+    }
 }
 
 /// A shared, immutable list of parts: one allocation holding a header and the parts after
@@ -49,6 +54,8 @@ struct Header {
     len: usize,
     /// Whether a model value is among the parts, once computed.
     model: Cell<Flag>,
+    /// Whether any part holds an unlisted lazy value or lazy function, once computed.
+    needs_fp: Cell<Flag>,
 }
 
 /// A hash no list keeps, standing for one not yet computed.
@@ -107,6 +114,7 @@ impl<T> List<T> {
                 hash: Cell::new(UNKNOWN),
                 len,
                 model: Cell::new(Flag::Unknown),
+                needs_fp: Cell::new(Flag::Unknown),
             });
         }
         Some(ptr)
@@ -346,6 +354,23 @@ impl<T: Part> List<T> {
                 let any = self.iter().any(Part::part_model);
                 self.header()
                     .model
+                    .set(if any { Flag::Yes } else { Flag::No });
+                any
+            }
+        }
+    }
+
+    /// Whether any part holds an unlisted lazy value or lazy function that requires
+    /// fingerprint-time normalization, at any depth.
+    #[inline]
+    pub fn needs_fingerprint_norm(&self) -> bool {
+        match self.header().needs_fp.get() {
+            Flag::Yes => true,
+            Flag::No => false,
+            Flag::Unknown => {
+                let any = self.iter().any(Part::part_needs_fp);
+                self.header()
+                    .needs_fp
                     .set(if any { Flag::Yes } else { Flag::No });
                 any
             }

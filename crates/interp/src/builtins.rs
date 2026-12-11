@@ -1165,6 +1165,11 @@ impl<'p> Machine<'p> {
 
     /// `S \cap T` on evaluated operands `a` and `b`
     pub(crate) fn builtin_intersect_vals(&self, a: Value, b: Value) -> R<Value> {
+        let a_unlisted = matches!(&a, Value::Lazy(l) if is_unlisted(l));
+        let b_unlisted = matches!(&b, Value::Lazy(l) if is_unlisted(l));
+        if a_unlisted && b_unlisted {
+            return Ok(Value::Lazy(Rc::new(Lazy::Cap(a, b))));
+        }
         let red = |v: &Value| is_reducible(v) || value::unsorted_enum(v).is_some();
         let reducible = red(&a) || red(&b);
         let origin = (!reducible).then(|| Origin::Cap(a.clone(), b.clone()));
@@ -1172,7 +1177,7 @@ impl<'p> Machine<'p> {
             (a, b)
         } else if red(&b) {
             (b, a)
-        } else if tlc_enumerable(&a) || !tlc_enumerable(&b) {
+        } else if (!a_unlisted && tlc_enumerable(&a)) || (b_unlisted || !tlc_enumerable(&b)) {
             (a, b)
         } else {
             (b, a)

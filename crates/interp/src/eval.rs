@@ -542,6 +542,95 @@ impl<'a> Ctx<'a> {
     }
 }
 
+/// Owned snapshot of [`St`] captured when constructing a lazy function or lazy filter
+#[derive(Clone)]
+pub(crate) enum SnapSt {
+    None,
+    Full(Rc<[Value]>),
+    Partial(Rc<[Option<Value>]>),
+}
+
+impl SnapSt {
+    fn from_st(st: St<'_>) -> Self {
+        match st {
+            St::None => SnapSt::None,
+            St::Full(vs) => SnapSt::Full(Rc::from(vs)),
+            St::Partial(vs) => SnapSt::Partial(Rc::from(vs)),
+        }
+    }
+
+    fn as_st(&self) -> St<'_> {
+        match self {
+            SnapSt::None => St::None,
+            SnapSt::Full(vs) => St::Full(vs),
+            SnapSt::Partial(vs) => St::Partial(vs),
+        }
+    }
+}
+
+/// Owned snapshot of [`Ctx`] captured when constructing a lazy function or lazy filter
+#[derive(Clone)]
+pub(crate) struct SnapCtx {
+    cur: SnapSt,
+    next: SnapSt,
+    primed: bool,
+    enabled: bool,
+}
+
+impl SnapCtx {
+    fn from_ctx(cx: &Ctx<'_>) -> Self {
+        SnapCtx {
+            cur: SnapSt::from_st(cx.cur),
+            next: SnapSt::from_st(cx.next),
+            primed: cx.primed,
+            enabled: cx.enabled,
+        }
+    }
+
+    fn as_ctx(&self) -> Ctx<'_> {
+        Ctx {
+            cur: self.cur.as_st(),
+            next: self.next.as_st(),
+            primed: self.primed,
+            enabled: self.enabled,
+        }
+    }
+}
+
+/// One deferred `EXCEPT` update on a lazy function (`FcnLambdaValue.excepts`)
+#[derive(Clone)]
+pub(crate) struct LazyExcept {
+    pub path: Vec<Value>,
+    pub value: Value,
+}
+
+/// Matched `EXCEPT` updates at a key of a lazy function (`FcnLambdaValue.ExceptMatch`)
+struct ExceptMatch {
+    replacement: Option<Value>,
+    suffixes: Vec<LazyExcept>,
+}
+
+/// Closure state of a lazy function (`FcnLambdaValue`) addressed by [`value::LazyFunId`]
+#[derive(Clone)]
+pub(crate) struct LazyFunEntry<'p> {
+    pub binds: &'p [Bind],
+    pub sets: Vec<Value>,
+    pub body: &'p Expr,
+    pub env: Env<'p>,
+    pub ctx: SnapCtx,
+    pub excepts: Vec<LazyExcept>,
+}
+
+/// Closure state of a lazy set filter (`SetPredValue`) addressed by [`value::LazyFilterId`]
+#[derive(Clone)]
+pub(crate) struct LazyFilterEntry<'p> {
+    pub bind: &'p Bind,
+    pub set: Value,
+    pub body: &'p Expr,
+    pub env: Env<'p>,
+    pub ctx: SnapCtx,
+}
+
 /// How deep evaluation may recurse before the interpreter gives up
 const MAX_DEPTH: u32 = 20_000;
 
@@ -684,6 +773,10 @@ pub(crate) struct Machine<'p> {
     /// `LET` frames whose memos cached a strict-descendant `Cached::Lambda` during the current
     /// lazy evaluation; drained when `lazy_depth` unwinds to 0 to break indirect `Rc` cycles
     cyclic_frames: RefCell<Vec<Weak<Frame<'p>>>>,
+    /// Arena of lazy functions (`FcnLambdaValue`) referenced by [`value::LazyFunId`]
+    pub(crate) lazy_funs: RefCell<Vec<LazyFunEntry<'p>>>,
+    /// Arena of lazy set filters (`SetPredValue`) referenced by [`value::LazyFilterId`]
+    pub(crate) lazy_filters: RefCell<Vec<LazyFilterEntry<'p>>>,
 }
 
 /// What TLC is computing
@@ -816,6 +909,8 @@ impl<'p> Machine<'p> {
             drew: Cell::new(false),
             lazy_depth: Cell::new(0),
             cyclic_frames: RefCell::new(Vec::new()),
+            lazy_funs: RefCell::new(Vec::new()),
+            lazy_filters: RefCell::new(Vec::new()),
         }
     }
 
@@ -920,7 +1015,7 @@ impl<'p> Machine<'p> {
         Value::rec(fields, self.budget())
     }
 
-    /// Time, set-size and memory limits for this machine
+    /// Time, set-size and memory limits for this machine, with its lazy-value evaluator attached
     pub(crate) fn budget(&self) -> value::Budget<'_> {
         value::Budget::new(
             &self.cutoff,
@@ -929,6 +1024,25 @@ impl<'p> Machine<'p> {
             self.prog.max_set_size,
             &self.memory,
         )
+        .with_eval(self)
+    }
+
+    /// Stores a lazy function closure in the arena and returns its opaque value handle
+    fn alloc_lazy_fun(&self, entry: LazyFunEntry<'p>) -> R<Value> {
+        let mut funs = self.lazy_funs.borrow_mut();
+        let id = u32::try_from(funs.len())
+            .map_err(|_| Fault::unsupported("too many lazy function closures"))?;
+        funs.push(entry);
+        Ok(Value::LazyFun(value::LazyFunId(id)))
+    }
+
+    /// Stores a lazy filter closure in the arena and returns its opaque lazy set value
+    fn alloc_lazy_filter(&self, entry: LazyFilterEntry<'p>) -> R<Value> {
+        let mut filters = self.lazy_filters.borrow_mut();
+        let id = u32::try_from(filters.len())
+            .map_err(|_| Fault::unsupported("too many lazy filter closures"))?;
+        filters.push(entry);
+        Ok(Value::Lazy(Rc::new(Lazy::Filter(value::LazyFilterId(id)))))
     }
 
     /// Whether evaluation gave up at the deadline, rather than for what the spec needs
@@ -1266,21 +1380,20 @@ impl<'p> Machine<'p> {
                     }
                     _ => self.eval(r, env, cx)?,
                 };
-                match &rv {
-                    Value::Rec(_) | Value::Fun(..) | Value::Seq(..) => {
-                        match rv.apply(&Value::Str(a.clone()), self.budget())? {
-                            Some(v) => Ok(v),
-                            None => Err(Fault::eval(format!(
-                                "Attempted to access nonexistent field '{}' of record\n{rv}",
-                                a.as_str()
-                            ))),
-                        }
+                if rv.is_fcn() {
+                    match rv.apply(&Value::Str(a.clone()), self.budget())? {
+                        Some(v) => Ok(v),
+                        None => Err(Fault::eval(format!(
+                            "Attempted to access nonexistent field '{}' of record\n{rv}",
+                            a.as_str()
+                        ))),
                     }
-                    _ => Err(Fault::eval(format!(
+                } else {
+                    Err(Fault::eval(format!(
                         "Attempted to access field '{}' of {} {rv}, which is not a record",
                         a.as_str(),
                         rv.describe()
-                    ))),
+                    )))
                 }
             }
             Expr::Tuple(xs) => Value::seq(
@@ -1385,6 +1498,17 @@ impl<'p> Machine<'p> {
         // ValueVec, which -maxSetSize bounds, and keeps a filter of any other set as
         // a lazy SetPredValue
         let reducible = value::is_reducible(&set);
+        // TLC keeps a filter over any non-reducible set as a lazy `SetPredValue`; when the
+        // base is infinite/unlisted, hold it as an opaque lazy filter closure without listing
+        if !reducible && matches!(&set, Value::Lazy(l) if value::is_unlisted(l)) {
+            return self.alloc_lazy_filter(LazyFilterEntry {
+                bind: b,
+                set,
+                body,
+                env: env.clone(),
+                ctx: SnapCtx::from_ctx(cx),
+            });
+        }
         // the interpreter lists a filter TLC keeps lazy, and a base it cannot list
         // (SUBSET of a set whose members do not compare) TLC may never list: TLC
         // tests a member against the base and P alone, a rule the interpreter lacks.
@@ -1411,6 +1535,25 @@ impl<'p> Machine<'p> {
                 Members::Walk(xs.clone())
             }
             _ => match Members::of(&set, budget) {
+                Err(Fault::Unsupported(_))
+                    if !reducible
+                        && !matches!(
+                            &set,
+                            Value::Lazy(l)
+                                if matches!(
+                                    &**l,
+                                    Lazy::Unreduced(_, value::Walk::Elements, Origin::Union(_))
+                                )
+                        ) =>
+                {
+                    return self.alloc_lazy_filter(LazyFilterEntry {
+                        bind: b,
+                        set,
+                        body,
+                        env: env.clone(),
+                        ctx: SnapCtx::from_ctx(cx),
+                    });
+                }
                 Err(Fault::MaybeEval(why)) if !reducible => {
                     return Err(Fault::unsupported(format!(
                         "a filter TLC keeps lazy over a set it lists only where it must: {why}"
@@ -1905,8 +2048,39 @@ impl<'p> Machine<'p> {
     }
 
     /// Materializes a function constructor `[binds |-> body]` from already-evaluated bound sets
-    /// `sets` in `env`.
+    /// `sets` in `env`, or holds it as a lazy `FcnLambdaValue` when a non-reducible bound set
+    /// is infinite or too large to list eagerly
     fn build_func_cons(
+        &self,
+        binds: &'p [Bind],
+        sets: &[Value],
+        body: &'p Expr,
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Value> {
+        let all_reducible = sets.iter().all(value::is_reducible);
+        if !all_reducible {
+            let budget = self.budget();
+            let keep_lazy = sets.iter().any(|s| {
+                matches!(s, Value::Lazy(l) if value::is_unlisted(l))
+                    || matches!(Members::normalized(s, budget), Err(Fault::Unsupported(_)))
+            });
+            if keep_lazy {
+                return self.alloc_lazy_fun(LazyFunEntry {
+                    binds,
+                    sets: sets.to_vec(),
+                    body,
+                    env: env.clone(),
+                    ctx: SnapCtx::from_ctx(cx),
+                    excepts: Vec::new(),
+                });
+            }
+        }
+        self.build_func_cons_eager(binds, sets, body, env, cx)
+    }
+
+    /// Eagerly materializes a function constructor `[binds |-> body]` to a canonical function value
+    fn build_func_cons_eager(
         &self,
         binds: &'p [Bind],
         sets: &[Value],
@@ -2178,7 +2352,7 @@ impl<'p> Machine<'p> {
         let (binds, sets, body, fenv) = match target {
             Callable::Val(fv) => {
                 // TLC checks it applies a function before it evaluates the argument
-                if !matches!(fv, Value::Fun(..) | Value::Seq(..) | Value::Rec(_)) {
+                if !fv.is_fcn() {
                     return Err(Fault::eval(format!(
                         "A non-function ({} {fv}) was applied as a function.",
                         fv.describe()
@@ -2194,6 +2368,9 @@ impl<'p> Machine<'p> {
                         self.budget(),
                     )?
                 };
+                if let Value::LazyFun(id) = fv {
+                    return self.lazy_fun_apply(id, &k).map(Callable::Val);
+                }
                 return apply(&fv, &k, self.budget()).map(Callable::Val);
             }
             Callable::Lambda {
@@ -2671,6 +2848,21 @@ impl<'p> Machine<'p> {
     }
 
     fn except(&self, v: &Value, keys: &[Value], x: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        if keys.is_empty() {
+            return Ok(v.clone());
+        }
+        if matches!(v, Value::LazyFun(_)) {
+            let mut cur = v.clone();
+            for k in keys {
+                let Some(next) = self.select_for_except(&cur, k)? else {
+                    return Ok(v.clone());
+                };
+                cur = next;
+            }
+            let env2 = push(env, vec![Binding::Val(cur)]);
+            let new = self.eval(x, &env2, cx)?;
+            return self.take_except_val(v, keys, new);
+        }
         let Some((k, rest)) = keys.split_first() else {
             return Ok(v.clone());
         };
@@ -2738,6 +2930,302 @@ impl<'p> Machine<'p> {
             Ok(false)
         })?;
         Ok(found)
+    }
+
+    /// Walks one step of an `EXCEPT` path on `v` (TLC's `Value.select`), returning `Ok(None)`
+    /// when `k` is outside `v`'s domain and TLC leaves the function unchanged
+    fn select_for_except(&self, v: &Value, k: &Value) -> R<Option<Value>> {
+        if let Value::LazyFun(id) = v {
+            return self.lazy_fun_select(*id, k);
+        }
+        let found = v.apply(k, self.budget()).map_err(|f| unbuilt_at(v, k, f))?;
+        if found.is_some() {
+            return Ok(found);
+        }
+        match (v, k) {
+            (v, k) if v.unbuilt() => Err(unbuilt_at(v, k, Fault::eval(""))),
+            (Value::Seq(..), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(format!(
+                "EXCEPT at the key {k}, which is not an integer, of {v}"
+            ))),
+            (Value::Rec(_), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(format!(
+                "EXCEPT at the key {k}, which is not a string, of {v}"
+            ))),
+            (Value::Fun(_, Dom::Interval), k) if !matches!(k, Value::Int(_)) => {
+                Err(Fault::unsupported(format!(
+                    "EXCEPT at the key {k}, which is not an integer, of the function on an interval {v}"
+                )))
+            }
+            _ if !v.is_fcn() => Err(Fault::eval(format!(
+                "Attempted to apply EXCEPT to {} {v}, which is not a function",
+                v.describe()
+            ))),
+            _ => Ok(None),
+        }
+    }
+
+    /// Applies an already-evaluated `EXCEPT` update `(keys, new)` to `v` (TLC's `Value.takeExcept`)
+    fn take_except_val(&self, v: &Value, keys: &[Value], new: Value) -> R<Value> {
+        let Some((k, rest)) = keys.split_first() else {
+            return Ok(new);
+        };
+        if let Value::LazyFun(id) = v {
+            let mut entry = self.lazy_funs.borrow()[id.0 as usize].clone();
+            entry.excepts.push(LazyExcept {
+                path: keys.to_vec(),
+                value: new,
+            });
+            return self.alloc_lazy_fun(entry);
+        }
+        let Some(old) = self.select_for_except(v, k)? else {
+            return Ok(v.clone());
+        };
+        let budget = self.budget();
+        let updated = if rest.is_empty() {
+            new.normalized(budget)?
+        } else {
+            self.take_except_val(&old, rest, new)?
+        };
+        replace_at(v, k, updated, budget)
+    }
+
+    /// Matches deferred `EXCEPT` entries on a lazy function at key `k`, returning the latest
+    /// full replacement (if any) and all deeper suffix updates in forward order
+    fn match_excepts(&self, excepts: &[LazyExcept], k: &Value) -> R<ExceptMatch> {
+        if excepts.is_empty() {
+            return Ok(ExceptMatch {
+                replacement: None,
+                suffixes: Vec::new(),
+            });
+        }
+        let budget = self.budget();
+        let mut replacement = None;
+        let mut suffixes_rev = Vec::new();
+        for ex in excepts.iter().rev() {
+            budget.tick()?;
+            if value::eq(&ex.path[0], k, budget)? {
+                if ex.path.len() == 1 {
+                    replacement = Some(ex.value.clone());
+                    break;
+                }
+                suffixes_rev.push(LazyExcept {
+                    path: ex.path[1..].to_vec(),
+                    value: ex.value.clone(),
+                });
+            }
+        }
+        suffixes_rev.reverse();
+        Ok(ExceptMatch {
+            replacement,
+            suffixes: suffixes_rev,
+        })
+    }
+
+    /// Evaluates a lazy function's base body at `k` (`Ok(None)` when outside the domain),
+    /// matching TLC's `FcnLambdaValue.select` / `apply`
+    fn eval_lazy_fun_base(
+        &self,
+        entry: &LazyFunEntry<'p>,
+        k: &Value,
+        strict_tuple_len: bool,
+    ) -> R<Option<Value>> {
+        let _g = self.enter()?;
+        let budget = self.budget();
+        let names: usize = entry
+            .binds
+            .iter()
+            .map(|b| if b.tuple { 1 } else { b.n as usize })
+            .sum();
+        let mut inner = entry.env.clone();
+        if entry.binds.len() == 1 {
+            if !value::member(k, &entry.sets[0], budget).map_err(Fault::demote_module)? {
+                return Ok(None);
+            }
+            let b = &entry.binds[0];
+            if b.tuple {
+                let Value::Seq(xs, _) = k else {
+                    return Err(Fault::eval(format!(
+                        "In applying a function, the first argument {k} does not match its formal parameter."
+                    )));
+                };
+                if xs.len() != b.n as usize {
+                    return Ok(None);
+                }
+            }
+            inner = push(&inner, bind_slots(b, k)?);
+        } else {
+            let Value::Seq(xs, _) = k else {
+                return Err(Fault::eval(format!(
+                    "In applying a function, the argument list {k} does not match its formal parameter."
+                )));
+            };
+            if xs.len() > names {
+                return Err(Fault::unsupported(format!(
+                    "applying a function constructor of {names} bounds at the longer tuple \
+                     {k}, whose first components TLC binds"
+                )));
+            }
+            if xs.len() < entry.binds.len() {
+                return Ok(None);
+            }
+            for ((b, part), set) in entry.binds.iter().zip(xs.iter()).zip(&entry.sets) {
+                if !value::member(part, set, budget).map_err(Fault::demote_module)? {
+                    return Ok(None);
+                }
+                if b.tuple {
+                    let Value::Seq(parts, _) = part else {
+                        return Err(Fault::eval(format!(
+                            "In applying a function, the argument {part} does not match its formal parameter."
+                        )));
+                    };
+                    if parts.len() != b.n as usize {
+                        if strict_tuple_len {
+                            return Err(Fault::eval(format!(
+                                "In applying a function, the argument {part} does not match its formal parameter."
+                            )));
+                        }
+                        return Ok(None);
+                    }
+                }
+                inner = push(&inner, bind_slots(b, part)?);
+            }
+        }
+        let cx = entry.ctx.as_ctx();
+        let res = self
+            .eval(entry.body, &inner, &cx)
+            .map_err(Fault::demote_module)?;
+        Ok(Some(res))
+    }
+
+    /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.select`): `Ok(None)` outside domain
+    fn lazy_fun_select(&self, id: value::LazyFunId, k: &Value) -> R<Option<Value>> {
+        let entry = self.lazy_funs.borrow()[id.0 as usize].clone();
+        let matched = self.match_excepts(&entry.excepts, k)?;
+        let mut res = match matched.replacement {
+            Some(v) => v,
+            None => match self.eval_lazy_fun_base(&entry, k, false)? {
+                Some(v) => v,
+                None => return Ok(None),
+            },
+        };
+        for ex in matched.suffixes {
+            res = self.take_except_val(&res, &ex.path, ex.value)?;
+        }
+        Ok(Some(res))
+    }
+
+    /// `f[k]` for a lazy function (TLC's `FcnLambdaValue.apply`): errors outside domain
+    fn lazy_fun_apply(&self, id: value::LazyFunId, k: &Value) -> R<Value> {
+        let entry = self.lazy_funs.borrow()[id.0 as usize].clone();
+        let matched = self.match_excepts(&entry.excepts, k)?;
+        let mut res = match matched.replacement {
+            Some(v) => v,
+            None => match self.eval_lazy_fun_base(&entry, k, true)? {
+                Some(v) => v,
+                None => {
+                    let mut ks = String::new();
+                    k.write_tla(&mut ks);
+                    let ppr_k = crate::formats::ppr(&ks);
+                    return Err(Fault::eval(format!(
+                        "In applying the function,\nthe first argument is:\n{ppr_k}\nwhich is not in its domain.\n"
+                    )));
+                }
+            },
+        };
+        for ex in matched.suffixes {
+            res = self.take_except_val(&res, &ex.path, ex.value)?;
+        }
+        Ok(res)
+    }
+}
+
+impl<'p> value::LazyEval for Machine<'p> {
+    fn filter_member(&self, id: value::LazyFilterId, x: &Value) -> R<bool> {
+        let _g = self.enter()?;
+        let entry = self.lazy_filters.borrow()[id.0 as usize].clone();
+        let budget = self.budget();
+        if !value::member(x, &entry.set, budget).map_err(Fault::demote_module)? {
+            return Ok(false);
+        }
+        let slots = bind_slots(entry.bind, x)?;
+        let env2 = push(&entry.env, slots);
+        let cx = entry.ctx.as_ctx();
+        self.bool(entry.body, &env2, &cx)
+            .map_err(Fault::demote_module)
+    }
+
+    fn filter_base(&self, id: value::LazyFilterId) -> R<Value> {
+        Ok(self.lazy_filters.borrow()[id.0 as usize].set.clone())
+    }
+
+    fn filter_materialize(&self, id: value::LazyFilterId) -> R<Value> {
+        let _g = self.enter()?;
+        let entry = self.lazy_filters.borrow()[id.0 as usize].clone();
+        let budget = self.budget();
+        let non_enum = match &entry.set {
+            Value::Set(_) => false,
+            Value::Lazy(l) => matches!(&**l, Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)),
+            _ => true,
+        };
+        if non_enum {
+            return Err(Fault::eval(format!(
+                "Attempted to enumerate {{ x \\in S : p(x) }} when S:\n{}\nis not enumerable",
+                entry.set
+            )));
+        }
+        let members = Members::of(&entry.set, budget)?;
+        let cx = entry.ctx.as_ctx();
+        let mut out = Vec::new();
+        for i in 0..members.len() {
+            budget.tick()?;
+            let x = members.get(i, budget)?;
+            let env2 = push(&entry.env, bind_slots(entry.bind, &x)?);
+            if self
+                .bool(entry.body, &env2, &cx)
+                .map_err(Fault::demote_module)?
+            {
+                budget.push(&mut out, x)?;
+                budget.check_set_size(out.len() as u64)?;
+            }
+        }
+        Value::set_unsized(out, budget, false)
+    }
+
+    fn fun_domain(&self, id: value::LazyFunId) -> R<Value> {
+        let entry = &self.lazy_funs.borrow()[id.0 as usize];
+        if entry.sets.len() == 1 {
+            Ok(entry.sets[0].clone())
+        } else {
+            Ok(Value::Lazy(Rc::new(Lazy::Product(entry.sets.clone()))))
+        }
+    }
+
+    fn fun_select(&self, id: value::LazyFunId, k: &Value) -> R<Option<Value>> {
+        self.lazy_fun_select(id, k)
+    }
+
+    fn fun_materialize(&self, id: value::LazyFunId) -> R<Value> {
+        let _g = self.enter()?;
+        let entry = self.lazy_funs.borrow()[id.0 as usize].clone();
+        let budget = self.budget();
+        // TLC's `FcnLambdaValue.toFcnRcd` calls `this.params.size()` first, raising a
+        // runtime error on non-enumerable domains or 32-bit product overflow
+        let mut total = 1u64;
+        for set in &entry.sets {
+            let sz = value::tlc_size(set, budget)?;
+            total = total.saturating_mul(sz);
+            if total > i32::MAX as u64 {
+                return Err(Fault::eval(
+                    "Overflow when computing the number of elements in a function's domain",
+                ));
+            }
+        }
+        let cx = entry.ctx.as_ctx();
+        let mut built =
+            self.build_func_cons_eager(entry.binds, &entry.sets, entry.body, &entry.env, &cx)?;
+        for ex in entry.excepts {
+            built = self.take_except_val(&built, &ex.path, ex.value)?;
+        }
+        Ok(built)
     }
 }
 
@@ -2899,7 +3387,9 @@ fn value_is_empty(v: &Value, budget: value::Budget<'_>) -> R<bool> {
             Lazy::Cup(a, b) => {
                 Ok(Members::of(a, budget)?.len() == 0 && Members::of(b, budget)?.len() == 0)
             }
-            Lazy::Diff(..) => Ok(v.members_for_enum(budget)?.is_empty()),
+            Lazy::Cap(..) | Lazy::Diff(..) | Lazy::Filter(_) => {
+                Ok(v.members_for_enum(budget)?.is_empty())
+            }
         },
         _ => Err(Fault::eval(format!(
             "Attempted to enumerate {} {v}, which is not a set",

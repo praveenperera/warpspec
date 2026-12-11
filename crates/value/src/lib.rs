@@ -32,11 +32,11 @@ pub use memory::{
     ADMIT_FROM, BudgetedDeque, BudgetedString, BudgetedVec, Gate, Held, MemoryLimit, held,
 };
 pub use val::{
-    Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, Listed, Origin, TICKS_PER_CLOCK,
-    TICKS_PER_MEMORY, Value, Walk, cmp, eq, fingerprinted, finite, finite_val, fun_sorted,
-    holds_multi_field_record, holds_unsorted, is_empty_reducible, is_reducible, is_unlisted,
-    lazy_len, materialize, member, model_type, same, set_len, sort_dedup_with, strictly_sorted,
-    subset_at, subseteq, tlc_is_empty, tlc_size, try_sort_by, union_walk_refused, unsorted_enum,
-    write_str_lit,
+    Budget, Cancel, Cutoff, Dom, Items, Kind, Lazy, LazyEval, LazyFilterId, LazyFunId, Listed,
+    Origin, TICKS_PER_CLOCK, TICKS_PER_MEMORY, Value, Walk, cmp, eq, fingerprinted, finite,
+    finite_val, fun_sorted, holds_multi_field_record, holds_unsorted, is_empty_reducible,
+    is_reducible, is_unlisted, lazy_len, materialize, member, model_type, same, set_len,
+    sort_dedup_with, strictly_sorted, subset_at, subseteq, tlc_is_empty, tlc_size, try_sort_by,
+    union_walk_refused, unsorted_enum, write_str_lit,
 };
 pub use warpspec_sema::{Atom, Interner};

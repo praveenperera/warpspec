@@ -64,6 +64,10 @@ impl ValueFp64 {
                 }
                 Ok(fp)
             }
+            Value::LazyFun(id) => {
+                let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+                self.extend(fp, &mat, budget)
+            }
             Value::Lazy(l) => match &**l {
                 Lazy::Interval(lo, hi) => {
                     let len = if hi < lo {

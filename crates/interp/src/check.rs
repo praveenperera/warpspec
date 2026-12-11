@@ -1563,7 +1563,7 @@ impl ValShape {
                 Self::Fun(m)
             }
             Value::Set(xs) => Self::Set(Box::new(Self::all(xs.iter()))),
-            Value::Lazy(_) => Self::Bad,
+            Value::Lazy(_) | Value::LazyFun(_) => Self::Bad,
         }
     }
 
@@ -1659,7 +1659,7 @@ fn value_orbit_safe(v: &Value, type_changing: bool) -> bool {
             }
             kv.iter().all(|(_, x)| value_orbit_safe(x, type_changing))
         }
-        Value::Lazy(_) => false,
+        Value::Lazy(_) | Value::LazyFun(_) => false,
     }
 }
 
@@ -1966,11 +1966,15 @@ fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> 
             *dom,
             budget,
         )?,
+        Value::LazyFun(id) => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            permute(&mat, p, budget)?
+        }
         // an interval holds no model value, and a state keeps it as written
         Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => v.clone(),
         // TLC permutes the set enumeration it lists any other set to
         Value::Lazy(_) => {
-            let listed = v.clone().normalized(budget)?;
+            let listed = v.clone().normalized_for_fingerprint(budget)?;
             let xs = listed.listed().expect("a set kept in a state is listed");
             permute(&Value::set_sorted(xs.clone()), p, budget)?
         }
@@ -2082,12 +2086,21 @@ enum InModel {
     NotBoolean(Pruner, String),
 }
 
+/// Result of fingerprinting a state in [`Search::derived_key`]: an optional separate
+/// deduplication key (`VIEW` or `SYMMETRY` orbit) and an optional normalized copy of the
+/// state's variables when fingerprinting listed lazy values in place
+struct DerivedKey {
+    key: Option<Value>,
+    state: Option<List<Value>>,
+}
+
 impl<'m, 'p> Search<'m, 'p> {
     /// The key state `t`, at TLC level `level`, is told apart by when it is not the state
     /// itself: its VIEW, which reads that level, or under SYMMETRY the least of its
     /// permutations, with the state when building the key built it. TLC fingerprints the
-    /// value the key is taken from, listing the filters it holds
-    fn derived_key(&self, t: State<'_>, level: u64) -> R<Option<(Value, Option<List<Value>>)>> {
+    /// value the key is taken from, listing any lazy values it holds
+    fn derived_key(&self, t: State<'_>, level: u64) -> R<DerivedKey> {
+        let budget = self.m.budget();
         let sorts = |v: &Value| -> R<()> {
             if value::holds_unsorted(v) {
                 return Err(Fault::maybe_eval(format!(
@@ -2103,19 +2116,48 @@ impl<'m, 'p> Search<'m, 'p> {
             let key = self
                 .m
                 .eval(v, &None, &Ctx::succ(None, t.st()))?
-                .normalized(self.m.budget())?;
+                .normalized_for_fingerprint(budget)?;
             sorts(&key)?;
             value::fingerprinted(&key);
-            return Ok(Some((key, None)));
+            return Ok(DerivedKey {
+                key: Some(key),
+                state: None,
+            });
         }
         t.values().try_for_each(sorts)?;
         if self.perms.is_empty() {
+            if t.values().any(Value::needs_fingerprint_norm) {
+                let mut norm = Vec::with_capacity(self.prog.vars.len());
+                for v in t.values() {
+                    let nv = v.clone().normalized_for_fingerprint(budget)?;
+                    sorts(&nv)?;
+                    value::fingerprinted(&nv);
+                    norm.push(nv);
+                }
+                return Ok(DerivedKey {
+                    key: None,
+                    state: Some(List::from(norm)),
+                });
+            }
             // TLC fingerprints the state, which lists the filters it holds
             t.values().for_each(value::fingerprinted);
-            return Ok(None);
+            return Ok(DerivedKey {
+                key: None,
+                state: None,
+            });
         }
-        let built = t.to_list();
-        let orbit = min_orbit(&built, &self.perms, self.m.budget())?;
+        let built = if t.values().any(Value::needs_fingerprint_norm) {
+            let mut norm = Vec::with_capacity(self.prog.vars.len());
+            for v in t.values() {
+                let nv = v.clone().normalized_for_fingerprint(budget)?;
+                sorts(&nv)?;
+                norm.push(nv);
+            }
+            List::from(norm)
+        } else {
+            t.to_list()
+        };
+        let orbit = min_orbit(&built, &self.perms, budget)?;
         if let Some(v) = &self.prog.view {
             check_view_symmetry_order(self.prog, &built, &orbit)?;
             // TLC evaluates `viewMap` on `this` when `minvals == this.values` (keeping `level`
@@ -2131,7 +2173,7 @@ impl<'m, 'p> Search<'m, 'p> {
             let key_res = self
                 .m
                 .eval(v, &None, &Ctx::succ(None, St::Full(&orbit.state)))
-                .and_then(|val| val.normalized(self.m.budget()));
+                .and_then(|val| val.normalized_for_fingerprint(budget));
             if let Some(prev) = saved_trace {
                 *self.m.trace_prefix.borrow_mut() = prev;
             }
@@ -2139,23 +2181,30 @@ impl<'m, 'p> Search<'m, 'p> {
             let key = key_res?;
             sorts(&key)?;
             value::fingerprinted(&key);
-            return Ok(Some((key, Some(built))));
+            return Ok(DerivedKey {
+                key: Some(key),
+                state: Some(built),
+            });
         }
         // Without a VIEW, TLC fingerprints every variable of `minvals`, listing filters held
         // in the state
         built.iter().for_each(value::fingerprinted);
         // one entry a variable
         let best = Value::tuple(Items::small_shared(orbit.state));
-        Ok(Some((best, Some(built))))
+        Ok(DerivedKey {
+            key: Some(best),
+            state: Some(built),
+        })
     }
 
     /// The whole key built state `t` at TLC level `level` is told apart by: its
     /// [`Self::derived_key`], or the state itself
     fn key(&self, t: &List<Value>, level: u64) -> R<Value> {
-        Ok(match self.derived_key(State::Built(t), level)? {
-            Some((k, _)) => k,
+        let dk = self.derived_key(State::Built(t), level)?;
+        Ok(match dk.key {
+            Some(k) => k,
             // one entry a variable
-            None => Value::tuple(Items::small_shared(t.clone())),
+            None => Value::tuple(Items::small_shared(dk.state.unwrap_or_else(|| t.clone()))),
         })
     }
 
@@ -2165,36 +2214,37 @@ impl<'m, 'p> Search<'m, 'p> {
     fn admit(
         &mut self,
         t: State<'_>,
-        derived: Option<(Value, Option<List<Value>>)>,
+        derived: DerivedKey,
         parent: Option<u32>,
         action: impl FnOnce() -> Option<Label>,
         level: u64,
     ) -> R<Admitted> {
-        let hash = match &derived {
-            Some((k, _)) => k.hash64(),
-            None => t.hash64(),
+        let effective = match &derived.state {
+            Some(built) => State::Built(built),
+            None => t,
+        };
+        let hash = match &derived.key {
+            Some(k) => k.hash64(),
+            None => effective.hash64(),
         };
         let (nodes, seen) = (&self.nodes, &self.seen);
-        let found = match &derived {
-            Some((k, _)) => seen.table.find(hash, |&j| seen.keys[j as usize] == *k),
+        let found = match &derived.key {
+            Some(k) => seen.table.find(hash, |&j| seen.keys[j as usize] == *k),
             None => seen
                 .table
-                .find(hash, |&j| t.same_as(&nodes[j as usize].state)),
+                .find(hash, |&j| effective.same_as(&nodes[j as usize].state)),
         };
         if let Some(&j) = found {
             return Ok(Admitted::Seen(j));
         }
-        let state = match &derived {
-            Some((_, Some(built))) => self.pool.state(State::Built(built)),
-            _ => self.pool.state(t),
-        };
+        let state = self.pool.state(effective);
         let id = self.keep(Node {
             state,
             parent,
             action: action(),
             level,
         })?;
-        if let Some((k, _)) = derived {
+        if let Some(k) = derived.key {
             self.seen.keys.push_within_capacity(k);
         }
         let Search { nodes, seen, .. } = self;
