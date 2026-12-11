@@ -73,7 +73,7 @@ pub(crate) fn check(
             continue;
         };
         let lasso = match (g.view, replay) {
-            (false, _) => render(m, g, property, out.stem, out.cycle),
+            (false, _) => render(m, g, property, out.stem, out.cycle)?,
             // the replay checks are bounded by the states they may meet rather than by the
             // time limit, which would hand a check whose search is done to the compiled
             // pipeline only to make the same checks there after its compile
@@ -419,7 +419,7 @@ fn render(
     property: &str,
     mut stem: Vec<u32>,
     mut cycle: Vec<u32>,
-) -> Lasso {
+) -> R<Lasso> {
     cycle.dedup();
     while cycle.len() > 1 && cycle[0] == cycle[cycle.len() - 1] {
         cycle.pop();
@@ -442,7 +442,7 @@ fn render(
         let l = (i > 0).then(|| label(all[i - 1], s));
         let action = l.map_or("Initial predicate", |l| &*l.name);
         text.push_str(&format!("State {}: <{}>\n", i + 1, op_name(action)));
-        let (shown, vars, tla) = show_state(m.prog, g.states[s as usize].iter().map(Some));
+        let (shown, vars, tla) = show_state(m.prog, g.states[s as usize].iter().map(Some))?;
         text.push_str(&shown);
         text.push_str("\n\n");
         let mut step = json!({"state": i + 1, "vars": vars, "tla": tla, "action": action});
@@ -473,12 +473,12 @@ fn render(
         }
         back
     };
-    Lasso {
+    Ok(Lasso {
         stem: stem.len() as u64,
         cycle: cycle.len() as u64,
         text: text.trim_end().to_string(),
         json: json!({"stem": Json::Array(stem_json), "cycle": Json::Array(cycle_json), "back_to": back_to}),
-    }
+    })
 }
 
 /// The lasso through `stem` into `cycle`, graph states of a graph of views, as TLC recovers
@@ -529,7 +529,7 @@ fn render_views(
     for (i, (st, l)) in shown.iter().enumerate() {
         let action = l.as_ref().map_or("Initial predicate", |l| &*l.name);
         text.push_str(&format!("State {}: <{}>\n", i + 1, op_name(action)));
-        let (shown_text, vars, tla) = show_state(m.prog, st.iter().map(Some));
+        let (shown_text, vars, tla) = show_state(m.prog, st.iter().map(Some))?;
         text.push_str(&shown_text);
         text.push_str("\n\n");
         let mut step = json!({"state": i + 1, "vars": vars, "tla": tla, "action": action});

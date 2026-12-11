@@ -637,6 +637,11 @@ impl<'p> Machine<'p> {
             },
             Bi::Print => {
                 let (out, v) = (ev(0)?, ev(1)?);
+                if out.has_opaque_lazy() || v.has_opaque_lazy() {
+                    return Err(Fault::unsupported(
+                        "Print of a lazy function or filter whose TLA+ text is not preserved",
+                    ));
+                }
                 self.prints
                     .borrow_mut()
                     .push(vec![out.to_string(), v.to_string()]);
@@ -644,6 +649,11 @@ impl<'p> Machine<'p> {
             }
             Bi::PrintT => {
                 let out = ev(0)?;
+                if out.has_opaque_lazy() {
+                    return Err(Fault::unsupported(
+                        "PrintT of a lazy function or filter whose TLA+ text is not preserved",
+                    ));
+                }
                 self.prints.borrow_mut().push(vec![out.to_string()]);
                 Ok(Value::TRUE)
             }

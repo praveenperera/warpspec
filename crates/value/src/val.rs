@@ -1348,6 +1348,33 @@ impl Value {
             Value::LazyFun(_) => true,
         }
     }
+
+    /// Whether formatting `self` with [`Self::write_tla`] or [`Self::to_json`] would emit a
+    /// placeholder (`<function>` or `<filter>`) instead of TLC's value text
+    pub fn has_opaque_lazy(&self) -> bool {
+        match self {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+            Value::LazyFun(_) => true,
+            Value::Set(xs) | Value::Seq(xs, _) => xs.iter().any(Value::has_opaque_lazy),
+            Value::Rec(fs) => fs.iter().any(|(_, v)| v.has_opaque_lazy()),
+            Value::Fun(kv, _) => kv
+                .iter()
+                .any(|(k, v)| k.has_opaque_lazy() || v.has_opaque_lazy()),
+            Value::Lazy(l) => match &**l {
+                Lazy::Filter(_) => true,
+                Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
+                Lazy::Unreduced(xs, ..) | Lazy::Held(xs, _) => {
+                    xs.iter().any(Value::has_opaque_lazy)
+                }
+                Lazy::Subset(s) | Lazy::Seq(s) => s.has_opaque_lazy(),
+                Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
+                    a.has_opaque_lazy() || b.has_opaque_lazy()
+                }
+                Lazy::RecSet(fs) => fs.iter().any(|(_, s)| s.has_opaque_lazy()),
+                Lazy::Product(ss) => ss.iter().any(Value::has_opaque_lazy),
+            },
+        }
+    }
 }
 
 impl Value {
@@ -1494,6 +1521,59 @@ fn clash(op: &str, a: &Value, b: &Value) -> Fault {
     ))
 }
 
+/// Whether TLC's `equals` and `compareTo` on `l` convert `l` before checking for a right-hand
+/// `ModelValue`
+fn left_lazy_converts_before_model(l: &Lazy) -> bool {
+    matches!(
+        l,
+        Lazy::Interval(..)
+            | Lazy::Filter(_)
+            | Lazy::Subset(_)
+            | Lazy::Cap(..)
+            | Lazy::Cup(..)
+            | Lazy::Diff(..)
+            | Lazy::FunSet(..)
+            | Lazy::RecSet(_)
+            | Lazy::Product(_)
+    )
+}
+
+/// Converts a left-hand lazy set before comparing it against a `ModelValue`, matching TLC's
+/// left-operand dispatch order
+fn convert_left_lazy_for_model(a: &Value, l: &Lazy, budget: Budget<'_>) -> R<Option<Value>> {
+    match l {
+        Lazy::Interval(..) => {
+            // TLC's `IntervalValue.toSetEnum` sizes the interval first, failing past 2^31 - 1
+            let _ = tlc_size(a, budget)?;
+            Ok(None)
+        }
+        Lazy::Filter(id) => budget.lazy_eval()?.filter_materialize(*id).map(Some),
+        Lazy::Subset(_) => {
+            let _ = tlc_size(a, budget)?;
+            materialize(l, budget).map(Some)
+        }
+        Lazy::Cap(..)
+        | Lazy::Cup(..)
+        | Lazy::Diff(..)
+        | Lazy::FunSet(..)
+        | Lazy::RecSet(_)
+        | Lazy::Product(_) => {
+            if definitely_non_enumerable(a, budget)? {
+                return Err(Fault::eval(format!(
+                    "Attempted to enumerate {a}, which is not enumerable"
+                )));
+            }
+            materialize(l, budget).map(Some)
+        }
+        Lazy::Nat
+        | Lazy::Int
+        | Lazy::Strings
+        | Lazy::Seq(_)
+        | Lazy::Unreduced(..)
+        | Lazy::Held(..) => Ok(None),
+    }
+}
+
 /// TLC's `compareTo`: the order it sorts sets in, an error where it cannot compare
 pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
     match (a, b) {
@@ -1507,6 +1587,31 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             match (model_type(x), model_type(y)) {
                 (Some(s), Some(t)) if s != t => Err(clash("compare", a, b)),
                 _ => Ok(x.cmp(y)),
+            }
+        }
+        // TLC's `FcnLambdaValue.compareTo` materializes `this` before inspecting `obj`, so
+        // comparing `[n \in Nat |-> n]` against an untyped model value raises, whereas the
+        // reverse dispatches `ModelValue.compareTo` and returns `Less`
+        (Value::LazyFun(id), _) => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            cmp(&mat, b, budget)
+        }
+        // TLC's `SetPredValue.compareTo` converts `this` before inspecting `obj`
+        (Value::Lazy(l), _) if !b.is_set() && matches!(**l, Lazy::Filter(_)) => {
+            let Lazy::Filter(id) = **l else {
+                unreachable!()
+            };
+            let mat = budget.lazy_eval()?.filter_materialize(id)?;
+            cmp(&mat, b, budget)
+        }
+        (Value::Lazy(l), Value::Model(m)) if left_lazy_converts_before_model(l) => {
+            if let Some(mat) = convert_left_lazy_for_model(a, l, budget)? {
+                return cmp(&mat, b, budget);
+            }
+            if model_type(m).is_none() {
+                Ok(Ordering::Greater)
+            } else {
+                Err(clash("compare", a, b))
             }
         }
         (Value::Model(m), _) if model_type(m).is_none() => Ok(Ordering::Less),
@@ -1557,11 +1662,7 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             }
             Ok(Ordering::Equal)
         }
-        (Value::LazyFun(id), _) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-            cmp(&mat, b, budget)
-        }
-        (_, Value::LazyFun(id)) => {
+        (_, Value::LazyFun(id)) if a.is_fcn() => {
             let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             cmp(a, &mat, budget)
         }
@@ -1674,6 +1775,31 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
                 _ => Ok(false),
             }
         }
+        // TLC's `FcnLambdaValue.equals` materializes `this` before inspecting `obj`, so
+        // `[n \in Nat |-> n] = M` raises even when `M` is an untyped model value, whereas
+        // `M = [n \in Nat |-> n]` dispatches `ModelValue.equals` and returns `FALSE`
+        (Value::LazyFun(id), _) => {
+            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
+            eq(&mat, b, budget)
+        }
+        // TLC's `SetPredValue.equals` converts `this` before inspecting `obj`
+        (Value::Lazy(l), _) if !b.is_set() && matches!(**l, Lazy::Filter(_)) => {
+            let Lazy::Filter(id) = **l else {
+                unreachable!()
+            };
+            let mat = budget.lazy_eval()?.filter_materialize(id)?;
+            eq(&mat, b, budget)
+        }
+        (Value::Lazy(l), Value::Model(m)) if left_lazy_converts_before_model(l) => {
+            if let Some(mat) = convert_left_lazy_for_model(a, l, budget)? {
+                return eq(&mat, b, budget);
+            }
+            if model_type(m).is_none() {
+                Ok(false)
+            } else {
+                Err(clash("check equality of", a, b))
+            }
+        }
         (Value::Model(m), _) | (_, Value::Model(m)) => {
             if model_type(m).is_none() {
                 Ok(false)
@@ -1721,11 +1847,7 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             }
             Ok(true)
         }
-        (Value::LazyFun(id), _) => {
-            let mat = budget.lazy_eval()?.fun_materialize(*id)?;
-            eq(&mat, b, budget)
-        }
-        (_, Value::LazyFun(id)) => {
+        (_, Value::LazyFun(id)) if a.is_fcn() => {
             let mat = budget.lazy_eval()?.fun_materialize(*id)?;
             eq(a, &mat, budget)
         }

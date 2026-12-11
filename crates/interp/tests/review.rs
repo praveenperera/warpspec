@@ -2542,3 +2542,104 @@ Next == UNCHANGED b
         "SUBSET Nat \\subseteq SUBSET Int must not pass: {r:?}"
     );
 }
+
+#[test]
+fn lazy_equality_and_ordering_preserve_tlc_left_operand_dispatch() {
+    // TLC dispatches `=` and `compareTo` on the left operand: an untyped model value on the
+    // right does NOT short-circuit `FcnLambdaValue`, `SetPredValue`, `SubsetValue`, or
+    // `SetCapValue`, whereas an untyped model value on the left returns FALSE without
+    // materializing the right operand
+    let left_fails = [
+        ("FunNeqModel", "[n \\in Nat |-> n] # M"),
+        ("FilterNeqModel", "{n \\in Nat : n > 0} # M"),
+        ("SubsetNeqModel", "(SUBSET Nat) # M"),
+        ("CapNeqModel", "(Int \\cap Nat) # M"),
+        ("IntvOverflowNeqModel", "(0..2147483647) # M"),
+    ];
+    for (tag, expr) in left_fails {
+        let tla = format!(
+            "---- MODULE LazyEq{tag} ----\nEXTENDS Naturals, Integers\nCONSTANT M\nASSUME {expr}\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n"
+        );
+        let r = check_inline(
+            &format!("LazyEq{tag}"),
+            &tla,
+            "CONSTANT M = M\nINIT Init\nNEXT Next\n",
+            &Options::default(),
+        )
+        .unwrap_or_else(|e| panic!("LazyEq{tag}: {e:?}"));
+        assert!(
+            matches!(r.verdict, Verdict::Assumption { .. }),
+            "LazyEq{tag} must fail assumption like TLC, got {:?}",
+            r.verdict
+        );
+    }
+
+    // Reversed operand order dispatches `ModelValue.equals` and passes without materializing
+    let right_passes = r#"---- MODULE ModelEqLazyRight ----
+EXTENDS Naturals, Integers
+CONSTANT M
+ASSUME M # [n \in Nat |-> n]
+ASSUME M # {n \in Nat : n > 0}
+ASSUME M # (SUBSET Nat)
+ASSUME M # (Int \cap Nat)
+ASSUME M # (0..2147483647)
+VARIABLE x
+Init == x = 0
+Next == x' = x
+====
+"#;
+    let r = check_inline(
+        "ModelEqLazyRight",
+        right_passes,
+        "CONSTANT M = M\nINIT Init\nNEXT Next\n",
+        &Options::default(),
+    )
+    .expect("ModelEqLazyRight checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 2, 1)
+    );
+}
+
+#[test]
+fn counterexample_trace_or_print_with_opaque_lazy_value_refuses_placeholder() {
+    // Under VIEW, a state can carry an infinite lazy function or lazy filter. When an
+    // invariant fails on that state, warpspec must stop with Unsupported instead of emitting
+    // `<function>` or `<filter>` placeholders in the counterexample trace
+    let cases = [
+        ("Fun", "[n \\in Nat |-> n]"),
+        ("Filter", "{n \\in Nat : n > 0}"),
+    ];
+    for (tag, val) in cases {
+        let tla = format!(
+            "---- MODULE LazyTrace{tag} ----\nEXTENDS Naturals\nVARIABLES i, f\nInit == i = 0 /\\ f = {val}\nNext == i < 2 /\\ i' = i + 1 /\\ UNCHANGED f\nView == i\nInv == i < 1\n====\n"
+        );
+        let res = check_inline(
+            &format!("LazyTrace{tag}"),
+            &tla,
+            "INIT Init\nNEXT Next\nVIEW View\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            &Options::default(),
+        );
+        assert!(
+            matches!(res, Err(Stop::Unsupported(_))),
+            "LazyTrace{tag} must refuse placeholder trace, got {res:?}"
+        );
+
+        // PrintT of an infinite lazy function or filter must also refuse instead of printing
+        // `<function>` or `<filter>`
+        let print_tla = format!(
+            "---- MODULE LazyPrint{tag} ----\nEXTENDS Naturals, TLC\nASSUME PrintT({val})\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n"
+        );
+        let print_res = check_inline(
+            &format!("LazyPrint{tag}"),
+            &print_tla,
+            "INIT Init\nNEXT Next\n",
+            &Options::default(),
+        );
+        assert!(
+            matches!(print_res, Err(Stop::Unsupported(_))),
+            "LazyPrint{tag} must refuse placeholder PrintT, got {print_res:?}"
+        );
+    }
+}

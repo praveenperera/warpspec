@@ -23,7 +23,7 @@ use crate::check::{
 };
 use crate::diag::write_sim_behavior_file;
 use crate::early::Known;
-use crate::error::Fault;
+use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St, Stage};
 use crate::load::Program;
 use crate::memory::BudgetedVec;
@@ -254,7 +254,8 @@ fn run_inner<'a>(
                             "init evaluation",
                             None,
                             &format!("Error: Evaluating constraint failed: {}", f.message()),
-                        ),
+                        )
+                        .map_err(|f| Stop::Unsupported(f.message().to_string()))?,
                     ),
                     SimFail::Invariant(inv_idx, breach) => {
                         let name = props.invariants[inv_idx].name.clone();
@@ -271,7 +272,8 @@ fn run_inner<'a>(
                                     &format!(
                                         "Error: Invariant {name} is violated by the initial state:"
                                     ),
-                                ),
+                                )
+                                .map_err(|f| Stop::Unsupported(f.message().to_string()))?,
                             ),
                             SimBreach::Error(message) => (
                                 Verdict::InvariantError {
@@ -285,7 +287,8 @@ fn run_inner<'a>(
                                     "invariant evaluation error",
                                     Some(&name),
                                     &format!("Error: Evaluating invariant {name} failed."),
-                                ),
+                                )
+                                .map_err(|f| Stop::Unsupported(f.message().to_string()))?,
                             ),
                         }
                     }
@@ -433,7 +436,8 @@ fn run_inner<'a>(
                                 if !matches!(fail, SimFail::Constraint(..)) {
                                     fail_path.push((next_vals, Some(label)));
                                 }
-                                step_fail = Some(step_failure(prog, &props, act, fail, &fail_path));
+                                step_fail =
+                                    Some(step_failure(prog, &props, act, fail, &fail_path)?);
                             }
                             return Ok(sim.refuse_draws);
                         }
@@ -477,7 +481,8 @@ fn run_inner<'a>(
                             "next evaluation",
                             e.action.as_deref(),
                             &format!("Error: Evaluating Next failed: {}", f.message()),
-                        );
+                        )
+                        .map_err(|f| Stop::Unsupported(f.message().to_string()))?;
                         let secs = start.elapsed().as_secs_f64();
                         Ok(SimReport {
                             verdict: Verdict::NextError {
@@ -540,7 +545,8 @@ fn run_inner<'a>(
             if kept_succs.is_empty() {
                 if prog.check_deadlock {
                     let trace =
-                        render_sim_trace(prog, &path, "deadlock", None, "Error: Deadlock reached.");
+                        render_sim_trace(prog, &path, "deadlock", None, "Error: Deadlock reached.")
+                            .map_err(|f| Stop::Unsupported(f.message().to_string()))?;
                     let secs = start.elapsed().as_secs_f64();
                     return Ok(SimReport {
                         verdict: Verdict::Deadlock,
@@ -746,8 +752,8 @@ fn step_failure(
     act: &crate::action::Act,
     fail: SimFail,
     path: &[(Vec<Value>, Option<Label>)],
-) -> (Verdict, Trace) {
-    match fail {
+) -> R<(Verdict, Trace)> {
+    Ok(match fail {
         SimFail::Constraint(by, f) => {
             let cause = match f {
                 Fault::Assert(_) => NextCause::ConstraintAssert(by),
@@ -768,7 +774,7 @@ fn step_failure(
                     "next evaluation",
                     Some(&act.name),
                     &format!("Error: Evaluating constraint failed: {}", f.message()),
-                ),
+                )?,
             )
         }
         SimFail::Invariant(k, breach) => {
@@ -784,7 +790,7 @@ fn step_failure(
                         "invariant",
                         Some(&name),
                         &format!("Error: Invariant {name} is violated."),
-                    ),
+                    )?,
                 ),
                 SimBreach::Error(message) => (
                     Verdict::InvariantError {
@@ -798,7 +804,7 @@ fn step_failure(
                         "invariant evaluation error",
                         Some(&name),
                         &format!("Error: Evaluating invariant {name} failed."),
-                    ),
+                    )?,
                 ),
             }
         }
@@ -816,19 +822,19 @@ fn step_failure(
                         "action",
                         Some(&name),
                         &format!("Error: Action property {name} is violated."),
-                    ),
+                    )?,
                 ),
                 PropBreach::NotBoolean(message) => {
-                    action_property_error(prog, path, name, message, false)
+                    action_property_error(prog, path, name, message, false)?
                 }
                 PropBreach::Raised(f) => {
                     let assert = matches!(f, Fault::Assert(_));
-                    action_property_error(prog, path, name, f.message().to_string(), assert)
+                    action_property_error(prog, path, name, f.message().to_string(), assert)?
                 }
             }
         }
         SimFail::Fault(_) => unreachable!("a fault stops the simulation before it is reported"),
-    }
+    })
 }
 
 /// The verdict and trace of a `[][A]_v` conjunct `name` whose evaluation raised `message`
@@ -839,22 +845,22 @@ fn action_property_error(
     name: String,
     message: String,
     assert: bool,
-) -> (Verdict, Trace) {
+) -> R<(Verdict, Trace)> {
     let trace = render_sim_trace(
         prog,
         path,
         "action property evaluation",
         Some(&name),
         &format!("Error: Evaluating action property {name} failed."),
-    );
-    (
+    )?;
+    Ok((
         Verdict::ActionPropertyError {
             property: name,
             message,
             assert,
         },
         trace,
-    )
+    ))
 }
 
 /// Whether the CONSTRAINT keeps `next`, read at TLC level `level`
@@ -966,7 +972,7 @@ fn render_sim_trace(
     kind: &str,
     name: Option<&str>,
     heading: &str,
-) -> Trace {
+) -> R<Trace> {
     let mut text = String::from(heading);
     text.push('\n');
     // TLC prints a lone initial state that fails a check as that state alone, but traces a
@@ -981,7 +987,7 @@ fn render_sim_trace(
         if behavior {
             text.push_str(&format!("State {}: <{action}>\n", i + 1));
         }
-        let (shown, vars, tla) = show_state(prog, st.iter().map(Some));
+        let (shown, vars, tla) = show_state(prog, st.iter().map(Some))?;
         text.push_str(&shown);
         text.push_str("\n\n");
         let mut step = json!({
@@ -995,13 +1001,13 @@ fn render_sim_trace(
         }
         steps.push(step);
     }
-    Trace {
+    Ok(Trace {
         text: text.trim_end().to_string(),
         json: json!({
             "trace": steps,
             "violation": {"kind": kind, "name": name},
         }),
-    }
+    })
 }
 
 fn rate(n: u64, secs: f64) -> f64 {

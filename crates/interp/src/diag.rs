@@ -249,7 +249,7 @@ impl DumpWriter {
             return Ok(());
         }
         self.nodes += 1;
-        let (shown, _, _) = show_state(prog, state.iter().map(Some));
+        let (shown, _, _) = show_state(prog, state.iter().map(Some))?;
         match self.format {
             DumpFormat::States => {
                 let n = self.nodes;
@@ -271,7 +271,7 @@ impl DumpWriter {
             return Ok(());
         }
         self.nodes += 1;
-        let (shown, _, _) = show_state(prog, state.iter().map(Some));
+        let (shown, _, _) = show_state(prog, state.iter().map(Some))?;
         match self.format {
             DumpFormat::States => {
                 let n = self.nodes;
@@ -560,7 +560,7 @@ pub(crate) fn write_sim_behavior_file(
         let act = action.as_deref().unwrap_or("Initial predicate");
         out.push_str(&format!("\\* <{act}>\n"));
         out.push_str(&format!("STATE_{idx} == \n"));
-        let (shown, _, _) = show_state(prog, st.iter().map(Some));
+        let (shown, _, _) = show_state(prog, st.iter().map(Some))?;
         out.push_str(&shown);
         out.push_str("\n\n\n");
     }

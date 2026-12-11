@@ -2698,7 +2698,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 Fault::Eval(message) | Fault::Sourced(message) if f.partial.is_some() => {
                     let partial = f.partial.unwrap();
                     let last = (Rc::from(partial.vars), None, false);
-                    let t = self.render_with(&[], Some(&last), Head::InitIncomplete);
+                    let t = self.render_with(&[], Some(&last), Head::InitIncomplete)?;
                     if self.cont.as_ref().is_some_and(|c| !c.is_empty()) {
                         let mut snap = self.stats.clone();
                         snap.depth = self.depth();
@@ -3129,7 +3129,7 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         if count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
             if self.cont.is_some() {
-                let trace = self.render(&self.path(&At::Kept(i)), Head::Deadlock);
+                let trace = self.render(&self.path(&At::Kept(i)), Head::Deadlock)?;
                 let d = self.nodes[i as usize].level;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
@@ -3204,7 +3204,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let trace = self.render(
                     &steps,
                     Head::Property(PropertyKind::SafetyTemporal, &property),
-                );
+                )?;
                 return Ok(Some((
                     Verdict::PropertyViolated {
                         kind: PropertyKind::SafetyTemporal,
@@ -4364,7 +4364,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     Ok(Value::Bool(false)) => {
                         let name = name.clone();
                         let step = (t.clone(), None, matches!(at, At::Pruned { .. }));
-                        let trace = self.render(&[step], Head::Violated(&name));
+                        let trace = self.render(&[step], Head::Violated(&name))?;
                         if let Some(cont) = &mut self.cont {
                             cont.record(
                                 crate::diag::ContinueKind::Invariant(name),
@@ -4594,7 +4594,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                     Some(act.label()),
                                     matches!(went, Went::Pruned),
                                 ));
-                                let trace = self.render(&steps, Head::Violated(&name));
+                                let trace = self.render(&steps, Head::Violated(&name))?;
                                 if let Some(cont) = &mut self.cont {
                                     cont.record(
                                         crate::diag::ContinueKind::Invariant(name),
@@ -4835,7 +4835,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         let name = self.props.invariants[k].name.clone();
                         let mut steps = self.path(&At::Kept(i));
                         steps.push((t.clone(), Some(label), !kept));
-                        let trace = self.render(&steps, Head::Violated(&name));
+                        let trace = self.render(&steps, Head::Violated(&name))?;
                         if let Some(cont) = &mut self.cont {
                             cont.record(
                                 crate::diag::ContinueKind::Invariant(name),
@@ -4910,14 +4910,14 @@ impl<'m, 'p> Search<'m, 'p> {
         Ok(match f {
             Failure::Deadlock(i) => {
                 let path = self.path(&At::Kept(i));
-                (Verdict::Deadlock, Some(self.render(&path, Head::Deadlock)))
+                (Verdict::Deadlock, Some(self.render(&path, Head::Deadlock)?))
             }
             Failure::Invariant(k, at, breach) => {
                 let name = self.props.invariants[k].name.clone();
                 let path = self.path(&at);
                 match breach {
                     Breach::Error { message, raised } => {
-                        let t = self.render(&path, Head::InvariantError(&name));
+                        let t = self.render(&path, Head::InvariantError(&name))?;
                         (
                             Verdict::InvariantError {
                                 invariant: name,
@@ -4934,7 +4934,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         )
                     }
                     Breach::False => {
-                        let t = self.render(&path, Head::Violated(&name));
+                        let t = self.render(&path, Head::Violated(&name))?;
                         (Verdict::Violated { invariant: name }, Some(t))
                     }
                 }
@@ -4950,7 +4950,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     }
                 };
                 let property = parts[k].name.clone();
-                let t = self.render(&self.path(&at), Head::Property(kind, &property));
+                let t = self.render(&self.path(&at), Head::Property(kind, &property))?;
                 (Verdict::PropertyViolated { kind, property }, Some(t))
             }
             Failure::Next(b) => {
@@ -4961,7 +4961,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 let last = b
                     .successor
                     .map(|(vars, label)| (vars, Some(label), constraint));
-                let t = self.render_with(&path, last.as_ref(), head);
+                let t = self.render_with(&path, last.as_ref(), head)?;
                 (
                     Verdict::NextError {
                         action,
@@ -4981,7 +4981,7 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Failure::Liveness { from, atom, raised } => {
                 let path = self.path(&At::Kept(from));
-                let t = self.render(&path, Head::Liveness(&atom, raised == Raised::Assert));
+                let t = self.render(&path, Head::Liveness(&atom, raised == Raised::Assert))?;
                 (
                     Verdict::LivenessError {
                         atom,
@@ -5398,13 +5398,13 @@ impl<'m, 'p> Search<'m, 'p> {
             .copied()
     }
 
-    fn render(&self, path: &[Step], head: Head<'_>) -> Trace {
+    fn render(&self, path: &[Step], head: Head<'_>) -> R<Trace> {
         self.render_with(path, None, head)
     }
 
     /// [`Self::render`], with `last` after `path`: the state computing it failed on,
     /// `None` where Init or Next left a variable unassigned, as TLC traces it
-    fn render_with(&self, path: &[Step], last: Option<&PartialStep>, head: Head<'_>) -> Trace {
+    fn render_with(&self, path: &[Step], last: Option<&PartialStep>, head: Head<'_>) -> R<Trace> {
         let rows: Vec<Row<'_>> = path
             .iter()
             .map(|(s, label, pruned)| Row {
@@ -5516,7 +5516,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 text.push_str(&format!("State {}: <{action}>\n", i + 1));
             }
-            let (shown, vars, tla) = show_state(self.prog, s.iter().copied());
+            let (shown, vars, tla) = show_state(self.prog, s.iter().copied())?;
             text.push_str(&shown);
             text.push_str("\n\n");
             let mut step = json!({
@@ -5538,10 +5538,10 @@ impl<'m, 'p> Search<'m, 'p> {
             "trace": steps,
             "violation": {"kind": kind, "name": name},
         }));
-        Trace {
+        Ok(Trace {
             text: text.trim_end().to_string(),
             json,
-        }
+        })
     }
 }
 
@@ -5550,7 +5550,7 @@ impl<'m, 'p> Search<'m, 'p> {
 pub(crate) fn show_state<'v>(
     prog: &Program,
     s: impl IntoIterator<Item = Option<&'v Value>>,
-) -> (String, Json, Json) {
+) -> R<(String, Json, Json)> {
     let mut text = String::new();
     let mut vars = Map::new();
     let mut tla = Map::new();
@@ -5565,7 +5565,14 @@ pub(crate) fn show_state<'v>(
         // TLC shows a variable Next left unassigned as null
         let mut shown = String::new();
         match v {
-            Some(v) => v.write_tla(&mut shown),
+            Some(v) => {
+                if v.has_opaque_lazy() {
+                    return Err(Fault::unsupported(
+                        "printing a state containing a lazy function or filter whose TLA+ text is not preserved",
+                    ));
+                }
+                v.write_tla(&mut shown);
+            }
             None => shown.push_str("null"),
         }
         text.push_str(var);
@@ -5574,7 +5581,7 @@ pub(crate) fn show_state<'v>(
         vars.insert(var.clone(), v.map_or(Json::Null, |v| v.to_json()));
         tla.insert(var.clone(), Json::String(shown));
     }
-    (text, Json::Object(vars), Json::Object(tla))
+    Ok((text, Json::Object(vars), Json::Object(tla)))
 }
 
 #[derive(Clone, Copy)]
