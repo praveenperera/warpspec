@@ -41,6 +41,9 @@ const SAFE_BUDGET: u32 = 48;
 /// Scalars up to which a local may live in registers
 const VARS_LIMIT: u64 = 1 << 16;
 
+/// Budget for the register arguments and result of one private device call
+const CALL_WORDS: usize = 64;
+
 /// The integer type of an operation on values of type `i`
 pub(crate) fn it(i: Int) -> It {
     It::of(i.bits() == 64, i.signed())
@@ -176,21 +179,29 @@ pub(crate) struct ModuleCx<'m> {
 
 impl<'m> ModuleCx<'m> {
     pub fn new(m: &'m Module) -> R<Self> {
+        let mut modes = call_modes(m);
         for f in &m.funcs {
+            let mut words = word_count(&f.ret);
             for p in &f.params {
-                if f.locals.get(p.local.0 as usize).is_none() {
+                let Some(local) = f.locals.get(p.local.0 as usize) else {
                     return Err(format!(
                         "{}: parameter local {} undeclared",
                         f.name, p.local.0
                     ));
-                }
+                };
+                words = words.saturating_add(word_count(&local.ty));
+            }
+            // the sink owns kernel registers and large signatures would expand
+            // each array element into a separate PTX parameter
+            if f.sink || words > CALL_WORDS {
+                modes.insert(&f.name, CallMode::Inline);
             }
         }
         Ok(ModuleCx {
             funcs: m.funcs.iter().map(|f| (f.name.as_str(), f)).collect(),
             consts: m.consts.iter().map(|c| (c.name.as_str(), c)).collect(),
             mem: in_memory(m, PICK_LIMIT),
-            modes: call_modes(m),
+            modes,
             words: m.meta.words,
         })
     }
@@ -400,12 +411,21 @@ impl Val {
 
 // the PTX multi-result convention uses 64-bit words, low half first for wide values
 fn word_count(t: &Ty) -> usize {
-    let mut leaves = Vec::new();
-    leaf_types(t, &mut leaves);
-    leaves
-        .iter()
-        .map(|t| if t.int().is_some_and(is_wide) { 2 } else { 1 })
-        .sum()
+    match t {
+        Ty::Unit => 0,
+        Ty::Bool => 1,
+        Ty::Int(i) => {
+            if is_wide(*i) {
+                2
+            } else {
+                1
+            }
+        }
+        Ty::Array(elem, n) => {
+            word_count(elem).saturating_mul(usize::try_from(*n).unwrap_or(usize::MAX))
+        }
+        Ty::Tuple(fields) => fields.iter().map(word_count).fold(0, usize::saturating_add),
+    }
 }
 
 fn registers(b: &mut Body, t: &Ty) -> Vec<Reg> {
@@ -944,36 +964,56 @@ impl<'m> Tr<'_, 'm> {
         Ok(())
     }
 
+    /// Evaluate the right operand before computing the destination, including its indices
+    fn assign(&mut self, init: &'m Expr, dest: impl FnOnce(&mut Self) -> R<Loc>) -> R<()> {
+        let mut elem = init;
+        let mut count = 1u64;
+        if leaf_count(&init.ty) > VARS_LIMIT {
+            // consecutive fills have contiguous elements, even across nested arrays
+            while let ExprKind::Fill(x) = &elem.kind {
+                let (_, n) = elem.ty.array().ok_or("a fill of a non-array")?;
+                count = count.checked_mul(n).ok_or("oversized array fill")?;
+                elem = x;
+            }
+        }
+        let value = self.eval(elem)?;
+        if !self.b.live() {
+            return Ok(());
+        }
+        let loc = dest(self)?;
+        if !self.b.live() {
+            return Ok(());
+        }
+        if count == 1 {
+            return self.write(&loc, &elem.ty, value);
+        }
+        let Loc::Mem(m) = loc else {
+            return Err("an oversized array requires local storage".into());
+        };
+        let (stride, _) = size_align(&elem.ty)?;
+        let i = self.b.imm(Class::B64, 0);
+        let top = self.b.label();
+        self.b.place(top);
+        let dst = self.offset(m, i, stride);
+        self.store(&dst, &elem.ty, value)?;
+        let next = self.b.op2(Op2::Add, It::U64, i, 1);
+        self.b.push(Inst::Mov {
+            d: i,
+            a: next.into(),
+        });
+        let more = self.b.setp(Cmp::Lt, It::U64, i, count);
+        self.b.branch(more, true, top);
+        Ok(())
+    }
+
     fn stmt(&mut self, s: &'m Stmt) -> R<()> {
         match s {
             Stmt::Let { local, init } => {
                 let t = self.local_ty(*local)?;
-                if let (ExprKind::Fill(x), Ty::Array(elem, n)) = (&init.kind, t)
-                    && leaf_count(t) > VARS_LIMIT
-                {
-                    // evaluate the fill once and loop on device instead of unrolling every store
-                    let value = self.eval(x)?;
-                    let Loc::Mem(m) = self.new_local(*local, t)? else {
-                        return Err("an oversized array requires local storage".into());
-                    };
-                    let (stride, _) = size_align(elem)?;
-                    let i = self.b.imm(Class::B64, 0);
-                    let top = self.b.label();
-                    self.b.place(top);
-                    let dst = self.offset(m, i, stride);
-                    self.store(&dst, elem, value)?;
-                    let next = self.b.op2(Op2::Add, It::U64, i, 1);
-                    self.b.push(Inst::Mov {
-                        d: i,
-                        a: next.into(),
-                    });
-                    let more = self.b.setp(Cmp::Lt, It::U64, i, *n);
-                    self.b.branch(more, true, top);
-                } else {
-                    let v = self.eval(init)?;
-                    let loc = self.new_local(*local, t)?;
-                    self.write(&loc, t, v)?;
+                if t != &init.ty {
+                    return Err("a local initialized with a different type".into());
                 }
+                self.assign(init, |tr| tr.new_local(*local, t))?;
             }
             Stmt::LetRef {
                 local,
@@ -995,10 +1035,13 @@ impl<'m> Tr<'_, 'm> {
             }
             Stmt::Assign { place, value } => {
                 self.writable(place)?;
-                // Rust evaluates the value before the place it is assigned to
-                let v = self.eval(value)?;
-                let (loc, t) = self.place(place)?;
-                self.write(&loc, &t, v)?;
+                self.assign(value, |tr| {
+                    let (loc, ty) = tr.place(place)?;
+                    if ty != value.ty {
+                        return Err("a value assigned to a place of a different type".into());
+                    }
+                    Ok(loc)
+                })?;
             }
             Stmt::Expr(e) => {
                 self.eval(e)?;
@@ -2053,9 +2096,11 @@ impl<'m> Tr<'_, 'm> {
                 f.params.len()
             ));
         }
-        let outlined = !f.sink && self.cx.modes[func] == CallMode::Outlined;
+        let outlined = self.cx.modes[func] == CallMode::Outlined;
         if !outlined && self.frames.iter().any(|fr| fr.f.name == f.name) {
-            return Err(format!("a recursive reference or sink call of {func}"));
+            return Err(format!(
+                "a recursive call of {func} requires an inline-only signature"
+            ));
         }
         enum Bound {
             Val(Val),

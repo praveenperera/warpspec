@@ -750,6 +750,7 @@ fn ordered_operands_and_aggregate_comparisons() {
         "let mut x = a; let y = if x % 2 == 0 && bump(&mut x) > 5 { x } else { bump(&mut x) }; y ^ x",
         "let mut x = a; let mut n = 0u32; while bump(&mut x) % 7 != 0 { n += 1; if n > 20 { break; } if n % 3 == 0 { continue; } n += 1; } n ^ x",
         "let mut i = a as u64; let r = GRID[(step(&mut i) % 2) as usize]; r[0] as u32 ^ i as u32",
+        "let mut g = GRID; g[1][2] = a as i16; (GRID == g) as u32 | ((g < GRID) as u32) << 1",
         "let g = [[a, 1], [2, a]]; (g < [[a, 2], [0, 0]]) as u32 | ((g == [[a, 1], [2, a]]) as u32) << 1 | (([g, g] >= [[[a, 1], [2, 0]], g]) as u32) << 2",
         "let t: (u32, i8) = (a, a as u8 as i8); let u: (u32, i8) = (a ^ 1, -1i8); (t < u) as u32 | ((t == t) as u32) << 1 | ((u > t) as u32) << 2 | (([t, u] < [t, t]) as u32) << 3",
     ];

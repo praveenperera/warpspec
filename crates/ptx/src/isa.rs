@@ -1003,15 +1003,19 @@ impl<'a> Printer<'a> {
             },
             Inst::Call { rets, f, args } => {
                 let args: Vec<String> = args.iter().map(|a| self.reg(*a)).collect();
+                let operands = if args.is_empty() {
+                    String::new()
+                } else {
+                    format!(", ({})", args.join(", "))
+                };
                 match rets.as_slice() {
-                    [] => format!("call.uni {f}, ({});", args.join(", ")),
-                    [r] => format!("call.uni ({}), {f}, ({});", self.reg(*r), args.join(", ")),
+                    [] => format!("call.uni {f}{operands};"),
+                    [r] => format!("call.uni ({}), {f}{operands};", self.reg(*r)),
                     rs => {
                         // the aggregate lives in a block of its own, as each call's must
                         let mut s = format!(
-                            "{{\n    .param .align 8 .b8 {GOT}[{}];\n    call.uni ({GOT}), {f}, ({});",
-                            8 * rs.len(),
-                            args.join(", ")
+                            "{{\n    .param .align 8 .b8 {GOT}[{}];\n    call.uni ({GOT}), {f}{operands};",
+                            8 * rs.len()
                         );
                         for (k, r) in rs.iter().enumerate() {
                             assert_eq!(r.class, Class::B64, "a return value of several is a u64");

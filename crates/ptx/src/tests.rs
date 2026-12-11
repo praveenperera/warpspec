@@ -1860,3 +1860,34 @@ fn recursive_calls_and_large_constant_index_locals_match_the_interpreter() {
     let (rows, _, _) = run_cases(&cases, "calls");
     assert_eq!(rows, 6);
 }
+
+#[test]
+fn recursive_calls_must_fit_the_device_abi() {
+    for src in [
+        "fn down(x: &mut u64) -> u64 { if *x == 0 { return 0; } *x -= 1; down(x) }
+         fn probe(mut x: u64) -> u64 { down(&mut x) }",
+        "fn down(a: &[u8; 65537], n: u64) -> u64 {
+            if n == 0 { return a[0] as u64; }
+            down(a, n - 1)
+         }
+         fn probe(x: u64) -> u64 { let a = [0u8; 65537]; down(&a, x) }",
+    ] {
+        let m = warpspec_lir::lower(&format!("{}\n{src}", case::PRELUDE)).unwrap();
+        let cx = ModuleCx::new(&m).unwrap();
+        let mut b = Body::default();
+        let arg = Val::S(b.imm(Class::B64, 2));
+        let error = translate(
+            &cx,
+            &mut DataSet::default(),
+            &mut b,
+            cx.func("probe").unwrap(),
+            vec![arg],
+            None,
+        )
+        .unwrap_err();
+        assert_eq!(
+            error,
+            "probe: down: a recursive call of down requires an inline-only signature"
+        );
+    }
+}

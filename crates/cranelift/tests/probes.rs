@@ -244,7 +244,18 @@ fn errors_name_the_item_and_the_reason() {
     .expect("read the model");
     let lower = |extra: &str| warpspec_lir::lower(&format!("{base}\n{extra}")).expect("lowers");
 
-    let m = lower("");
+    let m = lower(
+        "fn down(x: &mut u64) -> u64 { if *x == 0 { return 0; } *x -= 1; down(x) }\n\
+         fn p_rec(mut a: u64, b: u64) -> u64 { down(&mut a) + b }",
+    );
+    let e = compile_functions(&m, &["p_rec"])
+        .err()
+        .expect("recursive mutable alias");
+    assert_eq!(
+        e.to_string(),
+        "p_rec: down: a recursive reference call of down"
+    );
+
     let e = compile_functions(&m, &["p_missing"])
         .err()
         .expect("no such function");

@@ -642,10 +642,9 @@ fn staged_arg(a: &Arg) -> bool {
 /// Whether `e` is a side-effect-free constant expression whose value cannot change across
 /// subsequent hoisted statements.
 fn is_trivial(e: &Expr) -> bool {
-    matches!(
-        e.kind,
-        ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Const(_)
-    )
+    // an array constant expands into a literal that must be built only once
+    matches!(e.kind, ExprKind::Int(_) | ExprKind::Bool(_))
+        || matches!(e.kind, ExprKind::Const(_)) && e.ty.array().is_none()
 }
 
 /// Whether `b` contains a `Stmt::Exit` targeting `target` inside a nested loop or native C++
@@ -1414,21 +1413,22 @@ impl<'a> FnEmitter<'a> {
     }
 
     /// The first unequal scalar determines the order, including inside an array of tuples
-    fn compare_fields(&mut self, ty: &Ty, a: &str, b: &str, cmp: &str) {
+    fn compare_fields(&mut self, ty: &Ty, a: &str, b: &str, cmp: &str) -> R<()> {
         match ty {
             Ty::Tuple(ts) => {
                 for (j, t) in ts.iter().enumerate() {
-                    self.compare_fields(t, &format!("{a}.f{j}"), &format!("{b}.f{j}"), cmp);
+                    self.compare_fields(t, &format!("{a}.f{j}"), &format!("{b}.f{j}"), cmp)?;
                 }
             }
             Ty::Array(_, 0) | Ty::Unit => {}
             Ty::Array(t, n) => {
                 let i = self.fresh("ws_i");
+                let index = self.d.int(Int::U64)?;
                 self.line(&format!(
-                    "for (size_t {i} = 0; {cmp} == 0 && {i} < {n}; ++{i}) {{"
+                    "for ({index} {i} = 0; {cmp} == 0 && {i} < {n}; ++{i}) {{"
                 ));
                 self.ind += 1;
-                self.compare_fields(t, &format!("{a}[{i}]"), &format!("{b}[{i}]"), cmp);
+                self.compare_fields(t, &format!("{a}[{i}]"), &format!("{b}[{i}]"), cmp)?;
                 self.ind -= 1;
                 self.line("}");
             }
@@ -1438,6 +1438,7 @@ impl<'a> FnEmitter<'a> {
                 ));
             }
         }
+        Ok(())
     }
 
     fn binary(&mut self, op: BinOp, l: &Expr, r: &Expr, e: &Expr) -> R<String> {
@@ -1469,7 +1470,7 @@ impl<'a> FnEmitter<'a> {
         if fields {
             let cmp = self.fresh("ws_cmp");
             self.line(&format!("int {cmp} = 0;"));
-            self.compare_fields(&l.ty, &lc, &rc, &cmp);
+            self.compare_fields(&l.ty, &lc, &rc, &cmp)?;
             let test = match op {
                 BinOp::Eq => "==",
                 BinOp::Ne => "!=",
