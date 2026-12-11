@@ -103,8 +103,8 @@ substrings of model names.
 `results/tlc-suite/baseline.tsv` starts with a `# tlaplus <rev>` line. Before it runs
 anything the suite fails when that pin, the `TLAPLUS_REV` xtask is built with, and the
 `test-model` checkout's git HEAD disagree (it only warns when `--test-model` is not in a
-tlaplus/tlaplus git checkout; the jar's manifest `X-Git-Revision` is checked lazily when
-TLC is needed), and, on a run without `--only`, when the suite has models the baseline lacks or the baseline
+tlaplus/tlaplus git checkout; `tla2tools.jar`'s manifest `X-Git-Revision` is required to
+match `TLAPLUS_REV` lazily whenever TLC is needed), and, on a run without `--only`, when the suite has models the baseline lacks or the baseline
 lists models the suite lacks. It writes `results/tlc-suite/tlc-suite.tsv` (model, class,
 both exits, both distinct counts, detail) and exits nonzero on a regression against the
 baseline: a mismatch the baseline does not list, a baseline match that is now unsupported or

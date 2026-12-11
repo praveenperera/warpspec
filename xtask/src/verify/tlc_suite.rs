@@ -42,9 +42,9 @@
 //! which warpspec bundles
 
 use std::collections::{BTreeMap, HashMap};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
-use std::fs;
+use std::fs::{self, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -718,6 +718,14 @@ const CACHE_FORMAT: &[u8] = b"tlc-suite-oracle-v2";
 /// Monotonic suffix for atomic cache temp files across parallel workers
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Serializes cache entry read-modify-write within a process before acquiring the cross-process
+/// file lock on `<cache>/.lock`
+static CACHE_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
+/// JVM environment variables cleared before spawning TLC so host environment overrides cannot
+/// alter TLC's behavior relative to the portable cache key
+const JAVA_ENV: [&str; 3] = ["JAVA_TOOL_OPTIONS", "_JAVA_OPTIONS", "JDK_JAVA_OPTIONS"];
+
 /// A cached TLC oracle outcome on disk; `NoVerdict` is never representable here
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 enum CachedRun {
@@ -863,10 +871,12 @@ impl<'a> Oracle<'a> {
                         self.jar.display()
                     ));
                 }
-                None => eprintln!(
-                    "warning: {} names no X-Git-Revision in its manifest, so its revision is unchecked",
-                    self.jar.display()
-                ),
+                None => {
+                    return Err(format!(
+                        "{} names no X-Git-Revision in its manifest; refusing to run an unverified jar under pinned revision {TLAPLUS_REV}",
+                        self.jar.display()
+                    ));
+                }
             }
             fs::create_dir_all(self.meta).map_err(|e| format!("create {}: {e}", self.meta.display()))?;
             Ok(())
@@ -890,12 +900,7 @@ impl<'a> Oracle<'a> {
         let classpath = std::env::join_paths([self.jar, self.deps, self.test_model])
             .wrap_err("a classpath entry holds the path separator")?;
         let metadir = self.meta.join(m.name.replace('/', "_"));
-        let mut cmd = Command::new("java");
-        cmd.current_dir(&m.dir).args(command_line(
-            m,
-            &classpath.to_string_lossy(),
-            &metadir.to_string_lossy(),
-        ));
+        let mut cmd = tlc_command(m, &classpath, &metadir);
         let run = match capture(&mut cmd, Some(self.timeout)).wrap_err("run java for TLC")? {
             Waited::TimedOut => Run::Timeout,
             Waited::Done(c) => tlc_run(c.status.code().unwrap_or(-1), &c.both()),
@@ -940,6 +945,22 @@ impl<'a> Oracle<'a> {
     }
 }
 
+/// Builds the `java` command for TLC with ambient JVM option env vars cleared so cached
+/// answers match the portable key's flags exactly
+fn tlc_command(m: &Model, classpath: &OsStr, metadir: &Path) -> Command {
+    let mut cmd = Command::new("java");
+    cmd.current_dir(&m.dir);
+    for var in JAVA_ENV {
+        cmd.env_remove(var);
+    }
+    cmd.args(command_line(
+        m,
+        &classpath.to_string_lossy(),
+        &metadir.to_string_lossy(),
+    ));
+    cmd
+}
+
 fn read_cached(path: &Path, timeout: Duration) -> Option<Run> {
     let text = fs::read_to_string(path).ok()?;
     let entry: CachedRun = serde_json::from_str(&text).ok()?;
@@ -950,7 +971,21 @@ fn write_cached(path: &Path, run: &Run, timeout: Duration) -> Result<()> {
     let Some(entry) = CachedRun::from_run(run, timeout) else {
         return Ok(());
     };
-    // never overwrite a finished verdict or a longer timeout with a shorter timeout
+    let dir = path.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(dir)?;
+    // serialize read-check-rename across both in-process workers and concurrent processes
+    // sharing --tlc-cache so a Timeout writer can never race and overwrite a Done entry
+    let _in_proc = CACHE_WRITE_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let lock_path = dir.join(".lock");
+    let lock_file = OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .wrap_err_with(|| format!("open {}", lock_path.display()))?;
+    lock_file
+        .lock()
+        .wrap_err_with(|| format!("lock {}", lock_path.display()))?;
     if let CachedRun::Timeout { after_secs } = entry
         && let Ok(text) = fs::read_to_string(path)
         && let Ok(prev) = serde_json::from_str::<CachedRun>(&text)
@@ -960,9 +995,6 @@ fn write_cached(path: &Path, run: &Run, timeout: Duration) -> Result<()> {
             CachedRun::Timeout { after_secs: old } if old >= after_secs => return Ok(()),
             CachedRun::Timeout { .. } => {}
         }
-    }
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
     }
     let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let tmp = path.with_extension(format!("json.tmp.{}.{seq}", std::process::id()));
@@ -1748,6 +1780,200 @@ mod tests {
             assert!(
                 written.contains("sub/Foo\tFoo.tla\t0\t1\t2\t0\tok\t1\t2\tmatch"),
                 "{written}"
+            );
+        }
+    }
+
+    #[test]
+    fn tlc_command_clears_ambient_java_option_env_vars() {
+        let m = row("M", Class::Match).model;
+        let cmd = tlc_command(&m, OsStr::new("cp"), Path::new("meta"));
+        let envs: BTreeMap<&OsStr, Option<&OsStr>> = cmd.get_envs().collect();
+        for var in JAVA_ENV {
+            assert_eq!(
+                envs.get(OsStr::new(var)),
+                Some(&None),
+                "{var} must be explicitly removed before spawning java"
+            );
+        }
+    }
+
+    fn crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    /// Writes a minimal uncompressed ZIP archive containing a single entry at `name`
+    fn write_store_zip(path: &Path, name: &str, data: &[u8]) {
+        let crc = crc32(data);
+        let name_bytes = name.as_bytes();
+        let size = data.len() as u32;
+        let name_len = name_bytes.len() as u16;
+
+        let mut out = Vec::new();
+        // local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: store
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        let cd_offset = out.len() as u32;
+        // central directory header
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // method: store
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk start
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attr
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attr
+        out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        out.extend_from_slice(name_bytes);
+
+        let cd_size = (out.len() as u32) - cd_offset;
+        // end of central directory record
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+        out.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+        out.extend_from_slice(&1u16.to_le_bytes()); // total entries
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+        fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn ensure_tlc_ready_requires_verified_jar_revision() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = tmp.path().join("test-model");
+        write_sample_suite(&root, "sub", "INIT Init\nNEXT Next\n", b"class-v1");
+        let tools = tmp.path().join("tools");
+        fs::create_dir_all(&tools).unwrap();
+        let jar = tools.join("tla2tools.jar");
+        let deps = community_modules(&jar);
+        fs::write(&deps, b"dummy").unwrap();
+        let cache = tmp.path().join("cache");
+        let meta = tmp.path().join("meta");
+
+        // jar with no X-Git-Revision is refused so unverified jars cannot populate pinned keys
+        write_store_zip(&jar, "META-INF/MANIFEST.MF", b"Manifest-Version: 1.0\r\n");
+        let oracle = Oracle::new(
+            &jar,
+            &deps,
+            &root,
+            &cache,
+            &meta,
+            false,
+            Duration::from_secs(120),
+        )
+        .unwrap();
+        let err = oracle.ensure_tlc_ready().unwrap_err().to_string();
+        assert!(err.contains("names no X-Git-Revision"), "{err}");
+
+        // jar with a mismatched revision is refused
+        write_store_zip(
+            &jar,
+            "META-INF/MANIFEST.MF",
+            b"Manifest-Version: 1.0\r\nX-Git-Revision: 0000000000000000000000000000000000000000\r\n",
+        );
+        let oracle = Oracle::new(
+            &jar,
+            &deps,
+            &root,
+            &cache,
+            &meta,
+            false,
+            Duration::from_secs(120),
+        )
+        .unwrap();
+        let err = oracle.ensure_tlc_ready().unwrap_err().to_string();
+        assert!(err.contains("was built from tlaplus"), "{err}");
+
+        // jar matching TLAPLUS_REV is accepted
+        write_store_zip(
+            &jar,
+            "META-INF/MANIFEST.MF",
+            format!("Manifest-Version: 1.0\r\nX-Git-Revision: {TLAPLUS_REV}\r\n").as_bytes(),
+        );
+        let oracle = Oracle::new(
+            &jar,
+            &deps,
+            &root,
+            &cache,
+            &meta,
+            false,
+            Duration::from_secs(120),
+        )
+        .unwrap();
+        oracle.ensure_tlc_ready().unwrap();
+    }
+
+    #[test]
+    fn concurrent_timeout_and_done_writes_never_lose_done() {
+        use std::sync::{Arc, Barrier};
+        use std::thread;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let expected = Run::Done {
+            exit: 0,
+            distinct: Some(42),
+            generated: Some(99),
+            result: String::new(),
+            error: String::new(),
+        };
+
+        for iter in 0..32 {
+            let path = tmp.path().join(format!("entry-{iter}.json"));
+            let barrier = Arc::new(Barrier::new(8));
+            let mut handles = Vec::new();
+            for t in 0..8 {
+                let b = Arc::clone(&barrier);
+                let p = path.clone();
+                let exp = expected.clone();
+                handles.push(thread::spawn(move || {
+                    b.wait();
+                    if t == 0 {
+                        write_cached(&p, &exp, Duration::from_secs(120)).unwrap();
+                    } else {
+                        for _ in 0..8 {
+                            write_cached(&p, &Run::Timeout, Duration::from_secs(120)).unwrap();
+                        }
+                    }
+                }));
+            }
+            for h in handles {
+                h.join().unwrap();
+            }
+            assert_eq!(
+                read_cached(&path, Duration::from_secs(120)),
+                Some(expected.clone()),
+                "Done entry was lost to concurrent Timeout writers on iteration {iter}"
             );
         }
     }
