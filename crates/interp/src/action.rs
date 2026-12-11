@@ -975,7 +975,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Expr::Label(x) => self.go(x, env, k, act),
             Expr::Let(g, body) => {
                 let env = let_frame(g, env, LetFrom::Action);
-                let _clear = ClearLambdas(&env);
+                let _clear = ClearLambdas::new(&env);
                 self.go(body, &env, k, act)
             }
             Expr::Quant(false, binds, body) => {

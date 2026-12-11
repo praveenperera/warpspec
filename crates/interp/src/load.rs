@@ -569,11 +569,18 @@ pub enum AfterAssigned {
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
 type L<T> = Result<T, Stop>;
 
-/// A SPECIFICATION's initial predicates, next-state action and subscript (or `None` when a `[]P`
-/// refusal stops `processConfigSpec` early), fairness conjuncts, and optional `[]P` refusal location
+/// One ordered item extracted from a SPECIFICATION conjunction
+enum SpecItem<'b> {
+    Conjunct(&'b Ast),
+    BoxSub(&'b Ast),
+}
+
+/// A SPECIFICATION's ordered items (including `[][Next]_v`), next-state action (or `None` when a
+/// `[]P` refusal stops `processConfigSpec` early), fairness conjuncts, and optional `[]P` refusal
+/// location
 type SpecParts<'b> = (
-    Vec<&'b Ast>,
-    Option<(&'b Ast, &'b Ast)>,
+    Vec<SpecItem<'b>>,
+    Option<&'b Ast>,
     Vec<&'b Ast>,
     Option<String>,
 );
@@ -796,12 +803,14 @@ fn load_inner(
         apart: Apart::new(),
         substitutions: HashSet::new(),
         instance_params: HashMap::new(),
+        let_inst_subs: HashSet::new(),
     };
     load_module(&mut scope, checked.root(), &mut out)?;
     let scoping = scope.scoping;
     let apart = scope.apart;
     let substitutions = scope.substitutions;
     let instance_params = scope.instance_params;
+    let let_inst_subs = scope.let_inst_subs;
     let scopes = Scopes::new(&sources, &standard_mods, checked.root());
     // Follow TLC's per-declaration scoping for unscoped cfg overrides: an INSTANCE copy's
     // internal reference reads the override exactly when it stands for the root's declaration
@@ -891,6 +900,7 @@ fn load_inner(
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(&checked);
     loader.substitutions = substitutions;
+    loader.let_inst_subs = let_inst_subs;
     loader.parsed = parsed_modules(&checked);
     let mut prog = loader.finish(&cfg, opts, &fresh)?;
     if interner_names.is_none()
@@ -972,6 +982,8 @@ struct LoadScope<'s> {
     substitutions: HashSet<String>,
     /// Leading parameter count of each parameterized INSTANCE copy, by (module, def name)
     instance_params: HashMap<(String, String), usize>,
+    /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
+    let_inst_subs: HashSet<String>,
 }
 
 /// Which names of the loaded modules do not mean what they say in the one namespace
@@ -1234,8 +1246,12 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                 match expanded {
                     Ok(x)
                         if !(has_vars
-                            && x.defs.iter().any(|d| has_enabled_or_fairness(&d.body))) =>
+                            && (has_enabled_or_fairness(&body)
+                                || x.defs.iter().any(|d| has_enabled_or_fairness(&d.body)))) =>
                     {
+                        for d in x.defs.iter().take(inst.subs.len()) {
+                            scope.let_inst_subs.insert(d.name.clone());
+                        }
                         Ast::Let(x.defs, Box::new(body))
                     }
                     _ => {
@@ -1547,6 +1563,8 @@ struct Loader<'a> {
     proof: bool,
     /// The definitions an INSTANCE expansion makes for its substitutions
     substitutions: HashSet<String>,
+    /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
+    let_inst_subs: HashSet<String>,
     standard: StandardScope,
     interner: Interner,
     /// SANY's level of each zero-argument definition, by the loaded module it is in scope of
@@ -1606,6 +1624,7 @@ impl<'a> Loader<'a> {
             shared: HashMap::new(),
             proof: false,
             substitutions: HashSet::new(),
+            let_inst_subs: HashSet::new(),
             standard,
             interner,
             sany_levels: HashMap::new(),
@@ -2457,6 +2476,7 @@ impl<'a> Loader<'a> {
             skipped: &self.skipped,
             interner: &self.interner,
             fresh: &fresh_scopes,
+            let_inst_subs: &self.let_inst_subs,
         };
         // each definition, then each copy an instance's ENABLED reads its variables apart in
         let compiled = (0..self.defs.len()).map(|id| (id, None)).chain(
@@ -2609,7 +2629,18 @@ impl<'a> Loader<'a> {
                 ));
             }
         }
-        let top = |a: &Ast| Compiler::new(&g).top(a);
+        if !self.let_inst_subs.is_empty() {
+            for op in &mut ops {
+                refuse_effectful_let_inst_subs(&mut op.body, &effectful);
+            }
+        }
+        let top = |a: &Ast| {
+            let mut e = Compiler::new(&g).top(a);
+            if !self.let_inst_subs.is_empty() {
+                refuse_effectful_let_inst_subs(&mut e, &effectful);
+            }
+            e
+        };
         let level = |e: &Expr| crate::level::bound(&ops, e, &None);
 
         if cfg.specification.is_some() && (cfg.init.is_some() || cfg.next.is_some()) {
@@ -2653,15 +2684,23 @@ impl<'a> Loader<'a> {
                             "the SPECIFICATION {s} named in the cfg, which the spec does not define"
                         ))
                     })?;
-                let (conjuncts, next_sub, fair, spec_err) = self.spec_parts(&d.body)?;
-                let next = next_sub.map(|(n, _)| n);
+                let (items, next, fair, spec_err) = self.spec_parts(&d.body)?;
                 fairness = fair.into_iter().map(top).collect();
                 let mut inits = Vec::new();
-                for a in conjuncts {
-                    let c = self.spec_conjunct(a, &ops)?;
-                    spec_checks.extend(c.checks);
-                    if c.state {
-                        inits.push(a);
+                for item in items {
+                    match item {
+                        SpecItem::Conjunct(a) => {
+                            let c = self.spec_conjunct(a, &ops)?;
+                            spec_checks.extend(c.checks);
+                            if c.state {
+                                inits.push(a);
+                            }
+                        }
+                        SpecItem::BoxSub(sub) => {
+                            if self.subscript_cycles(sub)? {
+                                spec_checks.push(SpecConstant::SubscriptCycle);
+                            }
+                        }
                     }
                 }
                 spec_init_names = inits
@@ -2675,11 +2714,6 @@ impl<'a> Loader<'a> {
                     Some(Ast::Ident(n)) => Some(n.clone()),
                     _ => None,
                 };
-                if let Some((_, sub)) = next_sub
-                    && self.subscript_cycles(sub)?
-                {
-                    spec_checks.push(SpecConstant::SubscriptCycle);
-                }
                 if let Some(loc) = spec_err {
                     spec_checks.push(SpecConstant::CannotHandleFormula {
                         spec: s.name.clone(),
@@ -3449,30 +3483,31 @@ impl<'a> Loader<'a> {
         })
     }
 
-    /// The initial predicates, the next-state action, its subscript, and the fairness conjuncts of
-    /// a SPECIFICATION `Init /\ [][Next]_v /\ fairness`, through definitions without parameters
+    /// The ordered items (initial predicates and `[][Next]_v`), the next-state action, and the
+    /// fairness conjuncts of a SPECIFICATION `Init /\ [][Next]_v /\ fairness`, through
+    /// definitions without parameters
     fn spec_parts<'b>(&'b self, body: &'b Ast) -> L<SpecParts<'b>> {
         let mut parts = (Vec::new(), None, Vec::new());
         let mut spec_err = None;
         self.walk_spec(body, &mut parts, &mut spec_err, 0)?;
-        let (inits, next, fair) = parts;
+        let (items, next, fair) = parts;
         if spec_err.is_none() && next.is_none() {
             return Err(unsupported("a SPECIFICATION with no [][Next]_vars"));
         }
-        Ok((inits, next, fair, spec_err))
+        Ok((items, next, fair, spec_err))
     }
 
     fn walk_spec<'b>(
         &'b self,
         a: &'b Ast,
-        parts: &mut (Vec<&'b Ast>, Option<(&'b Ast, &'b Ast)>, Vec<&'b Ast>),
+        parts: &mut (Vec<SpecItem<'b>>, Option<&'b Ast>, Vec<&'b Ast>),
         spec_err: &mut Option<String>,
         depth: u32,
     ) -> L<()> {
         if depth > MAX_SPLIT_DEPTH {
             return Err(cyclic("SPECIFICATION"));
         }
-        let (inits, next, fair) = parts;
+        let (items, next, fair) = parts;
         match a {
             Ast::And(xs) => {
                 for x in xs {
@@ -3488,7 +3523,8 @@ impl<'a> Loader<'a> {
                     if next.is_some() {
                         return Err(unsupported("a SPECIFICATION with two [][Next]_vars parts"));
                     }
-                    *next = Some((&**n, &**sub));
+                    *next = Some(&**n);
+                    items.push(SpecItem::BoxSub(sub));
                     Ok(())
                 }
                 // TLC rejects `[]P` in SPECIFICATION when `P` is a SANY `OpApplNode` at
@@ -3543,7 +3579,7 @@ impl<'a> Loader<'a> {
                 Ok(())
             }
             _ => {
-                inits.push(a);
+                items.push(SpecItem::Conjunct(a));
                 Ok(())
             }
         }
@@ -3552,9 +3588,11 @@ impl<'a> Loader<'a> {
     /// Checks whether TLC's `SpecProcessor.SubscriptCollector` enters a confirmed cycle walking
     /// the subscript `sub` of `[][Next]_sub`, where TLC unconditionally throws
     /// `StackOverflowError` (exit 255). Structural nesting (tuples, labels, LET wrappers) does
-    /// not count toward the call depth bound; reaching the call depth limit without confirming a
-    /// cycle returns a refusal rather than a false exit 255.
+    /// not count toward the call depth bound; reaching the call depth or step limit without
+    /// confirming a cycle returns a refusal rather than a false exit 255.
     fn subscript_cycles(&self, sub: &Ast) -> L<bool> {
+        const MAX_SUBSCRIPT_STEPS: u32 = 4096;
+
         #[derive(Clone, Copy, PartialEq, Eq)]
         enum SubActive {
             Op(OpId),
@@ -3610,35 +3648,73 @@ impl<'a> Loader<'a> {
             Rc::from(next)
         }
 
+        /// Resolves an operator name `n` in `scope`, chasing operator-parameter bindings
+        fn resolve_op<'b>(
+            loader: &'b Loader<'_>,
+            mut name: &'b str,
+            mut scope: SubScope<'b>,
+            steps: &mut u32,
+        ) -> L<Option<(&'b Rc<Def>, SubScope<'b>, SubActive)>> {
+            loop {
+                *steps += 1;
+                if *steps > MAX_SUBSCRIPT_STEPS {
+                    return Err(cyclic("SPECIFICATION"));
+                }
+                match lookup(&scope, name) {
+                    Some(Found::Let(d, s)) => {
+                        return Ok(Some((d, s, SubActive::Let(Rc::as_ptr(d)))));
+                    }
+                    Some(Found::Param(arg, arg_scope, _)) => match arg {
+                        Ast::Ident(next_name) => {
+                            name = next_name.as_str();
+                            scope = arg_scope.clone();
+                        }
+                        _ => {
+                            return Err(unsupported(
+                                "a higher-order operator argument in the SPECIFICATION subscript",
+                            ));
+                        }
+                    },
+                    None => {
+                        return Ok(loader
+                            .def_named(name)
+                            .map(|(id, d)| (d, None, SubActive::Op(id))));
+                    }
+                }
+            }
+        }
+
         fn walk<'b>(
             loader: &'b Loader<'_>,
             a: &'b Ast,
             scope: &SubScope<'b>,
             active: &Rc<[SubActive]>,
             call_depth: u32,
+            steps: &mut u32,
         ) -> L<bool> {
-            if call_depth > MAX_SPLIT_DEPTH {
+            *steps += 1;
+            if call_depth > MAX_SPLIT_DEPTH || *steps > MAX_SUBSCRIPT_STEPS {
                 return Err(cyclic("SPECIFICATION"));
             }
             match a {
                 Ast::Tuple(xs) => {
                     for x in xs {
-                        if walk(loader, x, scope, active, call_depth)? {
+                        if walk(loader, x, scope, active, call_depth, steps)? {
                             return Ok(true);
                         }
                     }
                     Ok(false)
                 }
-                Ast::Label(body) => walk(loader, body, scope, active, call_depth),
+                Ast::Label(body) => walk(loader, body, scope, active, call_depth, steps),
                 Ast::Let(defs, body) => {
                     let inner = Some(Rc::new(SubFrame::Let(defs, scope.clone())));
-                    walk(loader, body, &inner, active, call_depth)
+                    walk(loader, body, &inner, active, call_depth, steps)
                 }
                 Ast::Ident(n) => {
                     if let Some(bound) = lookup(scope, n) {
                         return match bound {
                             Found::Param(arg, s, caller_active) => {
-                                walk(loader, arg, s, caller_active, call_depth)
+                                walk(loader, arg, s, caller_active, call_depth, steps)
                             }
                             Found::Let(d, s) if d.params.is_empty() => {
                                 let key = SubActive::Let(Rc::as_ptr(d));
@@ -3646,7 +3722,7 @@ impl<'a> Loader<'a> {
                                     return Ok(true);
                                 }
                                 let next_active = extend_active(active, key);
-                                walk(loader, &d.body, &s, &next_active, call_depth + 1)
+                                walk(loader, &d.body, &s, &next_active, call_depth + 1, steps)
                             }
                             Found::Let(..) => Ok(false),
                         };
@@ -3665,16 +3741,11 @@ impl<'a> Loader<'a> {
                         return Ok(true);
                     }
                     let next_active = extend_active(active, key);
-                    walk(loader, &d.body, &None, &next_active, call_depth + 1)
+                    walk(loader, &d.body, &None, &next_active, call_depth + 1, steps)
                 }
                 Ast::Apply(n, args) => {
-                    let (d, s, key) = match lookup(scope, n) {
-                        Some(Found::Let(d, s)) => (d, s, SubActive::Let(Rc::as_ptr(d))),
-                        Some(Found::Param(..)) => return Ok(false),
-                        None => match loader.def_named(n) {
-                            Some((id, d)) => (d, None, SubActive::Op(id)),
-                            None => return Ok(false),
-                        },
+                    let Some((d, s, key)) = resolve_op(loader, n, scope.clone(), steps)? else {
+                        return Ok(false);
                     };
                     if d.params.len() != args.len() {
                         return Ok(false);
@@ -3692,13 +3763,14 @@ impl<'a> Loader<'a> {
                             up,
                         }))
                     });
-                    walk(loader, &d.body, &inner, &next_active, call_depth + 1)
+                    walk(loader, &d.body, &inner, &next_active, call_depth + 1, steps)
                 }
                 _ => Ok(false),
             }
         }
         let empty: Rc<[SubActive]> = Rc::from([]);
-        walk(self, sub, &None, &empty, 0)
+        let mut steps = 0u32;
+        walk(self, sub, &None, &empty, 0, &mut steps)
     }
 
     /// The conjunct `a` of a SPECIFICATION as `SpecProcessor.processConfigSpec` reads it: it
@@ -4592,6 +4664,61 @@ fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
                 )
         )
     })
+}
+
+/// Replaces the body of any `LET` `INSTANCE` `WITH` substitution (`LetDef::inst_sub`) that
+/// can reach an effect, register read, or local operator call with [`Expr::Unsupported`]:
+/// TLC builds a separate `SubstInNode` per instantiated definition rather than sharing one
+/// `LET` cache across `I!D` and `I!E`, so sharing an effectful substitution would diverge
+fn refuse_effectful_let_inst_subs(e: &mut Expr, effectful: &[bool]) {
+    fn direct_effect(e: &Expr) -> bool {
+        match e {
+            Expr::Enabled(_) | Expr::Temporal(..) | Expr::Unsupported(_) | Expr::CallLocal(..) => {
+                true
+            }
+            Expr::Builtin(bi, _) => match bi {
+                Bi::TlcGet
+                | Bi::TlcSet
+                | Bi::TlcGetAndSet
+                | Bi::DotDiGraph
+                | Bi::RandomElement
+                | Bi::Print
+                | Bi::PrintT
+                | Bi::JavaTime => true,
+                Bi::Java(op) => op.reach() != Reach::Pure,
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+    fn reaches_effect(e: &Expr, effectful: &[bool]) -> bool {
+        if direct_effect(e) {
+            return true;
+        }
+        if let Expr::Call(id, _) | Expr::OpRef(id) = e
+            && effectful.get(*id as usize).copied().unwrap_or(false)
+        {
+            return true;
+        }
+        let mut hit = false;
+        e.each_child(&mut |c| {
+            if !hit && reaches_effect(c, effectful) {
+                hit = true;
+            }
+        });
+        hit
+    }
+    if let Expr::Let(g, _) = e
+        && let Some(g) = Rc::get_mut(g)
+    {
+        for d in &mut g.defs {
+            if d.inst_sub && reaches_effect(&d.body, effectful) {
+                d.body =
+                    Expr::Unsupported("an effectful WITH substitution in a LET INSTANCE".into());
+            }
+        }
+    }
+    e.each_child_mut(&mut |c| refuse_effectful_let_inst_subs(c, effectful));
 }
 
 /// Which operators may do or read something beyond the states they are evaluated in, or

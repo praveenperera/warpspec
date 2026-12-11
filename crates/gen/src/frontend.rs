@@ -52,6 +52,8 @@ pub(crate) struct Uses {
     /// (module, definition) -> how many leading parameters a definition brought by
     /// parameterized instances takes from them, `P(a, b)!X` two
     pub(crate) instance_params: HashMap<(String, String), usize>,
+    /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
+    pub(crate) let_inst_subs: HashSet<String>,
 }
 
 /// A module's LOCAL scoping, which the generator's one namespace would read as global
@@ -872,18 +874,24 @@ fn expand_let_instances(
                 .into_iter()
                 .any(has_enabled_or_fairness)
     }
-    fn walk(sources: &Sources, a: &Ast, uses: &mut Uses, skipped: &mut Vec<String>) -> Result<Ast> {
+    fn walk(
+        sources: &Sources,
+        m_name: &str,
+        a: &Ast,
+        uses: &mut Uses,
+        skipped: &mut Vec<String>,
+    ) -> Result<Ast> {
         match a {
             Ast::LetInstance(inst, body) => {
                 let mut subs = Vec::with_capacity(inst.subs.len());
                 for (x, e) in &inst.subs {
-                    subs.push((x.clone(), walk(sources, e, uses, skipped)?));
+                    subs.push((x.clone(), walk(sources, m_name, e, uses, skipped)?));
                 }
                 let mut inst = warpspec_syntax::lower::Instance {
                     subs,
                     ..(**inst).clone()
                 };
-                let body = walk(sources, body, uses, skipped)?;
+                let body = walk(sources, m_name, body, uses, skipped)?;
                 let mut group = Vec::new();
                 if let Err(e) = load(sources, &inst.module, &mut group, uses, skipped) {
                     if e.downcast_ref::<NotLowered>().is_none() {
@@ -915,8 +923,17 @@ fn expand_let_instances(
                 match expanded {
                     Ok(x)
                         if !(has_vars
-                            && x.defs.iter().any(|d| has_enabled_or_fairness(&d.body))) =>
+                            && (has_enabled_or_fairness(&body)
+                                || x.defs.iter().any(|d| has_enabled_or_fairness(&d.body)))) =>
                     {
+                        for (x_name, e) in &inst.subs {
+                            if matches!(e, Ast::Ident(y) if y == x_name) {
+                                uses.identity.push((m_name.to_string(), x_name.clone()));
+                            }
+                        }
+                        for d in x.defs.iter().take(inst.subs.len()) {
+                            uses.let_inst_subs.insert(d.name.clone());
+                        }
                         Ok(Ast::Let(x.defs, Box::new(body)))
                     }
                     Ok(_) => {
@@ -940,7 +957,7 @@ fn expand_let_instances(
                     if err.is_some() {
                         return c.clone();
                     }
-                    match walk(sources, c, uses, skipped) {
+                    match walk(sources, m_name, c, uses, skipped) {
                         Ok(v) => v,
                         Err(e) => {
                             err = Some(e);
@@ -960,6 +977,7 @@ fn expand_let_instances(
     {
         return Ok(());
     }
+    let m_name = m.name.clone();
     let mut defs = Vec::with_capacity(m.defs.len());
     for d in &m.defs {
         if !has_let_instance(&d.body) {
@@ -970,13 +988,13 @@ fn expand_let_instances(
             name: d.name.clone(),
             params: d.params.clone(),
             op_arity: d.op_arity.clone(),
-            body: walk(sources, &d.body, uses, skipped)?,
+            body: walk(sources, &m_name, &d.body, uses, skipped)?,
         }));
     }
     m.defs = defs;
     for a in &mut m.assumes {
         if has_let_instance(&a.expr) {
-            a.expr = walk(sources, &a.expr, uses, skipped)?;
+            a.expr = walk(sources, &m_name, &a.expr, uses, skipped)?;
         }
     }
     Ok(())

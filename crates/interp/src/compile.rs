@@ -38,6 +38,8 @@ pub(crate) struct Globals<'a> {
     pub interner: &'a Interner,
     /// The variables the instances' ENABLEDs prime apart, and where
     pub fresh: &'a FreshScopes,
+    /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
+    pub let_inst_subs: &'a std::collections::HashSet<String>,
 }
 
 /// The variables an ENABLED stated in an instantiated module's definition primes as its own:
@@ -755,7 +757,9 @@ impl<'a> Compiler<'a> {
                 other.as_deref().map(|o| self.b(o)),
             ),
             Ast::Let(defs, body) => self.let_in(defs, body),
-            Ast::LetInstance(_, body) => self.expr(body),
+            Ast::LetInstance(inst, _) => {
+                unsupported(format!("the unexpanded LET INSTANCE {}", inst.module))
+            }
             Ast::Quant(forall, bs, body) => {
                 let (binds, body) = self.scoped(bs, |c| c.b(body));
                 Expr::Quant(*forall, binds, body)
@@ -893,6 +897,7 @@ impl<'a> Compiler<'a> {
                     memo: false,
                     uses_cfg_replace: def_replaced,
                     recursive: d.in_recursive,
+                    inst_sub: self.g.let_inst_subs.contains(&d.name),
                 }
             })
             .collect();

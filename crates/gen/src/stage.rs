@@ -3119,6 +3119,8 @@ pub struct GenCore<'a> {
     /// enters as one action without splitting their bodies (`Tool.getActions` on a
     /// `SubstInNode`)
     pub substituted_copies: HashSet<String>,
+    /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
+    pub let_inst_subs: HashSet<String>,
     /// Each piece of an instantiated module's code, by address, with the substituted
     /// variables of the instances that enclose it, which an `ENABLED` it states primes as its
     /// own (`Cx::fresh`, see `instance_scopes`)
@@ -17579,6 +17581,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 Bind::Lazy(a, e, from) if cx.fresh.is_some() && f.id <= cx.enabled_at => {
                     // written outside the ENABLED, where substitution reached its primes
+                    let is_let_inst_sub = self.let_inst_subs.contains(n);
+                    let before = is_let_inst_sub.then(|| {
+                        (
+                            self.read_builtins(|b| b.uncached()),
+                            self.rt.reads(),
+                            self.rt.sets(),
+                            self.rt.uses(),
+                            cx.effects.run().len(),
+                            cx.effects.start().len(),
+                        )
+                    });
                     let key = format!("L{:x}.{}.s", a as *const Ast as usize, lazy_scope(f));
                     let cid = CacheId::Local(a as *const Ast as usize, frame_id(&e));
                     let was = cx.fresh.take();
@@ -17587,6 +17600,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     });
                     cx.fresh = was;
                     let v = v?;
+                    if let Some((uncached, rt_r, rt_s, rt_u, fx_r, fx_s)) = before
+                        && (self.read_builtins(|b| b.uncached()) != uncached
+                            || self.rt.reads() != rt_r
+                            || self.rt.sets() != rt_s
+                            || self.rt.uses() != rt_u
+                            || cx.effects.run().len() != fx_r
+                            || cx.effects.start().len() != fx_s)
+                    {
+                        return Err("an effectful WITH substitution in a LET INSTANCE".into());
+                    }
                     if self.ast_may_be_lazy_fn(&e, a, 0) {
                         self.apply_norm_to_lazy_dom(cx, &cid);
                         if may_be_fn(&v) && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
@@ -17599,6 +17622,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     Ok(v)
                 }
                 Bind::Lazy(a, e, from) => {
+                    let is_let_inst_sub = self.let_inst_subs.contains(n);
+                    let before = is_let_inst_sub.then(|| {
+                        (
+                            self.read_builtins(|b| b.uncached()),
+                            self.rt.reads(),
+                            self.rt.sets(),
+                            self.rt.uses(),
+                            cx.effects.run().len(),
+                            cx.effects.start().len(),
+                        )
+                    });
                     let key = format!("L{:x}.{}", a as *const Ast as usize, lazy_scope(f));
                     let cid = CacheId::Local(a as *const Ast as usize, frame_id(&e));
                     let v = self.scoped(cx, a, |cx| {
@@ -17606,6 +17640,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             self.ev(cx, &e, a)
                         })
                     })?;
+                    if let Some((uncached, rt_r, rt_s, rt_u, fx_r, fx_s)) = before
+                        && (self.read_builtins(|b| b.uncached()) != uncached
+                            || self.rt.reads() != rt_r
+                            || self.rt.sets() != rt_s
+                            || self.rt.uses() != rt_u
+                            || cx.effects.run().len() != fx_r
+                            || cx.effects.start().len() != fx_s)
+                    {
+                        return Err("an effectful WITH substitution in a LET INSTANCE".into());
+                    }
                     if self.ast_may_be_lazy_fn(&e, a, 0) {
                         self.apply_norm_to_lazy_dom(cx, &cid);
                         if may_be_fn(&v) && !matches!(cx.lazy_dom, Some(LazyDom::Lambda { .. })) {
@@ -23850,7 +23894,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 passing(|| self.ev(cx, env, x))
             }),
             Ast::Let(defs, body) => self.ev_let(cx, env, defs, body),
-            Ast::LetInstance(_, body) => self.ev(cx, env, body),
+            Ast::LetInstance(inst, _) => Err(format!("unexpanded LET INSTANCE {}", inst.module)),
             Ast::Quant(..) => self.ev_quant(cx, env, e),
             Ast::Choose(..) => self.ev_choose(cx, env, e),
             Ast::SetEnum(..) => self.ev_set_enum(cx, env, e),

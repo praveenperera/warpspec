@@ -2519,7 +2519,7 @@ fn failure(
                     failure: TemporalFailure::Eval(m),
                     ..
                 } => error(CODE_GENERAL, format!("{EVAL_EXCEPTION}: {m}")),
-                EvalError::Spec(m) => error(CODE_GENERAL, m.clone()),
+                EvalError::Spec(m) => error(1005, m.clone()),
                 EvalError::Int {
                     at: OverflowAt::Next { .. },
                     error: int,

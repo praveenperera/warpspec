@@ -127,6 +127,9 @@ pub struct LetDef {
     pub uses_cfg_replace: bool,
     /// Whether this LET definition reaches itself (directly or mutually within its LET group)
     pub recursive: bool,
+    /// Whether this definition is a `WITH` substitution (`I!__sub_x`) expanded from a `LET`
+    /// `INSTANCE`, where TLC evaluates a separate `SubstInNode` per instantiated definition
+    pub inst_sub: bool,
 }
 
 /// `LAMBDA x, y : e`, or an operator symbol passed as an argument
@@ -364,6 +367,99 @@ impl Expr {
             Expr::App(g, args) => {
                 f(g);
                 args.iter().for_each(f);
+            }
+        }
+    }
+
+    /// Calls `f` on each direct subexpression mutably (unshared `Rc` bodies only)
+    pub fn each_child_mut(&mut self, f: &mut dyn FnMut(&mut Expr)) {
+        match self {
+            Expr::Lit(_)
+            | Expr::EvalError(_)
+            | Expr::Unsupported(_)
+            | Expr::Local(_)
+            | Expr::Var(_)
+            | Expr::Primed(_)
+            | Expr::OpRef(_) => {}
+            Expr::Lambda(l) => {
+                if let Some(l) = Rc::get_mut(l) {
+                    f(&mut l.body);
+                }
+            }
+            Expr::Fresh(v) => f(&mut v.sub),
+            Expr::Prime(x)
+            | Expr::Not(x)
+            | Expr::Field(x, _)
+            | Expr::Unchanged(x)
+            | Expr::Enabled(x) => f(x),
+            Expr::Call(_, xs)
+            | Expr::CallLocal(_, xs)
+            | Expr::Builtin(_, xs)
+            | Expr::And(xs)
+            | Expr::Or(xs)
+            | Expr::SetEnum(xs)
+            | Expr::Tuple(xs)
+            | Expr::Product(xs)
+            | Expr::Temporal(_, xs) => xs.iter_mut().for_each(f),
+            Expr::Implies(a, b)
+            | Expr::Equiv(a, b)
+            | Expr::Eq(a, b)
+            | Expr::Neq(a, b)
+            | Expr::In(a, b)
+            | Expr::NotIn(a, b)
+            | Expr::FuncSet(a, b)
+            | Expr::SquareAct(a, b)
+            | Expr::AngleAct(a, b) => {
+                f(a);
+                f(b);
+            }
+            Expr::If(c, a, b) => {
+                f(c);
+                f(a);
+                f(b);
+            }
+            Expr::Case(arms, other) => {
+                for (p, e) in arms {
+                    f(p);
+                    f(e);
+                }
+                if let Some(o) = other {
+                    f(o);
+                }
+            }
+            Expr::Let(g, body) => {
+                if let Some(g) = Rc::get_mut(g) {
+                    for d in &mut g.defs {
+                        f(&mut d.body);
+                    }
+                }
+                f(body);
+            }
+            Expr::Quant(_, bs, body) | Expr::FuncCons(bs, body) | Expr::SetMap(body, bs) => {
+                for b in bs {
+                    f(&mut b.set);
+                }
+                f(body);
+            }
+            Expr::Choose(b, body) | Expr::SetFilter(b, body) => {
+                f(&mut b.set);
+                f(body);
+            }
+            Expr::Record(fs) | Expr::RecordSet(fs) => fs.iter_mut().for_each(|(_, e)| f(e)),
+            Expr::Except(g, ups) => {
+                f(g);
+                for (path, e) in ups {
+                    for el in path {
+                        if let PathEl::Idx(ix) = el {
+                            ix.iter_mut().for_each(&mut *f);
+                        }
+                    }
+                    f(e);
+                }
+            }
+            Expr::App(g, args) => {
+                f(g);
+                args.iter_mut().for_each(f);
             }
         }
     }

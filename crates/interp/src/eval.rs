@@ -18,6 +18,23 @@ pub(crate) type Env<'p> = Option<Rc<Frame<'p>>>;
 pub(crate) struct Frame<'p> {
     pub slots: Vec<Binding<'p>>,
     pub next: Env<'p>,
+    /// True while a [`ClearLambdas`] guard owns this frame and will break any nested-frame
+    /// `Cached::Lambda` back-edge on exit
+    guarded: Cell<bool>,
+    /// True once the owning [`ClearLambdas`] guard has dropped, preventing post-exit caching of
+    /// cyclic descendant lambdas from escaped closures
+    closed: Cell<bool>,
+}
+
+impl<'p> Frame<'p> {
+    pub(crate) fn new(slots: Vec<Binding<'p>>, next: Env<'p>) -> Self {
+        Self {
+            slots,
+            next,
+            guarded: Cell::new(false),
+            closed: Cell::new(false),
+        }
+    }
 }
 
 /// What a local name is bound to
@@ -119,13 +136,35 @@ impl<'p> Cached<'p> {
     }
 }
 
+/// Whether `target` appears anywhere in `start`'s parent chain (including `start` itself)
+fn frame_reaches<'p>(start: &Rc<Frame<'p>>, target: &Rc<Frame<'p>>) -> bool {
+    let mut cur = Some(start);
+    while let Some(f) = cur {
+        if Rc::ptr_eq(f, target) {
+            return true;
+        }
+        cur = f.next.as_ref();
+    }
+    false
+}
+
 /// Clears any cached `Cached::Lambda` entries from a `LET` frame's memos when the `LET` exits,
 /// breaking any indirect `Rc` cycle where an inner `LET` frame references this frame via `next`
-pub(crate) struct ClearLambdas<'a, 'p>(pub(crate) &'a Env<'p>);
+pub(crate) struct ClearLambdas<'a, 'p>(&'a Env<'p>);
+
+impl<'a, 'p> ClearLambdas<'a, 'p> {
+    pub(crate) fn new(env: &'a Env<'p>) -> Self {
+        if let Some(frame) = env {
+            frame.guarded.set(true);
+        }
+        Self(env)
+    }
+}
 
 impl Drop for ClearLambdas<'_, '_> {
     fn drop(&mut self) {
         if let Some(frame) = self.0 {
+            frame.closed.set(true);
             for slot in &frame.slots {
                 if let Binding::Let(_, _, memo) = slot {
                     memo.clear_lambda();
@@ -284,9 +323,17 @@ impl<'p> Memo<'p> {
     }
 
     /// Keeps `c` (either a materialized value or a lazy function closure), computed in `cx`,
-    /// in place of any value kept before
+    /// in place of any value kept before. Refuses to store a descendant-frame lambda that would
+    /// form an unbroken `Rc` cycle when the owning frame is unguarded or already closed
     fn put_callable(&self, cx: &Ctx, c: &Callable<'p>, owner: Option<&Rc<Frame<'p>>>) {
         if cx.primed {
+            return;
+        }
+        if let (Callable::Lambda { env: Some(f), .. }, Some(o)) = (c, owner)
+            && !Rc::ptr_eq(f, o)
+            && frame_reaches(f, o)
+            && !(o.guarded.get() && !o.closed.get())
+        {
             return;
         }
         *self.0.borrow_mut() = Some(Kept::of(cx, &Cached::from_callable(c, owner)));
@@ -671,6 +718,8 @@ pub(crate) fn push<'p>(env: &Env<'p>, slots: Vec<Binding<'p>>) -> Env<'p> {
     Some(Rc::new(Frame {
         slots,
         next: env.clone(),
+        guarded: Cell::new(false),
+        closed: Cell::new(false),
     }))
 }
 
@@ -1027,7 +1076,7 @@ impl<'p> Machine<'p> {
             }
             Expr::Let(g, body) => {
                 let env = let_frame(g, env, LetFrom::Expression);
-                let _clear = ClearLambdas(&env);
+                let _clear = ClearLambdas::new(&env);
                 self.eval(body, &env, cx)
             }
             Expr::Quant(forall, binds, body) => {
@@ -1893,7 +1942,7 @@ impl<'p> Machine<'p> {
             }
             Expr::Let(g, body) => {
                 let env = let_frame(g, env, LetFrom::Expression);
-                let _clear = ClearLambdas(&env);
+                let _clear = ClearLambdas::new(&env);
                 self.eval_lazy(body, &env, cx)
             }
             Expr::App(f, args) => {
@@ -3221,6 +3270,7 @@ mod tests {
                 body: Expr::Lit(Value::Int(0)),
                 memo: true,
                 uses_cfg_replace: false,
+                inst_sub: false,
             }],
         }
     }
@@ -3258,7 +3308,7 @@ mod tests {
         // back to outer frame; ClearLambdas breaks the cycle when the outer LET exits.
         let (weak_outer, weak_inner) = {
             let outer = let_frame(&g_outer, &None, LetFrom::Expression);
-            let _clear_outer = ClearLambdas(&outer);
+            let _clear_outer = ClearLambdas::new(&outer);
             let inner = let_frame(&g_inner, &outer, LetFrom::Expression);
             let outer_frame = outer.as_ref().expect("outer frame");
             let inner_frame = inner.as_ref().expect("inner frame");
@@ -3279,5 +3329,37 @@ mod tests {
         };
         assert_eq!(weak_outer.strong_count(), 0);
         assert_eq!(weak_inner.strong_count(), 0);
+
+        // 3. Unguarded or post-exit closed frame: caching a descendant-frame lambda is skipped so
+        // an escaped closure or unguarded helper cannot leak a frame cycle.
+        let (weak_escaped, weak_child) = {
+            let outer = let_frame(&g_outer, &None, LetFrom::Expression);
+            {
+                let _clear = ClearLambdas::new(&outer);
+            }
+            let inner = let_frame(&g_inner, &outer, LetFrom::Expression);
+            let outer_frame = outer.as_ref().expect("outer frame");
+            let inner_frame = inner.as_ref().expect("inner frame");
+            if let Binding::Let(_, _, memo) = &outer_frame.slots[0] {
+                let lam = Callable::Lambda {
+                    binds: &binds,
+                    sets: Vec::new(),
+                    body: &body,
+                    env: inner.clone(),
+                };
+                memo.put_callable(&Ctx::CONSTANT, &lam, Some(outer_frame));
+                assert!(
+                    memo.get_callable(
+                        &Ctx::CONSTANT,
+                        value::Budget::OUTSIDE_EVAL,
+                        Some(outer_frame)
+                    )
+                    .is_none()
+                );
+            }
+            (Rc::downgrade(outer_frame), Rc::downgrade(inner_frame))
+        };
+        assert_eq!(weak_escaped.strong_count(), 0);
+        assert_eq!(weak_child.strong_count(), 0);
     }
 }

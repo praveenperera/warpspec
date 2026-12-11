@@ -922,8 +922,5 @@ fn fresh_frame<'p>(f: &Rc<Frame<'p>>) -> Rc<Frame<'p>> {
             Binding::Let(d, from, _) => Binding::Let(d, *from, Memo::default()),
         })
         .collect();
-    Rc::new(Frame {
-        slots,
-        next: fresh(&f.next),
-    })
+    Rc::new(Frame::new(slots, fresh(&f.next)))
 }

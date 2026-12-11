@@ -2131,4 +2131,65 @@ fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
     .expect("deep finite subscript passes");
     assert_eq!(r.verdict, Verdict::Passed);
     assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // Subscript cycle checked at the [][Next]_vars conjunct's own position:
+    // Init /\ [][Next]_vars /\ Flag (Flag == FALSE) -> StackOverflowError (TLC exit 255),
+    // whereas Flag /\ Init /\ [][Next]_vars -> trivially false (TLC exit 151/spec check).
+    let r = run_inline(
+        "sub-before-false",
+        "SubBeforeFalse",
+        "---- MODULE SubBeforeFalse ----\nVARIABLE x\nvars == <<x>>\nReDefVars == vars\nFlag == FALSE\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_vars /\\ Flag\n====\n",
+        "SPECIFICATION Spec\nCONSTANT vars <- ReDefVars\n",
+        &[],
+    )
+    .expect("box before FALSE hits cyclic subscript first");
+    assert!(
+        matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
+        "expected StackOverflowError, got {:?}",
+        r.verdict
+    );
+
+    let r = run_inline(
+        "false-before-sub",
+        "FalseBeforeSub",
+        "---- MODULE FalseBeforeSub ----\nVARIABLE x\nvars == <<x>>\nReDefVars == vars\nFlag == FALSE\nInit == x = 0\nNext == UNCHANGED x\nSpec == Flag /\\ Init /\\ [][Next]_vars\n====\n",
+        "SPECIFICATION Spec\nCONSTANT vars <- ReDefVars\n",
+        &[],
+    );
+    assert!(
+        matches!(&r, Err(Stop::Config(message)) if message.contains("trivially false")),
+        "expected trivially false config error, got {r:?}"
+    );
+
+    // Cyclic subscript through an operator argument (TLC overflows its stack in SubscriptCollector)
+    let r = run_inline(
+        "ho-sub-cycle",
+        "HoSubCycle",
+        "---- MODULE HoSubCycle ----\nVARIABLE x\nApply(Op(_), v) == Op(v)\nRECURSIVE Rec(_)\nRec(v) == Rec(v)\nInit == x = 0\nNext == UNCHANGED x\nSpec == Init /\\ [][Next]_(Apply(Rec, x))\n====\n",
+        "SPECIFICATION Spec\n",
+        &[],
+    )
+    .expect("higher-order operator argument cycle hits SpecError");
+    assert!(
+        matches!(&r.verdict, Verdict::SpecError { message } if message.contains("StackOverflowError")),
+        "expected StackOverflowError, got {:?}",
+        r.verdict
+    );
+
+    // Effectful WITH substitution in a LET INSTANCE is refused rather than sharing one LET cache
+    // across separate instantiated definitions (where TLC runs one SubstInNode per definition)
+    let r = run_inline(
+        "let-inst-effectful-with",
+        "LetInstEffectfulWith",
+        "---- MODULE LetInstEffectfulWith ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv ==\n    /\\ TLCSet(1, 0)\n    /\\ LET I == INSTANCE SubMod WITH v <- TLCSet(1, TLCGet(1) + 1)\n       IN I!D /\\ I!E /\\ TLCGet(1) = 2\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[(
+            "SubMod",
+            "---- MODULE SubMod ----\nCONSTANT v\nD == v\nE == v\n====\n",
+        )],
+    );
+    assert!(
+        matches!(r, Err(Stop::Unsupported(_))),
+        "expected refusal on effectful LET INSTANCE WITH, got {r:?}"
+    );
 }
