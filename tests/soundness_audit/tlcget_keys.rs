@@ -197,4 +197,30 @@ Post == TLCSet(42, TLCGet("generated"))
         assert_eq!(v["stats"]["distinct"], 3, "{at}");
         assert_eq!(v["stats"]["generated"], 3, "{at}");
     }
+
+    // Named-register writes in POSTCONDITION must be immediately visible to TLCGet("all:named")
+    // in the same POSTCONDITION (both overwriting an ASSUME register and creating a new key),
+    // matching TLC's AbstractChecker.setAllValues across all CPU backends
+    let (post_named_tla, post_named_cfg) = write_spec(
+        dir.path(),
+        "PostNamedAll",
+        r#"---- MODULE PostNamedAll ----
+EXTENDS Naturals, TLC
+ASSUME TLCSet("s:k", 0)
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Post == TLCSet("s:k", 1) /\ TLCSet("s:new", 7) /\ TLCGet("all:named")["s:k"][1] = 1 /\ TLCGet("all:named")["s:new"][1] = 7
+====
+"#,
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    );
+    for backend in BACKENDS {
+        let (code, v) = check(&post_named_tla, &post_named_cfg, backend, &extra);
+        let at = format!("PostNamedAll {backend}: {v}");
+        assert_eq!(code, Some(0), "{at}");
+        assert_eq!(v["result"], "ok", "{at}");
+        assert_eq!(v["stats"]["distinct"], 1, "{at}");
+        assert_eq!(v["stats"]["generated"], 2, "{at}");
+    }
 }

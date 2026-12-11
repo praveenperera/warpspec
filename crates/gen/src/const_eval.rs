@@ -2133,11 +2133,34 @@ impl Builtins {
                     return Err(unknown(why));
                 }
                 let workers = self.workers().get();
-                let named_regs: Vec<_> = self
+                let mut named_regs: BTreeMap<CV, CV> = self
                     .registers
                     .iter()
                     .filter(|(k, _)| matches!(k, CV::Str(s) if s.starts_with("s:")))
+                    .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
+                let counts = match run.possible {
+                    Some(_) => run.possible_counts()?,
+                    None => CV::Tup(Vec::new()),
+                };
+                if counts != CV::Tup(Vec::new()) {
+                    if workers > 1 {
+                        return Err(unknown(&format!(
+                            "each of TLC's {workers} workers keeps its own _POSSIBLE counts, of the successors it happened to explore, which warpspec does not reproduce; run with -workers 1"
+                        )));
+                    }
+                    named_regs.insert(CV::Str(POSSIBLE_REGISTER.into()), counts);
+                }
+                // Include uncommitted writes from active frames in write order so
+                // `TLCSet("s:k", v)` is immediately visible to `TLCGet("all:named")`
+                // in the same POSTCONDITION (matching TLC's `AbstractChecker.setAllValues`).
+                for frame in &self.frames {
+                    for (k, v) in &frame.writes {
+                        if matches!(k, CV::Str(s) if s.starts_with("s:")) {
+                            named_regs.insert(k.clone(), v.clone());
+                        }
+                    }
+                }
                 // a copy of each register for each worker, which a run with TLC's largest
                 // worker counts cannot hold, where TLC runs out of memory too
                 let copies = u64::try_from(named_regs.len())
@@ -2150,22 +2173,10 @@ impl Builtins {
                         named_regs.len()
                     )));
                 }
-                let mut named: Vec<(CV, CV)> = named_regs
+                let named: Vec<(CV, CV)> = named_regs
                     .into_iter()
-                    .map(|(k, v)| (k.clone(), CV::Tup(vec![v.clone(); workers as usize])))
+                    .map(|(k, v)| (k, CV::Tup(vec![v; workers as usize])))
                     .collect();
-                let counts = match run.possible {
-                    Some(_) => run.possible_counts()?,
-                    None => CV::Tup(Vec::new()),
-                };
-                if counts != CV::Tup(Vec::new()) {
-                    if workers > 1 {
-                        return Err(unknown(&format!(
-                            "each of TLC's {workers} workers keeps its own _POSSIBLE counts, of the successors it happened to explore, which warpspec does not reproduce; run with -workers 1"
-                        )));
-                    }
-                    named.push((CV::Str(POSSIBLE_REGISTER.into()), CV::Tup(vec![counts])));
-                }
                 Ok(match named.is_empty() {
                     true => CV::Tup(Vec::new()),
                     false => CV::fun(named),

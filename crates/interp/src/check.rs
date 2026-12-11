@@ -2736,7 +2736,21 @@ impl<'m, 'p> Search<'m, 'p> {
             let (found, next_level) = (&mut found, &mut *next_level);
             let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
                 count += 1;
-                *found = this.successor(i, &s, t, act, known, depth + 1, next_level)?;
+                let saved_rng = prog.uses_random_search.then(|| {
+                    let r = m.rng_state();
+                    // Give successor checks their own derived RNG state so random draws in
+                    // invariants, constraints, or views never perturb Next's replayable stream
+                    m.set_rng_state(
+                        r.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                            ^ count.wrapping_mul(0xbf58_476d_1ce4_e5b9),
+                    );
+                    r
+                });
+                let succ_res = this.successor(i, &s, t, act, known, depth + 1, next_level);
+                if let Some(r) = saved_rng {
+                    m.set_rng_state(r);
+                }
+                *found = succ_res?;
                 m.level.set(depth);
                 // and within one state's successors, however many it has
                 if found.is_none() {
@@ -4430,15 +4444,32 @@ impl<'m, 'p> Search<'m, 'p> {
     ) -> R<Replay> {
         let (m, prog) = (self.m, self.prog);
         let effects = (m.prints.borrow().len(), m.regs.borrow().clone());
+        let saved_outer_rng = m.rng_state();
         m.level.set(depth);
+        if prog.uses_random_search {
+            m.seed_state_rng(s);
+        }
         let mut phase = ReplayPhase::Checking { queued: 0 };
+        let mut step_n = 0u64;
         let res = {
             let this = &mut *self;
             let phase = &mut phase;
             let mut emit = |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
+                step_n += 1;
                 if let ReplayPhase::Checking { queued } = phase {
-                    let stop =
-                        this.replayed(i, s, t.to_list(), act.label(), known, depth, queued)?;
+                    let saved_rng = prog.uses_random_search.then(|| {
+                        let r = m.rng_state();
+                        m.set_rng_state(
+                            r.wrapping_mul(0x9e37_79b9_7f4a_7c15)
+                                ^ step_n.wrapping_mul(0xbf58_476d_1ce4_e5b9),
+                        );
+                        r
+                    });
+                    let stop = this.replayed(i, s, t.to_list(), act.label(), known, depth, queued);
+                    if let Some(r) = saved_rng {
+                        m.set_rng_state(r);
+                    }
+                    let stop = stop?;
                     m.level.set(depth);
                     match stop {
                         Some(met) => *phase = ReplayPhase::Draining(met),
@@ -4451,6 +4482,7 @@ impl<'m, 'p> Search<'m, 'p> {
             let start: Rc<str> = Rc::from("Next");
             enumerate_named(m, &prog.next, &None, s, buf, &start, &mut sink)
         };
+        m.set_rng_state(saved_outer_rng);
         buf.iter_mut().for_each(|x| *x = None);
         if (m.prints.borrow().len(), m.regs.borrow().clone()) != effects {
             return Err(Fault::unsupported(
@@ -4861,7 +4893,12 @@ impl<'m, 'p> Search<'m, 'p> {
                         return Ok(true);
                     }
                     let t = t.to_list();
-                    let key = self.key(&t, depth + 1)?;
+                    let saved_rng = prog.uses_random_search.then(|| m.rng_state());
+                    let key_res = self.key(&t, depth + 1);
+                    if let Some(r) = saved_rng {
+                        m.set_rng_state(r);
+                    }
+                    let key = key_res?;
                     m.level.set(depth);
                     if key == want {
                         let named = label
@@ -5007,7 +5044,12 @@ impl<'m, 'p> Search<'m, 'p> {
                     return Ok(true);
                 }
                 let t = t.to_list();
-                let key = self.key(&t, 2)?;
+                let saved_rng = prog.uses_random_search.then(|| m.rng_state());
+                let key_res = self.key(&t, 2);
+                if let Some(r) = saved_rng {
+                    m.set_rng_state(r);
+                }
+                let key = key_res?;
                 m.level.set(1);
                 if key == *want {
                     *matched = Some((split, act.label(), t));
@@ -5089,7 +5131,12 @@ impl<'m, 'p> Search<'m, 'p> {
                     return Ok(false);
                 }
                 let t = t.to_list();
-                let key = self.key(&t, 2)?;
+                let saved_rng = prog.uses_random_search.then(|| m.rng_state());
+                let key_res = self.key(&t, 2);
+                if let Some(r) = saved_rng {
+                    m.set_rng_state(r);
+                }
+                let key = key_res?;
                 m.level.set(1);
                 out.push((split, act.label(), t, self.node_of(&key)));
                 Ok(true)

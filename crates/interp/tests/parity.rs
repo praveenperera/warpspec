@@ -4243,6 +4243,36 @@ Inv == Cardinality(s) < 2
         Limits::default(),
     );
     assert!(matches!(seeded, Err(Stop::Unsupported(_))), "{seeded:?}");
+
+    // Random draws inside an invariant checked on an earlier successor must not perturb Next's
+    // replayable RNG stream when recovering a trace for a later branch
+    let inv_draws_tla = r#"---- MODULE RandInvAndNext ----
+EXTENDS Naturals, Randomization
+VARIABLE x
+Init == x = 0
+Next == (x = 0 /\ x' = 1) \/ (x = 0 /\ x' \in RandomSubset(1, {2, 3, 4, 5, 6, 7, 8, 9}))
+Inv == (x = 1 /\ RandomSubset(3, {10, 20, 30, 40, 50, 60}) # {}) \/ x < 2
+====
+"#;
+    let inv_draws_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for run_idx in 0..8 {
+        let r = check_temp(
+            "RandInvAndNext",
+            inv_draws_tla,
+            inv_draws_cfg,
+            &Options::default(),
+            Limits::default(),
+        )
+        .unwrap_or_else(|e| panic!("run {run_idx} failed trace recovery: {e:?}"));
+        assert!(
+            matches!(r.verdict, Verdict::Violated { ref invariant } if invariant == "Inv"),
+            "run {run_idx}: {:?}",
+            r.verdict
+        );
+        let trace = r.trace.expect("violation trace");
+        let states = trace.json["trace"].as_array().expect("trace array");
+        assert_eq!(states.len(), 2, "run {run_idx}: {states:?}");
+    }
 }
 
 #[test]
