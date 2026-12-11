@@ -1590,6 +1590,14 @@ impl Cx {
         }
     }
 
+    /// Lets the checks raised from here on merge again into the entries the logs held at
+    /// `mark`, keeping every entry raised since
+    pub(crate) fn release_logs(&mut self, mark: LogMark) {
+        for (l, at) in self.logs.iter_mut().zip(mark.0) {
+            l.floor = at.floor;
+        }
+    }
+
     /// Forgets everything that names a check from index `n` on, which the caller dropped
     /// from `checks`: the cuts and witnesses of the values they checked and their merge
     /// entries, so no check pushed later at the same index inherits them
@@ -6267,6 +6275,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             cx.logs[i].count += 1;
             let key = (ok.to_string(), kind);
             match cx.logs[i].ix.get(&key).copied() {
+                // raised again under the same conds, it fails only where its entry, which runs
+                // first, already does, so it changes nothing, in any order
+                Some(j) if cx.logs[i].entries[j].0 == inner => {}
                 Some(j)
                     if cx.logs[i].merges_into(j)
                         && (!cx.no_merge || cx.logs[i].same_kind_since(j, kind)) =>
@@ -6279,16 +6290,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             format!("({})", c.join(" && "))
                         }
                     };
-                    let old = &cx.logs[i].entries[j].0;
-                    if *old != inner {
-                        let (a, b) = (conj(old), conj(&inner));
-                        let either = if a == "true" || b == "true" {
-                            vec![]
-                        } else {
-                            vec![self.t(cx, "bool", format!("{a} | {b}"))]
-                        };
-                        cx.logs[i].entries[j].0 = either;
-                    }
+                    let (a, b) = (conj(&cx.logs[i].entries[j].0), conj(&inner));
+                    let either = if a == "true" || b == "true" {
+                        vec![]
+                    } else {
+                        vec![self.t(cx, "bool", format!("{a} | {b}"))]
+                    };
+                    cx.logs[i].entries[j].0 = either;
                 }
                 _ => cx.logs[i].push((inner, key.0, kind)),
             }
@@ -17119,6 +17127,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             cx.effects.start().len(),
         );
         cx.used_prime = false;
+        // a staging that keeps TLC's order of errors logs, in the stagings around it, the
+        // checks a reuse of its value raises again rather than those it raised: both arms of
+        // an IF that read it, as a recursive function's previous level is, then log the same
+        // checks, and each level logs as many checks as kinds rather than every check of the
+        // levels below it
+        let outer = (cx.no_merge && !cx.logs.is_empty()).then(|| cx.mark_logs());
+        let truncs = cx.truncs;
         cx.logs.push(Log {
             base: cx.conds.len(),
             ..Default::default()
@@ -17127,7 +17142,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let log = cx.logs.pop().unwrap();
         let used_prime = cx.used_prime;
         cx.used_prime |= prime;
-        let v = r?;
+        let v = match r {
+            Ok(v) => v,
+            Err(m) => {
+                if let Some(mark) = outer {
+                    cx.release_logs(mark);
+                }
+                return Err(m);
+            }
+        };
         let rt_volatile = self.rt.reads() != rt_reads
             || self.rt.sets() != rt_sets
             || self.rt.uses() != rt_uses
@@ -17145,6 +17168,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         {
             let read_state = self.state_reads.get() != reads;
             let checks = self.fold_errors(cx, log.entries);
+            if let Some(mark) = outer {
+                cx.rewind_logs(mark);
+                cx.raised = raised;
+                cx.truncs = truncs;
+                for (inner, c, k) in &checks {
+                    let n = cx.conds.len();
+                    cx.conds.extend(inner.iter().cloned());
+                    self.log_check(cx, c, *k);
+                    cx.conds.truncate(n);
+                }
+            }
             // an earlier read this one replaces stays on record, so a later read on its path
             // is refused rather than served by neither
             let mut volatile_at = cx
@@ -17169,6 +17203,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     fn_origins: cx.fn_origins.clone(),
                 },
             );
+        } else if let Some(mark) = outer {
+            cx.release_logs(mark);
         }
         Ok(v)
     }
@@ -17199,27 +17235,77 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         rest
     }
 
-    /// `fold_errors` for a staging that keeps TLC's order of errors (`no_merge`): only a run
-    /// of consecutive checks of one stopping kind folds, into one check where the run stood,
-    /// so the first that fails is of the same kind and every other check keeps its place
+    /// `fold_errors` for a staging that keeps TLC's order of errors (`no_merge`): TLC stops at
+    /// the first of the checks that fails, and only that check's kind decides the error, so
+    /// each run of consecutive checks that stop the run, of whatever kinds, folds into one
+    /// check per kind where the run stood (`fold_first_failures`), and every other check
+    /// keeps its place. A staging reused under several guards, as a recursive function read
+    /// in both arms of an IF is at every level, then raises as many checks as the kinds it
+    /// raised rather than every check it raised, which would double them at each level
     fn fold_error_runs(&self, cx: &mut Cx, checks: Vec<Logged>) -> Vec<Logged> {
         let mut out = Vec::new();
         let mut run: Vec<Logged> = Vec::new();
         for c in checks {
-            if run.first().is_some_and(|r| r.2 != c.2) {
-                let kind = run[0].2;
-                self.fold_stops(cx, kind, std::mem::take(&mut run), &mut out);
-            }
             if matches!(c.2, Kind::Error(_) | Kind::Overflow(_)) {
                 run.push(c);
             } else {
+                self.fold_first_failures(cx, std::mem::take(&mut run), &mut out);
                 out.push(c);
             }
         }
-        if let Some(kind) = run.first().map(|r| r.2) {
-            self.fold_stops(cx, kind, run, &mut out);
-        }
+        self.fold_first_failures(cx, run, &mut out);
         out
+    }
+
+    /// Appends a run of checks that stop the run, in TLC's order, to `out` as one check per
+    /// kind, which fails where the first of them to fail is of that kind. At most one of
+    /// those fails on any state, so they keep TLC's order whichever runs first
+    fn fold_first_failures(&self, cx: &mut Cx, run: Vec<Logged>, out: &mut Vec<Logged>) {
+        let Some(&(_, _, kind)) = run.first() else {
+            return;
+        };
+        if run.iter().all(|c| c.2 == kind) {
+            return self.fold_stops(cx, kind, run, out);
+        }
+        // consecutive checks of one kind, of which the first to fail is wherever any fails
+        let mut blocks: Vec<(Kind, Vec<String>)> = Vec::new();
+        for (mut inner, ok, kind) in run {
+            inner.push(format!("!({ok})"));
+            let fails = format!("({})", inner.join(" && "));
+            match blocks.last_mut() {
+                Some((k, fs)) if *k == kind => fs.push(fails),
+                _ => blocks.push((kind, vec![fails])),
+            }
+        }
+        let mut firsts: Vec<(Kind, Vec<String>)> = Vec::new();
+        let last = blocks.len() - 1;
+        // where no check before the current block fails
+        let mut clear: Option<String> = None;
+        for (i, (kind, fs)) in blocks.into_iter().enumerate() {
+            let fails = self.t(cx, "bool", fs.join(" | "));
+            let first = match &clear {
+                None => fails.clone(),
+                Some(c) => format!("({c} && {fails})"),
+            };
+            match firsts.iter_mut().find(|(k, _)| *k == kind) {
+                Some((_, f)) => f.push(first),
+                None => firsts.push((kind, vec![first])),
+            }
+            if i < last {
+                let rest = match &clear {
+                    None => format!("!{fails}"),
+                    Some(c) => format!("{c} && !{fails}"),
+                };
+                clear = Some(self.t(cx, "bool", rest));
+            }
+        }
+        for (kind, fs) in firsts {
+            let any = match &fs[..] {
+                [one] => one.clone(),
+                _ => self.t(cx, "bool", fs.join(" | ")),
+            };
+            out.push((vec![], format!("!{any}"), kind));
+        }
     }
 
     /// Appends checks of one stopping kind to `out`, two or more as one that fails where

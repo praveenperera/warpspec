@@ -1229,7 +1229,10 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
             format!("({filter} \\cup {{<<n, 0>>}}) \\ {{<<0, 0>>}}"),
             "filter_diff",
         ),
-        5 => (format!("{filter} \\cup ({{n}} \\X {{0, 1}})"), "filter_cup_lazy"),
+        5 => (
+            format!("{filter} \\cup ({{n}} \\X {{0, 1}})"),
+            "filter_cup_lazy",
+        ),
         _ => (filter.clone(), "filter_alone"),
     };
     features.insert(rhs_feature);
@@ -1273,8 +1276,8 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
 /// `[](~<>(P))`, `~<>(P)`, `[](~[]~(P))`, `<>[]P`, `[]<>P`, `P ~> Q`), constant-folding
 /// `IF` branches and boolean absorption with undefined atoms, nested `IF`s with temporal
 /// arms, fairness inside a property, constant quantifiers, constant parts that raise,
-/// labels, and fairness over an action whose `ENABLED` raises, beside `Next` and `Inv`
-/// evaluation errors
+/// labels, fairness over an action whose `ENABLED` raises, and a step atom over a recursive
+/// function read in both arms of an `IF`, beside `Next` and `Inv` evaluation errors
 fn temporal_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["temporal"]);
     let m = rng.range(3, 4);
@@ -1372,19 +1375,45 @@ fn temporal_spec(rng: &mut Rng) -> TextSpec {
                 "nested_if_temporal",
             )
         }
+        12..=13 => {
+            // a step atom over a recursive function that reads the level below in both arms
+            // of its IF, then raises outside h's domain and by a division by zero on the same
+            // state, in either order: TLC reports the first that raises
+            let (a, b) = if rng.chance(1, 2) {
+                ("h[x]", "6 \\div x")
+            } else {
+                ("6 \\div x", "h[x]")
+            };
+            let n = rng.range(2, 6);
+            let _ = writeln!(body, "h == [k \\in 1..{m} |-> k]");
+            let _ = writeln!(
+                body,
+                "f[i \\in 0..{n}] == IF i = 0 THEN 0 ELSE IF x = i % {m} THEN f[i - 1] ELSE (f[i - 1] + {a} + {b}) % 7"
+            );
+            (
+                format!("[][f[{n}]' \\in 0..6]_vars"),
+                "step_recursion_both_arms",
+            )
+        }
         16 => {
             let atom = *rng.pick(&["<<x>>[2] = 1", "1 = x % x", "x = 0"]);
             (format!("({atom}) ~> (x = {hit})"), "leads_to_atom")
         }
         17..=18 => match rng.below(4) {
-            0 => (format!("WF_vars(Next) => []<>(x = {hit})"), "wf_in_property"),
+            0 => (
+                format!("WF_vars(Next) => []<>(x = {hit})"),
+                "wf_in_property",
+            ),
             1 => (format!("SF_vars(Next) => <>(x = {hit})"), "sf_in_property"),
             2 => (
                 format!("WF_<<x, {raise}>>(Next) => <>(x = {hit})"),
                 "fair_raising_subscript",
             ),
             _ => (
-                format!("\\A i \\in 0..{} : WF_vars(x = i /\\ Next) => <>(x = {hit})", m - 1),
+                format!(
+                    "\\A i \\in 0..{} : WF_vars(x = i /\\ Next) => <>(x = {hit})",
+                    m - 1
+                ),
                 "wf_under_forall",
             ),
         },
@@ -1393,17 +1422,26 @@ fn temporal_spec(rng: &mut Rng) -> TextSpec {
                 format!("\\A i \\in 0..{} : (x = i) ~> (x = (i + 1) % {m})", m - 1),
                 "const_forall",
             ),
-            1 => (format!("\\E i \\in {hit}..{hit} : <>(x = i)"), "const_exists"),
+            1 => (
+                format!("\\E i \\in {hit}..{hit} : <>(x = i)"),
+                "const_exists",
+            ),
             _ => (format!("\\A i \\in {{}} : <>(x = i)"), "forall_empty"),
         },
         21..=23 => match rng.below(5) {
             0 => (format!("({raise} = 1) \\/ <>(x = {hit})"), "const_raise_or"),
-            1 => (format!("[](x # {hit} \\/ {raise} = 1)"), "const_raise_in_box"),
+            1 => (
+                format!("[](x # {hit} \\/ {raise} = 1)"),
+                "const_raise_in_box",
+            ),
             2 => (
                 format!("IF {raise} = 1 THEN [](x # {hit}) ELSE <>(x = {hit})"),
                 "const_raise_guard",
             ),
-            3 => (format!("<>(x = {hit} /\\ {raise} = 1)"), "const_raise_in_dia"),
+            3 => (
+                format!("<>(x = {hit} /\\ {raise} = 1)"),
+                "const_raise_in_dia",
+            ),
             _ => (
                 format!("[]((x = {hit}) => ({raise} = 1 \\/ <>(x = 0)))"),
                 "const_raise_under_box",
@@ -1665,6 +1703,7 @@ mod tests {
                     "next_mod0_err",
                     "inv_seq_oob",
                     "nested_if_temporal",
+                    "step_recursion_both_arms",
                     "leads_to_atom",
                     "wf_in_property",
                     "sf_in_property",

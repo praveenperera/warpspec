@@ -1597,3 +1597,68 @@ Fails == <>(4 \\in s)
         }
     }
 }
+
+/// A step atom reading a recursive function whose IF reads the level below in both arms
+/// stages each level once, and still reports the kind of the first check TLC fails: `f[i]`
+/// reads `f[i - 1]` in either arm, then raises on `h[q[i]]` outside h's domain (exit 75)
+/// before `6 \div q[i]` (exit 255), so the first level that raises decides the exit. Staged
+/// as twice the checks of the level below, `StepRecBothArms` once grew past 25 GB before its
+/// model compiled. Verified against TLC 2026.11.28 (`-workers 1`): `StepRecBothArms` passes
+/// (7 distinct, 7 generated, depth 3), and each other case stops on its second state (2
+/// generated, 2 distinct, depth 2)
+#[test]
+fn step_atoms_stage_a_recursion_read_in_both_arms_once_per_level() {
+    let module = |name: &str, next: &str, n: u32| {
+        format!(
+            "---- MODULE {name} ----
+EXTENDS Naturals, Sequences
+VARIABLE q
+h == [k \\in 0..2 |-> k]
+Init == q = <<>>
+{next}
+f[i \\in 0..{n}] == IF i = 0 THEN 0
+                 ELSE IF i > Len(q) \\/ q[i] = 1 THEN f[i - 1]
+                 ELSE (f[i - 1] + h[q[i]] + 6 \\div q[i]) % 7
+P == [][f[{n}]' \\in 0..6]_q
+====
+"
+        )
+    };
+    let grow = "Next == /\\ Len(q) < 2\n        /\\ \\E v \\in 1..2 : q' = Append(q, v)";
+    let once = |q: &str| format!("Next == q = <<>> /\\ q' = <<{q}>>");
+    let cases = [
+        ("StepRecBothArms", grow.to_string(), 24, 0),
+        ("StepRecModuleFirst", once("0, 3"), 2, 255),
+        ("StepRecCoreFirst", once("3, 0"), 2, 75),
+        ("StepRecDeepModuleFirst", once("0, 3, 2"), 3, 255),
+        ("StepRecDeepCoreFirst", once("3, 0, 2"), 3, 75),
+    ];
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    for (name, next, n, exit) in cases {
+        let (spec, conf) = write_spec(dir.path(), name, &module(name, &next, n), cfg);
+        for b in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ]);
+            let v = json(&out);
+            let at = format!("{name} {b}: {v}");
+            assert_eq!(out.status.code(), Some(exit), "{at}");
+            if exit == 0 {
+                assert_eq!(v["result"], "ok", "{at}");
+                assert_eq!(counts(&v), (7, 7, 3), "{at}");
+            } else {
+                assert_eq!(v["result"], "error", "{at}");
+                let t = stop_totals(&v);
+                let got = (&t["distinct"], &t["generated"], &t["depth"]);
+                assert_eq!(got, (&2.into(), &2.into(), &2.into()), "{at}");
+            }
+        }
+    }
+}
