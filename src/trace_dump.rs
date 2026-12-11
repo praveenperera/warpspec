@@ -295,7 +295,13 @@ fn counterexample(draft: &Draft, verdict: &Verdict, fields: Fields) -> Option<Tr
     match verdict {
         Verdict::LivenessViolated { .. } => Trace::lasso(draft.lasso_trace.as_ref()?, fields),
         Verdict::Violations { found, .. } if matches!(fields, Fields::Variables) => {
-            counterexample(draft, &found.primary().failure.verdict(), fields)
+            let failure = found.primary();
+            match failure.failure.verdict() {
+                Verdict::Violated { .. } | Verdict::Deadlock => {
+                    Trace::safety(failure.trace.as_ref()?, fields)
+                }
+                _ => None,
+            }
         }
         Verdict::Violated { .. } | Verdict::Deadlock | Verdict::PropertyViolated { .. } => {
             match &draft.lasso_trace {
@@ -385,7 +391,7 @@ impl StepAction {
 
 /// The arguments of the call `call` (`Send(p1, <<0, 1>>)`), each as written, split at the
 /// commas outside any brackets or string
-fn call_args(call: &str) -> Vec<String> {
+pub(crate) fn call_args(call: &str) -> Vec<String> {
     let Some(inner) = call
         .split_once('(')
         .and_then(|(_, rest)| rest.strip_suffix(')'))

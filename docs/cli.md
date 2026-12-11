@@ -142,7 +142,9 @@ warpspec tlc -generateSpecTE Count
 warpspec java tlc2.TLC -generateSpecTE Count
 ```
 
-On a safety violation, deadlock, or liveness counterexample, warpspec prints the path to `Count_TTrace_<timestamp>.tla`. With `--json`, read the `trace_exploration` field. The original check keeps its exit code. A passing check writes no trace.
+On a safety violation, deadlock, or liveness counterexample, warpspec prints the path to `Count_TTrace_<timestamp>.tla`. With `--json`, read the `trace_exploration` field. A successful write keeps the check's exit code. A passing check writes no trace. With TLC's `-continue`, warpspec writes the primary failure's trace after the search finishes.
+
+Generation stops with an error if a printed value is ambiguous. For example, the trace text cannot distinguish the infinite set `Nat`, `Int`, or `STRING` from a model value with the same name.
 
 Run `warpspec check` or TLC on the printed path. Keep the matching `.cfg` beside it and the original module on the search path. Both files go beside the spec by default. The TLC command line accepts `-teSpecOutDir DIR` to select another directory relative to the spec or an absolute path.
 

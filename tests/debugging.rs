@@ -690,3 +690,187 @@ fn a_write_error_drops_the_counterexample() {
     );
     assert!(!output.contains("State 1:"), "{output}");
 }
+
+#[test]
+fn continued_interpreter_failure_has_a_replayable_trace() {
+    let d = model("INIT Init NEXT Next INVARIANT Safe");
+    let output = cli(d.path())
+        .env("WARPSPEC_CPU_BACKEND", "interp")
+        .args(["tlc", "-continue", "-generateSpecTE", "Count"])
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let text = String::from_utf8(output.stdout).unwrap();
+    let file = text
+        .lines()
+        .find_map(|line| line.strip_prefix("Trace exploration spec path: "))
+        .unwrap();
+    let replay: Value =
+        serde_json::from_str(&run(d.path(), &["check", file, "--cpu", "--json"], 0)).unwrap();
+    assert_eq!(replay["stats"]["distinct"], 3);
+    assert_eq!(replay["stats"]["generated"], 3);
+}
+
+#[test]
+fn closing_action_can_enumerate_the_initial_interval() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("Loop.tla"),
+        r#"---- MODULE Loop ----
+EXTENDS Naturals
+VARIABLES s, x
+Init == x = 0 /\ s = 1..3
+Next == x' = 1-x /\ s' = {1,2,3}
+Spec == Init /\ [][Next]_<<s,x>> /\ WF_<<s,x>>(Next)
+Live == <>(x = 2)
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("Loop.cfg"),
+        "SPECIFICATION Spec PROPERTY Live",
+    )
+    .unwrap();
+    let report = run(d.path(), &["check", "Loop.tla", "--cpu", "--json"], 13);
+    fs::write(d.path().join("report.json"), report).unwrap();
+    let mut c = Client::start(d.path(), json!({"spec":"Loop.tla","trace":"report.json"}));
+    c.step("next");
+    assert_eq!(c.eval(r"Next /\ x' = 0 /\ s' = s"), "TRUE");
+    c.end("disconnect");
+}
+
+#[test]
+fn replay_uses_dump_parameters_and_ignores_set_order() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("Args.tla"),
+        r#"---- MODULE Args ----
+EXTENDS Naturals
+VARIABLES s,x
+Init == x = 0 /\ s = {"open","state"}
+Pick(i) == x' = 1 /\ UNCHANGED s
+Next == \E i \in {1,2}: Pick(i)
+Safe == x = 0
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("Args.cfg"),
+        "INIT Init NEXT Next INVARIANT Safe",
+    )
+    .unwrap();
+    run(
+        d.path(),
+        &["tlc", "-tool", "-dumpTrace", "json", "dump.json", "Args"],
+        12,
+    );
+    let file = d.path().join("dump.json");
+    let mut dump: Value = serde_json::from_slice(&fs::read(&file).unwrap()).unwrap();
+    assert_eq!(
+        dump["counterexample"]["state"][0][1]["s"],
+        json!(["open", "state"])
+    );
+    let context = &mut dump["counterexample"]["action"][0][1]["context"];
+    assert_eq!(context["i"], 1);
+    context["i"] = json!(2);
+    fs::write(file, dump.to_string()).unwrap();
+    let mut c = Client::start(d.path(), json!({"spec":"Args.tla","trace":"dump.json"}));
+    c.step("next");
+    assert_eq!(
+        c.cmd("stackTrace", json!({"threadId":1}))["stackFrames"][0]["name"],
+        "Pick(2)"
+    );
+    assert_eq!(c.eval("x"), "1");
+    c.end("disconnect");
+}
+
+#[test]
+fn exploration_reserves_names_from_library_modules() {
+    let d = tempdir().unwrap();
+    let lib = d.path().join("lib");
+    fs::create_dir(&lib).unwrap();
+    fs::write(
+        lib.join("Base.tla"),
+        "---- MODULE Base ----\n_TTracePosition == 1\n====\n",
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("Names.tla"),
+        r#"---- MODULE Names ----
+EXTENDS Base, Naturals
+VARIABLE x
+Init == x = 0
+Next == x < _TTracePosition /\ x' = x + 1
+====
+"#,
+    )
+    .unwrap();
+    fs::write(d.path().join("Names.cfg"), "INIT Init NEXT Next").unwrap();
+    let result: Value = serde_json::from_str(&run(
+        d.path(),
+        &[
+            "check",
+            "Names.tla",
+            "--lib",
+            "lib",
+            "--generate-spec-te",
+            "--cpu",
+            "--json",
+        ],
+        11,
+    ))
+    .unwrap();
+    let file = result["trace_exploration"].as_str().unwrap();
+    let replay: Value = serde_json::from_str(&run(
+        d.path(),
+        &["check", file, "--lib", "lib", "--cpu", "--json"],
+        0,
+    ))
+    .unwrap();
+    assert_eq!(replay["stats"]["distinct"], 2);
+}
+
+#[test]
+fn a_pruned_infinite_set_cannot_be_replayed_as_a_model_value() {
+    let d = tempdir().unwrap();
+    fs::write(
+        d.path().join("Infinite.tla"),
+        r#"---- MODULE Infinite ----
+EXTENDS Integers
+VARIABLES x,y
+Init == x = 0 /\ y = 0
+Next == x' = Nat /\ y' = 1
+Safe == y = 0
+====
+"#,
+    )
+    .unwrap();
+    fs::write(
+        d.path().join("Infinite.cfg"),
+        "INIT Init NEXT Next INVARIANT Safe CONSTRAINT Safe",
+    )
+    .unwrap();
+    let report: Value = serde_json::from_str(&run(
+        d.path(),
+        &[
+            "check",
+            "Infinite.tla",
+            "--generate-spec-te",
+            "--cpu",
+            "--json",
+        ],
+        1,
+    ))
+    .unwrap();
+    assert!(
+        report["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("infinite set Nat"),
+        "{report}"
+    );
+    assert!(report["trace_exploration"].is_null());
+    assert!(report["trace"].is_null());
+}

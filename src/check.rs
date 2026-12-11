@@ -258,6 +258,26 @@ pub struct CheckOptions {
 }
 
 impl CheckOptions {
+    /// Module lookup order used by the check and its trace exploration spec
+    pub(crate) fn library(&self) -> warpspec_syntax::Library {
+        let search: Vec<warpspec_syntax::SearchDir> = self
+            .generator
+            .lib_first
+            .iter()
+            .cloned()
+            .map(warpspec_syntax::SearchDir::Dir)
+            .chain(std::iter::once(warpspec_syntax::SearchDir::RootDir))
+            .chain(
+                self.generator
+                    .libs
+                    .iter()
+                    .cloned()
+                    .map(warpspec_syntax::SearchDir::Dir),
+            )
+            .collect();
+        warpspec_syntax::Library::with_path(search)
+    }
+
     /// The CUDA device the check runs on: `--gpu-device`, or 0
     pub fn device(&self) -> usize {
         self.gpu_device.unwrap_or(0)
@@ -704,15 +724,6 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
                     .unwrap_or_else(|| trace_output.render(&opts.generator.libs, &draft, &verdict)),
             };
         trace_output.apply(&pending, opts.simulate.is_some(), &mut draft, &mut verdict);
-        if draft.rebuild.is_none()
-            && let Err(why) = trace_output.explore(&mut draft, &verdict)
-        {
-            draft.clear_verdict_outputs();
-            verdict = Verdict::Stopped(Stop::new(
-                StopKind::Runner,
-                format!("cannot write trace exploration spec: {why}"),
-            ));
-        }
         if let Some(why) = &log.refused {
             note_to(
                 &mut draft,
@@ -738,22 +749,7 @@ fn spec_reads_tlc_config(opts: &CheckOptions) -> bool {
     if !opts.spec.is_file() {
         return false;
     }
-    let search: Vec<warpspec_syntax::SearchDir> = opts
-        .generator
-        .lib_first
-        .iter()
-        .cloned()
-        .map(warpspec_syntax::SearchDir::Dir)
-        .chain(std::iter::once(warpspec_syntax::SearchDir::RootDir))
-        .chain(
-            opts.generator
-                .libs
-                .iter()
-                .cloned()
-                .map(warpspec_syntax::SearchDir::Dir),
-        )
-        .collect();
-    let library = warpspec_syntax::Library::with_path(search);
+    let library = opts.library();
     let mut paths = vec![opts.spec.clone()];
     paths.extend(warpspec_syntax::resolved_paths(&opts.spec, &library));
     let spec_dir = opts.spec.parent().unwrap_or_else(|| Path::new("."));
@@ -960,22 +956,7 @@ fn stale_pcal_warnings(opts: &CheckOptions) -> Vec<String> {
     if !opts.spec.is_file() {
         return Vec::new();
     }
-    let search: Vec<warpspec_syntax::SearchDir> = opts
-        .generator
-        .lib_first
-        .iter()
-        .cloned()
-        .map(warpspec_syntax::SearchDir::Dir)
-        .chain(std::iter::once(warpspec_syntax::SearchDir::RootDir))
-        .chain(
-            opts.generator
-                .libs
-                .iter()
-                .cloned()
-                .map(warpspec_syntax::SearchDir::Dir),
-        )
-        .collect();
-    let library = warpspec_syntax::Library::with_path(search);
+    let library = opts.library();
     let mut paths = vec![opts.spec.clone()];
     paths.extend(warpspec_syntax::resolved_paths(&opts.spec, &library));
     crate::pcal::check_stale_files(&paths)

@@ -1103,6 +1103,7 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
                 }),
             );
             let opts = inv.check_options(choice, started);
+            let exploration = opts.exploration();
             let mut report = if inv.generate {
                 check::run_generate(opts)
             } else {
@@ -1121,14 +1122,13 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
             {
                 report.draft.stopped_bfs = progress::last_level().map(StopTotals::Compiled);
             }
-            report
+            unordered_stops(report, inv.continue_search).with_exploration(exploration)
         }
         Err(e) => Report {
             draft: Draft::new(Some(&inv.spec)),
             verdict: Stop::new(StopKind::Usage, e).into(),
         },
     };
-    let report = unordered_stops(report, inv.continue_search);
     let clock = Clock {
         started,
         finished: SystemTime::now(),

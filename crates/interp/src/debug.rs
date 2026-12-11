@@ -10,8 +10,9 @@ use crate::error::Fault;
 use crate::eval::{Ctx, Machine, STACK, St, Stage};
 use crate::load::{LoadMode, Program, load, load_for_worker};
 use crate::par::{decode_state, encode_state, value_holds_opaque};
-use crate::value::{Cutoff, Value};
+use crate::value::Cutoff;
 use crate::{MemoryLimit, Options, Stop};
+pub use warpspec_value::Value;
 
 /// Stack size required by the interpreter thread hosting a debug session
 pub const STACK_SIZE: usize = STACK;
@@ -46,25 +47,37 @@ pub enum Select<'a> {
     /// A complete state recorded in a warpspec report or a TLC JSON trace
     Recorded {
         /// Action name, absent for the initial state
-        action: Option<&'a str>,
+        action: Option<&'a dyn RecordedAction>,
         /// Values by variable name
         values: &'a dyn RecordedValues,
     },
 }
 
-/// A recorded state compared with candidate values in TLA+ notation
+/// The action label and optional arguments of a recorded transition
+pub trait RecordedAction {
+    /// Match an operator name and its application in TLA+ notation
+    fn matches(&self, name: &str, call: Option<&str>) -> bool;
+}
+
+impl RecordedAction for String {
+    fn matches(&self, name: &str, call: Option<&str>) -> bool {
+        self == name || Some(self.as_str()) == call
+    }
+}
+
+/// A recorded state compared with candidate values from the running interpreter
 pub trait RecordedValues {
     /// Check the variable count and every variable against the recorded state
-    fn matches(&self, vars: &[String], state: &[String]) -> bool;
+    fn matches(&self, vars: &[String], state: &[Value]) -> bool;
 
     /// Whether a lossy encoding requires checking for more than one possible match
     fn lossy(&self) -> bool;
 }
 
-struct ClosingState(Vec<String>);
+struct ClosingState<'a>(&'a [Value]);
 
-impl RecordedValues for ClosingState {
-    fn matches(&self, _: &[String], state: &[String]) -> bool {
+impl RecordedValues for ClosingState<'_> {
+    fn matches(&self, _: &[String], state: &[Value]) -> bool {
         self.0 == state
     }
 
@@ -125,20 +138,15 @@ impl PathRun<'_> {
     }
 
     /// Validate a recorded closing action and use its zero-based target for primed watches
-    pub fn close(&mut self, index: usize, action: &str) -> Result<(), Stop> {
+    pub fn close(&mut self, index: usize, action: &dyn RecordedAction) -> Result<(), Stop> {
         if !matches!(self.end, End::Open) || index >= self.count() {
             return Err(Stop::Spec("invalid trace cycle".into()));
         }
         // TLC also records implicit stuttering, which needs no enabled action
         if index + 1 != self.count() {
-            let vars = self
-                .variables(index)
-                .expect("recorded state")
-                .map(|(_, v)| v)
-                .collect();
             let selected = self.select(Select::Recorded {
                 action: Some(action),
-                values: &ClosingState(vars),
+                values: &ClosingState(&self.frames[index].state),
             })?;
             if !matches!(selected, Some((_, true))) {
                 return Err(Stop::Spec("invalid closing action".into()));
@@ -199,11 +207,10 @@ impl PathRun<'_> {
                 values,
             } = select
             {
-                if want.is_some_and(|name| name != action && Some(name) != call.as_deref()) {
+                if want.is_some_and(|expected| !expected.matches(&action, call.as_deref())) {
                     return Ok(true);
                 }
-                let texts = state.iter().map(ToString::to_string).collect::<Vec<_>>();
-                if !values.matches(&prog.vars, &texts) {
+                if !values.matches(&prog.vars, &state) {
                     return Ok(true);
                 }
                 if let Some((prev, was_kept)) = &selected

@@ -8,10 +8,10 @@ use std::path::PathBuf;
 use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use serde::Deserialize;
 use serde_json::{Map, Value};
-use warpspec_interp::debug::{PathRun, RecordedValues, Select};
+use warpspec_interp::debug::{PathRun, RecordedAction, RecordedValues, Select, Value as TlaValue};
 
 use super::interp_error;
-use crate::trace_dump::{Tv, parse_value, tlc_json};
+use crate::trace_dump::{Tv, call_args, parse_value, tlc_json};
 
 // set order depends on the interner, and a runner can expand an interval in its report
 fn canonical(value: Tv) -> Tv {
@@ -49,11 +49,12 @@ fn canonical(value: Tv) -> Tv {
 struct ReportValues(BTreeMap<String, Tv>);
 
 impl RecordedValues for ReportValues {
-    fn matches(&self, vars: &[String], state: &[String]) -> bool {
+    fn matches(&self, vars: &[String], state: &[TlaValue]) -> bool {
         vars.len() == self.0.len()
-            && vars.iter().zip(state).all(|(k, text)| {
+            && vars.iter().zip(state).all(|(k, value)| {
                 self.0.get(k).is_some_and(|v| {
-                    parse_value(text).is_ok_and(|candidate| canonical(candidate) == *v)
+                    parse_value(&value.to_string())
+                        .is_ok_and(|candidate| canonical(candidate) == *v)
                 })
             })
     }
@@ -63,14 +64,62 @@ impl RecordedValues for ReportValues {
     }
 }
 
+// TLC encodes both sets and sequences as arrays. Only a set can change order
+fn matches_json(candidate: &Tv, recorded: &Value) -> bool {
+    match (candidate, recorded) {
+        (Tv::Interval(lo, hi), Value::Array(xs)) => {
+            if *hi < *lo {
+                return xs.is_empty();
+            }
+            lo.abs_diff(*hi).checked_add(1) == Some(xs.len() as u64)
+                && xs.iter().zip(*lo..=*hi).all(|(x, n)| x.as_i64() == Some(n))
+        }
+        (Tv::Set(items), Value::Array(xs)) => {
+            if items.len() != xs.len() {
+                return false;
+            }
+            let mut remaining: Vec<_> = xs.iter().rev().collect();
+            for item in items {
+                let Some(i) = remaining.iter().rposition(|x| matches_json(item, x)) else {
+                    return false;
+                };
+                remaining.swap_remove(i);
+            }
+            true
+        }
+        (Tv::Seq(items), Value::Array(xs)) => {
+            items.len() == xs.len() && items.iter().zip(xs).all(|(item, x)| matches_json(item, x))
+        }
+        (Tv::Rec(fields), Value::Object(obj)) => {
+            fields.len() == obj.len()
+                && fields
+                    .iter()
+                    .all(|(k, v)| obj.get(k).is_some_and(|x| matches_json(v, x)))
+        }
+        (Tv::Fun(pairs), Value::Object(obj)) => {
+            pairs.len() == obj.len()
+                && pairs.iter().all(|(text, key, v)| {
+                    let k = match key {
+                        Tv::Str(s) => s,
+                        _ => text,
+                    };
+                    obj.get(k).is_some_and(|x| matches_json(v, x))
+                })
+        }
+        (Tv::Set(_) | Tv::Seq(_) | Tv::Interval(..) | Tv::Rec(_) | Tv::Fun(_), _) => false,
+        _ => tlc_json(candidate) == *recorded,
+    }
+}
+
 struct DumpValues<'a>(&'a Map<String, Value>);
 
 impl RecordedValues for DumpValues<'_> {
-    fn matches(&self, vars: &[String], state: &[String]) -> bool {
+    fn matches(&self, vars: &[String], state: &[TlaValue]) -> bool {
         vars.len() == self.0.len()
-            && vars.iter().zip(state).all(|(k, text)| {
+            && vars.iter().zip(state).all(|(k, value)| {
                 self.0.get(k).is_some_and(|v| {
-                    parse_value(text).is_ok_and(|candidate| tlc_json(&candidate) == *v)
+                    parse_value(&value.to_string())
+                        .is_ok_and(|candidate| matches_json(&candidate, v))
                 })
             })
     }
@@ -113,6 +162,31 @@ type Numbered = (usize, Map<String, Value>);
 #[derive(Deserialize)]
 struct Action {
     name: String,
+    #[serde(default)]
+    parameters: Vec<String>,
+    #[serde(default)]
+    context: Map<String, Value>,
+}
+
+impl RecordedAction for Action {
+    fn matches(&self, name: &str, call: Option<&str>) -> bool {
+        if self.name != name {
+            return false;
+        }
+        if self.parameters.is_empty() {
+            return self.context.is_empty();
+        }
+        let Some(call) = call else {
+            return false;
+        };
+        let args = call_args(call);
+        args.len() == self.parameters.len()
+            && self.parameters.iter().zip(args).all(|(param, text)| {
+                self.context.get(param).is_some_and(|value| {
+                    parse_value(&text).is_ok_and(|arg| matches_json(&arg, value))
+                })
+            })
+    }
 }
 
 #[derive(Deserialize)]
@@ -158,7 +232,7 @@ impl Mode {
                 let close = lasso.back_to;
                 path.close(
                     close.state - 1,
-                    close.call.as_deref().unwrap_or(&close.action),
+                    close.call.as_ref().unwrap_or(&close.action),
                 )
                 .map_err(interp_error)?;
             }
@@ -180,7 +254,7 @@ impl Mode {
                             from == &dump.state[i - 1] && to == &dump.state[i],
                             "invalid trace step"
                         );
-                        Some(label.name.as_str())
+                        Some(label as &dyn RecordedAction)
                     };
                     path.advance(Select::Recorded {
                         action,
@@ -193,7 +267,7 @@ impl Mode {
                         from == &dump.state[len - 1] && dump.state.contains(to),
                         "invalid trace cycle"
                     );
-                    path.close(to.0 - 1, &label.name).map_err(interp_error)?;
+                    path.close(to.0 - 1, label).map_err(interp_error)?;
                 }
             }
         };
@@ -217,7 +291,8 @@ fn restore(path: &mut PathRun<'_>, states: impl IntoIterator<Item = State>) -> R
             })
             .collect::<Result<_>>()?;
         path.advance(Select::Recorded {
-            action: (s.state > 1).then_some(s.call.as_deref().unwrap_or(&s.action)),
+            action: (s.state > 1)
+                .then_some(s.call.as_ref().unwrap_or(&s.action) as &dyn RecordedAction),
             values: &ReportValues(values),
         })
         .map_err(interp_error)?;

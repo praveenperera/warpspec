@@ -656,6 +656,7 @@ fn main() -> ExitCode {
                 Ok(choice) => {
                     let generate = args.generate;
                     let opts = check_options(*args, choice);
+                    let exploration = opts.exploration();
                     // the live line goes before the report prints
                     let _live = opts.progress.then(|| {
                         let (render, cadence) = progress::Human::for_stderr();
@@ -666,6 +667,7 @@ fn main() -> ExitCode {
                     } else {
                         check::run(opts)
                     }
+                    .with_exploration(exploration)
                 }
                 Err(e) => report::Report {
                     draft: report::Draft::new(Some(&args.spec)),

@@ -12,18 +12,49 @@ use color_eyre::eyre::{Result, WrapErr, ensure, eyre};
 use warpspec_syntax::ast::Unit;
 use warpspec_syntax::cfg::{self, Constant, Value};
 
-use super::{
-    Fields, Trace, TraceOutput, Tv, counterexample, parse_module, parse_value, tla_string,
-};
-use crate::outcome::Verdict;
-use crate::report::Draft;
+use super::{Fields, Trace, Tv, counterexample, parse_module, parse_value, tla_string};
+use crate::check::CheckOptions;
+use crate::outcome::{Stop, StopKind, Verdict};
+use crate::report::{Draft, Report};
 
-impl TraceOutput {
-    /// Write only a final counterexample, using the complete states behind the display
-    pub fn explore(&self, draft: &mut Draft, verdict: &Verdict) -> Result<()> {
-        let Some(dir) = &self.exploration else {
-            return Ok(());
-        };
+/// A requested trace module and the source search path of the original check
+pub(crate) struct Exploration {
+    dir: PathBuf,
+    library: warpspec_syntax::Library,
+}
+
+impl CheckOptions {
+    /// Capture the output request before the search consumes its options
+    pub(crate) fn exploration(&self) -> Option<Exploration> {
+        self.trace_output
+            .exploration
+            .as_ref()
+            .map(|dir| Exploration {
+                dir: dir.clone(),
+                library: self.library(),
+            })
+    }
+}
+
+impl Report {
+    /// Emit only the final counterexample, after TLC has resolved any continued failures
+    pub(crate) fn with_exploration(mut self, request: Option<Exploration>) -> Self {
+        if let Some(request) = request
+            && self.draft.rebuild.is_none()
+            && let Err(why) = request.write(&mut self.draft, &self.verdict)
+        {
+            self.draft.clear_verdict_outputs();
+            self.verdict = Verdict::Stopped(Stop::new(
+                StopKind::Runner,
+                format!("cannot write trace exploration spec: {why}"),
+            ));
+        }
+        self
+    }
+}
+
+impl Exploration {
+    fn write(&self, draft: &mut Draft, verdict: &Verdict) -> Result<()> {
         let Some(mut trace) = counterexample(draft, verdict, Fields::Variables) else {
             return Ok(());
         };
@@ -55,9 +86,9 @@ impl TraceOutput {
                 .vars
                 .sort_by_key(|(k, _)| order.get(k.as_str()).copied());
         }
-        let dir = spec.parent().unwrap_or(Path::new(".")).join(dir);
+        let dir = spec.parent().unwrap_or(Path::new(".")).join(&self.dir);
         fs::create_dir_all(&dir).wrap_err_with(|| dir.display().to_string())?;
-        let names = warpspec_syntax::tlc_interned_names(spec, &Default::default());
+        let names = warpspec_syntax::tlc_interned_names(spec, &self.library);
         let mut pos = "_TTracePosition".to_owned();
         while names.contains(&pos) {
             pos.push('_');
@@ -120,15 +151,25 @@ fn cfg_value(v: &Value) -> String {
 }
 
 // model values need not be declared in the config and can share a name with a definition
-fn literal(v: &Tv) -> String {
-    match v {
+fn literal(v: &Tv) -> Result<String> {
+    Ok(match v {
         Tv::Int(n) => n.to_string(),
         Tv::Bool(b) => b.to_string().to_uppercase(),
         Tv::Str(s) => tla_string(s),
-        Tv::Model(name) => format!("TLCModelValue({})", tla_string(name)),
+        Tv::Model(name) => {
+            ensure!(
+                !matches!(name.as_str(), "Nat" | "Int" | "STRING"),
+                "cannot distinguish the infinite set {name} from a model value of the same name"
+            );
+            format!("TLCModelValue({})", tla_string(name))
+        }
         Tv::Interval(lo, hi) => format!("{lo}..{hi}"),
         Tv::Set(xs) | Tv::Seq(xs) => {
-            let items = xs.iter().map(literal).collect::<Vec<_>>().join(", ");
+            let items = xs
+                .iter()
+                .map(literal)
+                .collect::<Result<Vec<_>>>()?
+                .join(", ");
             if matches!(v, Tv::Set(_)) {
                 format!("{{{items}}}")
             } else {
@@ -138,18 +179,18 @@ fn literal(v: &Tv) -> String {
         Tv::Rec(fs) => format!(
             "[{}]",
             fs.iter()
-                .map(|(k, v)| format!("{k} |-> {}", literal(v)))
-                .collect::<Vec<_>>()
+                .map(|(k, v)| Ok(format!("{k} |-> {}", literal(v)?)))
+                .collect::<Result<Vec<_>>>()?
                 .join(", ")
         ),
         Tv::Fun(kvs) => format!(
             "({})",
             kvs.iter()
-                .map(|(_, k, v)| format!("{} :> {}", literal(k), literal(v)))
-                .collect::<Vec<_>>()
+                .map(|(_, k, v)| Ok(format!("{} :> {}", literal(k)?, literal(v)?)))
+                .collect::<Result<Vec<_>>>()?
                 .join(" @@ ")
         ),
-    }
+    })
 }
 
 // the original constraints, invariants, and postconditions must not run during replay
@@ -220,7 +261,7 @@ fn render(root: &str, pos: &str, cfg: &cfg::Config, trace: &Trace) -> Result<(St
             .iter()
             .map(|(k, v)| {
                 let value = parse_value(v).map_err(|e| eyre!("{e}"))?;
-                Ok(format!("{k} |-> {}", literal(&value)))
+                Ok(format!("{k} |-> {}", literal(&value)?))
             })
             .collect::<Result<Vec<_>>>()?
             .join(", ");
