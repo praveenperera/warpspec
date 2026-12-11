@@ -112,6 +112,9 @@ pub(crate) fn run(
     limits: Limits,
     stack: usize,
 ) -> Result<SimReport, Stop> {
+    if prog.possible {
+        return Err(Stop::Unsupported("the cfg's _POSSIBLE".into()));
+    }
     let start = Instant::now();
     let cutoff = crate::value::Cutoff {
         deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),

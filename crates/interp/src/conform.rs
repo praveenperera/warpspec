@@ -102,6 +102,11 @@ pub(crate) fn run(
     limits: Limits,
     stack: usize,
 ) -> Result<Json, ConformStop> {
+    if prog.possible {
+        return Err(ConformStop::Stop(Stop::Unsupported(
+            "the cfg's _POSSIBLE".into(),
+        )));
+    }
     let start = Instant::now();
     let cutoff = crate::value::Cutoff {
         deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),

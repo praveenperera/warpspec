@@ -629,12 +629,24 @@ fn value_err(f: Fault) -> Stop {
     unsupported(f.message().to_string())
 }
 
-/// Loads the spec `spec` under the cfg `cfg`
-pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
+/// Which interpreter runner is loading the spec, which governs whether `_POSSIBLE` is admitted
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LoadMode {
+    /// Breadth-first search (`check::run`), which tracks `_POSSIBLE` predicates during search
+    /// and reports per-worker register snapshots (except under `--continue` or `--simulate`)
+    Bfs,
+    /// Random-walk simulation (`simulate::run`), which does not check `_POSSIBLE` witnesses
+    Simulate,
+    /// Trace conformance (`conform::run`), which does not check `_POSSIBLE` witnesses
+    Conform,
+}
+
+/// Loads the spec `spec` under the cfg `cfg` for `mode`
+pub(crate) fn load(spec: &Path, cfg_path: &Path, opts: &Options, mode: LoadMode) -> L<Program> {
     let cfg_name = cfg_path.display().to_string();
     let cfg_text = std::fs::read_to_string(cfg_path)
         .map_err(|e| config(format!("cannot read {cfg_name}: {e}")))?;
-    load_inner(spec, &cfg_name, &cfg_text, opts, None, None)
+    load_inner(spec, &cfg_name, &cfg_text, opts, mode, None, None)
 }
 
 /// Loads `snapshot` for a parallel worker thread from an immutable in-memory snapshot (using
@@ -650,6 +662,7 @@ pub(crate) fn load_for_worker(
         &snapshot.cfg_name,
         &snapshot.cfg_text,
         &snapshot.opts,
+        LoadMode::Bfs,
         Some(interner_names),
         Some(&snapshot.modules),
     )
@@ -683,6 +696,7 @@ fn load_inner(
     cfg_name: &str,
     cfg_text: &str,
     opts: &Options,
+    mode: LoadMode,
     interner_names: Option<&[String]>,
     snapshot_modules: Option<&[(String, String)]>,
 ) -> L<Program> {
@@ -692,6 +706,12 @@ fn load_inner(
             None => config(d.to_string()),
         }
     })?;
+    // only plain breadth-first search evaluates `_POSSIBLE` witnesses and reports their counts;
+    // conformance, simulation, and `--continue` must refuse `_POSSIBLE` rather than skip witness checks
+    let allow_possible = mode == LoadMode::Bfs && !opts.continue_search && !opts.simulate_mode;
+    if !allow_possible && !cfg.possible.is_empty() {
+        return Err(unsupported("the cfg's _POSSIBLE"));
+    }
     let base_library = if let Some(mods) = snapshot_modules {
         // Worker mode: resolve imports strictly from the coordinator's captured module texts
         // plus bundled modules, never re-reading user directories on disk.
@@ -5129,6 +5149,7 @@ mod tests {
                 effects: EffectPolicy::Perform,
                 ..Options::default()
             },
+            LoadMode::Bfs,
         );
         let _ = std::fs::remove_dir_all(&dir);
         res
@@ -5366,5 +5387,82 @@ mod tests {
             "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n",
         )
         .expect("TLCGet VIEW is accepted by TLC");
+    }
+
+    #[test]
+    fn non_bfs_modes_refuse_possible() {
+        let dir = std::env::temp_dir().join(format!(
+            "warpspec_interp_non_bfs_possible_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let spec = dir.join("M.tla");
+        let cfg = dir.join("M.cfg");
+        std::fs::write(
+            &spec,
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nNever == x = 1\n====\n",
+        )
+        .expect("write spec");
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\n_POSSIBLE Never\n").expect("write cfg");
+
+        let conform_err = crate::conform(
+            &spec,
+            &cfg,
+            &Options::default(),
+            &crate::ConformOptions {
+                log_text: "{\"x\": 0}\n".into(),
+                hidden: 0,
+                stutter: false,
+                invariants: true,
+                max_frontier: 16,
+                nearest: 0,
+                behavior: false,
+            },
+            crate::Limits::default(),
+        )
+        .expect_err("conform must refuse _POSSIBLE");
+        assert!(
+            matches!(
+                conform_err,
+                crate::ConformStop::Stop(Stop::Unsupported(ref m)) if m.contains("_POSSIBLE")
+            ),
+            "{conform_err:?}"
+        );
+
+        let sim_err = crate::simulate(
+            &spec,
+            &cfg,
+            &Options::default(),
+            &crate::SimOptions {
+                traces: 1,
+                depth: 2,
+                seed: 1,
+                replay: None,
+                refuse_draws: false,
+                file: None,
+                workers: 1,
+                per_worker: None,
+            },
+            crate::Limits::default(),
+        )
+        .expect_err("simulate must refuse _POSSIBLE");
+        assert!(
+            matches!(sim_err, Stop::Unsupported(ref m) if m.contains("_POSSIBLE")),
+            "{sim_err:?}"
+        );
+
+        let cont_opts = Options {
+            continue_search: true,
+            ..Options::default()
+        };
+        let cont_err = crate::check(&spec, &cfg, &cont_opts, crate::Limits::default())
+            .expect_err("--continue must refuse _POSSIBLE");
+        assert!(
+            matches!(cont_err, Stop::Unsupported(ref m) if m.contains("_POSSIBLE")),
+            "{cont_err:?}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

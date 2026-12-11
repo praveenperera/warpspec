@@ -107,7 +107,7 @@ fn check_here(
     limits: Limits,
     stack: usize,
 ) -> Result<Report, Stop> {
-    let prog = load::load(spec, cfg, opts)?;
+    let prog = load::load(spec, cfg, opts, load::LoadMode::Bfs)?;
     check::run(&prog, limits, stack)
 }
 
@@ -141,7 +141,7 @@ pub fn simulate(
         .name("warpspec-interp-sim".into())
         .stack_size(stack)
         .spawn(move || {
-            let prog = load::load(&spec, &cfg, &opts)?;
+            let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Simulate)?;
             simulate::run(&prog, &sim, limits, stack)
         });
     match worker {
@@ -187,7 +187,8 @@ pub fn conform(
         .name("warpspec-interp-conform".into())
         .stack_size(stack)
         .spawn(move || {
-            let prog = load::load(&spec, &cfg, &opts).map_err(ConformStop::Stop)?;
+            let prog = load::load(&spec, &cfg, &opts, load::LoadMode::Conform)
+                .map_err(ConformStop::Stop)?;
             conform::run(&prog, &conform, limits, stack)
         });
     match worker {

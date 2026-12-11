@@ -7480,4 +7480,48 @@ fn tier0_possible_matches_tlc_across_workers_and_edge_cases() {
         assert_eq!(v["stats"]["distinct"], 1, "{backend}: {v}");
         assert_eq!(v["stats"]["generated"], 2, "{backend}: {v}");
     }
+
+    // 6. Conformance (`warpspec conform --cpu-backend interp`) must refuse `_POSSIBLE` instead
+    //    of skipping witness checks and returning `conforms` on an unmet predicate
+    std::fs::write(
+        d.join("ConformPossible.tla"),
+        "---- MODULE ConformPossible ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = (x + 1) % 2\n\
+         Never == x = 9\n\
+         ====\n",
+    )
+    .expect("write ConformPossible.tla");
+    std::fs::write(
+        d.join("ConformPossible.cfg"),
+        "INIT Init\nNEXT Next\n_POSSIBLE Never\n",
+    )
+    .expect("write ConformPossible.cfg");
+    std::fs::write(d.join("conform.jsonl"), "{\"x\": 0}\n{\"x\": 1}\n")
+        .expect("write conform.jsonl");
+    let conform_out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args([
+            "conform",
+            "ConformPossible.tla",
+            "ConformPossible.cfg",
+            "conform.jsonl",
+            "--cpu-backend",
+            "interp",
+            "--json",
+        ])
+        .env("WARPSPEC_NO_GPU", "1")
+        .current_dir(d)
+        .output()
+        .expect("run warpspec conform");
+    let conform_v = json(&conform_out);
+    assert_eq!(conform_out.status.code(), Some(1), "{conform_v}");
+    assert_eq!(conform_v["verdict"], "error", "{conform_v}");
+    assert!(
+        conform_v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("_POSSIBLE")),
+        "{conform_v}"
+    );
 }
