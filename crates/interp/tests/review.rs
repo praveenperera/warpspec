@@ -2985,3 +2985,197 @@ fn let_instance_hygiene_action_labels_and_rec_fn_startup_domain() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cdot_and_enabled_match_tlc_state_levels_and_fairness_subscript() {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec-interp-cdot-levels-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // TLC's exact (TLCGet("level"), TLCGet("level")') in A and B of A \cdot B:
+    // eval (ACTION_CONSTRAINT): A sees (L, 1), B sees (L+1, L+1)
+    // Next (getNextStates): A sees (L, L), B sees (L+1, L+1)
+    // ENABLED (enabled): plain sees (L, 1); A sees (L, L), B sees (L+1, 1)
+    let cases = [
+        (
+            "EvalCdotLvl",
+            "---- MODULE EvalCdotLvl ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+             Init == x = 0\n\
+             Next == x < 2 /\\ x' = x + 1\n\
+             A == x' = x + 1 /\\ PrintT(<<\"eval_A\", x, TLCGet(\"level\"), TLCGet(\"level\")'>>)\n\
+             B == x' = x /\\ PrintT(<<\"eval_B\", x, TLCGet(\"level\"), TLCGet(\"level\")'>>)\n\
+             Con == A \\cdot B\n====\n",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT Con\nCHECK_DEADLOCK FALSE\n",
+            vec![
+                "<<\"eval_A\", 0, 1, 1>>",
+                "<<\"eval_B\", 1, 2, 2>>",
+                "<<\"eval_A\", 1, 2, 1>>",
+                "<<\"eval_B\", 2, 3, 3>>",
+            ],
+        ),
+        (
+            "NextCdotLvl",
+            "---- MODULE NextCdotLvl ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+             Init == x = 0\n\
+             A == x < 2 /\\ x' = x + 1 /\\ PrintT(<<\"next_A\", x, TLCGet(\"level\"), TLCGet(\"level\")'>>)\n\
+             B == x' = x /\\ PrintT(<<\"next_B\", x, TLCGet(\"level\"), TLCGet(\"level\")'>>)\n\
+             Next == A \\cdot B\n====\n",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            vec![
+                "<<\"next_A\", 0, 1, 1>>",
+                "<<\"next_B\", 1, 2, 2>>",
+                "<<\"next_A\", 1, 2, 2>>",
+                "<<\"next_B\", 2, 3, 3>>",
+            ],
+        ),
+        (
+            "EnCdotLvl",
+            "---- MODULE EnCdotLvl ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+             Init == x = 0\n\
+             A == x' = x + 1 /\\ PrintT(<<\"en_A\", x, TLCGet(\"level\"), TLCGet(\"level\")'>>)\n\
+             B == x' = x /\\ PrintT(<<\"en_B\", x, TLCGet(\"level\"), TLCGet(\"level\")'>>)\n\
+             Next == x < 2 /\\ x' = x + 1\n\
+             Inv == ENABLED (A \\cdot B)\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            vec![
+                "<<\"en_A\", 0, 1, 1>>",
+                "<<\"en_B\", 1, 2, 1>>",
+                "<<\"en_A\", 1, 2, 2>>",
+                "<<\"en_B\", 2, 3, 1>>",
+                "<<\"en_A\", 2, 3, 3>>",
+                "<<\"en_B\", 3, 4, 1>>",
+            ],
+        ),
+        (
+            "EnPlainLvl",
+            "---- MODULE EnPlainLvl ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+             Init == x = 0\n\
+             Next == x < 2 /\\ x' = x + 1\n\
+             A == x' = x + 1 /\\ PrintT(<<\"en\", x, TLCGet(\"level\"), TLCGet(\"level\")'>>)\n\
+             Inv == ENABLED A\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            vec![
+                "<<\"en\", 0, 1, 1>>",
+                "<<\"en\", 1, 2, 1>>",
+                "<<\"en\", 2, 3, 1>>",
+            ],
+        ),
+    ];
+    for (name, src, cfg, want_prints) in cases {
+        let p = dir.join(format!("{name}.tla"));
+        let c = dir.join(format!("{name}.cfg"));
+        std::fs::write(&p, src).expect("write spec");
+        std::fs::write(&c, cfg).expect("write cfg");
+        let r = check(&p, &c, &Options::default(), Limits::default()).expect("check");
+        assert_eq!(r.verdict, Verdict::Passed, "{name}");
+        let got: Vec<String> = r.prints.into_iter().map(|line| line.join(" ")).collect();
+        assert_eq!(got, want_prints, "{name}");
+    }
+
+    // WF_x(A \cdot BOne) compares x' against A's intermediate state (x = 1), so ENABLED is FALSE
+    // at x = 0 and GoalOne == <>(x = 1) is violated on the stuttering lasso
+    let fair_p = dir.join("FairCdotSub.tla");
+    let fair_c = dir.join("FairCdotSub.cfg");
+    std::fs::write(
+        &fair_p,
+        "---- MODULE FairCdotSub ----\nEXTENDS Integers\nVARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = 1 \\/ UNCHANGED x\n\
+         A == x' = 1\n\
+         B == x' = 1\n\
+         Spec == Init /\\ [][Next]_x /\\ WF_x(A \\cdot B)\n\
+         Goal == <>(x = 1)\n====\n",
+    )
+    .expect("write FairCdotSub");
+    std::fs::write(&fair_c, "SPECIFICATION Spec\nPROPERTY Goal\n").expect("write FairCdotSub cfg");
+    let r =
+        check(&fair_p, &fair_c, &Options::default(), Limits::default()).expect("check FairCdotSub");
+    assert!(
+        matches!(r.verdict, Verdict::LivenessViolated { ref property, .. } if property == "Goal"),
+        "expected Goal violation, got {:?}",
+        r.verdict
+    );
+
+    // StateVec.addElement updates the mutable intermediate state's level to s0.level + 1 after
+    // collecting the first choice of A, so later choices in A read level + 1 in both Next and eval
+    let f1_cases = [
+        (
+            "F1Next",
+            "---- MODULE F1Next ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+             Init == x = 0\n\
+             A == x' = 1 \\/ (x' = 2 /\\ TLCGet(\"level\")' = 2)\n\
+             Next == x = 0 /\\ (A \\cdot (UNCHANGED x))\n\
+             Inv == x # 2\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "F1Eval",
+            "---- MODULE F1Eval ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+             Init == x = 0\n\
+             Next == x = 0 /\\ x' = 2\n\
+             A == x' = 1 \\/ (x' = 2 /\\ TLCGet(\"level\")' = 2)\n\
+             Con == A \\cdot (x' = x)\n\
+             Inv == x # 2\n====\n",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT Con\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "F2Next",
+            "---- MODULE F2Next ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+             Init == x = 0\n\
+             A == x' = 0\n\
+             B == x' \\in 1..2 /\\ TLCGet(\"level\") = 2\n\
+             Next == x = 0 /\\ (A \\cdot B)\n\
+             Inv == x # 2\n====\n",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+    ];
+    for (name, src, cfg) in f1_cases {
+        let p = dir.join(format!("{name}.tla"));
+        let c = dir.join(format!("{name}.cfg"));
+        std::fs::write(&p, src).expect("write spec");
+        std::fs::write(&c, cfg).expect("write cfg");
+        let r = check(&p, &c, &Options::default(), Limits::default()).expect("check");
+        assert!(
+            matches!(r.verdict, Verdict::Violated { ref invariant, .. } if invariant == "Inv"),
+            "{name}: expected Inv violation, got {:?}",
+            r.verdict
+        );
+    }
+
+    // ACTION_CONSTRAINT sees the outer parent's level (1, 2) while B's choices keep level 2
+    let ac_p = dir.join("F2AC.tla");
+    let ac_c = dir.join("F2AC.cfg");
+    std::fs::write(
+        &ac_p,
+        "---- MODULE F2AC ----\nEXTENDS Integers, TLC\nVARIABLE x\n\
+         Init == x = 0\n\
+         A == x' = 0\n\
+         B == x' \\in 1..2 /\\ PrintT(<<\"B\", x', TLCGet(\"level\")>>)\n\
+         Next == x = 0 /\\ (A \\cdot B)\n\
+         AC == PrintT(<<\"AC\", x, x', TLCGet(\"level\"), TLCGet(\"level\")'>>)\n====\n",
+    )
+    .expect("write F2AC");
+    std::fs::write(
+        &ac_c,
+        "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write F2AC cfg");
+    let r = check(&ac_p, &ac_c, &Options::default(), Limits::default()).expect("check F2AC");
+    assert_eq!(r.verdict, Verdict::Passed, "F2AC");
+    let got: Vec<String> = r.prints.into_iter().map(|line| line.join(" ")).collect();
+    assert_eq!(
+        got,
+        vec![
+            "<<\"B\", 1, 2>>",
+            "<<\"AC\", 0, 1, 1, 2>>",
+            "<<\"B\", 2, 2>>",
+            "<<\"AC\", 0, 2, 1, 2>>",
+        ],
+        "F2AC"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

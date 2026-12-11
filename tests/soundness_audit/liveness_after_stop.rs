@@ -112,7 +112,6 @@ const CASES: &[Case] = &[
         counts: (2, 2, 0),
     },
     Case {
-        // the compiled models refuse a CONSTRAINT that gives no Boolean on a successor
         name: "a CONSTRAINT that gives no Boolean",
         defs: "A == x < 1 /\\ x' = x + 1\n\
                C == CASE x = 1 -> x' = 0\n\
@@ -121,7 +120,7 @@ const CASES: &[Case] = &[
                Spec == Init /\\ [][Next]_vars /\\ WF_vars(C)\n\
                Live == <>(x = 1)",
         cfg: "SPECIFICATION Spec\nCONSTRAINT Cons\nPROPERTY Live\n",
-        exits: exits(255, 255, 1, 1),
+        exits: exits(255, 255, 255, 255),
         counts: (2, 1, 0),
     },
     Case {

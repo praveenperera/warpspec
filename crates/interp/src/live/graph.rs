@@ -23,7 +23,7 @@
 
 use std::rc::Rc;
 
-use crate::action::{Label, witnesses};
+use crate::action::{Label, witnesses_changed};
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Deferral, Effects, Env, Frame, Machine, Memo, St};
 use crate::ir::Expr;
@@ -1504,11 +1504,9 @@ fn values<'p>(
     Ok((a, b))
 }
 
-/// `ENABLED <<act>>_sub` on `s`, as TLC's `enabled` computes it: each way `act` completes,
-/// in TLC's order, whatever it left unassigned, until one changes `sub`. TLC reads `sub` on
-/// that partial successor and stops with an error where it reads a variable the action left
-/// unassigned (`TLC_STATE_NOT_COMPLETELY_SPECIFIED_LIVE`), which tier 0 refuses rather than
-/// word as TLC does
+/// `ENABLED <<act>>_sub` on `s`, as TLC's `enabled` computes it: pushes the subscript change onto
+/// `act`'s continuation so `A \cdot B` compares `sub` against `A`'s intermediate state, and
+/// stops on partial-state errors where TLC reports `TLC_STATE_NOT_COMPLETELY_SPECIFIED_LIVE`
 fn enabled<'p>(
     m: &Machine<'p>,
     act: &'p Expr,
@@ -1516,29 +1514,7 @@ fn enabled<'p>(
     env: &Env<'p>,
     s: &[Value],
 ) -> R<bool> {
-    let mut found = false;
-    witnesses(m, act, env, St::Full(s), &mut |t| {
-        let partial = matches!(t, St::Partial(next) if next.iter().any(Option::is_none));
-        match same(m, sub, env, St::Full(s), t) {
-            Ok(true) => Ok(true),
-            Ok(false) => {
-                found = true;
-                Ok(false)
-            }
-            Err(
-                Fault::Eval(why)
-                | Fault::Sourced(why)
-                | Fault::Undefined(why)
-                | Fault::Module(why)
-                | Fault::Overflow(why)
-                | Fault::Assert(why),
-            ) if partial => Err(Fault::unsupported(format!(
-                "ENABLED <<A>>_v of a successor A leaves partly unassigned, where reading v fails ({why}), which TLC reports in words the interpreter does not give"
-            ))),
-            Err(f) => Err(f),
-        }
-    })?;
-    Ok(found)
+    witnesses_changed(m, act, sub, env, St::Full(s))
 }
 
 /// `env` with every frame copied and nothing a frame keeps once computed: an atom's frames

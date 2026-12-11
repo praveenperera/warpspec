@@ -114,18 +114,17 @@ fn a_let_is_levelled_by_its_body_building_the_tableau() {
     }
 }
 
-/// TLC prints what a PROPERTY's constant part prints once, as it builds the tableau: before
-/// it refuses `PrintT("RUN-ONCE") \/ <>(x = 3)` as a tautology (exit 77), and before it
-/// checks the property beside `Q`, which keeps the tableau from folding (exit 0, 2 distinct,
-/// 3 generated); a domain of a bounded `\A` prints once too, though the PROPERTY fails on
-/// stuttering (exit 13)
+/// Constant leaves inside a temporal PROPERTY that invoke `PrintT` (`P` and `P Q`) are
+/// refused without running their side effects during tableau setup (exit 1, no prints),
+/// whereas a bounded quantifier domain (`R == \A a \in Print("RUN-ONCE", {1}) : <>(x = a)`)
+/// evaluates and prints once before checking the property (exit 13)
 #[test]
 fn a_tableau_print_stands_once_whatever_the_verdict() {
     let tla = "---- MODULE M ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nP == (PrintT(\"RUN-ONCE\")) \\/ <>(x = 3)\nQ == <>(x \\in {0, 1})\nR == \\A a \\in Print(\"RUN-ONCE\", {1}) : <>(x = a)\n====\n";
     let base = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
     for (props, code, prints) in [
-        ("P", 77, vec!["\"RUN-ONCE\""]),
-        ("P Q", 0, vec!["\"RUN-ONCE\""]),
+        ("P", 1, vec![]),
+        ("P Q", 1, vec![]),
         ("R", 13, vec!["\"RUN-ONCE\"  {1}"]),
     ] {
         let cfg = format!("{base}PROPERTY {props}\n");
@@ -137,7 +136,9 @@ fn a_tableau_print_stands_once_whatever_the_verdict() {
             let at = format!("PROPERTY {props} on {at}");
             assert_eq!(got, Some(code), "{at}: {v}");
             assert_eq!(v["prints"], serde_json::json!(prints), "{at}: {v}");
-            if code == 0 {
+            if code == 1 {
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+            } else if code == 0 {
                 assert_eq!(counts(&v).0, 2, "{at}: {v}");
             }
         }

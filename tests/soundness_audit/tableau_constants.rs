@@ -392,6 +392,24 @@ const CASES: &[Case] = &[
         tier0: 13,
         counts: (4, 3, 0),
     },
+    Case {
+        name: "a temporal IF guard TLC short-circuits to TRUE, with a failing ELSE branch",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "IF (TRUE \\/ <>(x = 0)) THEN <>(x = 1) ELSE <>(1 \\div 0 = 0)",
+        exit: 13,
+        tier0: 13,
+        counts: (4, 3, 0),
+    },
+    Case {
+        name: "a temporal IF guard TLC short-circuits to FALSE, with a failing THEN branch",
+        next: CYCLE,
+        inv: "x < 4",
+        prop: "IF (FALSE /\\ <>(x = 0)) THEN <>(1 \\div 0 = 0) ELSE <>TRUE",
+        exit: 0,
+        tier0: 0,
+        counts: (4, 3, 0),
+    },
 ];
 
 fn spec(c: &Case) -> String {
@@ -535,18 +553,6 @@ const REFUSED: &[(&str, &str, &str, i32)] = &[
         "",
         "IF ENABLED Next THEN <>(x = 1) ELSE <>(x = 2)",
         13,
-    ),
-    (
-        "a temporal IF guard TLC short-circuits to TRUE, with a failing ELSE branch",
-        "",
-        "IF (TRUE \\/ <>(x = 0)) THEN <>(x = 1) ELSE <>(1 \\div 0 = 0)",
-        13,
-    ),
-    (
-        "a temporal IF guard TLC short-circuits to FALSE, with a failing THEN branch",
-        "",
-        "IF (FALSE /\\ <>(x = 0)) THEN <>(1 \\div 0 = 0) ELSE <>TRUE",
-        0,
     ),
 ];
 

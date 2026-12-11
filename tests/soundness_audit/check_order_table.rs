@@ -295,7 +295,7 @@ const CASES: &[Case] = &[
             Tlc::Exit(14),
         ],
         bfs_counts: Some((2, 2)),
-        runs: ["RTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
+        runs: ["TTTT", "-RRR", "TTTT", "-TTT", "RRRR"],
     },
     // successor: an action property's error before a CONSTRAINT's in simulation, after it in
     // the search

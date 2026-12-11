@@ -377,7 +377,7 @@ fn a_false_check_ends_the_replay_unless_continuing() {
     ] {
         assert_case(&c, None);
     }
-    // a [][A]_v conjunct: tier 0 refuses one that raises, and -continue checks no PROPERTY
+    // a [][A]_v conjunct: -continue checks no PROPERTY, and --compact/--spill skip liveness
     let property = |name, body, at: &[&str], tlc, bfs| Case {
         defs: body,
         cfg: "PROPERTY P\n",
@@ -390,7 +390,7 @@ fn a_false_check_ends_the_replay_unless_continuing() {
             "P == [][IF x' = 2 THEN x \\div 0 = 1 ELSE TRUE]_x",
             &[CORE],
             (255, 255),
-            "RTTRRT",
+            "TTTRRT",
         ),
         property(
             "PropertyFalse",

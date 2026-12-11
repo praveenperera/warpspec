@@ -282,6 +282,9 @@ enum Cont<'c, 'p> {
         sub: &'p Expr,
         env: Env<'p>,
         next: Option<&'c Cont<'c, 'p>>,
+        /// When true (fairness `ENABLED <<A>>_v`), refuse runtime faults reading `sub` on a
+        /// partial state where TLC reports `TLC_STATE_NOT_COMPLETELY_SPECIFIED_LIVE`
+        refuse_partial: bool,
     },
 }
 
@@ -316,6 +319,9 @@ struct Enum<'m, 'p, 's, 'k> {
     count_compose: bool,
     /// True when the error was raised inside an action composition `A \cdot B`
     in_compose: bool,
+    /// Outer `s0` level that `Sink::Succ` callbacks (`ACTION_CONSTRAINT`, `CONSTRAINT`, `INVARIANT`)
+    /// expect when an inner `B` of `A \cdot B` emits a successor
+    outer_level: u64,
 }
 
 /// A successor Next completed with a variable unassigned, which TLC reports as an error and
@@ -376,6 +382,7 @@ pub(crate) fn enumerate_named<'p>(
         extra_generated: 0,
         count_compose: true,
         in_compose: false,
+        outer_level: m.level.get(),
     };
     match e.go(a, env, None, &Act::new(start)) {
         Ok(_) => Ok(e.extra_generated),
@@ -416,6 +423,7 @@ pub(crate) fn compose_states<'p>(
         extra_generated: 0,
         count_compose: false,
         in_compose: false,
+        outer_level: m.level.get(),
     };
     e.go(a, env, None, &Act::new("Next"))?;
     Ok(iss)
@@ -446,6 +454,7 @@ pub(crate) fn enumerate_init<'p, 's, 'k>(
         extra_generated: 0,
         count_compose: false,
         in_compose: false,
+        outer_level: m.level.get(),
     };
     match e.go(a, &None, None, &Act::new("Init")) {
         Ok(_) => Ok(()),
@@ -488,9 +497,58 @@ pub(crate) fn witnesses<'p>(
         extra_generated: 0,
         count_compose: false,
         in_compose: false,
+        outer_level: m.level.get(),
     };
-    e.go(a, env, None, &Act::new("Next"))?;
+    m.with_levels(m.level.get(), Some(1), || {
+        e.go(a, env, None, &Act::new("Next"))
+    })?;
     Ok(())
+}
+
+/// Whether `ENABLED <<a >>_sub` has a witness from `s`, pushing the subscript change onto `a`'s
+/// continuation as TLC's `Tool.enabled` does for `OPCODE_aa`, so `A \cdot B` compares `sub`
+/// against `A`'s intermediate state rather than `s`
+pub(crate) fn witnesses_changed<'p>(
+    m: &Machine<'p>,
+    a: &'p Expr,
+    sub: &'p Expr,
+    env: &Env<'p>,
+    s: St<'_>,
+) -> R<bool> {
+    let mut found = false;
+    let mut next = vec![None; m.prog.vars.len() + m.prog.fresh.len()];
+    let mut on_found = |_: St<'_>| -> R<bool> {
+        found = true;
+        Ok(false)
+    };
+    let mut sink = Sink::Witness(&mut on_found);
+    let mut e = Enum {
+        m,
+        s,
+        next: &mut next,
+        sink: &mut sink,
+        init: false,
+        failed_in: None,
+        failed_split: None,
+        partial: None,
+        early: None,
+        fork: None,
+        skipping: false,
+        extra_generated: 0,
+        count_compose: false,
+        in_compose: false,
+        outer_level: m.level.get(),
+    };
+    let cont = Cont::Changed {
+        sub,
+        env: env.clone(),
+        next: None,
+        refuse_partial: true,
+    };
+    m.with_levels(m.level.get(), Some(1), || {
+        e.go(a, env, Some(&cont), &Act::new("Next"))
+    })?;
+    Ok(found)
 }
 
 impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
@@ -796,23 +854,50 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     self.go(x, env, Some(&node), act)
                 }
             },
-            Some(Cont::Changed { sub, env, next }) => {
+            Some(Cont::Changed {
+                sub,
+                env,
+                next,
+                refuse_partial,
+            }) => {
                 let enabled = self.sink.witness();
+                let next_lvl = self.m.next_state_level();
+                let partial = *refuse_partial
+                    && (self.next.iter().any(Option::is_none)
+                        || matches!(self.s, St::Partial(p) if p.iter().any(Option::is_none)));
+                let map_partial = |f: Fault| match f {
+                    Fault::Eval(why)
+                    | Fault::Sourced(why)
+                    | Fault::Undefined(why)
+                    | Fault::Module(why)
+                    | Fault::Overflow(why)
+                    | Fault::Assert(why)
+                        if partial =>
+                    {
+                        Fault::unsupported(format!(
+                            "ENABLED <<A>>_v of a successor A leaves partly unassigned, where reading v fails ({why}), which TLC reports in words the interpreter does not give"
+                        ))
+                    }
+                    other => other,
+                };
                 let cx0 = Ctx {
                     cur: self.s,
                     next: St::None,
                     primed: false,
                     enabled,
                 };
-                let v0 = self.m.eval(sub, env, &cx0)?;
+                let v0 = self.m.eval(sub, env, &cx0).map_err(map_partial)?;
                 let cx1 = Ctx {
                     cur: St::Partial(self.next),
                     next: St::None,
                     primed: false,
                     enabled,
                 };
-                let v1 = self.m.eval(sub, env, &cx1)?;
-                if value::eq(&v0, &v1, self.m.budget())? {
+                let v1 = self
+                    .m
+                    .with_levels(next_lvl, None, || self.m.eval(sub, env, &cx1))
+                    .map_err(map_partial)?;
+                if value::eq(&v0, &v1, self.m.budget()).map_err(map_partial)? {
                     Ok(true)
                 } else {
                     self.proceed(*next, act)
@@ -826,6 +911,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Sink::Witness(found) => return found(St::Partial(self.next)),
             Sink::Collect(out) => {
                 self.m.budget().push(out, self.next.clone())?;
+                // TLC's `StateVec.addElement` updates the mutable next-state buffer's level to
+                // `s0.getLevel() + 1` in place, so later choices in A read `level + 1`
+                self.m.next_level.set(Some(self.m.level.get() + 1));
                 return Ok(true);
             }
             Sink::Succ(emit) => emit,
@@ -859,7 +947,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             return Ok(true);
         }
         let known = self.early.as_ref().unwrap_or(&Known::NONE);
-        emit(t, act, known)
+        // Run the successor callback at the outer `s0` level (for `ACTION_CONSTRAINT` etc.) and
+        // restore the inner composition's `(level, next_level)` before resuming enumeration
+        self.m
+            .with_levels(self.outer_level, None, || emit(t, act, known))
     }
 
     /// Assigns `x'` to `v` for the rest of the conjuncts
@@ -1146,6 +1237,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     sub: v,
                     env: env.clone(),
                     next: k,
+                    refuse_partial: false,
                 };
                 self.go(a, env, Some(&node), &act)
             }
@@ -1375,6 +1467,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             )));
         }
         let act = act.fix();
+        let cur_lvl = self.m.level.get();
+        let outer_next = self.m.next_state_level();
         // TLC's `s0.copyWith(s1)`: every variable already assigned in `s1` (`self.next`) gets
         // its value from `s0` (`self.s`), and every other variable stays unassigned
         let mut t_buf: Vec<Option<Value>> = (0..self.next.len())
@@ -1399,11 +1493,16 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 extra_generated: 0,
                 count_compose: false,
                 in_compose: false,
+                outer_level: cur_lvl,
             };
             // Tool.java: in `getNextStates`, `args[0]` runs with `acts` (`k`); in `enabled`,
-            // `args[0]` runs with `ActionItemList.Empty` (`None`)
+            // `args[0]` runs with `ActionItemList.Empty` (`None`). `s0.copyWith(s1)` keeps `s0`'s
+            // level for the intermediate state
             let left_k = if witness { None } else { k };
-            if let Err(err) = left.go(a, env, left_k, &act) {
+            if let Err(err) = self
+                .m
+                .with_levels(cur_lvl, Some(cur_lvl), || left.go(a, env, left_k, &act))
+            {
                 if self.failed_in.is_none() {
                     self.failed_in = left.failed_in;
                     self.failed_split = left.failed_split;
@@ -1439,8 +1538,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 extra_generated: 0,
                 count_compose: false,
                 in_compose: false,
+                outer_level: self.outer_level,
             };
-            let res = right.go(b, env, k, &act);
+            let res = self
+                .m
+                .with_levels(cur_lvl + 1, Some(outer_next), || right.go(b, env, k, &act));
             match res {
                 Ok(true) => {}
                 Ok(false) => return Ok(false),

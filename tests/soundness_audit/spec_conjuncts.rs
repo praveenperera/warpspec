@@ -75,14 +75,6 @@ fn a_let_literal_in_the_specification_is_tlcs_cfg_error() {
         assert_tlc_adapter(module, 151, &[message]);
     }
     // a LET definition of `1 + 3` is no literal, so TLC reads it through to an initial
-    // predicate that is not a Boolean (exit 75), where the compiled tiers find no type for x
-    assert_every_run(
-        "SpecLetSum",
-        &[],
-        &Expect {
-            tier0: Tlc::InitEvaluation,
-            compiled: Tlc::Refused,
-            compact: Tlc::Refused,
-        },
-    );
+    // predicate that is not a Boolean (exit 75) on every engine
+    assert_every_run("SpecLetSum", &[], &Expect::everywhere(Tlc::InitEvaluation));
 }

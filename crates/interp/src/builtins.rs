@@ -711,10 +711,14 @@ impl<'p> Machine<'p> {
                         Fault::eval(format!("TLCGet({name}) was undefined."))
                     })
                 }
-                // primed, it is the level of the successor, one more than the state's, except
-                // inside ENABLED where TLC evaluates TLCGet("level")' at the current state's level
+                // primed, it is the level of the next state (`s1`), which defaults to `level + 1`
+                // and is overridden inside ENABLED (1) and action composition (`\cdot`)
                 Value::Str(s) if s.as_str() == "level" => int(
-                    (self.level.get() + u64::from(cx.primed && !cx.enabled)) as i64,
+                    (if cx.primed {
+                        self.next_state_level()
+                    } else {
+                        self.level.get()
+                    }) as i64,
                     || "the value of TLCGet(\"level\")".to_string(),
                 ),
                 Value::Str(s) if s.as_str() == "spec" => self.spec_record(),
@@ -1091,7 +1095,30 @@ impl<'p> Machine<'p> {
                 // TLC lists the set with `toSetEnum` and walks it sorted: an interval, a set
                 // enumeration and a SUBSET list into an array of their exact size, which
                 // -maxSetSize does not bound, any other set into a growing `ValueVec`, which
-                // it does, as `members` lists them
+                // it does, as `members` lists them. Walk an interval directly without allocating
+                // millions of boxed Values while preserving the LIST_LIMIT guard
+                if let Value::Lazy(l) = set
+                    && let Lazy::Interval(lo, hi) = &**l
+                {
+                    let len = if *hi >= *lo {
+                        (*hi as i128 - *lo as i128 + 1) as u64
+                    } else {
+                        0
+                    };
+                    if len > value::LIST_LIMIT {
+                        return Err(Fault::unsupported(format!(
+                            "listing a set of {len} members, more than the interpreter lists"
+                        )));
+                    }
+                    let mut n: u64 = 0;
+                    for i in *lo..=*hi {
+                        budget.tick()?;
+                        if self.java_test(op, Value::Int(i), name, cx)? {
+                            n += 1;
+                        }
+                    }
+                    return count(n, "Quantify");
+                }
                 let xs = set.members(budget)?;
                 let mut n: u64 = 0;
                 for x in xs.iter() {

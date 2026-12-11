@@ -704,6 +704,9 @@ pub(crate) struct Machine<'p> {
     pub reg_writes: Cell<u64>,
     /// The depth of the state being expanded, which `TLCGet("level")` reads
     pub level: Cell<u64>,
+    /// Explicit level of the next state (`TLCGet("level")'`), when it differs from `level + 1`
+    /// (inside `ENABLED`, where `s1` is an empty state at level 1, or inside `\cdot`)
+    pub next_level: Cell<Option<u64>>,
     /// The count of distinct states kept by the active BFS checker (`theFPSet.size()`),
     /// `Some(n)` during BFS search and `None` at startup, simulation, or unreduced liveness
     pub distinct: Cell<Option<u64>>,
@@ -883,6 +886,7 @@ impl<'p> Machine<'p> {
             init_regs: RefCell::new(None),
             reg_writes: Cell::new(0),
             level: Cell::new(0),
+            next_level: Cell::new(None),
             distinct: Cell::new(None),
             diameter: Cell::new(None),
             depth: Cell::new(0),
@@ -912,6 +916,24 @@ impl<'p> Machine<'p> {
             lazy_funs: RefCell::new(BudgetedVec::new()),
             lazy_filters: RefCell::new(BudgetedVec::new()),
         }
+    }
+
+    /// Level of the next state (`s1`), defaulting to `level + 1` unless overridden by
+    /// `ENABLED` or action composition (`\cdot`)
+    pub(crate) fn next_state_level(&self) -> u64 {
+        self.next_level
+            .get()
+            .unwrap_or_else(|| self.level.get() + 1)
+    }
+
+    /// Runs `f` with `(level, next_level)` temporarily set to `(cur, next)` and restores both
+    pub(crate) fn with_levels<T>(&self, cur: u64, next: Option<u64>, f: impl FnOnce() -> T) -> T {
+        let prev_cur = self.level.replace(cur);
+        let prev_next = self.next_level.replace(next);
+        let r = f();
+        self.level.set(prev_cur);
+        self.next_level.set(prev_next);
+        r
     }
 
     /// Reseeds `rng` deterministically from this run's base seed and `state`'s hash, so
@@ -1474,34 +1496,54 @@ impl<'p> Machine<'p> {
                 if cx.primed {
                     return Err(Fault::unsupported("\\cdot inside a prime"));
                 }
-                // Tool.java:2812 `eval` of `A \cdot B`: enumerate `A` into an empty intermediate
-                // state `t`, then test whether `B` holds from `t` to `cx.next`
-                let iss = crate::action::compose_states(self, a, env, cx.cur)?;
-                for t in &iss {
-                    let cx2 = Ctx {
-                        cur: St::Partial(t),
-                        next: cx.next,
-                        primed: false,
-                        enabled: cx.enabled,
-                    };
-                    if self.bool(b, env, &cx2)? {
-                        return Ok(Value::TRUE);
+                // Tool.java `eval` of `A \cdot B`: enumerate `A` into an empty intermediate state
+                // `t` (at initial level 1), then test `B` from `t` (at level + 1) to `cx.next`
+                let cur_lvl = self.level.get();
+                let outer_next = self.next_state_level();
+                let iss = self.with_levels(cur_lvl, Some(1), || {
+                    crate::action::compose_states(self, a, env, cx.cur)
+                })?;
+                self.with_levels(cur_lvl + 1, Some(outer_next), || {
+                    for t in &iss {
+                        let cx2 = Ctx {
+                            cur: St::Partial(t),
+                            next: cx.next,
+                            primed: false,
+                            enabled: cx.enabled,
+                        };
+                        if self.bool(b, env, &cx2)? {
+                            return Ok(Value::TRUE);
+                        }
                     }
-                }
-                Ok(Value::FALSE)
+                    Ok(Value::FALSE)
+                })
             }
             // TLC's `enabled` reads unprimed variables from its `s0`: the state, the next
             // state inside `e'` (which TLC evaluates with the next state as `s0`), or the
             // initial state as far as Init has assigned it, where a variable not yet assigned
             // is TLC's undefined-identifier error
             Expr::Enabled(a) => match cx.cur {
-                St::Full(_) => self.enabled(a, env, cx.cur).map(Value::Bool),
+                St::Full(_) => {
+                    let base = if cx.primed {
+                        self.next_state_level()
+                    } else {
+                        self.level.get()
+                    };
+                    self.with_levels(base, Some(1), || self.enabled(a, env, cx.cur))
+                        .map(Value::Bool)
+                }
                 // a successor checked where the enumeration holds it, an ENABLED's witness or
                 // the initial state being built; never a witness that holds variables an
                 // instance's ENABLED primes apart past the state's own, which the action
                 // would read in place of the expressions they stand for
                 St::Partial(p) if p.len() == self.prog.vars.len() => {
-                    self.enabled(a, env, cx.cur).map(Value::Bool)
+                    let base = if cx.primed {
+                        self.next_state_level()
+                    } else {
+                        self.level.get()
+                    };
+                    self.with_levels(base, Some(1), || self.enabled(a, env, cx.cur))
+                        .map(Value::Bool)
                 }
                 _ => Err(Fault::unsupported("ENABLED outside a state")),
             },
