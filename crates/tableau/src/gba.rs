@@ -9,6 +9,7 @@
 use std::collections::{BTreeSet, HashMap};
 
 use crate::tf::Tf;
+use crate::tlc_schedule::to_dnf;
 
 /// Why a tableau could not be built
 pub type R<T> = Result<T, String>;
@@ -48,9 +49,23 @@ pub fn tableau(f: &Tf) -> R<Tableau> {
     tableau_with(f, &mut || Ok(()))
 }
 
-/// [`tableau`], calling `tick` at each step of the expansion and of the search for an equal
-/// node, which a caller with a deadline stops the build through by returning its error
+/// [`tableau`], calling `tick` at each step of the build, which a caller with a deadline
+/// stops through by returning its error. A temporal formula TLC checks without a tableau
+/// ([`Tf::tableau_free`]) gets [`promise_automaton`], which accepts the same behaviors in
+/// nodes linear in its `[]<>` and `<>[]` parts where the expansion takes one node per subset
+/// of its pending `<>`s
 pub fn tableau_with(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
+    // a constant keeps the expansion, whose empty accepting sink the safety tracker reads
+    if f.tableau_free() && !f.non_temporal() {
+        promise_automaton(f, tick)
+    } else {
+        expansion(f, tick)
+    }
+}
+
+/// The expansion of Gerth, Peled, Vardi and Wolper, comparing each finished node with every
+/// earlier one
+fn expansion(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
     #[derive(Clone)]
     struct P {
         incoming: BTreeSet<usize>,
@@ -206,6 +221,156 @@ pub fn tableau_with(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
         nodes,
         accept,
         safety_sink,
+    })
+}
+
+/// The automaton of a formula TLC checks without a tableau: each term of its disjunctive
+/// normal form a conjunction of `[]<>A` and `<>[]B` with A and B free of temporal operators.
+/// A term's nodes are its free nodes, which hold no literal or the literals of one cube of
+/// one of its A, then, when it has a `<>[]B`, the same nodes conjoined with each cube of the
+/// conjunction of its B. Every node may start a behavior, each free node may step to any node
+/// of its term, and each `<>[]B` node only to the term's `<>[]B` nodes. A run accepts when it
+/// meets a node of each A's cubes infinitely often and settles in the `<>[]B` nodes, so its
+/// acceptance sets are the expansion's, one for each eventuality: the nodes of the other
+/// terms and those of the term that keep the promise
+fn promise_automaton(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
+    /// One node: its term, the literals it holds, the `[]<>A` whose promise it keeps, and
+    /// whether it is a `<>[]B` node
+    struct Node {
+        term: usize,
+        lits: BTreeSet<Tf>,
+        keeps: Option<Tf>,
+        settled: bool,
+    }
+    // a cube's literals, or None where it holds a literal and its negation
+    let literals = |cube: &[Tf]| -> Option<BTreeSet<Tf>> {
+        let mut out = BTreeSet::new();
+        for t in cube {
+            let negated = match t {
+                Tf::State(a, p) => Tf::State(*a, !p),
+                Tf::Step(a, p) => Tf::Step(*a, !p),
+                Tf::Bool(true) => continue,
+                other => unreachable!("a cube of a formula free of temporal operators: {other:?}"),
+            };
+            if out.contains(&negated) {
+                return None;
+            }
+            out.insert(t.clone());
+        }
+        Some(out)
+    };
+    let mut nodes: Vec<Node> = Vec::new();
+    let mut terms: Vec<BTreeSet<Tf>> = Vec::new();
+    for (term, parts) in to_dnf(f, tick)?.into_iter().enumerate() {
+        let mut evs = BTreeSet::new();
+        // the free nodes: the one with no literal, then those of each A's cubes
+        let mut free: Vec<(BTreeSet<Tf>, Option<Tf>)> = vec![(BTreeSet::new(), None)];
+        let mut settle: Vec<Tf> = Vec::new();
+        for part in parts {
+            part.eventualities(&mut evs);
+            match part {
+                Tf::Always(ev) if matches!(&*ev, Tf::Eventually(_)) => {
+                    let Tf::Eventually(a) = &*ev else {
+                        unreachable!()
+                    };
+                    for cube in to_dnf(a, tick)? {
+                        if let Some(lits) = literals(&cube) {
+                            free.push((lits, Some((*ev).clone())));
+                        }
+                    }
+                }
+                Tf::Eventually(b) if matches!(&*b, Tf::Always(_)) => {
+                    let Tf::Always(b) = *b else { unreachable!() };
+                    settle.push(*b);
+                }
+                other => {
+                    unreachable!("a term of a formula TLC checks without a tableau: {other:?}")
+                }
+            }
+        }
+        terms.push(evs);
+        let first = nodes.len();
+        for (lits, keeps) in &free {
+            tick()?;
+            nodes.push(Node {
+                term,
+                lits: lits.clone(),
+                keeps: keeps.clone(),
+                settled: false,
+            });
+        }
+        if !settle.is_empty() {
+            for cube in to_dnf(&Tf::and(settle), tick)? {
+                let Some(b) = literals(&cube) else { continue };
+                for (lits, keeps) in &free {
+                    tick()?;
+                    let mut both: Vec<Tf> = b.iter().cloned().collect();
+                    both.extend(lits.iter().cloned());
+                    if let Some(lits) = literals(&both) {
+                        nodes.push(Node {
+                            term,
+                            lits,
+                            keeps: keeps.clone(),
+                            settled: true,
+                        });
+                    }
+                }
+            }
+        }
+        if nodes.len() > MAX_NODES {
+            return Err(format!(
+                "the tableau of a liveness check has more than {MAX_NODES} nodes"
+            ));
+        }
+        debug_assert!(nodes[first..].iter().all(|n| n.term == term));
+    }
+    let mut out: Vec<TNode> = Vec::with_capacity(nodes.len());
+    for n in &nodes {
+        let succ = (0..nodes.len())
+            .filter(|&j| nodes[j].term == n.term && (nodes[j].settled || !n.settled))
+            .collect();
+        tick()?;
+        out.push(TNode {
+            init: true,
+            lits: n
+                .lits
+                .iter()
+                .map(|x| match x {
+                    Tf::State(a, b) => lit(false, *a, *b),
+                    Tf::Step(a, b) => lit(true, *a, *b),
+                    _ => unreachable!("a node holds literals only"),
+                })
+                .collect(),
+            succ,
+        });
+    }
+    let mut evs = BTreeSet::new();
+    f.eventualities(&mut evs);
+    let mut accept = Vec::new();
+    for ev in &evs {
+        let Tf::Eventually(x) = ev else {
+            unreachable!()
+        };
+        let set: Vec<usize> = (0..nodes.len())
+            .filter(|&j| {
+                let n = &nodes[j];
+                !terms[n.term].contains(ev)
+                    || match &**x {
+                        Tf::Always(_) => n.settled,
+                        _ => n.keeps.as_ref() == Some(ev),
+                    }
+            })
+            .collect();
+        // a set holding every node constrains nothing
+        if set.len() < nodes.len() && !accept.contains(&set) {
+            accept.push(set);
+        }
+    }
+    Ok(Tableau {
+        nodes: out,
+        accept,
+        // a `[]` is always pending, so no node is the empty sink
+        safety_sink: None,
     })
 }
 
@@ -611,6 +776,84 @@ mod tests {
             let t = tableau(f).unwrap();
             assert_eq!(accepts(&t, stem, cycle), *want, "case {k}: {f:?}");
         }
+    }
+
+    #[test]
+    fn promise_automata_accept_the_expansions_lassos() {
+        let p = Tf::State(0, true);
+        let a = Tf::Step(0, true);
+        let ae = |x: Tf| Tf::eventually(Tf::always(x));
+        let ea = |x: Tf| Tf::always(Tf::eventually(x));
+        let formulas = [
+            ea(p.clone()),
+            Tf::and(vec![ea(p.clone()), ea(p.neg())]),
+            Tf::and(vec![ea(p.clone()), ae(a.clone())]),
+            Tf::or(vec![ae(p.clone()), ea(a.clone())]),
+            Tf::and(vec![
+                Tf::or(vec![ea(p.clone()), ea(a.clone())]),
+                ae(p.neg()),
+            ]),
+            ea(Tf::or(vec![p.clone(), a.clone()])),
+            ea(Tf::and(vec![p.neg(), a.clone()])),
+            Tf::and(vec![ae(Tf::and(vec![p.clone(), a.clone()])), ea(a.neg())]),
+            Tf::and(vec![ae(p.clone()), ae(p.neg())]),
+            Tf::and(vec![
+                ae(Tf::or(vec![p.clone(), a.clone()])),
+                ea(p.neg()),
+                ea(a.neg()),
+            ]),
+            ea(Tf::Bool(false)),
+            ae(Tf::Bool(true)),
+        ];
+        let all: Vec<Pos> = vec![(false, false), (false, true), (true, false), (true, true)];
+        // every sequence of `len` positions
+        let seqs = |len: usize| -> Vec<Vec<Pos>> {
+            (0..all.len().pow(len as u32))
+                .map(|mut k| {
+                    (0..len)
+                        .map(|_| {
+                            let x = all[k % all.len()];
+                            k /= all.len();
+                            x
+                        })
+                        .collect()
+                })
+                .collect()
+        };
+        for f in &formulas {
+            assert!(f.tableau_free(), "{f:?}");
+            let fast = tableau(f).unwrap();
+            let full = expansion(f, &mut || Ok(())).unwrap();
+            assert_eq!(fast.safety_sink, full.safety_sink, "{f:?}");
+            for s in 0..=2 {
+                for c in 1..=3 {
+                    for stem in seqs(s) {
+                        for cycle in seqs(c) {
+                            assert_eq!(
+                                accepts(&fast, &stem, &cycle),
+                                accepts(&full, &stem, &cycle),
+                                "{f:?} on {stem:?} then {cycle:?}"
+                            );
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn many_infinitely_often_promises_take_one_node_each() {
+        // ~(\E n \in 1..12 : <>[](hr = n)): the expansion takes a node per subset of the
+        // twelve pending promises, past the cap
+        let f = Tf::and(
+            (0..12)
+                .map(|i| Tf::always(Tf::eventually(Tf::State(i, false))))
+                .collect(),
+        );
+        let t = tableau(&f).unwrap();
+        assert_eq!(t.nodes.len(), 13);
+        assert_eq!(t.accept.len(), 12);
+        assert!(t.accept.iter().all(|set| set.len() == 1));
     }
 
     #[test]

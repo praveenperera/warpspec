@@ -2972,6 +2972,11 @@ impl<'a> Loader<'a> {
                 Ok(Expr::Call(id, Vec::new()))
             })
             .transpose()?;
+        // TLC validates `_RL_REWARD` as a 0-arity operator at startup (`SpecProcessor.processRLReward`)
+        // and evaluates it only in its RL simulation worker
+        if let Some(n) = &cfg.rl_reward {
+            let _ = named("rlreward", n)?;
+        }
         // TLC does not reject an undefined or constant ALIAS when reading the cfg: if no
         // counterexample trace is printed the check passes, and when a trace is printed TLC
         // reports the alias error in `_ALIASEvalError` on each state (handled by the ALIAS pass).

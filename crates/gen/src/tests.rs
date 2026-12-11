@@ -4251,6 +4251,7 @@ fn interval_difference_at_i64_endpoints_is_exact() {
         alias: None,
         postconditions: Vec::new(),
         possible: Vec::new(),
+        rl_reward: None,
         check_deadlock: true,
     };
     let order = stage::TlcOrder::default();
@@ -4333,6 +4334,7 @@ fn record_union_comparability_and_never_equal_handle_edge_cases() {
         alias: None,
         postconditions: Vec::new(),
         possible: Vec::new(),
+        rl_reward: None,
         check_deadlock: true,
     };
     let g = new_gen(
@@ -4525,6 +4527,7 @@ fn listed_subseq_and_append_edge_cases_never_overflow_or_emit_empty_univ() {
         alias: None,
         postconditions: Vec::new(),
         possible: Vec::new(),
+        rl_reward: None,
         check_deadlock: true,
     };
     let g = new_gen(
@@ -4662,6 +4665,7 @@ fn with_enabled_sub_restores_slot_on_unwind() {
         alias: None,
         postconditions: Vec::new(),
         possible: Vec::new(),
+        rl_reward: None,
         check_deadlock: true,
     };
     let g = new_gen(

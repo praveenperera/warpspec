@@ -5,7 +5,8 @@
 
 use serde_json::json;
 
-use crate::support::{Expect, Tlc, assert_every_run};
+use crate::harness::AUTO_COLD;
+use crate::support::{Expect, Tlc, assert_every_run, assert_report, check, write_spec};
 
 #[test]
 fn a_false_constant_conjunct_of_the_specification_is_tlcs_cfg_error() {
@@ -59,4 +60,62 @@ fn the_cfg_never_names_another_modules_local_definition() {
             "the INVARIANT Hidden named in the cfg is not defined in the spec",
         )),
     );
+}
+
+#[test]
+fn rl_reward_is_validated_at_startup_and_not_evaluated_in_bfs() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Valid 0-arity _RL_REWARD whose body would raise an error if evaluated during BFS:
+    // TLC validates its existence and arity in SpecProcessor.processRLReward and never evaluates
+    // it during exhaustive BFS (only in RLSimulationWorker).
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "RlRewardOk",
+        "---- MODULE RlRewardOk ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nReward == 1 \\div 0\n====\n",
+        "INIT Init\nNEXT Next\n_RL_REWARD Reward\n",
+    );
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        assert_report(
+            &format!("RlRewardOk on {backend}"),
+            code,
+            v,
+            &Tlc::Passed((2, 3, 2)),
+        );
+    }
+
+    // Undefined _RL_REWARD operator fails with TLC's config error (exit 151).
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "RlRewardMissing",
+        "---- MODULE RlRewardMissing ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        "INIT Init\nNEXT Next\n_RL_REWARD Missing\n",
+    );
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        assert_eq!(code, Some(151), "RlRewardMissing on {backend}: {v}");
+        assert_eq!(v["exit_code"], 151, "RlRewardMissing on {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "config",
+            "RlRewardMissing on {backend}: {v}"
+        );
+    }
+
+    // Nonzero-arity _RL_REWARD operator fails with TLC's config error (exit 151).
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "RlRewardArity",
+        "---- MODULE RlRewardArity ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\nReward(a) == a\n====\n",
+        "INIT Init\nNEXT Next\n_RL_REWARD Reward\n",
+    );
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        assert_eq!(code, Some(151), "RlRewardArity on {backend}: {v}");
+        assert_eq!(v["exit_code"], 151, "RlRewardArity on {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "config",
+            "RlRewardArity on {backend}: {v}"
+        );
+    }
 }

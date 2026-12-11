@@ -147,11 +147,13 @@ mod tests {
     fn postconditions_are_kept_in_order() {
         let c = syntax::parse(
             "Main.cfg",
-            "INIT Init\nNEXT Next\nPOSTCONDITION Done\nPOSTCONDITIONS Checked Again\n",
+            "INIT Init\nNEXT Next\nPOSTCONDITION Done\nPOSTCONDITIONS Checked Again\n_RL_REWARD Reward\n",
         )
         .unwrap();
-        let cfg = warpspec_sema::cfg::from_config(c).expect("POSTCONDITION is read");
+        let cfg =
+            warpspec_sema::cfg::from_config(c).expect("POSTCONDITION and _RL_REWARD are read");
         assert_eq!(cfg.base.postconditions, ["Done", "Checked", "Again"]);
+        assert_eq!(cfg.base.rl_reward.as_deref(), Some("Reward"));
     }
 
     #[test]

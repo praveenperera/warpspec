@@ -1413,3 +1413,65 @@ fn labeled_probe_declared_recursive_and_boxed_param_name_match_tlc() {
         }
     }
 }
+
+#[test]
+fn many_infinitely_often_promises_and_lasso_length_match_tlc() {
+    // Negating `\E n \in 1..12 : <>[](hr = n)` gives 12 `[]<>(hr # n)` promises, which
+    // builds a linear promise automaton rather than an exponential expansion, and the lasso
+    // credits promises met on earlier hops so its cycle has TLC's 12 states (not 24+).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let (tla_p, cfg_p) = write_spec(
+        dir.path(),
+        "HourClockSettles",
+        "---- MODULE HourClockSettles ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE hr\n\
+         HCini == hr \\in 1..12\n\
+         HCnxt == hr' = (hr % 12) + 1\n\
+         LSpec == HCini /\\ [][HCnxt]_hr /\\ WF_hr(HCnxt)\n\
+         ClockSettles == \\E n \\in 1..12 : <>[](hr = n)\n\
+         ====\n",
+        "SPECIFICATION LSpec\nPROPERTY ClockSettles\n",
+    );
+    for backend in [AUTO_COLD, "jit", "rustc"] {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(13),
+            "HourClockSettles [{backend}]: {v}"
+        );
+        assert_eq!(v["exit_code"], 13, "HourClockSettles [{backend}]: {v}");
+        assert_eq!(
+            v["stats"]["distinct"], 12,
+            "HourClockSettles [{backend}]: {v}"
+        );
+        assert_eq!(
+            v["stats"]["generated"], 24,
+            "HourClockSettles [{backend}]: {v}"
+        );
+        assert_eq!(v["stats"]["depth"], 1, "HourClockSettles [{backend}]: {v}");
+        assert_eq!(
+            v["violation"]["property"], "ClockSettles",
+            "HourClockSettles [{backend}]: {v}"
+        );
+        assert_eq!(
+            v["violation"]["lasso"]["stem"], 0,
+            "HourClockSettles [{backend}]: {v}"
+        );
+        assert_eq!(
+            v["violation"]["lasso"]["cycle"], 12,
+            "HourClockSettles [{backend}]: {v}"
+        );
+    }
+}

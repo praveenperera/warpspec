@@ -30,7 +30,7 @@ use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use ty::{Edge, Layout, Promotion, Reach, Ty};
-use warpspec_syntax::lower::{Ast, Def, Module};
+use warpspec_syntax::lower::{Ast, Def, Module, PathEl};
 use warpspec_syntax::resolved::Level;
 use warpspec_trace::gen_meta::{GenHint, InitCut};
 
@@ -649,6 +649,14 @@ fn compile_staged(
             "the model computes values in its interned arena, so it runs on the CPU only: {why}"
         ));
     }
+    // Variables that `Next` never primes (outside `UNCHANGED` of plain state variables or
+    // tuples of them) keep their exact `Init` integer range instead of getting an open upper
+    // bound and widening to 8+ bits of slack.
+    let unchanged_vars = if no_next {
+        g.vars.iter().cloned().collect()
+    } else {
+        unchanged_in_next(&g, next_ast, &next_env)
+    };
     for v in &g.vars {
         if let Some(why) = args.dyn_vars.get(v) {
             notes.push(format!(
@@ -770,7 +778,22 @@ fn compile_staged(
                     ));
                     Ty::Enum(Rc::new(cv::Univ::tagged(Vec::new(), v.clone())))
                 } else {
-                    Ty::infer(v, &vals, extra, args.int_bits, &mut promote).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?
+                    let mut t = Ty::infer(v, &vals, extra, args.int_bits, &mut promote).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
+                    if unchanged_vars.contains(v)
+                        && matches!(t, Ty::Int { hi: None, .. })
+                        && !vals.is_empty()
+                        && vals.iter().all(|c| matches!(c, CV::Int(_)))
+                    {
+                        let lo = vals.iter().map(|c| c.as_int().unwrap()).min().unwrap();
+                        let hi = vals.iter().map(|c| c.as_int().unwrap()).max().unwrap();
+                        t = Ty::Int {
+                            lo: Some(lo),
+                            hi: Some(hi),
+                            lo_e: Edge::Encoding,
+                            hi_e: Edge::Encoding,
+                        };
+                    }
+                    t
                 };
                 promoted.extend(promote.made);
                 if typed_by_key(&g, &inv_conj, v, &mut t) {
@@ -3625,4 +3648,289 @@ pub(crate) fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
         }
     };
     Ok(out)
+}
+
+/// Variables that `next_ast` never primes (outside `UNCHANGED` of plain state variables or
+/// tuples of them), so no transition can assign them a value other than the one `Init` gave
+/// them. Returns an empty set conservatively whenever any construct could prime an unknown
+/// variable (such as a primed parameter, higher-order call, instantiated scope, or skipped def).
+fn unchanged_in_next(g: &Gen, next_ast: &Ast, next_env: &Env) -> HashSet<String> {
+    if next_env.is_some() {
+        return HashSet::new();
+    }
+    let vars: HashSet<&str> = g.vars.iter().map(String::as_str).collect();
+    let resolve_def = |n: &str| -> Option<&Def> {
+        let r = g.subst.get(n).map_or(n, String::as_str);
+        g.defs.get(r).copied()
+    };
+    let is_opaque = |n: &str| -> bool {
+        let r = g.subst.get(n).map_or(n, String::as_str);
+        g.skipped_defs.contains_key(r) || r.contains('!')
+    };
+    let is_inst_def = |d: &Def| -> bool { g.inst_scope.contains_key(&(d as *const Def as usize)) };
+
+    struct Walk<'a, 'f> {
+        vars: &'f HashSet<&'a str>,
+        resolve_def: &'f dyn Fn(&str) -> Option<&'a Def>,
+        is_opaque: &'f dyn Fn(&str) -> bool,
+        is_inst_def: &'f dyn Fn(&Def) -> bool,
+        primed: HashSet<&'a str>,
+        seen: HashSet<(usize, bool)>,
+    }
+
+    impl<'a> Walk<'a, '_> {
+        /// Whether `e` expands purely to state variables and tuples of them, so `UNCHANGED e`
+        /// only copies each variable's current value to its primed slot
+        fn pure_var_tuple(
+            &self,
+            e: &'a Ast,
+            params: &HashSet<&str>,
+            let_defs: &HashSet<&str>,
+            seen: &mut HashSet<usize>,
+        ) -> bool {
+            match e {
+                Ast::Ident(n) => {
+                    if params.contains(n.as_str())
+                        || let_defs.contains(n.as_str())
+                        || (self.is_opaque)(n)
+                    {
+                        return false;
+                    }
+                    if self.vars.contains(n.as_str()) {
+                        return true;
+                    }
+                    if let Some(d) = (self.resolve_def)(n)
+                        && d.params.is_empty()
+                    {
+                        if (self.is_inst_def)(d) {
+                            return false;
+                        }
+                        let ptr = d as *const Def as usize;
+                        if !seen.insert(ptr) {
+                            return false;
+                        }
+                        let empty = HashSet::new();
+                        let ok = self.pure_var_tuple(&d.body, &empty, &empty, seen);
+                        seen.remove(&ptr);
+                        return ok;
+                    }
+                    false
+                }
+                Ast::Tuple(xs) => xs
+                    .iter()
+                    .all(|x| self.pure_var_tuple(x, params, let_defs, seen)),
+                Ast::Label(x) => self.pure_var_tuple(x, params, let_defs, seen),
+                _ => false,
+            }
+        }
+        fn visit(
+            &mut self,
+            e: &'a Ast,
+            params: &HashSet<&'a str>,
+            let_defs: &HashSet<&'a str>,
+            under_prime: bool,
+        ) -> Option<()> {
+            match e {
+                Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::At => Some(()),
+                Ast::Ident(n) => {
+                    if params.contains(n.as_str()) || let_defs.contains(n.as_str()) {
+                        return if under_prime { None } else { Some(()) };
+                    }
+                    if let Some(&v) = self.vars.get(n.as_str()) {
+                        if under_prime {
+                            self.primed.insert(v);
+                        }
+                        return Some(());
+                    }
+                    if (self.is_opaque)(n) {
+                        return None;
+                    }
+                    if let Some(d) = (self.resolve_def)(n)
+                        && d.params.is_empty()
+                    {
+                        if (self.is_inst_def)(d) {
+                            return None;
+                        }
+                        let key = (d as *const Def as usize, under_prime);
+                        if self.seen.insert(key) {
+                            let empty = HashSet::new();
+                            self.visit(&d.body, &empty, &empty, under_prime)?;
+                        }
+                    }
+                    Some(())
+                }
+                Ast::Apply(n, args) => {
+                    for a in args {
+                        self.visit(a, params, let_defs, under_prime)?;
+                    }
+                    if params.contains(n.as_str()) {
+                        return None;
+                    }
+                    if let_defs.contains(n.as_str()) {
+                        return if under_prime { None } else { Some(()) };
+                    }
+                    if (self.is_opaque)(n) {
+                        return None;
+                    }
+                    if let Some(d) = (self.resolve_def)(n) {
+                        if (self.is_inst_def)(d) {
+                            return None;
+                        }
+                        let key = (d as *const Def as usize, under_prime);
+                        if self.seen.insert(key) {
+                            let body_params: HashSet<&'a str> =
+                                d.params.iter().map(String::as_str).collect();
+                            let empty = HashSet::new();
+                            self.visit(&d.body, &body_params, &empty, under_prime)?;
+                        }
+                    }
+                    Some(())
+                }
+                Ast::Prime(x) => self.visit(x, params, let_defs, true),
+                Ast::Unchanged(x) => {
+                    let mut seen = HashSet::new();
+                    if !under_prime && self.pure_var_tuple(x, params, let_defs, &mut seen) {
+                        Some(())
+                    } else {
+                        self.visit(x, params, let_defs, true)
+                    }
+                }
+                Ast::Label(x) | Ast::Not(x) | Ast::Neg(x) | Ast::Prefix(_, x) => {
+                    self.visit(x, params, let_defs, under_prime)
+                }
+                Ast::And(xs)
+                | Ast::Or(xs)
+                | Ast::Product(xs)
+                | Ast::SetEnum(xs)
+                | Ast::Tuple(xs) => {
+                    for x in xs {
+                        self.visit(x, params, let_defs, under_prime)?;
+                    }
+                    Some(())
+                }
+                Ast::Bin(_, a, b) | Ast::FuncSet(a, b) => {
+                    self.visit(a, params, let_defs, under_prime)?;
+                    self.visit(b, params, let_defs, under_prime)
+                }
+                Ast::If(c, a, b) => {
+                    self.visit(c, params, let_defs, under_prime)?;
+                    self.visit(a, params, let_defs, under_prime)?;
+                    self.visit(b, params, let_defs, under_prime)
+                }
+                Ast::Case(arms, other) => {
+                    for (p, a) in arms {
+                        self.visit(p, params, let_defs, under_prime)?;
+                        self.visit(a, params, let_defs, under_prime)?;
+                    }
+                    if let Some(o) = other {
+                        self.visit(o, params, let_defs, under_prime)?;
+                    }
+                    Some(())
+                }
+                Ast::Let(defs, body) => {
+                    if under_prime {
+                        return None;
+                    }
+                    let mut inner_lets = let_defs.clone();
+                    for d in defs {
+                        inner_lets.insert(d.name.as_str());
+                    }
+                    for d in defs {
+                        let mut def_params = params.clone();
+                        for p in &d.params {
+                            def_params.insert(p.as_str());
+                        }
+                        self.visit(&d.body, &def_params, &inner_lets, false)?;
+                    }
+                    self.visit(body, params, &inner_lets, false)
+                }
+                Ast::Quant(_, bs, body) | Ast::SetMap(body, bs) | Ast::FuncCons(bs, body) => {
+                    let mut inner_params = params.clone();
+                    for b in bs {
+                        self.visit(&b.set, &inner_params, let_defs, under_prime)?;
+                        for n in &b.names {
+                            inner_params.insert(n.as_str());
+                        }
+                    }
+                    self.visit(body, &inner_params, let_defs, under_prime)
+                }
+                Ast::Choose(b, body) | Ast::SetFilter(b, body) => {
+                    self.visit(&b.set, params, let_defs, under_prime)?;
+                    let mut inner_params = params.clone();
+                    for n in &b.names {
+                        inner_params.insert(n.as_str());
+                    }
+                    self.visit(body, &inner_params, let_defs, under_prime)
+                }
+                Ast::Record(fs) | Ast::RecordSet(fs) => {
+                    for (_, v) in fs {
+                        self.visit(v, params, let_defs, under_prime)?;
+                    }
+                    Some(())
+                }
+                Ast::Except(base, ups) => {
+                    self.visit(base, params, let_defs, under_prime)?;
+                    for (path, val) in ups {
+                        for el in path {
+                            if let PathEl::Idx(ixs) = el {
+                                for ix in ixs {
+                                    self.visit(ix, params, let_defs, under_prime)?;
+                                }
+                            }
+                        }
+                        self.visit(val, params, let_defs, under_prime)?;
+                    }
+                    Some(())
+                }
+                Ast::App(f, args) => {
+                    self.visit(f, params, let_defs, under_prime)?;
+                    for a in args {
+                        self.visit(a, params, let_defs, under_prime)?;
+                    }
+                    Some(())
+                }
+                Ast::Field(x, _) => self.visit(x, params, let_defs, under_prime),
+                Ast::Lambda(ps, body) => {
+                    if under_prime {
+                        return None;
+                    }
+                    let mut inner_params = params.clone();
+                    for p in ps {
+                        inner_params.insert(p.as_str());
+                    }
+                    self.visit(body, &inner_params, let_defs, false)
+                }
+                Ast::BoxAction(a, sub) => {
+                    self.visit(a, params, let_defs, under_prime)?;
+                    let mut seen = HashSet::new();
+                    if !under_prime && self.pure_var_tuple(sub, params, let_defs, &mut seen) {
+                        Some(())
+                    } else {
+                        self.visit(sub, params, let_defs, true)
+                    }
+                }
+                // ENABLED evaluates primes in its own scope without assigning outer primed vars
+                Ast::Temporal("ENABLED", _) if !under_prime => Some(()),
+                Ast::Temporal(_, _) => None,
+            }
+        }
+    }
+
+    let mut walk = Walk {
+        vars: &vars,
+        resolve_def: &resolve_def,
+        is_opaque: &is_opaque,
+        is_inst_def: &is_inst_def,
+        primed: HashSet::new(),
+        seen: HashSet::new(),
+    };
+    let empty = HashSet::new();
+    if walk.visit(next_ast, &empty, &empty, false).is_none() {
+        return HashSet::new();
+    }
+    g.vars
+        .iter()
+        .filter(|v| !walk.primed.contains(v.as_str()))
+        .cloned()
+        .collect()
 }

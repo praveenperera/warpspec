@@ -85,6 +85,9 @@ pub struct CfgBase {
     pub postconditions: Vec<String>,
     /// `_POSSIBLE`s, in order.
     pub possible: Vec<String>,
+    /// `_RL_REWARD`: reward operator validated by TLC's `SpecProcessor` and evaluated only by
+    /// TLC's RL simulation worker.
+    pub rl_reward: Option<String>,
     pub check_deadlock: bool,
 }
 
@@ -272,6 +275,7 @@ fn from_config_with_tables(c: Config, tbls: Vec<Table>) -> Result<Cfg, CfgError>
             alias: c.alias.as_ref().map(s),
             postconditions: names(&c.postconditions),
             possible: names(&c.possible),
+            rl_reward: c.rl_reward.as_ref().map(s),
             check_deadlock: c.check_deadlock(),
         },
         scoped_values: last_by(

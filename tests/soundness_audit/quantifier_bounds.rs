@@ -76,3 +76,137 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
         &passed,
     );
 }
+
+#[test]
+fn dead_case_arm_in_recursive_function_does_not_recurse() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Recursive function lowered to `CASE $arg \in from..to -> ...` called with dynamic `from`
+    // and constant `to`: when `i` steps below `from`'s lower bound, the CASE has no arm that
+    // can hold and must return eval_error instead of staging its dead arm recursively.
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "ReduceDynamicFrom",
+        "---- MODULE ReduceDynamicFrom ----\n\
+         EXTENDS Integers\n\
+         VARIABLES x, c\n\
+         Reduce(op(_,_), fun, from, to, base) ==\n\
+           LET reduced[i \\in from..to] ==\n\
+                   IF i = from THEN op(base, fun[i])\n\
+                   ELSE op(reduced[i - 1], fun[i])\n\
+           IN reduced[to]\n\
+         sum(a, b) == a + b\n\
+         Init == x \\in 0..2 /\\ c = [i \\in 0..2 |-> i]\n\
+         Next == x' = (x + 1) % 3 /\\ c' = c\n\
+         Inv == IF x = 2 THEN TRUE ELSE Reduce(sum, c, x + 1, 2, 0) = IF x = 0 THEN 3 ELSE 2\n\
+         ====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        assert_report(
+            &format!("ReduceDynamicFrom on {backend}"),
+            code,
+            v,
+            &Tlc::Passed((3, 6, 1)),
+        );
+    }
+
+    // When the out-of-domain CASE is actually reached in an invariant, TLC exits 75.
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "CaseNoArmReached",
+        "---- MODULE CaseNoArmReached ----\n\
+         EXTENDS Integers\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = x\n\
+         Inv == (CASE x = 1 -> 1) = 1\n\
+         ====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        assert_eq!(code, Some(75), "CaseNoArmReached on {backend}: {v}");
+        assert_eq!(v["exit_code"], 75, "CaseNoArmReached on {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "evaluation",
+            "CaseNoArmReached on {backend}: {v}"
+        );
+        assert_eq!(
+            v["error"]["invariant"], "Inv",
+            "CaseNoArmReached on {backend}: {v}"
+        );
+        assert_eq!(
+            v["trace"].as_array().map(Vec::len),
+            Some(1),
+            "CaseNoArmReached on {backend}: {v}"
+        );
+    }
+}
+
+#[test]
+fn unchanged_vars_keep_exact_init_bounds_while_primed_vars_widen() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // u_ini and v_ini are never primed in Next (only UNCHANGED), so under --tlc-ints they
+    // keep their exact 1..8 Init range rather than widening to 0..255.
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "UnchangedInitRange",
+        "---- MODULE UnchangedInitRange ----\n\
+         EXTENDS Naturals\n\
+         VARIABLES u_ini, v_ini, u, v\n\
+         GCD(x, y) == CHOOSE i \\in (1..x) \\cap (1..y) :\n\
+                        /\\ x % i = 0 /\\ y % i = 0\n\
+                        /\\ \\A j \\in (1..x) \\cap (1..y) : (x % j = 0 /\\ y % j = 0) => i >= j\n\
+         Init == u_ini \\in 1..8 /\\ v_ini \\in 1..8 /\\ u = u_ini /\\ v = v_ini\n\
+         Next == (IF u # 0 THEN IF u < v THEN u' = v /\\ v' = u ELSE u' = u - v /\\ v' = v ELSE u' = u /\\ v' = v) /\\ UNCHANGED << u_ini, v_ini >>\n\
+         Inv == (u = 0) => (v = GCD(u_ini, v_ini))\n\
+         ====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, v) = check(&spec, &cfg, backend, &["--tlc-ints".to_string()]);
+        assert_eq!(code, Some(0), "UnchangedInitRange on {backend}: {v}");
+        assert_eq!(v["exit_code"], 0, "UnchangedInitRange on {backend}: {v}");
+        if backend == "jit" {
+            let notes: Vec<&str> = v["notes"]
+                .as_array()
+                .expect("notes")
+                .iter()
+                .filter_map(Value::as_str)
+                .collect();
+            assert!(
+                notes
+                    .iter()
+                    .any(|n| n.contains("u_ini: ") && n.contains("(1..8)")),
+                "expected exact 1..8 bound for unchanged u_ini, got {notes:?}"
+            );
+        }
+    }
+
+    // Soundness guard: a variable primed indirectly through an operator parameter MUST NOT
+    // be treated as unchanged and must widen past its Init range.
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "IndirectPrimeWidens",
+        "---- MODULE IndirectPrimeWidens ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE x\n\
+         Step(a) == a' = IF a < 5 THEN a + 1 ELSE a\n\
+         Init == x = 1\n\
+         Next == Step(x)\n\
+         ====\n",
+        "INIT Init\nNEXT Next\n",
+    );
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, v) = check(&spec, &cfg, backend, &["--tlc-ints".to_string()]);
+        assert_report(
+            &format!("IndirectPrimeWidens on {backend}"),
+            code,
+            v,
+            &Tlc::Passed((5, 6, 5)),
+        );
+    }
+}

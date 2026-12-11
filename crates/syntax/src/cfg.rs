@@ -5,7 +5,7 @@
 //! | Keyword | Entries |
 //! |---|---|
 //! | `CONSTANT`, `CONSTANTS` | `X = v`, `X = [M] v`, `X <- Y`, `X <- [M] Y`, `F(a, b) = v`, `F(a, b) = [M] v` |
-//! | `INIT`, `NEXT`, `SPECIFICATION`, `SYMMETRY`, `VIEW`, `ALIAS`, `_PERIODIC` | one name |
+//! | `INIT`, `NEXT`, `SPECIFICATION`, `SYMMETRY`, `VIEW`, `ALIAS`, `_PERIODIC`, `_RL_REWARD` | one name |
 //! | `INVARIANT(S)`, `PROPERTY`/`PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `POSTCONDITION(S)`, `_POSSIBLE` | names |
 //! | `CHECK_DEADLOCK` | `TRUE` or `FALSE` |
 //!
@@ -59,6 +59,8 @@ pub struct Config {
     pub postconditions: Vec<Name>,
     /// `_PERIODIC`: the operator TLC evaluates periodically during the search
     pub periodic: Option<Name>,
+    /// `_RL_REWARD`: the reward operator TLC validates at startup and evaluates in RL simulation
+    pub rl_reward: Option<Name>,
     /// `_POSSIBLE`: state and action predicates the search must witness at least once, in
     /// order
     pub possible: Vec<Name>,
@@ -607,6 +609,7 @@ enum Section {
     Alias,
     Postcondition,
     Periodic,
+    RlReward,
     Possible,
     CheckDeadlock,
 }
@@ -623,6 +626,7 @@ impl Section {
                 | Section::View
                 | Section::Alias
                 | Section::Periodic
+                | Section::RlReward
                 | Section::CheckDeadlock
         )
     }
@@ -643,6 +647,7 @@ fn section(keyword: &str) -> Option<Section> {
         "ALIAS" => Section::Alias,
         "POSTCONDITION" | "POSTCONDITIONS" => Section::Postcondition,
         "_PERIODIC" => Section::Periodic,
+        "_RL_REWARD" => Section::RlReward,
         "_POSSIBLE" => Section::Possible,
         "CHECK_DEADLOCK" => Section::CheckDeadlock,
         _ => return None,
@@ -815,6 +820,7 @@ impl Parser {
             Section::View => config.view = Some(name),
             Section::Alias => config.alias = Some(name),
             Section::Periodic => config.periodic = Some(name),
+            Section::RlReward => config.rl_reward = Some(name),
             Section::CheckDeadlock => {
                 config.deadlock = Some(match name.as_str() {
                     "TRUE" => true,

@@ -242,6 +242,17 @@ fn periodic_section() {
 }
 
 #[test]
+fn rl_reward_section() {
+    let c = cfg::parse(
+        "Calc.cfg",
+        "INIT Init\nNEXT Next\nPOSTCONDITION Stats\n_RL_REWARD Reward",
+    )
+    .unwrap();
+    assert_eq!(names(&c.postconditions), ["Stats"]);
+    assert_eq!(name(&c.rl_reward), Some("Reward"));
+}
+
+#[test]
 fn values_of_every_kind() {
     let src = r#"
 (* a (* nested *) comment *)
@@ -455,6 +466,21 @@ fn malformed_configs_fail_where_they_go_wrong() {
             "_PERIODIC P Q\n",
             "expected a section keyword after _PERIODIC's name, found Q",
             (1, 13),
+        ),
+        (
+            "_RL_REWARD R Q\n",
+            "expected a section keyword after _RL_REWARD's name, found Q",
+            (1, 14),
+        ),
+        (
+            "_RL_REWARD R\n_RL_REWARD S\n",
+            "the section _RL_REWARD is given twice",
+            (2, 1),
+        ),
+        (
+            "_RL_REWARD\n",
+            "expected a name after _RL_REWARD, found the end of the file",
+            (2, 1),
         ),
         ("TYPE T\n", "the TYPE section is not supported", (1, 1)),
         (

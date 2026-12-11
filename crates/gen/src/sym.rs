@@ -17,6 +17,7 @@ use crate::cv::{CV, R, Sym, Univ};
 use crate::ty::{Edge, KeySeg, Lay, Layout, Pos, Ty, clog2};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
+use std::rc::Rc;
 
 /// A permutation of model values; points it fixes are left out
 pub type Perm = BTreeMap<String, String>;
@@ -170,20 +171,70 @@ fn encoding(t: &Ty) -> Ty {
     }
 }
 
-/// Where each element of `u` goes under `p`, by index
-fn remap(u: &Univ, p: &Perm, path: &str) -> R<Vec<usize>> {
-    u.list
-        .iter()
-        .map(|x| {
-            let y = apply(x, p);
-            u.idx.get(&y).copied().ok_or_else(|| {
-                crate::stage::want(u, &y);
-                format!(
-                    "{path}: holds {x} but not its symmetric image {y}, so SYMMETRY does not apply"
-                )
+/// Shared caches across one `canon` or `fixed_vars` pass over a `Layout`: O(1) element
+/// index tables per `Univ` (avoiding repeated `BTreeMap` / `CV::cmp` lookups) and cached
+/// self-comparability results for large universes
+#[derive(Default)]
+struct SymCache<'a> {
+    univ_idx: HashMap<*const Univ, HashMap<&'a CV, usize>>,
+    comparable: HashMap<*const Univ, bool>,
+    comparable_dom: HashMap<*const Univ, bool>,
+}
+
+impl<'a> SymCache<'a> {
+    /// Where each element of `u` goes under `p`, by index, using a cached hash index for `u`
+    fn remap(&mut self, u: &'a Univ, p: &Perm, path: &str) -> R<Vec<usize>> {
+        let idx = self
+            .univ_idx
+            .entry(u as *const Univ)
+            .or_insert_with(|| u.list.iter().enumerate().map(|(i, x)| (x, i)).collect());
+        u.list
+            .iter()
+            .map(|x| {
+                let y = apply(x, p);
+                idx.get(&y).copied().ok_or_else(|| {
+                    crate::stage::want(u, &y);
+                    format!(
+                        "{path}: holds {x} but not its symmetric image {y}, so SYMMETRY does not apply"
+                    )
+                })
             })
-        })
-        .collect()
+            .collect()
+    }
+
+    fn univ_comparable(&mut self, u: &'a Univ) -> bool {
+        *self
+            .comparable
+            .entry(u as *const Univ)
+            .or_insert_with(|| <crate::stage::Gen>::cvs_compare(u.list.iter()))
+    }
+
+    fn univ_comparable_dom(&mut self, u: &'a Univ) -> bool {
+        *self
+            .comparable_dom
+            .entry(u as *const Univ)
+            .or_insert_with(|| <crate::stage::Gen>::cvs_compare_dom(u.list.iter()))
+    }
+
+    fn ty_self_comparable(&mut self, t: &'a Ty) -> bool {
+        match t {
+            Ty::Int { .. } | Ty::Bool | Ty::Dyn => true,
+            Ty::Enum(u) | Ty::Set(u) => self.univ_comparable(u),
+            Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => self.ty_self_comparable(elem),
+            Ty::Rec(fs) => fs.iter().all(|(_, ft)| self.ty_self_comparable(ft)),
+            Ty::Fun(kv) => {
+                <crate::stage::Gen>::cvs_compare_dom(kv.iter().map(|(k, _)| k))
+                    && kv.iter().all(|(_, vt)| self.ty_self_comparable(vt))
+            }
+            Ty::Map { keys, val } => self.univ_comparable_dom(keys) && self.ty_self_comparable(val),
+            Ty::Var { shapes, fields } => {
+                shapes.list.iter().all(|sh| {
+                    matches!(sh, CV::Set(ns) if ns.iter().all(|n| matches!(n, CV::Str(_))))
+                        || matches!(sh, CV::Model(m) if crate::cv::model_type(m).is_none())
+                }) && fields.iter().all(|(_, ft)| self.ty_self_comparable(ft))
+            }
+        }
+    }
 }
 
 fn is_id(m: &[usize]) -> bool {
@@ -254,19 +305,25 @@ struct Look {
 /// The image of one group element over the packed layout: bit runs copied by a shift, which
 /// merge into one masked shift per (source word, destination word, distance), and fields
 /// remapped through tables
-struct Emit<'a> {
-    p: &'a Perm,
+struct Emit<'a, 'b> {
+    p: &'b Perm,
     /// (destination word, source word, distance) -> the source bits moved that far
     shifts: BTreeMap<(usize, usize, i32), u64>,
     looks: Vec<Look>,
     /// handles into the interned arena, permuted there (`tab` unused)
     dyns: Vec<Look>,
     /// remap tables, flat, shared across fields and elements by contents
-    tables: &'a mut HashMap<Vec<u64>, u32>,
-    flat: &'a mut Vec<u64>,
+    tables: &'b mut HashMap<Vec<u64>, u32>,
+    flat: &'b mut Vec<u64>,
     /// the sparse sets whose slots the image must sort again: (member count, slots), each in
     /// the image
     sorts: Vec<(Pos, Vec<Pos>)>,
+    /// shared caches across group elements
+    cache: &'b mut SymCache<'a>,
+    /// per-element remap cache, keyed by `Univ` identity
+    remaps: HashMap<*const Univ, Rc<Vec<usize>>>,
+    /// per-element table offset cache, keyed by `(Univ, field width)`
+    univ_tables: HashMap<(*const Univ, u32), (u32, bool)>,
 }
 
 /// The `width` bits at `off` within the field at `p`
@@ -306,7 +363,29 @@ fn ends(s: &Span) -> impl Iterator<Item = u32> + '_ {
     })
 }
 
-impl Emit<'_> {
+impl<'a> Emit<'a, '_> {
+    /// Cached remap of `u` under `self.p`
+    fn remap(&mut self, u: &'a Univ, path: &str) -> R<Rc<Vec<usize>>> {
+        let key = u as *const Univ;
+        if let Some(m) = self.remaps.get(&key) {
+            return Ok(Rc::clone(m));
+        }
+        let m = Rc::new(self.cache.remap(u, self.p, path)?);
+        self.remaps.insert(key, Rc::clone(&m));
+        Ok(m)
+    }
+
+    /// Cached table offset for remapping `u` in a `width`-bit field under `self.p`
+    fn table_for(&mut self, u: &'a Univ, m: &[usize], width: u32) -> (u32, bool) {
+        let key = (u as *const Univ, width);
+        if let Some(&res) = self.univ_tables.get(&key) {
+            return res;
+        }
+        let res = self.table(m, width);
+        self.univ_tables.insert(key, res);
+        res
+    }
+
     /// Copies the bits of `a` into `b`, which has as many, split wherever either is
     fn copy(&mut self, a: &Span, b: &Span) {
         let n = a.width();
@@ -376,15 +455,15 @@ impl Emit<'_> {
     /// Whether `p` leaves every value of `t` unchanged; an error when it takes some value of
     /// `t` outside `t`. Every part is checked, a zero-width one included, since a part `p`
     /// fixes can still be one whose image is missing
-    fn fixed(&self, t: &Ty, path: &str) -> R<bool> {
+    fn fixed(&mut self, t: &'a Ty, path: &str) -> R<bool> {
         Ok(match t {
             // a handle's value is only in the arena, which `canon` permutes at run time
             Ty::Dyn => false,
             Ty::Int { .. } | Ty::Bool => true,
-            Ty::Enum(u) | Ty::Set(u) => is_id(&remap(u, self.p, path)?),
+            Ty::Enum(u) | Ty::Set(u) => is_id(&self.remap(u, path)?),
             // a shape that is a model value, rather than a field set, moves with its image
             Ty::Var { shapes, fields } => {
-                let mut all = is_id(&remap(shapes, self.p, path)?);
+                let mut all = is_id(&self.remap(shapes, path)?);
                 for (n, t) in fields {
                     all &= self.fixed(t, &format!("{path}.{n}"))?;
                 }
@@ -411,7 +490,7 @@ impl Emit<'_> {
                 }
                 all
             }
-            Ty::Map { keys, val } => is_id(&remap(keys, self.p, path)?) && self.fixed(val, path)?,
+            Ty::Map { keys, val } => is_id(&self.remap(keys, path)?) && self.fixed(val, path)?,
             // a sequence bounded to length 0 is only `<<>>`, so its element type holds nothing
             Ty::Seq { cap: Some(0), .. } => true,
             Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => self.fixed(elem, path)?,
@@ -421,7 +500,7 @@ impl Emit<'_> {
     /// Whether the image of a value of type `t` reads the conditions `leaf` is given: whether
     /// a lookup in it could turn the zero bits of an absent value into nonzero ones. Shifts,
     /// and a set's moved bits, keep zero bits zero, and so does a table that maps 0 to itself
-    fn reads_conds(&self, t: &Ty, path: &str) -> R<bool> {
+    fn reads_conds(&mut self, t: &'a Ty, path: &str) -> R<bool> {
         if t.width()? == 0 || self.fixed(t, path)? {
             return Ok(false);
         }
@@ -429,11 +508,9 @@ impl Emit<'_> {
             Ty::Int { .. } | Ty::Bool | Ty::Set(_) => false,
             // the image of handle 0 is some other value's handle
             Ty::Dyn => true,
-            Ty::Enum(u) => remap(u, self.p, path)?.first().is_some_and(|&j| j != 0),
+            Ty::Enum(u) => self.remap(u, path)?.first().is_some_and(|&j| j != 0),
             Ty::Var { shapes, fields } => {
-                let mut any = remap(shapes, self.p, path)?
-                    .first()
-                    .is_some_and(|&j| j != 0);
+                let mut any = self.remap(shapes, path)?.first().is_some_and(|&j| j != 0);
                 for (n, t) in fields {
                     any |= self.reads_conds(t, &format!("{path}.{n}"))?;
                 }
@@ -462,8 +539,8 @@ impl Emit<'_> {
     /// Whether every two values of `t` compare in TLC without an error; refused when
     /// permuting states under SYMMETRY could compare incomparable types where packed `canon`
     /// would silently order their bit patterns
-    fn check_comparable_ty(t: &Ty, path: &str) -> R<()> {
-        if !<crate::stage::Gen>::ty_self_comparable_in(t, true) {
+    fn check_comparable_ty(&mut self, t: &'a Ty, path: &str) -> R<()> {
+        if !self.cache.ty_self_comparable(t) {
             return Err(format!(
                 "{path}: SYMMETRY may compare values of incomparable types in TLC, which the packed canonicalizer does not reproduce"
             ));
@@ -476,7 +553,7 @@ impl Emit<'_> {
     /// container already moves this value to a different slot under `self.p`
     fn leaf(
         &mut self,
-        t: &Ty,
+        t: &'a Ty,
         a: &Span,
         b: &Span,
         conds: &[Cond],
@@ -486,7 +563,7 @@ impl Emit<'_> {
         // a zero-width value has no bits to move, but its type must still hold its image
         let fixed = self.fixed(t, path)?;
         if moved {
-            Self::check_comparable_ty(t, path)?;
+            self.check_comparable_ty(t, path)?;
         }
         if fixed || a.width() == 0 {
             self.copy(a, b);
@@ -507,16 +584,17 @@ impl Emit<'_> {
                 });
             }
             Ty::Enum(u) => {
-                Self::check_comparable_ty(t, path)?;
-                let m = remap(u, self.p, path)?;
-                let (tab, zero) = self.table(&m, a.width());
+                self.check_comparable_ty(t, path)?;
+                let m = self.remap(u, path)?;
+                let (tab, zero) = self.table_for(u, &m, a.width());
                 // absent bits are zero, and a table that keeps 0 keeps them so
                 let conds = if zero { Vec::new() } else { conds.to_vec() };
                 self.look(a, b, tab, conds);
             }
             Ty::Set(u) => {
-                Self::check_comparable_ty(t, path)?;
-                for (i, j) in remap(u, self.p, path)?.into_iter().enumerate() {
+                self.check_comparable_ty(t, path)?;
+                let m = self.remap(u, path)?;
+                for (i, &j) in m.iter().enumerate() {
                     self.copy(&sub(a, i as u32, 1), &sub(b, j as u32, 1));
                 }
             }
@@ -603,17 +681,17 @@ impl Emit<'_> {
             }
             Ty::Var { shapes, fields } => {
                 let sw = clog2(shapes.len() as u128);
-                let m = remap(shapes, self.p, path)?;
+                let m = self.remap(shapes, path)?;
                 let shape_moved = !is_id(&m);
                 if shape_moved {
-                    Self::check_comparable_ty(t, path)?;
+                    self.check_comparable_ty(t, path)?;
                 }
                 if !shape_moved {
                     self.copy(&sub(a, 0, sw), &sub(b, 0, sw));
                 } else {
                     // a shape that is a symmetric model value takes its image's index, as
                     // an enum's code does; field sets name strings, which stay put
-                    let (tab, zero) = self.table(&m, sw);
+                    let (tab, zero) = self.table_for(shapes, &m, sw);
                     let conds = if zero { Vec::new() } else { conds.to_vec() };
                     self.look(&sub(a, 0, sw), &sub(b, 0, sw), tab, conds);
                 }
@@ -664,7 +742,7 @@ impl Emit<'_> {
     /// `leaf` builds any value's, and each bit it moves, and each field it looks up, is then
     /// placed where the key holds it. An empty slot's lookups can write nonzero bits, which
     /// the image clears when it sorts the slots
-    fn sparse(&mut self, t: &Ty, ps: &[Pos], qs: &[Pos], path: &str) -> R<()> {
+    fn sparse(&mut self, t: &'a Ty, ps: &[Pos], qs: &[Pos], path: &str) -> R<()> {
         let cw = t.width()?;
         // the key bit of each code bit
         let mut kb = vec![None; cw as usize];
@@ -719,6 +797,9 @@ impl Emit<'_> {
             tables: &mut *self.tables,
             flat: &mut *self.flat,
             sorts: Vec::new(),
+            cache: &mut *self.cache,
+            remaps: HashMap::new(),
+            univ_tables: HashMap::new(),
         };
         e.leaf(t, &code, &code, &[], true, path)?;
         // a handle's image is computed in the arena, whose order keys the slots cannot sort
@@ -766,7 +847,7 @@ impl Emit<'_> {
     }
 
     /// Moves the image of the value at `src` into `dst`, which has the same type
-    fn mv(&mut self, src: &Lay, dst: &Lay, moved: bool, path: &str) -> R<()> {
+    fn mv(&mut self, src: &'a Lay, dst: &'a Lay, moved: bool, path: &str) -> R<()> {
         match (src, dst) {
             // a field and its image can have different encodings (bounds inferred per
             // argument, say 0..2 at f[a] and 1..3 at f[b]); copying bits between them would
@@ -806,8 +887,8 @@ impl Emit<'_> {
                 self.leaf(t, &a, &b, &[], moved, path)?;
             }
             (Lay::Set(u, ps), Lay::Set(_, qs)) => {
-                let m = remap(u, self.p, path)?;
-                if (moved || !is_id(&m)) && !<crate::stage::Gen>::cvs_compare(u.list.iter()) {
+                let m = self.remap(u, path)?;
+                if (moved || !is_id(&m)) && !self.cache.univ_comparable(u) {
                     return Err(format!(
                         "{path}: SYMMETRY may compare sets with incomparable elements in TLC, which the packed canonicalizer does not reproduce"
                     ));
@@ -844,21 +925,21 @@ impl Emit<'_> {
             ) => {
                 // a key's domain bit and value move to its image's; a value is remapped only
                 // where its key is present, so an absent key's zero bits stay zero
-                let m = remap(keys, self.p, path)?;
+                let m = self.remap(keys, path)?;
                 let fixed = val.width()? == 0 || self.fixed(val, path)?;
                 if moved || !is_id(&m) || !fixed {
-                    if !<crate::stage::Gen>::cvs_compare_dom(keys.list.iter()) {
+                    if !self.cache.univ_comparable_dom(keys) {
                         return Err(format!(
                             "{path}: SYMMETRY may compare functions with incomparable domain keys in TLC, which the packed canonicalizer does not reproduce"
                         ));
                     }
-                    Self::check_comparable_ty(val, path)?;
+                    self.check_comparable_ty(val, path)?;
                 }
                 let tab = match (fixed, val) {
                     (true, _) => None,
                     (false, Ty::Enum(u)) => {
-                        let r = remap(u, self.p, path)?;
-                        Some(self.table(&r, val.width()?))
+                        let r = self.remap(u, path)?;
+                        Some(self.table_for(u, &r, val.width()?))
                     }
                     (false, t) => {
                         return Err(format!(
@@ -899,7 +980,7 @@ impl Emit<'_> {
                 self.copy_pos(n, m);
                 let fixed = self.fixed(t, path)?;
                 if moved || !fixed {
-                    Self::check_comparable_ty(t, path)?;
+                    self.check_comparable_ty(t, path)?;
                 }
                 if fixed {
                     for (a, b) in ps.iter().zip(qs) {
@@ -1058,20 +1139,23 @@ fn table_const(name: &str, ty: &str, items: Vec<String>, zero: &str) -> String {
 /// is a few masked shifts and table lookups per word, read from tables rather than unrolled,
 /// so code size does not grow with the group. Images are built a word at a time and
 /// compared with the least so far as they go, so most stop after their first word
+#[cfg(test)]
 pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
     let mut tables = HashMap::new();
     let mut flat = Vec::new();
-    let images = images(layout, group, &mut tables, &mut flat)?;
+    let mut cache = SymCache::default();
+    let images = images(layout, group, &mut tables, &mut flat, &mut cache)?;
     Ok(tables_src(layout, &[images], &flat))
 }
 
 /// The images of the elements of `group` over `layout`, their remap tables added to `tables`
 /// and `flat`
-fn images(
-    layout: &Layout,
+fn images<'a>(
+    layout: &'a Layout,
     group: &[Perm],
     tables: &mut HashMap<Vec<u64>, u32>,
     flat: &mut Vec<u64>,
+    cache: &mut SymCache<'a>,
 ) -> R<Vec<Image>> {
     let mut out = Vec::new();
     for p in group {
@@ -1083,6 +1167,9 @@ fn images(
             tables: &mut *tables,
             flat: &mut *flat,
             sorts: Vec::new(),
+            cache: &mut *cache,
+            remaps: HashMap::new(),
+            univ_tables: HashMap::new(),
         };
         for (n, l) in &layout.vars {
             e.mv(l, l, false, n)?;
@@ -1156,22 +1243,22 @@ fn decimal_product(xs: &[usize]) -> String {
 
 /// State variables whose packed values every generator in `gens` leaves unchanged
 pub fn fixed_vars(layout: &Layout, gens: &[Perm]) -> R<BTreeSet<String>> {
-    fn ty_fixed(t: &Ty, p: &Perm, path: &str) -> R<bool> {
+    fn ty_fixed<'a>(t: &'a Ty, p: &Perm, path: &str, cache: &mut SymCache<'a>) -> R<bool> {
         Ok(match t {
             Ty::Dyn => false,
             Ty::Int { .. } | Ty::Bool => true,
-            Ty::Enum(u) | Ty::Set(u) => is_id(&remap(u, p, path)?),
+            Ty::Enum(u) | Ty::Set(u) => is_id(&cache.remap(u, p, path)?),
             Ty::Var { shapes, fields } => {
-                let mut all = is_id(&remap(shapes, p, path)?);
+                let mut all = is_id(&cache.remap(shapes, p, path)?);
                 for (n, ft) in fields {
-                    all &= ty_fixed(ft, p, &format!("{path}.{n}"))?;
+                    all &= ty_fixed(ft, p, &format!("{path}.{n}"), cache)?;
                 }
                 all
             }
             Ty::Rec(fs) => {
                 let mut all = true;
                 for (n, ft) in fs {
-                    all &= ty_fixed(ft, p, &format!("{path}.{n}"))?;
+                    all &= ty_fixed(ft, p, &format!("{path}.{n}"), cache)?;
                 }
                 all
             }
@@ -1179,25 +1266,29 @@ pub fn fixed_vars(layout: &Layout, gens: &[Perm]) -> R<BTreeSet<String>> {
                 let mut all = true;
                 for (k, ft) in kv {
                     all &= apply(k, p) == *k;
-                    all &= ty_fixed(ft, p, &format!("{path}[{k}]"))?;
+                    all &= ty_fixed(ft, p, &format!("{path}[{k}]"), cache)?;
                 }
                 all
             }
-            Ty::Map { keys, val } => is_id(&remap(keys, p, path)?) && ty_fixed(val, p, path)?,
+            Ty::Map { keys, val } => {
+                is_id(&cache.remap(keys, p, path)?) && ty_fixed(val, p, path, cache)?
+            }
             Ty::Seq { cap: Some(0), .. } => true,
-            Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => ty_fixed(elem, p, path)?,
+            Ty::Seq { elem, .. } | Ty::Sparse { elem, .. } => ty_fixed(elem, p, path, cache)?,
         })
     }
-    fn lay_fixed(l: &Lay, p: &Perm, path: &str) -> R<bool> {
+    fn lay_fixed<'a>(l: &'a Lay, p: &Perm, path: &str, cache: &mut SymCache<'a>) -> R<bool> {
         Ok(match l {
-            Lay::Leaf(_, t) | Lay::Wide(_, t) => ty_fixed(t, p, path)?,
-            Lay::Set(u, _) => is_id(&remap(u, p, path)?),
-            Lay::Map { keys, val, .. } => is_id(&remap(keys, p, path)?) && ty_fixed(val, p, path)?,
-            Lay::Sparse(t, ..) => ty_fixed(t, p, path)?,
+            Lay::Leaf(_, t) | Lay::Wide(_, t) => ty_fixed(t, p, path, cache)?,
+            Lay::Set(u, _) => is_id(&cache.remap(u, p, path)?),
+            Lay::Map { keys, val, .. } => {
+                is_id(&cache.remap(keys, p, path)?) && ty_fixed(val, p, path, cache)?
+            }
+            Lay::Sparse(t, ..) => ty_fixed(t, p, path, cache)?,
             Lay::Rec(fs) => {
                 let mut all = true;
                 for (n, f) in fs {
-                    all &= lay_fixed(f, p, &format!("{path}.{n}"))?;
+                    all &= lay_fixed(f, p, &format!("{path}.{n}"), cache)?;
                 }
                 all
             }
@@ -1205,17 +1296,18 @@ pub fn fixed_vars(layout: &Layout, gens: &[Perm]) -> R<BTreeSet<String>> {
                 let mut all = true;
                 for (k, f) in kv {
                     all &= apply(k, p) == *k;
-                    all &= lay_fixed(f, p, &format!("{path}[{k}]"))?;
+                    all &= lay_fixed(f, p, &format!("{path}[{k}]"), cache)?;
                 }
                 all
             }
         })
     }
+    let mut cache = SymCache::default();
     let mut out = BTreeSet::new();
     for (n, l) in &layout.vars {
         let mut is_fixed = true;
         for p in gens {
-            if !lay_fixed(l, p, n)? {
+            if !lay_fixed(l, p, n, &mut cache)? {
                 is_fixed = false;
                 break;
             }
@@ -1231,13 +1323,20 @@ pub fn fixed_vars(layout: &Layout, gens: &[Perm]) -> R<BTreeSet<String>> {
 /// direct product whose factors' images are independent over `layout` ([`independent`]), else
 /// over every element of the group
 pub fn canon(layout: &Layout, gens: &[Perm]) -> R<Canon> {
+    let mut cache = SymCache::default();
     let comps = components(gens);
     if comps.len() > 1 {
         let mut tables = HashMap::new();
         let mut flat = Vec::new();
         let mut factors = Vec::new();
         for c in &comps {
-            factors.push(images(layout, &group(c)?, &mut tables, &mut flat)?);
+            factors.push(images(
+                layout,
+                &group(c)?,
+                &mut tables,
+                &mut flat,
+                &mut cache,
+            )?);
         }
         if independent(&factors, layout.words) {
             return Ok(Canon {
@@ -1249,8 +1348,11 @@ pub fn canon(layout: &Layout, gens: &[Perm]) -> R<Canon> {
         }
     }
     let g = group(gens)?;
+    let mut tables = HashMap::new();
+    let mut flat = Vec::new();
+    let imgs = images(layout, &g, &mut tables, &mut flat, &mut cache)?;
     Ok(Canon {
-        src: canon_src(layout, &g)?,
+        src: tables_src(layout, &[imgs], &flat),
         walk: Walk::Whole { order: g.len() + 1 },
     })
 }
@@ -2010,10 +2112,11 @@ pub(crate) mod test_support {
         random: usize,
     ) -> R<Differential> {
         let (mut tables, mut flat) = (HashMap::new(), Vec::new());
-        let whole = images(layout, &group(gens)?, &mut tables, &mut flat)?;
+        let mut cache = super::SymCache::default();
+        let whole = images(layout, &group(gens)?, &mut tables, &mut flat, &mut cache)?;
         let factors: Vec<Vec<Image>> = components(gens)
             .iter()
-            .map(|c| images(layout, &group(c)?, &mut tables, &mut flat))
+            .map(|c| images(layout, &group(c)?, &mut tables, &mut flat, &mut cache))
             .collect::<R<_>>()?;
         let words = layout.words;
         let factored = factors.len() > 1 && independent(&factors, words);
@@ -2123,5 +2226,64 @@ mod tests {
         );
         // the same encoding at both keys copies slot by slot
         assert!(canon_src(&layout(sparse(0, 9999)), &group).is_ok());
+    }
+
+    #[test]
+    fn canon_and_fixed_vars_reuse_cached_remaps_for_repeated_enum_sequences() {
+        use super::{canon, fixed_vars};
+        use crate::cv::Univ;
+        use std::collections::BTreeSet;
+
+        let vals: Vec<CV> = ["a1", "a2", "a3"]
+            .into_iter()
+            .flat_map(|a| {
+                ["p1", "p2"].into_iter().map(move |p| {
+                    CV::Rec(vec![
+                        ("addr".into(), CV::Model(a.into())),
+                        ("proc".into(), CV::Model(p.into())),
+                    ])
+                })
+            })
+            .collect();
+        let u = Rc::new(Univ::new(vals));
+        let seq_ty = Ty::Seq {
+            elem: Box::new(Ty::Enum(Rc::clone(&u))),
+            cap: Some(4),
+            cap_c: false,
+        };
+        let pos = |id, w| Pos {
+            id,
+            w,
+            off: 0,
+            width: 15,
+        };
+        let layout = Layout {
+            vars: vec![
+                (
+                    "stack".into(),
+                    Lay::Fun(vec![
+                        (CV::Model("p1".into()), Lay::Leaf(pos(0, 0), seq_ty.clone())),
+                        (CV::Model("p2".into()), Lay::Leaf(pos(1, 1), seq_ty)),
+                    ]),
+                ),
+                ("count".into(), Lay::Leaf(pos(2, 2), Ty::int_range(0, 3))),
+            ],
+            words: 3,
+            table: Vec::new(),
+            arena_temps: None,
+        };
+        let mut gens = generators(&[CV::Model("p1".into()), CV::Model("p2".into())]).unwrap();
+        gens.extend(
+            generators(&[
+                CV::Model("a1".into()),
+                CV::Model("a2".into()),
+                CV::Model("a3".into()),
+            ])
+            .unwrap(),
+        );
+        let c = canon(&layout, &gens).expect("coupled two-component symmetry canonicalizes");
+        assert_eq!(c.walk.images(), 12);
+        let fixed = fixed_vars(&layout, &gens).expect("fixed_vars succeeds");
+        assert_eq!(fixed, BTreeSet::from(["count".to_string()]));
     }
 }

@@ -1393,17 +1393,30 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) ->
         });
     }
 
-    // walk to each need in turn, then back to the start, inside the component; the last
-    // need is chosen with the way back in view, so the cycle closes as short as it can
+    // walk to each need the walk has not yet passed, in turn, then back to the start, inside
+    // the component, as TLC's search for the cycle counts each condition once any node or
+    // step of its path meets it (`LiveWorker.dfsPostFix`); the last need still unmet is
+    // chosen with the way back in view, so the cycle closes as short as it can
     let back = steps_to(p, k, start, clock)?;
     let gate = &clock.m.memory;
     let why = || "a liveness counterexample lasso".to_string();
     let mut walk: BudgetedVec<u32> = BudgetedVec::new();
     walk.push(start, Some(gate), why)?;
-    for (i, need) in needs.iter().enumerate() {
-        let closing = (i + 1 == needs.len()).then_some(&back[..]);
+    let mut met = vec![false; needs.len()];
+    pass(p, &needs, &mut met, None, start);
+    for i in 0..needs.len() {
+        if met[i] {
+            continue;
+        }
+        let closing = met[i + 1..].iter().all(|&m| m).then_some(&back[..]);
         let from = *walk.last().expect("the walk starts at start");
-        let seg = seek(p, k, from, need, closing, clock)?;
+        let seg = seek(p, k, from, &needs[i], closing, clock)?;
+        let mut prev = from;
+        for &v in &seg {
+            pass(p, &needs, &mut met, Some(prev), v);
+            prev = v;
+        }
+        met[i] = true;
         walk.extend_from_slice(&seg, Some(gate), why)?;
     }
     if walk.len() == 1 {
@@ -1421,6 +1434,27 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) ->
         states.push_within_capacity(p.st[v as usize]);
     }
     Ok(states.into_inner())
+}
+
+/// Marks in `met` the needs that node `v`, reached from `from` when it is not the walk's
+/// start, meets: by itself, or by the step to it, which is the first edge from `from` to it,
+/// as `seek` steps through the first
+fn pass(p: &Product, needs: &[Need], met: &mut [bool], from: Option<u32>, v: u32) {
+    let mut edge = None;
+    if let Some(u) = from {
+        p.each(u, |w, e, _| {
+            if w == v && edge.is_none() {
+                edge = Some(e);
+            }
+        });
+    }
+    for (m, need) in met.iter_mut().zip(needs) {
+        *m |= match need {
+            Need::Node(f) => f(v),
+            Need::NodeOrEdge(f, g) => f(v) || edge.is_some_and(g),
+            Need::Edge(g) => edge.is_some_and(g),
+        };
+    }
 }
 
 /// Behavior steps plus 1 from each node of component `k`, by its place, to `to`, through the

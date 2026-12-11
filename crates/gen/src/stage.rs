@@ -16699,8 +16699,13 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 })
             }
             None => {
-                let ok = self.not(cx, none_before.clone())?;
-                self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                if taken
+                    .iter()
+                    .any(|(_, here)| !matches!(here, C(CV::Bool(false))))
+                {
+                    let ok = self.not(cx, none_before.clone())?;
+                    self.check(cx, bv(&ok)?, Kind::Error(Raise::Core));
+                }
                 None
             }
         };
@@ -16745,19 +16750,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     "every CASE arm that can be taken fails".into(),
                 ));
             }
-            // no arm can hold: the check above fails whenever this is evaluated, and the
-            // last arm, staged where it never runs, gives the value its shape
+            // no arm can hold: TLC raises its error wherever this CASE is reached, which a
+            // caller that evaluates it conditionally guards, without staging a dead arm
             None => {
-                let (_, x) = arms.last().ok_or("CASE with no arms")?;
-                let v = Self::after_with(cx, &C(CV::Bool(false)), true, |cx| arm(cx, x)).map_err(
-                    |m| {
-                        format!(
-                            "CASE with no arm that can hold, and its last arm does not stage: {m}"
-                        )
-                    },
-                )?;
-                cx.lazy_dom = None;
-                v
+                return Err(crate::cv::eval_error(
+                    "CASE with no arm that can hold".into(),
+                ));
             }
         })
     }

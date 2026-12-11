@@ -378,6 +378,7 @@ pub(crate) fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
         ("SYMMETRY", cfg.symmetry.as_slice()),
         ("POSTCONDITION", &cfg.postconditions[..]),
         ("_POSSIBLE", &cfg.possible[..]),
+        ("_RL_REWARD", cfg.rl_reward.as_slice()),
     ] {
         named.extend(ns.iter().map(|n| (what, n)));
     }
@@ -391,7 +392,14 @@ pub(crate) fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
             continue;
         }
         match g.cfg_binding(n) {
-            act::CfgBinding::Def(_) => {}
+            act::CfgBinding::Def(d) => {
+                // TLC's `SpecProcessor.processRLReward` checks arity 0 at startup
+                if what == "_RL_REWARD" && !d.params.is_empty() {
+                    return Err(config_error(format!(
+                        "The rlreward {n} specified in the configuration file\nmust have arity 0."
+                    )));
+                }
+            }
             // CONSTRAINT and ACTION_CONSTRAINT report Java methods in TLC's order
             act::CfgBinding::JavaMethod(_)
                 if matches!(what, "CONSTRAINT" | "ACTION_CONSTRAINT") => {}
@@ -423,6 +431,7 @@ pub(crate) fn undefined_in_cfg(section: &str, name: &str) -> color_eyre::Report 
         "SYMMETRY" => "symmetry function",
         "POSTCONDITION" => "post condition",
         "_POSSIBLE" => "possible",
+        "_RL_REWARD" => "rlreward",
         other => other,
     };
     config_error(format!(
