@@ -56,7 +56,7 @@ Next == A \cdot B",
         exit: 75,
         kind: "incomplete_successor",
         totals: (3, 1, 0, 1),
-        trace: &[(0, Some(0))],
+        trace: &[(0, Some(0)), (0, None)],
     },
     // the second branch leaves y unassigned from x = 1, after the first found it
     Case {
@@ -586,6 +586,55 @@ Next == x = 0 /\ x' = 1 /\ (AP \cdot B)"#,
                     assert_eq!(got, c.trace_x, "{at}");
                 }
             }
+        }
+    }
+}
+
+/// Chained action composition `A({1,2}) \cdot A({3,4}) \cdot A({5})` matches TLC
+/// (`-Dtlc2.tool.impl.Tool.cdot=true -workers 1`) on exit code, deadlock verdict, counts,
+/// and trace length across backends including `auto-cold`
+#[test]
+fn chained_cdot_matches_tlc() {
+    let tla = r#"---- MODULE ChainedCdots ----
+EXTENDS Naturals, TLC
+ASSUME TLCSet(0, 0)
+VARIABLE x
+Init == x = 0
+A(S) == \E n \in S : x' = x + n /\ TLCSet(0, TLCGet(0) + x')
+Next == x = 0 /\ A({1, 2}) \cdot A({3, 4}) \cdot A({5})
+Spec == Init /\ [][Next]_x
+PostCondition == TLCSet(42, TLCGet("generated")) /\ TLCGet(0) = 63
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nPOSTCONDITION PostCondition\n";
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (p, f) = write_spec(dir.path(), "ChainedCdots", tla, cfg);
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&p),
+            arg(&f),
+            "--cpu",
+            "--tlc-ints",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let v = json(&out);
+        let at = format!("ChainedCdots {b}: {v}");
+        if b == "auto-cold" {
+            assert_eq!(out.status.code(), Some(11), "{at}");
+            assert_eq!(v["result"], "deadlock", "{at}");
+            assert_eq!(v["cpu_backend"], "interp", "{at}");
+            assert_eq!(stopped(&v), (9, 4, 2, 2), "{at}");
+            let states = v["trace"].as_array().expect("deadlock trace");
+            assert_eq!(states.len(), 2, "{at}");
+        } else {
+            // compiled tiers do not yet lower nested `\cdot` and must refuse rather than diverge
+            assert_eq!(out.status.code(), Some(1), "{at}");
+            assert_eq!(v["error"]["kind"], "generation", "{at}");
         }
     }
 }

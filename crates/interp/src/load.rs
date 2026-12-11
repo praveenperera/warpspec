@@ -25,8 +25,8 @@ use warpspec_sema::scopes::{
     DeclId, Node, Scopes, local_names, sany_levels, unkept_modules, visible_names,
 };
 use warpspec_sema::shadow::{
-    JAVA_DIFFERS, JAVA_STANDARD, PROOF_OR_REALS as PROOF, STANDARD, modified_bundled_copy,
-    modified_standard_copy,
+    JAVA_DIFFERS, JAVA_STANDARD, Loaded, PROOF_OR_REALS as PROOF, STANDARD,
+    modified_java_bundled_in,
 };
 use warpspec_syntax::cfg::{self, Config, Constant};
 use warpspec_syntax::lower::{self, Ast, Def, Module};
@@ -54,6 +54,41 @@ pub(crate) struct WorkerSnapshot {
     /// Non-standard imported modules `(module_name, source_text)` loaded beside the root.
     pub(crate) modules: Vec<(String, String)>,
     pub(crate) opts: Options,
+}
+
+/// Source location reported by `TLCGet("spec")` entries (`[beginLine, beginColumn, endLine,
+/// endColumn, module]`).
+#[derive(Clone, Debug)]
+pub(crate) struct SpecLoc {
+    pub(crate) module: String,
+    pub(crate) begin_line: u32,
+    pub(crate) begin_col: u32,
+    pub(crate) end_line: u32,
+    pub(crate) end_col: u32,
+}
+
+/// One action/predicate/variable entry inside `TLCGet("spec")`.
+#[derive(Clone, Debug)]
+pub(crate) struct SpecEntry {
+    pub(crate) name: String,
+    pub(crate) loc: SpecLoc,
+}
+
+/// Metadata returned by `TLCGet("spec")`: each field is `Some` only when warpspec knows TLC's
+/// exact entries (without `--coverage`), and `None` when TLC's action splitting or context
+/// entries are not modeled so `TLCGet("spec").<field>` refuses instead of guessing.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct SpecInfo {
+    pub(crate) inits: Option<Vec<SpecEntry>>,
+    pub(crate) actions: Option<Vec<SpecEntry>>,
+    pub(crate) temporals: Option<Vec<SpecEntry>>,
+    pub(crate) invariants: Option<Vec<SpecEntry>>,
+    pub(crate) impliedinits: Option<Vec<SpecEntry>>,
+    pub(crate) impliedactions: Option<Vec<SpecEntry>>,
+    pub(crate) impliedtemporals: Option<Vec<SpecEntry>>,
+    pub(crate) variables: Option<Vec<SpecEntry>>,
+    pub(crate) actionconstraints: Option<Vec<SpecEntry>>,
+    pub(crate) constraints: Option<Vec<SpecEntry>>,
 }
 
 /// A spec and its cfg, ready to check
@@ -119,6 +154,11 @@ pub struct Program {
     pub(crate) model_order: Vec<String>,
     /// Whether any search-phase expression reaches `TLCExt!Trace`
     pub(crate) uses_trace: bool,
+    /// Whether `Next` reaches any `Randomization` operator, so each state seeds its RNG from
+    /// `(run_seed, state_hash)` for deterministic trace recovery
+    pub(crate) uses_random_search: bool,
+    /// Metadata for `TLCGet("spec")`
+    pub(crate) spec_info: SpecInfo,
     /// Per state variable, whether `view` can read that variable
     pub(crate) view_reads_var: Vec<bool>,
     /// Whether `view` can read checker context (`TLCGet`, `Trace`, or impure operators)
@@ -147,6 +187,9 @@ pub struct Program {
     pub(crate) continue_search: bool,
     /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
     pub(crate) simulate_mode: bool,
+    /// Java system properties (`-Dname=value`) and profile (`Native` vs `Java`), controlling
+    /// `TLCGet("-D...")` and action composition (`\cdot`)
+    pub(crate) jvm: warpspec_sema::JvmProperties,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
 }
@@ -439,6 +482,9 @@ pub struct Options {
     pub continue_search: bool,
     /// True when running under `--simulate`, so `TLCGet("config").mode` returns `"simulate"`
     pub simulate_mode: bool,
+    /// Java system properties (`-Dname=value`) and profile (`Native` vs `Java`), controlling
+    /// `TLCGet("-D...")` and action composition (`\cdot`)
+    pub jvm: warpspec_sema::JvmProperties,
 }
 
 /// How the temporal PROPERTIES are checked under a SYMMETRY
@@ -473,6 +519,7 @@ impl Default for Options {
             dump: None,
             continue_search: false,
             simulate_mode: false,
+            jvm: warpspec_sema::JvmProperties::default(),
         }
     }
 }
@@ -606,31 +653,40 @@ fn load_inner(
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
         return Err(Stop::Spec(errors.join("\n")));
     }
-    // the interpreter evaluates a STANDARD module natively or skips it, so a local copy TLC
-    // would load in its place is refused unless it is the built-in text up to comments and
-    // layout (`warpspec_sema::same_module_text`), as the generator refuses one
-    // (`gen/src/shadow.rs`), whose refusal or verdict then stands
-    if let Some(name) = checked
-        .sources()
-        .iter()
-        .find_map(|f| modified_standard_copy(f, bundled::source))
-    {
-        return Err(unsupported(format!(
-            "the local copy of the standard module {name}, which differs from the built-in one the interpreter evaluates in its place",
-        )));
+    // standard and proof modules follow the same shared rule as `warpspec-gen` (`Loaded::of`):
+    // unmodified copies (per `same_module_text`) are built-in, local proof modules holding only
+    // theorems and non-shadowing definitions (`Loaded::Theorems`, e.g. an older `TLAPS.tla`)
+    // are accepted, and any other local copy of a standard/proof module is refused
+    let is_native_op = |op: &str| {
+        op == "Range"
+            || crate::compile::builtin(op).is_some()
+            || Java::has_op_name(op)
+            || crate::compile::is_java_override_name(op)
+    };
+    for f in checked.sources() {
+        if let Loaded::Ignored(why) = Loaded::of(f, is_native_op) {
+            return Err(unsupported(format!(
+                "the local copy of the standard module {}: {why}",
+                f.name
+            )));
+        }
     }
-    // TLC binds the Java of Bags and the CommunityModules by module and operator name, whatever
-    // a local copy defines, and the generator refuses a copy that changes such an operator or
-    // what it imports (`gen/src/bundled.rs`), which the interpreter does not tell apart, so it
-    // leaves any copy that is not the built-in text to the compiled pipeline
-    if let Some(name) = checked
-        .sources()
-        .iter()
-        .find_map(|f| modified_bundled_copy(f, bundled::source))
-    {
-        return Err(unsupported(format!(
-            "the local copy of the module {name}, which differs from the built-in one whose operators TLC computes in Java",
-        )));
+    // TLC binds the Java of Bags and Java-backed CommunityModules by module and operator name,
+    // whatever a local copy or its transitive dependencies define, so modified copies of those
+    // modules (or of any non-standard module they extend/instantiate) are refused; pure TLA+
+    // bundled modules (such as `Relation`) not depended on by any loaded Java-backed module are
+    // lowered from their actual local source, matching TLC
+    if let Some((owner, dep)) = modified_java_bundled_in(checked.sources(), bundled::source) {
+        let msg = if owner == dep {
+            format!(
+                "the local copy of the module {owner}, which differs from the built-in one whose operators TLC computes in Java"
+            )
+        } else {
+            format!(
+                "the local copy of the module {dep}, which {owner} depends on and differs from the built-in one whose operators TLC computes in Java"
+            )
+        };
+        return Err(unsupported(msg));
     }
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
     // the selections every loaded module writes
@@ -2275,8 +2331,19 @@ impl<'a> Loader<'a> {
                     || JAVA_DIFFERS.iter().any(|(m, o)| m == om && o == on);
                 let mut uses_cfg_replace = self.replaced_defs.contains(&(id as OpId));
                 let body = match crate::compile::java_override(om, on) {
-                    // an operator computed natively runs where it is applied; its definition,
-                    // which says something else, is never evaluated, even passed as an argument
+                    // 0-arity TLCExt operators (`Trace`, `CounterExample`) compile to their
+                    // native builtin node so an instantiated module extending `TLCExt` (e.g.
+                    // `EWD998Chan!EWD998!Trace`) stays non-constant/volatile rather than
+                    // failing startup as an unsupported operator reference; parameterized Java
+                    // operators run only where applied
+                    _ if matches!(
+                        Java::of(om, on),
+                        Some((Java::TlcTrace | Java::CounterExample, 0))
+                    ) && params.is_empty() =>
+                    {
+                        let (op, _) = Java::of(om, on).expect("matched Some");
+                        crate::compile::java_body(Bi::Java(op), 0)
+                    }
                     _ if Java::of(om, on).is_some() => Expr::Unsupported(Rc::from(format!(
                         "{om}!{on} passed as an operator, which the interpreter computes only where it is applied"
                     ))),
@@ -2411,6 +2478,8 @@ impl<'a> Loader<'a> {
         };
         let mut spec_checks = Vec::new();
         let mut fairness = Vec::new();
+        let mut spec_init_names: Option<Vec<String>> = None;
+        let mut spec_next_name: Option<String> = None;
         let (init, next) = match (&cfg.specification, &cfg.init, &cfg.next) {
             (Some(s), _, _) => {
                 let (_, d) = self
@@ -2434,6 +2503,17 @@ impl<'a> Loader<'a> {
                         inits.push(a);
                     }
                 }
+                spec_init_names = inits
+                    .iter()
+                    .map(|a| match a {
+                        Ast::Ident(n) => Some(n.clone()),
+                        _ => None,
+                    })
+                    .collect();
+                spec_next_name = match next {
+                    Ast::Ident(n) => Some(n.clone()),
+                    _ => None,
+                };
                 // TLC reports a missing initial predicate once it has checked the constant
                 // conjuncts, so the check does
                 // each conjunct compiled where it is written, which decides what an ENABLED in
@@ -2447,6 +2527,8 @@ impl<'a> Loader<'a> {
             }
             (None, Some(i), Some(n)) => {
                 let (init, next) = (named("INIT", i)?, named("NEXT", n)?);
+                spec_init_names = Some(vec![i.name.clone()]);
+                spec_next_name = Some(n.name.clone());
                 // TLC refuses a constant INIT or NEXT, by SANY's level, which the compiled tree
                 // cannot give where it holds a refusal; without variables both always are
                 let constant = |n: &cfg::Name| !self.above_constant(&Ast::Ident(n.name.clone()));
@@ -2853,7 +2935,8 @@ impl<'a> Loader<'a> {
 
         let mut assumes = Vec::new();
         for m in self.modules {
-            for a in &m.assumes {
+            // TLC's `Tool.checkAssumptions()` skips `AXIOM` statements (`!isAxiom[i]`).
+            for a in m.assumes.iter().filter(|a| !a.is_axiom) {
                 assumes.push((format!("{} of module {}", a.range, m.name), top(&a.expr)));
             }
         }
@@ -2940,6 +3023,51 @@ impl<'a> Loader<'a> {
             record_order(&all, &self.interner)
         };
         let conjuncts = crate::early::conjuncts(&ops, &constraints);
+        let spec_info = SpecInfo {
+            inits: spec_init_names.and_then(|ns| {
+                ns.iter()
+                    .map(|n| self.def_spec_entry(n))
+                    .collect::<Option<Vec<_>>>()
+            }),
+            actions: spec_next_name.and_then(|n| {
+                let eff = self.replace.get(&n).map_or(n.as_str(), String::as_str);
+                let &id = self.index.get(eff)?;
+                let body = &self.defs[id as usize].body;
+                // Only report a single unsplit action when Next is not a disjunction, `\E`,
+                // LET, or wrapper call that TLC splits into multiple action/context records.
+                if matches!(
+                    body,
+                    Ast::Or(_)
+                        | Ast::Quant(false, ..)
+                        | Ast::Let(..)
+                        | Ast::Ident(_)
+                        | Ast::Apply(..)
+                ) {
+                    return None;
+                }
+                self.def_spec_entry(eff).map(|e| vec![e])
+            }),
+            temporals: fairness.is_empty().then_some(Vec::new()),
+            invariants: cfg
+                .invariants
+                .iter()
+                .map(|n| self.def_spec_entry(n.as_str()))
+                .collect::<Option<Vec<_>>>(),
+            impliedinits: init_props.is_empty().then_some(Vec::new()),
+            impliedactions: action_props.is_empty().then_some(Vec::new()),
+            impliedtemporals: temporal.is_empty().then_some(Vec::new()),
+            variables: self.var_names.is_empty().then_some(Vec::new()),
+            actionconstraints: cfg
+                .action_constraints
+                .iter()
+                .map(|n| self.def_spec_entry(n.as_str()))
+                .collect::<Option<Vec<_>>>(),
+            constraints: cfg
+                .constraints
+                .iter()
+                .map(|n| self.def_spec_entry(n.as_str()))
+                .collect::<Option<Vec<_>>>(),
+        };
 
         let Loader {
             interner,
@@ -3006,6 +3134,22 @@ impl<'a> Loader<'a> {
                 .chain(temporal.iter().map(|t| &t.expr))
                 .any(|e| expr_reaches(e, &hit, leaf))
         };
+        let uses_random_search = {
+            let leaf = |bi: &Bi| {
+                matches!(
+                    bi,
+                    Bi::Java(
+                        Java::RandomSubset
+                            | Java::RandomSetOfSubsets
+                            | Java::TestRandomSetOfSubsets
+                            | Java::RandomSubsetSet
+                            | Java::RandomSetOfSubsetsSet
+                    )
+                )
+            };
+            let hit = ops_reaching(&ops, leaf);
+            expr_reaches(&next, &hit, leaf)
+        };
         let on_full = match runtime || view.is_some() || symmetry.is_some() {
             true => OnFull::Stop,
             false => OnFull::EndOfLevel,
@@ -3024,6 +3168,8 @@ impl<'a> Loader<'a> {
             model_values,
             model_order,
             uses_trace,
+            uses_random_search,
+            spec_info,
             view_reads_var,
             view_uses_ctx,
             uses_pick_successor,
@@ -3059,7 +3205,27 @@ impl<'a> Loader<'a> {
             dump: opts.dump.clone(),
             continue_search: opts.continue_search,
             simulate_mode: opts.simulate_mode,
+            jvm: opts.jvm.clone(),
             notes,
+        })
+    }
+
+    /// Source location metadata for operator definition `name` in `TLCGet("spec")`.
+    fn def_spec_entry(&self, name: &str) -> Option<SpecEntry> {
+        let eff = self.replace.get(name).map_or(name, String::as_str);
+        let &id = self.index.get(eff)?;
+        let home = self.homes[id as usize]?;
+        let m = &self.modules[home];
+        let range = m.body_ranges.get(eff)?;
+        Some(SpecEntry {
+            name: eff.to_string(),
+            loc: SpecLoc {
+                module: m.name.clone(),
+                begin_line: range.begin_line,
+                begin_col: range.begin_col,
+                end_line: range.end_line,
+                end_col: range.end_col,
+            },
         })
     }
 
@@ -3969,7 +4135,9 @@ fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
             Bi::TlcGet
                 | Bi::TlcSet
                 | Bi::TlcGetAndSet
-                | Bi::Java(Java::TlcTrace | Java::TlcCache | Java::PickSuccessor)
+                | Bi::Java(
+                    Java::TlcTrace | Java::CounterExample | Java::TlcCache | Java::PickSuccessor,
+                )
         )
     })
 }

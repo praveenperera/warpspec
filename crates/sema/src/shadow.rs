@@ -157,21 +157,89 @@ pub fn modified_standard_copy(
     }
 }
 
-/// Checks whether a local copy of a non-[`STANDARD`] bundled module (such as `Bags` or
-/// CommunityModules) differs from its built-in text. Returns `Some(module_name)` if it differs.
-pub fn modified_bundled_copy(
-    file: &SourceFile,
+/// Non-standard bundled modules for which TLC or CommunityModules registers Java overrides by
+/// module and operator name. Pure-TLA+ bundled modules (such as `Relation`, `Folds`, `Quorum`,
+/// `HTML`, `DifferentialEquations`, and theorem/proof modules) have no Java overrides, so a
+/// local copy on disk is lowered and evaluated from its own TLA+ source, matching TLC.
+pub const JAVA_BUNDLED: &[&str] = &[
+    "AnySet",
+    "Bags",
+    "BagsExt",
+    "Bitwise",
+    "CBOR",
+    "CSV",
+    "Combinatorics",
+    "CommunityModules",
+    "DyadicRationals",
+    "FiniteSetsExt",
+    "Functions",
+    "GraphViz",
+    "Graphs",
+    "IOUtils",
+    "Json",
+    "Randomization",
+    "SVG",
+    "SequencesExt",
+    "ShiViz",
+    "Statistics",
+    "Strings",
+    "TLCEval",
+    "TLCExt",
+    "TransitiveClosure",
+    "UndirectedGraphs",
+    "VectorClocks",
+    "_JsonTrace",
+    "_Possible",
+    "_TLCTrace",
+];
+
+/// Whether `name` is a non-standard bundled module with Java overrides in TLC/CommunityModules.
+#[inline]
+pub fn is_java_bundled(name: &str) -> bool {
+    JAVA_BUNDLED.contains(&name)
+}
+
+/// Checks whether any loaded non-[`STANDARD`] module in [`JAVA_BUNDLED`] (or any non-standard
+/// module in its transitive `EXTENDS` / `INSTANCE` dependency closure) differs from its built-in
+/// text. Returns `Some((java_module, modified_module))` for the first mismatch found. Pure-TLA+
+/// bundled modules not depended on by any loaded `JAVA_BUNDLED` module (such as a local
+/// `Relation.tla` imported only by user code) are allowed and lowered from their own source,
+/// matching TLC.
+pub fn modified_java_bundled_in<'a>(
+    files: &'a [SourceFile],
     bundled_source: impl Fn(&str) -> Option<&'static str>,
-) -> Option<&str> {
-    let name = &*file.name;
-    if is_standard_module(name) {
-        return None;
+) -> Option<(&'a str, &'a str)> {
+    use std::collections::{HashMap, HashSet};
+
+    let by_name: HashMap<&str, &'a SourceFile> = files.iter().map(|f| (&*f.name, f)).collect();
+    for owner in files {
+        let owner_name = &*owner.name;
+        if is_standard_module(owner_name) || !is_java_bundled(owner_name) {
+            continue;
+        }
+        let mut visited = HashSet::new();
+        let mut queue = vec![owner_name];
+        while let Some(cur) = queue.pop() {
+            if !visited.insert(cur) || is_standard_module(cur) {
+                continue;
+            }
+            let Some(file) = by_name.get(cur).copied() else {
+                continue;
+            };
+            let matches_builtin =
+                bundled_source(cur).is_some_and(|b| same_module_text(b, &file.text));
+            if !matches_builtin {
+                return Some((owner_name, &file.name));
+            }
+            for ext in &file.module.extends {
+                queue.push(&ext.name);
+            }
+            for inst in &file.module.instantiated {
+                queue.push(&inst.name);
+            }
+        }
     }
-    if bundled_source(name).is_some_and(|b| !same_module_text(b, &file.text)) {
-        Some(name)
-    } else {
-        None
-    }
+    None
 }
 
 /// What an evaluator does with a module the spec loads, decided once from its source.
@@ -402,5 +470,61 @@ mod tests {
             Loaded::of(&shadowing, |_| false),
             Loaded::Ignored(_)
         ));
+    }
+
+    #[test]
+    fn modified_java_bundled_in_allows_pure_tla_and_refuses_java_or_dependency() {
+        let dir = std::env::temp_dir().join(format!(
+            "warpspec-sema-shadow-bundled-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let lib = warpspec_modules::all()
+            .fold(Library::default(), |lib, (n, src)| lib.with_module(n, src));
+
+        // pure-TLA+ local Relation.tla imported only by user code is allowed
+        let rel_dir = dir.join("rel");
+        let _ = std::fs::create_dir_all(&rel_dir);
+        std::fs::write(
+            rel_dir.join("Relation.tla"),
+            "---- MODULE Relation ----\nMyRel(x) == x\n====\n",
+        )
+        .unwrap();
+        let user_path = rel_dir.join("User.tla");
+        std::fs::write(
+            &user_path,
+            "---- MODULE User ----\nEXTENDS Relation\nOk == MyRel(1) = 1\n====\n",
+        )
+        .unwrap();
+        let checked = check_file(&user_path, &lib);
+        assert!(checked.accepted(), "{:?}", checked.errors());
+        assert_eq!(
+            modified_java_bundled_in(checked.sources(), warpspec_modules::source),
+            None
+        );
+
+        // modified Folds.tla depended on by bundled Functions.tla (JAVA_BUNDLED) is refused
+        let fold_dir = dir.join("fold");
+        let _ = std::fs::create_dir_all(&fold_dir);
+        std::fs::write(
+            fold_dir.join("Folds.tla"),
+            "---- MODULE Folds ----\nMapThenFoldSet(op(_,_), base, f(_), choose(_), S) == base\n====\n",
+        )
+        .unwrap();
+        let fn_user = fold_dir.join("FnUser.tla");
+        std::fs::write(
+            &fn_user,
+            "---- MODULE FnUser ----\nEXTENDS Integers, Functions\nOk == FoldFunction(+, 0, <<1>>) = 0\n====\n",
+        )
+        .unwrap();
+        let checked = check_file(&fn_user, &lib);
+        assert!(checked.accepted(), "{:?}", checked.errors());
+        assert_eq!(
+            modified_java_bundled_in(checked.sources(), warpspec_modules::source),
+            Some(("Functions", "Folds"))
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -125,29 +125,150 @@ impl Machine<'_> {
                 "TLCGet(\"config\").{name}: TLC picks its {what} at random unless the command line gives one, so the value it reports is not known; give warpspec tlc {option}"
             ))
         };
-        match name {
-            "mode" => Ok(Value::Str(i.atom(if self.prog.simulate_mode {
-                "simulate"
-            } else {
-                "bfs"
-            }))),
-            "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
-            "worker" => Ok(Value::Int(self.prog.workers.into())),
-            "seed" => self
-                .prog
-                .seed
-                .map(|s| long(s as i64))
-                .ok_or_else(|| unknown("seed", "-seed N")),
-            "fingerprint" => self
-                .prog
-                .fp
-                .and_then(|f| warpspec_modules::fp64::POLYS.get(usize::from(f)))
-                .map(|&p| long(p))
-                .ok_or_else(|| unknown("fingerprint polynomial", "-fp N")),
-            _ => Err(Fault::unsupported(format!(
-                "TLCGet(\"config\").{name}, a field of the run's settings the interpreter does not report"
-            ))),
+        if self.prog.simulate_mode {
+            match name {
+                "mode" => Ok(Value::Str(i.atom("simulate"))),
+                "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
+                "worker" => Ok(Value::Int(self.prog.workers.into())),
+                "seed" => self
+                    .prog
+                    .seed
+                    .map(|s| long(s as i64))
+                    .ok_or_else(|| unknown("seed", "-seed N")),
+                "sched" => Ok(Value::Str(i.atom("random"))),
+                "depth" | "traces" | "aril" | "install" => Err(Fault::unsupported(format!(
+                    "TLCGet(\"config\").{name}, a field of the run's settings the interpreter does not report"
+                ))),
+                _ => Err(Fault::eval(format!(
+                    "Attempted to select nonexistent field \"{name}\" from TLCGet(\"config\")"
+                ))),
+            }
+        } else {
+            // TLC's AbstractChecker.createConfig() builds a 6-field record: mode, deadlock,
+            // worker, seed, fingerprint, install. Any other field (such as "sched") is absent
+            // in BFS mode and raises a nonexistent-field evaluation error.
+            match name {
+                "mode" => Ok(Value::Str(i.atom("bfs"))),
+                "deadlock" => Ok(Value::Bool(self.prog.check_deadlock)),
+                "worker" => Ok(Value::Int(self.prog.workers.into())),
+                "seed" => self
+                    .prog
+                    .seed
+                    .map(|s| long(s as i64))
+                    .ok_or_else(|| unknown("seed", "-seed N")),
+                "fingerprint" => self
+                    .prog
+                    .fp
+                    .and_then(|f| warpspec_modules::fp64::POLYS.get(usize::from(f)))
+                    .map(|&p| long(p))
+                    .ok_or_else(|| unknown("fingerprint polynomial", "-fp N")),
+                "install" => Err(Fault::unsupported(
+                    "TLCGet(\"config\").install, a field of the run's settings the interpreter does not report",
+                )),
+                _ => Err(Fault::eval(format!(
+                    "Attempted to select nonexistent field \"{name}\" from TLCGet(\"config\")"
+                ))),
+            }
         }
+    }
+
+    /// Converts a list of [`crate::load::SpecEntry`] items into TLC's set of records
+    /// `{[name |-> ..., location |-> [beginLine |-> ..., beginColumn |-> ..., endLine |-> ...,
+    /// endColumn |-> ..., module |-> ...]], ...}` as returned by `TLCGet("spec")`.
+    fn spec_entries_value(&self, entries: &[crate::load::SpecEntry]) -> R<Value> {
+        let i = &self.prog.interner;
+        let budget = self.budget();
+        let mut set = Vec::with_capacity(entries.len());
+        for e in entries {
+            let loc = Value::rec(
+                vec![
+                    (i.atom("beginLine"), Value::Int(i64::from(e.loc.begin_line))),
+                    (
+                        i.atom("beginColumn"),
+                        Value::Int(i64::from(e.loc.begin_col)),
+                    ),
+                    (i.atom("endLine"), Value::Int(i64::from(e.loc.end_line))),
+                    (i.atom("endColumn"), Value::Int(i64::from(e.loc.end_col))),
+                    (i.atom("module"), Value::Str(i.atom(&e.loc.module))),
+                ],
+                budget,
+            )?;
+            let rec = Value::rec(
+                vec![
+                    (i.atom("name"), Value::Str(i.atom(&e.name))),
+                    (i.atom("location"), loc),
+                ],
+                budget,
+            )?;
+            budget.push(&mut set, rec)?;
+        }
+        Value::set(set, budget, false)
+    }
+
+    /// Field `name` of `TLCGet("spec")`, matching `TLCGetSet.TLCGetStringValue` (`SPEC`).
+    /// Without `--coverage`, each entry carries `[name, location]` (no `coverage` field).
+    pub(crate) fn spec_field(&self, name: &str) -> R<Value> {
+        match self.effects.get() {
+            Effects::Run => {}
+            Effects::Label => return Err(Fault::eval("a trace label's argument with an effect")),
+            Effects::Deferred(at) => {
+                return Err(Fault::unsupported(format!(
+                    "TLCGet(\"spec\") in {}",
+                    at.site()
+                )));
+            }
+        }
+        if self.prog.coverage {
+            return Err(Fault::unsupported(format!(
+                "TLCGet(\"spec\").{name} with --coverage"
+            )));
+        }
+        let info = &self.prog.spec_info;
+        let entries = match name {
+            "inits" => &info.inits,
+            "actions" => &info.actions,
+            "temporals" => &info.temporals,
+            "invariants" => &info.invariants,
+            "impliedinits" => &info.impliedinits,
+            "impliedactions" => &info.impliedactions,
+            "impliedtemporals" => &info.impliedtemporals,
+            "variables" => &info.variables,
+            "actionconstraints" => &info.actionconstraints,
+            "constraints" => &info.constraints,
+            _ => {
+                return Err(Fault::eval(format!(
+                    "Attempted to select nonexistent field \"{name}\" from TLCGet(\"spec\")"
+                )));
+            }
+        };
+        let Some(entries) = entries else {
+            return Err(Fault::unsupported(format!(
+                "TLCGet(\"spec\").{name}, whose exact TLC action records the interpreter does not construct"
+            )));
+        };
+        self.spec_entries_value(entries)
+    }
+
+    /// Whole `TLCGet("spec")` record when all 10 fields are known without `--coverage`.
+    pub(crate) fn spec_record(&self) -> R<Value> {
+        const FIELDS: &[&str] = &[
+            "inits",
+            "actions",
+            "temporals",
+            "invariants",
+            "impliedinits",
+            "impliedactions",
+            "impliedtemporals",
+            "variables",
+            "actionconstraints",
+            "constraints",
+        ];
+        let i = &self.prog.interner;
+        let mut pairs = Vec::with_capacity(FIELDS.len());
+        for &name in FIELDS {
+            pairs.push((i.atom(name), self.spec_field(name)?));
+        }
+        Value::rec(pairs, self.budget())
     }
 
     /// The string of the UTF-16 units `units`, interned when first built, as TLC interns
@@ -554,6 +675,18 @@ impl<'p> Machine<'p> {
                     (self.level.get() + u64::from(cx.primed && !cx.enabled)) as i64,
                     || "the value of TLCGet(\"level\")".to_string(),
                 ),
+                Value::Str(s) if s.as_str() == "spec" => self.spec_record(),
+                Value::Str(s) if s.as_str().starts_with("-D") => {
+                    match self.prog.jvm.get_tlc(s.as_str()) {
+                        Ok(v) => Ok(Value::Str(self.prog.interner.atom(&v))),
+                        Err(warpspec_sema::JvmPropertyError::EmptyKey) => {
+                            Err(Fault::eval("key can't be empty"))
+                        }
+                        Err(warpspec_sema::JvmPropertyError::Unsupported(why)) => {
+                            Err(Fault::unsupported(why))
+                        }
+                    }
+                }
                 v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
                 v => Err(invalid_get_key(&v)),
             },

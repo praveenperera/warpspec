@@ -1200,6 +1200,7 @@ fn rename_local_clashes(
                     Ok(Assume {
                         name: a.name.clone(),
                         expr: rename(&a.expr, &x, &y)?,
+                        is_axiom: a.is_axiom,
                         range: a.range,
                     })
                 })

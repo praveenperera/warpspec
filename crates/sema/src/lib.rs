@@ -12,6 +12,7 @@
 //! - [`spec_processor`]: TLC `.cfg` override and Java-method precedence (`SpecProcessor`).
 
 pub mod cfg;
+pub mod jvm;
 pub mod level;
 pub mod order;
 pub mod scopes;
@@ -19,6 +20,7 @@ pub mod shadow;
 pub mod spec_processor;
 
 pub use cfg::{Cfg, CfgBase, CfgError, ParsedCfg, ScopedValue, Table, cfg_models, cfg_names};
+pub use jvm::{CDOT_PROPERTY, JvmProfile, JvmProperties, JvmPropertyError, is_jvm_owned_property};
 pub use level::{Level, LevelSemantics, MAX_SPLIT_DEPTH, MAX_UNFOLD_DEPTH, java_min_level};
 pub use order::{
     Atom, Interner, MadeAt, NameOrder, NameRanks, TlcNameOrder, model_type, name_cmp, sort_fields,

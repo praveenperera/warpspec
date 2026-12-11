@@ -94,6 +94,15 @@ impl JvmProperties {
         self.given.iter().map(|(n, v)| (n.as_str(), v.as_str()))
     }
 
+    /// Converts into the shared semantic representation used by `warpspec-interp`.
+    pub fn to_sema(&self) -> warpspec_interp::JvmProperties {
+        let profile = match self.profile {
+            JvmProfile::Native => warpspec_interp::JvmProfile::Native,
+            JvmProfile::Java => warpspec_interp::JvmProfile::Java,
+        };
+        warpspec_interp::JvmProperties::from_parts(profile, self.given.clone())
+    }
+
     /// Appends the profile and each property to generator arguments
     fn push_args(&self, args: &mut Vec<OsString>) {
         if self.profile == JvmProfile::Java {

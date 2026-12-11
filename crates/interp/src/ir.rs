@@ -258,6 +258,8 @@ pub enum Expr {
     SquareAct(Box<Expr>, Box<Expr>),
     /// `<<A>>_v`
     AngleAct(Box<Expr>, Box<Expr>),
+    /// `A \cdot B`
+    Compose(Box<Expr>, Box<Expr>),
     Enabled(Box<Expr>),
     Temporal(Temporal, Vec<Expr>),
 }
@@ -298,7 +300,8 @@ impl Expr {
             | Expr::NotIn(a, b)
             | Expr::FuncSet(a, b)
             | Expr::SquareAct(a, b)
-            | Expr::AngleAct(a, b) => {
+            | Expr::AngleAct(a, b)
+            | Expr::Compose(a, b) => {
                 f(a);
                 f(b);
             }

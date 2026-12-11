@@ -246,6 +246,11 @@ impl Java {
             .map(|&(_, _, j, n)| (j, n))
     }
 
+    /// Whether any Java-overridden operator in `TABLE` has name `op`
+    pub fn has_op_name(op: &str) -> bool {
+        TABLE.iter().any(|(_, o, ..)| *o == op)
+    }
+
     /// The module and the name of the operator whose Java this is
     pub(crate) fn source(self) -> Option<(&'static str, &'static str)> {
         TABLE
@@ -2550,13 +2555,12 @@ impl<'p> Machine<'p> {
         )))
     }
 
-    /// Ensures Randomization draws only run at startup or Init without `-seed`, matching
-    /// `Bi::RandomElement`'s soundness contract (seeded or per-state BFS draws depend on TLC's
-    /// Java RandomGenerator and predecessor-fingerprint reseeding).
+    /// Ensures Randomization draws only run unseeded (matching `Bi::RandomElement`'s seeded
+    /// soundness contract: an explicit `-seed` depends on TLC's Java `RandomGenerator`).
     fn check_randomization_allowed(&self, op: &str) -> R<()> {
-        if !matches!(self.stage.get(), Stage::Startup | Stage::Init) || self.prog.seed.is_some() {
+        if self.prog.seed.is_some() {
             return Err(Fault::unsupported(format!(
-                "{op}, which TLC computes from its Java RandomGenerator (seeded or per-state)"
+                "{op}, which TLC computes from its Java RandomGenerator (seeded)"
             )));
         }
         Ok(())

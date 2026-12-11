@@ -1117,7 +1117,7 @@ fn names_read<'m>(g: &'m Gen<'_>, modules: &'m [Module]) -> BTreeSet<&'m str> {
         for d in &m.defs {
             idents(&d.body, &mut names);
         }
-        for a in &m.assumes {
+        for a in m.assumes.iter().filter(|a| !a.is_axiom) {
             idents(&a.expr, &mut names);
         }
     }
@@ -1156,7 +1156,7 @@ fn changes_files(g: &Gen, modules: &[Module]) -> bool {
                 .filter(|d| d.params.is_empty())
                 .map(|d| d.name.as_str()),
         );
-        for a in &m.assumes {
+        for a in m.assumes.iter().filter(|a| !a.is_axiom) {
             idents(&a.expr, &mut roots);
         }
     }
@@ -1274,7 +1274,7 @@ pub(crate) fn check_assumes<'a>(
 /// Evaluates each ASSUME of `modules` once startup constant definitions have run
 pub(crate) fn check_assumes_only(g: &Gen<'_>, modules: &[Module]) -> Result<()> {
     for m in modules {
-        for a in &m.assumes {
+        for a in m.assumes.iter().filter(|a| !a.is_axiom) {
             let at = format!("{} of module {}", a.range, m.name);
             let mut cx = Cx::default();
             // TLC evaluates an ASSUME once, before any state, so what it prints, draws or sets

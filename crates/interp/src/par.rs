@@ -2508,7 +2508,8 @@ fn expand_one_parent(
     }
 
     match res {
-        Ok(()) => {
+        Ok(extra) => {
+            count += extra;
             // Evaluate liveness step atoms AFTER enumeration finishes, decoding each successor
             // on demand from `wbuf` (zero retained `List<Value>` buffering), and skipping
             // decoding altogether when `plan.used_step` is empty.
@@ -2565,6 +2566,7 @@ fn expand_one_parent(
             }
         }
         Err(f) => {
+            count += f.extra_generated;
             if f.partial.is_some() {
                 count += 1;
             }
@@ -2582,6 +2584,7 @@ fn expand_one_parent(
             let (message, cause) = match (f.fault, &f.partial) {
                 (Fault::Eval(why) | Fault::Sourced(why), Some(_)) => (why, NextCause::Incomplete),
                 (Fault::Eval(why) | Fault::Sourced(why), None) => (why, NextCause::Eval),
+                (Fault::Module(why), _) if f.in_compose => (why, NextCause::Composed),
                 (Fault::Module(why), _) => (why, NextCause::Module),
                 (Fault::Overflow(why), _) => (why, NextCause::Overflow),
                 (Fault::Assert(why), _) => (why, NextCause::Assert),

@@ -103,7 +103,9 @@ impl Generator<'_> {
                 self.check_if_in_recursive_section(theorem.range, "A THEOREM");
                 self.process_theorem(theorem, cm)?;
             }
-            Unit::Assume { name, expr, range } => {
+            Unit::Assume {
+                name, expr, range, ..
+            } => {
                 self.check_if_in_recursive_section(*range, "An ASSUME");
                 self.process_assumption(name.as_ref(), expr, *range, cm)?;
             }

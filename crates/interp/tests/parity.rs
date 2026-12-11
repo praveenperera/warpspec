@@ -3939,3 +3939,293 @@ fn is_injective_over_a_long_tuple_stops_at_the_deadline() {
         "a 3 s budget stopped after {elapsed:?}"
     );
 }
+
+#[test]
+fn chained_cdot_matches_tlc_counts_and_deadlock() {
+    // 1. Exact `cdot/ChainedCdots` model: matches TLC (`-Dtlc2.tool.impl.Tool.cdot=true -workers 1`)
+    //    on deadlock at depth 2 with 9 generated, 4 distinct, 2 left on queue, trace len 2
+    let tla = r#"---- MODULE ChainedCdots ----
+EXTENDS Naturals, TLC
+ASSUME TLCSet(0, 0)
+VARIABLE x
+Init == x = 0
+A(S) == \E n \in S : x' = x + n /\ TLCSet(0, TLCGet(0) + x')
+Next == x = 0 /\ A({1, 2}) \cdot A({3, 4}) \cdot A({5})
+Spec == Init /\ [][Next]_x
+PostCondition == TLCSet(42, TLCGet("generated")) /\ TLCGet(0) = 63
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nPOSTCONDITION PostCondition\n";
+    let r = check_temp(
+        "ChainedCdots",
+        tla,
+        cfg,
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("chained cdot checks without refusal");
+    assert_eq!(r.verdict, Verdict::Deadlock);
+    assert_eq!(
+        (
+            r.stats.generated,
+            r.stats.distinct,
+            r.stats.queue,
+            r.stats.depth
+        ),
+        (9, 4, 2, 2)
+    );
+    let trace = r.trace.expect("deadlock trace");
+    let states = trace.json["trace"].as_array().expect("trace array");
+    assert_eq!(states.len(), 2);
+
+    // 2. When the left operand of `\cdot` produces intermediate states but the right operand
+    //    produces none, TLC's `Worker.incrementStatesGenerated(sz)` advances `statesGenerated`
+    //    past `preNext`, so TLC reports no deadlock (confirmed with tla2tools.jar: 15 generated,
+    //    3 distinct, depth 2, exit 0)
+    let no_deadlock = r#"---- MODULE CdotIntermediateNoDeadlock ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+A == x' \in {x + 1, x + 2}
+B == x' \in {x + 10, x + 20}
+C == x < 15 /\ x' = x + 100
+Next == A \cdot B \cdot C
+====
+"#;
+    let r2 = check_temp(
+        "CdotIntermediateNoDeadlock",
+        no_deadlock,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("intermediate-only cdot matches TLC");
+    assert_eq!(r2.verdict, Verdict::Passed);
+    assert_eq!(
+        (r2.stats.generated, r2.stats.distinct, r2.stats.depth),
+        (15, 3, 2)
+    );
+}
+
+#[test]
+fn tlcget_spec_config_sched_and_jvm_properties() {
+    // 1. TLCGet("spec") exposes init/action name & location without `coverage` when coverage
+    //    is disabled, matching TLC's `TLCGetSet.init2Value`/`action2Value`
+    let spec_ok = r#"---- MODULE SpecMetaOk ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+ASSUME \E r \in TLCGet("spec").inits : r.name = "Init" /\ "coverage" \notin DOMAIN r
+ASSUME \E r \in TLCGet("spec").actions : r.name = "Next" /\ "coverage" \notin DOMAIN r
+====
+"#;
+    let r = check_temp(
+        "SpecMetaOk",
+        spec_ok,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("TLCGet(\"spec\") checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (2, 2));
+
+    // 2. TLCGet("config").sched fails evaluation in BFS mode (nonexistent field), not refusal
+    let cfg_sched = r#"---- MODULE CfgSchedBfs ----
+EXTENDS TLC
+VARIABLE x
+ASSUME TLCGet("config").sched = "random"
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    let r = check_temp(
+        "CfgSchedBfs",
+        cfg_sched,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("TLCGet(\"config\").sched evaluates to assumption error in BFS");
+    assert!(
+        matches!(r.verdict, Verdict::Assumption { ref message } if message.contains("sched")),
+        "{:?}",
+        r.verdict
+    );
+
+    // 3. TLCGet("-D...") returns the bare key when unset, the configured value when set, and
+    //    refuses JVM-owned properties
+    let prop_unset = r#"---- MODULE PropUnset ----
+EXTENDS TLC
+VARIABLE x
+ASSUME TLCGet("-DCustomProp") = "-DCustomProp"
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    let r = check_temp(
+        "PropUnset",
+        prop_unset,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("unset -D key matches TLC");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    let prop_set = r#"---- MODULE PropSet ----
+EXTENDS TLC
+VARIABLE x
+ASSUME TLCGet("-DCustomProp") = "hello"
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    let jvm = warpspec_interp::JvmProperties::from_parts(
+        warpspec_interp::JvmProfile::Native,
+        std::collections::BTreeMap::from([("CustomProp".to_string(), "hello".to_string())]),
+    );
+    let r = check_temp(
+        "PropSet",
+        prop_set,
+        "INIT Init\nNEXT Next\n",
+        &Options {
+            jvm,
+            ..Options::default()
+        },
+        Limits::default(),
+    )
+    .expect("set -D key matches TLC");
+    assert_eq!(r.verdict, Verdict::Passed);
+
+    let prop_jvm = r#"---- MODULE PropJvm ----
+EXTENDS TLC
+VARIABLE x
+ASSUME TLCGet("-Djava.version") # ""
+Init == x = 0
+Next == UNCHANGED x
+====
+"#;
+    let r = check_temp(
+        "PropJvm",
+        prop_jvm,
+        "INIT Init\nNEXT Next\n",
+        &Options::default(),
+        Limits::default(),
+    );
+    assert!(matches!(r, Err(Stop::Unsupported(_))), "{r:?}");
+}
+
+#[test]
+fn unseeded_random_subset_in_next_explores_and_recovers_trace() {
+    // RandomSubset(2, {1, 2, 3}) always draws 2 distinct elements, so from s = {} every
+    // draw reaches a 1-element set at depth 2 and a 2-element set at depth 3 regardless of seed
+    let tla = r#"---- MODULE RandSubsetNext ----
+EXTENDS Naturals, FiniteSets, Randomization
+VARIABLE s
+Init == s = {}
+Next == \E e \in RandomSubset(2, {1, 2, 3}) : s' = s \cup {e}
+Inv == Cardinality(s) < 2
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let r = check_temp(
+        "RandSubsetNext",
+        tla,
+        cfg,
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("unseeded RandomSubset in Next runs without refusal");
+    assert!(
+        matches!(r.verdict, Verdict::Violated { ref invariant } if invariant == "Inv"),
+        "{:?}",
+        r.verdict
+    );
+    let trace = r.trace.expect("violation trace");
+    let states = trace.json["trace"].as_array().expect("trace array");
+    assert_eq!(states.len(), 3, "trace must recover 3 states: {states:?}");
+
+    // seeded run still refuses because TLC's Java Random PRNG sequence is not reproduced
+    let seeded = check_temp(
+        "RandSubsetNext",
+        tla,
+        cfg,
+        &Options {
+            seed: Some(7),
+            ..Options::default()
+        },
+        Limits::default(),
+    );
+    assert!(matches!(seeded, Err(Stop::Unsupported(_))), "{seeded:?}");
+}
+
+#[test]
+fn instance_inheriting_tlcext_trace_evaluates_in_search() {
+    let dir = std::env::temp_dir().join(format!(
+        "warpspec_interp_parity_inst_trace_{}_{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    std::fs::write(
+        dir.join("Base.tla"),
+        "---- MODULE Base ----\nEXTENDS Naturals, TLCExt\n====\n",
+    )
+    .unwrap();
+    let root = dir.join("Root.tla");
+    let cfg = dir.join("Root.cfg");
+    std::fs::write(
+        &root,
+        r#"---- MODULE Root ----
+EXTENDS Naturals, Sequences
+B == INSTANCE Base
+VARIABLE x
+Init == x = 0
+Next == x < 3 /\ x' = x + 1
+Inv == Len(B!Trace) < 3
+====
+"#,
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").unwrap();
+    let r = check(&root, &cfg, &Options::default(), Limits::default())
+        .expect("instantiated TLCExt!Trace evaluates in search");
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    let trace = r.trace.expect("trace");
+    let states = trace.json["trace"].as_array().expect("trace array");
+    assert_eq!(states.len(), 3);
+}
+
+#[test]
+fn axiom_is_skipped_during_assumption_checks() {
+    let tla = r#"---- MODULE AxiomSkipped ----
+EXTENDS Naturals
+VARIABLE x
+AXIOM Unbounded == \A f : f = f
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+====
+"#;
+    let r = check_temp(
+        "AxiomSkipped",
+        tla,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("AXIOM is skipped matching TLC");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (3, 3, 3)
+    );
+}

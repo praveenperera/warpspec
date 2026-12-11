@@ -920,6 +920,7 @@ impl<'a> Parser<'a> {
 
     fn assumption(&mut self) -> PResult<Unit> {
         let start = self.bump();
+        let is_axiom = start.text(self.src) == "AXIOM";
         let mut name = None;
         // LOOKAHEAD(2): [DEFBREAK] Identifier DEF
         if self.kind() == Tk::DefBreak && self.kind_at(1) == Tk::Ident
@@ -935,6 +936,7 @@ impl<'a> Parser<'a> {
             name,
             range: span(start.range(), expr.range),
             expr,
+            is_axiom,
         })
     }
 

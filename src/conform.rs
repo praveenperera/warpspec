@@ -385,6 +385,7 @@ fn run_interp(
         dump: None,
         continue_search: false,
         simulate_mode: false,
+        jvm: opts.generator.jvm_properties.to_sema(),
     };
     let copts = warpspec_interp::ConformOptions {
         log_text,

@@ -892,6 +892,7 @@ fn run(
         dump: dump_opt,
         continue_search: allow_modes && opts.continue_search,
         simulate_mode: allow_modes && opts.simulate.is_some(),
+        jvm: opts.generator.jvm_properties.to_sema(),
     };
     if allow_modes && let Some(sim_plan) = &opts.simulate {
         let sim_opts = warpspec_interp::SimOptions {
@@ -1356,6 +1357,11 @@ fn verdict(
         } => Verdict::Error(EvalError::Incomplete { action }),
         V::NextError {
             action,
+            cause: warpspec_interp::NextCause::Composed,
+            ..
+        } => Verdict::Error(EvalError::Composed { action }),
+        V::NextError {
+            action,
             cause,
             keep_call_stack,
             ..
@@ -1469,6 +1475,8 @@ fn verdict(
                         warpspec_interp::ContinueKind::NextError { action, cause } => {
                             if cause == warpspec_interp::NextCause::Incomplete {
                                 crate::outcome::Failure::Incomplete { action }
+                            } else if cause == warpspec_interp::NextCause::Composed {
+                                crate::outcome::Failure::Composed { action }
                             } else {
                                 let stage = match cause.pruner() {
                                     None => CheckStage::Next,

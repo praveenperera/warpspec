@@ -303,6 +303,9 @@ pub enum NextCause {
     /// A standard-module `EvalException` evaluating Next or VIEW on a successor (TLC's exit
     /// 255), traced up to the state it was expanding
     Module,
+    /// A standard-module `EvalException` inside an action composition `A \cdot B` (TLC's exit
+    /// 255), traced up to the state it was expanding
+    Composed,
     /// [`NextCause::Module`] for a result outside TLC's 32-bit integers, which only
     /// `--tlc-ints` reports with TLC's exit code
     Overflow,
@@ -345,7 +348,11 @@ impl NextCause {
     pub fn module(self) -> bool {
         matches!(
             self,
-            Self::Module | Self::Overflow | Self::ConstraintModule(_) | Self::ConstraintOverflow(_)
+            Self::Module
+                | Self::Composed
+                | Self::Overflow
+                | Self::ConstraintModule(_)
+                | Self::ConstraintOverflow(_)
         )
     }
 
@@ -363,7 +370,12 @@ impl NextCause {
             | Self::ConstraintEval(p)
             | Self::ConstraintModule(p)
             | Self::ConstraintOverflow(p) => Some(p),
-            Self::Eval | Self::Module | Self::Overflow | Self::Assert | Self::Incomplete => None,
+            Self::Eval
+            | Self::Module
+            | Self::Composed
+            | Self::Overflow
+            | Self::Assert
+            | Self::Incomplete => None,
         }
     }
 
@@ -2460,7 +2472,7 @@ impl<'m, 'p> Search<'m, 'p> {
             None => res,
         };
         match res {
-            Ok(()) => {}
+            Ok(_) => {}
             Err(f) => match f.fault {
                 // Init's own error stops TLC's first pass, before a second one could place it
                 Fault::Eval(message) | Fault::Sourced(message) if f.partial.is_some() => {
@@ -2716,6 +2728,9 @@ impl<'m, 'p> Search<'m, 'p> {
         let (m, prog) = (self.m, self.prog);
         // TLCGet("level") expanding a state is its level, the depth it was found at
         m.level.set(depth);
+        if prog.uses_random_search {
+            m.seed_state_rng(&s);
+        }
         let res = {
             let this = &mut *self;
             let (found, next_level) = (&mut found, &mut *next_level);
@@ -2732,11 +2747,17 @@ impl<'m, 'p> Search<'m, 'p> {
             let mut sink = Sink::new(&mut emit);
             enumerate_named(m, &prog.next, &None, &s, buf, start, &mut sink)
         };
-        // TLC's Worker.addElement increments statesGenerated before checking whether
-        // every variable is assigned, so an incomplete successor counts once in
-        // generated without entering the distinct set or the queue
-        if matches!(&res, Err(f) if f.partial.is_some()) {
-            count += 1;
+        match &res {
+            Ok(extra) => count += *extra,
+            Err(f) => {
+                count += f.extra_generated;
+                // TLC's Worker.addElement increments statesGenerated before checking whether
+                // every variable is assigned, so an incomplete successor counts once in
+                // generated without entering the distinct set or the queue
+                if f.partial.is_some() {
+                    count += 1;
+                }
+            }
         }
         self.stats.generated += count;
         // TLC's queue holds the rest of this level and the successors kept so far,
@@ -2755,6 +2776,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 (Fault::MaybeEval(w), _) => return Err(Fault::MaybeEval(w)),
                 (Fault::Eval(why) | Fault::Sourced(why), Some(_)) => (why, NextCause::Incomplete),
                 (Fault::Eval(why) | Fault::Sourced(why), None) => (why, NextCause::Eval),
+                (Fault::Module(why), _) if f.in_compose => (why, NextCause::Composed),
                 (Fault::Module(why), _) => (why, NextCause::Module),
                 (Fault::Overflow(why), _) => (why, NextCause::Overflow),
                 (Fault::Assert(why), _) => (why, NextCause::Assert),
@@ -4743,13 +4765,15 @@ impl<'m, 'p> Search<'m, 'p> {
     /// trace leaves them out
     fn recovered(&self, path: &[Step]) -> R<()> {
         let m = self.m;
-        let (prints, regs, level) = (
+        let (prints, regs, level, rng) = (
             m.prints.borrow().len(),
             m.regs.borrow().clone(),
             m.level.get(),
+            m.rng_state(),
         );
         let res = self.recover(path);
         m.level.set(level);
+        m.set_rng_state(rng);
         m.prints.borrow_mut().truncate(prints);
         *m.regs.borrow_mut() = regs;
         res
@@ -4809,6 +4833,9 @@ impl<'m, 'p> Search<'m, 'p> {
             let mut action: Option<(u64, u64)> = None;
             let mut problem: Option<&'static str> = None;
             m.level.set(depth);
+            if prog.uses_random_search {
+                m.seed_state_rng(from);
+            }
             let res = {
                 let (matched, action, problem) = (&mut matched, &mut action, &mut problem);
                 let mut emit = |t: Succ<'_>, act: &crate::action::Act, _: &Known| -> R<bool> {
@@ -4853,7 +4880,7 @@ impl<'m, 'p> Search<'m, 'p> {
             };
             buf.iter_mut().for_each(|x| *x = None);
             match res {
-                Ok(()) => {}
+                Ok(_) => {}
                 // TLC never generates an action after the match's
                 Err(f) if matched.is_some() && f.split.is_some() && f.split != matched => {
                     if matches!(f.fault, Fault::Unsupported(_) | Fault::MaybeEval(_)) {
@@ -4988,11 +5015,14 @@ impl<'m, 'p> Search<'m, 'p> {
                 Ok(true)
             };
             let mut sink = Sink::new(&mut emit);
+            if prog.uses_random_search {
+                m.seed_state_rng(from);
+            }
             enumerate_named(m, &prog.next, &None, from, &mut buf, &start, &mut sink)
         };
         let split = matched.as_ref().map(|(s, ..)| *s);
         match res {
-            Ok(()) => {}
+            Ok(_) => {}
             // TLC never generates an action after the match's
             Err(f) if split.is_some() && f.split.is_some() && f.split != split => {
                 if matches!(f.fault, Fault::Unsupported(_) | Fault::MaybeEval(_)) {
@@ -5014,15 +5044,17 @@ impl<'m, 'p> Search<'m, 'p> {
     /// recovery of one step need meet
     fn successors_by_view(&self, from: &List<Value>) -> Option<ViewSuccs> {
         let m = self.m;
-        let (prints, regs, level) = (
+        let (prints, regs, level, rng) = (
             m.prints.borrow().len(),
             m.regs.borrow().clone(),
             m.level.get(),
+            m.rng_state(),
         );
         let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
         let r = self.successors_by_view_in(from);
         m.effects.set(was);
         m.level.set(level);
+        m.set_rng_state(rng);
         m.prints.borrow_mut().truncate(prints);
         *m.regs.borrow_mut() = regs;
         r
@@ -5063,6 +5095,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 Ok(true)
             };
             let mut sink = Sink::new(&mut emit);
+            if prog.uses_random_search {
+                m.seed_state_rng(from);
+            }
             enumerate_named(m, &prog.next, &None, from, &mut buf, &start, &mut sink)
         };
         (res.is_ok() && !over).then_some(out)

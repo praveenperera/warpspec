@@ -182,12 +182,6 @@ fn unmodified_or_theorem_only_local_copies_check_as_the_built_in_modules() {
             ("Naturals", naturals, COUNTER),
             ("TLAPS", theorems, COUNTER_TLAPS),
         ] {
-            // the interpreter refuses any copy that is not the built-in text, which the
-            // default backend then hands to the compiled model
-            if backend == INTERP && module == "TLAPS" {
-                assert_interp_refused(module, beside(module, text, tla, backend));
-                continue;
-            }
             let alone = tempfile::tempdir().expect("a temporary directory");
             let (code, base) = check(alone.path(), tla, backend);
             assert_eq!(code, Some(0), "{module} on {backend}: {base}");
@@ -615,4 +609,51 @@ fn meta_out_refuses_new_file_shadowing_imported_module() {
         String::from_utf8_lossy(&out.stderr)
     );
     assert!(ordinary.exists());
+}
+
+/// A local pure-TLA+ copy of `Relation.tla` (which has no Java overrides in TLC) is evaluated
+/// from its own source rather than refused or replaced with the built-in text, and `AXIOM`
+/// statements are skipped during TLC's `checkAssumptions` across all CPU backends
+#[test]
+fn local_pure_tla_relation_and_axiom_match_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("Relation.tla"),
+        "---- MODULE Relation ----\nEXTENDS Naturals\nLocalRel(a) == a + 10\n====\n",
+    )
+    .unwrap();
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "UseRelAxiom",
+        r#"---- MODULE UseRelAxiom ----
+EXTENDS Naturals, Relation
+VARIABLE x
+AXIOM Unbounded == \A f : f = f
+Init == x = LocalRel(0)
+Next == x < 12 /\ x' = x + 1
+Inv == x >= 10
+====
+"#,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for b in BACKENDS {
+        let out = crate::harness::run(&[
+            "check",
+            arg(&spec),
+            arg(&cfg),
+            "--cpu",
+            "--tlc-ints",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let v = crate::harness::json(&out);
+        let at = format!("UseRelAxiom {b}: {v}");
+        assert_eq!(out.status.code(), Some(0), "{at}");
+        assert_eq!(v["result"], "ok", "{at}");
+        assert_eq!(v["stats"]["distinct"], 3, "{at}");
+        assert_eq!(v["stats"]["generated"], 3, "{at}");
+    }
 }

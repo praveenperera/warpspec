@@ -149,3 +149,52 @@ fn an_invalid_key_fails_a_postcondition() {
         }
     }
 }
+
+/// Selecting a simulate-only `TLCGet("config")` field such as `sched` in BFS fails assumption
+/// evaluation with exit 10 (matching TLC) rather than refusing generation, and `POSTCONDITION`
+/// calling `TLCSet(42, TLCGet("generated"))` passes with exit 0 across backends
+#[test]
+fn tlcget_config_nonexistent_field_and_postcondition_tlcset() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (sched_tla, sched_cfg) = write_spec(
+        dir.path(),
+        "CfgSched",
+        r#"---- MODULE CfgSched ----
+EXTENDS TLC
+VARIABLE x
+ASSUME TLCGet("config").sched = "random"
+Init == x = 0
+Next == UNCHANGED x
+====
+"#,
+        "INIT Init\nNEXT Next\n",
+    );
+    let (post_tla, post_cfg) = write_spec(
+        dir.path(),
+        "PostTlcSet",
+        r#"---- MODULE PostTlcSet ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x < 2 /\ x' = x + 1
+Post == TLCSet(42, TLCGet("generated"))
+====
+"#,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n",
+    );
+    let extra = ["--tlc-ints".to_string()];
+    for backend in BACKENDS {
+        let (code, v) = check(&sched_tla, &sched_cfg, backend, &extra);
+        let at = format!("CfgSched {backend}: {v}");
+        assert_eq!(code, Some(10), "{at}");
+        assert_eq!(v["result"], "error", "{at}");
+        assert_eq!(v["error"]["kind"], "assumption", "{at}");
+
+        let (code, v) = check(&post_tla, &post_cfg, backend, &extra);
+        let at = format!("PostTlcSet {backend}: {v}");
+        assert_eq!(code, Some(0), "{at}");
+        assert_eq!(v["result"], "ok", "{at}");
+        assert_eq!(v["stats"]["distinct"], 3, "{at}");
+        assert_eq!(v["stats"]["generated"], 3, "{at}");
+    }
+}

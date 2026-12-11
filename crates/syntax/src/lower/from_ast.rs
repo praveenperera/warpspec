@@ -478,7 +478,12 @@ impl Lowerer<'_> {
                 });
                 out.instances.push(instance);
             }
-            Unit::Assume { name, expr, .. } => {
+            Unit::Assume {
+                name,
+                expr,
+                is_axiom,
+                ..
+            } => {
                 let e = self.expr(expr)?;
                 if let Some(n) = name {
                     out.decls.push(sym(n.name.to_string(), false, false));
@@ -493,6 +498,7 @@ impl Lowerer<'_> {
                 out.assumes.push(Assume {
                     name: name.as_ref().map(|n| n.name.to_string()),
                     expr: e,
+                    is_axiom: *is_axiom,
                     range: expr.range,
                 });
             }

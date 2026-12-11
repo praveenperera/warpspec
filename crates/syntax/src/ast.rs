@@ -69,12 +69,15 @@ pub enum Unit {
         /// What it instantiates
         instance: Instance,
     },
-    /// `ASSUME e` or `ASSUME name == e`
+    /// `ASSUME e`, `ASSUMPTION e`, or `AXIOM e` (optionally named `name == e`)
     Assume {
         /// The assumption's name, when it has one
         name: Option<Ident>,
         /// What is assumed
         expr: Expr,
+        /// Whether the keyword was `AXIOM` (TLC's `AssumeNode.getIsAxiom()`, which TLC skips
+        /// during `Tool.checkAssumptions()`)
+        is_axiom: bool,
         /// The whole assumption
         range: Range,
     },

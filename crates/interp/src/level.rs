@@ -373,7 +373,9 @@ impl<'p> LevelHost for IrLevels<'p> {
             Expr::CallLocal(s, args) => self.call_local(*s, args, c, sem),
             Expr::Primed(_) => Form::Action(Vec::new()),
             Expr::Prime(x) | Expr::Unchanged(x) => Form::Action(vec![at(x)]),
-            Expr::SquareAct(a, v) | Expr::AngleAct(a, v) => Form::Action(vec![at(a), at(v)]),
+            Expr::SquareAct(a, v) | Expr::AngleAct(a, v) | Expr::Compose(a, v) => {
+                Form::Action(vec![at(a), at(v)])
+            }
             Expr::Enabled(x) => Form::Enabled(vec![at(x)]),
             Expr::Temporal(..) => Form::Temporal,
             Expr::Call(id, args) => Form::Use {

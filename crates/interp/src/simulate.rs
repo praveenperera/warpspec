@@ -459,6 +459,7 @@ fn run_inner(
                         } else {
                             match f {
                                 Fault::Assert(_) => NextCause::Assert,
+                                Fault::Module(_) if e.in_compose => NextCause::Composed,
                                 Fault::Module(_) => NextCause::Module,
                                 Fault::Overflow(_) => NextCause::Overflow,
                                 _ => NextCause::Eval,

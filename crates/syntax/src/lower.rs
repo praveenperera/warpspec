@@ -234,7 +234,7 @@ pub enum Decl {
     },
 }
 
-/// An ASSUME of a module
+/// An ASSUME, ASSUMPTION, or AXIOM of a module
 #[derive(Clone, Debug, PartialEq)]
 pub struct Assume {
     /// The name of a named assumption, `ASSUME A == e`, which also names `e` as a definition
@@ -242,6 +242,9 @@ pub struct Assume {
     pub name: Option<String>,
     /// What is assumed
     pub expr: Ast,
+    /// Whether this statement was written with `AXIOM`, which TLC does not check in
+    /// `Tool.checkAssumptions()` (`SpecProcessor.getAssumptionIsAxiom()`)
+    pub is_axiom: bool,
     /// Where the assumed expression is, which TLC names a false assumption by
     pub range: Range,
 }

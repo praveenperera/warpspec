@@ -420,6 +420,9 @@ pub(crate) struct Machine<'p> {
     /// Whether the check wrote a file or started a process, which an evaluation after it
     /// would read past
     pub changed_world: Cell<bool>,
+    /// The base seed chosen for this run, used to derive deterministic per-state RNG streams
+    /// when `Randomization` runs in `Next` (matching TLC's state-keyed trace recovery)
+    run_seed: u64,
     /// The state of the generator `RandomElement` / `Randomization` draws from, seeded from
     /// `-seed` when configured or at random otherwise
     rng: Cell<u64>,
@@ -521,6 +524,12 @@ impl<'p> Machine<'p> {
         memory: MemoryLimit,
         stack: usize,
     ) -> Self {
+        let run_seed = prog.seed.unwrap_or_else(|| {
+            use std::hash::{BuildHasher, Hasher};
+            std::collections::hash_map::RandomState::new()
+                .build_hasher()
+                .finish()
+        });
         Machine {
             prog,
             prints: RefCell::new(Vec::new()),
@@ -545,14 +554,28 @@ impl<'p> Machine<'p> {
             trace_prefix: RefCell::new(None),
             read_stateless: Cell::new(false),
             changed_world: Cell::new(false),
-            rng: Cell::new(prog.seed.unwrap_or_else(|| {
-                use std::hash::{BuildHasher, Hasher};
-                std::collections::hash_map::RandomState::new()
-                    .build_hasher()
-                    .finish()
-            })),
+            run_seed,
+            rng: Cell::new(run_seed),
             drew: Cell::new(false),
         }
+    }
+
+    /// Reseeds `rng` deterministically from this run's base seed and `state`'s hash, so
+    /// re-expanding the same state during trace recovery yields the exact same random draws
+    pub(crate) fn seed_state_rng(&self, state: &[Value]) {
+        let h = Value::seq_hash(state.iter());
+        let mut z = self.run_seed ^ h.wrapping_mul(0x9e37_79b9_7f4a_7c15);
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        self.rng.set(z ^ (z >> 31));
+    }
+
+    pub(crate) fn rng_state(&self) -> u64 {
+        self.rng.get()
+    }
+
+    pub(crate) fn set_rng_state(&self, state: u64) {
+        self.rng.set(state);
     }
 
     /// Next raw 64-bit pseudo-random word from `rng`, recording `drew` when unseeded
@@ -988,6 +1011,12 @@ impl<'p> Machine<'p> {
                     {
                         return self.config_field(a.as_str());
                     }
+                    // one field of TLCGet("spec"), so known fields evaluate even when another
+                    // field (such as split actions or coverage counts) is not modeled
+                    Expr::Builtin(crate::ir::Bi::TlcGet, args) if matches!(args.as_slice(), [Expr::Lit(Value::Str(s))] if s.as_str() == "spec") =>
+                    {
+                        return self.spec_field(a.as_str());
+                    }
                     _ => self.eval(r, env, cx)?,
                 };
                 match &rv {
@@ -1041,6 +1070,32 @@ impl<'p> Machine<'p> {
                     return Ok(Value::FALSE);
                 }
                 self.unchanged_value(v, env, cx).map(|b| Value::Bool(!b))
+            }
+            Expr::Compose(a, b) => {
+                if let Some(why) = self.prog.jvm.cdot_disabled() {
+                    return Err(Fault::unsupported(format!(
+                        "The current version of TLC does not support action composition ({why}). \
+                         An incomplete implementation can be enabled via the tlc2.tool.impl.Tool.cdot=true java property."
+                    )));
+                }
+                if cx.primed {
+                    return Err(Fault::unsupported("\\cdot inside a prime"));
+                }
+                // Tool.java:2812 `eval` of `A \cdot B`: enumerate `A` into an empty intermediate
+                // state `t`, then test whether `B` holds from `t` to `cx.next`
+                let iss = crate::action::compose_states(self, a, env, cx.cur)?;
+                for t in &iss {
+                    let cx2 = Ctx {
+                        cur: St::Partial(t),
+                        next: cx.next,
+                        primed: false,
+                        enabled: cx.enabled,
+                    };
+                    if self.bool(b, env, &cx2)? {
+                        return Ok(Value::TRUE);
+                    }
+                }
+                Ok(Value::FALSE)
             }
             Expr::Enabled(a) => {
                 if cx.primed {

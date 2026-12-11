@@ -217,6 +217,30 @@ pub(crate) fn java_override(module: &str, name: &str) -> Option<(Bi, &'static [u
     })
 }
 
+/// Whether `name` is the operator name of any higher-order CommunityModules Java override
+pub(crate) fn is_java_override_name(name: &str) -> bool {
+    matches!(
+        name,
+        "FoldSet"
+            | "Quantify"
+            | "FoldFunction"
+            | "FoldSeq"
+            | "FoldFunctionOnSet"
+            | "FoldLeft"
+            | "FoldRight"
+            | "FoldLeftDomain"
+            | "FoldRightDomain"
+            | "SelectInSeq"
+            | "SelectInSubSeq"
+            | "SelectLastInSeq"
+            | "SelectLastInSubSeq"
+            | "RemoveFirstMatch"
+            | "FoldBag"
+            | "TLCGetAndSet"
+            | "DotDiGraph"
+    )
+}
+
 /// The body of a definition TLC overrides with the Java method `bi`: the method applied to
 /// the definition's `n` parameters, which a call binds as it binds any definition's
 pub(crate) fn java_body(bi: Bi, n: usize) -> Expr {
@@ -722,6 +746,7 @@ impl<'a> Compiler<'a> {
                     "\\notin" => Expr::NotIn(x, y),
                     "=>" => Expr::Implies(x, y),
                     "<=>" => Expr::Equiv(x, y),
+                    "\\cdot" => Expr::Compose(x, y),
                     op => match infix(op) {
                         Some(bi) => Expr::Builtin(bi, vec![*x, *y]),
                         None => unsupported(format!("the operator {op}")),
@@ -940,7 +965,11 @@ fn count_reads(e: &Expr, depth: u32, again: bool, reads: &mut [u8]) {
                 count_reads(x, depth + 1, again, reads);
             }
         }
-        Expr::Enabled(_) | Expr::SquareAct(..) | Expr::AngleAct(..) | Expr::Temporal(..) => {
+        Expr::Enabled(_)
+        | Expr::SquareAct(..)
+        | Expr::AngleAct(..)
+        | Expr::Compose(..)
+        | Expr::Temporal(..) => {
             e.each_child(&mut |c| count_reads(c, depth, true, reads));
         }
         _ => e.each_child(&mut |c| count_reads(c, depth, again, reads)),
@@ -959,6 +988,7 @@ fn reads_beyond_values(e: &Expr, depth: u32) -> bool {
         | Expr::Enabled(_)
         | Expr::SquareAct(..)
         | Expr::AngleAct(..)
+        | Expr::Compose(..)
         | Expr::Temporal(..)
         | Expr::Builtin(
             Bi::TlcGet

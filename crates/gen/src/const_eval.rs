@@ -24,6 +24,8 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use warpspec_modules::fp64::Fp64;
+use warpspec_sema::jvm::JvmPropertyError;
+pub use warpspec_sema::{CDOT_PROPERTY, JvmProfile, JvmProperties};
 use warpspec_sema::{model_type, name_cmp};
 use warpspec_trace::gen_meta::Effect;
 use warpspec_value::{EVAL_ERROR, module_error as eval_error};
@@ -1807,7 +1809,7 @@ impl Builtins {
             ("TLCGet", [CV::Str(s)]) if s == "config" && self.get_phase() != GetPhase::Parse => {
                 self.config()
             }
-            ("TLCGet", [CV::Str(s)]) if s.starts_with("-D") => self.config.jvm.get(s),
+            ("TLCGet", [CV::Str(s)]) if s.starts_with("-D") => self.jvm_get(s),
             ("TLCGet", [CV::Str(s)]) if s == "action" && self.in_assume() => Ok(unnamed_action()),
             // a key TLC refuses reads nothing the checker keeps, so it raises here as it does
             // in every phase
@@ -1816,7 +1818,7 @@ impl Builtins {
                 "RandomElement",
                 "a new value each time TLC evaluates it, for each state",
             )),
-            ("TLCSet", [_, _]) if !self.in_assume() => Err(per_state(
+            ("TLCSet", [_, _]) if !self.in_assume() && !self.in_post() => Err(per_state(
                 "TLCSet",
                 "a register TLC writes for each worker as it explores",
             )),
@@ -2072,7 +2074,7 @@ impl Builtins {
                         crate::cv::module_error(format!("TLCGet(\"{s}\") of a register never set"))
                     })
                 }
-                _ if s.starts_with("-D") => self.config.jvm.get(s),
+                _ if s.starts_with("-D") => self.jvm_get(s),
                 "action" if self.in_assume() => Ok(unnamed_action()),
                 _ => Err(format!("TLCGet(\"{s}\") is not supported")),
             },
@@ -2090,7 +2092,7 @@ impl Builtins {
             GetKey::Name(s) => match s {
                 "level" | "duration" => Ok(CV::Int(0)),
                 // the JVM's properties are set before TLC reads the spec
-                _ if s.starts_with("-D") => self.config.jvm.get(s),
+                _ if s.starts_with("-D") => self.jvm_get(s),
                 "action" => Ok(unnamed_action()),
                 // TLC answers it before its checker exists, with its build, which warpspec
                 // does not know
@@ -2176,7 +2178,7 @@ impl Builtins {
                     "TLCGet({s}) was undefined."
                 ))),
             },
-            _ if s.starts_with("-D") => self.config.jvm.get(s),
+            _ if s.starts_with("-D") => self.jvm_get(s),
             _ => match (run.counters.get(s), &run.missing) {
                 (Some(v), _) => Ok(v.clone()),
                 (None, Some(why)) if COUNTERS.contains(&s) => {
@@ -2253,7 +2255,7 @@ impl Builtins {
         if !valid {
             return Err(eval_error(format!("TLCSet of {k}")));
         }
-        if !self.in_assume() {
+        if !self.in_assume() && !self.in_post() {
             return Err(per_state(
                 "TLCSet",
                 "a register TLC writes for each worker as it explores",
@@ -2305,16 +2307,33 @@ impl Builtins {
         self.finished.as_ref()?.stats.as_ref()?.field(name)
     }
 
+    /// Resolves `TLCGet("-D...")` through [`JvmProperties`], mapping an empty key to TLC's
+    /// core evaluation error and an unknown JVM/TLC property to a refusal
+    fn jvm_get(&self, key: &str) -> R<CV> {
+        match self.config.jvm.get_tlc(key) {
+            Ok(v) => Ok(CV::Str(v)),
+            Err(JvmPropertyError::EmptyKey) => {
+                Err(crate::cv::eval_error("key can't be empty".into()))
+            }
+            Err(JvmPropertyError::Unsupported(why)) => Err(why),
+        }
+    }
+
     /// `TLCGet("config").name`, read on its own, so that a field whose value is not known
-    /// leaves the others readable; None when the record has no such field. Where the whole
-    /// record is undefined, as in a cfg substitution, so is each field
+    /// leaves the others readable; returns TLC's nonexistent-field evaluation error when the
+    /// record has no such field. Where the whole record is undefined, as in a cfg
+    /// substitution, so is each field
     pub fn config_field(&self, name: &str) -> Option<R<CV>> {
         match self.get_phase() {
             GetPhase::Parse => return Some(self.parse_time_get(&CV::Str("config".into()))),
             GetPhase::Post | GetPhase::Run => {}
         }
-        let (_, v) = self.config_fields().into_iter().find(|(k, _)| *k == name)?;
-        Some(v.map_err(Unknown::why))
+        match self.config_fields().into_iter().find(|(k, _)| *k == name) {
+            Some((_, v)) => Some(v.map_err(Unknown::why)),
+            None => Some(Err(crate::cv::eval_error(format!(
+                "Attempted to select nonexistent field \"{name}\" from TLCGet(\"config\")"
+            )))),
+        }
     }
 
     /// TLC's `-fp`, the index of the run's fingerprint polynomial, None where TLC picks one
@@ -5589,148 +5608,6 @@ fn bytes_tuple(bytes: Vec<u8>) -> CV {
     CV::Tup(bytes.into_iter().map(|b| CV::Int(b.into())).collect())
 }
 
-/// The Java property that makes TLC evaluate action composition (`Tool.CDOT_KEY`)
-pub const CDOT_PROPERTY: &str = "tlc2.tool.impl.Tool.cdot";
-
-/// The Java system properties of warpspec's native profile (`warpspec check` / `tlc` / `gen`),
-/// where `\cdot` is enabled as if TLC were started with `-Dtlc2.tool.impl.Tool.cdot=true`
-const NATIVE_PROFILE: &[(&str, &str)] = &[(CDOT_PROPERTY, "true")];
-
-/// Prefixes of Java system properties owned by the JVM itself: the JVM populates them at
-/// startup and overwrites or mutates many of them regardless of `-D<name>=VALUE` on the
-/// command line (for example `java.version`, `java.vendor`, `java.vm.*`, `java.class.path`,
-/// `sun.java.command`, `sun.boot.library.path`, `jdk.debug`, `native.encoding`), so reading
-/// one through `TLCGet("-D...")` without Java cannot trust either a default or a CLI `-D`
-/// override
-const JVM_OWNED_PREFIXES: &[&str] = &[
-    "java.", "javax.", "jdk.", "sun.", "com.sun.", "os.", "user.", "file.", "path.", "line.",
-    "native.", "stdin.", "stdout.", "stderr.", "jvmci.", "awt.",
-];
-
-/// Prefixes of properties owned by TLC, SANY or their runtime utilities: TLC itself may set
-/// some as it runs (for example under `-simulate`), so an absent value is unknown without TLC
-const TLC_OWNED_PREFIXES: &[&str] = &["tlc2.", "tla2sany.", "util."];
-
-/// How the JVM and TLC treat a system property read through `TLCGet("-D<name>")`
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PropertyPolicy {
-    /// Owned by the JVM: effective value is determined by the JVM and cannot be trusted from
-    /// CLI `-D` overrides or synthesized when absent
-    JvmOwned,
-    /// `tlc2.tool.impl.Tool.cdot`: controlled by `-D`, defaulting to `"true"` under
-    /// [`JvmProfile::Native`] and unset under [`JvmProfile::Java`]
-    Cdot,
-    /// Other TLC / SANY / util property: uses an explicit `-D` value when given, refused when
-    /// absent because TLC may set it at run time
-    TlcOwned,
-    /// User-defined property: uses the last `-D` value when given, else returns the bare key
-    User,
-}
-
-impl PropertyPolicy {
-    fn of(name: &str) -> Self {
-        if name == CDOT_PROPERTY {
-            Self::Cdot
-        } else if JVM_OWNED_PREFIXES.iter().any(|p| name.starts_with(p)) {
-            Self::JvmOwned
-        } else if TLC_OWNED_PREFIXES.iter().any(|p| name.starts_with(p)) {
-            Self::TlcOwned
-        } else {
-            Self::User
-        }
-    }
-}
-
-/// Which Java system-property defaults apply when `TLCGet("-D<name>")` or `\cdot` runs
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub enum JvmProfile {
-    /// Native warpspec invocation (`check`, `tlc`, `gen`): applies `NATIVE_PROFILE` (`cdot=true`)
-    #[default]
-    Native,
-    /// Explicit `warpspec java` invocation: only properties passed on the `java` command line
-    /// are set, matching `java -cp tla2tools.jar tlc2.TLC` (where `cdot` is unset by default)
-    Java,
-}
-
-/// The Java system properties of the TLC run, as `TLCGet("-D<name>")` reads them: those a
-/// `java` command line set (`warpspec java -Dname=value`), else `NATIVE_PROFILE` under
-/// [`JvmProfile::Native`], else none, for which TLC answers the key itself
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct JvmProperties {
-    profile: JvmProfile,
-    given: BTreeMap<String, String>,
-}
-
-impl JvmProperties {
-    /// The properties of `NAME=VALUE` pairs under `profile`, the last value of a name winning
-    pub fn parse<'s>(
-        profile: JvmProfile,
-        pairs: impl IntoIterator<Item = &'s str>,
-    ) -> Result<Self, String> {
-        let mut given = BTreeMap::new();
-        for pair in pairs {
-            let (name, value) = pair
-                .split_once('=')
-                .ok_or_else(|| format!("--jvm-property {pair}: expected NAME=VALUE"))?;
-            given.insert(name.to_string(), value.to_string());
-        }
-        Ok(Self { profile, given })
-    }
-
-    /// `TLCGet(key)` of a `-D` key: `System.getProperty(name, key)`, which raises for an
-    /// empty name and answers `key` for a property the JVM does not have. A JVM-owned property
-    /// is always refused even when passed with `-D` because the JVM sets or overrides its
-    /// effective value itself; an unset TLC-owned property is refused because TLC may set it
-    fn get(&self, key: &str) -> R<CV> {
-        let name = key.strip_prefix("-D").unwrap_or(key);
-        if name.is_empty() {
-            // Java's `System.getProperty` throws IllegalArgumentException, no EvalException
-            // of a TLC module, which TLC reports as a core error
-            return Err(crate::cv::eval_error("key can't be empty".into()));
-        }
-        match PropertyPolicy::of(name) {
-            PropertyPolicy::JvmOwned => Err(format!(
-                "TLCGet(\"{key}\") reads a Java system property the JVM owns, whose effective value warpspec cannot know without Java (the JVM sets or overrides it regardless of -D{name})"
-            )),
-            PropertyPolicy::Cdot => {
-                let value =
-                    self.given
-                        .get(name)
-                        .map(String::as_str)
-                        .or_else(|| match self.profile {
-                            JvmProfile::Native => NATIVE_PROFILE
-                                .iter()
-                                .find(|(n, _)| *n == name)
-                                .map(|(_, v)| *v),
-                            JvmProfile::Java => None,
-                        });
-                Ok(CV::Str(value.unwrap_or(key).to_string()))
-            }
-            PropertyPolicy::TlcOwned => match self.given.get(name) {
-                Some(v) => Ok(CV::Str(v.clone())),
-                None => Err(format!(
-                    "TLCGet(\"{key}\") reads a Java system property TLC may set itself, whose value warpspec cannot know without Java; set it with -D{name}=VALUE"
-                )),
-            },
-            PropertyPolicy::User => match self.given.get(name) {
-                Some(v) => Ok(CV::Str(v.clone())),
-                None => Ok(CV::Str(key.to_string())),
-            },
-        }
-    }
-
-    /// Why TLC would refuse `\cdot` under these properties (`Boolean.getBoolean`, which takes
-    /// only `true` in any case), or `None` when `\cdot` is enabled
-    pub fn cdot_disabled(&self) -> Option<String> {
-        match (self.profile, self.given.get(CDOT_PROPERTY)) {
-            (_, Some(v)) if v.eq_ignore_ascii_case("true") => None,
-            (_, Some(v)) => Some(format!("the command line sets it to {v:?}")),
-            (JvmProfile::Native, None) => None,
-            (JvmProfile::Java, None) => Some("the Java command line did not set it".into()),
-        }
-    }
-}
-
 /// Unranks the `idx`-th element (0-based) of finite constant set `s` without enumerating it.
 fn unrank_cv(s: &CV, idx: u128) -> R<CV> {
     match s {
@@ -6223,28 +6100,37 @@ mod tests {
             "-Dnative.encoding",
             "-Dstdin.encoding",
         ] {
-            let err = with_jvm.get(key).unwrap_err();
-            assert!(err.contains("JVM owns"), "{key}: {err}");
+            let err = with_jvm.get_tlc(key).unwrap_err();
+            assert!(
+                matches!(err, JvmPropertyError::Unsupported(ref m) if m.contains("JVM owns")),
+                "{key}: {err:?}"
+            );
         }
         // user properties and cdot follow TLC's rules
-        assert_eq!(with_jvm.get("-Dfoo").unwrap(), s("bar"));
-        assert_eq!(with_jvm.get("-Dunset.prop").unwrap(), s("-Dunset.prop"));
+        assert_eq!(with_jvm.get_tlc("-Dfoo").unwrap(), "bar");
+        assert_eq!(with_jvm.get_tlc("-Dunset.prop").unwrap(), "-Dunset.prop");
         assert_eq!(
-            with_jvm.get("-Dtlc2.tool.impl.Tool.cdot").unwrap(),
-            s("TrUe")
+            with_jvm.get_tlc("-Dtlc2.tool.impl.Tool.cdot").unwrap(),
+            "TrUe"
         );
         assert!(with_jvm.cdot_disabled().is_none());
-        assert_eq!(with_jvm.get("-Dtlc2.TLC.foo").unwrap(), s("custom"));
+        assert_eq!(with_jvm.get_tlc("-Dtlc2.TLC.foo").unwrap(), "custom");
         // unset TLC-owned property is refused; empty key raises TLC's eval error
-        let unset_tlc = with_jvm.get("-Dtlc2.TLC.bar").unwrap_err();
-        assert!(unset_tlc.contains("TLC may set"), "{unset_tlc}");
-        let empty = with_jvm.get("-D").unwrap_err();
-        assert!(empty.contains("key can't be empty"), "{empty}");
+        let unset_tlc = with_jvm.get_tlc("-Dtlc2.TLC.bar").unwrap_err();
+        assert!(
+            matches!(unset_tlc, JvmPropertyError::Unsupported(ref m) if m.contains("TLC may set")),
+            "{unset_tlc:?}"
+        );
+        let empty = with_jvm.get_tlc("-D").unwrap_err();
+        assert_eq!(empty, JvmPropertyError::EmptyKey);
         // native profile defaults cdot to "true" while still refusing JVM-owned keys
         let native = JvmProperties::default();
-        assert_eq!(native.get("-Dtlc2.tool.impl.Tool.cdot").unwrap(), s("true"));
+        assert_eq!(
+            native.get_tlc("-Dtlc2.tool.impl.Tool.cdot").unwrap(),
+            "true"
+        );
         assert!(native.cdot_disabled().is_none());
-        assert!(native.get("-Djava.version").is_err());
+        assert!(native.get_tlc("-Djava.version").is_err());
     }
 
     #[test]

@@ -236,10 +236,12 @@ fn reads(e: &Expr, ops: &[Reads]) -> Reads {
             vars: None,
             pure: true,
         },
-        Expr::SquareAct(..) | Expr::AngleAct(..) | Expr::Temporal(..) => Reads {
-            vars: None,
-            pure: false,
-        },
+        Expr::SquareAct(..) | Expr::AngleAct(..) | Expr::Compose(..) | Expr::Temporal(..) => {
+            Reads {
+                vars: None,
+                pure: false,
+            }
+        }
         Expr::Builtin(bi, _) => Reads {
             vars: Some(BTreeSet::new()),
             pure: pure(*bi),
