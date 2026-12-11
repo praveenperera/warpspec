@@ -1293,18 +1293,14 @@ fn zero_one(p: &Product, sources: &[u32], found: &[u64], mem: &Mem) -> Result<(A
 
 /// The nodes on the recorded path to `v`, from where the search began through `v`, with
 /// `parent` holding each node's predecessor plus 1 (0 for none) at `at(node)`
-fn path_back_with(parent: &[u32], mut v: u32, at: impl Fn(u32) -> usize) -> Vec<u32> {
+fn path_back(parent: &[u32], mut v: u32) -> Vec<u32> {
     let mut path = vec![v];
-    while parent[at(v)] != 0 {
-        v = parent[at(v)] - 1;
+    while parent[v as usize] != 0 {
+        v = parent[v as usize] - 1;
         path.push(v);
     }
     path.reverse();
     path
-}
-
-fn path_back(parent: &[u32], v: u32) -> Vec<u32> {
-    path_back_with(parent, v, |v| v as usize)
 }
 
 /// The graph states of a lasso through component `k` entered at `start`: the cycle from there
@@ -1356,7 +1352,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, mem: &Mem) -> Result<
     let back = steps_to(p, k, start, mem)?;
     let mut walk = vec![start];
     let mut met = vec![false; needs.len()];
-    pass(p, &needs, &mut met, None, start);
+    pass(&needs, &mut met, None, start);
     for i in 0..needs.len() {
         if met[i] {
             continue;
@@ -1364,39 +1360,31 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, mem: &Mem) -> Result<
         let closing = met[i + 1..].iter().all(|&m| m).then_some(&back[..]);
         let from = *walk.last().expect("the walk starts at start");
         let seg = seek(p, k, from, &needs[i], closing, mem)?;
-        let mut prev = from;
-        for &v in &seg {
-            pass(p, &needs, &mut met, Some(prev), v);
-            prev = v;
+        for &(v, e) in &seg {
+            pass(&needs, &mut met, Some(e), v);
         }
+        debug_assert!(met[i], "seek must satisfy the need it sought");
         met[i] = true;
-        walk.extend(seg);
+        walk.extend(seg.into_iter().map(|(v, _)| v));
     }
 
     if walk.len() == 1 {
         // any internal edge, then back
-        walk.extend(seek(p, k, start, &Need::Edge(&|_| true), Some(&back[..]), mem)?);
+        let seg = seek(p, k, start, &Need::Edge(&|_| true), Some(&back[..]), mem)?;
+        walk.extend(seg.into_iter().map(|(v, _)| v));
     }
 
     let from = *walk.last().expect("a nonempty walk");
-    walk.extend(seek(p, k, from, &Need::Node(&|v| v == start), None, mem)?);
+    let seg = seek(p, k, from, &Need::Node(&|v| v == start), None, mem)?;
+    walk.extend(seg.into_iter().map(|(v, _)| v));
     // the walk ends where it began, which the cycle's last step returns to
     walk.pop();
     Ok(walk.iter().map(|&v| p.st[v as usize]).collect())
 }
 
-/// Marks in `met` the needs that node `v`, reached from `from` when it is not the walk's
-/// start, meets: by itself, or by the step to it, which is the first edge from `from` to it,
-/// as `seek` steps through the first
-fn pass(p: &Product, needs: &[Need], met: &mut [bool], from: Option<u32>, v: u32) {
-    let mut edge = None;
-    if let Some(u) = from {
-        p.each(u, |w, e, _| {
-            if w == v && edge.is_none() {
-                edge = Some(e);
-            }
-        });
-    }
+/// Marks in `met` the needs that node `v`, reached via the chosen graph edge `edge` when it is
+/// not the walk's start, meets
+fn pass(needs: &[Need], met: &mut [bool], edge: Option<usize>, v: u32) {
     for (m, need) in met.iter_mut().zip(needs) {
         *m |= match need {
             Need::Node(f) => f(v),
@@ -1472,18 +1460,35 @@ fn steps_to(p: &Product, k: &Comp, to: u32, mem: &Mem) -> Result<Arr<u32>> {
 
 /// From `from` inside component `k`, the fewest behavior steps to a node meeting `need` or
 /// across an edge meeting it; with `back`, the steps plus 1 from each node to where the cycle
-/// closes (`steps_to`), the end that makes the way there and back shortest. Returns the nodes
-/// stepped to, in order
-fn seek(p: &Product, k: &Comp, from: u32, need: &Need, back: Option<&[u32]>, mem: &Mem) -> Result<Vec<u32>> {
+/// closes (`steps_to`), the end that makes the way there and back shortest. Returns each
+/// `(node, edge)` stepped to, in order, with the exact graph edge index chosen for each hop
+fn seek(
+    p: &Product,
+    k: &Comp,
+    from: u32,
+    need: &Need,
+    back: Option<&[u32]>,
+    mem: &Mem,
+) -> Result<Vec<(u32, usize)>> {
     let rest = |v: u32| back.map_or(0, |b| b[k.at(v)].wrapping_sub(1));
     let len = k.nodes.len();
-    // distances and predecessors plus 1 by place, 0 for none
-    let (mut dist, mut parent, mut settled) = (mem.zeroed::<u32>(len)?, mem.zeroed::<u32>(len)?, mem.zeroed::<u64>(len.div_ceil(64))?);
+    // distances and predecessors plus 1 by place, 0 for none, and the graph edge into each node
+    let (mut dist, mut parent, mut parent_edge, mut settled) = (
+        mem.zeroed::<u32>(len)?,
+        mem.zeroed::<u32>(len)?,
+        mem.zeroed::<u64>(len)?,
+        mem.zeroed::<u64>(len.div_ceil(64))?,
+    );
     dist[k.at(from)] = 1;
     let mut queue = SpillDeque::<u32>::new(mem);
     queue.push_back(from, mem)?;
-    // the best end so far: its steps there and back, the node, and the edge's target past it
-    let mut best: Option<(u32, u32, Option<u32>)> = None;
+    // the best end so far: its steps there and back, the node, and the final `(target, edge)`
+    struct Best {
+        score: u32,
+        node: u32,
+        past: Option<(u32, usize)>,
+    }
+    let mut best: Option<Best> = None;
     while let Some(v) = queue.pop_front()? {
         let vl = k.at(v);
         if bit(&settled, vl) {
@@ -1493,7 +1498,7 @@ fn seek(p: &Product, k: &Comp, from: u32, need: &Need, back: Option<&[u32]>, mem
 
         let dv = dist[vl] - 1;
         // nodes settle in order of distance, so nothing further can beat the best
-        if best.is_some_and(|(b, _, _)| dv >= b) {
+        if best.as_ref().is_some_and(|b| dv >= b.score) {
             break;
         }
 
@@ -1502,8 +1507,12 @@ fn seek(p: &Product, k: &Comp, from: u32, need: &Need, back: Option<&[u32]>, mem
             Need::Edge(_) => false,
         };
         let score = dv.saturating_add(rest(v));
-        if node_ok && best.is_none_or(|(b, _, _)| score < b) {
-            best = Some((score, v, None));
+        if node_ok && best.as_ref().is_none_or(|b| score < b.score) {
+            best = Some(Best {
+                score,
+                node: v,
+                past: None,
+            });
         }
 
         let sv = p.st[v as usize];
@@ -1519,26 +1528,47 @@ fn seek(p: &Product, k: &Comp, from: u32, need: &Need, back: Option<&[u32]>, mem
                 Need::Node(_) => false,
             };
             let score = (dv + c).saturating_add(rest(w));
-            if edge_ok && best.is_none_or(|(b, _, _)| score < b) {
-                best = Some((score, v, Some(w)));
+            if edge_ok && best.as_ref().is_none_or(|b| score < b.score) {
+                best = Some(Best {
+                    score,
+                    node: v,
+                    past: Some((w, e)),
+                });
             }
 
             let wl = k.at(w);
             if dist[wl] == 0 || dv + c + 1 < dist[wl] {
                 dist[wl] = dv + c + 1;
                 parent[wl] = v + 1;
-                push = if c == 0 { queue.push_front(w, mem) } else { queue.push_back(w, mem) };
+                parent_edge[wl] = e as u64;
+                push = if c == 0 {
+                    queue.push_front(w, mem)
+                } else {
+                    queue.push_back(w, mem)
+                };
             }
         });
         push?;
     }
 
-    let (_, v, past) = best.ok_or_else(|| eyre!("checker error: a fair accepting component misses a need it was found to meet"))?;
-    let mut path = path_back_with(&parent, v, |v| k.at(v));
-    // the path starts at `from`, where the walk already is
-    path.remove(0);
-    path.extend(past);
-    Ok(path)
+    let Best {
+        node: mut cur,
+        past,
+        ..
+    } = best.ok_or_else(|| {
+        eyre!("checker error: a fair accepting component misses a need it was found to meet")
+    })?;
+    let mut hops = Vec::new();
+    while parent[k.at(cur)] != 0 {
+        let cl = k.at(cur);
+        hops.push((cur, parent_edge[cl] as usize));
+        cur = parent[cl] - 1;
+    }
+    hops.reverse();
+    if let Some(last) = past {
+        hops.push(last);
+    }
+    Ok(hops)
 }
 
 #[cfg(test)]
@@ -1622,5 +1652,34 @@ mod tests {
         let plain = Graph { view: false, ..g };
         let out = check(&plain, &c, &[], 0, &mem).unwrap();
         assert!(out.stems.edges.is_empty() && out.stems.roots.is_empty());
+    }
+
+    #[test]
+    fn lasso_credits_only_the_chosen_parallel_edge() {
+        let spill = super::super::LiveSpill { dir: std::env::temp_dir().join("warpspec-prod-unit"), ram: u64::MAX };
+        let mem = Mem::new(&spill);
+        const NODES: &[TNode] = &[(true, &[], &[0])];
+        let c: LiveCheck = ("P", NODES, &[]);
+
+        // under VIEW without a tableau, two parallel edges 0 -> 1 carry different fairness bits
+        // (edge 0 meets atom 0; edge 1 meets atom 1); seeking atom 1 first must take edge 1
+        // without crediting edge 0's atom 0, so the cycle takes two trips 0 -> 1
+        let off = [0u64, 2, 3];
+        let dst = [1u32, 1, 0];
+        let eb = [0b01u8, 0b10, 0b00];
+        let sb = [0b11u8, 0b11];
+        let g = Graph { off: &off, dst: &dst, eb: &eb, ebw: 1, sb: &sb, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
+        let fair = [(false, 1, 1), (false, 0, 0)];
+        let out = check(&g, &c, &fair, 0, &mem).unwrap();
+        assert_eq!(out.lasso, Some((vec![], vec![0, 1, 0, 1])));
+
+        // parallel self-loops 0 -> 0 with distinct fairness bits likewise require one hop per edge
+        let off_self = [0u64, 2];
+        let dst_self = [0u32, 0];
+        let eb_self = [0b01u8, 0b10];
+        let sb_self = [0b11u8];
+        let g_self = Graph { off: &off_self, dst: &dst_self, eb: &eb_self, ebw: 1, sb: &sb_self, sbw: 1, db: &[], dbw: 0, ch: &[], chw: 1, states: &[], w: 0, init: &[0], view: true, tableau: &[] };
+        let out_self = check(&g_self, &c, &fair, 0, &mem).unwrap();
+        assert_eq!(out_self.lasso, Some((vec![], vec![0, 0])));
     }
 }

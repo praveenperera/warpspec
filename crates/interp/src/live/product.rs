@@ -1310,32 +1310,17 @@ fn zero_one(
 }
 
 /// The nodes on the recorded path to `v`, from where the search began through `v`, with
-/// `parent` holding each node's predecessor plus 1 (0 for none) at `at(node)`
-fn path_back_with(
-    parent: &[u32],
-    mut v: u32,
-    at: impl Fn(u32) -> usize,
-    drop_first: bool,
-    gate: &Gate,
-) -> R<BudgetedVec<u32>> {
+/// `parent` holding each node's predecessor plus 1 (0 for none)
+fn path_back(parent: &[u32], mut v: u32, gate: &Gate) -> R<BudgetedVec<u32>> {
     let why = || "a liveness counterexample path".to_string();
     let mut path: BudgetedVec<u32> = BudgetedVec::new();
     path.push(v, Some(gate), why)?;
-    while parent[at(v)] != 0 {
-        v = parent[at(v)] - 1;
+    while parent[v as usize] != 0 {
+        v = parent[v as usize] - 1;
         path.push(v, Some(gate), why)?;
-    }
-    if drop_first {
-        // Before reversing, the start node sits at the back, so popping drops it in O(1)
-        // with no second allocation.
-        path.pop();
     }
     path.reverse();
     Ok(path)
-}
-
-fn path_back(parent: &[u32], v: u32, gate: &Gate) -> R<BudgetedVec<u32>> {
-    path_back_with(parent, v, |v| v as usize, false, gate)
 }
 
 /// What a cycle through a component must pass: a node, an edge, or either
@@ -1403,7 +1388,7 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) ->
     let mut walk: BudgetedVec<u32> = BudgetedVec::new();
     walk.push(start, Some(gate), why)?;
     let mut met = vec![false; needs.len()];
-    pass(p, &needs, &mut met, None, start);
+    pass(&needs, &mut met, None, start);
     for i in 0..needs.len() {
         if met[i] {
             continue;
@@ -1411,22 +1396,25 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) ->
         let closing = met[i + 1..].iter().all(|&m| m).then_some(&back[..]);
         let from = *walk.last().expect("the walk starts at start");
         let seg = seek(p, k, from, &needs[i], closing, clock)?;
-        let mut prev = from;
-        for &v in &seg {
-            pass(p, &needs, &mut met, Some(prev), v);
-            prev = v;
+        for &(v, e) in &seg {
+            pass(&needs, &mut met, Some(e), v);
+            walk.push(v, Some(gate), why)?;
         }
+        debug_assert!(met[i], "seek must satisfy the need it sought");
         met[i] = true;
-        walk.extend_from_slice(&seg, Some(gate), why)?;
     }
     if walk.len() == 1 {
         // any internal edge, then back
         let seg = seek(p, k, start, &Need::Edge(&|_| true), Some(&back[..]), clock)?;
-        walk.extend_from_slice(&seg, Some(gate), why)?;
+        for &(v, _) in &seg {
+            walk.push(v, Some(gate), why)?;
+        }
     }
     let from = *walk.last().expect("a nonempty walk");
     let seg = seek(p, k, from, &Need::Node(&|v| v == start), None, clock)?;
-    walk.extend_from_slice(&seg, Some(gate), why)?;
+    for &(v, _) in &seg {
+        walk.push(v, Some(gate), why)?;
+    }
     // the walk ends where it began, which the cycle's last step returns to
     walk.pop();
     let mut states: BudgetedVec<u32> = BudgetedVec::with_capacity(walk.len(), Some(gate), why)?;
@@ -1436,18 +1424,9 @@ fn lasso(p: &Product, k: &Comp, rules: &Rules, start: u32, clock: &mut Clock) ->
     Ok(states.into_inner())
 }
 
-/// Marks in `met` the needs that node `v`, reached from `from` when it is not the walk's
-/// start, meets: by itself, or by the step to it, which is the first edge from `from` to it,
-/// as `seek` steps through the first
-fn pass(p: &Product, needs: &[Need], met: &mut [bool], from: Option<u32>, v: u32) {
-    let mut edge = None;
-    if let Some(u) = from {
-        p.each(u, |w, e, _| {
-            if w == v && edge.is_none() {
-                edge = Some(e);
-            }
-        });
-    }
+/// Marks in `met` the needs that node `v`, reached via the chosen graph edge `edge` when it is
+/// not the walk's start, meets
+fn pass(needs: &[Need], met: &mut [bool], edge: Option<usize>, v: u32) {
     for (m, need) in met.iter_mut().zip(needs) {
         *m |= match need {
             Need::Node(f) => f(v),
@@ -1522,8 +1501,8 @@ fn steps_to(p: &Product, k: &Comp, to: u32, clock: &mut Clock) -> R<BudgetedVec<
 
 /// From `from` inside component `k`, the fewest behavior steps to a node meeting `need` or
 /// across an edge meeting it; with `back`, the steps plus 1 from each node to where the cycle
-/// closes (`steps_to`), the end that makes the way there and back shortest. Returns the nodes
-/// stepped to, in order
+/// closes (`steps_to`), the end that makes the way there and back shortest. Returns each
+/// `(node, edge)` stepped to, in order, with the exact graph edge index chosen for each hop
 fn seek(
     p: &Product,
     k: &Comp,
@@ -1531,23 +1510,30 @@ fn seek(
     need: &Need,
     back: Option<&[u32]>,
     clock: &mut Clock,
-) -> R<Vec<u32>> {
+) -> R<Vec<(u32, usize)>> {
     let rest = |v: u32| back.map_or(0, |b| b[k.at(v)].wrapping_sub(1));
     let len = k.nodes.len();
     let gate = &clock.m.memory;
     let why = || format!("the liveness lasso seek of {len} component nodes");
-    // distances and predecessors plus 1 by place, 0 for none
+    // distances and predecessors plus 1 by place, 0 for none, and the graph edge into each node
     let mut dist: BudgetedVec<u32> = BudgetedVec::new();
     let mut parent: BudgetedVec<u32> = BudgetedVec::new();
+    let mut parent_edge: BudgetedVec<usize> = BudgetedVec::new();
     let mut settled: BudgetedVec<bool> = BudgetedVec::new();
     dist.resize(len, 0u32, Some(gate), why)?;
     parent.resize(len, 0u32, Some(gate), why)?;
+    parent_edge.resize(len, 0usize, Some(gate), why)?;
     settled.resize(len, false, Some(gate), why)?;
     dist[k.at(from)] = 1;
     let mut queue: BudgetedDeque<u32> = BudgetedDeque::new();
     queue.push_back(from, Some(gate), why)?;
-    // the best end so far: its steps there and back, the node, and the edge's target past it
-    let mut best: Option<(u32, u32, Option<u32>)> = None;
+    // the best end so far: its steps there and back, the node, and the final `(target, edge)`
+    struct Best {
+        score: u32,
+        node: u32,
+        past: Option<(u32, usize)>,
+    }
+    let mut best: Option<Best> = None;
     while let Some(v) = queue.pop_front() {
         clock.tick()?;
         let vl = k.at(v);
@@ -1558,7 +1544,7 @@ fn seek(
 
         let dv = dist[vl] - 1;
         // nodes settle in order of distance, so nothing further can beat the best
-        if best.is_some_and(|(b, _, _)| dv >= b) {
+        if best.as_ref().is_some_and(|b| dv >= b.score) {
             break;
         }
 
@@ -1567,8 +1553,12 @@ fn seek(
             Need::Edge(_) => false,
         };
         let score = dv.saturating_add(rest(v));
-        if node_ok && best.is_none_or(|(b, _, _)| score < b) {
-            best = Some((score, v, None));
+        if node_ok && best.as_ref().is_none_or(|b| score < b.score) {
+            best = Some(Best {
+                score,
+                node: v,
+                past: None,
+            });
         }
 
         let sv = p.st[v as usize];
@@ -1582,13 +1572,18 @@ fn seek(
                 Need::Node(_) => false,
             };
             let score = (dv + c).saturating_add(rest(w));
-            if edge_ok && best.is_none_or(|(b, _, _)| score < b) {
-                best = Some((score, v, Some(w)));
+            if edge_ok && best.as_ref().is_none_or(|b| score < b.score) {
+                best = Some(Best {
+                    score,
+                    node: v,
+                    past: Some((w, e)),
+                });
             }
             let wl = k.at(w);
             if dist[wl] == 0 || dv + c + 1 < dist[wl] {
                 dist[wl] = dv + c + 1;
                 parent[wl] = v + 1;
+                parent_edge[wl] = e;
                 if c == 0 {
                     queue.push_front(w, Some(gate), why)?;
                 } else {
@@ -1598,11 +1593,123 @@ fn seek(
             Ok(())
         })?;
     }
-    let (_, v, past) =
-        best.expect("a strongly connected component reaches every need it was found to meet");
-    let mut path = path_back_with(&parent, v, |v| k.at(v), true, gate)?;
-    if let Some(w) = past {
-        path.push(w, Some(gate), why)?;
+    let Best {
+        node: mut cur,
+        past,
+        ..
+    } = best.expect("a strongly connected component reaches every need it was found to meet");
+    let mut hops: BudgetedVec<(u32, usize)> = BudgetedVec::new();
+    while parent[k.at(cur)] != 0 {
+        let cl = k.at(cur);
+        hops.push((cur, parent_edge[cl]), Some(gate), why)?;
+        cur = parent[cl] - 1;
     }
-    Ok(path.into_inner())
+    hops.reverse();
+    if let Some(last) = past {
+        hops.push(last, Some(gate), why)?;
+    }
+    Ok(hops.into_inner())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::Cell;
+
+    use super::*;
+    use crate::list::List;
+    use crate::load::{Options, load};
+    use crate::memory::MemoryLimit;
+    use crate::value::Cutoff;
+
+    #[test]
+    fn lasso_credits_only_the_chosen_parallel_edge() {
+        let dir = std::env::temp_dir().join(format!(
+            "warpspec-interp-prod-parallel-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("create tempdir");
+        let spec = dir.join("M.tla");
+        let cfg = dir.join("M.cfg");
+        std::fs::write(
+            &spec,
+            "---- MODULE M ----\nVARIABLE x\nInit == x = 0\nNext == x' = x\n====\n",
+        )
+        .expect("write spec");
+        std::fs::write(&cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
+        let prog = load(&spec, &cfg, &Options::default()).expect("load minimal spec");
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let cutoff = Cutoff {
+            deadline: Cell::new(None),
+            cancel: None,
+        };
+        let m = Machine::with_limits(&prog, cutoff, MemoryLimit::default(), 8 * 1024 * 1024);
+        let tableau = Tableau {
+            nodes: vec![TNode {
+                init: true,
+                lits: Vec::new(),
+                succ: vec![0],
+            }],
+            accept: Vec::new(),
+            safety_sink: None,
+        };
+        let fair = [
+            Fair {
+                strong: false,
+                enabled: 1,
+                step: 1,
+            },
+            Fair {
+                strong: false,
+                enabled: 0,
+                step: 0,
+            },
+        ];
+
+        let empty_plan = || super::super::formula::Plan {
+            state: Vec::new(),
+            step: Vec::new(),
+            used_step: Vec::new(),
+            fair: Vec::new(),
+            checks: Vec::new(),
+            tableau_props: Vec::new(),
+            tableau_atoms: Vec::new(),
+            source_atoms: Vec::new(),
+        };
+
+        // under VIEW without a tableau, two parallel edges 0 -> 1 carry different fairness bits
+        // (edge 0 meets atom 0; edge 1 meets atom 1); seeking atom 1 first must take edge 1
+        // without crediting edge 0's atom 0, so the cycle takes two trips 0 -> 1
+        let mut g = Recorder::new(empty_plan(), true);
+        g.states = BudgetedVec::from_vec(vec![List::from(Vec::new()), List::from(Vec::new())]);
+        g.init = BudgetedVec::from_vec(vec![0]);
+        g.sbits = BudgetedVec::from_vec(vec![0b11, 0b11]);
+        g.off = BudgetedVec::from_vec(vec![0, 2, 3]);
+        g.dst = BudgetedVec::from_vec(vec![1, 1, 0]);
+        g.ebits = BudgetedVec::from_vec(vec![0b01, 0b10, 0b00]);
+        g.labels = BudgetedVec::from_vec(vec![None, None, None]);
+        g.own = BudgetedVec::from_vec(vec![true, true, true]);
+        let out = check(&m, &g, "P", &tableau, &fair)
+            .expect("check succeeds")
+            .expect("lasso found");
+        assert_eq!(out.stem, Vec::<u32>::new());
+        assert_eq!(out.cycle, vec![0, 1, 0, 1]);
+
+        // parallel self-loops 0 -> 0 with distinct fairness bits likewise require one hop per edge
+        let mut g_self = Recorder::new(empty_plan(), true);
+        g_self.states = BudgetedVec::from_vec(vec![List::from(Vec::new())]);
+        g_self.init = BudgetedVec::from_vec(vec![0]);
+        g_self.sbits = BudgetedVec::from_vec(vec![0b11]);
+        g_self.off = BudgetedVec::from_vec(vec![0, 2]);
+        g_self.dst = BudgetedVec::from_vec(vec![0, 0]);
+        g_self.ebits = BudgetedVec::from_vec(vec![0b01, 0b10]);
+        g_self.labels = BudgetedVec::from_vec(vec![None, None]);
+        g_self.own = BudgetedVec::from_vec(vec![true, true]);
+        let out_self = check(&m, &g_self, "P", &tableau, &fair)
+            .expect("check succeeds")
+            .expect("lasso found");
+        assert_eq!(out_self.stem, Vec::<u32>::new());
+        assert_eq!(out_self.cycle, vec![0, 0]);
+    }
 }
