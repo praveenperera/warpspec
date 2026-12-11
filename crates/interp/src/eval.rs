@@ -1127,14 +1127,14 @@ impl<'p> Machine<'p> {
         match st {
             St::Full(s) => Ok(s[i as usize].clone()),
             St::Partial(s) => s[i as usize].clone().ok_or_else(|| {
-                Fault::eval(format!(
+                Fault::undefined(format!(
                     "In evaluation, the identifier {} is either undefined or not an operator",
                     name()
                 ))
             }),
             St::None => {
                 self.read_stateless.set(true);
-                Err(Fault::eval(format!(
+                Err(Fault::undefined(format!(
                     "In evaluation, the identifier {} is either undefined or not an operator",
                     name()
                 )))
@@ -1161,7 +1161,7 @@ impl<'p> Machine<'p> {
                 // state's own
                 St::Partial(w) if (v.slot as usize) < w.len() => {
                     w[v.slot as usize].clone().ok_or_else(|| {
-                        Fault::eval(format!(
+                        Fault::undefined(format!(
                             "In evaluation, the identifier {}' is either undefined or not an operator",
                             self.prog.fresh_name(v.slot)
                         ))
@@ -1567,19 +1567,23 @@ impl<'p> Machine<'p> {
                 Members::Walk(xs.clone())
             }
             _ => match Members::of(&set, budget) {
-                Err(Fault::Unsupported(_) | Fault::Eval(_) | Fault::Sourced(_))
-                    if !reducible
-                        && !self.expired()
-                        && self.memory.stopped().is_none()
-                        && set.is_set()
-                        && !matches!(
-                            &set,
-                            Value::Lazy(l)
-                                if matches!(
-                                    &**l,
-                                    Lazy::Unreduced(_, value::Walk::Elements, Origin::Union(_))
-                                )
-                        ) =>
+                Err(
+                    Fault::Unsupported(_)
+                    | Fault::Eval(_)
+                    | Fault::Sourced(_)
+                    | Fault::Undefined(_),
+                ) if !reducible
+                    && !self.expired()
+                    && self.memory.stopped().is_none()
+                    && set.is_set()
+                    && !matches!(
+                        &set,
+                        Value::Lazy(l)
+                            if matches!(
+                                &**l,
+                                Lazy::Unreduced(_, value::Walk::Elements, Origin::Union(_))
+                            )
+                    ) =>
                 {
                     return self.alloc_lazy_filter(LazyFilterEntry {
                         bind: b,
@@ -1593,6 +1597,7 @@ impl<'p> Machine<'p> {
                     Fault::MaybeEval(why)
                     | Fault::Eval(why)
                     | Fault::Sourced(why)
+                    | Fault::Undefined(why)
                     | Fault::Module(why)
                     | Fault::Overflow(why)
                     | Fault::Assert(why),
@@ -1702,6 +1707,7 @@ impl<'p> Machine<'p> {
                     | Err(
                         Fault::Eval(_)
                         | Fault::Sourced(_)
+                        | Fault::Undefined(_)
                         | Fault::Module(_)
                         | Fault::Overflow(_)
                         | Fault::Assert(_),
@@ -2184,6 +2190,7 @@ impl<'p> Machine<'p> {
             Err(
                 Fault::Eval(why)
                 | Fault::Sourced(why)
+                | Fault::Undefined(why)
                 | Fault::Module(why)
                 | Fault::Overflow(why)
                 | Fault::Assert(why)
@@ -3466,6 +3473,7 @@ fn lazily<T>(r: R<T>, what: &str) -> R<T> {
     r.map_err(|f| match f {
         Fault::Eval(why)
         | Fault::Sourced(why)
+        | Fault::Undefined(why)
         | Fault::Module(why)
         | Fault::Overflow(why)
         | Fault::Assert(why) => Fault::unsupported(format!(
@@ -4096,7 +4104,13 @@ pub(crate) fn apply(f: &Value, k: &Value, budget: value::Budget<'_>) -> R<Value>
 /// normalized against its keys, so an error there depends on which TLC holds
 fn unbuilt_at(f: &Value, k: &Value, e: Fault) -> Fault {
     match e {
-        Fault::Eval(_) | Fault::Sourced(_) | Fault::Module(_) | Fault::Assert(_) if f.unbuilt() => {
+        Fault::Eval(_)
+        | Fault::Sourced(_)
+        | Fault::Undefined(_)
+        | Fault::Module(_)
+        | Fault::Assert(_)
+            if f.unbuilt() =>
+        {
             Fault::unsupported(format!(
                 "applying a function TLC may hold unbuilt at {k}, outside its domain, which TLC \
                  answers by whether it has normalized the function"

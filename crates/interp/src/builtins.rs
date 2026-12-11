@@ -75,6 +75,7 @@ fn listing<T>(r: R<T>, reducible: bool, what: &str) -> R<T> {
     r.map_err(|f| match f {
         Fault::Eval(why)
         | Fault::Sourced(why)
+        | Fault::Undefined(why)
         | Fault::Module(why)
         | Fault::Overflow(why)
         | Fault::Assert(why) => Fault::maybe_eval(format!(
@@ -1004,7 +1005,7 @@ impl<'p> Machine<'p> {
         }
         let op = op.expect("every Java override with an operator takes one");
         self.java_run(bi, &op, vals, cx).map_err(|f| match f {
-            Fault::Eval(m) | Fault::Sourced(m) => Fault::eval(format!(
+            Fault::Eval(m) | Fault::Sourced(m) | Fault::Undefined(m) => Fault::eval(format!(
                 "Attempted to apply the operator overridden by the Java method\n{},\nbut it produced the following error:\n{m}",
                 java_signature(bi)
             )),

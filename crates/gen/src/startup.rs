@@ -1668,7 +1668,7 @@ impl From<JvmProfileArg> for const_eval::JvmProfile {
 }
 
 /// The Java system properties `args` gives (`--jvm-profile` and `--jvm-property`)
-fn jvm_properties(args: &Args) -> Result<const_eval::JvmProperties> {
+pub(crate) fn jvm_properties(args: &Args) -> Result<const_eval::JvmProperties> {
     const_eval::JvmProperties::parse(
         args.jvm_profile.into(),
         args.jvm_property.iter().map(String::as_str),

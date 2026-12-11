@@ -106,6 +106,9 @@ const REFUSED: &[(&str, &[&str])] = &[
     // TLC's Java orders the sequence by its own set enumeration, not by the definition's
     // CHOOSE over injective functions
     ("SequencesExt", &["SetToSeq"]),
+    // TLC's Java returns a lazy KSubsetValue, whose behavior on infinite bases, large sets,
+    // ToString thresholds, and argument errors differs from the TLA+ set-builder definition
+    ("FiniteSetsExt", &["kSubset"]),
 ];
 
 /// Operators TLC replaces with Java by module and operator name, wherever the module's
@@ -134,7 +137,7 @@ const JAVA_DEFINED: &[(&str, &[&str])] = &[
     ),
     ("Bitwise", &["And", "Or", "Xor"]),
     ("Combinatorics", &["choose", "factorial"]),
-    ("FiniteSetsExt", &["FoldSet", "kSubset"]),
+    ("FiniteSetsExt", &["FoldSet"]),
     (
         "Functions",
         &[
@@ -576,6 +579,9 @@ fn refusal_reason(op: &str) -> &'static str {
         }
         "SequencesExt!SetToSeq" => {
             "and orders the set as TLC normalizes it, which the generator does for constant sets and runtime sets of one packed type"
+        }
+        "FiniteSetsExt!kSubset" => {
+            "and returns TLC's lazy KSubsetValue, whose behavior on infinite bases, ToString, and argument errors differs from its TLA+ definition"
         }
         _ => {
             "and the generator computes it only on constant arguments (I/O, randomness, TLC's registers or its own value order)"

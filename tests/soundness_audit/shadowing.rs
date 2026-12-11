@@ -657,3 +657,173 @@ Inv == x >= 10
         assert_eq!(v["stats"]["generated"], 3, "{at}");
     }
 }
+
+/// `FiniteSetsExt!kSubset` is overridden by TLC in Java with a lazy `KSubsetValue` whose
+/// behavior on infinite bases (`kSubset(0, Nat)`), `ToString`, and argument errors differs
+/// from its TLA+ definition, so both compiled and interpreter engines refuse it (exit 1)
+/// rather than misreporting TLC's passing ASSUME as exit 10. A user module defining its own
+/// local `kSubset` without `FiniteSetsExt` still checks as written (TLC: exit 0, 1 distinct,
+/// 2 generated, depth 1)
+#[test]
+fn finitesetsext_ksubset_is_refused_and_local_ksubset_passes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (ksub_spec, ksub_cfg) = write_spec(
+        dir.path(),
+        "KSubRefuse",
+        "---- MODULE KSubRefuse ----\nEXTENDS FiniteSets, FiniteSetsExt, Integers\nASSUME Cardinality(kSubset(0, Nat)) = 1\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\n",
+    );
+    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = crate::support::check(&ksub_spec, &ksub_cfg, b, &[]);
+        assert_eq!(code, Some(1), "KSubRefuse on {b}: {v}");
+        assert_eq!(v["result"], "stopped", "KSubRefuse on {b}: {v}");
+    }
+
+    let (local_spec, local_cfg) = write_spec(
+        dir.path(),
+        "KSubLocal",
+        "---- MODULE KSubLocal ----\nEXTENDS FiniteSets, Integers\nkSubset(k, S) == { s \\in SUBSET S : Cardinality(s) = k }\nASSUME Cardinality(kSubset(2, 1..3)) = 3\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\n",
+    );
+    for b in BACKENDS {
+        let (code, v) = crate::support::check(&local_spec, &local_cfg, b, &[]);
+        assert_eq!(code, Some(0), "KSubLocal on {b}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "KSubLocal on {b}: {v}");
+    }
+}
+
+/// A local `<Module>.class` file beside the root or an imported module, or a local
+/// `tlc2/overrides/TLCOverrides.class`, is loaded by TLC's `TLAClass.loadClass` in place of
+/// the TLA+ operator definitions. Both engines refuse with exit 1 instead of silently
+/// answering from the overridden TLA+ body, and adding `<Module>.class` invalidates any
+/// cached compiled model
+#[test]
+fn local_java_module_override_class_is_refused_and_invalidates_cache() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "UserOverride",
+        "---- MODULE UserOverride ----\nEXTENDS Naturals\nVARIABLE x\nGet == TRUE\nInit == x = Get\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\n",
+    );
+    // warm the cache cleanly before any .class file exists (run() supplies the cache dir)
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&cfg),
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "warm before .class: {v}");
+    assert_eq!(counts(&v), (1, 2, 1), "warm before .class: {v}");
+    // confirm a second run hits the cache before the .class file is added
+    let hit = run(&[
+        "check",
+        arg(&spec),
+        arg(&cfg),
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ]);
+    let hv = json(&hit);
+    assert_eq!(hit.status.code(), Some(0), "cache hit before .class: {hv}");
+    assert_eq!(hv["cache"]["hit"], true, "expected warm cache hit: {hv}");
+
+    // adding UserOverride.class must invalidate the warm cache and refuse on every backend
+    let class_file = dir.path().join("UserOverride.class");
+    std::fs::write(&class_file, b"\xca\xfe\xba\xbe").unwrap();
+    let warm = run(&[
+        "check",
+        arg(&spec),
+        arg(&cfg),
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ]);
+    let wv = json(&warm);
+    assert_eq!(
+        warm.status.code(),
+        Some(1),
+        "warm jit after UserOverride.class: {wv}"
+    );
+    assert_eq!(
+        wv["result"], "stopped",
+        "warm jit after UserOverride.class: {wv}"
+    );
+    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
+        assert_eq!(code, Some(1), "UserOverride.class on {b}: {v}");
+        assert_eq!(v["result"], "stopped", "UserOverride.class on {b}: {v}");
+    }
+    std::fs::remove_file(&class_file).unwrap();
+
+    // an extended module with a sibling .class file is refused too
+    std::fs::write(
+        dir.path().join("HelperMod.tla"),
+        "---- MODULE HelperMod ----\nH == 1\n====\n",
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("HelperMod.class"), b"\xca\xfe\xba\xbe").unwrap();
+    let (ext_spec, ext_cfg) = write_spec(
+        dir.path(),
+        "UseHelper",
+        "---- MODULE UseHelper ----\nEXTENDS HelperMod\nVARIABLE x\nInit == x = H\nNext == UNCHANGED x\n====\n",
+        "INIT Init\nNEXT Next\n",
+    );
+    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = crate::support::check(&ext_spec, &ext_cfg, b, &[]);
+        assert_eq!(code, Some(1), "HelperMod.class on {b}: {v}");
+        assert_eq!(v["result"], "stopped", "HelperMod.class on {b}: {v}");
+    }
+    std::fs::remove_file(dir.path().join("HelperMod.class")).unwrap();
+
+    // tlc2/overrides/TLCOverrides.class in the spec directory is refused too
+    let overrides_dir = dir.path().join("tlc2").join("overrides");
+    std::fs::create_dir_all(&overrides_dir).unwrap();
+    std::fs::write(
+        overrides_dir.join("TLCOverrides.class"),
+        b"\xca\xfe\xba\xbe",
+    )
+    .unwrap();
+    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
+        assert_eq!(code, Some(1), "TLCOverrides.class on {b}: {v}");
+        assert_eq!(v["result"], "stopped", "TLCOverrides.class on {b}: {v}");
+    }
+    std::fs::remove_file(overrides_dir.join("TLCOverrides.class")).unwrap();
+
+    // -Dtlc2.overrides.TLCOverrides=ReviewOverrides is refused via `warpspec java` even when
+    // no `<Module>.class` or default `TLCOverrides.class` exists
+    let custom_out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args([
+            "java",
+            "-Dtlc2.overrides.TLCOverrides=ReviewOverrides",
+            "tlc2.TLC",
+            "-config",
+            arg(&cfg),
+            arg(&spec),
+        ])
+        .output()
+        .expect("run warpspec java");
+    assert_eq!(
+        custom_out.status.code(),
+        Some(1),
+        "custom -Dtlc2.overrides.TLCOverrides should be refused: stdout={} stderr={}",
+        String::from_utf8_lossy(&custom_out.stdout),
+        String::from_utf8_lossy(&custom_out.stderr),
+    );
+    let combined = format!(
+        "{}{}",
+        String::from_utf8_lossy(&custom_out.stdout),
+        String::from_utf8_lossy(&custom_out.stderr)
+    );
+    assert!(
+        combined.contains("tlc2.overrides.TLCOverrides"),
+        "expected override property in refusal message: {combined}"
+    );
+}

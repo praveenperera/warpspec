@@ -79,6 +79,9 @@ pub enum Fault {
     /// that value with its source and raises the error as a `FingerprintException`, which it
     /// keeps going past, counting every initial state.
     Sourced(String),
+    /// An undefined identifier or unassigned primed variable in evaluation (`EC.TLC_EVAL_ID_UNDEFINED`,
+    /// code 2280), which TLC exits 151 for on an initial liveness atom.
+    Undefined(String),
     /// A standard-module `EvalException` (arithmetic div-by-zero/overflow/arg errors,
     /// Sequences, FiniteSets, TLC module ops, and direct membership in `Nat`/`Int`/`STRING`/`Seq`):
     /// TLC exits 75 in Init and Init invariants, 76 in Next invariants, and 255 in Next / VIEW.
@@ -103,6 +106,7 @@ pub enum Fault {
 pub enum DeferredFault {
     Eval(String),
     Sourced(String),
+    Undefined(String),
     Module(String),
     Overflow(String),
     Assert(String),
@@ -114,6 +118,7 @@ impl DeferredFault {
         Some(match f {
             Fault::Eval(m) => Self::Eval(m.clone()),
             Fault::Sourced(m) => Self::Sourced(m.clone()),
+            Fault::Undefined(m) => Self::Undefined(m.clone()),
             Fault::Module(m) => Self::Module(m.clone()),
             Fault::Overflow(m) => Self::Overflow(m.clone()),
             Fault::Assert(m) => Self::Assert(m.clone()),
@@ -126,6 +131,7 @@ impl DeferredFault {
         match self {
             Self::Eval(m) => Fault::Eval(m.clone()),
             Self::Sourced(m) => Fault::Sourced(m.clone()),
+            Self::Undefined(m) => Fault::Undefined(m.clone()),
             Self::Module(m) => Fault::Module(m.clone()),
             Self::Overflow(m) => Fault::Overflow(m.clone()),
             Self::Assert(m) => Fault::Assert(m.clone()),
@@ -139,6 +145,10 @@ pub type R<T> = Result<T, Fault>;
 impl Fault {
     pub fn eval(m: impl Into<String>) -> Self {
         Fault::Eval(m.into())
+    }
+
+    pub fn undefined(m: impl Into<String>) -> Self {
+        Fault::Undefined(m.into())
     }
 
     /// `self` raised inside an operation of a composite value the expression being evaluated
@@ -170,7 +180,7 @@ impl Fault {
     /// set values that catch `RuntimeException` and wrap it in `FingerprintException` (exit 75).
     pub fn demote_module(self) -> Self {
         match self {
-            Fault::Module(m) | Fault::Overflow(m) => Fault::Eval(m),
+            Fault::Module(m) | Fault::Overflow(m) | Fault::Undefined(m) => Fault::Eval(m),
             other => other,
         }
     }
@@ -180,6 +190,7 @@ impl Fault {
         match self {
             Fault::Eval(m)
             | Fault::Sourced(m)
+            | Fault::Undefined(m)
             | Fault::Module(m)
             | Fault::Overflow(m)
             | Fault::Assert(m)
@@ -194,6 +205,7 @@ impl fmt::Display for Fault {
         match self {
             Fault::Eval(m)
             | Fault::Sourced(m)
+            | Fault::Undefined(m)
             | Fault::Module(m)
             | Fault::Overflow(m)
             | Fault::Assert(m) => f.write_str(m),

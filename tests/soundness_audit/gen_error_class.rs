@@ -509,3 +509,60 @@ fn membership_error_class_and_unknown_fail_closed() {
         );
     }
 }
+
+/// `BagRemove(@, t)` and `BagAdd(@, ...)` inside an `EXCEPT` on a fingerprinted state
+/// variable keep eager domains (`DomEagerness::Eager`) so the model compiles and matches TLC
+/// (2 distinct, 3 generated, depth 2), while an earlier lazy `EXCEPT` update clears the
+/// materialized guarantee so a later function constructor with a body error over `DOMAIN @`
+/// is still refused
+#[test]
+fn except_bag_updates_keep_eager_domain_and_lazy_except_update_still_refuses() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let bag_except = "---- MODULE BagExcept ----\nEXTENDS Integers, Bags, BagsExt\nVARIABLES net\nNode == {0, 1}\nInit == net = [n \\in Node |-> IF n = 0 THEN SetToBag({[q |-> 0]}) ELSE EmptyBag]\nPass(n) == \\E t \\in DOMAIN net[n] :\n             LET q == IF n = 0 THEN 1 ELSE 0\n             IN  net' = [net EXCEPT ![n] = BagRemove(@, t), ![1 - n] = BagAdd(@, [q |-> q])]\nNext == \\E n \\in Node : Pass(n)\n====\n";
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "BagExcept",
+        bag_except,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for b in [AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = check(&spec, &cfg, b, &[]);
+        assert_eq!(code, Some(0), "BagExcept on {b}: {v}");
+        assert_eq!(
+            crate::harness::counts(&v),
+            (2, 3, 2),
+            "BagExcept on {b}: {v}"
+        );
+    }
+
+    let lazy_after_except = "---- MODULE LazyAfterExcept ----\nEXTENDS Integers\nVARIABLE f\nInit == f = [n \\in {0, 1} |-> [k \\in {1} |-> 0]]\nNext == \\E n \\in {0, 1} : f' = [f EXCEPT ![0] = [s \\in SUBSET {1} |-> 0], ![n] = [k \\in DOMAIN @ |-> 1 \\div 0]]\n====\n";
+    let (p, c) = write_spec(
+        dir.path(),
+        "LazyAfterExcept",
+        lazy_after_except,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for b in ["jit", "rustc"] {
+        let (code, v) = check(&p, &c, b, &[]);
+        assert_eq!(code, Some(1), "LazyAfterExcept on {b}: {v}");
+        assert_eq!(v["result"], "stopped", "LazyAfterExcept on {b}: {v}");
+    }
+
+    // Under `KeepLazy` (e.g. `F(x)[1]` where `F` returns a tuple of a multi-bound function),
+    // TLC keeps the nested multi-bound `FcnLambdaValue` unforced so its `DOMAIN` is a lazy
+    // `SetOfTuplesValue` and the outer constructor's body `1 \div (x - x)` is never evaluated
+    // (TLC: exit 0, 2 distinct, 2 generated, depth 2). Every backend must refuse (exit 1)
+    // rather than wrongly raising exit 75
+    let keep_lazy_multi = "---- MODULE KeepLazyMulti ----\nEXTENDS Integers, FiniteSets\nVARIABLE x\nF(n) == <<[a \\in {1}, b \\in {2} |-> n]>>\nInit == x = 0\nNext == x < 1 /\\ x' = x + 1 /\\ Cardinality(DOMAIN [k \\in DOMAIN F(x)[1] |-> 1 \\div (x - x)]) = 1\n====\n";
+    let (kp, kc) = write_spec(
+        dir.path(),
+        "KeepLazyMulti",
+        keep_lazy_multi,
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for b in [AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = check(&kp, &kc, b, &[]);
+        assert_eq!(code, Some(1), "KeepLazyMulti on {b}: {v}");
+        assert_eq!(v["result"], "stopped", "KeepLazyMulti on {b}: {v}");
+    }
+}

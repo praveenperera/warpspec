@@ -203,6 +203,7 @@ const DEFERRED_SOURCED: u8 = 1;
 const DEFERRED_MODULE: u8 = 2;
 const DEFERRED_OVERFLOW: u8 = 3;
 const DEFERRED_ASSERT: u8 = 4;
+const DEFERRED_UNDEFINED: u8 = 5;
 
 const ORIG_FILTER: u8 = 0;
 const ORIG_CAP: u8 = 1;
@@ -436,6 +437,7 @@ pub(crate) fn encode_value(buf: &mut Vec<u8>, v: &Value, base_ranked: usize, fre
                         let (tag, msg) = match err {
                             DeferredFault::Eval(m) => (DEFERRED_EVAL, m.as_str()),
                             DeferredFault::Sourced(m) => (DEFERRED_SOURCED, m.as_str()),
+                            DeferredFault::Undefined(m) => (DEFERRED_UNDEFINED, m.as_str()),
                             DeferredFault::Module(m) => (DEFERRED_MODULE, m.as_str()),
                             DeferredFault::Overflow(m) => (DEFERRED_OVERFLOW, m.as_str()),
                             DeferredFault::Assert(m) => (DEFERRED_ASSERT, m.as_str()),
@@ -778,6 +780,7 @@ impl<'a> WireReader<'a> {
                         let err = match tag {
                             DEFERRED_EVAL => DeferredFault::Eval(msg),
                             DEFERRED_SOURCED => DeferredFault::Sourced(msg),
+                            DEFERRED_UNDEFINED => DeferredFault::Undefined(msg),
                             DEFERRED_MODULE => DeferredFault::Module(msg),
                             DEFERRED_OVERFLOW => DeferredFault::Overflow(msg),
                             _ => DeferredFault::Assert(msg),
@@ -2283,7 +2286,7 @@ fn fault_to_send(m: &Machine<'_>, f: Fault) -> SendFault {
 
 fn raised_of(f: &Fault) -> Option<SendRaised> {
     match f {
-        Fault::Eval(_) => Some(SendRaised::Tlc),
+        Fault::Eval(_) | Fault::Undefined(_) => Some(SendRaised::Tlc),
         Fault::Sourced(_) => Some(SendRaised::Sourced),
         Fault::Module(_) => Some(SendRaised::Module),
         Fault::Overflow(_) => Some(SendRaised::Overflow),
@@ -2689,7 +2692,9 @@ fn expand_one_parent<'p>(
                 Err((by, f)) => {
                     let cause = match &f {
                         Fault::Assert(_) => Some(NextCause::ConstraintAssert(by)),
-                        Fault::Eval(_) | Fault::Sourced(_) => Some(NextCause::ConstraintEval(by)),
+                        Fault::Eval(_) | Fault::Sourced(_) | Fault::Undefined(_) => {
+                            Some(NextCause::ConstraintEval(by))
+                        }
                         Fault::Module(_) => Some(NextCause::ConstraintModule(by)),
                         Fault::Overflow(_) => Some(NextCause::ConstraintOverflow(by)),
                         Fault::Unsupported(_) | Fault::MaybeEval(_) => None,
@@ -2874,8 +2879,12 @@ fn expand_one_parent<'p>(
                 };
             }
             let (message, cause) = match (f.fault, &f.partial) {
-                (Fault::Eval(why) | Fault::Sourced(why), Some(_)) => (why, NextCause::Incomplete),
-                (Fault::Eval(why) | Fault::Sourced(why), None) => (why, NextCause::Eval),
+                (Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why), Some(_)) => {
+                    (why, NextCause::Incomplete)
+                }
+                (Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why), None) => {
+                    (why, NextCause::Eval)
+                }
                 (Fault::Module(why), _) if f.in_compose => (why, NextCause::Composed),
                 (Fault::Module(why), _) => (why, NextCause::Module),
                 (Fault::Overflow(why), _) => (why, NextCause::Overflow),

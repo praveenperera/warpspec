@@ -1410,10 +1410,20 @@ pub fn input_key(
         // a directory that is not there holds no module, and creating it changes the key;
         // one that cannot be listed may hold modules the generator can still open
         let mut modules = Vec::new();
+        let mut classes = Vec::new();
         match std::fs::read_dir(&dir) {
             Ok(rd) => {
                 for entry in rd {
                     let path = entry.ok()?.path();
+                    if path
+                        .extension()
+                        .is_some_and(|e| e.eq_ignore_ascii_case("class"))
+                    {
+                        if path.is_file() {
+                            classes.push(path);
+                        }
+                        continue;
+                    }
                     if !path
                         .extension()
                         .is_some_and(|e| e.eq_ignore_ascii_case("tla"))
@@ -1437,6 +1447,17 @@ pub fn input_key(
             part(m.file_name()?.as_encoded_bytes());
             part(&read(&m)?);
         }
+        classes.sort();
+        part(&(classes.len() as u64).to_le_bytes());
+        for c in classes {
+            part(c.file_name()?.as_encoded_bytes());
+        }
+        let has_tlc_overrides = dir
+            .join("tlc2")
+            .join("overrides")
+            .join("TLCOverrides.class")
+            .is_file();
+        part(&[u8::from(has_tlc_overrides)]);
     }
     let content = hex(&h.finalize());
     stamps.update(content.as_bytes());

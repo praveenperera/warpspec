@@ -72,6 +72,16 @@ fn assert_interp(what: &str, tla: &str, cfg: &str, want: Verdict) {
             let (d, g, _) = counts(&v);
             assert_eq!((d, g), (distinct, generated), "{at}");
         }
+        Verdict::ErrorTrace(want_code, var, states) => {
+            assert_eq!(code, Some(want_code), "{at}");
+            let got: Vec<&str> = v["trace"]
+                .as_array()
+                .expect("trace array")
+                .iter()
+                .map(|s| s["tla"][var].as_str().expect("tla var"))
+                .collect();
+            assert_eq!(got, states, "{at}");
+        }
         Verdict::Refused => assert_eq!(code, Some(1), "{at}"),
         other => panic!("{at}: no such interpreter verdict here: {other:?}"),
     }
@@ -303,18 +313,19 @@ fn a_filter_whose_form_decides_the_answer_is_refused() {
             Verdict::Ok(4, 4),
             Verdict::Ok(4, 4),
         ),
-        // TLC fails on `1` as it builds the filter, and tier 0 refuses an error it would
-        // raise only where TLC lists the set
+        // TLC fails on `1` as it builds the filter (exit 255, 3 distinct/3 generated), which
+        // tier 0 and the interpreter reproduce while compiled backends refuse
         (
             "Fails",
             stepping("{x \\in seen : 6 \\div (x - 1) > 0} \\cup {now}", ""),
             cfg(true, ""),
-            Verdict::Refused,
-            Verdict::Refused,
+            Verdict::ErrorTrace(255, "seen", &["{}", "{0}", "{1}"]),
+            Verdict::ErrorTrace(255, "seen", &["{}", "{0}", "{1}"]),
         ),
         // the filter over an unbuilt union stays lazy, so TLC 2026.11.28 never tests its
         // predicate before `n > 5` disables the step: 1 distinct, 1 generated, no print and
-        // no error, where testing it as it stages would print or fail
+        // no error; tier 0 and the interpreter match TLC on the lazy-error case while refusing
+        // the PrintT case, and compiled backends refuse both
         (
             "PrintsUnbuilt",
             lazy_base("PrintT(x)"),
@@ -328,8 +339,8 @@ fn a_filter_whose_form_decides_the_answer_is_refused() {
             lazy_base("6 \\div (x[1] - 1) > 0"),
             "INIT Init\nNEXT Next\nCONSTANT Prune = TRUE\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n"
                 .to_string(),
-            Verdict::Refused,
-            Verdict::Refused,
+            Verdict::Ok(1, 1),
+            Verdict::Ok(1, 1),
         ),
         // TLC 2026.11.28 prints only `99`, 1 distinct and 1 generated: the filter's own
         // `PrintT`, a second use of an operator the step already ran, still refuses

@@ -95,6 +95,7 @@ pub(crate) fn ask<'p>(m: &Machine<'p>, next: &[Option<Value>], known: &mut Known
             Err(
                 f @ (Fault::Eval(_)
                 | Fault::Sourced(_)
+                | Fault::Undefined(_)
                 | Fault::Module(_)
                 | Fault::Overflow(_)
                 | Fault::Assert(_)),

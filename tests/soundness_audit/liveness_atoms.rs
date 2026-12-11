@@ -1662,3 +1662,38 @@ P == [][f[{n}]' \\in 0..6]_q
         }
     }
 }
+
+/// An initial liveness atom whose `ENABLED` body reads an unassigned primed variable
+/// (`<>~ENABLED (x' > x)`) raises `EC.TLC_EVAL_ID_UNDEFINED` (exit 151) in TLC with
+/// 1 state generated, 1 distinct, 1 left on queue, depth 1. Both the interpreter and the
+/// compiled backends agree on exit 151 so cold auto checks report 151 rather than disputing
+#[test]
+fn init_liveness_undefined_prime_exits_151() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "InitLiveUndef",
+        "---- MODULE InitLiveUndef ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == (x = 0 /\\ x' = 1) \\/ UNCHANGED x\nSpec == Init /\\ [][Next]_x\nInv == x = 0\nProp == <>~ENABLED (x' > x)\n====\n",
+        "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n",
+    );
+    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = crate::support::check(&spec, &conf, b, &[]);
+        let at = format!("InitLiveUndef on {b}: {v}");
+        assert_eq!(code, Some(151), "{at}");
+        assert_eq!(v["result"], "error", "{at}");
+        assert_eq!(v["error"]["kind"], "temporal_evaluation", "{at}");
+        if b == crate::harness::AUTO_COLD || b == "interp" {
+            let t = stop_totals(&v);
+            assert_eq!(
+                (
+                    t["generated"].as_u64(),
+                    t["distinct"].as_u64(),
+                    t["queue"].as_u64(),
+                    t["depth"].as_u64()
+                ),
+                (Some(1), Some(1), Some(1), Some(1)),
+                "{at}"
+            );
+        }
+    }
+}

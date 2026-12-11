@@ -352,6 +352,28 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
         return Err(Rejected::Spec(errors.join("\n")).into());
     }
+    let jvm = crate::startup::jvm_properties(args)?;
+    let custom_overrides = jvm.custom_override_classes();
+    if !custom_overrides.is_empty() {
+        bail!(
+            "custom Java module override property -D{}={} is set, which the generator does not execute",
+            warpspec_sema::OVERRIDES_PROPERTY,
+            custom_overrides.join(", ")
+        );
+    }
+    let mut search_dirs: Vec<std::path::PathBuf> = args.lib_first.clone();
+    if let Some(dir) = args.spec.parent() {
+        search_dirs.push(dir.to_path_buf());
+    }
+    search_dirs.extend(args.lib.iter().cloned());
+    if let Some((module, class_path)) =
+        warpspec_sema::user_module_override(checked.sources(), &search_dirs)
+    {
+        bail!(
+            "local Java module override {} overrides module {module}, which the generator does not execute",
+            class_path.display()
+        );
+    }
     let levels = checked.spec().map_or_else(HashMap::new, |spec| {
         spec.root()
             .definitions()

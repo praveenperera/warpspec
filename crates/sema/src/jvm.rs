@@ -9,6 +9,10 @@ use std::collections::BTreeMap;
 /// The Java property that makes TLC evaluate action composition (`Tool.CDOT_KEY`).
 pub const CDOT_PROPERTY: &str = "tlc2.tool.impl.Tool.cdot";
 
+/// The Java property TLC reads to discover custom `ITLCOverrides` classes
+/// (`SpecProcessor.processModuleOverrides`).
+pub const OVERRIDES_PROPERTY: &str = "tlc2.overrides.TLCOverrides";
+
 /// The Java system properties of warpspec's native profile (`warpspec check` / `tlc` / `gen`),
 /// where `\cdot` is enabled as if TLC were started with `-Dtlc2.tool.impl.Tool.cdot=true`.
 const NATIVE_PROFILE: &[(&str, &str)] = &[(CDOT_PROPERTY, "true")];
@@ -161,5 +165,18 @@ impl JvmProperties {
             (JvmProfile::Native, None) => None,
             (JvmProfile::Java, None) => Some("the Java command line did not set it".into()),
         }
+    }
+
+    /// Custom Java override-index class names configured via `-Dtlc2.overrides.TLCOverrides=...`,
+    /// excluding empty entries and the default `tlc2.overrides.TLCOverrides` (whose local `.class`
+    /// file is checked separately by [`crate::shadow::user_module_override`]).
+    pub fn custom_override_classes(&self) -> Vec<&str> {
+        let Some(val) = self.given.get(OVERRIDES_PROPERTY) else {
+            return Vec::new();
+        };
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        val.split(sep)
+            .filter(|s| !s.is_empty() && *s != OVERRIDES_PROPERTY)
+            .collect()
     }
 }

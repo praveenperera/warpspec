@@ -514,11 +514,14 @@ impl<'p> Recorder<'p> {
                     return Err(err.fault().clone());
                 }
             }
-            let sourced0 = matches!(err0.fault(), Fault::Sourced(_));
-            if let Some(&(other, _)) = certain
-                .iter()
-                .find(|(_, e)| matches!(e.fault(), Fault::Sourced(_)) != sourced0)
-            {
+            let class_of = |f: &Fault| {
+                (
+                    matches!(f, Fault::Sourced(_)),
+                    matches!(f, Fault::Undefined(_)),
+                )
+            };
+            let class0 = class_of(err0.fault());
+            if let Some(&(other, _)) = certain.iter().find(|(_, e)| class_of(e.fault()) != class0) {
                 return Err(Fault::unsupported(format!(
                     "errors evaluating the liveness atoms {} and {} on an initial state, whose \
                      TLC replay behavior differs and which may be reached in either order",
@@ -1525,6 +1528,7 @@ fn enabled<'p>(
             Err(
                 Fault::Eval(why)
                 | Fault::Sourced(why)
+                | Fault::Undefined(why)
                 | Fault::Module(why)
                 | Fault::Overflow(why)
                 | Fault::Assert(why),

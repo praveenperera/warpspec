@@ -1650,6 +1650,28 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
                 o => o,
             })
         }
+        // TLC's UserValue.compareTo orders Nat < Int, equal same-kind UserValues, and Seq(S) by S
+        (Value::Lazy(x), Value::Lazy(y))
+            if matches!(
+                (&**x, &**y),
+                (
+                    Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_),
+                    Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_)
+                )
+            ) =>
+        {
+            match (&**x, &**y) {
+                (Lazy::Nat, Lazy::Nat)
+                | (Lazy::Int, Lazy::Int)
+                | (Lazy::Strings, Lazy::Strings) => Ok(Ordering::Equal),
+                (Lazy::Nat, Lazy::Int) => Ok(Ordering::Less),
+                (Lazy::Int, Lazy::Nat) => Ok(Ordering::Greater),
+                (Lazy::Seq(s), Lazy::Seq(t)) => cmp(s, t, budget),
+                _ => Err(Fault::module(format!(
+                    "Attempted to compare {a} with the value:\n{b}"
+                ))),
+            }
+        }
         (Value::Lazy(_), _) | (_, Value::Lazy(_)) if a.is_set() && b.is_set() => {
             let (x, y) = (a.members(budget)?, b.members(budget)?);
             match x.len().cmp(&y.len()) {
@@ -1965,6 +1987,7 @@ fn lazy_eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             (Lazy::Nat, Lazy::Nat) | (Lazy::Int, Lazy::Int) | (Lazy::Strings, Lazy::Strings) => {
                 Ok(true)
             }
+            (Lazy::Nat, Lazy::Int) | (Lazy::Int, Lazy::Nat) => Ok(false),
             (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t, budget),
             _ => Err(unlisted_eq(a, b)),
         },
@@ -2847,6 +2870,7 @@ fn normalize_in_place(v: &mut Value, budget: Budget<'_>) -> R<()> {
     let listed = materialize(l, budget).map_err(|f| match f {
         Fault::Eval(why)
         | Fault::Sourced(why)
+        | Fault::Undefined(why)
         | Fault::Module(why)
         | Fault::Overflow(why)
         | Fault::Assert(why) => Fault::maybe_eval(format!(
@@ -3310,6 +3334,7 @@ fn unsorted(r: R<()>, what: &str) -> R<()> {
     r.map_err(|f| match f {
         Fault::Eval(why)
         | Fault::Sourced(why)
+        | Fault::Undefined(why)
         | Fault::Module(why)
         | Fault::Overflow(why)
         | Fault::Assert(why) => Fault::maybe_eval(format!(
@@ -3430,7 +3455,9 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         // TLC's SetCupValue.toSetEnum / size wraps any RuntimeException from listing a
         // side (such as a SetPredValue dividing by zero) in FingerprintException (exit 75)
         let sourced = |f: Fault| match f {
-            Fault::Module(m) | Fault::Assert(m) | Fault::Overflow(m) => Fault::Sourced(m),
+            Fault::Module(m) | Fault::Assert(m) | Fault::Overflow(m) | Fault::Undefined(m) => {
+                Fault::Sourced(m)
+            }
             other => other,
         };
         let ma = a.members_for_enum(budget).map_err(sourced)?;

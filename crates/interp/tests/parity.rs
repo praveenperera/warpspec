@@ -2937,6 +2937,7 @@ Prop == <>(1 \div x = 0)
                 atom: "Prop: state predicate 0".into(),
                 message: "The second argument of \\div is 0.".into(),
                 reported: Some(warpspec_interp::InitReported::Invariant("Inv".into())),
+                undefined: false,
                 totals: warpspec_interp::InitTotals::SoFar,
             },
             "{label}"

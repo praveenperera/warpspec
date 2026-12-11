@@ -20,7 +20,10 @@ pub mod shadow;
 pub mod spec_processor;
 
 pub use cfg::{Cfg, CfgBase, CfgError, ParsedCfg, ScopedValue, Table, cfg_models, cfg_names};
-pub use jvm::{CDOT_PROPERTY, JvmProfile, JvmProperties, JvmPropertyError, is_jvm_owned_property};
+pub use jvm::{
+    CDOT_PROPERTY, JvmProfile, JvmProperties, JvmPropertyError, OVERRIDES_PROPERTY,
+    is_jvm_owned_property,
+};
 pub use level::{Level, LevelSemantics, MAX_SPLIT_DEPTH, MAX_UNFOLD_DEPTH, java_min_level};
 pub use order::{
     Atom, Interner, MadeAt, NameOrder, NameRanks, TlcNameOrder, model_type, name_cmp, sort_fields,
@@ -28,6 +31,6 @@ pub use order::{
 pub use scopes::{DeclId, ModuleId, Node, Scopes, Sym, SymKind};
 pub use shadow::{
     JAVA_DIFFERS, JAVA_STANDARD, Loaded, PROOF, PROOF_OR_REALS, STANDARD, STANDARD_OPS,
-    same_module_text,
+    same_module_text, user_module_override,
 };
 pub use spec_processor::{OverrideEntry, OverrideKind, ResolvedOverride, SpecProcessor};

@@ -130,6 +130,8 @@ pub enum Java {
     BitNot,
     BitShiftR,
     AreConnectedIn,
+    /// FiniteSetsExt's kSubset, which TLC's Java returns as a lazy KSubsetValue
+    KSubset,
 }
 
 /// What evaluating an operator does beyond computing its value
@@ -234,6 +236,7 @@ const TABLE: &[(&str, &str, Java, usize)] = &[
     ("Bitwise", "Not", Java::BitNot, 1),
     ("Bitwise", "shiftR", Java::BitShiftR, 2),
     ("Graphs", "AreConnectedIn", Java::AreConnectedIn, 3),
+    ("FiniteSetsExt", "kSubset", Java::KSubset, 2),
 ];
 
 impl Java {
@@ -288,7 +291,8 @@ impl Java {
         match self {
             Atoi | ToCbor | ChiSquare | SetToSeq | SetToSeqs | NodeOfRingNetwork | PointOnLine
             | DyadicReduce | ConnectedComponents | LongestCommonPrefix | IsABag | IsInjective
-            | TlcDefer | BitAnd | BitOr | BitXor | BitNot | BitShiftR | AreConnectedIn => true,
+            | TlcDefer | BitAnd | BitOr | BitXor | BitNot | BitShiftR | AreConnectedIn
+            | KSubset => true,
             // these build strings the check may not have interned yet, or apply operators
             // that may, or depend on `-fp` / search state
             ToJson | ToJsonArray | ToJsonObject | FromCbor | SvgElemToString | TlcModelValue
@@ -349,7 +353,7 @@ impl Java {
             | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs | DyadicReduce
             | ConnectedComponents | CausalOrder | LongestCommonPrefix | IsABag | IsInjective
             | AssertError | TlcDefer | TlcFp | CounterExample | ToTrace | BitAnd | BitOr
-            | BitXor | BitNot | BitShiftR | AreConnectedIn => Reach::Pure,
+            | BitXor | BitNot | BitShiftR | AreConnectedIn | KSubset => Reach::Pure,
         }
     }
 }
@@ -520,7 +524,7 @@ const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
 /// into its own result record, whose Java text tier 0 does not reproduce
 fn caught(op: Java, f: Fault) -> Fault {
     match f {
-        Fault::Eval(m) | Fault::Assert(m) => Fault::unsupported(format!(
+        Fault::Eval(m) | Fault::Undefined(m) | Fault::Assert(m) => Fault::unsupported(format!(
             "{}'s argument failing ({m}), which TLC's Java reports in its result as the Java exception's text",
             op.name()
         )),
@@ -555,6 +559,12 @@ impl<'p> Machine<'p> {
             Java::TlcCache => return self.tlc_cache(args, env, cx),
             Java::PickSuccessor => return self.pick_successor(args, env, cx),
             Java::ToTrace => return self.to_trace_arg(args, env, cx),
+            Java::KSubset => {
+                return Err(Fault::unsupported(
+                    "FiniteSetsExt!kSubset is implemented by TLC in Java as a lazy KSubsetValue, \
+                     which the interpreter does not evaluate",
+                ));
+            }
             _ => {}
         }
         let vals = args
@@ -2373,6 +2383,7 @@ impl<'p> Machine<'p> {
             Err(
                 Fault::Eval(m)
                 | Fault::Sourced(m)
+                | Fault::Undefined(m)
                 | Fault::Module(m)
                 | Fault::Overflow(m)
                 | Fault::Assert(m),

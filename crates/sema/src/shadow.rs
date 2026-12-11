@@ -6,6 +6,7 @@
 //! that moves no token may differ) or refused — never silently replaced by the built-in.
 
 use std::fmt;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use warpspec_syntax::SourceFile;
@@ -239,6 +240,59 @@ pub fn modified_java_bundled_in<'a>(
             }
             for inst in &file.module.instantiated {
                 queue.push(&inst.name);
+            }
+        }
+    }
+    None
+}
+
+/// Checks whether any loaded module in `files` has a local Java override class
+/// (`<Module>.class`) or `tlc2/overrides/TLCOverrides.class` in `search_dirs` (or beside
+/// any loaded module's `.tla` file), which TLC's `TLAClass.loadClass` loads in place of
+/// TLA+ operator definitions. Returns `Some((module_or_class, class_path))` for the first
+/// local `.class` override found.
+pub fn user_module_override(
+    files: &[SourceFile],
+    search_dirs: &[PathBuf],
+) -> Option<(String, PathBuf)> {
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut push_dir = |dir: &Path| {
+        let candidate = if dir.as_os_str().is_empty() {
+            PathBuf::from(".")
+        } else {
+            dir.to_path_buf()
+        };
+        if !dirs.contains(&candidate) {
+            dirs.push(candidate);
+        }
+    };
+    for dir in search_dirs {
+        push_dir(dir);
+    }
+    for file in files {
+        if let Some(parent) = file.path.as_deref().and_then(Path::parent) {
+            push_dir(parent);
+        }
+    }
+    for dir in &dirs {
+        for rel in [
+            Path::new("tlc2")
+                .join("overrides")
+                .join("TLCOverrides.class"),
+            PathBuf::from("tlc2.overrides.TLCOverrides.class"),
+        ] {
+            let candidate = dir.join(rel);
+            if candidate.is_file() {
+                return Some(("tlc2.overrides.TLCOverrides".to_string(), candidate));
+            }
+        }
+    }
+    for file in files {
+        let filename = format!("{}.class", file.name);
+        for dir in &dirs {
+            let candidate = dir.join(&filename);
+            if candidate.is_file() {
+                return Some((file.name.to_string(), candidate));
             }
         }
     }

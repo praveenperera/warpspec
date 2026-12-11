@@ -1377,7 +1377,12 @@ fn verdict(
         },
         // TLC raises an error on an initial state while it computes them, exiting 75
         V::InitPropertyError { atom, .. } => Verdict::Error(EvalError::InitAtom(atom)),
-        V::InitTemporalError { atom, reported, .. } => Verdict::Error(EvalError::InitTemporal {
+        V::InitTemporalError {
+            atom,
+            reported,
+            undefined,
+            ..
+        } => Verdict::Error(EvalError::InitTemporal {
             atom,
             reported: reported.map(|r| match r {
                 warpspec_interp::InitReported::Invariant(n) => {
@@ -1387,7 +1392,7 @@ fn verdict(
                     crate::outcome::InitReported::Property(n)
                 }
             }),
-            raised: None,
+            raised: undefined.then_some(Raised::Undefined),
         }),
         V::InvariantError {
             invariant,

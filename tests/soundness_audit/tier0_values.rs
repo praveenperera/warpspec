@@ -389,3 +389,42 @@ fn a_non_boolean_constraint_on_an_initial_state_keeps_tlcs_totals() {
         assert_eq!(totals, [json!(1), json!(0), json!(0)], "{backend}: {v}");
     }
 }
+
+/// TLC's `UserValue.compareTo` orders `Nat < Int` (and `Nat /= Int`), so normalizing
+/// `{{Nat}, {Int}}` inside `CHOOSE` succeeds without enumerating `Nat` or `Int` (TLC: exit 0,
+/// 1 distinct, 2 generated, depth 1)
+#[test]
+fn choose_over_nat_and_int_sets_matches_tlc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let (spec, cfg) = crate::support::write_spec(
+        dir.path(),
+        "NatIntChoose",
+        "---- MODULE NatIntChoose ----\nEXTENDS Integers\nVARIABLE x\nInit == x = TRUE\nNext == UNCHANGED x\nInv == \\A i \\in CHOOSE j \\in {{Nat}, {Int}} : \\E k \\in j : -1 \\in k : -4 \\in i\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for b in [crate::harness::AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, v) = crate::support::check(&spec, &cfg, b, &[]);
+        assert_eq!(code, Some(0), "NatIntChoose on {b}: {v}");
+        assert_eq!(
+            crate::harness::counts(&v),
+            (1, 2, 1),
+            "NatIntChoose on {b}: {v}"
+        );
+    }
+
+    let (neq_spec, neq_cfg) = crate::support::write_spec(
+        dir.path(),
+        "NatNeqInt",
+        "---- MODULE NatNeqInt ----\nEXTENDS Integers\nVARIABLE x\nInit == x = TRUE\nNext == UNCHANGED x\nInv == Nat /= Int /\\ Int /= Nat\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    for b in [crate::harness::AUTO_COLD, "interp"] {
+        let (code, v) = crate::support::check(&neq_spec, &neq_cfg, b, &[]);
+        assert_eq!(code, Some(0), "NatNeqInt on {b}: {v}");
+        assert_eq!(
+            crate::harness::counts(&v),
+            (1, 2, 1),
+            "NatNeqInt on {b}: {v}"
+        );
+    }
+}

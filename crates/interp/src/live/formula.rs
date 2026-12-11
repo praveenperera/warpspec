@@ -329,6 +329,7 @@ fn const_quant_instances<'p>(
                 Fault::Eval(_)
                 | Fault::Assert(_)
                 | Fault::Sourced(_)
+                | Fault::Undefined(_)
                 | Fault::Module(_)
                 | Fault::Overflow(_),
             ) => return Ok(None),
@@ -346,6 +347,7 @@ fn const_quant_instances<'p>(
             Fault::Eval(_)
             | Fault::Assert(_)
             | Fault::Sourced(_)
+            | Fault::Undefined(_)
             | Fault::Module(_)
             | Fault::Overflow(_),
         ) => Ok(None),
@@ -1060,7 +1062,9 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
             }
             match m.eval(&b.set, env, &Ctx::CONSTANT) {
                 Ok(v) => sets.push(v),
-                Err(Fault::Eval(_) | Fault::Assert(_)) => return Err(not_constant()),
+                Err(Fault::Eval(_) | Fault::Undefined(_) | Fault::Assert(_)) => {
+                    return Err(not_constant());
+                }
                 Err(u) => return Err(PlanError::Fault(u)),
             }
         }
@@ -1071,7 +1075,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
             Ok(true)
         })
         .map_err(|f| match f {
-            Fault::Eval(_) | Fault::Assert(_) => not_constant(),
+            Fault::Eval(_) | Fault::Undefined(_) | Fault::Assert(_) => not_constant(),
             u => PlanError::Fault(u),
         })?;
         Ok(out)
@@ -1081,7 +1085,9 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         match self.eval_quiet(e, env) {
             Ok(Value::Bool(b)) => ConstValue::Bool(b),
             Ok(v) => ConstValue::Raised(TableauError::NotBoolean(v.describe().to_string())),
-            Err(Fault::Eval(m) | Fault::Assert(m)) => ConstValue::Raised(TableauError::Eval(m)),
+            Err(Fault::Eval(m) | Fault::Undefined(m) | Fault::Assert(m)) => {
+                ConstValue::Raised(TableauError::Eval(m))
+            }
             // what tier 0 cannot evaluate is refused where the part is checked
             // ([`Host::probe`]), before it could become an atom
             Err(_) => ConstValue::Unknown,
@@ -1105,6 +1111,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
             | Err(
                 Fault::Eval(_)
                 | Fault::Sourced(_)
+                | Fault::Undefined(_)
                 | Fault::Module(_)
                 | Fault::Overflow(_)
                 | Fault::Assert(_),

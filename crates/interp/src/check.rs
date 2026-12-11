@@ -172,6 +172,7 @@ pub enum Verdict {
         atom: String,
         message: String,
         reported: Option<InitReported>,
+        undefined: bool,
         totals: InitTotals,
     },
     /// Evaluating a `[][A]_v` conjunct of a PROPERTY on a step raised an error, which TLC
@@ -282,6 +283,9 @@ enum Raised {
     /// TLC's own error raised inside an operation of a composite value the expression built
     /// ([`Fault::Sourced`]), which TLC's second pass raises as a `FingerprintException`
     Sourced,
+    /// An undefined identifier or unassigned primed variable (`EC.TLC_EVAL_ID_UNDEFINED`, 2280),
+    /// which TLC exits 151 for on an initial liveness atom
+    Undefined,
     /// A standard module's error, such as `x \div 0`, which those operations never raise as a
     /// `FingerprintException`, as their operands are values already
     Module,
@@ -303,6 +307,7 @@ impl Raised {
         match f {
             Fault::Eval(_) => Some(Raised::Tlc),
             Fault::Sourced(_) => Some(Raised::Sourced),
+            Fault::Undefined(_) => Some(Raised::Undefined),
             Fault::Module(_) => Some(Raised::Module),
             Fault::Overflow(_) => Some(Raised::Overflow),
             Fault::Assert(_) => Some(Raised::Assert),
@@ -314,7 +319,7 @@ impl Raised {
     /// for a value that is no Boolean, which TLC finds past the evaluation
     fn kind(self) -> Option<RaisedKind> {
         match self {
-            Raised::Tlc | Raised::Sourced => Some(RaisedKind::Core),
+            Raised::Tlc | Raised::Sourced | Raised::Undefined => Some(RaisedKind::Core),
             Raised::Module | Raised::Overflow => Some(RaisedKind::Module),
             Raised::Assert => Some(RaisedKind::Assert),
             Raised::NotBoolean => None,
@@ -325,9 +330,14 @@ impl Raised {
     /// `all` initial states, none when the interpreter could not compute them all
     fn totals(self, k: u64, all: Option<u64>) -> InitTotals {
         match (self, all) {
-            (Raised::Module | Raised::Overflow | Raised::Assert | Raised::NotBoolean, _) => {
-                InitTotals::SoFar
-            }
+            (
+                Raised::Undefined
+                | Raised::Module
+                | Raised::Overflow
+                | Raised::Assert
+                | Raised::NotBoolean,
+                _,
+            ) => InitTotals::SoFar,
             (Raised::Sourced, Some(n)) => InitTotals::Replayed(n),
             // either reading gives the same count when the error is on the last state
             (Raised::Tlc, Some(n)) if n == k => InitTotals::SoFar,
@@ -1049,6 +1059,7 @@ pub(crate) fn run_startup<'a>(
                 | Err(
                     Fault::Eval(_)
                     | Fault::Sourced(_)
+                    | Fault::Undefined(_)
                     | Fault::Module(_)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
@@ -1100,6 +1111,7 @@ pub(crate) fn run_startup<'a>(
             Err(
                 Fault::Eval(why)
                 | Fault::Sourced(why)
+                | Fault::Undefined(why)
                 | Fault::Module(why)
                 | Fault::Overflow(why)
                 | Fault::Assert(why),
@@ -1120,6 +1132,7 @@ fn stop(f: Fault) -> Stop {
         Fault::Unsupported(w) => Stop::Unsupported(w),
         Fault::Eval(w)
         | Fault::Sourced(w)
+        | Fault::Undefined(w)
         | Fault::Module(w)
         | Fault::Overflow(w)
         | Fault::Assert(w) => Stop::MaybeEval(format!("an evaluation error outside a state: {w}")),
@@ -1162,6 +1175,7 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
                 Err(
                     Fault::Eval(_)
                     | Fault::Sourced(_)
+                    | Fault::Undefined(_)
                     | Fault::Module(_)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
@@ -1236,6 +1250,7 @@ fn run_with<'a>(
                 | Err(
                     Fault::Eval(_)
                     | Fault::Sourced(_)
+                    | Fault::Undefined(_)
                     | Fault::Module(_)
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
@@ -1364,6 +1379,7 @@ fn run_with<'a>(
             Err(
                 Fault::Eval(why)
                 | Fault::Sourced(why)
+                | Fault::Undefined(why)
                 | Fault::Module(why)
                 | Fault::Overflow(why)
                 | Fault::Assert(why),
@@ -2875,7 +2891,9 @@ impl<'m, 'p> Search<'m, 'p> {
             Ok(_) => {}
             Err(f) => match f.fault {
                 // Init's own error stops TLC's first pass, before a second one could place it
-                Fault::Eval(message) | Fault::Sourced(message) if f.partial.is_some() => {
+                Fault::Eval(message) | Fault::Sourced(message) | Fault::Undefined(message)
+                    if f.partial.is_some() =>
+                {
                     let partial = f.partial.unwrap();
                     let last = (Rc::from(partial.vars), None, false);
                     let t = self.render_with(&[], Some(&last), Head::InitIncomplete)?;
@@ -2902,6 +2920,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 Fault::Eval(message)
                 | Fault::Sourced(message)
+                | Fault::Undefined(message)
                 | Fault::Module(message)
                 | Fault::Overflow(message)
                 | Fault::Assert(message) => {
@@ -3209,8 +3228,12 @@ impl<'m, 'p> Search<'m, 'p> {
             let (message, cause) = match (f.fault, &f.partial) {
                 (Fault::Unsupported(w), _) => return Err(Fault::Unsupported(w)),
                 (Fault::MaybeEval(w), _) => return Err(Fault::MaybeEval(w)),
-                (Fault::Eval(why) | Fault::Sourced(why), Some(_)) => (why, NextCause::Incomplete),
-                (Fault::Eval(why) | Fault::Sourced(why), None) => (why, NextCause::Eval),
+                (Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why), Some(_)) => {
+                    (why, NextCause::Incomplete)
+                }
+                (Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why), None) => {
+                    (why, NextCause::Eval)
+                }
                 (Fault::Module(why), _) if f.in_compose => (why, NextCause::Composed),
                 (Fault::Module(why), _) => (why, NextCause::Module),
                 (Fault::Overflow(why), _) => (why, NextCause::Overflow),
@@ -4665,7 +4688,7 @@ impl<'m, 'p> Search<'m, 'p> {
         &mut self,
         atom: String,
         message: String,
-        _pass1_raised: Raised,
+        pass1_raised: Raised,
         level: &mut BudgetedVec<u32>,
     ) -> R<(Verdict, Option<Trace>)> {
         enum Pass2 {
@@ -4917,7 +4940,9 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         if let Err(f) = res {
             return match f.fault {
-                Fault::Eval(message) | Fault::Sourced(message) if f.partial.is_some() => {
+                Fault::Eval(message) | Fault::Sourced(message) | Fault::Undefined(message)
+                    if f.partial.is_some() =>
+                {
                     let partial = f.partial.unwrap();
                     let last = (Rc::from(partial.vars), None, false);
                     let t = self.render_with(&[], Some(&last), Head::InitIncomplete)?;
@@ -4933,6 +4958,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
                 Fault::Eval(msg)
                 | Fault::Sourced(msg)
+                | Fault::Undefined(msg)
                 | Fault::Module(msg)
                 | Fault::Overflow(msg)
                 | Fault::Assert(msg) => {
@@ -4956,6 +4982,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 atom,
                 message,
                 reported,
+                undefined: pass1_raised == Raised::Undefined,
                 totals: InitTotals::SoFar,
             },
             None,
@@ -5040,7 +5067,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 return broken(why, NextCause::ConstraintNotBoolean(by));
             }
             Err((by, Fault::Assert(why))) => return broken(why, NextCause::ConstraintAssert(by)),
-            Err((by, Fault::Eval(why) | Fault::Sourced(why))) => {
+            Err((by, Fault::Eval(why) | Fault::Sourced(why) | Fault::Undefined(why))) => {
                 return broken(why, NextCause::ConstraintEval(by));
             }
             Err((by, Fault::Module(why))) => return broken(why, NextCause::ConstraintModule(by)),
@@ -5298,12 +5325,14 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         if let Err(f) = res {
             let kind = match (&f.fault, &f.partial) {
-                (Fault::Eval(_) | Fault::Sourced(_), None) => Some(RaisedKind::Core),
+                (Fault::Eval(_) | Fault::Sourced(_) | Fault::Undefined(_), None) => {
+                    Some(RaisedKind::Core)
+                }
                 (Fault::Module(_), _) => Some(RaisedKind::Module),
                 (Fault::Assert(_), _) => Some(RaisedKind::Assert),
                 // an incomplete successor, or a result outside TLC's integers, which no run
                 // against TLC has shown the replay's exit for
-                (Fault::Eval(_) | Fault::Sourced(_), Some(_))
+                (Fault::Eval(_) | Fault::Sourced(_) | Fault::Undefined(_), Some(_))
                 | (Fault::Overflow(_) | Fault::Unsupported(_) | Fault::MaybeEval(_), _) => None,
             };
             return match (&phase, kind) {
@@ -5559,7 +5588,9 @@ impl<'m, 'p> Search<'m, 'p> {
                     Raised::Assert => NextCause::Assert,
                     Raised::Module => NextCause::Module,
                     Raised::Overflow => NextCause::Overflow,
-                    Raised::Tlc | Raised::Sourced | Raised::NotBoolean => NextCause::Eval,
+                    Raised::Tlc | Raised::Sourced | Raised::Undefined | Raised::NotBoolean => {
+                        NextCause::Eval
+                    }
                 };
                 (
                     Verdict::ActionPropertyError {

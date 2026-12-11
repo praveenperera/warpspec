@@ -784,6 +784,29 @@ fn load_inner(
         };
         return Err(unsupported(msg));
     }
+    let custom_overrides = opts.jvm.custom_override_classes();
+    if !custom_overrides.is_empty() {
+        return Err(unsupported(format!(
+            "custom Java module override property -D{}={} is set, which the interpreter does not execute",
+            warpspec_sema::OVERRIDES_PROPERTY,
+            custom_overrides.join(", ")
+        )));
+    }
+    if snapshot_modules.is_none() {
+        let mut search_dirs: Vec<PathBuf> = opts.lib_first.clone();
+        if let Some(dir) = spec.parent() {
+            search_dirs.push(dir.to_path_buf());
+        }
+        search_dirs.extend(opts.libs.iter().cloned());
+        if let Some((module, class_path)) =
+            warpspec_sema::user_module_override(checked.sources(), &search_dirs)
+        {
+            return Err(unsupported(format!(
+                "local Java module override {} overrides module {module}, which the interpreter does not execute",
+                class_path.display()
+            )));
+        }
+    }
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
     // the selections every loaded module writes
     let mut selections = lower::Selections::default();

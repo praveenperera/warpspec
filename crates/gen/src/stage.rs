@@ -2251,6 +2251,7 @@ pub struct Memo {
 pub(crate) struct ExceptMeta {
     pub(crate) at_lazy: Option<LazyDom>,
     pub(crate) at_origins: OriginTree,
+    pub(crate) at_materialized: bool,
     pub(crate) rhs_lazy: Option<Option<LazyDom>>,
     pub(crate) rhs_orig: Option<OriginTree>,
 }
@@ -2763,6 +2764,9 @@ pub struct Frame<'a> {
     origins: OriginTree,
     /// Known TLC set representation of a `Bind::Val` set binding, if any
     set_rep: Option<SetRep>,
+    /// Whether every function held directly or nested inside a `Bind::Val` / `Bind::At`
+    /// binding is guaranteed materialized (`FcnRcdValue` / `TupleValue` / `RecordValue`) in TLC
+    deep_materialized: bool,
 }
 
 pub type Env<'a> = Option<Rc<Frame<'a>>>;
@@ -3142,6 +3146,23 @@ fn bind_with_origins<'a>(env: &Env<'a>, name: &str, b: Bind<'a>, origins: Origin
     bind_with_meta(env, name, b, origins, None, None)
 }
 
+fn bind_at_val<'a>(env: &Env<'a>, v: V, deep_materialized: bool) -> Env<'a> {
+    let id = FRAMES.with(|n| {
+        n.set(n.get() + 1);
+        n.get()
+    });
+    Some(Rc::new(Frame {
+        name: "@".to_string(),
+        b: Bind::Val(v),
+        written: None,
+        up: env.clone(),
+        id,
+        origins: OriginTree::default(),
+        set_rep: None,
+        deep_materialized,
+    }))
+}
+
 fn bind_with_meta<'a>(
     env: &Env<'a>,
     name: &str,
@@ -3162,6 +3183,7 @@ fn bind_with_meta<'a>(
         id,
         origins,
         set_rep,
+        deep_materialized: false,
     }))
 }
 
@@ -23583,6 +23605,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         prev_ups: &'a [(Vec<PathEl>, Ast)],
         path: &'a [PathEl],
         e: &'a Ast,
+        at_materialized: bool,
     ) -> R<(V, Option<LazyDom>, OriginTree)> {
         let mut keys = Vec::with_capacity(path.len());
         for el in path {
@@ -23607,6 +23630,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let prev_except = cx.except_meta.replace(Box::new(ExceptMeta {
             at_lazy: leaf_lazy,
             at_origins: leaf_orig,
+            at_materialized,
             rhs_lazy: None,
             rhs_orig: None,
         }));
@@ -23676,7 +23700,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         doms: &[ExceptDom],
     ) -> R<V> {
         let Some((key, rest)) = keys.split_first() else {
-            let env2 = bind(env, "@", Bind::Val(v));
+            let at_mat = cx.except_meta.as_deref().is_some_and(|m| m.at_materialized);
+            let env2 = bind_at_val(env, v, at_mat);
             let out = self.ev(cx, &env2, e)?;
             if let Some(meta) = cx.except_meta.as_deref_mut() {
                 meta.rhs_lazy = Some(cx.lazy_dom.take());
@@ -25547,11 +25572,17 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut v = self.ev(cx, env, f)?;
         let mut lazy = cx.lazy_dom.take();
         let mut orig = std::mem::take(&mut cx.fn_origins);
+        let mut deep_mat = self.is_deeply_materialized(Some(cx), env, f, 32);
         for (i, (path, x)) in ups.iter().enumerate() {
-            let (v2, l2, o2) = self.except(cx, env, v, lazy, orig, f, &ups[..i], path, x)?;
+            let (v2, l2, o2) =
+                self.except(cx, env, v, lazy, orig, f, &ups[..i], path, x, deep_mat)?;
             v = v2;
             lazy = l2;
             orig = o2;
+            if deep_mat {
+                let env_at = bind_at_val(env, V::C(CV::Bool(false)), true);
+                deep_mat = self.is_deeply_materialized(Some(cx), &env_at, x, 32);
+            }
         }
         cx.lazy_dom = lazy;
         cx.fn_origins = if holds_no_fn(&v) {
@@ -28076,6 +28107,156 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         })
     }
 
+    /// Whether `cx` reads an already-fingerprinted state whose variables TLC has
+    /// deep-fingerprinted (forcing every nested `FcnLambdaValue` to `FcnRcdValue`)
+    fn is_fingerprinted_state(&self, cx: Option<&Cx>) -> bool {
+        cx.is_some_and(|cx| {
+            !cx.primed && !cx.init && cx.over.is_none() && !cx.pre_fingerprint && !self.has_view
+        })
+    }
+
+    /// Whether every function held directly or nested inside the value of `a` is guaranteed
+    /// to be materialized (`FcnRcdValue` / `TupleValue` / `RecordValue`) in TLC rather than an
+    /// unforced `FcnLambdaValue`
+    fn is_deeply_materialized(
+        &self,
+        cx: Option<&Cx>,
+        env: &Env<'a>,
+        a: &'a Ast,
+        depth: u32,
+    ) -> bool {
+        let Some(depth) = depth.checked_sub(1) else {
+            return false;
+        };
+        match a {
+            Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::Neg(_) => true,
+            Ast::Prefix("~" | "-", _) => true,
+            Ast::Bin(
+                "+" | "-" | "*" | "\\div" | "%" | "^" | "<" | ">" | "<=" | ">=" | "=" | "/="
+                | "/\\" | "\\/" | "=>" | "<=>" | "\\in" | "\\notin" | "\\subseteq" | "..",
+                ..,
+            ) => true,
+            Ast::Bin(":>" | "@@" | "\\o", x, y) => {
+                self.is_deeply_materialized(cx, env, x, depth)
+                    && self.is_deeply_materialized(cx, env, y, depth)
+            }
+            Ast::Tuple(xs) | Ast::SetEnum(xs) => xs
+                .iter()
+                .all(|x| self.is_deeply_materialized(cx, env, x, depth)),
+            Ast::Record(fs) => fs
+                .iter()
+                .all(|(_, x)| self.is_deeply_materialized(cx, env, x, depth)),
+            Ast::App(f, _) | Ast::Field(f, _) => self.is_deeply_materialized(cx, env, f, depth),
+            Ast::Except(base, ups) => {
+                if !self.is_deeply_materialized(cx, env, base, depth) {
+                    return false;
+                }
+                let env_at = bind_at_val(env, V::C(CV::Bool(false)), true);
+                ups.iter()
+                    .all(|(_, rhs)| self.is_deeply_materialized(cx, &env_at, rhs, depth))
+            }
+            Ast::FuncCons(bounds, body) => {
+                // Under `EvalControl.KeepLazy` (e.g. inside `F(x)[1]`), TLC keeps a
+                // `FcnLambdaValue` unforced: `FcnLambdaValue.getDomain()` returns the bound's
+                // domain directly only for a single formal group (`params.length() == 1`), and
+                // returns a lazy `SetOfTuplesValue` for multi-argument domains.
+                let [b] = bounds.as_slice() else {
+                    return false;
+                };
+                if !(b.tuple || b.names.len() == 1)
+                    || !self
+                        .set_rep_at(cx, env, &b.set, depth)
+                        .is_some_and(SetRep::reducible)
+                {
+                    return false;
+                }
+                let mut fenv = env.clone();
+                let b_mat = self.is_deeply_materialized(cx, env, &b.set, depth);
+                for name in &b.names {
+                    let id = FRAMES.with(|n| {
+                        n.set(n.get() + 1);
+                        n.get()
+                    });
+                    fenv = Some(Rc::new(Frame {
+                        name: name.clone(),
+                        b: Bind::Val(V::C(CV::Bool(false))),
+                        written: None,
+                        up: fenv,
+                        id,
+                        origins: OriginTree::default(),
+                        set_rep: None,
+                        deep_materialized: b_mat,
+                    }));
+                }
+                self.is_deeply_materialized(cx, &fenv, body, depth)
+            }
+            Ast::If(_, x, y) => {
+                self.is_deeply_materialized(cx, env, x, depth)
+                    && self.is_deeply_materialized(cx, env, y, depth)
+            }
+            Ast::Case(arms, other) => {
+                arms.iter()
+                    .all(|(_, x)| self.is_deeply_materialized(cx, env, x, depth))
+                    && other
+                        .as_deref()
+                        .is_none_or(|o| self.is_deeply_materialized(cx, env, o, depth))
+            }
+            Ast::Let(defs, body) => {
+                let e2 = self.bind_let(env, defs);
+                self.is_deeply_materialized(cx, &e2, body, depth)
+            }
+            Ast::Apply(n, args) => {
+                self.user_call(env, n, args)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|(body, call_env)| {
+                        self.is_deeply_materialized(cx, &call_env, body, depth)
+                    })
+            }
+            Ast::At => lookup_frame(env, "@").is_some_and(|fr| match &fr.b {
+                Bind::Val(_) => fr.deep_materialized,
+                Bind::Lazy(body, e, _) => self.is_deeply_materialized(cx, e, body, depth),
+                Bind::At(ExceptVal::Val(_)) => fr.deep_materialized,
+                Bind::At(ExceptVal::LazyCons { .. } | ExceptVal::Branches(_)) | Bind::Op(..) => {
+                    false
+                }
+            }),
+            Ast::Ident(n) => {
+                if let Some(fr) = lookup_frame(env, n) {
+                    return match &fr.b {
+                        Bind::Val(v) => {
+                            fr.deep_materialized
+                                || matches!(
+                                    v,
+                                    V::I(_)
+                                        | V::B(_)
+                                        | V::C(
+                                            CV::Int(_) | CV::Bool(_) | CV::Str(_) | CV::Model(_)
+                                        )
+                                )
+                        }
+                        Bind::Lazy(body, e, _) | Bind::Op([], _, body, e) => {
+                            self.is_deeply_materialized(cx, e, body, depth)
+                        }
+                        Bind::At(_) | Bind::Op(..) => false,
+                    };
+                }
+                let Some(r) = self.resolve_subst(n) else {
+                    return false;
+                };
+                if self.vars.iter().any(|v| v == r) {
+                    return self.is_fingerprinted_state(cx);
+                }
+                if self.consts.contains_key(r) {
+                    return true;
+                }
+                self.nullary_body(env, n)
+                    .is_some_and(|(body, e)| self.is_deeply_materialized(cx, &e, body, depth))
+            }
+            _ => false,
+        }
+    }
+
     /// How TLC holds `DOMAIN f`, reached through definitions and call arguments: `TupleValue`
     /// (`Interval`), `RecordValue` (`Enum`), materialized `FcnRcdValue` (`EnumOrInterval`), or
     /// an unforced `FcnLambdaValue`'s own domain (`Lazy` for multi-argument domains)
@@ -28091,8 +28272,32 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             const MAX_NAMES: usize = 32;
             let (mut cur, mut cur_env) = (f, env.clone());
             for _ in 0..MAX_NAMES {
+                if matches!(cur, Ast::At) {
+                    let fr = lookup_frame(&cur_env, "@")?;
+                    match &fr.b {
+                        Bind::Val(v) => {
+                            return match v {
+                                V::Rec(..) | V::C(CV::Rec(..)) => Some(SetRep::Enum),
+                                V::Seq(..) | V::Tup(..) | V::C(CV::Tup(..)) => {
+                                    Some(SetRep::Interval)
+                                }
+                                _ if fr.deep_materialized => Some(SetRep::EnumOrInterval),
+                                _ => None,
+                            };
+                        }
+                        Bind::Lazy(a, e, _) => {
+                            cur = a;
+                            cur_env = e.clone();
+                            continue;
+                        }
+                        Bind::At(ExceptVal::Val(_)) if fr.deep_materialized => {
+                            return Some(SetRep::EnumOrInterval);
+                        }
+                        _ => return None,
+                    }
+                }
                 let Ast::Ident(n) = cur else {
-                    return None;
+                    return self.fn_dom_rep_at(cx, &cur_env, cur, depth);
                 };
                 if let Some(fr) = lookup_frame(&cur_env, n) {
                     match &fr.b {
@@ -28102,6 +28307,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                                 V::Seq(..) | V::Tup(..) | V::C(CV::Tup(..)) => {
                                     Some(SetRep::Interval)
                                 }
+                                _ if fr.deep_materialized => Some(SetRep::EnumOrInterval),
                                 _ => None,
                             };
                         }
@@ -28123,19 +28329,15 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     // An unprimed state variable from an already-fingerprinted state has had
                     // any FcnLambdaValue forced by fingerPrint() -> toFcnRcd(), unless VIEW
                     // may omit it from fingerprinting.
-                    let fingerprinted = cx.is_some_and(|cx| {
-                        !cx.primed
-                            && !cx.init
-                            && cx.over.is_none()
-                            && !cx.pre_fingerprint
-                            && !self.has_view
-                    });
-                    return fingerprinted.then_some(SetRep::EnumOrInterval);
+                    return self
+                        .is_fingerprinted_state(cx)
+                        .then_some(SetRep::EnumOrInterval);
                 }
                 if let Some(c) = self.consts.get(r) {
                     return match c {
                         CV::Rec(_) => Some(SetRep::Enum),
                         CV::Tup(_) => Some(SetRep::Interval),
+                        CV::Fun(_) => Some(SetRep::EnumOrInterval),
                         _ => None,
                     };
                 }
@@ -28144,6 +28346,25 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return None;
         };
         Some(match f {
+            Ast::At => {
+                let fr = lookup_frame(&env, "@")?;
+                match &fr.b {
+                    Bind::Val(v) => match v {
+                        V::Rec(..) | V::C(CV::Rec(..)) => SetRep::Enum,
+                        V::Seq(..) | V::Tup(..) | V::C(CV::Tup(..)) => SetRep::Interval,
+                        _ if fr.deep_materialized => SetRep::EnumOrInterval,
+                        _ => return None,
+                    },
+                    Bind::Lazy(a, e, _) => return self.fn_dom_rep_at(cx, e, a, depth),
+                    Bind::At(ExceptVal::Val(_)) if fr.deep_materialized => SetRep::EnumOrInterval,
+                    _ => return None,
+                }
+            }
+            Ast::App(base, _) | Ast::Field(base, _)
+                if self.is_deeply_materialized(cx, &env, base, depth) =>
+            {
+                SetRep::EnumOrInterval
+            }
             Ast::Tuple(_) | Ast::Bin("\\o", ..) => SetRep::Interval,
             Ast::Record(_) => SetRep::Enum,
             Ast::Bin(":>" | "@@", ..) => SetRep::EnumOrInterval,
