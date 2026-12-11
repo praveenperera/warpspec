@@ -1,8 +1,8 @@
 //! The translation of a model function to Cranelift IR
 //!
-//! Every call is inlined: the generated models mark their functions `#[inline(always)]` and
-//! none recurses, so a reference parameter becomes an alias of the caller's place rather than
-//! a pointer. A local lives in Cranelift variables, one per scalar leaf, which
+//! Calls with mutable references bind the caller's places inline. Recursive and
+//! large value helpers use private calls with a pointer to the image's import table.
+//! A local lives in Cranelift variables, one per scalar leaf, which
 //! cranelift-frontend's SSA construction keeps in registers. Only a local written through an
 //! index not known at compile time, or read through one over a large array (here or in a
 //! callee that takes it by reference), lives in a stack slot instead; a small array read
@@ -23,7 +23,7 @@ use cranelift_codegen::ir::{
     Type, Value, types,
 };
 use cranelift_frontend::{FunctionBuilder, Switch, Variable};
-use warpspec_lir::analysis::{in_memory, leaf_count, pure_within};
+use warpspec_lir::analysis::{CallMode, call_modes, in_memory, leaf_count, pure_within};
 use warpspec_lir::ir::{
     ArenaFn, Arg, BinOp, Block as LBlock, Const, ConstVal, Expr, ExprKind, Func, HostFn, Int,
     Intrinsic, Local, Module, Pass, Place, SinkCall, Stmt, Ty, UnOp,
@@ -126,6 +126,7 @@ fn leaf_ints(t: &Ty, out: &mut Vec<Option<Int>>) {
 /// local lives
 pub(crate) struct ModuleCx<'m> {
     funcs: HashMap<&'m str, &'m Func>,
+    modes: HashMap<&'m str, CallMode>,
     consts: HashMap<&'m str, &'m Const>,
     /// Each aggregate constant's index among the image's data
     data: HashMap<String, u32>,
@@ -161,6 +162,7 @@ impl<'m> ModuleCx<'m> {
         let mem = in_memory(m, PICK_LIMIT);
         Ok(ModuleCx {
             funcs,
+            modes: call_modes(m),
             consts,
             data,
             mem,
@@ -228,6 +230,15 @@ struct Mem {
 }
 
 impl Mem {
+    fn pointer(v: Value) -> Self {
+        Self {
+            base: Base::Ptr(v),
+            dynoff: None,
+            off: 0,
+            flags: MemFlagsData::trusted(),
+        }
+    }
+
     fn at(self, off: u64) -> R<Mem> {
         let off = i64::from(self.off) + i64::try_from(off).map_err(|_| "offset overflow")?;
         Ok(Mem {
@@ -242,6 +253,12 @@ impl Mem {
 enum Loc {
     Vars(Vars),
     Mem(Mem),
+}
+
+/// A value argument captures its value immediately, a reference captures its place
+enum Bound {
+    Val(Val),
+    Loc(Loc),
 }
 
 /// What a place-like expression reads
@@ -284,19 +301,55 @@ struct Tr<'a, 'b> {
     /// Blocks some branch targets
     reached: HashSet<ir::Block>,
     sink: Option<Value>,
+    imports: Option<Value>,
     gvs: HashMap<String, ir::GlobalValue>,
     grow_sig: Option<ir::SigRef>,
     i128_sig: Option<ir::SigRef>,
 }
 
-/// Translates `f`, which `b` builds, every call inlined; `ctx` says its signature starts with
-/// a context pointer it ignores
+/// The host passes a context for model entries. Private calls pass the import table
+/// instead, then arguments, the optional sink, and storage for an aggregate result
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Entry {
+    Export { ctx: bool },
+    Internal,
+}
+
+// the native x86 ABI cannot take an i128 directly without LLVM extensions
+fn register_type(t: &Ty) -> Option<Type> {
+    scalar_type(t).filter(|t| t.bits() <= 64)
+}
+
+fn indirect(t: &Ty) -> bool {
+    *t != Ty::Unit && register_type(t).is_none()
+}
+
+pub(crate) fn internal_signature(f: &Func, syms: &Syms) -> Signature {
+    let mut sig = Signature::new(syms.call_conv());
+    let ptr = AbiParam::new(types::I64);
+    sig.params.push(ptr);
+    for p in &f.params {
+        let t = &f.locals[p.local.0 as usize].ty;
+        sig.params
+            .push(AbiParam::new(register_type(t).unwrap_or(types::I64)));
+    }
+    if f.sink {
+        sig.params.push(ptr);
+    }
+    if indirect(&f.ret) {
+        sig.params.push(ptr);
+    } else if let Some(t) = scalar_type(&f.ret) {
+        sig.returns.push(AbiParam::new(t));
+    }
+    sig
+}
+
 pub(crate) fn translate<'a>(
     cx: &'a ModuleCx<'a>,
     syms: &'a mut Syms,
     b: FunctionBuilder<'_>,
     f: &'a Func,
-    ctx: bool,
+    abi: Entry,
 ) -> R<()> {
     let config = syms.isa().frontend_config();
     let mut t = Tr {
@@ -308,48 +361,49 @@ pub(crate) fn translate<'a>(
         dead_mark: 0,
         reached: HashSet::new(),
         sink: None,
+        imports: None,
         gvs: HashMap::new(),
         grow_sig: None,
         i128_sig: None,
     };
-    t.entry(f, ctx)?;
+    t.entry(f, abi)?;
     t.b.seal_all_blocks();
     t.b.finalize(config);
     Ok(())
 }
 
 impl<'a> Tr<'a, '_> {
-    fn entry(&mut self, f: &'a Func, ctx: bool) -> R<()> {
+    fn entry(&mut self, f: &'a Func, abi: Entry) -> R<()> {
         let entry = self.b.create_block();
         self.b.append_block_params_for_function_params(entry);
         self.b.switch_to_block(entry);
         self.b.seal_block(entry);
-        let params = self.b.block_params(entry)[usize::from(ctx)..].to_vec();
+        let params = self.b.block_params(entry);
+        let params = match abi {
+            Entry::Export { ctx } => &params[usize::from(ctx)..],
+            Entry::Internal => {
+                self.imports = Some(params[0]);
+                &params[1..]
+            }
+        }
+        .to_vec();
         let ret = self.b.create_block();
         let ret_vars = self.declare_ret(&f.ret)?;
         self.push_frame(f, ret, ret_vars.clone())?;
         for (p, &v) in f.params.iter().zip(&params) {
             let ty = self.local_ty(p.local)?;
-            let loc = match p.pass {
-                Pass::Value => {
-                    let loc = self.new_local(p.local, ty)?;
-                    self.write(&loc, ty, Val::S(v))?;
-                    loc
-                }
-                Pass::Ref | Pass::RefMut => {
-                    // Read in place through plain loads, neither copied into variables at
-                    // entry nor marked readonly or movable: either would let the egraph hoist
-                    // every switch arm's work on the state out of the successor loop,
-                    // computing all of it for every state. Alias analysis still merges
-                    // repeated loads of a word between the sink's stores
-                    let flags = MemFlagsData::trusted();
-                    Loc::Mem(Mem {
-                        base: Base::Ptr(v),
-                        dynoff: None,
-                        off: 0,
-                        flags,
-                    })
-                }
+            let by_pointer = match abi {
+                Entry::Internal => register_type(ty).is_none(),
+                Entry::Export { .. } => p.pass != Pass::Value,
+            };
+            let loc = if by_pointer {
+                // plain loads keep the egraph from hoisting every switch arm's work
+                // on the state out of the successor loop
+                Loc::Mem(Mem::pointer(v))
+            } else {
+                let loc = self.new_local(p.local, ty)?;
+                self.write(&loc, ty, Val::S(v))?;
+                loc
             };
             self.frame_mut().locals[p.local.0 as usize] = Some(loc);
         }
@@ -365,7 +419,12 @@ impl<'a> Tr<'a, '_> {
                 Some(v) => {
                     let val = self.read_vars(v);
                     let mut leaves = Vec::new();
-                    val.leaves(&mut leaves);
+                    if abi == Entry::Internal && indirect(&f.ret) {
+                        let out = *params.last().ok_or("missing result pointer")?;
+                        self.store(Mem::pointer(out), &f.ret, val)?;
+                    } else {
+                        val.leaves(&mut leaves);
+                    }
                     self.b.ins().return_(&leaves);
                 }
                 None => {
@@ -1804,9 +1863,6 @@ impl<'a> Tr<'a, '_> {
             .get(func)
             .copied()
             .ok_or_else(|| format!("a call of unknown function {func}"))?;
-        if self.frames.iter().any(|fr| fr.f.name == f.name) {
-            return Err(format!("a recursive call of {func}"));
-        }
         if args.len() != f.params.len() {
             return Err(format!(
                 "{func}: {} arguments for {} parameters",
@@ -1814,42 +1870,39 @@ impl<'a> Tr<'a, '_> {
                 f.params.len()
             ));
         }
-        enum Bound {
-            Val(Val),
-            Loc(Loc),
+        let outlined = self.cx.modes[func] == CallMode::Outlined;
+        if !outlined && self.frames.iter().any(|fr| fr.f.name == f.name) {
+            return Err(format!("a recursive reference call of {func}"));
         }
         let mut bound = Vec::new();
         for (a, p) in args.iter().zip(&f.params) {
-            bound.push(match (a, p.pass) {
-                (Arg::Value(_), Pass::RefMut) => {
+            let ty = &f.locals[p.local.0 as usize].ty;
+            bound.push(match a {
+                Arg::Value(_) if p.pass == Pass::RefMut => {
                     return Err(format!("{func}: a value for a &mut parameter"));
                 }
-                (Arg::Value(x), _) => Bound::Val(self.eval(x)?),
-                (Arg::Place(pl), Pass::Value) => {
-                    let (loc, t) = self.place(pl)?;
-                    Bound::Val(self.read(&loc, &t)?)
-                }
-                (Arg::Place(pl), pass) => {
-                    if pass == Pass::RefMut {
+                Arg::Value(x) if x.ty == *ty => Bound::Val(self.eval(x)?),
+                Arg::Value(_) => return Err(format!("{func}: incompatible value argument")),
+                Arg::Place(pl) => {
+                    if p.pass == Pass::RefMut {
                         self.writable(pl)?;
                     }
-                    let (loc, t) = self.place(pl)?;
-                    // the callee reads and writes the place as its parameter's type
-                    let want =
-                        f.locals
-                            .get(p.local.0 as usize)
-                            .map(|d| &d.ty)
-                            .ok_or_else(|| {
-                                format!("{func}: parameter local {} undeclared", p.local.0)
-                            })?;
-                    if t != *want {
+                    let (loc, actual) = self.place(pl)?;
+                    if actual != *ty {
                         return Err(format!(
-                            "{func}: a reference to a {t:?} for a parameter of type {want:?}"
+                            "{func}: a reference to a {actual:?} for a parameter of type {ty:?}"
                         ));
                     }
-                    Bound::Loc(loc)
+                    if p.pass == Pass::Value {
+                        Bound::Val(self.read(&loc, ty)?)
+                    } else {
+                        Bound::Loc(loc)
+                    }
                 }
             });
+        }
+        if outlined {
+            return self.outlined(f, bound);
         }
         let ret = self.b.create_block();
         let ret_vars = self.declare_ret(&f.ret)?;
@@ -1875,6 +1928,48 @@ impl<'a> Tr<'a, '_> {
             Some(v) => self.read_vars(v),
             None => Val::Unit,
         })
+    }
+
+    fn outlined(&mut self, f: &'a Func, args: Vec<Bound>) -> R<Val> {
+        let mut vals = vec![self.import_table()];
+        for (arg, p) in args.into_iter().zip(&f.params) {
+            let ty = &f.locals[p.local.0 as usize].ty;
+            let v = match arg {
+                Bound::Val(v) => v,
+                Bound::Loc(loc) => self.read(&loc, ty)?,
+            };
+            vals.push(if register_type(ty).is_none() {
+                let slot = self.slot(ty)?;
+                self.store(slot, ty, v)?;
+                self.addr(&slot)
+            } else {
+                v.s()?
+            });
+        }
+        if f.sink {
+            vals.push(self.sink.ok_or("missing sink for internal call")?);
+        }
+        let result = if indirect(&f.ret) {
+            let slot = self.slot(&f.ret)?;
+            vals.push(self.addr(&slot));
+            Some(slot)
+        } else {
+            None
+        };
+        let signature = self.b.import_signature(internal_signature(f, self.syms));
+        let name = self.syms.internal(self.b.func, &f.name)?;
+        let callee = self.b.import_function(ir::ExtFuncData {
+            name,
+            signature,
+            colocated: true,
+            patchable: false,
+        });
+        let call = self.b.ins().call(callee, &vals);
+        match result {
+            Some(slot) => self.load(slot, &f.ret),
+            None if f.ret == Ty::Unit => Ok(Val::Unit),
+            None => Ok(Val::S(self.b.inst_results(call)[0])),
+        }
     }
 
     fn sink_call(&mut self, s: &'a SinkCall) -> R<()> {
@@ -1997,9 +2092,10 @@ impl<'a> Tr<'a, '_> {
         Ok(())
     }
 
-    /// The address of `import`, read from the image's import table
-    fn import(&mut self, import: Import) -> Value {
-        let slot = self.syms.import_slot(import);
+    fn import_table(&mut self) -> Value {
+        if let Some(table) = self.imports {
+            return table;
+        }
         let gv = match self.gvs.get(IMPORTS_GV) {
             Some(gv) => *gv,
             None => {
@@ -2008,7 +2104,12 @@ impl<'a> Tr<'a, '_> {
                 gv
             }
         };
-        let table = self.b.ins().symbol_value(types::I64, gv);
+        self.b.ins().symbol_value(types::I64, gv)
+    }
+
+    fn import(&mut self, import: Import) -> Value {
+        let slot = self.syms.import_slot(import);
+        let table = self.import_table();
         // the loader writes the table before the code first runs, and never again
         let fl = MemFlagsData::trusted()
             .with_readonly(true)

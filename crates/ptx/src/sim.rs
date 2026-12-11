@@ -29,7 +29,6 @@ use crate::kernels::{
     shfl64, store_state, tid, update,
 };
 use crate::lower::{DataSet, ModuleCx, PrunedCodes, R, Sink, Val, translate};
-use crate::wide;
 
 const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
 
@@ -72,7 +71,7 @@ pub(crate) fn module(m: &Module, target: Target) -> R<Ptx> {
         replay(w),
         init_codes(w),
     ];
-    let mut all = wide::helper_funcs(&data.helpers);
+    let mut all = data.functions(&cx)?;
     all.extend(funcs);
     Ok(Ptx {
         version: target.ptx_version(),

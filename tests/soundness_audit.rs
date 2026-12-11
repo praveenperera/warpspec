@@ -264,6 +264,8 @@ mod effect_order;
 mod init_tlc_order;
 #[path = "soundness_audit/intern_order.rs"]
 mod intern_order;
+#[path = "soundness_audit/intern_unlift.rs"]
+mod intern_unlift;
 
 #[path = "soundness_audit/lazy_sets.rs"]
 mod lazy_sets;

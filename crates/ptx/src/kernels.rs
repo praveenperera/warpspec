@@ -36,7 +36,6 @@ use crate::isa::{
 };
 use crate::lower::{DataSet, ModuleCx, PrunedCodes, R, Sink, Val, fold_first_failure, translate};
 use crate::trace::Slots;
-use crate::wide;
 
 pub(crate) const ERR_INVARIANT: u64 = warpspec_abi::ERR_INVARIANT;
 pub(crate) const ERR_FRONTIER_FULL: u64 = warpspec_abi::ERR_FRONTIER_FULL;
@@ -136,9 +135,7 @@ pub(crate) fn module(m: &Module, target: Target, ordered_seed: bool) -> R<Ptx> {
         funcs.push(k.expand_sym(&mut data)?);
         funcs.push(k.sym_commit());
     }
-    // a function is declared before the first call to it: callees come first already, and
-    // the 128-bit helpers, which call no model code, before them all
-    let mut all = wide::helper_funcs(&data.helpers);
+    let mut all = data.functions(&cx)?;
     all.extend(funcs);
     Ok(Ptx {
         version: target.ptx_version(),

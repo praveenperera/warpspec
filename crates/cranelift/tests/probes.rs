@@ -244,15 +244,17 @@ fn errors_name_the_item_and_the_reason() {
     .expect("read the model");
     let lower = |extra: &str| warpspec_lir::lower(&format!("{base}\n{extra}")).expect("lowers");
 
-    // every call is inlined, so recursion cannot compile; the path of calls leads to it
     let m = lower(
-        "fn down(x: u64) -> u64 { if x == 0 { return 0; } down(x - 1) }\n\
-         fn p_rec(a: u64, b: u64) -> u64 { down(a) + b }",
+        "fn down(x: &mut u64) -> u64 { if *x == 0 { return 0; } *x -= 1; down(x) }\n\
+         fn p_rec(mut a: u64, b: u64) -> u64 { down(&mut a) + b }",
     );
     let e = compile_functions(&m, &["p_rec"])
         .err()
-        .expect("recursion fails");
-    assert_eq!(e.to_string(), "p_rec: down: a recursive call of down");
+        .expect("recursive mutable alias");
+    assert_eq!(
+        e.to_string(),
+        "p_rec: down: a recursive reference call of down"
+    );
 
     let e = compile_functions(&m, &["p_missing"])
         .err()

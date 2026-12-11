@@ -130,3 +130,39 @@ fn a_file_compiled_for_another_cpu_target_is_refused() {
     assert!(err.contains("not this host's"), "{err}");
     assert_eq!(decode(&bytes, b"key").expect("intact"), a);
 }
+
+#[test]
+fn private_recursion_keeps_the_arena_and_sink_after_loading() {
+    let src = r"
+pub const W: usize = 1;
+pub const CHECK_DEADLOCK: bool = false;
+pub const INIT_GENERATED: u64 = 1;
+pub const INV_EVAL_ERROR: u32 = 1 << 30;
+pub const INV_OVERFLOW: u32 = 1 << 29;
+pub type State = [u64; W];
+static ARENA: () = ();
+
+fn visit<S: Sink>(n: u64, sink: &mut S) -> u32 {
+    if n == 0 { return 0; }
+    let b = gm::boolean(arena(), n % 2 == 0);
+    let bit = gm::get_bool(arena(), b);
+    sink.generated();
+    sink.emit(&[n * 2 + bit.0 as u64]);
+    1 + visit(n - 1, sink)
+}
+pub fn successors<S: Sink>(s: &State, sink: &mut S) -> u32 { visit(s[0], sink) }
+pub fn invariants_hold(s: &State) -> u32 { 0 }
+pub fn fingerprint(s: &State) -> u64 { s[0] }
+";
+    let m = warpspec_lir::lower(src).expect("lower");
+    let a = Artifact {
+        model: ModelImage::compile(&m, false).expect("compile"),
+        live: None,
+    };
+    let bytes = a.encode(b"calls").unwrap();
+    let loaded = decode(&bytes, b"calls").unwrap().model.load(None).unwrap();
+    let mut out = StateBuf::new(1);
+    assert_eq!(loaded.successors(&[3], &mut out), 3);
+    assert_eq!(out.generated_count(), 3);
+    assert_eq!(out.words(), &[6, 5, 2]);
+}

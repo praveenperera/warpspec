@@ -39,7 +39,6 @@ use crate::kernels::{
     ret_with, slot_of, store_state, tid, update,
 };
 use crate::lower::{DataSet, ModuleCx, PrunedCodes, R, Sink, Val, translate, translate_out};
-use crate::wide;
 
 /// The recording's control words, u64s: generated, generated in the model, unused, error
 /// bits, the most of `u32::MAX - failed invariant code`, then the next state id and the real
@@ -319,7 +318,7 @@ pub(crate) fn module(m: &Module, target: Target) -> R<Ptx> {
         let p = Prod::new(c, chk, &live);
         funcs.extend(Sweep::ALL.iter().map(|&s| p.sweep(s)));
     }
-    let mut all = wide::helper_funcs(&data.helpers);
+    let mut all = data.functions(&cx)?;
     all.extend(funcs);
     Ok(Ptx {
         version: target.ptx_version(),
