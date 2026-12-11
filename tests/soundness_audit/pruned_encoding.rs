@@ -382,17 +382,24 @@ fn an_effects_condition_reads_no_value_past_its_encoding() {
 /// and dropped the division's check. TLC 2026.11.28 divides by zero on the full sequence
 /// (exit 255) before the later guard `z > 0` disables the step or the CONSTRAINT prunes it,
 /// where the compiled checks passed. They now read the length the `Append` gives, so every
-/// run stops with TLC's error on its one-state trace
+/// run stops with TLC's error on its one-state trace. A membership in `[1..16 -> 0..15]`
+/// folded false by the capacity alike, and now stops on the cut, which widens to TLC's error
 #[test]
 fn a_length_past_its_field_folds_no_check() {
     let head = "VARIABLES s, z\nTypeOK == s \\in Seq(0..15) /\\ z \\in 0..3\nKeep == Len(s) <= 15\n\
                 Init == s = [i \\in 1..15 |-> 0] /\\ z = 0";
     let step = "Next == s' = Append(s, 1) /\\ z' = 1 \\div (Len(s') - 16)";
     let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n";
-    for (name, rest) in [("LenGuarded", " /\\ z > 0"), ("LenStored", "")] {
+    let tested = "Next == LET a == Append(s, 1) IN s' = a\n    \
+                  /\\ z' = (IF a \\in [1..16 -> 0..15] THEN 1 \\div 0 ELSE 0) /\\ z > 0";
+    for (name, next) in [
+        ("LenGuarded", format!("{step} /\\ z > 0")),
+        ("LenStored", step.to_string()),
+        ("LenTested", tested.to_string()),
+    ] {
         let dir = tempfile::tempdir().expect("a temp dir");
         let tla = format!(
-            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\n{head}\n{step}{rest}\n====\n"
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\n{head}\n{next}\n====\n"
         );
         let assert_tlc = |at: &str, code: Option<i32>, v: &Value| {
             assert_eq!(code, Some(255), "{at}: {v}");
@@ -415,7 +422,14 @@ fn a_length_past_its_field_folds_no_check() {
 /// decides it on every run
 #[test]
 fn a_guard_reads_the_full_length_of_a_cut_append() {
-    for (name, x_cap, want) in [("GuardKept", 1, (2, 3, 2)), ("GuardPruned", 0, (1, 2, 1))] {
+    let checked = "INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT TypeOK\n";
+    // with no invariant to check, nothing widens a step the cut's own check might prune
+    let unchecked = "INIT Init\nNEXT Next\nCONSTRAINT Bound\n";
+    for (name, x_cap, want, cfg) in [
+        ("GuardKept", 1, (2, 3, 2), checked),
+        ("GuardPruned", 0, (1, 2, 1), checked),
+        ("GuardKeptBare", 1, (2, 3, 2), unchecked),
+    ] {
         let dir = tempfile::tempdir().expect("a temp dir");
         let tla = format!(
             "---- MODULE {name} ----\nEXTENDS Integers, Sequences\nVARIABLES s, x\n\
@@ -423,7 +437,6 @@ fn a_guard_reads_the_full_length_of_a_cut_append() {
              Next == Len(Append(s, 1)) > 12 /\\ UNCHANGED s /\\ x' = 1\n\
              Bound == Len(s) <= 12 /\\ x <= {x_cap}\nTypeOK == s \\in Seq(Int)\n====\n"
         );
-        let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Bound\nINVARIANT TypeOK\n";
         let assert_tlc = |at: &str, code: Option<i32>, v: &Value| {
             assert_eq!(code, Some(0), "{at}: {v}");
             assert_eq!(crate::harness::counts(v), want, "{at}: {v}");

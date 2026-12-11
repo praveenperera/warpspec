@@ -6834,6 +6834,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                     unreachable!()
                 };
                 if n > cap.unwrap() {
+                    // a cut sequence holds more than its capacity, so the fold stops there
+                    cx.raise_cuts_read_by(c);
                     return Ok(C(CV::Bool(false)));
                 }
                 let len = self.seq_len(cx, t, c);
@@ -7114,6 +7116,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                         FcnRepr::Tuple
                     };
                     let other_repr = repr_of(other);
+                    // the lengths listed stop at the capacity, which a cut sequence passes
+                    cx.raise_cuts_read_by(c);
                     // the lengths whose domain 1..len TLC stops on
                     let stops: Vec<usize> = (0..=cap)
                         .filter(|&l| {
@@ -7160,6 +7164,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 };
                 let n = g.len();
                 if n > cap.unwrap() {
+                    // a cut sequence holds more than its capacity, so the fold stops there
+                    cx.raise_cuts_read_by(c);
                     return Ok(Tri::val(no()));
                 }
                 let len = self.seq_len(cx, t, c);
@@ -11607,6 +11613,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             // TLC compares the domain 1..Len(s) with d, which stops on a length whose domain
             // has d's size but a member it cannot compare with d's
             FcnSet::Fcns(C(d), c) => {
+                // the lengths listed stop at the capacity, which a cut sequence passes
+                cx.raise_cuts_read_by(code);
                 let len = self.seq_len(cx, t, code);
                 let mut acc = C(CV::Bool(false));
                 for n in 0..=cap {
@@ -12628,6 +12636,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     fn seq_in(&self, cx: &mut Cx, t: &Ty, c: &str, sets: &[V]) -> R<V> {
         let (_, _, cap) = Self::seq_parts(t);
         if sets.len() > cap {
+            // a cut sequence holds more than its capacity, so the fold stops there
+            cx.raise_cuts_read_by(c);
             return Ok(V::C(CV::Bool(false)));
         }
         let len = self.seq_len(cx, t, c);
@@ -19709,6 +19719,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 let Ty::Seq { cap, .. } = &**t else {
                     unreachable!()
                 };
+                // the elements read stop at the capacity, which a cut sequence passes
+                cx.raise_cuts_read_by(c);
                 let len = self.seq_len(cx, t, c);
                 let mut els = Vec::new();
                 for k in 1..=cap.unwrap() {
@@ -20459,8 +20471,14 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             }
             if empty {
                 // TLC computes every bound's domain before it enumerates any, so an error in
-                // one past an empty domain, or a domain it cannot enumerate, is still raised
-                let s = self.ev(cx, env, &b.set)?;
+                // one past an empty domain, or a domain it cannot enumerate or sort, is still
+                // raised, evaluated as the domain of a bound that binds
+                let s = if b.tuple {
+                    self.ev(cx, env, &b.set)?
+                } else {
+                    self.eval_set_with_written(cx, env, &b.set)?.0
+                };
+                cx.fn_origins.clear();
                 self.enumerable_past_empty(&s)?;
                 sets.push(V::C(CV::Set(vec![])));
                 metas.push(BoundMeta::default());
@@ -20498,9 +20516,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             return match tlc_enumerable_class(s) {
                 TlcEnumerableClass::Enumerable if self.parts_enumerable(s) => Ok(()),
                 TlcEnumerableClass::NonEnumerable => non_enumerable(),
-                _ => Err(format!(
-                    "a quantifier domain past an empty one, {s:?}, that TLC may not enumerate"
-                )),
+                _ => Err(
+                    "a quantifier domain past an empty one, built at run time, whose \
+                          members TLC may not enumerate"
+                        .to_string(),
+                ),
             };
         };
         if c.tlc_enumerable_class() != TlcEnumerableClass::Enumerable {

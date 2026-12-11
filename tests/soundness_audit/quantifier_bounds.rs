@@ -46,6 +46,13 @@ fn a_domain_past_an_empty_one_is_still_enumerated() {
         &Tlc::Refused,
         &stop,
     );
+    // TLC sorts the members of a domain past the empty one too, and cannot compare 1 with "a"
+    assert_bound(
+        "PastEmptyMixed",
+        "\\A i \\in {}, j \\in {1, \"a\"} : TRUE",
+        &Tlc::Refused,
+        &stop,
+    );
     // a product built at run time fails TLC's enumeration or not by its parts in order,
     // which the compiled checks do not settle, so they refuse it
     assert_bound(
