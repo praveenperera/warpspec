@@ -17662,9 +17662,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     /// Whether SANY levels `e` constant with the arguments `env` binds in place of their
     /// parameters, as TLC asks of each argument of a call it may split Next into
-    /// (`Tool.getActionsAppl`), whatever value `e` folds to
+    /// (`Tool.getActionsAppl`), whatever value `e` folds to or the cfg replaces a name in it with
     pub fn is_constant_level(&self, e: &'a Ast, env: &Env<'a>) -> bool {
-        crate::level::Levels(self).sany(e, env) == crate::level::Level::Constant
+        crate::level::DeclaredLevels(self).sany(e, env) == crate::level::Level::Constant
     }
 
     /// Whether `e` is at most a state predicate as SANY levels it with the arguments `env`

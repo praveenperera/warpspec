@@ -660,6 +660,45 @@ fn dfid_checks_a_successor_before_a_later_constraint_raises() {
     }
 }
 
+/// SANY levels the name the module declares, not the cfg's replacement for it, so a CONSTANT
+/// or a constant definition the cfg replaces with one that reads x still splits `Step(K)`
+/// into A1 and A2 (`Tool.getActionsAppl`), and A1's false invariant stops the search before
+/// A2 raises. TLC 2026.11.28, `-workers 1 -dfid 2` and `-dfid 3`: exit 12, trace x = 0, x = 1
+#[test]
+fn dfid_splits_a_call_by_the_names_the_module_declares() {
+    for (name, defs) in [
+        (
+            "DfidReplacedConstant",
+            "CONSTANT K\nA1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2\nArg == IF TRUE THEN 0 ELSE x",
+        ),
+        (
+            "DfidReplacedDefinition",
+            "K == 0\nA1 == x' = 1\nA2 == x' = <<1>>[x + 2]\nStep(p) == A1 \\/ A2\nArg == IF TRUE THEN 0 ELSE x",
+        ),
+    ] {
+        let c = Case {
+            defs,
+            inv: "x # 1".to_string(),
+            cfg: "CONSTANT K <- Arg\n",
+            ..case(name, "Step(K)", &[], (0, 0))
+        };
+        let (tla, cfg) = spec(&c);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let (p, f) = write_spec(dir.path(), c.name, &tla, &cfg);
+        for depth in [2, 3] {
+            let extra = ["--dfid".to_string(), depth.to_string()];
+            for backend in DFID {
+                let at = format!("{name} --dfid {depth} on {backend}");
+                let (code, v) = check(&p, &f, backend, &extra);
+                assert_eq!(code, Some(12), "{at}: {v}");
+                assert_eq!(v["result"], "violation", "{at}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+            }
+        }
+    }
+}
+
 /// The fuzzing find: A2 forces the lazy function A1 left unevaluated, which raises in TLC's
 /// replay of x = 0, so `-dfid 3` exits 255 (EC 1000); `-dfid 2` stops in its last level with
 /// no replay and exits 76. TLC 2026.11.28, `-workers 1`
