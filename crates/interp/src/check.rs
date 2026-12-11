@@ -860,7 +860,7 @@ const SUBSCRIPT_STACK_OVERFLOW: &str = "This was a Java StackOverflowError. It w
 /// Runs TLC's startup sequence (constant definitions, cfg substitutions, constant checks, and
 /// `ASSUME`s) on `m`; returns `Ok(Some(verdict))` when a spec-processing error or `ASSUME`
 /// fails, or `Ok(None)` when all startup checks pass.
-pub(crate) fn run_startup(m: &Machine<'_>, prog: &Program) -> Result<Option<Verdict>, Stop> {
+pub(crate) fn run_startup<'a>(m: &Machine<'a>, prog: &'a Program) -> Result<Option<Verdict>, Stop> {
     let startup = prog.startup.steps.iter().try_for_each(|step| {
         m.startup_at.set(Some(step.at));
         match &step.kind {
@@ -1020,9 +1020,9 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
     Ok(())
 }
 
-fn run_with(
-    m: &Machine<'_>,
-    prog: &Program,
+fn run_with<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
     limits: Limits,
     notes: &mut Vec<String>,
 ) -> Result<Found, Stop> {
@@ -1397,7 +1397,7 @@ fn unreduced_liveness<'p>(
 /// The SYMMETRY's permutations, each a map of model values; none for a set of fewer than two,
 /// which TLC warns "contains less than two elements" and checks without symmetry, though its
 /// one member may be a permutation other than the identity
-pub(crate) fn permutations_of(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
+pub(crate) fn permutations_of<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     permutations(m, e)
 }
 
@@ -1724,7 +1724,7 @@ pub(crate) fn check_view_symmetry_order(
     Ok(())
 }
 
-fn permutations(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
+fn permutations<'a>(m: &Machine<'a>, e: &'a Expr) -> R<Vec<HashMap<Atom, Value>>> {
     let set = m.eval(e, &None, &Ctx::CONSTANT)?;
     let members = set.members(m.budget())?;
     if members.len() < 2 {

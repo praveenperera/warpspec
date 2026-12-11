@@ -2192,4 +2192,32 @@ fn state_memo_lazy_cache_and_deep_finite_subscript_match_tlc() {
         matches!(r, Err(Stop::Unsupported(_))),
         "expected refusal on effectful LET INSTANCE WITH, got {r:?}"
     );
+
+    // A function returned out of a LET keeps its cached LET lambdas alive for both direct
+    // SelfFrame and nested-LET lambdas so bounds/effects run once, matching TLC (exit 0)
+    let r = run_inline(
+        "escaped-lazy-fn-cache",
+        "EscapedLazyFnCache",
+        "---- MODULE EscapedLazyFnCache ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nf[i \\in 0..2] == IF i = 0 THEN 1 \\div 0 ELSE f[i - 1]\nDom(h) == DOMAIN h\nInv ==\n    /\\ TLCSet(0, 0)\n    /\\ (LET g == [i \\in {TLCSet(0, TLCGet(0) + 1), TRUE} |-> i]\n        IN IF g[TRUE] THEN [j \\in {0} |-> g[TRUE]] ELSE [j \\in {0} |-> FALSE])[0]\n    /\\ TLCGet(0) = 1\n    /\\ TLCSet(0, 0)\n    /\\ (LET g == (LET a == TLCSet(0, TLCGet(0) + 1) IN [i \\in {0} |-> a])\n        IN IF g[0] THEN [j \\in {0} |-> g[0]] ELSE [j \\in {0} |-> FALSE])[0]\n    /\\ TLCGet(0) = 1\n    /\\ (LET h == f IN DOMAIN h = 0..2 /\\ Dom(h) = 0..2 /\\ DOMAIN (IF TRUE THEN h ELSE <<>>) = 0..2)\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[],
+    )
+    .expect("escaped lazy function keeps cached bounds and lazy DOMAIN through LET/arg/IF");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (1, 2));
+
+    // DOMAIN on a non-recursive function constructor does not skip entry evaluation (TLC exits 75
+    // with division by zero; tier 0 builds the constructor and refuses on the deferred entry error
+    // rather than wrongly passing)
+    let r = run_inline(
+        "eager-nonrec-domain",
+        "EagerNonrecDomain",
+        "---- MODULE EagerNonrecDomain ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == DOMAIN [i \\in 0..1 |-> 1 \\div 0] = 0..1\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        &[],
+    );
+    assert!(
+        matches!(&r, Err(Stop::Unsupported(message)) if message.contains("\\div is 0")),
+        "expected refusal on division-by-zero non-recursive DOMAIN, got {r:?}"
+    );
 }

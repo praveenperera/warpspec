@@ -409,7 +409,8 @@ impl Expr {
             | Expr::NotIn(a, b)
             | Expr::FuncSet(a, b)
             | Expr::SquareAct(a, b)
-            | Expr::AngleAct(a, b) => {
+            | Expr::AngleAct(a, b)
+            | Expr::Compose(a, b) => {
                 f(a);
                 f(b);
             }

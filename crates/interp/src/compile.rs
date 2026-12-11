@@ -846,10 +846,8 @@ impl<'a> Compiler<'a> {
     }
 
     fn bin_op(&mut self, op: &str, x: &Ast, y: &Ast) -> Option<Expr> {
-        let is_known = matches!(
-            op,
-            "=" | "#" | "\\in" | "\\notin" | "=>" | "<=>" | "\\cdot"
-        ) || infix(op).is_some();
+        let is_known = matches!(op, "=" | "#" | "\\in" | "\\notin" | "=>" | "<=>" | "\\cdot")
+            || infix(op).is_some();
         if !is_known {
             return None;
         }

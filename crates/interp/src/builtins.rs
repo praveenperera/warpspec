@@ -504,18 +504,7 @@ impl<'p> Machine<'p> {
                 let s = ev(0)?;
                 self.builtin_big_union_val(s)
             }
-            Bi::Domain => {
-                if let Expr::Call(id, a) = &args[0]
-                    && a.is_empty()
-                    && let op = &self.prog.ops[*id as usize]
-                    && op.rec_fn
-                    && let Expr::FuncCons(binds, _) = &op.body
-                {
-                    self.func_cons_domain(binds, &None, cx)
-                } else {
-                    ev(0)?.domain(self.budget())
-                }
-            }
+            Bi::Domain => self.eval_domain(&args[0], env, cx),
             Bi::Seq => {
                 // TLC checks that the base is a set only when an operation inspects it
                 Ok(Value::Lazy(Rc::new(Lazy::Seq(ev(0)?))))

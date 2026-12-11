@@ -120,9 +120,9 @@ pub(crate) fn run(
     })
 }
 
-fn run_inner(
-    m: &Machine<'_>,
-    prog: &Program,
+fn run_inner<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
     opts: &ConformOptions,
     start: Instant,
 ) -> Result<Json, ConformStop> {
@@ -1068,9 +1068,9 @@ fn admit_match(
     Ok(())
 }
 
-fn state_kept(
-    m: &Machine<'_>,
-    prog: &Program,
+fn state_kept<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
     cur: Option<&[Value]>,
     next: &[Value],
     level: u64,
@@ -1201,9 +1201,9 @@ fn check_init_state<'p>(
     out
 }
 
-fn check_step_and_state(
-    m: &Machine<'_>,
-    props: &crate::live::ResolvedProps<'_>,
+fn check_step_and_state<'a>(
+    m: &Machine<'a>,
+    props: &crate::live::ResolvedProps<'a>,
     cur: &[Value],
     next: &[Value],
     cur_level: u64,

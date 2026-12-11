@@ -128,9 +128,9 @@ pub(crate) fn run(
     })
 }
 
-fn run_inner(
-    m: &Machine<'_>,
-    prog: &Program,
+fn run_inner<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
     sim: &SimOptions,
     start: Instant,
 ) -> Result<SimReport, Stop> {
@@ -656,7 +656,7 @@ impl SimFail {
 /// An initial state's checks, which [`walk_init`] runs in the simulator's order
 struct SimInit<'a, 'm> {
     m: &'a Machine<'m>,
-    prog: &'a Program,
+    prog: &'m Program,
     props: &'a crate::live::ResolvedProps<'m>,
     state: &'a [Value],
 }
@@ -694,7 +694,7 @@ impl InitChecks for SimInit<'_, '_> {
 /// the level of the state `cur` the step leaves
 struct SimStep<'a, 'm> {
     m: &'a Machine<'m>,
-    prog: &'a Program,
+    prog: &'m Program,
     props: &'a crate::live::ResolvedProps<'m>,
     cur: &'a [Value],
     next: &'a [Value],
@@ -855,9 +855,9 @@ fn action_property_error(
 }
 
 /// Whether the CONSTRAINT keeps `next`, read at TLC level `level`
-fn check_constraint(
-    m: &Machine<'_>,
-    prog: &Program,
+fn check_constraint<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
     next: &[Value],
     level: u64,
 ) -> Result<bool, (Pruner, Fault)> {
@@ -880,9 +880,9 @@ fn check_constraint(
 
 /// Whether the ACTION_CONSTRAINT keeps the step `cur -> next`, read at the level `level` of
 /// the state the step leaves
-fn check_action_constraint(
-    m: &Machine<'_>,
-    prog: &Program,
+fn check_action_constraint<'a>(
+    m: &Machine<'a>,
+    prog: &'a Program,
     cur: &[Value],
     next: &[Value],
     level: u64,
@@ -905,9 +905,9 @@ fn check_action_constraint(
     Ok(true)
 }
 
-fn check_invariants(
-    m: &Machine<'_>,
-    props: &crate::live::ResolvedProps<'_>,
+fn check_invariants<'a>(
+    m: &Machine<'a>,
+    props: &crate::live::ResolvedProps<'a>,
     state: &[Value],
     level: u64,
 ) -> Result<Option<(usize, SimBreach)>, Fault> {
@@ -930,9 +930,9 @@ fn check_invariants(
     Ok(None)
 }
 
-fn check_action_props(
-    m: &Machine<'_>,
-    props: &crate::live::ResolvedProps<'_>,
+fn check_action_props<'a>(
+    m: &Machine<'a>,
+    props: &crate::live::ResolvedProps<'a>,
     cur: &[Value],
     next: &[Value],
     level: u64,
