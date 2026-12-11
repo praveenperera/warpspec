@@ -20,7 +20,8 @@ use color_eyre::eyre::{Report, Result, eyre};
 use serde_json::{Value, json};
 
 use crate::check_order::{
-    ActionFail, LevelTotals, PrunedCheck, PrunedSafety, StepTo, overflow_generated_at,
+    ActionFail, KeepCallStack, LevelTotals, PrunedCheck, PrunedSafety, StepTo, is_fatal_invariant, keep_call_stack_after,
+    overflow_generated_at, with_keep_call_stack,
 };
 use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
@@ -618,6 +619,18 @@ enum Failure<St> {
     Raised,
 }
 
+impl<St> Failure<St> {
+    /// Whether TLC stops here with `keepCallStack` set, to replay the state it expanded
+    /// (`Worker.doNextFailed`): an error, not a violation or a deadlock
+    fn keeps_call_stack(&self) -> bool {
+        match self {
+            Self::Raised | Self::Action { fail: ActionFail::Error(_), .. } => true,
+            Self::Invariant(code) => is_fatal_invariant(*code),
+            Self::Deadlock | Self::Action { fail: ActionFail::Violated(_), .. } => false,
+        }
+    }
+}
+
 /// What TLC meets after its stop as it prints the trace to it: it rebuilds the trace's last
 /// step from the state before it action by action, so it meets a failure of a later
 /// successor of that state again when that is in the stop's own action, or hits `StateVec`'s
@@ -695,6 +708,8 @@ struct Stop<St> {
     at: AtStop,
     /// What TLC meets printing the trace to it
     rebuild: Rebuild,
+    /// Whether TLC's liveness step on the state it expanded leaves the replay of that state
+    keep: KeepCallStack,
 }
 
 /// How far the search knows where one-worker TLC stops: TLC stops at the first failure it
@@ -741,6 +756,10 @@ impl<St> FirstStop<St> {
 
     /// `e`, the run's stop at this, with why TLC fails (or may fail) printing its trace
     fn with_rebuild(&self, e: Report) -> Report {
+        let e = match self {
+            Self::Placed(Stop { keep, .. }) => with_keep_call_stack(e, *keep),
+            _ => e,
+        };
         let rebuild = match self {
             Self::Placed(Stop { rebuild: Rebuild::Raised(r), .. }) => TraceRebuild::Raised(*r),
             Self::Placed(Stop { rebuild: Rebuild::TooManyNextStates, .. }) => TraceRebuild::TooManyNextStates,
@@ -780,6 +799,7 @@ enum Ended<St> {
         from: St,
         to: StepTo<St>,
         at: AtStop,
+        keep: KeepCallStack,
         behavior: Result<Vec<St>>,
     },
 }
@@ -950,12 +970,12 @@ fn other_stop<P: Spec>(o: Other, from: &P::St, actions: bool, at: &dyn Fn(u64) -
         Other::Failed(g) => match P::overflow_action(from, PrunedChecks::Checked) {
             Some(OverflowAction::Slot { fault, stage, .. }) if Raised::of(Some(fault)).is_some() => {
                 let generated = overflow_generated_at(g, stage.is_pruning());
-                (Some(FirstStop::Placed(Stop { failure: Failure::Raised, at: at(generated), rebuild: Rebuild::Clean })), true)
+                (Some(FirstStop::Placed(Stop { failure: Failure::Raised, at: at(generated), rebuild: Rebuild::Clean, keep: KeepCallStack::Kept })), true)
             }
             _ => (Some(FirstStop::Unplaced), true),
         },
         Other::Pruned(g, code) => {
-            let placed = |failure| Some(FirstStop::Placed(Stop { failure, at: at(g), rebuild: Rebuild::Clean }));
+            let placed = |failure| Some(FirstStop::Placed(Stop { failure, at: at(g), rebuild: Rebuild::Clean, keep: KeepCallStack::Kept }));
             match PrunedCheck::parse(code) {
             PrunedCheck::Invariant { code: c, .. } => (placed(Failure::Invariant(c)), false),
             PrunedCheck::Truncated => (Some(FirstStop::Unplaced), true),
@@ -1067,7 +1087,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
     let at_stop = dump.first.at();
     let d = diagnostics(cov.as_ref(), dump)?;
     match (live, res?) {
-        (live, Ended::Action { out, fail, from, to, at, behavior }) => {
+        (live, Ended::Action { out, fail, from, to, at, keep, behavior }) => {
             // the pass reports the level's first step that fails a conjunct, this one, unless
             // it ranked a later failure of the level first
             let status = match fail {
@@ -1082,7 +1102,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
                 o["stopped_bfs"] = at.json();
                 return Ok(merged(o, &d));
             }
-            action_verdict::<P>(out, fail, &from, to, at, behavior, !args.trace.no_trace)
+            action_verdict::<P>(out, fail, &from, to, at, keep, behavior, !args.trace.no_trace)
                 .map(|out| merged(out, &d))
                 .map_err(|e| with_diag(e, d, None))
         }
@@ -1104,6 +1124,7 @@ fn action_verdict<P: Spec>(
     from: &P::St,
     to: StepTo<P::St>,
     at: AtStop,
+    keep: KeepCallStack,
     behavior: Result<Vec<P::St>>,
     trace: bool,
 ) -> Result<Value> {
@@ -1116,6 +1137,9 @@ fn action_verdict<P: Spec>(
         o.extend(f.iter().map(|(k, v)| (k.clone(), v.clone())));
     }
     out["stopped_bfs"] = at.json();
+    if keep == KeepCallStack::Cleared {
+        out["keep_call_stack"] = json!(KeepCallStack::CLEARED_WIRE);
+    }
     if trace {
         let target = trace::Target::Property(PropertyKind::Action, fail.property::<P>());
         let path = behavior.and_then(|mut states| match to {
@@ -1311,7 +1335,7 @@ fn search<P: Spec>(
                     if e.dead {
                         // one-worker TLC stops here, having queued the new states before it
                         let at = at(0, next.len(), false);
-                        dump.meet(FirstStop::Placed(Stop { failure: Failure::Deadlock, at, rebuild: Rebuild::Clean }));
+                        dump.meet(FirstStop::Placed(Stop { failure: Failure::Deadlock, at, rebuild: Rebuild::Clean, keep: KeepCallStack::Kept }));
                         err |= ERR_DEADLOCK;
                     }
                     // TLC ranks a state whose successors the CONSTRAINT all pruned too; one
@@ -1352,9 +1376,15 @@ fn search<P: Spec>(
                         }
                         Ok(())
                     };
+                    // the successors TLC puts in the state's `SetOfStates` before the stop, seen
+                    // or new, which its liveness step reads once the stop leaves the expansion
+                    let mut kept = Vec::new();
                     for s in &chunk.succ[e.first..e.first + e.len] {
                         while let Some(o) = others.before(s.at) {
                             meet(o, next.len(), dump, &mut here, &mut tail)?;
+                        }
+                        if bound.levels.is_some() && !here {
+                            kept.push(s.t);
                         }
                         let new = seen.insert(s.fp);
                         if let Some(c) = cov.as_deref_mut() {
@@ -1399,13 +1429,24 @@ fn search<P: Spec>(
                         }
                         if let Some(failure) = failure {
                             let at = at(s.at, next.len(), new);
-                            dump.first = FirstStop::Placed(Stop { failure, at, rebuild: Rebuild::Clean });
+                            dump.first = FirstStop::Placed(Stop { failure, at, rebuild: Rebuild::Clean, keep: KeepCallStack::Kept });
                             here = true;
                             stop_slot = Some(s.slot);
                         }
                     }
                     while let Some(o) = others.before(u64::MAX) {
                         meet(o, next.len(), dump, &mut here, &mut tail)?;
+                    }
+                    // TLC runs its liveness step on the state after the stop
+                    // (`Worker.doNextCheckLiveness`), and an error there skips the replay
+                    // of the state that an error stop sets up
+                    if here
+                        && bound.levels.is_some()
+                        && let FirstStop::Placed(stop) = &mut dump.first
+                        && stop.failure.keeps_call_stack()
+                    {
+                        kept.push(*from);
+                        stop.keep = keep_call_stack_after::<P>(from, tot.depth == 1, &kept)?;
                     }
                     if tail && let FirstStop::Placed(stop) = &mut dump.first {
                         // TLC rebuilds the trace's last step action by action using Next alone
@@ -1477,7 +1518,7 @@ fn search<P: Spec>(
 
         tot.distinct += next.len() as u64;
         dump.level()?;
-        if let FirstStop::Placed(Stop { failure: Failure::Action { fail, from, to }, at, .. }) = dump.first {
+        if let FirstStop::Placed(Stop { failure: Failure::Action { fail, from, to }, at, keep, .. }) = dump.first {
             let behavior = match &parents {
                 Some(p) => behavior_to::<P>(p, P::fp(&from)),
                 None => Err(eyre!("checker error: the labeled search kept no behavior to a step")),
@@ -1488,7 +1529,7 @@ fn search<P: Spec>(
                 start.elapsed().as_secs_f64(),
                 json!({"threads": threads, "inline": inline, "search": "labeled"}),
             );
-            return Ok(Ended::Action { out, fail, from, to, at, behavior });
+            return Ok(Ended::Action { out, fail, from, to, at, keep, behavior });
         }
         // a level's errors stop the run once it is expanded, as in the plain search, with the
         // failure TLC stops at, so the verdict, its trace and the totals at the stop agree

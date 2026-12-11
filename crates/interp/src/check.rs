@@ -21,7 +21,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Effects, Machine, St};
 use crate::ir::Expr;
 use crate::list::List;
-use crate::live::{self, Plan, Recorder};
+use crate::live::{self, AtomFault, Plan, Recorder};
 use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, StartupKind};
 use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::par::{self, InvResult, ParPool, SendBreach, SendFault, SendRaised, SuccEntry};
@@ -2965,8 +2965,16 @@ impl<'m, 'p> Search<'m, 'p> {
     /// evaluates every atom TLC may evaluate there, so it refuses an error TLC may never
     /// reach (one only a tableau atom on a new successor raises, which TLC evaluates only
     /// where its node's literals before it hold) and errors TLC exits apart for, as a false
-    /// Assert's, that it may raise in either order
-    fn live_step(&self, s: &List<Value>, steps: &[List<Value>], fresh: &[u32]) -> R<LiveStep> {
+    /// Assert's, that it may raise in either order. `after_stop` is a step after an error
+    /// stopped the expansion, where what matters is whether TLC's retry under `CallStackTool`
+    /// finds a call stack: a value that is not a Boolean leaves none, so TLC's replay stands
+    fn live_step(
+        &self,
+        s: &List<Value>,
+        steps: &[List<Value>],
+        fresh: &[u32],
+        after_stop: bool,
+    ) -> R<LiveStep> {
         let Some(g) = &self.live else {
             return Ok(LiveStep::Quiet);
         };
@@ -2975,33 +2983,42 @@ impl<'m, 'p> Search<'m, 'p> {
             .map(|&id| self.nodes[id as usize].state.clone())
             .collect();
         let faults = g.step_faults(self.m, s, steps, &fresh);
-        let classed = |v: &[(String, Fault)]| -> R<Vec<(String, Raised)>> {
+        // each fault's atom, its class, and whether it leaves TLC a call stack
+        let classed = |v: &[(String, AtomFault)]| -> R<Vec<(String, Raised, bool)>> {
             v.iter()
                 .map(|(atom, f)| {
-                    Raised::of(f)
-                        .map(|r| (atom.clone(), r))
-                        .ok_or_else(|| f.clone())
+                    let stacked = matches!(f, AtomFault::Raised(_));
+                    Raised::of(f.fault())
+                        .map(|r| (atom.clone(), r, stacked))
+                        .ok_or_else(|| f.fault().clone())
                 })
                 .collect()
         };
         let certain = classed(&faults.certain)?;
         let conditional = classed(&faults.conditional)?;
-        let Some((atom, raised)) = certain.first().cloned() else {
+        let mut all = certain.iter().chain(&conditional);
+        if after_stop && all.clone().all(|(_, _, stacked)| !stacked) {
+            return Ok(LiveStep::Quiet);
+        }
+        let Some((atom, raised, stacked)) = certain.first().cloned() else {
             return match faults.conditional.first() {
                 None => Ok(LiveStep::Quiet),
                 Some((atom, f)) => Err(Fault::unsupported(format!(
                     "an error evaluating the liveness atom {atom} on a new successor, which \
                      TLC raises only where its tableau node's literals before it hold: {}",
-                    f.message()
+                    f.fault().message()
                 ))),
             };
         };
+        if after_stop && let Some((other, ..)) = all.clone().find(|(.., st)| *st != stacked) {
+            return Err(Fault::unsupported(format!(
+                "errors evaluating the liveness atoms {atom} and {other} after the stop, of \
+                 which TLC's retry finds a call stack for one only, and which it meets first \
+                 is not known"
+            )));
+        }
         let assert = raised == Raised::Assert;
-        if let Some((other, _)) = certain
-            .iter()
-            .chain(&conditional)
-            .find(|(_, r)| (*r == Raised::Assert) != assert)
-        {
+        if let Some((other, ..)) = all.find(|(_, r, _)| (*r == Raised::Assert) != assert) {
             return Err(Fault::unsupported(format!(
                 "errors evaluating the liveness atoms {atom} and {other}, which TLC exits \
                  apart for and may raise in either order"
@@ -3024,7 +3041,7 @@ impl<'m, 'p> Search<'m, 'p> {
         if self.live.is_none() || self.cont.is_some() || !f.keeps_call_stack() {
             return Ok(Replay::Quiet);
         }
-        Ok(match self.live_step(s, steps, fresh)? {
+        Ok(match self.live_step(s, steps, fresh, true)? {
             LiveStep::Quiet => Replay::Quiet,
             LiveStep::Raised { .. } => Replay::Skipped,
         })
@@ -3044,7 +3061,7 @@ impl<'m, 'p> Search<'m, 'p> {
             return Err(e);
         }
         let steps = self.stopped_steps(s, None);
-        match self.live_step(s, &steps, fresh)? {
+        match self.live_step(s, &steps, fresh, false)? {
             LiveStep::Raised { atom, raised } => {
                 if let Some(w) = &mut self.dump {
                     w.stop();

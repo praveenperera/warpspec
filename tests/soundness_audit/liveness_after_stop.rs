@@ -6,7 +6,10 @@
 //! at the stop: 255 for an error computing a successor or in a CONSTRAINT (14 for a false
 //! Assert), 76 for an invariant's error, kept or pruned, with the totals at the stop, and 13
 //! for a `[][A]_v` conjunct's. A `WF_vars(A)` whose `ENABLED A` raises on the stopped state
-//! once gave the replay's exit (75) or its totals. TLC's answers are from TLC 2026.11.28
+//! once gave the replay's exit (75) or its totals. Only an error TLC's retry of the step under
+//! `CallStackTool` finds a call stack for clears it: a predicate whose value is not a Boolean,
+//! rejected once evaluation returns, leaves the replay. Under a VIEW the tableau atoms are read
+//! on every successor Next generated. TLC's answers are from TLC 2026.11.28
 
 use serde_json::Value;
 
@@ -223,6 +226,131 @@ fn an_error_in_the_liveness_step_after_a_stop_skips_tlc_s_replay() {
                 .map(|t| t.iter().map(|s| &s["vars"]["x"]).collect())
                 .unwrap_or_default();
             assert_eq!(xs, [&Value::from(0), &Value::from(1)], "{at}: {v}");
+        }
+    }
+}
+
+/// A whole module with TLC's exit, totals, and the length of its trace
+struct Whole {
+    name: &'static str,
+    tla: &'static str,
+    cfg: &'static str,
+    /// Flags beyond the backend's, where `{dir}` is the spec's directory
+    args: &'static [&'static str],
+    exits: Exits,
+    counts: (u64, u64, u64),
+    trace: usize,
+}
+
+const WF_RAISING: &str = "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+vars == <<x>>
+Init == x = 0
+Next == CASE x = 0 -> x' = 1
+Spec == Init /\\ [][Next]_vars /\\ WF_vars(Next)
+Live == <>(x = 1)
+====
+";
+
+const WHOLE: &[Whole] = &[
+    // the labeled search behind --coverage and --dump-dot runs TLC's liveness step at the
+    // stop as the plain search does
+    Whole {
+        name: "WF raising after an error computing a successor, under --coverage",
+        tla: WF_RAISING,
+        cfg: LIVE,
+        args: &["--coverage"],
+        exits: exits(255, 255, 255, 255),
+        counts: (2, 2, 0),
+        trace: 2,
+    },
+    Whole {
+        name: "WF raising after an error computing a successor, under --dump-dot",
+        tla: WF_RAISING,
+        cfg: LIVE,
+        args: &["--dump-dot", "{dir}/states.dot"],
+        exits: exits(255, 255, 255, 255),
+        counts: (2, 2, 0),
+        trace: 2,
+    },
+    // TLC rejects a predicate's value that is not a Boolean once evaluation returns
+    // (`LNStateAST.eval`), so its retry under `CallStackTool` finds no call stack, keeps
+    // `keepCallStack` and replays the state: the replay's exit, 75. The compiled models
+    // refuse a variable holding a Boolean and an integer
+    Whole {
+        name: "a predicate whose value is not a Boolean after an error computing a successor",
+        tla: "---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x, p
+vars == <<x, p>>
+Init == x = 0 /\\ p = TRUE
+Next == CASE x = 0 -> x' = 1 /\\ p' = 3
+Spec == Init /\\ [][Next]_vars
+Live == []<>p
+====
+",
+        cfg: LIVE,
+        args: &[],
+        exits: exits(75, 75, 1, 1),
+        counts: (2, 2, 0),
+        trace: 2,
+    },
+    // under a VIEW TLC reads the tableau on each successor Next generated: (2, 1) shares
+    // (2, 0)'s view but raises, so TLC skips its replay. Tier 0 cannot tell whether TLC's
+    // node reaches the atom, so it refuses
+    Whole {
+        name: "a tableau atom raising on a successor of a seen view after an error",
+        tla: "---- MODULE M ----
+EXTENDS Naturals
+VARIABLES x, y
+vars == <<x, y>>
+Init == x = 0 /\\ y = 0
+Next == \\/ x = 0 /\\ x' = 2 /\\ y' = 0
+        \\/ x = 0 /\\ x' = 2 /\\ y' = 1
+        \\/ x = 0 /\\ x' = 3 /\\ y' = CHOOSE v \\in {} : TRUE
+        \\/ x # 0 /\\ UNCHANGED vars
+Spec == Init /\\ [][Next]_vars
+V == x
+Live == <>((y = 1) => (1 \\div (y - 1) = 0))
+====
+",
+        cfg: "SPECIFICATION Spec\nVIEW V\nPROPERTY Live\n",
+        args: &[],
+        exits: exits(1, 255, 255, 255),
+        counts: (3, 2, 1),
+        trace: 1,
+    },
+];
+
+#[test]
+fn tlc_s_liveness_step_after_a_stop_follows_its_call_stack() {
+    for case in WHOLE {
+        for (backend, want) in case.exits {
+            let dir = tempfile::tempdir().expect("temp dir");
+            let (p, c) = write_spec(dir.path(), "M", case.tla, case.cfg);
+            let d = dir.path().display().to_string();
+            let mut args = vec!["--no-cache".to_string()];
+            args.extend(case.args.iter().map(|a| a.replace("{dir}", &d)));
+            let (code, v) = check(&p, &c, backend, &args);
+            let at = format!("{} on {backend}", case.name);
+            assert_eq!(code, Some(want), "{at}: {v}");
+            if want == 1 {
+                assert_eq!(v["result"], "stopped", "{at}: {v}");
+                continue;
+            }
+            let bfs = match &v["stopped_bfs"] {
+                Value::Null => &v["compiled_bfs"],
+                at => at,
+            };
+            let (generated, distinct, queue) = case.counts;
+            assert_eq!(
+                (&bfs["generated"], &bfs["distinct"], &bfs["queue"]),
+                (&generated.into(), &distinct.into(), &queue.into()),
+                "{at}: {v}"
+            );
+            let len = v["trace"].as_array().map_or(0, Vec::len);
+            assert_eq!(len, case.trace, "{at}: {v}");
         }
     }
 }

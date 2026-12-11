@@ -645,10 +645,30 @@ pub(crate) struct StepFaults {
     /// Raised by an atom TLC evaluates there whatever the others give: a step atom on a step
     /// (`OrderOfSolution.checkAction`) or a source atom on the state (`checkState`, with the
     /// fairness `ENABLED`)
-    pub certain: Vec<(String, Fault)>,
+    pub certain: Vec<(String, AtomFault)>,
     /// Raised by a tableau atom on a new successor, which TLC evaluates only where the node's
     /// literals before it hold
-    pub conditional: Vec<(String, Fault)>,
+    pub conditional: Vec<(String, AtomFault)>,
+}
+
+/// How a liveness atom failed to give a Boolean, which decides whether TLC's retry of its
+/// liveness step under `CallStackTool` finds a call stack (`Worker.doNextCheckLiveness`)
+#[derive(Clone, Debug)]
+pub(crate) enum AtomFault {
+    /// Evaluating it raised, inside the evaluator, which leaves a call stack
+    Raised(Fault),
+    /// Its value is not a Boolean, which TLC rejects once evaluation returns
+    /// (`LNStateAST.eval`, `LNAction.eval`), leaving none
+    NotBoolean(Fault),
+}
+
+impl AtomFault {
+    /// The fault, whichever way the atom failed
+    pub fn fault(&self) -> &Fault {
+        match self {
+            Self::Raised(f) | Self::NotBoolean(f) => f,
+        }
+    }
 }
 
 impl<'p> Recorder<'p> {
@@ -662,7 +682,10 @@ impl<'p> Recorder<'p> {
 
     /// [`StepFaults`] of TLC's liveness step on `s`, expanded into the kept successors
     /// `steps`, seen or new, with the stuttering step among them, of which `fresh` are new.
-    /// Every atom is evaluated, as tier 0 cannot tell which TLC reaches first
+    /// Every atom is evaluated, as tier 0 cannot tell which TLC reaches first. A tableau atom
+    /// is read on the new successors, as a seen one's were read when it was kept, except
+    /// under a VIEW, where TLC reads it on each successor Next generated, which may differ
+    /// from the state its view stands for
     pub fn step_faults(
         &self,
         m: &Machine<'p>,
@@ -674,21 +697,22 @@ impl<'p> Recorder<'p> {
         for t in steps {
             for &k in &self.plan.used_step {
                 let a = &self.plan.step[k];
-                if let Err(f) = eval_step_raw(m, a, s, t) {
+                if let Err(f) = step_atom_raw(m, a, s, t) {
                     out.certain.push((a.label.clone(), f));
                 }
             }
         }
         for &k in &self.plan.source_atoms {
             let a = &self.plan.state[k];
-            if let Err(f) = eval_state_raw(m, a, s) {
+            if let Err(f) = state_atom_raw(m, a, s) {
                 out.certain.push((a.label.clone(), f));
             }
         }
-        for t in fresh {
+        let tableau_on = if self.view { steps } else { fresh };
+        for t in tableau_on {
             for &k in &self.plan.tableau_atoms {
                 let a = &self.plan.state[k];
-                if let Err(f) = eval_state_raw(m, a, t) {
+                if let Err(f) = state_atom_raw(m, a, t) {
                     out.conditional.push((a.label.clone(), f));
                 }
             }
@@ -727,13 +751,34 @@ pub(crate) fn eval_state_raw<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> 
 }
 
 fn eval_state_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
+    state_atom(m, a, s).map_err(|f| f.fault().clone())
+}
+
+/// [`state_atom`] with no effect allowed
+fn state_atom_raw<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, AtomFault> {
+    let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
+    let r = state_atom(m, a, s);
+    m.effects.set(was);
+    r
+}
+
+/// The value of state atom `a` on `s`, or how it failed
+fn state_atom<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> Result<bool, AtomFault> {
     let env = fresh(&a.env);
     match a.kind {
-        AtomKind::Pred(e) => match m.eval(e, &env, &Ctx::succ(None, St::Full(s)))? {
-            Value::Bool(b) => Ok(b),
-            v => Err(Fault::eval(format!("its value is a {}", v.describe()))),
-        },
-        AtomKind::Enabled { act, sub } => enabled(m, act, sub, &env, s),
+        AtomKind::Pred(e) => {
+            match m
+                .eval(e, &env, &Ctx::succ(None, St::Full(s)))
+                .map_err(AtomFault::Raised)?
+            {
+                Value::Bool(b) => Ok(b),
+                v => Err(AtomFault::NotBoolean(Fault::eval(format!(
+                    "its value is a {}",
+                    v.describe()
+                )))),
+            }
+        }
+        AtomKind::Enabled { act, sub } => enabled(m, act, sub, &env, s).map_err(AtomFault::Raised),
         AtomKind::Angle { .. } | AtomKind::Square { .. } | AtomKind::Implied { .. } => {
             unreachable!("a step atom among the state atoms")
         }
@@ -748,29 +793,51 @@ fn eval_step<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -> R<b
     guarded(m, a, || eval_step_body(m, a, s, t))
 }
 
-/// [`eval_step`], keeping the fault it raised, with no effect allowed
-fn eval_step_raw<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -> R<bool> {
+/// [`step_atom`] with no effect allowed
+fn step_atom_raw<'p>(
+    m: &Machine<'p>,
+    a: &Atom<'p>,
+    s: &[Value],
+    t: &[Value],
+) -> Result<bool, AtomFault> {
     let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-    let r = eval_step_body(m, a, s, t);
+    let r = step_atom(m, a, s, t);
     m.effects.set(was);
     r
 }
 
 fn eval_step_body<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -> R<bool> {
+    step_atom(m, a, s, t).map_err(|f| f.fault().clone())
+}
+
+/// The value of step atom `a` on the step from `s` to `t`, or how it failed
+fn step_atom<'p>(
+    m: &Machine<'p>,
+    a: &Atom<'p>,
+    s: &[Value],
+    t: &[Value],
+) -> Result<bool, AtomFault> {
     let env = fresh(&a.env);
     let step = Ctx::succ(Some(s), St::Full(t));
+    let same = |sub| same(m, sub, &env, St::Full(s), St::Full(t)).map_err(AtomFault::Raised);
+    let act = |act| {
+        m.eval(act, &env, &step)
+            .map_err(AtomFault::Raised)?
+            .as_bool()
+            .map_err(AtomFault::NotBoolean)
+    };
     match a.kind {
-        AtomKind::Angle { act, sub } => {
-            if same(m, sub, &env, St::Full(s), St::Full(t))? {
+        AtomKind::Angle { act: e, sub } => {
+            if same(sub)? {
                 return Ok(false);
             }
-            m.bool(act, &env, &step)
+            act(e)
         }
-        AtomKind::Square { act, sub } => {
-            if m.bool(act, &env, &step)? {
+        AtomKind::Square { act: e, sub } => {
+            if act(e)? {
                 return Ok(true);
             }
-            same(m, sub, &env, St::Full(s), St::Full(t))
+            same(sub)
         }
         // tier 0 checks a PROPERTY's top-level [][A]_v as an action property, never as an
         // atom
