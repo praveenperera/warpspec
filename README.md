@@ -59,6 +59,8 @@ The depth of the complete state graph search is 5.
 
 ```bash
 warpspec check Spec.tla                              # check a spec
+warpspec check Spec.tla --generate-spec-te           # save a runnable counterexample
+warpspec dap                                         # debug a behavior over stdio
 warpspec check Spec.tla --gpu-report                 # can the GPU check it, and if not, why
 warpspec tlc -workers auto -config MC.cfg Spec.tla   # TLC-compatible CLI
 warpspec sany Spec.tla                               # parse and check without Java
@@ -69,7 +71,7 @@ warpspec cache status                                # inspect or clean the mode
 warpspec upgrade                                     # update to the latest release
 ```
 
-See [docs/cli.md](docs/cli.md) for all flags, exit codes, and cache controls, plus [docs/pcal.md](docs/pcal.md) and [docs/conform.md](docs/conform.md).
+See [docs/cli.md](docs/cli.md) for all flags, exit codes, and cache controls, plus [trace exploration and debugging](docs/cli.md#trace-exploration), [PlusCal](docs/pcal.md) and [trace conformance](docs/conform.md).
 
 ## Limits
 

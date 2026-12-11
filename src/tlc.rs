@@ -6,7 +6,7 @@
 //!
 //! A TLC option with no counterpart in warpspec is either ignored with a warning, when it only
 //! tunes TLC itself (`-fpmem`, `-gzip`), or refused with an error naming it, when ignoring it
-//! would lose what the user asked for (`-generateSpecTE`)
+//! would lose what the user asked for (`-debugger`)
 
 use std::ffi::OsString;
 use std::fmt;
@@ -130,9 +130,11 @@ Options:
   -lncheck WHEN       Accepts final, seqfinal, or off
   -noGenerateSpecTE, -noTE, -noGenerateSpecTEBin, -noTEBin
                       Skip loading _TLCTrace.tla at startup
-  -cleanup, -terse, -gzip, -fpbits N, -fpmem X, -teSpecOutDir DIR
+  -generateSpecTE     Write a runnable trace exploration spec and config
+  -teSpecOutDir DIR   Write the trace exploration spec under DIR
+  -cleanup, -terse, -gzip, -fpbits N, -fpmem X
                       Ignored with a warning
-  -generateSpecTE, -debugger
+  -debugger
                       Unsupported; exits with an error
 
 Warpspec options:
@@ -154,8 +156,6 @@ enum Takes {
     },
     /// A finite number, at least 0, that may have a fraction
     Fraction,
-    /// Any one argument, such as a path
-    Text,
 }
 
 /// TLC options that only tune TLC itself, which are accepted and ignored with a warning, with
@@ -181,11 +181,6 @@ const IGNORED: &[(&str, Takes, &str)] = &[
         "-fpmem",
         Takes::Fraction,
         "warpspec sizes its fingerprint table itself",
-    ),
-    (
-        "-teSpecOutDir",
-        Takes::Text,
-        "warpspec writes no trace-exploration spec",
     ),
 ];
 
@@ -214,13 +209,8 @@ impl LivenessCheck {
 
 /// TLC options warpspec has no counterpart for, refused because ignoring them would lose what
 /// they ask for, with why
-const UNSUPPORTED: &[(&str, &str)] = &[
-    (
-        "-generateSpecTE",
-        "warpspec writes no trace-exploration spec",
-    ),
-    ("-debugger", "warpspec has no TLA+ debugger"),
-];
+const UNSUPPORTED: &[(&str, &str)] =
+    &[("-debugger", "use warpspec dap to start the debug adapter")];
 
 /// A TLC command line, parsed
 #[derive(Clone, Debug, PartialEq)]
@@ -496,6 +486,10 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             }
             "-metadir" => inv.metadir = Some(PathBuf::from(value("-metadir")?)),
             "-tool" => inv.tool = true,
+            "-generateSpecTE" => {
+                inv.trace_output.exploration.get_or_insert_default();
+            }
+            "-teSpecOutDir" => inv.trace_output.exploration = Some(value("-teSpecOutDir")?.into()),
             "-noGenerateSpecTE" | "-noGenerateSpecTEBin" => inv.generate_spec_te = false,
             flag if flag.eq_ignore_ascii_case("-noTE") || flag.eq_ignore_ascii_case("-noTEBin") => {
                 inv.generate_spec_te = false;
@@ -590,9 +584,6 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                             let v = value(name)?;
                             let ok = v.parse::<f64>().is_ok_and(|x| x.is_finite() && x >= 0.0);
                             number(&v, ok, "a finite number of at least 0".to_string())?;
-                        }
-                        Takes::Text => {
-                            value(name)?;
                         }
                     }
                     inv.ignored.push((name.to_string(), why));
@@ -1002,10 +993,11 @@ impl Invocation {
                     .workers
                     .map_or_else(TlcWorkers::default, TlcWorkers::of),
                 jvm_properties: self.jvm_properties.clone(),
-                generate_spec_te: self.generate_spec_te
-                    && !self.tool
-                    && !self.continue_search
-                    && !warpspec_interp::is_te_spec_file(&self.spec),
+                generate_spec_te: self.trace_output.exploration.is_some()
+                    || self.generate_spec_te
+                        && !self.tool
+                        && !self.continue_search
+                        && !warpspec_interp::is_te_spec_file(&self.spec),
                 max_code_mb: self.max_code_mb,
                 max_temps: self.max_temps,
                 ..GenFlags::default()
@@ -2032,6 +2024,13 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         ));
     }
     finish(out, clock, inv.tool);
+    if let Some(path) = &draft.exploration {
+        out.push(Msg::new(
+            2501,
+            Class::Info,
+            format!("Trace exploration spec path: {}", path.display()),
+        ));
+    }
 }
 
 /// The coverage `-coverage` measured, as TLC reports it at the end: Init and each action with

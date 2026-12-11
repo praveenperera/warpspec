@@ -30,6 +30,7 @@ mod conform;
 mod cpu_backend;
 mod cuda;
 mod cuda_live;
+mod dap;
 mod doctor;
 mod download;
 mod eligibility;
@@ -90,6 +91,8 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Debug a TLA+ behavior over the Debug Adapter Protocol (stdio by default)
+    Dap(dap::Args),
     /// Model-check a TLA+ spec
     Check(Box<CheckArgs>),
     /// Model-check with TLC's command line and exit codes
@@ -477,6 +480,9 @@ struct CheckArgs {
     /// Show only changed variables after the first state in traces
     #[arg(long)]
     diff_trace: bool,
+    /// Write a runnable trace exploration module and config beside the spec
+    #[arg(long, conflicts_with_all = ["continue_search", "dfid", "no_trace", "build_only", "gpu_report"])]
+    generate_spec_te: bool,
     /// Write the counterexample trace to PATH as JSON
     #[arg(long, value_name = "PATH", conflicts_with_all = ["continue_search", "dfid"])]
     dump_trace_json: Option<PathBuf>,
@@ -668,6 +674,7 @@ fn main() -> ExitCode {
             };
             finish(&report, json)
         }
+        Cmd::Dap(args) => dap::main(args),
         Cmd::Conform(args) => run_conform(*args),
         Cmd::Runner(args) => {
             let cache = args.code_cache.clone();
@@ -865,6 +872,9 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
     };
     let mut trace_output = trace_dump::TraceOutput::default();
     trace_output.diff = args.diff_trace;
+    if args.generate_spec_te {
+        trace_output.exploration = Some(PathBuf::new());
+    }
     for (format, path) in [
         (trace_dump::TraceFormat::Json, args.dump_trace_json),
         (trace_dump::TraceFormat::Tla, args.dump_trace_tla),

@@ -699,6 +699,14 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
                     .unwrap_or_else(|| trace_output.render(&opts.generator.libs, &draft, &verdict)),
             };
         trace_output.apply(&pending, opts.simulate.is_some(), &mut draft, &mut verdict);
+        if draft.rebuild.is_none()
+            && let Err(why) = trace_output.explore(&mut draft, &verdict)
+        {
+            verdict = Verdict::Stopped(Stop::new(
+                StopKind::Runner,
+                format!("cannot write trace exploration spec: {why}"),
+            ));
+        }
         if let Some(why) = &log.refused {
             note_to(
                 &mut draft,

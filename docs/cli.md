@@ -3,6 +3,8 @@
 `warpspec --help` and `warpspec <command> --help` list every flag. This page covers what each command does and how it behaves.
 
 - [`warpspec check`](#warpspec-check)
+- [Trace exploration](#trace-exploration)
+- [`warpspec dap`](#warpspec-dap)
 - [`warpspec tlc`](#warpspec-tlc)
 - [`warpspec sany`](#warpspec-sany)
 - [`warpspec java`](#warpspec-java)
@@ -83,7 +85,7 @@ The report lists every reason the GPU cannot check the spec, each with its place
 
 The report never prints what the spec's `Print` calls print, writes its files or starts its processes. A spec whose `ASSUME`s or constants need a process's output to be generated cannot be judged without running it, so the report stops with a usage error (exit 1) instead. A spec or cfg that stops a check, such as a parse error, stops the report with the same message and exit code; otherwise the report exits 0, whatever it finds. `--json` prints it as one object ([schema](schema/gpu-report-v1.json)): `eligible`, the `blockers` in the same form as a check's `gpu_ineligible`, and `device` with `usable`, `name` and, when none is usable, its `blocker`.
 
-`--gpu-report` cannot be combined with the flags that choose how a check runs or what it writes: `--cpu`, `--gpu`, `--cpu-backend`, `--install-nvrtc`, `--build-only`, `--dfid`, `--generate`, `--replay`, `--checkpoint`, `--recover`, `--coverage`, `--dump-dot`, `--dump-states`, `--dump-trace-json`, `--dump-trace-tla`, `--diff-trace`, `--no-trace` and `--trace-limit`.
+`--gpu-report` cannot be combined with the flags that choose how a check runs or what it writes: `--cpu`, `--gpu`, `--cpu-backend`, `--install-nvrtc`, `--build-only`, `--dfid`, `--generate`, `--replay`, `--checkpoint`, `--recover`, `--coverage`, `--dump-dot`, `--dump-states`, `--generate-spec-te`, `--dump-trace-json`, `--dump-trace-tla`, `--diff-trace`, `--no-trace` and `--trace-limit`.
 
 ### Counterexamples, VIEW and SYMMETRY
 
@@ -113,6 +115,7 @@ The cfg's `POSTCONDITION`s are checked once the search is done. Its `_POSSIBLE` 
 | `--gpu-device N` | The NVIDIA GPU to check on, numbered as CUDA numbers them after `CUDA_VISIBLE_DEVICES` (default 0) |
 | `--coverage`, `--dump-dot PATH`, `--dump-states PATH` | Per-action generated and new state counts, as TLC's `-coverage` reports them, the state graph as Graphviz DOT, or every state as TLC's `-dump` writes them (CPU) |
 | `--dump-trace-json PATH`, `--dump-trace-tla PATH`, `--diff-trace` | Write the counterexample as TLC's `-dumpTrace json` or `tla` does, or print each trace state with only what changed, as `-difftrace` does |
+| `--generate-spec-te` | Save the counterexample as a [runnable TLA+ spec](#trace-exploration) |
 | `--skip-liveness`, `--no-deadlock` | Skip liveness, initial-state and `[][A]_v` `PROPERTY` checks, or turn deadlock checking off at run time |
 | `--unsafe-symmetry-liveness` | Under `SYMMETRY`, check temporal `PROPERTIES` over the symmetry-reduced graph as TLC does, not over every state: faster, but it can miss a violation or report one no behavior has (CPU) |
 | `--no-trace`, `--trace-limit N` | Skip counterexample reconstruction, or cap the states its search keeps |
@@ -128,6 +131,43 @@ The cfg's `POSTCONDITION`s are checked once the search is done. Its `_POSSIBLE` 
 | `--cache-dir DIR`, `--cache-max BYTES\|unlimited`, `--no-cache`, `--build-only` | Override the cache directory (`WARPSPEC_CACHE_DIR`; default `~/.cache/warpspec`, or `%LOCALAPPDATA%\warpspec` on Windows), cap managed cache size (`WARPSPEC_CACHE_MAX`; default `128M`), skip the cache, or build without searching (and without the constants' prints and writes, unless the model needs them to generate) |
 
 `warpspec gen Spec.tla Spec.cfg Out.rs` writes only the generated Rust model, to see how a spec was lowered.
+
+## Trace exploration
+
+Each command below requests a trace exploration spec.
+
+```bash
+warpspec check Count.tla --generate-spec-te
+warpspec tlc -generateSpecTE Count
+warpspec java tlc2.TLC -generateSpecTE Count
+```
+
+On a safety violation, deadlock, or liveness counterexample, warpspec prints the path to `Count_TTrace_<timestamp>.tla`. With `--json`, read the `trace_exploration` field. The original check keeps its exit code. A passing check writes no trace.
+
+Run `warpspec check` or TLC on the printed path. Keep the matching `.cfg` beside it and the original module on the search path. Both files go beside the spec by default. The TLC command line accepts `-teSpecOutDir DIR` to select another directory relative to the spec or an absolute path.
+
+The module contains the full trace in `_trace` and an editable record in `_expression`. For example, add `position |-> _TEPosition` to that record. The config binds `_TETrace` to the recorded states and selects `_init` and `_next`. A loop returns to `_TTraceLassoStart`. A stuttering trace ends at its last state with deadlock checking off.
+
+Warpspec writes the text module and a separate config on request. TLC also writes a binary trace and embeds a config that deliberately fails to show the behavior. The supplied warpspec config allows a clean replay. Uncomment `INVARIANT _inv` or `PROPERTY _prop` in the config to display the trace through `_expression`.
+
+## `warpspec dap`
+
+Use `warpspec dap` as the debug adapter command in a DAP client. It reads and writes Content-Length framed JSON on standard input and output. Use `warpspec dap --port 4711` for one local TCP connection. A VS Code extension that registers a debug adapter can pass the following `launch` arguments.
+
+```json
+{
+  "spec": "/path/to/Count.tla",
+  "cfg": "/path/to/Count.cfg"
+}
+```
+
+The config defaults to the spec's name with a `.cfg` extension. The adapter also accepts `program` for `spec` and `config` for `cfg`. Relative paths start in the adapter's working directory.
+
+After `initialize` and `launch`, send `configurationDone` to stop at the first allowed initial state. `next` and `stepIn` take the first allowed successor in interpreter order. `stepBack` selects the previous state. `continue` stops at a repeated state, a dead end, or after 1,000 steps. This follows one behavior. Use `check` for a verdict over the state graph.
+
+To replay a counterexample, save `warpspec check Count.tla --json > report.json` and add `"trace": "/path/to/report.json"` to the launch arguments. A `--dump-trace-json` file also works. The adapter matches each recorded state against the model. Use the report if converting values to JSON loses type information. In replay, `continue` selects the last recorded state.
+
+Use the State scope to inspect variables and the Trace scope to see the action, one-based step, history length, replay status, and loop target. Watches accept TLA+ expressions such as `x + 1`, `Len(queue)`, or a predicate from the spec. Primed variables read the following state when it is in the history. The adapter uses the interpreter and disables file writes and process launches from the spec.
 
 ## `warpspec tlc`
 

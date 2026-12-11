@@ -29,6 +29,7 @@
     "mode": { "enum": ["exhaustive", "dfid", "simulate"] },
     "spec": { "type": ["string", "null"], "description": "The spec, absolute once it resolved" },
     "cfg": { "type": ["string", "null"] },
+    "trace_exploration": { "type": "string", "description": "Path to the generated trace exploration module, when written" },
     "backend": { "enum": ["cpu", "gpu", "metal", null] },
     "cpu_backend": {
       "enum": ["jit", "interp", "c", "rustc", null],

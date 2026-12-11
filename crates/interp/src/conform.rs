@@ -1080,7 +1080,7 @@ fn admit_match(
     Ok(())
 }
 
-fn state_kept<'a>(
+pub(crate) fn state_kept<'a>(
     m: &Machine<'a>,
     prog: &'a Program,
     cur: Option<&[Value]>,

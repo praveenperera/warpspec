@@ -226,6 +226,8 @@ pub struct Draft {
     /// What the check's generator run did outside the spec, when one ran, which a tier-0
     /// check after it must not do again
     pub generator_effects: Option<crate::generator::Effects>,
+    /// The generated trace exploration module
+    pub exploration: Option<PathBuf>,
     /// The counterexample files `--dump-trace-json` and `--dump-trace-tla` wrote
     pub trace_dumps: Vec<crate::trace_dump::Written>,
     /// What the cfg's POSTCONDITIONs came to, when TLC evaluates them after this check
@@ -294,6 +296,7 @@ impl Draft {
             alias: None,
             tier0: None,
             generator_effects: None,
+            exploration: None,
             trace_dumps: Vec::new(),
             postcondition: None,
             possible_stop: None,
@@ -592,6 +595,9 @@ impl Report {
         if let Some(dump) = &d.dump_states {
             out["dump_states"] = json!(dump);
         }
+        if let Some(path) = &self.draft.exploration {
+            out["trace_exploration"] = json!(path);
+        }
         if !self.draft.trace_dumps.is_empty() {
             out["trace_dumps"] = json!(self.draft.trace_dumps);
         }
@@ -784,6 +790,9 @@ impl Report {
         }
 
         print_diagnostics(&self.draft);
+        if let Some(path) = &self.draft.exploration {
+            println!("Trace exploration spec path: {}", path.display());
+        }
         for w in &self.draft.trace_dumps {
             match &w.error {
                 None => println!("Wrote the counterexample to {}.", w.path.display()),

@@ -29,6 +29,8 @@ use crate::outcome::{AfterKind, Verdict};
 use crate::postcondition::Holds;
 use crate::report::Draft;
 
+mod exploration;
+
 /// A counterexample file format of TLC's `-dumpTrace`
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -120,6 +122,8 @@ struct Target {
 /// How a check prints and saves its counterexample: TLC's `-difftrace` and `-dumpTrace`
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TraceOutput {
+    /// Directory for an explicit trace exploration request, relative to the spec
+    pub exploration: Option<PathBuf>,
     /// Print each state after the first with only the variables that changed
     pub diff: bool,
     /// Print each state as the cfg's VIEW of it, TLC's `-view`
