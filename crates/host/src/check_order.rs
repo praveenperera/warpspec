@@ -14,9 +14,9 @@ use std::collections::{BTreeSet, HashSet};
 use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
 pub use warpspec_abi::check_order::{
-    CheckMode, ContinueExitPolicy, ErrorLatch, InitStep, InvariantScan, KeepCallStack, ParentStep,
-    PrunedCheck, PrunedRaise, ReplayCheck, ReplayFalse, SuccStep, ViolatedCheck,
-    is_fatal_invariant,
+    CheckMode, ContinueExitPolicy, ErrorLatch, InitPropCheck, InitStep, InvariantScan,
+    KeepCallStack, ParentStep, PrunedCheck, PrunedRaise, ReplayCheck, ReplayFalse, SuccStep,
+    ViolatedCheck, check_init_props, is_fatal_invariant,
 };
 use warpspec_abi::RaisedKind;
 
@@ -24,7 +24,7 @@ use crate::generated::{
     ATOM_OVERFLOW_PREFIX, AtomAt, Cause, ExpandFrom, Fault, FpKey, FpTable, GenSink, INIT_SUFFIX,
     InitError, InitStop, InvFailure, OverflowAction, Raised, RecountLimit, Spec, check,
     counted_build, exploring_again, first_failure, mask_deadlock, node_reaches, overflow_build,
-    recount_stop,
+    parse_inv_failure, recount_stop,
 };
 use crate::spill::{Faults, SeedChecks};
 use crate::trace::PrunedChecks;
@@ -118,35 +118,6 @@ pub(crate) const fn pruned_fault(raise: PrunedRaise) -> Fault {
 // ---------------------------------------------------------------------------
 // Initial-state, action-property, and temporal atom check order
 // ---------------------------------------------------------------------------
-
-/// Outcome of checking a state's initial-state `PROPERTY` conjuncts in cfg order against the
-/// `bits` and 1-based error code `err` returned by `live_state`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InitPropCheck {
-    /// Every initial-state conjunct evaluated to true.
-    Holds,
-    /// Conjunct `k` evaluated to false before any earlier error.
-    Violated(usize),
-    /// Evaluating an initial-state conjunct raised an error at 1-based atom code `err`, or an
-    /// earlier atom erred before this conjunct could be evaluated.
-    Error(u32),
-}
-
-/// Checks `init_props` in cfg order using `live_state`'s output `bits` and 1-based error code
-/// `err`, for a model whose `live_state` evaluates state atoms in ascending index order and
-/// stops at the first error `err`, so an atom `a` was evaluated without error iff
-/// `err == 0 || a + 1 < err`.
-pub fn check_init_props<T>(init_props: &[(T, u32)], bits: &[u64], err: u32) -> InitPropCheck {
-    for (k, &(_, a)) in init_props.iter().enumerate() {
-        if err != 0 && a + 1 >= err {
-            return InitPropCheck::Error(err);
-        }
-        if (bits[a as usize / 64] >> (a % 64)) & 1 == 0 {
-            return InitPropCheck::Violated(k);
-        }
-    }
-    InitPropCheck::Holds
-}
 
 /// Evaluates the `PROPERTIES`' initial predicates on `s`, as TLC checks them after invariants:
 /// in `live.init` order, stopping at the first that is false or raises.
@@ -664,7 +635,7 @@ pub(crate) fn check_initial_conformance<P: Spec>(
         crate::rt::set_thread_level(Some(0));
         let code = P::invariants_hold(state);
         if code != 0 {
-            return Ok(Some(InitialConformFail::Invariant(InvFailure::parse::<P>(
+            return Ok(Some(InitialConformFail::Invariant(parse_inv_failure::<P>(
                 code,
             )?)));
         }
@@ -1497,7 +1468,7 @@ pub(crate) fn rank_safety_cause<P: Spec>(err: u64, inv: u32) -> Result<Option<Ca
     } else if err & ERR_INVARIANT != 0 {
         Some(Cause::Invariant {
             code: inv,
-            failure: InvFailure::parse::<P>(inv)?,
+            failure: parse_inv_failure::<P>(inv)?,
         })
     } else if err & ERR_ENCODING != 0 {
         Some(Cause::Overflow)
@@ -1735,7 +1706,7 @@ pub(crate) enum ReplayEnd<St> {
 impl<St> Replay<St> {
     /// Whether stopping on invariant code `code` of a new successor starts TLC's replay
     pub(crate) fn after<P: Spec>(code: u32) -> Self {
-        match InvFailure::parse::<P>(code) {
+        match parse_inv_failure::<P>(code) {
             Ok(InvFailure::EvalError(_)) => Self::Running,
             Ok(InvFailure::Violated(_) | InvFailure::Overflow(_)) | Err(_) => Self::Off,
         }
@@ -2243,7 +2214,7 @@ where
             ReplayEnd::False(check) => ReplaySeen::Violated(check),
             ReplayEnd::Overflow => ReplaySeen::Unknown(REPLAY_OVERFLOW),
             ReplayEnd::NextAfterNew => ReplaySeen::Unknown(NEXT_AFTER_NEW),
-            ReplayEnd::Invariant { code, to } => match InvFailure::parse::<P>(code) {
+            ReplayEnd::Invariant { code, to } => match parse_inv_failure::<P>(code) {
                 Ok(InvFailure::EvalError(_)) => ReplaySeen::Raised {
                     check: ReplayCheck::Invariant,
                     kind: None,
@@ -2252,7 +2223,7 @@ where
                 },
                 _ => ReplaySeen::Unknown(REPLAY_OVERFLOW),
             },
-            ReplayEnd::PrunedInvariant { code } => match InvFailure::parse::<P>(code) {
+            ReplayEnd::PrunedInvariant { code } => match parse_inv_failure::<P>(code) {
                 Ok(InvFailure::EvalError(_)) => ReplaySeen::Raised {
                     check: ReplayCheck::PrunedInvariant,
                     kind: None,

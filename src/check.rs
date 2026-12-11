@@ -11,7 +11,7 @@ use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 use crate::alias::{AliasRun, Unaliased};
 use crate::backend::{Backend, BackendChoice, GpuSetup, NoGpu};
 use crate::cache::{self, Cache, CacheHit, CacheUse, MODEL_FILE};
-use crate::capability::{Engine, Request, StorageMode};
+use crate::capability::{self, Engine, Request, SpecFeature, StorageMode};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::download;
 use crate::eligibility::{self, Gpu};
@@ -1730,14 +1730,7 @@ fn prepare_with_generate(
     // usable one; the CPU's generation runs beside the probe, skipping the constants' prints
     // and writes, as the check may not be the CPU's, and is dropped when a GPU is found
     let mut speculative = None;
-    // checkpoints and --auto-ram size the CPU search, so the default backend is the CPU's
-    let choice = match (
-        backend_choice(opts, report)?,
-        opts.checkpoint.is_some() || opts.auto_ram.is_some(),
-    ) {
-        (BackendChoice::Auto, true) => BackendChoice::Cpu,
-        (b, _) => b,
-    };
+    let choice = backend_choice(opts, report)?;
     // a race with tier 0 runs the CPU's generation as the probe's does, beside it
     let beside = choice == BackendChoice::Auto || (choice == BackendChoice::Cpu && race.is_some());
     if beside && opts.cpu_backend.wants_lowering() {
@@ -2764,37 +2757,61 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
         return Ok(());
     }
     let flags = opts.diagnostics.dump.is_some() || opts.diagnostics.coverage;
-    let other = [
-        (
-            opts.continue_search,
-            "--continue",
-            "they stop at the first violation",
-        ),
-        (
-            opts.compact.is_some(),
-            "--compact",
-            "they keep their own visited set",
-        ),
-        (
-            opts.spill.is_some(),
-            "--spill",
-            "they keep their own visited set, and the liveness pass under them spills on its own",
-        ),
-        (opts.dfid.is_some(), "--dfid", "they search breadth first"),
-        (
-            opts.simulate.is_some(),
-            "--simulate",
-            "they search every reachable state",
-        ),
+    let feature = if flags {
+        SpecFeature::Diagnostics
+    } else {
+        SpecFeature::Possible
+    };
+    let mode = if opts.continue_search {
+        CheckMode::Continue
+    } else if opts.dfid.is_some() {
+        CheckMode::Dfid
+    } else if opts.simulate.is_some() {
+        CheckMode::Simulate
+    } else {
+        CheckMode::Bfs
+    };
+    let engine = if opts.backend == BackendChoice::Gpu {
+        Gpu::of_build().engine()
+    } else {
+        Engine::Jit
+    };
+    let storage = if opts.compact.is_some() {
+        StorageMode::Compact
+    } else if opts.spill.is_some() {
+        StorageMode::Spill
+    } else {
+        StorageMode::Exact
+    };
+    let conflicting_flag = if opts.continue_search {
+        Some("--continue")
+    } else if opts.compact.is_some() {
+        Some("--compact")
+    } else if opts.spill.is_some() {
+        Some("--spill")
+    } else if opts.dfid.is_some() {
+        Some("--dfid")
+    } else if opts.simulate.is_some() {
+        Some("--simulate")
+    } else if opts.backend == BackendChoice::Gpu {
+        Some("--gpu")
+    } else {
+        None
+    };
+    if let Some(why) = capability::support(engine, mode, storage, feature).refused() {
+        let flag = conflicting_flag.unwrap_or("these flags");
+        let hint = if flags {
+            format!("drop {flag}")
+        } else {
+            format!("drop {flag}, or the cfg's _POSSIBLE section")
+        };
+        return Err(Stop::new(StopKind::Usage, why).with_hint(hint));
+    }
+    let extra = [
         (
             opts.checkpoint.is_some(),
             "--checkpoint or --recover",
             "no checkpoint saves what they record",
-        ),
-        (
-            opts.backend == BackendChoice::Gpu,
-            "--gpu",
-            "they run on the CPU",
         ),
         (
             opts.slots.is_some(),
@@ -2802,7 +2819,7 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
             "their visited set grows as it needs, with no fixed table",
         ),
     ];
-    match (other.into_iter().find(|o| o.0), flags) {
+    match (extra.into_iter().find(|o| o.0), flags) {
         (Some((_, flag, why)), true) => Err(Stop::new(
             StopKind::Usage,
             format!("--dump-dot, --dump-states and --coverage do not combine with {flag}: {why}"),
@@ -2833,34 +2850,57 @@ pub(crate) fn spill_conflict(opts: &CheckOptions) -> Result<(), Stop> {
             "add --compact to spill the safety search's visited set",
         );
     }
-    if opts.backend == BackendChoice::Gpu {
+    if opts.backend == BackendChoice::Gpu
+        && let Some(why) = capability::support(
+            Gpu::of_build().engine(),
+            CheckMode::Bfs,
+            StorageMode::Spill,
+            SpecFeature::Liveness,
+        )
+        .refused()
+    {
         return usage(
-            "--spill without --compact spills the liveness pass's state graph, which the CPU pass keeps",
+            why,
             "drop --gpu, or add --compact to spill the GPU search's visited set",
         );
     }
     Ok(())
 }
 
-/// The backend `opts` may run on: `--continue`, `--dump-dot` and `--coverage` search on the
-/// CPU alone, as the GPU searches neither continue past a failure nor label transitions, and
-/// so does one worker under the cfg's VIEW (`ViewOrder::Queue`), whose order they do not keep
+/// The backend `opts` may run on: `--continue`, `--dump-dot`, `--coverage`, `--fp128`,
+/// `--checkpoint`, `--auto-ram`, and `--spill` without `--compact` route through the
+/// capability table, and one worker under the cfg's VIEW (`ViewOrder::Queue`) runs on the CPU
 fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoice, Stop> {
     let usage = |m: &str, hint: &str| Err(Stop::new(StopKind::Usage, m).with_hint(hint));
+    let gpu = Gpu::of_build().engine();
     if opts.diagnostics.any() {
         return Ok(BackendChoice::Cpu);
     }
     if opts.fp128 {
         // clap refuses --fp128 with --gpu or --compact; the GPU searches key on 64 bits
-        if opts.backend == BackendChoice::Auto {
-            note_to(report, opts, format!("checking on the CPU: {FP128_ON_CPU}"));
+        if opts.backend == BackendChoice::Auto
+            && let Some(why) =
+                capability::support(gpu, CheckMode::Bfs, StorageMode::Fp128, SpecFeature::Plain)
+                    .refused()
+        {
+            note_to(report, opts, format!("checking on the CPU: {why}"));
         }
         return Ok(BackendChoice::Cpu);
     }
     // --spill without --compact spills the CPU liveness pass's graph
     if opts.spill.is_some() && opts.compact.is_none() {
         spill_conflict(opts)?;
-        return Ok(BackendChoice::Cpu);
+        if capability::support(
+            gpu,
+            CheckMode::Bfs,
+            StorageMode::Spill,
+            SpecFeature::Liveness,
+        )
+        .refused()
+        .is_some()
+        {
+            return Ok(BackendChoice::Cpu);
+        }
     }
     if opts.view_order == ViewOrder::Queue {
         let why = "one worker under the cfg's VIEW keeps the first state of each view in TLC's queue order, which the GPU searches, expanding a level's states in parallel, do not";
@@ -2875,15 +2915,31 @@ fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoi
         }
         return Ok(BackendChoice::Cpu);
     }
-    if !opts.continue_search {
-        return Ok(opts.backend);
+    if opts.continue_search {
+        if opts.backend == BackendChoice::Gpu {
+            let b = continue_blocker();
+            return Err(eligibility::refuse(opts, report, Gpu::of_build(), vec![b]));
+        }
+        continue_conflict(opts)?;
+        return Ok(BackendChoice::Cpu);
     }
-    if opts.backend == BackendChoice::Gpu {
-        let b = continue_blocker();
-        return Err(eligibility::refuse(opts, report, Gpu::of_build(), vec![b]));
+    // checkpoints and --auto-ram size the CPU search, so the capability table refuses them on
+    // the GPU and Auto routes them to the CPU
+    for (on, feature) in [
+        (opts.checkpoint.is_some(), SpecFeature::Checkpoint),
+        (opts.auto_ram.is_some(), SpecFeature::AutoRam),
+    ] {
+        if on
+            && let Some(why) =
+                capability::support(gpu, CheckMode::Bfs, StorageMode::Exact, feature).refused()
+        {
+            if opts.backend == BackendChoice::Gpu {
+                return usage(why, "drop --gpu to check on the CPU");
+            }
+            return Ok(BackendChoice::Cpu);
+        }
     }
-    continue_conflict(opts)?;
-    Ok(BackendChoice::Cpu)
+    Ok(opts.backend)
 }
 
 /// Refuses `--continue` with `--compact`, whose compact set the search past a failure does not
@@ -2913,15 +2969,21 @@ pub(crate) fn continue_conflict(opts: &CheckOptions) -> Result<(), Stop> {
 /// its search meets each state and step, which only the CPU's labeled search records, so
 /// `backend_choice` sends such a check to the CPU
 pub(crate) fn possible_blockers(configured: &crate::postcondition::Configured) -> Vec<Blocker> {
+    let why = capability::support(
+        Gpu::of_build().engine(),
+        CheckMode::Bfs,
+        StorageMode::Exact,
+        SpecFeature::Possible,
+    )
+    .refused()
+    .expect("GPU refuses _POSSIBLE");
     configured
         .possible
         .iter()
         .map(|name| {
             Blocker::new(
                 Kind::Mode,
-                format!(
-                    "the cfg's _POSSIBLE predicate `{name}` is counted as the search meets each state and step, which only the CPU search records"
-                ),
+                format!("the cfg's _POSSIBLE predicate `{name}` is {why}"),
                 "remove the cfg's _POSSIBLE entries to check on the GPU",
             )
             .about(SubjectKind::Operator, name)
@@ -2929,25 +2991,37 @@ pub(crate) fn possible_blockers(configured: &crate::postcondition::Configured) -
         .collect()
 }
 
-/// What keeps a `--continue` check off the GPU
-/// Why `--fp128` checks on the CPU, as the check notes it and the GPU report lists it
-const FP128_ON_CPU: &str =
-    "--fp128 keys the visited set on 128-bit fingerprints, which the GPU searches do not";
-
 /// The blocker `--fp128` raises against every GPU search
 pub(crate) fn fp128_blocker() -> Blocker {
+    let why = capability::support(
+        Gpu::of_build().engine(),
+        CheckMode::Bfs,
+        StorageMode::Fp128,
+        SpecFeature::Plain,
+    )
+    .refused()
+    .expect("GPU refuses --fp128");
     Blocker::new(
         Kind::Mode,
-        FP128_ON_CPU,
+        why,
         "drop --fp128 to search on the GPU with 64-bit fingerprints",
     )
     .about(SubjectKind::Flag, "--fp128")
 }
 
+/// What keeps a `--continue` check off the GPU
 pub(crate) fn continue_blocker() -> Blocker {
+    let why = capability::support(
+        Gpu::of_build().engine(),
+        CheckMode::Continue,
+        StorageMode::Exact,
+        SpecFeature::Plain,
+    )
+    .refused()
+    .expect("GPU refuses --continue");
     Blocker::new(
         Kind::Mode,
-        "--continue searches on the CPU; the GPU searches stop at the first violation",
+        why,
         "drop --continue to stop at the first violation on the GPU",
     )
     .about(SubjectKind::Flag, "--continue")
@@ -3126,7 +3200,8 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
         (None, None) => Search::Bfs(Box::new(runner::Bfs {
             slots: opts.slots,
             compact: opts.compact,
-            dense: !opts.no_dense_bitmap,
+            dense: !opts.no_dense_bitmap
+                && capability::supports_dense_bitmap(Engine::Jit, CheckMode::Bfs),
             frontier: opts.frontier,
             spill: opts.spill.clone(),
             auto_spill_dir: None,

@@ -27,7 +27,7 @@ use crate::check_order::{
     rank_continue as rank, scan_invariants, walk_init_continue,
 };
 use crate::cset;
-use crate::generated::{Auto, ExpandFrom, FpKey, FpTable, GenSink, Inserted, InvFailure, Level, Narrow, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, chunks_of_len, expand_from_at, fp128_refused, grown, in_order, over_budget, par_over, spill_order, summary};
+use crate::generated::{Auto, ExpandFrom, FpKey, FpTable, GenSink, Inserted, InvFailure, Level, Narrow, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, chunks_of_len, expand_from_at, fp128_refused, grown, in_order, over_budget, par_over, parse_inv_failure, spill_order, summary};
 use crate::spill::cpu::{Cpu, ExpandWork, SpillSink};
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, FpSet, PrunedChecks, Target};
@@ -1193,7 +1193,7 @@ fn kinds<P: Spec>(found: Found<P::St>) -> Result<Vec<Kind<P::St>>> {
     let mut kinds: Vec<Kind<P::St>> = Vec::new();
     for (f, seen) in failures {
         let inv = match f {
-            Failure::Invariant(code) => Some(InvFailure::parse::<P>(code)?),
+            Failure::Invariant(code) => Some(parse_inv_failure::<P>(code)?),
             Failure::Overflow | Failure::Deadlock => None,
         };
         // a successor overflow and a deadlock are one failure each

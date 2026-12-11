@@ -52,8 +52,67 @@ fn eval_error(m: String) -> TableauError {
     }
 }
 
-/// What building the tableau gives, or TLC's error doing so
-type TR<T> = Result<T, TableauError>;
+/// Refusal text when a constant part of a temporal formula invokes an effectful or TLC runtime
+/// operator that cannot run during speculative or liveness setup evaluation
+const CONST_EFFECT_REFUSAL: &str =
+    "a constant part of it runs TLC's TLCGet, TLCSet, Print, PrintT, or an effectful operator";
+
+/// Result of purely probing a constant-level liveness expression without running side effects
+enum PureConst {
+    /// Evaluated cleanly to a constant Boolean
+    Bool(bool),
+    /// Evaluated cleanly to a non-Boolean constant (TLC's `TLC_EXPECTED_VALUE`)
+    NotBool(CV),
+    /// Raised a TLC evaluation error (`EVAL_ERROR` or a constant-false error check)
+    EvalError(TableauError),
+    /// Reaches an effectful or TLC runtime operator (`reaches_rt_ops`, `pure_probe` runtime hit,
+    /// or `PURE_EFFECT_REFUSAL`)
+    Effect,
+    /// Did not fold to a clean constant value (residual checks/stmts, runtime value, or other
+    /// generator refusal)
+    NonConstant(R<V>),
+}
+
+/// Evaluates constant-level expression `a` in `env` inside a pure probe so speculative or
+/// liveness-setup evaluation never runs `Print`, `PrintT`, `TLCSet`, `IOExec`, or other effects
+fn eval_pure_const<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> PureConst {
+    if g.reaches_rt_ops(a, env) {
+        return PureConst::Effect;
+    }
+    let mut cx = Cx::default();
+    let (v, runs) = g.pure_probe(|p| p.ev(&mut cx, env, a));
+    if runs || matches!(&v, Err(m) if m == crate::const_eval::PURE_EFFECT_REFUSAL) {
+        return PureConst::Effect;
+    }
+    if let Err(m) = &v
+        && m.starts_with(EVAL_ERROR)
+    {
+        return PureConst::EvalError(eval_error(m.clone()));
+    }
+    // a constant's guards fold away, so an error check that is simply false, such as
+    // `Assert(FALSE, msg)`'s, is one TLC raises evaluating it
+    if let Err(m) = raised(&cx) {
+        return PureConst::EvalError(eval_error(m));
+    }
+    let clean = cx.checks.is_empty() && cx.stmts.is_empty();
+    match v {
+        Ok(V::C(CV::Bool(b))) if clean => PureConst::Bool(b),
+        Ok(V::C(c)) if clean => PureConst::NotBool(c),
+        other => PureConst::NonConstant(other),
+    }
+}
+
+/// Why [`Live::tlc_live`] stopped classifying a temporal formula
+enum TlcLiveStop {
+    /// TLC itself fails building the tableau (exit 255)
+    Tableau(TableauError),
+    /// A constant part or IF guard cannot be probed purely without running effects, so
+    /// classification must not fold, infer tautology, or emit `ActionForm`
+    Refused(&'static str),
+}
+
+/// What building the tableau gives, or why classification stopped
+type TR<T> = Result<T, TlcLiveStop>;
 
 /// The generator's view of a formula for the shared property front end ([`frontend`]): its
 /// lowered syntax under its staging scope
@@ -205,20 +264,12 @@ impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
     }
 
     fn eval_constant(&self, e: &'a Ast, env: &Env<'a>) -> ConstValue {
-        let g = self.g;
-        let mut cx = Cx::default();
-        let r = g.ev(&mut cx, env, e);
-        if let Err(m) = raised(&cx) {
-            return ConstValue::Raised(eval_error(m));
-        }
-        if !cx.checks.is_empty() || !cx.stmts.is_empty() {
-            return ConstValue::Unknown;
-        }
-        match r {
-            Ok(V::C(CV::Bool(b))) => ConstValue::Bool(b),
-            Ok(V::C(v)) => ConstValue::Raised(not_boolean(g, e, &v)),
-            Err(m) if m.starts_with(EVAL_ERROR) => ConstValue::Raised(eval_error(m)),
-            _ => ConstValue::Unknown,
+        match eval_pure_const(self.g, e, env) {
+            PureConst::Bool(b) => ConstValue::Bool(b),
+            PureConst::NotBool(v) => ConstValue::Raised(not_boolean(self.g, e, &v)),
+            PureConst::EvalError(err) => ConstValue::Raised(err),
+            PureConst::Effect => ConstValue::Refused(CONST_EFFECT_REFUSAL.to_string()),
+            PureConst::NonConstant(_) => ConstValue::Unknown,
         }
     }
 
@@ -900,34 +951,24 @@ fn setup_leaf<'a>(
         SetupLevel::State => return Ok(SetupLevel::State),
         _ => return Ok(SetupLevel::Action),
     }
-    let mut cx = Cx::default();
-    let (v, runs) = g.rt.probe(|| g.ev(&mut cx, env, a));
-    let clean = cx.checks.is_empty() && cx.stmts.is_empty();
     let raises = |error: TableauError| SetupStop::Raises {
         property: name.to_string(),
         error,
     };
-    if runs {
-        return Err(SetupStop::Unsupported(format!(
-            "PROPERTY {name}: a constant part of it runs TLC's TLCGet, TLCSet, Print or PrintT"
-        )));
-    }
-    if let Err(m) = &v
-        && m.starts_with(EVAL_ERROR)
-    {
-        return Err(raises(eval_error(m.clone())));
-    }
-    // a constant's guards fold away, so an error check that is simply false, such as
-    // `Assert(FALSE, msg)`'s, is one TLC raises evaluating it
-    raised(&cx).map_err(|m| raises(eval_error(m)))?;
-    match v {
-        Ok(V::C(CV::Bool(_))) if clean => Ok(SetupLevel::Constant),
+    match eval_pure_const(g, a, env) {
+        PureConst::Bool(_) => Ok(SetupLevel::Constant),
         // TLC's TLC_EXPECTED_VALUE
-        Ok(V::C(c)) if clean => Err(raises(not_boolean(g, a, &c))),
-        Ok(v) => Err(SetupStop::Unsupported(format!(
+        PureConst::NotBool(c) => Err(raises(not_boolean(g, a, &c))),
+        PureConst::EvalError(error) => Err(raises(error)),
+        PureConst::Effect => Err(SetupStop::Unsupported(format!(
+            "PROPERTY {name}: {CONST_EFFECT_REFUSAL}"
+        ))),
+        PureConst::NonConstant(Ok(v)) => Err(SetupStop::Unsupported(format!(
             "PROPERTY {name}: a constant part of it is not a constant boolean to the generator: {v:?}"
         ))),
-        Err(m) => Err(SetupStop::Unsupported(format!("PROPERTY {name}: {m}"))),
+        PureConst::NonConstant(Err(m)) => {
+            Err(SetupStop::Unsupported(format!("PROPERTY {name}: {m}")))
+        }
     }
 }
 
@@ -1456,8 +1497,11 @@ impl<'a> Live<'a> {
         match Self::tlc_live(g, a, env, 0, &LetBodies::default(), &mut Vec::new()) {
             Ok((Some(true), _, _)) => self.tlc_true += 1,
             Ok((_, _, tf)) => live_tf = Some(tf),
-            Err(m) => {
+            Err(TlcLiveStop::Tableau(m)) => {
                 self.tlc_error.get_or_insert_with(|| (name.to_string(), m));
+            }
+            Err(TlcLiveStop::Refused(why)) => {
+                return Err(format!("PROPERTY {name}: {why}"));
             }
         }
         if self.classify {
@@ -1489,7 +1533,10 @@ impl<'a> Live<'a> {
     /// TLC's error turning the temporal formula `a` into its tableau, as it does for the
     /// SPECIFICATION's temporal conjuncts and the PROPERTYs (`Liveness.astToLive`)
     pub fn tlc_error_in(g: &Gen<'a>, a: &'a Ast) -> Option<TableauError> {
-        Self::tlc_live(g, a, &None, 0, &LetBodies::default(), &mut Vec::new()).err()
+        match Self::tlc_live(g, a, &None, 0, &LetBodies::default(), &mut Vec::new()) {
+            Err(TlcLiveStop::Tableau(err)) => Some(err),
+            Ok(_) | Err(TlcLiveStop::Refused(_)) => None,
+        }
     }
 
     /// Whether TLC refuses the PROPERTYs as a tautology: it checks liveness for their temporal
@@ -1643,9 +1690,9 @@ impl<'a> Live<'a> {
             }
             Ast::If(c, t, e) => match TlcGuard::of(g, c, env) {
                 TlcGuard::Picks(b) => live(if b { t } else { e }, env, active),
-                // the translation refuses such a guard, so the walk takes no branch here and
-                // raises nothing TLC may not
-                TlcGuard::Refused(_) => Ok((None, Level::Temporal, Tf::State(0, true))),
+                // the translation refuses such a guard, so stop classification without folding or
+                // inferring `ActionForm` from an unevaluated sibling
+                TlcGuard::Refused(why) => Err(TlcLiveStop::Refused(why)),
                 // TLC builds the guard and both branches where it cannot compute the guard, and
                 // stops on a constant part of any that fails, as `IF x = 0 THEN TRUE ELSE 1 \div
                 // 0 = 0`, or on a constant guard that fails or is no Boolean
@@ -1682,11 +1729,14 @@ impl<'a> Live<'a> {
                 // as an atom, so a disjunct the state guards is never evaluated alone
                 Ok(all) => match all.iter().map(|e| live(body, e, active)).collect::<TR<_>>() {
                     Ok(kids) => node(kids, *univ),
-                    Err(e @ TableauError::StackOverflow) => Err(e),
+                    Err(
+                        e @ (TlcLiveStop::Tableau(TableauError::StackOverflow)
+                        | TlcLiveStop::Refused(_)),
+                    ) => Err(e),
                     Err(_) if Self::level(g, a, env) < Level::Temporal => atom(a, env),
                     Err(m) => Err(m),
                 },
-                Err(m) if m.starts_with(EVAL_ERROR) => Err(eval_error(m)),
+                Err(m) if m.starts_with(EVAL_ERROR) => Err(TlcLiveStop::Tableau(eval_error(m))),
                 Err(_) => atom(a, env),
             },
             Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => {
@@ -1694,7 +1744,7 @@ impl<'a> Live<'a> {
                 if let Some(ref k) = rec_key
                     && active.contains(k)
                 {
-                    return Err(TableauError::StackOverflow);
+                    return Err(TlcLiveStop::Tableau(TableauError::StackOverflow));
                 }
                 match Self::unfold(g, a, env) {
                     Ok(Some((b, e))) => {
@@ -1717,7 +1767,10 @@ impl<'a> Live<'a> {
                             Ok(_) if lets.is_argument(a, env) => atom(a, env),
                             Ok(part) => leaf(part.1, kept(&part)),
                             // TLC never catches StackOverflowError, and rethrows exceptions from recursive calls
-                            Err(e @ TableauError::StackOverflow) => Err(e),
+                            Err(
+                                e @ (TlcLiveStop::Tableau(TableauError::StackOverflow)
+                                | TlcLiveStop::Refused(_)),
+                            ) => Err(e),
                             Err(m) if pushed => Err(m),
                             // TLC catches a failure expanding a definition and keeps it as one atom
                             Err(_) if Self::level(g, a, env) < Level::Temporal => atom(a, env),
@@ -1755,17 +1808,12 @@ impl<'a> Live<'a> {
         if Self::reads_state(g, a, env, &mut Vec::new()) {
             return Ok((None, level));
         }
-        let mut cx = Cx::default();
-        let r = g.ev(&mut cx, env, a);
-        raised(&cx).map_err(eval_error)?;
-        if !cx.checks.is_empty() || !cx.stmts.is_empty() {
-            return Ok((None, level));
-        }
-        match r {
-            Ok(V::C(CV::Bool(b))) => Ok((Some(b), Level::State)),
-            Ok(V::C(v)) => Err(not_boolean(g, a, &v)),
-            Err(m) if m.starts_with(EVAL_ERROR) => Err(eval_error(m)),
-            _ => Ok((None, level)),
+        match eval_pure_const(g, a, env) {
+            PureConst::Bool(b) => Ok((Some(b), Level::State)),
+            PureConst::NotBool(v) => Err(TlcLiveStop::Tableau(not_boolean(g, a, &v))),
+            PureConst::EvalError(err) => Err(TlcLiveStop::Tableau(err)),
+            PureConst::Effect => Err(TlcLiveStop::Refused(CONST_EFFECT_REFUSAL)),
+            PureConst::NonConstant(_) => Ok((None, level)),
         }
     }
 
@@ -1781,55 +1829,31 @@ impl<'a> Live<'a> {
     }
 
     /// Whether TLC's 32-bit `LNN.toDNF` overflows on the SPECIFICATION's strong fairness
-    /// constraints (`>= 31` `SF` conjuncts give `2^31 > i32::MAX` DNF clauses).
+    /// constraints (`>= 31` `SF` conjuncts give `2^31 > i32::MAX` DNF clauses), computed via
+    /// [`Translator::fairness`] so it agrees with lowering and tier 0 on `IF`, `LET`, labels,
+    /// quantifiers, and implications.
     pub fn exceeds_tlc_dnf_limit(
         g: &Gen<'a>,
         spec_temporal: &[crate::act::SpecTemporal<'a>],
     ) -> bool {
-        fn count<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, acc: &mut usize) -> bool {
-            if *acc >= 31 {
-                return true;
-            }
-            match a {
-                Ast::And(xs) => xs.iter().any(|x| count(g, x, env, acc)),
-                Ast::Quant(true, bounds, body) => {
-                    let Ok(instances) = Live::instances(g, env, bounds) else {
-                        return false;
-                    };
-                    instances.iter().any(|e| count(g, body, e, acc))
-                }
-                Ast::Bin("=>", p, q) if Live::level(g, p, env) == Level::State => {
-                    let mut cx = Cx::default();
-                    if let Ok(V::C(CV::Bool(c))) = g.ev(&mut cx, env, p)
-                        && cx.checks.is_empty()
-                        && cx.stmts.is_empty()
-                    {
-                        return c && count(g, q, env, acc);
-                    }
-                    false
-                }
-                Ast::Temporal("SF", xs) if xs.len() == 2 => {
-                    *acc += 1;
-                    *acc >= 31
-                }
-                Ast::Temporal("WF", xs) if xs.len() == 2 => false,
-                _ => match Live::unfold(g, a, env) {
-                    Ok(Some((b, e))) => count(g, b, &e, acc),
-                    _ => false,
-                },
-            }
-        }
-        let mut total = 0usize;
+        let host = GenHost::new(g, []);
+        let mut atoms = HostAtoms::<GenHost<'_, 'a>>::default();
+        let mut fair = Vec::new();
+        let mut assume = Vec::new();
+        let mut tr = Translator::new(&host, &mut atoms);
         for t in spec_temporal {
             let (a, env) = match t {
                 crate::act::SpecTemporal::Fair((a, e)) => (*a, e.clone()),
                 crate::act::SpecTemporal::Unsupported(a, _) => (*a, None),
             };
-            if count(g, a, &env, &mut total) {
+            if tr.fairness(a, &env, &mut fair, &mut assume).is_err() {
+                break;
+            }
+            if fair.iter().filter(|f| f.strong).count() >= 31 {
                 return true;
             }
         }
-        false
+        fair.iter().filter(|f| f.strong).count() >= 31
     }
 
     /// The liveness section, staged over the layout `g` now has

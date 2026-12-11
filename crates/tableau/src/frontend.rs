@@ -155,6 +155,9 @@ pub enum ConstValue {
     Bool(bool),
     /// TLC's error evaluating it, or the error that it is no Boolean
     Raised(TableauError),
+    /// The engine refuses evaluating it (for instance, it invokes an effectful or TLC runtime
+    /// operator) so it must neither run effects nor fall back to an atom
+    Refused(String),
     /// The engine cannot evaluate it before any state; it is kept as an atom, evaluated on
     /// each state, where it gives the same value
     Unknown,
@@ -566,6 +569,9 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             match self.host.eval_constant(e, env) {
                 ConstValue::Bool(b) => return Ok(Tf::Bool(b)),
                 ConstValue::Raised(err) => return Err(self.host.tableau_error(name, err)),
+                ConstValue::Refused(why) => {
+                    return Err(self.host.refuse(format!("PROPERTY {name}: {why}")));
+                }
                 ConstValue::Unknown => {}
             }
         }
@@ -728,19 +734,18 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                 }
                 if univ { Tf::and(ys) } else { Tf::or(ys) }
             }
-            // IF c THEN F ELSE G with c a state predicate: TLC evaluates c on the empty state
-            // and builds the branch it picks, or both, read at the first position
-            Shape::If(c, x, y) if self.level(c, env) == LiveLevel::State => {
-                match self.host.guard(c, env)? {
-                    Some(true) => self.tr(name, x, env, d)?,
-                    Some(false) => self.tr(name, y, env, d)?,
-                    None => {
-                        let c = self.tr(name, c, env, d)?;
-                        let (x, y) = (self.tr(name, x, env, d)?, self.tr(name, y, env, d)?);
-                        Tf::or(vec![Tf::and(vec![c.clone(), x]), Tf::and(vec![c.neg(), y])])
-                    }
+            // IF c THEN F ELSE G: TLC evaluates c on the empty state (short-circuiting even
+            // temporal guards like `TRUE \/ <>P`) and builds the branch it picks, or else builds
+            // the guard and both branches (rejecting an action-level guard in `tr`)
+            Shape::If(c, x, y) => match self.host.guard(c, env)? {
+                Some(true) => self.tr(name, x, env, d)?,
+                Some(false) => self.tr(name, y, env, d)?,
+                None => {
+                    let c = self.tr(name, c, env, d)?;
+                    let (x, y) = (self.tr(name, x, env, d)?, self.tr(name, y, env, d)?);
+                    Tf::or(vec![Tf::and(vec![c.clone(), x]), Tf::and(vec![c.neg(), y])])
                 }
-            }
+            },
             // TLC reads an argument by its level and cannot translate a temporal one
             Shape::Param => {
                 return Err(self.host.refuse(format!(
@@ -812,6 +817,7 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             match s.host.eval_constant(x, env) {
                 ConstValue::Bool(b) => Ok(Some(b)),
                 ConstValue::Raised(err) => Err(s.host.tableau_error(SPEC, err)),
+                ConstValue::Refused(why) => Err(s.host.refuse(format!("{SPEC}: {why}"))),
                 ConstValue::Unknown => Ok(None),
             }
         };

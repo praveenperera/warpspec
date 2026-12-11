@@ -130,14 +130,27 @@ pub enum PrunedFail {
 }
 
 impl PrunedCodes {
+    /// Flag masks for decoding pruned-state failure codes through `warpspec-abi`
+    fn abi_codes(&self, eval_error: u32, overflow: u32) -> warpspec_abi::PrunedCodes {
+        warpspec_abi::PrunedCodes {
+            property: self.property,
+            truncated: self.truncated,
+            eval_error,
+            overflow,
+        }
+    }
+
     /// The failure the nonzero `code` names
     pub fn parse(&self, code: u32) -> PrunedFail {
-        if self.truncated != 0 && code == self.truncated {
-            PrunedFail::Truncated
-        } else if code & self.property == 0 {
-            PrunedFail::Invariant(code)
-        } else {
-            PrunedFail::Property
+        match self
+            .abi_codes(warpspec_abi::INV_EVAL_ERROR, warpspec_abi::INV_OVERFLOW)
+            .decode_pruned(code)
+        {
+            Some(warpspec_abi::DecodedPrunedCode::Truncated) => PrunedFail::Truncated,
+            Some(warpspec_abi::DecodedPrunedCode::Property { .. }) => PrunedFail::Property,
+            Some(warpspec_abi::DecodedPrunedCode::Invariant(_)) | None => {
+                PrunedFail::Invariant(code)
+            }
         }
     }
 
@@ -150,13 +163,17 @@ impl PrunedCodes {
         inv_eval_error: u32,
         inv_overflow: u32,
     ) -> Option<(usize, bool)> {
-        if code == 0 || (self.truncated != 0 && code == self.truncated) || code & self.property == 0
+        match self
+            .abi_codes(inv_eval_error, inv_overflow)
+            .decode_pruned(code)
         {
-            return None;
+            Some(warpspec_abi::DecodedPrunedCode::Property {
+                index,
+                eval_error,
+                overflow,
+            }) => Some((index, eval_error || overflow)),
+            _ => None,
         }
-        let err_mask = inv_eval_error | inv_overflow;
-        let idx = (code & !(self.property | err_mask)).checked_sub(1)? as usize;
-        Some((idx, code & err_mask != 0))
     }
 
     /// What Init's pruned states fail, as a search folds them into its first level: error bits
@@ -164,6 +181,9 @@ impl PrunedCodes {
     pub fn init_failure(&self) -> Stop {
         let mut stop = Stop::new(0, 0);
         for &c in &self.init {
+            if c == 0 {
+                continue;
+            }
             match self.parse(c) {
                 PrunedFail::Invariant(c) => {
                     stop.err |= warpspec_abi::ERR_INVARIANT;
@@ -456,22 +476,11 @@ impl LiveMeta {
     }
 
     /// Checks [`LiveMeta::init`] in cfg order against `bits` and `live_state`'s 1-based error
-    /// `err` (0 when every atom evaluated). Relies on the generator placing initial-state
-    /// property atoms first in cfg order so an error stops before later atoms, while an error
-    /// in an ordinary temporal atom never masks a satisfied initial predicate
+    /// `err` (0 when every atom evaluated). Relies on `live_state` evaluating state atoms in
+    /// ascending index order and stopping at the first error `err`, so an atom `a` was
+    /// evaluated iff `err == 0 || a + 1 < err`
     pub fn check_init_props(&self, bits: &[u64], err: u32) -> InitPropCheck {
-        for (k, &(_, atom)) in self.init.iter().enumerate() {
-            if err != 0 && err == atom + 1 {
-                return InitPropCheck::Error(err);
-            }
-            let word = (atom / 64) as usize;
-            let bit = atom % 64;
-            let holds = bits.get(word).is_some_and(|w| (w >> bit) & 1 != 0);
-            if !holds {
-                return InitPropCheck::Violated(k);
-            }
-        }
-        InitPropCheck::Holds
+        warpspec_abi::check_init_props(&self.init, bits, err)
     }
 }
 
@@ -506,15 +515,7 @@ pub struct AtomError {
 }
 
 /// The result of checking a model's initial-state PROPERTY predicates on one state
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InitPropCheck {
-    Holds,
-    /// The predicate at this index into [`LiveMeta::init`] evaluated false
-    Violated(usize),
-    /// Evaluating the state atom at this 1-based code raised an error before any earlier
-    /// initial-state predicate evaluated false
-    Error(u32),
-}
+pub use warpspec_abi::InitPropCheck;
 
 /// One initial state the generator kept or pruned: its index in `init` or `pruned`'s `init`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -615,22 +616,7 @@ impl Stop {
 }
 
 /// Why a state failed the invariants, from a nonzero `invariants_hold` code
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum InvFailure {
-    Violated(String),
-    EvalError(String),
-    Overflow(String),
-}
-
-impl std::fmt::Display for InvFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Violated(n) => write!(f, "invariant violated: {n}"),
-            Self::EvalError(n) => write!(f, "error evaluating invariant {n}"),
-            Self::Overflow(n) => write!(f, "encoding overflow in invariant {n}"),
-        }
-    }
-}
+pub type InvFailure = warpspec_abi::InvFailure<String>;
 
 impl ModelMeta {
     /// The metadata of the lowered module `module`, named `name` in reports, whose PROPERTIES
@@ -797,19 +783,10 @@ impl ModelMeta {
         None
     }
 
-    /// The failure an `invariants_hold` code names, as host/src/generated.rs `InvFailure::parse`
+    /// The failure an `invariants_hold` code names, decoded through `warpspec-abi`
     pub fn inv_failure(&self, code: u32) -> Option<InvFailure> {
-        let i = code & !(self.inv_eval_error | self.inv_overflow);
-        let name = (i as usize)
-            .checked_sub(1)
-            .and_then(|i| self.invariant_names.get(i))?
-            .clone();
-        Some(if code & self.inv_overflow != 0 {
-            InvFailure::Overflow(name)
-        } else if code & self.inv_eval_error != 0 {
-            InvFailure::EvalError(name)
-        } else {
-            InvFailure::Violated(name)
+        InvFailure::decode_with_flags(code, self.inv_eval_error, self.inv_overflow, |i| {
+            self.invariant_names.get(i).cloned()
         })
     }
 
@@ -1186,5 +1163,12 @@ mod tests {
         assert_eq!(live.check_init_props(&[0b11], 3), InitPropCheck::Holds);
         // error on first init atom -> Error(1)
         assert_eq!(live.check_init_props(&[0], 1), InitPropCheck::Error(1));
+        // error on an atom strictly before a later init atom (gap in indices) must report
+        // Error(err) rather than reading the unevaluated zero bit as Violated
+        let gapped = LiveMeta {
+            init: vec![("P".into(), 0), ("R".into(), 2)],
+            ..live
+        };
+        assert_eq!(gapped.check_init_props(&[1], 2), InitPropCheck::Error(2));
     }
 }

@@ -154,13 +154,16 @@ mod tests {
                 "sim.metal missing {name} = {v}"
             );
         }
-        assert!(
-            LIVE_KERNELS.contains(&format!(
-                "constant uint NEED_DISABLED = {};",
-                warpspec_abi::NEED_DISABLED
-            )),
-            "live.metal missing NEED_DISABLED = {}",
-            warpspec_abi::NEED_DISABLED
-        );
+        for (name, v) in [
+            ("LV_ERR_STATES_FULL", warpspec_abi::ERR_STATES_FULL),
+            ("LV_ERR_EDGES_FULL", warpspec_abi::ERR_EDGES_FULL),
+            ("LV_ERR_INIT", warpspec_abi::ERR_INIT),
+            ("NEED_DISABLED", warpspec_abi::NEED_DISABLED),
+        ] {
+            assert!(
+                LIVE_KERNELS.contains(&format!("constant uint {name} = {v};")),
+                "live.metal missing {name} = {v}"
+            );
+        }
     }
 }

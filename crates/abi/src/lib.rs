@@ -18,6 +18,7 @@ pub mod hash;
 pub mod packed;
 pub mod stop;
 
+pub use check_order::{InitPropCheck, check_init_props};
 pub use fault::{
     FAULT_ACTION_CONSTRAINT, FAULT_ASSERT, FAULT_CONSTRAINT, FAULT_EVAL, FAULT_KIND_MASK,
     FAULT_MODULE, FAULT_OVERFLOW, FAULT_PRUNING, FAULT_UNDEFINED, FAULT_VALID_MASK, FaultCause,
@@ -26,13 +27,14 @@ pub use fault::{
 pub use hash::{ABI_SCHEMA_HASH, ConstHasher, derive_contract_hash};
 pub use packed::{
     BUILT, BuildOutcome, COMPOSED_SITE, CONSTRAINED, COUNT_SHIFT, DISABLED, DecodedBuild,
-    DecodedInvCode, DecodedPrunedCode, ERR_DEADLOCK, ERR_ENCODING, ERR_FRONTIER_FULL,
-    ERR_INVARIANT, ERR_SET_FULL, ERR_TABLE_FULL, FORK_SITE, GENERATED_SITE, INCOMPLETE_SITE,
-    INV_CODE_MASK, INV_EVAL_ERROR, INV_OVERFLOW, InvFailureKind, KIND_FUN, KIND_REC, KIND_SEQ,
-    KIND_SET, MULT_CAP_I64, MULT_MAX, MULT_MAX_I64, NEED_DISABLED, NO_SITE, NO_SLOT, OUTCOME_MASK,
-    OVERFLOW, PRUNED_PROPERTY, PRUNED_PROPERTY_INDEX_MASK, PRUNED_TRUNCATED, SATURATED,
-    SPEC_ERRORS, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED, SiteRef, StepEvent,
-    TRUNCATED_SITE, build_is_fork_overflow, build_outcome, build_overflow_site, build_raw_count,
+    DecodedInvCode, DecodedPrunedCode, ERR_DEADLOCK, ERR_EDGES_FULL, ERR_ENCODING,
+    ERR_FRONTIER_FULL, ERR_INIT, ERR_INVARIANT, ERR_SET_FULL, ERR_STATES_FULL, ERR_TABLE_FULL,
+    FORK_SITE, GENERATED_SITE, INCOMPLETE_SITE, INV_CODE_MASK, INV_EVAL_ERROR, INV_OVERFLOW,
+    InvFailure, InvFailureKind, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, MULT_CAP_I64, MULT_MAX,
+    MULT_MAX_I64, NEED_DISABLED, NO_SITE, NO_SLOT, OUTCOME_MASK, OVERFLOW, PRUNED_PROPERTY,
+    PRUNED_PROPERTY_INDEX_MASK, PRUNED_TRUNCATED, PrunedCodes, SATURATED, SPEC_ERRORS,
+    SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED, SiteRef, StepEvent, TRUNCATED_SITE,
+    build_is_fork_overflow, build_outcome, build_overflow_site, build_raw_count,
     build_stops_search, classify_site, decode_build, decode_inv_code, decode_pruned_code,
     pack_build, saturating_copies_add,
 };
@@ -353,5 +355,66 @@ mod tests {
             derive_contract_hash(10, b"gen"),
             derive_contract_hash(11, b"gen")
         );
+    }
+
+    #[test]
+    fn unified_pruned_codes_inv_failure_check_init_props_and_liveness_bits() {
+        assert_eq!(ERR_STATES_FULL, 64);
+        assert_eq!(ERR_EDGES_FULL, 128);
+        assert_eq!(ERR_INIT, 256);
+
+        let names = ["TypeOK", "Safe"];
+        assert_eq!(
+            InvFailure::decode(1, |i| names.get(i).copied()),
+            Some(InvFailure::Violated("TypeOK"))
+        );
+        assert_eq!(
+            InvFailure::decode(INV_EVAL_ERROR | 2, |i| names.get(i).copied()),
+            Some(InvFailure::EvalError("Safe"))
+        );
+        assert_eq!(
+            InvFailure::decode(INV_OVERFLOW | INV_EVAL_ERROR | 2, |i| names.get(i).copied()),
+            Some(InvFailure::Overflow("Safe"))
+        );
+        assert_eq!(
+            InvFailure::decode(PRUNED_PROPERTY | 1, |i| names.get(i).copied()),
+            None
+        );
+
+        let custom = PrunedCodes {
+            property: 1 << 20,
+            truncated: 0,
+            eval_error: 1 << 21,
+            overflow: 1 << 22,
+        };
+        assert_eq!(
+            custom.decode_pruned((1 << 20) | (1 << 21) | 3),
+            Some(DecodedPrunedCode::Property {
+                index: 2,
+                eval_error: true,
+                overflow: false,
+            })
+        );
+        assert_eq!(
+            custom.decode_inv((1 << 22) | 1),
+            Some(DecodedInvCode {
+                index: 0,
+                kind: InvFailureKind::Overflow,
+            })
+        );
+
+        let init = [("P", 0u32), ("Q", 2u32)];
+        // atom 0 holds, atom 1 errored before atom 2 was evaluated -> Error(2)
+        assert_eq!(
+            check_init_props(&init, &[0b001], 2),
+            InitPropCheck::Error(2)
+        );
+        // atom 0 false before atom 1 errored -> Violated(0)
+        assert_eq!(
+            check_init_props(&init, &[0b000], 2),
+            InitPropCheck::Violated(0)
+        );
+        // atom 0 and atom 2 hold, later atom 3 errored -> Holds
+        assert_eq!(check_init_props(&init, &[0b101], 4), InitPropCheck::Holds);
     }
 }

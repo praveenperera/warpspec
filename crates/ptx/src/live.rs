@@ -58,11 +58,11 @@ pub const R_ACT_MIN: usize = 7;
 pub const R_WORDS: usize = 16;
 
 /// More states than the recording holds
-pub const ERR_STATES_FULL: u64 = 64;
+pub const ERR_STATES_FULL: u64 = warpspec_abi::ERR_STATES_FULL;
 /// More edges than the recording holds
-pub const ERR_EDGES_FULL: u64 = 128;
+pub const ERR_EDGES_FULL: u64 = warpspec_abi::ERR_EDGES_FULL;
 /// Two of Init's distinct states share a fingerprint
-pub const ERR_INIT: u64 = 256;
+pub const ERR_INIT: u64 = warpspec_abi::ERR_INIT;
 const FULL: u64 = ERR_TABLE_FULL | ERR_STATES_FULL | ERR_EDGES_FULL;
 
 /// The product's control words, u32s: set by a sweep that changed something, the least root

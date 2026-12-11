@@ -32,6 +32,8 @@ const _: () = {
     assert!(fairstep::ERR_ENCODING == warpspec_abi::ERR_ENCODING);
     assert!(fairstep::ERR_TABLE_FULL == warpspec_abi::ERR_TABLE_FULL);
     assert!(fairstep::ERR_DEADLOCK == warpspec_abi::ERR_DEADLOCK);
+    assert!(fairstep::ERR_STATES_FULL == warpspec_abi::ERR_STATES_FULL);
+    assert!(fairstep::ERR_EDGES_FULL == warpspec_abi::ERR_EDGES_FULL);
     assert!((fairstep::Need::Disabled(0).code() >> 32) == warpspec_abi::NEED_DISABLED);
 };
 

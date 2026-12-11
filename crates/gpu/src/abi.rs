@@ -13,10 +13,10 @@ pub const ERR_SET_FULL: u64 = warpspec_abi::ERR_SET_FULL;
 pub const SPEC_ERRS: u64 = warpspec_abi::SPEC_ERRORS;
 
 /// Liveness recording error bits.
-pub const ERR_STATES_FULL: u64 = 64;
-pub const ERR_EDGES_FULL: u64 = 128;
+pub const ERR_STATES_FULL: u64 = warpspec_abi::ERR_STATES_FULL;
+pub const ERR_EDGES_FULL: u64 = warpspec_abi::ERR_EDGES_FULL;
 /// Two distinct initial states share a fingerprint.
-pub const ERR_INIT: u64 = 256;
+pub const ERR_INIT: u64 = warpspec_abi::ERR_INIT;
 /// Any capacity overflow in the liveness graph recording.
 pub const LIVE_FULL: u64 = ERR_TABLE_FULL | ERR_STATES_FULL | ERR_EDGES_FULL;
 

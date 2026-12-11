@@ -164,3 +164,123 @@ fn a_property_call_is_named_by_the_operator_it_unfolds_to() {
         );
     }
 }
+
+/// Constant leaves inside temporal properties that invoke `PrintT` or `IOExec` must be refused
+/// cleanly without running their side effects during startup classification, tableau setup, or
+/// translation (TLC prints `"leaked"` once at tableau setup for `<>PrintT("leaked")` (exit 0)
+/// and `PrintT("leaked") \/ <>(x = 1)` (exit 77), so warpspec refuses rather than silently
+/// dropping or replaying the effect)
+#[test]
+fn effectful_constant_property_leaves_never_run_effects_and_are_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let print_specs = [
+        (
+            "ConstLeafPrint",
+            r#"---- MODULE ConstLeafPrint ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 0
+Next == x' = IF x = 0 THEN 1 ELSE 0
+Spec == Init /\ [][Next]_x
+Prop == <>PrintT("leaked")
+====
+"#,
+        ),
+        (
+            "ConstDisjPrint",
+            r#"---- MODULE ConstDisjPrint ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 0
+Next == x' = IF x = 0 THEN 1 ELSE 0
+Spec == Init /\ [][Next]_x
+Prop == PrintT("leaked") \/ <>(x = 1)
+====
+"#,
+        ),
+        (
+            "ConstSetupLeafPrint",
+            r#"---- MODULE ConstSetupLeafPrint ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 0
+Next == x' = IF x = 0 THEN 1 ELSE 0
+Spec == Init /\ [][Next]_x
+Prop == <>[](x # 1 \/ PrintT("leaked"))
+====
+"#,
+        ),
+    ];
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\n";
+    for (name, tla) in print_specs {
+        let (p, f) = write_spec(dir.path(), name, tla, cfg);
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let out = run(&[
+                "check",
+                arg(&p),
+                arg(&f),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                b,
+                "--json",
+            ]);
+            let v = json(&out);
+            let at = format!("{name} {b}: {v}");
+            assert_eq!(out.status.code(), Some(1), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert!(
+                v["prints"].as_array().is_none_or(|ps| ps.is_empty()),
+                "must not run PrintT during liveness setup: {at}"
+            );
+            assert!(
+                !stdout(&out).contains("leaked"),
+                "must not leak PrintT output: {at}"
+            );
+        }
+    }
+
+    // IOExec inside a constant leaf (both standalone and under a state-level disjunction) must
+    // never spawn the process during setup_leaf, eval_constant, or tlc_atom
+    let sentinel = dir.path().join("ioexec_leaked");
+    let sentinel_str = sentinel.to_str().expect("utf-8 temp path");
+    for (name, prop) in [
+        (
+            "ConstLeafIoExec",
+            format!(r#"<>(IOExec(<<"/bin/sh", "-c", "touch '{sentinel_str}'">>).exitValue = 0)"#),
+        ),
+        (
+            "ConstSetupLeafIoExec",
+            format!(
+                r#"<>[](x # 1 \/ IOExec(<<"/bin/sh", "-c", "touch '{sentinel_str}'">>).exitValue = 0)"#
+            ),
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS IOUtils\nVARIABLE x\nInit == x = 0\nNext == x' = IF x = 0 THEN 1 ELSE 0\nSpec == Init /\\ [][Next]_x\nProp == {prop}\n====\n"
+        );
+        let (p, f) = write_spec(dir.path(), name, &tla, cfg);
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let out = run(&[
+                "check",
+                arg(&p),
+                arg(&f),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                b,
+                "--json",
+            ]);
+            let v = json(&out);
+            let at = format!("{name} {b}: {v}");
+            assert_eq!(out.status.code(), Some(1), "{at}");
+            assert_eq!(v["result"], "stopped", "{at}");
+            assert!(
+                !sentinel.exists(),
+                "IOExec side effect leaked to disk during liveness setup: {at}"
+            );
+        }
+    }
+}

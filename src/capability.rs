@@ -73,18 +73,6 @@ pub enum Tier0Role {
 }
 
 impl Tier0Role {
-    /// Every role
-    #[allow(
-        dead_code,
-        reason = "the matrix test walks every cell, while the routing names only what a flag or the model sets"
-    )]
-    pub const ALL: [Self; 4] = [
-        Self::SpeculativeCold,
-        Self::SpeculativeRace,
-        Self::Only,
-        Self::Fallback,
-    ];
-
     /// Whether its run may be dropped, so that it must perform no side effect and take no
     /// mode whose output only a finished run gives
     pub const fn speculative(self) -> bool {
@@ -106,70 +94,27 @@ pub enum StorageMode {
     Spill,
     /// A bitmap of one bit per possible state, for a model whose state packs into one small
     /// word
-    #[allow(
-        dead_code,
-        reason = "the matrix test walks every cell; the run, not a flag, picks a dense bitmap"
-    )]
     DenseBitmap,
     /// `--fp128`: the plain table keyed on 128-bit fingerprints
     Fp128,
-}
-
-impl StorageMode {
-    /// Every storage mode
-    #[allow(
-        dead_code,
-        reason = "the matrix test walks every cell, while the routing names only what a flag or the model sets"
-    )]
-    pub const ALL: [Self; 5] = [
-        Self::Exact,
-        Self::Compact,
-        Self::Spill,
-        Self::DenseBitmap,
-        Self::Fp128,
-    ];
 }
 
 /// What a spec or its command line asks of a check beyond its mode and storage
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum SpecFeature {
     /// None: the spec's invariants alone
-    #[allow(
-        dead_code,
-        reason = "the matrix test walks every cell; the routing reads this from the model, not the table"
-    )]
     Plain,
     /// The cfg's VIEW
     View,
     /// The cfg's SYMMETRY
-    #[allow(
-        dead_code,
-        reason = "the matrix test walks every cell; the routing reads this from the model, not the table"
-    )]
     Symmetry,
     /// SYMMETRY with an invariant the permutations do not preserve
-    #[allow(
-        dead_code,
-        reason = "the matrix test walks every cell; the routing reads this from the model, not the table"
-    )]
     AsymmetricInvariant,
     /// Temporal PROPERTIES the liveness pass checks
-    #[allow(
-        dead_code,
-        reason = "the matrix test walks every cell; the routing reads this from the model, not the table"
-    )]
     Liveness,
     /// A PROPERTY's `[][A]_v` conjuncts, checked on each step
-    #[allow(
-        dead_code,
-        reason = "the matrix test walks every cell; the routing reads this from the model, not the table"
-    )]
     ActionProperty,
     /// A CONSTRAINT or ACTION_CONSTRAINT
-    #[allow(
-        dead_code,
-        reason = "the matrix test walks every cell; the routing reads this from the model, not the table"
-    )]
     Constraint,
     /// The `_POSSIBLE` predicates' log, which the compiled search writes
     Possible,
@@ -189,32 +134,6 @@ pub enum SpecFeature {
     AllInit,
     /// `WARPSPEC_LIVE_SPILL_RAM`, the compiled liveness pass's budget
     LiveSpillRam,
-}
-
-impl SpecFeature {
-    /// Every feature
-    #[allow(
-        dead_code,
-        reason = "the matrix test walks every cell, while the routing names only what a flag or the model sets"
-    )]
-    pub const ALL: [Self; 16] = [
-        Self::Plain,
-        Self::View,
-        Self::Symmetry,
-        Self::AsymmetricInvariant,
-        Self::Liveness,
-        Self::ActionProperty,
-        Self::Constraint,
-        Self::Possible,
-        Self::PostConditionFlag,
-        Self::Checkpoint,
-        Self::Diagnostics,
-        Self::BuildOnly,
-        Self::AutoRam,
-        Self::EmittedInit,
-        Self::AllInit,
-        Self::LiveSpillRam,
-    ];
 }
 
 /// Why the compiled pipeline hands its verdict to tier 0 after the search
@@ -275,10 +194,20 @@ impl Cell {
 const FP128_64_BIT: &str = "--fp128 keys the visited set on 128-bit fingerprints, which the compact set and its spill tier cannot hold: they keep 64-bit keys";
 
 /// The table's answer for `engine` checking in `mode` with `storage` and `feature`
-pub fn cell(engine: Engine, mode: CheckMode, storage: StorageMode, feature: SpecFeature) -> Cell {
+pub fn support(
+    engine: Engine,
+    mode: CheckMode,
+    storage: StorageMode,
+    feature: SpecFeature,
+) -> Cell {
     mode_cell(engine, mode)
         .or(storage_cell(engine, mode, storage))
         .or(feature_cell(engine, mode, storage, feature))
+}
+
+/// Whether `engine` admits a dense bitmap visited set in `mode`
+pub fn supports_dense_bitmap(engine: Engine, mode: CheckMode) -> bool {
+    support(engine, mode, StorageMode::DenseBitmap, SpecFeature::Plain) == Cell::Admitted
 }
 
 /// Whether `engine` runs `mode` at all
@@ -322,9 +251,6 @@ fn storage_cell(engine: Engine, mode: CheckMode, storage: StorageMode) -> Cell {
         (Engine::Tier0(_), Spill) => Cell::Refused("--spill"),
         (Engine::Tier0(_), DenseBitmap) => Cell::Refused("tier 0 keeps whole states, not a bitmap"),
         (Engine::Tier0(_), Fp128) => Cell::Admitted,
-        (Engine::Metal | Engine::Cuda, DenseBitmap) => {
-            Cell::Refused("only the CPU's plain search keeps a dense bitmap")
-        }
         (Engine::Metal | Engine::Cuda, Fp128) => Cell::Refused(
             "--fp128 keys the visited set on 128-bit fingerprints, which the GPU searches do not",
         ),
@@ -338,7 +264,7 @@ fn storage_cell(engine: Engine, mode: CheckMode, storage: StorageMode) -> Cell {
             Simulate | Generate => Cell::Refused("a simulation keeps no visited set"),
             Conform => Cell::Refused("trace conformance keeps no visited set"),
         },
-        (Engine::Jit | Engine::Rustc, DenseBitmap) => match mode {
+        (Engine::Jit | Engine::Rustc | Engine::Metal | Engine::Cuda, DenseBitmap) => match mode {
             Bfs => Cell::Admitted,
             Continue => {
                 Cell::Refused("the --continue search keeps a fingerprint table, not a dense bitmap")
@@ -440,22 +366,38 @@ fn feature_cell(
                     Cell::Refused(DIAGNOSTICS_BFS)
                 }
             },
-            Liveness | ActionProperty => match (mode, storage) {
-                (Continue, _) => Cell::Refused(CONTINUE_PROPERTY),
-                (_, Compact) => Cell::Refused(
+            Liveness | ActionProperty => match (engine.gpu(), mode, storage) {
+                (_, Continue, _) => Cell::Refused(CONTINUE_PROPERTY),
+                (_, _, Compact) => Cell::Refused(
                     "the liveness pass keeps its own state graph; --compact needs --skip-liveness",
                 ),
+                (true, _, Spill) => Cell::Refused(
+                    "--spill without --compact spills the liveness pass's state graph, which only the CPU pass keeps",
+                ),
                 (
+                    _,
                     Bfs | Dfid | Simulate | Generate | Conform,
                     Exact | DenseBitmap | Fp128 | Spill,
                 ) => Cell::Admitted,
             },
-            Possible => match engine.gpu() {
-                true => Cell::Refused("_POSSIBLE is counted by the CPU search alone"),
+            Possible => match (engine.gpu(), mode, storage) {
+                (true, _, _) => Cell::Refused(
+                    "counted as the search meets each state and step, which only the CPU search records",
+                ),
+                (false, Bfs, Exact | DenseBitmap | Fp128) => Cell::Admitted,
+                (false, _, Compact | Spill) => Cell::Refused(
+                    "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own, not a compact set",
+                ),
+                (false, Continue | Dfid | Simulate | Generate | Conform, _) => Cell::Refused(
+                    "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own",
+                ),
+            },
+            AutoRam => match engine.gpu() {
+                true => Cell::Refused("--auto-ram sizes the CPU search"),
                 false => Cell::Admitted,
             },
             Plain | Symmetry | AsymmetricInvariant | Constraint | PostConditionFlag | BuildOnly
-            | AutoRam | EmittedInit | AllInit | LiveSpillRam => Cell::Admitted,
+            | EmittedInit | AllInit | LiveSpillRam => Cell::Admitted,
         },
     }
 }
@@ -503,7 +445,7 @@ impl Request {
             })
             .or_else(|| {
                 storage().find_map(|s| {
-                    (self.features.iter()).find_map(|&f| cell(engine, self.mode, s, f).refused())
+                    (self.features.iter()).find_map(|&f| support(engine, self.mode, s, f).refused())
                 })
             })
     }
@@ -512,6 +454,46 @@ impl Request {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl Tier0Role {
+        const ALL: [Self; 4] = [
+            Self::SpeculativeCold,
+            Self::SpeculativeRace,
+            Self::Only,
+            Self::Fallback,
+        ];
+    }
+
+    impl StorageMode {
+        const ALL: [Self; 5] = [
+            Self::Exact,
+            Self::Compact,
+            Self::Spill,
+            Self::DenseBitmap,
+            Self::Fp128,
+        ];
+    }
+
+    impl SpecFeature {
+        const ALL: [Self; 16] = [
+            Self::Plain,
+            Self::View,
+            Self::Symmetry,
+            Self::AsymmetricInvariant,
+            Self::Liveness,
+            Self::ActionProperty,
+            Self::Constraint,
+            Self::Possible,
+            Self::PostConditionFlag,
+            Self::Checkpoint,
+            Self::Diagnostics,
+            Self::BuildOnly,
+            Self::AutoRam,
+            Self::EmittedInit,
+            Self::AllInit,
+            Self::LiveSpillRam,
+        ];
+    }
 
     /// Every cell answers, and the answers hold together: what tier 0 refuses, the GPU's
     /// limits, the pairs a VIEW and `--fp128` refuse, and speculation only ever narrowing
@@ -524,7 +506,7 @@ mod tests {
                 for storage in StorageMode::ALL {
                     for feature in SpecFeature::ALL {
                         cells += 1;
-                        let c = cell(engine, mode, storage, feature);
+                        let c = support(engine, mode, storage, feature);
                         let at = format!("{engine:?} {mode:?} {storage:?} {feature:?}");
                         if let Cell::Refused(why) = c {
                             assert!(!why.is_empty(), "{at}");
@@ -539,7 +521,7 @@ mod tests {
                             for finished in Tier0Role::ALL.into_iter().filter(|r| !r.speculative())
                             {
                                 assert_eq!(
-                                    cell(Engine::Tier0(finished), mode, storage, feature),
+                                    support(Engine::Tier0(finished), mode, storage, feature),
                                     Cell::Admitted,
                                     "{at} beside {finished:?}"
                                 );
@@ -566,10 +548,17 @@ mod tests {
                         }
                         if engine.gpu() && admitted {
                             assert!(matches!(mode, CheckMode::Bfs | CheckMode::Simulate), "{at}");
-                            assert!(
-                                !matches!(storage, StorageMode::DenseBitmap | StorageMode::Fp128),
-                                "{at}"
-                            );
+                            assert_ne!(storage, StorageMode::Fp128, "{at}");
+                            assert_ne!(feature, SpecFeature::AutoRam, "{at}");
+                            if storage == StorageMode::Spill {
+                                assert!(
+                                    !matches!(
+                                        feature,
+                                        SpecFeature::Liveness | SpecFeature::ActionProperty
+                                    ),
+                                    "{at}"
+                                );
+                            }
                         }
                         // TLC's -continue goes on past a false [][A]_v, which no engine does,
                         // and the diagnostics record the plain breadth-first search alone
@@ -598,7 +587,11 @@ mod tests {
                         // SYMMETRY with an invariant the permutations do not preserve agrees
                         // under every storage: the table refuses it nowhere for itself
                         if feature == SpecFeature::AsymmetricInvariant {
-                            assert_eq!(c, cell(engine, mode, storage, SpecFeature::Plain), "{at}");
+                            assert_eq!(
+                                c,
+                                support(engine, mode, storage, SpecFeature::Plain),
+                                "{at}"
+                            );
                         }
                     }
                 }
@@ -610,15 +603,48 @@ mod tests {
                 assert_eq!(storage_pair(a, b), storage_pair(b, a), "{a:?} {b:?}");
             }
         }
+        // GPU backends admit dense bitmaps in BFS, refuse --spill for liveness/action
+        // properties, and refuse --auto-ram
+        for engine in [Engine::Metal, Engine::Cuda] {
+            assert_eq!(
+                support(
+                    engine,
+                    CheckMode::Bfs,
+                    StorageMode::DenseBitmap,
+                    SpecFeature::Plain
+                ),
+                Cell::Admitted
+            );
+            assert!(supports_dense_bitmap(engine, CheckMode::Bfs));
+            for feature in [SpecFeature::Liveness, SpecFeature::ActionProperty] {
+                assert!(
+                    support(engine, CheckMode::Bfs, StorageMode::Spill, feature)
+                        .refused()
+                        .is_some(),
+                    "{engine:?} {feature:?}"
+                );
+            }
+            assert!(
+                support(
+                    engine,
+                    CheckMode::Bfs,
+                    StorageMode::Exact,
+                    SpecFeature::AutoRam
+                )
+                .refused()
+                .is_some(),
+                "{engine:?} AutoRam"
+            );
+        }
         // the pairs a storage refuses on its own
         for engine in [Engine::Jit, Engine::Rustc] {
             for storage in [StorageMode::Compact, StorageMode::Spill] {
                 assert_eq!(
-                    cell(engine, CheckMode::Bfs, storage, SpecFeature::Plain),
+                    support(engine, CheckMode::Bfs, storage, SpecFeature::Plain),
                     Cell::Admitted
                 );
                 assert_eq!(
-                    cell(engine, CheckMode::Continue, storage, SpecFeature::Plain).refused(),
+                    support(engine, CheckMode::Continue, storage, SpecFeature::Plain).refused(),
                     Some(
                         "--continue keeps the visited set in the fingerprint table, not the compact set"
                     )

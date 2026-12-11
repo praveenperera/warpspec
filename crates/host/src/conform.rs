@@ -41,7 +41,7 @@ use std::time::Instant;
 use color_eyre::eyre::{Result, WrapErr, bail};
 use serde_json::{Value, json};
 
-use crate::generated::{GenArgs, InvFailure, OverflowAction, Spec, WithModel, rt_begin, writes_registers};
+use crate::generated::{GenArgs, InvFailure, OverflowAction, Spec, WithModel, parse_inv_failure, rt_begin, writes_registers};
 use crate::trace;
 use observe::{Observation, RawLog};
 
@@ -490,7 +490,7 @@ impl<P: Spec> Engine<'_, P> {
             at_level(parent_level);
             let code = P::invariants_hold(to);
             if code != 0 {
-                let (kind, name) = inv_kind(InvFailure::parse::<P>(code)?);
+                let (kind, name) = inv_kind(parse_inv_failure::<P>(code)?);
                 return Ok(Some(CheckFail { kind, name: name.to_string() }));
             }
         }

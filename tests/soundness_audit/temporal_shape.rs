@@ -8,7 +8,7 @@
 
 use serde_json::json;
 
-use crate::harness::{AUTO_COLD, json, run};
+use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, Tlc, arg, assert_tlc, write_spec};
 
 #[test]
@@ -838,26 +838,18 @@ fn initial_enabled_unassigned_prime_exits_151_and_op_param_action_keeps_tlc_name
 }
 
 #[test]
-fn tableau_classification_evaluates_constant_prints_once() {
+fn tableau_classification_refuses_effectful_constant_prints_without_running_them() {
     let dir = tempfile::tempdir().expect("tempdir");
-    for (name, prop, want_exit) in [
-        (
-            "TautPrintEventually",
-            "PrintT(\"RUN-ONCE\") \\/ <>(x = 3)",
-            77,
-        ),
-        (
-            "TautPrintAction",
-            "PrintT(\"RUN-ONCE\") \\/ <><<x' = x>>_x",
-            77,
-        ),
+    for (name, prop) in [
+        ("TautPrintEventually", "PrintT(\"RUN-ONCE\") \\/ <>(x = 3)"),
+        ("TautPrintAction", "PrintT(\"RUN-ONCE\") \\/ <><<x' = x>>_x"),
     ] {
         let tla = format!(
             "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nP == {prop}\n====\n"
         );
         let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY P\n";
         let (tla_p, cfg_p) = write_spec(dir.path(), name, &tla, cfg);
-        for backend in [AUTO_COLD, "jit", "rustc"] {
+        for backend in [AUTO_COLD, "interp", "jit", "rustc"] {
             let out = run(&[
                 "check",
                 arg(&tla_p),
@@ -870,7 +862,7 @@ fn tableau_classification_evaluates_constant_prints_once() {
             ]);
             assert_eq!(
                 out.status.code(),
-                Some(want_exit),
+                Some(1),
                 "{name} [{backend}]: stderr={}",
                 String::from_utf8_lossy(&out.stderr)
             );
@@ -880,10 +872,9 @@ fn tableau_classification_evaluates_constant_prints_once() {
                 .map(str::trim)
                 .filter(|l| *l == "\"RUN-ONCE\"")
                 .collect();
-            assert_eq!(
-                printed,
-                vec!["\"RUN-ONCE\""],
-                "{name} [{backend}] stdout={}",
+            assert!(
+                printed.is_empty(),
+                "{name} [{backend}] must not leak PrintT during liveness setup: stdout={}",
                 String::from_utf8_lossy(&out.stdout)
             );
         }
@@ -1411,5 +1402,100 @@ fn labeled_probe_declared_recursive_and_boxed_param_name_match_tlc() {
             assert_eq!(totals["distinct"], 1, "{name} [{backend}]: {v}");
             assert_eq!(totals["generated"], 2, "{name} [{backend}]: {v}");
         }
+    }
+
+    // `IF c THEN <>Q ELSE <>R` where `c` is temporal-level (`TRUE \/ <>P` or `FALSE /\ <>P`)
+    // short-circuits on the empty state in TLC, selecting the chosen branch without rejecting
+    // the temporal-level guard (TLC 2026.11.28: 2 distinct, 3 generated; exit 0 when the
+    // chosen branch holds, exit 13 when violated).
+    let if_cases = [
+        (
+            "TemporalIfTruePass",
+            "IF TRUE \\/ <>(x = 0) THEN <>(x = 1) ELSE <>(x = 2)",
+            0,
+        ),
+        (
+            "TemporalIfFalsePass",
+            "IF FALSE /\\ <>(x = 0) THEN <>(x = 2) ELSE <>(x = 1)",
+            0,
+        ),
+        (
+            "TemporalIfTrueFail",
+            "IF TRUE \\/ <>(x = 0) THEN <>(x = 2) ELSE <>(x = 1)",
+            13,
+        ),
+    ];
+    for (name, prop, expected_exit) in if_cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nVARIABLE x\nInit == x = 0\nNext == x' = IF x = 0 THEN 1 ELSE 0\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nProp == {prop}\n====\n"
+        );
+        let (tla_p, cfg_p) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+        );
+        for backend in [AUTO_COLD, "interp", "jit"] {
+            let out = run(&[
+                "check",
+                arg(&tla_p),
+                arg(&cfg_p),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(expected_exit),
+                "{name} [{backend}]: {v}"
+            );
+            assert_eq!(counts(&v), (2, 3, 2), "{name} [{backend}]: {v}");
+            if expected_exit == 13 {
+                assert_eq!(v["result"], "violation", "{name} [{backend}]: {v}");
+                assert_eq!(
+                    v["violation"]["property"], "Prop",
+                    "{name} [{backend}]: {v}"
+                );
+            } else {
+                assert_eq!(v["result"], "ok", "{name} [{backend}]: {v}");
+            }
+        }
+    }
+
+    // 31 strong-fairness conjuncts wrapped inside `IF TRUE` and a label still overflow TLC's
+    // 32-bit `LNN.toDNF` (`2^31 > i32::MAX`, TLC 2026.11.28: exit 255).
+    let (sf_tla, sf_cfg) = write_spec(
+        dir.path(),
+        "SfIfLabelDnfLimit",
+        "---- MODULE SfIfLabelDnfLimit ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nSpec == Init /\\ [][Next]_x /\\ (IF TRUE THEN L :: (\\A i \\in 1..31 : SF_x(Next)) ELSE TRUE)\nProp == <>(x = 1)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\n",
+    );
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            arg(&sf_tla),
+            arg(&sf_cfg),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(255),
+            "SfIfLabelDnfLimit [{backend}]: {v}"
+        );
+        assert_eq!(v["result"], "error", "SfIfLabelDnfLimit [{backend}]: {v}");
+        assert_eq!(
+            v["error"]["kind"], "temporal_evaluation",
+            "SfIfLabelDnfLimit [{backend}]: {v}"
+        );
     }
 }

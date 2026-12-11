@@ -881,6 +881,39 @@ pub const fn is_violation(code: u32) -> bool {
     )
 }
 
+/// Outcome of checking a state's initial-state `PROPERTY` conjuncts in cfg order against the
+/// `bits` and 1-based error code `err` returned by `live_state`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum InitPropCheck {
+    /// Every initial-state conjunct evaluated to true.
+    Holds,
+    /// Conjunct `k` evaluated to false before any earlier error.
+    Violated(usize),
+    /// Evaluating an initial-state conjunct raised an error at 1-based atom code `err`, or an
+    /// earlier atom erred before this conjunct could be evaluated.
+    Error(u32),
+}
+
+/// Checks `init_props` in cfg order using `live_state`'s output `bits` and 1-based error code
+/// `err`, for a model whose `live_state` evaluates state atoms in ascending index order and
+/// stops at the first error `err`, so an atom `a` was evaluated without error iff
+/// `err == 0 || a + 1 < err`.
+#[inline]
+pub fn check_init_props<T>(init_props: &[(T, u32)], bits: &[u64], err: u32) -> InitPropCheck {
+    for (k, &(_, a)) in init_props.iter().enumerate() {
+        if err != 0 && a + 1 >= err {
+            return InitPropCheck::Error(err);
+        }
+        let holds = bits
+            .get((a / 64) as usize)
+            .is_some_and(|w| (w >> (a % 64)) & 1 != 0);
+        if !holds {
+            return InitPropCheck::Violated(k);
+        }
+    }
+    InitPropCheck::Holds
+}
+
 #[cfg(test)]
 mod tests {
     use std::vec::Vec;

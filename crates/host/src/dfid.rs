@@ -45,7 +45,7 @@ use crate::check_order::{
     Beside, DfidInitStop, PrunedCheck, REPLAY_OVERFLOW, ReplayCheck, ReplaySeen, ViolatedCheck,
     check_pre_init_eval, deadlock_on_expansion, overflow_beats_invariant, walk_init_dfid,
 };
-use crate::generated::{Cause, GenSink, InvFailure, OverflowAction, Raised, RaisedOn, Spec, Stage, Stopped, summary};
+use crate::generated::{Cause, GenSink, InvFailure, OverflowAction, Raised, RaisedOn, Spec, Stage, Stopped, parse_inv_failure, summary};
 use crate::trace::{self, ExpansionSlots, FpMap, FpSet, Target};
 
 /// What the search knows of one state
@@ -419,7 +419,7 @@ impl<P: Spec> Expansion<'_, P> {
             }
             for m in here {
                 let outcome = match PrunedCheck::parse(self.pruned[m].1) {
-                    PrunedCheck::Invariant { code, .. } => match InvFailure::parse::<P>(code) {
+                    PrunedCheck::Invariant { code, .. } => match parse_inv_failure::<P>(code) {
                         Ok(InvFailure::Violated(_)) => ReplaySeen::Violated(ViolatedCheck::Invariant),
                         Ok(InvFailure::EvalError(_)) => ReplaySeen::Raised { check: ReplayCheck::PrunedInvariant, kind: None, name: inv_name::<P>(code), state: None },
                         Ok(InvFailure::Overflow(_)) | Err(_) => ReplaySeen::Unknown(REPLAY_OVERFLOW),
@@ -441,7 +441,7 @@ impl<P: Spec> Expansion<'_, P> {
             if code == 0 {
                 continue;
             }
-            let outcome = match InvFailure::parse::<P>(code) {
+            let outcome = match parse_inv_failure::<P>(code) {
                 Ok(InvFailure::Violated(_)) => ReplaySeen::Violated(ViolatedCheck::Invariant),
                 Ok(InvFailure::EvalError(_)) => ReplaySeen::Raised { check: ReplayCheck::Invariant, kind: None, name: inv_name::<P>(code), state: None },
                 Ok(InvFailure::Overflow(_)) | Err(_) => ReplaySeen::Unknown(REPLAY_OVERFLOW),
@@ -659,7 +659,7 @@ impl<P: Spec> Search<P> {
             Order::Stands(_) => {}
             other => return other,
         }
-        let raised = matches!(InvFailure::parse::<P>(code), Ok(InvFailure::EvalError(_)));
+        let raised = matches!(parse_inv_failure::<P>(code), Ok(InvFailure::EvalError(_)));
         if !raised {
             return Order::Stands(None);
         }
@@ -847,7 +847,7 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
 
     let mut beside = Beside::No;
     let mut replay = None;
-    let invariant = |code: u32| InvFailure::parse::<P>(code).map(|failure| (Cause::Invariant { code, failure }, Target::Invariant(code)));
+    let invariant = |code: u32| parse_inv_failure::<P>(code).map(|failure| (Cause::Invariant { code, failure }, Target::Invariant(code)));
     let (cause, target, states, end) = match f {
         Failure::Encoding(states) => (Cause::Overflow, Target::Overflow, states, End::Kept),
         Failure::Deadlock(states) => (Cause::Deadlock, Target::Deadlock, states, End::Kept),
@@ -1101,7 +1101,7 @@ mod tests {
         let Cause::Invariant { failure: inv, .. } = stop.cause else { panic!("an invariant, not {:?}", stop.cause) };
         // the state that fails is the first successor Next emits, and its first failing
         // invariant in the cfg's order names it
-        assert_eq!(InvFailure::parse::<P>(P::invariants_hold(&P::load(&last_words::<P>(&stop)))).expect("a code"), inv);
+        assert_eq!(parse_inv_failure::<P>(P::invariants_hold(&P::load(&last_words::<P>(&stop)))).expect("a code"), inv);
     }
 
     #[test]

@@ -84,13 +84,19 @@ pub fn liveness_refusal(opts: &CheckOptions, meta: &ModelMeta) -> Result<Option<
             "rerun with --skip-liveness to check safety on the GPU, leaving the liveness PROPERTIES unchecked",
         ))),
         // the CPU runner refuses this too, so the CPU is no way out
-        Some(Liveness::Lowered(_)) if opts.compact.is_some() => Err(Stop::new(
-            StopKind::Usage,
-            "--compact keeps no state graph, and the liveness pass the cfg's PROPERTIES need keeps its own",
-        )
-        .with_hint(
-            "pass --skip-liveness to check safety only under --compact, or drop --compact and --spill to check the PROPERTIES",
-        )),
+        Some(Liveness::Lowered(_)) if opts.compact.is_some() => {
+            let why = crate::capability::support(
+                crate::capability::Engine::Metal,
+                warpspec_abi::check_order::CheckMode::Bfs,
+                crate::capability::StorageMode::Compact,
+                crate::capability::SpecFeature::Liveness,
+            )
+            .refused()
+            .expect("compact refuses liveness");
+            Err(Stop::new(StopKind::Usage, why).with_hint(
+                "pass --skip-liveness to check safety only under --compact, or drop --compact and --spill to check the PROPERTIES",
+            ))
+        }
         _ => Ok(None),
     }
 }
@@ -1220,7 +1226,12 @@ pub fn stage(
                 opts.frontier,
                 false,
                 opts.build_only,
-                !opts.no_dense_bitmap && opts.slots.is_none(),
+                !opts.no_dense_bitmap
+                    && opts.slots.is_none()
+                    && crate::capability::supports_dense_bitmap(
+                        crate::capability::Engine::Metal,
+                        warpspec_abi::check_order::CheckMode::Bfs,
+                    ),
             ) {
                 Ok(Searched::Ran(r)) => Ok(r),
                 // the liveness pass's limit or order alone: the CPU checks it whole

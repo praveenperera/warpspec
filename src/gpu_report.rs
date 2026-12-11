@@ -281,12 +281,20 @@ fn flag_blockers(opts: &mut CheckOptions, cfg: &Path) -> Result<Vec<Blocker>, St
         }
         _ => opts.view_order = ViewOrder::Free,
     }
-    if opts.spill.is_some() && opts.compact.is_none() {
+    if opts.spill.is_some()
+        && opts.compact.is_none()
+        && let Some(why) = crate::capability::support(
+            Gpu::of_build().engine(),
+            warpspec_abi::check_order::CheckMode::Bfs,
+            crate::capability::StorageMode::Spill,
+            crate::capability::SpecFeature::Liveness,
+        )
+        .refused()
+    {
         out.push(
             Blocker::new(
                 Kind::Mode,
-                "--spill without --compact spills the liveness pass's state graph, which only \
-                 the CPU pass keeps",
+                why,
                 "add --compact to spill the GPU search's visited set",
             )
             .about(SubjectKind::Flag, "--spill"),

@@ -13,7 +13,7 @@ use warpspec_abi::check_order::CheckMode;
 use warpspec_lir::gpu::{Blocker, Kind};
 
 use crate::backend::BackendChoice;
-use crate::capability::{Engine, Request, SpecFeature, StorageMode};
+use crate::capability::{self, Engine, SpecFeature, StorageMode};
 use crate::check::CheckOptions;
 use crate::outcome::{Stop, StopKind};
 use crate::report::Draft;
@@ -262,6 +262,41 @@ pub fn read(path: &Path) -> Result<Vec<Blocker>, Stop> {
     Ok(file.blockers)
 }
 
+/// Features present in a lowered model's metadata, for querying the capability table
+fn meta_features(opts: &CheckOptions, meta: &warpspec_lir::meta::ModelMeta) -> Vec<SpecFeature> {
+    let mut features = Vec::new();
+    if meta.view {
+        features.push(SpecFeature::View);
+    }
+    if meta.symmetry {
+        features.push(SpecFeature::Symmetry);
+        if !meta.invariant_names.is_empty() {
+            features.push(SpecFeature::AsymmetricInvariant);
+        }
+    }
+    if !opts.generator.skip_liveness && opts.simulate.is_none() {
+        match &meta.liveness {
+            Some(warpspec_lir::meta::Liveness::Lowered(live)) => {
+                features.push(SpecFeature::Liveness);
+                if !live.action.is_empty() {
+                    features.push(SpecFeature::ActionProperty);
+                }
+            }
+            Some(warpspec_lir::meta::Liveness::Unsupported(_)) => {
+                features.push(SpecFeature::Liveness);
+            }
+            None => {}
+        }
+    }
+    if !meta.pruned.is_none() {
+        features.push(SpecFeature::Constraint);
+    }
+    if features.is_empty() {
+        features.push(SpecFeature::Plain);
+    }
+    features
+}
+
 /// The stop for a GPU mode a VIEW breaks, worded as the CPU runner refuses it, so the CPU is
 /// no way out: `--compact` and `--spill` check the invariants of states whose view the
 /// compact set already holds, and the generated Init keeps one state per view, so a
@@ -271,26 +306,28 @@ pub fn view_mode(
     gpu: Gpu,
     meta: &warpspec_lir::meta::ModelMeta,
 ) -> Option<Stop> {
-    let (mode, hint) = if opts.simulate.is_some() {
+    let (mode, storage, hint) = if opts.simulate.is_some() {
         (
             CheckMode::Simulate,
+            StorageMode::Exact,
             "drop --simulate, or drop the VIEW to simulate",
         )
+    } else if opts.compact.is_some() {
+        (
+            CheckMode::Bfs,
+            StorageMode::Compact,
+            "drop --compact and --spill",
+        )
     } else {
-        (CheckMode::Bfs, "drop --compact and --spill")
+        return None;
     };
-    let request = Request {
-        mode,
-        storage: [opts.compact.is_some().then_some(StorageMode::Compact)]
-            .into_iter()
-            .flatten()
-            .collect(),
-        features: [meta.view.then_some(SpecFeature::View)]
-            .into_iter()
-            .flatten()
-            .collect(),
-    };
-    let why = request.refusal(gpu.engine())?;
+    let features = meta_features(opts, meta);
+    if !features.contains(&SpecFeature::View) {
+        return None;
+    }
+    let why = features
+        .into_iter()
+        .find_map(|f| capability::support(gpu.engine(), mode, storage, f).refused())?;
     Some(Stop::new(StopKind::Usage, why).with_hint(hint))
 }
 

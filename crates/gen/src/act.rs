@@ -3443,6 +3443,13 @@ impl<'a> Gen<'a> {
             Ast::Quant(_, _, body) => self.spec_fairness(body, env, depth + 1),
             // `c => WF_v(A)`, fairness under a condition on the quantifier's bound names
             Ast::Bin("=>", _, q) => self.spec_fairness(q, env, depth + 1),
+            // `IF c THEN WF_v(A) ELSE TRUE` or `IF c THEN WF_v(A) ELSE SF_v(B)`
+            Ast::If(_, x, y) => {
+                let fx = self.spec_fairness(x, env, depth + 1);
+                let fy = self.spec_fairness(y, env, depth + 1);
+                (fx && (fy || matches!(&**y, Ast::Bool(true))))
+                    || (fy && matches!(&**x, Ast::Bool(true)))
+            }
             Ast::Let(defs, body) => self.spec_fairness(body, &self.bind_let(env, defs), depth + 1),
             Ast::Ident(n) => match lookup(env, n) {
                 Some(Bind::Lazy(b, e2, _)) => self.spec_fairness(b, &e2.clone(), depth + 1),
@@ -3470,6 +3477,11 @@ impl<'a> Gen<'a> {
             Ast::Label(x) => self.spec_temporal(x, env, depth + 1),
             Ast::Temporal(..) => true,
             Ast::And(xs) => xs.iter().any(|x| self.spec_temporal(x, env, depth + 1)),
+            Ast::If(c, x, y) => {
+                self.spec_temporal(c, env, depth + 1)
+                    || self.spec_temporal(x, env, depth + 1)
+                    || self.spec_temporal(y, env, depth + 1)
+            }
             Ast::Let(defs, body) => self.spec_temporal(body, &self.bind_let(env, defs), depth + 1),
             Ast::Ident(n) => match lookup(env, n) {
                 Some(Bind::Lazy(b, e2, _)) => self.spec_temporal(b, &e2.clone(), depth + 1),

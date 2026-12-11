@@ -44,6 +44,7 @@ pub(crate) use crate::check_order::{
 };
 use crate::generated::{
     AtomAt, Fault, FpKey, GenSink, InvFailure, Spec, check, check_init, check_init_with, first_failure,
+    parse_inv_failure,
     init_error, summary,
 };
 use crate::init_order::{Cutoff, Live, LiveFail, LiveInit};
@@ -1276,7 +1277,7 @@ fn false_invariant<P: Spec>(f: crate::init_order::Safety) -> Result<Option<&'sta
     if f.err != ERR_INVARIANT {
         return Ok(None);
     }
-    Ok(match InvFailure::parse::<P>(f.inv)? {
+    Ok(match parse_inv_failure::<P>(f.inv)? {
         InvFailure::Violated(name) => Some(name),
         InvFailure::EvalError(_) | InvFailure::Overflow(_) => None,
     })

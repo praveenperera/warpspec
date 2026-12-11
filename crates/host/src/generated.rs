@@ -1008,38 +1008,16 @@ pub(crate) use crate::check_order::{
 };
 
 /// Why a state failed the invariants, parsed from a nonzero `invariants_hold` code
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum InvFailure {
-    /// The invariant is false
-    Violated(&'static str),
-    /// Evaluating it raised an error TLC raises too, such as a failed Assert
-    EvalError(&'static str),
-    /// Evaluating it gave a value outside the state encoding
-    Overflow(&'static str),
-}
+pub type InvFailure = warpspec_abi::InvFailure<&'static str>;
 
-impl InvFailure {
-    pub fn parse<P: Spec>(code: u32) -> Result<Self> {
-        let i = code & warpspec_abi::INV_CODE_MASK;
-        let name = (i as usize).checked_sub(1).and_then(|i| P::meta().invariant_names.get(i)).ok_or_else(|| eyre!("invariant code {code:#x} names none of {} invariants", P::meta().invariant_names.len()))?;
-        Ok(if code & warpspec_abi::INV_OVERFLOW != 0 {
-            Self::Overflow(name)
-        } else if code & warpspec_abi::INV_EVAL_ERROR != 0 {
-            Self::EvalError(name)
-        } else {
-            Self::Violated(name)
-        })
-    }
-}
-
-impl std::fmt::Display for InvFailure {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Violated(n) => write!(f, "invariant violated: {n}"),
-            Self::EvalError(n) => write!(f, "error evaluating invariant {n}"),
-            Self::Overflow(n) => write!(f, "encoding overflow in invariant {n}"),
-        }
-    }
+/// Decodes a nonzero `invariants_hold` code against `P`'s invariant names
+pub fn parse_inv_failure<P: Spec>(code: u32) -> Result<InvFailure> {
+    InvFailure::decode(code, |i| P::meta().invariant_names.get(i).copied()).ok_or_else(|| {
+        eyre!(
+            "invariant code {code:#x} names none of {} invariants",
+            P::meta().invariant_names.len()
+        )
+    })
 }
 
 /// What the spec stopped a run on. Expanding the states at depth `d` finds all three at once:
@@ -1720,7 +1698,7 @@ pub(crate) fn traced<P: Spec>(
         match settled {
             Some(trace::Settled { first, path }) => {
                 let code = first.code();
-                stop.cause = Cause::Invariant { code, failure: InvFailure::parse::<P>(code)? };
+                stop.cause = Cause::Invariant { code, failure: parse_inv_failure::<P>(code)? };
                 (stop.raised_on, stop.pruned_state) = match first {
                     trace::FirstInv::Initial(_) => (RaisedOn::Initial, None),
                     trace::FirstInv::Kept(_) => (RaisedOn::Kept, None),

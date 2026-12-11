@@ -50,13 +50,19 @@ pub fn refusal(
             SKIP,
         ))),
         // the CPU runner refuses this too, so the CPU is no way out
-        Some(Liveness::Lowered(_)) if opts.compact.is_some() => Err(Stop::new(
-            StopKind::Usage,
-            "--compact keeps no state graph, and the liveness pass the cfg's PROPERTIES need keeps its own",
-        )
-        .with_hint(
-            "pass --skip-liveness to check safety only under --compact, or drop --compact and --spill to check the PROPERTIES",
-        )),
+        Some(Liveness::Lowered(_)) if opts.compact.is_some() => {
+            let why = crate::capability::support(
+                crate::capability::Engine::Cuda,
+                warpspec_abi::check_order::CheckMode::Bfs,
+                crate::capability::StorageMode::Compact,
+                crate::capability::SpecFeature::Liveness,
+            )
+            .refused()
+            .expect("compact refuses liveness");
+            Err(Stop::new(StopKind::Usage, why).with_hint(
+                "pass --skip-liveness to check safety only under --compact, or drop --compact and --spill to check the PROPERTIES",
+            ))
+        }
         Some(Liveness::Lowered(_)) if nvrtc => Ok(Some(no_nvrtc_pass(NvrtcBy::Chosen))),
         _ => Ok(None),
     }
