@@ -125,6 +125,9 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         other => bail!("unknown site {other:?}"),
     };
     let models = model_values(&g);
+    // the state lists every set, so each variable is read as the model read it, through how
+    // the model's generation found TLC holds its sets
+    crate::alias::hold_stored_sets(&g, &req)?;
     // a variable the runner could not print is null: it is left out of the state, so the
     // staging refuses the check only where it reads it
     let mut unknown: Vec<String> = Vec::new();
@@ -141,18 +144,24 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         }
         let mut out = BTreeMap::new();
         for v in &g.vars {
+            let named = || match field {
+                "state" => v.clone(),
+                _ => format!("{field}.{v}"),
+            };
             if s[v].is_null() {
-                unknown.push(match field {
-                    "state" => v.clone(),
-                    _ => format!("{field}.{v}"),
-                });
+                unknown.push(named());
                 continue;
             }
             let text = s[v]
                 .as_str()
                 .ok_or_else(|| eyre!("{v} is not given as TLA+ text or null"))?;
             let cv = parse_value(text, &models).map_err(|m| eyre!("{v}: {m}"))?;
-            out.insert(v.clone(), V::C(cv));
+            // a value whose places the model's reps do not follow is no state the staging
+            // can read as the model did
+            let x = g
+                .read_printed(v, cv)
+                .map_err(|why| eyre!("{} cannot be read as the model holds it: {why}", named()))?;
+            out.insert(v.clone(), x);
         }
         Ok(out)
     };
@@ -220,7 +229,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             None,
             None,
             Some(format!(
-                "the state's {} could not be printed, which the check may read: {m}",
+                "the state's {} could not be printed or read as the model holds it, which the check may read: {m}",
                 unknown.join(", ")
             )),
         ),
@@ -243,14 +252,22 @@ fn from_err(m: String) -> Found {
     }
 }
 
-/// First failed raising check in `checks`, if any, preserving evaluation order
+/// First failed raising check in `checks`, if any, preserving evaluation order. A check
+/// on which the model stops on its own limit, such as a membership test in a set whose TLC
+/// form the generator does not know, comes in that order too: TLC's error may lie there, so
+/// the staging cannot tell what TLC raises first
 fn failed_check(checks: &[(crate::stage::Cond, Kind)]) -> Option<Found> {
     let (c, k) = checks
         .iter()
-        .find(|(c, k)| k.raises() && const_bool(c.code()) != Some(true))?;
+        .find(|(c, k)| !k.prunes() && const_bool(c.code()) != Some(true))?;
     if const_bool(c.code()).is_none() {
         return Some(Found::Refused(format!(
             "a check of the invariant is not constant: {c}"
+        )));
+    }
+    if !k.raises() {
+        return Some(Found::Refused(format!(
+            "the model stops on its own limit evaluating the invariant there, where TLC may raise an error first: {c}"
         )));
     }
     let (message, kind) = match k {

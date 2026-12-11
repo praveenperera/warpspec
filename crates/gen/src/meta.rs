@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use color_eyre::Result;
 use color_eyre::eyre::eyre;
 use warpspec_trace::gen_meta::{
-    Effect, GenFailure, GenHint, GenMeta, InitCut, Site, Summary, UnderSymmetry,
+    Effect, GenFailure, GenHint, GenMeta, InitCut, Site, StoredSets, Summary, UnderSymmetry,
 };
 
 enum Sink {
@@ -261,4 +261,9 @@ pub fn no_next_action() {
 /// The temporal checks under the cfg's SYMMETRY
 pub fn symmetry_liveness(u: &UnderSymmetry) {
     with_meta(|m| m.symmetry_liveness = Some(u.clone()));
+}
+
+/// How TLC holds the sets each state variable of the written model stores
+pub fn stored_sets(sets: &StoredSets) {
+    with_meta(|m| m.stored_sets = Some(sets.clone()));
 }

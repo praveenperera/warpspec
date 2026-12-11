@@ -712,6 +712,8 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
     // TLC prints the trace through the values its startup computed, as a POSTCONDITION reads
     // them
     postcondition::replay_startup(&mut g, &modules, &option_scopes, &mut opt_gens, &req)?;
+    // the states list every set, so the ALIAS reads each variable as the model read it
+    alias::hold_stored_sets(&g, &req)?;
     // TLC's -view prints each state through the cfg's VIEW instead
     let through = match req["view"].as_bool() == Some(true) {
         true => {
@@ -1314,6 +1316,9 @@ fn run(args: &Args) -> Result<()> {
         bail!("{msg}");
     }
     std::fs::write(&args.out, &src)?;
+    // how the written model reads its variables' sets, which the evaluations after the check
+    // read a printed state through
+    meta::stored_sets(&model.stored_sets);
     let spec_src = locate::Source::read(&args.spec);
     let name = args
         .out

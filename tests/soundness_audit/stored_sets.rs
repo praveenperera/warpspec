@@ -7,8 +7,8 @@
 
 use serde_json::{Value, json};
 
-use crate::harness::counts;
-use crate::support::{check_all_modes, tier0_on};
+use crate::harness::{AUTO_COLD, counts};
+use crate::support::{check_all_modes, stopped_counts, tier0_on};
 
 /// The cfg every case here is checked with
 const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANTS\n m = m\n n = n\n t = A_t\n";
@@ -394,14 +394,77 @@ fn a_member_a_variable_stores_keeps_tlc_set_representation() {
             |at, code, v| errs_at_first_interval(at, code, v, STOP),
         );
     }
-    // both successors of the initial state fail the invariant, which TLC reports with exit 75
-    // as its second failure stops it while it fingerprints; the run stops at the first, as
-    // TLC's error and trace, with the exit of an invariant's error
+    // both successors of the initial state fail the invariant: TLC reports the first, with
+    // its trace, and exits 75 as its replay of the expansion raises the second one's error,
+    // in an `s` that is the interval `1..3` though the run prints it listed
     let name = "NextMemberIntervals";
     let tla = module(name, "s = 1..2", r"s' \in {1..2, 1..3}");
     check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
-        errs_at_first_interval(at, code, v, INV_ERROR)
+        errs_at_first_interval(at, code, v, (75, "error", "evaluation"));
+        // TLC: 2 states generated, 3 distinct states found, depth 2
+        assert_eq!(stopped_counts(v), (3, 2, 2), "{at}: {v}");
     });
+}
+
+/// The evaluations after a check rebuild a state from its printed text, which lists every
+/// set, and read each variable as the model holds it. `LazyCupReplay` stores the constant
+/// lazy `(SUBSET {1}) \cup (SUBSET {2})`, which a printed state cannot carry: TLC's replay
+/// raises testing `2` against it (exit 75), where reading it listed skipped to the later
+/// Assert (exit 14), so the run stops rather than guess. An ALIAS reads a variable holding
+/// an interval, and the primed `s'` of a function keyed by a set, as the model holds them:
+/// TLC prints `{1, 2}` for `s \cup {}` and `{{1}}` for `DOMAIN s'`. TLC 2.19's answers, from
+/// `tla2tools.jar`
+#[test]
+fn a_printed_state_is_read_as_the_model_holds_its_sets() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let name = "LazyCupReplay";
+    let tla = format!(
+        "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLES v, s\n{}\n====\n",
+        r#"Init == v = 0 /\ s = (SUBSET {1}) \cup (SUBSET {2})
+Next == v = 0 /\ v' \in {1, 2} /\ UNCHANGED s
+Inv == IF v = 0 THEN TRUE ELSE (2 \in s) \/ Assert(FALSE, "later")"#
+    );
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+        assert_eq!(code, Some(1), "{at}: {v}");
+        assert_eq!(v["result"], "stopped", "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{at}: {v}");
+    });
+
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS A\n";
+    for (name, init, alias, shown) in [
+        (
+            "AliasInterval",
+            "s = 1..2",
+            r"A == [shown |-> s \cup {}, v |-> v]",
+            ["{1, 2}", "{1, 2}"],
+        ),
+        (
+            "AliasSetKeyed",
+            r"s = [k \in {{1}} |-> SUBSET {1}]",
+            r"A == [shown |-> DOMAIN s', v |-> v]",
+            ["{{1}}", "{{1}}"],
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nVARIABLES v, s\nInit == v = 0 /\\ {init}\nNext == v = 0 /\\ v' = 1 /\\ s' = s\nInv == v = 0\n{alias}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            // tier 0 prints an interval as TLC does, `1..2`, which the ALIAS's evaluation does
+            // not read back yet: it reports the ALIAS's error and prints the variables
+            if name == "AliasInterval" && at.contains(AUTO_COLD) {
+                assert!(v["alias"]["error"].is_string(), "{at}: {v}");
+                return;
+            }
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["result"], "violation", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            for (state, shown) in trace.iter().zip(shown) {
+                assert_eq!(state["tla"]["shown"], shown, "{at}: {v}");
+            }
+        });
+    }
 }
 
 /// A variable whose stored set representations join to `TaggedSet::Unknown` (such as `{}`

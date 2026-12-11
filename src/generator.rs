@@ -15,7 +15,7 @@ use warpspec_lir::gpu::Blocker;
 
 use crate::eligibility;
 use crate::outcome::{EvalError, IntError, OverflowAt, Stop, StopKind, Verdict, generator_failure};
-use warpspec_trace::gen_meta::{GenMeta, InitCut};
+use warpspec_trace::gen_meta::{GenMeta, InitCut, StoredSets};
 
 /// How the generator encodes an integer whose type and constraints leave a side open
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -425,6 +425,12 @@ pub struct Generated {
     /// search raises computing a successor is TLC's TLC_STATES_AND_NO_NEXT_ACTION
     #[serde(default)]
     pub no_next_action: bool,
+    /// How TLC holds the sets each state variable stores, as the model reads them, which the
+    /// evaluations after the check read a printed state through. Every generator of the
+    /// current contract writes it; a record of an older one, read only to tell that the cache
+    /// owns it, has none, as its contract keys it apart from any lookup
+    #[serde(default)]
+    pub stored_sets: StoredSets,
     /// Time the generator took; zero for a recorded generation
     #[serde(skip)]
     pub seconds: f64,
@@ -1003,6 +1009,13 @@ fn run(
         }));
     }
 
+    // a generator that wrote its model names how the model reads the variables' sets
+    let stored_sets = meta.stored_sets.ok_or_else(|| {
+        Stop::new(
+            StopKind::Generation,
+            "the generator wrote a model without how it holds the variables' sets",
+        )
+    })?;
     let summary = meta.summary.map(|s| s.to_string());
     let gpu_blockers = gpu.map(eligibility::read).transpose()?;
     let lowered = match lowering {
@@ -1032,6 +1045,7 @@ fn run(
         init_cut: meta.init_cut,
         sites: meta.sites,
         no_next_action: meta.no_next_action,
+        stored_sets,
         seconds,
         io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),
     })
@@ -1146,6 +1160,9 @@ pub struct AfterCheck {
     /// processes the POSTCONDITIONs' replay of the ASSUMEs reads instead of running again,
     /// parsed once as the check reads it
     pub assumed_io: Option<serde_json::Value>,
+    /// How the model the check ran holds the sets its variables store, which the evaluations
+    /// read a printed state through; None where no generation settled them, as for tier 0
+    pub stored_sets: Option<StoredSets>,
 }
 
 /// Why an evaluation after the check gave no answer

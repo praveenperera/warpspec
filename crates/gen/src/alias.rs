@@ -36,7 +36,7 @@ use warpspec_trace::Val;
 use crate::cv::{CV, R, Sym, eval_error};
 use crate::layout::value;
 use crate::stage::{
-    Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, StepLevels, V, lookup, lookup_scoped,
+    Bind, Cx, Env, Gen, Kind, LazyFrom, NextLevel, SetX, StepLevels, V, lookup, lookup_scoped,
 };
 
 /// The levels of a trace step's state and of the state it steps to, as TLC numbers the
@@ -338,16 +338,19 @@ impl<'a> Alias<'a> {
                 self.name
             )));
         };
-        let consts = |s: &BTreeMap<String, CV>| -> BTreeMap<String, V> {
+        // each variable read as the model read it (`Gen::read_printed`); a state with one
+        // whose places the model's reps do not follow refuses the ALIAS
+        let consts = |s: &BTreeMap<String, CV>| -> R<BTreeMap<String, V>> {
             s.iter()
-                .map(|(k, v)| (k.clone(), V::C(v.clone())))
-                .collect()
+                .map(|(k, v)| Ok((k.clone(), g.read_printed(k, v.clone())?)))
+                .collect::<R<_>>()
+                .map_err(|m| self.refusal(&m))
         };
         // the unprimed variables read `over`, as B's do in `A \cdot B`, and the primed ones
         // read the successor's values as assigned
         let mut cx = Cx {
-            over: Some(Rc::new(consts(cur))),
-            assigns: consts(next),
+            over: Some(Rc::new(consts(cur)?)),
+            assigns: consts(next)?,
             level: Some(levels.cur),
             step_levels: StepLevels {
                 now: 0,
@@ -825,6 +828,11 @@ fn fold(v: V) -> Option<CV> {
         V::Tup(xs) => CV::Tup(xs.into_iter().map(fold).collect::<Option<_>>()?),
         V::Elems(xs) => CV::set(xs.into_iter().map(fold).collect::<Option<_>>()?),
         V::Map { keys, .. } if keys.is_empty() => CV::Tup(vec![]),
+        // a set read from a state variable prints as its members, however TLC holds it
+        V::X(sx) => match *sx {
+            SetX::Tagged { set, .. } => fold(*set)?,
+            _ => return None,
+        },
         _ => return None,
     })
 }
@@ -1017,6 +1025,19 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
         }
     }
     Ok(out)
+}
+
+/// Reads each state variable as `req["stored_sets"]`, the record of how TLC holds the sets
+/// it stores that the model's generation wrote, says, so an evaluation over a printed state,
+/// which lists every set, reads it as the model did. A request without one comes from a check
+/// no generation settled, whose printed sets are read as listed
+pub fn hold_stored_sets(g: &Gen, req: &Value) -> color_eyre::Result<()> {
+    if let Some(sets) = req.get("stored_sets").filter(|s| !s.is_null()) {
+        let sets: warpspec_trace::gen_meta::StoredSets = serde_json::from_value(sets.clone())
+            .map_err(|e| color_eyre::eyre::eyre!("the request's stored_sets: {e}"))?;
+        g.hold_stored_sets(&sets, &model_values(g));
+    }
+    Ok(())
 }
 
 /// The model values the cfg gives the constants, which a trace prints by name; a model value

@@ -1715,6 +1715,7 @@ fn prepare_with_generate(
         bundled: bundled.clone(),
         cache: cache.clone(),
         assumed_io: None,
+        stored_sets: None,
     });
 
     report.continue_search = opts.continue_search;
@@ -1853,6 +1854,10 @@ fn prepare_with_generate(
     };
     report.generator_effects = Some(generated.effects.clone());
     report.timings.generate_s = generated.seconds;
+    // the evaluations after the check read a printed state as this model reads it
+    if let Some(a) = after.as_mut() {
+        a.stored_sets = Some(generated.stored_sets.clone());
+    }
     // TLC ran the ASSUMEs' processes once, so the evaluations after the check replay what
     // this generation saw them give; a record that cannot be read would run them again
     if let (Some(a), Some(record)) = (after.as_mut(), &generated.io_record) {
@@ -3285,6 +3290,7 @@ mod tests {
             init_cut: Default::default(),
             sites: Vec::new(),
             no_next_action: false,
+            stored_sets: Default::default(),
             seconds: 0.0,
             io_record: None,
             actions: Vec::new(),

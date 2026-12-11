@@ -29,6 +29,7 @@ pub mod dynv;
 mod map;
 mod member;
 mod nested;
+mod stored;
 use member::{Members, Search};
 pub(crate) use nested::NestedReps;
 use nested::join_nested;

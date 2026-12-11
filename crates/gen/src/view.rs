@@ -94,11 +94,13 @@ impl View {
     }
 
     fn text(&self, g: &Gen, state: &[(String, CV)]) -> Result<String, Unprinted> {
+        // each variable read as the model read it, its sets held as TLC holds them
         let over: Rc<BTreeMap<String, V>> = Rc::new(
             state
                 .iter()
-                .map(|(k, v)| (k.clone(), V::C(v.clone())))
-                .collect(),
+                .map(|(k, v)| Ok((k.clone(), g.read_printed(k, v.clone())?)))
+                .collect::<Result<_, String>>()
+                .map_err(Unprinted::Refused)?,
         );
         let v = self.eval(g, &over)?;
         let body = &self.def.body;

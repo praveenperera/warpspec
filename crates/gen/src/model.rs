@@ -205,6 +205,9 @@ pub struct Model {
     /// Whether some loop level walks a powerset through the `subset_next` helper, which
     /// the model's file then defines
     pub subset_walk: bool,
+    /// How TLC holds the sets each state variable stores, as the staging settled it, which
+    /// an evaluation over a printed state after the check reads the variables through
+    pub stored_sets: warpspec_trace::gen_meta::StoredSets,
 }
 
 /// The cfg's VIEW staged over `s`: the statements, the checks evaluating it raised (joined, or

@@ -445,6 +445,10 @@ fn evaluate(run: &AfterCheck, request: &Value) -> Result<Value, EvalFailure> {
     if let Some(r) = &run.assumed_io {
         request["assumed_io"] = r.clone();
     }
+    // and reads the state's variables as the model read them
+    if let Some(s) = &run.stored_sets {
+        request["stored_sets"] = json!(s);
+    }
     std::fs::write(&input, request.to_string())
         .map_err(|e| format!("write {}: {e}", input.display()))?;
     run.eval(After::Explain, &input, &out)?;

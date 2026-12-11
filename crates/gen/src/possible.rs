@@ -586,7 +586,11 @@ impl State {
                 .and_then(Value::as_str)
                 .ok_or_else(|| format!("a witness log state gives no TLA+ text for {v}"))?;
             let cv = parse_value(text, models).map_err(|m| format!("{v}: {m}"))?;
-            vals.insert(v.clone(), V::C(cv));
+            // read as the model read it, its sets held as TLC holds them
+            let x = g
+                .read_printed(v, cv)
+                .map_err(|m| format!("a witness log state's {v}: {m}"))?;
+            vals.insert(v.clone(), x);
         }
         Ok(Self {
             assigns: vals.clone(),

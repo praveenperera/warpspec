@@ -438,6 +438,10 @@ pub fn replay_witnesses(
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = r.clone();
     }
+    // the witness log's states are read as the model read them
+    if let Some(s) = &check.stored_sets {
+        req["stored_sets"] = serde_json::json!(s);
+    }
     req["witness_only"] = match scope {
         WitnessScope::InitialStates => "initial_states",
         WitnessScope::Search => "search",
@@ -495,6 +499,10 @@ pub fn apply_finalizers(
     let mut req = request(possible_log, draft, verdict);
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = r.clone();
+    }
+    // the witness log's states are read as the model read them
+    if let Some(s) = &check.stored_sets {
+        req["stored_sets"] = serde_json::json!(s);
     }
     req["dumps"] = dumps
         .iter()

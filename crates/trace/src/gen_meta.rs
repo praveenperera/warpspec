@@ -71,6 +71,11 @@ pub struct GenMeta {
     /// error with no action
     #[serde(default)]
     pub no_next_action: bool,
+    /// How TLC holds the sets each state variable stores, for every variable that does not
+    /// hold only listed sets, which an evaluation over a printed state reads the variable
+    /// through; None for a run that wrote no model
+    #[serde(default)]
+    pub stored_sets: Option<StoredSets>,
 }
 
 impl GenMeta {
@@ -191,6 +196,80 @@ pub struct Site {
     pub at: String,
     /// What the encoding holds there, such as `at most 31`
     pub detail: String,
+}
+
+/// How TLC holds the sets the state variables store, as the generator settled it over every
+/// value its staged Init and Next store, keyed by variable. A variable absent holds only listed
+/// sets. A printed state lists every set, so an evaluation over one after the check (an
+/// error's class, an ALIAS) reads each variable through this as the model reads it
+pub type StoredSets = std::collections::BTreeMap<String, VarSets>;
+
+/// How TLC holds the sets one state variable stores: its own set and the sets at the places
+/// inside its value
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VarSets {
+    pub set: SetForm,
+    pub places: Places,
+}
+
+/// How TLC holds the sets stored at one place
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SetForm {
+    /// Always a listed `SetEnumValue`
+    Listed,
+    /// Always an `IntervalValue`
+    Interval,
+    /// A listed `SetEnumValue` in some states and an `IntervalValue` in others
+    EnumOrInterval,
+    /// Always a `SubsetValue`
+    Subset,
+    /// `{}` in some states and a `SubsetValue` in others
+    EmptyOrSubset,
+    /// A listed set in some states and one derived from `SubsetValue`s over scalars of this
+    /// kind in others
+    EnumOrSubset(ScalarBase),
+    /// Mixed or unknown, or a form this record does not carry, such as one constant lazy
+    /// set: a read of it stops where TLC's form decides the answer
+    Unknown,
+}
+
+/// The kind of the scalars a `SubsetValue` ranges over
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ScalarBase {
+    Int,
+    Bool,
+    Str,
+    /// Model values typed by this letter (`A_x`)
+    TypedModel(char),
+}
+
+/// How TLC holds the sets at the places inside a value: its record fields, tuple components
+/// or function images
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Places {
+    /// Every set stored here or inside it is listed
+    Listed,
+    /// Sets are stored here, held in this form
+    Set(SetForm),
+    /// The places at each key, sorted by key; a key not listed holds listed sets
+    Keys(Vec<(PlaceKey, Places)>),
+    /// Places the generator does not follow, which a read stops on
+    Unknown,
+}
+
+/// The key of a place inside a record, tuple or function
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaceKey {
+    Int(i64),
+    Str(String),
+    Bool(bool),
+    Model(String),
+    /// Any other key, such as a set, as its TLA+ text
+    Value(String),
 }
 
 /// The temporal checks of a model whose cfg has a SYMMETRY

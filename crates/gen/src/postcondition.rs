@@ -217,6 +217,8 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         }
     }
     replay_startup(&mut g, &modules, &option_scopes, &mut opt_gens, &req)?;
+    // the witness log's states list every set, so each variable is read as the model read it
+    crate::alias::hold_stored_sets(&g, &req)?;
     // TLC's `SpecProcessor.getPostConditionSpec()` rejects any cfg POSTCONDITION whose entry
     // in the symbol table was replaced by a constant Value at startup, before running any
     // `-postCondition`, `-dumpTrace`, `_POSSIBLE` check, or cfg `POSTCONDITION`; check this

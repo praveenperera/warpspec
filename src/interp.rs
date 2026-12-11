@@ -400,6 +400,7 @@ fn after_check(
         bundled,
         cache,
         assumed_io: None,
+        stored_sets: None,
     }))
 }
 

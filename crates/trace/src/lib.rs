@@ -76,7 +76,9 @@ pub use value::Val;
 ///   module's error rather than at a `value` site
 /// - 11: typed `GenFailure::Temporal` (`TemporalFailure` enum instead of formatted error text),
 ///   typed `GenMeta.hint` (`GenHint`), and `GenMeta.abi_hash` (`warpspec_abi::ABI_SCHEMA_HASH`)
-pub const GENERATOR_CONTRACT: u32 = 11;
+/// - 12: `GenMeta.stored_sets`, how TLC holds the sets each state variable stores, which
+///   `--explain-error` and `--eval-alias` read a printed state through
+pub const GENERATOR_CONTRACT: u32 = 12;
 
 /// Derived compile-time hash combining [`GENERATOR_CONTRACT`] with `warpspec-abi`'s
 /// [`warpspec_abi::ABI_SCHEMA_HASH`], so any ABI wire change automatically invalidates cached

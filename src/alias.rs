@@ -466,6 +466,10 @@ fn evaluate(
     if let Some(r) = &check.assumed_io {
         body["assumed_io"] = r.clone();
     }
+    // and reads the states' variables as the model read them
+    if let Some(s) = &check.stored_sets {
+        body["stored_sets"] = json!(s);
+    }
     std::fs::write(&input, body.to_string())
         .map_err(|e| format!("{what}: write {}: {e}", input.display()))?;
     check.eval(After::Alias, &input, &out)?;
