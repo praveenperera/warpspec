@@ -2787,11 +2787,23 @@ impl<'a> Loader<'a> {
             .collect();
         fresh_names.sort();
         let fresh_names: Vec<String> = fresh_names.into_iter().map(|(_, n)| n).collect();
+        let cfg_overrides: HashSet<(Option<String>, String)> = cfg
+            .constants
+            .iter()
+            .map(|c| match c {
+                Constant::Value { name, module, .. }
+                | Constant::Replace { name, module, .. }
+                | Constant::Point { name, module, .. } => {
+                    (module.as_ref().map(|m| m.name.clone()), name.name.clone())
+                }
+            })
+            .collect();
         let g = Globals {
             vars: &self.vars,
             consts: &self.consts,
             replace: &self.replace,
             replaced_consts: &self.replaced_consts,
+            cfg_overrides: &cfg_overrides,
             ops: &self.index,
             op_params: &op_params,
             ambiguous: &self.ambiguous,

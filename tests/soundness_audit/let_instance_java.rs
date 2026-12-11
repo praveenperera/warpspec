@@ -254,3 +254,118 @@ Inv == LET E == INSTANCE TLCExt IN E!TLCDefer(TRUE)
         Verdict::Ok(1, 2),
     );
 }
+
+/// TLC's `LetInKind` binds every 0-arity `LET` definition as a lazy value of its pure TLA+
+/// body rather than dispatching through TLC's Java override table, so `LET E == INSTANCE TLCExt
+/// IN E!Trace` evaluates to `TRUE` (violating `ToString(E!Trace) # "TRUE"`, exit 12) and
+/// `LET IO == INSTANCE IOUtils IN IO!IOEnv` evaluates `CHOOSE f \in [STRING -> STRING] : TRUE`
+/// (exit 75). Confirmed with TLC 2026.12.01
+#[test]
+fn nullary_let_instance_uses_tla_body_not_java_override() {
+    let trace = "---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0 /\\ (LET E == INSTANCE TLCExt IN ToString(E!Trace) # \"TRUE\")
+====
+";
+    assert_verdict_past(
+        "nullary LET E == INSTANCE TLCExt Trace",
+        trace,
+        CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::Violated(12, "Inv"),
+    );
+
+    let ioenv = "---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0 /\\ (LET IO == INSTANCE IOUtils IN IO!IOEnv = [k \\in {} |-> \"\"])
+====
+";
+    assert_verdict_past(
+        "nullary LET IO == INSTANCE IOUtils IOEnv",
+        ioenv,
+        CFG,
+        &[],
+        Verdict::Refused,
+        Verdict::Error(75),
+    );
+}
+
+/// A cfg replacement (`FoldBag <- Replacement` or `FoldBag <- [BagsExt] Replacement`) on an
+/// operator called inside a `LET INSTANCE` must never be bypassed by local Java dispatch:
+/// TLC runs `Replacement` (violating `H!Check # 34`, exit 12), so the interpreter refuses
+/// cleanly (exit 1) rather than returning Java's `14` and passing
+#[test]
+fn let_instance_java_refuses_when_overridden_in_cfg() {
+    let helper = "---- MODULE HelperBag ----
+EXTENDS Naturals, TLC, BagsExt
+Check == FoldBag(LAMBDA a, k : a + k, 10, (1 :> 2) @@ (2 :> 1))
+====
+";
+    let unscoped = "---- MODULE M ----
+EXTENDS HelperBag
+VARIABLE x
+Replacement(op(_,_), base, bag) == 34
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0 /\\ (LET H == INSTANCE HelperBag IN H!Check # 34)
+====
+";
+    assert_verdict(
+        "LET INSTANCE with unscoped cfg replacement",
+        unscoped,
+        &format!("{CFG}CONSTANT FoldBag <- Replacement\n"),
+        &[("HelperBag", helper)],
+        Verdict::Refused,
+    );
+
+    let scoped = "---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Replacement(op(_,_), base, bag) == 34
+Init == x = 0
+Next == UNCHANGED x
+Inv == x = 0 /\\ (LET H == INSTANCE HelperBag IN H!Check # 34)
+====
+";
+    assert_verdict(
+        "LET INSTANCE with scoped cfg replacement",
+        scoped,
+        &format!("{CFG}CONSTANT FoldBag <- [BagsExt] Replacement\n"),
+        &[("HelperBag", helper)],
+        Verdict::Refused,
+    );
+}
+
+/// Importing a module via both `EXTENDS Helper` (`origin: None`) and `INSTANCE Helper`
+/// (`origin: Some(...)`) keeps identical definitions equal rather than marking them ambiguous.
+/// Confirmed with TLC 2026.12.01: 1 distinct, 2 generated states (exit 0)
+#[test]
+fn extends_and_instance_of_same_module_stays_unambiguous() {
+    let helper = "---- MODULE Helper ----
+A == 1
+====
+";
+    let main = "---- MODULE M ----
+EXTENDS Naturals, Helper
+INSTANCE Helper
+VARIABLE x
+Init == x = A
+Next == UNCHANGED x
+Inv == x = 1
+====
+";
+    assert_verdict(
+        "EXTENDS Helper and INSTANCE Helper",
+        main,
+        CFG,
+        &[("Helper", helper)],
+        Verdict::Ok(1, 2),
+    );
+}

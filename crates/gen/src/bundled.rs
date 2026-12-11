@@ -664,6 +664,30 @@ pub fn refuse_qualified_natives(m: &mut Module, builtin_text: &HashSet<String>) 
     }
 }
 
+/// Rewrites any 0-arity `JAVA_OVERRIDE` body in `m` to `QUALIFIED_NATIVE` for a `LET`-scoped
+/// `INSTANCE`: TLC's `LetInKind` binds 0-arity `LET` definitions to their pure TLA+ bodies
+/// rather than dispatching through Java overrides (e.g. `IOUtils!IOEnv` evaluates its
+/// unenumerable `CHOOSE` instead of reading the host environment), so the generator must
+/// refuse rather than evaluate the Java override there
+pub fn refuse_let_nullary_overrides(m: &mut Module) {
+    for d in &mut m.defs {
+        if d.params.is_empty()
+            && let Ast::Apply(op, args) = &d.body
+            && op == JAVA_OVERRIDE
+            && let Some(Ast::Str(name)) = args.first()
+        {
+            *d = Rc::new(Def {
+                name: d.name.clone(),
+                params: d.params.clone(),
+                op_arity: d.op_arity.clone(),
+                body: Ast::Apply(QUALIFIED_NATIVE.into(), vec![Ast::Str(name.clone())]),
+                in_recursive: d.in_recursive,
+                origin: d.origin.clone(),
+            });
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -23,6 +23,9 @@ pub(crate) struct Globals<'a> {
     pub replace: &'a HashMap<String, String>,
     /// Names whose cfg `X <- literal/const` replacement was folded into `consts`
     pub replaced_consts: &'a std::collections::HashSet<String>,
+    /// All cfg `CONSTANT` overrides `(module_scope, name)` so `LET INSTANCE` bindings never
+    /// bypass an unscoped or module-scoped cfg replacement or value override
+    pub cfg_overrides: &'a std::collections::HashSet<(Option<String>, String)>,
     pub ops: &'a HashMap<String, OpId>,
     /// Each operator's parameter arities
     pub op_params: &'a [Vec<u32>],
@@ -974,31 +977,49 @@ impl<'a> Compiler<'a> {
         for d in defs {
             let arities: Rc<[u32]> = d.op_arity.iter().map(|&a| a as u32).collect();
             let (entry, override_body) = match &d.origin {
-                Some((om, on)) => match java_def_body(om, on, &arities, false) {
-                    Some(Expr::Unsupported(why)) => {
-                        if unqualified(&d.name) == on.as_str()
-                            && let Some((op, n)) = Java::of(om, on)
-                            && n == arities.len()
-                        {
-                            (
-                                Entry::LetNative {
-                                    bi: Bi::Java(op),
-                                    arities,
-                                    refusal: why,
-                                },
-                                // every reference is inlined or refused directly by Entry::LetNative
-                                Some(Expr::Lit(Value::Bool(false))),
-                            )
-                        } else {
-                            // every reference is refused directly by Entry::LetRefused so unused
-                            // LET INSTANCE bindings do not trip startup reachability
-                            (Entry::LetRefused(why), Some(Expr::Lit(Value::Bool(false))))
+                Some((om, on))
+                    if self.g.cfg_overrides.contains(&(None, on.clone()))
+                        || self
+                            .g
+                            .cfg_overrides
+                            .contains(&(Some(om.clone()), on.clone())) =>
+                {
+                    let why: Rc<str> = Rc::from(format!(
+                        "{om}!{on} is overridden in the cfg, which the interpreter does not apply inside a LET INSTANCE"
+                    ));
+                    // emit only where referenced so unused LET INSTANCE bindings stay inert
+                    (Entry::LetRefused(why), Some(Expr::Lit(Value::Bool(false))))
+                }
+                // TLC's `LetInKind` binds every 0-arity LET definition as a LazyValue of its
+                // pure TLA+ body without looking up Java overrides; only parameterized operators
+                // dispatch through TLC's Java method table when applied
+                Some((om, on)) if !arities.is_empty() => {
+                    match java_def_body(om, on, &arities, false) {
+                        Some(Expr::Unsupported(why)) => {
+                            if unqualified(&d.name) == on.as_str()
+                                && let Some((op, n)) = Java::of(om, on)
+                                && n == arities.len()
+                            {
+                                (
+                                    Entry::LetNative {
+                                        bi: Bi::Java(op),
+                                        arities,
+                                        refusal: why,
+                                    },
+                                    // every reference is inlined or refused directly by Entry::LetNative
+                                    Some(Expr::Lit(Value::Bool(false))),
+                                )
+                            } else {
+                                // every reference is refused directly by Entry::LetRefused so unused
+                                // LET INSTANCE bindings do not trip startup reachability
+                                (Entry::LetRefused(why), Some(Expr::Lit(Value::Bool(false))))
+                            }
                         }
+                        Some(body) => (Entry::LetDef(arities), Some(body)),
+                        None => (Entry::LetDef(arities), None),
                     }
-                    Some(body) => (Entry::LetDef(arities), Some(body)),
-                    None => (Entry::LetDef(arities), None),
-                },
-                None => (Entry::LetDef(arities), None),
+                }
+                _ => (Entry::LetDef(arities), None),
             };
             names.push((d.name.clone(), entry));
             overrides.push(override_body);

@@ -942,10 +942,12 @@ fn expand_let_instances(
                     return Ok(Ast::Let(Vec::new(), Box::new(body)));
                 }
                 // local LET definitions from any LET INSTANCE (named or bare) shadow top-level
-                // native operators in staging, so refuse native overrides rather than staging
-                // their pure TLA+ definitions
+                // native operators in staging, and TLC binds 0-arity LET definitions to their
+                // pure TLA+ bodies rather than Java overrides, so refuse both rather than
+                // staging mismatched bodies or host Java overrides
                 for g in &mut group {
                     bundled::refuse_qualified_natives(g, &uses.builtin_text);
+                    bundled::refuse_let_nullary_overrides(g);
                 }
                 let _ = rename_local_clashes(&mut group, uses, &inst.module, &HashSet::new());
                 let has_vars = group.iter().any(|g| !g.variables.is_empty());
