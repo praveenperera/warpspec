@@ -290,8 +290,13 @@ fn promise_automaton(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
         }
         terms.push(evs);
         let first = nodes.len();
+        let too_many =
+            || format!("the tableau of a liveness check has more than {MAX_NODES} nodes");
         for (lits, keeps) in &free {
             tick()?;
+            if nodes.len() >= MAX_NODES {
+                return Err(too_many());
+            }
             nodes.push(Node {
                 term,
                 lits: lits.clone(),
@@ -307,6 +312,9 @@ fn promise_automaton(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
                     let mut both: Vec<Tf> = b.iter().cloned().collect();
                     both.extend(lits.iter().cloned());
                     if let Some(lits) = literals(&both) {
+                        if nodes.len() >= MAX_NODES {
+                            return Err(too_many());
+                        }
                         nodes.push(Node {
                             term,
                             lits,
@@ -316,11 +324,6 @@ fn promise_automaton(f: &Tf, tick: &mut dyn FnMut() -> R<()>) -> R<Tableau> {
                     }
                 }
             }
-        }
-        if nodes.len() > MAX_NODES {
-            return Err(format!(
-                "the tableau of a liveness check has more than {MAX_NODES} nodes"
-            ));
         }
         debug_assert!(nodes[first..].iter().all(|n| n.term == term));
     }
@@ -854,6 +857,30 @@ mod tests {
         assert_eq!(t.nodes.len(), 13);
         assert_eq!(t.accept.len(), 12);
         assert!(t.accept.iter().all(|set| set.len() == 1));
+    }
+
+    #[test]
+    fn promise_automaton_stops_at_max_nodes_before_product_blowup() {
+        // 65 free nodes (64 `[]<>` promises + 1 empty) times 128 settle cubes (2^7) would build
+        // 8,385 nodes (> MAX_NODES = 4,096); enforcing the cap per insertion stops at once.
+        let mut parts: Vec<Tf> = (0..64)
+            .map(|i| Tf::always(Tf::eventually(Tf::State(i, true))))
+            .collect();
+        for i in 0..7 {
+            let a = Tf::State(100 + 2 * i, true);
+            let b = Tf::State(100 + 2 * i + 1, true);
+            parts.push(Tf::eventually(Tf::always(Tf::or(vec![a, b]))));
+        }
+        let f = Tf::and(parts);
+        let mut ticks = 0usize;
+        let err = tableau_with(&f, &mut || {
+            ticks += 1;
+            Ok(())
+        })
+        .expect_err("past MAX_NODES must stop");
+        assert!(err.contains("more than"), "{err}");
+        // stops well before completing the full 65 * 128 = 8,320 settled-product iterations
+        assert!(ticks < 6000, "expected early stop, took {ticks} ticks");
     }
 
     #[test]

@@ -391,13 +391,26 @@ pub(crate) fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
         {
             continue;
         }
+        if what == "_RL_REWARD" && cfg.constants.iter().any(|(c, _)| c == r || c == n) {
+            return Err(config_error(format!(
+                "The rlreward {n} cannot be a constant."
+            )));
+        }
         match g.cfg_binding(n) {
             act::CfgBinding::Def(d) => {
-                // TLC's `SpecProcessor.processRLReward` checks arity 0 at startup
-                if what == "_RL_REWARD" && !d.params.is_empty() {
-                    return Err(config_error(format!(
-                        "The rlreward {n} specified in the configuration file\nmust have arity 0."
-                    )));
+                // TLC's `SpecProcessor.processRLReward` requires an operator definition (not a
+                // constant value override) of arity 0 at startup
+                if what == "_RL_REWARD" {
+                    if matches!(&d.body, Ast::Ident(v) if cfg::is_def_value_name(v)) {
+                        return Err(config_error(format!(
+                            "The rlreward {n} cannot be a constant."
+                        )));
+                    }
+                    if !d.params.is_empty() {
+                        return Err(config_error(format!(
+                            "The rlreward {n} specified in the configuration file\nmust have arity 0."
+                        )));
+                    }
                 }
             }
             // CONSTRAINT and ACTION_CONSTRAINT report Java methods in TLC's order

@@ -118,4 +118,25 @@ fn rl_reward_is_validated_at_startup_and_not_evaluated_in_bfs() {
             "RlRewardArity on {backend}: {v}"
         );
     }
+
+    // Operator overridden by a cfg constant value (`CONSTANT Reward = TRUE`) fails with TLC's
+    // config error (exit 151): `SpecProcessor.processRLReward` requires an OpDefNode.
+    let (spec, cfg) = write_spec(
+        dir.path(),
+        "RlRewardConstOverride",
+        "---- MODULE RlRewardConstOverride ----\nVARIABLE x\nReward == TRUE\nInit == x = 0\nNext == x' = x\n====\n",
+        "CONSTANT Reward = TRUE\nINIT Init\nNEXT Next\n_RL_REWARD Reward\n",
+    );
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, v) = check(&spec, &cfg, backend, &[]);
+        assert_eq!(code, Some(151), "RlRewardConstOverride on {backend}: {v}");
+        assert_eq!(
+            v["exit_code"], 151,
+            "RlRewardConstOverride on {backend}: {v}"
+        );
+        assert_eq!(
+            v["error"]["kind"], "config",
+            "RlRewardConstOverride on {backend}: {v}"
+        );
+    }
 }
