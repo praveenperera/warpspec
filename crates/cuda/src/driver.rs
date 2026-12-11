@@ -514,6 +514,10 @@ impl DeviceCtx {
 
 impl Drop for DeviceCtx {
     fn drop(&mut self) {
+        if let Some(allocate) = self.allocate.take() {
+            let _ = self.bind();
+            drop(allocate);
+        }
         // SAFETY: balances the retain in Driver::device; modules and buffers hold this
         // context alive, so none is left on it
         unsafe { (self.api.primary_ctx_release)(self.dev) };
@@ -758,7 +762,11 @@ impl fmt::Debug for Buffer {
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        if self.lease.is_none() && self.ptr != 0 && self.ctx.bind().is_ok() {
+        if let Some(lease) = self.lease.take() {
+            // a backend lease may return the allocation to a context-local pool
+            let _ = self.ctx.bind();
+            drop(lease);
+        } else if self.ptr != 0 && self.ctx.bind().is_ok() {
             // SAFETY: ptr came from cuMemAlloc_v2 and is freed once
             unsafe { (self.ctx.api.mem_free)(self.ptr) };
         }

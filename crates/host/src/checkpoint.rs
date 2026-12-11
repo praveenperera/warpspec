@@ -544,6 +544,7 @@ pub(crate) struct Loaded {
     data: PathBuf,
     seq: u64,
     pub(crate) tot: Totals,
+    pub(crate) key_words: usize,
     visited: Vec<Segment>,
     frontier: Entry,
     pub(crate) states: u64,
@@ -616,7 +617,7 @@ impl Loaded {
 
     fn read_entry_in(&self, e: &Entry, block: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
         let path = self.data.join(&e.name);
-        let mut r = BufReader::with_capacity(1 << 20, Local(self.data.clone()).get(&e.name).map_err(|err| eyre!("--recover {}: {err}", path.display()))?);
+        let mut r = BufReader::with_capacity(1 << 20, Local(self.data.clone()).open(&e.name).map_err(|err| eyre!("--recover {}: {err}", path.display()))?);
         let mut sum = Sum::new();
         let mut left = e.words;
         let mut buf = vec![0u64; block.max(1)];
@@ -925,6 +926,7 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
                 data: dir.join(data),
                 seq: m.get("seq")?.as_u64()?,
                 tot,
+                key_words: match bits { 64 => 1, 128 => 2, _ => return None },
                 visited,
                 frontier: Entry::parse(f)?,
                 states: f.get("states")?.as_u64()?,

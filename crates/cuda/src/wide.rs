@@ -320,7 +320,9 @@ pub fn run_on(kernels: &Kernels, opts: &Options, dev: Device) -> R<Searched> {
                 vec![],
                 extra(json!(null)),
             )),
-            Err(e) => Err(SearchError::Stopped(format!("{e:#}"))),
+            Err(e) => Err(e
+                .downcast::<SearchError>()
+                .unwrap_or_else(|e| SearchError::Stopped(format!("{e:#}")))),
         },
     }
 }

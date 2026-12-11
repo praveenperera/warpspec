@@ -54,9 +54,7 @@ impl Transport<Fp128> for Endpoint<'_> {
     }
     fn finish_exchange(&mut self, receive: &mut dyn FnMut(Self::RecvBuf) -> Result<()>) -> Result<()> {
         self.net.sync.wait();
-        self.poll_recv(receive)?;
-        self.net.sync.wait();
-        Ok(())
+        self.poll_recv(receive)
     }
     fn barrier(&mut self, d: LevelDelta) -> Result<LevelDelta> {
         self.net.deltas.lock().unwrap()[self.rank as usize] = d;
@@ -214,6 +212,39 @@ fn local_spill_matches_one_and_four_owners() -> Result<()> {
     for n in [1, 4] {
         assert_eq!(parallel(n, 0, true), vec![Err(local.clone()); n]);
     }
+    Ok(())
+}
+
+#[test]
+fn a_write_error_before_a_stopping_fault_aborts_the_exchange() -> Result<()> {
+    let net = Network {
+        inbox: vec![Mutex::default()],
+        deltas: Mutex::new(vec![LevelDelta::default()]),
+        sync: Barrier::new(1),
+    };
+    let mut endpoint = Endpoint { net: &net, rank: 0, pause: true };
+    let partition = Buckets::weighted(&[1], 0)?;
+    // the first parent reports a disabled check, the second a stopping failure
+    let shape = Shape { init: &[1, 0], init_generated: 2, check: &|bits, inv| check(bits & !16, inv), ..model() };
+    let job = Job {
+        model: Safety::new(&shape, Features::default())?,
+        partition: &partition,
+        executor: &Threads(1),
+        small_level: 0,
+    };
+    let dir = std::env::temp_dir().join(format!("warpspec-failed-write-{}", std::process::id()));
+    std::fs::create_dir(&dir)?;
+    let mut store = Store::for_keys(&Config { dir: dir.clone(), ram: 1 << 16 })?;
+    let mut engine = Graph::new(true);
+    let boundary: Boundary<Frontier> = distributed::search(&job, &mut engine, &mut store, &mut endpoint, None)?;
+    assert_eq!(boundary.width, 2);
+    // the next write must open a local file in a directory that no longer exists
+    std::fs::remove_dir(std::fs::read_dir(&dir)?.next().unwrap()?.path())?;
+    std::fs::remove_dir(&dir)?;
+    store.set_budget(0);
+    endpoint.pause = false;
+    let err = distributed::search(&job, &mut engine, &mut store, &mut endpoint, Some(boundary)).err().unwrap();
+    assert!(err.to_string().contains(&dir.display().to_string()), "{err:#}");
     Ok(())
 }
 

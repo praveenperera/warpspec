@@ -102,8 +102,7 @@ impl LevelDelta {
         }
     }
 
-    /// Applies the model's stop order before reporting an incomplete write
-    pub fn check(&self, shape: &Shape) -> Result<()> {
+    fn model_result(&self, shape: &Shape) -> Result<()> {
         let mut f = Faults { err: self.faults, inv: self.inv };
         if self.overflow_bits != 0 {
             if f.err == 0 || (shape.check)(f.err, f.inv).is_ok() {
@@ -111,7 +110,12 @@ impl LevelDelta {
             }
             f.err |= self.overflow_bits;
         }
-        (shape.check)(f.err, f.inv)?;
+        (shape.check)(f.err, f.inv)
+    }
+
+    /// Applies the model's stop order before reporting an incomplete write
+    pub fn check(&self, shape: &Shape) -> Result<()> {
+        self.model_result(shape)?;
         ensure!(self.blind == 0, "visited or frontier write failed during exchange");
         ensure!(self.overflow_bits == 0, "one state exceeded expansion capacity");
         ensure!(
@@ -298,6 +302,10 @@ fn run<
                 }
                 net.finish_exchange(&mut |buf| accept(store, buf))?;
                 gathered.seal(store)?;
+                // no candidate may reach a rank still draining the gather
+                let received =
+                    net.barrier(LevelDelta { next_frontier_states: gathered.states(), ..LevelDelta::default() })?;
+                ensure!(received.next_frontier_states == state.width, "incomplete frontier gather");
                 cur = gathered;
             }
         }
@@ -309,6 +317,7 @@ fn run<
         }
         let mut owner = Owner { next: F::empty(w, chunk), failed: None, delta: local, seed, rank };
         let mut overflow = false;
+        let mut span = chunk;
         loop {
             let blocks = cur.read_batch(store, job.executor, limit)?;
             if blocks.is_empty() {
@@ -318,7 +327,7 @@ fn run<
                 ensure!(block.len().is_multiple_of(w), "partial state in frontier");
                 let mut words = block.as_slice();
                 while !words.is_empty() {
-                    let mut len = (words.len() / w).min(chunk);
+                    let mut len = (words.len() / w).min(span);
                     let mut data = Misses::default();
                     let late = overflow;
                     loop {
@@ -336,6 +345,7 @@ fn run<
                             Expanded::Overflow(o) => {
                                 if len > 1 {
                                     len /= 2;
+                                    span = len;
                                 } else if !eng.grow_level()? {
                                     owner.delta.record(o.before, late);
                                     owner.delta.record(o.after, true);
@@ -364,8 +374,7 @@ fn run<
         delta.checkpoint_requested = u32::from(net.checkpoint_requested());
         let delta = net.barrier(delta)?;
         if delta.blind != 0
-            && delta.faults == 0
-            && delta.overflow_bits == 0
+            && delta.model_result(shape).is_ok()
             && let Some(err) = failed
         {
             return Err(err);
@@ -402,7 +411,7 @@ fn route<K: FpKey>(
     ensure!(data.fps.len().checked_mul(w) == Some(data.words.len()), "candidate width mismatch");
     let mut destinations = std::collections::BTreeMap::<_, Misses<K>>::new();
     let mut seen = std::collections::HashSet::new();
-    let max = (1 << 20) / (w + K::WORDS) / 8;
+    let max = ((1 << 20) / w.saturating_add(K::WORDS) / 8).max(1);
     for (key, words) in data.fps.into_iter().zip(data.words.chunks_exact(w)) {
         if !seen.insert(key) {
             continue;
@@ -475,7 +484,14 @@ impl<F> Owner<F> {
             delta.record(eng.check_new(&fresh)?, late);
         }
         delta.distinct_added = delta.distinct_added.saturating_add(keys.len() as u64);
-        *failed = store.insert_batch(keys).and_then(|()| next.push(store, &fresh)).err();
+        if let Err(e) = store.insert_batch(keys).and_then(|()| next.push(store, &fresh)) {
+            // before a local stop, unchecked batches could change the global verdict
+            if delta.model_result(shape).is_ok() {
+                return Err(e);
+            }
+            eprintln!("write failed after a model failure, later candidates could not be checked: {e:#}");
+            *failed = Some(e);
+        }
         Ok(())
     }
 }

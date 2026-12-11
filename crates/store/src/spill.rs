@@ -15,6 +15,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
 use std::time::Instant;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{Value, json};
 
@@ -476,7 +477,10 @@ impl<K: FpKey> Store<K> {
     pub fn for_keys(cfg: &Config) -> Result<Self> {
         std::fs::create_dir_all(&cfg.dir).map_err(|e| eyre!("--spill {}: {e}", cfg.dir.display()))?;
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = cfg.dir.join(format!("warpspec-spill-{}-{nanos}", std::process::id()));
+        // concurrent shards can start in the same clock tick
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = cfg.dir.join(format!("warpspec-spill-{}-{nanos}-{seq}", std::process::id()));
         std::fs::create_dir(&dir).map_err(|e| eyre!("--spill {}: {e}", dir.display()))?;
         Ok(Self { dir, budget: cfg.ram, used: 0, seq: 0, runs: Vec::new(), stats: Stats::default() })
     }
@@ -879,7 +883,7 @@ impl<K: FpKey> Run<K> {
             Place::Ram(keys) => {
                 let mut at = 0;
                 for (&x, f) in q.iter().zip(found.iter_mut()).filter(|(_, f)| !**f) {
-                    at = gallop(keys, at, x);
+                    at = gallop(keys.len(), at, x, |i| keys[i]);
                     if keys.get(at) == Some(&x) {
                         *f = true;
                     }
@@ -927,13 +931,10 @@ impl<K: FpKey> Run<K> {
                             continue;
                         }
 
-                        let mut words = buf[at..].chunks_exact(K::WORDS);
-                        if words.find(|words| K::get(words) >= q[k]).is_some() {
-                            at = buf.len() - words.len() * K::WORDS - K::WORDS;
-                        } else {
-                            at = buf.len();
-                        }
-                        if at < buf.len() && K::get(&buf[at..]) == q[k] {
+                        let count = buf.len() / K::WORDS;
+                        let key = |i: usize| K::get(&buf[i * K::WORDS..]);
+                        at = gallop(count, at, q[k], key);
+                        if at < count && key(at) == q[k] {
                             found[k] = true;
                         }
                     }
@@ -949,16 +950,24 @@ impl<K: FpKey> Run<K> {
 
 /// The first index at or after `from` whose key is at least `x`, found by doubling steps and
 /// then a binary search, so a sorted sweep of queries costs O(q log(n / q))
-fn gallop<K: Ord + Copy>(keys: &[K], from: usize, x: K) -> usize {
+fn gallop<K: Ord + Copy>(len: usize, from: usize, x: K, key: impl Fn(usize) -> K) -> usize {
     let (mut lo, mut hi, mut step) = (from, from, 1);
-    while hi < keys.len() && keys[hi] < x {
+    while hi < len && key(hi) < x {
         lo = hi + 1;
         hi += step;
         step *= 2;
     }
 
-    let hi = hi.min(keys.len());
-    lo + keys[lo..hi].partition_point(|&k| k < x)
+    hi = hi.min(len);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if key(mid) < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// A chunk's bytes from the frontier's file

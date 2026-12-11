@@ -17,8 +17,12 @@ pub trait Writer: Write + Send {
 pub trait BlobStore: Send + Sync {
     /// Starts a streaming write to an uncommitted key
     fn put(&self, key: &str) -> Result<Box<dyn Writer>>;
-    /// Opens a committed object
-    fn get(&self, key: &str) -> Result<Box<dyn Read + Send>>;
+    /// Returns None only for an absent object
+    fn get(&self, key: &str) -> Result<Option<Box<dyn Read + Send>>>;
+    /// Opens a required segment of a published checkpoint
+    fn open(&self, key: &str) -> Result<Box<dyn Read + Send>> {
+        self.get(key)?.ok_or_else(|| color_eyre::eyre::eyre!("missing checkpoint object {key}"))
+    }
     /// Deletes one object
     fn delete(&self, key: &str) -> Result<()>;
     /// Deletes all objects under a generation directory
@@ -70,8 +74,12 @@ impl BlobStore for Local {
         let file = BufWriter::with_capacity(1 << 20, File::create(path)?);
         Ok(Box::new(LocalWriter { file, dir }))
     }
-    fn get(&self, key: &str) -> Result<Box<dyn Read + Send>> {
-        Ok(Box::new(File::open(self.path(key)?)?))
+    fn get(&self, key: &str) -> Result<Option<Box<dyn Read + Send>>> {
+        match File::open(self.path(key)?) {
+            Ok(file) => Ok(Some(Box::new(file))),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(e.into()),
+        }
     }
     fn delete(&self, key: &str) -> Result<()> {
         Ok(fs::remove_file(self.path(key)?)?)

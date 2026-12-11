@@ -2939,6 +2939,12 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
 /// either tier runs
 pub(crate) fn spill_conflict(opts: &CheckOptions) -> Result<(), Stop> {
     let usage = |m: &str, hint: &str| Err(Stop::new(StopKind::Usage, m).with_hint(hint));
+    if opts.fp128 && opts.spill.is_some() && opts.continue_search {
+        return usage(
+            "--continue cannot spill the visited set",
+            "drop --continue or --spill",
+        );
+    }
     if opts.diagnostics.any() || opts.spill.is_none() || opts.compact.is_some() || opts.fp128 {
         return Ok(());
     }

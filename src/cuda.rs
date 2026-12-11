@@ -460,6 +460,16 @@ pub(crate) fn wide_blocker(opts: &CheckOptions, meta: &ModelMeta) -> Option<Bloc
     if !opts.fp128 {
         return None;
     }
+    if meta.words > 512 || meta.runtime.is_some() {
+        return Some(
+            Blocker::new(
+                Kind::Mode,
+                "--fp128 on CUDA requires at most 512 packed words and no runtime operators",
+                "run --fp128 on the CPU",
+            )
+            .about(SubjectKind::Flag, "--fp128"),
+        );
+    }
     let feature = if meta.symmetry {
         SpecFeature::Symmetry
     } else if meta.view {
@@ -488,6 +498,20 @@ pub fn stage(
     let tc = match &backend {
         Backend::Gpu(tc) => match &tc.build {
             CudaBuild::Nvrtc(_) | CudaBuild::Ptx(_) => tc.clone(),
+            CudaBuild::Oxide(_) if opts.fp128 => {
+                return to_cpu(
+                    opts,
+                    report,
+                    vec![
+                        Blocker::new(
+                            Kind::Mode,
+                            "cuda-oxide keeps 64-bit keys",
+                            "unset WARPSPEC_CUDA_BACKEND to use --fp128 on CUDA",
+                        )
+                        .about(SubjectKind::Env, "WARPSPEC_CUDA_BACKEND"),
+                    ],
+                );
+            }
             CudaBuild::Oxide(_) => return Ok(Stage::Then(backend, None)),
         },
         _ => return Ok(Stage::Then(backend, None)),

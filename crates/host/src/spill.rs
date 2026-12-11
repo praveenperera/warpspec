@@ -228,7 +228,7 @@ impl Checkpoints for Session {
 
 impl Resume for Loaded {
     fn key_words(&self) -> usize {
-        self.segments().first().map_or(1, |s| s.kind.key_words())
+        self.key_words
     }
     fn totals(&self) -> SpillTotals {
         spill_totals(&self.tot)

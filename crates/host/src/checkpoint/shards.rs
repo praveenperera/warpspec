@@ -63,8 +63,9 @@ impl<K: FpKey> Snapshot<K> {
         Ok(Self { store, identity, width, fingerprint })
     }
 
-    fn manifest(&self) -> Result<Manifest> {
-        let mut m: Value = serde_json::from_reader(self.store.get(INDEX)?)?;
+    fn manifest(&self) -> Result<Option<Manifest>> {
+        let Some(reader) = self.store.get(INDEX)? else { return Ok(None) };
+        let mut m: Value = serde_json::from_reader(reader)?;
         let checksum = m.as_object_mut().and_then(|o| o.remove("checksum")).and_then(|v| v.as_u64());
         ensure!(checksum == Some(fnv(canonical(&m).as_bytes())), "corrupt shard manifest");
         ensure!(
@@ -103,7 +104,7 @@ impl<K: FpKey> Snapshot<K> {
                 "invalid checkpoint part {i}"
             );
         }
-        Ok(parsed)
+        Ok(Some(parsed))
     }
 
     /// Streams each rank's immutable boundary concurrently, then publishes and prunes
@@ -124,15 +125,7 @@ impl<K: FpKey> Snapshot<K> {
     /// Opens the same unpublished generation on each rank before writing starts
     pub fn prepare(&self, shards: u32) -> Result<Upload<'_, K>> {
         ensure!(shards > 0, "cannot checkpoint zero shards");
-        let old = match self.manifest() {
-            Ok(m) => Some(m.generation),
-            Err(e)
-                if e.downcast_ref::<std::io::Error>().is_some_and(|io| io.kind() == std::io::ErrorKind::NotFound) =>
-            {
-                None
-            }
-            Err(e) => return Err(e),
-        };
+        let old = self.manifest()?.map(|m| m.generation);
         let generation = old.unwrap_or(0).checked_add(1).ok_or_else(|| eyre!("checkpoint generation overflow"))?;
         Ok(Upload { snapshot: self, old, generation, shards })
     }
@@ -142,7 +135,7 @@ impl<K: FpKey> Snapshot<K> {
         ensure!(rank < partition.shards(), "invalid recovery rank");
         Ok(Recovery {
             store: self.store.clone(),
-            manifest: self.manifest()?,
+            manifest: self.manifest()?.ok_or_else(|| eyre!("missing shard manifest"))?,
             width: self.width,
             fingerprint: self.fingerprint,
             partition,
@@ -236,13 +229,17 @@ impl<K: FpKey> Upload<'_, K> {
                 count.checked_add(keys.words / K::WORDS as u64).ok_or_else(|| eyre!("checkpoint length overflow"))?;
             entries.push(json!([keys.to_json(), states.to_json()]));
         }
-        ensure!(count == totals.distinct, "incomplete visited checkpoint");
+        // unmerged runs may contain copies of the same visited key
+        ensure!(count >= totals.distinct, "incomplete visited checkpoint");
         let mut m = json!({"format":"warpspec-shards-1","identity":snapshot.identity,"width":snapshot.width,"bits":K::BITS,"order":cfg!(target_endian="little"),"generation":generation,"parts":entries,
         "totals":{"init":totals.init,"gen_all":totals.gen_all,"gen_in":totals.gen_in,"distinct":totals.distinct,"depth":totals.depth,"widest":totals.widest}});
         m["checksum"] = json!(fnv(canonical(&m).as_bytes()));
         snapshot.store.commit_manifest(INDEX, &serde_json::to_vec(&m)?)?;
         if let Some(old) = old {
-            snapshot.store.delete_prefix(&format!("parts-{old}"))?;
+            // the manifest is already durable, stale files cannot undo that commit
+            if let Err(e) = snapshot.store.delete_prefix(&format!("parts-{old}")) {
+                eprintln!("could not prune checkpoint parts-{old}: {e:#}");
+            }
         }
         Ok(())
     }
@@ -291,7 +288,7 @@ impl<K: FpKey, P: Partitioner<K>> Recovery<K, P> {
     }
 
     fn read(&self, e: &Entry, w: usize, key: fn(&[u64]) -> K, f: &mut dyn FnMut(&[u64]) -> Result<()>) -> Result<()> {
-        let mut input = self.store.get(&format!("parts-{}/{}", self.manifest.generation, e.name))?;
+        let mut input = self.store.open(&format!("parts-{}/{}", self.manifest.generation, e.name))?;
         let mut left = e.words;
         let mut sum = Sum::new();
         let mut buf = vec![0u64; (1 << 16) / w * w];
@@ -394,11 +391,38 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_runs_keep_one_visited_set() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("warpspec-overlap-{}", std::process::id()));
+        let cfg = Config { dir: dir.clone(), ram: 0 };
+        let exec = Threads(1);
+        let snapshot = Snapshot::new(Arc::new(Local(dir.clone())), "overlap".into(), 1, fp)?;
+        let mut visited = Store::new(&cfg, 1)?;
+        visited.add_run(vec![1, 2, 3])?;
+        visited.add_run(vec![2])?;
+        let frontier = Frontier::new(1, 1);
+        let totals = SpillTotals { distinct: 3, init: 3, gen_all: 3, gen_in: 3, ..Default::default() };
+        snapshot.save(totals, &[(&visited, &frontier)], &exec)?;
+        assert_eq!(snapshot.manifest()?.unwrap().parts[0].0.words, 4);
+        // a missing stale directory does not invalidate a new commit
+        fs::remove_dir_all(dir.join("parts-1"))?;
+        snapshot.save(totals, &[(&visited, &frontier)], &exec)?;
+        let source = snapshot.recover(Buckets::weighted(&[1], 0)?, 0)?;
+        let mut restored = Store::new(&cfg, 1)?;
+        let boundary: Boundary<Frontier> = source.restore(&mut restored, 1, &exec)?;
+        assert_eq!(boundary.totals.distinct, 3);
+        assert_eq!(restored.filter_batch(&[1, 2, 3, 4], &exec)?, [true, true, true, false]);
+        drop((visited, restored));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn repartition_and_prune() -> Result<()> {
         let dir = std::env::temp_dir().join(format!("warpspec-shards-{}", std::process::id()));
         let cfg = Config { dir: dir.clone(), ram: 0 };
         let exec = Threads(3);
         let snapshot = Snapshot::new(Arc::new(Local(dir.clone())), "cycle".into(), 1, fp)?;
+        assert!(snapshot.manifest()?.is_none());
         let mut parts = Vec::new();
         for i in 1..=4 {
             let mut visited = Store::new(&cfg, 1)?;
@@ -415,7 +439,7 @@ mod tests {
         let upload = snapshot.prepare(4)?;
         let partial = upload.write_part(0, refs[0].0, refs[0].1)?;
         assert_eq!(upload.commit(totals, vec![partial]).unwrap_err().to_string(), "incomplete checkpoint");
-        assert_eq!(snapshot.manifest()?.generation, 1);
+        assert_eq!(snapshot.manifest()?.unwrap().generation, 1);
         snapshot.save(totals, &refs, &exec)?;
         assert!(!dir.join("parts-1").exists());
         for m in [3, 1] {
