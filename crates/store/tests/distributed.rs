@@ -21,6 +21,7 @@ struct Network {
 struct Endpoint<'a> {
     net: &'a Network,
     rank: u32,
+    pause: bool,
 }
 
 impl Transport<Fp128> for Endpoint<'_> {
@@ -63,6 +64,9 @@ impl Transport<Fp128> for Endpoint<'_> {
         let result = self.net.deltas.lock().unwrap().iter().copied().fold(LevelDelta::default(), LevelDelta::merge);
         self.net.sync.wait();
         Ok(result)
+    }
+    fn checkpoint_requested(&self) -> bool {
+        self.pause
     }
     fn abort(&mut self) {}
 }
@@ -168,7 +172,7 @@ fn parallel(shards: usize, small_level: u64, faults: bool) -> Vec<Result<SpillTo
             .map(|i| {
                 let (net, partition) = (&net, &partition);
                 scope.spawn(move || {
-                    let mut endpoint = Endpoint { net, rank: i as u32 };
+                    let mut endpoint = Endpoint { net, rank: i as u32, pause: i + 1 == shards };
                     let shape = model();
                     let job = Job {
                         model: Safety::new(&shape, Features::default()).unwrap(),
@@ -177,8 +181,17 @@ fn parallel(shards: usize, small_level: u64, faults: bool) -> Vec<Result<SpillTo
                         small_level,
                     };
                     let mut store = Store::for_keys(&config()).unwrap();
-                    let result: Result<Boundary<Frontier>> =
-                        distributed::search(&job, &mut Graph::new(faults), &mut store, &mut endpoint, None);
+                    // a single participant requests a checkpoint after seeding
+                    let boundary: Boundary<Frontier> =
+                        distributed::search(&job, &mut Graph::new(faults), &mut store, &mut endpoint, None).unwrap();
+                    assert_eq!(boundary.width, 4);
+                    assert_eq!(
+                        boundary.totals,
+                        SpillTotals { init: 4, distinct: 4, gen_in: 4, gen_all: 4, ..Default::default() }
+                    );
+                    endpoint.pause = false;
+                    let result =
+                        distributed::search(&job, &mut Graph::new(faults), &mut store, &mut endpoint, Some(boundary));
                     result.map(|s| s.totals).map_err(|e| e.to_string())
                 })
             })
@@ -217,6 +230,19 @@ fn overflow_and_blind_writes_preserve_prior_failures() {
     assert!(
         LevelDelta { blind: 1, ..Default::default() }.check(&model()).unwrap_err().to_string().contains("write failed")
     );
+}
+
+#[test]
+fn safety_models_exclude_local_state_and_equivalence_classes() {
+    for features in [
+        Features { intern: true, ..Features::default() },
+        Features { runtime: true, ..Features::default() },
+        Features { liveness: true, ..Features::default() },
+        Features { view: true, ..Features::default() },
+        Features { symmetry: true, ..Features::default() },
+    ] {
+        assert!(Safety::new(&model(), features).err().unwrap().to_string().contains("packed safety BFS"));
+    }
 }
 
 #[test]

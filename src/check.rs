@@ -206,7 +206,7 @@ pub struct CheckOptions {
     pub view_order: ViewOrder,
     pub slots: Option<u64>,
     pub compact: Option<u64>,
-    /// `--fp128`: the visited set keys on 128-bit fingerprints, on the CPU's plain table
+    /// `--fp128`: the visited set keys on 128-bit fingerprints
     pub fp128: bool,
     /// `--no-dense-bitmap`: the plain search keeps its fingerprint table even for a model whose
     /// one packed word is its own key, on the CPU and the GPU
@@ -215,7 +215,7 @@ pub struct CheckOptions {
     pub frontier: Option<u64>,
     /// `--gpu-device`, kept apart from device 0 so that a hint can name the flag it was given
     pub gpu_device: Option<usize>,
-    /// `--spill`, which needs `compact`
+    /// `--spill` for a safety search or liveness graph
     pub spill: Option<runner::Spill>,
     /// `--auto-ram`: the memory budget of a CPU search without `--slots` or `--compact`
     pub auto_ram: Option<u64>,
