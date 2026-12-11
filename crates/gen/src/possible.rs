@@ -38,7 +38,7 @@ use serde_json::Value;
 use warpspec_syntax::lower::{Ast, Module};
 use warpspec_syntax::resolved::Level;
 
-use crate::alias::{const_bool, parse_value};
+use crate::alias::{const_bool, parse_value, placeholder_stop};
 use crate::cfg::Base;
 use crate::cv::CV;
 use crate::rt;
@@ -656,12 +656,17 @@ fn holds(
         ..Default::default()
     };
     let skipped = g.builtins.skipped_prints();
-    let v = g
-        .ev(&mut cx, &None, pred.body)
-        .map_err(|m| match crate::cv::eval_message(&m) {
-            Some(m) => fails(m),
-            None => unknown(&m),
-        })?;
+    let v = g.ev(&mut cx, &None, pred.body);
+    // where the model stops first, the value or error the staging went on to is not TLC's
+    if let Some(c) = placeholder_stop(&cx.checks) {
+        return Err(unknown(&format!(
+            "the model stops on its own limit there, past which TLC's value is unknown: {c}"
+        )));
+    }
+    let v = v.map_err(|m| match crate::cv::eval_message(&m) {
+        Some(m) => fails(m),
+        None => unknown(&m),
+    })?;
     if let Some(m) = cx.failed.take() {
         return Err(fails(&m));
     }

@@ -25,7 +25,7 @@ use std::rc::Rc;
 use serde_json::{Value, json};
 use warpspec_syntax::lower::{Ast, Def};
 
-use crate::alias::{Aliased, const_bool, print};
+use crate::alias::{Aliased, const_bool, fold, placeholder_stop, print};
 use crate::const_eval::to_tlc_string;
 use crate::cv::CV;
 use crate::stage::{Cx, Gen, V};
@@ -154,13 +154,17 @@ impl View {
             over: Some(over.clone()),
             ..Default::default()
         };
-        let v =
-            g.ev(&mut cx, &None, &self.def.body).map_err(|m| {
-                match crate::cv::eval_message(&m) {
-                    Some(m) => Unprinted::Fails(m.to_string()),
-                    None => cannot(&m),
-                }
-            })?;
+        let v = g.ev(&mut cx, &None, &self.def.body);
+        // where the model stops first, the value or error the staging went on to is not TLC's
+        if let Some(c) = placeholder_stop(&cx.checks) {
+            return Err(cannot(&format!(
+                "the model stops on its own limit evaluating it, past which TLC's value is unknown: {c}"
+            )));
+        }
+        let v = v.map_err(|m| match crate::cv::eval_message(&m) {
+            Some(m) => Unprinted::Fails(m.to_string()),
+            None => cannot(&m),
+        })?;
         if let Some(m) = cx.failed.take() {
             return Err(Unprinted::Fails(m));
         }
@@ -173,12 +177,9 @@ impl View {
                 "evaluating it fails or depends on more than the state, where TLC's printing stops",
             ));
         }
-        match v {
-            V::C(c) => Ok(c),
-            _ => Err(cannot(
-                "its value depends on more than the state's variables",
-            )),
-        }
+        // TLC fingerprints the VIEW's value, which lists a set read from a variable however it
+        // holds it, before it prints
+        fold(v).ok_or_else(|| cannot("its value depends on more than the state's variables"))
     }
 }
 

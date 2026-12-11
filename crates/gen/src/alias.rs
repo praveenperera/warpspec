@@ -358,7 +358,14 @@ impl<'a> Alias<'a> {
             },
             ..Default::default()
         };
-        let v = match shaped(g, &mut cx, &None, &def.body, 0, false) {
+        let v = shaped(g, &mut cx, &None, &def.body, 0, false);
+        // where the model stops first, the value or error the staging went on to is not TLC's
+        if let Some(c) = placeholder_stop(&cx.checks) {
+            return Err(self.refusal(&format!(
+                "the model stops on its own limit evaluating it, past which TLC's value is unknown: {c}"
+            )));
+        }
+        let v = match v {
             Ok(v) => v,
             Err(m) => {
                 return match crate::cv::eval_message(&m) {
@@ -732,6 +739,17 @@ fn is_interval<'a>(g: &Gen<'a>, env: &Env<'a>, b: &'a Bound, depth: u32) -> bool
     !b.tuple && walk(g, env, &b.set, depth)
 }
 
+/// The first check in `checks`, in evaluation order, on which the model stops where the
+/// staging went on with a placeholder (`Kind::early_overflow`), such as a membership test in
+/// a set whose TLC form the generator does not know, when no raising check that may fail comes
+/// before it: what TLC evaluates past it, and so any value or error that follows, is unknown
+pub fn placeholder_stop(checks: &[(crate::stage::Cond, Kind)]) -> Option<&crate::stage::Cond> {
+    let (c, k) = checks
+        .iter()
+        .find(|(c, k)| (k.raises() || k.early_overflow()) && const_bool(c.code()) != Some(true))?;
+    k.early_overflow().then_some(c)
+}
+
 /// The value of a check's condition the stager wrote over constants: `true` and `false`
 /// joined by `!`, `&`, `|`, `&&`, `||` and parentheses; None for anything that reads the
 /// state at run time
@@ -812,7 +830,7 @@ fn global_body<'a>(g: &Gen<'a>, n: &str) -> Option<&'a Ast> {
 }
 
 /// `v` as a constant, when every part of it is one
-fn fold(v: V) -> Option<CV> {
+pub fn fold(v: V) -> Option<CV> {
     Some(match v {
         V::C(c) => c,
         V::Rec(fs) => CV::rec(
@@ -828,7 +846,7 @@ fn fold(v: V) -> Option<CV> {
         V::Tup(xs) => CV::Tup(xs.into_iter().map(fold).collect::<Option<_>>()?),
         V::Elems(xs) => CV::set(xs.into_iter().map(fold).collect::<Option<_>>()?),
         V::Map { keys, .. } if keys.is_empty() => CV::Tup(vec![]),
-        // a set read from a state variable prints as its members, however TLC holds it
+        // a set read from a state variable is its members, as the trace prints it
         V::X(sx) => match *sx {
             SetX::Tagged { set, .. } => fold(*set)?,
             _ => return None,

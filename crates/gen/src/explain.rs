@@ -19,7 +19,7 @@ use std::rc::Rc;
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
-use crate::alias::{const_bool, model_values, parse_value};
+use crate::alias::{const_bool, model_values, parse_value, placeholder_stop};
 use crate::cv::{CV, EvalErrorKind};
 use crate::stage::{Cx, Gen, Kind, Raise, V};
 use crate::{Args, CfgValues, Front, builtins_config, const_eval, front, new_gen, rt};
@@ -252,22 +252,27 @@ fn from_err(m: String) -> Found {
     }
 }
 
+/// The refusal where the model stops on its own limit evaluating `what` at check `c`, before
+/// any error TLC raises there or later: TLC's error may lie at `c`, so which comes first is
+/// unknown
+fn stopped_first(what: &str, c: &crate::stage::Cond) -> Found {
+    Found::Refused(format!(
+        "the model stops on its own limit evaluating {what} there, where TLC may raise an error first: {c}"
+    ))
+}
+
 /// First failed raising check in `checks`, if any, preserving evaluation order. A check
-/// on which the model stops on its own limit, such as a membership test in a set whose TLC
-/// form the generator does not know, comes in that order too: TLC's error may lie there, so
-/// the staging cannot tell what TLC raises first
+/// on which the model stops on its own limit comes in that order too (`placeholder_stop`)
 fn failed_check(checks: &[(crate::stage::Cond, Kind)]) -> Option<Found> {
+    if let Some(c) = placeholder_stop(checks) {
+        return Some(stopped_first("the invariant", c));
+    }
     let (c, k) = checks
         .iter()
-        .find(|(c, k)| !k.prunes() && const_bool(c.code()) != Some(true))?;
+        .find(|(c, k)| k.raises() && const_bool(c.code()) != Some(true))?;
     if const_bool(c.code()).is_none() {
         return Some(Found::Refused(format!(
             "a check of the invariant is not constant: {c}"
-        )));
-    }
-    if !k.raises() {
-        return Some(Found::Refused(format!(
-            "the model stops on its own limit evaluating the invariant there, where TLC may raise an error first: {c}"
         )));
     }
     let (message, kind) = match k {
@@ -328,6 +333,11 @@ fn next_error<'a>(
     // the ACTION_CONSTRAINTs and fingerprints it before Next builds the next, so a later
     // branch's error never comes before an earlier successor's
     for mut b in brs {
+        // a placeholder in a guard picks the branches the staging follows, so it decides
+        // before the guards do
+        if let Some(c) = placeholder_stop(&b.checks) {
+            return stopped_first("Next", c);
+        }
         // the guards the branch evaluated before it ended, all constants over a known state
         let mut held = true;
         for c in b.pre.iter().chain(&b.post) {
@@ -431,7 +441,11 @@ fn successor_error<'a>(
 /// the first that is false; what to report where one raises an error or is not constant
 fn holds<'a>(g: &Gen<'a>, cx: &mut Cx, cs: &[&'a Ast], what: &str) -> Result<bool, Found> {
     for &c in cs {
-        let v = g.ev(cx, &None, c).map_err(from_err)?;
+        let v = g.ev(cx, &None, c);
+        if let Some(chk) = placeholder_stop(&cx.checks) {
+            return Err(stopped_first(what, chk));
+        }
+        let v = v.map_err(from_err)?;
         if let Some(m) = cx.failed.take() {
             return Err(Found::Error {
                 message: m,
