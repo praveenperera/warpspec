@@ -906,3 +906,30 @@ fn a_continue_stop_runs_postconditions_as_its_failure_allows() {
         }
     }
 }
+
+/// `-maxSetSize` bounds sets constructed during `POSTCONDITION` evaluation as well as during
+/// startup and search: under `-maxSetSize 5`, `{s \in SUBSET (1..4) : s /= {}}` (15 elements)
+/// exceeds TLC's `ValueVec` bound (`max(10, 5)`), failing the postcondition with exit 10
+#[test]
+fn postcondition_honors_max_set_size() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE PostMaxSetSize ----
+EXTENDS Naturals, FiniteSets, TLC
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+Post == TLCGet(\"distinct\") >= 1 /\\ Cardinality({s \\in SUBSET (1..4) : s /= {}}) = 15
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nPOSTCONDITION Post\n";
+    write_spec(dir.path(), "PostMaxSetSize", tla, cfg);
+    for b in [AUTO_COLD, "interp", "jit", "rustc"] {
+        let (code, text) = tlc(dir.path(), b, &["-maxSetSize", "5", "PostMaxSetSize"]);
+        assert_eq!(code, Some(10), "{b}: {text}");
+        assert!(
+            text.contains("Evaluating postcondition Post")
+                && text.contains("Attempted to construct a set with too many elements (>5)."),
+            "{b}: {text}"
+        );
+    }
+}

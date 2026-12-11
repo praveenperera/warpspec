@@ -612,3 +612,60 @@ fn tier0_reports_match_the_schema() {
     assert_eq!(promoted["tier0"]["outcome"], "promoted", "{promoted:#}");
     assert!(promoted["tier0"]["reason"].is_string(), "{promoted:#}");
 }
+
+#[test]
+fn liveness_assert_and_spec_evaluation_match_the_schema() {
+    let v = validator();
+    let dir = tempfile::tempdir().expect("temp dir");
+
+    // a false Assert inside a temporal state predicate on a successor emits `liveness_assert`
+    let live_tla = dir.path().join("LiveAssertSchema.tla");
+    let live_cfg = dir.path().join("LiveAssertSchema.cfg");
+    std::fs::write(
+        &live_tla,
+        "---- MODULE LiveAssertSchema ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 1 /\\ x' = x + 1\nLive == <>Assert(x # 1, \"live boom\")\n====\n",
+    )
+    .expect("write LiveAssertSchema.tla");
+    std::fs::write(&live_cfg, "INIT Init\nNEXT Next\nPROPERTY Live\n")
+        .expect("write LiveAssertSchema.cfg");
+    let live_assert = check(
+        &v,
+        &[
+            live_tla.to_str().expect("utf-8"),
+            live_cfg.to_str().expect("utf-8"),
+            "--cpu",
+        ],
+        14,
+        "error",
+    );
+    assert_eq!(live_assert["error"]["kind"], "liveness_assert");
+    assert!(live_assert["error"]["atom"].is_string(), "{live_assert:#}");
+
+    // a cyclic `[][Next]_vars` subscript emits `spec_evaluation`
+    let spec_tla = dir.path().join("CyclicSubSchema.tla");
+    let spec_cfg = dir.path().join("CyclicSubSchema.cfg");
+    std::fs::write(
+        &spec_tla,
+        "---- MODULE CyclicSubSchema ----\nVARIABLE x, z\nvars == <<x>>\nReDefVars == <<vars, z>>\nInit == x = 0 /\\ z = 0\nNext == x' = x /\\ z' = z\nSpec == Init /\\ [][Next]_vars\n====\n",
+    )
+    .expect("write CyclicSubSchema.tla");
+    std::fs::write(
+        &spec_cfg,
+        "SPECIFICATION Spec\nCONSTANT vars <- ReDefVars\n",
+    )
+    .expect("write CyclicSubSchema.cfg");
+    let spec_eval = check_tier0(
+        &v,
+        &[
+            spec_tla.to_str().expect("utf-8"),
+            spec_cfg.to_str().expect("utf-8"),
+            "--cpu",
+            "--cpu-backend",
+            "interp",
+        ],
+        &[],
+        255,
+        "error",
+    );
+    assert_eq!(spec_eval["error"]["kind"], "spec_evaluation");
+}

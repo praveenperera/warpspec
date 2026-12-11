@@ -1212,12 +1212,18 @@ impl AfterCheck {
             input.as_os_str().to_os_string(),
         ];
         // each evaluates as the generation that checked the model did: with its integers, its
-        // staging limit, and reading files and the environment
+        // staging and set-size limits, and reading files and the environment
         if self.flags.ints == Ints::Tlc {
             args.push(OsString::from("--tlc-ints"));
         }
         if let Some(n) = self.flags.max_temps {
             args.push(OsString::from("--max-temps"));
+            args.push(OsString::from(n.to_string()));
+        }
+        if let Some(n) = self.flags.max_set_size
+            && n != warpspec_interp::DEFAULT_MAX_SET_SIZE
+        {
+            args.push(OsString::from("--max-set-size"));
             args.push(OsString::from(n.to_string()));
         }
         push_run_settings(&mut args, &self.flags);

@@ -185,7 +185,8 @@ kernel void ws_cgrid(
     }
     uint n = cand_len[0];
     bool full = n > cap_group.x || (stats[ST_ERR] & (ERR_TABLE_FULL | ERR_FRONTIER_FULL)) != 0;
-    grid[0] = full ? 0u : (n + cap_group.y - 1) / cap_group.y;
+    // in 64 bits, so a count near 2^32 cannot wrap to no threadgroups
+    grid[0] = full ? 0u : uint((ulong(n) + ulong(cap_group.y) - 1ul) / ulong(cap_group.y));
     grid[1] = 1;
     grid[2] = 1;
 }

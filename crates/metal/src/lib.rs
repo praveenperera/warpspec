@@ -166,4 +166,157 @@ mod tests {
             );
         }
     }
+
+    /// `DevSink::ws_flush` and `LiveSink::lv_flush` preserve 64-bit counter totals on both the
+    /// fast `simd_sum` path and the `>= (1ul << 26)` `ws_add64_u64` fallback path without
+    /// silently wrapping at 32 bits
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn flush_counters_do_not_wrap_past_32_bits() {
+        use crate::runtime::{Arg, Gpu};
+
+        let gpu = Gpu::new().expect("Metal device");
+        let dummy_model = r#"
+constant uint PRUNED_TRUNCATED = 0u;
+constant uint PRUNED_PROPERTY = 0u;
+constant uint LIVE_SW = 1u;
+constant uint LIVE_EW = 1u;
+inline ulong fingerprint(thread const State& s) { return s[0]; }
+inline uint invariants_hold(thread const State&) { return 0u; }
+template <typename S> inline uint successors(thread const State&, thread S&) { return 0u; }
+inline uint live_state(thread const State&, bool, thread array<ulong, LIVE_SW>&) { return 0u; }
+inline uint live_step(thread const State&, thread const State&, bool, thread array<ulong, LIVE_EW>&) { return 0u; }
+"#;
+        let test_kernels = r#"
+struct FlushCase {
+    ulong gen_all;
+    ulong gen_in;
+    ulong added;
+    uint threads;
+    uint pad;
+};
+
+kernel void test_dev_flush(
+    device atomic_uint* stats [[buffer(0)]],
+    constant FlushCase& c [[buffer(1)]],
+    uint tid [[thread_position_in_grid]])
+{
+    DevSink s;
+    s.gen_all = tid < c.threads ? c.gen_all + ulong(tid) : 0ul;
+    s.gen_in = tid < c.threads ? c.gen_in + ulong(tid) : 0ul;
+    s.added = tid < c.threads ? c.added + ulong(tid) : 0ul;
+    s.err = 0u;
+    s.inv = 0u;
+    ws_flush(stats, s);
+}
+
+kernel void test_live_flush(
+    device atomic_uint* ctl [[buffer(0)]],
+    constant FlushCase& c [[buffer(1)]],
+    uint tid [[thread_position_in_grid]])
+{
+    LiveSink s;
+    s.gen_all = tid < c.threads ? c.gen_all + ulong(tid) : 0ul;
+    s.gen_in = tid < c.threads ? c.gen_in + ulong(tid) : 0ul;
+    s.err = 0u;
+    s.inv = 0u;
+    s.act_min = 0xffffffffu;
+    s.act_max = 0u;
+    s.step_min = 0xffffffffu;
+    s.step_max = 0u;
+    s.state_min = 0xffffffffu;
+    s.state_max = 0u;
+    lv_flush(ctl, s);
+}
+"#;
+        let source = format!(
+            "#define WS_W 1\n{PRELUDE}\n{dummy_model}\n{KERNELS}\n{LIVE_KERNELS}\n{test_kernels}"
+        );
+        let lib = gpu.compile(&source).expect("compile MSL flush test");
+        let dev_k = gpu.kernel(&lib, "test_dev_flush").expect("test_dev_flush");
+        let live_k = gpu
+            .kernel(&lib, "test_live_flush")
+            .expect("test_live_flush");
+
+        let encode_case = |gen_all: u64, gen_in: u64, added: u64, threads: u32| -> [u8; 32] {
+            let mut bytes = [0u8; 32];
+            bytes[0..8].copy_from_slice(&gen_all.to_le_bytes());
+            bytes[8..16].copy_from_slice(&gen_in.to_le_bytes());
+            bytes[16..24].copy_from_slice(&added.to_le_bytes());
+            bytes[24..28].copy_from_slice(&threads.to_le_bytes());
+            bytes
+        };
+
+        let read_u64 = |words: &[u32], lo: usize| -> u64 {
+            u64::from(words[lo]) | (u64::from(words[lo + 1]) << 32)
+        };
+        let threads = 64u32;
+        let tri = u64::from(threads) * u64::from(threads - 1) / 2;
+
+        for (label, gen_all, gen_in, added) in [
+            ("fast_simd_sum", 1000u64, 500u64, 250u64),
+            (
+                "fallback_above_2_pow_26",
+                (1u64 << 26) + 17,
+                (1u64 << 26) + 9,
+                1u64 << 26,
+            ),
+            (
+                "fallback_above_u32_max",
+                (1u64 << 32) + 123,
+                (1u64 << 31) + 456,
+                (1u64 << 27) + 789,
+            ),
+        ] {
+            let case = encode_case(gen_all, gen_in, added, threads);
+            let stats = gpu.buffer(8 * 4, "stats").expect("stats buffer");
+            let ctl = gpu.buffer(16 * 4, "ctl").expect("ctl buffer");
+            let mut batch = gpu.batch().expect("batch");
+            batch.dispatch(
+                &dev_k,
+                &[Arg::Buf(&stats), Arg::Bytes(&case)],
+                u64::from(threads),
+                32,
+            );
+            batch.dispatch(
+                &live_k,
+                &[Arg::Buf(&ctl), Arg::Bytes(&case)],
+                u64::from(threads),
+                32,
+            );
+            batch.finish().expect("finish batch");
+
+            // SAFETY: `batch.finish()` completed all queued GPU work touching `stats` and `ctl`,
+            // and both buffers were allocated with at least 8 and 16 `u32` words respectively
+            let sw = unsafe { stats.slice::<u32>(8) };
+            assert_eq!(
+                read_u64(sw, 0),
+                gen_all * u64::from(threads) + tri,
+                "{label} DevSink gen_all"
+            );
+            assert_eq!(
+                read_u64(sw, 2),
+                gen_in * u64::from(threads) + tri,
+                "{label} DevSink gen_in"
+            );
+            assert_eq!(
+                read_u64(sw, 4),
+                added * u64::from(threads) + tri,
+                "{label} DevSink added"
+            );
+
+            // SAFETY: see above
+            let cw = unsafe { ctl.slice::<u32>(16) };
+            assert_eq!(
+                read_u64(cw, 2),
+                gen_all * u64::from(threads) + tri,
+                "{label} LiveSink gen_all"
+            );
+            assert_eq!(
+                read_u64(cw, 4),
+                gen_in * u64::from(threads) + tri,
+                "{label} LiveSink gen_in"
+            );
+        }
+    }
 }

@@ -189,9 +189,9 @@ struct DevSink {
     uint k;
     // `table` is a dense bitmap keyed by the state's one word
     uint dense;
-    uint gen_all;
-    uint gen_in;
-    uint added;
+    ulong gen_all;
+    ulong gen_in;
+    ulong added;
     uint err;
     // the lowest nonzero invariant code this thread saw
     uint inv;
@@ -261,15 +261,23 @@ struct DevSink {
 /// SIMD-reduces a thread's counters and adds them into `stats` from one lane; every thread of
 /// the SIMD group must reach this
 inline void ws_flush(device atomic_uint* stats, thread const DevSink& s) {
-    uint a = simd_sum(s.gen_all);
-    uint b = simd_sum(s.gen_in);
-    uint c = simd_sum(s.added);
+    if (simd_any((s.gen_all | s.gen_in | s.added) >= (1ul << 26))) {
+        ws_add64_u64(stats + ST_GEN_ALL, s.gen_all);
+        ws_add64_u64(stats + ST_GEN_IN, s.gen_in);
+        ws_add64_u64(stats + ST_ADDED, s.added);
+    } else {
+        uint a = simd_sum(uint(s.gen_all));
+        uint b = simd_sum(uint(s.gen_in));
+        uint c = simd_sum(uint(s.added));
+        if (simd_is_first()) {
+            ws_add64(stats + ST_GEN_ALL, a);
+            ws_add64(stats + ST_GEN_IN, b);
+            ws_add64(stats + ST_ADDED, c);
+        }
+    }
     uint e = simd_or(s.err);
     uint m = simd_max(s.inv == 0 ? 0u : 0xffffffffu - s.inv);
     if (simd_is_first()) {
-        ws_add64(stats + ST_GEN_ALL, a);
-        ws_add64(stats + ST_GEN_IN, b);
-        ws_add64(stats + ST_ADDED, c);
         if (e != 0) {
             atomic_fetch_or_explicit(stats + ST_ERR, e, memory_order_relaxed);
         }

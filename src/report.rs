@@ -1455,3 +1455,246 @@ fn rate(r: f64) -> String {
         r => format!("{r:.0}"),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeSet;
+    use std::path::Path;
+
+    use serde_json::Value;
+
+    use super::{Draft, Report};
+    use crate::outcome::{
+        CheckStage, ContinuedRaise, EvalError, InitReported, IntError, InvariantReplay,
+        KeepCallStack, OverflowAt, PrunedCause, Raised, TemporalFailure, Verdict,
+    };
+
+    /// Limits every object schema that lists `properties` to those keys, matching `tests/schema.rs`
+    fn close_schema(schema: &mut Value) {
+        match schema {
+            Value::Object(map) => {
+                if map.contains_key("properties") && !map.contains_key("additionalProperties") {
+                    map.insert("additionalProperties".into(), Value::Bool(false));
+                }
+                map.values_mut().for_each(close_schema);
+            }
+            Value::Array(items) => items.iter_mut().for_each(close_schema),
+            _ => {}
+        }
+    }
+
+    /// Names the variant so adding a new `EvalError` variant fails compilation until this test
+    /// exercises it
+    fn variant_tag(err: &EvalError) -> &'static str {
+        match err {
+            EvalError::Assumption(_) => "Assumption",
+            EvalError::Invariant { .. } => "Invariant",
+            EvalError::ContinuedInvariant { .. } => "ContinuedInvariant",
+            EvalError::InitInvariant(_) => "InitInvariant",
+            EvalError::PrunedInvariant { .. } => "PrunedInvariant",
+            EvalError::SimInitInvariant(_) => "SimInitInvariant",
+            EvalError::InitAtom(_) => "InitAtom",
+            EvalError::Next {
+                raised: Raised::Assert,
+                ..
+            } => "Next(Assert)",
+            EvalError::Next { .. } => "Next(Other)",
+            EvalError::Composed { .. } => "Composed",
+            EvalError::Incomplete { .. } => "Incomplete",
+            EvalError::ActionProperty {
+                raised: Raised::Assert,
+                ..
+            } => "ActionProperty(Assert)",
+            EvalError::ActionProperty { .. } => "ActionProperty(Other)",
+            EvalError::LivenessAtom {
+                raised: Some(Raised::Assert),
+                ..
+            } => "LivenessAtom(Assert)",
+            EvalError::LivenessAtom { .. } => "LivenessAtom(Other)",
+            EvalError::InitView => "InitView",
+            EvalError::NoNextAction => "NoNextAction",
+            EvalError::InitTemporal { .. } => "InitTemporal",
+            EvalError::Init(_) => "Init",
+            EvalError::InitIncomplete(_) => "InitIncomplete",
+            EvalError::InitUnexpected(_) => "InitUnexpected",
+            EvalError::InitPossible { .. } => "InitPossible",
+            EvalError::Int {
+                error: IntError::Overflow { .. },
+                ..
+            } => "Int(Overflow)",
+            EvalError::Int { .. } => "Int(Other)",
+            EvalError::NumberTooBig { .. } => "NumberTooBig",
+            EvalError::InvariantLevel(_) => "InvariantLevel",
+            EvalError::Tautology => "Tautology",
+            EvalError::Temporal { .. } => "Temporal",
+            EvalError::Spec(_) => "Spec",
+        }
+    }
+
+    #[test]
+    fn every_eval_error_kind_matches_check_v1_schema() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("docs/schema/check-v1.json");
+        let text = std::fs::read_to_string(&path).expect("read check-v1.json");
+        let mut schema: Value = serde_json::from_str(&text).expect("parse check-v1.json");
+        let schema_kinds: BTreeSet<String> =
+            schema["$defs"]["eval_error"]["properties"]["kind"]["enum"]
+                .as_array()
+                .expect("eval_error kind enum")
+                .iter()
+                .map(|v| v.as_str().expect("kind string").to_string())
+                .collect();
+        close_schema(&mut schema);
+        let validator = jsonschema::draft202012::new(&schema).expect("compile check-v1.json");
+
+        let cases = vec![
+            EvalError::Assumption("Assumption A is false".into()),
+            EvalError::Invariant {
+                name: "Inv".into(),
+                replay: InvariantReplay::Quiet,
+            },
+            EvalError::ContinuedInvariant {
+                name: "Inv".into(),
+                raised: Box::new(ContinuedRaise {
+                    own: None,
+                    state: None,
+                    replay: InvariantReplay::Quiet,
+                }),
+            },
+            EvalError::InitInvariant("Inv".into()),
+            EvalError::PrunedInvariant {
+                name: "Inv".into(),
+                cause: PrunedCause::Eval,
+                keep_call_stack: KeepCallStack::Kept,
+            },
+            EvalError::SimInitInvariant("Inv".into()),
+            EvalError::InitAtom("P: initial predicate".into()),
+            EvalError::Next {
+                action: Some("Step".into()),
+                raised: Raised::Assert,
+                stage: CheckStage::Next,
+                keep_call_stack: KeepCallStack::Kept,
+            },
+            EvalError::Next {
+                action: Some("Step".into()),
+                raised: Raised::Error,
+                stage: CheckStage::Next,
+                keep_call_stack: KeepCallStack::Kept,
+            },
+            EvalError::Composed {
+                action: Some("Step".into()),
+            },
+            EvalError::Incomplete {
+                action: Some("Step".into()),
+            },
+            EvalError::ActionProperty {
+                property: "Prop".into(),
+                raised: Raised::Assert,
+                keep_call_stack: KeepCallStack::Kept,
+            },
+            EvalError::ActionProperty {
+                property: "Prop".into(),
+                raised: Raised::Error,
+                keep_call_stack: KeepCallStack::Kept,
+            },
+            EvalError::LivenessAtom {
+                atom: "Live: state predicate 0".into(),
+                raised: Some(Raised::Assert),
+            },
+            EvalError::LivenessAtom {
+                atom: "Live: state predicate 0".into(),
+                raised: Some(Raised::Error),
+            },
+            EvalError::LivenessAtom {
+                atom: "Live: state predicate 0".into(),
+                raised: None,
+            },
+            EvalError::InitView,
+            EvalError::NoNextAction,
+            EvalError::InitTemporal {
+                atom: "Live: state predicate 0".into(),
+                reported: None,
+                raised: None,
+            },
+            EvalError::InitTemporal {
+                atom: "Live: state predicate 0".into(),
+                reported: Some(InitReported::Invariant("Inv".into())),
+                raised: None,
+            },
+            EvalError::InitTemporal {
+                atom: "Live: state predicate 0".into(),
+                reported: Some(InitReported::Property("Prop".into())),
+                raised: None,
+            },
+            EvalError::Init("Evaluating Init failed".into()),
+            EvalError::InitIncomplete("Initial state is not completely specified".into()),
+            EvalError::InitUnexpected("RuntimeException".into()),
+            EvalError::InitPossible {
+                predicate: "Witness".into(),
+                message: "boom".into(),
+            },
+            EvalError::Int {
+                at: OverflowAt::Init,
+                error: IntError::Overflow {
+                    computing: "2147483647+1".into(),
+                },
+            },
+            EvalError::Int {
+                at: OverflowAt::Next {
+                    action: Some("Step".into()),
+                },
+                error: IntError::ZeroPowZero,
+            },
+            EvalError::Int {
+                at: OverflowAt::Invariant {
+                    name: "Inv".into(),
+                    initial: false,
+                    replayed: false,
+                },
+                error: IntError::NegativeExponent("2^-1".into()),
+            },
+            EvalError::NumberTooBig {
+                numeral: "99999999999999999999".into(),
+                in_cfg: false,
+            },
+            EvalError::NumberTooBig {
+                numeral: "99999999999999999999".into(),
+                in_cfg: true,
+            },
+            EvalError::InvariantLevel("Primed".into()),
+            EvalError::Tautology,
+            EvalError::Temporal {
+                property: "Live".into(),
+                failure: TemporalFailure::DivisionByZero,
+            },
+            EvalError::Spec("StackOverflowError".into()),
+        ];
+
+        let mut emitted_kinds = BTreeSet::new();
+        for err in cases {
+            let tag = variant_tag(&err);
+            let report = Report {
+                draft: Draft::new(None),
+                verdict: Verdict::Error(err),
+            }
+            .to_json();
+            let errors: Vec<String> = validator
+                .iter_errors(&report)
+                .map(|e| format!("{e} at {}", e.instance_path()))
+                .collect();
+            assert!(
+                errors.is_empty(),
+                "{tag} failed check-v1.json validation:\n{}\n{report:#}",
+                errors.join("\n")
+            );
+            let kind = report["error"]["kind"]
+                .as_str()
+                .expect("eval_error kind is a string");
+            emitted_kinds.insert(kind.to_string());
+        }
+
+        assert_eq!(
+            emitted_kinds, schema_kinds,
+            "docs/schema/check-v1.json eval_error kinds must match report.rs"
+        );
+    }
+}

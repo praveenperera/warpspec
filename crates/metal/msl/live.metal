@@ -90,8 +90,8 @@ struct LiveSink {
     uint n_action;
     uint cur_id;
     State cur;
-    uint gen_all;
-    uint gen_in;
+    ulong gen_all;
+    ulong gen_in;
     uint err;
     // the lowest nonzero invariant code this thread saw
     uint inv;
@@ -253,15 +253,22 @@ inline LiveSink lv_sink(
 /// SIMD-reduces a thread's tally into the control words from one lane; every thread of the
 /// SIMD group must reach this
 inline void lv_flush(device atomic_uint* ctl, thread const LiveSink& s) {
-    uint ga = simd_sum(s.gen_all);
-    uint gi = simd_sum(s.gen_in);
+    if (simd_any((s.gen_all | s.gen_in) >= (1ul << 26))) {
+        ws_add64_u64(ctl + R_GEN_ALL, s.gen_all);
+        ws_add64_u64(ctl + R_GEN_IN, s.gen_in);
+    } else {
+        uint ga = simd_sum(uint(s.gen_all));
+        uint gi = simd_sum(uint(s.gen_in));
+        if (simd_is_first()) {
+            ws_add64(ctl + R_GEN_ALL, ga);
+            ws_add64(ctl + R_GEN_IN, gi);
+        }
+    }
     uint e = simd_or(s.err);
     uint m = simd_max(s.inv == 0 ? 0u : 0xffffffffu - s.inv);
     uint mins[3] = {simd_min(s.act_min), simd_min(s.step_min), simd_min(s.state_min)};
     uint maxs[3] = {simd_max(s.act_max), simd_max(s.step_max), simd_max(s.state_max)};
     if (simd_is_first()) {
-        ws_add64(ctl + R_GEN_ALL, ga);
-        ws_add64(ctl + R_GEN_IN, gi);
         if (e != 0) {
             atomic_fetch_or_explicit(ctl + R_ERR, e, memory_order_relaxed);
         }
