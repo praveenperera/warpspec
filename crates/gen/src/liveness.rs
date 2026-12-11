@@ -1060,6 +1060,16 @@ impl<'a> Live<'a> {
         })
     }
 
+    /// Unfolds `a` as `SpecProcessor.processConfigProps` does: leaves declared `RECURSIVE`
+    /// operator applications whole at every level (including temporal level), whereas
+    /// [`Self::unfold`] follows `Liveness.astToLiveAppl` and expands them at temporal level
+    fn unfold_config(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> R<Option<(&'a Ast, Env<'a>)>> {
+        if matches!(a, Ast::Apply(n, _) if g.is_declared_recursive(env, n)) {
+            return Ok(None);
+        }
+        Self::unfold(g, a, env)
+    }
+
     /// Adds `[]p`, for a state predicate p reached under the name `by`, as an invariant
     fn always(&mut self, by: &str, p: &'a Ast, env: &Env<'a>) {
         self.invs
@@ -1162,7 +1172,7 @@ impl<'a> Live<'a> {
                 }
                 Err(_) => false,
             },
-            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold(g, a, env) {
+            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold_config(g, a, env) {
                 Ok(Some((b, e))) => Self::empty_forall_in(g, b, &e, depth + 1),
                 _ => false,
             },
@@ -1196,7 +1206,7 @@ impl<'a> Live<'a> {
                 Ast::BoxAction(..) => false,
                 p => Self::bound(g, p, env) != Level::State,
             },
-            _ => match Self::unfold(g, a, env) {
+            _ => match Self::unfold_config(g, a, env) {
                 Ok(Some((b, e))) => Self::temporal_conjunct_in(g, b, &e, depth + 1),
                 _ => true,
             },
@@ -1248,12 +1258,12 @@ impl<'a> Live<'a> {
             },
             Ast::Ident(n) if lookup(env, n).is_none() && !g.vars.contains(n) => match held(n) {
                 Some(v) => value(n, v),
-                None => match Self::unfold(g, a, env) {
+                None => match Self::unfold_config(g, a, env) {
                     Ok(Some((b, e))) => Self::refused_in(g, b, &e, held, depth + 1),
                     _ => Ok(()),
                 },
             },
-            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold(g, a, env) {
+            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold_config(g, a, env) {
                 Ok(Some((b, e))) => Self::refused_in(g, b, &e, held, depth + 1),
                 _ => Ok(()),
             },
@@ -1315,11 +1325,7 @@ impl<'a> Live<'a> {
                 let java = matches!(a, Ast::Ident(n) | Ast::Apply(n, _)
                     if lookup(env, n).is_none()
                         && g.java_defs.contains(g.subst.get(n).unwrap_or(n)));
-                let rec = matches!(a, Ast::Apply(n, _) if g.is_declared_recursive(env, n));
-                if !java
-                    && !rec
-                    && let Some((b, e)) = Self::unfold(g, a, env)?
-                {
+                if !java && let Some((b, e)) = Self::unfold_config(g, a, env)? {
                     let by = match self.def_name(g, a, env) {
                         Some(def) => def.to_string(),
                         None => at.by,

@@ -1367,4 +1367,49 @@ fn labeled_probe_declared_recursive_and_boxed_param_name_match_tlc() {
         assert_eq!(totals["distinct"], 2, "BoxedParamName [{backend}]: {v}");
         assert_eq!(totals["generated"], 2, "BoxedParamName [{backend}]: {v}");
     }
+
+    // A `RECURSIVE`-declared temporal operator whose body conjoins `FALSE` (`R(n) == FALSE /\
+    // <>(x = n)`, top-level or in `LET`) is left whole by `SpecProcessor.processConfigProps`
+    // (NOT rejected as a trivially-false config error exit 151) and checked as a temporal
+    // property (TLC exits 12, 1 distinct, 2 generated).
+    let (rec_tf_tla, rec_tf_cfg) = write_spec(
+        dir.path(),
+        "RecTempFalse",
+        "---- MODULE RecTempFalse ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nRECURSIVE R(_)\nR(n) == FALSE /\\ <>(x = n)\nProp == R(0)\n====\n",
+        "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+    );
+    let (rec_tf_let_tla, rec_tf_let_cfg) = write_spec(
+        dir.path(),
+        "RecTempFalseLet",
+        "---- MODULE RecTempFalseLet ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = x\nProp == LET RECURSIVE R(_)\n            R(n) == FALSE /\\ <>(x = n)\n        IN R(0)\n====\n",
+        "INIT Init\nNEXT Next\nPROPERTY Prop\n",
+    );
+    for (name, tla_p, cfg_p) in [
+        ("RecTempFalse", &rec_tf_tla, &rec_tf_cfg),
+        ("RecTempFalseLet", &rec_tf_let_tla, &rec_tf_let_cfg),
+    ] {
+        for backend in [AUTO_COLD, "interp", "jit"] {
+            let out = run(&[
+                "check",
+                arg(tla_p),
+                arg(cfg_p),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{name} [{backend}]: {v}");
+            assert_eq!(v["result"], "violation", "{name} [{backend}]: {v}");
+            assert_eq!(
+                v["violation"]["property"], "Prop",
+                "{name} [{backend}]: {v}"
+            );
+            let totals = crate::support::stop_totals(&v);
+            assert_eq!(totals["distinct"], 1, "{name} [{backend}]: {v}");
+            assert_eq!(totals["generated"], 2, "{name} [{backend}]: {v}");
+        }
+    }
 }

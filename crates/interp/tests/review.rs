@@ -825,20 +825,34 @@ fn slots_fill_where_the_compiled_checkers_table_does() {
 }
 
 #[test]
-fn skipping_liveness_refuses_a_box_it_cannot_split() {
+fn skipping_liveness_checks_a_box_under_quantifier_param_or_let() {
     // TLC checks `\A k \in {0, 1}: [](x # k)`, `Check(0)` and `LET P == x # 0 IN []P` as
     // invariants, all false at x = 0 (TLC: exit 12), where dropping them would pass
     let opts = Options {
         skip_liveness: true,
         ..Options::default()
     };
-    for name in ["SkipForall", "SkipParam", "SkipLet"] {
-        match run_with(name, name, &opts) {
-            Err(Stop::Unsupported(m)) => {
-                assert!(m.contains("under a quantifier"), "{name}: {m}")
-            }
-            other => panic!("expected {name} refused, got {other:?}"),
-        }
+    for (name, want) in [
+        (
+            "SkipForall",
+            "line 5, col 26 to line 5, col 34 of module SkipForall",
+        ),
+        ("SkipParam", "Check"),
+        ("SkipLet", "P"),
+    ] {
+        let report = run_with(name, name, &opts).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+        assert_eq!(
+            report.verdict,
+            Verdict::Violated {
+                invariant: want.to_string(),
+            },
+            "{name}: {report:?}"
+        );
+        assert_eq!(
+            (report.stats.distinct, report.stats.generated),
+            (1, 1),
+            "{name}: {report:?}"
+        );
     }
 }
 

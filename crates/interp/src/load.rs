@@ -3113,10 +3113,23 @@ impl<'a> Loader<'a> {
             // Non-empty invariants/constraints may be dropped by TLC when constant-TRUE, and
             // constraint records use the full OpDefNode location rather than the body range,
             // so refuse non-empty queries rather than diverge from TLC.
-            invariants: cfg.invariants.is_empty().then_some(Vec::new()),
-            impliedinits: init_props.is_empty().then_some(Vec::new()),
-            impliedactions: action_props.is_empty().then_some(Vec::new()),
-            impliedtemporals: temporal.is_empty().then_some(Vec::new()),
+            invariants: (cfg.invariants.is_empty()
+                && !prop_parts
+                    .iter()
+                    .any(|p| matches!(p, PropPart::Always { .. } | PropPart::Opaque { .. })))
+            .then_some(Vec::new()),
+            impliedinits: (!prop_parts
+                .iter()
+                .any(|p| matches!(p, PropPart::Init { .. } | PropPart::Opaque { .. })))
+            .then_some(Vec::new()),
+            impliedactions: (!prop_parts
+                .iter()
+                .any(|p| matches!(p, PropPart::Action { .. } | PropPart::Opaque { .. })))
+            .then_some(Vec::new()),
+            impliedtemporals: (!prop_parts
+                .iter()
+                .any(|p| matches!(p, PropPart::Live { .. } | PropPart::Opaque { .. })))
+            .then_some(Vec::new()),
             variables: self.var_names.is_empty().then_some(Vec::new()),
             actionconstraints: cfg.action_constraints.is_empty().then_some(Vec::new()),
             constraints: cfg.constraints.is_empty().then_some(Vec::new()),
@@ -3824,7 +3837,7 @@ impl<'a> Loader<'a> {
                 _ => false,
             },
             Ast::Apply(n, args) => match self.def_named(n) {
-                Some((_, d)) => match &d.body {
+                Some((_, d)) if !d.in_recursive => match &d.body {
                     Ast::Ident(p) => match d.params.iter().position(|q| q == p) {
                         Some(i) => args
                             .get(i)
@@ -3833,7 +3846,7 @@ impl<'a> Loader<'a> {
                     },
                     body => self.applies_a_conjunction(body, depth + 1),
                 },
-                None => false,
+                _ => false,
             },
             _ => false,
         }

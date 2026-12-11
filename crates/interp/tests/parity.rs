@@ -133,7 +133,7 @@ Live == <>(x = 1)
         );
     }
 
-    // Bare `[]P` for a state predicate `P` in SPECIFICATION is rejected, matching TLC exit 255.
+    // Bare `[]P` for a state predicate `P` in SPECIFICATION is rejected with TLC's EC 2213 (exit 255).
     let bad = check_temp(
         "AlwaysStateInSpec",
         r#"---- MODULE AlwaysStateInSpec ----
@@ -148,8 +148,18 @@ Live == <>(x = 1)
         "SPECIFICATION Spec\nPROPERTY Live\n",
         &Options::default(),
         Limits::default(),
+    )
+    .expect("AlwaysStateInSpec should report TLC's temporal error rather than refuse");
+    assert!(
+        matches!(
+            &bad.verdict,
+            Verdict::TemporalError {
+                property,
+                failure: warpspec_interp::TableauError::CannotHandleFormula(loc),
+            } if property == "Spec" && loc.contains("AlwaysStateInSpec")
+        ),
+        "{bad:?}"
     );
-    assert!(matches!(bad, Err(Stop::Unsupported(_))), "{bad:?}");
 }
 
 #[test]
