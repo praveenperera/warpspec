@@ -74,11 +74,77 @@ impl<'g, 'a> GenHost<'g, 'a> {
     }
 }
 
+/// Summary of one argument passed to a recursive temporal operator in `TLCState.Empty`,
+/// used to detect provably non-terminating cycles during tableau construction
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum GenArgKey {
+    /// Argument evaluates cleanly on `TLCState.Empty` without reading state variables
+    Const(CV),
+    /// Argument reads a state variable on `TLCState.Empty`, indistinguishable across calls
+    /// of the same TLC level bound
+    State(warpspec_sema::level::Level),
+}
+
+/// Key identifying a recursive operator call on the active `Liveness.astToLive` stack
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct GenCallKey {
+    body_ptr: usize,
+    scope_id: usize,
+    args: Vec<GenArgKey>,
+}
+
+/// Computes a cycle-detection key for a temporal-level recursive operator call `e` in `env`
+fn gen_recursive_call_key<'a>(g: &Gen<'a>, e: &'a Ast, env: &Env<'a>) -> Option<GenCallKey> {
+    let Ast::Apply(n, args) = e else {
+        return None;
+    };
+    let Some(Bind::Op(params, op_arity, body, def_env)) = g.op_named(env, n) else {
+        return None;
+    };
+    if !g.is_recursive_name(env, n)
+        || params.len() != args.len()
+        || op_arity.is_some_and(|a| a.iter().any(|&k| k > 0))
+        || crate::level::Levels(g).bound(e, env) != warpspec_sema::level::Level::Temporal
+    {
+        return None;
+    }
+    let mut keys = Vec::with_capacity(args.len());
+    for arg in args {
+        if g.reaches_rt_ops(arg, env) {
+            return None;
+        }
+        let (reads, searches) = (g.state_reads.get(), g.enabled_staged.get());
+        let mut cx = Cx::default();
+        let (r, _) = g.pure_probe(|p| p.ev(&mut cx, env, arg));
+        let read_state = g.state_reads.get() != reads;
+        if g.enabled_staged.get() != searches {
+            return None;
+        }
+        let clean = cx.checks.is_empty() && cx.stmts.is_empty();
+        if !read_state && clean {
+            let Ok(V::C(cv)) = r else {
+                return None;
+            };
+            keys.push(GenArgKey::Const(cv));
+        } else if read_state && raised(&cx).is_ok() {
+            keys.push(GenArgKey::State(crate::level::Levels(g).bound(arg, env)));
+        } else {
+            return None;
+        }
+    }
+    Some(GenCallKey {
+        body_ptr: body as *const Ast as usize,
+        scope_id: crate::stage::op_scope_id(body, &def_env) as usize,
+        args: keys,
+    })
+}
+
 impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
     type Node = Ast;
     type Binds = [Bound];
     type Env = Env<'a>;
     type Error = String;
+    type CallKey = GenCallKey;
 
     fn shape(&self, e: &'a Ast, env: &Env<'a>) -> Shape<'a, Ast, [Bound]> {
         match e {
@@ -174,6 +240,10 @@ impl<'a> PropertyHost<'a> for GenHost<'_, 'a> {
 
     fn tableau_error(&self, name: &str, error: TableauError) -> String {
         format!("PROPERTY {name}: {error}")
+    }
+
+    fn recursive_call_key(&self, e: &'a Ast, env: &Env<'a>) -> Option<GenCallKey> {
+        gen_recursive_call_key(self.g, e, env)
     }
 }
 
@@ -978,7 +1048,13 @@ impl<'a> Live<'a> {
                     }
                 }
             },
-            Ast::Apply(n, args) => g.user_call(env, n, args)?,
+            Ast::Apply(n, args) => {
+                if g.is_recursive_name(env, n) && Self::bound(g, a, env) < Level::Temporal {
+                    None
+                } else {
+                    g.user_call(env, n, args)?
+                }
+            }
             Ast::Let(defs, body) => Some((&**body, g.bind_let(env, defs))),
             _ => None,
         })
@@ -1234,11 +1310,16 @@ impl<'a> Live<'a> {
                         .extend(defs.iter().map(|d| &d.body as *const Ast));
                 }
                 // TLC's lookup hands back the Java of an operator it computes in Java, which it
-                // checks whole
+                // checks whole, and `SpecProcessor.processConfigProps` leaves RECURSIVE operators
+                // whole so `Liveness.astToLive` expands them during tableau construction
                 let java = matches!(a, Ast::Ident(n) | Ast::Apply(n, _)
                     if lookup(env, n).is_none()
                         && g.java_defs.contains(g.subst.get(n).unwrap_or(n)));
-                if !java && let Some((b, e)) = Self::unfold(g, a, env)? {
+                let rec = matches!(a, Ast::Apply(n, _) if g.is_recursive_name(env, n));
+                if !java
+                    && !rec
+                    && let Some((b, e)) = Self::unfold(g, a, env)?
+                {
                     let by = match self.def_name(g, a, env) {
                         Some(def) => def.to_string(),
                         None => at.by,
@@ -1366,7 +1447,7 @@ impl<'a> Live<'a> {
                 .get_or_insert_with(|| (name.to_string(), TableauError::ActionForm));
         }
         let mut live_tf = None;
-        match Self::tlc_live(g, a, env, 0, &LetBodies::default()) {
+        match Self::tlc_live(g, a, env, 0, &LetBodies::default(), &mut Vec::new()) {
             Ok((Some(true), _, _)) => self.tlc_true += 1,
             Ok((_, _, tf)) => live_tf = Some(tf),
             Err(m) => {
@@ -1402,7 +1483,7 @@ impl<'a> Live<'a> {
     /// TLC's error turning the temporal formula `a` into its tableau, as it does for the
     /// SPECIFICATION's temporal conjuncts and the PROPERTYs (`Liveness.astToLive`)
     pub fn tlc_error_in(g: &Gen<'a>, a: &'a Ast) -> Option<TableauError> {
-        Self::tlc_live(g, a, &None, 0, &LetBodies::default()).err()
+        Self::tlc_live(g, a, &None, 0, &LetBodies::default(), &mut Vec::new()).err()
     }
 
     /// Whether TLC refuses the PROPERTYs as a tautology: it checks liveness for their temporal
@@ -1428,6 +1509,7 @@ impl<'a> Live<'a> {
         env: &Env<'a>,
         depth: usize,
         lets: &LetBodies,
+        active: &mut Vec<GenCallKey>,
     ) -> TR<(Option<bool>, Level, Tf)> {
         // a recursive operator TLC keeps unfolding overflows its stack, which is not this
         if depth > 256 {
@@ -1442,7 +1524,9 @@ impl<'a> Live<'a> {
             };
             Ok((b, l, tf))
         };
-        let live = |x: &'a Ast, e: &Env<'a>| Self::tlc_live(g, x, e, depth + 1, lets);
+        let live = |x: &'a Ast, e: &Env<'a>, act: &mut Vec<GenCallKey>| {
+            Self::tlc_live(g, x, e, depth + 1, lets, act)
+        };
         // a node whose parts all stay below temporal level is one atom, as TLC rebuilds it,
         // at its parts' highest level (`Liveness.astToLive` with `getLevel() <= 2`): a part
         // that is an action makes the node one, and a part kept as a state formula, not
@@ -1477,14 +1561,24 @@ impl<'a> Live<'a> {
         };
         let not = |(b, l, tf): (Option<bool>, Level, Tf)| (b.map(|b| !b), l, tf.neg());
         match a {
-            Ast::Label(x) => live(x, env),
-            Ast::And(xs) => node(xs.iter().map(|x| live(x, env)).collect::<TR<_>>()?, true),
-            Ast::Or(xs) => node(xs.iter().map(|x| live(x, env)).collect::<TR<_>>()?, false),
-            Ast::Not(x) => match live(x, env)? {
+            Ast::Label(x) => live(x, env, active),
+            Ast::And(xs) => node(
+                xs.iter().map(|x| live(x, env, active)).collect::<TR<_>>()?,
+                true,
+            ),
+            Ast::Or(xs) => node(
+                xs.iter().map(|x| live(x, env, active)).collect::<TR<_>>()?,
+                false,
+            ),
+            Ast::Not(x) => match live(x, env, active)? {
                 (b, Level::Temporal, tf) => Ok((b.map(|b| !b), Level::Temporal, tf.neg())),
                 part => leaf(part.1, kept(&part)),
             },
-            Ast::Bin("=>", p, q) => node(vec![not(live(p, env)?), live(q, env)?], false),
+            Ast::Bin("=>", p, q) => {
+                let p = not(live(p, env, active)?);
+                let q = live(q, env, active)?;
+                node(vec![p, q], false)
+            }
             // `ENABLED A` is a state predicate, one atom with whatever it sits in below temporal
             // level, so `TRUE \/ ENABLED A` is no constant TLC folds
             Ast::Temporal("ENABLED", _) => atom(a, env),
@@ -1498,7 +1592,7 @@ impl<'a> Live<'a> {
                     ))
                 }
                 x => {
-                    let (_, _, tf) = live(x, env)?;
+                    let (_, _, tf) = live(x, env, active)?;
                     Ok((None, Level::Temporal, Tf::always(tf)))
                 }
             },
@@ -1507,13 +1601,13 @@ impl<'a> Live<'a> {
                     Ok((None, Level::Temporal, Tf::eventually(Tf::Step(0, true))))
                 }
                 x => {
-                    let (_, _, tf) = live(x, env)?;
+                    let (_, _, tf) = live(x, env, active)?;
                     Ok((None, Level::Temporal, Tf::eventually(tf)))
                 }
             },
             Ast::Temporal("~>", xs) if xs.len() == 2 => {
-                let (_, _, p) = live(&xs[0], env)?;
-                let (_, _, q) = live(&xs[1], env)?;
+                let (_, _, p) = live(&xs[0], env, active)?;
+                let (_, _, q) = live(&xs[1], env, active)?;
                 Ok((
                     None,
                     Level::Temporal,
@@ -1536,13 +1630,13 @@ impl<'a> Live<'a> {
             Ast::Temporal(op, xs) => {
                 if matches!(*op, "[]" | "<>" | "~>") {
                     for x in xs {
-                        live(x, env)?;
+                        live(x, env, active)?;
                     }
                 }
                 Ok((None, Level::Temporal, Tf::State(0, true)))
             }
             Ast::If(c, t, e) => match TlcGuard::of(g, c, env) {
-                TlcGuard::Picks(b) => live(if b { t } else { e }, env),
+                TlcGuard::Picks(b) => live(if b { t } else { e }, env, active),
                 // the translation refuses such a guard, so the walk takes no branch here and
                 // raises nothing TLC may not
                 TlcGuard::Refused(_) => Ok((None, Level::Temporal, Tf::State(0, true))),
@@ -1550,7 +1644,9 @@ impl<'a> Live<'a> {
                 // stops on a constant part of any that fails, as `IF x = 0 THEN TRUE ELSE 1 \div
                 // 0 = 0`, or on a constant guard that fails or is no Boolean
                 TlcGuard::Both => {
-                    let (c, t, e) = (live(c, env)?, live(t, env)?, live(e, env)?);
+                    let c = live(c, env, active)?;
+                    let t = live(t, env, active)?;
+                    let e = live(e, env, active)?;
                     let level = c.1.max(t.1).max(e.1);
                     if level < Level::Temporal {
                         return leaf(level, [&c, &t, &e].into_iter().any(kept));
@@ -1578,29 +1674,53 @@ impl<'a> Live<'a> {
                 Ok(all) if all.is_empty() => Ok((Some(*univ), Level::State, Tf::Bool(*univ))),
                 // TLC catches a failure building the body and keeps one below temporal level
                 // as an atom, so a disjunct the state guards is never evaluated alone
-                Ok(all) => match all.iter().map(|e| live(body, e)).collect::<TR<_>>() {
+                Ok(all) => match all.iter().map(|e| live(body, e, active)).collect::<TR<_>>() {
                     Ok(kids) => node(kids, *univ),
+                    Err(e @ TableauError::StackOverflow) => Err(e),
                     Err(_) if Self::level(g, a, env) < Level::Temporal => atom(a, env),
                     Err(m) => Err(m),
                 },
                 Err(m) if m.starts_with(EVAL_ERROR) => Err(eval_error(m)),
                 Err(_) => atom(a, env),
             },
-            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => match Self::unfold(g, a, env) {
-                Ok(Some((b, e))) => match lets.entering(a, || live(b, &e)) {
-                    Ok(r @ (_, Level::Temporal, _)) => Ok(r),
-                    // TLC takes a name bound to an argument at SANY's level of what it stands
-                    // for (`Specs.getLevel`), and keeps a call, a LET or a LET definition at
-                    // the level its body translates to (`Liveness.astToLiveAppl`), so a body
-                    // with an action part is an action whatever SANY's level of the call
-                    Ok(_) if lets.is_argument(a, env) => atom(a, env),
-                    Ok(part) => leaf(part.1, kept(&part)),
-                    // TLC catches a failure expanding a definition and keeps it as one atom
-                    Err(_) if Self::level(g, a, env) < Level::Temporal => atom(a, env),
-                    Err(m) => Err(m),
-                },
-                _ => atom(a, env),
-            },
+            Ast::Ident(_) | Ast::Apply(..) | Ast::Let(..) => {
+                let rec_key = gen_recursive_call_key(g, a, env);
+                if let Some(ref k) = rec_key
+                    && active.contains(k)
+                {
+                    return Err(TableauError::StackOverflow);
+                }
+                match Self::unfold(g, a, env) {
+                    Ok(Some((b, e))) => {
+                        let pushed = if let Some(k) = rec_key {
+                            active.push(k);
+                            true
+                        } else {
+                            false
+                        };
+                        let res = lets.entering(a, || live(b, &e, active));
+                        if pushed {
+                            active.pop();
+                        }
+                        match res {
+                            Ok(r @ (_, Level::Temporal, _)) => Ok(r),
+                            // TLC takes a name bound to an argument at SANY's level of what it stands
+                            // for (`Specs.getLevel`), and keeps a call, a LET or a LET definition at
+                            // the level its body translates to (`Liveness.astToLiveAppl`), so a body
+                            // with an action part is an action whatever SANY's level of the call
+                            Ok(_) if lets.is_argument(a, env) => atom(a, env),
+                            Ok(part) => leaf(part.1, kept(&part)),
+                            // TLC never catches StackOverflowError, and rethrows exceptions from recursive calls
+                            Err(e @ TableauError::StackOverflow) => Err(e),
+                            Err(m) if pushed => Err(m),
+                            // TLC catches a failure expanding a definition and keeps it as one atom
+                            Err(_) if Self::level(g, a, env) < Level::Temporal => atom(a, env),
+                            Err(m) => Err(m),
+                        }
+                    }
+                    _ => atom(a, env),
+                }
+            }
             _ => atom(a, env),
         }
     }

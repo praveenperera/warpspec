@@ -889,3 +889,350 @@ fn tableau_classification_evaluates_constant_prints_once() {
         }
     }
 }
+
+/// Recursive temporal definitions that cycle return TLC's `StackOverflowError` (exit 255) on
+/// both constant-argument loops and state-guarded loops, while terminating temporal recursion
+/// translates and passes on every backend (verified against `tools/tla2tools.jar`).
+#[test]
+fn recursive_temporal_cycles_exit_255_while_terminating_recursion_passes() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let loop_tla = "---- MODULE RecTempLoop ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nRECURSIVE Bad(_)\nBad(b) == IF b THEN <>(x = 1) ELSE Bad(b)\nProp == Bad(FALSE)\n====\n";
+    let guard_tla = "---- MODULE RecTempGuard ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nRECURSIVE Op(_)\nOp(n) == IF n = 0 THEN <>(x = 1) ELSE Op(n)\nProp == Op(x)\n====\n";
+    let term_tla = "---- MODULE RecTempTerm ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 2\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nRECURSIVE Reach(_)\nReach(n) == IF n = 0 THEN <>(x = 1) ELSE Reach(n - 1)\nProp == Reach(3)\n====\n";
+    let cfg = "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+
+    for (name, tla) in [("RecTempLoop", loop_tla), ("RecTempGuard", guard_tla)] {
+        let (tla_p, cfg_p) = write_spec(dir.path(), name, tla, cfg);
+        for backend in [AUTO_COLD, "interp", "jit"] {
+            let out = run(&[
+                "check",
+                arg(&tla_p),
+                arg(&cfg_p),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(255), "{name} [{backend}]: {v}");
+            assert_eq!(v["exit_code"], 255, "{name} [{backend}]: {v}");
+            assert_eq!(
+                v["error"]["kind"], "temporal_evaluation",
+                "{name} [{backend}]: {v}"
+            );
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("StackOverflowError")),
+                "{name} [{backend}]: {v}"
+            );
+        }
+    }
+
+    let (tla_p, cfg_p) = write_spec(dir.path(), "RecTempTerm", term_tla, cfg);
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            arg(&tla_p),
+            arg(&cfg_p),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "RecTempTerm [{backend}]: {v}");
+        assert_eq!(v["stats"]["distinct"], 2, "RecTempTerm [{backend}]: {v}");
+        assert_eq!(v["stats"]["generated"], 3, "RecTempTerm [{backend}]: {v}");
+    }
+}
+
+/// `[]P` and `[][A]_v` inside `\A` and `LET` in `PROPERTY` are unfolded and checked as TLC's
+/// `SpecProcessor.processConfigProps` checks them, including under `--skip-liveness`.
+#[test]
+fn boxed_and_action_properties_inside_quantifiers_and_lets_match_tlc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    // `[]P` inside `\A` (violated at x = 1, exit 12, 2 distinct, 2 generated, also with --skip-liveness)
+    let (qbox_tla, qbox_cfg) = write_spec(
+        dir.path(),
+        "QuantBoxProp",
+        "---- MODULE QuantBoxProp ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nProp == \\A S \\in {{0, 2}, {0}} : [](x \\in S)\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    // `[]P` inside `LET` (violated at x = 2, exit 12, 3 distinct, 3 generated)
+    let (lbox_tla, lbox_cfg) = write_spec(
+        dir.path(),
+        "LetBoxProp",
+        "---- MODULE LetBoxProp ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nProp == LET Ok(v) == v < 2 IN [](Ok(x))\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    // `[][A]_v` inside `\A` (violated at x = 1 -> 2, exit 13, 3 distinct, 3 generated)
+    let (qact_tla, qact_cfg) = write_spec(
+        dir.path(),
+        "QuantActProp",
+        "---- MODULE QuantActProp ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x\nProp == \\A k \\in {0, 1} : [][x = k => x' = 1]_x\n====\n",
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+
+    for (name, tla_p, cfg_p, extra, want_exit, want_d, want_g, want_xs) in [
+        (
+            "QuantBoxProp",
+            &qbox_tla,
+            &qbox_cfg,
+            &[][..],
+            12,
+            2u64,
+            2u64,
+            &[0i64, 1][..],
+        ),
+        (
+            "QuantBoxPropSkip",
+            &qbox_tla,
+            &qbox_cfg,
+            &["--skip-liveness"][..],
+            12,
+            2,
+            2,
+            &[0, 1],
+        ),
+        (
+            "LetBoxProp",
+            &lbox_tla,
+            &lbox_cfg,
+            &[],
+            12,
+            3,
+            3,
+            &[0, 1, 2],
+        ),
+        (
+            "LetBoxPropSkip",
+            &lbox_tla,
+            &lbox_cfg,
+            &["--skip-liveness"],
+            12,
+            3,
+            3,
+            &[0, 1, 2],
+        ),
+        (
+            "QuantActProp",
+            &qact_tla,
+            &qact_cfg,
+            &[],
+            13,
+            3,
+            3,
+            &[0, 1, 2],
+        ),
+    ] {
+        for backend in [AUTO_COLD, "interp", "jit"] {
+            let mut args = vec![
+                "check",
+                arg(tla_p),
+                arg(cfg_p),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(want_exit),
+                "{name} [{backend}]: {v}"
+            );
+            let totals = crate::support::stop_totals(&v);
+            assert_eq!(totals["distinct"], want_d, "{name} [{backend}]: {v}");
+            assert_eq!(totals["generated"], want_g, "{name} [{backend}]: {v}");
+            let xs: Vec<i64> = v["trace"]
+                .as_array()
+                .expect("trace")
+                .iter()
+                .map(|s| s["vars"]["x"].as_i64().expect("x int"))
+                .collect();
+            assert_eq!(xs, want_xs, "{name} [{backend}]: {v}");
+        }
+    }
+}
+
+/// Non-standard `SPECIFICATION` shapes and `TLCGet("distinct")` match `tools/tla2tools.jar`:
+/// - `[]P` of an `OpApplNode` at state level exits 255 (`TLC cannot handle the temporal formula`)
+/// - `[]P` of a non-`OpApplNode` (`LET` or label) routes to temporal and passes when no temporal
+///   `PROPERTY` is checked (exit 0, 3 distinct, 3 generated)
+/// - `ENABLED` in `SPECIFICATION` conjoins into `Init` (exit 11 deadlock, 2 distinct, 2 generated)
+/// - `TLCGet("distinct")` returns `theFPSet.size()` after admitting kept states and without
+///   counting `CONSTRAINT`-pruned states.
+#[test]
+fn nonstandard_specification_shapes_and_tlcget_distinct_match_tlc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    let (box_op_tla, box_op_cfg) = write_spec(
+        dir.path(),
+        "SpecBoxStateOp",
+        "---- MODULE SpecBoxStateOp ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ [](x < 3) /\\ [][Next]_x\n====\n",
+        "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            arg(&box_op_tla),
+            arg(&box_op_cfg),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(255),
+            "SpecBoxStateOp [{backend}]: {v}"
+        );
+        assert_eq!(
+            v["error"]["kind"], "temporal_evaluation",
+            "SpecBoxStateOp [{backend}]: {v}"
+        );
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("TLC cannot handle the temporal formula")),
+            "SpecBoxStateOp [{backend}]: {v}"
+        );
+    }
+
+    for (name, inner) in [
+        ("SpecBoxLet", "[](LET ok == x < 1 IN ok)"),
+        ("SpecBoxLabel", "[](L :: (x < 1))"),
+    ] {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nSpec == Init /\\ {inner} /\\ [][Next]_x\n====\n"
+        );
+        let (tla_p, cfg_p) = write_spec(
+            dir.path(),
+            name,
+            &tla,
+            "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in [AUTO_COLD, "interp", "jit"] {
+            let out = run(&[
+                "check",
+                arg(&tla_p),
+                arg(&cfg_p),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{name} [{backend}]: {v}");
+            assert_eq!(v["stats"]["distinct"], 3, "{name} [{backend}]: {v}");
+            assert_eq!(v["stats"]["generated"], 3, "{name} [{backend}]: {v}");
+        }
+    }
+
+    let (en_tla, en_cfg) = write_spec(
+        dir.path(),
+        "SpecEnabled",
+        "---- MODULE SpecEnabled ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in {0, 1}\nNext == x = 0 /\\ x' = 1\nSpec == Init /\\ ENABLED Next /\\ [][Next]_x\n====\n",
+        "SPECIFICATION Spec\n",
+    );
+    for backend in [AUTO_COLD, "interp", "jit"] {
+        let out = run(&[
+            "check",
+            arg(&en_tla),
+            arg(&en_cfg),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(11), "SpecEnabled [{backend}]: {v}");
+        assert_eq!(v["result"], "deadlock", "SpecEnabled [{backend}]: {v}");
+        let totals = crate::support::stop_totals(&v);
+        assert_eq!(totals["distinct"], 2, "SpecEnabled [{backend}]: {v}");
+        assert_eq!(totals["generated"], 2, "SpecEnabled [{backend}]: {v}");
+    }
+
+    let (dist_tla, dist_cfg) = write_spec(
+        dir.path(),
+        "DistinctInv",
+        "---- MODULE DistinctInv ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 4 /\\ x' = x + 1\nStop == TLCGet(\"distinct\") < 3\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Stop\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in [AUTO_COLD, "interp"] {
+        let out = run(&[
+            "check",
+            arg(&dist_tla),
+            arg(&dist_cfg),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "DistinctInv [{backend}]: {v}");
+        assert_eq!(
+            v["violation"]["property"], "Stop",
+            "DistinctInv [{backend}]: {v}"
+        );
+        let totals = crate::support::stop_totals(&v);
+        assert_eq!(totals["distinct"], 3, "DistinctInv [{backend}]: {v}");
+        assert_eq!(totals["generated"], 3, "DistinctInv [{backend}]: {v}");
+        let xs: Vec<i64> = v["trace"]
+            .as_array()
+            .expect("trace")
+            .iter()
+            .map(|s| s["vars"]["x"].as_i64().expect("x int"))
+            .collect();
+        assert_eq!(xs, [0, 1, 2], "DistinctInv [{backend}]: {v}");
+    }
+
+    let (pruned_tla, pruned_cfg) = write_spec(
+        dir.path(),
+        "DistinctPruned",
+        "---- MODULE DistinctPruned ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 4 /\\ x' = x + 1\nKeep == x < 2\nInv == (x < 2 => TLCGet(\"distinct\") <= 2) /\\ (x = 2 => TLCGet(\"distinct\") = 2)\n====\n",
+        "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in [AUTO_COLD, "interp"] {
+        let out = run(&[
+            "check",
+            arg(&pruned_tla),
+            arg(&pruned_cfg),
+            "--cpu",
+            "--threads",
+            "1",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "DistinctPruned [{backend}]: {v}"
+        );
+        assert_eq!(v["stats"]["distinct"], 2, "DistinctPruned [{backend}]: {v}");
+        assert_eq!(
+            v["stats"]["generated"], 3,
+            "DistinctPruned [{backend}]: {v}"
+        );
+    }
+}

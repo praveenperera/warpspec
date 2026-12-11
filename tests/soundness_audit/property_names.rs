@@ -84,8 +84,8 @@ fn a_property_conjunct_is_named_as_tlc_threads_its_name() {
     let forall = at("col 27 to line 7, col 38", "PropNameForall");
     let forall_init = at("col 54 to line 7, col 64", "PropNameForallInit");
     let bag = at("col 10 to line 7, col 60", "PropNameBag");
-    // each with whether tier 0 checks it: it leaves a `\A`, an operator argument holding a
-    // check and a constant conjunct to the compiled tiers
+    // each with whether tier 0 checks it: it leaves a library operator TLC may compute in Java
+    // to the compiled tiers
     let cases = [
         // (x = TRUE) /\ [](x = TRUE)
         ("PropNameInv", true, Tlc::Violated(&inv, &step)),
@@ -94,23 +94,23 @@ fn a_property_conjunct_is_named_as_tlc_threads_its_name() {
         // (x = TRUE) /\ [][x' = x]_vars
         ("PropNameAction", true, Tlc::ActionViolated(&action, &step)),
         // \A i \in {1, 2} : [](x = TRUE)
-        ("PropNameForall", false, Tlc::Violated(&forall, &step)),
+        ("PropNameForall", true, Tlc::Violated(&forall, &step)),
         // (x = TRUE) /\ \A i \in {1, 2} : (y = TRUE /\ x # (i = 1))
         (
             "PropNameForallInit",
-            false,
+            true,
             Tlc::InitViolated(&forall_init, &init),
         ),
         // (y = TRUE) /\ G(FALSE) with G(p) == x = p
         ("PropNameApply", true, Tlc::InitViolated("G", &init)),
         // LET x1(x2(_)) == x2([][x']_x0) IN x1(x3), with x3(a) == a
-        ("PropNameParam", false, Tlc::ActionViolated("x2", &step)),
+        ("PropNameParam", true, Tlc::ActionViolated("x2", &step)),
         // x1(LAMBDA x3 : [][x']_x0) with x1(x2(_)) == x2(FALSE)
-        ("PropNameLambda", false, Tlc::ActionViolated("x2", &step)),
+        ("PropNameLambda", true, Tlc::ActionViolated("x2", &step)),
         // x1(x2) with x1(def_arg(_)) == def_arg([][x']_x0) and x2(def_arg) == def_arg
         (
             "PropNameDefArg",
-            false,
+            true,
             Tlc::ActionViolated("def_arg", &step),
         ),
         // (B1 \sqsubseteq B2) /\ [](x = TRUE), whose Bags operator TLC computes in Java
@@ -135,7 +135,7 @@ fn a_property_conjunct_is_named_as_tlc_threads_its_name() {
     // conjunction's beside the initial conjunct it leaves unchecked too
     for (spec, name, tier0) in [
         ("PropNameInv", &inv, true),
-        ("PropNameForall", &forall, false),
+        ("PropNameForall", &forall, true),
     ] {
         let want = Tlc::Violated(name, &step);
         let expect = Expect {

@@ -420,6 +420,10 @@ impl Rejected {
                     liveness::TableauError::NotBoolean(e) => TemporalFailure::NotBoolean(e.clone()),
                     liveness::TableauError::ActionForm => TemporalFailure::ActionForm,
                     liveness::TableauError::DivisionByZero => TemporalFailure::DivisionByZero,
+                    liveness::TableauError::StackOverflow => TemporalFailure::StackOverflow,
+                    liveness::TableauError::CannotHandleFormula(loc) => {
+                        TemporalFailure::CannotHandleFormula(loc.clone())
+                    }
                     liveness::TableauError::Eval(m) => TemporalFailure::Eval(m.clone()),
                 },
             },

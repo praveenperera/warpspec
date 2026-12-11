@@ -18564,7 +18564,18 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
 
     pub(crate) fn is_recursive_name(&self, env: &Env<'a>, n: &str) -> bool {
         match self.op_named(env, n) {
-            Some(Bind::Op(_, _, body, _)) => self.is_recursive(n, body),
+            Some(Bind::Op(params, _, body, _)) => {
+                // If `body` belongs to a top-level definition (possibly passed via an operator
+                // parameter whose name collides with one of the callee's parameters, or via a
+                // cfg substitution), test recursion against the callee's actual definition name.
+                if let Some((def_name, _)) =
+                    self.defs.iter().find(|(_, d)| std::ptr::eq(&d.body, body))
+                {
+                    self.is_recursive(def_name, body)
+                } else {
+                    !params.iter().any(|p| p == n) && self.is_recursive(n, body)
+                }
+            }
             _ => false,
         }
     }

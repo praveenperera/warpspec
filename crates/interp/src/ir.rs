@@ -125,6 +125,8 @@ pub struct LetDef {
     pub memo: bool,
     /// Whether compiling this LET definition's body resolved any cfg replacement/override
     pub uses_cfg_replace: bool,
+    /// Whether this LET definition reaches itself (directly or mutually within its LET group)
+    pub recursive: bool,
 }
 
 /// `LAMBDA x, y : e`, or an operator symbol passed as an argument
@@ -168,6 +170,11 @@ pub struct OpDef {
     pub read_once: Vec<bool>,
     /// Whether compiling this operator's body resolved any cfg `CONSTANT X <- Y` replacement
     pub uses_cfg_replace: bool,
+    /// Whether this operator reaches itself (directly or mutually) through global definitions
+    pub recursive: bool,
+    /// Whether this operator was written in a bundled standard or library module, some of whose
+    /// operators TLC computes in Java rather than unfolding in `processConfigProps`
+    pub library: bool,
 }
 
 /// A variable of an instantiated module that an `ENABLED` the module states primes as a
@@ -207,6 +214,9 @@ pub enum Expr {
     /// A construct the interpreter does not evaluate, with why
     Unsupported(Rc<str>),
     Local(Slot),
+    /// `L :: e`, preserved so `processConfigProps` and the liveness translator match TLC's
+    /// `LabelNode` handling without stripping labels prematurely
+    Label(Box<Expr>),
     /// An unprimed state variable
     Var(u32),
     /// `x'` for a state variable `x`
@@ -279,6 +289,7 @@ impl Expr {
             Expr::Lambda(l) => f(&l.body),
             Expr::Fresh(v) => f(&v.sub),
             Expr::Prime(x)
+            | Expr::Label(x)
             | Expr::Not(x)
             | Expr::Field(x, _)
             | Expr::Unchanged(x)

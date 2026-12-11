@@ -21,7 +21,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Deferral, Effects, Machine, St};
 use crate::ir::Expr;
 use crate::list::List;
-use crate::live::{self, AtomFault, Plan, Recorder};
+use crate::live::{self, AtomFault, Plan, PlanError, Recorder, ResolvedProps, resolve_props};
 use crate::load::{CheckKind, ConstantTarget, OnFull, Program, SpecConstant, StartupKind};
 use crate::memory::{BudgetedTable, BudgetedVec};
 use crate::par::{self, InvResult, ParPool, SendBreach, SendFault, SendRaised, SuccEntry};
@@ -165,7 +165,7 @@ pub enum Verdict {
     /// TLC rejected the temporal formula before checking states (exit 255)
     TemporalError {
         property: String,
-        message: String,
+        failure: warpspec_tableau::frontend::TableauError,
     },
     /// `--continue` explored every reachable state and recorded one or more failure kinds
     Continued(Vec<crate::diag::ContinueFailure>),
@@ -742,6 +742,7 @@ impl crate::action::Fanout for InitFan<'_, '_, '_> {
 struct Search<'m, 'p> {
     m: &'m Machine<'p>,
     prog: &'p Program,
+    props: &'m ResolvedProps<'p>,
     /// The initial predicate
     init: &'p Expr,
     nodes: BudgetedVec<Node>,
@@ -809,7 +810,8 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
         cancel: limits.cancel.clone(),
     };
     let m = Machine::with_limits(prog, cutoff, limits.memory, stack);
-    let r = run_with(&m, prog, limits.clone());
+    let mut notes = prog.notes.clone();
+    let r = run_with(&m, prog, limits.clone(), &mut notes);
     // evaluation that stopped short of the memory it may hold stopped for it, whatever it
     // was evaluating and whatever caught the fault on the way out
     if let Some(why) = m.memory.stopped()
@@ -830,7 +832,7 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
         stats,
         trace,
         prints: m.prints.take(),
-        notes: prog.notes.clone(),
+        notes,
         changed_world: m.changed_world.get(),
         under_symmetry,
         drew_random: m.drew.get(),
@@ -899,6 +901,11 @@ pub(crate) fn run_startup(m: &Machine<'_>, prog: &Program) -> Result<Option<Stri
             SpecConstant::Equals(n, v) => {
                 return Err(Stop::Config(format!(
                     "The operator {n}, which equals {v}, cannot be used as a spec"
+                )));
+            }
+            SpecConstant::CannotHandleFormula { loc, .. } => {
+                return Err(Stop::Unsupported(format!(
+                    "TLC cannot handle the temporal formula {loc}"
                 )));
             }
         };
@@ -1001,7 +1008,12 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
     Ok(())
 }
 
-fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, Stop> {
+fn run_with(
+    m: &Machine<'_>,
+    prog: &Program,
+    limits: Limits,
+    notes: &mut Vec<String>,
+) -> Result<Found, Stop> {
     let start = Instant::now();
     // TLC computes the cfg's substitutions and the constant definitions before the ASSUMEs,
     // module by module (`load::Startup`), so what they print comes first and the strings they
@@ -1061,12 +1073,33 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
                     "The operator {n}, which equals {v}, cannot be used as a spec"
                 )));
             }
+            SpecConstant::CannotHandleFormula { spec, loc } => {
+                return Ok((
+                    Verdict::TemporalError {
+                        property: spec.clone(),
+                        failure: warpspec_tableau::frontend::TableauError::CannotHandleFormula(
+                            loc.clone(),
+                        ),
+                    },
+                    Stats::default(),
+                    None,
+                    None,
+                    None,
+                    prog.dump
+                        .as_ref()
+                        .map(crate::diag::empty_dump)
+                        .transpose()
+                        .map_err(stop)?,
+                ));
+            }
         };
         return Err(Stop::Config(format!(
             "The spec is trivially false because {name} is false."
         )));
     }
     constant_checks(m, prog, CheckKind::Property)?;
+    let props = resolve_props(m)?;
+    notes.extend(props.notes.iter().cloned());
     let Some(init) = &prog.init else {
         return Err(Stop::Config(
             "The configuration file did not specify the initial state predicate.".into(),
@@ -1076,7 +1109,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     constant_checks(m, prog, CheckKind::ActionConstraint)?;
     // TLC builds the tableau, where it finds a tautology or a failing constant part, before
     // it checks the ASSUMEs
-    if prog.continue_search && !prog.temporal.is_empty() {
+    if prog.continue_search && !props.temporal.is_empty() {
         return Err(Stop::Unsupported(
             "--continue does not check temporal liveness PROPERTIES; rerun with --skip-liveness"
                 .into(),
@@ -1087,25 +1120,21 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     // initial PROPERTY predicate, where this search would stop at the property and drop
     // them, so it refuses any PROPERTY as the compiled engines do rather than answer
     // otherwise than TLC
-    if prog.continue_search && !(prog.action_props.is_empty() && prog.init_props.is_empty()) {
+    if prog.continue_search && !(props.action_props.is_empty() && props.init_props.is_empty()) {
         return Err(Stop::Unsupported(
             "--continue does not check PROPERTIES as TLC's -continue does; rerun with \
              --skip-liveness"
                 .into(),
         ));
     }
-    let plan = match Plan::new(m) {
+    let plan = match Plan::new(m, &props.temporal) {
         Ok(p) => p,
-        Err(Fault::Eval(message))
-            if message.contains("maximum supported size in disjunctive normal form") =>
-        {
-            let property = prog
-                .temporal
-                .first()
-                .map(|t| t.property.clone())
-                .unwrap_or_else(|| "SPECIFICATION".to_string());
+        Err(PlanError::Temporal { property, error }) => {
             return Ok((
-                Verdict::TemporalError { property, message },
+                Verdict::TemporalError {
+                    property,
+                    failure: error,
+                },
                 Stats::default(),
                 None,
                 None,
@@ -1117,7 +1146,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
                     .map_err(stop)?,
             ));
         }
-        Err(e) => return Err(stop(e)),
+        Err(PlanError::Fault(e)) => return Err(stop(e)),
     };
     let mut under_symmetry = prog
         .symmetry
@@ -1203,9 +1232,11 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         .then(crate::diag::ContinueTracker::default);
     // what TLC computes once at startup is done; what follows it computes for each state
     m.stage.set(crate::eval::Stage::Search);
+    m.distinct.set(Some(0));
     let mut s = Search {
         m,
         prog,
+        props: &props,
         init,
         nodes: BudgetedVec::new(),
         seen: Seen::default(),
@@ -1254,7 +1285,8 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     let mut stats = std::mem::take(&mut s.stats);
     drop(s);
     if let (Verdict::Passed, Some(plan)) = (&verdict, unreduced)
-        && let Some((property, lasso)) = unreduced_liveness(m, prog, init, plan, limits, start)?
+        && let Some((property, lasso)) =
+            unreduced_liveness(m, prog, &props, init, plan, limits, start)?
     {
         verdict = Verdict::LivenessViolated { property, lasso };
     }
@@ -1276,6 +1308,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
 fn unreduced_liveness<'p>(
     m: &Machine<'p>,
     prog: &'p Program,
+    props: &ResolvedProps<'p>,
     init: &'p Expr,
     plan: Plan<'p>,
     limits: Limits,
@@ -1284,6 +1317,7 @@ fn unreduced_liveness<'p>(
     let mut s = Search {
         m,
         prog,
+        props,
         init,
         nodes: BudgetedVec::new(),
         seen: Seen::default(),
@@ -1307,8 +1341,10 @@ fn unreduced_liveness<'p>(
     let was = m.effects.replace(crate::eval::Effects::Deferred(
         crate::eval::Deferral::Unreduced,
     ));
+    let was_distinct = m.distinct.replace(None);
     m.level.set(0);
     let r = s.search();
+    m.distinct.set(was_distinct);
     m.effects.set(was);
     if let Some(why) = s.limit.take() {
         return Err(Stop::Limit(why));
@@ -2072,14 +2108,14 @@ impl<'m, 'p> Search<'m, 'p> {
     fn invariants(&self, t: St<'_>, level: u64) -> R<Option<(usize, Breach)>> {
         self.m.level.set(level);
         let cx = Ctx::succ(None, t);
-        for (k, (_, e)) in self.prog.invariants.iter().enumerate() {
-            let breach = match self.m.eval(e, &None, &cx) {
+        for (k, inv) in self.props.invariants.iter().enumerate() {
+            let breach = match self.m.eval(inv.expr, &inv.env, &cx) {
                 Ok(Value::Bool(true)) => continue,
                 Ok(Value::Bool(false)) => Breach::False,
                 Ok(v) => Breach::Error {
                     message: format!(
                         "The invariant {} is not a Boolean: it is a {}",
-                        self.prog.invariants[k].0,
+                        inv.name,
                         v.describe()
                     ),
                     raised: Raised::NotBoolean,
@@ -2108,13 +2144,13 @@ impl<'m, 'p> Search<'m, 'p> {
         level: u64,
     ) -> R<Option<usize>> {
         let (parts, cx) = match (kind, s) {
-            (PropertyKind::Initial, _) => (&self.prog.init_props, Ctx::succ(None, t)),
-            (PropertyKind::Action, Some(s)) => (&self.prog.action_props, Ctx::succ(Some(s), t)),
+            (PropertyKind::Initial, _) => (&self.props.init_props, Ctx::succ(None, t)),
+            (PropertyKind::Action, Some(s)) => (&self.props.action_props, Ctx::succ(Some(s), t)),
             (PropertyKind::Action, None) | (PropertyKind::SafetyTemporal, _) => return Ok(None),
         };
         self.m.level.set(level);
-        for (k, (name, e)) in parts.iter().enumerate() {
-            match self.m.eval(e, &None, &cx) {
+        for (k, prop) in parts.iter().enumerate() {
+            match self.m.eval(prop.expr, &prop.env, &cx) {
                 Ok(Value::Bool(true)) => {}
                 Ok(Value::Bool(false)) => return Ok(Some(k)),
                 Ok(_)
@@ -2126,7 +2162,8 @@ impl<'m, 'p> Search<'m, 'p> {
                     | Fault::Assert(_),
                 ) => {
                     return Err(Fault::unsupported(format!(
-                        "an error evaluating the PROPERTY {name}, which TLC words its own way"
+                        "an error evaluating the PROPERTY {}, which TLC words its own way",
+                        prop.name
                     )));
                 }
                 Err(u) => return Err(u),
@@ -2225,6 +2262,8 @@ impl<'m, 'p> Search<'m, 'p> {
     fn keep(&mut self, node: Node) -> R<u32> {
         let index = self.nodes.len();
         if let Some(bound) = self.prog.slots
+            && self.props.init_props.is_empty()
+            && self.props.action_props.is_empty()
             && index as u64 >= bound.max
         {
             // the table the search by orbits filled no further is the compiled checker's,
@@ -2243,6 +2282,9 @@ impl<'m, 'p> Search<'m, 'p> {
         let id = node_id(index)?;
         self.nodes.push_within_capacity(node);
         self.stats.distinct = self.nodes.len() as u64;
+        if self.checks == Checks::All {
+            self.m.distinct.set(Some(self.stats.distinct));
+        }
         Ok(id)
     }
 
@@ -2545,7 +2587,7 @@ impl<'m, 'p> Search<'m, 'p> {
             if self.cont.as_ref().is_some_and(|c| !c.is_empty())
                 && let Failure::Invariant(k, _, Breach::Error { .. }) = &f
             {
-                let name = self.prog.invariants[*k].0.clone();
+                let name = self.props.invariants[*k].name.clone();
                 let (_, trace) = self.failed(f)?;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
@@ -2846,7 +2888,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 // `ModelChecker.doNextFailed` records any error but a false Assert with TLC's
                 // general code, a value that is no Boolean too
                 let own = raised.kind().unwrap_or(RaisedKind::Core);
-                let name = self.prog.invariants[*k].0.clone();
+                let name = self.props.invariants[*k].name.clone();
                 let (_, trace) = self.failed_after(f, replay)?;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
@@ -2870,7 +2912,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 && let Failure::Invariant(k, At::Pruned { .. }, Breach::Error { raised, .. }) = &f
             {
                 let raised = raised.kind().unwrap_or(RaisedKind::Core);
-                let name = self.prog.invariants[*k].0.clone();
+                let name = self.props.invariants[*k].name.clone();
                 let (_, trace) = self.failed_after(f, replay)?;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
@@ -3197,7 +3239,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // with zero deserialization to identify newly discovered states, then evaluate
         // invariants on them in parallel.
         let mut deferred_invs: HashMap<(usize, usize), InvResult> = HashMap::new();
-        if !check_invs_on_kept && !self.prog.invariants.is_empty() {
+        if !check_invs_on_kept && !self.props.invariants.is_empty() {
             type KeyEntry = (usize, std::ops::Range<usize>, std::ops::Range<usize>);
             let mut seen_key_slices: HashMap<u64, Vec<KeyEntry>> = HashMap::new();
             let mut seen_state_slices: HashMap<u64, Vec<(usize, std::ops::Range<usize>)>> =
@@ -4118,9 +4160,13 @@ impl<'m, 'p> Search<'m, 'p> {
             // Under --continue, TLC checks every invariant of an initial state past a false
             // one (`CheckMode::Continue.invariant_scan`) and keeps going
             let scan = CheckMode::Continue.invariant_scan(true);
-            for (k, (name, inv)) in self.prog.invariants.iter().enumerate() {
+            for (k, inv) in self.props.invariants.iter().enumerate() {
                 self.m.level.set(1);
-                match self.m.eval(inv, &None, &Ctx::succ(None, St::Full(&t))) {
+                let name = &inv.name;
+                match self
+                    .m
+                    .eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&t)))
+                {
                     Ok(Value::Bool(true)) => {}
                     Ok(Value::Bool(false)) => {
                         let name = name.clone();
@@ -4342,9 +4388,10 @@ impl<'m, 'p> Search<'m, 'p> {
                     // Under --continue, TLC stops at the first false invariant of a successor
                     // (`CheckMode::Continue.invariant_scan`) and keeps exploring
                     let scan = CheckMode::Continue.invariant_scan(false);
-                    for (k, (name, inv)) in self.prog.invariants.iter().enumerate() {
+                    for (k, inv) in self.props.invariants.iter().enumerate() {
                         self.m.level.set(depth);
-                        match self.m.eval(inv, &None, &Ctx::succ(None, t.st())) {
+                        let name = &inv.name;
+                        match self.m.eval(inv.expr, &inv.env, &Ctx::succ(None, t.st())) {
                             Ok(Value::Bool(true)) => {}
                             Ok(Value::Bool(false)) => {
                                 let name = name.clone();
@@ -4397,7 +4444,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     return Ok(Some(Failure::Invariant(k, at(&went), breach)));
                 }
             }
-            let popped = if self.prog.uses_trace && !self.prog.action_props.is_empty() {
+            let popped = if self.prog.uses_trace && !self.props.action_props.is_empty() {
                 self.m.trace_prefix.borrow_mut().as_mut().and_then(Vec::pop)
             } else {
                 None
@@ -4592,7 +4639,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     ReplayFalse::Ends => return stop(Replay::Violated(ViolatedCheck::Invariant)),
                     // `-continue` reports it and goes on, queueing the state
                     ReplayFalse::PassesOver => {
-                        let name = self.prog.invariants[k].0.clone();
+                        let name = self.props.invariants[k].name.clone();
                         let mut steps = self.path(&At::Kept(i));
                         steps.push((t.clone(), Some(label), !kept));
                         let trace = self.render(&steps, Head::Violated(&name));
@@ -4673,7 +4720,7 @@ impl<'m, 'p> Search<'m, 'p> {
                 (Verdict::Deadlock, Some(self.render(&path, Head::Deadlock)))
             }
             Failure::Invariant(k, at, breach) => {
-                let name = self.prog.invariants[k].0.clone();
+                let name = self.props.invariants[k].name.clone();
                 let path = self.path(&at);
                 match breach {
                     Breach::Error { message, raised } => {
@@ -4701,15 +4748,15 @@ impl<'m, 'p> Search<'m, 'p> {
             }
             Failure::Property(kind, k, at) => {
                 let parts = match kind {
-                    PropertyKind::Initial => &self.prog.init_props,
-                    PropertyKind::Action => &self.prog.action_props,
+                    PropertyKind::Initial => &self.props.init_props,
+                    PropertyKind::Action => &self.props.action_props,
                     PropertyKind::SafetyTemporal => {
                         unreachable!(
                             "safety-temporal violations return directly from expand_parent_seq"
                         )
                     }
                 };
-                let property = parts[k].0.clone();
+                let property = parts[k].name.clone();
                 let t = self.render(&self.path(&at), Head::Property(kind, &property));
                 (Verdict::PropertyViolated { kind, property }, Some(t))
             }

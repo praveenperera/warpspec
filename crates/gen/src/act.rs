@@ -225,6 +225,9 @@ pub type SubErased = (&'static Ast, Env<'static>);
 pub enum SpecRefusal {
     /// TLC rejects the cfg too: its exit 151
     Config(String),
+    /// TLC rejects a temporal formula in SPECIFICATION (`EC.TLC_LIVE_CANNOT_HANDLE_FORMULA`,
+    /// exit 255), such as `[]P` for an `OpApplNode` `P` at constant or state level
+    Temporal(String),
     /// outside what the generator lowers
     Unsupported(String),
 }
@@ -3320,6 +3323,21 @@ impl<'a> Gen<'a> {
                     parts.next = Some((n, env.clone()));
                     Ok(())
                 }
+                // TLC rejects `[]P` in SPECIFICATION when `P` is a SANY `OpApplNode` at constant
+                // or state level (`SpecProcessor.processConfigSpec`,
+                // `EC.TLC_LIVE_CANNOT_HANDLE_FORMULA`, exit 255). Non-`OpApplNode` operands
+                // (`LET`, labels, literals) and temporal operands go to `temporalVec`.
+                x if !matches!(
+                    x,
+                    Ast::Num(_) | Ast::Str(_) | Ast::At | Ast::Label(_) | Ast::Let(..)
+                ) && crate::level::Levels(self).sany(x, env)
+                    <= warpspec_sema::level::Level::State =>
+                {
+                    let loc = self
+                        .expr_loc(x)
+                        .unwrap_or_else(|| "[]P in SPECIFICATION".into());
+                    Err(SpecRefusal::Temporal(loc))
+                }
                 // TLC takes `[]F` for a temporal F as a temporal conjunct and refuses one
                 // over a state predicate as it splits the formula
                 x if self.spec_temporal(x, env, depth + 1) => {
@@ -3329,7 +3347,13 @@ impl<'a> Gen<'a> {
                     ));
                     Ok(())
                 }
-                _ => Err(Unsupported("[] of something other than [Next]_vars".into())),
+                _ => {
+                    parts.temporal.push(SpecTemporal::Unsupported(
+                        a,
+                        "[] of something other than [Next]_vars".into(),
+                    ));
+                    Ok(())
+                }
             },
             // ENABLED makes a state predicate, which TLC conjoins into Init
             Ast::Temporal("ENABLED", _) => init(a, env, parts),

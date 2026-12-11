@@ -370,6 +370,9 @@ pub(crate) struct Machine<'p> {
     pub regs: RefCell<HashMap<i64, Value>>,
     /// The depth of the state being expanded, which `TLCGet("level")` reads
     pub level: Cell<u64>,
+    /// The count of distinct states kept by the active BFS checker (`theFPSet.size()`),
+    /// `Some(n)` during BFS search and `None` at startup, simulation, or unreduced liveness
+    pub distinct: Cell<Option<u64>>,
     depth: Cell<u32>,
     /// When evaluation gives up for the caller's time limit, checked every few thousand
     /// steps, so no one enumeration or closure outlasts the limit by much
@@ -535,6 +538,7 @@ impl<'p> Machine<'p> {
             prints: RefCell::new(Vec::new()),
             regs: RefCell::new(HashMap::new()),
             level: Cell::new(0),
+            distinct: Cell::new(None),
             depth: Cell::new(0),
             cutoff,
             ticks: Cell::new(0),
@@ -812,6 +816,7 @@ impl<'p> Machine<'p> {
                 }
                 Ok(Value::FALSE)
             }
+            Expr::Label(x) => self.eval(x, env, cx),
             Expr::Not(x) => Ok(Value::Bool(!self.bool(x, env, cx)?)),
             Expr::Implies(a, b) => Ok(Value::Bool(
                 !self.bool(a, env, cx)? || self.bool(b, env, cx)?,

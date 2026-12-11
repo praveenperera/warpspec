@@ -2493,6 +2493,14 @@ fn failure(
                     failure: f @ TemporalFailure::ActionForm,
                     ..
                 } => error(2214, f.message()),
+                EvalError::Temporal {
+                    failure: f @ TemporalFailure::StackOverflow,
+                    ..
+                } => error(1005, f.message()),
+                EvalError::Temporal {
+                    failure: f @ TemporalFailure::CannotHandleFormula(_),
+                    ..
+                } => error(2213, f.message()),
                 // an EvalException escapes the tableau as an unexpected exception, whose
                 // message is TLC's for the division, framed on its last line
                 EvalError::Temporal {

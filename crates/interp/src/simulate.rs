@@ -112,11 +112,6 @@ pub(crate) fn run(
     limits: Limits,
     stack: usize,
 ) -> Result<SimReport, Stop> {
-    if !prog.temporal.is_empty() {
-        return Err(Stop::Unsupported(
-            "tier-0 --simulate does not check temporal liveness PROPERTIES; pass --skip-liveness to check safety and action properties".into(),
-        ));
-    }
     let start = Instant::now();
     let cutoff = crate::value::Cutoff {
         deadline: std::cell::Cell::new(limits.max_elapsed.map(|d| start + d)),
@@ -152,6 +147,12 @@ fn run_inner(
             changed_world: m.changed_world.get(),
             drew_random: m.drew.get(),
         });
+    }
+    let props = crate::live::resolve_props(m)?;
+    if !props.temporal.is_empty() {
+        return Err(Stop::Unsupported(
+            "tier-0 --simulate does not check temporal liveness PROPERTIES; pass --skip-liveness to check safety and action properties".into(),
+        ));
     }
     let Some(init_expr) = &prog.init else {
         return Err(Stop::Config(
@@ -223,6 +224,7 @@ fn run_inner(
         let mut checks = SimInit {
             m,
             prog,
+            props: &props,
             state: &st_vals,
         };
         let failed = match walk_init(CheckMode::Simulate, &mut checks) {
@@ -252,7 +254,7 @@ fn run_inner(
                         ),
                     ),
                     SimFail::Invariant(inv_idx, breach) => {
-                        let name = prog.invariants[inv_idx].0.clone();
+                        let name = props.invariants[inv_idx].name.clone();
                         match breach {
                             SimBreach::False => (
                                 Verdict::Violated {
@@ -406,6 +408,7 @@ fn run_inner(
                         let mut checks = SimStep {
                             m,
                             prog,
+                            props: &props,
                             cur: &cur,
                             next: &next_vals,
                             level: cur_depth,
@@ -427,7 +430,7 @@ fn run_inner(
                                 if !matches!(fail, SimFail::Constraint(..)) {
                                     fail_path.push((next_vals, Some(label)));
                                 }
-                                step_fail = Some(step_failure(prog, act, fail, &fail_path));
+                                step_fail = Some(step_failure(prog, &props, act, fail, &fail_path));
                             }
                             return Ok(sim.refuse_draws);
                         }
@@ -654,6 +657,7 @@ impl SimFail {
 struct SimInit<'a, 'm> {
     m: &'a Machine<'m>,
     prog: &'a Program,
+    props: &'a crate::live::ResolvedProps<'m>,
     state: &'a [Value],
 }
 
@@ -674,7 +678,7 @@ impl InitChecks for SimInit<'_, '_> {
     }
 
     fn invariants(&mut self) -> Result<(), SimFail> {
-        match check_invariants(self.m, self.prog, self.state, 1) {
+        match check_invariants(self.m, self.props, self.state, 1) {
             Ok(None) => Ok(()),
             Ok(Some((k, breach))) => Err(SimFail::Invariant(k, breach)),
             Err(f) => Err(SimFail::Fault(Fault::Unsupported(f.message().to_string()))),
@@ -691,6 +695,7 @@ impl InitChecks for SimInit<'_, '_> {
 struct SimStep<'a, 'm> {
     m: &'a Machine<'m>,
     prog: &'a Program,
+    props: &'a crate::live::ResolvedProps<'m>,
     cur: &'a [Value],
     next: &'a [Value],
     level: u64,
@@ -714,7 +719,7 @@ impl SuccChecks for SimStep<'_, '_> {
     }
 
     fn invariants(&mut self) -> Result<(), SimFail> {
-        match check_invariants(self.m, self.prog, self.next, self.level + 1) {
+        match check_invariants(self.m, self.props, self.next, self.level + 1) {
             Ok(None) => Ok(()),
             Ok(Some((k, breach))) => Err(SimFail::Invariant(k, breach)),
             Err(f) => Err(SimFail::Fault(f)),
@@ -722,7 +727,7 @@ impl SuccChecks for SimStep<'_, '_> {
     }
 
     fn action_properties(&mut self) -> Result<(), SimFail> {
-        match check_action_props(self.m, self.prog, self.cur, self.next, self.level) {
+        match check_action_props(self.m, self.props, self.cur, self.next, self.level) {
             Ok(None) => Ok(()),
             Ok(Some((k, breach))) => Err(SimFail::ActionProperty(k, breach)),
             Err(f) => Err(SimFail::Fault(f)),
@@ -734,6 +739,7 @@ impl SuccChecks for SimStep<'_, '_> {
 /// failing successor of action `act` last
 fn step_failure(
     prog: &Program,
+    props: &crate::live::ResolvedProps<'_>,
     act: &crate::action::Act,
     fail: SimFail,
     path: &[(Vec<Value>, Option<Label>)],
@@ -763,7 +769,7 @@ fn step_failure(
             )
         }
         SimFail::Invariant(k, breach) => {
-            let name = prog.invariants[k].0.clone();
+            let name = props.invariants[k].name.clone();
             match breach {
                 SimBreach::False => (
                     Verdict::Violated {
@@ -794,7 +800,7 @@ fn step_failure(
             }
         }
         SimFail::ActionProperty(k, breach) => {
-            let name = prog.action_props[k].0.clone();
+            let name = props.action_props[k].name.clone();
             match breach {
                 PropBreach::False => (
                     Verdict::PropertyViolated {
@@ -901,13 +907,13 @@ fn check_action_constraint(
 
 fn check_invariants(
     m: &Machine<'_>,
-    prog: &Program,
+    props: &crate::live::ResolvedProps<'_>,
     state: &[Value],
     level: u64,
 ) -> Result<Option<(usize, SimBreach)>, Fault> {
     m.level.set(level);
-    for (idx, (_, inv)) in prog.invariants.iter().enumerate() {
-        match m.eval(inv, &None, &Ctx::succ(None, St::Full(state))) {
+    for (idx, inv) in props.invariants.iter().enumerate() {
+        match m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(state))) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(Some((idx, SimBreach::False))),
             Ok(v) => {
@@ -926,15 +932,15 @@ fn check_invariants(
 
 fn check_action_props(
     m: &Machine<'_>,
-    prog: &Program,
+    props: &crate::live::ResolvedProps<'_>,
     cur: &[Value],
     next: &[Value],
     level: u64,
 ) -> Result<Option<(usize, PropBreach)>, Fault> {
     m.level.set(level);
     let cx = Ctx::succ(Some(cur), St::Full(next));
-    for (idx, (_, prop)) in prog.action_props.iter().enumerate() {
-        match m.eval(prop, &None, &cx) {
+    for (idx, prop) in props.action_props.iter().enumerate() {
+        match m.eval(prop.expr, &prop.env, &cx) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(Some((idx, PropBreach::False))),
             Ok(v) => {

@@ -19,13 +19,14 @@ use warpspec_tableau::frontend::{
     Translator,
 };
 
+use crate::check::Stop;
 use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Defer, Deferral, Effects, Env, LetFrom, Machine, let_frame, lookup, push,
 };
-use crate::ir::{Expr, Temporal};
+use crate::ir::{Expr, OpId, Temporal};
 use crate::level::{Level, Outer};
-use crate::load::SymmetryLiveness;
+use crate::load::{PropPart, SymmetryLiveness};
 use crate::value::Value;
 
 pub(crate) use warpspec_tableau::tlc_schedule::Fair;
@@ -76,16 +77,647 @@ fn refuse(why: impl std::fmt::Display) -> Fault {
     Fault::unsupported(format!("liveness: {why}"))
 }
 
+/// A safety check (invariant, initial predicate, or `[A]_v` action property) with its
+/// captured lexical environment from `SpecProcessor.processConfigProps`
+#[derive(Clone)]
+pub(crate) struct ScopedProp<'p> {
+    pub name: String,
+    pub expr: &'p Expr,
+    pub env: Env<'p>,
+}
+
+/// A temporal PROPERTY conjunct ready for `Liveness.parseLiveness`, with its captured
+/// lexical environment from `SpecProcessor.processConfigProps`
+#[derive(Clone)]
+pub(crate) struct ScopedTemporal<'p> {
+    pub property: String,
+    pub expr: &'p Expr,
+    pub env: Env<'p>,
+}
+
+/// All cfg INVARIANTs and PROPERTYs resolved in TLC's `SpecProcessor.processConfigProps`
+/// order, once startup definitions have run
+pub(crate) struct ResolvedProps<'p> {
+    /// The cfg's INVARIANTs, then each `[]P` of a PROPERTY (including inside `\A`, `LET`,
+    /// or operator calls), in exact TLC order
+    pub invariants: Vec<ScopedProp<'p>>,
+    /// State-level PROPERTY conjuncts checked on initial states
+    pub init_props: Vec<ScopedProp<'p>>,
+    /// `[][A]_v` PROPERTY conjuncts checked on every transition
+    pub action_props: Vec<ScopedProp<'p>>,
+    /// Temporal PROPERTY conjuncts checked over the state graph
+    pub temporal: Vec<ScopedTemporal<'p>>,
+    /// Additional notes generated for opaque PROPERTYs resolved at startup
+    pub notes: Vec<String>,
+}
+
+/// Why building the liveness plan failed
+pub(crate) enum PlanError {
+    /// Interpreter fault (refusal, limit, memory, etc.)
+    Fault(Fault),
+    /// A TLC temporal/tableau error (exit 255)
+    Temporal {
+        property: String,
+        error: TableauError,
+    },
+}
+
+impl From<Fault> for PlanError {
+    fn from(f: Fault) -> Self {
+        Self::Fault(f)
+    }
+}
+
+/// Resolves all cfg INVARIANTs and PROPERTYs in TLC's `SpecProcessor.processConfigProps`
+/// order after startup definitions have been evaluated
+pub(crate) fn resolve_props<'p>(m: &Machine<'p>) -> Result<ResolvedProps<'p>, Stop> {
+    let prog = m.prog;
+    let mut out = ResolvedProps {
+        invariants: prog
+            .invariants
+            .iter()
+            .map(|(n, e)| ScopedProp {
+                name: n.clone(),
+                expr: e,
+                env: None,
+            })
+            .collect(),
+        init_props: Vec::new(),
+        action_props: Vec::new(),
+        temporal: Vec::new(),
+        notes: Vec::new(),
+    };
+    let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
+    let res = resolve_props_inner(m, &mut out);
+    m.effects.set(was);
+    res?;
+    Ok(out)
+}
+
+fn resolve_props_inner<'p>(m: &Machine<'p>, out: &mut ResolvedProps<'p>) -> Result<(), Stop> {
+    let prog = m.prog;
+    let skip = prog.skip_liveness;
+    let mut skipped_opaque: Vec<String> = Vec::new();
+    for part in &prog.prop_parts {
+        match part {
+            PropPart::Always { name, expr } => out.invariants.push(ScopedProp {
+                name: name.clone(),
+                expr,
+                env: None,
+            }),
+            PropPart::Init { name, expr } => {
+                if !skip {
+                    out.init_props.push(ScopedProp {
+                        name: name.clone(),
+                        expr,
+                        env: None,
+                    });
+                }
+            }
+            PropPart::Action { name, expr } => {
+                if !skip {
+                    out.action_props.push(ScopedProp {
+                        name: name.clone(),
+                        expr,
+                        env: None,
+                    });
+                }
+            }
+            PropPart::Live { property, expr } => {
+                if !skip {
+                    out.temporal.push(ScopedTemporal {
+                        property: property.clone(),
+                        expr,
+                        env: None,
+                    });
+                }
+            }
+            PropPart::Opaque {
+                property,
+                name,
+                whole,
+                expr,
+            } => {
+                let (b_inv, b_init, b_act, b_temp) = (
+                    out.invariants.len(),
+                    out.init_props.len(),
+                    out.action_props.len(),
+                    out.temporal.len(),
+                );
+                let mut skipped_here = false;
+                split_prop(
+                    m,
+                    property,
+                    name,
+                    *whole,
+                    expr,
+                    &None,
+                    skip,
+                    out,
+                    &mut skipped_here,
+                    0,
+                )?;
+                if skipped_here && !skipped_opaque.iter().any(|p| p == property) {
+                    skipped_opaque.push(property.clone());
+                }
+                let mut how = Vec::new();
+                if out.invariants.len() > b_inv {
+                    how.push("[]P checked as an invariant");
+                }
+                if out.init_props.len() > b_init {
+                    how.push("state predicate checked on the initial states");
+                }
+                if out.action_props.len() > b_act {
+                    how.push("[][A]_v checked on every step");
+                }
+                if out.temporal.len() > b_temp {
+                    how.push("temporal formula checked over the state graph");
+                }
+                if !how.is_empty() {
+                    out.notes
+                        .push(format!("PROPERTY {property}: {}", how.join(", ")));
+                }
+            }
+        }
+    }
+    if !skipped_opaque.is_empty() {
+        out.notes.push(format!(
+            "SAFETY ONLY: PROPERTY {} not checked (--skip-liveness)",
+            skipped_opaque.join(", ")
+        ));
+    }
+    Ok(())
+}
+
+fn fault_to_stop(f: Fault) -> Stop {
+    match f {
+        Fault::MaybeEval(m) => Stop::MaybeEval(m),
+        other => Stop::Unsupported(other.message().to_string()),
+    }
+}
+
+fn action_level_error(name: &str) -> Stop {
+    Stop::Config(format!(
+        "The formula {name} is an action-level formula (i.e., it contains no temporal operators). \
+         Only temporal-level (or state-level) formulas are allowed under PROPERTY or PROPERTIES."
+    ))
+}
+
+fn always_expr_name<'p>(
+    prog: &'p crate::load::Program,
+    fallback: &str,
+    p: &'p Expr,
+    env: &Env<'p>,
+) -> String {
+    match p {
+        Expr::Lit(Value::Bool(true)) => "TRUE".to_string(),
+        Expr::Lit(Value::Bool(false)) => "FALSE".to_string(),
+        Expr::Var(i) => prog.vars[*i as usize].clone(),
+        Expr::Call(id, args) if args.is_empty() => prog.ops[*id as usize].name.clone(),
+        Expr::Local(s) => match lookup(env, *s).0 {
+            Binding::Let(d, ..) => d.name.clone(),
+            Binding::Op(_) => prog
+                .prop_call_names
+                .get(&(p as *const Expr as usize))
+                .cloned()
+                .unwrap_or_else(|| fallback.to_string()),
+            _ => fallback.to_string(),
+        },
+        _ => fallback.to_string(),
+    }
+}
+
+/// Evaluates constant quantifier domains as TLC's `SpecProcessor.processConfigProps` does,
+/// returning `Ok(None)` when a domain is non-constant or raises an evaluation error (matching
+/// TLC's catch of `TLCRuntimeException` so the quantifier falls through to level checking)
+fn const_quant_instances<'p>(
+    m: &Machine<'p>,
+    binds: &'p [crate::ir::Bind],
+    env: &Env<'p>,
+) -> Result<Option<Vec<Env<'p>>>, Stop> {
+    let mut sets = Vec::with_capacity(binds.len());
+    for b in binds {
+        if !m.prog.is_constant(&b.set, env) {
+            return Ok(None);
+        }
+        match m.eval(&b.set, env, &Ctx::CONSTANT) {
+            Ok(v) => sets.push(v),
+            Err(
+                Fault::Eval(_)
+                | Fault::Assert(_)
+                | Fault::Sourced(_)
+                | Fault::Module(_)
+                | Fault::Overflow(_),
+            ) => return Ok(None),
+            Err(u) => return Err(fault_to_stop(u)),
+        }
+    }
+    let mut out = Vec::new();
+    let mut keys = Vec::new();
+    match m.each_binding_keys(binds, &sets, env, &mut keys, &mut |e, _| {
+        out.push(e.clone());
+        Ok(true)
+    }) {
+        Ok(_) => Ok(Some(out)),
+        Err(
+            Fault::Eval(_)
+            | Fault::Assert(_)
+            | Fault::Sourced(_)
+            | Fault::Module(_)
+            | Fault::Overflow(_),
+        ) => Ok(None),
+        Err(u) => Err(fault_to_stop(u)),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn split_prop<'p>(
+    m: &Machine<'p>,
+    property: &str,
+    name: &str,
+    whole: bool,
+    e: &'p Expr,
+    env: &Env<'p>,
+    skip: bool,
+    out: &mut ResolvedProps<'p>,
+    skipped: &mut bool,
+    depth: u32,
+) -> Result<(), Stop> {
+    if depth > MAX_DEPTH {
+        return Err(Stop::Unsupported(format!(
+            "liveness: PROPERTY {property}: its definitions name each other more than {MAX_DEPTH} deep"
+        )));
+    }
+    let prog = m.prog;
+    let d = depth + 1;
+    let loc_of = |x: &'p Expr| -> &str {
+        prog.prop_locs
+            .get(&(x as *const Expr as usize))
+            .map(String::as_str)
+            .unwrap_or(name)
+    };
+    let call_site_name = |x: &'p Expr| -> &str {
+        prog.prop_call_names
+            .get(&(x as *const Expr as usize))
+            .map(String::as_str)
+            .unwrap_or(name)
+    };
+    match e {
+        // `LabelNode` is not an `OpApplNode` in TLC: do not hoist `[]P` or split `/\`
+        Expr::Label(inner) => {
+            match crate::level::bound(&prog.ops, inner, env) {
+                Level::Constant | Level::State => {
+                    if !skip {
+                        out.init_props.push(ScopedProp {
+                            name: name.to_string(),
+                            expr: inner,
+                            env: env.clone(),
+                        });
+                    } else {
+                        *skipped = true;
+                    }
+                }
+                Level::Temporal => {
+                    if !skip {
+                        out.temporal.push(ScopedTemporal {
+                            property: property.to_string(),
+                            expr: inner,
+                            env: env.clone(),
+                        });
+                    } else {
+                        *skipped = true;
+                    }
+                }
+                Level::Action => return Err(action_level_error(name)),
+            }
+            return Ok(());
+        }
+        Expr::Let(g, body) => {
+            let next = let_frame(g, env, LetFrom::Expression);
+            return split_prop(m, property, name, whole, body, &next, skip, out, skipped, d);
+        }
+        Expr::And(xs) => {
+            for x in xs {
+                let by = loc_of(x);
+                split_prop(m, property, by, false, x, env, skip, out, skipped, d)?;
+            }
+            return Ok(());
+        }
+        Expr::Quant(true, binds, body) => {
+            if let Some(all) = const_quant_instances(m, binds, env)? {
+                if all.is_empty() {
+                    let what = if whole { "is" } else { "holds" };
+                    return Err(Stop::Unsupported(format!(
+                        "liveness: PROPERTY {property} {what} a \\A over an empty domain, which \
+                         TLC may refuse as a tautology"
+                    )));
+                }
+                let by = loc_of(body);
+                for en in all {
+                    split_prop(m, property, by, false, body, &en, skip, out, skipped, d)?;
+                }
+                return Ok(());
+            }
+        }
+        Expr::Call(id, args) => {
+            let op = &prog.ops[*id as usize];
+            if !op.recursive && op.params.len() == args.len() {
+                if op.library {
+                    return Err(Stop::Unsupported(format!(
+                        "the PROPERTY {property} unfolds library operator {}, which TLC may compute in Java",
+                        op.name
+                    )));
+                }
+                if args.is_empty() {
+                    if op.kept
+                        && let Some(v) = op.memo.borrow().clone()
+                    {
+                        return match v {
+                            Value::Bool(true) => Ok(()),
+                            Value::Bool(false) => Err(Stop::Config(format!(
+                                "The spec is trivially false because {} is false.",
+                                op.name
+                            ))),
+                            other => {
+                                let mut s = String::new();
+                                other.write_tla(&mut s);
+                                Err(Stop::Config(format!(
+                                    "The operator {}, which equals {s}, cannot be used as a property.",
+                                    op.name
+                                )))
+                            }
+                        };
+                    }
+                    return split_prop(
+                        m, property, &op.name, whole, &op.body, &None, skip, out, skipped, d,
+                    );
+                }
+                let bindings: Vec<Binding<'p>> = args
+                    .iter()
+                    .zip(&op.params)
+                    .map(|(a, &k)| m.arg_binding(a, k, env, &Ctx::CONSTANT, Defer::Once))
+                    .collect::<R<_>>()
+                    .map_err(fault_to_stop)?;
+                let call_env = push(&None, bindings);
+                return split_prop(
+                    m, property, &op.name, whole, &op.body, &call_env, skip, out, skipped, d,
+                );
+            }
+        }
+        Expr::Local(s) => {
+            let (b, frame) = lookup(env, *s);
+            match b {
+                Binding::Val(Value::Bool(true)) => return Ok(()),
+                Binding::Val(Value::Bool(false)) => {
+                    return Err(Stop::Config(format!(
+                        "The spec is trivially false because {name} is false."
+                    )));
+                }
+                Binding::Val(v) => {
+                    let mut shown = String::new();
+                    v.write_tla(&mut shown);
+                    return Err(Stop::Config(format!(
+                        "The operator {name}, which equals {shown}, cannot be used as a property."
+                    )));
+                }
+                Binding::Arg(x, aenv, _) | Binding::Thunk(x, aenv) => {
+                    return split_prop(m, property, name, whole, x, aenv, skip, out, skipped, d);
+                }
+                Binding::Let(ld, ..) if ld.params.is_empty() && !ld.recursive => {
+                    return split_prop(
+                        m,
+                        property,
+                        &ld.name,
+                        whole,
+                        &ld.body,
+                        &Some(frame.clone()),
+                        skip,
+                        out,
+                        skipped,
+                        d,
+                    );
+                }
+                Binding::Op(c) => {
+                    // TLC names an operator-parameter unfolding by the formal parameter name at
+                    // the call site (`SpecProcessor.processConfigProps`), not the target op name
+                    let by = call_site_name(e);
+                    match c.clone() {
+                        Closure::Global(id) => {
+                            let op = &prog.ops[id as usize];
+                            if op.params.is_empty() && !op.recursive {
+                                if op.library {
+                                    return Err(Stop::Unsupported(format!(
+                                        "the PROPERTY {property} unfolds library operator {}, which TLC may compute in Java",
+                                        op.name
+                                    )));
+                                }
+                                return split_prop(
+                                    m, property, by, whole, &op.body, &None, skip, out, skipped, d,
+                                );
+                            }
+                        }
+                        Closure::Let(ld, f) if ld.params.is_empty() && !ld.recursive => {
+                            return split_prop(
+                                m,
+                                property,
+                                by,
+                                whole,
+                                &ld.body,
+                                &Some(f),
+                                skip,
+                                out,
+                                skipped,
+                                d,
+                            );
+                        }
+                        Closure::Lambda(lam, f) if lam.params == 0 => {
+                            return split_prop(
+                                m, property, by, whole, &lam.body, &f, skip, out, skipped, d,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        Expr::CallLocal(s, args) => {
+            let (b, frame) = lookup(env, *s);
+            match b {
+                Binding::Let(ld, ..) if !ld.recursive && ld.params.len() == args.len() => {
+                    let fenv = Some(frame.clone());
+                    let call_env = if ld.params.is_empty() {
+                        fenv
+                    } else {
+                        let bindings: Vec<Binding<'p>> = args
+                            .iter()
+                            .zip(&ld.params)
+                            .map(|(a, &k)| m.arg_binding(a, k, env, &Ctx::CONSTANT, Defer::Once))
+                            .collect::<R<_>>()
+                            .map_err(fault_to_stop)?;
+                        push(&fenv, bindings)
+                    };
+                    return split_prop(
+                        m, property, &ld.name, whole, &ld.body, &call_env, skip, out, skipped, d,
+                    );
+                }
+                Binding::Op(c) => {
+                    let by = call_site_name(e);
+                    match c.clone() {
+                        Closure::Global(id) => {
+                            let op = &prog.ops[id as usize];
+                            if !op.recursive && op.params.len() == args.len() {
+                                if op.library {
+                                    return Err(Stop::Unsupported(format!(
+                                        "the PROPERTY {property} unfolds library operator {}, which TLC may compute in Java",
+                                        op.name
+                                    )));
+                                }
+                                let call_env = if op.params.is_empty() {
+                                    None
+                                } else {
+                                    let bindings: Vec<Binding<'p>> = args
+                                        .iter()
+                                        .zip(&op.params)
+                                        .map(|(a, &k)| {
+                                            m.arg_binding(a, k, env, &Ctx::CONSTANT, Defer::Once)
+                                        })
+                                        .collect::<R<_>>()
+                                        .map_err(fault_to_stop)?;
+                                    push(&None, bindings)
+                                };
+                                return split_prop(
+                                    m, property, by, whole, &op.body, &call_env, skip, out,
+                                    skipped, d,
+                                );
+                            }
+                        }
+                        Closure::Let(ld, f) if !ld.recursive && ld.params.len() == args.len() => {
+                            let fenv = Some(f);
+                            let call_env = if ld.params.is_empty() {
+                                fenv
+                            } else {
+                                let bindings: Vec<Binding<'p>> = args
+                                    .iter()
+                                    .zip(&ld.params)
+                                    .map(|(a, &k)| {
+                                        m.arg_binding(a, k, env, &Ctx::CONSTANT, Defer::Once)
+                                    })
+                                    .collect::<R<_>>()
+                                    .map_err(fault_to_stop)?;
+                                push(&fenv, bindings)
+                            };
+                            return split_prop(
+                                m, property, by, whole, &ld.body, &call_env, skip, out, skipped, d,
+                            );
+                        }
+                        Closure::Lambda(lam, f) if lam.params as usize == args.len() => {
+                            let call_env = if lam.params == 0 {
+                                f
+                            } else {
+                                let bindings: Vec<Binding<'p>> = args
+                                    .iter()
+                                    .map(|a| m.arg_binding(a, 0, env, &Ctx::CONSTANT, Defer::Once))
+                                    .collect::<R<_>>()
+                                    .map_err(fault_to_stop)?;
+                                push(&f, bindings)
+                            };
+                            return split_prop(
+                                m, property, by, whole, &lam.body, &call_env, skip, out, skipped, d,
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+                _ => {}
+            }
+        }
+        Expr::Temporal(Temporal::Always, xs) if xs.len() == 1 => {
+            match &xs[0] {
+                Expr::SquareAct(..) => {
+                    if !skip {
+                        out.action_props.push(ScopedProp {
+                            name: name.to_string(),
+                            expr: &xs[0],
+                            env: env.clone(),
+                        });
+                    } else {
+                        *skipped = true;
+                    }
+                }
+                p if crate::level::bound(&prog.ops, p, env) <= Level::State => {
+                    let by = always_expr_name(prog, name, p, env);
+                    out.invariants.push(ScopedProp {
+                        name: by,
+                        expr: p,
+                        env: env.clone(),
+                    });
+                }
+                _ => {
+                    if !skip {
+                        out.temporal.push(ScopedTemporal {
+                            property: property.to_string(),
+                            expr: e,
+                            env: env.clone(),
+                        });
+                    } else {
+                        *skipped = true;
+                    }
+                }
+            }
+            return Ok(());
+        }
+        Expr::Lit(Value::Bool(true)) => return Ok(()),
+        Expr::Lit(Value::Bool(false)) => {
+            return Err(Stop::Config(
+                "The spec is trivially false because FALSE is false.".into(),
+            ));
+        }
+        _ => {}
+    }
+    let _ = loc_of;
+    match crate::level::bound(&prog.ops, e, env) {
+        Level::Constant | Level::State => {
+            if !skip {
+                out.init_props.push(ScopedProp {
+                    name: name.to_string(),
+                    expr: e,
+                    env: env.clone(),
+                });
+            } else {
+                *skipped = true;
+            }
+        }
+        Level::Temporal => {
+            if !skip {
+                out.temporal.push(ScopedTemporal {
+                    property: property.to_string(),
+                    expr: e,
+                    env: env.clone(),
+                });
+            } else {
+                *skipped = true;
+            }
+        }
+        Level::Action => return Err(action_level_error(name)),
+    }
+    Ok(())
+}
+
 impl<'p> Plan<'p> {
-    /// The checks of `m`'s program, or None when it has no temporal PROPERTY conjunct
-    pub fn new(m: &Machine<'p>) -> R<Option<Self>> {
+    /// The checks of `temporal` (already resolved by [`resolve_props`]), or None when there
+    /// are no temporal PROPERTY conjuncts
+    pub fn new(
+        m: &Machine<'p>,
+        temporal: &[ScopedTemporal<'p>],
+    ) -> Result<Option<Self>, PlanError> {
         let prog = m.prog;
-        if prog.temporal.is_empty() {
+        if temporal.is_empty() {
             return Ok(None);
         }
         // constant domains and constant parts are evaluated here, where no effect may run
         let was = m.effects.replace(Effects::Deferred(Deferral::Liveness));
-        let r = Build::new(m).plan();
+        let r = Build::new(m).plan(temporal);
         m.effects.set(was);
         let plan = r?;
         // over every state the checks are the spec's without SYMMETRY, which the search makes
@@ -98,18 +730,18 @@ impl<'p> Plan<'p> {
             && prog.symmetry_liveness == SymmetryLiveness::Orbits
             && plan.tableau_props.is_empty()
         {
-            return Err(refuse(
+            return Err(PlanError::Fault(refuse(
                 "temporal PROPERTIES under a SYMMETRY checked over its orbits, as TLC \
                  checks them, which the compiled pipeline does",
-            ));
+            )));
         }
         // under a VIEW the lasso is TLC's replay of each view's first successor, which would
         // run Next's effects again; it evaluates no CONSTRAINT or ACTION_CONSTRAINT, so what
         // they call is not run again
         if prog.view.is_some() && prog.live_runtime {
-            return Err(refuse(
+            return Err(PlanError::Fault(refuse(
                 "temporal PROPERTIES under a VIEW in a spec that calls TLC's runtime operators",
-            ));
+            )));
         }
         Ok(Some(plan))
     }
@@ -198,11 +830,11 @@ impl<'m, 'p> Host<'m, 'p> {
     /// such part TLC may not reach, which the compiled pipeline tells apart. Each expression
     /// is checked once in each frames, so definitions naming one another many times over are
     /// walked once each
-    fn probe(&self, name: &str, e: &'p Expr, env: &Env<'p>, depth: u32) -> R<()> {
+    fn probe(&self, name: &str, e: &'p Expr, env: &Env<'p>, depth: u32) -> Result<(), PlanError> {
         if depth > MAX_DEPTH {
-            return Err(refuse(format!(
+            return Err(PlanError::Fault(refuse(format!(
                 "PROPERTY {name}: its definitions name each other more than {MAX_DEPTH} deep"
-            )));
+            ))));
         }
         let at = (e as *const Expr as usize, env_id(env));
         if self.probed.borrow().contains_key(&at) {
@@ -210,7 +842,10 @@ impl<'m, 'p> Host<'m, 'p> {
         }
         self.probed.borrow_mut().insert(at, env.clone());
         if frontend::is_constant(self, e, env) {
-            return self.constant_part(name, e, env).map(drop);
+            return self
+                .constant_part(name, e, env)
+                .map(drop)
+                .map_err(PlanError::Fault);
         }
         let d = depth + 1;
         match e {
@@ -238,14 +873,48 @@ impl<'m, 'p> Host<'m, 'p> {
     }
 }
 
+/// Whether `v` is a concrete non-lazy value whose structural equality faithfully equates
+/// constant arguments across recursive temporal calls
+fn is_concrete_key(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => true,
+        Value::Set(xs) | Value::Seq(xs, _) => xs.iter().all(is_concrete_key),
+        Value::Rec(fs) => fs.iter().all(|(_, x)| is_concrete_key(x)),
+        Value::Fun(ps, _) => ps
+            .iter()
+            .all(|(k, x)| is_concrete_key(k) && is_concrete_key(x)),
+        Value::Lazy(_) => false,
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum CalleeId {
+    Global(OpId),
+    Let(usize, usize),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ArgSummary {
+    Const(Value),
+    State(Level),
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct InterpCallKey {
+    callee: CalleeId,
+    args: Vec<ArgSummary>,
+}
+
 impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
     type Node = Expr;
     type Binds = [crate::ir::Bind];
     type Env = Env<'p>;
-    type Error = Fault;
+    type Error = PlanError;
+    type CallKey = InterpCallKey;
 
     fn shape(&self, e: &'p Expr, env: &Env<'p>) -> Shape<'p, Expr, [crate::ir::Bind]> {
         match e {
+            Expr::Label(x) => Shape::Label(x),
             Expr::And(xs) => Shape::And(xs),
             Expr::Or(xs) => Shape::Or(xs),
             Expr::Not(x) => Shape::Not(x),
@@ -282,18 +951,44 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         crate::level::expr_level(&self.m.prog.ops, e, env, sem, Outer::Bound)
     }
 
-    fn unfold(&self, e: &'p Expr, env: &Env<'p>) -> R<Option<Scoped<'p, Self>>> {
+    fn unfold(&self, e: &'p Expr, env: &Env<'p>) -> Result<Option<Scoped<'p, Self>>, PlanError> {
         let prog = self.m.prog;
         Ok(match e {
-            Expr::Call(id, args) => self.call(Closure::Global(*id), args, env)?,
+            Expr::Call(id, args) => {
+                let op = &prog.ops[*id as usize];
+                // TLC's `Liveness.astToLiveAppl` only expands RECURSIVE operators at temporal level
+                if op.recursive && self.level(e, env, LevelSemantics::TlcBound) < Level::Temporal {
+                    None
+                } else {
+                    self.call(Closure::Global(*id), args, env)?
+                }
+            }
             Expr::CallLocal(s, args) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Op(c) => {
                         let c = c.clone();
-                        self.call(c, args, env)?
+                        let is_rec = match &c {
+                            Closure::Global(id) => prog.ops[*id as usize].recursive,
+                            Closure::Let(d, _) => d.recursive,
+                            Closure::Lambda(..) => false,
+                        };
+                        if is_rec && self.level(e, env, LevelSemantics::TlcBound) < Level::Temporal
+                        {
+                            None
+                        } else {
+                            self.call(c, args, env)?
+                        }
                     }
-                    Binding::Let(d, ..) => self.call(Closure::Let(d, frame.clone()), args, env)?,
+                    Binding::Let(d, ..) => {
+                        if d.recursive
+                            && self.level(e, env, LevelSemantics::TlcBound) < Level::Temporal
+                        {
+                            None
+                        } else {
+                            self.call(Closure::Let(d, frame.clone()), args, env)?
+                        }
+                    }
                     Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) if args.is_empty() => {
                         Some((*x, tenv.clone()))
                     }
@@ -322,9 +1017,14 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
 
     /// The frames of a bounded quantifier over constant domains, the first bound slowest,
     /// as the generator expands it
-    fn instances(&self, binds: &'p [crate::ir::Bind], env: &Env<'p>) -> R<Vec<Env<'p>>> {
+    fn instances(
+        &self,
+        binds: &'p [crate::ir::Bind],
+        env: &Env<'p>,
+    ) -> Result<Vec<Env<'p>>, PlanError> {
         let m = self.m;
-        let not_constant = || refuse("a quantifier over a domain that is not constant");
+        let not_constant =
+            || PlanError::Fault(refuse("a quantifier over a domain that is not constant"));
         let mut sets = Vec::new();
         for b in binds {
             if !m.prog.is_constant(&b.set, env) {
@@ -333,7 +1033,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
             match m.eval(&b.set, env, &Ctx::CONSTANT) {
                 Ok(v) => sets.push(v),
                 Err(Fault::Eval(_) | Fault::Assert(_)) => return Err(not_constant()),
-                Err(u) => return Err(u),
+                Err(u) => return Err(PlanError::Fault(u)),
             }
         }
         let mut out = Vec::new();
@@ -344,7 +1044,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         })
         .map_err(|f| match f {
             Fault::Eval(_) | Fault::Assert(_) => not_constant(),
-            u => u,
+            u => PlanError::Fault(u),
         })?;
         Ok(out)
     }
@@ -364,7 +1064,7 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
     /// evaluation does, so `TRUE \/ x = 0` is TRUE: None where it reads a variable, and
     /// refused where it fails or is no Boolean without reading one, which TLC stops on as it
     /// builds the tableau
-    fn guard(&self, c: &'p Expr, env: &Env<'p>) -> R<Option<bool>> {
+    fn guard(&self, c: &'p Expr, env: &Env<'p>) -> Result<Option<bool>, PlanError> {
         let m = self.m;
         let read = m.read_stateless.replace(false);
         let r = self.eval_quiet(c, env);
@@ -373,14 +1073,14 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         }
         match r {
             Ok(Value::Bool(b)) => Ok(Some(b)),
-            Ok(v) => Err(refuse(format!(
+            Ok(v) => Err(PlanError::Fault(refuse(format!(
                 "an IF guard that is a {}, no Boolean, which TLC stops on as it builds the tableau",
                 v.describe()
-            ))),
-            Err(f) => Err(refuse(format!(
+            )))),
+            Err(f) => Err(PlanError::Fault(refuse(format!(
                 "an IF guard TLC computes on no state as it builds the tableau, which fails: {}",
                 f.message()
-            ))),
+            )))),
         }
     }
 
@@ -388,19 +1088,89 @@ impl<'m, 'p> PropertyHost<'p> for Host<'m, 'p> {
         env_id(env)
     }
 
-    fn refuse(&self, why: String) -> Fault {
-        refuse(why)
+    fn refuse(&self, why: String) -> PlanError {
+        PlanError::Fault(refuse(why))
     }
 
-    /// TLC's error building a tableau, which the compiled pipeline words as TLC does
-    fn tableau_error(&self, name: &str, error: TableauError) -> Fault {
-        refuse(format!(
-            "PROPERTY {name}: TLC stops as it builds the tableau: {error}"
-        ))
+    /// TLC's error building a tableau: `StackOverflow` has TLC's fixed message and exit 255
+    /// directly, while errors with source locations stay refused for the compiled pipeline
+    fn tableau_error(&self, name: &str, error: TableauError) -> PlanError {
+        match error {
+            TableauError::StackOverflow => PlanError::Temporal {
+                property: name.to_string(),
+                error,
+            },
+            other => PlanError::Fault(refuse(format!(
+                "PROPERTY {name}: TLC stops as it builds the tableau: {other}"
+            ))),
+        }
     }
 
-    fn check_state_leaf(&self, name: &str, e: &'p Expr, env: &Env<'p>) -> R<()> {
+    fn check_state_leaf(&self, name: &str, e: &'p Expr, env: &Env<'p>) -> Result<(), PlanError> {
         self.probe(name, e, env, 0)
+    }
+
+    fn recursive_call_key(&self, e: &'p Expr, env: &Env<'p>) -> Option<InterpCallKey> {
+        let prog = self.m.prog;
+        let (callee, params, args): (CalleeId, &[u32], &[Expr]) = match e {
+            Expr::Call(id, args) => {
+                let op = &prog.ops[*id as usize];
+                if !op.recursive {
+                    return None;
+                }
+                (CalleeId::Global(*id), &op.params, args)
+            }
+            Expr::CallLocal(s, args) => {
+                let (b, frame) = lookup(env, *s);
+                match b {
+                    Binding::Let(d, ..) if d.recursive => (
+                        CalleeId::Let(d as *const _ as usize, Rc::as_ptr(frame) as usize),
+                        &d.params,
+                        args,
+                    ),
+                    Binding::Op(Closure::Global(id)) if prog.ops[*id as usize].recursive => {
+                        (CalleeId::Global(*id), &prog.ops[*id as usize].params, args)
+                    }
+                    Binding::Op(Closure::Let(d, f)) if d.recursive => (
+                        CalleeId::Let(d as *const _ as usize, Rc::as_ptr(f) as usize),
+                        &d.params,
+                        args,
+                    ),
+                    _ => return None,
+                }
+            }
+            _ => return None,
+        };
+        if params.len() != args.len()
+            || params.iter().any(|&k| k > 0)
+            || self.level(e, env, LevelSemantics::TlcBound) != Level::Temporal
+        {
+            return None;
+        }
+        let m = self.m;
+        let mut arg_keys = Vec::with_capacity(args.len());
+        for arg in args {
+            let prev = m.read_stateless.replace(false);
+            let r = self.eval_quiet(arg, env);
+            let read_state = m.read_stateless.replace(prev);
+            if read_state {
+                arg_keys.push(ArgSummary::State(self.level(
+                    arg,
+                    env,
+                    LevelSemantics::TlcBound,
+                )));
+            } else if let Ok(v) = r
+                && is_concrete_key(&v)
+            {
+                arg_keys.push(ArgSummary::Const(v));
+            } else {
+                return None;
+            }
+        }
+        Some(InterpCallKey {
+            callee,
+            args: arg_keys,
+        })
     }
 }
 
@@ -423,20 +1193,16 @@ impl<'m, 'p> Build<'m, 'p> {
         }
     }
 
-    fn plan(mut self) -> R<Plan<'p>> {
+    fn plan(mut self, temporal: &[ScopedTemporal<'p>]) -> Result<Plan<'p>, PlanError> {
         let m = self.host.m;
         let prog = m.prog;
-        for part in &prog.temporal {
-            if part.labeled {
-                let f = Translator::new(&self.host, &mut self.atoms).formula(
-                    &part.property,
-                    &part.expr,
-                    &None,
-                )?;
-                self.temporal.push((part.property.clone(), f));
-            } else {
-                self.conjunct(&part.property, part.whole, &part.expr, &None, 0)?;
-            }
+        for part in temporal {
+            let f = Translator::new(&self.host, &mut self.atoms).formula(
+                &part.property,
+                part.expr,
+                &part.env,
+            )?;
+            self.temporal.push((part.property.clone(), f));
         }
         let (mut fair, mut assume) = (Vec::new(), Vec::new());
         {
@@ -446,15 +1212,15 @@ impl<'m, 'p> Build<'m, 'p> {
             }
         }
         if assume.iter().any(Tf::has_illegal_step) {
-            return Err(refuse(
+            return Err(PlanError::Fault(refuse(
                 "SPECIFICATION: temporal formulas containing actions must be of forms <>[]A or []<>A",
-            ));
+            )));
         }
         for (name, f) in &self.temporal {
             if f.neg().has_illegal_step() {
-                return Err(refuse(format!(
+                return Err(PlanError::Fault(refuse(format!(
                     "PROPERTY {name}: temporal formulas containing actions must be of forms <>[]A or []<>A"
-                )));
+                ))));
             }
         }
         // the expansion grows with the formula's disjuncts, so it gives up at the run's
@@ -473,26 +1239,33 @@ impl<'m, 'p> Build<'m, 'p> {
             },
             &mut tick,
         )
-        .map_err(refuse)?;
+        .map_err(|e| PlanError::Fault(refuse(e)))?;
         // every temporal conjunct's negation is FALSE, which TLC refuses (exit 77); a negation
         // whose tableau has no node, such as <>TRUE's, leaves no check, and TLC passes it
         if plan.tautology {
-            return Err(tautology());
+            return Err(PlanError::Fault(tautology()));
         }
         // TLC expands each SF into a 2-way disjunction in DNF using 32-bit int counts, so 31
         // or more SF conjuncts overflow 2^31 > i32::MAX and TLC exits 255
         if plan.fair.iter().filter(|f| f.strong).count() >= 31 {
-            return Err(Fault::eval(
-                "TLC cannot handle the temporal formula because it exceeds the maximum supported size in disjunctive normal form.",
-            ));
+            let property = temporal
+                .first()
+                .map(|t| t.property.clone())
+                .unwrap_or_else(|| "SPECIFICATION".to_string());
+            return Err(PlanError::Temporal {
+                property,
+                error: TableauError::Eval(
+                    "TLC cannot handle the temporal formula because it exceeds the maximum supported size in disjunctive normal form.".into(),
+                ),
+            });
         }
         if prog.view.is_some()
             && plan.fair.is_empty()
             && plan.checks.iter().any(|c| c.tableau.safety_sink.is_some())
         {
-            return Err(refuse(
+            return Err(PlanError::Fault(refuse(
                 "safety-temporal PROPERTIES under a VIEW, where TLC tests each concrete successor's tableau consistency and expands aliased views separately",
-            ));
+            )));
         }
         // tier 0 evaluates a tableau node's predicates one atom at a time, so the compound
         // predicates TLC's schedule evaluates whole are not its atoms
@@ -529,87 +1302,5 @@ impl<'m, 'p> Build<'m, 'p> {
             tableau_atoms,
             source_atoms,
         })
-    }
-
-    /// TLC's bound on the level of `e` in the frames `env` (`getLevelBound`): `[A]_v` and
-    /// `<<A>>_v` are actions, ENABLED a state predicate, whatever their operands
-    fn bound(&self, e: &'p Expr, env: &Env<'p>) -> Level {
-        crate::level::bound(&self.host.m.prog.ops, e, env)
-    }
-
-    /// Adds the conjunct `e` of PROPERTY `name`; `whole` when no conjunction or quantifier
-    /// holds it
-    fn conjunct(
-        &mut self,
-        name: &str,
-        whole: bool,
-        e: &'p Expr,
-        env: &Env<'p>,
-        depth: u32,
-    ) -> R<()> {
-        // TLC overflows its stack on a recursive definition here
-        if depth > MAX_DEPTH {
-            return Err(refuse(format!(
-                "PROPERTY {name}: its definitions name each other more than {MAX_DEPTH} deep"
-            )));
-        }
-        let level = self.bound(e, env);
-        match e {
-            Expr::And(xs) => {
-                for x in xs {
-                    self.conjunct(name, false, x, env, depth + 1)?;
-                }
-                return Ok(());
-            }
-            Expr::Quant(true, binds, body) if level == Level::Temporal => {
-                let all = self.host.instances(binds, env)?;
-                // TLC refuses the PROPERTY as a tautology where such a part leaves it TRUE, which
-                // the compiled pipeline tells apart
-                if all.is_empty() {
-                    let what = if whole { "is" } else { "holds" };
-                    return Err(refuse(format!(
-                        "PROPERTY {name} {what} a \\A over an empty domain, which TLC may refuse \
-                         as a tautology"
-                    )));
-                }
-                for en in all {
-                    self.conjunct(name, false, body, &en, depth + 1)?;
-                }
-                return Ok(());
-            }
-            _ if level == Level::Temporal => {
-                if let Some((b, en)) = self.host.unfold(e, env)? {
-                    return self.conjunct(name, whole, b, &en, depth + 1);
-                }
-            }
-            _ => {}
-        }
-        // a state predicate, an invariant or an action property TLC checks as it searches,
-        // reached through a quantifier or an operator's arguments, is left to the compiled
-        // pipeline, which checks it among the others in TLC's order
-        match level {
-            Level::Constant | Level::State => Err(refuse(format!(
-                "PROPERTY {name} has a state predicate inside a quantifier or an operator"
-            ))),
-            Level::Action => Err(refuse(format!(
-                "PROPERTY {name} has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v"
-            ))),
-            Level::Temporal => match e {
-                Expr::Temporal(Temporal::Always, xs)
-                    if xs.len() == 1
-                        && (matches!(xs[0], Expr::SquareAct(..))
-                            || self.bound(&xs[0], env) <= Level::State) =>
-                {
-                    Err(refuse(format!(
-                        "PROPERTY {name} has a []P or [][A]_v inside a quantifier or an operator"
-                    )))
-                }
-                _ => {
-                    let f = Translator::new(&self.host, &mut self.atoms).formula(name, e, env)?;
-                    self.temporal.push((name.to_string(), f));
-                    Ok(())
-                }
-            },
-        }
     }
 }

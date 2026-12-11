@@ -60,6 +60,7 @@ pub use java::EffectPolicy;
 pub use load::{AfterAssigned, DEFAULT_MAX_SET_SIZE, Options, SymmetryLiveness};
 pub use simulate::{SimOptions, SimReport, SimStats};
 pub use warpspec_sema::{JvmProfile, JvmProperties};
+pub use warpspec_tableau::frontend::TableauError;
 
 /// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack
 /// deep enough for recursive definitions, or as deep as the address-space limit in `limits`

@@ -365,9 +365,16 @@ fn compile_staged(
     // TLC splits the SPECIFICATION as it reads the cfg, after its INVARIANTs and before its
     // PROPERTYs, and refuses a missing Init or Next only after the PROPERTYs
     let parts = match (&cfg.spec, &cfg.init, &cfg.next) {
-        (Some(s), _, _) => Some(g.spec_parts(s).map_err(|r| match r {
-            act::SpecRefusal::Config(m) => config_error(m),
-            act::SpecRefusal::Unsupported(m) => eyre!(m),
+        (Some(s), _, _) => Some(g.spec_parts(s).map_err(|r| {
+            match r {
+                act::SpecRefusal::Config(m) => config_error(m),
+                act::SpecRefusal::Temporal(loc) => Rejected::Temporal {
+                    property: s.clone(),
+                    error: liveness::TableauError::CannotHandleFormula(loc),
+                }
+                .into(),
+                act::SpecRefusal::Unsupported(m) => eyre!(m),
+            }
         })?),
         _ => None,
     };

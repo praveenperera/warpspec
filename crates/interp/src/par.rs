@@ -76,7 +76,19 @@ pub(crate) fn inv_uses_level(prog: &Program) -> bool {
     let op_hit = ops_reaching_pred(&prog.ops, &|e| matches!(e, Expr::Builtin(Bi::TlcGet, _)));
     prog.invariants
         .iter()
-        .any(|(_, e)| expr_reaches_pred(e, &op_hit, &|e| matches!(e, Expr::Builtin(Bi::TlcGet, _))))
+        .map(|(_, e)| e)
+        .chain(
+            prog.prop_parts
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p,
+                        crate::load::PropPart::Always { .. } | crate::load::PropPart::Opaque { .. }
+                    )
+                })
+                .map(crate::load::PropPart::expr),
+        )
+        .any(|e| expr_reaches_pred(e, &op_hit, &|e| matches!(e, Expr::Builtin(Bi::TlcGet, _))))
 }
 
 fn is_impure_expr(e: &Expr) -> bool {
@@ -108,14 +120,12 @@ fn search_uses_impure(prog: &Program) -> bool {
     prog.init.iter().any(check_expr)
         || check_expr(&prog.next)
         || prog.invariants.iter().any(|(_, e)| check_expr(e))
-        || prog.init_props.iter().any(|(_, e)| check_expr(e))
-        || prog.action_props.iter().any(|(_, e)| check_expr(e))
+        || prog.prop_parts.iter().any(|p| check_expr(p.expr()))
         || prog.constraints.iter().any(check_expr)
         || prog.action_constraints.iter().any(check_expr)
         || prog.view.iter().any(check_expr)
         || prog.symmetry.iter().any(check_expr)
         || prog.fairness.iter().any(check_expr)
-        || prog.temporal.iter().any(|t| check_expr(&t.expr))
 }
 
 fn ops_reaching_pred(ops: &[crate::ir::OpDef], pred: &impl Fn(&Expr) -> bool) -> Vec<bool> {
@@ -1909,8 +1919,16 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
         },
         None => Vec::new(),
     };
+    let props = match crate::live::resolve_props(&m) {
+        Ok(p) => p,
+        Err(_) => {
+            mark_init(&shared, true);
+            guard.armed = false;
+            return;
+        }
+    };
     let plan = if init.has_live {
-        match Plan::new(&m) {
+        match Plan::new(&m, &props.temporal) {
             Ok(p) => p,
             Err(_) => {
                 mark_init(&shared, true);
@@ -1947,6 +1965,7 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
                 Job::Expand(ej) => run_expand_job(
                     &m,
                     &prog,
+                    &props,
                     &perms,
                     plan.as_ref(),
                     &atoms,
@@ -1955,13 +1974,13 @@ fn worker_main(shared: Arc<Shared>, init: Arc<WorkerInit>) {
                     &mut buf,
                     ej,
                 ),
-                Job::CheckInvs(ij) => run_inv_job(&m, &prog, &atoms, base_ranked, ij),
+                Job::CheckInvs(ij) => run_inv_job(&m, &prog, &props, &atoms, base_ranked, ij),
                 Job::EvalLiveStates(lj) => {
                     if let Some(plan) = &plan {
                         run_live_states_job(&m, &prog, plan, &atoms, base_ranked, lj);
                     }
                 }
-                Job::Init(ij) => run_init_job(&m, &prog, base_ranked, ij),
+                Job::Init(ij) => run_init_job(&m, &prog, &props, base_ranked, ij),
             }
             drop(job);
             let mut st = shared.mu.lock().expect("pool mutex");
@@ -2043,20 +2062,20 @@ fn raised_of(f: &Fault) -> Option<SendRaised> {
 
 fn eval_invariants(
     m: &Machine<'_>,
-    prog: &Program,
+    props: &crate::live::ResolvedProps<'_>,
     t: St<'_>,
     level: u64,
 ) -> R<Option<(usize, SendBreach)>> {
     m.level.set(level);
     let cx = Ctx::succ(None, t);
-    for (k, (_, e)) in prog.invariants.iter().enumerate() {
-        let breach = match m.eval(e, &None, &cx) {
+    for (k, inv) in props.invariants.iter().enumerate() {
+        let breach = match m.eval(inv.expr, &inv.env, &cx) {
             Ok(Value::Bool(true)) => continue,
             Ok(Value::Bool(false)) => SendBreach::False,
             Ok(v) => SendBreach::Error {
                 message: format!(
                     "The invariant {} is not a Boolean: it is a {}",
-                    prog.invariants[k].0,
+                    inv.name,
                     v.describe()
                 ),
                 raised: SendRaised::NotBoolean,
@@ -2076,18 +2095,18 @@ fn eval_invariants(
 
 fn eval_action_props(
     m: &Machine<'_>,
-    prog: &Program,
+    props: &crate::live::ResolvedProps<'_>,
     s: &[Value],
     t: St<'_>,
     level: u64,
 ) -> R<Option<usize>> {
-    if prog.action_props.is_empty() {
+    if props.action_props.is_empty() {
         return Ok(None);
     }
     m.level.set(level);
     let cx = Ctx::succ(Some(s), t);
-    for (k, (name, e)) in prog.action_props.iter().enumerate() {
-        match m.eval(e, &None, &cx) {
+    for (k, prop) in props.action_props.iter().enumerate() {
+        match m.eval(prop.expr, &prop.env, &cx) {
             Ok(Value::Bool(true)) => {}
             Ok(Value::Bool(false)) => return Ok(Some(k)),
             Ok(_)
@@ -2099,7 +2118,8 @@ fn eval_action_props(
                 | Fault::Assert(_),
             ) => {
                 return Err(Fault::unsupported(format!(
-                    "an error evaluating the PROPERTY {name}, which TLC words its own way"
+                    "an error evaluating the PROPERTY {}, which TLC words its own way",
+                    prop.name
                 )));
             }
             Err(u) => return Err(u),
@@ -2221,6 +2241,7 @@ fn worker_derived_key(
 fn run_expand_job(
     m: &Machine<'_>,
     prog: &Program,
+    props: &crate::live::ResolvedProps<'_>,
     perms: &[HashMap<Atom, Value>],
     plan: Option<&Plan<'_>>,
     atoms: &[Atom],
@@ -2262,6 +2283,7 @@ fn run_expand_job(
             let pr = expand_one_parent(
                 m,
                 prog,
+                props,
                 perms,
                 plan.filter(|_| job.eval_ebits),
                 atoms,
@@ -2300,6 +2322,7 @@ fn run_expand_job(
 fn expand_one_parent(
     m: &Machine<'_>,
     prog: &Program,
+    props: &crate::live::ResolvedProps<'_>,
     perms: &[HashMap<Atom, Value>],
     plan: Option<&Plan<'_>>,
     atoms: &[Atom],
@@ -2438,7 +2461,7 @@ fn expand_one_parent(
             if kept {
                 let (derived, hash) = worker_derived_key(m, prog, perms, t, depth + 1)?;
                 let inv_breach = if check_invs_on_kept {
-                    eval_invariants(m, prog, t.st(), depth + 1)?
+                    eval_invariants(m, props, t.st(), depth + 1)?
                 } else {
                     None
                 };
@@ -2446,7 +2469,7 @@ fn expand_one_parent(
                 // evaluating an action property must not discard an earlier `inv_breach` on a
                 // newly discovered state, so store the `Result` and resolve order at commit.
                 let act_prop =
-                    eval_action_props(m, prog, &s, t.st(), depth).map_err(|f| fault_to_send(m, f));
+                    eval_action_props(m, props, &s, t.st(), depth).map_err(|f| fault_to_send(m, f));
                 if !matches!(act_prop, Ok(None)) {
                     stop_now = true;
                     stopped_early = true;
@@ -2469,9 +2492,9 @@ fn expand_one_parent(
                     ebits: None,
                 });
             } else {
-                let inv_breach = eval_invariants(m, prog, t.st(), depth + 1)?;
+                let inv_breach = eval_invariants(m, props, t.st(), depth + 1)?;
                 let act_prop = if inv_breach.is_none() {
-                    eval_action_props(m, prog, &s, t.st(), depth).map_err(|f| fault_to_send(m, f))
+                    eval_action_props(m, props, &s, t.st(), depth).map_err(|f| fault_to_send(m, f))
                 } else {
                     Ok(None)
                 };
@@ -2627,14 +2650,20 @@ fn expand_one_parent(
     }
 }
 
-fn run_init_job(m: &Machine<'_>, prog: &Program, base_ranked: usize, job: &InitJob) {
+fn run_init_job(
+    m: &Machine<'_>,
+    prog: &Program,
+    props: &crate::live::ResolvedProps<'_>,
+    base_ranked: usize,
+    job: &InitJob,
+) {
     let n = job.results.len();
     loop {
         let idx = job.cursor.fetch_add(1, Ordering::Relaxed);
         if idx >= n || idx > job.last.load(Ordering::Relaxed) {
             return;
         }
-        let res = init_member(m, prog, base_ranked, job, idx);
+        let res = init_member(m, prog, props, base_ranked, job, idx);
         if matches!(res, InitMember::GiveUp | InitMember::Deferred) {
             job.last.fetch_min(idx, Ordering::Relaxed);
         }
@@ -2647,6 +2676,7 @@ fn run_init_job(m: &Machine<'_>, prog: &Program, base_ranked: usize, job: &InitJ
 fn init_member(
     m: &Machine<'_>,
     prog: &Program,
+    props: &crate::live::ResolvedProps<'_>,
     base_ranked: usize,
     job: &InitJob,
     idx: usize,
@@ -2681,7 +2711,7 @@ fn init_member(
             let mut fresh = false;
             let range = encode_state(&mut buf, &vals, base_ranked, &mut fresh);
             let invariants_hold = check_invs && {
-                let held = matches!(eval_invariants(m, prog, St::Full(&vals), 1), Ok(None));
+                let held = matches!(eval_invariants(m, props, St::Full(&vals), 1), Ok(None));
                 m.level.set(0);
                 held
             };
@@ -2733,7 +2763,14 @@ fn init_member(
     kept
 }
 
-fn run_inv_job(m: &Machine<'_>, prog: &Program, atoms: &[Atom], base_ranked: usize, job: &InvJob) {
+fn run_inv_job(
+    m: &Machine<'_>,
+    prog: &Program,
+    props: &crate::live::ResolvedProps<'_>,
+    atoms: &[Atom],
+    base_ranked: usize,
+    job: &InvJob,
+) {
     let n = job.state_ranges.len();
     let chunk = if n < 64 { 8 } else { 16 };
     loop {
@@ -2759,7 +2796,7 @@ fn run_inv_job(m: &Machine<'_>, prog: &Program, atoms: &[Atom], base_ranked: usi
                     if prog.view.is_none() {
                         s.iter().for_each(value::fingerprinted);
                     }
-                    match eval_invariants(m, prog, St::Full(&s), job.depth) {
+                    match eval_invariants(m, props, St::Full(&s), job.depth) {
                         Ok(breach) => {
                             if prog.interner.ranked() > base_ranked {
                                 job.earliest_fail.fetch_min(idx, Ordering::Relaxed);

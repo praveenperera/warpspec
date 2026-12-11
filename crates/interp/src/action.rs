@@ -719,6 +719,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     _ => {}
                 }
             }
+            Expr::Label(x) => return self.resolve_alias(x, env),
             Expr::Let(g, body) => {
                 let fenv = let_frame(g, &env, LetFrom::Action);
                 return self.resolve_alias(body, fenv);
@@ -971,6 +972,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     _ => self.guard(e, env, k, act),
                 }
             }
+            Expr::Label(x) => self.go(x, env, k, act),
             Expr::Let(g, body) => {
                 let env = let_frame(g, env, LetFrom::Action);
                 self.go(body, &env, k, act)

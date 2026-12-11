@@ -138,12 +138,18 @@ fn run_inner(
         )));
     };
 
-    let temporal_plan = if opts.invariants && !prog.temporal.is_empty() {
-        crate::live::Plan::new(m).map_err(|f| {
-            ConformStop::Stop(match f {
-                Fault::MaybeEval(w) => Stop::MaybeEval(w),
-                Fault::Unsupported(w) => Stop::Unsupported(w),
-                other => Stop::Unsupported(other.message().to_string()),
+    let props = crate::live::resolve_props(m).map_err(ConformStop::Stop)?;
+    let temporal_plan = if opts.invariants && !props.temporal.is_empty() {
+        crate::live::Plan::new(m, &props.temporal).map_err(|e| {
+            ConformStop::Stop(match e {
+                crate::live::PlanError::Fault(Fault::MaybeEval(w)) => Stop::MaybeEval(w),
+                crate::live::PlanError::Fault(Fault::Unsupported(w)) => Stop::Unsupported(w),
+                crate::live::PlanError::Fault(other) => {
+                    Stop::Unsupported(other.message().to_string())
+                }
+                crate::live::PlanError::Temporal { error, .. } => {
+                    Stop::Unsupported(error.to_string())
+                }
             })
         })?
     } else {
@@ -155,15 +161,15 @@ fn run_inner(
     let observations = steps.len() as u64;
 
     let checked_invs: Vec<String> = if opts.invariants {
-        prog.invariants.iter().map(|(n, _)| n.clone()).collect()
+        props.invariants.iter().map(|p| p.name.clone()).collect()
     } else {
         Vec::new()
     };
     let checked_props: Vec<String> = if opts.invariants {
         let mut names = Vec::new();
-        for (n, _) in prog.init_props.iter().chain(prog.action_props.iter()) {
-            if !names.contains(n) {
-                names.push(n.clone());
+        for p in props.init_props.iter().chain(props.action_props.iter()) {
+            if !names.contains(&p.name) {
+                names.push(p.name.clone());
             }
         }
         names
@@ -172,7 +178,7 @@ fn run_inner(
     };
     let unchecked_properties: Vec<String> = {
         let mut names = Vec::new();
-        for t in &prog.temporal {
+        for t in &props.temporal {
             if !names.contains(&t.property) {
                 names.push(t.property.clone());
             }
@@ -250,7 +256,7 @@ fn run_inner(
                     || "conformance trace nodes".into(),
                 )?;
                 let fail = if opts.invariants {
-                    check_init_state(m, prog, temporal_plan.as_ref(), &vals, 1)?
+                    check_init_state(m, &props, temporal_plan.as_ref(), &vals, 1)?
                 } else {
                     None
                 };
@@ -479,7 +485,7 @@ fn run_inner(
                         let step_fail = if opts.invariants {
                             check_step_and_state(
                                 m,
-                                prog,
+                                &props,
                                 &src.state,
                                 &st,
                                 src.level,
@@ -1101,7 +1107,7 @@ fn state_kept(
 
 fn check_init_state(
     m: &Machine<'_>,
-    prog: &Program,
+    props: &crate::live::ResolvedProps<'_>,
     temporal_plan: Option<&crate::live::Plan<'_>>,
     state: &[Value],
     level: u64,
@@ -1131,10 +1137,10 @@ fn check_init_state(
                 }
             }
         }
-        for (name, inv) in &prog.invariants {
-            match m.eval(inv, &None, &Ctx::succ(None, St::Full(state))) {
+        for inv in &props.invariants {
+            match m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(state))) {
                 Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => return Ok(Some(("invariant", name.clone()))),
+                Ok(Value::Bool(false)) => return Ok(Some(("invariant", inv.name.clone()))),
                 Ok(_)
                 | Err(
                     Fault::Eval(_)
@@ -1143,16 +1149,16 @@ fn check_init_state(
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {
-                    return Ok(Some(("invariant evaluation error", name.clone())));
+                    return Ok(Some(("invariant evaluation error", inv.name.clone())));
                 }
                 Err(u) => return Err(u),
             }
         }
-        for (name, prop) in &prog.init_props {
-            match m.eval(prop, &None, &Ctx::succ(None, St::Full(state))) {
+        for prop in &props.init_props {
+            match m.eval(prop.expr, &prop.env, &Ctx::succ(None, St::Full(state))) {
                 Ok(Value::Bool(true)) => {}
                 Ok(Value::Bool(false)) => {
-                    return Ok(Some(("initial-state property", name.clone())));
+                    return Ok(Some(("initial-state property", prop.name.clone())));
                 }
                 Ok(_)
                 | Err(
@@ -1162,7 +1168,7 @@ fn check_init_state(
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {
-                    return Ok(Some(("property evaluation error", name.clone())));
+                    return Ok(Some(("property evaluation error", prop.name.clone())));
                 }
                 Err(u) => return Err(u),
             }
@@ -1192,7 +1198,7 @@ fn check_init_state(
 
 fn check_step_and_state(
     m: &Machine<'_>,
-    prog: &Program,
+    props: &crate::live::ResolvedProps<'_>,
     cur: &[Value],
     next: &[Value],
     cur_level: u64,
@@ -1201,10 +1207,10 @@ fn check_step_and_state(
     let prev = m.level.get();
     let out = (|| -> Result<Option<(&'static str, String)>, Fault> {
         m.level.set(next_level);
-        for (name, inv) in &prog.invariants {
-            match m.eval(inv, &None, &Ctx::succ(None, St::Full(next))) {
+        for inv in &props.invariants {
+            match m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(next))) {
                 Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => return Ok(Some(("invariant", name.clone()))),
+                Ok(Value::Bool(false)) => return Ok(Some(("invariant", inv.name.clone()))),
                 Ok(_)
                 | Err(
                     Fault::Eval(_)
@@ -1213,17 +1219,17 @@ fn check_step_and_state(
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {
-                    return Ok(Some(("invariant evaluation error", name.clone())));
+                    return Ok(Some(("invariant evaluation error", inv.name.clone())));
                 }
                 Err(u) => return Err(u),
             }
         }
         m.level.set(cur_level);
         let cx = Ctx::succ(Some(cur), St::Full(next));
-        for (name, prop) in &prog.action_props {
-            match m.eval(prop, &None, &cx) {
+        for prop in &props.action_props {
+            match m.eval(prop.expr, &prop.env, &cx) {
                 Ok(Value::Bool(true)) => {}
-                Ok(Value::Bool(false)) => return Ok(Some(("action property", name.clone()))),
+                Ok(Value::Bool(false)) => return Ok(Some(("action property", prop.name.clone()))),
                 Ok(_)
                 | Err(
                     Fault::Eval(_)
@@ -1232,7 +1238,7 @@ fn check_step_and_state(
                     | Fault::Overflow(_)
                     | Fault::Assert(_),
                 ) => {
-                    return Ok(Some(("property evaluation error", name.clone())));
+                    return Ok(Some(("property evaluation error", prop.name.clone())));
                 }
                 Err(u) => return Err(u),
             }

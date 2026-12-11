@@ -251,6 +251,12 @@ pub enum TemporalFailure {
     ActionForm,
     /// `x \div 0` in a constant part, `EC.TLC_MODULE_DIVISION_BY_ZERO`
     DivisionByZero,
+    /// Non-terminating recursive temporal operator during tableau construction,
+    /// `EC.SYSTEM_STACK_OVERFLOW` (exit 255)
+    StackOverflow,
+    /// Temporal formula TLC rejects during spec/liveness processing (e.g., `[]P` of a state
+    /// predicate in SPECIFICATION), `EC.TLC_LIVE_CANNOT_HANDLE_FORMULA` (exit 255)
+    CannotHandleFormula(String),
     /// Any other error, which TLC reports as an EvalException
     Eval(String),
 }
@@ -259,8 +265,8 @@ impl Serialize for TemporalFailure {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         use serde::ser::SerializeMap;
         let detail = match self {
-            Self::NotBoolean(e) | Self::Eval(e) => Some(e.as_str()),
-            Self::ActionForm | Self::DivisionByZero => None,
+            Self::NotBoolean(e) | Self::CannotHandleFormula(e) | Self::Eval(e) => Some(e.as_str()),
+            Self::ActionForm | Self::DivisionByZero | Self::StackOverflow => None,
         };
         let mut map = serializer.serialize_map(Some(if detail.is_some() { 2 } else { 1 }))?;
         map.serialize_entry("kind", self.abi_kind().as_wire())?;
@@ -290,6 +296,11 @@ impl<'de> Deserialize<'de> for TemporalFailure {
                 .ok_or_else(|| serde::de::Error::missing_field("detail")),
             warpspec_abi::TemporalFailureKind::ActionForm => Ok(Self::ActionForm),
             warpspec_abi::TemporalFailureKind::DivisionByZero => Ok(Self::DivisionByZero),
+            warpspec_abi::TemporalFailureKind::StackOverflow => Ok(Self::StackOverflow),
+            warpspec_abi::TemporalFailureKind::CannotHandleFormula => w
+                .detail
+                .map(Self::CannotHandleFormula)
+                .ok_or_else(|| serde::de::Error::missing_field("detail")),
             warpspec_abi::TemporalFailureKind::Eval => w
                 .detail
                 .map(Self::Eval)
@@ -303,12 +314,19 @@ impl TemporalFailure {
     const ACTION_FORM: &str =
         "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
     const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
+    const STACK_OVERFLOW: &str = "This was a Java StackOverflowError. It was probably the result\n\
+        of an incorrect recursive function definition that caused TLC to enter\n\
+        an infinite loop when trying to compute the function or its application\n\
+        to an element in its putative domain.";
+    const CANNOT_HANDLE_FORMULA: &str = "TLC cannot handle the temporal formula ";
 
     pub const fn abi_kind(&self) -> warpspec_abi::TemporalFailureKind {
         match self {
             Self::NotBoolean(_) => warpspec_abi::TemporalFailureKind::NotBoolean,
             Self::ActionForm => warpspec_abi::TemporalFailureKind::ActionForm,
             Self::DivisionByZero => warpspec_abi::TemporalFailureKind::DivisionByZero,
+            Self::StackOverflow => warpspec_abi::TemporalFailureKind::StackOverflow,
+            Self::CannotHandleFormula(_) => warpspec_abi::TemporalFailureKind::CannotHandleFormula,
             Self::Eval(_) => warpspec_abi::TemporalFailureKind::Eval,
         }
     }
@@ -319,6 +337,8 @@ impl TemporalFailure {
             Self::NotBoolean(e) => format!("{}{e}", Self::NOT_BOOLEAN),
             Self::ActionForm => Self::ACTION_FORM.to_string(),
             Self::DivisionByZero => Self::DIVISION_BY_ZERO.to_string(),
+            Self::StackOverflow => Self::STACK_OVERFLOW.to_string(),
+            Self::CannotHandleFormula(loc) => format!("{}{loc}", Self::CANNOT_HANDLE_FORMULA),
             Self::Eval(m) => m.clone(),
         }
     }
@@ -390,6 +410,8 @@ mod tests {
             TemporalFailure::NotBoolean("42".into()),
             TemporalFailure::ActionForm,
             TemporalFailure::DivisionByZero,
+            TemporalFailure::StackOverflow,
+            TemporalFailure::CannotHandleFormula("line 1, col 1 of module M".into()),
             TemporalFailure::Eval("boom".into()),
         ] {
             let v = serde_json::to_value(&failure).unwrap();

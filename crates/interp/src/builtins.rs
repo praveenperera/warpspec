@@ -687,6 +687,14 @@ impl<'p> Machine<'p> {
                         }
                     }
                 }
+                // TLC's `TLCGet("distinct")` reads `TLCGlobals.mainChecker.getDistinctStatesGenerated()`
+                // (`theFPSet.size()`), which is only available during a BFS model check
+                Value::Str(s) if s.as_str() == "distinct" => match self.distinct.get() {
+                    Some(n) => int(i64::try_from(n).unwrap_or(i64::MAX), || {
+                        "the value of TLCGet(\"distinct\")".to_string()
+                    }),
+                    None => Err(Fault::unsupported("TLCGet(\"distinct\")")),
+                },
                 v @ Value::Str(_) => Err(Fault::unsupported(format!("TLCGet({v})"))),
                 v => Err(invalid_get_key(&v)),
             },

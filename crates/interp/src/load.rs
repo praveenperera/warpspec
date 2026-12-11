@@ -109,19 +109,22 @@ pub struct Program {
     pub(crate) spec_checks: Vec<SpecConstant>,
     /// The next-state action
     pub(crate) next: Expr,
-    /// The cfg's INVARIANTs, then each `[]P` of a PROPERTY, with the name a violation reports
+    /// The cfg's INVARIANTs, in cfg order
     pub(crate) invariants: Vec<(String, Expr)>,
     /// The cfg's INVARIANTs, then its PROPERTYs, that are constant definitions TLC computes
     /// at startup, which fail the cfg when the value computed is FALSE
     pub(crate) constant_checks: Vec<ConstantCheck>,
-    /// Each state predicate a PROPERTY conjoins outside `[]`, which TLC checks on the initial
-    /// states, with the PROPERTY's name
-    pub(crate) init_props: Vec<(String, Expr)>,
-    /// Each `[][A]_v` of a PROPERTY as `[A]_v`, which TLC checks on every step it generates,
-    /// with the PROPERTY's name
-    pub(crate) action_props: Vec<(String, Expr)>,
-    /// Each conjunct of a PROPERTY that only the liveness pass decides, in the cfg's order
-    pub(crate) temporal: Vec<TemporalPart>,
+    /// The cfg's PROPERTY parts, in cfg order, resolved into invariants, initial predicates,
+    /// action properties, and temporal formulas once startup has run
+    pub(crate) prop_parts: Vec<PropPart>,
+    /// Source locations of heap-allocated `And` conjuncts and `\A` bodies reachable from
+    /// `PropPart::Opaque`, keyed by `&Expr as *const Expr as usize`
+    pub(crate) prop_locs: HashMap<usize, String>,
+    /// Source names of `CallLocal` / `Local` sites reachable from `PropPart::Opaque` (operator
+    /// parameter names as TLC's `processConfigProps` threads them), keyed by `&Expr as *const Expr as usize`
+    pub(crate) prop_call_names: HashMap<usize, String>,
+    /// Whether `--skip-liveness` is active (only `[]P` invariants from PROPERTYs are checked)
+    pub(crate) skip_liveness: bool,
     /// The SPECIFICATION's fairness conjuncts, which the liveness pass reads; none for INIT and
     /// NEXT
     pub(crate) fairness: Vec<Expr>,
@@ -298,6 +301,9 @@ pub(crate) enum SpecConstant {
     /// A LET definition TLC reads as the value of its body, a numeral or a string, which
     /// startup gave the literal: no Boolean, so not a spec, by the name the spec gives it
     Equals(String, Value),
+    /// `[]P` in SPECIFICATION where `P` is a SANY `OpApplNode` at constant or state level
+    /// (`SpecProcessor.processConfigSpec`, `EC.TLC_LIVE_CANNOT_HANDLE_FORMULA`, exit 255)
+    CannotHandleFormula { spec: String, loc: String },
 }
 
 /// How TLC reads a conjunct of the SPECIFICATION that is not temporal, through the LETs and
@@ -354,18 +360,36 @@ fn spec_bind<'b>(up: SpecScope<'b>, bound: SpecBound<'b>) -> SpecScope<'b> {
     Some(Rc::new(SpecFrame { bound, up }))
 }
 
-/// A conjunct of a PROPERTY beyond `[]P`, `[][A]_v` and state predicates
-pub(crate) struct TemporalPart {
-    /// The PROPERTY's name, which a violation reports
-    pub(crate) property: String,
-    /// Whether it is the PROPERTY's whole formula, through definitions without parameters,
-    /// rather than one of the conjuncts a conjunction holds
-    pub(crate) whole: bool,
-    /// Whether the formula was wrapped in an `Ast::Label` (`L :: e`), which TLC's
-    /// `SpecProcessor.processConfigProps` routes directly to `impliedTemporalVec` without
-    /// hoisting `[]P` or splitting conjunctions
-    pub(crate) labeled: bool,
-    pub(crate) expr: Expr,
+/// One part of a cfg PROPERTY, in cfg order, ready to be resolved after startup
+pub(crate) enum PropPart {
+    /// `[]P` for a state predicate P, checked on every state as an invariant
+    Always { name: String, expr: Expr },
+    /// A state predicate, checked on the initial states
+    Init { name: String, expr: Expr },
+    /// `[A]_v` of a `[][A]_v`, checked on every transition
+    Action { name: String, expr: Expr },
+    /// A temporal conjunct checked over the state graph
+    Live { property: String, expr: Expr },
+    /// A conjunct under a quantifier, LET, or operator call, resolved by
+    /// `SpecProcessor.processConfigProps` rules once startup has run
+    Opaque {
+        property: String,
+        name: String,
+        whole: bool,
+        expr: Box<Expr>,
+    },
+}
+
+impl PropPart {
+    pub(crate) fn expr(&self) -> &Expr {
+        match self {
+            Self::Always { expr, .. }
+            | Self::Init { expr, .. }
+            | Self::Action { expr, .. }
+            | Self::Live { expr, .. } => expr,
+            Self::Opaque { expr, .. } => expr,
+        }
+    }
 }
 
 /// An INVARIANT, PROPERTY, CONSTRAINT or ACTION_CONSTRAINT that TLC checks at startup as it
@@ -432,10 +456,12 @@ enum Part<'a> {
     /// is the PROPERTY's whole formula, and whether it was wrapped in `Ast::Label`
     Live(bool, bool, &'a Ast),
     /// A conjunct under a quantifier, an operator's application, a LET or another form the
-    /// split does not see through, which may hold a `[]P` TLC checks as an invariant even
-    /// with liveness skipped; with liveness on, the liveness pass reads it, and refuses a
-    /// `[]P`, `[][A]_v` or state predicate it finds inside, and whether it is the whole formula
-    Opaque(bool, &'a Ast),
+    /// split does not see through, resolved at startup by `SpecProcessor.processConfigProps`
+    Opaque {
+        name: String,
+        whole: bool,
+        ast: &'a Ast,
+    },
 }
 
 /// TLC's default `-maxSetSize` limit (`TLCGlobals.setBound`) on constructed sets
@@ -540,8 +566,9 @@ pub enum AfterAssigned {
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
 type L<T> = Result<T, Stop>;
 
-/// A SPECIFICATION's initial predicates, next-state action and fairness conjuncts
-type SpecParts<'b> = (Vec<&'b Ast>, &'b Ast, Vec<&'b Ast>);
+/// A SPECIFICATION's initial predicates, next-state action (or `None` when a `[]P` refusal
+/// stops `processConfigSpec` early), fairness conjuncts, and optional `[]P` refusal location
+type SpecParts<'b> = (Vec<&'b Ast>, Option<&'b Ast>, Vec<&'b Ast>, Option<String>);
 
 fn unsupported(why: impl Into<String>) -> Stop {
     Stop::Unsupported(why.into())
@@ -2374,6 +2401,8 @@ impl<'a> Loader<'a> {
                     },
                 };
                 let read_once = crate::compile::read_once(&body, params);
+                let recursive = self.reaches(&d.name, &d.body, &mut HashSet::new(), 0);
+                let library = self.library_def(id as OpId);
                 OpDef {
                     name: d.name.clone(),
                     params: params.clone(),
@@ -2386,6 +2415,8 @@ impl<'a> Loader<'a> {
                     subst: None,
                     state_memo: None,
                     uses_cfg_replace,
+                    recursive,
+                    library,
                 }
             })
             .collect();
@@ -2493,7 +2524,7 @@ impl<'a> Loader<'a> {
                             "the SPECIFICATION {s} named in the cfg, which the spec does not define"
                         ))
                     })?;
-                let (conjuncts, next, fair) = self.spec_parts(&d.body)?;
+                let (conjuncts, next, fair, spec_err) = self.spec_parts(&d.body)?;
                 fairness = fair.into_iter().map(top).collect();
                 let mut inits = Vec::new();
                 for a in conjuncts {
@@ -2511,9 +2542,15 @@ impl<'a> Loader<'a> {
                     })
                     .collect();
                 spec_next_name = match next {
-                    Ast::Ident(n) => Some(n.clone()),
+                    Some(Ast::Ident(n)) => Some(n.clone()),
                     _ => None,
                 };
+                if let Some(loc) = spec_err {
+                    spec_checks.push(SpecConstant::CannotHandleFormula {
+                        spec: s.name.clone(),
+                        loc,
+                    });
+                }
                 // TLC reports a missing initial predicate once it has checked the constant
                 // conjuncts, so the check does
                 // each conjunct compiled where it is written, which decides what an ENABLED in
@@ -2523,7 +2560,11 @@ impl<'a> Loader<'a> {
                     1 => Some(top(inits[0])),
                     _ => Some(Expr::And(inits.into_iter().map(top).collect())),
                 };
-                (init, top(next))
+                let next_expr = match next {
+                    Some(n) => top(n),
+                    None => Expr::Lit(Value::FALSE),
+                };
+                (init, next_expr)
             }
             (None, Some(i), Some(n)) => {
                 let (init, next) = (named("INIT", i)?, named("NEXT", n)?);
@@ -2678,8 +2719,8 @@ impl<'a> Loader<'a> {
         };
         let mut notes = Vec::new();
         let mut unchecked = Vec::new();
-        let (mut init_props, mut action_props) = (Vec::new(), Vec::new());
-        let mut temporal = Vec::new();
+        let mut prop_parts = Vec::new();
+        let mut opaque_asts: Vec<(&Ast, usize)> = Vec::new();
         for n in &cfg.properties {
             if let Some(check) = valued_check(CheckKind::Property, n) {
                 constant_checks.extend(check);
@@ -2710,13 +2751,6 @@ impl<'a> Loader<'a> {
             };
             let mut parts = Vec::new();
             self.safety_parts(n.as_str(), &d.body, true, &mut parts, 0)?;
-            if opts.skip_liveness && parts.iter().any(|p| matches!(p, Part::Opaque(..))) {
-                return Err(unsupported(format!(
-                    "the PROPERTY {n}, which conjoins a temporal formula under a quantifier, \
-                     an operator's arguments or a LET, whose invariants TLC checks scoped as \
-                     written"
-                )));
-            }
             // TLC computes a constant conjunct of a PROPERTY as it builds the tableau, drops
             // it where TRUE and refuses the spec where it is anything else, rather than check
             // it on the initial states
@@ -2729,7 +2763,8 @@ impl<'a> Loader<'a> {
                     "the PROPERTY {n}, which conjoins a constant TLC computes building its tableau"
                 )));
             }
-            if opts.skip_liveness {
+            let has_opaque = parts.iter().any(|p| matches!(p, Part::Opaque { .. }));
+            if opts.skip_liveness && !has_opaque {
                 // only []P stays checked, as an invariant; initial, action and temporal
                 // conjuncts are left to a check with liveness on, as the compiled tier does
                 if parts.iter().any(|p| !matches!(p, Part::Always(..))) {
@@ -2740,56 +2775,69 @@ impl<'a> Loader<'a> {
                     continue;
                 }
             }
-            let (mut always, mut inits, mut actions) = (Vec::new(), Vec::new(), Vec::new());
-            let mut temporal_here = 0;
+            let (mut n_always, mut n_inits, mut n_actions, mut n_temporal) = (0, 0, 0, 0);
             for part in parts {
-                let (name, e, most, out) = match part {
-                    Part::Always(name, p) => (name, top(p), Level::State, &mut always),
-                    Part::Init(name, p) => (name, top(p), Level::State, &mut inits),
-                    Part::Action(name, a) => (name, top(a), Level::Action, &mut actions),
-                    Part::Live(whole, labeled, a) => {
-                        temporal.push(TemporalPart {
+                match part {
+                    Part::Always(name, p) => {
+                        let e = top(p);
+                        if level(&e) > Level::State {
+                            return Err(liveness());
+                        }
+                        prop_parts.push(PropPart::Always { name, expr: e });
+                        n_always += 1;
+                    }
+                    Part::Init(name, p) => {
+                        let e = top(p);
+                        if level(&e) > Level::State {
+                            return Err(liveness());
+                        }
+                        prop_parts.push(PropPart::Init { name, expr: e });
+                        n_inits += 1;
+                    }
+                    Part::Action(name, a) => {
+                        let e = top(a);
+                        if level(&e) > Level::Action {
+                            return Err(liveness());
+                        }
+                        prop_parts.push(PropPart::Action { name, expr: e });
+                        n_actions += 1;
+                    }
+                    Part::Live(_whole, _labeled, a) => {
+                        prop_parts.push(PropPart::Live {
                             property: n.name.clone(),
-                            whole,
-                            labeled,
                             expr: top(a),
                         });
-                        temporal_here += 1;
-                        continue;
+                        n_temporal += 1;
                     }
-                    Part::Opaque(whole, a) => {
-                        temporal.push(TemporalPart {
+                    Part::Opaque { name, whole, ast } => {
+                        let expr = Box::new(top(ast));
+                        opaque_asts.push((ast, prop_parts.len()));
+                        prop_parts.push(PropPart::Opaque {
                             property: n.name.clone(),
+                            name,
                             whole,
-                            labeled: false,
-                            expr: top(a),
+                            expr,
                         });
-                        temporal_here += 1;
-                        continue;
+                        n_temporal += 1;
                     }
-                };
-                if level(&e) > most {
-                    return Err(liveness());
                 }
-                out.push((name, e));
             }
-            let mut how = Vec::new();
-            if !always.is_empty() {
-                how.push("[]P checked as an invariant");
+            if !has_opaque {
+                let mut how = Vec::new();
+                if n_always > 0 {
+                    how.push("[]P checked as an invariant");
+                }
+                if n_inits > 0 {
+                    how.push("state predicate checked on the initial states");
+                }
+                if n_actions > 0 {
+                    how.push("[][A]_v checked on every step");
+                }
+                if n_temporal > 0 {
+                    how.push("temporal formula checked over the state graph");
+                }
+                notes.push(format!("PROPERTY {n}: {}", how.join(", ")));
             }
-            if !inits.is_empty() {
-                how.push("state predicate checked on the initial states");
-            }
-            if !actions.is_empty() {
-                how.push("[][A]_v checked on every step");
-            }
-            if temporal_here > 0 {
-                how.push("temporal formula checked over the state graph");
-            }
-            notes.push(format!("PROPERTY {n}: {}", how.join(", ")));
-            invariants.extend(always);
-            init_props.extend(inits);
-            action_props.extend(actions);
         }
         if !unchecked.is_empty() {
             notes.push(format!(
@@ -3015,9 +3063,10 @@ impl<'a> Loader<'a> {
                 .map(|(op, _)| &op.body)
                 .collect();
             all.extend(init.iter().chain([&next]));
-            for list in [&invariants, &init_props, &action_props, &assumes] {
+            for list in [&invariants, &assumes] {
                 all.extend(list.iter().map(|(_, e)| e));
             }
+            all.extend(prop_parts.iter().map(PropPart::expr));
             all.extend(constraints.iter().chain(&action_constraints));
             all.extend(view.iter().chain(&symmetry));
             record_order(&all, &self.interner)
@@ -3070,6 +3119,19 @@ impl<'a> Loader<'a> {
             constraints: cfg.constraints.is_empty().then_some(Vec::new()),
         };
 
+        let mut prop_locs = HashMap::new();
+        let mut prop_call_names = HashMap::new();
+        if !opaque_asts.is_empty() {
+            for (d, op) in self.defs.iter().zip(&ops) {
+                self.record_prop_meta(&d.body, &op.body, &mut prop_locs, &mut prop_call_names);
+            }
+            for (ast, idx) in opaque_asts {
+                if let PropPart::Opaque { expr, .. } = &prop_parts[idx] {
+                    self.record_prop_meta(ast, expr, &mut prop_locs, &mut prop_call_names);
+                }
+            }
+        }
+
         let Loader {
             interner,
             var_names,
@@ -3080,6 +3142,10 @@ impl<'a> Loader<'a> {
         let runtime = ops.iter().any(|op| calls_runtime(&op.body))
             || init.iter().chain([&next]).any(calls_runtime)
             || invariants.iter().any(|(_, e)| calls_runtime(e))
+            || prop_parts
+                .iter()
+                .filter(|p| matches!(p, PropPart::Always { .. } | PropPart::Opaque { .. }))
+                .any(|p| calls_runtime(p.expr()))
             || constraints
                 .iter()
                 .chain(&action_constraints)
@@ -3102,7 +3168,12 @@ impl<'a> Loader<'a> {
                 .chain([&next])
                 .chain(&view)
                 .chain(&fairness)
-                .chain(temporal.iter().map(|t| &t.expr))
+                .chain(
+                    prop_parts
+                        .iter()
+                        .filter(|p| matches!(p, PropPart::Live { .. } | PropPart::Opaque { .. }))
+                        .map(PropPart::expr),
+                )
                 .any(|e| expr_reaches(e, &hit, leaf))
         };
         let uses_trace = {
@@ -3111,13 +3182,11 @@ impl<'a> Loader<'a> {
             init.iter()
                 .chain([&next])
                 .chain(invariants.iter().map(|(_, e)| e))
-                .chain(init_props.iter().map(|(_, e)| e))
-                .chain(action_props.iter().map(|(_, e)| e))
+                .chain(prop_parts.iter().map(PropPart::expr))
                 .chain(&constraints)
                 .chain(&action_constraints)
                 .chain(&view)
                 .chain(&fairness)
-                .chain(temporal.iter().map(|t| &t.expr))
                 .any(|e| expr_reaches(e, &hit, leaf))
         };
         let uses_pick_successor = {
@@ -3126,13 +3195,11 @@ impl<'a> Loader<'a> {
             init.iter()
                 .chain([&next])
                 .chain(invariants.iter().map(|(_, e)| e))
-                .chain(init_props.iter().map(|(_, e)| e))
-                .chain(action_props.iter().map(|(_, e)| e))
+                .chain(prop_parts.iter().map(PropPart::expr))
                 .chain(&constraints)
                 .chain(&action_constraints)
                 .chain(&view)
                 .chain(&fairness)
-                .chain(temporal.iter().map(|t| &t.expr))
                 .any(|e| expr_reaches(e, &hit, leaf))
         };
         let uses_random_search = {
@@ -3155,10 +3222,7 @@ impl<'a> Loader<'a> {
             true => OnFull::Stop,
             false => OnFull::EndOfLevel,
         };
-        let slots = (init_props.is_empty() && action_props.is_empty())
-            .then_some(opts.slots)
-            .flatten()
-            .map(|max| SlotBound { max, on_full });
+        let slots = opts.slots.map(|max| SlotBound { max, on_full });
         let interned_at_load = interner.ranked();
         Ok(Program {
             record_order,
@@ -3185,9 +3249,10 @@ impl<'a> Loader<'a> {
             invariants,
             spec_checks,
             constant_checks,
-            init_props,
-            action_props,
-            temporal,
+            prop_parts,
+            prop_locs,
+            prop_call_names,
+            skip_liveness: opts.skip_liveness,
             fairness,
             constraints,
             conjuncts,
@@ -3240,16 +3305,20 @@ impl<'a> Loader<'a> {
     /// SPECIFICATION `Init /\ [][Next]_v /\ fairness`, through definitions without parameters
     fn spec_parts<'b>(&'b self, body: &'b Ast) -> L<SpecParts<'b>> {
         let mut parts = (Vec::new(), None, Vec::new());
-        self.walk_spec(body, &mut parts, 0)?;
+        let mut spec_err = None;
+        self.walk_spec(body, &mut parts, &mut spec_err, 0)?;
         let (inits, next, fair) = parts;
-        let next = next.ok_or_else(|| unsupported("a SPECIFICATION with no [][Next]_vars"))?;
-        Ok((inits, next, fair))
+        if spec_err.is_none() && next.is_none() {
+            return Err(unsupported("a SPECIFICATION with no [][Next]_vars"));
+        }
+        Ok((inits, next, fair, spec_err))
     }
 
     fn walk_spec<'b>(
         &'b self,
         a: &'b Ast,
         parts: &mut (Vec<&'b Ast>, Option<&'b Ast>, Vec<&'b Ast>),
+        spec_err: &mut Option<String>,
         depth: u32,
     ) -> L<()> {
         if depth > MAX_SPLIT_DEPTH {
@@ -3257,15 +3326,37 @@ impl<'a> Loader<'a> {
         }
         let (inits, next, fair) = parts;
         match a {
-            Ast::And(xs) => xs
-                .iter()
-                .try_for_each(|x| self.walk_spec(x, parts, depth + 1)),
+            Ast::And(xs) => {
+                for x in xs {
+                    self.walk_spec(x, parts, spec_err, depth + 1)?;
+                    if spec_err.is_some() {
+                        break;
+                    }
+                }
+                Ok(())
+            }
             Ast::Temporal("[]", xs) => match xs.as_slice() {
                 [Ast::BoxAction(n, _)] => {
                     if next.is_some() {
                         return Err(unsupported("a SPECIFICATION with two [][Next]_vars parts"));
                     }
                     *next = Some(&**n);
+                    Ok(())
+                }
+                // TLC rejects `[]P` in SPECIFICATION when `P` is a SANY `OpApplNode` at
+                // constant or state level (`SpecProcessor.processConfigSpec`,
+                // `EC.TLC_LIVE_CANNOT_HANDLE_FORMULA`, exit 255). Stop walking further
+                // conjuncts so preceding constant checks still run first in TLC order.
+                [inner]
+                    if !matches!(
+                        inner,
+                        Ast::Num(_) | Ast::Str(_) | Ast::At | Ast::Label(_) | Ast::Let(..)
+                    ) && self.spec_level(inner, &None) <= Level::State =>
+                {
+                    let loc = self
+                        .locate(inner)
+                        .unwrap_or_else(|| "[]P in SPECIFICATION".into());
+                    *spec_err = Some(loc);
                     Ok(())
                 }
                 [inner] if self.has_temporal(inner) => {
@@ -3275,10 +3366,19 @@ impl<'a> Loader<'a> {
                     fair.push(a);
                     Ok(())
                 }
-                _ => Err(unsupported(
-                    "[] of something other than [Next]_vars in SPECIFICATION",
-                )),
+                // Non-OpApplNode state/constant operand (`[]LET ...`, `[]L:: ...`): TLC adds
+                // it to `temporalVec`, which is ignored when no temporal PROPERTY is checked.
+                _ => {
+                    fair.push(a);
+                    Ok(())
+                }
             },
+            // ENABLED makes a state predicate, which TLC conjoins into Init
+            // (`SpecProcessor.processConfigSpec` falls through to `getLevelBound <= 1`)
+            Ast::Temporal("ENABLED", _) => {
+                inits.push(a);
+                Ok(())
+            }
             Ast::Temporal("WF" | "SF" | "<>" | "~>", _) => {
                 fair.push(a);
                 Ok(())
@@ -3288,7 +3388,7 @@ impl<'a> Loader<'a> {
             ))),
             Ast::Ident(n) if self.spec_def(n).is_some_and(|d| self.has_temporal(&d.body)) => {
                 let d = self.spec_def(n).expect("checked just above");
-                self.walk_spec(&d.body, parts, depth + 1)
+                self.walk_spec(&d.body, parts, spec_err, depth + 1)
             }
             _ if self.has_temporal(a) => {
                 fair.push(a);
@@ -3534,7 +3634,11 @@ impl<'a> Loader<'a> {
                 {
                     out.push(Part::Live(whole, true, inner));
                 } else {
-                    out.push(Part::Opaque(whole, a));
+                    out.push(Part::Opaque {
+                        name: name.to_string(),
+                        whole,
+                        ast: a,
+                    });
                 }
             }
             // TLC names each conjunct by where it is written (SpecProcessor.processConfigProps)
@@ -3580,16 +3684,88 @@ impl<'a> Loader<'a> {
             // TLC splits a conjunction an applied operator holds into conjuncts, through its
             // arguments, and stops on one it holds as FALSE ("The spec is trivially false"),
             // which checking the application as one predicate would not
-            Ast::Apply(..) if self.applies_a_conjunction(a, 0) => out.push(Part::Opaque(whole, a)),
+            Ast::Apply(..) if self.applies_a_conjunction(a, 0) => out.push(Part::Opaque {
+                name: name.to_string(),
+                whole,
+                ast: a,
+            }),
             _ if self.state_level(a) => match self.init_name(name, a, &None, 0) {
                 Some(by) => out.push(Part::Init(by, a)),
-                None => out.push(Part::Opaque(whole, a)),
+                None => out.push(Part::Opaque {
+                    name: name.to_string(),
+                    whole,
+                    ast: a,
+                }),
             },
             // TLC expands `\A k \in S: [](x # k)`, `Check(0)` and `LET P == .. IN []P`
-            // into the invariants they hold, scoped as written, which the split does not
-            _ => out.push(Part::Opaque(whole, a)),
+            // into the invariants they hold, scoped as written
+            _ => out.push(Part::Opaque {
+                name: name.to_string(),
+                whole,
+                ast: a,
+            }),
         }
         Ok(())
+    }
+
+    /// Records source locations of heap-allocated `And` conjuncts and `\A` bodies, plus the
+    /// source names of `CallLocal` / `Local` sites (formal operator parameter names), so
+    /// runtime `processConfigProps` reports TLC's exact names on violation
+    fn record_prop_meta(
+        &self,
+        a: &Ast,
+        e: &Expr,
+        locs: &mut HashMap<usize, String>,
+        call_names: &mut HashMap<usize, String>,
+    ) {
+        match (a, e) {
+            (Ast::And(xs), Expr::And(exs)) => {
+                for (x, ex) in xs.iter().zip(exs) {
+                    if let Some(loc) = self.locate(x) {
+                        locs.insert(ex as *const Expr as usize, loc);
+                    }
+                    self.record_prop_meta(x, ex, locs, call_names);
+                }
+            }
+            (Ast::Quant(true, _, body), Expr::Quant(true, _, e_body)) => {
+                if let Some(loc) = self.locate(body) {
+                    locs.insert(&**e_body as *const Expr as usize, loc);
+                }
+                self.record_prop_meta(body, e_body, locs, call_names);
+            }
+            (Ast::Let(defs, body), Expr::Let(e_let, e_body)) => {
+                for (d, ed) in defs.iter().zip(&e_let.defs) {
+                    self.record_prop_meta(&d.body, &ed.body, locs, call_names);
+                }
+                self.record_prop_meta(body, e_body, locs, call_names);
+            }
+            (Ast::Label(inner), Expr::Label(e_inner)) => {
+                self.record_prop_meta(inner, e_inner, locs, call_names);
+            }
+            (Ast::Apply(n, args), Expr::CallLocal(_, e_args)) => {
+                call_names.insert(e as *const Expr as usize, n.clone());
+                for (arg, e_arg) in args.iter().zip(e_args) {
+                    self.record_prop_meta(arg, e_arg, locs, call_names);
+                }
+            }
+            (Ast::Ident(n), Expr::Local(_)) => {
+                call_names.insert(e as *const Expr as usize, n.clone());
+            }
+            (Ast::Apply(_, args), Expr::Call(_, e_args)) => {
+                for (arg, e_arg) in args.iter().zip(e_args) {
+                    self.record_prop_meta(arg, e_arg, locs, call_names);
+                }
+            }
+            (Ast::Lambda(_, body), Expr::Lambda(lam)) => {
+                self.record_prop_meta(body, &lam.body, locs, call_names);
+            }
+            (Ast::Temporal(_, xs), Expr::Temporal(_, exs)) => {
+                for (x, ex) in xs.iter().zip(exs) {
+                    self.record_prop_meta(x, ex, locs, call_names);
+                }
+            }
+            _ => {}
+        }
     }
 
     /// The name TLC reports the state predicate `a` by, a PROPERTY conjunct it reached under

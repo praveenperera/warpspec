@@ -33,7 +33,7 @@ use crate::memory::{BudgetedVec, Gate};
 use crate::value::Value;
 
 use formula::Check;
-pub(crate) use formula::Plan;
+pub(crate) use formula::{Plan, PlanError, ResolvedProps, resolve_props};
 pub(crate) use graph::Recorder;
 use product::{Stems, view_refusal};
 

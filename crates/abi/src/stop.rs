@@ -288,6 +288,8 @@ pub enum TemporalFailureKind {
     NotBoolean,
     ActionForm,
     DivisionByZero,
+    StackOverflow,
+    CannotHandleFormula,
     Eval,
 }
 
@@ -298,6 +300,8 @@ impl TemporalFailureKind {
             Self::NotBoolean => "not_boolean",
             Self::ActionForm => "action_form",
             Self::DivisionByZero => "division_by_zero",
+            Self::StackOverflow => "stack_overflow",
+            Self::CannotHandleFormula => "cannot_handle_formula",
             Self::Eval => "eval",
         }
     }
@@ -307,6 +311,8 @@ impl TemporalFailureKind {
             "not_boolean" => Some(Self::NotBoolean),
             "action_form" => Some(Self::ActionForm),
             "division_by_zero" => Some(Self::DivisionByZero),
+            "stack_overflow" => Some(Self::StackOverflow),
+            "cannot_handle_formula" => Some(Self::CannotHandleFormula),
             "eval" => Some(Self::Eval),
             _ => None,
         }

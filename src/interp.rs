@@ -1416,9 +1416,26 @@ fn verdict(
             },
             keep_call_stack: KeepCallStack::Kept,
         }),
-        V::TemporalError { property, message } => Verdict::Error(EvalError::Temporal {
+        V::TemporalError { property, failure } => Verdict::Error(EvalError::Temporal {
             property,
-            failure: crate::outcome::TemporalFailure::Eval(message),
+            failure: match failure {
+                warpspec_interp::TableauError::NotBoolean(e) => {
+                    crate::outcome::TemporalFailure::NotBoolean(e)
+                }
+                warpspec_interp::TableauError::ActionForm => {
+                    crate::outcome::TemporalFailure::ActionForm
+                }
+                warpspec_interp::TableauError::DivisionByZero => {
+                    crate::outcome::TemporalFailure::DivisionByZero
+                }
+                warpspec_interp::TableauError::StackOverflow => {
+                    crate::outcome::TemporalFailure::StackOverflow
+                }
+                warpspec_interp::TableauError::CannotHandleFormula(loc) => {
+                    crate::outcome::TemporalFailure::CannotHandleFormula(loc)
+                }
+                warpspec_interp::TableauError::Eval(m) => crate::outcome::TemporalFailure::Eval(m),
+            },
         }),
         V::Continued(failures) => {
             let stop_at = failures

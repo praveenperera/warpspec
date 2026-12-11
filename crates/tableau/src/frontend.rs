@@ -41,6 +41,12 @@ pub enum TableauError {
     /// `x \div 0` in a constant part (`EC.TLC_MODULE_DIVISION_BY_ZERO`), which TLC frames
     /// inside the EvalException it reports as its general error
     DivisionByZero,
+    /// Non-terminating recursive temporal operator during tableau construction
+    /// (`EC.SYSTEM_STACK_OVERFLOW`, exit 255)
+    StackOverflow,
+    /// Temporal formula TLC rejects during spec or liveness processing
+    /// (`EC.TLC_LIVE_CANNOT_HANDLE_FORMULA`, exit 255)
+    CannotHandleFormula(String),
     /// Any other error evaluating a constant part, as the engine words it, which TLC
     /// reports as an EvalException
     Eval(String),
@@ -54,6 +60,13 @@ impl TableauError {
         "Temporal formulas containing actions must be of forms <>[]A or []<>A.";
     /// TLC's words for `DivisionByZero`
     pub const DIVISION_BY_ZERO: &str = "The second argument of \\div is 0.";
+    /// TLC's words for `StackOverflow`
+    pub const STACK_OVERFLOW: &str = "This was a Java StackOverflowError. It was probably the result\n\
+        of an incorrect recursive function definition that caused TLC to enter\n\
+        an infinite loop when trying to compute the function or its application\n\
+        to an element in its putative domain.";
+    /// TLC's words for `CannotHandleFormula`, before the location/formula
+    pub const CANNOT_HANDLE_FORMULA: &str = "TLC cannot handle the temporal formula ";
 }
 
 impl std::fmt::Display for TableauError {
@@ -62,6 +75,8 @@ impl std::fmt::Display for TableauError {
             Self::NotBoolean(e) => write!(f, "{}{e}", Self::NOT_BOOLEAN),
             Self::ActionForm => f.write_str(Self::ACTION_FORM),
             Self::DivisionByZero => f.write_str(Self::DIVISION_BY_ZERO),
+            Self::StackOverflow => f.write_str(Self::STACK_OVERFLOW),
+            Self::CannotHandleFormula(loc) => write!(f, "{}{loc}", Self::CANNOT_HANDLE_FORMULA),
             Self::Eval(m) => f.write_str(m),
         }
     }
@@ -155,6 +170,9 @@ pub trait PropertyHost<'p> {
     type Env: Clone;
     /// The engine's error
     type Error;
+    /// A key identifying a recursive operator call whose repetition on the active
+    /// translation stack proves TLC's `Liveness.astToLive` diverges into a `StackOverflowError`
+    type CallKey: Eq;
 
     /// What `e` is in `env`
     fn shape(&self, e: &'p Self::Node, env: &Self::Env) -> Shape<'p, Self::Node, Self::Binds>;
@@ -193,6 +211,11 @@ pub trait PropertyHost<'p> {
         _env: &Self::Env,
     ) -> Result<(), Self::Error> {
         Ok(())
+    }
+    /// If `e` in `env` is a call to a recursive operator whose arguments can be soundly
+    /// equated across calls in `TLCState.Empty`, returns its call key for cycle detection
+    fn recursive_call_key(&self, _e: &'p Self::Node, _env: &Self::Env) -> Option<Self::CallKey> {
+        None
     }
 }
 
@@ -373,6 +396,10 @@ pub struct Translator<'h, 'p, H: PropertyHost<'p>> {
     /// TLC's level of each node below temporal level met so far ([`Self::tlc_level`]), by
     /// node and scope, each holding its scope so no other takes its identity
     tlc_levels: HashMap<(usize, usize), (Level, H::Env)>,
+    /// Active recursive operator calls during `tr` / `fair_in` for provable cycle detection
+    active_calls: Vec<H::CallKey>,
+    /// Active recursive operator calls during `tlc_level` so cycles short-circuit to Temporal
+    active_level_calls: Vec<H::CallKey>,
 }
 
 impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
@@ -382,6 +409,8 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
             host,
             atoms,
             tlc_levels: HashMap::new(),
+            active_calls: Vec::new(),
+            active_level_calls: Vec::new(),
         }
     }
 
@@ -466,15 +495,34 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                 _ => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
             },
             Shape::Param => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
-            _ => match self.host.unfold(e, env) {
-                Ok(Some((b, en))) => {
-                    let l = self.tlc_level(b, &en, d);
-                    wrapped(self, l)
+            _ => {
+                let rec_key = self.host.recursive_call_key(e, env);
+                if let Some(ref k) = rec_key
+                    && self.active_level_calls.contains(k)
+                {
+                    return Level::Temporal;
                 }
-                _ => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
-            },
+                match self.host.unfold(e, env) {
+                    Ok(Some((b, en))) => {
+                        let pushed = if let Some(k) = rec_key {
+                            self.active_level_calls.push(k);
+                            true
+                        } else {
+                            false
+                        };
+                        let l = self.tlc_level(b, &en, d);
+                        if pushed {
+                            self.active_level_calls.pop();
+                        }
+                        wrapped(self, l)
+                    }
+                    _ => bounded(self, self.host.level(e, env, LevelSemantics::SanyLexical)),
+                }
+            }
         };
-        self.tlc_levels.insert(key, (level, env.clone()));
+        if self.active_level_calls.is_empty() {
+            self.tlc_levels.insert(key, (level, env.clone()));
+        }
         level
     }
 
@@ -700,14 +748,34 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                      which TLC cannot handle"
                 )));
             }
-            _ => match self.host.unfold(e, env)? {
-                Some((b, en)) => self.tr(name, b, &en, d)?,
-                None => {
-                    return Err(self.host.refuse(format!(
-                        "PROPERTY {name}: a temporal formula outside the fragment TLC checks"
-                    )));
+            _ => {
+                let rec_key = self.host.recursive_call_key(e, env);
+                if let Some(ref k) = rec_key
+                    && self.active_calls.contains(k)
+                {
+                    return Err(self.host.tableau_error(name, TableauError::StackOverflow));
                 }
-            },
+                match self.host.unfold(e, env)? {
+                    Some((b, en)) => {
+                        let pushed = if let Some(k) = rec_key {
+                            self.active_calls.push(k);
+                            true
+                        } else {
+                            false
+                        };
+                        let res = self.tr(name, b, &en, d);
+                        if pushed {
+                            self.active_calls.pop();
+                        }
+                        res?
+                    }
+                    None => {
+                        return Err(self.host.refuse(format!(
+                            "PROPERTY {name}: a temporal formula outside the fragment TLC checks"
+                        )));
+                    }
+                }
+            }
         })
     }
 
@@ -783,10 +851,30 @@ impl<'h, 'p, H: PropertyHost<'p>> Translator<'h, 'p, H> {
                 });
                 Ok(())
             }
-            _ => match self.host.unfold(e, env)? {
-                Some((b, en)) => self.fair_in(b, &en, fair, assume, d),
-                None => self.assumption(e, env, assume),
-            },
+            _ => {
+                let rec_key = self.host.recursive_call_key(e, env);
+                if let Some(ref k) = rec_key
+                    && self.active_calls.contains(k)
+                {
+                    return Err(self.host.tableau_error(SPEC, TableauError::StackOverflow));
+                }
+                match self.host.unfold(e, env)? {
+                    Some((b, en)) => {
+                        let pushed = if let Some(k) = rec_key {
+                            self.active_calls.push(k);
+                            true
+                        } else {
+                            false
+                        };
+                        let res = self.fair_in(b, &en, fair, assume, d);
+                        if pushed {
+                            self.active_calls.pop();
+                        }
+                        res
+                    }
+                    None => self.assumption(e, env, assume),
+                }
+            }
         }
     }
 
@@ -976,4 +1064,122 @@ pub fn assemble(input: &PlanInput<'_>, tick: &mut dyn FnMut() -> R<()>) -> R<Pro
         schedule,
         tautology,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[derive(Clone, Debug)]
+    enum FakeNode {
+        StateAtom,
+        Eventually(Box<FakeNode>),
+        RecCall(u32),
+        DecCall(u32),
+    }
+
+    struct FakeHost<'p> {
+        loop_body: &'p FakeNode,
+        dec_body: &'p FakeNode,
+        base_body: &'p FakeNode,
+    }
+
+    impl<'p> PropertyHost<'p> for FakeHost<'p> {
+        type Node = FakeNode;
+        type Binds = ();
+        type Env = u32;
+        type Error = TableauError;
+        type CallKey = (u8, u32);
+
+        fn shape(&self, e: &'p FakeNode, _env: &u32) -> Shape<'p, FakeNode, ()> {
+            match e {
+                FakeNode::Eventually(x) => Shape::Eventually(x),
+                FakeNode::StateAtom | FakeNode::RecCall(_) | FakeNode::DecCall(_) => Shape::Other,
+            }
+        }
+
+        fn unfold(
+            &self,
+            e: &'p FakeNode,
+            env: &u32,
+        ) -> Result<Option<(&'p FakeNode, u32)>, TableauError> {
+            match e {
+                FakeNode::RecCall(_) => Ok(Some((self.loop_body, *env))),
+                FakeNode::DecCall(_) => {
+                    if *env == 0 {
+                        Ok(Some((self.base_body, 0)))
+                    } else {
+                        Ok(Some((self.dec_body, env - 1)))
+                    }
+                }
+                _ => Ok(None),
+            }
+        }
+
+        fn level(&self, e: &'p FakeNode, _env: &u32, _sem: LevelSemantics) -> Level {
+            match e {
+                FakeNode::StateAtom => Level::State,
+                FakeNode::Eventually(_) | FakeNode::RecCall(_) | FakeNode::DecCall(_) => {
+                    Level::Temporal
+                }
+            }
+        }
+
+        fn eval_constant(&self, _e: &'p FakeNode, _env: &u32) -> ConstValue {
+            ConstValue::Unknown
+        }
+
+        fn guard(&self, _e: &'p FakeNode, _env: &u32) -> Result<Option<bool>, TableauError> {
+            Ok(None)
+        }
+
+        fn instances(&self, _binds: &'p (), _env: &u32) -> Result<Vec<u32>, TableauError> {
+            Ok(Vec::new())
+        }
+
+        fn scope_id(&self, env: &u32) -> usize {
+            *env as usize
+        }
+
+        fn refuse(&self, msg: String) -> TableauError {
+            TableauError::Eval(msg)
+        }
+
+        fn tableau_error(&self, _name: &str, error: TableauError) -> TableauError {
+            error
+        }
+
+        fn recursive_call_key(&self, e: &'p FakeNode, env: &u32) -> Option<(u8, u32)> {
+            match e {
+                FakeNode::RecCall(id) => Some((*id as u8, *env)),
+                FakeNode::DecCall(id) => Some((*id as u8, *env)),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn recursive_temporal_cycle_reports_stack_overflow_while_terminating_recursion_succeeds() {
+        let loop_body = FakeNode::RecCall(1);
+        let dec_body = FakeNode::DecCall(2);
+        let base_body = FakeNode::Eventually(Box::new(FakeNode::StateAtom));
+        let host = FakeHost {
+            loop_body: &loop_body,
+            dec_body: &dec_body,
+            base_body: &base_body,
+        };
+        let mut atoms = HostAtoms::<FakeHost<'_>>::default();
+        let mut tr = Translator::new(&host, &mut atoms);
+        let cycle = FakeNode::RecCall(1);
+        assert_eq!(
+            tr.formula("Loop", &cycle, &0),
+            Err(TableauError::StackOverflow)
+        );
+
+        let dec = FakeNode::DecCall(2);
+        let tf = tr
+            .formula("Reach", &dec, &5)
+            .expect("terminating recursion must translate without StackOverflow");
+        assert!(matches!(tf, Tf::Eventually(_)));
+    }
 }
