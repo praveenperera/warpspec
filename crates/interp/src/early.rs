@@ -279,8 +279,9 @@ fn op_reads(ops: &[OpDef]) -> Vec<Reads> {
     }
 }
 
-/// The cfg's CONSTRAINTs `constraints`, each a call of a definition, split into their
-/// conjuncts in TLC's order, each marked with what it reads when it may be asked early
+/// The cfg's CONSTRAINTs `constraints` (each a call of a definition, plus any `_Possible!_Track`
+/// calls appended for `_POSSIBLE`), split into their conjuncts in TLC's order, each marked with
+/// what it reads when it may be asked early
 pub(crate) fn conjuncts(ops: &[OpDef], constraints: &[Expr]) -> Vec<Conjunct> {
     let all = op_reads(ops);
     let mut out = Vec::new();
@@ -288,15 +289,14 @@ pub(crate) fn conjuncts(ops: &[OpDef], constraints: &[Expr]) -> Vec<Conjunct> {
         let Expr::Call(id, args) = c else {
             unreachable!("a CONSTRAINT is a call of the definition the cfg names")
         };
-        debug_assert!(args.is_empty());
         let op = &ops[*id as usize];
         let early = |e: &Expr| {
             let r = reads(e, &all);
             r.vars.filter(|_| r.pure).map(|v| v.into_iter().collect())
         };
         match &op.body {
-            // a kept definition is computed once, so it is asked whole
-            Expr::And(xs) if !op.kept && op.params.is_empty() => {
+            // a kept definition is computed once, so it is asked whole; `_Track` calls pass arguments
+            Expr::And(xs) if !op.kept && op.params.is_empty() && args.is_empty() => {
                 for (k, x) in xs.iter().enumerate() {
                     out.push(Conjunct {
                         at: ConjunctAt::Part(*id, k),

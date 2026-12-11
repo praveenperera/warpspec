@@ -50,6 +50,7 @@ const WORKER_STACK: usize = 32 << 20;
 /// Whether `prog` and `limits` are eligible for multi-threaded parallel BFS.
 pub(crate) fn can_parallelize(prog: &Program, limits: &Limits, has_live: bool) -> bool {
     if prog.workers <= 1
+        || prog.possible
         || prog.worker_snapshot.is_none()
         || prog.uses_trace
         || prog.uses_pick_successor

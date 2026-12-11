@@ -388,8 +388,12 @@ fn feature_cell(
                 Continue => Cell::Refused(CONTINUE_PROPERTY),
                 Bfs | Dfid | Simulate | Generate | Conform => Cell::Admitted,
             },
-            // the compiled search writes the log TLC counts the _POSSIBLE predicates over
-            Possible => Cell::Refused("_POSSIBLE"),
+            // tier 0 evaluates `_Possible!_Track` during its single-threaded breadth-first search
+            // and reports the schedule where worker 1 took every step
+            Possible => match mode {
+                Bfs => Cell::Admitted,
+                Continue | Dfid | Simulate | Generate | Conform => Cell::Refused("_POSSIBLE"),
+            },
             // TLC adds each -postCondition's module to the spec's EXTENDS, which tier 0 does not
             PostConditionFlag => Cell::Refused("-postCondition"),
             Checkpoint => Cell::Refused("--checkpoint and --recover"),

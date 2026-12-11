@@ -219,7 +219,10 @@ fn request(opts: &CheckOptions, generate: bool) -> Request {
     let init = opts.generator.init;
     let features = [
         (opts.checkpoint.is_some(), SpecFeature::Checkpoint),
-        (opts.diagnostics.any(), SpecFeature::Diagnostics),
+        (
+            opts.diagnostics.dump.is_some() || opts.diagnostics.coverage,
+            SpecFeature::Diagnostics,
+        ),
         (
             opts.diagnostics.possible_log.is_some(),
             SpecFeature::Possible,
@@ -832,6 +835,7 @@ fn adopt(report: &mut Draft, tried: Draft) {
     report.timings.run_s = tried.timings.run_s;
     report.timings.search_s = tried.timings.search_s;
     report.diagnostics = tried.diagnostics;
+    report.possible_registers = tried.possible_registers;
     report.simulation = tried.simulation;
     report.notes.extend(tried.notes);
     report.tier0 = tried.tier0;
@@ -1299,6 +1303,7 @@ fn run(
             }
         }
     }
+    report.possible_registers = r.possible;
     let v = verdict(r.verdict, &r.stats, opts.generator.ints, opts.no_trace);
     *after = after_check(
         opts,

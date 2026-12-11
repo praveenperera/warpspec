@@ -21,7 +21,10 @@
 //! fingerprints it, so the initial states are counted from Init's own branches. TLC computes
 //! them on its main thread, whose register writes land on every worker, so with N workers
 //! `_Counts`, the sum over the workers, counts each initial state N times; the successors are
-//! split among the workers, which leaves their sum one worker's
+//! split among the workers, which leaves their sum one worker's. Which worker took which step
+//! decides each worker's own register, which `TLCGet("all:named")` reads, so warpspec reports
+//! the schedule where TLC's first worker took every step: its register holds Init's states and
+//! the steps, and every other worker's holds Init's states alone
 //!
 //! TLC evaluates the predicates as it explores, so one that fails to evaluate stops TLC there
 //! with that error, before the state's invariants. On an initial state that is TLC's error
@@ -85,9 +88,121 @@ pub fn preds<'a>(
         .collect()
 }
 
-/// How often each predicate held, in cfg order: None for one TLC never evaluated, which
-/// `_Possible!_Counts` leaves out
-pub type Counts = Vec<Option<u64>>;
+/// How often one predicate held where TLC evaluated it
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Tally {
+    /// On one copy of each of Init's states: TLC computes them on its main thread, whose
+    /// register writes land on every worker, so each worker's register starts from this.
+    /// None when TLC evaluated it on none
+    pub init: Option<u64>,
+    /// On the search's steps, each counted in the register of the worker that took it.
+    /// None when TLC evaluated it on none
+    pub steps: Option<u64>,
+}
+
+/// How often each predicate held, in cfg order, over a run of TLC's `workers`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Counts {
+    tallies: Vec<Tally>,
+    workers: u64,
+}
+
+impl Counts {
+    /// No predicate evaluated yet, for `preds` predicates over TLC's `workers`
+    pub fn new(preds: usize, workers: u64) -> Self {
+        Self {
+            tallies: vec![Tally::default(); preds],
+            workers,
+        }
+    }
+
+    /// Counts held `copies` more times (none when `held` is false) by predicate `p` on
+    /// Init's states, when `init`, or on the search's steps
+    fn bump(&mut self, p: usize, init: bool, held: bool, copies: u64) {
+        let t = &mut self.tallies[p];
+        let c = match init {
+            true => t.init.get_or_insert(0),
+            false => t.steps.get_or_insert(0),
+        };
+        if held {
+            *c = c.saturating_add(copies);
+        }
+    }
+
+    /// `_Possible!_Counts`'s count of predicate `p`, the sum of every worker's register: Init's
+    /// states once on each worker, and each step on one. None for one TLC never evaluated,
+    /// which `_Counts` leaves out
+    pub fn total(&self, p: usize) -> Option<u64> {
+        let t = self.tallies[p];
+        match (t.init, t.steps) {
+            (None, None) => None,
+            (i, s) => Some(
+                i.unwrap_or(0)
+                    .saturating_mul(self.workers)
+                    .saturating_add(s.unwrap_or(0)),
+            ),
+        }
+    }
+
+    /// Predicate `p`'s count in the register of the worker that took every step, when TLC's
+    /// first worker took them all: Init's states and the steps
+    fn explorer(&self, p: usize) -> Option<u64> {
+        let t = self.tallies[p];
+        match (t.init, t.steps) {
+            (None, None) => None,
+            (i, s) => Some(i.unwrap_or(0).saturating_add(s.unwrap_or(0))),
+        }
+    }
+
+    /// Predicate `p`'s count in the register of a worker that took no step: Init's states
+    fn idle(&self, p: usize) -> Option<u64> {
+        self.tallies[p].init
+    }
+
+    /// Reconstructs per-predicate tallies from tier 0's `"s:_possible"` register snapshots:
+    /// `explorer` holds Init's states plus all steps taken during the search, and `idle` holds
+    /// Init's states alone (as written on TLC's main thread)
+    pub fn from_registers(
+        preds: &[Pred],
+        workers: u64,
+        explorer: Option<&std::collections::BTreeMap<String, u64>>,
+        idle: Option<&std::collections::BTreeMap<String, u64>>,
+    ) -> Result<Self, Uncounted> {
+        let known: HashSet<&str> = preds.iter().map(|p| p.name.as_str()).collect();
+        for (which, map) in [("explorer", explorer), ("idle", idle)] {
+            if let Some(m) = map
+                && let Some(extra) = m.keys().find(|k| !known.contains(k.as_str()))
+            {
+                return Err(Uncounted::Inexact(format!(
+                    "tier 0's _POSSIBLE {which} register held unexpected key \"{extra}\""
+                )));
+            }
+        }
+        let mut counts = Self::new(preds.len(), workers);
+        for (p, pred) in preds.iter().enumerate() {
+            let init = idle.and_then(|m| m.get(&pred.name).copied());
+            let exp = explorer.and_then(|m| m.get(&pred.name).copied());
+            counts.tallies[p] = match (init, exp) {
+                (None, None) => Tally::default(),
+                (None, Some(e)) => Tally {
+                    init: None,
+                    steps: Some(e),
+                },
+                (Some(i), Some(e)) if e >= i => Tally {
+                    init: Some(i),
+                    steps: Some(e - i),
+                },
+                (Some(i), exp) => {
+                    return Err(Uncounted::Inexact(format!(
+                        "tier 0's _POSSIBLE counts for {} decreased after Init (init {i}, final {exp:?})",
+                        pred.name
+                    )));
+                }
+            };
+        }
+        Ok(counts)
+    }
+}
 
 /// What replaying the run, up to where it stopped, proves about every evaluation of the
 /// predicates TLC made there
@@ -110,7 +225,7 @@ impl Replay {
     pub fn of(g: &Gen, cfg: &Base, preds: &[Pred], counted: Result<Counts, Uncounted>) -> Self {
         match counted {
             // `_Track` counts in TLC's 32-bit integers, which overflow past this
-            Ok(c) if c.iter().flatten().any(|&n| n > i32::MAX as u64) => Replay::Unknown(
+            Ok(c) if (0..preds.len()).filter_map(|p| c.total(p)).any(|n| n > i32::MAX as u64) => Replay::Unknown(
                 "a _POSSIBLE predicate held more often than TLC's 32-bit integers count, where TLC's _Track fails with an overflow".into(),
             ),
             Ok(c) => Replay::Clean(c),
@@ -215,13 +330,7 @@ pub fn count(
     let file = std::fs::File::open(log)
         .map_err(|e| format!("the run wrote no witness log ({}: {e})", log.display()))?;
     let mut states: Vec<State> = Vec::new();
-    let mut counts: Counts = vec![None; preds.len()];
-    let bump = |counts: &mut Counts, i: usize, held: bool, copies: u64| {
-        let c = counts[i].get_or_insert(0);
-        if held {
-            *c = c.saturating_add(copies);
-        }
-    };
+    let mut counts = Counts::new(preds.len(), workers);
     // Init's copies, counted once the log shows the search got past its initial states
     let mut inits_counted = false;
     let mut count_inits = |counts: &mut Counts| -> Result<(), Uncounted> {
@@ -231,7 +340,7 @@ pub fn count(
         for h in init_held(g, cfg, preds)? {
             for (p, h) in h.iter().enumerate() {
                 if let Some(h) = h {
-                    bump(counts, p, *h, workers);
+                    counts.bump(p, true, *h, 1);
                 }
             }
         }
@@ -269,12 +378,12 @@ pub fn count(
             let held = state_holds(g, preds, &mut states, b)?;
             for (p, pred) in preds.iter().enumerate() {
                 match (pred.action, held[p]) {
-                    (false, Some(h)) => bump(&mut counts, p, h, m),
+                    (false, Some(h)) => counts.bump(p, false, h, m),
                     (false, None) => {}
                     (true, _) => {
                         let (from, to) = (state(&states, a)?, state(&states, b)?);
                         let h = holds(g, pred, &from.over, &to.over.vals, &to.unreadable_next)?;
-                        bump(&mut counts, p, h, m);
+                        counts.bump(p, false, h, m);
                     }
                 }
             }
@@ -399,7 +508,7 @@ fn at_init_violation(
             Err(e) => return Err(e),
         }
     }
-    let mut counts: Counts = vec![None; preds.len()];
+    let mut counts = Counts::new(preds.len(), workers);
     match failed {
         // whichever copy TLC computes first stops its search with the error
         Some(e) if held.is_empty() => return Err(Uncounted::Stops(e)),
@@ -421,10 +530,7 @@ fn at_init_violation(
     // witnesses any predicate how many TLC computed changes no count
     for (p, h) in held[0].iter().enumerate() {
         if let Some(h) = h {
-            let c = counts[p].get_or_insert(0);
-            if *h {
-                *c = c.saturating_add(workers);
-            }
+            counts.bump(p, true, *h, 1);
         }
     }
     Ok(counts)
@@ -535,7 +641,50 @@ fn init_copies(g: &Gen, cfg: &Base) -> Result<InitCopies, Uncounted> {
 /// `_Possible!_Counts`: each predicate TLC evaluated and its count. `CV::rec` keeps a
 /// record's fields sorted, so `printed` gives the text TLC prints for it
 pub fn record(preds: &[Pred], counts: &Counts) -> CV {
-    match fields(preds, counts) {
+    as_record(fields(preds, |p| counts.total(p)))
+}
+
+/// What a POSTCONDITION reads of the counts
+#[derive(Clone, Debug, PartialEq)]
+pub struct Witnessed {
+    /// `_Possible!_Counts`
+    pub counts: CV,
+    /// `_POSSIBLE`'s register on each worker
+    pub registers: Registers,
+}
+
+impl Witnessed {
+    pub fn of(preds: &[Pred], counts: &Counts) -> Self {
+        Self {
+            counts: record(preds, counts),
+            registers: registers(preds, counts),
+        }
+    }
+}
+
+/// `_POSSIBLE`'s register on each of TLC's workers, as `TLCGet("all:named")` reads it
+#[derive(Clone, Debug, PartialEq)]
+pub struct Registers {
+    /// The register of TLC's first worker, which took every step in the schedule warpspec
+    /// reports, as one TLC run with several workers may
+    pub explorer: CV,
+    /// The register of each other worker, which only Init's states, on TLC's main thread,
+    /// wrote; None when they evaluated no predicate, which leaves it unset
+    pub idle: Option<CV>,
+}
+
+/// The registers TLC's workers hold when its first worker took every step
+pub fn registers(preds: &[Pred], counts: &Counts) -> Registers {
+    let idle = fields(preds, |p| counts.idle(p));
+    Registers {
+        explorer: as_record(fields(preds, |p| counts.explorer(p))),
+        idle: (!idle.is_empty()).then(|| as_record(idle)),
+    }
+}
+
+/// The register `_Track` builds from `fields`: `<<>>` until one is added
+fn as_record(fields: Vec<(String, CV)>) -> CV {
+    match fields {
         f if f.is_empty() => CV::Tup(Vec::new()),
         f => CV::rec(f),
     }
@@ -544,7 +693,7 @@ pub fn record(preds: &[Pred], counts: &Counts) -> CV {
 /// The counts as `_CheckName`'s `PrintT` prints them: TLC normalizes the record, which orders
 /// its fields as it interned the names, so `rank` gives each name's place
 pub fn printed(preds: &[Pred], counts: &Counts, rank: impl Fn(&str) -> Option<usize>) -> String {
-    let mut f = fields(preds, counts);
+    let mut f = fields(preds, |p| counts.total(p));
     if f.is_empty() {
         return "<<>>".into();
     }
@@ -553,12 +702,13 @@ pub fn printed(preds: &[Pred], counts: &Counts, rank: impl Fn(&str) -> Option<us
     crate::const_eval::to_tlc_string(&CV::Rec(f))
 }
 
-fn fields(preds: &[Pred], counts: &Counts) -> Vec<(String, CV)> {
+/// Each predicate `count` gives a count for, with it
+fn fields(preds: &[Pred], count: impl Fn(usize) -> Option<u64>) -> Vec<(String, CV)> {
     preds
         .iter()
-        .zip(counts)
-        .filter_map(|(p, c)| {
-            c.map(|c| {
+        .enumerate()
+        .filter_map(|(i, p)| {
+            count(i).map(|c| {
                 (
                     p.name.clone(),
                     CV::Int(i64::try_from(c).unwrap_or(i64::MAX)),

@@ -11,7 +11,7 @@ use std::path::Path;
 
 use serde_json::Value;
 
-use crate::harness::{json, run};
+use crate::harness::{AUTO_COLD, json, run};
 use crate::support::{BACKENDS, arg, tlc, write_spec};
 
 /// The exit code and report of checking `tla` (module `name`) with `cfg` on `backend`, one
@@ -93,11 +93,20 @@ fn a_possible_failure_on_a_successor_is_not_hidden_by_a_later_error() {
     for b in BACKENDS {
         let cfg = "INIT Init\nNEXT Next\n_POSSIBLE Witness\n";
         let (code, v) = check(dir.path(), "BeforeNext", BEFORE_NEXT, cfg, b);
-        assert_eq!(code, Some(1), "{b}: {v}");
-        assert_eq!(v["result"], "stopped", "{b}: {v}");
         let text = v.to_string();
-        assert!(text.contains("_POSSIBLE Witness"), "{b}: {v}");
         assert!(!text.contains("NEXT ERROR"), "{b}: {v}");
+        if b == AUTO_COLD {
+            // tier 0 evaluates `_Possible!_Track` during search, reporting TLC's exact exit 14
+            assert_eq!(code, Some(14), "{b}: {v}");
+            assert_eq!(v["result"], "error", "{b}: {v}");
+            assert_eq!(v["error"]["kind"], "assert", "{b}: {v}");
+            assert!(text.contains("WITNESS ERROR"), "{b}: {v}");
+            assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{b}: {v}");
+        } else {
+            assert_eq!(code, Some(1), "{b}: {v}");
+            assert_eq!(v["result"], "stopped", "{b}: {v}");
+            assert!(text.contains("_POSSIBLE Witness"), "{b}: {v}");
+        }
     }
 }
 
@@ -171,6 +180,20 @@ fn a_possible_replay_tlc_may_stop_on_hides_the_violation() {
             ),
         ] {
             let (code, v) = check(dir.path(), name, tla, cfg, b);
+            if b == AUTO_COLD && name == "HiddenWitness" {
+                // tier 0 evaluates `_Possible!_Track` in TLC's order, reporting TLC's exit 14
+                assert_eq!(code, Some(14), "{b} {name}: {v}");
+                assert_eq!(v["result"], "error", "{b} {name}: {v}");
+                assert_eq!(v["error"]["kind"], "assert", "{b} {name}: {v}");
+                assert!(v["violation"].is_null(), "{b} {name}: {v}");
+                assert!(v.to_string().contains("WITNESS"), "{b} {name}: {v}");
+                assert_eq!(
+                    v["trace"].as_array().map(Vec::len),
+                    Some(2),
+                    "{b} {name}: {v}"
+                );
+                continue;
+            }
             assert_eq!(code, Some(1), "{b} {name}: {v}");
             assert_eq!(v["result"], "stopped", "{b} {name}: {v}");
             assert!(v["violation"].is_null(), "{b} {name}: {v}");

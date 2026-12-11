@@ -262,7 +262,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             "the spec may write a named register as it explores, whose value warpspec does not keep".to_string()
         }),
         possible: counts.as_ref().map(|r| match r {
-            possible::Replay::Clean(c) => Ok(possible::record(&preds, c)),
+            possible::Replay::Clean(c) => Ok(possible::Witnessed::of(&preds, c)),
             possible::Replay::Stops(s) => Err(s.message()),
             possible::Replay::Unknown(why) => Err(why.clone()),
         }),
@@ -364,7 +364,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             possible::Replay::Unknown(_) | possible::Replay::Stops(_) => {
                 unreachable!("stopped above")
             }
-            possible::Replay::Clean(c) if c[i].is_none_or(|n| n == 0) => {
+            possible::Replay::Clean(c) if c.total(i).is_none_or(|n| n == 0) => {
                 printed_counts = Some(possible::printed(&preds, c, |n| g.order.rank(n)));
                 "false"
             }
@@ -779,6 +779,7 @@ fn replay_witnesses(
     });
     let counted = match (
         scope,
+        &req["possible_registers"],
         &req["possible_log"],
         &req["possible_missing"],
         foreign,
@@ -793,15 +794,56 @@ fn replay_witnesses(
             true,
         ),
         (WitnessScope::Search, .., Some(why)) => Err(possible::Uncounted::Inexact(why)),
-        (WitnessScope::Search, _, Value::String(why), None) => {
+        (WitnessScope::Search, regs, _, _, None) if !regs.is_null() => {
+            possible_from_registers(preds, workers, regs)
+        }
+        (WitnessScope::Search, _, _, Value::String(why), None) => {
             Err(possible::Uncounted::Inexact(why.clone()))
         }
-        (WitnessScope::Search, Value::String(log), _, None) => {
+        (WitnessScope::Search, _, Value::String(log), _, None) => {
             possible::count(g, cfg, preds, Path::new(log), models, workers)
         }
-        (WitnessScope::Search, _, _, None) => Err("the run kept no witness log".into()),
+        (WitnessScope::Search, _, _, _, None) => Err("the run kept no witness log".into()),
     };
     Some(possible::Replay::of(g, cfg, preds, counted))
+}
+
+/// Parses `req["possible_registers"]` reported by tier 0 into [`possible::Counts`]
+fn possible_from_registers(
+    preds: &[possible::Pred],
+    workers: u64,
+    v: &Value,
+) -> Result<possible::Counts, possible::Uncounted> {
+    if v.as_str() == Some("foreign") {
+        return Err(possible::Uncounted::Inexact(format!(
+            "the spec wrote _POSSIBLE's register \"{}\", whose value is not a count record",
+            const_eval::POSSIBLE_REGISTER
+        )));
+    }
+    let parse_map = |field: &str| -> Result<Option<BTreeMap<String, u64>>, possible::Uncounted> {
+        let entry = &v[field];
+        if entry.is_null() {
+            return Ok(None);
+        }
+        let obj = entry.as_object().ok_or_else(|| {
+            possible::Uncounted::Inexact(format!(
+                "tier 0's _POSSIBLE {field} register is not an object"
+            ))
+        })?;
+        let mut map = BTreeMap::new();
+        for (k, val) in obj {
+            let n = val.as_u64().ok_or_else(|| {
+                possible::Uncounted::Inexact(format!(
+                    "tier 0's _POSSIBLE {field} count for {k} is not a nonnegative integer"
+                ))
+            })?;
+            map.insert(k.clone(), n);
+        }
+        Ok(Some(map))
+    };
+    let explorer = parse_map("explorer")?;
+    let idle = parse_map("idle")?;
+    possible::Counts::from_registers(preds, workers, explorer.as_ref(), idle.as_ref())
 }
 
 /// The integer fields of JSON object `v`, as (name, value)

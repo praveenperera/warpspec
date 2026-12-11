@@ -23,7 +23,7 @@ use std::path::{Component, Path, PathBuf};
 
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Stage, let_frame, lookup, push,
+    Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Register, Stage, let_frame, lookup, push,
 };
 use crate::ir::{Bi, Expr, PathEl};
 use crate::level::{self, Level, LevelSemantics, Outer};
@@ -736,19 +736,10 @@ impl<'p> Machine<'p> {
             (Java::TlcModelValue, [v]) => {
                 Err(Fault::eval(format!("TLCModelValue of a non-string {v}")))
             }
-            (Java::TlcGetOrDefault, [k, d]) => match k {
-                Value::Int(n) if *n >= 0 => Ok(self
-                    .regs
-                    .borrow()
-                    .get(n)
-                    .cloned()
-                    .unwrap_or_else(|| d.clone())),
-                Value::Str(s) if s.as_str().starts_with("s:") => Err(Fault::unsupported(format!(
-                    "TLCGetOrDefault({k}, ...), a named register"
-                ))),
-                // a key that names no register, a negative index included, gives the default
-                _ => Ok(d.clone()),
-            },
+            // a key that names no register, a negative index included, gives the default
+            (Java::TlcGetOrDefault, [k, d]) => Ok(Register::of(k)
+                .and_then(|r| self.regs.borrow().get(&r).cloned())
+                .unwrap_or_else(|| d.clone())),
             (Java::SetToSeq, [s]) => {
                 if !s.is_set() {
                     return Err(Fault::eval(format!("SetToSeq of {s}, which is not a set")));

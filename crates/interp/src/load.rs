@@ -131,7 +131,14 @@ pub struct Program {
     pub(crate) constraints: Vec<Expr>,
     /// The CONSTRAINTs' conjuncts, in the order TLC asks them
     pub(crate) conjuncts: Vec<crate::early::Conjunct>,
+    /// How many leading entries of `conjuncts` come from user `CONSTRAINT`s (before `_POSSIBLE`)
+    pub(crate) user_conjuncts: usize,
     pub(crate) action_constraints: Vec<Expr>,
+    /// How many leading entries of `action_constraints` come from user `ACTION_CONSTRAINT`s
+    /// (before `_POSSIBLE`)
+    pub(crate) user_action_constraints: usize,
+    /// Whether the cfg names `_POSSIBLE` predicates, whose `_Track` the constraints end with
+    pub(crate) possible: bool,
     pub(crate) view: Option<Expr>,
     /// Whether Init, Next, the VIEW, the fairness or a temporal PROPERTY reaches one of TLC's
     /// runtime operators, whose effects or values depend on when TLC evaluates them
@@ -707,6 +714,12 @@ fn load_inner(
             lib.with_module(n, src)
         })
     };
+    // TLC parses the module it builds for the cfg's _POSSIBLE predicates after the spec,
+    // extending the root module and `_Possible`, whose operators wrap them
+    let library = match cfg.possible.is_empty() {
+        true => library,
+        false => library.beside(POSSIBLE_MODULE),
+    };
     let checked = check_file(spec, &library);
     if !checked.accepted() {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
@@ -805,6 +818,9 @@ fn load_inner(
         instance_params: HashMap::new(),
         let_inst_subs: HashSet::new(),
     };
+    if !cfg.possible.is_empty() {
+        load_module(&mut scope, POSSIBLE_MODULE, &mut out)?;
+    }
     load_module(&mut scope, checked.root(), &mut out)?;
     let scoping = scope.scoping;
     let apart = scope.apart;
@@ -852,11 +868,15 @@ fn load_inner(
     // TLC puts a standard module's Java methods into its cfg table over the root's own
     // definitions of the same names when an INSTANCE loads the module, which the one
     // namespace does not model
-    let instantiates_java = sources.values().filter_map(|m| m.as_ref().ok()).any(|m| {
-        m.instantiated_modules()
-            .into_iter()
-            .any(|i| STANDARD.contains(&i) && !PROOF.contains(&i))
-    });
+    let instantiates_java = sources
+        .iter()
+        .filter(|(name, _)| name.as_str() != POSSIBLE_MODULE)
+        .filter_map(|(_, m)| m.as_ref().ok())
+        .any(|m| {
+            m.instantiated_modules()
+                .into_iter()
+                .any(|i| STANDARD.contains(&i) && !PROOF.contains(&i))
+        });
     if instantiates_java
         && let Some(n) = out
             .iter()
@@ -2133,6 +2153,12 @@ impl<'a> Loader<'a> {
         let mut at = 0u32;
         let root = self.modules.len().saturating_sub(1);
         for (mi, m) in self.modules.iter().enumerate() {
+            // `_Possible` is TLC's built-in tracking module, loaded after startup when the cfg
+            // names a `_POSSIBLE` predicate; its `LOCAL INSTANCE TLCExt` copies are never
+            // startup-folded by TLC
+            if m.name == POSSIBLE_MODULE {
+                continue;
+            }
             let subs: Vec<&Substitution> = copies
                 .iter()
                 .filter(|c| {
@@ -2649,13 +2675,8 @@ impl<'a> Loader<'a> {
                 "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other",
             ));
         }
-        for (what, set) in [
-            ("_POSSIBLE", !cfg.possible.is_empty()),
-            ("_PERIODIC", cfg.periodic.is_some()),
-        ] {
-            if set {
-                return Err(unsupported(format!("the cfg's {what}")));
-            }
+        if cfg.periodic.is_some() {
+            return Err(unsupported("the cfg's _PERIODIC"));
         }
         let named = |what: &str, n: &cfg::Name| -> L<OpId> {
             match self.cfg_def(n.as_str()) {
@@ -3040,6 +3061,9 @@ impl<'a> Loader<'a> {
             constant_checks.extend(startup_check(CheckKind::ActionConstraint, n, id));
             action_constraints.push(Expr::Call(id, Vec::new()));
         }
+        let user_constraints = constraints.len();
+        let user_action_constraints = action_constraints.len();
+        self.possible(cfg, &levels, &mut constraints, &mut action_constraints)?;
         let view = cfg
             .view
             .as_ref()
@@ -3242,6 +3266,8 @@ impl<'a> Loader<'a> {
             record_order(&all, &self.interner)
         };
         let conjuncts = crate::early::conjuncts(&ops, &constraints);
+        // each appended `_Track` call is a single unsplit conjunct
+        let user_conjuncts = conjuncts.len() - (constraints.len() - user_constraints);
         let spec_info = SpecInfo {
             inits: spec_init_names.and_then(|ns| {
                 ns.iter()
@@ -3298,8 +3324,8 @@ impl<'a> Loader<'a> {
                 .any(|p| matches!(p, PropPart::Live { .. } | PropPart::Opaque { .. })))
             .then_some(Vec::new()),
             variables: self.var_names.is_empty().then_some(Vec::new()),
-            actionconstraints: cfg.action_constraints.is_empty().then_some(Vec::new()),
-            constraints: cfg.constraints.is_empty().then_some(Vec::new()),
+            actionconstraints: action_constraints.is_empty().then_some(Vec::new()),
+            constraints: constraints.is_empty().then_some(Vec::new()),
         };
 
         let mut prop_locs = HashMap::new();
@@ -3439,7 +3465,10 @@ impl<'a> Loader<'a> {
             fairness,
             constraints,
             conjuncts,
+            user_conjuncts,
             action_constraints,
+            user_action_constraints,
+            possible: !cfg.possible.is_empty(),
             view,
             live_runtime,
             symmetry,
@@ -3482,6 +3511,111 @@ impl<'a> Loader<'a> {
                 end_col: range.end_col,
             },
         })
+    }
+
+    /// The cfg's `_POSSIBLE` predicates as TLC's `SpecProcessor.processConfigPossible` adds
+    /// them: each P, an operator without parameters below temporal level, becomes
+    /// `_Track(P, "P")` of TLC's `_Possible` module, which counts where P held in the named
+    /// register `"s:_possible"`, appended to the CONSTRAINTs when P is at most a state
+    /// predicate and to the ACTION_CONSTRAINTs otherwise, so it is evaluated where those are
+    fn possible(
+        &self,
+        cfg: &Config,
+        levels: &[Level],
+        constraints: &mut Vec<Expr>,
+        action_constraints: &mut Vec<Expr>,
+    ) -> L<()> {
+        if cfg.possible.is_empty() {
+            return Ok(());
+        }
+        // the loader loads `_Possible` beside the root module whenever the cfg names a
+        // predicate, so its exported operators must belong to `_Possible` alone; otherwise
+        // TLC's generated module extending both fails semantic analysis
+        for name in POSSIBLE_EXPORTS {
+            match self.def_named(name) {
+                Some((id, _)) if self.origins[id as usize].0 == POSSIBLE_MODULE => {}
+                _ => {
+                    return Err(unsupported(format!(
+                        "the cfg's _POSSIBLE beside a definition of {name} in the spec"
+                    )));
+                }
+            }
+        }
+        let track = self
+            .def_named(POSSIBLE_TRACK)
+            .expect("checked in POSSIBLE_EXPORTS")
+            .0;
+        let root_locals: HashSet<&str> = self
+            .modules
+            .iter()
+            .rev()
+            .find(|m| m.name != POSSIBLE_MODULE)
+            .and_then(|m| self.parsed.get(&m.name))
+            .map(|m| {
+                m.units
+                    .iter()
+                    .filter_map(|u| match u {
+                        warpspec_syntax::ast::Unit::Def(d) if d.local => Some(&*d.name.name),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (i, n) in cfg.possible.iter().enumerate() {
+            if cfg.possible[..i].iter().any(|p| p.name == n.name) {
+                return Err(Stop::Spec(format!(
+                    "{}: _POSSIBLE names {n} twice",
+                    warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED
+                )));
+            }
+            if root_locals.contains(n.as_str()) {
+                return Err(Stop::Spec(format!(
+                    "{}: _POSSIBLE names {n}, which the root module defines LOCAL",
+                    warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED
+                )));
+            }
+            // TLC replaces a constant, and a definition it computes at startup, by its value,
+            // which it then refuses; a definition whose computation fails stays one
+            if self.consts.contains_key(&n.name) {
+                return Err(config(format!("The possible {n} cannot be a constant.")));
+            }
+            let Some((id, d)) = self.cfg_def(n.as_str()) else {
+                if self.modules.iter().any(|m| m.constants.contains(&n.name)) {
+                    return Err(config(format!("The possible {n} cannot be a constant.")));
+                }
+                if self.proof {
+                    return Err(unsupported(format!(
+                        "the _POSSIBLE {n} named in the cfg, which a standard module the interpreter skips may define"
+                    )));
+                }
+                return Err(config(format!(
+                    "The possible {n} specified in the configuration file\nis not defined in the specification."
+                )));
+            };
+            if !d.params.is_empty() {
+                return Err(config(format!(
+                    "TLC requires possible not to take any argument, but one was given: {n}"
+                )));
+            }
+            let pred = Expr::Call(id, Vec::new());
+            let name = Expr::Lit(Value::Str(self.interner.atom(&n.name)));
+            let tracked = Expr::Call(track, vec![pred, name]);
+            match levels[id as usize] {
+                Level::Constant => {
+                    return Err(unsupported(format!(
+                        "the _POSSIBLE {n}, a constant TLC refuses once it computed it at startup, or tracks on each state when that fails"
+                    )));
+                }
+                Level::State => constraints.push(tracked),
+                Level::Action => action_constraints.push(tracked),
+                Level::Temporal => {
+                    return Err(config(format!(
+                        "The possible of {n} is equal to a temporal formula; only state- and action-level predicates are supported"
+                    )));
+                }
+            }
+        }
+        Ok(())
     }
 
     /// The ordered items (initial predicates and `[][Next]_v`), the next-state action, and the
@@ -4581,6 +4715,17 @@ pub(crate) enum RecordOrder {
     /// A record literal or a Java operator may build one in another order, as named
     MayDiffer(String),
 }
+
+/// TLC's module of the `_POSSIBLE` operators, which it loads beside the root module when the
+/// cfg names a predicate
+const POSSIBLE_MODULE: &str = "_Possible";
+
+/// The operator of [`POSSIBLE_MODULE`] that counts where a predicate held
+const POSSIBLE_TRACK: &str = "_Track";
+
+/// Non-LOCAL operators exported by [`POSSIBLE_MODULE`], which clash in TLC's synthetic module
+/// extending both the root module and `_Possible`
+const POSSIBLE_EXPORTS: [&str; 4] = [POSSIBLE_TRACK, "_Counts", "_CheckName", "_PrintCounts"];
 
 /// Bundled definitions whose records reach no caller as they were built: SVG's shapes pass
 /// their literals and `@@` chains to its Merge, which builds a function TLC holds normalized

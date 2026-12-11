@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, lookup};
+use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, Register, lookup};
 use crate::ir::{Bi, Expr};
 use crate::value::{
     self, Dom, Items, Lazy, Origin, Value, is_empty_reducible, is_reducible, is_unlisted,
@@ -663,12 +663,16 @@ impl<'p> Machine<'p> {
             // is no string or nonnegative integer, and a register never set
             Bi::TlcGet => match ev(0)? {
                 v @ Value::Int(i) if i < 0 => Err(invalid_get_key(&v)),
-                Value::Int(i) => self
-                    .regs
-                    .borrow()
-                    .get(&i)
-                    .cloned()
-                    .ok_or_else(|| Fault::eval(format!("TLCGet({i}) was undefined."))),
+                // TLC names a register by the string itself, without quotes, when it is unset
+                k @ (Value::Int(_) | Value::Str(_)) if let Some(r) = Register::of(&k) => {
+                    self.regs.borrow().get(&r).cloned().ok_or_else(|| {
+                        let name = match &k {
+                            Value::Str(s) => s.as_str().to_string(),
+                            k => k.to_string(),
+                        };
+                        Fault::eval(format!("TLCGet({name}) was undefined."))
+                    })
+                }
                 // primed, it is the level of the successor, one more than the state's, except
                 // inside ENABLED where TLC evaluates TLCGet("level")' at the current state's level
                 Value::Str(s) if s.as_str() == "level" => int(
@@ -706,9 +710,11 @@ impl<'p> Machine<'p> {
                     Value::Int(i) if i < 0 => Err(Fault::module(format!(
                         "The first argument of TLCSet should be a nonnegative integer, but instead it is {i}"
                     ))),
-                    Value::Int(i) => {
+                    // in Init, TLC's main thread sets every worker's register; here one search
+                    // stands for them all, as one worker that took every step
+                    k if let Some(r) = Register::of(&k) => {
                         let v = v.normalized(self.budget())?;
-                        self.regs.borrow_mut().insert(i, v);
+                        self.regs.borrow_mut().insert(r, v);
                         Ok(Value::TRUE)
                     }
                     v => Err(Fault::unsupported(format!("TLCSet({v}, ...)"))),
@@ -856,7 +862,7 @@ impl<'p> Machine<'p> {
         let op = self.closure_of(&args[1], env)?;
         let default_val = self.eval(&args[3], env, cx)?;
         let k = match key {
-            Value::Int(k) if k >= 0 => k,
+            Value::Int(k) if k >= 0 => Register::Index(k),
             v => {
                 return Err(Fault::eval(format!(
                     "The first argument of TLCGetAndSet should be a nonnegative integer, but instead it is:\n{v}"

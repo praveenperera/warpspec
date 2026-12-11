@@ -232,6 +232,9 @@ pub struct Draft {
     /// Where a `_POSSIBLE` predicate replayed after the search stopped TLC before the check's
     /// own answer, which decides what TLC wrote to `-dump`
     pub possible_stop: Option<crate::postcondition::PossibleStop>,
+    /// `_POSSIBLE`'s register on TLC's workers when tier 0 evaluated the predicates during its
+    /// search; None for compiled runs (which replay a witness log) or when no `_POSSIBLE` is set
+    pub possible_registers: Option<warpspec_interp::PossibleRegisters>,
     /// How the liveness pass decides the temporal PROPERTIES of a cfg with a SYMMETRY, for a
     /// check that has both
     pub symmetry_liveness: Option<SymmetryRun>,
@@ -293,6 +296,7 @@ impl Draft {
             trace_dumps: Vec::new(),
             postcondition: None,
             possible_stop: None,
+            possible_registers: None,
             symmetry_liveness: None,
             overflow_sites: Vec::new(),
             level_overflow: false,

@@ -447,7 +447,29 @@ pub struct Report {
     pub coverage: Option<crate::diag::CoverageReport>,
     /// Dump summary when `Options::dump` was set
     pub dump: Option<crate::diag::DumpReport>,
+    /// `_POSSIBLE`'s register on TLC's workers once the search is done; None when the cfg
+    /// names no `_POSSIBLE`
+    pub possible: Option<PossibleRegisters>,
 }
+
+/// `_POSSIBLE`'s register `"s:_possible"` on TLC's workers once the search is done, in
+/// the schedule where TLC's first worker took every step, one TLC with several workers may run
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PossibleRegisters {
+    /// The counts `_Possible!_Track` recorded in `"s:_possible"`, each a map from predicate name
+    /// to count (`None` when the register was unset on that worker):
+    /// - `explorer`: on the first worker (Init's states and every step)
+    /// - `idle`: on each other worker (Init's states alone, written on TLC's main thread)
+    Counts {
+        explorer: Option<BTreeMap<String, u64>>,
+        idle: Option<BTreeMap<String, u64>>,
+    },
+    /// The register held a value `_Possible!_Track` did not build
+    Foreign,
+}
+
+/// The register TLC's `_Possible` module counts its predicates in
+pub const POSSIBLE_REGISTER: &str = "s:_possible";
 
 /// The temporal PROPERTIES of a spec whose cfg has a SYMMETRY, as the generator lists them
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -843,7 +865,45 @@ pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop>
         drew_random: m.drew.get(),
         coverage,
         dump,
+        possible: prog.possible.then(|| possible_registers(&m)),
     })
+}
+
+/// `_POSSIBLE`'s register as `m`'s search left it, and as Init's states did, which a search
+/// that stopped before it was done with them left as it is
+fn possible_registers(m: &Machine<'_>) -> PossibleRegisters {
+    let key = crate::eval::Register::Named(m.prog.interner.atom(POSSIBLE_REGISTER));
+    let budget = m.budget();
+    let extract = |regs: &HashMap<crate::eval::Register, Value>| -> Result<Option<BTreeMap<String, u64>>, ()> {
+        let Some(v) = regs.get(&key) else {
+            return Ok(None);
+        };
+        let Some(entries) = v.graph(budget).ok().flatten() else {
+            return Err(());
+        };
+        let mut counts = BTreeMap::new();
+        for (k, val) in entries {
+            let (Value::Str(name), Value::Int(n)) = (k, val) else {
+                return Err(());
+            };
+            let Ok(n) = u64::try_from(n) else {
+                return Err(());
+            };
+            counts.insert(name.as_str().to_string(), n);
+        }
+        Ok(Some(counts))
+    };
+    let Ok(explorer) = extract(&m.regs.borrow()) else {
+        return PossibleRegisters::Foreign;
+    };
+    let idle = match &*m.init_regs.borrow() {
+        Some(regs) => match extract(regs) {
+            Ok(m) => m,
+            Err(()) => return PossibleRegisters::Foreign,
+        },
+        None => explorer.clone(),
+    };
+    PossibleRegisters::Counts { explorer, idle }
 }
 
 type Found = (
@@ -1370,8 +1430,10 @@ fn unreduced_liveness<'p>(
         crate::eval::Deferral::Unreduced,
     ));
     let was_distinct = m.distinct.replace(None);
+    let regs = m.regs.borrow().clone();
     m.level.set(0);
     let r = s.search();
+    *m.regs.borrow_mut() = regs;
     m.distinct.set(was_distinct);
     m.effects.set(was);
     if let Some(why) = s.limit.take() {
@@ -2238,9 +2300,16 @@ impl<'m, 'p> Search<'m, 'p> {
             Some(Decided::Failed(f)) => return Err((Pruner::Constraint, f.clone())),
             None => {}
         }
+        // the unreduced symmetry liveness pass checks only real pruners, never `_Possible!_Track`
+        let temporal = self.checks == Checks::Temporal;
+        let conjuncts_end = if temporal {
+            self.prog.user_conjuncts
+        } else {
+            self.prog.conjuncts.len()
+        };
         self.m.level.set(level);
         let cx = Ctx::succ(None, t);
-        for c in &self.prog.conjuncts[known.held..] {
+        for c in &self.prog.conjuncts[known.held.min(conjuncts_end)..conjuncts_end] {
             match early::holds(self.m, c.at, &cx).map_err(|f| (Pruner::Constraint, f))? {
                 Ok(true) => {}
                 Ok(false) => return Ok(InModel::Pruned),
@@ -2258,7 +2327,12 @@ impl<'m, 'p> Search<'m, 'p> {
             self.m.level.set(level.saturating_sub(1));
             let cx = Ctx::succ(Some(s), t);
             let mut out = None;
-            for c in &self.prog.action_constraints {
+            let act_end = if temporal {
+                self.prog.user_action_constraints
+            } else {
+                self.prog.action_constraints.len()
+            };
+            for c in &self.prog.action_constraints[..act_end] {
                 match holds(c, &cx, Pruner::ActionConstraint) {
                     Ok(Some(res)) => {
                         out = Some(Ok(res));
@@ -2639,6 +2713,9 @@ impl<'m, 'p> Search<'m, 'p> {
             generated: self.stats.generated,
             distinct: self.stats.distinct,
         });
+        if self.checks == Checks::All {
+            *self.m.init_regs.borrow_mut() = Some(self.m.regs.borrow().clone());
+        }
         if let Some(c) = &mut self.cov {
             c.init(self.stats.generated, self.stats.distinct);
         }
@@ -5528,8 +5605,8 @@ impl live::Replay for ViewReplay<'_, '_, '_> {
     fn initial(&self, node: u32) -> R<u32> {
         let search = self.search;
         let kept = &search.nodes[node as usize].state;
-        // with no CONSTRAINT Init's first state in a view is the one the search kept for it
-        if search.prog.constraints.is_empty() {
+        // with no user CONSTRAINT Init's first state in a view is the one the search kept for it
+        if search.prog.user_conjuncts == 0 {
             return self.number(kept);
         }
         if let Some(&hit) = self.initial.borrow().get(&node) {
@@ -5543,7 +5620,7 @@ impl live::Replay for ViewReplay<'_, '_, '_> {
 
     fn complete(&self) -> bool {
         let prog = self.search.prog;
-        prog.constraints.is_empty() && prog.action_constraints.is_empty()
+        prog.user_conjuncts == 0 && prog.user_action_constraints == 0
     }
 
     fn first_of_view(&self, from: u32, to: u32) -> R<Option<(Label, u32)>> {

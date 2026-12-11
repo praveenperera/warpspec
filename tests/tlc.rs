@@ -2485,11 +2485,30 @@ fn possible_reads_the_run_as_tlc_does() {
         "{text}"
     );
     // TLC gives each worker's counts, which split the successors as the workers happened to
-    // explore them
+    // explore them; warpspec reports the schedule where the first worker took every step,
+    // which TLC (2026.12.01, `-workers 2`) printed on some runs, the second holding only the
+    // initial states its main thread counted on every worker
     let (code, text) = named("2", "PossibleCountsNamed.cfg");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("(\"s:_possible\" :> <<[Zero |-> 1, Step |-> 6], [Zero |-> 1]>>)\n"),
+        "{text}"
+    );
+    // with no state predicate, the initial states leave the other workers' register unset
+    let (code, text) = run(
+        &[
+            "-workers",
+            "2",
+            "-config",
+            "PossibleCountsSteps.cfg",
+            "-postCondition",
+            "PossibleShow!Named",
+        ],
+        "PossibleCounts",
+    );
     assert_eq!(code, Some(1), "{text}");
     assert!(
-        text.contains("each of TLC's 2 workers keeps its own _POSSIBLE counts"),
+        text.contains("the register is unset on those of TLC's 2 workers that took no step"),
         "{text}"
     );
 }
@@ -7228,4 +7247,207 @@ fn tool_output_follows_tlcs_on_the_statechart_corpus() {
             "{backend}: {f:#?}"
         );
     }
+}
+
+/// Tier 0 evaluates `_POSSIBLE` predicates during its single-threaded search and reports the
+/// valid TLC schedule where worker 1 took every step and workers 2..=N hold Init's register
+/// state, matching TLC across `--threads 2` and `--threads 3`, on compiled-refused specs,
+/// under `SYMMETRY` + liveness, and for cfg validation edge cases
+#[test]
+fn tier0_possible_matches_tlc_across_workers_and_edge_cases() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+
+    let run_check = |spec: &str, cfg: &str, extra: &[&str]| {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                spec,
+                cfg,
+                "--cpu",
+                "--tlc-ints",
+                "--json",
+                "--no-cache",
+            ])
+            .args(extra)
+            .env("WARPSPEC_NO_GPU", "1")
+            .current_dir(d)
+            .output()
+            .expect("run warpspec check");
+        (out.status.code(), json(&out))
+    };
+
+    // 1. State + action _POSSIBLE with TLCGet("all:named")["s:_possible"] on --threads 1, 2, 3
+    //    on both cold tier 0, explicit interp, and compiled jit
+    std::fs::write(
+        d.join("MultiWorker.tla"),
+        "---- MODULE MultiWorker ----\n\
+         EXTENDS Naturals, Sequences, TLC, _Possible\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = (x + 1) % 3\n\
+         Zero == x = 0\n\
+         Wrap == x = 2 /\\ x' = 0\n\
+         CheckWorkers ==\n\
+             LET w == TLCGet(\"all:named\")[\"s:_possible\"]\n\
+                 n == TLCGet(\"config\").worker\n\
+             IN /\\ Len(w) = n\n\
+                /\\ w[1][\"Zero\"] = 2\n\
+                /\\ w[1][\"Wrap\"] = 1\n\
+                /\\ \\A i \\in 2..n : DOMAIN w[i] = {\"Zero\"} /\\ w[i][\"Zero\"] = 1\n\
+                /\\ _Counts[\"Zero\"] = n + 1\n\
+                /\\ _Counts[\"Wrap\"] = 1\n\
+         ====\n",
+    )
+    .expect("write MultiWorker.tla");
+    std::fs::write(
+        d.join("MultiWorker.cfg"),
+        "INIT Init\nNEXT Next\n_POSSIBLE Zero Wrap\nPOSTCONDITION CheckWorkers\n",
+    )
+    .expect("write MultiWorker.cfg");
+    for backend in ["auto", "interp", "jit"] {
+        for threads in ["1", "2", "3"] {
+            let (code, v) = run_check(
+                "MultiWorker.tla",
+                "MultiWorker.cfg",
+                &["--cpu-backend", backend, "--threads", threads],
+            );
+            assert_eq!(code, Some(0), "{backend} threads={threads}: {v}");
+            assert_eq!(
+                v["stats"]["distinct"], 3,
+                "{backend} threads={threads}: {v}"
+            );
+            assert_eq!(
+                v["stats"]["generated"], 4,
+                "{backend} threads={threads}: {v}"
+            );
+            assert_eq!(v["stats"]["depth"], 3, "{backend} threads={threads}: {v}");
+            if backend != "jit" {
+                assert_eq!(
+                    v["cpu_backend"], "interp",
+                    "{backend} threads={threads}: {v}"
+                );
+            }
+        }
+    }
+
+    // 2. Compiled-refused spec (TLCSet in Init + PrintT(TLCGet(1)) in Next) with _POSSIBLE and
+    //    deadlock (matches TLC -workers 1: exit 11, 10 distinct/generated, depth 10, 10-state trace)
+    std::fs::write(
+        d.join("TlcSetPossible.tla"),
+        "---- MODULE TlcSetPossible ----\n\
+         EXTENDS Integers, TLC\n\
+         VARIABLE x\n\
+         Init == x = 1 /\\ TLCSet(1, \"ok\")\n\
+         Next == x < 10 /\\ x' = x + 1 /\\ PrintT(TLCGet(1))\n\
+         AtFive == x = 5\n\
+         Step == x' = x + 1\n\
+         PossibleCounts ==\n\
+             LET p == TLCGet(\"all:named\")[\"s:_possible\"][1]\n\
+             IN p[\"AtFive\"] = 1 /\\ p[\"Step\"] = 9\n\
+         ====\n",
+    )
+    .expect("write TlcSetPossible.tla");
+    std::fs::write(
+        d.join("TlcSetPossible.cfg"),
+        "INIT Init\nNEXT Next\n_POSSIBLE AtFive Step\nPOSTCONDITION PossibleCounts\n",
+    )
+    .expect("write TlcSetPossible.cfg");
+    let (code, v) = run_check(
+        "TlcSetPossible.tla",
+        "TlcSetPossible.cfg",
+        &["--threads", "2"],
+    );
+    assert_eq!(code, Some(11), "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert_eq!(v["stopped_bfs"]["distinct"], 10, "{v}");
+    assert_eq!(v["stopped_bfs"]["generated"], 10, "{v}");
+    assert_eq!(v["stopped_bfs"]["depth"], 10, "{v}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(10), "{v}");
+
+    // 3. SYMMETRY + liveness + _POSSIBLE: unreduced liveness pass must not double-count s:_possible
+    std::fs::write(
+        d.join("SymLivePossible.tla"),
+        "---- MODULE SymLivePossible ----\n\
+         EXTENDS Naturals, TLC\n\
+         CONSTANT S\n\
+         VARIABLE x\n\
+         Sym == Permutations(S)\n\
+         Init == x \\in S\n\
+         Next == x' \\in S\n\
+         Spec == Init /\\ [][Next]_x /\\ WF_x(Next)\n\
+         Seen == x \\in S\n\
+         Live == []<>(x \\in S)\n\
+         Check ==\n\
+             LET p == TLCGet(\"all:named\")[\"s:_possible\"][1]\n\
+             IN p[\"Seen\"] = 4\n\
+         ====\n",
+    )
+    .expect("write SymLivePossible.tla");
+    std::fs::write(
+        d.join("SymLivePossible.cfg"),
+        "SPECIFICATION Spec\nCONSTANT S = {a, b}\nSYMMETRY Sym\nPROPERTY Live\n_POSSIBLE Seen\nPOSTCONDITION Check\n",
+    )
+    .expect("write SymLivePossible.cfg");
+    let (code, v) = run_check(
+        "SymLivePossible.tla",
+        "SymLivePossible.cfg",
+        &["--cpu-backend", "interp", "--threads", "2"],
+    );
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["stats"]["distinct"], 1, "{v}");
+    assert_eq!(v["stats"]["generated"], 4, "{v}");
+
+    // 4. Duplicate _POSSIBLE name -> exit 150; LOCAL _POSSIBLE -> exit 150;
+    //    operator override OldPred <- RealPred -> exit 0
+    std::fs::write(
+        d.join("PossibleCfgEdge.tla"),
+        "---- MODULE PossibleCfgEdge ----\n\
+         EXTENDS Naturals\n\
+         VARIABLE x\n\
+         Init == x = 0\n\
+         Next == x' = (x + 1) % 2\n\
+         OldPred == x = 99\n\
+         RealPred == x = 1\n\
+         LOCAL Secret == x = 0\n\
+         ====\n",
+    )
+    .expect("write PossibleCfgEdge.tla");
+    std::fs::write(
+        d.join("Dup.cfg"),
+        "INIT Init\nNEXT Next\n_POSSIBLE RealPred RealPred\n",
+    )
+    .expect("write Dup.cfg");
+    let (code, v) = run_check(
+        "PossibleCfgEdge.tla",
+        "Dup.cfg",
+        &["--cpu-backend", "interp", "--threads", "2"],
+    );
+    assert_eq!(code, Some(150), "{v}");
+
+    std::fs::write(
+        d.join("Local.cfg"),
+        "INIT Init\nNEXT Next\n_POSSIBLE Secret\n",
+    )
+    .expect("write Local.cfg");
+    let (code, v) = run_check(
+        "PossibleCfgEdge.tla",
+        "Local.cfg",
+        &["--cpu-backend", "interp", "--threads", "2"],
+    );
+    assert_eq!(code, Some(150), "{v}");
+
+    std::fs::write(
+        d.join("Replaced.cfg"),
+        "INIT Init\nNEXT Next\nCONSTANT OldPred <- RealPred\n_POSSIBLE OldPred\n",
+    )
+    .expect("write Replaced.cfg");
+    let (code, v) = run_check(
+        "PossibleCfgEdge.tla",
+        "Replaced.cfg",
+        &["--cpu-backend", "interp", "--threads", "2"],
+    );
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["stats"]["distinct"], 2, "{v}");
+    assert_eq!(v["stats"]["generated"], 3, "{v}");
 }

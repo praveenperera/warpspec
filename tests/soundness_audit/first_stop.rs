@@ -13,7 +13,7 @@
 
 use serde_json::{Value, json};
 
-use crate::harness::{json, run};
+use crate::harness::{AUTO_COLD, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// TLC (2026.11.28): x = 0 expands first, so Inv fails at x = 2 before the deadlock at x = 1,
@@ -245,7 +245,11 @@ fn check_with(
 
 /// The search's totals where it stopped, as TLC prints them
 fn stopped(v: &Value) -> Value {
-    let s = &v["runner"]["stopped_bfs"];
+    let s = if v["stopped_bfs"].is_null() {
+        &v["runner"]["stopped_bfs"]
+    } else {
+        &v["stopped_bfs"]
+    };
     json!([s["generated"], s["distinct"], s["queue"], s["depth"]])
 }
 
@@ -365,27 +369,55 @@ fn a_stop_only_tlc_can_place_is_refused() {
     for b in BACKENDS {
         let cfg = "INIT Init\nNEXT Next\nINVARIANTS A B\n_POSSIBLE Never\n";
         let (code, v) = check(dir.path(), "InitFirst", INIT_FIRST, cfg, b);
-        assert_eq!(code, Some(1), "{b}: {v}");
-        assert_eq!(v["violation"], Value::Null, "{b}: {v}");
-        assert_eq!(
-            v["postcondition"]["checked"][0]["outcome"], "unknown",
-            "{b}: {v}"
-        );
-        assert_eq!(v["postcondition"]["printed"], json!([]), "{b}: {v}");
+        if b == AUTO_COLD {
+            // tier 0 enumerates initial states in TLC's order (`x = 0` first), matching TLC's
+            // exit 12 on invariant B with `[Never |-> 0]`
+            assert_eq!(code, Some(12), "{b}: {v}");
+            assert_eq!(v["violation"]["property"], "B", "{b}: {v}");
+            assert_eq!(xs(&v), [json!(0)], "{b}: {v}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                json!(["[Never |-> 0]"]),
+                "{b}: {v}"
+            );
+        } else {
+            assert_eq!(code, Some(1), "{b}: {v}");
+            assert_eq!(v["violation"], Value::Null, "{b}: {v}");
+            assert_eq!(
+                v["postcondition"]["checked"][0]["outcome"], "unknown",
+                "{b}: {v}"
+            );
+            assert_eq!(v["postcondition"]["printed"], json!([]), "{b}: {v}");
+        }
 
         let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE P\n";
         let (code, v) = check(dir.path(), "UnknownInitStop", UNKNOWN_INIT_STOP, cfg, b);
-        assert_eq!(code, Some(1), "{b} UnknownInitStop: {v}");
-        assert_eq!(v["violation"], Value::Null, "{b} UnknownInitStop: {v}");
-        assert_eq!(
-            v["postcondition"]["checked"][0]["outcome"], "unknown",
-            "{b} UnknownInitStop: {v}"
-        );
-        assert_eq!(
-            v["postcondition"]["printed"],
-            json!([]),
-            "{b} UnknownInitStop: {v}"
-        );
+        if b == AUTO_COLD {
+            // tier 0 evaluates P on `x = 0`, stops on Inv (exit 12) and never reaches `x = 2`
+            assert_eq!(code, Some(12), "{b} UnknownInitStop: {v}");
+            assert_eq!(
+                v["violation"]["property"], "Inv",
+                "{b} UnknownInitStop: {v}"
+            );
+            assert_eq!(xs(&v), [json!(0)], "{b} UnknownInitStop: {v}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                json!(["[P |-> 0]"]),
+                "{b} UnknownInitStop: {v}"
+            );
+        } else {
+            assert_eq!(code, Some(1), "{b} UnknownInitStop: {v}");
+            assert_eq!(v["violation"], Value::Null, "{b} UnknownInitStop: {v}");
+            assert_eq!(
+                v["postcondition"]["checked"][0]["outcome"], "unknown",
+                "{b} UnknownInitStop: {v}"
+            );
+            assert_eq!(
+                v["postcondition"]["printed"],
+                json!([]),
+                "{b} UnknownInitStop: {v}"
+            );
+        }
 
         let (code, v) = check(dir.path(), "OrderInitStop", ORDER_INIT_STOP, cfg, b);
         assert_eq!(code, Some(12), "{b} OrderInitStop: {v}");
@@ -492,19 +524,6 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
     let cfg = "INIT Init\nNEXT Next\nINVARIANT I\n_POSSIBLE P\nPOSTCONDITION Post\n";
     for b in BACKENDS {
         let (code, v) = check(d, "WitnessBeforeRebuild", WITNESS_BEFORE_REBUILD, cfg, b);
-        assert_eq!(code, Some(1), "{b} WitnessBeforeRebuild: {v}");
-        assert_eq!(v["result"], "stopped", "{b} WitnessBeforeRebuild: {v}");
-        assert_eq!(v["violation"], Value::Null, "{b} WitnessBeforeRebuild: {v}");
-        assert_eq!(v["trace"], Value::Null, "{b} WitnessBeforeRebuild: {v}");
-        assert_eq!(
-            v["postcondition"]["checked"][0]["outcome"], "failed",
-            "{b} WitnessBeforeRebuild: {v}"
-        );
-        assert_eq!(
-            v["postcondition"]["printed"],
-            json!([]),
-            "{b} WitnessBeforeRebuild: {v}"
-        );
         assert!(
             !v["notes"]
                 .as_array()
@@ -513,6 +532,39 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
                 .any(|n| n.as_str().is_some_and(|s| s.contains("rebuilding"))),
             "{b} WitnessBeforeRebuild: stale rebuild note in {v}"
         );
+        if b == AUTO_COLD {
+            // tier 0 evaluates P on `x = 1` before checking I, matching TLC's exit 14 and 2/1/0
+            assert_eq!(code, Some(14), "{b} WitnessBeforeRebuild: {v}");
+            assert_eq!(v["result"], "error", "{b} WitnessBeforeRebuild: {v}");
+            assert_eq!(
+                v["error"]["kind"], "assert",
+                "{b} WitnessBeforeRebuild: {v}"
+            );
+            assert_eq!(v["violation"], Value::Null, "{b} WitnessBeforeRebuild: {v}");
+            assert!(
+                v.to_string().contains("first witness fault"),
+                "{b} WitnessBeforeRebuild: {v}"
+            );
+            assert_eq!(
+                stopped(&v),
+                json!([2, 1, 0, 1]),
+                "{b} WitnessBeforeRebuild: {v}"
+            );
+        } else {
+            assert_eq!(code, Some(1), "{b} WitnessBeforeRebuild: {v}");
+            assert_eq!(v["result"], "stopped", "{b} WitnessBeforeRebuild: {v}");
+            assert_eq!(v["violation"], Value::Null, "{b} WitnessBeforeRebuild: {v}");
+            assert_eq!(v["trace"], Value::Null, "{b} WitnessBeforeRebuild: {v}");
+            assert_eq!(
+                v["postcondition"]["checked"][0]["outcome"], "failed",
+                "{b} WitnessBeforeRebuild: {v}"
+            );
+            assert_eq!(
+                v["postcondition"]["printed"],
+                json!([]),
+                "{b} WitnessBeforeRebuild: {v}"
+            );
+        }
 
         let dump = d.join(format!("WitnessBeforeRebuild.{b}.trace.json"));
         let _ = std::fs::remove_file(&dump);
@@ -521,19 +573,29 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
             b,
             &["-dumpTrace", "json", arg(&dump), "WitnessBeforeRebuild"],
         );
-        assert_eq!(code, Some(1), "{b} WitnessBeforeRebuild tlc: {text}");
         assert!(!dump.exists(), "{b} WitnessBeforeRebuild: dump written");
-        assert!(
-            text.contains("_POSSIBLE P:"),
-            "{b} WitnessBeforeRebuild tlc: {text}"
-        );
         assert!(
             !text.contains("Invariant I is violated.")
                 && !text.contains("rebuilding the trace's last step")
-                && !text.contains("2 states generated")
                 && !text.contains("[P |->"),
             "{b} WitnessBeforeRebuild tlc: {text}"
         );
+        if b == AUTO_COLD {
+            assert_eq!(code, Some(14), "{b} WitnessBeforeRebuild tlc: {text}");
+            assert!(
+                text.contains("first witness fault")
+                    && text.contains(
+                        "2 states generated, 1 distinct states found, 0 states left on queue."
+                    ),
+                "{b} WitnessBeforeRebuild tlc: {text}"
+            );
+        } else {
+            assert_eq!(code, Some(1), "{b} WitnessBeforeRebuild tlc: {text}");
+            assert!(
+                text.contains("_POSSIBLE P:") && !text.contains("2 states generated"),
+                "{b} WitnessBeforeRebuild tlc: {text}"
+            );
+        }
 
         let (code, v) = check(
             d,

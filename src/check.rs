@@ -586,6 +586,30 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
                 &mut after,
                 verdict,
             );
+            // when tier 0 handed off an error on a spec with `_POSSIBLE`, the compiled search
+            // has not evaluated the `_POSSIBLE` predicates yet; replay the pure search-time
+            // witness prefix before checking agreement so an earlier `_POSSIBLE` error is
+            // compared against tier 0's error
+            if draft
+                .tier0
+                .as_ref()
+                .and_then(|t| t.handed.as_ref())
+                .is_some()
+                && draft.possible_registers.is_none()
+                && let Some(log) = opts.diagnostics.possible_log.as_deref()
+                && let Some(check) = &after
+                && let Some(scope) = crate::postcondition::witness_scope(draft.mode, &verdict, true)
+                && let Err(stop) = crate::postcondition::replay_witnesses(
+                    check,
+                    scope,
+                    Some(log),
+                    &mut draft,
+                    &mut verdict,
+                )
+            {
+                draft.clear_verdict_outputs();
+                verdict = Verdict::Stopped(stop);
+            }
             verdict = match crate::interp::agree(&mut draft, &mut after, verdict) {
                 crate::interp::Agreement::Agrees(v) => v,
                 crate::interp::Agreement::Disputed(v) => {
@@ -1174,10 +1198,13 @@ fn after_search(
             || (!opts.generator.skip_liveness && !cfg.properties.is_empty());
         simulated_constraint_error(raised, successor_checks)?;
     }
+    // tier 0 already evaluated `_POSSIBLE` predicates during its search in TLC's order, so it
+    // needs no search-time witness replay (only post-search finalizers when TLC runs them)
+    let needs_witness_replay = log.is_some() && draft.possible_registers.is_none();
     let plan = crate::postcondition::Plan::for_run(
         draft.mode,
         verdict,
-        log.is_some(),
+        needs_witness_replay,
         ctx.postconditions,
         draft.rebuild.is_some(),
     );
@@ -1198,7 +1225,7 @@ fn after_search(
     let alias = crate::alias::configured(&check.cfg);
     let view = warpspec_syntax::cfg::parse_file(&check.cfg).is_ok_and(|c| c.view.is_some());
     let scope_before_format =
-        crate::postcondition::witness_scope(draft.mode, verdict, log.is_some());
+        crate::postcondition::witness_scope(draft.mode, verdict, needs_witness_replay);
     if let Some(name) = alias {
         let run = AliasRun {
             name,

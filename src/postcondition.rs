@@ -559,9 +559,13 @@ pub fn apply_finalizers(
     };
     let finished_clean = matches!(verdict, Verdict::Passed(_) | Verdict::Simulated);
     // TLC may have stopped on a predicate before the violation the search found, which is
-    // then not TLC's verdict; a -continue search's violations stand, its refusal reported
+    // then not TLC's verdict; a -continue search's violations stand, its refusal reported.
+    // Tier 0 already evaluated the predicates during search, so only compiled witness-log
+    // replay can preempt a search verdict here
+    let needs_witness_replay = possible_log.is_some() && draft.possible_registers.is_none();
     let found_unknown = match verdict {
         Verdict::Passed(_) | Verdict::Simulated | Verdict::Violations { .. } => None,
+        _ if !needs_witness_replay => None,
         _ => report.unknown().or_else(|| {
             possible_log.and(report.error.as_ref()).map(|e| {
                 format!(
@@ -714,6 +718,14 @@ fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verd
             ),
         ),
     };
+    let possible_registers = match &draft.possible_registers {
+        None => Value::Null,
+        Some(warpspec_interp::PossibleRegisters::Foreign) => Value::String("foreign".into()),
+        Some(warpspec_interp::PossibleRegisters::Counts { explorer, idle }) => json!({
+            "explorer": explorer,
+            "idle": idle,
+        }),
+    };
     // `TLCGet("config")` is the generator's own (`GenFlags`), as each generator run is given it
     json!({
         "counters": counters,
@@ -722,6 +734,7 @@ fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verd
         "missing": missing,
         "counterexample": counter_example(draft, verdict),
         "possible_log": possible_log.map(|p| p.display().to_string()),
+        "possible_registers": possible_registers,
     })
 }
 

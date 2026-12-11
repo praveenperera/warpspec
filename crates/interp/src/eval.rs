@@ -576,6 +576,28 @@ fn stack_here() -> usize {
     std::ptr::addr_of!(probe) as usize
 }
 
+/// A TLC register: one `TLCSet` numbers, or one it names with a string starting `s:`
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum Register {
+    Index(i64),
+    Named(Atom),
+}
+
+impl Register {
+    /// The register key `k` names, if it names one: a nonnegative integer or a string
+    /// starting `s:`, which TLC keeps apart from its counters and settings
+    pub(crate) fn of(k: &Value) -> Option<Self> {
+        match k {
+            Value::Int(i) if *i >= 0 => Some(Self::Index(*i)),
+            Value::Str(s) if s.as_str().starts_with(NAMED_PREFIX) => Some(Self::Named(s.clone())),
+            _ => None,
+        }
+    }
+}
+
+/// What starts the name of a register TLC names rather than numbers
+pub(crate) const NAMED_PREFIX: &str = "s:";
+
 /// Cache key for `TLCExt!TLCCache` constant-level entries: `(expr_site, closure_val)`.
 pub(crate) type TlcCacheKey = (usize, Value);
 
@@ -585,7 +607,10 @@ pub(crate) struct Machine<'p> {
     /// What Print and PrintT printed, in order, as [`crate::Report::prints`] holds it
     pub prints: RefCell<Vec<Vec<String>>>,
     /// TLC's registers, which TLCSet writes and TLCGet reads
-    pub regs: RefCell<HashMap<i64, Value>>,
+    pub regs: RefCell<HashMap<Register, Value>>,
+    /// The registers once Init's states were all checked: TLC computes them on its main
+    /// thread, whose writes land on every worker, so a worker that took no step holds these
+    pub init_regs: RefCell<Option<HashMap<Register, Value>>>,
     /// The depth of the state being expanded, which `TLCGet("level")` reads
     pub level: Cell<u64>,
     /// The count of distinct states kept by the active BFS checker (`theFPSet.size()`),
@@ -757,6 +782,7 @@ impl<'p> Machine<'p> {
             prog,
             prints: RefCell::new(Vec::new()),
             regs: RefCell::new(HashMap::new()),
+            init_regs: RefCell::new(None),
             level: Cell::new(0),
             distinct: Cell::new(None),
             depth: Cell::new(0),

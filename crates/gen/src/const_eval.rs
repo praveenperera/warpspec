@@ -283,9 +283,10 @@ pub struct Finished {
     /// `CounterExample`: `[state |-> {<<i, s>>}, action |-> {<<<<i, s>>, a, <<j, t>>>>}]`
     pub counter_example: CV,
     /// The `_POSSIBLE` witness counts as TLC's `_Possible!_Counts` gives them, a record from
-    /// each predicate's name to its count; None when the cfg names no `_POSSIBLE`, and why
-    /// they are unknown when the run did not count them as TLC does
-    pub possible: Option<Result<CV, String>>,
+    /// each predicate's name to its count, and its register on each worker; None when the cfg
+    /// names no `_POSSIBLE`, and why they are unknown when the run did not count them as TLC
+    /// does
+    pub possible: Option<Result<crate::possible::Witnessed, String>>,
     /// Why the named registers the search wrote are not known, when the spec may write one
     /// outside its ASSUMEs, which `TLCGet("all:named")` would read
     pub named_unknown: Option<String>,
@@ -336,7 +337,16 @@ impl Finished {
     fn possible_counts(&self) -> R<CV> {
         match &self.possible {
             None => Ok(CV::Tup(Vec::new())),
-            Some(Ok(c)) => Ok(c.clone()),
+            Some(Ok(w)) => Ok(w.counts.clone()),
+            Some(Err(why)) => Err(format!("the _POSSIBLE counts in a POSTCONDITION: {why}")),
+        }
+    }
+
+    /// `_POSSIBLE`'s register on each worker, None when the cfg names no `_POSSIBLE`
+    fn possible_registers(&self) -> R<Option<&crate::possible::Registers>> {
+        match &self.possible {
+            None => Ok(None),
+            Some(Ok(w)) => Ok(Some(&w.registers)),
             Some(Err(why)) => Err(format!("the _POSSIBLE counts in a POSTCONDITION: {why}")),
         }
     }
@@ -2139,18 +2149,6 @@ impl Builtins {
                     .filter(|(k, _)| matches!(k, CV::Str(s) if s.starts_with("s:")))
                     .map(|(k, v)| (k.clone(), v.clone()))
                     .collect();
-                let counts = match run.possible {
-                    Some(_) => run.possible_counts()?,
-                    None => CV::Tup(Vec::new()),
-                };
-                if counts != CV::Tup(Vec::new()) {
-                    if workers > 1 {
-                        return Err(unknown(&format!(
-                            "each of TLC's {workers} workers keeps its own _POSSIBLE counts, of the successors it happened to explore, which warpspec does not reproduce; run with -workers 1"
-                        )));
-                    }
-                    named_regs.insert(CV::Str(POSSIBLE_REGISTER.into()), counts);
-                }
                 // Include uncommitted writes from active frames in write order so
                 // `TLCSet("s:k", v)` is immediately visible to `TLCGet("all:named")`
                 // in the same POSTCONDITION (matching TLC's `AbstractChecker.setAllValues`).
@@ -2161,22 +2159,44 @@ impl Builtins {
                         }
                     }
                 }
+                // each worker counts the steps it takes on its own register, so which worker
+                // took which step decides them; warpspec reports the schedule where the first
+                // worker took every step, one TLC's workers may run, as a VIEW's states do;
+                // an explicit postcondition write to `"s:_possible"` overwrites every worker
+                let possible = (!named_regs.contains_key(&CV::Str(POSSIBLE_REGISTER.into())))
+                    .then(|| run.possible_registers())
+                    .transpose()?
+                    .flatten()
+                    .filter(|r| r.explorer != CV::Tup(Vec::new()));
+                let registers = named_regs.len() + usize::from(possible.is_some());
                 // a copy of each register for each worker, which a run with TLC's largest
                 // worker counts cannot hold, where TLC runs out of memory too
-                let copies = u64::try_from(named_regs.len())
+                let copies = u64::try_from(registers)
                     .ok()
                     .and_then(|n| n.checked_mul(u64::from(workers)))
                     .filter(|&n| n <= MAX_NAMED_COPIES);
                 if copies.is_none() {
                     return Err(unknown(&format!(
-                        "it holds a copy of each of the {} named registers for each of TLC's {workers} workers, more than the {MAX_NAMED_COPIES} copies warpspec builds",
-                        named_regs.len()
+                        "it holds a copy of each of the {registers} named registers for each of TLC's {workers} workers, more than the {MAX_NAMED_COPIES} copies warpspec builds"
                     )));
                 }
-                let named: Vec<(CV, CV)> = named_regs
+                let mut named: Vec<(CV, CV)> = named_regs
                     .into_iter()
                     .map(|(k, v)| (k, CV::Tup(vec![v; workers as usize])))
                     .collect();
+                if let Some(regs) = possible {
+                    let mut copies = Vec::with_capacity(workers as usize);
+                    copies.push(regs.explorer.clone());
+                    if workers > 1 {
+                        let Some(idle) = &regs.idle else {
+                            return Err(unknown(&format!(
+                                "no _POSSIBLE state predicate was evaluated on an initial state, so the register is unset on those of TLC's {workers} workers that took no step, which TLC's tuple holds no value for"
+                            )));
+                        };
+                        copies.extend(std::iter::repeat_n(idle.clone(), workers as usize - 1));
+                    }
+                    named.push((CV::Str(POSSIBLE_REGISTER.into()), CV::Tup(copies)));
+                }
                 Ok(match named.is_empty() {
                     true => CV::Tup(Vec::new()),
                     false => CV::fun(named),
