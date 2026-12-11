@@ -266,7 +266,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             possible::Replay::Stops(s) => Err(s.message()),
             possible::Replay::Unknown(why) => Err(why.clone()),
         }),
-        regs: parse_regs(&req["regs"], &models)?,
+        regs: parse_regs(&req["regs"], &models, g.builtins.value_vec_bound())?,
     });
 
     let mut results = Vec::new();
@@ -886,6 +886,7 @@ fn ints(v: &Value) -> Result<Vec<(String, CV)>> {
 fn parse_regs(
     v: &Value,
     models: &HashSet<String>,
+    value_vec_bound: u64,
 ) -> Result<Option<BTreeMap<i64, Result<CV, String>>>> {
     if v.is_null() {
         return Ok(None);
@@ -901,7 +902,10 @@ fn parse_regs(
         let text = val
             .as_str()
             .ok_or_else(|| eyre!("register {k} is not given as TLA+ text: {val}"))?;
-        regs.insert(id, alias::parse_value(text, models));
+        regs.insert(
+            id,
+            alias::parse_value_with_bound(text, models, value_vec_bound),
+        );
     }
     Ok(Some(regs))
 }

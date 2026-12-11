@@ -594,3 +594,45 @@ fn time_varying_and_order_dependent_liveness_effects_are_refused() {
         assert_eq!(v["result"], "stopped", "{at}");
     }
 }
+
+/// Interval values stored in TLC registers (top-level or nested inside aggregates) round-trip
+/// through postcondition evaluation
+#[test]
+fn interval_registers_round_trip_to_postcondition() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = r#"---- MODULE RegIntervalPost ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 0 /\ TLCSet(42, 1..2) /\ TLCSet(43, <<1..2, [r |-> -1..0]>>)
+PostPass == TLCGet(42) = {1, 2} /\ TLCGet(43) = <<{1, 2}, [r |-> {-1, 0}]>>
+PostFail == TLCGet(42) = {1}
+====
+"#;
+    let (code, v) = check(
+        dir.path(),
+        "RegIntervalPost",
+        tla,
+        "INIT Init\nNEXT Next\nPOSTCONDITION PostPass\n",
+        crate::harness::AUTO_COLD,
+        &["--tlc-ints"],
+    );
+    let at = format!("RegIntervalPost pass: {v}");
+    assert_eq!(code, Some(0), "{at}");
+    assert_eq!(v["result"], "ok", "{at}");
+    assert_eq!(v["stats"]["distinct"], 1, "{at}");
+
+    let (code, v) = check(
+        dir.path(),
+        "RegIntervalPostFail",
+        &tla.replace("MODULE RegIntervalPost", "MODULE RegIntervalPostFail"),
+        "INIT Init\nNEXT Next\nPOSTCONDITION PostFail\n",
+        crate::harness::AUTO_COLD,
+        &["--tlc-ints"],
+    );
+    let at = format!("RegIntervalPost fail: {v}");
+    assert_eq!(code, Some(10), "{at}");
+    assert_eq!(v["result"], "violation", "{at}");
+    assert_eq!(v["violation"]["kind"], "postcondition", "{at}");
+    assert_eq!(v["violation"]["property"], "PostFail", "{at}");
+}

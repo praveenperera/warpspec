@@ -1103,11 +1103,18 @@ pub fn model_values(g: &Gen) -> HashSet<String> {
 /// A value as a trace prints it (`warpspec_trace::Val::to_tla`), read back as a constant;
 /// `models` are the model values a name reads as before any set it could name
 pub fn parse_value(text: &str, models: &HashSet<String>) -> R<CV> {
+    parse_value_with_bound(text, models, crate::cv::DEFAULT_MAX_SET_SIZE)
+}
+
+/// [`parse_value`] keeping integer intervals longer than `value_vec_bound` symbolic
+/// (`Sym::Interval`), matching how the stager represents constant intervals
+pub fn parse_value_with_bound(text: &str, models: &HashSet<String>, value_vec_bound: u64) -> R<CV> {
     let mut p = Parser {
         s: text.as_bytes(),
         at: 0,
         text,
         models,
+        value_vec_bound,
     };
     let v = p.value()?;
     p.ws();
@@ -1122,6 +1129,7 @@ struct Parser<'t> {
     at: usize,
     text: &'t str,
     models: &'t HashSet<String>,
+    value_vec_bound: u64,
 }
 
 impl Parser<'_> {
@@ -1234,15 +1242,27 @@ impl Parser<'_> {
             }
             b'"' => self.string(),
             b'-' | b'0'..=b'9' => {
-                let start = self.at;
-                self.at += 1;
-                while self.s.get(self.at).is_some_and(u8::is_ascii_digit) {
-                    self.at += 1;
+                let lo = self.int()?;
+                if self.eat("..") {
+                    let hi = self.int()?;
+                    if hi < lo {
+                        return Ok(CV::Set(Vec::new()));
+                    }
+                    let span = i128::from(hi) - i128::from(lo) + 1;
+                    if span > i128::from(self.value_vec_bound) {
+                        Ok(CV::Sym(Box::new(Sym::Interval(lo, hi))))
+                    } else if span > i128::from(warpspec_value::LIST_LIMIT) {
+                        Err(format!(
+                            "cannot read the state value {:?}: the interval {lo}..{hi} has {span} members, more than the {} warpspec lists",
+                            self.text,
+                            warpspec_value::LIST_LIMIT
+                        ))
+                    } else {
+                        Ok(CV::Set((lo..=hi).map(CV::Int).collect()))
+                    }
+                } else {
+                    Ok(CV::Int(lo))
                 }
-                self.text[start..self.at]
-                    .parse()
-                    .map(CV::Int)
-                    .map_err(|_| self.err("an integer"))
             }
             _ => {
                 let n = self.name()?;
@@ -1264,6 +1284,24 @@ impl Parser<'_> {
                 })
             }
         }
+    }
+
+    fn int(&mut self) -> R<i64> {
+        self.ws();
+        let start = self.at;
+        if self.s.get(self.at) == Some(&b'-') {
+            self.at += 1;
+        }
+        let digits = self.at;
+        while self.s.get(self.at).is_some_and(u8::is_ascii_digit) {
+            self.at += 1;
+        }
+        if self.at == digits {
+            return Err(self.err("an integer"));
+        }
+        self.text[start..self.at]
+            .parse()
+            .map_err(|_| self.err("an integer"))
     }
 
     fn string(&mut self) -> R<CV> {
@@ -1339,7 +1377,48 @@ mod tests {
             parse_value("<<Nat, BOOLEAN>>", &models).unwrap(),
             CV::Tup(vec![CV::Model("Nat".into()), CV::Model("BOOLEAN".into())])
         );
-        for bad in ["Real", "SUBSET {a}", "{1,", "\"open", "[a |-> ]", "1 2"] {
+        // intervals read back as sets (or symbolic intervals past value_vec_bound),
+        // including inside aggregates
+        assert_eq!(
+            parse_value("1..2", &none).unwrap(),
+            CV::Set(vec![CV::Int(1), CV::Int(2)])
+        );
+        assert_eq!(
+            parse_value("-2..0", &none).unwrap(),
+            CV::Set(vec![CV::Int(-2), CV::Int(-1), CV::Int(0)])
+        );
+        assert_eq!(parse_value("2..1", &none).unwrap(), CV::Set(Vec::new()));
+        assert_eq!(
+            parse_value("<<1..2, [r |-> -1..0]>>", &none).unwrap(),
+            parse_value("<<{1, 2}, [r |-> {-1, 0}]>>", &none).unwrap()
+        );
+        assert_eq!(
+            parse_value("{1..2, {1, 2}}", &none).unwrap(),
+            parse_value("{{1, 2}}", &none).unwrap()
+        );
+        assert_eq!(
+            parse_value("(1..2 :> 3)", &none).unwrap(),
+            parse_value("({1, 2} :> 3)", &none).unwrap()
+        );
+        assert_eq!(
+            parse_value_with_bound("1..20", &none, 10).unwrap(),
+            CV::Sym(Box::new(Sym::Interval(1, 20)))
+        );
+        assert_eq!(
+            parse_value("0..1000000", &none).unwrap(),
+            CV::Sym(Box::new(Sym::Interval(0, 1_000_000)))
+        );
+        for bad in [
+            "Real",
+            "SUBSET {a}",
+            "{1,",
+            "\"open",
+            "[a |-> ]",
+            "1 2",
+            "1..",
+            "1..2..3",
+            "1..a",
+        ] {
             assert!(parse_value(bad, &none).is_err(), "{bad}");
         }
     }

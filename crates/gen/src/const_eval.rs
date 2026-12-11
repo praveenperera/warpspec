@@ -721,6 +721,10 @@ impl EffectBuiltins {
         self.0.borrow().workers()
     }
 
+    pub fn value_vec_bound(&self) -> u64 {
+        self.0.borrow().value_vec_bound()
+    }
+
     pub fn int_registers(&self) -> Vec<(i64, CV)> {
         self.0.borrow().int_registers()
     }
