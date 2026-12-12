@@ -333,6 +333,8 @@ struct Script {
     successors: Vec<(u64, u64)>,
     /// States whose invariant check fails, with the invariant
     bad: Vec<(u64, u32)>,
+    /// Initial states the CONSTRAINT prunes, with the faults the emit site finds on them
+    pruned: Vec<(u64, Faults)>,
 }
 
 impl Engine<Fp128> for Script {
@@ -361,7 +363,13 @@ impl Engine<Fp128> for Script {
         let mut c = Counts::default();
         for &n in words {
             let next: Vec<u64> = if seed {
-                vec![n]
+                match self.pruned.iter().find(|p| p.0 == n) {
+                    Some(&(_, f)) => {
+                        c.expand.add(f);
+                        Vec::new()
+                    }
+                    None => vec![n],
+                }
             } else {
                 if let Some(&(_, o)) = self.overflow.iter().find(|p| p.0 == n) {
                     return Ok(Expanded::Overflow(o));
@@ -384,6 +392,27 @@ impl Engine<Fp128> for Script {
 
 /// Runs a scripted search from `init` to exhaustion on each of `shards` ranks
 fn scripted(shards: usize, init: &[u64], script: impl Fn() -> Script + Sync) -> Vec<Result<SpillTotals, String>> {
+    scripted_with(shards, init, script, None)
+}
+
+/// A store whose next write must open a local file in a directory that no longer exists
+fn broken_store(name: &str) -> Store<Fp128> {
+    let dir = std::env::temp_dir().join(format!("warpspec-broken-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let mut store = Store::for_keys(&Config { dir: dir.clone(), ram: 1 << 16 }).unwrap();
+    std::fs::remove_dir_all(&dir).unwrap();
+    store.set_budget(0);
+    store
+}
+
+/// `scripted`, with the store of rank `broken` failing every write
+fn scripted_with(
+    shards: usize,
+    init: &[u64],
+    script: impl Fn() -> Script + Sync,
+    broken: Option<u32>,
+) -> Vec<Result<SpillTotals, String>> {
     let net = Network {
         inbox: (0..shards).map(|_| Mutex::default()).collect(),
         deltas: Mutex::new(vec![LevelDelta::default(); shards]),
@@ -403,7 +432,11 @@ fn scripted(shards: usize, init: &[u64], script: impl Fn() -> Script + Sync) -> 
                         executor: &Threads(1),
                         small_level: 0,
                     };
-                    let mut store = Store::for_keys(&config()).unwrap();
+                    let mut store = if broken == Some(i as u32) {
+                        broken_store(&format!("{shards}-{init:?}"))
+                    } else {
+                        Store::for_keys(&config()).unwrap()
+                    };
                     let result: Result<Boundary<Frontier>> =
                         distributed::search(&job, &mut script(), &mut store, &mut endpoint, None);
                     result.map(|b| b.totals).map_err(|e| e.to_string())
@@ -420,6 +453,20 @@ fn init_failures_follow_init_order_on_every_shard_count() {
     for (shards, chunk) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
         let results = scripted(shards, &[0, 1], || Script { chunk, bad: vec![(0, 2), (1, 1)], ..Script::default() });
         assert_eq!(results, vec![Err("bits 1, invariant 2".to_string()); shards], "{shards} shards, chunk {chunk}");
+    }
+    // a state the CONSTRAINT prunes keeps its place among the kept ones, whichever comes first
+    let kept_first = Script { bad: vec![(0, 2)], pruned: vec![(1, Faults { err: 1, inv: 1 })], ..Script::default() };
+    let pruned_first = Script { bad: vec![(1, 1)], pruned: vec![(0, Faults { err: 1, inv: 2 })], ..Script::default() };
+    for shards in [1, 2] {
+        for script in [&kept_first, &pruned_first] {
+            let results = scripted(shards, &[0, 1], || Script {
+                chunk: 2,
+                bad: script.bad.clone(),
+                pruned: script.pruned.clone(),
+                ..Script::default()
+            });
+            assert_eq!(results, vec![Err("bits 1, invariant 2".to_string()); shards], "{shards} shards");
+        }
     }
     // a passing Init still seeds every state
     let results = scripted(2, &[0, 1], || Script { chunk: 2, ..Script::default() });
@@ -444,6 +491,7 @@ fn the_first_failure_after_an_overflow_keeps_its_place() {
         successors: vec![(13, 21)],
         bad: vec![(21, 3)],
         expand: vec![(14, Faults { err: 1 | 4, inv: 1 })],
+        ..Script::default()
     };
     for (init, script, expected) in [
         (&[10, 11][..], &after_overflow as &(dyn Fn() -> Script + Sync), "bits 9, invariant 2"),
@@ -478,4 +526,24 @@ fn late_failures_reduce_by_rank_and_parent_order() {
     // a parent's own failures come before the failure past its overflow
     let first = late(0, 5, Phase::Successors, 4, 0).merge(a);
     assert_eq!((first.late_faults, first.late_inv), (4, 0));
+}
+
+#[test]
+fn a_remote_write_error_never_replaces_a_known_init_failure() {
+    // state 2 belongs to rank 1, whose store cannot write, and fails invariant 1 after state 0
+    // passes on rank 0
+    let partition = Buckets::weighted(&[1, 1], 2).unwrap();
+    assert_eq!((partition.owner(key(0)), partition.owner(key(2))), (0, 1));
+    let results = scripted_with(2, &[0, 2], || Script { chunk: 2, bad: vec![(2, 1)], ..Script::default() }, Some(1));
+    assert_eq!(results, vec![Err("bits 1, invariant 1".to_string()); 2]);
+}
+
+#[test]
+fn pruned_init_failures_need_an_ordered_walk() {
+    let init_faults = Faults { err: 1, inv: 1 };
+    let unordered = Shape { init_faults, ..model() };
+    let err = Safety::new(&unordered, Features::default()).err().unwrap().to_string();
+    assert!(err.contains("pruned failures"), "{err}");
+    let walked = Shape { init_faults, seed_checks: SeedChecks::Checked, ..model() };
+    assert!(Safety::new(&walked, Features::default()).is_ok());
 }

@@ -43,6 +43,12 @@ impl<'a> Safety<'a> {
             "distributed search requires packed safety BFS without intern, runtime, liveness, VIEW or SYMMETRY"
         );
         ensure!(shape.w > 0 && shape.init.len().is_multiple_of(shape.w), "invalid packed state width");
+        // pruned initial states' failures carry no place in Init's order, which only a walk
+        // over Init before the search gives them
+        ensure!(
+            shape.seed_checks == SeedChecks::Checked || shape.init_faults == Faults::default(),
+            "distributed search needs Init's pruned failures checked in Init's order before the search"
+        );
         Ok(Self(shape))
     }
 }
@@ -344,11 +350,6 @@ fn run<
     let (w, chunk) = (shape.w, eng.chunk().max(1));
     let rank = net.shard_id();
     ensure!(net.shards() == job.partition.shards() && rank < net.shards(), "inconsistent shard topology");
-    // Init's failures are reported in Init's order, which only per-state invariant checks give
-    ensure!(
-        resume.is_some() || shape.seed_checks == SeedChecks::Checked || eng.checks_new(),
-        "distributed search needs Init's invariants checked in Init's order, before the search or by check_new"
-    );
     let limit = (64 << 20) / chunk.saturating_mul(w).saturating_mul(8).max(1);
     let mut seed = resume.is_none();
     let mut state = if let Some(state) = resume {
@@ -396,18 +397,24 @@ fn run<
         }
         eng.begin_level(totals.depth);
         let mut local = LevelDelta::default();
+        // a failing Init sends no state, so no owner writes after the run's failure is known
+        let mut init_failed = false;
         if seed && rank == 0 {
             local.record(shape.init_faults);
             local.gen_all = shape.init_generated;
+            if shape.seed_checks == SeedChecks::Check {
+                init_failed = check_init(eng, shape, &mut local)?;
+                eng.end_level()?;
+                eng.begin_level(totals.depth);
+            }
         }
         let mut owner = Owner { next: F::empty(w, chunk), delta: local, seed, rank };
         let mut overflow = false;
         let mut span = Span::new(chunk);
-        let mut init = InitOrder::default();
         // this rank's parents in frontier order, which orders failures found past an overflow
         let mut parent = 0u64;
         loop {
-            let blocks = cur.read_batch(store, job.executor, limit)?;
+            let blocks = if init_failed { Vec::new() } else { cur.read_batch(store, job.executor, limit)? };
             if blocks.is_empty() {
                 break;
             }
@@ -453,9 +460,6 @@ fn run<
                     }
                     words = &words[len * w..];
                     parent = parent.saturating_add(len as u64);
-                    if seed && shape.seed_checks == SeedChecks::Check {
-                        init.check(eng, shape, &data.words, late, &mut owner.delta)?;
-                    }
                     route(job.partition, net, data, w, late)?;
                     net.poll_recv(&mut |buf| owner.ingest(T::unpack(buf)?, job, eng, store))?;
                 }
@@ -531,41 +535,34 @@ fn route<K: FpKey>(
     Ok(())
 }
 
-/// Checks Init's new states in Init's order, as TLC's `DoInitFunctor` does, and stops at the
-/// first that fails: a later initial state never takes its place, even where it fails an
-/// earlier invariant in the configuration
-#[derive(Default)]
-struct InitOrder {
-    stopped: bool,
-}
-
-impl InitOrder {
-    fn check<K: FpKey>(
-        &mut self,
-        eng: &mut impl Engine<K>,
-        shape: &Shape,
-        words: &[u64],
-        late: Option<LateAt>,
-        delta: &mut LevelDelta,
-    ) -> Result<()> {
-        if self.stopped || words.is_empty() {
-            return Ok(());
-        }
-        let all = eng.check_new(words)?;
-        if !fails(shape, all) {
-            delta.record_at(shape, late, all);
-            return Ok(());
-        }
-        for state in words.chunks_exact(shape.w) {
-            let f = eng.check_new(state)?;
-            delta.record_at(shape, late, f);
-            if fails(shape, f) {
-                self.stopped = true;
-                return Ok(());
+/// Checks Init's states in Init's order, as TLC's `DoInitFunctor` does, recording their faults
+/// through the first that stops the run, and says whether one did. Each state goes through the
+/// emit site alone, so one the CONSTRAINT prunes keeps its place among those it keeps, and a
+/// state the level already holds is not checked again. The caller clears the level table after
+fn check_init<K: FpKey>(eng: &mut impl Engine<K>, shape: &Shape, delta: &mut LevelDelta) -> Result<bool> {
+    let w = shape.w;
+    let mut data = Misses::default();
+    for state in shape.init.chunks_exact(w) {
+        data.truncate(0, w);
+        let mut f = loop {
+            match eng.expand(state, true, &mut data)? {
+                Expanded::Done(c) => {
+                    let mut f = c.expand;
+                    f.add(c.reached);
+                    break f;
+                }
+                Expanded::Overflow(_) if eng.grow_level()? => data.truncate(0, w),
+                // the seed level meets the overflow again and reports it
+                Expanded::Overflow(o) => break o.before,
             }
+        };
+        f.add(eng.check_new(&data.words)?);
+        delta.record(f);
+        if fails(shape, f) {
+            return Ok(true);
         }
-        bail!("Init's states fail an invariant together but none fails alone")
     }
+    Ok(false)
 }
 
 struct Owner<F> {
@@ -609,7 +606,7 @@ impl<F> Owner<F> {
         if keys.is_empty() {
             return Ok(());
         }
-        // Init's new states were checked where they were found, in Init's order
+        // Init's states were checked in Init's order before any was sent
         if !*seed {
             delta.record_at(shape, late, eng.check_new(&fresh)?);
         }
