@@ -428,3 +428,52 @@ fn a_walk_tests_a_lazy_filter_as_tlc_does() {
         );
     }
 }
+
+/// TLC constructs the right side even for an empty left set. Only a
+/// Reducible base makes it run the predicate before a membership test
+#[test]
+fn empty_subset_evaluates_the_base_but_not_a_lazy_predicate() {
+    use crate::harness::counts;
+
+    let cases = [
+        (r#"{n \in SUBSET {1} : 1 \div 0 = 1}"#, 0),
+        (r#"{n \in SUBSET {1 \div 0} : TRUE}"#, 10),
+        (r#"{n \in (1 \div 0) : TRUE}"#, 10),
+        (r#"{n \in {1} : 1 \div (n - 1) = 1}"#, 10),
+    ];
+    let dir = tempfile::tempdir().unwrap();
+    for (filter, exit) in cases {
+        let module = format!(
+            "---- MODULE M ----\nEXTENDS Integers\nASSUME {{}} \\subseteq {filter}\n====\n"
+        );
+        let (tla, cfg) = write_spec(dir.path(), "M", &module, "");
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            assert_eq!(code, Some(exit), "{filter} {backend}: {v}");
+            if exit == 0 {
+                assert_eq!(counts(&v), (0, 0, 0));
+            } else {
+                assert_eq!(v["error"]["kind"], "assumption", "{v}");
+                assert!(v["stats"].is_null(), "{v}");
+            }
+        }
+    }
+    // TLC prints only the base, and leaves the unused pure failure deferred
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "M",
+        r#"---- MODULE M ----
+EXTENDS Integers, TLC
+Unused == 1 \div 0
+ASSUME {} \subseteq {n \in SUBSET {Print(1, 1)} : PrintT("wrong")}
+====
+"#,
+        "",
+    );
+    for backend in BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (0, 0, 0));
+        assert_eq!(v["prints"], serde_json::json!(["1  1"]), "{v}");
+    }
+}

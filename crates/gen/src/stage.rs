@@ -30719,6 +30719,19 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         } else {
             let x = self.ev(cx, env, a)?;
             let x_orig = std::mem::take(&mut cx.fn_origins);
+            // a finite filter can be staged in full even when TLC keeps it
+            // lazy. An empty subset never calls SetPredValue.member, but
+            // constructing the filter still evaluates its base
+            if op == "\\subseteq"
+                && self.is_const_empty(&x)
+                && let Ast::SetFilter(bound, _) = b
+                && self.held_written(env, &bound.set) == set_build::Held::Lazy
+            {
+                self.ev_set_parts(cx, env, b)?;
+                cx.fn_origins.clear();
+                cx.lazy_dom = None;
+                return Ok(C(CV::Bool(true)));
+            }
             let y = self.ev(cx, env, b)?;
             let y_lazy = cx.lazy_dom.take();
             let y_orig = std::mem::take(&mut cx.fn_origins);
