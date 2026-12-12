@@ -576,9 +576,10 @@ impl SpecInfo {
         Self::load_with_search(spec, &search)
     }
 
-    /// Loads `spec` and its extended modules using `search` verbatim so nested instance
-    /// traversals keep the root spec's module lookup order
-    fn load_with_search(spec: &Path, search: &[PathBuf]) -> Self {
+    /// Loads `spec` and its extended modules using `search` verbatim so callers with
+    /// spec-overriding `lib_first` entries and nested instance traversals keep the exact
+    /// module lookup order the interpreter uses
+    pub fn load_with_search(spec: &Path, search: &[PathBuf]) -> Self {
         let mut info = Self {
             search: search.to_vec(),
             ..Self::default()

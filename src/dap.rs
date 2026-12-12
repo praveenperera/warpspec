@@ -260,11 +260,17 @@ impl<'p> Session<'p> {
             serde_json::from_value(Value::Object(settings)).wrap_err("invalid settings")?;
         let options = settings.options(&inputs.spec);
         let enabled = options.generate_spec_te;
+        let spec_dir = inputs
+            .spec
+            .parent()
+            .unwrap_or(std::path::Path::new("."))
+            .to_path_buf();
         let search: Vec<_> = settings
             .lib_first
             .iter()
-            .chain(&settings.libs)
             .cloned()
+            .chain(std::iter::once(spec_dir))
+            .chain(settings.libs.iter().cloned())
             .collect();
         let start = |slot: &'p mut Option<Model>, enabled| -> Result<Self> {
             let opts = warpspec_interp::Options {
@@ -277,7 +283,7 @@ impl<'p> Session<'p> {
             let mode = replay::Mode::load(recording.as_ref(), &mut path)?;
             Ok(Self {
                 path,
-                info: SpecInfo::load(&inputs.spec, &search),
+                info: SpecInfo::load_with_search(&inputs.spec, &search),
                 spec: inputs.spec.clone(),
                 mode,
                 cursor: 0,
