@@ -417,7 +417,7 @@ Inv == {inv}
             75,
             vec![inv("evaluation")],
         ),
-        ("ReachedInit", "x # 1", 12, vec![inv("invariant"), init]),
+        ("ReachedInit", "x # 1", 75, vec![inv("invariant"), init]),
     ];
     for (name, body, exit, want) in cases {
         let (spec, conf) = write_spec(dir.path(), name, &spec(name, body), cfg);

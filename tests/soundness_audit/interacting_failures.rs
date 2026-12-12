@@ -1616,6 +1616,31 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
         }
     }
 
+    // A PrintT whose argument fails while materializing a lazy set must still raise that
+    // error rather than being muted and misclassified as the later overflow
+    let lazy_print_spec = r#"---- MODULE M ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == PrintT(IF x = 0 THEN {1} ELSE ({1, 2} \cap {1, "a"}))
+        /\ x' = IF x = 0 THEN 1 ELSE 2147483647 + x
+====
+"#;
+    let lazy_print_cfg = "INIT Init\nNEXT Next\n";
+    let lazy_dir = tempfile::tempdir().expect("temp dir");
+    write_spec(lazy_dir.path(), "M", lazy_print_spec, lazy_print_cfg);
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, text) = tlc(lazy_dir.path(), backend, &["M"]);
+        let at = format!("Lazy PrintT before overflow plain {backend}: {text}");
+        assert_eq!(code, Some(75), "{at}");
+        assert!(!text.contains("Overflow when computing"), "{at}");
+        let (code, text) = tlc(lazy_dir.path(), backend, &["-continue", "M"]);
+        let at = format!("Lazy PrintT before overflow continue {backend}: {text}");
+        assert_eq!(code, Some(11), "{at}");
+        assert!(!text.contains("Overflow when computing"), "{at}");
+        assert!(text.contains("Error: Deadlock reached."), "{at}");
+    }
+
     let constraint_spec = r#"---- MODULE M ----
 EXTENDS Integers, TLC, TLCExt
 VARIABLE x
