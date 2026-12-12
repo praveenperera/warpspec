@@ -318,27 +318,36 @@ fn a_cfg_the_interpreter_does_not_model_is_unsupported_not_a_cfg_error() {
     }
 }
 
-/// A cfg replacing a standard operator that a library module's definition reads (`Nat`, which
-/// Bags' IsABag and SubBag read) is refused: TLC computes such operators in Java, past the
-/// replacement, where the interpreter may evaluate the definition. A cold check gives the
-/// compiled pipeline's answer, TLC's 3 distinct and 4 generated states (2026.12.07)
+/// The invariant excludes 5 from `Nat` under `Nat <- Small`, but Java IsABag accepts a count
+/// of 5 (TLC 2026.12.12, exit 0, 4 generated, 3 distinct, depth 3, no trace)
 #[test]
-fn a_replaced_standard_operator_a_library_module_reads_is_declined() {
+fn a_replacement_of_nat_with_bags_in_scope_matches_tlc() {
     let s = spec("StandardReplaceBags");
-    let out = tier0(&["check", &s, "--cpu-backend", "interp", "--json"])
+    for backend in ["interp", "auto", "jit"] {
+        let out = tier0(&[
+            "check",
+            &s,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--no-cache",
+            "--json",
+        ])
+        .env("WARPSPEC_TIER0_MAX_MS", "600000")
         .output()
         .expect("run warpspec");
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    let msg = v["error"]["message"].as_str().expect("a message");
-    assert!(
-        msg.contains("the cfg replaces the standard operator Nat, which Bags!"),
-        "{msg}"
-    );
-    let v = json(&cold("StandardReplaceBags", &[]));
-    assert_eq!(v["result"], "ok", "{v}");
-    assert_eq!(outcome(&v), "declined", "{v}");
-    assert_eq!(counts(&v), (3, 4, 3));
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        if backend == "jit" {
+            assert!(v["tier0"].is_null(), "{backend}: {v}");
+            assert_eq!(v["cpu_backend"], "jit", "{backend}: {v}");
+        } else {
+            assert_eq!(outcome(&v), "checked", "{backend}: {v}");
+            assert_eq!(v["cpu_backend"], "interp", "{backend}: {v}");
+        }
+        assert_eq!(counts(&v), (3, 4, 3), "{backend}: {v}");
+        assert!(v["trace"].is_null(), "{backend}: {v}");
+    }
 }
 
 /// A cfg value scoped to a module, `X = [M] 5`, reaches M's X and every INSTANCE copy of it
@@ -607,7 +616,7 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
     let (code, v) = check(
         &[
             "check",
-            "crates/interp/tests/specs/NatSubsetInt.tla",
+            "crates/interp/tests/specs/NotPerm.tla",
             "--cpu",
             "--no-cache",
             "--json",
@@ -867,6 +876,12 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
     use Answer::{Config, Error, Pass, Refused, Violation};
     const SPECS: &str = "crates/interp/tests/specs";
     let skip: &[&str] = &["--skip-liveness"];
+    let forall = Violation(
+        "line 5, col 26 to line 5, col 34 of module SkipForall",
+        &["0"],
+    );
+    let param = Violation("Check", &["0"]);
+    let local = Violation("P", &["0"]);
     // (module, extra flags, interp, auto, jit), confirmed with TLC 2026.12.01
     let cases: &[(&str, &[&str], Answer, Answer, Answer)] = &[
         // once every variable is assigned TLC evaluates the rest of Next as a Boolean, so a
@@ -926,29 +941,10 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
         ("RecursiveUnchanged", &[], Refused, Refused, Refused),
         // a SYMMETRY member that merges a and b, which TLC takes as given (exit 12 on a -> b)
         ("NotPerm", &[], Refused, Refused, Refused),
-        // a box under a quantifier, an operator's argument or a LET, which --skip-liveness
-        // cannot split into TLC's invariants
-        (
-            "SkipForall",
-            skip,
-            Refused,
-            Violation("", &[]),
-            Violation("", &[]),
-        ),
-        (
-            "SkipParam",
-            skip,
-            Refused,
-            Violation("", &[]),
-            Violation("", &[]),
-        ),
-        (
-            "SkipLet",
-            skip,
-            Refused,
-            Violation("", &[]),
-            Violation("", &[]),
-        ),
+        // TLC still checks these invariants when liveness is skipped
+        ("SkipForall", skip, forall, forall, forall),
+        ("SkipParam", skip, param, param, param),
+        ("SkipLet", skip, local, local, local),
         // a VIEW reads TLCGet("level") of the successor it fingerprints
         (
             "FiniteViewLevel",
@@ -1031,10 +1027,8 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
             Config("the INVARIANT Hidden named in the cfg is not defined in the spec"),
             Config("the INVARIANT Hidden named in the cfg is not defined in the spec"),
         ),
-        // a CONSTRAINT error, whose exit code TLC takes from the kind of error (255 for
-        // `\div` by 0), and a non-Boolean one, both of which TLC traces into the successor.
-        // The JIT traces the error too and tells a standard module's apart (TLC 2026.11.28
-        // exits 255), and stops on the non-Boolean one
+        // TLC traces both failures into the successor and distinguishes division by zero
+        // (exit 255) from a non-Boolean constraint (exit 75)
         (
             "ConstraintError",
             &[],
@@ -1047,7 +1041,7 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
             &[],
             Error(75, &["0", "1"]),
             Error(75, &["0", "1"]),
-            Refused,
+            Error(75, &["0", "1"]),
         ),
         // TLC traces the successor Next left incomplete, which the compiled tiers, with no
         // null in a state, stop short of
@@ -1102,10 +1096,8 @@ fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r9_repros() {
                 }
                 Violation(property, trace) => {
                     assert_eq!(out.status.code(), Some(12), "{at}");
-                    if !property.is_empty() {
-                        assert_eq!(v["violation"]["property"], property, "{at}");
-                        assert_eq!(xs(), trace, "{at}");
-                    }
+                    assert_eq!(v["violation"]["property"], property, "{at}");
+                    assert_eq!(xs(), trace, "{at}");
                 }
                 Error(code, trace) => {
                     assert_eq!(out.status.code(), Some(code), "{at}");
@@ -1335,65 +1327,58 @@ fn non_enumerable_subseteq_and_seq_empty_never_report_false_success() {
             "SeqEmptyEq auto {env:?}: {v}"
         );
     }
-    for name in [
-        "NatSubsetInt",
-        "NatSubsetNat",
-        "IntSubsetInt",
-        "SeqEmptyInit",
+    // exit 75, counts and traces match TLC: the subset checks fail at x = 0, SeqEmptyInit
+    // before any state. "TLC encountered the non-enumerable set" is warpspec's wording
+    for (name, set) in [
+        ("NatSubsetInt", Some("Nat")),
+        ("NatSubsetNat", Some("Nat")),
+        ("IntSubsetInt", Some("Int")),
+        ("SeqEmptyInit", None),
     ] {
         let s = format!("crates/interp/tests/specs/{name}.tla");
-
-        // forced interp refuses with exit 1
-        let out = tier0(&[
-            "check",
-            &s,
-            "--cpu",
-            "--cpu-backend",
-            "interp",
-            "--no-cache",
-            "--json",
-        ])
-        .output()
-        .expect("run warpspec interp");
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{name} interp: {v}");
-        assert_eq!(v["result"], "stopped", "{name} interp: {v}");
-        assert_eq!(v["error"]["kind"], "generation", "{name} interp: {v}");
-
-        // cold auto declines tier 0, tries compiled, refuses with exit 1
-        let out = tier0(&[
-            "check",
-            &s,
-            "--cpu",
-            "--cpu-backend",
-            "auto",
-            "--no-cache",
-            "--json",
-        ])
-        .output()
-        .expect("run warpspec auto cold");
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{name} auto cold: {v}");
-        assert_eq!(v["result"], "stopped", "{name} auto cold: {v}");
-        assert_eq!(outcome(&v), "refused", "{name} auto cold: {v}");
-
-        // promoted fallback refuses with exit 1
-        let out = tier0(&[
-            "check",
-            &s,
-            "--cpu",
-            "--cpu-backend",
-            "auto",
-            "--no-cache",
-            "--json",
-        ])
-        .env("WARPSPEC_TIER0_MAX_STATES", "0")
-        .output()
-        .expect("run warpspec auto promoted");
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(1), "{name} auto promoted: {v}");
-        assert_eq!(v["result"], "stopped", "{name} auto promoted: {v}");
-        assert_eq!(outcome(&v), "refused", "{name} auto promoted: {v}");
+        for (backend, env) in [
+            ("interp", None),
+            ("auto", None),
+            ("auto", Some(("WARPSPEC_TIER0_MAX_STATES", "0"))),
+        ] {
+            let out = tier0(&[
+                "check",
+                &s,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--no-cache",
+                "--json",
+            ])
+            .envs(env)
+            .output()
+            .expect("run warpspec");
+            let v = json(&out);
+            let at = format!("{name} {backend} {env:?}: {v}");
+            assert_eq!(out.status.code(), Some(75), "{at}");
+            let totals =
+                ["generated", "distinct", "queue", "depth"].map(|k| v["stopped_bfs"][k].as_u64());
+            if let Some(set) = set {
+                assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+                assert_eq!(v["error"]["invariant"], "Inv", "{at}");
+                assert!(
+                    v["notes"].as_array().expect("notes").iter().any(|note| note
+                        == &format!("TLC's error: TLC encountered the non-enumerable set {set}")),
+                    "{at}"
+                );
+                assert_eq!(totals, [Some(1); 4], "{at}");
+                assert_eq!(v["trace"].as_array().expect("trace").len(), 1, "{at}");
+                assert_eq!(v["trace"][0]["tla"]["x"], "0", "{at}");
+            } else {
+                assert_eq!(v["error"]["kind"], "init_evaluation", "{at}");
+                assert_eq!(
+                    v["error"]["message"], "Error: TLC encountered the non-enumerable set Seq({}).",
+                    "{at}"
+                );
+                assert_eq!(totals, [Some(0); 4], "{at}");
+                assert!(v["trace"].is_null(), "{at}");
+            }
+        }
     }
 }
 

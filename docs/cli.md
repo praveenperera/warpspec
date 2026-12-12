@@ -90,7 +90,7 @@ If a caller reads stdout before stderr, a full stderr pipe can cause `check` to 
 
 For example, [SymQueue](../tests/specs/tier0/SymQueue.tla) keeps an empty queue. Its type permits a function that maps `p1` to `0` and `p2` to `FALSE`. Swapping the keys under `SYMMETRY` can require TLC to compare an integer with a Boolean. The generator cannot prove that every permitted value and its images are pairwise comparable. It refuses the model. The interpreter checks the values the search reaches.
 
-On Unix, SIGTERM during an interpreter search prints the latest partial counts to the progress stream if it is writable. If a pipe is full, the process skips the line and exits without waiting for a reader. The shell reports status 143. There is no verdict or checkpoint. `--quiet` and `--json` suppress these counts too.
+On Unix, SIGTERM during an interpreter search prints the last complete set of partial counts to the progress stream if it is writable. If a pipe is full, the process skips the line and exits without waiting for a reader. The shell reports status 143. There is no verdict or checkpoint. `--quiet` and `--json` suppress these counts too.
 
 ### Can it run on the GPU?
 

@@ -301,15 +301,23 @@ fn an_error_that_reads_a_cut_value_widens_for_the_cut() {
             assert_eq!(steps.len(), 1, "{spec} {backend}: {v}");
             assert_eq!(steps[0]["cause"]["kind"], "cut", "{spec} {backend}: {v}");
         }
-        // TLC: 1 \div (Len(Append(s, 1)) - 13) divides by zero, an error only the full
-        // value shows, so the run widens for the cut and then stops on the error, the
-        // Integers module's, which TLC exits 255 on
-        let (out, v) = check("tests/specs/CutDiv.tla", &["--cpu-backend", backend]);
+        // TLC: 1 \div (Append(s, 0))[13] divides by zero, an error only the full value
+        // shows, so the run widens for the cut and then stops on the error, the Integers
+        // module's, which TLC exits 255 on, with the trace to x = 0
+        let (out, v) = check("tests/specs/CutDivIndex.tla", &["--cpu-backend", backend]);
         assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
         assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
+        assert_eq!(trace_of(&v, "x"), [0], "{backend}: {v}");
         let steps = v["auto_widen"]["steps"].as_array().expect("steps");
         assert_eq!(steps.len(), 1, "{backend}: {v}");
         assert_eq!(steps[0]["cause"]["kind"], "cut", "{backend}: {v}");
+        // TLC: 1 \div (Len(Append(s, 1)) - 13) divides by zero too, but the model holds an
+        // Append's length apart from its cut-short value, so the error needs no widening
+        let (out, v) = check("tests/specs/CutDiv.tla", &["--cpu-backend", backend]);
+        assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
+        assert_eq!(trace_of(&v, "x"), [0], "{backend}: {v}");
+        assert_eq!(v["auto_widen"], Value::Null, "{backend}: {v}");
     }
 }
 
@@ -448,37 +456,59 @@ fn an_overflow_beside_a_violation_does_not_hide_one_tlc_reports_first() {
     assert_eq!(v["violation"]["property"], "A", "{v}");
     assert_eq!(trace_of(&v, "x"), [0, 100], "{v}");
 
-    // --continue, past a violation, does not widen, as a wider search of a spec with no bound
-    // may not end: it reports B and the overflow it skipped, and says how to search past it
-    let (out, v) = check(spec, &["--continue"]);
-    assert_eq!(out.status.code(), Some(12), "{v}");
-    let kinds: Vec<&str> = v["violations"]
-        .as_array()
-        .expect("violations")
-        .iter()
-        .map(|f| {
-            f["name"]
-                .as_str()
-                .unwrap_or_else(|| f["kind"].as_str().unwrap_or(""))
-        })
-        .collect();
-    assert!(kinds.contains(&"B"), "{v}");
-    assert!(
-        v["auto_widen"]["refused"]
-            .as_str()
-            .is_some_and(|r| r.contains("--continue")),
-        "{v}"
-    );
-    // with the room given, it finds both, as TLC -continue does
-    let (_, v) = check(spec, &["--continue", "--int-bits", "10"]);
-    let names: Vec<&str> = v["violations"]
-        .as_array()
-        .expect("violations")
-        .iter()
-        .filter_map(|f| f["name"].as_str())
-        .collect();
-    assert_eq!(names, ["A", "B"], "{v}");
-    assert_eq!(v["stats"]["distinct"], 5, "{v}");
+    // TLC -continue: A on x = 100, then B on x = 1, from 5 distinct states. The narrow
+    // --continue search stops where it overflows, in TLC's order, whether or not it broke an
+    // invariant first, so it widens once and reports what TLC does, in TLC's order
+    let names = |v: &Value| -> Vec<String> {
+        v["violations"]
+            .as_array()
+            .unwrap_or_else(|| panic!("violations: {v}"))
+            .iter()
+            .map(|f| {
+                f["name"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("a name: {v}"))
+                    .to_string()
+            })
+            .collect()
+    };
+    for (spec, order) in [
+        ("tests/specs/WidenFirstInCfg.tla", ["A", "B"]),
+        // B breaks before the overflow here, which a wider run reports with A after it
+        ("tests/specs/WidenAfterViolation.tla", ["B", "A"]),
+    ] {
+        let (out, v) = check(spec, &["--continue"]);
+        assert_eq!(out.status.code(), Some(12), "{spec}: {v}");
+        assert_eq!(names(&v), order, "{spec}: {v}");
+        assert_eq!(v["stats"]["distinct"], 5, "{spec}: {v}");
+        let steps = v["auto_widen"]["steps"].as_array().expect("widening steps");
+        assert_eq!(steps.len(), 1, "{spec}: {v}");
+        assert_eq!(steps[0]["cause"]["kind"], "int", "{spec}: {v}");
+        assert_eq!(steps[0]["to"]["int_bits"], 10, "{spec}: {v}");
+        assert_eq!(v["auto_widen"]["refused"], Value::Null, "{spec}: {v}");
+
+        // unwidened, the compiled search stops on the overflow rather than report a part of
+        // what TLC does
+        for backend in ["jit", "rustc"] {
+            let at = format!("{spec} {backend}");
+            let (out, v) = check(
+                spec,
+                &["--continue", "--no-auto-widen", "--cpu-backend", backend],
+            );
+            assert_eq!(out.status.code(), Some(1), "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
+            assert_eq!(v["error"]["cause"]["kind"], "int", "{at}: {v}");
+            assert_eq!(v["violations"], Value::Null, "{at}: {v}");
+            assert_eq!(v["trace"], Value::Null, "{at}: {v}");
+        }
+
+        // with the room given, it finds both, as TLC -continue does
+        let (out, v) = check(spec, &["--continue", "--int-bits", "10"]);
+        assert_eq!(out.status.code(), Some(12), "{spec}: {v}");
+        assert_eq!(names(&v), order, "{spec}: {v}");
+        assert_eq!(v["stats"]["distinct"], 5, "{spec}: {v}");
+        assert_eq!(v["auto_widen"], Value::Null, "{spec}: {v}");
+    }
 }
 
 #[test]

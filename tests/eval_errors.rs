@@ -60,8 +60,7 @@ fn trace_settings_leave_the_failure_as_it_is() {
         // the other searches name the failure without a trace too
         &["--no-trace", "--dfid", "5"],
         &["--no-trace", "--simulate", "--seed", "1"],
-        &["--no-trace", "--continue"],
-        &["--continue", "--trace-limit", "1"],
+        &["--no-trace", "--continue", "--no-deadlock"],
     ] {
         for backend in ["jit", "rustc"] {
             let out = run(&[
@@ -89,6 +88,51 @@ fn trace_settings_leave_the_failure_as_it_is() {
             assert_eq!(v["error"]["kind"], "assert", "{at}: {v}");
             assert_eq!(v["error"]["hint"], Value::Null, "{at}: {v}");
         }
+    }
+    for backend in ["jit", "rustc"] {
+        let base = [
+            "check",
+            ERRORS,
+            "tests/specs/tlc/ErrorsNextAssert.cfg",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ];
+        // TLC -continue prints the Assert, then finds x = 2, whose successor raised before
+        // Next generated any, deadlocked, and stops there with exit 11
+        let out = run(&[&base[..], &["--no-trace", "--continue"]].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(11), "{backend}: {v}");
+        assert_eq!(v["result"], "deadlock", "{backend}: {v}");
+        assert_eq!(v["error"], Value::Null, "{backend}: {v}");
+        assert_eq!(v["error_before_stop"]["kind"], "assert", "{backend}: {v}");
+        assert_eq!(
+            v["error_before_stop"]["hint"],
+            Value::Null,
+            "{backend}: {v}"
+        );
+        assert_eq!(v["trace"], Value::Null, "{backend}: {v}");
+        assert_eq!(
+            v["compiled_bfs"],
+            serde_json::json!({"depth": 3, "generated": 3, "distinct": 3, "queue": 0, "init": 1, "init_generated": 1}),
+            "{backend}: {v}"
+        );
+        // TLC's -continue stop is at depth 3, past --trace-limit 1, so the check cannot place
+        // it and stops rather than guess
+        let out = run(&[&base[..], &["--continue", "--trace-limit", "1"]].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
+        assert_eq!(v["result"], "stopped", "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "runner", "{backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("--trace-limit")),
+            "{backend}: {v}"
+        );
+        assert_eq!(v["error_before_stop"], Value::Null, "{backend}: {v}");
+        assert_eq!(v["violations"], Value::Null, "{backend}: {v}");
     }
 }
 

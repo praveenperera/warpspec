@@ -531,7 +531,8 @@ fn a_short_compiled_search_explains_the_restart_before_totals() {
             .arg(spec)
             .stdout(out)
             .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CACHE_DIR", dir.path().join("cache"))
+            // the private spec path keeps the input cold while sharing the executable digest
+            .env("WARPSPEC_CACHE_DIR", harness::cache_dir())
             .env_remove("WARPSPEC_TIER0")
             .env_remove("WARPSPEC_CPU_BACKEND")
             .env("WARPSPEC_TIER0_RACE", "off")
@@ -541,7 +542,8 @@ fn a_short_compiled_search_explains_the_restart_before_totals() {
             .env("WARPSPEC_PROGRESS_INTERVAL", "0.1")
             .spawn()
             .unwrap();
-        let status = wait_for_exit(&mut child, Duration::from_secs(30));
+        // a standalone run may still have to hash the full debug binary
+        let status = wait_for_exit(&mut child, Duration::from_secs(90));
         let text = read_to_string(path).unwrap();
         assert_eq!(status.code(), Some(0), "{text}");
         let notice = "Search restarted on the Cranelift JIT. Counts start again at Init.";
@@ -639,7 +641,7 @@ mod interrupted {
         let partial = text
             .lines()
             .find(|line| line.starts_with("Interpreter interrupted (partial counts"))
-            .expect("partial counts");
+            .unwrap_or_else(|| panic!("missing partial counts: {text}"));
         let (total, distinct, queue) = progress_counts(partial);
         assert!(
             total >= last && total >= distinct && distinct >= queue && queue > 0,

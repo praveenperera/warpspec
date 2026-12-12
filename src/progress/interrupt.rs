@@ -18,7 +18,9 @@ static LINES: [Line; 2] = [const {
         bytes: [const { AtomicU8::new(0) }; CAPACITY],
     }
 }; 2];
-static CURRENT: AtomicUsize = AtomicUsize::new(0);
+const EMPTY: usize = 2;
+const INTERRUPTED: usize = 3;
+static CURRENT: AtomicUsize = AtomicUsize::new(EMPTY);
 
 /// The coordinator is the only writer. Publish the inactive copy once complete
 pub(super) fn publish(output: Output, depth: u64, generated: u64, distinct: u64, queue: u64) {
@@ -33,30 +35,37 @@ pub(super) fn publish(output: Output, depth: u64, generated: u64, distinct: u64,
         ),
     };
     assert!(text.len() < CAPACITY);
-    let next = CURRENT.load(Ordering::Relaxed).wrapping_add(1);
-    let line = &LINES[next % 2];
+    let current = CURRENT.load(Ordering::Relaxed);
+    if current == INTERRUPTED {
+        return;
+    }
+    let next = usize::from(current == 0);
+    let line = &LINES[next];
     for (byte, value) in line.bytes.iter().zip(text.bytes().chain([0])) {
         byte.store(value, Ordering::Release);
     }
     line.fd.store(fd, Ordering::Release);
-    CURRENT.store(next, Ordering::Release);
+    select(current, next);
 }
 
 pub(super) fn clear() {
-    LINES[CURRENT.load(Ordering::Relaxed) % 2]
-        .fd
-        .store(-1, Ordering::Release);
+    select(CURRENT.load(Ordering::Relaxed), EMPTY);
+}
+
+// the only competing transition is SIGTERM taking the current line until process exit
+fn select(current: usize, next: usize) {
+    if current != INTERRUPTED {
+        let _ = CURRENT.compare_exchange(current, next, Ordering::Release, Ordering::Relaxed);
+    }
 }
 
 /// Called after child cleanup and before re-raising SIGTERM. Skip a full pipe
-/// or a copy overtaken by another publication
 pub(crate) fn write() {
-    let version = CURRENT.load(Ordering::Acquire);
-    let line = &LINES[version % 2];
-    let fd = line.fd.load(Ordering::Acquire);
-    if fd < 0 {
+    // freeze the active copy even if the coordinator is publishing on another thread
+    let Some(line) = LINES.get(CURRENT.swap(INTERRUPTED, Ordering::Acquire)) else {
         return;
-    }
+    };
+    let fd = line.fd.load(Ordering::Acquire);
     let mut bytes = [0u8; CAPACITY];
     let mut len = 0;
     for (dst, src) in bytes.iter_mut().zip(&line.bytes) {
@@ -65,9 +74,6 @@ pub(crate) fn write() {
             break;
         }
         len += 1;
-    }
-    if CURRENT.load(Ordering::Acquire) != version {
-        return;
     }
     // a progress writer can fill a pipe even after a successful readiness check.
     // the status flags belong to the open file description shared with the caller
