@@ -176,26 +176,74 @@ fn on_big_stack<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     })
 }
 
+/// Owns a lowered `Module` and drops it on a `COMPILE_STACK` thread whenever it is dropped
+/// instead of moved into the installed model, since dropping a deeply nested IR recurses as
+/// deeply as lowering it and can overflow a small main thread stack
+struct BigStackModule(Option<Module>);
+
+impl BigStackModule {
+    fn new(module: Module) -> Self {
+        Self(Some(module))
+    }
+
+    fn into_inner(mut self) -> Module {
+        self.0.take().expect("module already taken")
+    }
+}
+
+impl Drop for BigStackModule {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.take() {
+            // Fall back to dropping in place if spawning the drop thread fails (e.g. tight
+            // address space) rather than panicking inside `Drop`
+            let _ = on_big_stack(move || {
+                drop(module);
+                Ok(())
+            });
+        }
+    }
+}
+
 /// Lowers and compiles the generated model `src`, on a thread with room for a large model:
 /// its IR, and its code with its liveness atoms when the PROPERTIES need them
 ///
 /// A module it refuses is dropped there too, as dropping it recurses as deeply as building it
 ///
-/// The model's code and its liveness atoms are two images compiled from the same IR, so they
-/// compile side by side, each on a thread with room for a large model
-fn build(src: &str, lir: Option<&str>, desc: &Description) -> Result<(Module, Artifact)> {
+/// When liveness atoms are lowered, the model's code and its liveness atoms are two images
+/// compiled from the same IR, so they compile side by side when a second large-stack thread can
+/// be started, and serially on the existing large-stack thread otherwise
+fn build(src: &str, lir: Option<&str>, desc: &Description) -> Result<(BigStackModule, Artifact)> {
     on_big_stack(|| {
         let module = module(src, lir)?;
         check_codes(&module)?;
-        let (model, live) = std::thread::scope(|s| {
-            let live = std::thread::Builder::new()
-                .stack_size(COMPILE_STACK)
-                .spawn_scoped(s, || compile_live(&module, desc.meta.liveness.as_ref()))
-                .wrap_err("start the thread the liveness atoms compile on")?;
-            let model = ModelImage::compile(&module, module.meta.runtime).map_err(|e| eyre!("{e}"));
-            let live = live.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
-            Ok::<_, color_eyre::Report>((model?, live))
-        })?;
+        let has_live = matches!(module.live, warpspec_lir::ir::Liveness::Lowered(_))
+            && matches!(desc.meta.liveness, Some(Liveness::Lowered(_)));
+        let (model, live) = if has_live {
+            std::thread::scope(|s| {
+                match std::thread::Builder::new()
+                    .stack_size(COMPILE_STACK)
+                    .spawn_scoped(s, || compile_live(&module, desc.meta.liveness.as_ref()))
+                {
+                    Ok(live) => {
+                        let model = ModelImage::compile(&module, module.meta.runtime)
+                            .map_err(|e| eyre!("{e}"));
+                        let live = live.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+                        Ok::<_, color_eyre::Report>((model?, live))
+                    }
+                    Err(_) => {
+                        let model = ModelImage::compile(&module, module.meta.runtime)
+                            .map_err(|e| eyre!("{e}"))?;
+                        let live = compile_live(&module, desc.meta.liveness.as_ref());
+                        Ok((model, live))
+                    }
+                }
+            })?
+        } else {
+            let model =
+                ModelImage::compile(&module, module.meta.runtime).map_err(|e| eyre!("{e}"))?;
+            let live = compile_live(&module, desc.meta.liveness.as_ref());
+            (model, live)
+        };
         if model.meta().words as usize != desc.meta.words {
             return Err(eyre!(
                 "the model has {}-word states and its description {}",
@@ -203,7 +251,8 @@ fn build(src: &str, lir: Option<&str>, desc: &Description) -> Result<(Module, Ar
                 desc.meta.words
             ));
         }
-        Ok((module, Artifact { model, live: live? }))
+        let live = live?;
+        Ok((BigStackModule::new(module), Artifact { model, live }))
     })
 }
 
@@ -331,7 +380,7 @@ fn compile_live(module: &Module, liveness: Option<&Liveness>) -> Result<Option<L
 pub struct Ready {
     artifact: Artifact,
     /// The IR, when this process lowered it
-    module: Option<Module>,
+    module: Option<BigStackModule>,
     src: String,
     lir: Option<String>,
     desc: Description,
@@ -356,7 +405,7 @@ pub struct Precompiled {
     lir: Option<String>,
     /// The description's text
     text: String,
-    module: Module,
+    module: BigStackModule,
     artifact: Artifact,
     seconds: f64,
 }
@@ -622,7 +671,7 @@ fn install_ready(ready: Ready) -> Result<()> {
         _live: live,
         src,
         lir,
-        module: module.map_or_else(OnceLock::new, |m| OnceLock::from(Some(m))),
+        module: module.map_or_else(OnceLock::new, |m| OnceLock::from(Some(m.into_inner()))),
         traced: OnceLock::new(),
         layout: desc.layout,
         init: desc.meta.init.clone(),
@@ -1394,5 +1443,57 @@ unsafe fn visit(val: &Val, v: &ValueVisitor, user: *mut c_void) {
                 (v.close)(user);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warpspec_lir::ir::{Block, Expr, ExprKind, Func, Liveness, Local, Meta, Stmt, Ty, UnOp};
+
+    #[test]
+    fn big_stack_module_drops_deep_ir_from_a_small_stack() {
+        let deep = on_big_stack(|| {
+            let mut expr = Expr {
+                kind: ExprKind::Bool(true),
+                ty: Ty::Bool,
+            };
+            for _ in 0..20_000 {
+                expr = Expr {
+                    kind: ExprKind::Unary(UnOp::Not, Box::new(expr)),
+                    ty: Ty::Bool,
+                };
+            }
+            let module = Module {
+                consts: Vec::new(),
+                funcs: vec![Func {
+                    name: "deep".into(),
+                    params: Vec::new(),
+                    sink: false,
+                    ret: Ty::Unit,
+                    locals: Vec::new(),
+                    labels: 0,
+                    body: Block {
+                        stmts: vec![Stmt::Let {
+                            local: Local(0),
+                            init: expr,
+                        }],
+                    },
+                }],
+                meta: Meta::default(),
+                live: Liveness::Off,
+                pruned_trace: None,
+                intern: None,
+            };
+            Ok(BigStackModule::new(module))
+        })
+        .expect("build deep module");
+
+        std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || drop(deep))
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("drop deep module without overflowing small stack");
     }
 }
