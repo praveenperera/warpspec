@@ -2,8 +2,9 @@
 //! cannot check, such as a job running `cargo` before any step installs a Rust toolchain
 //!
 //! Each workflow is parsed once into [`Workflow`], whose steps are either a [`StepAction::Uses`]
-//! with a parsed [`ActionRef`] or a [`StepAction::Run`] with its shell comments removed, so the
-//! rules never look at raw YAML
+//! with a parsed [`ActionRef`] or a [`StepAction::Run`] whose script is split into shell commands
+//! (quotes, comments, separators and command substitutions understood), so the rules never look
+//! at raw YAML or match words inside arguments
 
 use std::fmt;
 use std::path::Path;
@@ -125,13 +126,23 @@ fn is_commit_sha(text: &str) -> bool {
     text.len() == 40 && text.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// A `run:` script as shell words, line by line, with comments removed
+/// What a simple shell command does, as far as the toolchain rule cares
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RustCommand {
+    /// Runs `cargo`, bare or by path
+    Cargo,
+    /// Runs `rustup toolchain install` or its alias `rustup install`
+    InstallToolchain,
+}
+
+/// A `run:` script reduced to the commands that matter to the rules, in execution order
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Script {
     /// The first non-blank line, for naming an unnamed step
     pub first_line: String,
-    /// Each line's words outside comments, split at shell separators
-    words: Vec<Vec<String>>,
+    /// The commands that run cargo or install a toolchain, in order; a command substitution
+    /// comes before the command whose word holds it, since it runs first
+    commands: Vec<RustCommand>,
 }
 
 impl Script {
@@ -143,57 +154,360 @@ impl Script {
             .find(|l| !l.is_empty())
             .unwrap_or_default()
             .to_string();
-        let words = text
-            .lines()
-            .map(|l| shell_words(strip_comment(l)))
-            .collect();
-        Self { first_line, words }
+        let mut commands = Vec::new();
+        for words in simple_commands(text) {
+            classify(&words, &mut commands);
+        }
+        Self {
+            first_line,
+            commands,
+        }
     }
 
-    /// Whether any word outside a comment is the `cargo` command, bare or by path
+    /// Whether any command runs `cargo`
     pub fn runs_cargo(&self) -> bool {
-        self.words
-            .iter()
-            .flatten()
-            .any(|w| w.rsplit('/').next() == Some("cargo"))
+        self.commands.contains(&RustCommand::Cargo)
     }
 
-    /// Whether the script runs `rustup toolchain install` or its alias `rustup install`
+    /// Whether any command installs a Rust toolchain
     pub fn installs_toolchain(&self) -> bool {
-        self.words.iter().any(|line| {
-            line.windows(3)
-                .any(|w| w[0] == "rustup" && w[1] == "toolchain" && w[2] == "install")
-                || line
-                    .windows(2)
-                    .any(|w| w[0] == "rustup" && w[1] == "install")
-        })
+        self.commands.contains(&RustCommand::InstallToolchain)
     }
 }
 
-/// `line` up to a shell comment: a `#` that starts a word outside quotes
-fn strip_comment(line: &str) -> &str {
-    let mut quote = None;
-    let mut prev_blank = true;
-    for (i, c) in line.char_indices() {
-        match (quote, c) {
-            (None, '#') if prev_blank => return &line[..i],
-            (None, '\'' | '"') => quote = Some(c),
-            (Some(q), c) if c == q => quote = None,
+/// Splits shell text into simple commands, each a list of words with quotes removed
+///
+/// Quoted text stays inside one word, so `echo "cargo build"` is one command whose argument is
+/// `cargo build`. A command substitution (`$(...)` or backticks) outside single quotes is split
+/// into commands of its own, placed before the command that holds it. Heredoc bodies are not
+/// recognized and split as commands, which can only over-report
+fn simple_commands(text: &str) -> Vec<Vec<String>> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut s = Splitter::default();
+    s.split(&chars);
+    s.end_command();
+    s.out
+}
+
+#[derive(Default)]
+struct Splitter {
+    out: Vec<Vec<String>>,
+    command: Vec<String>,
+    word: Option<String>,
+}
+
+impl Splitter {
+    fn push(&mut self, c: char) {
+        self.word.get_or_insert_with(String::new).push(c);
+    }
+
+    fn push_str(&mut self, text: &str) {
+        self.word.get_or_insert_with(String::new).push_str(text);
+    }
+
+    fn end_word(&mut self) {
+        if let Some(w) = self.word.take() {
+            self.command.push(w);
+        }
+    }
+
+    fn end_command(&mut self) {
+        self.end_word();
+        if !self.command.is_empty() {
+            self.out.push(std::mem::take(&mut self.command));
+        }
+    }
+
+    /// Splits `inner`, the text of a command substitution, into commands that run before the
+    /// current one
+    fn substitution(&mut self, inner: &[char]) {
+        let mut nested = Self::default();
+        nested.split(inner);
+        nested.end_command();
+        self.out.extend(nested.out);
+        // the word holds the substitution's output, which is never a literal command name
+        self.push_str("$(...)");
+    }
+
+    fn split(&mut self, chars: &[char]) {
+        let mut i = 0;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            match c {
+                '\\' => {
+                    match next {
+                        // a line continuation joins the lines
+                        Some('\n') => {}
+                        Some(n) => self.push(n),
+                        None => self.push('\\'),
+                    }
+                    i += 2;
+                    continue;
+                }
+                '\'' => {
+                    let end = find(chars, i + 1, '\'');
+                    let quoted: String = chars[i + 1..end].iter().collect();
+                    self.push_str(&quoted);
+                    i = end + 1;
+                    continue;
+                }
+                '"' => {
+                    i = self.double_quoted(chars, i + 1);
+                    continue;
+                }
+                '`' => {
+                    let end = backtick_end(chars, i + 1);
+                    self.substitution(&unescape_backticks(&chars[i + 1..end]));
+                    i = end + 1;
+                    continue;
+                }
+                '$' if next == Some('(') => {
+                    let end = paren_end(chars, i + 2);
+                    self.substitution(&chars[i + 2..end]);
+                    i = end + 1;
+                    continue;
+                }
+                '$' if next == Some('{') => {
+                    // a parameter expansion such as `${#ARR}` is part of the word
+                    let end = brace_end(chars, i + 2);
+                    let expansion: String = chars[i..(end + 1).min(chars.len())].iter().collect();
+                    self.push_str(&expansion);
+                    i = end + 1;
+                    continue;
+                }
+                '#' if self.word.is_none() => {
+                    i = find(chars, i, '\n');
+                    continue;
+                }
+                '\n' | ';' | '&' | '|' | '(' | ')' => self.end_command(),
+                // braces group commands only as words of their own; `{a,b}` is a word
+                '{' if self.word.is_none() && next.is_none_or(char::is_whitespace) => {
+                    self.end_command();
+                }
+                '}' if self.word.is_none() => self.end_command(),
+                c if c.is_whitespace() => self.end_word(),
+                c => self.push(c),
+            }
+            i += 1;
+        }
+    }
+
+    /// Reads a double-quoted string that starts at `start`, returning the index after its
+    /// closing quote
+    fn double_quoted(&mut self, chars: &[char], start: usize) -> usize {
+        // an empty `""` is still a word
+        self.push_str("");
+        let mut i = start;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            match c {
+                '"' => return i + 1,
+                '\\' => {
+                    match next {
+                        Some('\n') => {}
+                        Some(n @ ('"' | '\\' | '$' | '`')) => self.push(n),
+                        Some(n) => {
+                            self.push('\\');
+                            self.push(n);
+                        }
+                        None => self.push('\\'),
+                    }
+                    i += 2;
+                    continue;
+                }
+                '`' => {
+                    let end = backtick_end(chars, i + 1);
+                    self.substitution(&unescape_backticks(&chars[i + 1..end]));
+                    i = end + 1;
+                    continue;
+                }
+                '$' if next == Some('(') => {
+                    let end = paren_end(chars, i + 2);
+                    self.substitution(&chars[i + 2..end]);
+                    i = end + 1;
+                    continue;
+                }
+                c => self.push(c),
+            }
+            i += 1;
+        }
+        i
+    }
+}
+
+/// The index of the first `target` at or after `start`, or the end of the text
+fn find(chars: &[char], start: usize, target: char) -> usize {
+    chars[start.min(chars.len())..]
+        .iter()
+        .position(|&c| c == target)
+        .map_or(chars.len(), |p| start + p)
+}
+
+/// The index of the backtick that closes one opened before `start`, or the end of the text
+fn backtick_end(chars: &[char], start: usize) -> usize {
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 2,
+            '`' => return i,
+            _ => i += 1,
+        }
+    }
+    chars.len()
+}
+
+/// Backtick text with its `` \` ``, `\\` and `\$` escapes resolved
+fn unescape_backticks(chars: &[char]) -> Vec<char> {
+    let mut out = Vec::with_capacity(chars.len());
+    let mut i = 0;
+    while i < chars.len() {
+        match (chars[i], chars.get(i + 1)) {
+            ('\\', Some(&n @ ('`' | '\\' | '$'))) => {
+                out.push(n);
+                i += 2;
+            }
+            (c, _) => {
+                out.push(c);
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// The index of the `)` that closes a `(` opened before `start`, skipping quoted text, or
+/// the end of the text
+fn paren_end(chars: &[char], start: usize) -> usize {
+    closing(chars, start, '(', ')')
+}
+
+/// The index of the `}` that closes a `${` opened before `start`, or the end of the text
+fn brace_end(chars: &[char], start: usize) -> usize {
+    closing(chars, start, '{', '}')
+}
+
+fn closing(chars: &[char], start: usize, open: char, close: char) -> usize {
+    let mut depth = 1usize;
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' => i += 1,
+            '\'' => i = find(chars, i + 1, '\''),
+            '"' => {
+                i += 1;
+                while i < chars.len() && chars[i] != '"' {
+                    if chars[i] == '\\' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+            }
+            c if c == open => depth += 1,
+            c if c == close => {
+                depth -= 1;
+                if depth == 0 {
+                    return i;
+                }
+            }
             _ => {}
         }
-        prev_blank = c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(');
+        i += 1;
     }
-
-    line
+    chars.len()
 }
 
-/// Splits at whitespace and shell operators, dropping quotes around a word
-fn shell_words(line: &str) -> Vec<String> {
-    line.split(|c: char| c.is_whitespace() || matches!(c, ';' | '&' | '|' | '(' | ')' | '`'))
-        .map(|w| w.trim_matches(|c| c == '"' || c == '\'' || c == '$'))
-        .filter(|w| !w.is_empty())
-        .map(str::to_string)
-        .collect()
+/// Whether `word` is a `NAME=VALUE` assignment
+fn is_assignment(word: &str) -> bool {
+    let Some((name, _)) = word.split_once('=') else {
+        return false;
+    };
+    let mut bytes = name.bytes();
+    bytes
+        .next()
+        .is_some_and(|b| b.is_ascii_alphabetic() || b == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
+}
+
+/// `words` past its leading `-` flags; a flag in `takes_arg` also skips the word after it
+fn skip_flags<'w>(mut words: &'w [String], takes_arg: &[&str]) -> &'w [String] {
+    while let Some((first, tail)) = words.split_first() {
+        if first == "--" {
+            return tail;
+        }
+        if !first.starts_with('-') || first == "-" {
+            break;
+        }
+        words = if takes_arg.contains(&first.as_str()) {
+            tail.get(1..).unwrap_or_default()
+        } else {
+            tail
+        };
+    }
+    words
+}
+
+/// The command a simple command runs and its arguments, past shell keywords, assignments and
+/// wrappers such as `env`; `None` when it runs nothing, such as `command -v cargo`
+fn command_word(mut words: &[String]) -> Option<(&str, &[String])> {
+    loop {
+        let (first, tail) = words.split_first()?;
+        words = match first.as_str() {
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "nohup" => tail,
+            w if is_assignment(w) => tail,
+            "env" => skip_flags(tail, &["-u", "--unset", "-C", "--chdir"]),
+            "command" => {
+                let rest = skip_flags(tail, &[]);
+                // `command -v` and `-V` describe a command instead of running it
+                let flags = &tail[..tail.len() - rest.len()];
+                if flags.iter().any(|f| f == "-v" || f == "-V") {
+                    return None;
+                }
+                rest
+            }
+            "exec" => skip_flags(tail, &["-a"]),
+            "time" => skip_flags(tail, &[]),
+            _ => return Some((first, tail)),
+        };
+    }
+}
+
+/// Appends what `words`, one simple command, does to `out`
+fn classify(words: &[String], out: &mut Vec<RustCommand>) {
+    let Some((command, args)) = command_word(words) else {
+        return;
+    };
+    let name = command.rsplit('/').next().unwrap_or(command);
+    match name {
+        "cargo" => out.push(RustCommand::Cargo),
+        "rustup" => {
+            let mut rest = args
+                .iter()
+                .map(String::as_str)
+                .skip_while(|w| w.starts_with('-') || w.starts_with('+'));
+            if matches!(
+                (rest.next(), rest.next()),
+                (Some("install"), _) | (Some("toolchain"), Some("install"))
+            ) {
+                out.push(RustCommand::InstallToolchain);
+            }
+        }
+        // `bash -c 'script'` runs the script's commands
+        "sh" | "bash" | "dash" | "zsh" => {
+            let rest = skip_flags(args, &["-o", "+o", "-O", "+O"]);
+            let flags = &args[..args.len() - rest.len()];
+            let has_c = flags
+                .iter()
+                .any(|f| !f.starts_with("--") && f.starts_with('-') && f.contains('c'));
+            if let (true, Some(script)) = (has_c, rest.first()) {
+                for words in simple_commands(script) {
+                    classify(&words, out);
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 impl Step {
@@ -288,7 +602,8 @@ impl Workflow {
 /// A broken rule, naming the workflow file, job and step
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Violation {
-    /// A step runs `cargo` with no earlier step in its job installing a Rust toolchain
+    /// A step runs `cargo` before any earlier step, or earlier command in the step, installs a
+    /// Rust toolchain
     CargoWithoutToolchain {
         /// The workflow file
         file: String,
@@ -296,7 +611,8 @@ pub enum Violation {
         job: String,
         /// The step that runs cargo
         step: String,
-        /// A later step of the job that installs a toolchain, when one does
+        /// The step that installs a toolchain only after the cargo command, when one does: this
+        /// step itself or a later one
         installed_later: Option<String>,
     },
     /// A remote action or reusable workflow is not pinned to a full commit SHA
@@ -323,11 +639,14 @@ impl fmt::Display for Violation {
             } => {
                 write!(
                     f,
-                    "{file}: job `{job}`, step `{step}` runs cargo, but no earlier step in the job \
+                    "{file}: job `{job}`, step `{step}` runs cargo, but nothing earlier in the job \
                      installs a Rust toolchain (uses: dtolnay/rust-toolchain@<sha>, or run: \
                      rustup toolchain install)"
                 )?;
                 match installed_later {
+                    Some(later) if later == step => {
+                        write!(f, "; the step installs one only after its cargo command")
+                    }
                     Some(later) => write!(f, "; `{later}` installs one only after it"),
                     None => Ok(()),
                 }
@@ -378,27 +697,43 @@ pub fn check(workflow: &Workflow) -> Vec<Violation> {
         let mut installed = false;
         for (i, step) in steps.iter().enumerate() {
             match &step.action {
-                StepAction::Uses(a) if !a.pinned() => out.push(Violation::UnpinnedAction {
-                    file: workflow.file.clone(),
-                    job: job.id.clone(),
-                    step: Some(step.label()),
-                    action: a.to_string(),
-                }),
-                // a step that installs a toolchain may also run cargo with it
-                StepAction::Run(r) if r.runs_cargo() && !installed && !installs(step) => {
-                    out.push(Violation::CargoWithoutToolchain {
-                        file: workflow.file.clone(),
-                        job: job.id.clone(),
-                        step: step.label(),
-                        installed_later: steps[i + 1..]
-                            .iter()
-                            .find(|s| installs(s))
-                            .map(Step::label),
-                    });
+                StepAction::Uses(a) => {
+                    if !a.pinned() {
+                        out.push(Violation::UnpinnedAction {
+                            file: workflow.file.clone(),
+                            job: job.id.clone(),
+                            step: Some(step.label()),
+                            action: a.to_string(),
+                        });
+                    }
+                    installed |= a.installs_toolchain();
                 }
-                _ => {}
+                // commands run in order, so only an install before cargo covers it
+                StepAction::Run(r) => {
+                    let mut reported = false;
+                    for (j, command) in r.commands.iter().enumerate() {
+                        match command {
+                            RustCommand::InstallToolchain => installed = true,
+                            RustCommand::Cargo if !installed && !reported => {
+                                reported = true;
+                                let later_here =
+                                    r.commands[j + 1..].contains(&RustCommand::InstallToolchain);
+                                out.push(Violation::CargoWithoutToolchain {
+                                    file: workflow.file.clone(),
+                                    job: job.id.clone(),
+                                    step: step.label(),
+                                    installed_later: if later_here {
+                                        Some(step.label())
+                                    } else {
+                                        steps[i + 1..].iter().find(|s| installs(s)).map(Step::label)
+                                    },
+                                });
+                            }
+                            RustCommand::Cargo => {}
+                        }
+                    }
+                }
             }
-            installed |= installs(step);
         }
     }
 
@@ -585,6 +920,121 @@ jobs:
         // and the same job with cargo outside the comment fails
         let bad = text.replace("echo \"${#ARR}\"", "(cd crates && cargo build)");
         assert_eq!(violations(&bad).len(), 1, "{bad}");
+    }
+
+    /// One job whose steps run `scripts` in order, as YAML block scalars
+    fn job(scripts: &[&str]) -> String {
+        let mut text = "jobs:\n  test:\n    steps:\n".to_string();
+        for script in scripts {
+            text.push_str("      - run: |\n");
+            for line in script.lines() {
+                text.push_str(&format!("          {line}\n"));
+            }
+        }
+        text
+    }
+
+    fn cargo_steps(scripts: &[&str]) -> Vec<(String, Option<String>)> {
+        violations(&job(scripts))
+            .into_iter()
+            .map(|v| match v {
+                Violation::CargoWithoutToolchain {
+                    step,
+                    installed_later,
+                    ..
+                } => (step, installed_later),
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn an_install_after_cargo_in_the_same_step_still_fails() {
+        for script in [
+            "cargo test && rustup toolchain install stable",
+            "cargo test\nrustup toolchain install stable",
+        ] {
+            let first = script.lines().next().unwrap();
+            let step = format!("run {first} (step 1)");
+            assert_eq!(
+                cargo_steps(&[script, "cargo build"]),
+                vec![(step.clone(), Some(step))],
+                "{script}"
+            );
+        }
+        // cargo twice before the install is still one violation, and the next step is covered
+        assert_eq!(
+            cargo_steps(&[
+                "cargo fmt; cargo test; rustup install stable",
+                "cargo build"
+            ])
+            .len(),
+            1
+        );
+        let v = violations(&job(&["cargo test && rustup toolchain install stable"]));
+        assert!(
+            v[0].to_string()
+                .ends_with("the step installs one only after its cargo command"),
+            "{}",
+            v[0]
+        );
+        assert_eq!(
+            cargo_steps(&["rustup toolchain install stable && cargo test"]),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn only_the_command_word_runs_cargo_or_installs_rust() {
+        let quiet = [
+            r#"echo "cargo build""#,
+            "echo cargo build",
+            r#"printf '%s\n' "run cargo test""#,
+            "echo 'rustup toolchain install stable; cargo test'",
+            "grep -r cargo . | wc -l",
+            "command -v cargo",
+            "test -x ~/.cargo/bin/cargo || exit 1",
+            "x=\"$(echo cargo)\"",
+        ];
+        for script in quiet {
+            assert_eq!(cargo_steps(&[script]), vec![], "{script}");
+        }
+        let runs = [
+            r#"RUSTFLAGS="-D warnings" cargo test"#,
+            "env RUST_LOG=info cargo test",
+            "env -u FOO -i PATH=/bin cargo test",
+            "(cd crates && cargo build)",
+            "if cargo test; then echo ok; fi",
+            "{ cargo test; }",
+            "for p in a b; do cargo test -p \"$p\"; done",
+            "echo \"version $(cargo --version)\"",
+            "v=`cargo --version`",
+            "! cargo test",
+            "time -p nohup exec cargo test",
+            "command cargo test",
+            "bash -ec 'cargo test'",
+            "make all\\\n  ; cargo test",
+        ];
+        for script in runs {
+            assert_eq!(cargo_steps(&[script]).len(), 1, "{script}");
+        }
+        // echo installs nothing, in the same step or for the next one
+        let echoed = r#"echo "rustup toolchain install stable""#;
+        assert_eq!(
+            cargo_steps(&[&format!("{echoed}\ncargo test")]).len(),
+            1,
+            "same step"
+        );
+        assert_eq!(cargo_steps(&[echoed, "cargo test"]).len(), 1, "next step");
+        // while a real install, however it is spelled, covers later steps
+        for install in [
+            "rustup toolchain install stable",
+            "rustup -q install stable",
+            "/usr/bin/rustup +stable toolchain install nightly",
+            "RUSTUP_HOME=/r env rustup install stable",
+        ] {
+            assert_eq!(cargo_steps(&[install, "cargo test"]), vec![], "{install}");
+        }
     }
 
     #[test]

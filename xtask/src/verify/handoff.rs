@@ -393,6 +393,8 @@ pub struct PlanInputs<'a> {
     pub has_commits: bool,
     /// `actionlint`, when it is on `PATH`
     pub actionlint: Option<&'a Path>,
+    /// Changed paths missing from the worktree, deleted or renamed away, which no tool can read
+    pub absent: &'a [String],
 }
 
 /// Builds the plan for `changes`
@@ -421,11 +423,19 @@ pub fn plan(map: &PackageMap, changes: &Changes, opts: &HandoffOpts, inputs: &Pl
         label: "workflow structure".into(),
         kind: StepKind::Workflows,
     });
-    if let Some(changed) = changes.by_owner.get(&Owner::Workflow) {
+    let workflows: Vec<&String> = changes
+        .by_owner
+        .get(&Owner::Workflow)
+        .into_iter()
+        .flatten()
+        .filter(|p| !inputs.absent.contains(p))
+        .collect();
+    // with every changed workflow deleted there is nothing for actionlint to read
+    if !workflows.is_empty() {
         match inputs.actionlint {
             Some(bin) => {
                 let mut c = Cmd::new(&bin.to_string_lossy(), &[]);
-                c.args.extend(changed.iter().cloned());
+                c.args.extend(workflows.into_iter().cloned());
                 steps.push(check("actionlint", c));
             }
             None => notes
@@ -857,6 +867,11 @@ pub fn run(root: &Path, opts: &HandoffOpts) -> Result<bool> {
     let map = PackageMap::discover(root)?;
     let changes = map.group(changed.iter().map(String::as_str));
     let actionlint = on_path("actionlint");
+    let absent: Vec<String> = changed
+        .iter()
+        .filter(|p| !root.join(p).exists())
+        .cloned()
+        .collect();
     let plan = plan(
         &map,
         &changes,
@@ -865,6 +880,7 @@ pub fn run(root: &Path, opts: &HandoffOpts) -> Result<bool> {
             base: &base_sha,
             has_commits,
             actionlint: actionlint.as_deref(),
+            absent: &absent,
         },
     );
 
@@ -995,6 +1011,7 @@ mod tests {
         base: "abc123",
         has_commits: true,
         actionlint: None,
+        absent: &[],
     };
 
     fn commands(changes: &Changes, opts: &HandoffOpts) -> Vec<String> {
@@ -1149,6 +1166,60 @@ mod tests {
             "{shown:?}"
         );
         assert!("  ".parse::<AuditFilter>().is_err());
+    }
+
+    #[test]
+    fn actionlint_reads_only_workflows_still_on_disk() {
+        let lint = Path::new("/usr/bin/actionlint");
+        let changes = map().group([".github/workflows/ci.yml", ".github/workflows/old.yml"]);
+        let one_gone = [".github/workflows/old.yml".to_string()];
+        let p = plan(
+            &map(),
+            &changes,
+            &opts(),
+            &PlanInputs {
+                actionlint: Some(lint),
+                absent: &one_gone,
+                ..INPUTS
+            },
+        );
+        let lints: Vec<String> = p
+            .steps
+            .iter()
+            .filter(|s| s.label == "actionlint")
+            .map(|s| s.shown())
+            .collect();
+        assert_eq!(lints, vec!["/usr/bin/actionlint .github/workflows/ci.yml"]);
+
+        // every changed workflow deleted: no actionlint step and no note about it
+        let all_gone = [
+            ".github/workflows/ci.yml".to_string(),
+            ".github/workflows/old.yml".to_string(),
+        ];
+        for actionlint in [Some(lint), None] {
+            let p = plan(
+                &map(),
+                &changes,
+                &opts(),
+                &PlanInputs {
+                    actionlint,
+                    absent: &all_gone,
+                    ..INPUTS
+                },
+            );
+            assert!(
+                p.steps.iter().all(|s| s.label != "actionlint"),
+                "{:?}",
+                p.steps
+            );
+            assert!(
+                p.notes.iter().all(|n| !n.contains("actionlint")),
+                "{:?}",
+                p.notes
+            );
+            // the structure check still runs over what remains
+            assert!(matches!(p.steps[0].kind, StepKind::Workflows));
+        }
     }
 
     #[test]
