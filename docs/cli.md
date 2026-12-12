@@ -64,11 +64,11 @@ The default backend never runs cargo or rustc. A model the Cranelift JIT cannot 
 
 A search that runs longer than 2 seconds shows its progress on stderr. Each report gives the depth, generated and distinct states, states on the queue and rate. CPU reports name the active backend. The display updates each second on a terminal. Redirected output gets a line every 10 seconds. Set `WARPSPEC_PROGRESS_INTERVAL=SECS` to change both the first delay and the interval. `--json` and `--quiet` suppress live reports.
 
-The interpreter reports counts during serial and parallel breadth-first searches. Counts include only work the search has accepted. They can stay the same while workers process a batch. If the search starts again on another backend, its counts start again too. A promotion means the interpreter reached a limit. It can continue while the generator runs. If the generator refuses the model, the next progress report gives the reason.
+The interpreter reports counts during serial and parallel breadth-first searches. Counts include only work the search has accepted. They can stay the same while workers process a batch. If a search restarts after progress appears, the CLI names the new backend and explains the count reset before the next progress report or the final totals. A promotion means the interpreter reached a limit. It can continue while the generator runs. If the generator refuses the model, the next progress report gives the reason.
 
 For example, [SymQueue](../tests/specs/tier0/SymQueue.tla) keeps an empty queue. Its type permits a function that maps `p1` to `0` and `p2` to `FALSE`. Swapping the keys under `SYMMETRY` can require TLC to compare an integer with a Boolean. The generator cannot prove that every permitted value and its images are pairwise comparable. It refuses the model. The interpreter checks the values the search reaches.
 
-On Unix, SIGTERM during an interpreter search prints the latest partial counts to the progress stream if it is writable. The shell reports status 143. There is no verdict or checkpoint. `--quiet` and `--json` suppress these counts too.
+On Unix, SIGTERM during an interpreter search prints the latest partial counts to the progress stream if it is writable. If a pipe is full, the process skips the line and exits without waiting for a reader. The shell reports status 143. There is no verdict or checkpoint. `--quiet` and `--json` suppress these counts too.
 
 ### Can it run on the GPU?
 

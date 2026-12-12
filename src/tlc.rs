@@ -1315,6 +1315,15 @@ struct Progress {
     live: Arc<Mutex<Live>>,
 }
 
+impl Progress {
+    fn write(&self, lines: &[Line]) {
+        // drivers running in this process hold descriptor 1 meanwhile
+        let mut stdout = crate::zero_rustc::inproc::own_stdout();
+        let _ = stdout.write_all(render(lines, self.inv.tool).as_bytes());
+        let _ = stdout.flush();
+    }
+}
+
 impl progress::Render for Progress {
     fn render(
         &mut self,
@@ -1364,11 +1373,13 @@ impl progress::Render for Progress {
             (tick.prev_generated, tick.prev_distinct),
             self.inv.tool,
         ));
-        let lines = self.prints.divert(out.0);
-        // drivers running in this process hold descriptor 1 meanwhile
-        let mut stdout = crate::zero_rustc::inproc::own_stdout();
-        let _ = stdout.write_all(render(&lines, self.inv.tool).as_bytes());
-        let _ = stdout.flush();
+        self.write(&self.prints.divert(out.0));
+    }
+
+    fn finish(&mut self, restart: Option<String>) {
+        if let Some(notice) = restart {
+            self.write(&[Msg::new(CODE_GENERAL, Class::Info, notice).into()]);
+        }
     }
 }
 

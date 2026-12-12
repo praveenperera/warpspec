@@ -91,6 +91,10 @@ pub struct Header {
 }
 
 impl Header {
+    fn reason(&self) -> Option<&str> {
+        self.reason.as_ref()?.get().map(String::as_str)
+    }
+
     fn notice(&self, restarted: bool, reason: Option<&str>) -> Option<String> {
         if !restarted {
             return reason.map(|why| format!("Search continues on the interpreter because {why}."));
@@ -170,12 +174,23 @@ static METER: Mutex<Meter> = Mutex::new(Meter {
 
 impl Meter {
     fn clear_search(&mut self) {
+        // a short attempt may end before the reporter wakes. Keep its identity
+        // and destination until the next attempt or the final report
         *self = Self {
             active: self.active,
             output: self.output,
             attempt: self.attempt,
+            header: self.header.take(),
             ..Self::default()
         };
+    }
+
+    fn pending_restart(&self, reported: Option<u64>) -> Option<String> {
+        if reported? == self.attempt {
+            return None;
+        }
+        let header = self.header.as_ref()?;
+        header.notice(true, header.reason())
     }
 
     fn start(&mut self, header: Header) {
@@ -428,8 +443,8 @@ pub trait Render: Send {
     /// Shows `snap`, `elapsed` into the search, `since` the previous call (the search's
     /// start before the first) during which `prev` was the latest count
     fn render(&mut self, header: &Header, snap: &Snapshot, tick: &Tick);
-    /// Tidies up once the search is over, before the report prints
-    fn finish(&mut self) {}
+    /// Explains any restart since the last visible counts before the final report
+    fn finish(&mut self, restart: Option<String>);
 }
 
 /// When a report is shown, relative to the one before it
@@ -559,12 +574,7 @@ impl Reporter {
                         continue;
                     };
                     let header = header.unwrap_or_else(|| Header::of(&Draft::new(None)));
-                    let reason = header
-                        .reason
-                        .as_ref()
-                        .and_then(|r| r.get())
-                        .filter(|_| !notified)
-                        .map(String::as_str);
+                    let reason = header.reason().filter(|_| !notified);
                     notified |= reason.is_some();
                     let notice = header.notice(restarted, reason);
                     reported = Some(attempt);
@@ -589,7 +599,8 @@ impl Reporter {
                     last = Some((now, snap.generated(), distinct));
                     due = Some(now + cadence.every);
                 }
-                render.finish();
+                let restart = meter().pending_restart(reported);
+                render.finish(restart);
                 let (lock, cv) = &*flag;
                 lock.lock().unwrap_or_else(PoisonError::into_inner).done = true;
                 cv.notify_all();
@@ -645,6 +656,15 @@ impl Human {
         });
         (Box::new(Human { tty, drawn: false }), cadence)
     }
+
+    fn clear_and_notify(&self, err: &mut dyn Write, notice: Option<&str>) {
+        if self.tty && self.drawn {
+            let _ = write!(err, "\r\x1b[2K");
+        }
+        if let Some(notice) = notice {
+            let _ = writeln!(err, "warpspec: note: {notice}");
+        }
+    }
 }
 
 impl Render for Human {
@@ -655,11 +675,8 @@ impl Render for Human {
         }
         // drivers running in this process hold descriptor 2 meanwhile
         let mut err = crate::zero_rustc::inproc::own_stderr();
-        if let Some(notice) = &tick.notice {
-            if self.tty && self.drawn {
-                let _ = write!(err, "\r\x1b[2K");
-            }
-            let _ = writeln!(err, "warpspec: note: {notice}");
+        if tick.notice.is_some() {
+            self.clear_and_notify(&mut err, tick.notice.as_deref());
         }
         let _ = if self.tty {
             // \r and erase-line redraw the one line in place
@@ -671,10 +688,10 @@ impl Render for Human {
         self.drawn = true;
     }
 
-    fn finish(&mut self) {
-        if self.tty && self.drawn {
+    fn finish(&mut self, restart: Option<String>) {
+        if (self.tty && self.drawn) || restart.is_some() {
             let mut err = crate::zero_rustc::inproc::own_stderr();
-            let _ = write!(err, "\r\x1b[2K");
+            self.clear_and_notify(&mut err, restart.as_deref());
             let _ = err.flush();
         }
     }
@@ -760,6 +777,35 @@ fn clock(elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_an_unreported_attempt_needs_a_restart_at_finish() {
+        let mut meter = Meter::default();
+        let mut header = Header::of(&Draft::new(None));
+        header.cpu_backend = Some(CpuBackend::Interp);
+        meter.start(header.clone());
+        let reported = Some(meter.attempt);
+        meter.clear_search();
+        assert_eq!(meter.pending_restart(reported), None);
+
+        // neither of these attempts published a tick. Only the last one owns the totals
+        header.cpu_backend = Some(CpuBackend::Jit);
+        meter.start(header.clone());
+        header.cpu_backend = Some(CpuBackend::Interp);
+        header.reason = Some(Arc::new(OnceLock::from(
+            "the encoding overflowed".to_string(),
+        )));
+        meter.start(header);
+        meter.clear_search();
+        assert_eq!(
+            meter.pending_restart(reported).as_deref(),
+            Some(
+                "Search restarted on the interpreter because the encoding overflowed. Counts start again at Init."
+            )
+        );
+        assert_eq!(meter.pending_restart(None), None);
+        assert_eq!(meter.pending_restart(Some(meter.attempt)), None);
+    }
 
     #[test]
     fn restart_names_the_device_or_backend_and_gives_the_reason_once() {

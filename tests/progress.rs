@@ -4,7 +4,8 @@
 #[path = "support/harness.rs"]
 mod harness;
 
-use std::process::{Command, Output};
+use std::process::{Child, Command, ExitStatus, Output};
+use std::time::{Duration, Instant};
 
 use harness::{json, repo, stdout, warpspec};
 
@@ -116,9 +117,12 @@ fn tool_reports_progress_in_tlcs_frames_and_order() {
     // TLC opens once. Counts can restart only after an explicit handoff
     assert_eq!(codes.iter().filter(|c| **c == 2187).count(), 1, "{codes:?}");
     assert!(f[1].1.contains("interpreter"), "{text}");
-    assert!(
-        f.iter().any(|(code, msg)| *code == 1000
-            && msg.starts_with("Search restarted on the Cranelift JIT.")),
+    assert_eq!(
+        f.iter()
+            .filter(|(code, msg)| *code == 1000
+                && msg.starts_with("Search restarted on the Cranelift JIT."))
+            .count(),
+        1,
         "{text}"
     );
     let mut previous = (0, 0, 0);
@@ -228,6 +232,7 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
     );
     // the runner's own progress lines never reach the output
     assert!(!err.contains("warpspec-progress"), "{err}");
+    assert!(!err.contains("Search restarted"), "{err}");
     assert!(!stdout(&shown).contains("progress"), "{}", stdout(&shown));
 
     for quiet in ["--json", "--quiet"] {
@@ -305,12 +310,102 @@ fn model(name: &str, dir: &std::path::Path, n: u32) -> std::path::PathBuf {
     spec
 }
 
+fn wait_for_exit(child: &mut Child, timeout: Duration) -> ExitStatus {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("search did not exit within {timeout:?}");
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+#[test]
+fn a_short_compiled_search_explains_the_restart_before_totals() {
+    use std::fs::{File, read_to_string};
+
+    for args in [
+        &["check", "--cpu", "--threads", "1"][..],
+        &["tlc", "-workers", "1"],
+        &["tlc", "-tool", "-workers", "1"],
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = model("Grid", dir.path(), 22);
+        // spend time in the interpreter without increasing the compiled state space
+        let source = read_to_string(&spec).unwrap();
+        std::fs::write(
+            &spec,
+            source.replace(
+                "0..M\nInit",
+                "0..M /\\ (\\A i \\in 1..256 : x + i >= i)\nInit",
+            ),
+        )
+        .unwrap();
+        let path = dir.path().join("output");
+        let out = File::create(&path).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        // a shared file records the order of check's stderr notices and stdout totals
+        if args[0] == "check" {
+            cmd.stderr(out.try_clone().unwrap());
+        } else {
+            cmd.stderr(std::process::Stdio::null());
+        }
+        let mut child = cmd
+            .args(args)
+            .arg(spec)
+            .stdout(out)
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CACHE_DIR", dir.path().join("cache"))
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env("WARPSPEC_TIER0_RACE", "off")
+            .env("WARPSPEC_TIER0_MAX_MS", "550")
+            .env("WARPSPEC_TIER0_MAX_STATES", "1000000")
+            .env("WARPSPEC_PROGRESS_INTERVAL", "0.3")
+            .spawn()
+            .unwrap();
+        let status = wait_for_exit(&mut child, Duration::from_secs(30));
+        let text = read_to_string(path).unwrap();
+        assert_eq!(status.code(), Some(0), "{text}");
+        let notice = "Search restarted on the Cranelift JIT. Counts start again at Init.";
+        assert_eq!(text.matches(notice).count(), 1, "{args:?}: {text}");
+        let (before, after) = text.split_once(notice).unwrap();
+        assert!(
+            before.contains("interpreter")
+                && before.contains(if args[0] == "check" {
+                    "progress: depth"
+                } else {
+                    "Progress("
+                }),
+            "{text}"
+        );
+        assert!(
+            after.contains(
+                "62653 states generated, 21689 distinct states found, 0 states left on queue."
+            ),
+            "{text}"
+        );
+        if args.contains(&"-tool") {
+            assert!(
+                frames(&text)
+                    .iter()
+                    .any(|(code, msg)| *code == 1000 && msg == notice),
+                "{text}"
+            );
+        }
+    }
+}
+
 #[cfg(unix)]
 mod interrupted {
     use super::*;
     use std::fs::{File, read_to_string};
     use std::os::unix::process::ExitStatusExt;
-    use std::time::{Duration, Instant};
 
     const REFUSAL: &str = "not proven pairwise comparable in TLC";
 
@@ -366,18 +461,7 @@ mod interrupted {
         assert!(child.try_wait().unwrap().is_none());
         // SAFETY: the child has not been reaped
         assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("SIGTERM did not stop the search");
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
+        let status = wait_for_exit(&mut child, Duration::from_secs(5));
         assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
         let text = read_to_string(live).unwrap();
         let partial = text
@@ -407,6 +491,65 @@ mod interrupted {
             "{text}"
         );
         text
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn sigterm_exits_with_a_full_open_pipe_and_preserves_flags() {
+        use std::io::{ErrorKind, Write, pipe};
+        use std::os::fd::AsRawFd;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let spec = model("Grid", dir.path(), 500);
+        let (reader, writer) = pipe().unwrap();
+        let fd = writer.as_raw_fd();
+        // fill through a separate open file description so the child's pipe stays blocking
+        let mut fill = File::options()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(format!("/proc/self/fd/{fd}"))
+            .unwrap();
+        // SAFETY: writer owns fd throughout the test
+        let flags = || unsafe { libc::fcntl(fd, libc::F_GETFL) };
+        let original = flags();
+        assert!(original >= 0 && original & libc::O_NONBLOCK == 0);
+        let mut child = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["tlc", "-tool", "-workers", "1"])
+            .arg(spec)
+            .env("WARPSPEC_CPU_BACKEND", "interp")
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_PROGRESS_INTERVAL", "0.1")
+            .env("WARPSPEC_CACHE_DIR", harness::cache_dir())
+            .stdout(writer.try_clone().unwrap())
+            .spawn()
+            .unwrap();
+        // TLC writes its opening with the first progress frame. Keep the reader open
+        // without draining it until the child has died of the signal
+        let mut input = libc::pollfd {
+            fd: reader.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: input is a live pollfd for the only descriptor to poll
+        if unsafe { libc::poll(&mut input, 1, 8000) } != 1 {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("no live progress on the pipe");
+        }
+        for bytes in [&[0u8; 4096][..], &[0]] {
+            let error = loop {
+                if let Err(error) = fill.write_all(bytes) {
+                    break error;
+                }
+            };
+            assert_eq!(error.kind(), ErrorKind::WouldBlock);
+        }
+        // SAFETY: the child has not been reaped
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let status = wait_for_exit(&mut child, Duration::from_secs(5));
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+        assert_eq!(flags(), original);
     }
 
     #[test]

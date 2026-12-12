@@ -69,16 +69,21 @@ pub(crate) fn write() {
     if CURRENT.load(Ordering::Acquire) != version {
         return;
     }
-    let mut dest = libc::pollfd {
-        fd,
-        events: libc::POLLOUT,
-        revents: 0,
-    };
-    // SAFETY: poll and write are async-signal-safe, with one valid descriptor
-    // record and a stack buffer containing at least len initialized bytes
+    // a progress writer can fill a pipe even after a successful readiness check.
+    // the status flags belong to the open file description shared with the caller
+    // SAFETY: fcntl and write are async-signal-safe. The stack buffer holds len bytes
     unsafe {
-        if libc::poll(&mut dest, 1, 0) == 1 && dest.revents & libc::POLLOUT != 0 {
-            libc::write(fd, bytes.as_ptr().cast(), len);
+        let flags = libc::fcntl(fd, libc::F_GETFL);
+        if flags < 0 {
+            return;
+        }
+        let blocking = flags & libc::O_NONBLOCK == 0;
+        if blocking && libc::fcntl(fd, libc::F_SETFL, flags | libc::O_NONBLOCK) < 0 {
+            return;
+        }
+        libc::write(fd, bytes.as_ptr().cast(), len);
+        if blocking {
+            libc::fcntl(fd, libc::F_SETFL, flags);
         }
     }
 }
