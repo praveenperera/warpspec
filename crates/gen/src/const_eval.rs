@@ -1420,6 +1420,9 @@ impl Builtins {
             }
         }
         self.java_record(ce, &["action", "state"]);
+        // the search supersedes the numeric registers from replaying ASSUMEs
+        // only subsequent POSTCONDITION writes may shadow its final values
+        self.registers.retain(|k, _| !matches!(k, CV::Int(_)));
         self.finished = Some(run);
     }
 
@@ -2161,12 +2164,19 @@ impl Builtins {
     }
 
     /// `TLCGet(k)` in a POSTCONDITION, which reads the finished run's counters
-    fn post_get(&self, k: &CV) -> R<CV> {
+    fn post_get(&mut self, k: &CV) -> R<CV> {
+        let key = GetKey::of(k);
+        if matches!(key, GetKey::Register(_)) {
+            self.volatile();
+            if let Some(value) = self.register(k) {
+                return Ok(value);
+            }
+        }
         let run = self
             .finished
             .as_ref()
             .ok_or("TLCGet in a POSTCONDITION evaluated with no finished run")?;
-        let s = match GetKey::of(k) {
+        let s = match key {
             GetKey::Name(s) => s,
             GetKey::Register(i) => match &run.regs {
                 Some(regs) => match regs.get(&i) {

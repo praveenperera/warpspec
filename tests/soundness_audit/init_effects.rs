@@ -636,3 +636,63 @@ PostFail == TLCGet(42) = {1}
     assert_eq!(v["violation"]["kind"], "postcondition", "{at}");
     assert_eq!(v["violation"]["property"], "PostFail", "{at}");
 }
+
+/// A POSTCONDITION writes after the search, so its writes take precedence over the
+/// search snapshot. A read without a write still needs the actual final register
+#[test]
+fn postcondition_reads_the_latest_numeric_register() {
+    let dir = tempfile::tempdir().unwrap();
+    for (initial, write, expected, code) in [
+        ("ASSUME TLCSet(1, 3)", true, 3, 10),
+        ("ASSUME TLCSet(1, 3)", true, 5, 0),
+        ("", true, 5, 0),
+        ("ASSUME TLCSet(1, 3)", false, 3, 0),
+    ] {
+        let set = if write { r"TLCSet(1, 5) /\ " } else { "" };
+        let tla = format!(
+            r"---- MODULE PostReg ----
+EXTENDS Naturals, TLC
+VARIABLE x
+{initial}
+Init == x = 0
+Next == UNCHANGED x
+Post == {set}PrintT(TLCGet(1)) /\ TLCGet(1) = {expected}
+====
+"
+        );
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let (exit, v) = check(
+                dir.path(),
+                "PostReg",
+                &tla,
+                "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+                b,
+                &["--threads", "1"],
+            );
+            let at = format!("{tla} {b}: {v}");
+            if !write && matches!(b, "jit" | "rustc") {
+                assert_eq!(exit, Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .unwrap()
+                        .contains("registers as the run left them"),
+                    "{at}"
+                );
+                continue;
+            }
+            assert_eq!(exit, Some(code), "{at}");
+            assert_eq!(crate::harness::counts(&v), (1, 2, 1), "{at}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                if write { json!(["5"]) } else { json!(["3"]) },
+                "{at}"
+            );
+            if code == 10 {
+                assert_eq!(v["violation"]["kind"], "postcondition", "{at}");
+                assert_eq!(v["violation"]["property"], "Post", "{at}");
+            }
+        }
+    }
+}

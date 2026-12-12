@@ -32,7 +32,8 @@
 //!   evaluation errors
 //! - `tlcget-key`: `TLCGet` of an argument that is no string or nonnegative integer, constant
 //!   or drawn from the state, in an invariant on a kept or a pruned successor, a CONSTRAINT,
-//!   an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on
+//!   an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on, plus a POSTCONDITION
+//!   that reads a register after writing it
 //! - `runtime-class-set`: a filter over a state variable's set, which TLC builds where the set
 //!   it holds is built and keeps lazy where it is not, joined with built and lazy sets under an
 //!   `IF` a cfg constant or the state decides, with pure, failing or printing predicates, then
@@ -1204,6 +1205,23 @@ fn subseq_spec(rng: &mut Rng) -> TextSpec {
 /// on it with its core EvalException before it reads any register
 fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["tlcget_key"]);
+    if rng.below(8) == 0 {
+        features.insert("post_register");
+        let expected = if rng.below(2) == 0 { 3 } else { 5 };
+        let body = format!(
+            r"VARIABLE x
+ASSUME TLCSet(1, 3)
+Init == x = 0
+Next == UNCHANGED x
+Post == TLCSet(1, 5) /\ TLCGet(1) = {expected}
+"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &[], "POSTCONDITION Post\n", false),
+            features,
+        };
+    }
     let m = rng.range(2, 4);
     let at = rng.range(1, m - 1);
     let (key, key_feature) = match rng.below(7) {
@@ -1812,6 +1830,7 @@ mod tests {
             (
                 Template::TlcgetKey,
                 &[
+                    "post_register",
                     "key_bool",
                     "key_tuple",
                     "key_negative",
