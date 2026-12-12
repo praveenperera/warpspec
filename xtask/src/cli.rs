@@ -26,6 +26,7 @@ use crate::util;
 use crate::verify::bundle::{self, BuildOpts, MaxBytes};
 use crate::verify::compact::{self, CompactOpts, DirectHost, ModelSpec};
 use crate::verify::conformance::{self, ConformanceOpts, SuiteTarget};
+use crate::verify::handoff::{self, AuditFilter, HandoffOpts};
 use crate::verify::pcal_parity;
 use crate::verify::sanitizers::{self, SanitizerOpts, Sanitizers};
 use crate::verify::sany_parity::{self, ParityOpts};
@@ -35,6 +36,7 @@ use crate::verify::sweep::{self, SweepOpts};
 use crate::verify::tlc_suite;
 use crate::verify::trace_validate::{self, ValidateOpts, Warpspec};
 use crate::verify::traces::{self, TraceOpts};
+use crate::verify::workflows;
 
 /// Build, generation, verification, TLC, benchmark, scan, fuzzing and submission tasks for
 /// warpspec
@@ -263,6 +265,40 @@ pub enum VerifyCmd {
     /// The host's unit, chaos and spill tests under AddressSanitizer and ThreadSanitizer
     /// (needs a nightly toolchain with rust-src)
     Sanitizers(SanitizerArgs),
+    /// Run the checks a change needs before handoff: each touched package's full unit
+    /// suite, fmt, clippy, the internal-id scan, the workflow structure check and any
+    /// soundness_audit filters, then print the commit, tree and per-step results; a test
+    /// command that executes no test fails
+    Handoff(HandoffArgs),
+    /// Check every .github/workflows file for rules actionlint cannot see: a job that runs
+    /// cargo installs a Rust toolchain in an earlier step, and remote actions pin a commit SHA
+    Workflows,
+}
+
+/// `cargo xtask verify handoff`
+#[derive(Debug, Args)]
+pub struct HandoffArgs {
+    /// The revision the change is measured from (default: origin/master if it exists, else
+    /// HEAD~1)
+    #[arg(long)]
+    pub base: Option<String>,
+    /// A soundness_audit test filter to run, such as a module name; repeatable. A filter
+    /// that runs no test fails the handoff
+    #[arg(long = "audit", value_name = "FILTER")]
+    pub audits: Vec<AuditFilter>,
+    /// Print the plan, with every command, without running any of them
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Accept uncommitted and untracked changes, and check them along with base...HEAD
+    #[arg(long)]
+    pub allow_dirty: bool,
+    /// Also run clippy on crates/host when it changed (outside the workspace lint, with
+    /// known lints)
+    #[arg(long)]
+    pub clippy_host: bool,
+    /// CARGO_BUILD_JOBS for every cargo command (default: inherited)
+    #[arg(long)]
+    pub jobs: Option<std::num::NonZeroU32>,
 }
 
 /// `cargo xtask verify stress`
@@ -1043,6 +1079,18 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 };
                 return Ok(code(sanitizers::sanitizers(&root, &opts)?));
             }
+            VerifyCmd::Handoff(a) => {
+                let opts = HandoffOpts {
+                    base: a.base,
+                    audits: a.audits,
+                    dry_run: a.dry_run,
+                    allow_dirty: a.allow_dirty,
+                    clippy_host: a.clippy_host,
+                    jobs: a.jobs,
+                };
+                return Ok(code(handoff::run(&root, &opts)?));
+            }
+            VerifyCmd::Workflows => return Ok(code(workflows::run(&root)?)),
         },
     }
 

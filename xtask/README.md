@@ -35,6 +35,31 @@ replaced an environment variable of the old scripts still reads that variable.
 | `scripts/cpu-submit.sh` | `cargo xtask submit cpu` |
 | `scripts/gpu-submit.sh` | `cargo xtask submit gpu` |
 
+## Checking a change before handoff
+
+`cargo xtask verify handoff` maps each file changed since `--base` (default `origin/master`,
+else `HEAD~1`) to the package that owns it, from `cargo metadata`, and runs that change's
+checks one at a time: the workflow structure check, actionlint on changed workflows when it
+is on `PATH`, `cargo fmt --check`, `scripts/check_internal_ids.py`, clippy with
+`-D warnings`, and each touched package's unit tests (`--lib` for the workspace crates,
+`crates/host` and `xtask`, `--bin` for the root binary). Integration tests do not run
+automatically: changed files under `tests/` or a package's own `tests/` are listed as notes,
+and `--audit <filter>` (repeatable) runs that `soundness_audit` filter. `crates/host`'s lint
+has known failures, so it runs only with `--clippy-host`. A test step passes only when it
+exits 0 and libtest reports at least one executed test, so a filter that matches nothing
+fails. It refuses a dirty tree unless `--allow-dirty`, `--jobs N` sets `CARGO_BUILD_JOBS`
+for every cargo command, and `--dry-run` prints the plan without running it. The summary
+names the commit, tree and base it ran on and each step's result and test counts.
+
+`cargo xtask verify workflows` checks every `.github/workflows` file for rules actionlint
+cannot see: each remote action or reusable workflow is pinned to a 40-character commit SHA,
+and a job runs `cargo` only after an earlier step, or an earlier command in the same step,
+installs a Rust toolchain (`dtolnay/rust-toolchain`, `actions-rust-lang/setup-rust-toolchain`
+or `rustup toolchain install`). `run:` scripts are split into shell commands, so cargo named
+in a comment, a quoted argument or a heredoc's body does not count, while cargo behind a
+wrapper (`env`, `sudo`, `timeout`, `bash -c`, ...), a redirection or a command substitution
+does. It exits 1 on any violation.
+
 ## Validating counterexamples against TLC
 
 `cargo xtask verify validate-traces` runs `warpspec check --cpu --json` on the regression
