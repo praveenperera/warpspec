@@ -4,7 +4,7 @@ use super::{Binding, Cached, CachedEnv, Closure, Env, Frame, Machine, Memo, Snap
 use crate::error::{Fault, R};
 use crate::live::ResolvedProps;
 use crate::memory::{BudgetedVec, Gate};
-use crate::value::{Lazy, LazyFilterId, LazyFunId, Origin, Value};
+use crate::value::{Budget, Items, Lazy, LazyFilterId, LazyFunId, Origin, Value};
 use std::collections::HashSet;
 use std::ops::Index;
 use std::rc::Rc;
@@ -67,40 +67,84 @@ enum Handle {
     Filter(LazyFilterId),
 }
 
-struct Reachable<'p> {
+/// The closures reachable from a trace boundary's roots. Values share their entries and lazy
+/// sets, so a value nested `n` deep can reference `2^n` paths to one allocation: each shared
+/// allocation and frame is walked once, and every step counts against the time limit
+struct Reachable<'p, 'b> {
     functions: Vec<bool>,
     filters: Vec<bool>,
     pending: BudgetedVec<Handle>,
     frames: HashSet<*const Frame<'p>>,
+    /// The entries and lazy sets already walked, by allocation address
+    shared: HashSet<*const ()>,
+    budget: Budget<'b>,
 }
 
-impl<'p> Reachable<'p> {
-    fn values<'a>(&mut self, values: impl IntoIterator<Item = &'a Value>) {
+impl<'p> Reachable<'p, '_> {
+    fn values<'a>(&mut self, values: impl IntoIterator<Item = &'a Value>) -> R<()> {
         for v in values {
-            self.value(v);
+            self.value(v)?;
         }
+        Ok(())
     }
 
-    fn value(&mut self, v: &Value) {
+    /// Whether `ptr`'s allocation is met for the first time in this walk. Every root stays
+    /// borrowed and nothing is freed until the walk ends, so no address is reused
+    fn first_visit<T>(&mut self, ptr: *const T) -> bool {
+        self.shared.insert(ptr.cast())
+    }
+
+    /// Whether `xs` holds entries not walked yet. Empty entries are shared by every empty
+    /// value and hold nothing to walk
+    fn first_items<T>(&mut self, xs: &Items<T>) -> bool {
+        !xs.is_empty() && self.first_visit(xs.as_ptr())
+    }
+
+    fn value(&mut self, v: &Value) -> R<()> {
+        self.budget.tick()?;
         match v {
-            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => {}
-            Value::LazyFun(id) => self.mark(Handle::Function(*id)),
-            Value::Seq(xs, _) | Value::Set(xs) => self.values(xs.iter()),
-            Value::Rec(fs) => self.values(fs.iter().map(|(_, v)| v)),
-            Value::Fun(kv, _) => {
-                for (k, v) in kv.iter() {
-                    self.value(k);
-                    self.value(v);
-                }
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => Ok(()),
+            Value::LazyFun(id) => {
+                self.mark(Handle::Function(*id));
+                Ok(())
             }
-            Value::Lazy(l) => self.set(l),
+            Value::Seq(xs, _) | Value::Set(xs) => {
+                if self.first_items(xs) {
+                    self.values(xs.iter())?;
+                }
+                Ok(())
+            }
+            Value::Rec(fs) => {
+                if self.first_items(fs) {
+                    self.values(fs.iter().map(|(_, v)| v))?;
+                }
+                Ok(())
+            }
+            Value::Fun(kv, _) => {
+                if self.first_items(kv) {
+                    for (k, v) in kv.iter() {
+                        self.value(k)?;
+                        self.value(v)?;
+                    }
+                }
+                Ok(())
+            }
+            Value::Lazy(l) => {
+                if self.first_visit(Rc::as_ptr(l)) {
+                    self.set(l)?;
+                }
+                Ok(())
+            }
         }
     }
 
-    fn set(&mut self, l: &Lazy) {
+    fn set(&mut self, l: &Lazy) -> R<()> {
         match l {
-            Lazy::Filter(id) => self.mark(Handle::Filter(*id)),
-            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => {}
+            Lazy::Filter(id) => {
+                self.mark(Handle::Filter(*id));
+                Ok(())
+            }
+            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => Ok(()),
             Lazy::Subset(s) | Lazy::Seq(s) | Lazy::Union(s) => self.value(s),
             Lazy::Cup(a, b, _) | Lazy::FunSet(a, b) | Lazy::Cap(a, b) | Lazy::Diff(a, b) => {
                 self.values([a, b])
@@ -108,13 +152,17 @@ impl<'p> Reachable<'p> {
             Lazy::Product(ss) => self.values(ss),
             Lazy::RecSet(fs) => self.values(fs.iter().map(|(_, v)| v)),
             Lazy::Held(xs, base) | Lazy::FailedFilter(base, xs, _) => {
-                self.values(xs.iter());
-                self.value(base);
+                if self.first_items(xs) {
+                    self.values(xs.iter())?;
+                }
+                self.value(base)
             }
             Lazy::Unreduced(xs, _, origin) => {
-                self.values(xs.iter());
+                if self.first_items(xs) {
+                    self.values(xs.iter())?;
+                }
                 match origin {
-                    Origin::Enum => {}
+                    Origin::Enum => Ok(()),
                     Origin::Filter(s, _) => self.value(s),
                     Origin::Cap(a, b) | Origin::Diff(a, b) => self.values([a, b]),
                 }
@@ -133,52 +181,56 @@ impl<'p> Reachable<'p> {
         }
     }
 
-    fn context(&mut self, cx: &SnapCtx) {
+    fn context(&mut self, cx: &SnapCtx) -> R<()> {
         for st in [&cx.cur, &cx.next] {
             match st {
                 SnapSt::None => {}
-                SnapSt::Full(xs) => self.values(xs.iter()),
-                SnapSt::Partial(xs) => self.values(xs.iter().flatten()),
+                SnapSt::Full(xs) => self.values(xs.iter())?,
+                SnapSt::Partial(xs) => self.values(xs.iter().flatten())?,
             }
         }
+        Ok(())
     }
 
-    fn memo(&mut self, memo: &Memo<'p>) {
+    fn memo(&mut self, memo: &Memo<'p>) -> R<()> {
         if let Some(kept) = memo.0.borrow().as_ref() {
-            self.values(kept.seen.iter().flatten());
+            self.values(kept.seen.iter().flatten())?;
             match &kept.value {
-                Cached::Val(v) => self.value(v),
+                Cached::Val(v) => self.value(v)?,
                 Cached::Lambda { sets, env, .. } => {
-                    self.values(sets);
+                    self.values(sets)?;
                     if let CachedEnv::Env(e) = env {
-                        self.env(e);
+                        self.env(e)?;
                     }
                 }
             }
         }
+        Ok(())
     }
 
-    fn env(&mut self, env: &Env<'p>) {
+    fn env(&mut self, env: &Env<'p>) -> R<()> {
         let mut current = env;
         while let Some(frame) = current {
             if !self.frames.insert(Rc::as_ptr(frame)) {
                 break;
             }
+            self.budget.tick()?;
             for slot in &frame.slots {
                 match slot {
-                    Binding::Val(v) => self.value(v),
+                    Binding::Val(v) => self.value(v)?,
                     Binding::Arg(_, e, memo) => {
-                        self.env(e);
-                        self.memo(memo);
+                        self.env(e)?;
+                        self.memo(memo)?;
                     }
-                    Binding::Let(_, _, memo) => self.memo(memo),
-                    Binding::Thunk(_, e) | Binding::Op(Closure::Lambda(_, e)) => self.env(e),
-                    Binding::Op(Closure::Let(_, f)) => self.env(&Some(f.clone())),
+                    Binding::Let(_, _, memo) => self.memo(memo)?,
+                    Binding::Thunk(_, e) | Binding::Op(Closure::Lambda(_, e)) => self.env(e)?,
+                    Binding::Op(Closure::Let(_, f)) => self.env(&Some(f.clone()))?,
                     Binding::Op(Closure::Global(_)) => {}
                 }
             }
             current = &frame.next;
         }
+        Ok(())
     }
 }
 
@@ -202,8 +254,10 @@ impl<'p> Machine<'p> {
             functions: vec![false; funs.len()],
             filters: vec![false; filters.len()],
             frames: HashSet::new(),
+            shared: HashSet::new(),
+            budget: self.budget(),
         };
-        live.values(initial.iter().flatten());
+        live.values(initial.iter().flatten())?;
         // property quantifiers and LET bindings are resolved once for all traces
         for prop in props
             .invariants
@@ -211,63 +265,159 @@ impl<'p> Machine<'p> {
             .chain(&props.init_props)
             .chain(&props.action_props)
         {
-            live.env(&prop.env);
+            live.env(&prop.env)?;
         }
         for prop in &props.temporal {
-            live.env(&prop.env);
+            live.env(&prop.env)?;
         }
-        live.values(self.regs.borrow().values());
+        live.values(self.regs.borrow().values())?;
         if let Some(regs) = self.init_regs.borrow().as_ref() {
-            live.values(regs.values());
+            live.values(regs.values())?;
         }
         for ((_, key), v) in self.cache.borrow().iter() {
-            live.values([key, v]);
+            live.values([key, v])?;
         }
-        live.values(self.seen_states.borrow().iter().flatten());
-        live.values(self.trace_prefix.borrow().iter().flatten());
+        live.values(self.seen_states.borrow().iter().flatten())?;
+        live.values(self.trace_prefix.borrow().iter().flatten())?;
         for (set, _) in self.shared_cups.borrow().iter() {
-            live.set(set);
+            live.set(set)?;
         }
         for op in &self.prog.ops {
-            live.values(op.memo.borrow().iter());
-            live.values(op.rec_dom.borrow().iter().flatten());
+            live.values(op.memo.borrow().iter())?;
+            live.values(op.rec_dom.borrow().iter().flatten())?;
             if let Some(memo) = &op.subst {
                 for cell in &memo.0 {
                     if let Some(kept) = cell.borrow().as_ref() {
-                        live.values(kept.seen.iter().flatten());
-                        live.value(&kept.value);
+                        live.values(kept.seen.iter().flatten())?;
+                        live.value(&kept.value)?;
                     }
                 }
             }
             if let Some(memo) = &op.state_memo
                 && let Some((keys, v)) = memo.last.borrow().as_ref()
             {
-                live.values(keys);
-                live.value(v);
+                live.values(keys)?;
+                live.value(v)?;
             }
         }
         while let Some(id) = live.pending.pop() {
             match id {
                 Handle::Function(id) => {
                     let f = &funs[id.0 as usize];
-                    live.values(&f.sets);
+                    live.values(&f.sets)?;
                     for update in &f.excepts {
-                        live.values(&update.path);
-                        live.value(&update.value);
+                        live.values(&update.path)?;
+                        live.value(&update.value)?;
                     }
-                    live.context(&f.ctx);
-                    live.env(&f.env);
+                    live.context(&f.ctx)?;
+                    live.env(&f.env)?;
                 }
                 Handle::Filter(id) => {
                     let f = &filters[id.0 as usize];
-                    live.value(&f.set);
-                    live.context(&f.ctx);
-                    live.env(&f.env);
+                    live.value(&f.set)?;
+                    live.context(&f.ctx)?;
+                    live.env(&f.env)?;
                 }
             }
         }
         funs.sweep(&live.functions);
         filters.sweep(&live.filters);
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::eval::{Ctx, St, stack_for};
+    use crate::live::resolve_props;
+    use crate::load::{LoadMode, Options, Program, load};
+    use crate::value::{Cutoff, TICKS_PER_CLOCK};
+    use std::cell::Cell;
+    use std::path::Path;
+    use std::time::{Duration, Instant};
+
+    fn sim_closures() -> Program {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/specs/SimClosures");
+        load(
+            &path.with_extension("tla"),
+            &path.with_extension("cfg"),
+            &Options::default(),
+            LoadMode::Simulate,
+        )
+        .unwrap()
+    }
+
+    fn live_slots<T>(closures: &Closures<T>) -> usize {
+        closures.slots.iter().filter(|s| s.is_some()).count()
+    }
+
+    /// `<<t, t>>` nested `depth` times around a tuple of every closure handle the machine holds
+    fn shared_tower(m: &Machine<'_>, depth: usize) -> Value {
+        let funs = (0..m.lazy_funs.borrow().len()).map(|i| Value::LazyFun(LazyFunId(i as u32)));
+        let filters = (0..m.lazy_filters.borrow().len())
+            .map(|i| Value::Lazy(Rc::new(Lazy::Filter(LazyFilterId(i as u32)))));
+        let leaf = m.budget().items(funs.chain(filters).collect()).unwrap();
+        let mut t = Value::tuple(leaf);
+        for _ in 0..depth {
+            t = Value::tuple(m.budget().items(vec![t.clone(), t]).unwrap());
+        }
+        t
+    }
+
+    #[test]
+    fn shared_values_are_walked_once_and_keep_every_closure() {
+        let prog = sim_closures();
+        let m = Machine::with_limits(
+            &prog,
+            Default::default(),
+            Default::default(),
+            stack_for(None),
+        );
+        let props = resolve_props(&m).unwrap_or_else(|_| panic!("SimClosures props resolve"));
+        let state = [Value::Int(0)];
+        let inv = &props.invariants[0];
+        let holds = m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&state)));
+        assert!(matches!(holds, Ok(Value::Bool(true))));
+        let (funs, filters) = (m.lazy_funs.borrow().len(), m.lazy_filters.borrow().len());
+        // Prop's quantified function and filter, Saved's, and Inv's own for r and t
+        assert_eq!((funs, filters), (4, 3));
+
+        // 2^40 paths reach the leaf, so a walk that follows every path never finishes
+        let tower = shared_tower(&m, 40);
+        let started = Instant::now();
+        m.reclaim_closures(&[vec![tower]], &props).unwrap();
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert_eq!(live_slots(&m.lazy_funs.borrow()), funs);
+        assert_eq!(live_slots(&m.lazy_filters.borrow()), filters);
+
+        // without the tower only Prop's and Saved's closures survive
+        m.reclaim_closures(&[state.to_vec()], &props).unwrap();
+        assert_eq!(live_slots(&m.lazy_funs.borrow()), 2);
+        assert_eq!(live_slots(&m.lazy_filters.borrow()), 2);
+    }
+
+    #[test]
+    fn closure_walk_stops_at_the_time_limit() {
+        let prog = sim_closures();
+        let cutoff = Cutoff {
+            deadline: Cell::new(Some(Instant::now())),
+            cancel: None,
+        };
+        let m = Machine::with_limits(&prog, cutoff, Default::default(), stack_for(None));
+        let props = resolve_props(&m).unwrap_or_else(|_| panic!("SimClosures props resolve"));
+        let state = [Value::Int(0)];
+        let inv = &props.invariants[0];
+        // evaluate before the deadline passes, so the machine holds closures to walk
+        m.cutoff.deadline.set(None);
+        let holds = m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&state)));
+        assert!(matches!(holds, Ok(Value::Bool(true))));
+        m.cutoff.deadline.set(Some(Instant::now()));
+
+        let wide = (0..TICKS_PER_CLOCK as i64).map(Value::Int).collect();
+        let wide = Value::tuple(m.budget().items(wide).unwrap());
+        let err = m.reclaim_closures(&[vec![wide]], &props).unwrap_err();
+        assert_eq!(err.message(), "evaluation passed the time limit");
+        assert!(m.expired());
     }
 }
