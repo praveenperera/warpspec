@@ -265,9 +265,10 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     ) -> R<Option<RtOut>> {
         let rt_snap = self.rt.snap();
         let rt_before = self.rt.mark();
-        // a constant function normalized in the body is normalized only where a member is
-        // reached, which unrolling records under each member's guard and one loop cannot
-        let norms_before = self.global_fn_norms.borrow().clone();
+        // a constant function normalized or lazily applied in the body is reached only when a
+        // member runs, which unrolling records under each member's guard and one loop cannot;
+        // fallback restores both normalization maps and startup cache
+        let fn_snap = self.snap_fn_norms();
         let startup_before = self.const_fn_startup.borrow().clone();
         let mut sub = cx.clone();
         sub.stmts = Stmts::default();
@@ -275,6 +276,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         sub.narrowing = Vec::new();
         sub.check_ix = HashMap::new();
         sub.check_floor = 0;
+        // preserve TLC's check order inside the loop body so a later check cannot merge into an
+        // earlier one across an intervening error
+        sub.no_merge = true;
         sub.err_at = Vec::new();
         sub.logs = Vec::new();
         sub.conds = Vec::new();
@@ -296,13 +300,16 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         };
         let kept = held.kept_by(&sub)
             && self.rt.mark() == rt_before
-            && *self.global_fn_norms.borrow() == norms_before
+            && *self.global_fn_norms.borrow() == fn_snap.norms
+            && *self.global_fn_lazy_used.borrow() == fn_snap.lazy_used
             && *self.const_fn_startup.borrow() == startup_before;
         let rv = match staged {
             Ok(rv) if kept => rv,
             // the body is staged member by member instead, from what was tracked before it
             _ => {
                 self.rt.restore(&rt_snap);
+                self.restore_fn_norms(fn_snap);
+                *self.const_fn_startup.borrow_mut() = startup_before;
                 return Ok(None);
             }
         };
@@ -316,6 +323,8 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
             .any(|(_, k)| !matches!(k, Kind::Error(_) | Kind::Assert | Kind::Overflow(_)))
         {
             self.rt.restore(&rt_snap);
+            self.restore_fn_norms(fn_snap);
+            *self.const_fn_startup.borrow_mut() = startup_before;
             return Ok(None);
         }
         cx.vars_read.extend(sub.vars_read);
@@ -452,7 +461,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let mut p = cx.clone();
         let staged = p.stmts.len();
         let checks = p.checks.len();
-        let norms = self.global_fn_norms.borrow().clone();
+        let fn_snap = self.snap_fn_norms();
         let startup = self.const_fn_startup.borrow().clone();
         let (folds, _) = self.rt.probe(|| {
             let e2 = bind_with_meta(
@@ -469,7 +478,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 Ok(_) => false,
             }
         });
-        *self.global_fn_norms.borrow_mut() = norms;
+        self.restore_fn_norms(fn_snap);
         *self.const_fn_startup.borrow_mut() = startup;
         folds
     }

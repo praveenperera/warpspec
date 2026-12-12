@@ -251,3 +251,82 @@ fn a_body_constant_per_member_stays_a_mask_test() {
     let r = bfs(&src, &init, g0);
     assert_eq!((r.invariant, r.depth), (3, 2), "{r:?}");
 }
+
+/// Checks inside a runtime loop keep TLC's evaluation order: two checks of the same Assert
+/// across an intervening domain error never merge into the earlier slot and beat the error.
+///
+/// TLC 2.19 raises the function-domain error at key 2 (`FAULT_EVAL`, exit 75), not Assert (76)
+#[test]
+fn a_runtime_loop_preserves_check_order_across_intervening_errors() {
+    let main = r#"
+EXTENDS Naturals, TLC
+VARIABLES s, k
+TypeOK == s \subseteq 1..300 /\ k \in 0..1
+Init == s = {2} /\ k = 0
+Next == UNCHANGED <<s, k>> /\
+  \A x \in s :
+    (x = 1 => Assert(k = 1, "first")) /\
+    ([i \in {1} |-> TRUE][x]) /\
+    Assert(k = 1, "last")
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    let (src, init, _) = generated("rtloop-check-order", main, cfg);
+    assert!(loops(&src).0 >= 1, "expected a runtime bitset loop");
+    lowers_for_gpus(&src, "rtloop-check-order");
+    let lir = warpspec_lir::lower(&src).expect("the model lowers to LIR");
+    let it = Interp::new(&lir).expect("an interpreter");
+    let mut col = Collector::default();
+    it.call("successors", &mut [to_val(&init[0])], Some(&mut col))
+        .expect("successors");
+    assert_eq!(col.overflows, 1, "expected the domain error to stop the step");
+    let fault = it
+        .call(
+            "fault",
+            &mut [
+                to_val(&init[0]),
+                to_val(&init[0]),
+                Value::Int(warpspec_lir::ir::Int::U32, 0),
+            ],
+            None,
+        )
+        .expect("fault")
+        .bits()
+        .expect("u32") as u32;
+    assert_eq!(
+        fault & warpspec_abi::FAULT_KIND_MASK,
+        warpspec_abi::FAULT_EVAL,
+        "expected FAULT_EVAL, got fault code {fault:#x}"
+    );
+}
+
+/// When a runtime loop attempt is rejected and falls back to member-by-member unrolling, the
+/// global function-normalization state from the discarded attempt is restored so later uses of
+/// a lazy constant function are not falsely refused.
+///
+/// TLC 2.19: 1 distinct state, 2 generated, depth 1
+#[test]
+fn a_rejected_runtime_loop_restores_function_normalization_state() {
+    let main = r#"
+EXTENDS Naturals, TLC
+VARIABLES s, k
+TypeOK == s \subseteq 1..300 /\ k \in 0..1
+Init == s = {2} /\ k = 0
+Next == UNCHANGED <<s, k>>
+F == [i \in SUBSET {1}, j \in {1} |-> 0]
+Inv ==
+  (\A x \in s :
+    IF x + x # 2 * x THEN F = F ELSE x + k < 500)
+  /\ F[<<{}, 1, 2>>] = 0
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
+    let (src, init, g0) = generated("rtloop-fn-norm-restore", main, cfg);
+    assert_eq!(
+        bfs(&src, &init, g0),
+        Bfs {
+            distinct: 1,
+            generated: 2,
+            depth: 1,
+            invariant: 0,
+        }
+    );
+}

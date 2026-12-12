@@ -113,3 +113,57 @@ fn liveness_atoms_loop_over_wide_sets() {
         Verdict::Ok(4, 5),
     );
 }
+
+/// TLC 2.19 raises the function-domain error at key 2 (exit 75), before the later Assert (76)
+#[test]
+fn a_runtime_loop_preserves_check_order_across_intervening_errors() {
+    let spec = r#"
+---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLES s, k
+TypeOK == s \subseteq 1..300 /\ k \in 0..1
+Init == s = {2} /\ k = 0
+Next == UNCHANGED <<s, k>> /\
+  \A x \in s :
+    (x = 1 => Assert(k = 1, "first")) /\
+    ([i \in {1} |-> TRUE][x]) /\
+    Assert(k = 1, "last")
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+    assert_verdict(
+        "runtime loop check order",
+        spec,
+        cfg,
+        &[],
+        Verdict::ErrorTrace(75, "s", &["{2}"]),
+    );
+}
+
+/// TLC 2.19: 1 distinct state, 2 generated; a rejected loop attempt restores function
+/// normalization tracking before member-by-member fallback
+#[test]
+fn a_rejected_runtime_loop_restores_function_normalization_state() {
+    let spec = r#"
+---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLES s, k
+TypeOK == s \subseteq 1..300 /\ k \in 0..1
+Init == s = {2} /\ k = 0
+Next == UNCHANGED <<s, k>>
+F == [i \in SUBSET {1}, j \in {1} |-> 0]
+Inv ==
+  (\A x \in s :
+    IF x + x # 2 * x THEN F = F ELSE x + k < 500)
+  /\ F[<<{}, 1, 2>>] = 0
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK Inv\n";
+    assert_verdict(
+        "rejected runtime loop restores fn_norms",
+        spec,
+        cfg,
+        &[],
+        Verdict::Ok(1, 2),
+    );
+}
