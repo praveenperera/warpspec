@@ -123,6 +123,156 @@ fn a_temporal_definition_is_not_computed_at_startup() {
     );
 }
 
+fn register_case(backend: &str, body: &str, cfg: &str, exit: i32) -> serde_json::Value {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = format!(
+        "---- MODULE M ----\nEXTENDS Naturals, TLC, TLCExt\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n{body}\n====\n"
+    );
+    let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(exit), "{backend}: {body}: {v}");
+    v
+}
+
+/// TLC keeps TRUE for a named write before a checker exists. The register stays unset
+/// even when the key comes through a parameter
+#[test]
+fn a_folded_named_write_has_no_checker() {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for def in [
+            r#"Dropped == TLCSet("s:d", 3)"#,
+            "Set(k) == TLCSet(k, 3)\nDropped == Set(\"s:d\")",
+        ] {
+            let body = format!("{def}\nASSUME Dropped /\\ TLCGet(\"s:d\") = 3");
+            let v = register_case(backend, &body, NO_INV_CFG, 10);
+            assert_eq!(v["error"]["kind"], "assumption", "{v}");
+            assert!(
+                v["error"]["message"].as_str().unwrap().contains("s:d"),
+                "{v}"
+            );
+            assert!(v["trace"].is_null(), "{v}");
+        }
+
+        let inv = r#"Dropped == TLCSet("s:d", 3)
+Inv == Dropped /\ TLCGetOrDefault("s:d", 0) = 0"#;
+        if matches!(backend, AUTO_COLD | "interp") {
+            let v = register_case(backend, inv, INV_CFG, 0);
+            assert_eq!(v["cpu_backend"], "interp", "{v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{v}");
+        } else {
+            let v = register_case(backend, inv, INV_CFG, 1);
+            assert_eq!(v["error"]["kind"], "generation", "{v}");
+        }
+    }
+}
+
+/// An inline write runs after the checker starts. A numeric write fails to fold, so
+/// TLC retries its whole definition at each use, including preceding named writes
+#[test]
+fn a_register_write_at_use_reaches_the_checker() {
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for body in [
+            r#"ASSUME TLCSet("s:d", 3) /\ TLCGet("s:d") = 3"#,
+            r#"Write == TLCSet(1, 3)
+ASSUME Write /\ TLCGet(1) = 3 /\ TLCSet(1, 8) /\ Write /\ TLCGet(1) = 3"#,
+            r#"Write == TLCSet("s:d", 3) /\ TLCSet(1, 5)
+ASSUME Write /\ TLCGet("s:d") = 3"#,
+        ] {
+            let v = register_case(backend, body, NO_INV_CFG, 0);
+            assert_eq!(counts(&v), (1, 2, 1), "{v}");
+        }
+        let body = r"Write == TLCSet(1, 3)
+Inv == Write
+ASSUME TLCGetOrDefault(1, 0) = 0";
+        let v = register_case(backend, body, INV_CFG, 0);
+        assert_eq!(counts(&v), (1, 2, 1), "{v}");
+
+        let body = r"Write == TLCSet(1, 3)
+Inv == Write /\ FALSE";
+        let v = register_case(backend, body, INV_CFG, 12);
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert_eq!(v["trace"].as_array().unwrap().len(), 1, "{v}");
+        assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
+    }
+}
+
+/// A failed definition remains a disjunction in Init. Both branches produce x = 0
+/// and each sets the register. A named write folded to TRUE leaves one branch and no value
+#[test]
+fn only_a_folded_write_merges_initial_branches() {
+    for (key, generated, prints) in [
+        ("1", 3, serde_json::json!(["3", "4"])),
+        (r#""s:d""#, 2, serde_json::json!(["0"])),
+    ] {
+        let body = format!(
+            r"Write == TLCSet({key}, 3) \/ TLCSet({key}, 4)
+Start == Write /\ x = 0 /\ PrintT(TLCGetOrDefault({key}, 0))"
+        );
+        let cfg = "INIT Start\nNEXT Next\n";
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            if matches!(backend, AUTO_COLD | "interp") {
+                let v = register_case(backend, &body, cfg, 0);
+                assert_eq!(counts(&v), (1, generated, 1), "{v}");
+                assert_eq!(v["prints"], prints, "{v}");
+            } else {
+                let v = register_case(backend, &body, cfg, 1);
+                assert_eq!(v["error"]["kind"], "generation", "{v}");
+                assert_eq!(v["prints"], serde_json::json!([]), "{v}");
+            }
+        }
+    }
+}
+
+/// The interpreter can discharge a constant SPECIFICATION conjunct only when it has
+/// its startup value. A failed numeric write cannot be retried while reading the cfg
+#[test]
+fn a_specification_requires_a_folded_conjunct() {
+    for (key, refused) in [("1", true), (r#""s:d""#, false)] {
+        let body = format!(
+            r"Write == TLCSet({key}, 3)
+Spec == Write /\ Init /\ [][Next]_x"
+        );
+        for backend in BACKENDS.into_iter().chain(["interp"]) {
+            let unsupported = match backend {
+                "interp" => refused,
+                AUTO_COLD => false,
+                _ => !refused,
+            };
+            let v = register_case(
+                backend,
+                &body,
+                "SPECIFICATION Spec\n",
+                i32::from(unsupported),
+            );
+            if unsupported {
+                assert_eq!(v["error"]["kind"], "generation", "{v}");
+                if backend == "interp" {
+                    assert!(
+                        v["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("conjunct Write"),
+                        "{v}"
+                    );
+                }
+            } else {
+                assert_eq!(counts(&v), (1, 2, 1), "{v}");
+            }
+        }
+    }
+}
+
 /// TLC draws the constant `C` once at startup and the search reads that draw, so whichever
 /// it is, `Inv` holds (exit 0, 2 distinct, 3 generated)
 #[test]

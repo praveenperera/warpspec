@@ -158,8 +158,8 @@ pub struct OpDef {
     pub body: Expr,
     /// Whether the body reads no variable, primed or not, at any depth
     pub constant: bool,
-    /// Whether its value is kept once computed: a constant one reaching no `TLCGet` or
-    /// `TLCSet`
+    /// Whether TLC can keep this constant definition's value if startup computes it
+    /// successfully. A failed definition runs again at each use
     pub kept: bool,
     /// The kept value of a constant zero-argument definition
     pub memo: RefCell<Option<Value>>,

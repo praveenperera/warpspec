@@ -778,6 +778,17 @@ impl<'p> Machine<'p> {
                     // in Init, TLC's main thread sets every worker's register; here one search
                     // stands for them all, as one worker that took every step
                     k if let Some(r) = Register::of(&k) => {
+                        // SpecProcessor computes definitions before a checker or simulator
+                        // exists. TLCSet skips a named write then, but a numeric write needs
+                        // the missing simulator and leaves the definition to run at each use
+                        if self.startup_at.get().is_some() {
+                            return match r {
+                                Register::Named(_) => Ok(Value::TRUE),
+                                Register::Index(_) => Err(Fault::eval(
+                                    "TLCSet of a numeric register before the checker starts",
+                                )),
+                            };
+                        }
                         let v = v.normalized(self.budget())?;
                         self.regs.borrow_mut().insert(r, v);
                         self.reg_writes.set(self.reg_writes.get().wrapping_add(1));

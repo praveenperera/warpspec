@@ -1094,9 +1094,9 @@ pub(crate) fn prepare<'p>(m: &Machine<'p>) -> Result<Prepared<'p>, StartupFail> 
     for c in &prog.spec_checks {
         let name = match c {
             SpecConstant::False(n) => n,
-            SpecConstant::Def(n, op) => match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
-                Ok(Value::Bool(true)) => continue,
-                Ok(Value::Bool(false)) => n,
+            SpecConstant::Def(n, op) => match m.constant_value(*op) {
+                Ok(Some(Value::Bool(true))) => continue,
+                Ok(Some(Value::Bool(false))) => n,
                 Ok(_)
                 | Err(
                     Fault::Eval(_)
@@ -1205,11 +1205,11 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
                     c.name
                 )));
             }
-            ConstantTarget::Op(op) => match m.call_global(*op, &[], &None, &Ctx::CONSTANT) {
-                Ok(Value::Bool(true)) => {}
+            ConstantTarget::Op(op) => match m.constant_value(*op) {
+                Ok(None | Some(Value::Bool(true))) => {}
                 // TLC holds the value it computed in place of the definition and refuses any
                 // that is not TRUE, one that is no Boolean too
-                Ok(v) => {
+                Ok(Some(v)) => {
                     let mut shown = String::new();
                     v.write_tla(&mut shown);
                     return Err(Stop::Config(format!(

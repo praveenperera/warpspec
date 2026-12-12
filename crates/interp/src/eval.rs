@@ -1612,7 +1612,7 @@ impl<'p> Machine<'p> {
             Expr::Builtin(Bi::BigUnion, _) => true,
             Expr::Call(id, args) if args.is_empty() => {
                 let op = &self.prog.ops[*id as usize];
-                !op.kept && matches!(op.body, Expr::Builtin(Bi::BigUnion, _))
+                !self.kept(*id) && matches!(op.body, Expr::Builtin(Bi::BigUnion, _))
             }
             _ => false,
         };
@@ -1830,7 +1830,8 @@ impl<'p> Machine<'p> {
                 let op = &self.prog.ops[*id as usize];
                 match &op.body {
                     Expr::SetFilter(b, body)
-                        if op.params.is_empty() && (!op.kept || op.memo.borrow().is_none()) =>
+                        if op.params.is_empty()
+                            && (!self.kept(*id) || op.memo.borrow().is_none()) =>
                     {
                         Some(((b, body), None))
                     }
@@ -2028,7 +2029,7 @@ impl<'p> Machine<'p> {
                 if !op.params.is_empty() {
                     return None;
                 }
-                if !op.kept {
+                if !self.kept(*id) {
                     return Some(Written::Members(xs, None, *cx, None));
                 }
                 if let Some(v) = &*op.memo.borrow() {
@@ -2413,17 +2414,37 @@ impl<'p> Machine<'p> {
         Ok(())
     }
 
+    /// Whether the definition can supply a single value. After startup an eager
+    /// definition with no value failed to fold and TLC evaluates its body at every use
+    pub(crate) fn kept(&self, id: OpId) -> bool {
+        let op = &self.prog.ops[id as usize];
+        op.kept && (!self.past_fold(id) || op.memo.borrow().is_some())
+    }
+
+    fn past_fold(&self, id: OpId) -> bool {
+        self.startup_at.get().is_none() && self.prog.startup.eager[id as usize]
+    }
+
+    /// The value available when TLC reads the cfg, before register writes can take effect
+    pub(crate) fn constant_value(&self, id: OpId) -> R<Option<Value>> {
+        self.kept(id)
+            .then(|| self.call_global(id, &[], &None, &Ctx::CONSTANT))
+            .transpose()
+    }
+
     /// Returns `op`'s cached domain sets if already stored, otherwise evaluates `binds` (under
     /// `Ctx::CONSTANT` when `op.kept_rec_dom` is true) and caches them without holding a
     /// `RefCell` borrow across `bind_sets` or `store_rec_dom`
-    fn get_or_eval_rec_dom(&self, op: &'p OpDef, binds: &'p [Bind], cx: &Ctx) -> R<Vec<Value>> {
+    fn get_or_eval_rec_dom(&self, id: OpId, binds: &'p [Bind], cx: &Ctx) -> R<Vec<Value>> {
+        let op = &self.prog.ops[id as usize];
         let cached = op.rec_dom.borrow().clone();
         if let Some(sets) = cached {
             return Ok(sets);
         }
-        let dom_cx = if op.kept_rec_dom { &Ctx::CONSTANT } else { cx };
+        let keep = op.kept_rec_dom && !self.past_fold(id);
+        let dom_cx = if keep { &Ctx::CONSTANT } else { cx };
         let sets = self.bind_sets(binds, &None, dom_cx)?;
-        if op.kept_rec_dom {
+        if keep {
             self.store_rec_dom(op, sets.clone())?;
         }
         Ok(sets)
@@ -2461,13 +2482,13 @@ impl<'p> Machine<'p> {
     ) -> R<Callable<'p>> {
         let op = &self.prog.ops[id as usize];
         if op.params.is_empty() {
-            if op.kept {
+            if self.kept(id) {
                 return self.call_global(id, args, env, cx).map(Callable::Val);
             }
             if op.rec_fn
                 && let Expr::FuncCons(binds, body) = &op.body
             {
-                let sets = self.get_or_eval_rec_dom(op, binds, cx)?;
+                let sets = self.get_or_eval_rec_dom(id, binds, cx)?;
                 return Ok(Callable::Lambda {
                     binds,
                     sets,
@@ -2503,7 +2524,7 @@ impl<'p> Machine<'p> {
         if let Some(owner_id) = op.rec_dom_owner {
             let owner = &self.prog.ops[owner_id as usize];
             if owner.kept_rec_dom {
-                return self.eval_rec_fn_app(op, owner, args, env, cx, Some(mode));
+                return self.eval_rec_fn_app(op, owner_id, args, env, cx, Some(mode));
             }
         }
         if args.len() != op.params.len() {
@@ -2720,7 +2741,7 @@ impl<'p> Machine<'p> {
     ) -> R<Value> {
         let op = &self.prog.ops[id as usize];
         if op.params.is_empty() {
-            if op.kept {
+            if self.kept(id) {
                 if let Some(v) = &*op.memo.borrow() {
                     return Ok(v.clone());
                 }
@@ -2755,7 +2776,7 @@ impl<'p> Machine<'p> {
             if op.rec_fn
                 && let Expr::FuncCons(binds, body) = &op.body
             {
-                let sets = self.get_or_eval_rec_dom(op, binds, cx)?;
+                let sets = self.get_or_eval_rec_dom(id, binds, cx)?;
                 return self.build_func_cons(binds, &sets, body, &None, cx);
             }
             if let Some(memo) = &op.subst {
@@ -2779,7 +2800,7 @@ impl<'p> Machine<'p> {
         if let Some(owner_id) = op.rec_dom_owner {
             let owner = &self.prog.ops[owner_id as usize];
             if owner.kept_rec_dom {
-                return match self.eval_rec_fn_app(op, owner, args, env, cx, None)? {
+                return match self.eval_rec_fn_app(op, owner_id, args, env, cx, None)? {
                     Callable::Val(v) => Ok(v),
                     Callable::Lambda { .. } => unreachable!("non-lazy rec_fn_app returns Val"),
                 };
@@ -2811,12 +2832,13 @@ impl<'p> Machine<'p> {
     fn eval_rec_fn_app(
         &self,
         op: &'p OpDef,
-        owner: &'p OpDef,
+        owner_id: OpId,
         args: &'p [Expr],
         env: &Env<'p>,
         cx: &Ctx,
         lazy: Option<LazyMode>,
     ) -> R<Callable<'p>> {
+        let owner = &self.prog.ops[owner_id as usize];
         let (Expr::Case(arms, None), Expr::FuncCons(binds, _)) = (&op.body, &owner.body) else {
             return Err(Fault::unsupported(format!(
                 "unexpected recursive function body for {}",
@@ -2831,7 +2853,7 @@ impl<'p> Machine<'p> {
             )));
         }
         let arg = self.eval(&args[0], env, cx)?;
-        let sets = self.get_or_eval_rec_dom(owner, binds, &Ctx::CONSTANT)?;
+        let sets = self.get_or_eval_rec_dom(owner_id, binds, cx)?;
         let budget = self.budget();
         let in_dom = if sets.len() == 1 {
             value::member(&arg, &sets[0], budget)?

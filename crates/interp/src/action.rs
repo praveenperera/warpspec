@@ -724,14 +724,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Expr::Call(id, args) if args.is_empty() => {
                 let op = &self.m.prog.ops[*id as usize];
                 match self.lambda_of(&op.body, &None, fuel + 1)? {
-                    Some((_, body, _)) if op.kept && may_fork(body) => {
+                    Some((_, body, _)) if self.m.kept(*id) && may_fork(body) => {
                         return Err(Fault::unsupported(format!(
                             "applying the constant function {} in an action, which TLC walks \
                              as an action only until it builds it",
                             op.name
                         )));
                     }
-                    Some(_) if op.kept => None,
+                    Some(_) if self.m.kept(*id) => None,
                     l => l,
                 }
             }
@@ -748,7 +748,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         match e {
             Expr::Call(id, args) if args.is_empty() => {
                 let op = &self.m.prog.ops[*id as usize];
-                if op.params.is_empty() && !op.kept {
+                if op.params.is_empty() && !self.m.kept(*id) {
                     return self.resolve_alias(&op.body, None);
                 }
             }
@@ -763,7 +763,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     }
                     Binding::Op(Closure::Global(id)) => {
                         let op = &self.m.prog.ops[*id as usize];
-                        if op.params.is_empty() && !op.kept {
+                        if op.params.is_empty() && !self.m.kept(*id) {
                             return self.resolve_alias(&op.body, None);
                         }
                     }
@@ -1033,7 +1033,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             // TLC replaces a constant definition with the value it computed at startup, so
             // in an action it is that value, and what it prints is printed once
-            Expr::Call(id, args) if args.is_empty() && self.m.prog.ops[*id as usize].kept => {
+            Expr::Call(id, args) if args.is_empty() && self.m.kept(*id) => {
                 self.guard(e, env, k, act)
             }
             Expr::Call(id, args) => self.call(*id, args, env, k, act),

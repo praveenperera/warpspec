@@ -264,6 +264,8 @@ pub(crate) struct Startup {
     /// For each operator, the step of TLC's whole walk at which TLC keeps its value, `u32::MAX`
     /// where startup never does; numbered with the steps the interpreter skips too
     pub(crate) keeps_at: Vec<u32>,
+    /// Definitions evaluated in this walk, so a missing value afterwards means folding failed
+    pub(crate) eager: Vec<bool>,
 }
 
 impl Startup {
@@ -2329,6 +2331,7 @@ impl<'a> Loader<'a> {
         let mut startup = Startup {
             steps: Vec::new(),
             keeps_at: vec![u32::MAX; ops.len()],
+            eager: vec![false; ops.len()],
         };
         let mut at = 0u32;
         let root = self.modules.len().saturating_sub(1);
@@ -2421,6 +2424,7 @@ impl<'a> Loader<'a> {
                     let keep = &mut startup.keeps_at[e as usize];
                     *keep = (*keep).min(at);
                     if shows(e) || draws[e as usize] {
+                        startup.eager[e as usize] = true;
                         startup.steps.push(StartupStep {
                             at,
                             kind: StartupKind::Define(e),
@@ -5377,15 +5381,13 @@ fn op_unevaluated(ops: &[OpDef]) -> Vec<Option<Rc<str>>> {
     }
 }
 
-/// Which operators reach `TLCGet` or `TLCSet`, whose value TLC computes at each use even at
-/// constant level, as it does not keep it at startup. `TLCGetOrDefault` is not one: TLC
-/// computes it at startup, where it gives the default, and keeps that
+/// Which operators must run at each use. TLC can fold `TLCGetOrDefault` to the default
+/// and `TLCSet` to TRUE for a named register. The evaluated key decides whether it folds
 fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
     ops_reaching(ops, |bi| {
         matches!(
             bi,
             Bi::TlcGet
-                | Bi::TlcSet
                 | Bi::TlcGetAndSet
                 | Bi::Java(
                     Java::TlcTrace | Java::CounterExample | Java::TlcCache | Java::PickSuccessor,
