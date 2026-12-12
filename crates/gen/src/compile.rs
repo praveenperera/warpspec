@@ -158,6 +158,27 @@ fn locate_ast(
     None
 }
 
+/// The first error TLC raises on known initial values, before any result or error reached
+/// only because staging continued with a placeholder
+fn initial_error<'a>(cx: &'a Cx, what: &str) -> Result<Option<&'a str>> {
+    match alias::first_stop(&cx.checks) {
+        None => Ok(None),
+        Some(alias::FirstStop::Raises(stage::Kind::Assert)) => {
+            Ok(Some("the first argument of Assert evaluated to FALSE"))
+        }
+        Some(alias::FirstStop::Raises(_)) => Ok(Some(
+            cx.failed
+                .as_ref()
+                .map(|f| f.message.as_str())
+                .unwrap_or("an evaluation error, such as a function applied outside its domain"),
+        )),
+        Some(alias::FirstStop::Unsure(c)) => bail!("{what} raises a check that may fail: {c}"),
+        Some(alias::FirstStop::Placeholder(_)) => {
+            bail!("{what} reaches an operation the generator cannot evaluate")
+        }
+    }
+}
+
 /// Each variable's constant values over the initial states Init's branches `brs` stand for,
 /// an empty function of any form folded to `<<>>` (`Gen::const_cv`)
 fn init_values<'b>(g: &Gen, brs: &'b [Cx]) -> HashMap<&'b str, Vec<Cow<'b, CV>>> {
@@ -1144,18 +1165,7 @@ fn compile_staged(
         // constant, so a check that fails is constant false. TLC stops on it where no initial
         // state came before it, since an earlier one's failed invariant would be reported first
         if let Some((c, _)) = b.checks.first() {
-            let raised = b.checks.iter().find_map(|(c, k)| match k {
-                stage::Kind::Assert if c.is_false() => {
-                    Some("the first argument of Assert evaluated to FALSE")
-                }
-                stage::Kind::Error(_) if c.is_false() => {
-                    Some(b.failed.as_ref().map(|f| f.message.as_str()).unwrap_or(
-                        "an evaluation error, such as a function applied outside its domain",
-                    ))
-                }
-                _ => None,
-            });
-            let Some(why) = raised else {
+            let Some(why) = initial_error(b, "Init")? else {
                 bail!("Init raises a check that may fail: {c}");
             };
             if emitted == 0 {
@@ -1216,16 +1226,20 @@ fn compile_staged(
                 let Some(cx) = cx.as_mut() else {
                     unreachable!("made for every CONSTRAINT")
                 };
-                match g.ev(cx, &None, checked(&g, &cfg_written, &named, c).unwrap()) {
+                let value = g.ev(cx, &None, checked(&g, &cfg_written, &named, c).unwrap());
+                if let Some(why) = initial_error(cx, "a CONSTRAINT on an initial state")? {
+                    raised = Some(why.to_string());
+                    break;
+                }
+                match value {
                     Ok(V::C(CV::Bool(x))) => ok &= x,
                     // a constant that is no Boolean is TLC's error evaluating the CONSTRAINT,
-                    // after any check staged before it, which raises below
-                    Ok(V::C(_)) if cx.always_raises().is_none() => {
+                    // after any check staged before it
+                    Ok(V::C(_)) => {
                         raised =
                             Some("TLC expected a boolean value, but did not find one".to_string());
                         break;
                     }
-                    Ok(V::C(_)) => {}
                     Err(m) => match cv::eval_message(&m) {
                         Some(why) => {
                             raised = Some(why.to_string());
@@ -1234,21 +1248,6 @@ fn compile_staged(
                         None => return Err(e(m)),
                     },
                     Ok(v) => bail!("constraint {c} on an initial state is not constant: {v:?}"),
-                }
-                // the state is constant, so a check left is a false one, raised where it raises
-                if let Some(k) = cx.always_raises() {
-                    raised = Some(
-                        match k {
-                            stage::Kind::Assert => {
-                                "the first argument of Assert evaluated to FALSE"
-                            }
-                            _ => {
-                                "an evaluation error, such as a function applied outside its domain"
-                            }
-                        }
-                        .to_string(),
-                    );
-                    break;
                 }
             }
             if g.rt.reads() > reads && !init.is_empty() {
@@ -1383,7 +1382,7 @@ fn compile_staged(
                     }
                     // the state's values are constants, so a check that is simply false, such
                     // as a failed Assert's, is one TLC raises evaluating it
-                    let raised = cx.always_raises().is_some();
+                    let raised = initial_error(&cx, what)?.is_some();
                     match held {
                         _ if raised => Ok(Some(true)),
                         Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() => Ok((!x).then_some(false)),
@@ -1467,7 +1466,11 @@ fn compile_staged(
                 // on an initial state every check is constant, so one left is one that fails,
                 // such as a false Assert
                 let reads = g.rt.reads();
-                let ev = match g.ev(&mut cx, &None, body) {
+                let value = g.ev(&mut cx, &None, body);
+                let ev = match value {
+                    _ if let Some(why) = initial_error(&cx, "VIEW on an initial state")? => {
+                        Err(cv::eval_error(why.to_string()))
+                    }
                     _ if vc.ok.is_false() => Err(cv::eval_error("it fails on every state".into())),
                     Ok(ref v) if g.const_cv(v).is_some() && !cx.checks.is_empty() => {
                         Err(cv::eval_error(format!("a check fails: {}", cx.checks[0].0)))
