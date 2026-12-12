@@ -52,6 +52,8 @@ pub struct Step {
     pub number: usize,
     /// Its `name:`, when it has one
     pub name: Option<String>,
+    /// Its normalized `if:` condition, when conditional
+    pub condition: Option<String>,
     /// What it does
     pub action: StepAction,
 }
@@ -205,6 +207,8 @@ struct Splitter {
     redirect_target: bool,
     /// Heredocs opened on the current line, whose bodies start after it
     pending_heredocs: Vec<Heredoc>,
+    /// Active `case` statements, so their patterns are not treated as commands
+    cases: Vec<CaseState>,
 }
 
 /// A heredoc whose body has not been read yet
@@ -228,13 +232,52 @@ impl Splitter {
         self.word.get_or_insert_with(String::new).push_str(text);
     }
 
+    fn in_command_position(&self) -> bool {
+        self.command.iter().all(|w| {
+            matches!(
+                w.as_str(),
+                "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "time"
+            )
+        })
+    }
+
     fn end_word(&mut self) {
-        self.word_quoted = false;
-        if let Some(w) = self.word.take()
-            && !std::mem::take(&mut self.redirect_target)
-        {
-            self.command.push(w);
+        let quoted = std::mem::take(&mut self.word_quoted);
+        let Some(w) = self.word.take() else {
+            return;
+        };
+        if std::mem::take(&mut self.redirect_target) {
+            return;
         }
+        let cmd_pos = self.in_command_position();
+        match self.cases.last_mut() {
+            Some(s @ CaseState::Subject) => {
+                *s = CaseState::In;
+                return;
+            }
+            Some(s @ CaseState::In) => {
+                if !quoted && w == "in" {
+                    *s = CaseState::Pattern;
+                }
+                return;
+            }
+            Some(CaseState::Pattern) => {
+                if !quoted && w == "esac" {
+                    self.cases.pop();
+                }
+                return;
+            }
+            Some(CaseState::Body) if !quoted && w == "esac" && cmd_pos => {
+                self.cases.pop();
+                return;
+            }
+            _ => {}
+        }
+        if !quoted && w == "case" && cmd_pos {
+            self.cases.push(CaseState::Subject);
+            return;
+        }
+        self.command.push(w);
     }
 
     fn end_command(&mut self) {
@@ -496,6 +539,26 @@ impl Splitter {
                         continue;
                     }
                 }
+                '(' | '|' if self.cases.last() == Some(&CaseState::Pattern) => self.end_word(),
+                ')' if self.cases.last() == Some(&CaseState::Pattern) => {
+                    self.end_word();
+                    if let Some(last) = self.cases.last_mut() {
+                        *last = CaseState::Body;
+                    }
+                }
+                ';' if matches!(next, Some(';' | '&'))
+                    && self.cases.last() == Some(&CaseState::Body) =>
+                {
+                    self.end_command();
+                    if let Some(last) = self.cases.last_mut() {
+                        *last = CaseState::Pattern;
+                    }
+                    i += 2;
+                    if chars.get(i) == Some(&'&') {
+                        i += 1;
+                    }
+                    continue;
+                }
                 ';' | '&' | '|' | '(' | ')' => self.end_command(),
                 // braces group commands only as words of their own; `{a,b}` is a word
                 '{' if self.word.is_none() && next.is_none_or(char::is_whitespace) => {
@@ -660,12 +723,14 @@ fn heredoc_word(chars: &[char], start: usize) -> (String, bool, usize) {
     (word, quoted, i.min(chars.len()))
 }
 
-/// Where a `case` inside a command substitution is, so its patterns' unbalanced `)` do not
-/// close the substitution
+/// Where a `case` is, so its patterns are neither treated as commands nor allowed to close a
+/// command substitution early
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CaseState {
-    /// Past `case WORD`, before `in`
+    /// Right after `case`, reading the subject word
     Subject,
+    /// Past `case WORD`, expecting `in`
+    In,
     /// Reading a pattern, which a `)` ends
     Pattern,
     /// Reading a pattern's commands, which `;;`, `;&` or `;;&` ends
@@ -1019,12 +1084,28 @@ fn string_field(node: &Yaml, key: &str, at: &str) -> Result<Option<String>> {
     }
 }
 
+fn normalize_condition(raw: Option<String>) -> Option<String> {
+    let s = raw?;
+    let trimmed = s.trim();
+    let inner = trimmed
+        .strip_prefix("${{")
+        .and_then(|rest| rest.strip_suffix("}}"))
+        .map_or(trimmed, str::trim);
+    let collapsed: String = inner.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() || matches!(collapsed.as_str(), "true" | "always()" | "success()") {
+        None
+    } else {
+        Some(collapsed)
+    }
+}
+
 fn parse_step(node: &Yaml, number: usize, at: &str) -> Result<Step> {
     let at = format!("{at} step {number}");
     if node.as_hash().is_none() {
         bail!("{at} is not a mapping");
     }
     let name = string_field(node, "name", &at)?;
+    let condition = normalize_condition(string_field(node, "if", &at)?);
     let action = match (
         string_field(node, "uses", &at)?,
         string_field(node, "run", &at)?,
@@ -1037,6 +1118,7 @@ fn parse_step(node: &Yaml, number: usize, at: &str) -> Result<Step> {
     Ok(Step {
         number,
         name,
+        condition,
         action,
     })
 }
@@ -1179,8 +1261,16 @@ pub fn check(workflow: &Workflow) -> Vec<Violation> {
             StepAction::Uses(a) => a.installs_toolchain(),
             StepAction::Run(r) => r.installs_toolchain(),
         };
-        let mut installed = false;
+        let covers = |install_cond: Option<&str>, target_cond: Option<&str>| {
+            install_cond.is_none() || install_cond == target_cond
+        };
+        let mut installed_always = false;
+        let mut installed_if = std::collections::BTreeSet::<String>::new();
         for (i, step) in steps.iter().enumerate() {
+            let step_cond = step.condition.as_deref();
+            let covered_here = |always: bool, conds: &std::collections::BTreeSet<String>| {
+                always || step_cond.is_some_and(|c| conds.contains(c))
+            };
             match &step.action {
                 StepAction::Uses(a) => {
                     if !a.pinned() {
@@ -1191,15 +1281,29 @@ pub fn check(workflow: &Workflow) -> Vec<Violation> {
                             action: a.to_string(),
                         });
                     }
-                    installed |= a.installs_toolchain();
+                    if a.installs_toolchain() {
+                        match step_cond {
+                            None => installed_always = true,
+                            Some(c) => {
+                                installed_if.insert(c.to_string());
+                            }
+                        }
+                    }
                 }
                 // commands run in order, so only an install before cargo covers it
                 StepAction::Run(r) => {
                     let mut reported = false;
                     for (j, command) in r.commands.iter().enumerate() {
                         match command {
-                            RustCommand::InstallToolchain => installed = true,
-                            RustCommand::Cargo if !installed && !reported => {
+                            RustCommand::InstallToolchain => match step_cond {
+                                None => installed_always = true,
+                                Some(c) => {
+                                    installed_if.insert(c.to_string());
+                                }
+                            },
+                            RustCommand::Cargo
+                                if !covered_here(installed_always, &installed_if) && !reported =>
+                            {
                                 reported = true;
                                 let later_here =
                                     r.commands[j + 1..].contains(&RustCommand::InstallToolchain);
@@ -1210,7 +1314,13 @@ pub fn check(workflow: &Workflow) -> Vec<Violation> {
                                     installed_later: if later_here {
                                         Some(step.label())
                                     } else {
-                                        steps[i + 1..].iter().find(|s| installs(s)).map(Step::label)
+                                        steps[i + 1..]
+                                            .iter()
+                                            .find(|s| {
+                                                installs(s)
+                                                    && covers(s.condition.as_deref(), step_cond)
+                                            })
+                                            .map(Step::label)
                                     },
                                 });
                             }
@@ -1759,6 +1869,69 @@ jobs:
             &v[1],
             Violation::UnpinnedAction { job, step: None, .. } if job == "remote"
         ));
+    }
+
+    #[test]
+    fn conditional_toolchain_install_only_covers_matching_steps() {
+        let skipped = format!(
+            r#"
+jobs:
+  build:
+    steps:
+      - uses: dtolnay/rust-toolchain@{SHA}
+        if: runner.os == 'Linux'
+      - run: cargo test
+"#
+        );
+        let v = violations(&skipped);
+        assert_eq!(v.len(), 1, "{v:#?}");
+        assert!(matches!(&v[0], Violation::CargoWithoutToolchain { .. }));
+
+        let matched = format!(
+            r#"
+jobs:
+  build:
+    steps:
+      - uses: dtolnay/rust-toolchain@{SHA}
+        if: ${{{{ runner.os == 'Linux' }}}}
+      - run: cargo test
+        if: runner.os == 'Linux'
+"#
+        );
+        assert_eq!(violations(&matched), vec![]);
+
+        let mismatched = format!(
+            r#"
+jobs:
+  build:
+    steps:
+      - uses: dtolnay/rust-toolchain@{SHA}
+        if: runner.os == 'Linux'
+      - run: cargo test
+        if: runner.os == 'Windows'
+"#
+        );
+        assert_eq!(violations(&mismatched).len(), 1);
+    }
+
+    #[test]
+    fn case_patterns_are_not_commands() {
+        let quiet = [
+            r#"case "$x" in other) echo ok ;; cargo) echo ok ;; esac"#,
+            r#"case "$x" in (a|cargo) echo ok ;; esac"#,
+            r#"case cargo in cargo) echo ok ;; esac"#,
+        ];
+        for script in quiet {
+            assert_eq!(cargo_steps(&[script]), vec![], "{script:?}");
+        }
+        let runs = [
+            r#"case "$x" in other) echo ok ;; a) cargo test ;; esac"#,
+            r#"case "$(cargo -V)" in a) echo ok ;; esac"#,
+            r#"case "$x" in $(cargo -V)) echo ok ;; esac"#,
+        ];
+        for script in runs {
+            assert_eq!(cargo_steps(&[script]).len(), 1, "{script:?}");
+        }
     }
 
     #[test]
