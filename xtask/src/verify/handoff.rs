@@ -113,6 +113,8 @@ pub struct PackageMap {
     pub host_has_lib: bool,
     /// `xtask`'s package name
     pub xtask: String,
+    /// Whether `xtask` has a library target
+    pub xtask_has_lib: bool,
 }
 
 #[derive(Deserialize)]
@@ -211,6 +213,7 @@ impl PackageMap {
             root_bins,
             host_has_lib: host.has("lib"),
             host: host.name,
+            xtask_has_lib: xtask.has("lib"),
             xtask: xtask.name,
         })
     }
@@ -528,10 +531,13 @@ pub fn plan(map: &PackageMap, changes: &Changes, opts: &HandoffOpts, inputs: &Pl
         steps.push(test(format!("test {}", map.host), c));
     }
     if changes.touches(&Owner::Xtask) {
-        steps.push(test(
-            format!("test {}", map.xtask),
-            cargo(&["test", "--locked", "--manifest-path", &xtask_manifest]),
-        ));
+        // its integration tests need java and TLC and build release binaries, so only the
+        // library's unit tests run here
+        let mut c = cargo(&["test", "--locked", "--manifest-path", &xtask_manifest]);
+        if map.xtask_has_lib {
+            c = c.arg("--lib");
+        }
+        steps.push(test(format!("test {}", map.xtask), c));
     }
     for a in &opts.audits {
         steps.push(test(
@@ -547,6 +553,38 @@ pub fn plan(map: &PackageMap, changes: &Changes, opts: &HandoffOpts, inputs: &Pl
             "{} files under tests/ changed, and no integration test runs automatically: pass \
              --audit <module> for soundness_audit, or run the touched test targets by name",
             paths.len()
+        ));
+    }
+    for (owner, paths) in &changes.by_owner {
+        // a package tested with `--lib` skips its own integration tests
+        let (dir, lib_only) = match owner {
+            Owner::Crate(name) => match map.member(name) {
+                Some(m) => (m.dir.as_str(), m.has_lib),
+                None => continue,
+            },
+            Owner::Host => (HOST_DIR, map.host_has_lib),
+            Owner::Xtask => (XTASK_DIR, map.xtask_has_lib),
+            _ => continue,
+        };
+        let prefix = format!("{dir}/tests/");
+        let skipped: Vec<&str> = paths
+            .iter()
+            .map(String::as_str)
+            .filter(|p| p.starts_with(&prefix))
+            .collect();
+        if !lib_only || skipped.is_empty() {
+            continue;
+        }
+        let compiled = if *owner == Owner::Host && !opts.clippy_host {
+            ", nor were they compiled (pass --clippy-host to compile them)"
+        } else {
+            ""
+        };
+        notes.push(format!(
+            "{} files under {prefix} changed ({}), and their integration tests did not run \
+             automatically{compiled}: run the touched test targets by name",
+            skipped.len(),
+            skipped.join(", ")
         ));
     }
     if let Some(paths) = changes.by_owner.get(&Owner::Other) {
@@ -993,6 +1031,7 @@ mod tests {
             host: "warpspec-host".into(),
             host_has_lib: true,
             xtask: "xtask".into(),
+            xtask_has_lib: true,
         }
     }
 
@@ -1082,7 +1121,7 @@ mod tests {
             format!("test: {j} test --locked -p warpspec-gen --lib"),
             format!("test: {j} test --locked --bin warpspec"),
             format!("test: {j} test --locked --manifest-path crates/host/Cargo.toml --lib"),
-            format!("test: {j} test --locked --manifest-path xtask/Cargo.toml"),
+            format!("test: {j} test --locked --manifest-path xtask/Cargo.toml --lib"),
         ];
         assert_eq!(cmds, want);
         // the host lint is left out unless asked for, and the plan says so
@@ -1100,6 +1139,68 @@ mod tests {
             commands(&changes, &with_host)
                 .iter()
                 .any(|c| c.contains("clippy --locked --manifest-path crates/host/Cargo.toml"))
+        );
+    }
+
+    #[test]
+    fn changed_integration_tests_keep_the_lib_suite_and_say_they_did_not_run() {
+        let changes = map().group([
+            "crates/gen/tests/hostile_text.rs",
+            "crates/host/tests/chaos.rs",
+            "xtask/tests/fuzz_diff.rs",
+        ]);
+        let j = "CARGO_BUILD_JOBS=2 cargo";
+        let tests: Vec<String> = commands(&changes, &opts())
+            .into_iter()
+            .filter(|c| c.starts_with("test: "))
+            .collect();
+        assert_eq!(
+            tests,
+            vec![
+                format!("test: {j} test --locked -p warpspec-gen --lib"),
+                format!("test: {j} test --locked --manifest-path crates/host/Cargo.toml --lib"),
+                format!("test: {j} test --locked --manifest-path xtask/Cargo.toml --lib"),
+            ]
+        );
+        let notes = plan(&map(), &changes, &opts(), &INPUTS).notes;
+        let skipped: Vec<&String> = notes
+            .iter()
+            .filter(|n| n.contains("integration tests did not run"))
+            .collect();
+        assert_eq!(skipped.len(), 3, "{notes:?}");
+        for (dir, file) in [
+            ("crates/gen/tests/", "crates/gen/tests/hostile_text.rs"),
+            ("crates/host/tests/", "crates/host/tests/chaos.rs"),
+            ("xtask/tests/", "xtask/tests/fuzz_diff.rs"),
+        ] {
+            let note = skipped
+                .iter()
+                .find(|n| n.contains(&format!("under {dir} ")))
+                .unwrap_or_else(|| panic!("no note for {dir}: {notes:?}"));
+            assert!(note.contains(file), "{note}");
+            // only the host's tests escape every lint when --clippy-host is off
+            assert_eq!(
+                note.contains("nor were they compiled"),
+                dir == "crates/host/tests/",
+                "{note}"
+            );
+        }
+        let with_host = HandoffOpts {
+            clippy_host: true,
+            ..opts()
+        };
+        let notes = plan(&map(), &changes, &with_host, &INPUTS).notes;
+        assert!(
+            notes.iter().all(|n| !n.contains("nor were they compiled")),
+            "{notes:?}"
+        );
+        // a source-only change leaves no such note
+        let src = map().group(["crates/gen/src/emit.rs", "xtask/src/cli.rs"]);
+        assert!(
+            plan(&map(), &src, &opts(), &INPUTS)
+                .notes
+                .iter()
+                .all(|n| !n.contains("integration tests")),
         );
     }
 

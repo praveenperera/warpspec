@@ -181,8 +181,10 @@ impl Script {
 /// `cargo build`. A command substitution (`$(...)` or backticks) outside single quotes, including
 /// one inside a parameter expansion such as `${V:-$(cargo -V)}`, is split into commands of its
 /// own, placed before the command that holds it. Redirections such as `2>/dev/null` or `&>log`
-/// are dropped with their targets, so they never pose as the command word. Heredoc bodies are
-/// not recognized and split as commands, which can only over-report
+/// are dropped with their targets, so they never pose as the command word. A heredoc's body
+/// (`<<` or `<<-`) is never split as commands: a quoted delimiter's body is skipped whole, and
+/// an unquoted one's yields only its command substitutions, which run before the command it
+/// feeds
 fn simple_commands(text: &str) -> Vec<Vec<String>> {
     let chars: Vec<char> = text.chars().collect();
     let mut s = Splitter::default();
@@ -201,6 +203,20 @@ struct Splitter {
     word_quoted: bool,
     /// Whether the next word is a redirection's target, which is dropped from the command
     redirect_target: bool,
+    /// Heredocs opened on the current line, whose bodies start after it
+    pending_heredocs: Vec<Heredoc>,
+}
+
+/// A heredoc whose body has not been read yet
+struct Heredoc {
+    /// The word that ends the body, with quotes removed
+    delimiter: String,
+    /// Whether the delimiter had quotes or escapes, so the body is not expanded
+    quoted: bool,
+    /// Whether it was opened with `<<-`, so leading tabs are stripped before matching
+    strip_tabs: bool,
+    /// Where in `out` the command it feeds sits, once that command has ended
+    owner: Option<usize>,
 }
 
 impl Splitter {
@@ -225,6 +241,10 @@ impl Splitter {
         self.end_word();
         // an operator with no target before the command ends names nothing to drop
         self.redirect_target = false;
+        let at = self.out.len();
+        for h in &mut self.pending_heredocs {
+            h.owner.get_or_insert(at);
+        }
         if !self.command.is_empty() {
             self.out.push(std::mem::take(&mut self.command));
         }
@@ -257,6 +277,24 @@ impl Splitter {
             self.end_word();
         }
         let at = |k: usize| chars.get(i + k).copied();
+        let heredoc = match (chars[i], at(1), at(2)) {
+            ('<', Some('<'), Some('<')) => None,
+            ('<', Some('<'), Some('-')) => Some(true),
+            ('<', Some('<'), _) => Some(false),
+            _ => None,
+        };
+        if let Some(strip_tabs) = heredoc {
+            let (delimiter, quoted, end) = heredoc_word(chars, i + 2 + usize::from(strip_tabs));
+            if !delimiter.is_empty() || quoted {
+                self.pending_heredocs.push(Heredoc {
+                    delimiter,
+                    quoted,
+                    strip_tabs,
+                    owner: None,
+                });
+            }
+            return end;
+        }
         let len = match (chars[i], at(1), at(2)) {
             ('<', Some('<'), Some('<' | '-')) | ('&', Some('>'), Some('>')) => 3,
             ('>', Some('>' | '|' | '&'), _) | ('<', Some('<' | '>' | '&'), _) | ('&', _, _) => 2,
@@ -328,6 +366,68 @@ impl Splitter {
         i
     }
 
+    /// Reads the bodies of the pending heredocs, the lines from `start` on, and returns the
+    /// index after the last one's delimiter line
+    fn heredoc_bodies(&mut self, chars: &[char], start: usize) -> usize {
+        let mut i = start;
+        // each body's commands go before the command it feeds, which shifts the later ones
+        let mut shift = 0;
+        for h in std::mem::take(&mut self.pending_heredocs) {
+            let body_start = i;
+            let body_end = loop {
+                if i >= chars.len() {
+                    break chars.len();
+                }
+                let line_end = find(chars, i, '\n');
+                let mut line = &chars[i..line_end];
+                if h.strip_tabs {
+                    let tabs = line.iter().take_while(|&&c| c == '\t').count();
+                    line = &line[tabs..];
+                }
+                let line_start = i;
+                i = line_end + 1;
+                if line.iter().copied().eq(h.delimiter.chars()) {
+                    break line_start;
+                }
+            };
+            if h.quoted {
+                continue;
+            }
+            let mut nested = Self::default();
+            nested.expand_heredoc(&chars[body_start..body_end.min(chars.len())]);
+            let at = (h.owner.unwrap_or(self.out.len()) + shift).min(self.out.len());
+            shift += nested.out.len();
+            self.out.splice(at..at, nested.out);
+        }
+        i.min(chars.len())
+    }
+
+    /// Splits out the command substitutions of an unquoted heredoc's body, whose other text
+    /// is data: quotes in it are literal and its lines are never commands
+    fn expand_heredoc(&mut self, body: &[char]) {
+        let mut i = 0;
+        while i < body.len() {
+            let next = body.get(i + 1).copied();
+            match body[i] {
+                '\\' => i += 2,
+                '`' => {
+                    let end = backtick_end(body, i + 1);
+                    self.substitution(&unescape_backticks(&body[i + 1..end]));
+                    i = end + 1;
+                }
+                '$' if next == Some('(') => {
+                    let end = paren_end(body, i + 2);
+                    self.substitution(&body[i + 2..end]);
+                    i = end + 1;
+                }
+                '$' if next == Some('{') => i = self.parameter_expansion(body, i + 2, true),
+                _ => i += 1,
+            }
+        }
+        // the words built from the body are data, not a command
+        self.word = None;
+    }
+
     fn split(&mut self, chars: &[char]) {
         let mut i = 0;
         while i < chars.len() {
@@ -389,7 +489,14 @@ impl Splitter {
                     i = self.redirection(chars, i, false);
                     continue;
                 }
-                '\n' | ';' | '&' | '|' | '(' | ')' => self.end_command(),
+                '\n' => {
+                    self.end_command();
+                    if !self.pending_heredocs.is_empty() {
+                        i = self.heredoc_bodies(chars, i + 1);
+                        continue;
+                    }
+                }
+                ';' | '&' | '|' | '(' | ')' => self.end_command(),
                 // braces group commands only as words of their own; `{a,b}` is a word
                 '{' if self.word.is_none() && next.is_none_or(char::is_whitespace) => {
                     self.end_command();
@@ -502,38 +609,190 @@ fn unescape_backticks(chars: &[char]) -> Vec<char> {
     out
 }
 
-/// The index of the `)` that closes a `(` opened before `start`, skipping quoted text, or
-/// the end of the text
-fn paren_end(chars: &[char], start: usize) -> usize {
-    closing(chars, start, '(', ')')
-}
-
-fn closing(chars: &[char], start: usize, open: char, close: char) -> usize {
-    let mut depth = 1usize;
+/// A heredoc's delimiter word starting at or after `start` (past blanks): its text with quotes
+/// and escapes removed, whether it had any, and the index after it
+fn heredoc_word(chars: &[char], start: usize) -> (String, bool, usize) {
     let mut i = start;
-    while i < chars.len() {
-        match chars[i] {
-            '\\' => i += 1,
-            '\'' => i = find(chars, i + 1, '\''),
+    while matches!(chars.get(i), Some(' ' | '\t')) {
+        i += 1;
+    }
+    let mut word = String::new();
+    let mut quoted = false;
+    while let Some(&c) = chars.get(i) {
+        match c {
+            '\\' => {
+                quoted = true;
+                if let Some(&n) = chars.get(i + 1) {
+                    word.push(n);
+                }
+                i += 2;
+            }
+            '\'' => {
+                quoted = true;
+                let end = find(chars, i + 1, '\'');
+                word.extend(&chars[i + 1..end]);
+                i = end + 1;
+            }
             '"' => {
+                quoted = true;
                 i += 1;
-                while i < chars.len() && chars[i] != '"' {
-                    if chars[i] == '\\' {
-                        i += 1;
+                while let Some(&c) = chars.get(i) {
+                    match c {
+                        '"' => break,
+                        '\\' if matches!(chars.get(i + 1), Some('"' | '\\' | '$' | '`')) => {
+                            word.push(chars[i + 1]);
+                            i += 2;
+                            continue;
+                        }
+                        c => word.push(c),
                     }
                     i += 1;
                 }
+                i += 1;
             }
-            c if c == open => depth += 1,
-            c if c == close => {
+            c if c.is_whitespace() || ";&|<>()".contains(c) => break,
+            c => {
+                word.push(c);
+                i += 1;
+            }
+        }
+    }
+    (word, quoted, i.min(chars.len()))
+}
+
+/// Where a `case` inside a command substitution is, so its patterns' unbalanced `)` do not
+/// close the substitution
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CaseState {
+    /// Past `case WORD`, before `in`
+    Subject,
+    /// Reading a pattern, which a `)` ends
+    Pattern,
+    /// Reading a pattern's commands, which `;;`, `;&` or `;;&` ends
+    Body,
+}
+
+/// The index of the `)` that closes a `$(` opened before `start`, or the end of the text.
+/// Quoted text, comments, nested substitutions inside double quotes and backticks, and the
+/// patterns of a `case` are skipped
+fn paren_end(chars: &[char], start: usize) -> usize {
+    let mut depth = 1usize;
+    let mut cases: Vec<CaseState> = Vec::new();
+    // whether the next word is in command position, where `case` and `esac` are keywords
+    let mut command_start = true;
+    let mut i = start;
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        let boundary = i == start || chars[i - 1].is_whitespace() || ";&|()".contains(chars[i - 1]);
+        match c {
+            '\\' => {
+                i += 2;
+                command_start = false;
+                continue;
+            }
+            '\'' => {
+                i = find(chars, i + 1, '\'') + 1;
+                command_start = false;
+                continue;
+            }
+            '"' => {
+                i = double_quote_end(chars, i + 1);
+                command_start = false;
+                continue;
+            }
+            '`' => {
+                i = backtick_end(chars, i + 1) + 1;
+                command_start = false;
+                continue;
+            }
+            '$' if next == Some('(') => {
+                i = paren_end(chars, i + 2) + 1;
+                command_start = false;
+                continue;
+            }
+            '#' if boundary => {
+                i = find(chars, i, '\n');
+                continue;
+            }
+            '(' if cases.last() == Some(&CaseState::Pattern) => {}
+            '(' => {
+                depth += 1;
+                command_start = true;
+            }
+            ')' if cases.last() == Some(&CaseState::Pattern) => {
+                if let Some(last) = cases.last_mut() {
+                    *last = CaseState::Body;
+                }
+                command_start = true;
+            }
+            ')' => {
                 depth -= 1;
                 if depth == 0 {
                     return i;
                 }
+                command_start = false;
             }
-            _ => {}
+            ';' if matches!(next, Some(';' | '&')) && cases.last() == Some(&CaseState::Body) => {
+                if let Some(last) = cases.last_mut() {
+                    *last = CaseState::Pattern;
+                }
+                i += 2;
+                if chars.get(i) == Some(&'&') {
+                    i += 1;
+                }
+                continue;
+            }
+            ';' | '&' | '|' | '\n' => command_start = true,
+            c if c.is_whitespace() => {}
+            c if c.is_ascii_alphanumeric() || c == '_' => {
+                let end = chars[i..]
+                    .iter()
+                    .position(|c| !(c.is_ascii_alphanumeric() || *c == '_'))
+                    .map_or(chars.len(), |p| i + p);
+                let word: String = chars[i..end].iter().collect();
+                match (cases.last().copied(), word.as_str()) {
+                    (Some(CaseState::Pattern), "esac") => {
+                        cases.pop();
+                    }
+                    (Some(CaseState::Subject), "in") => {
+                        if let Some(last) = cases.last_mut() {
+                            *last = CaseState::Pattern;
+                        }
+                    }
+                    (Some(CaseState::Body), "esac") if command_start => {
+                        cases.pop();
+                    }
+                    (Some(CaseState::Pattern | CaseState::Subject), _) => {}
+                    (_, "case") if command_start => cases.push(CaseState::Subject),
+                    _ => {}
+                }
+                command_start = matches!(
+                    word.as_str(),
+                    "then" | "do" | "else" | "elif" | "if" | "while" | "until" | "time"
+                );
+                i = end;
+                continue;
+            }
+            _ => command_start = false,
         }
         i += 1;
+    }
+    chars.len()
+}
+
+/// The index after the `"` that closes a double-quoted string starting at `start`, skipping
+/// the command substitutions inside it, or the end of the text
+fn double_quote_end(chars: &[char], start: usize) -> usize {
+    let mut i = start;
+    while i < chars.len() {
+        match chars[i] {
+            '"' => return i + 1,
+            '\\' => i += 2,
+            '`' => i = backtick_end(chars, i + 1) + 1,
+            '$' if chars.get(i + 1) == Some(&'(') => i = paren_end(chars, i + 2) + 1,
+            _ => i += 1,
+        }
     }
     chars.len()
 }
@@ -552,22 +811,51 @@ fn is_name(name: &str) -> bool {
         && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
-/// `words` past its leading `-` flags; a flag in `takes_arg` also skips the word after it
-fn skip_flags<'w>(mut words: &'w [String], takes_arg: &[&str]) -> &'w [String] {
+/// The flags a wrapper command takes, for [`skip_flags`]
+#[derive(Clone, Copy, Default)]
+struct Flags<'a> {
+    /// Long flags that take the next word as their argument, such as `--user`
+    long_with_arg: &'a [&'a str],
+    /// Short flag letters that take an argument, attached (`-uroot`) or as the next word
+    short_with_arg: &'a str,
+    /// Whether `+` also starts a flag, as in `bash +o errexit`
+    plus: bool,
+}
+
+/// `words` past its leading flags. Short flags may be bundled (`-euo pipefail`): a letter that
+/// takes an argument takes the rest of its word, or the next word when it ends the bundle
+fn skip_flags<'w>(mut words: &'w [String], flags: Flags) -> &'w [String] {
     while let Some((first, tail)) = words.split_first() {
         if first == "--" {
             return tail;
         }
-        if !first.starts_with('-') || first == "-" {
+        let Some(bundle) = first
+            .strip_prefix('-')
+            .or_else(|| first.strip_prefix('+').filter(|_| flags.plus))
+            .filter(|b| !b.is_empty())
+        else {
             break;
-        }
-        words = if takes_arg.contains(&first.as_str()) {
+        };
+        let takes_next = if first.starts_with("--") {
+            flags.long_with_arg.contains(&first.as_str())
+        } else {
+            bundle
+                .char_indices()
+                .find(|(_, c)| flags.short_with_arg.contains(*c))
+                .is_some_and(|(k, c)| k + c.len_utf8() == bundle.len())
+        };
+        words = if takes_next {
             tail.get(1..).unwrap_or_default()
         } else {
             tail
         };
     }
     words
+}
+
+/// Whether `flag` is a short-flag bundle holding any of `letters`
+fn short_flag_has(flag: &str, letters: &[char]) -> bool {
+    !flag.starts_with("--") && flag.strip_prefix('-').is_some_and(|b| b.contains(letters))
 }
 
 /// The last `/`-separated part of a command, so `/usr/bin/env` is `env`
@@ -591,47 +879,75 @@ fn command_word(mut words: &[String]) -> Option<(&str, &[String])> {
         }
         words = match basename(first) {
             "nohup" => tail,
-            "env" => skip_flags(tail, &["-u", "--unset", "-C", "--chdir"]),
+            "env" => skip_flags(
+                tail,
+                Flags {
+                    long_with_arg: &["--unset", "--chdir"],
+                    short_with_arg: "uC",
+                    ..Flags::default()
+                },
+            ),
             "command" => {
-                let rest = skip_flags(tail, &[]);
-                // `command -v` and `-V` describe a command instead of running it
+                let rest = skip_flags(tail, Flags::default());
+                // `command -v` and `-V`, bundled or not, describe a command instead of running it
                 let flags = &tail[..tail.len() - rest.len()];
-                if flags.iter().any(|f| f == "-v" || f == "-V") {
+                if flags.iter().any(|f| short_flag_has(f, &['v', 'V'])) {
                     return None;
                 }
                 rest
             }
-            "exec" => skip_flags(tail, &["-a"]),
-            "time" => skip_flags(tail, &["-o", "--output", "-f", "--format"]),
-            "nice" => skip_flags(tail, &["-n", "--adjustment"]),
+            "exec" => skip_flags(
+                tail,
+                Flags {
+                    short_with_arg: "a",
+                    ..Flags::default()
+                },
+            ),
+            "time" => skip_flags(
+                tail,
+                Flags {
+                    long_with_arg: &["--output", "--format"],
+                    short_with_arg: "of",
+                    ..Flags::default()
+                },
+            ),
+            "nice" => skip_flags(
+                tail,
+                Flags {
+                    long_with_arg: &["--adjustment"],
+                    short_with_arg: "n",
+                    ..Flags::default()
+                },
+            ),
             // the first word past the flags is the duration
-            "timeout" => skip_flags(tail, &["-k", "--kill-after", "-s", "--signal"])
-                .get(1..)
-                .unwrap_or_default(),
+            "timeout" => skip_flags(
+                tail,
+                Flags {
+                    long_with_arg: &["--kill-after", "--signal"],
+                    short_with_arg: "ks",
+                    ..Flags::default()
+                },
+            )
+            .get(1..)
+            .unwrap_or_default(),
             "sudo" => skip_flags(
                 tail,
-                &[
-                    "-u",
-                    "--user",
-                    "-g",
-                    "--group",
-                    "-C",
-                    "--close-from",
-                    "-p",
-                    "--prompt",
-                    "-r",
-                    "--role",
-                    "-t",
-                    "--type",
-                    "-h",
-                    "--host",
-                    "-D",
-                    "--chdir",
-                    "-U",
-                    "--other-user",
-                    "-T",
-                    "--command-timeout",
-                ],
+                Flags {
+                    long_with_arg: &[
+                        "--user",
+                        "--group",
+                        "--close-from",
+                        "--prompt",
+                        "--role",
+                        "--type",
+                        "--host",
+                        "--chdir",
+                        "--other-user",
+                        "--command-timeout",
+                    ],
+                    short_with_arg: "ugCprthDUT",
+                    ..Flags::default()
+                },
             ),
             _ => return Some((first, tail)),
         };
@@ -659,11 +975,16 @@ fn classify(words: &[String], out: &mut Vec<RustCommand>) {
         }
         // `bash -c 'script'` runs the script's commands
         "sh" | "bash" | "dash" | "zsh" => {
-            let rest = skip_flags(args, &["-o", "+o", "-O", "+O"]);
+            let rest = skip_flags(
+                args,
+                Flags {
+                    long_with_arg: &["--rcfile", "--init-file"],
+                    short_with_arg: "oO",
+                    plus: true,
+                },
+            );
             let flags = &args[..args.len() - rest.len()];
-            let has_c = flags
-                .iter()
-                .any(|f| !f.starts_with("--") && f.starts_with('-') && f.contains('c'));
+            let has_c = flags.iter().any(|f| short_flag_has(f, &['c']));
             if let (true, Some(script)) = (has_c, rest.first()) {
                 for words in simple_commands(script) {
                     classify(&words, out);
@@ -1306,6 +1627,110 @@ jobs:
             "sudo -u runner rustup install stable && cargo test",
         ] {
             assert_eq!(cargo_steps(&[install]), vec![], "{install}");
+        }
+    }
+
+    #[test]
+    fn heredoc_bodies_are_data_but_unquoted_ones_expand() {
+        let runs = [
+            // an apostrophe in a body never opens a quote that swallows the next line
+            "cat <<'EOF' > msg\ndon't forget\nEOF\ncargo test",
+            "cat <<EOF > msg\ndon't forget\nEOF\ncargo test",
+            "cat <<-EOF\n\t$(cargo --version)\n\tEOF",
+            "cat <<EOF\n`cargo --version`\nEOF",
+            "cat <<EOF\n${V:-$(cargo --version)}\nEOF",
+            "cat <<\"EOF\" | tee x; cargo test\nbody\nEOF",
+            "cat <<A <<'B'\na\nA\nb\nB\ncargo test",
+        ];
+        for script in runs {
+            assert_eq!(cargo_steps(&[script]).len(), 1, "{script:?}");
+        }
+        let quiet = [
+            "cat <<'EOF'\ncargo test\nEOF",
+            "cat <<EOF\ncargo test\nEOF",
+            "cat <<'EOF'\n$(cargo --version)\nEOF",
+            "cat <<\\EOF\n$(cargo --version)\nEOF",
+            "cat <<\"EOF\"\n`cargo --version`\nEOF",
+            "cat <<-EOF\n\tcargo test\n\tEOF\necho done",
+            "cat <<EOF\n\\$(cargo --version)\nEOF",
+            // without `<<-` a tabbed line does not end the body
+            "cat <<EOF\ncargo test\n\tEOF\ncargo build\nEOF",
+            "cat <<< \"cargo test\"",
+        ];
+        for script in quiet {
+            assert_eq!(cargo_steps(&[script]), vec![], "{script:?}");
+        }
+        // a heredoc that writes an install script installs nothing
+        assert_eq!(
+            cargo_steps(&[
+                "cat <<'EOF' > install.sh\nrustup toolchain install stable\nEOF\ncargo test"
+            ])
+            .len(),
+            1
+        );
+        // a body's substitution runs before the command the heredoc feeds
+        assert_eq!(
+            cargo_steps(&["rustup toolchain install stable <<EOF\n$(cargo --version)\nEOF"]).len(),
+            1
+        );
+        assert_eq!(
+            cargo_steps(&["rustup toolchain install stable\ncat <<EOF\n$(cargo --version)\nEOF"]),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn substitutions_close_past_comments_quotes_and_case_patterns() {
+        let runs = [
+            "echo \"$( # note )\ncargo test\n)\"",
+            r#"echo "$(case "$OS" in linux) cargo test ;; esac)""#,
+            r#"echo "$(echo "$(cargo --version)")""#,
+            r#"echo "$(echo "a)b" "$(echo ")")" ; cargo test)""#,
+            "x=$(case $OS in (linux) echo ;; mac) cargo test ;; esac)",
+            "x=$(case $OS in linux) echo ;;& *) cargo test\nesac)",
+            "x=$(case a in a) case b in b) echo ;; esac ;; esac; cargo test)",
+            "x=$(echo `echo )` ; cargo test)",
+        ];
+        for script in runs {
+            assert_eq!(cargo_steps(&[script]).len(), 1, "{script:?}");
+        }
+        // what follows the substitution is still parsed as the rest of its command
+        let quiet = [
+            r#"echo "$(case "$OS" in linux) echo ;; esac)" cargo test"#,
+            "echo \"$( # )\necho\n)\" cargo test",
+            "x=$(echo case in a) echo cargo",
+        ];
+        for script in quiet {
+            assert_eq!(cargo_steps(&[script]), vec![], "{script:?}");
+        }
+    }
+
+    #[test]
+    fn bundled_and_plus_flags_are_skipped_with_their_arguments() {
+        let runs = [
+            "bash -euo pipefail -c 'cargo test'",
+            "bash +o errexit -c 'cargo test'",
+            "bash -O extglob +O nullglob -ec 'cargo test'",
+            "bash --rcfile x -c 'cargo test'",
+            "sudo -Eu runner cargo test",
+            "sudo -uroot cargo test",
+            "env -iu FOO cargo test",
+            "env -uFOO cargo test",
+            "nice -n10 cargo test",
+            "timeout -sKILL 10 cargo test",
+        ];
+        for script in runs {
+            assert_eq!(cargo_steps(&[script]).len(), 1, "{script:?}");
+        }
+        let quiet = [
+            "command -pv cargo",
+            "command -pV cargo",
+            "bash -euo pipefail 'cargo test'",
+            "sudo -Eu cargo echo hi",
+            "env -iu cargo echo",
+        ];
+        for script in quiet {
+            assert_eq!(cargo_steps(&[script]), vec![], "{script:?}");
         }
     }
 
