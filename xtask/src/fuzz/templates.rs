@@ -29,12 +29,14 @@
 //!   constant-folding temporal branches, nested `IF`s with temporal arms, `WF` and `SF` inside
 //!   a property, constant quantifiers, constant parts that raise as TLC builds the tableau,
 //!   labels, and `WF` and `SF` over an action whose `ENABLED` raises, beside `Next` and `Inv`
-//!   evaluation errors
+//!   evaluation errors, and folded temporal properties alone or with a remaining action or
+//!   liveness obligation
 //! - `tlcget-key`: `TLCGet` of an argument that is no string or nonnegative integer, constant
 //!   or drawn from the state, in an invariant on a kept or a pruned successor, a CONSTRAINT,
 //!   an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on, plus a POSTCONDITION
 //!   that reads a register after writing it, startup register defaults, cached random
-//!   values, named writes and stop requests
+//!   values, disjunctions of register writes in Init, named writes and stop requests
+//!   before a later invariant violation under `--continue`
 //! - `runtime-class-set`: a filter over a state variable's set, which TLC builds where the set
 //!   it holds is built and keeps lazy where it is not, joined with built and lazy sets under an
 //!   `IF` a cfg constant or the state decides, with pure, failing or printing predicates, then
@@ -1207,6 +1209,56 @@ fn subseq_spec(rng: &mut Rng) -> TextSpec {
 fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["tlcget_key"]);
     if rng.chance(1, 10) {
+        // -continue can reach Quit even after Early fails. Only FALSE
+        // permits the search to reach Late
+        let (stop, feature, invariants) = *rng.pick(&[
+            ("TRUE", "quit_before_late", &["Quit", "Late"][..]),
+            ("FALSE", "no_quit_before_late", &["Quit", "Late"][..]),
+            ("TRUE", "early_then_quit", &["Early", "Quit", "Late"][..]),
+        ]);
+        features.insert(feature);
+        let body = format!(
+            r#"VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 6
+Early == x # 1
+Quit == x # 2 \/ TLCSet("exit", {stop})
+Late == x # 4
+"#
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(
+                &[],
+                &invariants.iter().map(|i| i.to_string()).collect::<Vec<_>>(),
+                "",
+                false,
+            ),
+            features,
+        };
+    }
+    if rng.chance(1, 10) {
+        // only the named write folds to TRUE before Init. Numeric writes
+        // keep both initial branches, so TLC generates three states vs two
+        let (key, feature) = *rng.pick(&[
+            ("1", "numeric_init_branches"),
+            (r#""s:d""#, "named_init_branches"),
+        ]);
+        features.insert(feature);
+        let body = format!(
+            r"VARIABLE x
+Write == TLCSet({key}, 3) \/ TLCSet({key}, 4)
+Init == Write /\ x = 0
+Next == UNCHANGED x
+"
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &[], "", false),
+            features,
+        };
+    }
+    if rng.chance(1, 10) {
         // the draw partitions six emissions between Init and Next. Only the
         // split changes, so even different draws give the same total and depth
         let (op, feature) = *rng.pick(&[("=", "startup_replay"), ("#", "startup_replay_inverse")]);
@@ -1426,16 +1478,31 @@ fn runtime_class_set_spec(rng: &mut Rng) -> TextSpec {
 /// function read in both arms of an `IF`, beside `Next` and `Inv` evaluation errors
 fn temporal_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["temporal"]);
-    if rng.chance(1, 10) {
-        let (prop, feature) = *rng.pick(&[
-            (r"TRUE \/ <>(x = 1)", "fold_before_assume"),
-            (r"\A i \in {} : x = i", "empty_before_assume"),
-            ("L :: [][x' = 0]_x", "action_before_assume"),
+    if rng.chance(1, 6) {
+        let (startup, prop, feature) = *rng.pick(&[
+            ("ASSUME FALSE", r"TRUE \/ <>(x = 1)", "fold_before_assume"),
+            (
+                "ASSUME FALSE",
+                r"\A i \in {} : x = i",
+                "empty_before_assume",
+            ),
+            ("ASSUME FALSE", "L :: [][x' = 0]_x", "action_before_assume"),
+            ("", r"TRUE \/ <>(x = 1)", "fold_only"),
+            (
+                "",
+                r"(TRUE \/ <>(x = 1)) /\ [][x' = 0]_x",
+                "fold_with_action",
+            ),
+            (
+                "",
+                r"(TRUE \/ <>(x = 1)) /\ <>(x = 1)",
+                "fold_with_liveness",
+            ),
         ]);
         features.insert(feature);
         let body = format!(
             r"VARIABLE x
-ASSUME FALSE
+{startup}
 Init == x = 0
 Next == x' = 1
 Spec == Init /\ [][Next]_x
@@ -1862,6 +1929,9 @@ mod tests {
                     "fold_before_assume",
                     "empty_before_assume",
                     "action_before_assume",
+                    "fold_only",
+                    "fold_with_action",
+                    "fold_with_liveness",
                     "box",
                     "labeled_box",
                     "nested_box",
@@ -1908,6 +1978,11 @@ mod tests {
                 &[
                     "post_register",
                     "startup_default",
+                    "numeric_init_branches",
+                    "named_init_branches",
+                    "quit_before_late",
+                    "no_quit_before_late",
+                    "early_then_quit",
                     "startup_named",
                     "startup_replay",
                     "startup_replay_inverse",
