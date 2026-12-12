@@ -1473,6 +1473,53 @@ Post == PrintT(<<"INIT-POST", TLCGet("stats").distinct>>)
             }
         }
     }
+
+    // Without a false earlier invariant, both plain and --continue runs reach the incomplete
+    // initial state and refuse POSTCONDITION and _POSSIBLE cleanly
+    let direct_post_cfg = "INIT Init\nNEXT Next\nPOSTCONDITION Post\n";
+    let possible_spec = r#"---- MODULE M ----
+EXTENDS TLC
+VARIABLES x, y
+Init == (x = 0 /\ y = 0) \/ (x = 1)
+Next == UNCHANGED <<x, y>>
+P == x = 0
+====
+"#;
+    let possible_cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\n";
+    for (label, s, c, flags) in [
+        (
+            "direct POSTCONDITION",
+            post_spec,
+            direct_post_cfg,
+            &[
+                &["--threads", "1"][..],
+                &["--continue", "--threads", "1"][..],
+            ][..],
+        ),
+        (
+            "_POSSIBLE",
+            possible_spec,
+            possible_cfg,
+            &[&["--threads", "1"][..]][..],
+        ),
+    ] {
+        for extra in flags {
+            for (run, code, v) in check_every_run(s, c, &[], extra) {
+                if !matches!(run, Run::Interp | Run::AutoCold | Run::AutoWarm) {
+                    continue;
+                }
+                let at = format!("{label} {extra:?} on {run:?}: {v}");
+                assert_stop(
+                    &at,
+                    code,
+                    &v,
+                    "generation",
+                    "an incomplete initial state with POSTCONDITION or _POSSIBLE is not supported",
+                    false,
+                );
+            }
+        }
+    }
 }
 
 /// Under `--tlc-ints`, a 32-bit integer overflow in `Next` before generating any successor
@@ -1523,6 +1570,40 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
         assert_eq!(code, Some(11), "{at}");
         let mut from = 0;
         for line in [
+            "Error: Overflow when computing 2147483647+1",
+            "Error: Deadlock reached.",
+            expected,
+            "2 states generated, 2 distinct states found, 0 states left on queue.",
+        ] {
+            let found = text[from..]
+                .find(line)
+                .unwrap_or_else(|| panic!("{line}: {at}"));
+            from += found + line.len();
+        }
+    }
+
+    // A PrintT before the overflowing assignment in Next must neither block explaining the
+    // overflow nor duplicate the print during replay
+    let print_next_spec = r#"---- MODULE M ----
+EXTENDS Integers, FiniteSets, TLC, TLCExt
+VARIABLE x
+Init == x = 0
+Next == PrintT(<<"STEP", x>>) /\ x' = IF x = 0 THEN 1 ELSE 2147483647 + x
+Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
+                 Cardinality(CounterExample.state)>>)
+====
+"#;
+    let print_dir = tempfile::tempdir().expect("temp dir");
+    write_spec(print_dir.path(), "M", print_next_spec, next_cfg);
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, text) = tlc(print_dir.path(), backend, &["-continue", "M"]);
+        let at = format!("PrintT before overflow {backend}: {text}");
+        assert_eq!(code, Some(11), "{at}");
+        assert_eq!(text.matches("<<\"STEP\", 1>>").count(), 1, "{at}");
+        let mut from = 0;
+        for line in [
+            "<<\"STEP\", 0>>",
+            "<<\"STEP\", 1>>",
             "Error: Overflow when computing 2147483647+1",
             "Error: Deadlock reached.",
             expected,

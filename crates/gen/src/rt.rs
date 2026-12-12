@@ -711,6 +711,9 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<crate::sta
     /// `Print` (two values) or `PrintT` (one)
     fn print(&self, cx: &mut Cx, op: &str, vals: &[V]) -> R<()> {
         self.volatile();
+        if cx.mute_prints {
+            return Ok(());
+        }
         self.rt.note(op);
         if !cx.when.runs() {
             let mut parts = Vec::new();

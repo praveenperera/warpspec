@@ -336,8 +336,11 @@ fn next_error<'a>(
         // every error ends its branch rather than the staging, and quantifiers are
         // enumerated over their constant domains
         witness: true,
-        // a search for the error Next raises does none of Next's prints or register writes
+        // a search for the error Next raises does none of Next's prints or register writes;
+        // Print/PrintT become no-ops after evaluating and normalizing their arguments so a
+        // print before an overflow does not hide the overflow
         effects_barred: true,
+        mute_prints: true,
         no_family: true,
         ..Default::default()
     };
@@ -425,6 +428,7 @@ fn successor_error<'a>(
         no_family: true,
         level: Some(level),
         when: rt::When::Successor,
+        mute_prints: true,
         ..Default::default()
     };
     match holds(g, &mut cx, state_constraints, "a CONSTRAINT") {
@@ -509,6 +513,7 @@ fn constraint_error<'a>(g: &Gen<'a>, constraints: &[&'a Ast], state: Over, level
         over: Some(Rc::new(state)),
         level: Some(level),
         when: rt::When::Successor,
+        mute_prints: true,
         ..Default::default()
     };
     match holds(g, &mut cx, constraints, "a CONSTRAINT") {
@@ -532,6 +537,7 @@ fn action_constraint_error<'a>(
         unreadable_next: Rc::new(state.unreadable),
         level: Some(level),
         when: rt::When::Next,
+        mute_prints: true,
         ..Default::default()
     };
     match holds(g, &mut cx, constraints, "an ACTION_CONSTRAINT") {
@@ -546,6 +552,7 @@ fn invariant_error<'a>(g: &Gen<'a>, body: &'a Ast, state: Over, level: i64) -> F
         over: Some(Rc::new(state)),
         level: Some(level),
         when: rt::When::Successor,
+        mute_prints: true,
         // `-continue`'s own invariant error class comes from TLC's FastTool pass, which
         // leaves `source` unset so `FcnLambdaValue.toFcnRcd` does not wrap Assert in
         // FingerprintException

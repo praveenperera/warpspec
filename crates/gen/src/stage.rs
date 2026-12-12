@@ -1508,6 +1508,10 @@ pub struct Cx {
     /// effects happen there as Next's do, so the composition inherits this rather than
     /// deriving it from `witness`
     pub effects_barred: bool,
+    /// Re-evaluating an expression over a known state to explain an error: `Print` and `PrintT`
+    /// evaluate and normalize their arguments as TLC does, then emit nothing so replay neither
+    /// repeats console output nor blocks identifying a later overflow (`TLCSet` stays barred)
+    pub mute_prints: bool,
     /// Set when counting a fork collapsed a function or recursive operator applied to a
     /// loop level's value into one boolean, which counts its forks only for a constant
     /// argument; the family then unrolls instead
