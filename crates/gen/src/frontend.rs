@@ -71,6 +71,9 @@ pub(crate) struct Locals {
     instanced: HashSet<String>,
     /// each instance's expansion into the module's definitions
     groups: Vec<Group>,
+    /// Indices into the flattened definitions in lexical binding order, including
+    /// nested instances. Only a LET expansion needs this order
+    let_order: Vec<usize>,
 }
 
 /// The definitions one INSTANCE expansion appended to a module's definitions
@@ -601,10 +604,12 @@ fn load(
         })
         .collect();
     m.defs.extend(theorems);
+    let own_end = m.defs.len();
+    let mut next_own = 0;
     for e in m.extends.clone() {
         load(sources, &e, out, uses, skipped)?;
     }
-    for inst in m.instances.clone() {
+    for (index, inst) in m.instances.clone().into_iter().enumerate() {
         let mut inst = inst;
         let mut group = Vec::new();
         // an INSTANCE the model never uses may fail to lower or expand; skip it then, as SANY
@@ -785,6 +790,20 @@ fn load(
                 // the expansion starts with a `__sub_` definition per WITH substitution,
                 // whose expression is the instantiating module's and so outside the scope
                 let subs = inst.subs.len();
+                // module lookup can use the appended copies, but each LET binding
+                // captures only its predecessors. Interleave the imports at their
+                // source positions, with WITH expressions before the copied bodies
+                let at = m.instance_offsets[index];
+                locals.let_order.extend(next_own..at);
+                next_own = at;
+                let mut start = m.defs.len() + subs;
+                locals.let_order.extend(m.defs.len()..start);
+                for g in &group {
+                    let order = &uses.locals[&g.name].let_order;
+                    locals.let_order.extend(order.iter().map(|i| start + i));
+                    start += g.defs.len();
+                }
+                locals.let_order.extend(start..m.defs.len() + x.defs.len());
                 // the expansion copies the group's definitions in order, then for a
                 // parameterized instance adds the theorems', which the expansion's origins name
                 let mut origins: Vec<(String, String)> = group
@@ -894,6 +913,7 @@ fn load(
             m.name
         );
     }
+    locals.let_order.extend(next_own..own_end);
     uses.locals.insert(m.name.clone(), locals);
     uses.visible.insert(m.name.clone(), visible);
     uses.declared
@@ -994,6 +1014,12 @@ fn expand_let_instances(
                     bundled::refuse_let_nullary_overrides(g);
                 }
                 let _ = rename_local_clashes(&mut group, uses, &inst.module, &HashSet::new());
+                // keep the flattened indices through clash resolution, then bind
+                // only this local copy in declaration order
+                for g in &mut group {
+                    let order = &uses.locals[&g.name].let_order;
+                    g.defs = order.iter().map(|&i| g.defs[i].clone()).collect();
+                }
                 let has_vars = group.iter().any(|g| !g.variables.is_empty());
                 let substitutes = group
                     .iter()

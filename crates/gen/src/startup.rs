@@ -910,16 +910,25 @@ pub(crate) fn run_startup<'a>(
         // a substitution is computed as TLC computes it, apart from the definition's own place
         let shaped = !substituting
             && (g.startup_done.borrow().contains_key(n) || alias::eval_one_startup(g, n).is_some());
-        if !shaped {
+        let evaluated = if shaped {
+            matches!(
+                g.startup_done.borrow().get(n),
+                Some(alias::StartupDef::Cached(_))
+            )
+        } else {
             let mut cx = Cx::default();
             if g.ev(&mut cx, &None, &Ast::Ident(n.to_string())).is_ok() {
                 g.promote_unconditional_fn_norms(&cx);
+                cx.checks.is_empty()
+            } else {
+                false
             }
-        }
+        };
         g.builtins.set_substituting(false);
         g.builtins.set_startup(false);
+        check_startup_writes(g, n, evaluated)
     };
-    let run = |steps: &[StartupStep<'_>]| {
+    let run = |steps: &[StartupStep<'_>]| -> Result<()> {
         for step in steps {
             let (n, compute, substituting) = match *step {
                 StartupStep::Substitute { by } => (by, true, true),
@@ -928,17 +937,34 @@ pub(crate) fn run_startup<'a>(
             // TLC keeps the value of the definition it computes here from now on
             g.startup_pending.borrow_mut().remove(n);
             if compute {
-                evaluate(n, substituting);
+                evaluate(n, substituting)?;
             }
         }
+        Ok(())
     };
-    run(&ext);
+    run(&ext)?;
     if !option_scopes.is_empty() {
-        run_option_startup(g, option_scopes, opt_gens);
+        run_option_startup(g, option_scopes, opt_gens)?;
     }
-    run(&root);
+    run(&root)?;
     g.startup_pending.borrow_mut().clear();
     Ok(per_use)
+}
+
+/// A pure definition that fails can wait for its first use. If evaluation
+/// might have missed a file write, even an unused definition can change
+/// the outcome of a later assumption. Never retry a partially executed body
+fn check_startup_writes(g: &Gen, name: &str, evaluated: bool) -> Result<()> {
+    if !evaluated
+        && reaches_act(name, g, &mut HashMap::new(), |n| {
+            startup_act(n)
+                .filter(|a| CHANGES_FILES.contains(a))
+                .map(|_| true)
+        })
+    {
+        bail!("cannot establish the file writes of startup definition {name}");
+    }
+    Ok(())
 }
 
 /// The refusals of substitutions above constant level that print or touch a file for a
@@ -1150,7 +1176,7 @@ fn names_read<'m>(g: &'m Gen<'_>, modules: &'m [Module]) -> BTreeSet<&'m str> {
 /// through every name its body uses: one of `ACTS` but the draws
 fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
     reaches_act(n, g, seen, |a| {
-        ACTS.contains(&a).then(|| !a.contains("Random"))
+        startup_act(a).map(|op| !op.contains("Random"))
     })
 }
 
@@ -1159,8 +1185,8 @@ fn touches_io(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
 /// that only reads files the spec never changes gives the same value and leaves no mark each
 /// time TLC computes it, so the generator's one computation stands for all of them
 fn shows_when_repeated(n: &str, g: &Gen, writes: &mut Option<bool>, modules: &[Module]) -> bool {
-    let shows = |a: &str| ACTS.contains(&a).then(|| !READS.contains(&a));
-    let reads = |a: &str| ACTS.contains(&a).then(|| READS.contains(&a));
+    let shows = |a: &str| startup_act(a).map(|op| !READS.contains(&op));
+    let reads = |a: &str| startup_act(a).map(|op| READS.contains(&op));
     reaches_act(n, g, &mut HashMap::new(), shows)
         || (reaches_act(n, g, &mut HashMap::new(), reads)
             && *writes.get_or_insert_with(|| changes_files(g, modules)))
@@ -1408,6 +1434,12 @@ const ACTS: &[&str] = &[
     "TestRandomSetOfSubsets",
 ];
 
+/// The effect a name can reach, including an instance-qualified operator
+fn startup_act(name: &str) -> Option<&str> {
+    let op = name.rsplit('!').next()?;
+    ACTS.contains(&op).then_some(op)
+}
+
 /// The body of definition `r` when TLC computes it once at startup as a constant: it has no
 /// parameters and its level is constant. TLC decides that by a bound on the level that counts
 /// every argument (`reach`), so `Inv == Range(<<x>>) # {0}` is evaluated on states though
@@ -1425,7 +1457,7 @@ pub(crate) fn startup_constant<'a>(
 /// Whether the definition named `n` reaches an operator in ACTS, through every name its body
 /// and its calls' arguments use, whether or not the callee reads them
 pub(crate) fn reach_effects(n: &str, g: &Gen, seen: &mut HashMap<String, bool>) -> bool {
-    reaches_act(n, g, seen, |m| ACTS.contains(&m).then_some(true))
+    reaches_act(n, g, seen, |m| startup_act(m).map(|_| true))
 }
 
 /// Which definitions TLC computes at each use rather than once at startup: those whose level
@@ -2188,7 +2220,7 @@ pub(crate) fn run_option_startup<'a>(
     spec_g: &Gen<'a>,
     opt_scopes: &'a [OptionScope],
     opt_gens: &mut [Gen<'a>],
-) {
+) -> Result<()> {
     let spec_memo = spec_g.memo.borrow();
     for (scope, g) in opt_scopes.iter().zip(opt_gens.iter_mut()) {
         {
@@ -2216,10 +2248,13 @@ pub(crate) fn run_option_startup<'a>(
             .collect();
         g.builtins.set_startup(true);
         for n in &g.startup {
-            let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
+            let mut cx = Cx::default();
+            let value = g.ev(&mut cx, &None, &Ast::Ident(n.clone()));
+            check_startup_writes(g, n, value.is_ok() && cx.checks.is_empty())?;
         }
         g.builtins.set_startup(false);
     }
+    Ok(())
 }
 
 /// The order TLC interns names in: the cfg's string and model values, which TLC reads before

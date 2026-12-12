@@ -843,6 +843,7 @@ Z == 0
         )
     );
     // only module-level instances live in `m.instances`; LET instances stay in scope as Ast::LetInstance
+    assert_eq!(m.instance_offsets, [4, 4, 4]);
     assert_eq!(
         m.instances,
         [

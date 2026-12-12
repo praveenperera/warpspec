@@ -18,6 +18,7 @@
 //!   tuple length is fixed by `Init`'s value
 //! - `lazy-function`: `[t \in S |-> body]` with a failing body held in tuples, records,
 //!   `DOMAIN` and operator arguments, which TLC leaves unforced, beside reads that force it
+//!   and lambdas passed through a local instance's own imports
 //! - `infinite-compare`: finite sets compared with `Nat`, `Int` and `Seq(Nat)`, which TLC
 //!   fails on, beside comparisons TLC decides before reaching the infinite set
 //! - `subseq`: `SubSeq` with bounds from the state, which TLC's Sequences module fails on
@@ -1023,8 +1024,30 @@ fn lazy_function_spec(rng: &mut Rng) -> TextSpec {
     };
     features.insert(feature);
     let _ = writeln!(body, "Inv == {inv}");
+    // exercise the binding chain of a startup file writer without touching files
+    let imports = if rng.chance(1, 4) {
+        features.insert("let_instance_import");
+        let _ = writeln!(
+            body,
+            "ASSUME LET W == INSTANCE FuzzWrapper IN W!Plus({k}) = {}",
+            k + 1
+        );
+        "---- MODULE FuzzApply ----
+EXTENDS Integers
+CONSTANT Offset
+Apply(op(_), v) == op(v) + Offset
+====
+---- MODULE FuzzWrapper ----
+Base == 1
+LOCAL INSTANCE FuzzApply WITH Offset <- Base
+Plus(n) == Apply(LAMBDA z: z, n)
+====
+"
+    } else {
+        ""
+    };
     TextSpec {
-        module: wrap("", &body),
+        module: wrap("", &body) + imports,
         cfg: cfg(&[], &["Inv".into()], "", false),
         features,
     }
@@ -1719,6 +1742,7 @@ mod tests {
                     "forced_late",
                     "domain",
                     "set_choice",
+                    "let_instance_import",
                 ][..],
             ),
             (

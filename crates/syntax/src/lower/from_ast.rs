@@ -430,6 +430,7 @@ impl Lowerer<'_> {
                         module: instance.module.clone(),
                         local: def.local,
                     });
+                    out.instance_offsets.push(out.defs.len());
                     out.instances.push(instance);
                 }
                 _ => {
@@ -454,6 +455,7 @@ impl Lowerer<'_> {
                     module: instance.module.clone(),
                     local: *local,
                 });
+                out.instance_offsets.push(out.defs.len());
                 out.instances.push(instance);
             }
             Unit::Assume {

@@ -6,6 +6,9 @@
 - On Unix, SIGTERM during an interpreter search now reports partial counts when the output is writable. The process still exits on SIGTERM without a verdict. Checkpoint behavior is unchanged.
 - Compiled checks can again add bags keyed by symmetric model values when the generator can prove that TLC has materialized the operands. The checks for lazy functions and symmetry still apply.
 - Overflow in bag addition and `BagCardinality` now gives TLC's exit code 255 when called directly in `Next`, with or without `--tlc-ints`.
+- Compiled checks now resolve imports inside a `LET` instance in declaration order. A missing import could skip an SVG write at startup and make a later `ASSUME` pass when TLC failed it, or fail when TLC passed it.
+- A qualified file write such as `C!CSVWrite` now runs at startup even when nothing reads the definition. The generator stops if it cannot establish what the definition writes.
+- When the empty set is tested against a lazy filter, the generator evaluates the base set and leaves the predicate unevaluated, as TLC does.
 
 ## [0.4.0] - 2026-12-11
 
