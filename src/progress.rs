@@ -91,6 +91,21 @@ pub struct Header {
 }
 
 impl Header {
+    fn notice(&self, restarted: bool, reason: Option<&str>) -> Option<String> {
+        if !restarted {
+            return reason.map(|why| format!("Search continues on the interpreter because {why}."));
+        }
+        let target = match (self.cpu_backend, self.device.as_deref().or(self.backend)) {
+            (Some(cpu), _) => format!(" on the {cpu}"),
+            (None, Some(device)) => format!(" on {device}"),
+            (None, None) => String::new(),
+        };
+        let cause = reason.map_or_else(String::new, |why| format!(" because {why}"));
+        Some(format!(
+            "Search restarted{target}{cause}. Counts start again at Init."
+        ))
+    }
+
     /// Whether `other` runs on the same backend, device and threads
     fn runs_where(&self, other: &Header) -> bool {
         (self.backend, self.cpu_backend, self.threads, &self.device)
@@ -544,21 +559,14 @@ impl Reporter {
                         continue;
                     };
                     let header = header.unwrap_or_else(|| Header::of(&Draft::new(None)));
-                    let mut notice = header
+                    let reason = header
                         .reason
                         .as_ref()
                         .and_then(|r| r.get())
                         .filter(|_| !notified)
-                        .map(|why| format!("{why}. Search continues on the interpreter."));
-                    notified |= notice.is_some();
-                    if restarted && let Some(cpu) = header.cpu_backend {
-                        let restart =
-                            format!("Search restarted on the {cpu}. Counts start again at Init.");
-                        notice = Some(match notice {
-                            Some(why) => format!("{restart} {why}"),
-                            None => restart,
-                        });
-                    }
+                        .map(String::as_str);
+                    notified |= reason.is_some();
+                    let notice = header.notice(restarted, reason);
                     reported = Some(attempt);
                     let (since_at, prev_generated, prev_distinct) = last.unwrap_or((started, 0, 0));
                     let distinct = match snap {
@@ -752,6 +760,32 @@ fn clock(elapsed: Duration) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn restart_names_the_device_or_backend_and_gives_the_reason_once() {
+        let mut header = Header::of(&Draft::new(None));
+        header.backend = Some("cuda");
+        header.device = Some("NVIDIA A100".into());
+        assert_eq!(
+            header.notice(true, None).as_deref(),
+            Some("Search restarted on NVIDIA A100. Counts start again at Init.")
+        );
+        header.device = None;
+        assert_eq!(
+            header.notice(true, None).as_deref(),
+            Some("Search restarted on cuda. Counts start again at Init.")
+        );
+        header.backend = Some("cpu");
+        header.cpu_backend = Some(CpuBackend::Interp);
+        assert_eq!(
+            header
+                .notice(true, Some("the state encoding overflowed"))
+                .as_deref(),
+            Some(
+                "Search restarted on the interpreter because the state encoding overflowed. Counts start again at Init."
+            )
+        );
+    }
 
     #[test]
     fn runner_lines_are_parsed_and_others_left_alone() {
