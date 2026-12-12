@@ -1795,18 +1795,19 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     let now = timestamp(clock.finished, ' ');
     // TLC checks the ASSUMEs, sets up the liveness checks, and refuses an INVARIANT above state
     // level and the PROPERTYs it cannot build a tableau for, before it computes any state
-    let searched = !matches!(
-        verdict,
-        Verdict::Stopped(_)
-            | Verdict::Built
-            | Verdict::Error(
-                EvalError::Assumption(_)
-                    | EvalError::InvariantLevel(_)
-                    | EvalError::Tautology
-                    | EvalError::Temporal { .. }
-                    | EvalError::Spec(_)
-            )
-    );
+    let searched = matches!(draft.stopped_bfs, Some(StopTotals::Interrupted { .. }))
+        || !matches!(
+            verdict,
+            Verdict::Stopped(_)
+                | Verdict::Built
+                | Verdict::Error(
+                    EvalError::Assumption(_)
+                        | EvalError::InvariantLevel(_)
+                        | EvalError::Tautology
+                        | EvalError::Temporal { .. }
+                        | EvalError::Spec(_)
+                )
+        );
     let dfid = draft.mode == Mode::Dfid;
     // TLC stops inside Init on a PROPERTY an initial state breaks, as on such an INVARIANT,
     // so it prints neither Init's total nor the search's
@@ -1861,6 +1862,15 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
     );
     if post_first {
         postcondition(out, draft, verdict);
+    }
+    if let Some(StopTotals::Interrupted { before, .. }) = &draft.stopped_bfs {
+        for name in before {
+            out.push(Msg::new(
+                2110,
+                Class::Error,
+                format!("Invariant {name} is violated."),
+            ));
+        }
     }
     match verdict {
         // its error is the POSTCONDITION's, already out

@@ -91,9 +91,13 @@ impl Cause {
             }),
             // TLC raises no error there, and the check leaves no site, as an invariant or an
             // atom such as `ENABLED A` builds values in no state
-            Verdict::EncodingLimit(OverflowSite::Invariant(_) | OverflowSite::LivenessAtom(_)) => {
-                Some(Cause::Unknown)
-            }
+            Verdict::EncodingLimit(OverflowSite::Invariant(name)) => Some(
+                sites
+                    .iter()
+                    .find(|s| s.kind == SiteKind::InvariantEffect && s.at == *name)
+                    .map_or(Cause::Unknown, |s| Cause::Site(s.clone())),
+            ),
+            Verdict::EncodingLimit(OverflowSite::LivenessAtom(_)) => Some(Cause::Unknown),
             // a --continue search skipped a successor past the encoding, so it missed the
             // states past it; the summary names no site for it
             Verdict::Violations { found, .. }
@@ -112,6 +116,9 @@ impl Cause {
         match self {
             Cause::EvalError => json!({ "kind": "evaluation_error" }),
             Cause::Fork => json!({ "kind": "fork" }),
+            Cause::Site(s) if s.kind == SiteKind::InvariantEffect => {
+                json!({ "kind": s.kind, "at": s.detail, "detail": self.describe() })
+            }
             Cause::Site(s) => {
                 json!({ "kind": s.kind, "at": s.at, "detail": s.detail })
             }
@@ -150,6 +157,8 @@ impl Cause {
                         s.at, s.detail
                     )
                 }
+                SiteKind::RuntimeEffect => s.detail.clone(),
+                SiteKind::InvariantEffect => format!("invariant {} reached an unsupported effect", s.detail),
                 SiteKind::Limit => format!(
                     "a sequence in {} went past the widest one warpspec packs ({})",
                     s.at, s.detail
@@ -316,6 +325,9 @@ impl Room {
                 }),
                 SiteKind::Value => {
                     Err("the value is of a kind the encoding does not hold, which no wider layout changes".into())
+                }
+                SiteKind::RuntimeEffect | SiteKind::InvariantEffect => {
+                    Err("a wider layout cannot perform a runtime effect".into())
                 }
                 SiteKind::Fingerprint => {
                     Err("TLC cannot fingerprint the state either, which no layout changes".into())

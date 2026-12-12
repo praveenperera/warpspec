@@ -15,7 +15,7 @@ use warpspec_abi::check_order::{
 };
 use warpspec_host::generated::{COMPOSED_SITE, INCOMPLETE_SITE};
 pub use warpspec_trace::gen_meta::TemporalFailure;
-use warpspec_trace::gen_meta::{GenFailure, GenHint, GenMeta};
+use warpspec_trace::gen_meta::{GenFailure, GenHint, GenMeta, Site, SiteKind};
 
 /// What TLC checks once the search is done, in this order: the command line's
 /// postconditions (`-postcondition`), the cfg's `_POSSIBLE` predicates, then its
@@ -1757,6 +1757,12 @@ pub enum StopTotals {
     /// The compiled runner's: one-worker TLC's where it placed the stop, or, for a GPU search
     /// that traces its own stop, the counts as the failing level started
     Compiled(BfsTotals),
+    /// The ordered prefix of a continued run, with only the false invariants the replay
+    /// verified before the stop. The full search's counts and traces do not apply here
+    Interrupted {
+        totals: BfsTotals,
+        before: Vec<String>,
+    },
     /// warpspec cannot give them, for this reason; never the counts the failing level started
     /// from, which are not TLC's
     Unknown(String),
@@ -1777,7 +1783,7 @@ impl StopTotals {
     /// The totals, when warpspec knows them, whichever tier counted them
     pub fn exact(&self) -> Option<BfsTotals> {
         match self {
-            Self::Tier0(t) | Self::Compiled(t) => Some(*t),
+            Self::Tier0(t) | Self::Compiled(t) | Self::Interrupted { totals: t, .. } => Some(*t),
             Self::Unknown(_) => None,
         }
     }
@@ -1786,14 +1792,14 @@ impl StopTotals {
     pub fn tier0(&self) -> Option<BfsTotals> {
         match self {
             Self::Tier0(t) => Some(*t),
-            Self::Compiled(_) | Self::Unknown(_) => None,
+            Self::Compiled(_) | Self::Interrupted { .. } | Self::Unknown(_) => None,
         }
     }
 
     /// A compiled search's totals, when these are they
     pub fn compiled(&self) -> Option<BfsTotals> {
         match self {
-            Self::Compiled(t) => Some(*t),
+            Self::Compiled(t) | Self::Interrupted { totals: t, .. } => Some(*t),
             Self::Tier0(_) | Self::Unknown(_) => None,
         }
     }
@@ -2481,12 +2487,22 @@ pub fn gpu_level_failures(
 /// Parses a runner's structured JSON output into a typed [`RunnerOutcome`] without scanning
 /// stderr for verdict classification.
 pub fn parse_typed_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome {
-    parse_runner(success, stdout, stderr)
+    parse_for_model(success, stdout, stderr, &[])
 }
 
 /// Parses a runner's structured JSON output into a typed [`RunnerOutcome`] without scanning
 /// stderr for verdict classification.
 pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome {
+    parse_typed_runner(success, stdout, stderr)
+}
+
+/// Parses the runner's summary against the sites of the model it ran
+pub(crate) fn parse_for_model(
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+    sites: &[Site],
+) -> RunnerOutcome {
     let mut raw = stdout
         .lines()
         .rev()
@@ -2581,7 +2597,14 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                     l.starts_with("Error: ") || l.starts_with("no counterexample trace for ")
                 })
                 .unwrap_or(lines.len());
-            return continued(v, raw.clone(), lines[..end].to_vec(), stats_of(v), prints);
+            return continued(
+                v,
+                raw.clone(),
+                lines[..end].to_vec(),
+                stats_of(v),
+                prints,
+                sites,
+            );
         }
         let (log, trace_text) = split_trace_text(lines);
         let prop = v
@@ -2994,6 +3017,152 @@ fn traces_error(raw: Option<&Value>, verdict: &Verdict) -> bool {
     }
 }
 
+struct Interrupted<'a> {
+    verdict: Verdict,
+    totals: Option<StopTotals>,
+    verified: Option<&'a Found>,
+    pruned: Option<&'a Value>,
+}
+
+/// A continued search that crossed an unsupported effect can report only the prefix
+/// established by Init or by ordered replay. The representative of a group of failed
+/// builds is not necessarily the first one, even when its trace is shortest
+fn interrupted<'a>(
+    summary: &Value,
+    list: &'a [Value],
+    failures: &'a [Found],
+    stats: &Stats,
+    sites: &[Site],
+) -> Option<Interrupted<'a>> {
+    let invariant = |name: &str| {
+        sites
+            .iter()
+            .find(|s| s.kind == SiteKind::InvariantEffect && s.at == name)
+    };
+    let action = |id: u64| {
+        sites
+            .iter()
+            .find(|s| s.kind == SiteKind::RuntimeEffect && s.id == id)
+    };
+    let stopped_in_init = summary.get("stopped_in_init").and_then(Value::as_bool) == Some(true);
+    let ordered = failures.iter().zip(list).find_map(|(f, entry)| {
+        let Some(Placed::Stop(totals)) = f.placed else {
+            return None;
+        };
+        let stop = match &f.failure {
+            Failure::Next { .. }
+            | Failure::Incomplete { .. }
+            | Failure::Composed { .. }
+            | Failure::EncodingOverflow(None) => next_failure(Some(entry.get("stop_build")?)),
+            Failure::Evaluation { name, .. } if entry.get("stop_pruned").is_some() => {
+                Failure::PrunedEvaluation {
+                    name: name.clone(),
+                    cause: PrunedCause::Eval,
+                }
+                .verdict()
+            }
+            _ => f.failure.verdict(),
+        };
+        Some((stop, totals, Some((f, entry))))
+    });
+    let effect_invariant = failures.iter().find_map(|f| match &f.failure {
+        Failure::EncodingOverflow(Some(n)) => invariant(n),
+        _ => None,
+    });
+    let successor_sites = summary.get("successor_sites").and_then(Value::as_array);
+    let effect_build = successor_sites
+        .is_some_and(|ids| ids.iter().any(|id| id.as_u64().and_then(action).is_some()));
+    let unknown_build = successor_sites.is_some_and(|ids| ids.iter().any(Value::is_null))
+        && sites.iter().any(|s| s.kind == SiteKind::RuntimeEffect);
+    let ordered_effect = matches!(&ordered, Some((Verdict::EncodingLimit(OverflowSite::Next { site: Some(id), .. }), ..)) if action(*id).is_some());
+    if effect_invariant.is_none() && !effect_build && !ordered_effect && !unknown_build {
+        return None;
+    }
+
+    let refuse = |why: &str| {
+        Verdict::Stopped(Stop::new(
+            StopKind::Runner,
+            format!("{why} The search stopped without a verdict."),
+        ))
+    };
+    let (stop, totals, source) = if let Some(pair) = ordered {
+        pair
+    } else if stopped_in_init && let Some(site) = effect_invariant {
+        (
+            Verdict::EncodingLimit(OverflowSite::Invariant(site.at.clone())),
+            BfsTotals {
+                generated: stats.generated,
+                distinct: stats.distinct,
+                depth: stats.depth,
+                queue: stats.distinct,
+                init: None,
+            },
+            None,
+        )
+    } else {
+        return Some(Interrupted {
+            verdict: refuse(
+                "The search could not establish the order of failures at a possible runtime effect.",
+            ),
+            totals: None,
+            verified: None,
+            pruned: None,
+        });
+    };
+    let mut verdict = match &stop {
+        Verdict::EncodingLimit(OverflowSite::Invariant(name)) if let Some(s) = invariant(name) => {
+            refuse(&format!(
+                "Invariant {} reached an unsupported runtime effect.",
+                s.detail
+            ))
+        }
+        Verdict::EncodingLimit(OverflowSite::Next { site: Some(id), .. })
+            if let Some(s) = action(*id) =>
+        {
+            refuse(&format!("{}.", s.detail))
+        }
+        // where a real error or ordinary overflow was first, keep its classification
+        // and let the caller widen or explain that failure as usual
+        _ => stop,
+    };
+    let before = failures
+        .iter()
+        .filter_map(|f| match &f.failure {
+            Failure::Invariant(n) if stopped_in_init || f.placed == Some(Placed::Before) => {
+                Some(n.clone())
+            }
+            _ => None,
+        })
+        .collect();
+    let mut verified = None;
+    let mut pruned = None;
+    if let Verdict::Error(error) = &verdict
+        && let Some((f, entry)) = source
+    {
+        if matches!(error, EvalError::PrunedInvariant { .. }) {
+            pruned = entry.get("stop_pruned");
+        }
+        match entry.get("stop_trace") {
+            None => {} // no trace requested
+            Some(Value::Bool(true)) if f.trace.is_some() && f.trace_text.is_some() => {
+                verified = Some(f);
+            }
+            _ => {
+                pruned = None;
+                verdict = refuse(
+                    "The ordered search could not verify the requested trace for the earlier error.",
+                );
+            }
+        }
+    }
+    Some(Interrupted {
+        verdict,
+        totals: Some(StopTotals::Interrupted { totals, before }),
+        verified,
+        pruned,
+    })
+}
+
 /// The outcome of a `--continue` run whose summary `v` lists the failures it found
 fn continued(
     v: &Value,
@@ -3001,6 +3170,7 @@ fn continued(
     log: Vec<String>,
     stats: Option<Stats>,
     prints: Vec<String>,
+    sites: &[Site],
 ) -> RunnerOutcome {
     let bad = |m: String, prints: Vec<String>| RunnerOutcome {
         verdict: Stop::new(StopKind::Runner, m).into(),
@@ -3043,6 +3213,33 @@ fn continued(
         pruned_state: None,
         placed: None,
     });
+    if let Some(Interrupted {
+        verdict,
+        totals: stopped_bfs,
+        verified,
+        pruned,
+    }) = found
+        .as_ref()
+        .and_then(|fs| interrupted(v, list, fs, &stats, sites))
+    {
+        // even the earlier kinds can include later states in their counts and traces
+        let cutoff = stopped_bfs.as_ref().and_then(StopTotals::exact);
+        return RunnerOutcome {
+            verdict,
+            raw: pruned.map(|state| serde_json::json!({ "pruned_state": state })),
+            trace: verified.and_then(|f| f.trace.clone()),
+            lasso_trace: None,
+            trace_text: verified.and_then(|f| f.trace_text.clone()),
+            log: Vec::new(),
+            simulation: None,
+            stopped_dfid: None,
+            stopped_bfs,
+            init_generated: cutoff.and_then(|t| t.init).map(|i| i.generated),
+            prints,
+            trace_rebuild: None,
+            level_overflow: false,
+        };
+    }
     let found = found.map(|f| f.into_iter().chain(init).collect::<Vec<_>>());
     let Some(found) = found.and_then(Violations::new) else {
         return bad(
@@ -3978,6 +4175,48 @@ mod tests {
             "{search:?}"
         );
         assert_eq!(search.exit_code(Mode::Exhaustive), 255);
+    }
+
+    #[test]
+    fn continued_effect_rejects_an_unverified_error_trace() {
+        let summary = serde_json::json!({
+            "init":1,"distinct":8,"generated_all":9,"depth":8,"seconds":0.01,
+            "status":"violations","violations":[
+                {"kind":"encoding_overflow","name":"Quit","states":1,"depth":4,"tlc_cutoff":"after"},
+                {"kind":"evaluation","name":"Real","states":2,"depth":2,
+                 "trace":[{"state":1},{"state":2}],"text":"a different error",
+                 "tlc_cutoff":"stop","stop_trace":false,
+                 "stopped_bfs":{"generated":2,"distinct":2,"depth":2,"queue":0}}
+            ]
+        });
+        let site = Site {
+            id: 1,
+            kind: SiteKind::InvariantEffect,
+            at: "Quit".into(),
+            detail: "Quit".into(),
+        };
+        let out = parse_for_model(false, &summary.to_string(), "a different error", &[site]);
+        let Verdict::Stopped(stop) = out.verdict else {
+            panic!("unverified error trace")
+        };
+        assert!(
+            stop.message
+                .contains("could not verify the requested trace")
+        );
+        assert_eq!(
+            out.stopped_bfs
+                .as_ref()
+                .and_then(StopTotals::exact)
+                .unwrap()
+                .generated,
+            2
+        );
+        assert!(
+            out.raw.is_none()
+                && out.trace.is_none()
+                && out.trace_text.is_none()
+                && out.log.is_empty()
+        );
     }
 
     #[test]

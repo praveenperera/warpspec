@@ -958,7 +958,7 @@ impl Kind {
     pub fn early_overflow(self) -> bool {
         matches!(
             self.class(),
-            CheckClass::Overflow(Why::Form | Why::SeqCut | Why::Limit)
+            CheckClass::Overflow(Why::Form | Why::RuntimeEffect | Why::SeqCut | Why::Limit)
         )
     }
 
@@ -4206,6 +4206,10 @@ pub enum Why {
     /// staging substitutes a placeholder or cannot tell whether TLC raises an error: stops the
     /// run right there before any later guard, Assert or CONSTRAINT
     Form,
+    /// An effect the search cannot perform, at its position in evaluation order
+    RuntimeEffect,
+    /// Metadata for an invariant whose overflow checks only stop on runtime effects
+    InvariantEffect,
     /// A sequence cut short by `Append` or `\o` past its non-CONSTRAINT capacity: stops the
     /// run right there before any later guard, Assert, evaluation error or CONSTRAINT can read
     /// or fold away the truncated value
@@ -4229,6 +4233,8 @@ impl Why {
             Why::SeqLen | Why::SeqCut => SiteKind::SeqLen,
             Why::SetCap => SiteKind::SetCap,
             Why::EncodingLimit | Why::EvalUncertain | Why::Form => SiteKind::Value,
+            Why::RuntimeEffect => SiteKind::RuntimeEffect,
+            Why::InvariantEffect => SiteKind::InvariantEffect,
             Why::Limit => SiteKind::Limit,
             Why::Cut => SiteKind::Cut,
             Why::Fingerprint => SiteKind::Fingerprint,
@@ -20237,7 +20243,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         self.check(
             cx,
             skipped,
-            overflow(Why::Form, op, format!("{op} is unsupported during search")),
+            overflow(
+                Why::RuntimeEffect,
+                op,
+                format!("{op} is unsupported during search"),
+            ),
         );
         Ok(V::C(CV::Bool(true)))
     }

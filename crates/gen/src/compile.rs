@@ -2321,13 +2321,14 @@ fn compile_staged(
             }
             Err(m) => bail!("invariant {n}: {m}"),
         };
-        let (errors, overflows) = invariant_checks(&cx.checks[first..]);
+        let (errors, overflows, effect_stops) = invariant_checks(&cx.checks[first..]);
         invariant_effects.push(cx.effects.run()[effects_from..].to_vec());
         each.push(Invariant {
             name: n,
             holds,
             errors,
             overflows,
+            effect_stops,
         });
     }
     if init_reads && (init_checks_set || g.rt.sets() > sets_before_invariants) {
@@ -2398,7 +2399,7 @@ fn compile_staged(
     // one that runs them and may fail is refused
     if (!residual.is_empty() || !action_constraints.is_empty())
         && let Some(i) = each.iter().zip(&inv_rt).find_map(|(i, &rt)| {
-            let may_fail = !i.holds.is_true() || !i.errors.is_empty() || !i.overflows.is_empty();
+            let may_fail = i.may_fail();
             (rt && may_fail).then_some(i)
         })
     {
@@ -2451,6 +2452,12 @@ fn compile_staged(
             cx.checks.len()
         ));
     }
+    place_invariant_effects(
+        &mut each,
+        &mut invariant_effects,
+        &mut slots,
+        &mut init_pruned,
+    )?;
     let invariants = Invariants {
         stmts: cx.stmts.into_vec(),
         each,
@@ -2858,6 +2865,100 @@ fn stage_rt_constraint<
     Ok((cx, parts))
 }
 
+/// Gives each invariant overflow a single meaning across kept and pruned states. Only a
+/// predicate with both kinds needs a separate invariant for its guarded effect checks
+fn place_invariant_effects(
+    each: &mut Vec<Invariant>,
+    runtime: &mut Vec<Vec<String>>,
+    slots: &mut [Slot],
+    init: &mut [InitPruned],
+) -> Result<()> {
+    let mut effects = BTreeSet::new();
+    let mut ordinary = BTreeSet::new();
+    for i in each.iter().chain(
+        slots
+            .iter()
+            .filter_map(|s| s.pruned.as_ref())
+            .flat_map(|p| &p.invs),
+    ) {
+        if !i.effect_stops.is_empty() {
+            effects.insert(i.name.clone());
+        }
+        if !i.overflows.is_empty() {
+            ordinary.insert(i.name.clone());
+        }
+    }
+    if effects.is_empty() {
+        return Ok(());
+    }
+    // duplicate names share one classification because the host groups failures by name
+    let mut split = BTreeMap::new();
+    for name in effects {
+        let at = if ordinary.contains(&name) {
+            let key = format!("{name} (runtime effect)");
+            if each.iter().any(|i| i.name == key) {
+                bail!("cannot distinguish the runtime effect check for invariant {name}");
+            }
+            split.insert(name.clone(), key.clone());
+            key
+        } else {
+            name.clone()
+        };
+        stage::site_id(stage::Site {
+            why: stage::Why::InvariantEffect,
+            at,
+            detail: name,
+        });
+    }
+    let mut original = Vec::with_capacity(each.len());
+    let mut expanded = Vec::new();
+    for (i, ops) in each.iter().zip(std::mem::take(runtime)) {
+        if split.contains_key(&i.name) {
+            // checking an initial state one predicate at a time would repeat these ops
+            if !ops.is_empty() {
+                bail!(
+                    "invariant {} mixes runtime operations with a separate effect check",
+                    i.name
+                );
+            }
+            expanded.push(Vec::new());
+        }
+        original.push(expanded.len());
+        expanded.push(ops);
+    }
+    if expanded.len() >= warpspec_abi::PRUNED_TRUNCATED as usize {
+        bail!("too many invariant checks for a pruned successor");
+    }
+    *runtime = expanded;
+    for p in init {
+        if let InitFail::Invariant { at, .. } = &mut p.fail {
+            *at = original[*at];
+        }
+    }
+    for invs in std::iter::once(each).chain(
+        slots
+            .iter_mut()
+            .filter_map(|s| s.pruned.as_mut())
+            .map(|p| &mut p.invs),
+    ) {
+        for mut i in std::mem::take(invs) {
+            if let Some(key) = split.get(&i.name) {
+                invs.push(Invariant {
+                    name: key.clone(),
+                    holds: stage::Cond::Const(true),
+                    errors: Vec::new(),
+                    overflows: std::mem::take(&mut i.effect_stops),
+                    effect_stops: Vec::new(),
+                });
+            } else {
+                i.overflows.append(&mut i.effect_stops);
+            }
+            invs.push(i);
+        }
+    }
+    Ok(())
+}
+
 /// Stages what TLC checks on the successor slot `b` builds when CONSTRAINT or ACTION_CONSTRAINT
 /// prunes it: each invariant read over the successor's values as the slot computes them
 /// (`Inv'`), then each `[][A]_v` conjunct on the step to it
@@ -2885,6 +2986,7 @@ fn stage_pruned<'a>(
                 holds: "true".into(),
                 errors: Vec::new(),
                 overflows: Vec::new(),
+                effect_stops: Vec::new(),
             });
             continue;
         }
@@ -2903,12 +3005,13 @@ fn stage_pruned<'a>(
             Err(m) if m.starts_with(EVAL_ERROR) => {
                 cx.checks
                     .push(("false".into(), stage::Kind::Error(stage::Raise::Core)));
-                let (errors, overflows) = invariant_checks(&cx.checks[first..]);
+                let (errors, overflows, effect_stops) = invariant_checks(&cx.checks[first..]);
                 each.push(Invariant {
                     name: n.clone(),
                     holds: "true".into(),
                     errors,
                     overflows,
+                    effect_stops,
                 });
                 break;
             }
@@ -2916,12 +3019,13 @@ fn stage_pruned<'a>(
                 "invariant {n} on a successor CONSTRAINT or ACTION_CONSTRAINT prunes, which TLC checks: {m}"
             ),
         };
-        let (errors, overflows) = invariant_checks(&cx.checks[first..]);
+        let (errors, overflows, effect_stops) = invariant_checks(&cx.checks[first..]);
         each.push(Invariant {
             name: n.clone(),
             holds,
             errors,
             overflows,
+            effect_stops,
         });
     }
     cx.primed = false;

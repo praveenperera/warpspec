@@ -560,6 +560,11 @@ impl Report {
             out["symmetry_liveness"] = s.to_json();
         }
         if self.draft.continue_search {
+            if let Some(crate::outcome::StopTotals::Interrupted { before, .. }) =
+                &self.draft.stopped_bfs
+            {
+                out["invariants_before_stop"] = json!(before);
+            }
             out["violations"] = match &self.verdict {
                 Verdict::Violations { found, .. } => found
                     .all()
@@ -655,6 +660,13 @@ impl Report {
         }
         for line in &self.draft.runner_log {
             println!("{line}");
+        }
+        if let Some(crate::outcome::StopTotals::Interrupted { before, .. }) =
+            &self.draft.stopped_bfs
+        {
+            for name in before {
+                println!("Invariant {name} is violated.");
+            }
         }
         if let Some(a) = &self.draft.alias {
             if let Some(e) = &a.error {
@@ -1327,6 +1339,7 @@ pub const LIMIT_NOTE: &str = "This is a limit of warpspec's state encoding, not 
 pub fn limit_hint(cause: Option<&crate::widen::Cause>, notes: &[String]) -> Option<String> {
     use crate::widen::{Cause, SiteKind};
     Some(match cause {
+        Some(Cause::Site(s)) if matches!(s.kind, SiteKind::RuntimeEffect | SiteKind::InvariantEffect) => return None,
         Some(Cause::EvalError) => "the model could not tell this successor's error, which TLC raises too, such as a division by zero or a function applied outside its domain, from a value outside the encoding: check it on the CPU, whose trace tells them apart".to_string(),
         Some(Cause::Fork) => "an action forked one successor past what the check counts: make its primeless \\E and \\/ fork less, such as `S # {}` for `\\E a \\in S : TRUE`".to_string(),
         Some(Cause::Site(s)) if s.kind == SiteKind::Int => "bound the integer in TypeOK or a CONSTRAINT, or pass a larger --int-bits; past 32 bits TLC's integers overflow too".to_string(),

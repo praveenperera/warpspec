@@ -31,6 +31,7 @@ use crate::generated::{Auto, ExpandFrom, FpKey, FpTable, GenSink, Inserted, InvF
 use crate::spill::cpu::{Cpu, ExpandWork, SpillSink};
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, FpSet, PrunedChecks, Target};
+use crate::generated::OverflowAction;
 
 fn failure_target(f: Failure, origin: RaisedOn) -> Target {
     match f {
@@ -137,11 +138,16 @@ impl Met {
 }
 
 /// The failures one worker saw
-struct Found<St>(BTreeMap<Failure, Seen<St>>);
+struct Found<St> {
+    failures: BTreeMap<Failure, Seen<St>>,
+    /// First failed build per parent, grouped by site. A single trace cannot identify
+    /// all the sites a spilled search reached, or establish their order
+    sites: BTreeSet<Option<u64>>,
+}
 
 impl<St> Default for Found<St> {
     fn default() -> Self {
-        Self(BTreeMap::new())
+        Self { failures: BTreeMap::new(), sites: BTreeSet::new() }
     }
 }
 
@@ -151,7 +157,8 @@ impl<St: Copy + AsRef<[u64]>> Found<St> {
     }
 
     fn merge(&mut self, other: Found<St>) {
-        for (f, o) in other.0 {
+        self.sites.extend(other.sites);
+        for (f, o) in other.failures {
             self.add(f, o);
         }
     }
@@ -159,7 +166,7 @@ impl<St: Copy + AsRef<[u64]>> Found<St> {
     /// Adds `o`'s failures of kind `f`; the first of a kind seen keeps its origin whole, as it
     /// orders against no other
     fn add(&mut self, f: Failure, o: Seen<St>) {
-        match self.0.entry(f) {
+        match self.failures.entry(f) {
             Entry::Vacant(v) => {
                 v.insert(o);
             }
@@ -254,6 +261,14 @@ fn expand_noting<P: Spec, K: GenSink<P::St>>(s: &P::St, inline: bool, deadlock: 
     // TLC meets the state's successors' invariant failures before an error computing one of
     // them, as `-continue`'s report ranks them
     if n.overflowed {
+        // only pure builds can be inspected again on a worker. The ordered replay
+        // restores the registers for a runtime model, where this scan cannot
+        let site = if P::meta().runtime.is_none() {
+            P::overflow_action(s, PrunedChecks::Checked).and_then(|a| a.failed()?.site)
+        } else {
+            None
+        };
+        n.found.sites.insert(site);
         n.found.note(Failure::Overflow, depth, at.nth(u64::MAX), RaisedOn::Kept, None);
     }
 
@@ -467,10 +482,12 @@ impl<P: Spec> Part<P> {
 /// compact set and the spill tier, noting failures there as here
 pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs, deadlock: bool) -> Result<Value> {
     let start = Instant::now();
-    let (tot, found, extra, end) = search::<P>(inline, threads, sizing, deadlock)?;
+    let (tot, mut found, extra, end) = search::<P>(inline, threads, sizing, deadlock)?;
+    let sites = std::mem::take(&mut found.sites);
     let secs = start.elapsed().as_secs_f64();
     let kinds = kinds::<P>(found)?;
-    let mut violations = report::<P>(&kinds, threads, t);
+    let mut candidates = Vec::new();
+    let mut violations = report::<P>(&kinds, threads, t, &mut candidates);
     // TLC's -continue stops at its first error, and its totals are the ones there; a spilled
     // search held more states than memory does, so it gives none, and `warpspec tlc` stops
     // rather than print the whole search's. Init that stopped or raised stops TLC there,
@@ -481,14 +498,23 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     if !spilled
         && end == InitEnd::Done
         && kinds.iter().any(|k| k.failures.iter().any(|&(f, _)| fatal(f)))
-        && let Some(stop) = crate::generated::exploring_again::<P, _>(1, |_| stopping_totals::<P>(inline, deadlock, t.trace_limit))
+        && let Some(stop) = crate::generated::exploring_again::<P, _>(1, |_| stopping_totals::<P>(inline, deadlock, t.trace_limit, &mut candidates))
         && kinds.iter().any(|k| k.failures.iter().any(|(f, _)| *f == stop.failure))
     {
         for (k, v) in kinds.iter().zip(violations.iter_mut()) {
             let placed = if k.failures.iter().any(|(f, _)| *f == stop.failure) {
                 v["stopped_bfs"] = stop.totals.clone();
+                if !t.no_trace {
+                    v["stop_trace"] = json!(stop.traced);
+                }
+                if let Some(build) = &stop.build {
+                    v["stop_build"] = json!({"violation": build});
+                }
                 if let Some(state) = &stop.state {
                     v["stop_state"] = state.clone();
+                }
+                if let Some(state) = &stop.pruned {
+                    v["stop_pruned"] = state.clone();
                 }
                 if let Some(replay) = &stop.replay {
                     v["replay"] = replay.clone();
@@ -505,6 +531,12 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     let mut out = summary::<P>("cpu", &tot, secs, extra);
     out["status"] = json!(if kinds.is_empty() { "ok" } else { "violations" });
     out["violations"] = Value::Array(violations);
+    if !sites.is_empty() {
+        out["successor_sites"] = json!(sites);
+    }
+    if matches!(end, InitEnd::Fatal(_)) {
+        out["stopped_in_init"] = json!(true);
+    }
     if let InitEnd::Raised(m) = end {
         out["status"] = json!("violations");
         out["init_error"] = json!(m);
@@ -516,12 +548,18 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
 /// past Init's states, and its totals there as TLC prints them (`stopped_bfs`)
 struct StopTotals {
     failure: Failure,
+    /// Ordered replay verified every edge of the trace and its terminal check
+    traced: bool,
+    /// The first failing build's own site, independent of the grouped overflow trace
+    build: Option<Value>,
     totals: Value,
     /// The false invariants TLC's -continue met before it stopped, which it reports
     before: BTreeSet<Failure>,
     /// The kept successor whose invariant raised the error it stopped at
     /// (`{"tla", "level"}`), if that is how it stopped
     state: Option<Value>,
+    /// The exact pruned successor that raised, independent of any grouped trace
+    pruned: Option<Value>,
     /// What TLC's replay of the state it expanded met, where an invariant's error stopped it
     replay: Option<Value>,
 }
@@ -532,7 +570,7 @@ struct StopTotals {
 /// state, and the false invariants it met before. None where no such failure comes before the
 /// search holds `limit` states, or Init's states fail first, where TLC stops computing them
 /// and the search's own totals stand
-fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<StopTotals> {
+fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64, candidates: &mut [Candidate<P::St>]) -> Option<StopTotals> {
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     let mut seen = FpSet::default();
@@ -588,10 +626,12 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
         for (p, s) in cur.iter().enumerate() {
             step.begin_state(*s, p as u32);
             let from = ExpandFrom::now::<P>();
+            let start = step.next.len();
             let n = P::successors(s, inline, &mut step);
             if step.uncounted_fork {
                 return None;
             }
+            let action = step.continue_build(s, &from);
             step.finish_state(s, n, &from);
             if let Some(OrderedStop::Safety(sstop)) = step.stop {
                 let failure = match sstop {
@@ -605,8 +645,21 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64) -> Option<
                 // the state whose invariant raised, which TLC's -continue records the error's
                 // own class for, and what its replay of the state it expanded then met
                 let state = step.stop_state.as_ref().and_then(|t| trace::kept_state_tla::<P>(t, depth + 1));
+                let pruned = match sstop {
+                    SafetyStop::Invariant(c) if c & warpspec_abi::INV_EVAL_ERROR != 0
+                        && step.stop_state.is_none() && P::meta().runtime.is_none() =>
+                    {
+                        trace::pruned_state_tla::<P>(s, c, depth + 1)
+                    }
+                    _ => None,
+                };
                 let replay = step.replay_seen(s, &from, depth + 1).map(|r| r.json());
-                return Some(StopTotals { failure, totals, before, state, replay });
+                let traced = candidates.iter().any(|c| c.matches(depth, s, failure, step.stop_state.as_ref(), action));
+                let build = action.and_then(OverflowAction::failed).map(|f| f.violation());
+                return Some(StopTotals { failure, traced, build, totals, before, state, pruned, replay });
+            }
+            for c in candidates.iter_mut() {
+                c.advance(depth, s, &step.next[start..]);
             }
             if known + step.added > limit {
                 return None;
@@ -1188,7 +1241,7 @@ struct Kind<St> {
 
 /// The failures found, gathered into kinds and in rank order
 fn kinds<P: Spec>(found: Found<P::St>) -> Result<Vec<Kind<P::St>>> {
-    let mut failures: Vec<(Failure, Seen<P::St>)> = found.0.into_iter().collect();
+    let mut failures: Vec<(Failure, Seen<P::St>)> = found.failures.into_iter().collect();
     failures.sort_by_key(|(f, _)| rank(*f));
     let mut kinds: Vec<Kind<P::St>> = Vec::new();
     for (f, seen) in failures {
@@ -1211,9 +1264,50 @@ fn kinds<P: Spec>(found: Found<P::St>) -> Result<Vec<Kind<P::St>>> {
     Ok(kinds)
 }
 
+/// A trace may be the shortest of its kind yet end at a different error. Follow it only
+/// through states newly queued by its own parent in the one-worker replay
+struct Candidate<St> {
+    path: trace::Path<St>,
+    matched: usize,
+    action: Option<OverflowAction>,
+}
+
+impl<St: AsRef<[u64]>> Candidate<St> {
+    fn at(&self, depth: u64, s: &St) -> bool {
+        self.matched as u64 == depth && self.path.states[self.matched - 1].as_ref() == s.as_ref()
+    }
+
+    fn advance(&mut self, depth: u64, s: &St, queued: &[St]) {
+        if self.at(depth, s) && let Some(next) = self.path.states.get(self.matched)
+            && queued.iter().any(|t| t.as_ref() == next.as_ref())
+        {
+            self.matched += 1;
+        }
+    }
+
+    fn matches(&self, depth: u64, s: &St, failure: Failure, kept: Option<&St>, action: Option<OverflowAction>) -> bool {
+        if !self.at(depth, s) {
+            return false;
+        }
+        let tail = &self.path.states[self.matched..];
+        match (failure, self.path.target, kept, tail) {
+            (Failure::Invariant(code), Target::KeptInvariant(k) | Target::Invariant(k), Some(t), [last]) => {
+                code == k && self.path.pruned.is_none() && last.as_ref() == t.as_ref()
+            }
+            (Failure::Invariant(code), Target::PrunedInvariant(k) | Target::Invariant(k), None, []) => {
+                code == k && self.path.pruned.is_some()
+            }
+            (Failure::Overflow, Target::Overflow, None, []) => {
+                matches!(action, Some(OverflowAction::Slot { .. })) && self.action == action
+            }
+            _ => false,
+        }
+    }
+}
+
 /// Each kind of failure as the report lists it, with its trace when `t` asks for one; prints
 /// each trace on stderr as TLC prints a counterexample
-fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs) -> Vec<Value> {
+fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs, candidates: &mut Vec<Candidate<P::St>>) -> Vec<Value> {
     let targets: Vec<Target> = kinds.iter().flat_map(|k| k.failures.iter().map(|&(f, origin)| failure_target(f, origin))).collect();
     let mut paths = match (t.no_trace, targets.is_empty()) {
         (false, false) => crate::generated::exploring_again::<P, _>(threads, |threads| trace::reconstruct_all::<P>(&targets, PrunedChecks::Checked, threads, t.trace_limit)).into_iter().map(Some).collect(),
@@ -1251,7 +1345,22 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs) -> Vec<V
                 v["pruned_state"] = ps;
             }
         }
-        match path.map(|p| p.and_then(|p| trace::render::<P>(&p, k.inv, PrunedChecks::Checked))) {
+        match path.map(|p| p.and_then(|p| {
+            let r = trace::render::<P>(&p, k.inv, PrunedChecks::Checked)?;
+            // a state path alone cannot prove the register history of a runtime model
+            if P::meta().runtime.is_none() && !p.states.is_empty()
+                && (matches!(k.inv, Some(InvFailure::EvalError(_))) || p.target == Target::Overflow)
+                && p.recover.iter().all(|r| r.clean(t.max_set_size))
+            {
+                let action = if p.target == Target::Overflow {
+                    P::overflow_action(p.states.last().unwrap(), PrunedChecks::Checked)
+                } else {
+                    None
+                };
+                candidates.push(Candidate { path: p, matched: 1, action });
+            }
+            Ok(r)
+        })) {
             Some(Ok(r)) => {
                 eprint!("{}", r.text);
                 // what the trace leads to, which tells a false Assert computing a successor
@@ -1313,7 +1422,7 @@ mod tests {
     fn a_failure_met_at_no_place_keeps_what_is_known() {
         let inv = Failure::Invariant(7);
         let pruned = |x: u64| Some(([x], 7));
-        let seen = |f: &Found<[u64; 1]>| f.0[&inv];
+        let seen = |f: &Found<[u64; 1]>| f.failures[&inv];
         let mut f = Found::<[u64; 1]>::default();
         f.note(inv, 3, Met::somewhere(2), RaisedOn::Pruned, pruned(1));
         assert_eq!((seen(&f).states, seen(&f).origin, seen(&f).pruned), (1, RaisedOn::Pruned, pruned(1)));

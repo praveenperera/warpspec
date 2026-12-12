@@ -534,6 +534,17 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
             log.refused = Some(format!("the wider layout does not generate: {first}"));
         } else if compiled {
             log.cause = widen::Cause::of(&verdict, &draft.overflow_sites, draft.level_overflow);
+            // a mixed predicate has an internal check name only the generated model uses
+            if let Some(widen::Cause::Site(site)) = &log.cause
+                && site.kind == widen::SiteKind::InvariantEffect
+                && site.at != site.detail
+                && let Verdict::EncodingLimit(OverflowSite::Invariant(name)) = &mut verdict
+            {
+                name.clone_from(&site.detail);
+                draft.runner = None;
+                draft.runner_log.clear();
+                draft.trace_text = None;
+            }
             // TLC's own error, which no layout settles
             if let Some(v) = widen::fingerprint_error(&verdict, log.cause.as_ref()) {
                 verdict = v;
@@ -1050,6 +1061,11 @@ fn simulated_constraint_error(
 /// successor where no pass told what TLC's replay of the step meets first, which gives
 /// TLC's exit: warpspec never reports TLC's 76 in its place
 fn unsettled_replay(draft: &Draft, verdict: &Verdict) -> Option<Stop> {
+    if let Verdict::Error(EvalError::ContinuedInvariant { name, raised }) = verdict {
+        return raised
+            .unsettled(name)
+            .map(|why| Stop::new(StopKind::Runner, why));
+    }
     let Verdict::Error(EvalError::Invariant { name, replay }) = verdict else {
         return None;
     };
@@ -1240,7 +1256,9 @@ fn after_search(
         crate::explain::apply(check, draft, verdict, tlc_ints)?;
     }
     resolve_unknown_stop(draft, verdict);
-    if matches!(verdict, Verdict::Stopped(_)) {
+    if matches!(verdict, Verdict::Stopped(_))
+        || matches!(draft.stopped_bfs, Some(StopTotals::Interrupted { .. }))
+    {
         return Ok(());
     }
     if raised.is_some() {
@@ -1343,7 +1361,7 @@ fn next_room(
     // an error TLC raises, a value of a kind the encoding lacks, or a successor forked past
     // what a run counts, is no layout's to hold
     let fixed = matches!(cause, widen::Cause::EvalError | widen::Cause::Fork)
-        || matches!(cause, widen::Cause::Site(s) if matches!(s.kind, widen::SiteKind::Value | widen::SiteKind::Fingerprint));
+        || matches!(cause, widen::Cause::Site(s) if matches!(s.kind, widen::SiteKind::Value | widen::SiteKind::Fingerprint | widen::SiteKind::RuntimeEffect | widen::SiteKind::InvariantEffect));
     if !opts.auto_widen || fixed {
         return Err(None);
     }
@@ -1575,7 +1593,7 @@ fn run_ready(
             );
         }
     };
-    let mut parsed = output.parse_outcome();
+    let mut parsed = output.parse_outcome(&report.overflow_sites);
     // the runner names an overflow beside the invariant a level failed in its typed stop record,
     // whose successor may fail an invariant TLC checks first
     let rerun_overflow = parsed.level_overflow;

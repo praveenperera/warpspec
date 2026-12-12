@@ -2259,6 +2259,23 @@ where
         })
     }
 
+    /// The failure in the ordered continue replay, before `finish_state` clears the flag.
+    /// A pruned truncation stops before any later failed build in this expansion
+    pub(crate) fn continue_build(&self, s: &P::St, from: &ExpandFrom) -> Option<OverflowAction> {
+        if self.cfg.resolve_overflow || !matches!(self.stop, Some(OrderedStop::Safety(SafetyStop::Overflow))) {
+            return None;
+        }
+        if !self.overflowed {
+            return Some(OverflowAction::Slot {
+                slot: warpspec_abi::NO_SLOT,
+                fault: Fault::Overflow,
+                site: Some(warpspec_abi::TRUNCATED_SITE),
+                stage: crate::generated::Stage::Next,
+            });
+        }
+        overflow_build::<P>(s, from)
+    }
+
     /// Runs post-`P::successors` stop-precedence checks for `s` (deadlock after overflow /
     /// invariant / action checks, and overflow resolution into `Raised` vs `Overflow` with
     /// `gen_all` reconciliation).

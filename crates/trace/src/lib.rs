@@ -78,7 +78,8 @@ pub use value::Val;
 ///   typed `GenMeta.hint` (`GenHint`), and `GenMeta.abi_hash` (`warpspec_abi::ABI_SCHEMA_HASH`)
 /// - 12: `GenMeta.stored_sets`, how TLC holds the sets each state variable stores, which
 ///   `--explain-error` and `--eval-alias` read a printed state through
-pub const GENERATOR_CONTRACT: u32 = 12;
+/// - 13: distinguish runtime effects from ordinary successor and invariant overflows
+pub const GENERATOR_CONTRACT: u32 = 13;
 
 /// Derived compile-time hash combining [`GENERATOR_CONTRACT`] with `warpspec-abi`'s
 /// [`warpspec_abi::ABI_SCHEMA_HASH`], so any ABI wire change automatically invalidates cached

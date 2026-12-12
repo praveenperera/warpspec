@@ -94,6 +94,9 @@ fn site(verdict: &Verdict, tlc_ints: bool) -> Option<Site> {
 /// successor, on the successor TLC's replay raised first, or the one `-continue` stops at
 fn needs_class(verdict: &Verdict) -> bool {
     match verdict {
+        Verdict::Error(EvalError::ContinuedInvariant { raised, .. }) => {
+            continued_needs_class(raised)
+        }
         Verdict::Error(EvalError::PrunedInvariant { .. })
         | Verdict::Error(EvalError::Invariant {
             replay: InvariantReplay::Unclassified { .. },
@@ -268,6 +271,15 @@ pub fn apply(
     verdict: &mut Verdict,
     tlc_ints: bool,
 ) -> Result<(), Stop> {
+    if let Verdict::Error(EvalError::ContinuedInvariant { name, raised }) = verdict {
+        if continued_needs_class(raised) {
+            classify_continued(run, name, raised)?;
+        }
+        if let Some(why) = raised.unsettled(name) {
+            return Err(Stop::new(StopKind::Runner, why));
+        }
+        return Ok(());
+    }
     if let Verdict::Violations { found, .. } = verdict {
         for f in found.all_mut() {
             if let Failure::Evaluation {

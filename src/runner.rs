@@ -746,8 +746,11 @@ pub struct RunOutput {
 impl RunOutput {
     /// Parses this runner's structured JSON output into a typed [`crate::outcome::RunnerOutcome`]
     /// without scanning stderr for verdicts
-    pub fn parse_outcome(&self) -> crate::outcome::RunnerOutcome {
-        crate::outcome::parse_typed_runner(self.success, &self.stdout, &self.stderr)
+    pub fn parse_outcome(
+        &self,
+        sites: &[warpspec_trace::gen_meta::Site],
+    ) -> crate::outcome::RunnerOutcome {
+        crate::outcome::parse_for_model(self.success, &self.stdout, &self.stderr, sites)
     }
 }
 
