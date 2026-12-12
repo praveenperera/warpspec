@@ -208,8 +208,13 @@
     },
     "violations": {
       "type": ["array", "null"],
-      "description": "With --continue, every kind of failure found, the first as `violation` names it",
+      "description": "With --continue, every kind of failure found, the first as `violation` names it. Null if an unsupported runtime operation stopped the check.",
       "items": { "$ref": "#/$defs/found" }
+    },
+    "invariants_before_stop": {
+      "type": "array",
+      "description": "With --continue, the names of invariants known to have failed before an unsupported runtime operation stopped the check. Empty if no invariant failed earlier. Absent when the order is unknown. The partial counts in `compiled_bfs` describe the compiled search up to the stop.",
+      "items": { "type": "string" }
     },
     "coverage": {
       "type": "array",
@@ -478,11 +483,11 @@
       }
     },
     "widen_cause": {
-      "description": "Why a successor, invariant or liveness atom left the state encoding: int, seq_len, limit, cut, value and fingerprint name the overflow site the generator lists, with the variable or operator (`at`) and what the encoding holds there (`detail`); evaluation_error is an error TLC raises too, which the run could not tell apart; fork is an action that forked one successor into more copies than a check counts; unknown is an overflow the run did not name; same_level is an overflow beside the invariant its level failed",
+      "description": "The reason a compiled check reached a limit. runtime_effect and invariant_effect identify an unsupported operation in a successor or invariant. int, seq_len, set_cap, limit, cut, value and fingerprint name the site (`at`) and its limit (`detail`). evaluation_error is an error TLC raises too. fork means a successor had more copies than the check counts. unknown means the run did not identify the overflow. same_level means an overflow occurred on the level where an invariant failed.",
       "type": "object",
       "required": ["kind"],
       "properties": {
-        "kind": { "enum": ["int", "seq_len", "set_cap", "limit", "cut", "value", "fingerprint", "evaluation_error", "fork", "unknown", "same_level"] },
+        "kind": { "enum": ["int", "seq_len", "set_cap", "limit", "cut", "value", "fingerprint", "evaluation_error", "fork", "unknown", "same_level", "runtime_effect", "invariant_effect"] },
         "at": { "type": "string" },
         "detail": { "type": "string" }
       }

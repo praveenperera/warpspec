@@ -26,6 +26,8 @@ This also applies to qualified calls such as `C!CSVWrite`. A speculative check l
 
 A generator retry reuses any writes already made before a process started. A compiled search stops without a verdict if it reaches an unsupported file write or `TLCSet("exit", TRUE)`. An `ASSUME` that requests this stop also prevents the search. Other values such as `FALSE`, `1` and `"TRUE"` do not request a stop.
 
+This limit also applies to `check --continue` and `tlc -continue`. Both exit 1 at an unsupported operation. They omit later failures, skip `POSTCONDITION` and give no totals for a completed search. With `check --continue --json`, `result` is `"stopped"`. When warpspec can establish the order of events, `invariants_before_stop` lists the names of invariants that failed before the stop and `compiled_bfs` gives partial counts. The queue size can differ from TLC's because TLC performs the operation.
+
 The time of the call matters. A direct `ASSUME TLCSet("exit", TRUE)` asks TLC to stop its checker. With `Stop == TLCSet("exit", TRUE)` and `ASSUME Stop`, TLC can use a value it computed before the checker existed. In that case the search continues. If warpspec cannot tell when TLC evaluated the definition, it stops with exit 1 and gives no verdict.
 
 A bare `INSTANCE` keeps the Java overrides of the top-level module that defines each operator. A nested module with the same name uses its own definitions. In `Bags`, `BagIn` and `CopiesIn` check only the selected count. It must be an integer. `BagIn` is true only for a positive count. `BagCardinality` and `(+)` require all counts to be positive integers.
