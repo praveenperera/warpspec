@@ -213,6 +213,31 @@ impl<K: FpKey> Engine<K> for Packed<K> {
     }
 }
 
+/// Evaluates Init's packed states `width` words each, at most `batch` at a time so no upload
+/// outgrows the frontier the run was given, and returns their fingerprints and invariant codes
+/// in Init's order, which decides the failure TLC reports
+fn eval_init(
+    init: &[u64],
+    width: usize,
+    batch: usize,
+    mut eval: impl FnMut(&[u64], usize) -> R<(Vec<u64>, Vec<u32>)>,
+) -> R<(Vec<u64>, Vec<u32>)> {
+    let n = init.len() / width.max(1);
+    let (mut fps, mut codes) = (Vec::with_capacity(n), Vec::with_capacity(n));
+    for part in init.chunks(batch.max(1) * width.max(1)) {
+        let states = part.len() / width;
+        let (f, c) = eval(part, states)?;
+        if f.len() != states || c.len() != states {
+            return Err(SearchError::Stopped(
+                "CUDA Init evaluation returned a partial batch".into(),
+            ));
+        }
+        fps.extend(f);
+        codes.extend(c);
+    }
+    Ok((fps, codes))
+}
+
 #[derive(Debug)]
 struct LevelStop(Stop);
 
@@ -249,7 +274,9 @@ pub fn run_on(kernels: &Kernels, opts: &Options, dev: Device) -> R<Searched> {
     let start = Instant::now();
     let chunk = eng.chunk;
     let extra = |spill| json!({"fingerprint_bits":128,"spill":spill,"frontier":chunk});
-    let (fps, codes) = eng.dev.eval(&meta.init, meta.init_states())?;
+    let (fps, codes) = eval_init(&meta.init, meta.words, chunk, |states, n| {
+        eng.dev.eval(states, n)
+    })?;
     // assign dense ids to full keys for the existing Init order and cutoff calculation
     let mut ids = HashMap::new();
     let init: Vec<_> = meta
@@ -322,5 +349,61 @@ pub fn run_on(kernels: &Kernels, opts: &Options, dev: Device) -> R<Searched> {
                 .downcast::<SearchError>()
                 .unwrap_or_else(|e| SearchError::Stopped(format!("{e:#}")))),
         },
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warpspec_lir::meta::Pruned;
+
+    #[test]
+    fn init_is_evaluated_in_bounded_batches_in_init_order() {
+        // two-word states; state i fails invariant `bad[i]` (0 for none)
+        let bad = [0, 0, 2, 0, 1];
+        let init: Vec<u64> = (0..bad.len() as u64).flat_map(|i| [i, 100 + i]).collect();
+        let mut batches = Vec::new();
+        let (fps, codes) = eval_init(&init, 2, 2, |states, n| {
+            assert_eq!(states.len(), n * 2);
+            batches.push(n);
+            let ids: Vec<u64> = states.as_chunks::<2>().0.iter().map(|s| s[0]).collect();
+            Ok((
+                ids.iter().map(|&i| 10 + i).collect(),
+                ids.iter().map(|&i| bad[i as usize]).collect(),
+            ))
+        })
+        .unwrap();
+        assert_eq!(batches, [2, 2, 1]);
+        assert_eq!(fps, [10, 11, 12, 13, 14]);
+        assert_eq!(codes, bad);
+        // the third initial state fails invariant 2 before the fifth fails invariant 1
+        let meta = ModelMeta {
+            name: "m".into(),
+            words: 2,
+            init,
+            init_generated: bad.len() as u64,
+            check_deadlock: true,
+            invariant_names: vec!["A".into(), "B".into()],
+            inv_eval_error: 1 << 30,
+            inv_overflow: 1 << 29,
+            liveness: None,
+            runtime: None,
+            pruned: Pruned::None,
+            init_at: Vec::new(),
+            symmetry: false,
+            view: false,
+            view_init_error: false,
+            inv_one_code: false,
+            dense_key_bits: 0,
+            int_bits: 64,
+        };
+        let stop = meta.first_init_failure(&codes, Some(&fps)).unwrap();
+        assert_eq!((stop.at, stop.stop.inv), (2, 2));
+    }
+
+    #[test]
+    fn a_short_init_batch_is_refused() {
+        let err = eval_init(&[1, 2, 3], 1, 2, |_, n| Ok((vec![0; n], vec![0; n - 1]))).unwrap_err();
+        assert!(err.to_string().contains("partial batch"), "{err}");
     }
 }

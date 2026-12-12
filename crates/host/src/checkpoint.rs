@@ -782,16 +782,24 @@ fn ours(name: &str) -> bool {
     seq.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Creates `dir` and any missing parents, syncing each new directory's parent so its entry
+/// outlives a crash, and returns the directories it created, outermost first
+fn create_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
+    // each directory this creates is an entry in its parent, which must reach the disk too
+    let mut absent: Vec<PathBuf> =
+        dir.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
+    absent.reverse();
+    fs::create_dir_all(dir).map_err(|e| eyre!("{}: {e}", dir.display()))?;
+    for a in &absent {
+        let parent = a.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        sync_dir(parent).map_err(|e| eyre!("{}: {e}", parent.display()))?;
+    }
+    Ok(absent)
+}
+
 /// Takes `dir/lock` for this run, creating `dir` and any missing parents durably
 fn lock(dir: &Path, flag: &str) -> Result<File> {
-    let made = |e: std::io::Error| eyre!("{flag} {}: {e}", dir.display());
-    // each directory this creates is an entry in its parent, which must reach the disk too
-    let absent: Vec<&Path> = dir.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).collect();
-    fs::create_dir_all(dir).map_err(made)?;
-    for a in absent.iter().rev() {
-        let parent = a.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        sync_dir(parent).map_err(|e| eyre!("{flag} {}: {e}", parent.display()))?;
-    }
+    create_dirs(dir).map_err(|e| eyre!("{flag} {e}"))?;
 
     let path = dir.join(LOCK);
     let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| eyre!("{flag} {}: {e}", path.display()))?;

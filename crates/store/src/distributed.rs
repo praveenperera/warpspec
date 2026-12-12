@@ -47,6 +47,50 @@ impl<'a> Safety<'a> {
     }
 }
 
+/// Which failures of an expanded parent a late failure is: those of the parent and its
+/// successors, or the first one the parent found past its own capacity overflow, which follows
+/// every successor it kept
+#[repr(u32)]
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd)]
+pub enum Phase {
+    /// Found expanding the parent or checking its new successors
+    #[default]
+    Successors = 0,
+    /// Found past the parent's overflow, after every successor it kept
+    After = 1,
+}
+
+/// Where a failure found after a capacity overflow falls in the level's order. A rank meets
+/// its parents in frontier order, as the local spill loop does, and lower ranks come first
+#[repr(C)]
+#[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
+pub struct LateAt {
+    /// Rank that expanded the parent
+    pub rank: ShardId,
+    /// Failures of the parent or past its overflow
+    pub phase: Phase,
+    /// Parent's position in that rank's part of the level
+    pub parent: u64,
+}
+
+impl LateAt {
+    fn order(&self) -> (ShardId, u64, Phase) {
+        (self.rank, self.parent, self.phase)
+    }
+}
+
+impl Ord for LateAt {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        self.order().cmp(&other.order())
+    }
+}
+
+impl PartialOrd for LateAt {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
 /// A single reduction operand. Counts are per level, never cumulative
 #[repr(C)]
 #[derive(Default, Clone, Copy, Debug, Eq, PartialEq)]
@@ -61,13 +105,15 @@ pub struct LevelDelta {
     pub next_frontier_states: u64,
     /// Evaluation and model error bits
     pub faults: u64,
-    /// Errors after a capacity failure
+    /// Error bits of the first stopping failure after a capacity failure, zero for none
     pub late_faults: u64,
     /// Capacity errors, kept separate until model failures are known
     pub overflow_bits: u64,
+    /// Position of the first stopping failure after a capacity failure
+    pub late_at: LateAt,
     /// First failed invariant by configuration order
     pub inv: u32,
-    /// First failed invariant after overflow
+    /// Failed invariant of the first stopping failure after overflow
     pub late_inv: u32,
     /// Nonzero if a participant could not seal its next frontier
     pub blind: u32,
@@ -84,32 +130,57 @@ impl LevelDelta {
         self.next_frontier_states = self.next_frontier_states.saturating_add(other.next_frontier_states);
         self.faults |= other.faults;
         self.inv = first_failure(self.inv, other.inv);
-        self.late_faults |= other.late_faults;
-        self.late_inv = first_failure(self.late_inv, other.late_inv);
+        self.merge_late(other.late_at, Faults { err: other.late_faults, inv: other.late_inv });
         self.overflow_bits |= other.overflow_bits;
         self.blind |= other.blind;
         self.checkpoint_requested |= other.checkpoint_requested;
         self
     }
 
-    fn record(&mut self, f: Faults, late: bool) {
-        if late {
+    /// Keeps the earliest late failure. Only stopping failures are ever recorded, so a later
+    /// one never replaces an earlier one or adds its error bits, and parts of one parent's
+    /// failure found on several owners combine
+    fn merge_late(&mut self, at: LateAt, f: Faults) {
+        if f.err == 0 {
+            return;
+        }
+        if self.late_faults == 0 || at < self.late_at {
+            (self.late_at, self.late_faults, self.late_inv) = (at, f.err, f.inv);
+        } else if at == self.late_at {
             self.late_faults |= f.err;
             self.late_inv = first_failure(self.late_inv, f.inv);
-        } else {
-            self.faults |= f.err;
-            self.inv = first_failure(self.inv, f.inv);
+        }
+    }
+
+    fn record(&mut self, f: Faults) {
+        self.faults |= f.err;
+        self.inv = first_failure(self.inv, f.inv);
+    }
+
+    /// Records a failure found after this rank's overflow at `at`. As in the local spill loop,
+    /// only a failure that stops the run counts
+    fn record_late(&mut self, shape: &Shape, at: LateAt, f: Faults) {
+        if fails(shape, f) {
+            self.merge_late(at, f);
+        }
+    }
+
+    /// Records a failure of a parent expanded before this rank's overflow, or after it at `late`
+    fn record_at(&mut self, shape: &Shape, late: Option<LateAt>, f: Faults) {
+        match late {
+            Some(at) => self.record_late(shape, at, f),
+            None => self.record(f),
         }
     }
 
     fn stopping(&self, shape: &Shape) -> bool {
-        self.overflow_bits != 0 || (self.faults != 0 && (shape.check)(self.faults, self.inv).is_err())
+        self.overflow_bits != 0 || fails(shape, Faults { err: self.faults, inv: self.inv })
     }
 
     fn model_result(&self, shape: &Shape) -> Result<()> {
         let mut f = Faults { err: self.faults, inv: self.inv };
         if self.overflow_bits != 0 {
-            if f.err == 0 || (shape.check)(f.err, f.inv).is_ok() {
+            if !fails(shape, f) {
                 f.add(Faults { err: self.late_faults, inv: self.late_inv });
             }
             f.err |= self.overflow_bits;
@@ -128,6 +199,11 @@ impl LevelDelta {
         );
         Ok(())
     }
+}
+
+/// Whether `f` holds a failure that stops the run
+fn fails(shape: &Shape, f: Faults) -> bool {
+    f.err != 0 && (shape.check)(f.err, f.inv).is_err()
 }
 
 /// Optional ordering information for an orbit representative
@@ -159,8 +235,8 @@ pub enum Batch<K: FpKey> {
     Candidates {
         /// Whole states paired with their fingerprints
         data: Misses<K>,
-        /// True for successors of parents expanded after capacity overflow
-        late: bool,
+        /// For successors of a parent expanded after capacity overflow, that parent's place
+        late: Option<LateAt>,
         /// Optional order per candidate
         origins: Option<Vec<Origin>>,
     },
@@ -268,6 +344,11 @@ fn run<
     let (w, chunk) = (shape.w, eng.chunk().max(1));
     let rank = net.shard_id();
     ensure!(net.shards() == job.partition.shards() && rank < net.shards(), "inconsistent shard topology");
+    // Init's failures are reported in Init's order, which only per-state invariant checks give
+    ensure!(
+        resume.is_some() || shape.seed_checks == SeedChecks::Checked || eng.checks_new(),
+        "distributed search needs Init's invariants checked in Init's order, before the search or by check_new"
+    );
     let limit = (64 << 20) / chunk.saturating_mul(w).saturating_mul(8).max(1);
     let mut seed = resume.is_none();
     let mut state = if let Some(state) = resume {
@@ -316,12 +397,15 @@ fn run<
         eng.begin_level(totals.depth);
         let mut local = LevelDelta::default();
         if seed && rank == 0 {
-            local.record(shape.init_faults, false);
+            local.record(shape.init_faults);
             local.gen_all = shape.init_generated;
         }
         let mut owner = Owner { next: F::empty(w, chunk), delta: local, seed, rank };
         let mut overflow = false;
         let mut span = Span::new(chunk);
+        let mut init = InitOrder::default();
+        // this rank's parents in frontier order, which orders failures found past an overflow
+        let mut parent = 0u64;
         loop {
             let blocks = cur.read_batch(store, job.executor, limit)?;
             if blocks.is_empty() {
@@ -331,9 +415,11 @@ fn run<
                 ensure!(block.len().is_multiple_of(w), "partial state in frontier");
                 let mut words = block.as_slice();
                 while !words.is_empty() {
-                    let mut len = span.take(words.len() / w);
+                    // past an overflow each parent is a span of its own, so its failures keep
+                    // their place, as in the local spill loop, whose span stays one state there
+                    let mut len = if overflow { 1 } else { span.take(words.len() / w) };
                     let mut data = Misses::default();
-                    let late = overflow;
+                    let late = overflow.then_some(LateAt { rank, phase: Phase::Successors, parent });
                     loop {
                         match eng.expand(&words[..len * w], seed, &mut data)? {
                             Expanded::Done(c) => {
@@ -341,10 +427,13 @@ fn run<
                                     owner.delta.gen_all = owner.delta.gen_all.saturating_add(c.gen_all);
                                 }
                                 owner.delta.gen_in = owner.delta.gen_in.saturating_add(c.gen_in);
-                                owner.delta.record(c.expand, late);
-                                owner.delta.record(c.reached, late);
-                                owner.delta.record(c.late, true);
-                                span.succeeded(chunk);
+                                owner.delta.record_at(shape, late, c.expand);
+                                owner.delta.record_at(shape, late, c.reached);
+                                let last = parent.saturating_add(len as u64 - 1);
+                                owner.delta.record_late(shape, LateAt { rank, phase: Phase::After, parent: last }, c.late);
+                                if late.is_none() {
+                                    span.succeeded(chunk);
+                                }
                                 break;
                             }
                             Expanded::Overflow(o) => {
@@ -352,8 +441,8 @@ fn run<
                                 if len > 1 {
                                     len = span.take(len);
                                 } else if !eng.grow_level()? {
-                                    owner.delta.record(o.before, late);
-                                    owner.delta.record(o.after, true);
+                                    owner.delta.record_at(shape, late, o.before);
+                                    owner.delta.record_late(shape, LateAt { rank, phase: Phase::After, parent }, o.after);
                                     owner.delta.overflow_bits |= eng.overflow_bits().unwrap_or(shape.table_full);
                                     overflow = true;
                                     break;
@@ -363,6 +452,10 @@ fn run<
                         }
                     }
                     words = &words[len * w..];
+                    parent = parent.saturating_add(len as u64);
+                    if seed && shape.seed_checks == SeedChecks::Check {
+                        init.check(eng, shape, &data.words, late, &mut owner.delta)?;
+                    }
                     route(job.partition, net, data, w, late)?;
                     net.poll_recv(&mut |buf| owner.ingest(T::unpack(buf)?, job, eng, store))?;
                 }
@@ -409,7 +502,7 @@ fn route<K: FpKey>(
     net: &mut impl Transport<K>,
     data: Misses<K>,
     w: usize,
-    late: bool,
+    late: Option<LateAt>,
 ) -> Result<()> {
     ensure!(data.fps.len().checked_mul(w) == Some(data.words.len()), "candidate width mismatch");
     let mut destinations = std::collections::BTreeMap::<_, Misses<K>>::new();
@@ -436,6 +529,43 @@ fn route<K: FpKey>(
         }
     }
     Ok(())
+}
+
+/// Checks Init's new states in Init's order, as TLC's `DoInitFunctor` does, and stops at the
+/// first that fails: a later initial state never takes its place, even where it fails an
+/// earlier invariant in the configuration
+#[derive(Default)]
+struct InitOrder {
+    stopped: bool,
+}
+
+impl InitOrder {
+    fn check<K: FpKey>(
+        &mut self,
+        eng: &mut impl Engine<K>,
+        shape: &Shape,
+        words: &[u64],
+        late: Option<LateAt>,
+        delta: &mut LevelDelta,
+    ) -> Result<()> {
+        if self.stopped || words.is_empty() {
+            return Ok(());
+        }
+        let all = eng.check_new(words)?;
+        if !fails(shape, all) {
+            delta.record_at(shape, late, all);
+            return Ok(());
+        }
+        for state in words.chunks_exact(shape.w) {
+            let f = eng.check_new(state)?;
+            delta.record_at(shape, late, f);
+            if fails(shape, f) {
+                self.stopped = true;
+                return Ok(());
+            }
+        }
+        bail!("Init's states fail an invariant together but none fails alone")
+    }
 }
 
 struct Owner<F> {
@@ -479,14 +609,15 @@ impl<F> Owner<F> {
         if keys.is_empty() {
             return Ok(());
         }
-        if !*seed || shape.seed_checks == SeedChecks::Check {
-            delta.record(eng.check_new(&fresh)?, late);
+        // Init's new states were checked where they were found, in Init's order
+        if !*seed {
+            delta.record_at(shape, late, eng.check_new(&fresh)?);
         }
         // a stopped level needs no further writes, but every remaining batch
         // can still report a higher-priority failure. Rechecking is safe here
         // because packed safety models have no effects or orbit representatives
         // a late copy must not hide a regular candidate still in transit
-        if !late && !delta.stopping(shape) {
+        if late.is_none() && !delta.stopping(shape) {
             delta.distinct_added = delta.distinct_added.saturating_add(keys.len() as u64);
             store.insert_batch(keys)?;
             next.push(store, &fresh)?;

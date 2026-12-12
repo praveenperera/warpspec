@@ -4,7 +4,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
-use super::{rename, sync_dir};
+use super::{create_dirs, rename, sync_dir};
 use color_eyre::eyre::{Result, ensure};
 
 /// A streaming upload that reports durability errors explicitly
@@ -71,7 +71,9 @@ impl BlobStore for Local {
     fn put(&self, key: &str) -> Result<Box<dyn Writer>> {
         let path = self.path(key)?;
         let dir = path.parent().expect("object has a parent").to_owned();
-        fs::create_dir_all(&dir)?;
+        // `finish` syncs only the object's own directory, so a directory this creates must
+        // reach its parent on disk before the object can count as durable
+        create_dirs(&dir)?;
         let file = BufWriter::with_capacity(1 << 20, File::create(path)?);
         Ok(Box::new(LocalWriter { file, dir }))
     }
@@ -101,6 +103,27 @@ impl BlobStore for Local {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_new_namespace_directory_is_created_durably() -> Result<()> {
+        let root = std::env::temp_dir().join(format!("warpspec-blob-dirs-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let local = Local(root.join("ckpt"));
+        let mut w = local.put("gen-1/shard-0/visited.bin")?;
+        w.write_all(b"keys")?;
+        w.finish()?;
+        assert_eq!(fs::read(root.join("ckpt/gen-1/shard-0/visited.bin"))?, b"keys");
+        // another shard of the same generation creates only its own directory, and only once
+        let created = create_dirs(&root.join("ckpt/gen-1/shard-1"))?;
+        assert_eq!(created, [root.join("ckpt/gen-1/shard-1")]);
+        assert_eq!(create_dirs(&root.join("ckpt/gen-1/shard-1"))?, Vec::<PathBuf>::new());
+        // every missing level is created and synced in its parent, outermost first
+        let created = create_dirs(&root.join("other/a/b"))?;
+        assert_eq!(created, [root.join("other"), root.join("other/a"), root.join("other/a/b")]);
+        assert!(root.join("other/a/b").is_dir());
+        fs::remove_dir_all(&root)?;
+        Ok(())
+    }
 
     #[test]
     fn a_relative_manifest_syncs_the_current_directory() -> Result<()> {

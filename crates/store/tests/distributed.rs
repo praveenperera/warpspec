@@ -3,7 +3,7 @@
 use eyre::{Result, bail};
 use std::sync::{Barrier, Mutex};
 use warpspec_store::cset::Geo;
-use warpspec_store::distributed::{self, Batch, Boundary, Features, Job, LevelDelta, Safety, Transport};
+use warpspec_store::distributed::{self, Batch, Boundary, Features, Job, LateAt, LevelDelta, Phase, Safety, Transport};
 use warpspec_store::executor::Threads;
 use warpspec_store::fp::Fp128;
 use warpspec_store::partition::{Buckets, Partitioner};
@@ -101,13 +101,24 @@ fn key(n: u64) -> Fp128 {
 struct Graph {
     hot: KeyCache<Fp128>,
     faults: bool,
-    bad_state: Option<u64>,
+    /// States whose invariant check fails, with the invariant
+    bad: Vec<(u64, u32)>,
 }
 
 impl Graph {
     fn new(faults: bool) -> Self {
-        Self { hot: KeyCache::new(16).unwrap(), faults, bad_state: None }
+        Self { hot: KeyCache::new(16).unwrap(), faults, bad: Vec::new() }
     }
+}
+
+fn check_states(bad: &[(u64, u32)], words: &[u64]) -> Faults {
+    let mut f = Faults::default();
+    for &(state, inv) in bad {
+        if words.contains(&state) {
+            f.add(Faults { err: 1, inv });
+        }
+    }
+    f
 }
 
 impl Engine<Fp128> for Graph {
@@ -127,10 +138,10 @@ impl Engine<Fp128> for Graph {
         self.hot.flush(piece, f)
     }
     fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
-        if self.bad_state.is_some_and(|state| words.contains(&state)) {
-            return Ok(Faults { err: 1, inv: 1 });
-        }
-        Ok(Faults::default())
+        Ok(check_states(&self.bad, words))
+    }
+    fn checks_new(&self) -> bool {
+        true
     }
     fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses<Fp128>) -> Result<Expanded> {
         let mut c = Counts::default();
@@ -241,7 +252,7 @@ fn lost_spill_directory(init: &[u64]) -> Result<String> {
     std::fs::create_dir(&dir)?;
     let mut store = Store::for_keys(&Config { dir: dir.clone(), ram: 1 << 16 })?;
     let mut engine = Graph::new(true);
-    engine.bad_state = Some(6);
+    engine.bad = vec![(6, 1)];
     let boundary: Boundary<Frontier> = distributed::search(&job, &mut engine, &mut store, &mut endpoint, None)?;
     assert_eq!(boundary.width, 2);
     // the next write must open a local file in a directory that no longer exists
@@ -308,4 +319,163 @@ fn disk_runs_keep_both_words_through_fences_and_merges() -> Result<()> {
     let weighted = Buckets::weighted(&[1, 3], 2)?;
     assert_eq!((0..4).map(|n| weighted.owner(key(n))).collect::<Vec<_>>(), [0, 1, 1, 1]);
     Ok(())
+}
+
+/// An engine whose parents' expansions and states' invariant failures a test spells out
+#[derive(Default)]
+struct Script {
+    chunk: usize,
+    /// Parents whose successors overflow every expansion capacity
+    overflow: Vec<(u64, Overflowed)>,
+    /// Faults found expanding a parent
+    expand: Vec<(u64, Faults)>,
+    /// A parent's successors
+    successors: Vec<(u64, u64)>,
+    /// States whose invariant check fails, with the invariant
+    bad: Vec<(u64, u32)>,
+}
+
+impl Engine<Fp128> for Script {
+    fn chunk(&self) -> usize {
+        self.chunk
+    }
+    fn geo(&self) -> Geo {
+        Geo::new(16)
+    }
+    fn end_level(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn insert(&mut self, _: &[u64], _: &[Fp128]) -> Result<u64> {
+        Ok(0)
+    }
+    fn flush_hot(&mut self, _: u64, _: &mut dyn FnMut(Vec<Fp128>) -> Result<()>) -> Result<()> {
+        Ok(())
+    }
+    fn checks_new(&self) -> bool {
+        true
+    }
+    fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+        Ok(check_states(&self.bad, words))
+    }
+    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses<Fp128>) -> Result<Expanded> {
+        let mut c = Counts::default();
+        for &n in words {
+            let next: Vec<u64> = if seed {
+                vec![n]
+            } else {
+                if let Some(&(_, o)) = self.overflow.iter().find(|p| p.0 == n) {
+                    return Ok(Expanded::Overflow(o));
+                }
+                for &(_, f) in self.expand.iter().filter(|p| p.0 == n) {
+                    c.expand.add(f);
+                }
+                self.successors.iter().filter(|p| p.0 == n).map(|p| p.1).collect()
+            };
+            for state in next {
+                c.gen_in += 1;
+                c.gen_all += u64::from(!seed);
+                out.fps.push(key(state));
+                out.words.push(state);
+            }
+        }
+        Ok(Expanded::Done(c))
+    }
+}
+
+/// Runs a scripted search from `init` to exhaustion on each of `shards` ranks
+fn scripted(shards: usize, init: &[u64], script: impl Fn() -> Script + Sync) -> Vec<Result<SpillTotals, String>> {
+    let net = Network {
+        inbox: (0..shards).map(|_| Mutex::default()).collect(),
+        deltas: Mutex::new(vec![LevelDelta::default(); shards]),
+        sync: Barrier::new(shards),
+    };
+    let partition = Buckets::weighted(&vec![1; shards], 2).unwrap();
+    std::thread::scope(|scope| {
+        let workers: Vec<_> = (0..shards)
+            .map(|i| {
+                let (net, partition, script) = (&net, &partition, &script);
+                scope.spawn(move || {
+                    let shape = &Shape { init, init_generated: init.len() as u64, ..model() };
+                    let mut endpoint = Endpoint { net, rank: i as u32, pause: false };
+                    let job = Job {
+                        model: Safety::new(shape, Features::default()).unwrap(),
+                        partition,
+                        executor: &Threads(1),
+                        small_level: 0,
+                    };
+                    let mut store = Store::for_keys(&config()).unwrap();
+                    let result: Result<Boundary<Frontier>> =
+                        distributed::search(&job, &mut script(), &mut store, &mut endpoint, None);
+                    result.map(|b| b.totals).map_err(|e| e.to_string())
+                })
+            })
+            .collect();
+        workers.into_iter().map(|w| w.join().unwrap()).collect()
+    })
+}
+
+#[test]
+fn init_failures_follow_init_order_on_every_shard_count() {
+    // initial state 0 fails invariant 2 and state 1 invariant 1: TLC stops at state 0
+    for (shards, chunk) in [(1, 1), (1, 2), (2, 1), (2, 2)] {
+        let results = scripted(shards, &[0, 1], || Script { chunk, bad: vec![(0, 2), (1, 1)], ..Script::default() });
+        assert_eq!(results, vec![Err("bits 1, invariant 2".to_string()); shards], "{shards} shards, chunk {chunk}");
+    }
+    // a passing Init still seeds every state
+    let results = scripted(2, &[0, 1], || Script { chunk: 2, ..Script::default() });
+    assert_eq!(results, vec![Ok(SpillTotals { init: 2, gen_all: 2, gen_in: 2, distinct: 2, depth: 1, widest: 2 }); 2]);
+}
+
+#[test]
+fn the_first_failure_after_an_overflow_keeps_its_place() {
+    // parent 10 overflows and then fails invariant 2; parent 11, expanded after it, fails
+    // invariant 1 with another error bit, which must neither replace it nor add its bits
+    let after_overflow = || Script {
+        chunk: 1,
+        overflow: vec![(10, Overflowed { before: Faults::default(), after: Faults { err: 1, inv: 2 } })],
+        expand: vec![(11, Faults { err: 1 | 4, inv: 1 })],
+        ..Script::default()
+    };
+    // past parent 12's overflow, parent 13's successor fails invariant 3 on its owner before
+    // parent 14 fails invariant 1. The frontier keeps the keys' order, which is Init's here
+    let past_successor = || Script {
+        chunk: 4,
+        overflow: vec![(12, Overflowed::default())],
+        successors: vec![(13, 21)],
+        bad: vec![(21, 3)],
+        expand: vec![(14, Faults { err: 1 | 4, inv: 1 })],
+    };
+    for (init, script, expected) in [
+        (&[10, 11][..], &after_overflow as &(dyn Fn() -> Script + Sync), "bits 9, invariant 2"),
+        (&[12, 13, 14][..], &past_successor, "bits 9, invariant 3"),
+    ] {
+        assert_eq!(scripted(1, init, script), vec![Err(expected.to_string())]);
+        // the local spill loop stops with the same failure
+        let shape = Shape { init, init_generated: init.len() as u64, ..model() };
+        let local = spill::search(&mut script(), &shape, &config(), 1, false, None).unwrap_err();
+        assert_eq!(local.to_string(), expected);
+    }
+}
+
+#[test]
+fn late_failures_reduce_by_rank_and_parent_order() {
+    let late = |rank, parent, phase, err, inv| LevelDelta {
+        late_at: LateAt { rank, phase, parent },
+        late_faults: err,
+        late_inv: inv,
+        overflow_bits: 8,
+        ..Default::default()
+    };
+    let a = late(0, 5, Phase::After, 1, 3);
+    let b = late(0, 6, Phase::Successors, 1 | 4, 1);
+    let c = late(1, 0, Phase::Successors, 1, 1);
+    let d = late(0, 5, Phase::After, 2, 2);
+    for order in [[a, b, c, d], [d, c, b, a], [b, d, a, c]] {
+        let merged = order.iter().copied().fold(LevelDelta::default(), LevelDelta::merge);
+        assert_eq!((merged.late_at, merged.late_faults, merged.late_inv), (a.late_at, 3, 2));
+        assert_eq!(merged.check(&model()).unwrap_err().to_string(), "bits 11, invariant 2");
+    }
+    // a parent's own failures come before the failure past its overflow
+    let first = late(0, 5, Phase::Successors, 4, 0).merge(a);
+    assert_eq!((first.late_faults, first.late_inv), (4, 0));
 }
