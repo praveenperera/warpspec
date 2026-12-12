@@ -178,9 +178,11 @@ impl Script {
 /// Splits shell text into simple commands, each a list of words with quotes removed
 ///
 /// Quoted text stays inside one word, so `echo "cargo build"` is one command whose argument is
-/// `cargo build`. A command substitution (`$(...)` or backticks) outside single quotes is split
-/// into commands of its own, placed before the command that holds it. Heredoc bodies are not
-/// recognized and split as commands, which can only over-report
+/// `cargo build`. A command substitution (`$(...)` or backticks) outside single quotes, including
+/// one inside a parameter expansion such as `${V:-$(cargo -V)}`, is split into commands of its
+/// own, placed before the command that holds it. Redirections such as `2>/dev/null` or `&>log`
+/// are dropped with their targets, so they never pose as the command word. Heredoc bodies are
+/// not recognized and split as commands, which can only over-report
 fn simple_commands(text: &str) -> Vec<Vec<String>> {
     let chars: Vec<char> = text.chars().collect();
     let mut s = Splitter::default();
@@ -194,6 +196,11 @@ struct Splitter {
     out: Vec<Vec<String>>,
     command: Vec<String>,
     word: Option<String>,
+    /// Whether the current word has quoted or escaped text, so `"2">x` passes `2` as an argument
+    /// instead of naming a file descriptor
+    word_quoted: bool,
+    /// Whether the next word is a redirection's target, which is dropped from the command
+    redirect_target: bool,
 }
 
 impl Splitter {
@@ -206,13 +213,18 @@ impl Splitter {
     }
 
     fn end_word(&mut self) {
-        if let Some(w) = self.word.take() {
+        self.word_quoted = false;
+        if let Some(w) = self.word.take()
+            && !std::mem::take(&mut self.redirect_target)
+        {
             self.command.push(w);
         }
     }
 
     fn end_command(&mut self) {
         self.end_word();
+        // an operator with no target before the command ends names nothing to drop
+        self.redirect_target = false;
         if !self.command.is_empty() {
             self.out.push(std::mem::take(&mut self.command));
         }
@@ -229,6 +241,93 @@ impl Splitter {
         self.push_str("$(...)");
     }
 
+    /// Starts a redirection whose operator begins at `i`, returning the index after the
+    /// operator; `fd_prefix` is whether the current word may name its file descriptor, as `2`
+    /// does in `2>/dev/null`
+    fn redirection(&mut self, chars: &[char], i: usize, fd_prefix: bool) -> usize {
+        let fd = fd_prefix
+            && !self.redirect_target
+            && !self.word_quoted
+            && self.word.as_deref().is_some_and(names_fd);
+        if fd {
+            self.word = None;
+            self.word_quoted = false;
+        } else {
+            // also drops a target directly followed by another operator, as in `>a>b`
+            self.end_word();
+        }
+        let at = |k: usize| chars.get(i + k).copied();
+        let len = match (chars[i], at(1), at(2)) {
+            ('<', Some('<'), Some('<' | '-')) | ('&', Some('>'), Some('>')) => 3,
+            ('>', Some('>' | '|' | '&'), _) | ('<', Some('<' | '>' | '&'), _) | ('&', _, _) => 2,
+            _ => 1,
+        };
+        self.redirect_target = true;
+        i + len
+    }
+
+    /// Reads a parameter expansion whose text after `${` starts at `start`, keeping it in the
+    /// current word and splitting out the command substitutions inside it; `in_double` is
+    /// whether the expansion is inside double quotes, where single quotes are literal. Returns
+    /// the index after its closing `}`
+    fn parameter_expansion(&mut self, chars: &[char], start: usize, in_double: bool) -> usize {
+        self.push_str("${");
+        let mut depth = 1usize;
+        let mut quoted = false;
+        let mut i = start;
+        while i < chars.len() {
+            let c = chars[i];
+            let next = chars.get(i + 1).copied();
+            match c {
+                '\\' => {
+                    self.push(c);
+                    if let Some(n) = next {
+                        self.push(n);
+                    }
+                    i += 2;
+                    continue;
+                }
+                '\'' if !in_double && !quoted => {
+                    let end = find(chars, i + 1, '\'');
+                    let literal: String = chars[i..(end + 1).min(chars.len())].iter().collect();
+                    self.push_str(&literal);
+                    i = end + 1;
+                    continue;
+                }
+                '`' => {
+                    let end = backtick_end(chars, i + 1);
+                    self.substitution(&unescape_backticks(&chars[i + 1..end]));
+                    i = end + 1;
+                    continue;
+                }
+                '$' if next == Some('(') => {
+                    let end = paren_end(chars, i + 2);
+                    self.substitution(&chars[i + 2..end]);
+                    i = end + 1;
+                    continue;
+                }
+                '$' if next == Some('{') => {
+                    depth += 1;
+                    self.push_str("${");
+                    i += 2;
+                    continue;
+                }
+                '"' => quoted = !quoted,
+                '}' if !quoted => {
+                    depth -= 1;
+                    if depth == 0 {
+                        self.push(c);
+                        return i + 1;
+                    }
+                }
+                _ => {}
+            }
+            self.push(c);
+            i += 1;
+        }
+        i
+    }
+
     fn split(&mut self, chars: &[char]) {
         let mut i = 0;
         while i < chars.len() {
@@ -239,7 +338,10 @@ impl Splitter {
                     match next {
                         // a line continuation joins the lines
                         Some('\n') => {}
-                        Some(n) => self.push(n),
+                        Some(n) => {
+                            self.word_quoted = true;
+                            self.push(n);
+                        }
                         None => self.push('\\'),
                     }
                     i += 2;
@@ -248,6 +350,7 @@ impl Splitter {
                 '\'' => {
                     let end = find(chars, i + 1, '\'');
                     let quoted: String = chars[i + 1..end].iter().collect();
+                    self.word_quoted = true;
                     self.push_str(&quoted);
                     i = end + 1;
                     continue;
@@ -270,14 +373,20 @@ impl Splitter {
                 }
                 '$' if next == Some('{') => {
                     // a parameter expansion such as `${#ARR}` is part of the word
-                    let end = brace_end(chars, i + 2);
-                    let expansion: String = chars[i..(end + 1).min(chars.len())].iter().collect();
-                    self.push_str(&expansion);
-                    i = end + 1;
+                    i = self.parameter_expansion(chars, i + 2, false);
                     continue;
                 }
                 '#' if self.word.is_none() => {
                     i = find(chars, i, '\n');
+                    continue;
+                }
+                '>' | '<' => {
+                    i = self.redirection(chars, i, true);
+                    continue;
+                }
+                // `&>` and `&>>` redirect both streams; a lone `&` or `&&` ends the command
+                '&' if next == Some('>') => {
+                    i = self.redirection(chars, i, false);
                     continue;
                 }
                 '\n' | ';' | '&' | '|' | '(' | ')' => self.end_command(),
@@ -298,6 +407,7 @@ impl Splitter {
     fn double_quoted(&mut self, chars: &[char], start: usize) -> usize {
         // an empty `""` is still a word
         self.push_str("");
+        self.word_quoted = true;
         let mut i = start;
         while i < chars.len() {
             let c = chars[i];
@@ -329,12 +439,27 @@ impl Splitter {
                     i = end + 1;
                     continue;
                 }
+                '$' if next == Some('{') => {
+                    i = self.parameter_expansion(chars, i + 2, true);
+                    continue;
+                }
                 c => self.push(c),
             }
             i += 1;
         }
         i
     }
+}
+
+/// Whether `word`, written right before a redirection operator, names the file descriptor it
+/// redirects: a number, as in `2>`, or a `{name}` variable, as in `{fd}>`
+fn names_fd(word: &str) -> bool {
+    let digits = !word.is_empty() && word.bytes().all(|b| b.is_ascii_digit());
+    let var = word
+        .strip_prefix('{')
+        .and_then(|w| w.strip_suffix('}'))
+        .is_some_and(is_name);
+    digits || var
 }
 
 /// The index of the first `target` at or after `start`, or the end of the text
@@ -383,11 +508,6 @@ fn paren_end(chars: &[char], start: usize) -> usize {
     closing(chars, start, '(', ')')
 }
 
-/// The index of the `}` that closes a `${` opened before `start`, or the end of the text
-fn brace_end(chars: &[char], start: usize) -> usize {
-    closing(chars, start, '{', '}')
-}
-
 fn closing(chars: &[char], start: usize, open: char, close: char) -> usize {
     let mut depth = 1usize;
     let mut i = start;
@@ -420,9 +540,11 @@ fn closing(chars: &[char], start: usize, open: char, close: char) -> usize {
 
 /// Whether `word` is a `NAME=VALUE` assignment
 fn is_assignment(word: &str) -> bool {
-    let Some((name, _)) = word.split_once('=') else {
-        return false;
-    };
+    word.split_once('=').is_some_and(|(name, _)| is_name(name))
+}
+
+/// Whether `name` is a shell variable name
+fn is_name(name: &str) -> bool {
     let mut bytes = name.bytes();
     bytes
         .next()
@@ -448,14 +570,27 @@ fn skip_flags<'w>(mut words: &'w [String], takes_arg: &[&str]) -> &'w [String] {
     words
 }
 
+/// The last `/`-separated part of a command, so `/usr/bin/env` is `env`
+fn basename(command: &str) -> &str {
+    command.rsplit('/').next().unwrap_or(command)
+}
+
 /// The command a simple command runs and its arguments, past shell keywords, assignments and
-/// wrappers such as `env`; `None` when it runs nothing, such as `command -v cargo`
+/// wrappers such as `env` or `timeout`, bare or by path; `None` when it runs nothing, such as
+/// `command -v cargo`
 fn command_word(mut words: &[String]) -> Option<(&str, &[String])> {
     loop {
         let (first, tail) = words.split_first()?;
-        words = match first.as_str() {
-            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "nohup" => tail,
-            w if is_assignment(w) => tail,
+        if matches!(
+            first.as_str(),
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!"
+        ) || is_assignment(first)
+        {
+            words = tail;
+            continue;
+        }
+        words = match basename(first) {
+            "nohup" => tail,
             "env" => skip_flags(tail, &["-u", "--unset", "-C", "--chdir"]),
             "command" => {
                 let rest = skip_flags(tail, &[]);
@@ -467,7 +602,37 @@ fn command_word(mut words: &[String]) -> Option<(&str, &[String])> {
                 rest
             }
             "exec" => skip_flags(tail, &["-a"]),
-            "time" => skip_flags(tail, &[]),
+            "time" => skip_flags(tail, &["-o", "--output", "-f", "--format"]),
+            "nice" => skip_flags(tail, &["-n", "--adjustment"]),
+            // the first word past the flags is the duration
+            "timeout" => skip_flags(tail, &["-k", "--kill-after", "-s", "--signal"])
+                .get(1..)
+                .unwrap_or_default(),
+            "sudo" => skip_flags(
+                tail,
+                &[
+                    "-u",
+                    "--user",
+                    "-g",
+                    "--group",
+                    "-C",
+                    "--close-from",
+                    "-p",
+                    "--prompt",
+                    "-r",
+                    "--role",
+                    "-t",
+                    "--type",
+                    "-h",
+                    "--host",
+                    "-D",
+                    "--chdir",
+                    "-U",
+                    "--other-user",
+                    "-T",
+                    "--command-timeout",
+                ],
+            ),
             _ => return Some((first, tail)),
         };
     }
@@ -478,8 +643,7 @@ fn classify(words: &[String], out: &mut Vec<RustCommand>) {
     let Some((command, args)) = command_word(words) else {
         return;
     };
-    let name = command.rsplit('/').next().unwrap_or(command);
-    match name {
+    match basename(command) {
         "cargo" => out.push(RustCommand::Cargo),
         "rustup" => {
             let mut rest = args
@@ -1034,6 +1198,114 @@ jobs:
             "RUSTUP_HOME=/r env rustup install stable",
         ] {
             assert_eq!(cargo_steps(&[install, "cargo test"]), vec![], "{install}");
+        }
+    }
+
+    #[test]
+    fn redirections_never_pose_as_the_command_word() {
+        let runs = [
+            "2>/dev/null cargo test",
+            "2> /dev/null cargo test",
+            "&>/dev/null cargo test",
+            "&>> log cargo test",
+            "2>&1 cargo test",
+            "<input cargo test",
+            ">>log cargo test",
+            ">|log cargo test",
+            "<<< \"hi\" cargo test",
+            "{fd}>log cargo test",
+            ">out.log RUSTFLAGS=\"-D warnings\" cargo test",
+            "2>/dev/null env FOO=1 cargo test",
+            ">$(echo out) cargo test",
+            ">a>b 2>&- cargo test",
+            "make 2>&1 >log; cargo test",
+            "echo hi >&2 && cargo test",
+        ];
+        for script in runs {
+            assert_eq!(cargo_steps(&[script]).len(), 1, "{script}");
+        }
+        // a substitution in a target still runs, before the command it redirects
+        assert_eq!(cargo_steps(&[">$(cargo --version) echo"]).len(), 1);
+        let quiet = [
+            r#"2>/dev/null echo "cargo test""#,
+            r#"echo "2>/dev/null" cargo"#,
+            "echo \\>x cargo",
+            "\"2\">x echo cargo",
+            "echo cargo 2>&1 | tee log",
+            "echo >cargo",
+            "echo 2> cargo",
+            "echo &>cargo test",
+        ];
+        for script in quiet {
+            assert_eq!(cargo_steps(&[script]), vec![], "{script}");
+        }
+        // a redirected install still installs
+        assert_eq!(
+            cargo_steps(&["2>&1 rustup toolchain install stable >log && cargo test"]),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn substitutions_inside_parameter_expansions_run() {
+        let runs = [
+            "version=${VERSION:-$(cargo --version)}",
+            r#"echo "${VERSION:-$(cargo --version)}""#,
+            "x=${A:-${B:-$(cargo --version)}}",
+            "x=${A:-`cargo --version`}",
+            r#"x="${A:-"$(cargo --version)"}""#,
+            r#"x="${A:-'$(cargo --version)'}""#,
+        ];
+        for script in runs {
+            assert_eq!(cargo_steps(&[script]).len(), 1, "{script}");
+        }
+        let quiet = [
+            r#"echo "${#ARR}""#,
+            r#"echo "${VAR:-cargo}""#,
+            "echo ${VAR:-cargo test}",
+            "x=${A:-'$(cargo --version)'}",
+            r#"x=${A:-\$(cargo --version)}"#,
+            "${CARGO:-echo} hi",
+        ];
+        for script in quiet {
+            assert_eq!(cargo_steps(&[script]), vec![], "{script}");
+        }
+        // the word after the expansion is still an argument of the same command
+        assert_eq!(cargo_steps(&["echo ${A:-}} cargo"]), vec![]);
+    }
+
+    #[test]
+    fn timeout_sudo_and_nice_run_the_command_they_wrap() {
+        let runs = [
+            "timeout 10m cargo test",
+            "timeout -k 5s --signal TERM --preserve-status 60 cargo test",
+            "timeout --signal=KILL 30 env FOO=1 cargo test",
+            "timeout -- 30 cargo test",
+            "/usr/bin/timeout 10m cargo test",
+            "/usr/bin/env FOO=1 cargo test",
+            "sudo -u runner -E cargo test",
+            "sudo FOO=1 cargo test",
+            "nice -n 10 cargo test",
+            "nice --adjustment=5 cargo test",
+            "nice -5 timeout 1h sudo cargo test",
+            "/usr/bin/time -o t.log cargo test",
+        ];
+        for script in runs {
+            assert_eq!(cargo_steps(&[script]).len(), 1, "{script}");
+        }
+        for script in [
+            "timeout 10m echo cargo test",
+            "timeout 10m",
+            "sudo -u cargo echo hi",
+            "nice -n 10 echo cargo",
+        ] {
+            assert_eq!(cargo_steps(&[script]), vec![], "{script}");
+        }
+        for install in [
+            "timeout 10m rustup toolchain install stable && cargo test",
+            "sudo -u runner rustup install stable && cargo test",
+        ] {
+            assert_eq!(cargo_steps(&[install]), vec![], "{install}");
         }
     }
 
