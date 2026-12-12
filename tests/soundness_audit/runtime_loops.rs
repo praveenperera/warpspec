@@ -140,6 +140,34 @@ Next == UNCHANGED <<s, k>> /\
     );
 }
 
+/// TLC 2.19 raises the function-domain error (exit 75) even when helper `P` was first staged
+/// earlier under a guard before the wide-set runtime loop
+#[test]
+fn a_runtime_loop_restages_memoized_helpers_with_ordered_checks() {
+    let spec = r#"
+---- MODULE M ----
+EXTENDS Naturals, TLC
+VARIABLES s, k, j
+TypeOK == s \subseteq 1..300 /\ k \in 0..1 /\ j \in 1..2
+Init == s = {2} /\ k = 0 /\ j = 2
+P == (j = 1 => Assert(k = 1, "first")) /\
+     ([i \in {1} |-> TRUE][j]) /\
+     Assert(k = 1, "last")
+Next == UNCHANGED <<s, k, j>> /\
+        (k = 1 => P) /\
+        \A x \in s : x + k < 500 /\ P
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    assert_verdict(
+        "runtime loop memoized helper check order",
+        spec,
+        cfg,
+        &[],
+        Verdict::ErrorTrace(75, "s", &["{2}"]),
+    );
+}
+
 /// TLC 2.19: 1 distinct state, 2 generated; a rejected loop attempt restores function
 /// normalization tracking before member-by-member fallback
 #[test]
