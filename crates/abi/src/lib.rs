@@ -55,11 +55,13 @@ pub const ENTRY_SYMBOL: &str = "warpspec_model_vtable";
 /// Fixed state widths, in 64-bit words, that the dynamic CPU drivers are instantiated for.
 pub const WIDTHS: &[usize] = &[
     1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 20, 24, 32, 48, 64, 80, 96, 128, 192,
-    256, 384, 512,
+    256, 384, 512, 768, 1024, 1536, 2048,
 ];
 
-/// Maximum supported state width in 64-bit words (4 KiB per state).
-pub const MAX_WORDS: usize = 512;
+/// Maximum supported state width in 64-bit words (16 KiB per state). A state lives by value on
+/// a search worker's stack, a few copies a frame, so the cap keeps those frames well inside a
+/// default 2 MiB thread stack
+pub const MAX_WORDS: usize = 2048;
 
 #[cfg(test)]
 mod tests {
