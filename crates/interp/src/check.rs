@@ -148,6 +148,10 @@ pub enum Verdict {
         /// Whether TLC's liveness step on the state it was expanding left its replay of the
         /// state to run, which decides the exit
         keep_call_stack: KeepCallStack,
+        /// The error came before Next generated any successor of the state, with deadlock
+        /// checking, so TLC checked the state for a deadlock too, which without `-continue`
+        /// prints nothing more but runs the POSTCONDITIONs over the trace to it
+        then_deadlocked: bool,
     },
     /// Evaluating the named liveness atom raised an error TLC raises too, as its liveness
     /// step checked the temporal PROPERTYs and the fairness on a state it expanded: TLC
@@ -567,12 +571,21 @@ pub enum Stop {
     /// The cfg does not parse, or names what the spec does not define
     Config(String),
     /// The search kept more distinct states than `--slots` allows, where a fixed fingerprint
-    /// table of that many slots fills
-    TableFull,
+    /// table of that many slots fills, with what it printed before then
+    TableFull(Printed),
     /// The search, or a value evaluation builds, would pass the memory its [`MemoryLimit`]
     /// lets it hold, or an allocation for either failed, or the interpreter's thread could not
     /// get its stack
     Memory(String),
+}
+
+/// The lines a search printed before it stopped, startup's first
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Printed {
+    /// Each print's values, in the order they printed
+    pub prints: Vec<Vec<String>>,
+    /// How many of `prints`, from the first, startup printed before any search
+    pub startup: usize,
 }
 
 impl Stop {
@@ -585,7 +598,7 @@ impl Stop {
             | Stop::Spec(m)
             | Stop::Config(m)
             | Stop::Memory(m) => m,
-            Stop::TableFull => "table full",
+            Stop::TableFull(_) => "table full",
         }
     }
 }
@@ -921,7 +934,7 @@ pub fn run<F: FnMut(Progress)>(
     // evaluation that stopped short of the memory it may hold stopped for it, whatever it
     // was evaluating and whatever caught the fault on the way out
     if let Some(why) = m.memory.stopped()
-        && !matches!(r, Err(Stop::TableFull))
+        && !matches!(r, Err(Stop::TableFull(_)))
     {
         return Err(Stop::Memory(why));
     }
@@ -1376,8 +1389,14 @@ fn run_with<'a, F: FnMut(Progress)>(
         let mut publish = progress(&m.prints.borrow(), under_symmetry.as_ref());
         s.search(&mut publish)
     };
+    // a full table stops the search as the compiled checker's does, which keeps what it
+    // printed before then
     if s.full {
-        return Err(Stop::TableFull);
+        let startup = m.startup_prints();
+        return Err(Stop::TableFull(Printed {
+            prints: m.prints.take(),
+            startup,
+        }));
     }
     // `run` reports a stop short of the memory the search may hold
     if let Some(why) = s.limit.take() {
@@ -2101,6 +2120,8 @@ struct Broken {
     /// The successor TLC traces after `from`, `None` where Next left a variable unassigned,
     /// with its action; none for an error evaluating Next itself
     successor: Option<(Rc<[Option<Value>]>, Label)>,
+    /// TLC checks `from` for a deadlock once the error returns ([`Search::raised_first`])
+    then_deadlocked: bool,
 }
 
 /// What checking an initial state found
@@ -2631,6 +2652,18 @@ impl<'m, 'p> Search<'m, 'p> {
             || self.limits.cancel.as_ref().is_some_and(Cancel::cancelled)
     }
 
+    /// Whether TLC checks a state for a deadlock once the error expanding it returns: with
+    /// deadlock checking, where Next generated none of its `count` successors before the
+    /// error (`Worker.run` compares `statesGenerated` after `doNextFailed`). An incomplete
+    /// successor or a constraint's error comes after TLC generated the successor
+    fn raised_first(&self, count: u64, cause: NextCause) -> bool {
+        count == 0
+            && self.prog.check_deadlock
+            && self.checks == Checks::All
+            && cause.pruner().is_none()
+            && cause != NextCause::Incomplete
+    }
+
     /// Stops the search past its limits
     fn within_limits(&mut self) -> R<()> {
         let why = match self.limits.max_distinct {
@@ -3141,22 +3174,17 @@ impl<'m, 'p> Search<'m, 'p> {
                 (Fault::Assert(why), _) => (why, NextCause::Assert),
             };
             let successor = f.partial.map(|p| (Rc::from(p.vars), p.label));
+            let then_deadlocked = self.raised_first(count, cause);
             let broken = Failure::Next(Broken {
                 from: i,
                 action: f.action.clone(),
                 message,
                 cause,
                 successor,
+                then_deadlocked,
             });
-            // TLC's -continue checks the state for a deadlock once `doNextFailed` returns, and
-            // stops at it where Next generated no successor before the error: an incomplete
-            // successor or a constraint's error comes after TLC generated the successor
-            let deadlock_after = self.cont.is_some()
-                && count == 0
-                && self.prog.check_deadlock
-                && self.checks == Checks::All
-                && cause.pruner().is_none()
-                && cause != NextCause::Incomplete;
+            // TLC's -continue stops at that deadlock, after the error
+            let deadlock_after = self.cont.is_some() && then_deadlocked;
             if self.cont.is_some() {
                 let (_, trace) = self.failed(broken)?;
                 let mut snap = self.stats.clone();
@@ -3274,20 +3302,22 @@ impl<'m, 'p> Search<'m, 'p> {
             return self.failed_after(f, replay).map(Some);
         }
         if count == 0 && self.prog.check_deadlock && self.checks == Checks::All {
+            // TLC's -continue stops at the first deadlock, so no later queued state runs Next
+            // or prints
             if self.cont.is_some() {
                 let trace = self.render(&self.path(&At::Kept(i)), Head::Deadlock)?;
                 let d = self.nodes[i as usize].level;
                 let mut snap = self.stats.clone();
                 snap.depth = self.depth();
-                if let Some(cont) = &mut self.cont {
-                    cont.record(
-                        crate::diag::ContinueKind::Deadlock,
-                        d,
-                        (depth, at as u64, 0),
-                        Some(snap),
-                        || Some(trace),
-                    );
-                }
+                let mut cont = self.cont.take().expect("checked Some");
+                cont.record(
+                    crate::diag::ContinueKind::Deadlock,
+                    d,
+                    (depth, at as u64, 0),
+                    Some(snap),
+                    || Some(trace),
+                );
+                return Ok(Some((Verdict::Continued(cont.finish()), None)));
             } else {
                 if let Some(w) = &mut self.dump {
                     w.stop();
@@ -3871,6 +3901,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                 message,
                                 cause,
                                 successor: Some((partial_vars, lbl)),
+                                then_deadlocked: false,
                             })),
                             i,
                         ));
@@ -4287,6 +4318,7 @@ impl<'m, 'p> Search<'m, 'p> {
                     }
                     _ => None,
                 };
+                let then_deadlocked = self.raised_first(pr.count, b.cause);
                 early_stop = Some(EarlyStop::Failure(
                     Box::new(Failure::Next(Broken {
                         from: i,
@@ -4294,6 +4326,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         message: b.message,
                         cause: b.cause,
                         successor,
+                        then_deadlocked,
                     })),
                     i,
                 ));
@@ -4999,6 +5032,8 @@ impl<'m, 'p> Search<'m, 'p> {
                 message,
                 cause,
                 successor: Some((t.iter().cloned().map(Some).collect(), act.label())),
+                // a constraint's error comes after TLC generated the successor
+                then_deadlocked: false,
             })))
         };
         let kept = match self.judge(Some(s), t.st(), depth, known) {
@@ -5570,6 +5605,7 @@ impl<'m, 'p> Search<'m, 'p> {
                                 KeepCallStack::Kept
                             }
                         },
+                        then_deadlocked: b.then_deadlocked,
                     },
                     Some(t),
                 )

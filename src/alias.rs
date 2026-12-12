@@ -16,7 +16,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::generator::{After, AfterCheck, EvalFailure};
-use crate::outcome::{Stop, StopKind, Verdict};
+use crate::outcome::{Found, Stop, StopKind, StopTotals, Verdict};
 use crate::report::{Draft, ViewError};
 
 /// What the report says about the ALIAS
@@ -170,6 +170,36 @@ fn findings(
     (warnings, (!errors.is_empty()).then(|| errors.join(". ")))
 }
 
+/// The failures whose traces print beside the verdict's own: the false invariants TLC's
+/// `-continue` reported before the stop it stops at, then a continued search's failures
+fn found_traces<'a>(draft: &'a Draft, verdict: &'a Verdict) -> impl Iterator<Item = &'a Found> {
+    let before = match &draft.stopped_bfs {
+        Some(StopTotals::Interrupted(stop)) => stop.before.as_slice(),
+        _ => &[],
+    };
+    let found = match verdict {
+        Verdict::Violations { found, .. } => found.all(),
+        _ => &[],
+    };
+    before.iter().chain(found)
+}
+
+/// [`found_traces`], to rewrite, in the same order
+fn found_traces_mut<'a>(
+    stopped: &'a mut Option<StopTotals>,
+    verdict: &'a mut Verdict,
+) -> impl Iterator<Item = &'a mut Found> {
+    let before = match stopped {
+        Some(StopTotals::Interrupted(stop)) => stop.before.as_mut_slice(),
+        _ => &mut [],
+    };
+    let found = match verdict {
+        Verdict::Violations { found, .. } => found.all_mut(),
+        _ => &mut [],
+    };
+    before.iter_mut().chain(found)
+}
+
 /// The states of every trace in `draft` and `verdict`, in the order the rewrites take them
 fn request(draft: &Draft, verdict: &Verdict) -> Request {
     let mut req = Request::default();
@@ -180,11 +210,9 @@ fn request(draft: &Draft, verdict: &Verdict) -> Request {
         let (steps, next) = lasso_steps(l);
         req.behavior(&steps, next);
     }
-    if let Verdict::Violations { found, .. } = verdict {
-        for f in found.all() {
-            if let Some(t) = &f.trace {
-                req.behavior(&trace_steps(t), None);
-            }
+    for f in found_traces(draft, verdict) {
+        if let Some(t) = &f.trace {
+            req.behavior(&trace_steps(t), None);
         }
     }
     req
@@ -220,6 +248,7 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) -> Result
                     draft.trace.clone(),
                     draft.lasso_trace.clone(),
                     draft.trace_text.clone(),
+                    draft.stopped_bfs.clone(),
                     verdict.clone(),
                 );
                 let mut found = Vec::new();
@@ -238,7 +267,13 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) -> Result
                                 .is_some_and(|s| !s.ends_with('\n'));
                     }
                     Err(e) => {
-                        (draft.trace, draft.lasso_trace, draft.trace_text, *verdict) = saved;
+                        (
+                            draft.trace,
+                            draft.lasso_trace,
+                            draft.trace_text,
+                            draft.stopped_bfs,
+                            *verdict,
+                        ) = saved;
                         report.error = Some(format!(
                             "ALIAS {} could not be applied to the trace: {e}; the trace prints the states' variables",
                             run.name
@@ -385,7 +420,11 @@ pub fn apply_view(
             }
         }
     }
-    let saved = (draft.trace_text.clone(), verdict.clone());
+    let saved = (
+        draft.trace_text.clone(),
+        draft.stopped_bfs.clone(),
+        verdict.clone(),
+    );
     let mut at = 0;
     let mut blocks = |n: usize| -> Vec<String> {
         let b = results[at..at + n]
@@ -428,19 +467,17 @@ pub fn apply_view(
             let b = blocks(lasso_steps(l).0.len());
             through(&mut draft.trace_text, b)?;
         }
-        if let Verdict::Violations { found, .. } = &mut *verdict {
-            for f in found.all_mut() {
-                if let Some(t) = &f.trace {
-                    let b = blocks(trace_steps(t).len());
-                    through(&mut f.trace_text, b)?;
-                }
+        for f in found_traces_mut(&mut draft.stopped_bfs, verdict) {
+            if let Some(t) = &f.trace {
+                let b = blocks(trace_steps(t).len());
+                through(&mut f.trace_text, b)?;
             }
         }
         Ok(())
     };
     let rewritten = rewrite();
     if let Err(e) = rewritten {
-        (draft.trace_text, *verdict) = saved;
+        (draft.trace_text, draft.stopped_bfs, *verdict) = saved;
         return unprinted(e, draft, verdict);
     }
     draft.trace_bare_end = bare_end;
@@ -521,17 +558,15 @@ fn rewrite_all(
         }
         rewrite_text(&mut draft.trace_text, &blocks)?;
     }
-    if let Verdict::Violations { found: v, .. } = verdict {
-        for f in v.all_mut() {
-            if let Some(t) = f.trace.as_mut() {
-                let blocks = rewrite_steps(
-                    t.as_array_mut().into_iter().flatten(),
-                    results,
-                    &mut at,
-                    found,
-                );
-                rewrite_text(&mut f.trace_text, &blocks)?;
-            }
+    for f in found_traces_mut(&mut draft.stopped_bfs, verdict) {
+        if let Some(t) = f.trace.as_mut() {
+            let blocks = rewrite_steps(
+                t.as_array_mut().into_iter().flatten(),
+                results,
+                &mut at,
+                found,
+            );
+            rewrite_text(&mut f.trace_text, &blocks)?;
         }
     }
     Ok(())

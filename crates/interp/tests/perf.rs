@@ -132,6 +132,7 @@ fn constraint_asked_before_the_successor_is_built_answers_as_tlc() {
                 .into(),
             cause: NextCause::ConstraintAssert(Pruner::Constraint),
             keep_call_stack: KeepCallStack::Kept,
+            then_deadlocked: false,
         }
     );
     assert_eq!((d, g), (6, 11));

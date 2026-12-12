@@ -1566,10 +1566,11 @@ Post == PrintT(<<"AFTER", TLCGet("distinct")>>)
             );
         }
     }
-    // TLC finds Plain true everywhere and Late false at x = 4 (exit 12; 13 generated, 12
-    // distinct), but the compiled Plain leaves the encoding at x = 2, which no wider layout
-    // holds. That is where the ordered replay places the first stop it cannot judge, so the
-    // check stops there rather than answer past it
+    // TLC's -continue finds Late false at x = 4 on both cycles and Plain false at x = 2 on
+    // the second, once f is empty, then runs the POSTCONDITION and exits 0 (13 generated, 12
+    // distinct). The compiled Plain leaves the encoding at x = 2 on the first cycle, which no
+    // wider layout holds. That is where the ordered replay places the first stop it cannot
+    // judge, so the check stops there with exit 1 rather than answer past it
     let (p, c) = model("Next", "Plain");
     let (code, v) = check(&p, &c, "jit", &opts);
     assert_eq!(code, Some(1), "{v}");

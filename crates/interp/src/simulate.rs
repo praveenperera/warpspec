@@ -512,6 +512,7 @@ fn run_inner<'a>(
                                 cause,
                                 // the simulator runs no liveness step
                                 keep_call_stack: KeepCallStack::Kept,
+                                then_deadlocked: false,
                             },
                             stats: SimStats {
                                 traces_completed,
@@ -792,6 +793,7 @@ fn step_failure(
                     message: f.message().to_string(),
                     cause,
                     keep_call_stack: KeepCallStack::Kept,
+                    then_deadlocked: false,
                 },
                 render_sim_trace(
                     prog,

@@ -211,6 +211,11 @@ pub struct Draft {
     pub view_error: Option<ViewError>,
     /// The error TLC raises printing the counterexample, after the states before its last
     pub rebuild: Option<Rebuild>,
+    /// The error computing a successor the check stopped on came before Next generated any
+    /// successor of the state, with deadlock checking, so TLC checked that state for a
+    /// deadlock too, which without `-continue` prints nothing more but runs the
+    /// POSTCONDITIONs over the trace to it
+    pub then_deadlocked: bool,
     /// The check ran with `--continue`, so the JSON report lists every failure
     pub continue_search: bool,
     /// What a `--dfid` search counted before a failure stopped it, which TLC reports
@@ -289,6 +294,7 @@ impl Draft {
             trace_bare_end: false,
             view_error: None,
             rebuild: None,
+            then_deadlocked: false,
             continue_search: false,
             startup_prints: 0,
             stopped_dfid: None,
@@ -316,6 +322,20 @@ impl Draft {
         self.trace = None;
         self.lasso_trace = None;
         self.trace_text = None;
+    }
+
+    /// Drops every trace the report would show, the verdict's own and those of the failures a
+    /// continued search found, once nothing after the search reads them
+    pub fn hide_traces(&mut self, verdict: &mut Verdict) {
+        self.clear_trace();
+        if let Some(crate::outcome::StopTotals::Interrupted(stop)) = &mut self.stopped_bfs {
+            for f in &mut stop.before {
+                (f.trace, f.trace_text) = (None, None);
+            }
+        }
+        if let Verdict::Violations { found, .. } = verdict {
+            found.clear_traces();
+        }
     }
 
     /// Puts what startup printed before any search in `prints`, which a stopped report keeps
@@ -368,6 +388,7 @@ impl Draft {
         self.clear_trace();
         self.trace_bare_end = false;
         self.rebuild = None;
+        self.then_deadlocked = false;
         self.view_error = None;
         self.stopped_bfs = None;
         self.alias = None;
@@ -721,7 +742,7 @@ impl Report {
             }
             // TLC printed the error computing the deadlocked state's successors first
             if let Some(e) = &stop.raised {
-                println!("Error: {}", describe(&Verdict::Error(e.clone())));
+                println!("{}", describe(&Verdict::Error(e.clone())));
             }
         }
         if let Some(a) = &self.draft.alias {
@@ -810,9 +831,16 @@ impl Report {
                         println!("No counterexample trace: {e}");
                     }
                 }
-                // a state can fail in more than one way, so the kinds' states are not summed
+                // a state can fail in more than one way, so the kinds' states are not summed;
+                // an error inside Init stops TLC before it expands any initial state
+                let in_init = found.init_stop().is_some();
                 println!(
-                    "Model checking completed. Found {} kind{} of error:",
+                    "Model checking {}. Found {} kind{} of error:",
+                    if in_init {
+                        "stopped in Init"
+                    } else {
+                        "completed"
+                    },
                     found.all().len(),
                     plural(found.all().len() as u64)
                 );
@@ -828,7 +856,7 @@ impl Report {
                         "The search skipped the successors it could not build, so these totals cover only the states it reached."
                     );
                 }
-                print_totals(stats);
+                print_totals_queued(stats, if in_init { stats.distinct } else { 0 });
             }
             Verdict::Violated { .. }
             | Verdict::Deadlock
@@ -949,8 +977,13 @@ fn print_stats(s: &Stats) {
 
 /// TLC's closing totals for a search that ran to the end
 fn print_totals(s: &Stats) {
+    print_totals_queued(s, 0);
+}
+
+/// TLC's closing totals with `queue` states left to expand
+fn print_totals_queued(s: &Stats, queue: u64) {
     println!(
-        "{} states generated, {} distinct states found, 0 states left on queue.",
+        "{} states generated, {} distinct states found, {queue} states left on queue.",
         s.generated, s.distinct
     );
     println!(

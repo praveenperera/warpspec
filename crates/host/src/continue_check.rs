@@ -22,7 +22,7 @@ use warpspec_store::packed::{Block, Packer};
 
 use super::{ERR_TABLE_FULL, Totals, check_err};
 use crate::check_order::{
-    CheckMode, ContinueFailure as Failure, ContinueInitEnd as InitEnd, OrderedStep,
+    CheckMode, ContinueFailure as Failure, ContinueInitEnd as InitEnd, FirstMet, OrderedStep,
     OrderedStop, PrunedCheck, SafetyStop, StepConfig, is_continue_fatal as fatal,
     rank_continue as rank, scan_invariants, walk_init_continue,
 };
@@ -533,7 +533,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
         && let Some(stop) = crate::generated::exploring_again::<P, _>(1, |_| stopping_totals::<P>(inline, deadlock, t.trace_limit, &mut candidates))
         && kinds.iter().any(|k| k.failures.iter().any(|(f, _)| *f == stop.failure))
     {
-        for (k, v) in kinds.iter().zip(violations.iter_mut()) {
+        for (i, (k, v)) in kinds.iter().zip(violations.iter_mut()).enumerate() {
             let placed = if k.failures.iter().any(|(f, _)| *f == stop.failure) {
                 v["stopped_bfs"] = stop.totals.clone();
                 if !t.no_trace {
@@ -556,11 +556,23 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
                 }
                 "stop"
             } else if k.failures.iter().any(|(f, _)| stop.before.contains(f)) {
+                if !t.no_trace && stop.traced_before.contains(&i) {
+                    v["before_trace"] = json!(true);
+                }
                 "before"
             } else {
                 "after"
             };
             v["tlc_cutoff"] = json!(placed);
+        }
+        // TLC reports the false invariants before its stop in the order it met them, which
+        // the kinds' rank order need not be, so those take their slots in that order
+        let met = |k: &Kind<P::St>| k.failures.iter().filter_map(|(f, _)| stop.before.position(f)).min();
+        let slots: Vec<usize> = (0..kinds.len()).filter(|&i| violations[i]["tlc_cutoff"] == "before").collect();
+        let mut ordered: Vec<(usize, Value)> = slots.iter().map(|&i| (met(&kinds[i]).unwrap_or(usize::MAX), violations[i].take())).collect();
+        ordered.sort_by_key(|(at, _)| *at);
+        for (&i, (_, v)) in slots.iter().zip(ordered) {
+            violations[i] = v;
         }
     }
     let mut out = summary::<P>("cpu", &tot, secs, extra);
@@ -588,8 +600,12 @@ struct StopTotals {
     /// The first failing build's own site, independent of the grouped overflow trace
     build: Option<Value>,
     totals: Value,
-    /// The false invariants TLC's -continue met before it stopped, which it reports
-    before: BTreeSet<Failure>,
+    /// The false invariants TLC's -continue met before it stopped, which it reports in the
+    /// order it met them
+    before: FirstMet<Failure>,
+    /// The kinds, by their place in the report, whose trace to one of `before` the replay
+    /// walked in TLC's order to the first state that broke it
+    traced_before: Vec<usize>,
     /// The kept successor whose invariant raised the error it stopped at
     /// (`{"tla", "level"}`), if that is how it stopped
     state: Option<Value>,
@@ -615,7 +631,8 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64, candidates
     let mut cur = Vec::new();
     // TLC's -continue checks every invariant on an initial state in Init's order, kept or
     // pruned, and any that fails to evaluate stops it inside Init
-    let mut before = BTreeSet::new();
+    let mut before = FirstMet::default();
+    let mut traced_before = Vec::new();
     for (at, item) in crate::init_order::items::<P>() {
         crate::init_order::start_through::<P>(at);
         let mut init_fatal = false;
@@ -665,12 +682,21 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64, candidates
             step.begin_state(*s, p as u32);
             let from = ExpandFrom::now::<P>();
             let start = step.next.len();
+            let kept_from = step.nonfatal_kept.len();
             let n = P::successors(s, inline, &mut step);
             if step.uncounted_fork {
                 return None;
             }
             let action = step.continue_build(s, &from);
             step.finish_state(s, n, &from);
+            // a trace to a false invariant is TLC's where its states were each first found
+            // from the one before, ending at the first state in TLC's order to break it
+            for (code, t) in &step.nonfatal_kept[kept_from..] {
+                let f = Failure::Invariant(*code);
+                if !before.contains(&f) {
+                    traced_before.extend(candidates.iter().filter(|c| c.matches(depth, s, f, Some(t), None)).map(|c| c.kind));
+                }
+            }
             if let Some(OrderedStop::Safety(sstop)) = step.stop {
                 let failure = match sstop {
                     SafetyStop::Invariant(c) => Failure::Invariant(c),
@@ -695,7 +721,7 @@ fn stopping_totals<P: Spec>(inline: bool, deadlock: bool, limit: u64, candidates
                 let traced = candidates.iter().any(|c| c.matches(depth, s, failure, step.stop_state.as_ref(), action));
                 let build = action.and_then(OverflowAction::failed).map(|f| f.violation());
                 let deadlock_after_raise = step.deadlock_after_raise;
-                return Some(StopTotals { failure, traced, build, totals, before, state, pruned, replay, deadlock_after_raise });
+                return Some(StopTotals { failure, traced, build, totals, before, traced_before, state, pruned, replay, deadlock_after_raise });
             }
             for c in candidates.iter_mut() {
                 c.advance(depth, s, &step.next[start..]);
@@ -1309,6 +1335,8 @@ struct Candidate<St> {
     path: trace::Path<St>,
     matched: usize,
     action: Option<OverflowAction>,
+    /// The kind whose rendered trace this is, by its place in the report
+    kind: usize,
 }
 
 impl<St: AsRef<[u64]>> Candidate<St> {
@@ -1346,15 +1374,15 @@ impl<St: AsRef<[u64]>> Candidate<St> {
     }
 }
 
-/// Whether a trace to `target`, of the invariant failure `inv` where it is one, ends where
-/// TLC's -continue stops, so the ordered replay must confirm it leads to that stop before the
-/// report keeps it beside a stop it cannot pass, such as a runtime effect
-fn stops_tlc(target: Target, inv: Option<InvFailure>) -> bool {
+/// Whether the ordered replay checks a trace to `target`, of the invariant failure `inv`
+/// where it is one: a trace to where TLC's -continue stops, or to a false invariant it reports
+/// before then. The report keeps either beside a stop it cannot pass, such as a runtime
+/// effect, only once the replay confirms it is TLC's
+fn replay_checks(target: Target, inv: Option<InvFailure>) -> bool {
     match target {
         Target::Overflow | Target::Deadlock => true,
-        // a false invariant lets the search go on; one that fails to evaluate stops it
         Target::Invariant(_) | Target::KeptInvariant(_) | Target::PrunedInvariant(_) => {
-            matches!(inv, Some(InvFailure::EvalError(_)))
+            matches!(inv, Some(InvFailure::EvalError(_) | InvFailure::Violated(_)))
         }
         // only rendered, never searched for
         Target::Property(..) | Target::Atom(_) => false,
@@ -1406,7 +1434,7 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs, candidat
             // a state path alone cannot prove the register history of a model that writes
             // registers as it runs; one that only prints or reads leaves none to prove
             if P::meta().runtime.as_ref().is_none_or(|r| !r.one_worker) && !p.states.is_empty()
-                && stops_tlc(p.target, k.inv)
+                && replay_checks(p.target, k.inv)
                 && p.recover.iter().all(|r| r.clean(t.max_set_size))
             {
                 let action = if p.target == Target::Overflow {
@@ -1414,7 +1442,7 @@ fn report<P: Spec>(kinds: &[Kind<P::St>], threads: usize, t: TraceArgs, candidat
                 } else {
                     None
                 };
-                candidates.push(Candidate { path: p, matched: 1, action });
+                candidates.push(Candidate { path: p, matched: 1, action, kind: out.len() });
             }
             Ok(r)
         })) {

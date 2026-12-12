@@ -1126,6 +1126,10 @@ pub struct Stopped {
     /// `keepCallStack`: a cleared flag skips TLC's replay, so the error's recorded code gives
     /// the exit ([`warpspec_abi::check_order::KeepCallStack`])
     pub keep_call_stack: crate::check_order::KeepCallStack,
+    /// With deadlock checking, the error computing a successor stopped the state's expansion
+    /// before Next generated any successor, so TLC checked the state for a deadlock too, which
+    /// prints nothing more but runs the POSTCONDITIONs over the trace to it
+    pub then_deadlocked: bool,
 }
 
 /// What TLC had counted where an error stopped its breadth-first search
@@ -1220,7 +1224,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
             // `traced` settles where TLC meets an invariant's failure
             let raised_on = if matches!(cause, Cause::Invariant { .. }) { RaisedOn::Unknown } else { RaisedOn::Kept };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default() }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, raised_on, pruned_state: None, rebuild: None, init_item: None, cutoff: None, replay: None, keep_call_stack: Default::default(), then_deadlocked: false }))
         }
         None => check_err(err),
     }
@@ -1453,6 +1457,7 @@ pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init
                 cutoff: cutoff.map(Cutoff::Init),
                 replay: None,
                 keep_call_stack: Default::default(),
+                then_deadlocked: false,
             }))
         }
         None => check_err(stop.fail.err),
@@ -1790,6 +1795,13 @@ pub(crate) fn traced<P: Spec>(
             && !p.fingerprint_steps().iter().all(|r| r.clean(t.max_set_size))
         {
             stop.rebuild = Some(TraceRebuild::RecoverUnknown);
+        }
+        // TLC checks a state whose expansion raised before Next generated any successor for
+        // a deadlock too, which runs the POSTCONDITIONs
+        if let (Ok(p), Cause::Overflow, true) = (&found, &stop.cause, replay.deadlock)
+            && let Some(last) = p.states.last()
+        {
+            stop.then_deadlocked = trace::raised_before_any_successor::<P>(last, p.states.len());
         }
         match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
             Ok(r) => stop.trace = Some(r),

@@ -836,7 +836,7 @@ fn slots_fill_where_the_compiled_checkers_table_does() {
     // x = 3 has no slot and passes Inv, so the table is full at its level's end
     assert_eq!(
         run_with("SlotsFull", "SlotsFull", &with(3)),
-        Err(Stop::TableFull)
+        Err(Stop::TableFull(Default::default()))
     );
 }
 

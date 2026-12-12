@@ -23,6 +23,16 @@
 - With `--continue` and deadlock checking on, an error evaluating `Next` before a state has any successor is now followed by the deadlock TLC finds there: exit 11, and the `POSTCONDITION` runs. The JSON report names the error in `error_before_stop`.
 - A `POSTCONDITION` after a continued deadlock now reads the statistics and `CounterExample` of that stop, also under `--no-trace`.
 - `tlc -continue` prints an invariant that failed on an initial state before it reports the initial states, as TLC does.
+- With `--continue`, a compiled check that stops at an error on a successor now counts that successor as generated, as TLC does.
+- With `--continue`, an error evaluating `Init` now exits 75 from both `check` and `tlc`, after any invariant that an earlier initial state violated. `check` previously exited 12.
+- With `--continue`, the interpreter now stops at the first deadlock as TLC does, instead of running more of the search and its prints.
+- With `--continue`, invariants that failed before the stop are now listed in the order TLC found them, not the cfg's order.
+- With `--continue`, the traces of invariants that failed before the stop now go through the cfg's `ALIAS`, and the interpreter's do too. `--no-trace` now drops these traces from the JSON report.
+- A `tlc -continue` run that stops before a runtime operation it cannot run now prints the traces of the invariants that failed before the stop, once the search confirms they are TLC's.
+- The human report of a continued deadlock after an error no longer prints `Error:` twice, and it shows TLC's `Deadlock reached.` heading.
+- Without `-continue`, when evaluating `Next` fails before a state has any successor and deadlock checking is on, the `POSTCONDITION` now runs as TLC runs it. It reads the totals at the error and a `CounterExample` with `console |-> FALSE`.
+- When its fingerprint table fills, the interpreter keeps the prints from startup and from the search up to that point.
+- The interpreter now writes `--dump-states` to a temporary file next to the target and renames it into place.
 - `tlc -continue -dumpTrace` is now refused before the check, as `check --continue` refuses a trace dump.
 - When the interpreter declines a check after searching, the report no longer carries that search's prints, trace or totals, and an existing state dump at the path is left untouched.
 - The interpreter now evaluates a `THEOREM` or `ASSUME` statement, or a subexpression such as `Op!1`, each time it is used, as TLC does. A register write in one could previously run only once and change the state count.

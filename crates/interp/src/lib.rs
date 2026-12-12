@@ -49,8 +49,8 @@ use std::path::{Path, PathBuf};
 
 pub use check::{
     Cancel, InitCount, InitReported, InitStep, InitTotals, InvariantErrorAt, Lasso, Limits,
-    MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, Progress, PropertyKind, Pruner,
-    Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
+    MemoryLimit, NextCause, POSSIBLE_REGISTER, PossibleRegisters, Printed, Progress, PropertyKind,
+    Pruner, Replay, Report, Stats, Stop, Trace, UnderSymmetry, Verdict,
 };
 pub use conform::{ConformOptions, ConformStop};
 pub use diag::{

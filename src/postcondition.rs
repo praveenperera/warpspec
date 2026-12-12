@@ -365,8 +365,9 @@ impl Plan {
         has_possible: bool,
         has_finalizers: bool,
         rebuild_failed: bool,
+        then_deadlocked: bool,
     ) -> Self {
-        if has_finalizers && !rebuild_failed && finalizers_follow(mode, verdict) {
+        if has_finalizers && !rebuild_failed && finalizers_follow(mode, verdict, then_deadlocked) {
             return Self::WitnessAndFinalizers;
         }
         match witness_scope(mode, verdict, has_possible) {
@@ -403,6 +404,7 @@ impl AfterSearch {
         has_possible: bool,
         has_finalizers: bool,
         rebuild_failed: bool,
+        then_deadlocked: bool,
     ) -> Self {
         match verdict {
             Verdict::Stopped(_) => Self::Nothing,
@@ -423,13 +425,16 @@ impl AfterSearch {
                 has_possible,
                 has_finalizers,
                 rebuild_failed,
+                then_deadlocked,
             )),
         }
     }
 }
 
-/// Whether TLC runs the post-search finalizers once a check in `mode` ends with `verdict`
-fn finalizers_follow(mode: Mode, verdict: &Verdict) -> bool {
+/// Whether TLC runs the post-search finalizers once a check in `mode` ends with `verdict`,
+/// after which `then_deadlocked` says TLC checked the state whose expansion raised for a
+/// deadlock too
+fn finalizers_follow(mode: Mode, verdict: &Verdict, then_deadlocked: bool) -> bool {
     match verdict {
         Verdict::Passed(_)
         | Verdict::Simulated
@@ -440,7 +445,13 @@ fn finalizers_follow(mode: Mode, verdict: &Verdict) -> bool {
         // it stops at as it would without -continue: a deadlock, but no evaluation error
         Verdict::Violations { found, .. } => found
             .tlc_stop()
-            .is_none_or(|stop| finalizers_follow(mode, &stop.failure.verdict())),
+            .is_none_or(|stop| finalizers_follow(mode, &stop.failure.verdict(), false)),
+        // `Worker.run` checks a state whose expansion raised before Next generated any
+        // successor for a deadlock, and its `doPostCondition` runs them even though the
+        // search already stopped on the error
+        Verdict::Error(e) => {
+            then_deadlocked && mode == Mode::Exhaustive && e.raised_before_deadlock()
+        }
         // the simulator checks them after each behavior's liveness, and the breadth-first
         // search once its liveness check fails; TLC's depth-first one is not known to
         Verdict::LivenessViolated { .. } => matches!(mode, Mode::Simulate | Mode::Exhaustive),
@@ -786,6 +797,17 @@ fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verd
             let (counters, stats) = bfs_counts(s);
             (counters, stats, None)
         }
+        // TLC's worker raised before any successor and then ran its deadlock path, which
+        // evaluates the POSTCONDITION over the totals where the error stopped it
+        (Mode::Exhaustive, Verdict::Error(_))
+            if draft.then_deadlocked
+                && let Some(StopTotals::Tier0(t) | StopTotals::Compiled(t)) =
+                    &draft.stopped_bfs
+                && let Some(init) = t.init =>
+        {
+            let (counters, stats) = stop_counts(t, init.generated, draft.timings.search_s);
+            (counters, stats, None)
+        }
         // TLC's -continue stopped where the ordered search placed it, with its totals there
         (Mode::Exhaustive, _) if let Some(StopTotals::Interrupted(stop)) = &draft.stopped_bfs => {
             match stop.totals.init {
@@ -984,7 +1006,13 @@ fn counter_example(draft: &Draft, verdict: &Verdict) -> Value {
             (name, Some(to)) => json!({ "from": last, "to": to, "name": name }),
         });
     }
-    json!({ "states": states, "actions": actions })
+    let mut ce = json!({ "states": states, "actions": actions });
+    // TLC's worker builds the counterexample after its error stopped the search, so marks it
+    // as not printed
+    if draft.then_deadlocked && matches!(verdict, Verdict::Error(_)) {
+        ce["console"] = Value::Bool(false);
+    }
+    ce
 }
 
 /// The generator's verdict on each POSTCONDITION, and what became of each dump it reached,
@@ -1182,12 +1210,12 @@ mod tests {
         ];
         for (verdict, configured, bare) in cases {
             assert_eq!(
-                AfterSearch::for_run(Mode::Exhaustive, &verdict, true, true, false),
+                AfterSearch::for_run(Mode::Exhaustive, &verdict, true, true, false, false),
                 configured,
                 "{verdict:?}"
             );
             assert_eq!(
-                AfterSearch::for_run(Mode::Exhaustive, &verdict, false, false, false),
+                AfterSearch::for_run(Mode::Exhaustive, &verdict, false, false, false, false),
                 bare,
                 "{verdict:?}"
             );
@@ -1200,29 +1228,29 @@ mod tests {
             property: "I".into(),
         };
         assert_eq!(
-            Plan::for_run(Mode::Exhaustive, &violated, true, true, true),
+            Plan::for_run(Mode::Exhaustive, &violated, true, true, true, false),
             Plan::WitnessOnly(WitnessScope::Search)
         );
         assert_eq!(
-            Plan::for_run(Mode::Exhaustive, &violated, false, true, true),
+            Plan::for_run(Mode::Exhaustive, &violated, false, true, true, false),
             Plan::None
         );
         assert_eq!(
-            Plan::for_run(Mode::Exhaustive, &violated, true, true, false),
+            Plan::for_run(Mode::Exhaustive, &violated, true, true, false, false),
             Plan::WitnessAndFinalizers
         );
         let init_err = Verdict::Error(EvalError::InitView);
         assert_eq!(
-            Plan::for_run(Mode::Exhaustive, &init_err, true, true, false),
+            Plan::for_run(Mode::Exhaustive, &init_err, true, true, false, false),
             Plan::WitnessOnly(WitnessScope::InitialStates)
         );
         let assume_err = Verdict::Error(EvalError::Assumption("A".into()));
         assert_eq!(
-            Plan::for_run(Mode::Exhaustive, &assume_err, true, true, false),
+            Plan::for_run(Mode::Exhaustive, &assume_err, true, true, false, false),
             Plan::None
         );
         assert_eq!(
-            Plan::for_run(Mode::Dfid, &violated, false, false, false),
+            Plan::for_run(Mode::Dfid, &violated, false, false, false, false),
             Plan::None
         );
     }

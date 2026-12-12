@@ -698,8 +698,10 @@ fn run_with_generate(mut opts: CheckOptions, generate: bool) -> Report {
             );
             note_to(&mut draft, &opts, n);
         }
+        // the POSTCONDITIONs read the traces above; the report shows none of them, a
+        // continued search's failures' included
         if hide_trace {
-            draft.clear_trace();
+            draft.hide_traces(&mut verdict);
         }
         // a trace the check hides is dumped nowhere either, nor one TLC failed printing or a
         // refused stop, before the postconditions that write -dumpTrace's files
@@ -1270,6 +1272,7 @@ fn after_search(
         needs_witness_replay,
         ctx.postconditions,
         draft.rebuild.is_some(),
+        draft.then_deadlocked,
     ) {
         crate::postcondition::AfterSearch::Nothing => return Ok(()),
         crate::postcondition::AfterSearch::Format(plan) => plan,
@@ -1614,6 +1617,7 @@ fn run_ready(
         report.lasso_trace = parsed.lasso_trace;
         report.trace_text = parsed.trace_text;
         report.rebuild = parsed.trace_rebuild.map(crate::report::Rebuild::of);
+        report.then_deadlocked = parsed.then_deadlocked;
     }
     if let Some(s) = settled {
         if sim_replay {

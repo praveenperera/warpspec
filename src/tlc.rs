@@ -2199,7 +2199,7 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals
             let in_init = matches!(
                 verdict,
                 Verdict::Violations { found, .. }
-                    if found.tlc_stop().is_some_and(outcome::Found::stops_in_init)
+                    if found.init_stop().is_some()
             );
             Some(BfsTotals {
                 depth: s.depth,

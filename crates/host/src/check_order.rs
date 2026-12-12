@@ -9,7 +9,7 @@
 //! and the liveness passes settle every stop the same way.
 
 use std::cell::{Cell, OnceCell};
-use std::collections::{BTreeSet, HashSet};
+use std::collections::HashSet;
 
 use color_eyre::eyre::{Report, Result};
 use serde_json::{Value, json};
@@ -1950,6 +1950,49 @@ impl LevelTotals {
 
 use crate::trace::FpSet;
 
+/// Items in the order a search first met them, each once, as TLC reports the failures it
+/// goes on past
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct FirstMet<T>(Vec<T>);
+
+impl<T> Default for FirstMet<T> {
+    fn default() -> Self {
+        Self(Vec::new())
+    }
+}
+
+impl<T: PartialEq> FirstMet<T> {
+    /// Adds `t` unless it was met before, and says whether it was new
+    pub(crate) fn insert(&mut self, t: T) -> bool {
+        let new = !self.0.contains(&t);
+        if new {
+            self.0.push(t);
+        }
+        new
+    }
+
+    pub(crate) fn contains(&self, t: &T) -> bool {
+        self.0.contains(t)
+    }
+
+    /// Where `t` was first met among the others, if it was
+    pub(crate) fn position(&self, t: &T) -> Option<usize> {
+        self.0.iter().position(|x| x == t)
+    }
+
+    pub(crate) fn iter(&self) -> std::slice::Iter<'_, T> {
+        self.0.iter()
+    }
+}
+
+impl<T: PartialEq> Extend<T> for FirstMet<T> {
+    fn extend<I: IntoIterator<Item = T>>(&mut self, items: I) {
+        for t in items {
+            self.insert(t);
+        }
+    }
+}
+
 /// Policy configuring [`OrderedStep`] for each sequential CPU mode.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct StepConfig {
@@ -2087,9 +2130,12 @@ pub(crate) struct OrderedStep<P: Spec, FNew, FFp, FNextFp> {
     overflowed: bool,
     replay: Replay<P::St>,
     pub stop: Option<OrderedStop<P::St>>,
-    /// Non-fatal false invariant codes seen before stopping (used when
-    /// `!cfg.stop_on_false_invariant`, i.e. `--continue`).
-    pub nonfatal_invs: BTreeSet<u32>,
+    /// Non-fatal false invariant codes seen before stopping, in the order the search met
+    /// them (used when `!cfg.stop_on_false_invariant`, i.e. `--continue`)
+    pub nonfatal_invs: FirstMet<u32>,
+    /// Each of `nonfatal_invs` first met on a kept successor, with that successor, in the
+    /// order met, so a trace to it can be checked against the state TLC's trace ends at
+    pub nonfatal_kept: Vec<(u32, P::St)>,
     /// The kept successor whose invariant stopped the search, which `-continue` classifies its
     /// own error on
     pub stop_state: Option<P::St>,
@@ -2145,7 +2191,8 @@ where
             overflowed: false,
             replay: Replay::Off,
             stop: None,
-            nonfatal_invs: BTreeSet::new(),
+            nonfatal_invs: FirstMet::default(),
+            nonfatal_kept: Vec::new(),
             stop_state: None,
             replay_kept: false,
             pre_replay: None,
@@ -2309,9 +2356,13 @@ where
         {
             self.deadlock_after_raise = true;
         }
-        if std::mem::take(&mut self.overflowed) && self.cfg.resolve_overflow {
+        // a build TLC counted before it failed (an incomplete successor, or a CONSTRAINT or
+        // ACTION_CONSTRAINT error) counts in every mode, though only some resolve the stop
+        if std::mem::take(&mut self.overflowed) {
             let (stop, counts) = SafetyStop::of_overflow::<P>(s, from);
-            self.stop = Some(OrderedStop::Safety(stop));
+            if self.cfg.resolve_overflow {
+                self.stop = Some(OrderedStop::Safety(stop));
+            }
             if std::mem::take(&mut self.uncounted) && counts {
                 self.gen_all += 1;
             }
@@ -2463,8 +2514,8 @@ where
                         self.replay_failing_step(t);
                     }
                     return;
-                } else {
-                    self.nonfatal_invs.insert(c);
+                } else if self.nonfatal_invs.insert(c) {
+                    self.nonfatal_kept.push((c, *t));
                 }
             }
         }
