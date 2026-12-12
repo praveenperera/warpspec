@@ -366,8 +366,11 @@ fn lower_in(
     for a in &mut out.assumes {
         a.expr = resolve_symbols(&a.expr, &user);
     }
-    for (_, e) in out.instances.iter_mut().flat_map(|i| &mut i.subs) {
-        *e = resolve_symbols(e, &user);
+    for inst in &mut out.instances {
+        let user = |n: &str| scope.contains(n) || inst.params.iter().any(|p| p == n);
+        for (_, e) in &mut inst.subs {
+            *e = resolve_symbols(e, &user);
+        }
     }
     wanted.extend(lowerer.wanted);
     Ok(out)
@@ -422,6 +425,7 @@ impl Lowerer<'_> {
                     let instance = self.instance(
                         def.name.name.to_string(),
                         params.iter().map(instance_param_name).collect(),
+                        params.iter().map(|p| p.arity).collect(),
                         instance,
                         def.local,
                     )?;
@@ -448,7 +452,8 @@ impl Lowerer<'_> {
                 }
             },
             Unit::Instance { local, instance } => {
-                let instance = self.instance(String::new(), Vec::new(), instance, *local)?;
+                let instance =
+                    self.instance(String::new(), Vec::new(), Vec::new(), instance, *local)?;
                 out.decls.push(Decl::Instance {
                     name: String::new(),
                     module: instance.module.clone(),
@@ -531,6 +536,7 @@ impl Lowerer<'_> {
         &mut self,
         name: String,
         params: Vec<String>,
+        param_arity: Vec<usize>,
         instance: &ast::Instance,
         local: bool,
     ) -> R<Instance> {
@@ -542,6 +548,7 @@ impl Lowerer<'_> {
         Ok(Instance {
             name,
             params,
+            param_arity,
             module: instance.module.name.to_string(),
             subs,
             local,
@@ -929,7 +936,14 @@ impl Lowerer<'_> {
                             chunks.push(Chunk::Defs(std::mem::take(&mut cur_defs)));
                         }
                         let ps: Vec<String> = params.iter().map(instance_param_name).collect();
-                        let inst = self.instance(def.name.name.to_string(), ps, instance, false)?;
+                        let param_arity: Vec<usize> = params.iter().map(|p| p.arity).collect();
+                        let inst = self.instance(
+                            def.name.name.to_string(),
+                            ps,
+                            param_arity,
+                            instance,
+                            false,
+                        )?;
                         chunks.push(Chunk::Inst(inst));
                     }
                     _ => {

@@ -5438,7 +5438,7 @@ fn refuse_effectful_let_inst_subs(e: &mut Expr, effectful: &[bool]) {
     }
     if let Expr::Let(g, _) = e {
         for d in &mut g.defs {
-            if d.inst_sub && reaches_effect(&d.body, effectful) {
+            if d.inst_sub && d.params.is_empty() && reaches_effect(&d.body, effectful) {
                 d.body =
                     Expr::Unsupported("an effectful WITH substitution in a LET INSTANCE".into());
             }

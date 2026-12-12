@@ -831,6 +831,7 @@ Z == 0
         |name: &str, params: &[&str], module: &str, subs: Vec<(&str, Ast)>, local| Instance {
             name: name.to_owned(),
             params: params.iter().map(|p| (*p).to_owned()).collect(),
+            param_arity: vec![0; params.len()],
             module: module.to_owned(),
             subs: subs.into_iter().map(|(x, e)| (x.to_owned(), e)).collect(),
             local,
@@ -1025,6 +1026,7 @@ C == INSTANCE Inner WITH ctr <- c, Max <- 2
     let bare = Instance {
         name: String::new(),
         params: vec![],
+        param_arity: vec![],
         module: "Inner".into(),
         subs: vec![("ctr".into(), id("c"))],
         local: false,
@@ -1054,6 +1056,7 @@ Shadow(F) == F
     let with = |e: Ast| Instance {
         name: "I".into(),
         params: vec![],
+        param_arity: vec![],
         module: "Ops".into(),
         subs: vec![("F".into(), e)],
         local: false,
@@ -1096,6 +1099,7 @@ Post == 4^#
     let sub = |module: &str, x: &str| Instance {
         name: "I".into(),
         params: vec![],
+        param_arity: vec![],
         module: module.into(),
         subs: vec![(x.into(), id("G"))],
         local: false,
@@ -1166,6 +1170,7 @@ Read == 1 (+) 2
     let named = Instance {
         name: "I".into(),
         params: vec![],
+        param_arity: vec![],
         module: "Defines".into(),
         subs: vec![],
         local: false,
@@ -1484,4 +1489,85 @@ PInst == LET I(Len) == INSTANCE SeqM WITH N <- Len
     };
     assert_eq!(pinst.params, ["Len$0"]);
     assert_eq!(pinst.subs, vec![("N".to_string(), id("Len$0"))]);
+}
+
+#[test]
+fn parameterized_instance_preserves_operator_param_arity() {
+    let sub = lower_src(
+        r#"---- MODULE Sub ----
+CONSTANTS K, Op(_, _)
+Res == Op(2, 3)
+Mixed == Op(K, 3)
+===="#,
+    );
+    let main = lower_src(
+        r#"---- MODULE Main ----
+P(F(_, _)) == INSTANCE Sub WITH K <- 1, Op <- F
+Q(k, F(_, _)) == INSTANCE Sub WITH K <- k, Op <- F
+R(Op(_, _)) == INSTANCE Sub WITH K <- 1
+S(_ \oplus _) == INSTANCE Sub WITH K <- 1, Op <- \oplus
+LetUse == LET LP(k, F(_, _)) == INSTANCE Sub WITH K <- k, Op <- F
+          IN  LP(2, Add)!Mixed
+===="#,
+    );
+
+    // Top-level P(F(_, _))
+    let p_inst = main.instances.iter().find(|i| i.name == "P").unwrap();
+    assert_eq!(p_inst.params, ["F"]);
+    assert_eq!(p_inst.param_arity, [2]);
+    let px = lower::pinst::expand(p_inst, &p_inst.params, std::slice::from_ref(&sub)).unwrap();
+    let p_sub_op = px.defs.iter().find(|d| d.name == "P!__sub_Op").unwrap();
+    assert_eq!(p_sub_op.params, ["P!/F", "Op!1", "Op!2"]);
+    assert_eq!(p_sub_op.op_arity, [2, 0, 0]);
+    assert_eq!(p_sub_op.body, apply("P!/F", vec![id("Op!1"), id("Op!2")]));
+    let p_res = px.defs.iter().find(|d| d.name == "P!Res").unwrap();
+    assert_eq!(p_res.params, ["P!/F"]);
+    assert_eq!(p_res.op_arity, [2]);
+    assert_eq!(
+        p_res.body,
+        apply("P!__sub_Op", vec![id("P!/F"), num(2), num(3)])
+    );
+
+    // Mixed value + operator parameters Q(k, F(_, _))
+    let q_inst = main.instances.iter().find(|i| i.name == "Q").unwrap();
+    assert_eq!(q_inst.params, ["k", "F"]);
+    assert_eq!(q_inst.param_arity, [0, 2]);
+    let qx = lower::pinst::expand(q_inst, &q_inst.params, std::slice::from_ref(&sub)).unwrap();
+    let q_sub_op = qx.defs.iter().find(|d| d.name == "Q!__sub_Op").unwrap();
+    assert_eq!(q_sub_op.params, ["Q!/k", "Q!/F", "Op!1", "Op!2"]);
+    assert_eq!(q_sub_op.op_arity, [0, 2, 0, 0]);
+    let q_mixed = qx.defs.iter().find(|d| d.name == "Q!Mixed").unwrap();
+    assert_eq!(q_mixed.params, ["Q!/k", "Q!/F"]);
+    assert_eq!(q_mixed.op_arity, [0, 2]);
+
+    // Implicit operator parameter R(Op(_, _))
+    let r_inst = main.instances.iter().find(|i| i.name == "R").unwrap();
+    assert_eq!(r_inst.params, ["Op"]);
+    assert_eq!(r_inst.param_arity, [2]);
+    let rx = lower::pinst::expand(r_inst, &r_inst.params, std::slice::from_ref(&sub)).unwrap();
+    let r_res = rx.defs.iter().find(|d| d.name == "R!Res").unwrap();
+    assert_eq!(r_res.params, ["R!/Op"]);
+    assert_eq!(r_res.op_arity, [2]);
+    assert_eq!(r_res.body, apply("R!/Op", vec![num(2), num(3)]));
+
+    // Operator symbol parameter S(_ \oplus _)
+    let s_inst = main.instances.iter().find(|i| i.name == "S").unwrap();
+    assert_eq!(s_inst.params, ["\\oplus"]);
+    assert_eq!(s_inst.param_arity, [2]);
+    let sx = lower::pinst::expand(s_inst, &s_inst.params, std::slice::from_ref(&sub)).unwrap();
+    let s_sub_op = sx.defs.iter().find(|d| d.name == "S!__sub_Op").unwrap();
+    assert_eq!(s_sub_op.params, ["S!/\\oplus", "$l", "$r"]);
+    assert_eq!(s_sub_op.op_arity, [2, 0, 0]);
+    assert_eq!(s_sub_op.body, apply("S!/\\oplus", vec![id("$l"), id("$r")]));
+
+    // LET-scoped parameterized instance LP(k, F(_, _))
+    let Ast::LetInstance(lp_inst, _) = body(&main, "LetUse") else {
+        panic!("expected LetInstance: {:?}", body(&main, "LetUse"));
+    };
+    assert_eq!(lp_inst.params, ["k", "F"]);
+    assert_eq!(lp_inst.param_arity, [0, 2]);
+    let lpx = lower::pinst::expand(lp_inst, &lp_inst.params, std::slice::from_ref(&sub)).unwrap();
+    let lp_mixed = lpx.defs.iter().find(|d| d.name == "LP!Mixed").unwrap();
+    assert_eq!(lp_mixed.params, ["LP!/k", "LP!/F"]);
+    assert_eq!(lp_mixed.op_arity, [0, 2]);
 }

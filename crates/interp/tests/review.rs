@@ -3516,3 +3516,127 @@ Inv ==
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn parameterized_instance_operator_param_arity() {
+    let dir = std::env::temp_dir().join(format!("warpspec_pinst_op_arity_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+
+    // Basic higher-order operator parameter: P(F(_, _)) == INSTANCE Sub WITH Op <- F
+    std::fs::write(
+        dir.join("Sub.tla"),
+        "---- MODULE Sub ----\nCONSTANT Op(_, _)\nRes == Op(2, 3)\n====\n",
+    )
+    .expect("write Sub");
+    let main_spec = dir.join("Main.tla");
+    let main_cfg = dir.join("Main.cfg");
+    std::fs::write(
+        &main_spec,
+        "---- MODULE Main ----\nEXTENDS Naturals\nVARIABLE x\n\
+         Add(a, b) == a + b\n\
+         P(F(_, _)) == INSTANCE Sub WITH Op <- F\n\
+         Init == x = P(Add)!Res\n\
+         Next == x' = x\n\
+         Inv == x = 5\n====\n",
+    )
+    .expect("write Main");
+    std::fs::write(
+        &main_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write Main cfg");
+    let r = check(
+        &main_spec,
+        &main_cfg,
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("check Main");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(r.stats.distinct, 1);
+
+    // Mixed value + higher-order parameters: P(k, F(_, _)) == INSTANCE SubMixed WITH K <- k, Op <- F
+    std::fs::write(
+        dir.join("SubMixed.tla"),
+        "---- MODULE SubMixed ----\nCONSTANTS K, Op(_, _)\n\
+         Apply2(G(_, _), a, b) == G(a, b)\n\
+         Res == Op(K, 3)\n\
+         Via == Apply2(Op, K, 3)\n====\n",
+    )
+    .expect("write SubMixed");
+    let mixed_spec = dir.join("MainMixed.tla");
+    let mixed_cfg = dir.join("MainMixed.cfg");
+    std::fs::write(
+        &mixed_spec,
+        "---- MODULE MainMixed ----\nEXTENDS Naturals\nVARIABLE x\n\
+         Add(a, b) == a + b\n\
+         P(k, F(_, _)) == INSTANCE SubMixed WITH K <- k, Op <- F\n\
+         Init == x = P(2, Add)!Res\n\
+         Next == x' = x\n\
+         Inv == x = 5 /\\ P(2, Add)!Via = 5 /\\ P(4, LAMBDA a, b : a * b)!Res = 12\n====\n",
+    )
+    .expect("write MainMixed");
+    std::fs::write(
+        &mixed_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write MainMixed cfg");
+    let r = check(
+        &mixed_spec,
+        &mixed_cfg,
+        &Options::default(),
+        Limits::default(),
+    )
+    .expect("check MainMixed");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(r.stats.distinct, 1);
+
+    // LET-scoped parameterized INSTANCE with operator parameter + mixed value/operator parameters
+    let let_spec = dir.join("MainLet.tla");
+    let let_cfg = dir.join("MainLet.cfg");
+    std::fs::write(
+        &let_spec,
+        "---- MODULE MainLet ----\nEXTENDS Naturals\nVARIABLE x\n\
+         Add(a, b) == a + b\n\
+         Init == LET P(F(_, _)) == INSTANCE Sub WITH Op <- F IN x = P(Add)!Res\n\
+         Next == x' = x\n\
+         Inv == x = 5 /\\ (LET P(k, F(_, _)) == INSTANCE SubMixed WITH K <- k, Op <- F IN P(2, Add)!Res = 5)\n====\n",
+    )
+    .expect("write MainLet");
+    std::fs::write(
+        &let_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write MainLet cfg");
+    let r =
+        check(&let_spec, &let_cfg, &Options::default(), Limits::default()).expect("check MainLet");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(r.stats.distinct, 1);
+
+    // Implicit operator parameter P(Op(_, _)) and operator-symbol parameter Q(_ \oplus _)
+    let sym_spec = dir.join("MainSym.tla");
+    let sym_cfg = dir.join("MainSym.cfg");
+    std::fs::write(
+        &sym_spec,
+        "---- MODULE MainSym ----\nEXTENDS Naturals\nVARIABLE x\n\
+         Add(a, b) == a + b\n\
+         P(Op(_, _)) == INSTANCE Sub\n\
+         Q(_ \\oplus _) == INSTANCE Sub WITH Op <- \\oplus\n\
+         Init == x = P(Add)!Res\n\
+         Next == x' = x\n\
+         Inv == x = 5 /\\ Q( + )!Res = 5\n====\n",
+    )
+    .expect("write MainSym");
+    std::fs::write(
+        &sym_cfg,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write MainSym cfg");
+    let r =
+        check(&sym_spec, &sym_cfg, &Options::default(), Limits::default()).expect("check MainSym");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(r.stats.distinct, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

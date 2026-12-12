@@ -4884,3 +4884,57 @@ Next ==
         "dst's inferred sparse Var type must widen `a` to cover 0..300, got: {dst_line}"
     );
 }
+
+#[test]
+fn parameterized_instance_operator_param_arity() {
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+    // Basic higher-order operator parameter: P(F(_, _)) == INSTANCE Sub WITH Op <- F
+    let sub = ("Sub", "CONSTANT Op(_, _)\nRes == Op(2, 3)");
+    let main = (
+        "Main",
+        "EXTENDS Naturals\nVARIABLE x\nAdd(a, b) == a + b\nP(F(_, _)) == INSTANCE Sub WITH Op <- F\nASSUME P(Add)!Res = 5\nInit == x = P(Add)!Res\nNext == x' = x\nInv == x = 5",
+    );
+    let ok = compile_main("pinst_op_param", &[sub, main], cfg);
+    assert!(ok.is_ok(), "P(F(_, _)) must compile: {ok:?}");
+
+    let wrong = (
+        "Main",
+        "EXTENDS Naturals\nVARIABLE x\nAdd(a, b) == a + b\nP(F(_, _)) == INSTANCE Sub WITH Op <- F\nASSUME P(Add)!Res = 6\nInit == x = P(Add)!Res\nNext == x' = x\nInv == x = 5",
+    );
+    assert!(
+        compile_main("pinst_op_param_wrong", &[sub, wrong], cfg).is_err(),
+        "wrong ASSUME must fail"
+    );
+
+    // Mixed value + higher-order parameters: P(k, F(_, _)) == INSTANCE Sub WITH K <- k, Op <- F
+    let sub_mixed = (
+        "Sub",
+        "CONSTANTS K, Op(_, _)\nApply2(G(_, _), a, b) == G(a, b)\nRes == Op(K, 3)\nVia == Apply2(Op, K, 3)",
+    );
+    let main_mixed = (
+        "Main",
+        "EXTENDS Naturals\nVARIABLE x\nAdd(a, b) == a + b\nP(k, F(_, _)) == INSTANCE Sub WITH K <- k, Op <- F\nASSUME P(2, Add)!Res = 5 /\\ P(2, Add)!Via = 5 /\\ P(4, LAMBDA a, b : a * b)!Res = 12\nInit == x = P(2, Add)!Res\nNext == x' = x\nInv == x = 5",
+    );
+    let ok = compile_main("pinst_mixed_op_param", &[sub_mixed, main_mixed], cfg);
+    assert!(ok.is_ok(), "P(k, F(_, _)) must compile: {ok:?}");
+
+    // LET-scoped parameterized INSTANCE with operator parameter and mixed parameters
+    let main_let = (
+        "Main",
+        "EXTENDS Naturals\nVARIABLE x\nAdd(a, b) == a + b\nASSUME (LET P(F(_, _)) == INSTANCE Sub WITH K <- 2, Op <- F IN P(Add)!Res) = 5\nInit == LET P(k, F(_, _)) == INSTANCE Sub WITH K <- k, Op <- F IN x = P(2, Add)!Res\nNext == x' = x\nInv == x = 5",
+    );
+    let ok = compile_main("pinst_let_op_param", &[sub_mixed, main_let], cfg);
+    assert!(ok.is_ok(), "LET P(k, F(_, _)) must compile: {ok:?}");
+
+    // Implicit operator parameter P(Op(_, _)) and symbol operator parameter P(_ \oplus _)
+    let main_implicit_sym = (
+        "Main",
+        "EXTENDS Naturals\nVARIABLE x\nAdd(a, b) == a + b\nP(Op(_, _)) == INSTANCE Sub\nQ(_ \\oplus _) == INSTANCE Sub WITH Op <- \\oplus\nASSUME P(Add)!Res = 5 /\\ Q( + )!Res = 5\nInit == x = P(Add)!Res\nNext == x' = x\nInv == x = 5",
+    );
+    let ok = compile_main("pinst_implicit_sym_op", &[sub, main_implicit_sym], cfg);
+    assert!(
+        ok.is_ok(),
+        "implicit/symbol operator params must compile: {ok:?}"
+    );
+}
