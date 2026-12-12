@@ -542,27 +542,35 @@ fn route<K: FpKey>(
 fn check_init<K: FpKey>(eng: &mut impl Engine<K>, shape: &Shape, delta: &mut LevelDelta) -> Result<bool> {
     let w = shape.w;
     let mut data = Misses::default();
-    for state in shape.init.chunks_exact(w) {
+    let mut overflow = false;
+    for (i, state) in shape.init.chunks_exact(w).enumerate() {
+        let parent = i as u64;
+        let late = overflow.then_some(LateAt { rank: 0, phase: Phase::Successors, parent });
         data.truncate(0, w);
-        let mut f = loop {
+        loop {
             match eng.expand(state, true, &mut data)? {
                 Expanded::Done(c) => {
-                    let mut f = c.expand;
-                    f.add(c.reached);
-                    break f;
+                    delta.record_at(shape, late, c.expand);
+                    delta.record_at(shape, late, c.reached);
+                    delta.record_late(shape, LateAt { rank: 0, phase: Phase::After, parent }, c.late);
+                    break;
                 }
                 Expanded::Overflow(_) if eng.grow_level()? => data.truncate(0, w),
-                // the seed level meets the overflow again and reports it
-                Expanded::Overflow(o) => break o.before,
+                Expanded::Overflow(o) => {
+                    delta.record_at(shape, late, o.before);
+                    delta.record_late(shape, LateAt { rank: 0, phase: Phase::After, parent }, o.after);
+                    delta.overflow_bits |= eng.overflow_bits().unwrap_or(shape.table_full);
+                    overflow = true;
+                    break;
+                }
             }
-        };
-        f.add(eng.check_new(&data.words)?);
-        delta.record(f);
-        if fails(shape, f) {
+        }
+        delta.record_at(shape, late, eng.check_new(&data.words)?);
+        if fails(shape, Faults { err: delta.faults, inv: delta.inv }) || (overflow && delta.late_faults != 0) {
             return Ok(true);
         }
     }
-    Ok(false)
+    Ok(overflow)
 }
 
 struct Owner<F> {
