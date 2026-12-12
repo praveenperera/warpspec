@@ -1096,11 +1096,17 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
                     prints: prints.clone(),
                     started,
                     live: Arc::clone(&live),
+                    previous_cpu: None,
                 }),
                 progress::Cadence::from_env(progress::Cadence {
                     first: TLC_FIRST_PROGRESS,
                     every: TLC_PROGRESS_INTERVAL,
                 }),
+                if inv.tool {
+                    progress::Output::Tool
+                } else {
+                    progress::Output::Tlc
+                },
             );
             let opts = inv.check_options(choice, started);
             let mut report = if inv.generate {
@@ -1308,6 +1314,7 @@ struct Progress {
     prints: Prints,
     started: SystemTime,
     live: Arc<Mutex<Live>>,
+    previous_cpu: Option<cpu_backend::CpuBackend>,
 }
 
 impl progress::Render for Progress {
@@ -1323,6 +1330,12 @@ impl progress::Render for Progress {
             head(&mut out, header, &self.inv, self.started);
             live.head = true;
             live.prints = header.prints.len();
+        } else if self.previous_cpu != header.cpu_backend && tick.notice.is_none() {
+            searching(&mut out, header, &self.inv, true);
+        }
+        self.previous_cpu = header.cpu_backend;
+        if let Some(notice) = &tick.notice {
+            out.push(Msg::new(CODE_GENERAL, Class::Info, notice.clone()));
         }
         match (live.init, snap) {
             (
@@ -1369,7 +1382,7 @@ impl progress::Render for Progress {
 /// breadth-first search that it computes the initial states
 fn head(out: &mut Lines, header: &progress::Header, inv: &Invocation, started: SystemTime) {
     out.push(version());
-    searching(out, header, inv);
+    searching(out, header, inv, true);
     out.push(Msg::new(2220, Class::Info, "Starting SANY..."));
     opening(out, header, inv, started);
     if header.mode == Mode::Exhaustive {
@@ -1592,6 +1605,12 @@ pub fn render(lines: &[Line], tool: bool) -> String {
     out
 }
 
+/// An interrupted search has partial counts and no closing verdict
+#[cfg(unix)]
+pub(crate) fn interrupted(text: String, tool: bool) -> String {
+    render(&[Msg::new(CODE_GENERAL, Class::Info, text).into()], tool)
+}
+
 /// When the check started and finished, for TLC's timestamps
 pub struct Clock {
     pub started: SystemTime,
@@ -1607,12 +1626,13 @@ pub fn messages(report: &Report, inv: &Invocation, clock: &Clock, live: &Live) -
 }
 
 /// The message naming how TLC searches and on how many workers
-fn searching(out: &mut Lines, header: &progress::Header, inv: &Invocation) {
+fn searching(out: &mut Lines, header: &progress::Header, inv: &Invocation, live: bool) {
     if header.backend.is_some() {
         let workers = header.threads.unwrap_or(1);
-        let on = match &header.device {
-            Some(device) => format!("on {device}"),
-            None => "on the CPU".to_string(),
+        let on = match (&header.device, header.cpu_backend) {
+            (Some(device), _) => format!("on {device}"),
+            (None, Some(cpu)) if live => format!("on the CPU ({cpu})"),
+            (None, _) => "on the CPU".to_string(),
         };
         let s = if workers == 1 { "" } else { "s" };
         // a GPU search has no workers to count
@@ -1691,7 +1711,7 @@ fn opening(out: &mut Lines, header: &progress::Header, inv: &Invocation, started
 fn head_until_search(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock) -> bool {
     let verdict = &report.verdict;
     let header = progress::Header::of(&report.draft);
-    searching(out, &header, inv);
+    searching(out, &header, inv, false);
     // TLC reads the cfg before SANY parses the spec, so a cfg it cannot read stops it first
     if let Verdict::Stopped(s) = verdict
         && s.kind == StopKind::Config

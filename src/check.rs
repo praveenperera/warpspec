@@ -1822,6 +1822,7 @@ fn prepare_with_generate(
         let stop = cancel.clone();
         let tier0 = warpspec_interp::Cancel::default();
         let usable = tier0.clone();
+        let racing = race.clone();
         speculative = Some(Speculative {
             run: Some(std::thread::spawn(move || {
                 let outcome = generate_for(&plan, &Backend::Cpu, true, Run::Speculative(&stop));
@@ -1831,6 +1832,8 @@ fn prepare_with_generate(
                     .is_ok_and(|g| !g.generated.effects.any_skipped())
                 {
                     usable.cancel();
+                } else if let (Some(race), Err(failure)) = (racing, &outcome) {
+                    race.generation_failed(failure);
                 }
                 outcome
             })),

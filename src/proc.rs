@@ -466,6 +466,9 @@ mod unix {
         if defer {
             return;
         }
+        if sig == libc::SIGTERM {
+            crate::progress::interrupt::write();
+        }
 
         // die of the signal itself, so the shell sees 128 + sig
         // SAFETY: signal and raise are async-signal-safe

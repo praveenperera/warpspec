@@ -63,6 +63,20 @@ impl Limits {
 /// before each of the search's tables grows
 const MEASURE_EVERY: u32 = 1024;
 
+/// Observations from the coordinator, excluding uncommitted worker results and replays
+pub struct Progress {
+    /// Current level, zero while computing initial states
+    pub depth: u64,
+    /// All states generated, including repeats
+    pub generated: u64,
+    /// States retained
+    pub distinct: u64,
+    /// States left to expand
+    pub queue: u64,
+    /// Workers used for this level
+    pub workers: u32,
+}
+
 /// What a search counted where it stopped, as TLC's closing totals count it: for a failure,
 /// up to and with the state that failed
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -889,14 +903,19 @@ fn node_id(index: usize) -> R<u32> {
 }
 
 /// Checks `prog` on a thread whose stack is `stack` bytes deep, giving up past `limits`
-pub fn run(prog: &Program, limits: Limits, stack: usize) -> Result<Report, Stop> {
+pub fn run<F: FnMut(Progress)>(
+    prog: &Program,
+    limits: Limits,
+    stack: usize,
+    progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
+) -> Result<Report, Stop> {
     let cutoff = Cutoff {
         deadline: Cell::new(limits.max_elapsed.map(|d| Instant::now() + d)),
         cancel: limits.cancel.clone(),
     };
     let m = Machine::with_limits(prog, cutoff, limits.memory, stack);
     let mut notes = prog.notes.clone();
-    let r = run_with(&m, prog, limits.clone(), &mut notes);
+    let r = run_with(&m, prog, limits.clone(), &mut notes, progress);
     // evaluation that stopped short of the memory it may hold stopped for it, whatever it
     // was evaluating and whatever caught the fault on the way out
     if let Some(why) = m.memory.stopped()
@@ -1189,11 +1208,12 @@ fn constant_checks(m: &Machine<'_>, prog: &Program, kind: CheckKind) -> Result<(
     Ok(())
 }
 
-fn run_with<'a>(
+fn run_with<'a, F: FnMut(Progress)>(
     m: &Machine<'a>,
     prog: &'a Program,
     limits: Limits,
     notes: &mut Vec<String>,
+    progress: impl FnOnce(&[Vec<String>], Option<&UnderSymmetry>) -> F,
 ) -> Result<Found, Stop> {
     let start = Instant::now();
     // TLC computes the cfg's substitutions and the constant definitions before the ASSUMEs,
@@ -1472,7 +1492,10 @@ fn run_with<'a>(
         dump,
         cont,
     };
-    let r = s.search();
+    let r = {
+        let mut publish = progress(&m.prints.borrow(), under_symmetry.as_ref());
+        s.search(&mut publish)
+    };
     if s.full {
         return Err(Stop::TableFull);
     }
@@ -1560,7 +1583,7 @@ fn unreduced_liveness<'p>(
     let regs = m.regs.borrow().clone();
     let prev_diameter = m.diameter.replace(None);
     m.level.set(0);
-    let r = s.search();
+    let r = s.search(&mut |_| {});
     *m.regs.borrow_mut() = regs;
     m.distinct.set(was_distinct);
     m.diameter.set(prev_diameter);
@@ -2740,8 +2763,8 @@ impl<'m, 'p> Search<'m, 'p> {
     }
 
     /// The search, its counts left where it stopped
-    fn search(&mut self) -> R<(Verdict, Option<Trace>)> {
-        let r = self.levels();
+    fn search(&mut self, progress: &mut dyn FnMut(Progress)) -> R<(Verdict, Option<Trace>)> {
+        let r = self.levels(progress);
         // TLC prints no totals for a violation on an initial state, where the depth is 0 as
         // the compiled pipeline reports it
         let at_init = matches!(
@@ -2755,7 +2778,17 @@ impl<'m, 'p> Search<'m, 'p> {
         r
     }
 
-    fn levels(&mut self) -> R<(Verdict, Option<Trace>)> {
+    fn counts(&self, depth: u64, queue: u64, workers: u32) -> Progress {
+        Progress {
+            depth,
+            generated: self.stats.generated,
+            distinct: self.stats.distinct,
+            queue,
+            workers,
+        }
+    }
+
+    fn levels(&mut self, progress: &mut dyn FnMut(Progress)) -> R<(Verdict, Option<Trace>)> {
         let mut found: Option<Failure> = None;
         let mut level: BudgetedVec<u32> = BudgetedVec::new();
 
@@ -2870,6 +2903,9 @@ impl<'m, 'p> Search<'m, 'p> {
                 // the limits hold within Init, which may give more states than they allow
                 if found.is_none() {
                     this.within_limits()?;
+                    if this.stats.generated == 1 || this.stats.generated.is_multiple_of(256) {
+                        progress(this.counts(0, level.len() as u64, 1));
+                    }
                 }
                 Ok(found.is_none())
             };
@@ -3071,9 +3107,11 @@ impl<'m, 'p> Search<'m, 'p> {
                 }
             }
 
+            let mut win_start = 0;
             if use_par && let Some(ref p) = pool {
-                let mut win_start = 0usize;
                 while win_start < level.len() {
+                    let queue = (level.len() - win_start + next_level.len()) as u64;
+                    progress(self.counts(depth, queue, self.prog.workers));
                     let win_end = (win_start + par::WINDOW).min(level.len());
                     match self.expand_window_par(
                         p,
@@ -3088,53 +3126,29 @@ impl<'m, 'p> Search<'m, 'p> {
                         ParStep::Continue => {}
                         ParStep::Done(verdict) => return Ok(*verdict),
                         ParStep::FallbackSeq => {
-                            // Dynamic string interning occurred on a worker: re-run this
-                            // window sequentially in exact 1-worker order and stay sequential.
+                            // a worker interned a string, so retry from this window in TLC order
                             par_eligible = false;
-                            for (off, &i) in level[win_start..win_end].iter().enumerate() {
-                                if let Some(done) = self.expand_parent_seq(
-                                    win_start + off,
-                                    level.len(),
-                                    i,
-                                    depth,
-                                    &start,
-                                    &mut buf,
-                                    &mut next_level,
-                                )? {
-                                    return Ok(done);
-                                }
-                            }
-                            for (off, &i) in level[win_end..].iter().enumerate() {
-                                if let Some(done) = self.expand_parent_seq(
-                                    win_end + off,
-                                    level.len(),
-                                    i,
-                                    depth,
-                                    &start,
-                                    &mut buf,
-                                    &mut next_level,
-                                )? {
-                                    return Ok(done);
-                                }
-                            }
                             break;
                         }
                     }
                     win_start = win_end;
                 }
-            } else {
-                for (at, &i) in level.iter().enumerate() {
-                    if let Some(done) = self.expand_parent_seq(
-                        at,
-                        level.len(),
-                        i,
-                        depth,
-                        &start,
-                        &mut buf,
-                        &mut next_level,
-                    )? {
-                        return Ok(done);
-                    }
+            }
+            for (at, &i) in level.iter().enumerate().skip(win_start) {
+                if at.is_multiple_of(256) {
+                    let queue = (level.len() - at + next_level.len()) as u64;
+                    progress(self.counts(depth, queue, 1));
+                }
+                if let Some(done) = self.expand_parent_seq(
+                    at,
+                    level.len(),
+                    i,
+                    depth,
+                    &start,
+                    &mut buf,
+                    &mut next_level,
+                )? {
+                    return Ok(done);
                 }
             }
             self.end_of_level()?;

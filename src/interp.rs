@@ -21,6 +21,7 @@
 //! interpreter, within the cold check's default state limit, which error TLC raises; the
 //! compiled runners tell a standard module's error apart too, so the two agree on its exit
 
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
@@ -461,14 +462,16 @@ pub(crate) fn before(
             cancel: None,
         },
     };
-    run(opts, generator, report, after, &inputs, role, limits, true)
+    run(
+        opts, generator, report, after, &inputs, role, limits, true, None,
+    )
 }
 
 /// A cold check that passed only its state or time limit, so the interpreter may still check
 /// the spec before the compiled pipeline's generation is ready. Only the first run of a check
 /// takes one, from its own cold check ([`Race::after_cold`])
-#[derive(Debug)]
-pub(crate) struct Race(());
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Race(Arc<OnceLock<String>>);
 
 impl Race {
     /// The race the cold check `report` holds allows, if it passed only its limits and
@@ -485,7 +488,18 @@ impl Race {
             .tier0
             .as_ref()
             .is_some_and(|t| t.outcome == Outcome::Promoted(Past::Limits));
-        (wanted && past_limits).then_some(Race(()))
+        (wanted && past_limits).then(Self::default)
+    }
+
+    /// Only a refusal that could stand for the real run can explain the ongoing search
+    pub(crate) fn generation_failed(&self, failure: &generator::Failed) {
+        if !failure.withheld
+            && !failure.effects.any_skipped()
+            && let Some((why, FallbackTrigger::GeneratorRefused)) =
+                handed_on(&failure.verdict, Mode::Exhaustive)
+        {
+            let _ = self.0.set(why);
+        }
     }
 }
 
@@ -497,7 +511,7 @@ impl Race {
 /// stuck on a spec the interpreter checks (one enumerating a large set while it compiles)
 /// no longer holds the check up
 pub(crate) fn race(
-    _: Race,
+    race: Race,
     opts: &CheckOptions,
     generator: &mut generator::CheckGenerator,
     report: &mut Draft,
@@ -521,6 +535,7 @@ pub(crate) fn race(
         Use::SpeculativeRace,
         limits,
         false,
+        Some(race.0),
     )
 }
 
@@ -679,6 +694,7 @@ pub(crate) fn fallback(
         Use::Fallback,
         limits,
         !recheck.bounded(),
+        Some(Arc::new(OnceLock::from(why.clone()))),
     );
     if recheck.bounded() {
         return match found {
@@ -869,6 +885,19 @@ fn adopt(report: &mut Draft, tried: Draft) {
     report.tier0 = tried.tier0;
 }
 
+fn print_lines(prints: &[Vec<String>]) -> Vec<String> {
+    prints
+        .iter()
+        .flat_map(|p| {
+            let line: Vec<String> = p.iter().map(|v| warpspec_host::rt::ppr(v)).collect();
+            line.join("  ")
+                .lines()
+                .map(str::to_string)
+                .collect::<Vec<_>>()
+        })
+        .collect()
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run(
     opts: &CheckOptions,
@@ -879,6 +908,7 @@ fn run(
     how: Use,
     limits: warpspec_interp::Limits,
     allow_dump: bool,
+    reason: Option<Arc<OnceLock<String>>>,
 ) -> Result<Option<Verdict>, Stop> {
     let start = Instant::now();
     let allow_modes = matches!(how, Use::Only | Use::Fallback);
@@ -987,17 +1017,7 @@ fn run(
         report.cpu_backend = Some(CpuBackend::Interp);
         report.threads = Some(1);
         report.device = None;
-        report.prints = r
-            .prints
-            .iter()
-            .flat_map(|p| {
-                let line: Vec<String> = p.iter().map(|v| warpspec_host::rt::ppr(v)).collect();
-                line.join("  ")
-                    .lines()
-                    .map(str::to_string)
-                    .collect::<Vec<_>>()
-            })
-            .collect();
+        report.prints = print_lines(&r.prints);
         for n in r.notes {
             crate::check::note_to(report, opts, n);
         }
@@ -1049,7 +1069,34 @@ fn run(
         )?;
         return Ok(Some(v));
     }
-    let res = warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits);
+    let res = if crate::progress::active() {
+        let mut header = crate::progress::Header::of(report);
+        header.backend = Some("cpu");
+        header.cpu_backend = Some(CpuBackend::Interp);
+        header.device = None;
+        header.reason = reason.clone();
+        let request = opts.symmetry_liveness;
+        warpspec_interp::check_with_progress(
+            &inputs.spec,
+            &inputs.cfg,
+            &iopts,
+            limits,
+            move |prints, symmetry| {
+                header.symmetry_warning = symmetry.is_some_and(|s| s.tableau.is_empty())
+                    && request.is_some_and(|r| r.mode == SymmetryLiveness::Orbits);
+                // a discarded attempt must never write to TLC's -userFile
+                header.prints = if how.speculative() {
+                    Vec::new()
+                } else {
+                    print_lines(prints)
+                };
+                let mut live = crate::progress::Interpreter::start(header);
+                move |counts| live.record(counts)
+            },
+        )
+    } else {
+        warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits)
+    };
     let seconds = start.elapsed().as_secs_f64();
     let tier0 = |outcome, reason: Option<String>| Tier0 {
         outcome,
@@ -1230,17 +1277,7 @@ fn run(
     report.threads = Some(1);
     report.device = None;
     // TLC pretty-prints each value to 80 columns, and the report holds a print's lines apart
-    report.prints = r
-        .prints
-        .iter()
-        .flat_map(|p| {
-            let line: Vec<String> = p.iter().map(|v| warpspec_host::rt::ppr(v)).collect();
-            line.join("  ")
-                .lines()
-                .map(str::to_string)
-                .collect::<Vec<_>>()
-        })
-        .collect();
+    report.prints = print_lines(&r.prints);
     for n in r.notes {
         crate::check::note_to(report, opts, n);
     }
@@ -1261,7 +1298,7 @@ fn run(
         } else {
             Outcome::Checked
         },
-        None,
+        reason.and_then(|r| r.get().cloned()),
     ));
     // tier 0 keeps every state it found, so its trace needs no search of its own; it stays
     // within --trace-limit as the compiled tier's trace search does, counting those states

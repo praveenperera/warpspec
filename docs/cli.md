@@ -62,7 +62,13 @@ The default backend never runs cargo or rustc. A model the Cranelift JIT cannot 
 
 `--json` prints one object on stdout. It carries a `schema_version`, and [schema/check-v1.json](schema/check-v1.json) is its JSON Schema: every field, its type and when it is null.
 
-A search that runs longer than 2 seconds shows its progress on stderr: the depth, the states generated and distinct, the states left on the queue and the rate. It redraws in place each second on a terminal and prints a line every 10 seconds otherwise. `--json` and `--quiet` turn it off, and `WARPSPEC_PROGRESS_INTERVAL=SECS` changes how often it shows.
+A search that runs longer than 2 seconds shows its progress on stderr. Each report gives the depth, generated and distinct states, states on the queue and rate. CPU reports name the active backend. The display updates each second on a terminal. Redirected output gets a line every 10 seconds. Set `WARPSPEC_PROGRESS_INTERVAL=SECS` to change both the first delay and the interval. `--json` and `--quiet` suppress live reports.
+
+The interpreter reports counts during serial and parallel breadth-first searches. Counts include only work the search has accepted. They can stay the same while workers process a batch. If the search starts again on another backend, its counts start again too. A promotion means the interpreter reached a limit. It can continue while the generator runs. If the generator refuses the model, the next progress report gives the reason.
+
+For example, [SymQueue](../tests/specs/tier0/SymQueue.tla) keeps an empty queue. Its type permits a function that maps `p1` to `0` and `p2` to `FALSE`. Swapping the keys under `SYMMETRY` can require TLC to compare an integer with a Boolean. The generator cannot prove that every permitted value and its images are pairwise comparable. It refuses the model. The interpreter checks the values the search reaches.
+
+On Unix, SIGTERM during an interpreter search prints the latest partial counts to the progress stream if it is writable. The shell reports status 143. There is no verdict or checkpoint. `--quiet` and `--json` suppress these counts too.
 
 ### Can it run on the GPU?
 
@@ -131,7 +137,7 @@ The cfg's `POSTCONDITION`s are checked once the search is done. Its `_POSSIBLE` 
 
 ## `warpspec tlc`
 
-`warpspec tlc` takes TLC's own options and prints TLC's messages in TLC's order, framed with TLC's message codes under `-tool`. It prints TLC's `Progress(...)` reports as a long search runs, 3 seconds in and then every minute, and exits with TLC's codes. Scripts and tools written for `java tlc2.TLC` can run it instead:
+`warpspec tlc` takes TLC's own options and prints TLC's messages in TLC's order, framed with TLC's message codes under `-tool`. It prints `Progress(...)` on stdout after 3 seconds and then every minute. `WARPSPEC_PROGRESS_INTERVAL=SECS` sets both delays. Under `-tool`, the interpreter uses message 2200 for progress and 1000 for a generator refusal or partial counts on SIGTERM. Scripts and tools written for `java tlc2.TLC` can run it instead:
 
 ```bash
 warpspec tlc -workers auto -config MC.cfg MySpec.tla

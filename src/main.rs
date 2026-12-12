@@ -653,7 +653,7 @@ fn main() -> ExitCode {
                     // the live line goes before the report prints
                     let _live = opts.progress.then(|| {
                         let (render, cadence) = progress::Human::for_stderr();
-                        progress::Reporter::start(render, cadence)
+                        progress::Reporter::start(render, cadence, progress::Output::Check)
                     });
                     if generate {
                         check::run_generate(opts)

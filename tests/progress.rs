@@ -258,3 +258,253 @@ fn a_full_stderr_pipe_does_not_hold_back_the_report() {
     };
     assert!(text.contains("No error has been found"), "{text}");
 }
+
+/// Run a private copy so the long search can use a larger bound
+fn model(name: &str, dir: &std::path::Path, n: u32) -> std::path::PathBuf {
+    let source = repo().join(match name {
+        "Grid" => "tests/specs/tlc/Grid",
+        "SymQueue" => "tests/specs/tier0/SymQueue",
+        _ => unreachable!(),
+    });
+    let spec = dir.join(name).with_extension("tla");
+    std::fs::copy(source.with_extension("tla"), &spec).unwrap();
+    let cfg = std::fs::read_to_string(source.with_extension("cfg")).unwrap();
+    let bound = if name == "Grid" { 200 } else { 100 };
+    std::fs::write(
+        spec.with_extension("cfg"),
+        cfg.replace(&format!("N = {bound}"), &format!("N = {n}")),
+    )
+    .unwrap();
+    spec
+}
+
+#[cfg(unix)]
+mod interrupted {
+    use super::*;
+    use std::fs::{File, read_to_string};
+    use std::os::unix::process::ExitStatusExt;
+    use std::time::{Duration, Instant};
+
+    const REFUSAL: &str = "not proven pairwise comparable in TLC";
+
+    fn generated(line: &str) -> Option<u64> {
+        let (before, _) = line.split_once(" states generated")?;
+        before
+            .split_whitespace()
+            .next_back()?
+            .replace(',', "")
+            .parse()
+            .ok()
+    }
+
+    /// Wait for two increasing reports in the redirected file before sending SIGTERM
+    fn interrupt(mut cmd: Command, tlc: bool, refused: bool) -> String {
+        let logs = tempfile::tempdir().unwrap();
+        let out = logs.path().join("out");
+        let err = logs.path().join("err");
+        let live = if tlc { &out } else { &err };
+        let mut child = cmd
+            .env("WARPSPEC_PROGRESS_INTERVAL", "0.1")
+            .env("WARPSPEC_NO_GPU", "1")
+            .stdout(File::create(&out).unwrap())
+            .stderr(File::create(&err).unwrap())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(8);
+        let last = loop {
+            let text = read_to_string(live).unwrap();
+            let mut reports = text
+                .lines()
+                .filter(|line| line.starts_with(if tlc { "Progress(" } else { "progress: depth " }))
+                .filter_map(generated);
+            if let Some(first) = reports.next()
+                && let Some(last) = reports.next_back()
+                && last > first
+                && first > 0
+                && (!refused || text.contains(REFUSAL))
+            {
+                break last;
+            }
+            if child.try_wait().unwrap().is_some() || Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "no advancing search: {}\n{}",
+                    read_to_string(&out).unwrap(),
+                    read_to_string(&err).unwrap()
+                );
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        assert!(child.try_wait().unwrap().is_none());
+        // SAFETY: the child has not been reaped
+        assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("SIGTERM did not stop the search");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(status.signal(), Some(libc::SIGTERM), "{status}");
+        let text = read_to_string(live).unwrap();
+        let partial = text
+            .lines()
+            .find(|line| line.starts_with("Interpreter interrupted (partial counts"))
+            .expect("partial counts");
+        assert!(generated(partial).unwrap() >= last, "{text}");
+        assert!(
+            partial.contains(" distinct states found, ")
+                && partial.ends_with(" states left on queue."),
+            "{text}"
+        );
+        assert!(
+            !text.contains("Model checking completed") && !text.contains("Finished in "),
+            "{text}"
+        );
+        if !tlc {
+            assert_eq!(read_to_string(out).unwrap(), "");
+            assert!(text.contains("[interpreter]"), "{text}");
+        }
+        assert_eq!(
+            text.matches(REFUSAL).count(),
+            usize::from(refused),
+            "{text}"
+        );
+        text
+    }
+
+    #[test]
+    fn forced_grid_reports_serial_and_parallel_progress_before_sigterm() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = model("Grid", dir.path(), 500);
+        for workers in ["1", "4"] {
+            interrupt(
+                warpspec(&[
+                    "check",
+                    spec.to_str().unwrap(),
+                    "--cpu-backend",
+                    "interp",
+                    "--threads",
+                    workers,
+                ]),
+                false,
+                false,
+            );
+        }
+    }
+
+    #[test]
+    fn tlc_reports_live_interpreter_counts_and_frames_the_interruption() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = model("Grid", dir.path(), 500);
+        for tool in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+            cmd.arg("tlc")
+                .args(tool.then_some("-tool"))
+                .args(["-workers", "4"])
+                .arg(&spec)
+                .env("WARPSPEC_CPU_BACKEND", "interp")
+                .env("WARPSPEC_CACHE_DIR", harness::cache_dir());
+            let text = interrupt(cmd, true, false);
+            assert!(text.contains("on the CPU (interpreter)"), "{text}");
+            assert_eq!(
+                text.matches("Finished computing initial states: 1 distinct state")
+                    .count(),
+                1,
+                "{text}"
+            );
+            if tool {
+                let msgs = frames(&text);
+                assert_eq!(msgs[7].0, 2200);
+                assert_eq!(msgs.last().unwrap().0, 1000);
+                assert!(!msgs.iter().any(|(c, _)| matches!(c, 2193 | 2199 | 2186)));
+            }
+        }
+    }
+
+    #[test]
+    fn default_cold_search_reports_the_generator_refusal_while_running() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = model("SymQueue", dir.path(), 1_000_000);
+        for tlc in [false, true] {
+            let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+            if tlc {
+                cmd.args(["tlc", "-tool"]);
+            } else {
+                cmd.arg("check");
+            }
+            cmd.arg(&spec)
+                .env("WARPSPEC_CACHE_DIR", dir.path().join("cache"))
+                .env_remove("WARPSPEC_CPU_BACKEND")
+                .env_remove("WARPSPEC_TIER0")
+                .env_remove("WARPSPEC_TIER0_MAX_STATES")
+                .env_remove("WARPSPEC_TIER0_MAX_MS")
+                .env_remove("WARPSPEC_TIER0_RACE");
+            let text = interrupt(cmd, tlc, true);
+            if tlc {
+                assert!(
+                    frames(&text)
+                        .iter()
+                        .any(|(code, msg)| *code == 1000 && msg.contains(REFUSAL)),
+                    "{text}"
+                );
+            } else {
+                assert!(text.contains("interpreter promoted"), "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn symmetry_refusal_is_visible_during_fallback() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = model("SymQueue", dir.path(), 1_000_000);
+        let mut cmd = harness::tier0(&[
+            "check",
+            spec.to_str().unwrap(),
+            "--cpu",
+            "--threads",
+            "1",
+            "--no-cache",
+        ]);
+        cmd.env("WARPSPEC_TIER0_MAX_STATES", "1")
+            .env("WARPSPEC_TIER0_RACE", "off");
+        let text = interrupt(cmd, false, true);
+        assert!(
+            text.contains("the compiled pipeline refused the spec"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
+fn interpreter_suppresses_progress_and_keeps_exact_totals() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = model("Grid", dir.path(), 45);
+    for flag in ["--quiet", "--json"] {
+        let out = warpspec(&[
+            "check",
+            spec.to_str().unwrap(),
+            "--cpu-backend",
+            "interp",
+            "--threads",
+            "2",
+            flag,
+        ])
+        .env("WARPSPEC_PROGRESS_INTERVAL", "0.1")
+        .output()
+        .unwrap();
+        assert_eq!(out.status.code(), Some(0), "{out:?}");
+        assert!(out.stderr.is_empty(), "{out:?}");
+        if flag == "--json" {
+            assert_eq!(harness::counts(&json(&out)), (86_756, 254_381, 131));
+        } else {
+            assert!(stdout(&out).contains("86756 distinct states found"));
+        }
+    }
+}

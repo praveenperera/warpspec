@@ -8,15 +8,19 @@
 //! meter while its counterexample is built, so no report shows its counts as if it still ran. While a [`Reporter`] lives, a background
 //! thread reads the meter on its own schedule and hands the latest counts to a [`Render`]:
 //! [`Human`] lines on stderr for `warpspec check`, or TLC's progress messages for
-//! `warpspec tlc`. The searches only store counts once a level, so the hot loops pay nothing
+//! `warpspec tlc`. The interpreter also reports within wide levels, in coordinator order
+
+#[cfg(unix)]
+pub(crate) mod interrupt;
 
 use std::io::{IsTerminal, Write};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use serde::Deserialize;
 
+use crate::cpu_backend::CpuBackend;
 use crate::outcome::{BfsTotals, InitTotals};
 use crate::report::{Draft, Mode};
 
@@ -72,6 +76,9 @@ impl Snapshot {
 #[derive(Clone, Debug)]
 pub struct Header {
     pub backend: Option<&'static str>,
+    pub cpu_backend: Option<CpuBackend>,
+    /// A confirmed reason to continue on the interpreter, possibly arriving mid-search
+    pub reason: Option<Arc<OnceLock<String>>>,
     pub threads: Option<usize>,
     pub device: Option<String>,
     pub mode: Mode,
@@ -86,12 +93,20 @@ pub struct Header {
 impl Header {
     /// Whether `other` runs on the same backend, device and threads
     fn runs_where(&self, other: &Header) -> bool {
-        (self.backend, self.threads, &self.device) == (other.backend, other.threads, &other.device)
+        (self.backend, self.cpu_backend, self.threads, &self.device)
+            == (
+                other.backend,
+                other.cpu_backend,
+                other.threads,
+                &other.device,
+            )
     }
 
     pub fn of(draft: &Draft) -> Self {
         Self {
             backend: draft.backend,
+            cpu_backend: draft.cpu_backend,
+            reason: None,
             threads: draft.threads,
             device: draft.device.clone(),
             mode: draft.mode,
@@ -108,6 +123,7 @@ impl Header {
 /// The process's meter
 #[derive(Default)]
 struct Meter {
+    output: Output,
     /// A reporter is running, so the searches should publish
     active: bool,
     header: Option<Header>,
@@ -124,6 +140,7 @@ struct Meter {
 }
 
 static METER: Mutex<Meter> = Mutex::new(Meter {
+    output: Output::Check,
     active: false,
     header: None,
     started: None,
@@ -140,6 +157,82 @@ fn meter() -> MutexGuard<'static, Meter> {
 /// Whether a reporter wants counts, so the runner should be asked for its lines
 pub fn active() -> bool {
     meter().active
+}
+
+/// The CLI that owns progress and the partial counts on interruption
+#[derive(Clone, Copy, Default)]
+pub enum Output {
+    #[default]
+    Check,
+    Tlc,
+    Tool,
+}
+
+/// One interpreter attempt, with its own clock and initial counts even after a restart
+pub struct Interpreter {
+    last: Option<(Instant, u64)>,
+}
+
+impl Interpreter {
+    pub fn start(header: Header) -> Self {
+        let mut m = meter();
+        *m = Meter {
+            output: m.output,
+            active: true,
+            header: Some(header),
+            started: Some(Instant::now()),
+            ..Meter::default()
+        };
+        Self { last: None }
+    }
+
+    pub fn record(&mut self, counts: warpspec_interp::Progress) {
+        let warpspec_interp::Progress {
+            depth,
+            generated,
+            distinct,
+            queue,
+            workers,
+        } = counts;
+        // a chain can start a new level on every step. Always retain Init's exact totals
+        let now = Instant::now();
+        if self.last.is_some_and(|(time, previous)| {
+            !(previous == 0 && depth == 1) && now - time < Duration::from_millis(10)
+        }) {
+            return;
+        }
+        self.last = Some((now, depth));
+        let mut m = meter();
+        if let Some(header) = &mut m.header {
+            header.threads = Some(workers as usize);
+        }
+        #[cfg(unix)]
+        interrupt::publish(m.output, depth, generated, distinct, queue);
+        record_in(
+            &mut m,
+            Snapshot::Bfs {
+                depth,
+                generated,
+                distinct,
+                queue,
+                init: None,
+                init_generated: None,
+            },
+        );
+    }
+}
+
+impl Drop for Interpreter {
+    fn drop(&mut self) {
+        #[cfg(unix)]
+        interrupt::clear();
+        let mut m = meter();
+        *m = Meter {
+            output: m.output,
+            active: true,
+            ..Meter::default()
+        };
+    }
 }
 
 /// Notes that a search starts, with what the check knows about itself then. A search that
@@ -181,8 +274,11 @@ fn pause() {
     }
 }
 
-fn record(mut s: Snapshot) {
-    let mut m = meter();
+fn record(s: Snapshot) {
+    record_in(&mut meter(), s);
+}
+
+fn record_in(m: &mut Meter, mut s: Snapshot) {
     if !m.active {
         return;
     }
@@ -203,7 +299,7 @@ fn record(mut s: Snapshot) {
     } = &mut s
     {
         // as level 1 starts, every distinct and generated state is from Init
-        if *depth == 1 {
+        if *depth == 1 && m.init.is_none() {
             m.init = Some(*distinct);
             m.init_generated = Some(*generated);
         }
@@ -319,6 +415,8 @@ pub trait Render: Send {
 
 /// When a report is shown, relative to the one before it
 pub struct Tick {
+    /// A confirmed handoff, once per search
+    pub notice: Option<String>,
     /// Time since the search started
     pub elapsed: Duration,
     /// Time since the previous report, or since the search started
@@ -374,9 +472,10 @@ const POLL: Duration = Duration::from_millis(100);
 const FINISH_WAIT: Duration = Duration::from_millis(500);
 
 impl Reporter {
-    pub fn start(mut render: Box<dyn Render>, cadence: Cadence) -> Self {
+    pub fn start(mut render: Box<dyn Render>, cadence: Cadence, output: Output) -> Self {
         *meter() = Meter {
             active: true,
+            output,
             ..Meter::default()
         };
         let state = Arc::new((Mutex::new(Thread::default()), Condvar::new()));
@@ -386,8 +485,11 @@ impl Reporter {
             .spawn(move || {
                 let mut due: Option<Instant> = None;
                 let mut last: Option<(Instant, u64, u64)> = None;
+                let mut notified = false;
                 loop {
-                    let wait = due.map_or(POLL, |d| d.saturating_duration_since(Instant::now()));
+                    let wait = due.map_or(POLL, |d| {
+                        d.saturating_duration_since(Instant::now()).min(POLL)
+                    });
                     let (lock, cv) = &*flag;
                     let t = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     let (t, _) = cv
@@ -401,7 +503,15 @@ impl Reporter {
                         let m = meter();
                         (m.header.clone(), m.started, m.latest, m.paused.is_some())
                     };
-                    let Some(started) = started else { continue };
+                    let Some(started) = started else {
+                        due = None;
+                        continue;
+                    };
+                    if last.is_some_and(|(at, ..)| at < started) {
+                        last = None;
+                        due = None;
+                        notified = false;
+                    }
                     // the stopped search's counts are not progress while its trace is built
                     if paused {
                         due = Some(Instant::now() + POLL);
@@ -422,6 +532,13 @@ impl Reporter {
                         continue;
                     };
                     let header = header.unwrap_or_else(|| Header::of(&Draft::new(None)));
+                    let notice = header
+                        .reason
+                        .as_ref()
+                        .and_then(|r| r.get())
+                        .filter(|_| !notified)
+                        .map(|why| format!("{why}. Search continues on the interpreter."));
+                    notified |= notice.is_some();
                     let (since_at, prev_generated, prev_distinct) = last.unwrap_or((started, 0, 0));
                     let distinct = match snap {
                         Snapshot::Bfs { distinct, .. } | Snapshot::Dfid { distinct, .. } => {
@@ -433,6 +550,7 @@ impl Reporter {
                         &header,
                         &snap,
                         &Tick {
+                            notice,
                             elapsed: now - started,
                             since: now - since_at,
                             prev_generated,
@@ -501,10 +619,19 @@ impl Human {
 }
 
 impl Render for Human {
-    fn render(&mut self, _: &Header, snap: &Snapshot, tick: &Tick) {
-        let line = human_line(snap, tick);
+    fn render(&mut self, header: &Header, snap: &Snapshot, tick: &Tick) {
+        let mut line = human_line(snap, tick);
+        if let Some(cpu) = header.cpu_backend {
+            line.push_str(&format!(" [{cpu}]"));
+        }
         // drivers running in this process hold descriptor 2 meanwhile
         let mut err = crate::zero_rustc::inproc::own_stderr();
+        if let Some(notice) = &tick.notice {
+            if self.tty && self.drawn {
+                let _ = write!(err, "\r\x1b[2K");
+            }
+            let _ = writeln!(err, "warpspec: note: {notice}");
+        }
         let _ = if self.tty {
             // \r and erase-line redraw the one line in place
             write!(err, "\r\x1b[2K{line}")
@@ -665,6 +792,7 @@ mod tests {
     #[test]
     fn human_lines_name_the_counts_and_the_rate() {
         let tick = Tick {
+            notice: None,
             elapsed: Duration::from_secs(75),
             since: Duration::from_secs(2),
             prev_generated: 1000,
