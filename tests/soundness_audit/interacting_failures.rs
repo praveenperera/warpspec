@@ -1430,6 +1430,49 @@ Inv == x # 0
         assert!(!text.contains("states generated"), "{at}");
         assert!(text.contains("Finished in "), "{at}");
     }
+
+    // With POSTCONDITION on an incomplete initial state, TLC invokes doPostCondition over the
+    // partial state (and exits 151 for a constant Post), so warpspec stops cleanly rather than
+    // silently skipping Post or diverging from TLC
+    let post_spec = r#"---- MODULE M ----
+EXTENDS TLC
+VARIABLES x, y
+Init == (x = 0 /\ y = 0) \/ (x = 1)
+Next == UNCHANGED <<x, y>>
+Inv == x # 0
+Post == PrintT(<<"INIT-POST", TLCGet("stats").distinct>>)
+====
+"#;
+    let post_cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n";
+    for extra in [
+        &["--threads", "1"][..],
+        &["--continue", "--threads", "1"][..],
+    ] {
+        for (run, code, v) in check_every_run(post_spec, post_cfg, &[], extra) {
+            if matches!(run, Run::JitCompact | Run::JitSpill) {
+                continue;
+            }
+            let at = format!("{extra:?} on {run:?}: {v}");
+            if extra.contains(&"--continue")
+                && matches!(run, Run::Interp | Run::AutoCold | Run::AutoWarm)
+            {
+                assert_stop(
+                    &at,
+                    code,
+                    &v,
+                    "generation",
+                    "an incomplete initial state with POSTCONDITION or _POSSIBLE is not supported",
+                    false,
+                );
+            } else if !extra.contains(&"--continue")
+                && matches!(run, Run::Interp | Run::AutoCold | Run::AutoWarm)
+            {
+                // Without --continue, the false initial invariant Inv stops before the
+                // incomplete state (exit 12) and runs Post normally
+                assert_eq!(code, Some(12), "{at}");
+            }
+        }
+    }
 }
 
 /// Under `--tlc-ints`, a 32-bit integer overflow in `Next` before generating any successor
@@ -1455,6 +1498,41 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
         let at = format!("Next overflow on {run:?}: {v}");
         assert_eq!(code, Some(255), "{at}");
         assert_eq!(v["postcondition"]["printed"], json!([expected]), "{at}");
+    }
+
+    // Under `--continue --tlc-ints`, TLC prints the overflow error, then Deadlock reached,
+    // runs Post with `console |-> FALSE`, and exits 11
+    for (run, code, v) in check_every_run(
+        next_spec,
+        next_cfg,
+        &[],
+        &["--continue", "--tlc-ints", "--threads", "1"],
+    ) {
+        if matches!(run, Run::JitCompact | Run::JitSpill) {
+            continue;
+        }
+        let at = format!("Next overflow --continue on {run:?}: {v}");
+        assert_eq!(code, Some(11), "{at}");
+        assert_eq!(v["postcondition"]["printed"], json!([expected]), "{at}");
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_spec(dir.path(), "M", next_spec, next_cfg);
+    for backend in ["interp", "jit", "rustc", AUTO_COLD] {
+        let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
+        let at = format!("{backend}: {text}");
+        assert_eq!(code, Some(11), "{at}");
+        let mut from = 0;
+        for line in [
+            "Error: Overflow when computing 2147483647+1",
+            "Error: Deadlock reached.",
+            expected,
+            "2 states generated, 2 distinct states found, 0 states left on queue.",
+        ] {
+            let found = text[from..]
+                .find(line)
+                .unwrap_or_else(|| panic!("{line}: {at}"));
+            from += found + line.len();
+        }
     }
 
     let constraint_spec = r#"---- MODULE M ----

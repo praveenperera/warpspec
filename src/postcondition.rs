@@ -448,7 +448,10 @@ fn finalizers_follow(mode: Mode, verdict: &Verdict, then_deadlocked: bool) -> bo
             .is_none_or(|stop| finalizers_follow(mode, &stop.failure.verdict(), false)),
         // `Worker.run` checks a state whose expansion raised before Next generated any
         // successor for a deadlock, and its `doPostCondition` runs them even though the
-        // search already stopped on the error
+        // search already stopped on the error. TLC also runs `doPostCondition` after an
+        // incomplete initial state (`apply_finalizers` refuses that case cleanly rather than
+        // diverging on TLC's partial-state / constant-postcondition behavior).
+        Verdict::Error(EvalError::InitIncomplete(_)) => mode == Mode::Exhaustive,
         Verdict::Error(e) => {
             then_deadlocked && mode == Mode::Exhaustive && e.raised_before_deadlock()
         }
@@ -568,6 +571,27 @@ pub fn apply_finalizers(
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) -> Result<(), Stop> {
+    // TLC invokes `doPostCondition` after an incomplete initial state, where constant
+    // postconditions exit 151, `_TLCTraceSilent` fails without `-continue`, and
+    // `CounterExample` references fail on the partial state (`y = null`), so stop cleanly
+    // rather than diverging from TLC
+    if matches!(verdict, Verdict::Error(EvalError::InitIncomplete(_)))
+        || matches!(
+            verdict,
+            Verdict::Violations { found, .. }
+                if found.init_stop().is_some_and(|f| {
+                    matches!(f.failure, crate::outcome::Failure::InitIncomplete(_))
+                })
+        )
+    {
+        return Err(Stop::new(
+            StopKind::Generation,
+            "an incomplete initial state with POSTCONDITION or _POSSIBLE is not supported, because TLC runs postconditions over the partial initial state",
+        )
+        .with_hint(
+            "fix the incomplete initial state, or remove POSTCONDITION and _POSSIBLE from the cfg",
+        ));
+    }
     // TLC passes the trace to the deadlock its -continue stops at as CounterExample, which
     // an empty one would contradict
     if matches!(draft.stopped_bfs, Some(StopTotals::Interrupted(_)))
@@ -1017,9 +1041,15 @@ fn counter_example(draft: &Draft, verdict: &Verdict) -> Value {
         });
     }
     let mut ce = json!({ "states": states, "actions": actions });
-    // TLC's worker builds the counterexample after its error stopped the search, so marks it
-    // as not printed
-    if draft.then_deadlocked && matches!(verdict, Verdict::Error(_)) {
+    // TLC's worker builds the counterexample after an error stopped the search (both without
+    // -continue and under -continue when Next raised before any successor then deadlocked),
+    // so marks it as not printed
+    let after_error = (draft.then_deadlocked && matches!(verdict, Verdict::Error(_)))
+        || matches!(
+            (&draft.stopped_bfs, verdict),
+            (Some(StopTotals::Interrupted(stop)), Verdict::Deadlock) if stop.raised.is_some()
+        );
+    if after_error {
         ce["console"] = Value::Bool(false);
     }
     ce

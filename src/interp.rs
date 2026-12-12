@@ -218,11 +218,13 @@ impl Replays {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn plan(
         &self,
         opts: &CheckOptions,
         trace: bool,
         verdict: &Verdict,
+        stopped_bfs: Option<&StopTotals>,
         then_deadlocked: bool,
         draws: Draws,
         changed_world: bool,
@@ -231,7 +233,7 @@ impl Replays {
         let mode = Mode::of(opts.simulate.is_some(), opts.dfid.is_some());
         // the interpreter already checked _POSSIBLE witnesses during its search
         let needed = (trace && self.trace)
-            || crate::explain::applies(verdict, opts.generator.ints == Ints::Tlc)
+            || crate::explain::applies(verdict, stopped_bfs, opts.generator.ints == Ints::Tlc)
             || Plan::for_run(
                 mode,
                 verdict,
@@ -1301,6 +1303,7 @@ fn run(
                 opts,
                 pending.trace.is_some(),
                 &v,
+                None,
                 false,
                 r.draws,
                 r.changed_world,
@@ -1580,7 +1583,15 @@ fn run(
         || (!opts.no_trace && !past_limit && r.trace.is_some())
         || stop_trace.as_ref().is_some_and(Option::is_some)
         || found_traced;
-    let replay = replays.plan(opts, trace, &v, then_deadlocked, r.draws, r.changed_world);
+    let replay = replays.plan(
+        opts,
+        trace,
+        &v,
+        totals.as_ref(),
+        then_deadlocked,
+        r.draws,
+        r.changed_world,
+    );
     // hand off before publishing this attempt's prints, trace or verdict
     if how.speculative() && replay == Replay::Redraw {
         return declined(report, Outcome::CompiledReplay, REDRAW.to_string());

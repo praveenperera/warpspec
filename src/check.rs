@@ -1278,7 +1278,7 @@ fn after_search(
         _ => None,
     };
     let tlc_ints = opts.generator.ints == Ints::Tlc;
-    if !ctx.unsettled && crate::explain::applies(verdict, tlc_ints) {
+    if !ctx.unsettled && crate::explain::applies(verdict, draft.stopped_bfs.as_ref(), tlc_ints) {
         crate::explain::apply(check, draft, verdict, tlc_ints)?;
     }
     resolve_unknown_stop(draft, verdict);
