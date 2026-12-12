@@ -330,6 +330,7 @@ impl Draft {
         self.clear_trace();
         if let Some(obj) = self.runner.as_mut().and_then(Value::as_object_mut) {
             obj.remove("trace");
+            obj.remove("counterexample");
             if let Some(vs) = obj.get_mut("violations").and_then(Value::as_array_mut) {
                 for v in vs {
                     if let Some(entry) = v.as_object_mut() {

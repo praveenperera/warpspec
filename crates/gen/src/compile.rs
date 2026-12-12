@@ -547,10 +547,11 @@ fn compile_staged(
         if no_next && !on_steps && d.params.is_empty() {
             let mut probe = liveness::Live::default();
             // an error reading the property is raised by the loop below, as before
-            on_steps = probe.property(&g, n, &d.body, &None).is_ok()
+            on_steps = (probe.property(&g, n, &d.body, &None).is_ok()
                 && !(probe.invs.is_empty()
                     && probe.actions.is_empty()
-                    && probe.temporal.is_empty());
+                    && probe.temporal.is_empty()))
+                || liveness::Live::has_temporal_conjunct(&g, &d.body, &None);
         }
         if d.params.is_empty() && g.boxed_state_preds(n, &d.body, &mut ps, 0) {
             notes.push(format!(
@@ -608,6 +609,12 @@ fn compile_staged(
             // PROPERTY's come after these
             prop_invs.extend(live.invs.drain(before..));
         }
+    }
+    // Any PROPERTY that produced a []P invariant needs a next-state relation, including mixed
+    // properties under `--skip-liveness` whose full liveness probe failed above while
+    // safety_property still extracted their []P conjuncts
+    if !prop_invs.is_empty() {
+        on_steps = true;
     }
     // TLC's TLC_CONFIG_MISSING_NEXT, raised after reading every check and before computing
     // a state (SpecProcessor.processSpec)

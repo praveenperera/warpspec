@@ -3653,8 +3653,6 @@ const FULL_LOAD: f64 = 0.85;
 const AUTO_PROBES: u32 = 1 << 10;
 /// Most slots an auto-sized table grows to: `slot_of`'s multiply-shift takes 32 bits
 const MAX_AUTO_SLOTS: u64 = 1 << 32;
-/// States a worker expands between checks of the table's load
-const CHUNK: usize = 1024;
 
 /// The auto-sized table's settings
 #[derive(Clone, Debug)]
@@ -4391,18 +4389,6 @@ impl<St: Copy, K: FpKey> Part<St, K> {
     }
 }
 
-/// A level's states, in segments, and the chunks of at most `CHUNK` states of one segment
-/// they are handed out in, as (segment, first index)
-pub(crate) struct Level<'a, V> {
-    pub(crate) segs: &'a [V],
-    pub(crate) chunks: &'a [(usize, usize)],
-}
-
-/// The chunks of at most `CHUNK` states `cur`'s segments are handed out in, as `Level` takes them
-pub(crate) fn chunks_of<St>(cur: &[Vec<St>]) -> Vec<(usize, usize)> {
-    chunks_of_len(cur, CHUNK)
-}
-
 /// The chunks of at most `len` states `cur`'s segments are handed out in
 pub(crate) fn chunks_of_len<St>(cur: &[Vec<St>], len: usize) -> Vec<(usize, usize)> {
     cur.iter().enumerate().flat_map(|(g, v)| (0..v.len()).step_by(len).map(move |a| (g, a))).collect()
@@ -4411,7 +4397,7 @@ pub(crate) fn chunks_of_len<St>(cur: &[Vec<St>], len: usize) -> Vec<(usize, usiz
 /// States per chunk for parallel SYMMETRY expansion
 const SYM_CHUNK: usize = 256;
 
-/// A worker's sink as `expand_packed` or `expand_from_at` runs it
+/// A worker's sink as `expand_packed` runs it
 pub(crate) trait Worker {
     /// States it has added to the table
     fn added(&self) -> u64;
@@ -4503,64 +4489,6 @@ pub(crate) fn expand_packed<P: Spec, S: Worker + Send>(level: &packed::Level, fr
 
     // each index a worker took below the end was a block it ran
     (sinks, idx.load(Ordering::Relaxed).min(n))
-}
-
-/// Runs `work` on the states of `level.chunks[from..]` across `threads` workers, each with the
-/// sink `sink` makes, giving it each state's place in the level's segments laid end to end
-/// too. Once the states they add reach `trip`, or a state waits for room in the table, the
-/// workers stop at the end of their chunks; once a sink halts, its worker stops at once and the
-/// others at the end of their chunks, as in `expand_packed`. Returns the workers' sinks and the
-/// first chunk left; every chunk before it ran in full
-pub(crate) fn expand_from_at<St: Sync, S: Worker + Send, V: AsRef<[St]> + Sync>(level: Level<'_, V>, from: usize, threads: usize, trip: u64, sink: impl Fn() -> S + Sync, work: impl Fn(&mut S, usize, &St) + Sync) -> (Vec<S>, usize) {
-    let Level { segs, chunks } = level;
-    let base: Vec<usize> = segs
-        .iter()
-        .scan(0, |at, v| {
-            let b = *at;
-            *at += v.as_ref().len();
-            Some(b)
-        })
-        .collect();
-    let idx = AtomicUsize::new(from);
-    let added = AtomicU64::new(0);
-    let stop = AtomicBool::new(false);
-    let workers = threads.min(chunks.len().saturating_sub(from)).max(1);
-    let run = || {
-        let mut sink = sink();
-        // what this worker last added to the level's count
-        let mut told = 0;
-        while !stop.load(Ordering::Relaxed) {
-            let k = idx.fetch_add(1, Ordering::Relaxed);
-            let Some(&(g, a)) = chunks.get(k) else { break };
-            let seg = segs[g].as_ref();
-            for (j, s) in seg[a..(a + CHUNK).min(seg.len())].iter().enumerate() {
-                if sink.halts() {
-                    break;
-                }
-                work(&mut sink, base[g] + a + j, s);
-            }
-
-            let d = sink.added() - told;
-            told = sink.added();
-            if added.fetch_add(d, Ordering::Relaxed) + d >= trip || sink.waiting() || sink.halts() {
-                stop.store(true, Ordering::Relaxed);
-            }
-        }
-
-        sink
-    };
-    // one chunk of work runs on this thread: a small spec's levels take less time than a spawn
-    let sinks = if workers == 1 {
-        vec![run()]
-    } else {
-        std::thread::scope(|sc| {
-            let handles: Vec<_> = (0..workers).map(|_| sc.spawn(run)).collect();
-            handles.into_iter().map(|h| h.join().expect("worker panicked")).collect()
-        })
-    };
-
-    // each index a worker took below the end was a chunk it ran
-    (sinks, idx.load(Ordering::Relaxed).min(chunks.len()))
 }
 
 /// What an auto-sized table does at the end of a chunk of a level

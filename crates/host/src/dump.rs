@@ -46,9 +46,30 @@ pub enum Format {
 }
 
 /// Writes to `path` the dump of a search that met no state, as TLC leaves it when it stops
-/// before writing one: an empty file, or a DOT graph with no node
+/// before writing one: an empty file, or a DOT graph with no node. Writes via a sibling
+/// staging file and renames atomically into place so a failure never leaves a partial file.
 pub fn empty(path: &Path, format: Format) -> Result<()> {
-    DumpWriter::create(path, format)?.finish().map(|_| ())
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "dump".into());
+    let part = path.with_file_name(format!(
+        ".{name}.warpspec-{}-{}.part",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    ));
+    let res = DumpWriter::create(&part, format)
+        .and_then(|w| w.finish())
+        .and_then(|_| {
+            std::fs::rename(&part, path)
+                .wrap_err_with(|| format!("rename dump {}", path.display()))
+        });
+    if res.is_err() {
+        let _ = std::fs::remove_file(&part);
+    }
+    res
 }
 
 /// Writes the states a search meets to a file as TLC's `-dump` does

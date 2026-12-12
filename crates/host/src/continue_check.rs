@@ -27,7 +27,7 @@ use crate::check_order::{
     rank_continue as rank, scan_invariants, walk_init_continue,
 };
 use crate::cset;
-use crate::generated::{Auto, ExpandFrom, FpKey, FpTable, GenSink, Inserted, InvFailure, Level, Narrow, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of, chunks_of_len, expand_from_at, fp128_refused, grown, in_order, over_budget, par_over, parse_inv_failure, spill_order, summary};
+use crate::generated::{Auto, ExpandFrom, FpKey, FpTable, GenSink, Inserted, InvFailure, Narrow, NoRoom, Owed, RaisedOn, Room, Sizing, Spec, TableRef, TraceArgs, Worker, chunks_of_len, fp128_refused, grown, in_order, over_budget, par_over, parse_inv_failure, spill_order, summary};
 use crate::spill::cpu::{Cpu, ExpandWork, SpillSink};
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, FpSet, PrunedChecks, Target};
@@ -828,18 +828,15 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
         crate::rt::set_level(tot.depth);
         crate::progress::level(tot.depth, tot.gen_all, tot.distinct, width);
         let depth = tot.depth;
-        let ordered_par = P::meta().symmetry || P::meta().view;
-        let single = seed || threads == 1 || (ordered_par && P::meta().runtime.is_some());
-        let sym_par = !single && ordered_par;
-        const SYM_CHUNK: usize = 256;
-        let chunks = if single {
+        // `--continue` orders equal-depth failures by TLC's single-worker BFS discovery
+        // position, so parallel expansion commits chunks in exact frontier order (and
+        // runtime-effect specs run single-threaded to preserve effect order too)
+        let single = seed || threads == 1 || P::meta().runtime.is_some();
+        const PAR_CHUNK: usize = 256;
+        let chunks = if single { Vec::new() } else { chunks_of_len(&cur, PAR_CHUNK) };
+        let seg_base: Vec<usize> = if single {
             Vec::new()
-        } else if sym_par {
-            chunks_of_len(&cur, SYM_CHUNK)
         } else {
-            chunks_of(&cur)
-        };
-        let seg_base: Vec<usize> = if sym_par {
             cur.iter()
                 .scan(0usize, |at, v| {
                     let b = *at;
@@ -847,8 +844,6 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                     Some(b)
                 })
                 .collect()
-        } else {
-            Vec::new()
         };
         let mut part = Part::<P>::default();
         let mut from = 0;
@@ -961,18 +956,18 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                 let grow_err = sink.table.take_err();
                 part.take(sink)?;
                 grow_err?;
-            } else if sym_par {
-                // Under SYMMETRY, expand a batch of chunks in parallel against the read-only
-                // table, then commit in exact frontier order so orbit representatives and
-                // `--continue` violation counts match 1-worker TLC.
-                struct SymContChunk<St, K> {
+            } else {
+                // Expand a batch of chunks in parallel against the read-only table, then
+                // commit in exact frontier order so orbit representatives, discovery places,
+                // and `--continue` violation order match 1-worker TLC.
+                struct ParContChunk<St, K> {
                     cands: Vec<(St, K, Met)>,
                     gen_all: u64,
                     gen_in: u64,
                     found: Found<St>,
                     overflowed: bool,
                 }
-                struct SymContSink<'a, P: Spec> {
+                struct ParContSink<'a, P: Spec> {
                     table: &'a FpTable<P::Fp>,
                     probes: u64,
                     seen: &'a mut FpSet<P::Fp>,
@@ -983,7 +978,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                     gen_all: u64,
                     gen_in: u64,
                 }
-                impl<P: Spec> GenSink<P::St> for SymContSink<'_, P> {
+                impl<P: Spec> GenSink<P::St> for ParContSink<'_, P> {
                     fn generated(&mut self) {
                         self.gen_all += 1;
                     }
@@ -1021,7 +1016,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                 let idx = std::sync::atomic::AtomicUsize::new(from);
                 let held = std::sync::atomic::AtomicU64::new(0);
                 let workers = threads.min(batch_end - from).max(1);
-                let mut batch: crate::generated::Placed<SymContChunk<P::St, P::Fp>> = std::thread::scope(|sc| {
+                let mut batch: crate::generated::Placed<ParContChunk<P::St, P::Fp>> = std::thread::scope(|sc| {
                     let table = &table;
                     let cur = &cur;
                     let chunks = &chunks;
@@ -1038,9 +1033,9 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                                     }
                                     let (g, a) = chunks[k];
                                     let seg = &cur[g];
-                                    let slice = &seg[a..(a + SYM_CHUNK).min(seg.len())];
+                                    let slice = &seg[a..(a + PAR_CHUNK).min(seg.len())];
                                     seen.clear();
-                                    let mut sink = SymContSink::<P> {
+                                    let mut sink = ParContSink::<P> {
                                         table,
                                         probes,
                                         seen: &mut seen,
@@ -1064,7 +1059,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                                     held.fetch_add(sink.cands.len() as u64, std::sync::atomic::Ordering::Relaxed);
                                     mine.push((
                                         k,
-                                        SymContChunk {
+                                        ParContChunk {
                                             cands: sink.cands,
                                             gen_all: sink.gen_all,
                                             gen_in: sink.gen_in,
@@ -1079,7 +1074,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         .collect();
                     handles
                         .into_iter()
-                        .flat_map(|h| h.join().expect("continue symmetry worker panicked"))
+                        .flat_map(|h| h.join().expect("continue worker panicked"))
                         .collect()
                 });
                 batch.sort_by_key(|(k, _)| *k);
@@ -1114,19 +1109,6 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                 let grow_err = sink.table.take_err();
                 part.take(sink)?;
                 grow_err?;
-            } else {
-                let level = Level { segs: &cur, chunks: &chunks };
-                let defer = !part.pending.is_empty();
-                let sink = || Sink::<P>::shared(&table, depth + 1, room, defer);
-                let (sinks, at) = expand_from_at(level, from, threads, trip, sink, |sink, i, s| {
-                    sink.at = Met::at(depth, i as u64);
-                    let notes = expand_noting::<P, _>(s, inline, deadlock, depth, sink.at, sink);
-                    sink.found.merge(notes);
-                });
-                from = at;
-                for s in sinks {
-                    part.take(s)?;
-                }
             }
         }
 

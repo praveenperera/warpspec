@@ -1515,12 +1515,131 @@ Post == PrintT(<<"POST", TLCGet("stats").distinct>>)
         }
         if let Some(runner) = v["runner"].as_object() {
             assert!(runner.get("trace").is_none_or(|t| t.is_null()), "{at}");
+            assert!(
+                runner.get("counterexample").is_none_or(|t| t.is_null()),
+                "{at}"
+            );
             if let Some(vs) = runner.get("violations").and_then(|v| v.as_array()) {
                 for entry in vs {
                     assert!(entry["trace"].is_null(), "{at}");
                     assert!(entry["text"].is_null(), "{at}");
                 }
             }
+        }
+    }
+}
+
+/// Multi-threaded `--continue` preserves TLC's single-worker BFS frontier order across levels,
+/// so same-depth false invariants at depth 3 (expanded from a multi-chunk level 2) report
+/// `Early` before `Late` under `--threads 4` just as under `--threads 1`
+#[test]
+fn multithreaded_continue_preserves_discovery_order_across_chunks() {
+    let spec = r#"---- MODULE M ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == \/ x = 0 /\ x' \in 1..600
+        \/ x = 1 /\ x' = 1001
+        \/ x = 500 /\ x' = 1002
+Late == x # 1002
+Early == x # 1001
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Late\nINVARIANT Early\nCHECK_DEADLOCK FALSE\n";
+    for (run, code, v) in check_every_run(spec, cfg, &[], &["--continue", "--threads", "4"]) {
+        if matches!(run, Run::JitCompact | Run::JitSpill) {
+            continue;
+        }
+        let at = format!("{run:?}: {v}");
+        assert_eq!(code, Some(12), "{at}");
+        let names: Vec<_> = v["violations"]
+            .as_array()
+            .expect("violations")
+            .iter()
+            .map(|e| e["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, ["Early", "Late"], "{at}");
+        assert_eq!(v["violation"]["property"], "Early", "{at}");
+    }
+}
+
+/// A SPECIFICATION with no `[][Next]_v` and a mixed `PROPERTY` (`[](x # 0) /\ <><<x' = 1>>_x`)
+/// still rejects with exit 151 (TLC_CONFIG_MISSING_NEXT) even under `--skip-liveness` (TLC
+/// 2026.11.28: exit 151)
+#[test]
+fn missing_next_with_mixed_property_under_skip_liveness_exits_151() {
+    let spec = r#"---- MODULE M ----
+VARIABLE x
+Spec == x = 0
+P == [](x # 0) /\ <><<x' = 1>>_x
+====
+"#;
+    let cfg = "SPECIFICATION Spec\nPROPERTY P\n";
+    for (run, code, v) in check_every_run(
+        spec,
+        cfg,
+        &[],
+        &["--skip-liveness", "--continue", "--threads", "1"],
+    ) {
+        if matches!(run, Run::JitCompact | Run::JitSpill) {
+            continue;
+        }
+        let at = format!("{run:?}: {v}");
+        if matches!(run, Run::Interp) {
+            assert_stop(
+                &at,
+                code,
+                &v,
+                "generation",
+                "unsupported by the interpreter: a SPECIFICATION with no [][Next]_vars",
+                false,
+            );
+            continue;
+        }
+        assert_eq!(code, Some(151), "{at}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("did not specify the next state predicate"),
+            "{at}"
+        );
+    }
+}
+
+/// `--no-trace --json` on a liveness violation with a POSTCONDITION hides both `lasso_trace`
+/// and the raw `runner.counterexample` payload
+#[test]
+fn no_trace_json_liveness_with_postcondition_hides_runner_counterexample() {
+    let spec = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Live == <>(x = 1)
+Post == PrintT(<<"POST", TLCGet("stats").distinct>>)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY Live\nPOSTCONDITION Post\n";
+    for (run, code, v) in check_every_run(spec, cfg, &[], &["--no-trace", "--threads", "1"]) {
+        if matches!(run, Run::JitCompact | Run::JitSpill) {
+            continue;
+        }
+        let at = format!("{run:?}: {v}");
+        assert_eq!(code, Some(13), "{at}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["<<\"POST\", 1>>"]),
+            "{at}"
+        );
+        assert!(v["trace"].is_null(), "{at}");
+        assert!(v["lasso_trace"].is_null(), "{at}");
+        if let Some(runner) = v["runner"].as_object() {
+            assert!(runner.get("trace").is_none_or(|t| t.is_null()), "{at}");
+            assert!(
+                runner.get("counterexample").is_none_or(|t| t.is_null()),
+                "{at}"
+            );
         }
     }
 }
