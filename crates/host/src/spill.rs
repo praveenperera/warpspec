@@ -188,7 +188,7 @@ fn orbits<P: Spec>() -> bool {
 
 /// Puts the states of `blocks` up to 2^16 at a time, each block freed once its states are put
 fn put_blocks<P: Spec>(out: &mut dyn Put, blocks: Vec<warpspec_store::packed::Block>) -> Result<()> {
-    // cap the packing buffer at ~16 MiB so wide states (up to 512 words) stay bounded; a block of up to
+    // cap the packing buffer at ~16 MiB so wide states (up to `MAX_WORDS` words) stay bounded; a block of up to
     // 1024 states may take it past that once
     let piece = ((16 << 20) / (P::W * 8).max(1)).clamp(1, 1 << 16);
     let mut words = Vec::with_capacity(piece.min(warpspec_store::packed::BLOCK) * P::W);

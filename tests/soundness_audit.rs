@@ -383,3 +383,9 @@ mod tlcget_modes;
 
 #[path = "soundness_audit/lazy_subset_nonset.rs"]
 mod lazy_subset_nonset;
+
+#[path = "soundness_audit/wide_state.rs"]
+mod wide_state;
+
+#[path = "soundness_audit/runtime_loops.rs"]
+mod runtime_loops;
