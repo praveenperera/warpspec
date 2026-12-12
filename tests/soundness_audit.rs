@@ -383,3 +383,6 @@ mod tlcget_modes;
 
 #[path = "soundness_audit/lazy_subset_nonset.rs"]
 mod lazy_subset_nonset;
+
+#[path = "soundness_audit/selected_universes.rs"]
+mod selected_universes;

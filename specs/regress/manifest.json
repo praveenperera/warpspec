@@ -7021,6 +7021,18 @@
           "stateDepth": 4
         }
       ]
+    },
+    {
+      "path": "specs/regress/EnumChain.tla",
+      "models": [
+        {
+          "path": "specs/regress/EnumChain.cfg",
+          "result": "success",
+          "distinctStates": 16384,
+          "totalStates": 114689,
+          "stateDepth": 15
+        }
+      ]
     }
   ]
 }

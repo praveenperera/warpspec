@@ -15,7 +15,9 @@
 //! abort rather than unwind on a panic, so nothing ever unwinds through it
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
+use std::num::NonZeroUsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::control::ControlPlane;
@@ -247,6 +249,17 @@ impl Image {
         exports: &[Export<'_>],
         runtime: bool,
     ) -> Result<Self, Error> {
+        Self::compile_on(m, exports, runtime, codegen_threads())
+    }
+
+    /// [`Image::compile`] generating the functions' code on at most `threads` threads: the
+    /// image is the same byte for byte whatever `threads` is
+    pub(crate) fn compile_on(
+        m: &Module,
+        exports: &[Export<'_>],
+        runtime: bool,
+        threads: NonZeroUsize,
+    ) -> Result<Self, Error> {
         let isa = host_isa()?;
         let call_conv = isa.default_call_conv();
         let consts = consts(m)?;
@@ -262,12 +275,13 @@ impl Image {
             internal: Vec::new(),
         };
 
-        let mut ctx = Context::new();
+        // translating stays serial: lowering a body registers the imports and private callees
+        // it calls, which numbers them in the order the bodies are met
         let mut fctx = FunctionBuilderContext::new();
-        let mut funcs: Vec<(&str, Vec<u8>, u32, Vec<Fixup>)> = Vec::new();
+        let mut bodies: Vec<(&str, Function)> = Vec::new();
         // lowering a body queues only the private callees it actually calls
-        while funcs.len() < exports.len() + syms.internal.len() {
-            let k = funcs.len();
+        while bodies.len() < exports.len() + syms.internal.len() {
+            let k = bodies.len();
             let (name, entry) = match exports.get(k) {
                 Some(export) => (export.name, lower::Entry::Export { ctx: export.ctx }),
                 None => (
@@ -286,56 +300,14 @@ impl Image {
                 lower::Entry::Internal => lower::internal_signature(f, &syms),
             };
             let index = u32::try_from(k).map_err(|_| Error::new(name, "too many functions"))?;
-            ctx.func = Function::with_name_signature(UserFuncName::user(0, index), sig);
+            let mut func = Function::with_name_signature(UserFuncName::user(0, index), sig);
             {
-                let b = FunctionBuilder::new(&mut ctx.func, &mut fctx);
+                let b = FunctionBuilder::new(&mut func, &mut fctx);
                 lower::translate(&cx, &mut syms, b, f, entry).map_err(|e| Error::new(name, e))?;
             }
-            let code = ctx
-                .compile(&*isa, &mut ControlPlane::default())
-                .map_err(|e| Error::new(name, codegen_error(&e.inner, e.func)))?;
-            let align = code
-                .buffer
-                .min_alignment
-                .max(isa.function_alignment().preferred);
-            let bytes = code.code_buffer().to_vec();
-            let relocs = code.buffer.relocs().to_vec();
-            let mut fixups = Vec::new();
-            for r in &relocs {
-                let target = match &r.target {
-                    RelocTarget::ExternalName(ExternalName::User(u)) => {
-                        let n = &ctx.func.params.user_named_funcs()[*u];
-                        match (n.namespace, n.index) {
-                            (NS_DATA, IMPORT_TABLE) => Target::Imports,
-                            (NS_DATA, i) => Target::Constant(i),
-                            (NS_INTERNAL, i) => Target::Internal(i),
-                            _ => {
-                                return Err(Error::new(
-                                    name,
-                                    format!("a relocation against {n:?}"),
-                                ));
-                            }
-                        }
-                    }
-                    t => {
-                        return Err(Error::new(
-                            name,
-                            format!(
-                                "Cranelift emitted a relocation the image cannot resolve: {t:?}"
-                            ),
-                        ));
-                    }
-                };
-                fixups.push(Fixup {
-                    offset: r.offset,
-                    kind: r.kind,
-                    target,
-                    addend: r.addend,
-                });
-            }
-            funcs.push((name, bytes, align, fixups));
-            ctx.clear();
+            bodies.push((name, func));
         }
+        let funcs = codegen_all(&*isa, bodies, threads)?;
 
         // code, then constants, then the import table
         let mut bytes = Vec::new();
@@ -597,6 +569,147 @@ fn consts(m: &Module) -> Result<Vec<ConstData>, Error> {
         });
     }
     Ok(out)
+}
+
+/// One function's machine code: its name, bytes, alignment and the relocations to resolve
+/// once the image is laid out
+type Generated<'a> = (&'a str, Vec<u8>, u32, Vec<Fixup>);
+
+/// The stack each code generation thread gets: Cranelift's passes keep their own work lists,
+/// so this is headroom for the largest bodies, well past what the calling thread has
+const CODEGEN_STACK: usize = 16 << 20;
+
+/// Bodies at or under this many instructions in all are generated on the calling thread, as
+/// starting threads costs more than they take
+const CODEGEN_SERIAL_INSTS: usize = 4_000;
+
+/// The threads code generation may use: every CPU this process may run on
+pub(crate) fn codegen_threads() -> NonZeroUsize {
+    std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN)
+}
+
+/// Generates the machine code of each of `bodies`, on at most `threads` threads, in the order
+/// given whatever thread generated each, so the image does not depend on how many ran; of the
+/// bodies that fail, the first in that order gives the error
+fn codegen_all<'a>(
+    isa: &dyn TargetIsa,
+    bodies: Vec<(&'a str, Function)>,
+    threads: NonZeroUsize,
+) -> Result<Vec<Generated<'a>>, Error> {
+    let insts: usize = bodies.iter().map(|(_, f)| f.dfg.num_insts()).sum();
+    let threads = threads.get().min(bodies.len());
+    if threads <= 1 || insts <= CODEGEN_SERIAL_INSTS {
+        return bodies
+            .into_iter()
+            .map(|(name, func)| codegen(isa, name, func))
+            .collect();
+    }
+    let n = bodies.len();
+    // the largest bodies go first, so no thread is left with a large one at the end
+    let mut queue: Vec<(usize, &'a str, Function)> = bodies
+        .into_iter()
+        .enumerate()
+        .map(|(k, (name, func))| (k, name, func))
+        .collect();
+    queue.sort_by_key(|(k, _, f)| (f.dfg.num_insts(), std::cmp::Reverse(*k)));
+    let queue = Mutex::new(queue);
+    let failed = AtomicBool::new(false);
+    let mut out: Vec<Option<Result<Generated<'a>, Error>>> = (0..n).map(|_| None).collect();
+    let done = std::thread::scope(|s| {
+        let workers: Result<Vec<_>, _> = (0..threads)
+            .map(|_| {
+                std::thread::Builder::new()
+                    .stack_size(CODEGEN_STACK)
+                    .spawn_scoped(s, || {
+                        let mut mine = Vec::new();
+                        while !failed.load(Ordering::Relaxed) {
+                            let next = queue.lock().unwrap_or_else(|p| p.into_inner()).pop();
+                            let Some((k, name, func)) = next else { break };
+                            let r = codegen(isa, name, func);
+                            if r.is_err() {
+                                failed.store(true, Ordering::Relaxed);
+                            }
+                            mine.push((k, r));
+                        }
+                        mine
+                    })
+            })
+            .collect();
+        let workers = match workers {
+            Ok(w) => w,
+            Err(e) => {
+                return Err(Error::new(
+                    "module",
+                    format!("start a code generation thread: {e}"),
+                ));
+            }
+        };
+        let mut done = Vec::with_capacity(n);
+        for w in workers {
+            done.extend(w.join().unwrap_or_else(|p| std::panic::resume_unwind(p)));
+        }
+        Ok(done)
+    })?;
+    for (k, r) in done {
+        out[k] = Some(r);
+    }
+    // with no failure every body was generated; with one, bodies may be left ungenerated
+    let mut funcs = Vec::with_capacity(n);
+    for r in out {
+        match r {
+            Some(Ok(g)) => funcs.push(g),
+            Some(Err(e)) => return Err(e),
+            None => {}
+        }
+    }
+    match funcs.len() == n {
+        true => Ok(funcs),
+        false => Err(Error::new(
+            "module",
+            "code generation stopped without the failure that stopped it",
+        )),
+    }
+}
+
+/// The machine code of the translated body `func` of `name`
+fn codegen<'a>(isa: &dyn TargetIsa, name: &'a str, func: Function) -> Result<Generated<'a>, Error> {
+    let mut ctx = Context::for_function(func);
+    let code = ctx
+        .compile(isa, &mut ControlPlane::default())
+        .map_err(|e| Error::new(name, codegen_error(&e.inner, e.func)))?;
+    let align = code
+        .buffer
+        .min_alignment
+        .max(isa.function_alignment().preferred);
+    let bytes = code.code_buffer().to_vec();
+    let relocs = code.buffer.relocs().to_vec();
+    let mut fixups = Vec::with_capacity(relocs.len());
+    for r in &relocs {
+        let target = match &r.target {
+            RelocTarget::ExternalName(ExternalName::User(u)) => {
+                let n = &ctx.func.params.user_named_funcs()[*u];
+                match (n.namespace, n.index) {
+                    (NS_DATA, IMPORT_TABLE) => Target::Imports,
+                    (NS_DATA, i) => Target::Constant(i),
+                    (NS_INTERNAL, i) => Target::Internal(i),
+                    _ => return Err(Error::new(name, format!("a relocation against {n:?}"))),
+                }
+            }
+            t => {
+                return Err(Error::new(
+                    name,
+                    format!("Cranelift emitted a relocation the image cannot resolve: {t:?}"),
+                ));
+            }
+        };
+        fixups.push(Fixup {
+            offset: r.offset,
+            kind: r.kind,
+            target,
+            addend: r.addend,
+        });
+    }
+    Ok((name, bytes, align, fixups))
 }
 
 fn codegen_error(e: &cranelift_codegen::CodegenError, func: &Function) -> String {

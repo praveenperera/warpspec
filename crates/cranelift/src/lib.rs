@@ -45,6 +45,7 @@
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -872,6 +873,12 @@ impl ModelImage {
 
     /// [`CompiledModel::compile_skipping_pruned_checks`]'s compilation
     pub fn compile_skipping_pruned_checks(m: &Module, runtime: bool) -> Result<Self, Error> {
+        Self::compile_on(m, runtime, image::codegen_threads())
+    }
+
+    /// [`ModelImage::compile_skipping_pruned_checks`] generating the functions' code on at
+    /// most `threads` threads; the image is the same byte for byte whatever `threads` is
+    pub fn compile_on(m: &Module, runtime: bool, threads: NonZeroUsize) -> Result<Self, Error> {
         check_entry_points(m)?;
         let mut exports = vec![
             Export::plain("successors"),
@@ -894,7 +901,7 @@ impl ModelImage {
         let optimized = warpspec_lir::opt::optimize_reachable(m, &names);
         let m = &optimized;
         Ok(ModelImage {
-            image: Image::compile(m, &exports, runtime)?,
+            image: Image::compile_on(m, &exports, runtime, threads)?,
             meta: m.meta.clone(),
             one_by_one,
             intern: m.intern.clone(),

@@ -180,11 +180,22 @@ fn on_big_stack<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
 /// its IR, and its code with its liveness atoms when the PROPERTIES need them
 ///
 /// A module it refuses is dropped there too, as dropping it recurses as deeply as building it
+///
+/// The model's code and its liveness atoms are two images compiled from the same IR, so they
+/// compile side by side, each on a thread with room for a large model
 fn build(src: &str, lir: Option<&str>, desc: &Description) -> Result<(Module, Artifact)> {
     on_big_stack(|| {
         let module = module(src, lir)?;
         check_codes(&module)?;
-        let model = ModelImage::compile(&module, module.meta.runtime).map_err(|e| eyre!("{e}"))?;
+        let (model, live) = std::thread::scope(|s| {
+            let live = std::thread::Builder::new()
+                .stack_size(COMPILE_STACK)
+                .spawn_scoped(s, || compile_live(&module, desc.meta.liveness.as_ref()))
+                .wrap_err("start the thread the liveness atoms compile on")?;
+            let model = ModelImage::compile(&module, module.meta.runtime).map_err(|e| eyre!("{e}"));
+            let live = live.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+            Ok::<_, color_eyre::Report>((model?, live))
+        })?;
         if model.meta().words as usize != desc.meta.words {
             return Err(eyre!(
                 "the model has {}-word states and its description {}",
@@ -192,8 +203,7 @@ fn build(src: &str, lir: Option<&str>, desc: &Description) -> Result<(Module, Ar
                 desc.meta.words
             ));
         }
-        let live = compile_live(&module, desc.meta.liveness.as_ref())?;
-        Ok((module, Artifact { model, live }))
+        Ok((module, Artifact { model, live: live? }))
     })
 }
 
@@ -337,22 +347,65 @@ pub struct Ready {
 /// description takes rather than reading it again
 static PREPARED: Mutex<Option<Ready>> = Mutex::new(None);
 
+/// A model compiled from a generation's lowering before the check chose to run it, as the CPU's
+/// generation beside tier 0 compiles it: held in memory only, as reading or filing the code
+/// cache is the chosen run's to do, and taken by [`prepare`] in place of compiling the same
+/// text again
+pub struct Precompiled {
+    src: String,
+    lir: Option<String>,
+    /// The description's text
+    text: String,
+    module: Module,
+    artifact: Artifact,
+    seconds: f64,
+}
+
+/// Compiles the generated model at `model_rs` with the generator's `description` of its CPU
+/// lowering, touching no cache; `None` where it cannot, which the check's own compile then
+/// reports
+pub fn precompile(model_rs: &Path, description: &Path) -> Option<Precompiled> {
+    let start = Instant::now();
+    warpspec_cranelift::can_run_code().ok()?;
+    let src = std::fs::read_to_string(model_rs).ok()?;
+    let text = std::fs::read_to_string(description).ok()?;
+    let lir = std::fs::read_to_string(super::ModelFiles::lir_of(description)).ok();
+    let desc = Description::parse(&text, description).ok()?;
+    let (module, artifact) = build(&src, lir.as_deref(), &desc).ok()?;
+    Some(Precompiled {
+        src,
+        lir,
+        text,
+        module,
+        artifact,
+        seconds: start.elapsed().as_secs_f64(),
+    })
+}
+
 /// Reads the generated model at `model_rs` and the generator's `description` of its CPU
 /// lowering, and compiles the model, or reads the code an earlier check compiled from `code`,
 /// filing what it compiles there; keeps the result for an install in this process. Whether the
 /// code came from the cache, and the time it took
+///
+/// `precompiled`, compiled from the same text, stands in for compiling it here
 pub fn prepare(
     model_rs: &Path,
     description: &Path,
     code: Option<&CodeCache>,
+    precompiled: Option<Precompiled>,
 ) -> Result<(bool, f64)> {
-    let ready = ready(model_rs, description, code)?;
+    let ready = ready(model_rs, description, code, precompiled)?;
     let out = (ready.cached, ready.seconds);
     *PREPARED.lock().unwrap_or_else(|p| p.into_inner()) = Some(ready);
     Ok(out)
 }
 
-fn ready(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Result<Ready> {
+fn ready(
+    model_rs: &Path,
+    description: &Path,
+    code: Option<&CodeCache>,
+    precompiled: Option<Precompiled>,
+) -> Result<Ready> {
     let start = Instant::now();
     // code this process may not map executable cannot run, however it was compiled, so a check
     // learns it here, where it can still take another backend, rather than once it runs
@@ -386,8 +439,16 @@ fn ready(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Resul
             seconds: start.elapsed().as_secs_f64(),
         });
     }
-    let (module, artifact) =
-        build(&src, lir.as_deref(), &desc).wrap_err("compile the model with Cranelift")?;
+    // compiled ahead from the very text read here, or else compiled now
+    let (module, artifact, seconds) =
+        match precompiled.filter(|p| p.src == src && p.lir == lir && p.text == text) {
+            Some(p) => (p.module, p.artifact, p.seconds),
+            None => {
+                let (module, artifact) = build(&src, lir.as_deref(), &desc)
+                    .wrap_err("compile the model with Cranelift")?;
+                (module, artifact, start.elapsed().as_secs_f64())
+            }
+        };
     if let (Some(code), Some(key)) = (code, &key) {
         // only spares the next check this compile, so failing to file it fails nothing
         let _ = code.put(key, &artifact);
@@ -400,7 +461,7 @@ fn ready(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Resul
         desc,
         description: description.to_path_buf(),
         cached: false,
-        seconds: start.elapsed().as_secs_f64(),
+        seconds,
     })
 }
 
@@ -425,7 +486,7 @@ pub(crate) fn load_for_sim(
     description: &Path,
     code: Option<&CodeCache>,
 ) -> Result<SimLoaded> {
-    let r = ready(model_rs, description, code)?;
+    let r = ready(model_rs, description, code, None)?;
     if r.desc.meta.runtime.as_ref().is_some_and(|rt| rt.one_worker) {
         return Err(eyre!(
             "-simulate file= does not support models that mutate TLC registers (TLCSet) during simulation"
@@ -468,7 +529,7 @@ pub fn install(model_rs: &Path, description: &Path, code: Option<&CodeCache>) ->
         .filter(|r| r.description == description);
     let ready = match held {
         Some(r) => r,
-        None => ready(model_rs, description, code)?,
+        None => ready(model_rs, description, code, None)?,
     };
     install_ready(ready)
 }

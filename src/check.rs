@@ -1822,20 +1822,37 @@ fn prepare_with_generate(
         let stop = cancel.clone();
         let tier0 = warpspec_interp::Cancel::default();
         let usable = tier0.clone();
+        // beside tier 0's race the generation compiles the model too, once the race starts, so
+        // tier 0 races on until compiled code is ready to search
+        let (go, when) = match race {
+            Some(_) => {
+                let (go, started) = std::sync::mpsc::channel::<()>();
+                (Some(go), Compile::OnceRacing(started))
+            }
+            None => (None, Compile::Never),
+        };
         speculative = Some(Speculative {
             run: Some(std::thread::spawn(move || {
                 let outcome = generate_for(&plan, &Backend::Cpu, true, Run::Speculative(&stop));
-                // a generation the check can adopt ends tier 0's race with it
-                if outcome
+                let adoptable = outcome
                     .as_ref()
-                    .is_ok_and(|g| !g.generated.effects.any_skipped())
-                {
-                    usable.cancel();
-                }
-                outcome
+                    .is_ok_and(|g| !g.generated.effects.any_skipped());
+                end_race_once_ready(
+                    outcome,
+                    adoptable,
+                    when,
+                    || stop.cancelled(),
+                    |outcome: &mut Result<Generation, generator::Failed>| {
+                        if let Ok(g) = outcome {
+                            g.precompiled = precompile(g);
+                        }
+                    },
+                    &usable,
+                )
             })),
             cancel,
             tier0,
+            go,
         });
     }
     let setup = GpuSetup {
@@ -1916,6 +1933,7 @@ fn prepare_with_generate(
         model_src,
         inputs_hit,
         pending: _,
+        precompiled,
     } = match generation {
         Ok(g) => g,
         // TLC prints what came before the ASSUME it stops on, unless this mode cannot keep
@@ -2048,6 +2066,7 @@ fn prepare_with_generate(
         }
         _ => "the model was generated for the GPU, which handed it to the CPU".to_string(),
     };
+    let mut precompiled = precompiled;
     let (built, key, model_dir) = loop {
         let arch = runner_arch(&backend).expect("the Metal stage hands over to the CPU");
         let key = runner::cache_key(&arch, &generated.digest, &runtime::shared_host_dir(&cache));
@@ -2082,14 +2101,21 @@ fn prepare_with_generate(
         // --cpu-backend rustc builds the rustc runner for the CPU
         if matches!(backend, Backend::Cpu) && opts.cpu_backend.wants_lowering() {
             let stage = if zero {
-                zero_rustc_stage(opts, &generated, &files.cpu, &model_dir, &cache)
+                zero_rustc_stage(
+                    opts,
+                    &generated,
+                    &files.cpu,
+                    &model_dir,
+                    &cache,
+                    precompiled.take(),
+                )
             } else {
                 // a GPU check handed the model to the CPU, so its generation lowered it for
                 // the GPU only: lower it for the zero-rustc backend now
                 let dir = files.scratch.path().join("zero");
                 let zfiles = zero_rustc::ModelFiles::in_dir(&dir);
                 match lower_for_cpu(&plan, &zfiles, &generated) {
-                    Ok(g) => zero_rustc_stage(opts, &g, &zfiles, &model_dir, &cache),
+                    Ok(g) => zero_rustc_stage(opts, &g, &zfiles, &model_dir, &cache, None),
                     Err(why) => Err(zero_unavailable(opts, why)),
                 }
             };
@@ -2313,6 +2339,53 @@ struct Generation {
     /// A recorded generation stood in for the generator
     inputs_hit: bool,
     pending: PendingPublish,
+    /// The model compiled from this generation's CPU lowering while tier 0 raced it
+    precompiled: Option<zero_rustc::jit::Precompiled>,
+}
+
+/// Whether the CPU's generation compiles the model before it gives tier 0's race up
+enum Compile {
+    /// Beside the GPU probe alone, where no race waits on it
+    Never,
+    /// Beside tier 0's race, once the race has started, which the sender's drop calls off
+    OnceRacing(std::sync::mpsc::Receiver<()>),
+}
+
+/// The CPU's generation `outcome` beside the GPU probe or tier 0's race: one the check can
+/// adopt (`adoptable`) gives tier 0 up, under [`Compile::OnceRacing`] only once `compile` ran
+/// on it, after the race started and unless the check was `stopped`, so tier 0 races on until
+/// compiled code is ready to search
+fn end_race_once_ready<T>(
+    mut outcome: T,
+    adoptable: bool,
+    when: Compile,
+    stopped: impl Fn() -> bool,
+    compile: impl FnOnce(&mut T),
+    tier0: &warpspec_interp::Cancel,
+) -> T {
+    if !adoptable {
+        return outcome;
+    }
+    if let Compile::OnceRacing(started) = when
+        && started.recv().is_ok()
+        && !stopped()
+    {
+        compile(&mut outcome);
+    }
+    tier0.cancel();
+    outcome
+}
+
+/// The model compiled from the CPU lowering a generation run wrote into its scratch space, when
+/// the zero-rustc backend can run it; a recorded generation's lowering is the cache's, whose
+/// code the check's own compile reads
+fn precompile(g: &Generation) -> Option<zero_rustc::jit::Precompiled> {
+    let lowers = !g.inputs_hit
+        && g.generated.lowered.is_some()
+        && g.generated.gpu_blockers.as_ref().is_some_and(Vec::is_empty);
+    lowers
+        .then(|| zero_rustc::jit::precompile(&g.files.cpu.rust, &g.files.cpu.description))
+        .flatten()
 }
 
 /// The CPU's generation running beside the GPU probe, or beside tier 0's race. Dropped
@@ -2323,6 +2396,9 @@ struct Speculative {
     cancel: crate::proc::Cancel,
     /// What gives tier 0's race up once the generation is one the check can adopt
     tier0: warpspec_interp::Cancel,
+    /// What tells a generation beside tier 0's race that the race has started, so it compiles
+    /// the model before giving tier 0 up; dropped unsent, the generation compiles nothing
+    go: Option<std::sync::mpsc::Sender<()>>,
 }
 
 /// Who answered a race between tier 0 and the CPU's generation
@@ -2354,6 +2430,10 @@ impl Speculative {
         self,
         tier0: impl FnOnce(warpspec_interp::Cancel) -> Result<Option<Verdict>, Stop>,
     ) -> Raced {
+        if let Some(go) = &self.go {
+            // a generation that already finished is waiting for this, so it cannot be lost
+            let _ = go.send(());
+        }
         let cap = warpspec_store::memory::available()
             .map(|a| (a / RACE_GENERATOR_SHARE).min(RACE_GENERATOR_MAX));
         let (done, watch) = std::sync::mpsc::channel::<()>();
@@ -2385,6 +2465,8 @@ impl Speculative {
     /// Its outcome once the generator is done, when that stands for a run that performs the
     /// constants' prints and writes: it had none to skip
     fn finish(mut self) -> Option<Result<Generation, generator::Failed>> {
+        // a generation waiting for the race's start compiles nothing, as there is none
+        self.go.take();
         let outcome = self.run.take()?.join().ok()?;
         let effects = match &outcome {
             Ok(g) => &g.generated.effects,
@@ -2411,6 +2493,9 @@ impl Drop for Speculative {
     fn drop(&mut self) {
         if let Some(t) = self.run.take() {
             self.cancel.cancel();
+            self.go.take();
+            // a compile already under way runs to its end, which is no later than the
+            // compiled search could have started
             let _ = t.join();
         }
     }
@@ -2575,6 +2660,7 @@ fn generate_for(
             model_src,
             inputs_hit: true,
             pending,
+            precompiled: None,
         });
     }
     let (effects, cancel) = match run {
@@ -2648,6 +2734,7 @@ fn generate_for(
         generated,
         inputs_hit: false,
         pending,
+        precompiled: None,
     })
 }
 
@@ -2735,13 +2822,16 @@ const RUSTC_OPT_IN: &str = "--cpu-backend rustc (or WARPSPEC_CPU_BACKEND=rustc) 
 /// The zero-rustc runner for a CPU check whose model the generator lowered for the CPU: the
 /// code Cranelift compiles, or the code cache holds, run by the host drivers in this process
 /// (or a child). A model it cannot run stops the check, under `auto` with a refusal the
-/// tier-0 interpreter takes up, and under an explicit `--cpu-backend jit` with the reason
+/// tier-0 interpreter takes up, and under an explicit `--cpu-backend jit` with the reason.
+/// `precompiled`, compiled from this lowering while tier 0 raced the generation, stands in for
+/// compiling it here
 fn zero_rustc_stage(
     opts: &CheckOptions,
     generated: &Generated,
     lowered: &zero_rustc::ModelFiles,
     model_dir: &Path,
     cache: &Cache,
+    precompiled: Option<zero_rustc::jit::Precompiled>,
 ) -> Result<Prepared, Stop> {
     let explicit = opts.cpu_backend == CpuBackendChoice::Jit;
     let flag = if explicit {
@@ -2819,7 +2909,7 @@ fn zero_rustc_stage(
     // --no-cache compiles the model afresh and keeps nothing; Cache::locate_with already
     // parsed the cache budget once at startup
     let code = (!opts.no_cache).then(|| cache.code_cache());
-    match zero_rustc::jit::prepare(&files.rust, &files.description, code.as_ref()) {
+    match zero_rustc::jit::prepare(&files.rust, &files.description, code.as_ref(), precompiled) {
         Ok((cached, seconds)) => Ok(Prepared {
             exe: Exe::Zero {
                 warpspec,
@@ -3378,6 +3468,91 @@ pub fn nvrtc_consent(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// What `end_race_once_ready` did with an outcome: whether it compiled it, and whether tier 0 was
+    /// still racing while it compiled
+    fn beside_with(adoptable: bool, when: Compile, stopped: bool) -> (Option<bool>, bool) {
+        let tier0 = warpspec_interp::Cancel::default();
+        let racing_while_compiling = std::cell::Cell::new(None);
+        end_race_once_ready(
+            (),
+            adoptable,
+            when,
+            || stopped,
+            |_| racing_while_compiling.set(Some(!tier0.cancelled())),
+            &tier0,
+        );
+        (racing_while_compiling.get(), tier0.cancelled())
+    }
+
+    /// A race that started has the adoptable generation compile the model, with tier 0
+    /// racing on until the compile is done
+    #[test]
+    fn tier0_races_on_until_the_generation_has_compiled_the_model() {
+        let (go, started) = std::sync::mpsc::channel();
+        go.send(()).unwrap();
+        assert_eq!(
+            beside_with(true, Compile::OnceRacing(started), false),
+            (Some(true), true)
+        );
+    }
+
+    /// With no race (a GPU probe alone, or a race called off by dropping its sender) or a
+    /// check given up, nothing compiles and tier 0 is given up at once; an outcome the check
+    /// cannot adopt (one that skipped a print or write) neither compiles nor gives tier 0 up
+    #[test]
+    fn only_a_started_race_compiles_and_only_an_adoptable_outcome_ends_it() {
+        assert_eq!(beside_with(true, Compile::Never, false), (None, true));
+        let (go, started) = std::sync::mpsc::channel::<()>();
+        drop(go);
+        assert_eq!(
+            beside_with(true, Compile::OnceRacing(started), false),
+            (None, true)
+        );
+        let (go, started) = std::sync::mpsc::channel();
+        go.send(()).unwrap();
+        assert_eq!(
+            beside_with(true, Compile::OnceRacing(started), true),
+            (None, true)
+        );
+        // the sender stays alive, so waiting on it would hang the test
+        let (_go, started) = std::sync::mpsc::channel::<()>();
+        assert_eq!(
+            beside_with(false, Compile::OnceRacing(started), false),
+            (None, false)
+        );
+    }
+
+    /// A generation done before the race starts waits for it, with tier 0 not yet given up
+    #[test]
+    fn a_generation_done_first_waits_for_the_race_before_compiling() {
+        let tier0 = warpspec_interp::Cancel::default();
+        let (go, started) = std::sync::mpsc::channel();
+        let (compiled, done) = std::sync::mpsc::channel();
+        let usable = tier0.clone();
+        let t = std::thread::spawn(move || {
+            end_race_once_ready(
+                0u32,
+                true,
+                Compile::OnceRacing(started),
+                || false,
+                |n| {
+                    *n += 1;
+                    compiled.send(()).unwrap();
+                },
+                &usable,
+            )
+        });
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(done.try_recv().is_err(), "compiled before the race started");
+        assert!(
+            !tier0.cancelled(),
+            "tier 0 given up before the race started"
+        );
+        go.send(()).unwrap();
+        assert_eq!(t.join().unwrap(), 1);
+        assert!(tier0.cancelled());
+    }
 
     /// A model directory a file blocks fails to store the model, and a CUDA check that found
     /// a violation keeps it with a note rather than stopping on the cache
