@@ -366,8 +366,7 @@ type Listed = (String, Option<String>, u64, u64, Vec<i64>);
 /// generates the raising branch; on `ReachedInit` Inv is false at x = 1, which -continue goes
 /// past, so Init's walk reaches the branch and its Assert stops TLC after it reports the
 /// violation. Both exit 75 with 2 generated, 2 distinct, 2 left on the queue and depth 1. The
-/// native `--continue` lists exactly the failures reached, and ranks a false invariant first
-/// for its exit code
+/// native `--continue` lists the failures in order and exits 75 in both cases
 #[test]
 fn an_initial_invariant_error_stops_init_before_a_later_raising_branch() {
     let dir = tempfile::tempdir().expect("temp dir");

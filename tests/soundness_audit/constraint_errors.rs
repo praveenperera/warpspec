@@ -6,7 +6,7 @@
 use serde_json::Value;
 use tempfile::tempdir;
 
-use crate::harness::{AUTO_COLD, json, run};
+use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, assert_spill_refuses_prints, write_spec};
 
 /// `Con` divides by zero at x = 1
@@ -159,10 +159,8 @@ fn initial_states_report_first_violation_in_init_order_before_later_constraint_e
 
 /// A CONSTRAINT error on a later initial state, where Init's branches after it raise an error
 /// or print. TLC's breadth-first search stops computing Init there. For LateError the normal
-/// search reports `Inv` violated by x = 0 (exit 12), and so does `warpspec check --continue`,
-/// which gives the exit code of the highest-ranked failure it met (docs/architecture.md,
-/// "Continuing past violations"); TLC's own `-continue`, which `warpspec tlc -continue`
-/// follows, reports that violation and then stops on the CONSTRAINT error, exiting 75 after 2
+/// search reports `Inv` violated by x = 0 (exit 12). Like TLC's `-continue`, `check --continue`
+/// reports that violation and then stops on the CONSTRAINT error at x = 1, exiting 75 after 2
 /// states generated and 1 distinct. LateCut stops on the CONSTRAINT error (exit 75) after
 /// Init's and the CONSTRAINT's prints in Init's order, in each breadth-first mode here (exact,
 /// `--compact` and `--continue`); `--spill` refuses it, as its CONSTRAINT prints. TLC's `-dfid` and `-simulate` compute all of
@@ -264,6 +262,19 @@ fn a_later_constraint_error_refuses_modes_that_compute_all_of_init() {
                     }
                     ("LateCut", "spill") => {
                         assert_spill_refuses_prints(&at, out.status.code(), &v);
+                    }
+                    ("LateError", "continue") => {
+                        assert_eq!(out.status.code(), Some(75), "{at}: {v}");
+                        assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+                        assert_eq!(counts(&v), (1, 2, 1), "{at}: {v}");
+                        let kinds: Vec<_> = v["violations"]
+                            .as_array()
+                            .expect("violations")
+                            .iter()
+                            .map(|f| f["kind"].as_str().expect("violation kind"))
+                            .collect();
+                        assert_eq!(kinds, ["invariant", "init_evaluation"], "{at}: {v}");
+                        assert_eq!(v["violations"][0]["trace"][0]["vars"]["x"], 0, "{at}: {v}");
                     }
                     ("LateError", _) => {
                         assert_eq!(out.status.code(), Some(12), "{at}: {v}");

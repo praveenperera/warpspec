@@ -49,7 +49,7 @@
 # archives, then pack and install the npm packages and run warpspec through them, and install
 # warpspec from the packaged crates, without uploading or publishing anything.
 #
-# Tag pushes also run all six soundness_audit shards (.github/workflows/soundness-audit.yml)
+# Tag pushes also run all 18 soundness_audit shards (.github/workflows/soundness-audit.yml)
 # beside the archive builds and gate publishing the GitHub release, npm and crates.io on them.
 # Pull requests and manual npm/crates republish runs skip soundness_audit.
 

@@ -37,10 +37,9 @@ ROOT = Path(__file__).resolve().parent.parent
 # warpspec suites sharded across PR CI jobs, and how many shards each runs in
 SHARDED = {"check": 4}
 
-# warpspec suites sharded for pre-release checks (release tags and manual runs), kept out of
-# the default PR matrix (soundness_audit reached 38 to 46 minutes per shard on a hosted
-# runner when it ran in 3)
-RELEASE_ONLY_SHARDED = {"soundness_audit": 6}
+# the release audit has over 800 tests. Some take 15 to 30 minutes across backends,
+# so use 18 shards to leave time for compilation and the other tests in each job
+RELEASE_ONLY_SHARDED = {"soundness_audit": 18}
 
 # all sharded warpspec suites, whether run on PRs or only before release
 ALL_SHARDED = {**SHARDED, **RELEASE_ONLY_SHARDED}

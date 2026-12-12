@@ -7,7 +7,7 @@
 
 use serde_json::Value;
 
-use crate::harness::{AUTO_COLD, json, run};
+use crate::harness::{AUTO_COLD, counts, json, run};
 use crate::support::{BACKENDS, arg, assert_spill_refuses_prints, write_spec};
 
 /// Every search mode TLC's verdict must hold in, with `SPILL` for the spill directory
@@ -167,8 +167,10 @@ fn an_initial_property_is_checked_in_inits_order() {
 /// The CONSTRAINT prints x for each initial state; x = 0 fails Inv, so TLC 2.19's search
 /// prints `0` alone and reports Inv with trace x = 0 (exit 12), never reaching x = 2's
 /// Assert. Its simulation checks x = 0's invariant before the CONSTRAINT and prints nothing
-/// (exit 12), and its `-continue` prints `0`, `1` and `2` and stops on x = 2's Assert, after
-/// Inv. `--spill` refuses the model, as its CONSTRAINT prints
+/// (exit 12). With `-continue`, TLC reports Inv and stops on the Assert at x = 2. It prints
+/// `0`, `1`, `2` twice because it re-evaluates `Init` to build the error trace. TLC exits
+/// with code 75 and counts `(2, 3, 1)`. With `--continue`, warpspec records `["0", "1", "2"]`
+/// only once. `--spill` refuses the model because its CONSTRAINT prints
 #[test]
 fn an_initial_violation_stops_before_later_prints() {
     let tla = spec(
@@ -199,7 +201,9 @@ fn an_initial_violation_stops_before_later_prints() {
         }
         let at = format!("{b} --continue");
         let (code, v) = check("InitEarlyPrint", &tla, cfg, b, &["--continue"]);
-        assert_eq!(code, Some(12), "{at}: {v}");
+        assert_eq!(code, Some(75), "{at}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{at}: {v}");
+        assert_eq!(counts(&v), (2, 3, 1), "{at}: {v}");
         assert_eq!(v["prints"], serde_json::json!(["0", "1", "2"]), "{at}: {v}");
         let kinds: Vec<&str> = v["violations"]
             .as_array()

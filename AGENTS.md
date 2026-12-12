@@ -76,7 +76,7 @@ place left open somewhere else.
 - Run `cargo test --locked -p warpspec-gen --lib` on the final commit before tagging or
   publishing by hand. Require the full suite to pass. Repeat the check if the commit
   changes or if the run was skipped, cancelled or incomplete.
-- Run the full sharded `soundness_audit` (`scripts/ci_tests.py run soundness_audit K/6` for
+- Run the full sharded `soundness_audit` (`scripts/ci_tests.py run soundness_audit K/18` for
   each shard K, or one run with `WARPSPEC_FULL_SOUNDNESS_AUDIT=1`).
 - Compare against the previous release on the corpus under both the default backend and
   `--cpu-backend jit`. No verdict, count or trace may get worse.
