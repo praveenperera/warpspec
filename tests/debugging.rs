@@ -1716,3 +1716,155 @@ fn stack_frames_follow_named_instances_to_their_module() {
     assert_eq!(frame["column"], 7);
     c.end("disconnect");
 }
+
+#[test]
+fn watch_preserves_cached_lazy_filter_values() {
+    let d = tempdir().unwrap();
+    files(
+        d.path(),
+        &[
+            (
+                "LazyWatch.tla",
+                r#"---- MODULE LazyWatch ----
+EXTENDS Naturals
+VARIABLE x
+Evens == {n \in Nat : n % 2 = 0}
+Init == x = 0 /\ 0 \in [s |-> Evens].s
+Next == x' = x + 1
+====
+"#,
+            ),
+            ("LazyWatch.cfg", "INIT Init NEXT Next"),
+        ],
+    );
+    let mut c = Client::start(d.path(), json!({"program": "LazyWatch.tla"}));
+    assert_eq!(c.eval("0 \\in Evens"), "TRUE");
+    assert_eq!(c.eval("1 \\in Evens"), "FALSE");
+    c.end("disconnect");
+}
+
+#[test]
+fn replay_captures_registers_from_the_selected_candidate() {
+    let d = tempdir().unwrap();
+    files(
+        d.path(),
+        &[
+            (
+                "Regs.tla",
+                r#"---- MODULE Regs ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0 /\ TLCSet(1, 0)
+Next ==
+    \/ x = 0 /\ x' = 1 /\ TLCSet(1, 11)
+    \/ x = 0 /\ x' = 2 /\ TLCSet(1, 22)
+    \/ x = 1 /\ x' = 3 /\ TLCSet(1, TLCGet(1) + 1)
+====
+"#,
+            ),
+            ("Regs.cfg", "INIT Init NEXT Next"),
+        ],
+    );
+    let tlc = json!({"counterexample": {
+        "action": [
+            [[1, {"x": 0}], {"name": "Next"}, [2, {"x": 1}]],
+            [[2, {"x": 1}], {"name": "Next"}, [3, {"x": 3}]]
+        ],
+        "state": [[1, {"x": 0}], [2, {"x": 1}], [3, {"x": 3}]]
+    }, "vars": ["x"]});
+    fs::write(d.path().join("tlc.json"), tlc.to_string()).unwrap();
+    let mut c = Client::start(
+        d.path(),
+        json!({"spec": "Regs.tla", "trace": "tlc.json"}),
+    );
+    c.step("next");
+    assert_eq!(c.eval("x"), "1");
+    assert_eq!(c.eval("TLCGet(1)"), "11");
+    c.step("next");
+    assert_eq!(c.eval("x"), "3");
+    assert_eq!(c.eval("TLCGet(1)"), "12");
+    c.end("disconnect");
+}
+
+#[test]
+fn trace_exploration_keeps_local_instance_for_qualified_replacement() {
+    let d = tempdir().unwrap();
+    files(
+        d.path(),
+        &[
+            (
+                "QualLocal.tla",
+                r#"---- MODULE QualLocal ----
+EXTENDS Naturals
+CONSTANT N
+VARIABLE x
+LOCAL INSTANCE Helper
+LOCAL Limit == J!Cap
+Init == x = 0
+Next == x < N /\ x' = x + 1
+Safe == x < N
+====
+"#,
+            ),
+            (
+                "Helper.tla",
+                "---- MODULE Helper ----\nJ == INSTANCE Leaf\n====\n",
+            ),
+            (
+                "Leaf.tla",
+                "---- MODULE Leaf ----\nCap == 2\n====\n",
+            ),
+            (
+                "QualLocal.cfg",
+                "CONSTANT N <- Limit\nINIT Init\nNEXT Next\nINVARIANT Safe\n",
+            ),
+        ],
+    );
+    let (file, spec, _) = generate_and_recheck(d.path(), "QualLocal.tla", 12, 3, 3);
+    assert!(spec.contains("LOCAL INSTANCE Helper"), "{spec}");
+    assert!(spec.contains("LOCAL Limit == J!Cap"), "{spec}");
+    replay_with_original_invariant(d.path(), &file, 3);
+}
+
+#[test]
+fn nested_instance_stack_frames_keep_root_lookup_order() {
+    let d = tempdir().unwrap();
+    files(
+        d.path(),
+        &[
+            (
+                "Main.tla",
+                "---- MODULE Main ----\nEXTENDS Naturals\nVARIABLE x\nI == INSTANCE Inner\nInit == x = 0\nNext == I!Step\n====\n",
+            ),
+            (
+                "lib/Inner.tla",
+                "---- MODULE Inner ----\nVARIABLE x\nJ == INSTANCE Leaf\nStep == J!Go\n====\n",
+            ),
+            (
+                "Leaf.tla",
+                "---- MODULE Leaf ----\nEXTENDS Naturals\nVARIABLE x\n\nGo == x' = x + 1\n====\n",
+            ),
+            (
+                "lib/Leaf.tla",
+                "---- MODULE Leaf ----\nEXTENDS Naturals\nVARIABLE x\n\n\n\nGo == x' = x + 2\n====\n",
+            ),
+            ("Main.cfg", "INIT Init NEXT Next"),
+        ],
+    );
+    let mut c = Client::start(
+        d.path(),
+        json!({"program": "Main.tla", "settings": {"libs": ["lib"]}}),
+    );
+    c.step("next");
+    assert_eq!(c.eval("x"), "1");
+    let frame = &c.cmd("stackTrace", json!({"threadId": 1}))["stackFrames"][0];
+    assert_eq!(frame["name"], "I!J!Go");
+    assert_eq!(
+        Path::new(frame["source"]["path"].as_str().unwrap())
+            .canonicalize()
+            .unwrap(),
+        d.path().join("Leaf.tla").canonicalize().unwrap()
+    );
+    assert_eq!(frame["line"], 5);
+    c.end("disconnect");
+}

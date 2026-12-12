@@ -145,7 +145,7 @@ impl PathRun<'_> {
     /// Append a state, returning false at a dead end and an error for unmatched replay data
     pub fn advance(&mut self, select: Select<'_>) -> Result<bool, Stop> {
         let recorded = matches!(select, Select::Recorded { .. });
-        let Some((mut frame, kept)) = self.select(select)? else {
+        let Some((frame, kept)) = self.select(select)? else {
             if recorded {
                 return Err(Stop::Spec(format!(
                     "trace state {} does not match this spec",
@@ -155,12 +155,9 @@ impl PathRun<'_> {
             return Ok(false);
         };
         let m = &self.machine;
-        frame.regs = m
-            .regs
-            .borrow()
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
-            .collect();
+        // restore the selected candidate's registers in case ambiguity checking evaluated
+        // later candidates that mutated registers
+        *m.regs.borrow_mut() = frame.regs.iter().cloned().collect();
         if m.prog.uses_trace {
             let rec = m.state_record(&frame.state).map_err(fault)?;
             m.trace_prefix
@@ -264,15 +261,23 @@ impl PathRun<'_> {
             if state.iter().any(value_holds_opaque) {
                 return Err(Fault::unsupported("debugging an opaque lazy value"));
             }
-            selected = Some((
-                Frame {
-                    state,
-                    action,
-                    call,
-                    regs: Vec::new(),
-                },
-                kept,
-            ));
+            if selected.is_none() {
+                let regs = m
+                    .regs
+                    .borrow()
+                    .iter()
+                    .map(|(k, v)| (k.clone(), v.clone()))
+                    .collect();
+                selected = Some((
+                    Frame {
+                        state,
+                        action,
+                        call,
+                        regs,
+                    },
+                    kept,
+                ));
+            }
             Ok(matches!(select, Select::Recorded { values, .. } if values.lossy()))
         };
         let mut sink = Sink::new(&mut emit);
@@ -356,6 +361,11 @@ impl PathRun<'_> {
             .find(|op| op.name == name)
             .ok_or_else(|| Stop::Spec("missing watch expression".into()))?;
         let copy_values = |values: &[Value]| {
+            if values.iter().any(value_holds_opaque) {
+                return Err(Stop::Unsupported(
+                    "debugging an opaque lazy value".into(),
+                ));
+            }
             let mut bytes = Vec::new();
             encode_state(&mut bytes, values, 0, &mut false);
             decode_state(
@@ -382,10 +392,22 @@ impl PathRun<'_> {
             };
             *n += 1;
             if let Some(v) = &*from.memo.borrow() {
-                *op.memo.borrow_mut() = copy_values(std::slice::from_ref(v))?.pop();
+                if !value_holds_opaque(v) {
+                    *op.memo.borrow_mut() = copy_values(std::slice::from_ref(v))?.pop();
+                } else if from.effectful {
+                    return Err(Stop::Unsupported(
+                        "debugging an opaque lazy value".into(),
+                    ));
+                }
             }
             if let Some(sets) = &*from.rec_dom.borrow() {
-                *op.rec_dom.borrow_mut() = Some(copy_values(sets)?);
+                if !sets.iter().any(value_holds_opaque) {
+                    *op.rec_dom.borrow_mut() = Some(copy_values(sets)?);
+                } else if from.effectful {
+                    return Err(Stop::Unsupported(
+                        "debugging an opaque lazy value".into(),
+                    ));
+                }
             }
         }
         let m = start(&prog, Some(&self.machine))?;

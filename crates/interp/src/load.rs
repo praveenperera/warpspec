@@ -3032,6 +3032,7 @@ impl<'a> Loader<'a> {
                     uses_cfg_replace,
                     recursive,
                     library,
+                    effectful: false,
                     rec_fn: false,
                     rec_dom_owner: None,
                 }
@@ -3078,6 +3079,7 @@ impl<'a> Loader<'a> {
             })
             .collect();
         for (i, ((op, &l), &v)) in ops.iter_mut().zip(&levels).zip(&volatile).enumerate() {
+            op.effectful = effectful[i];
             op.rec_fn = rec_fns[i];
             op.rec_dom_owner = rec_dom_owners[i];
             op.constant = l == Level::Constant;

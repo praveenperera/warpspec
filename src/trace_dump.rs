@@ -570,10 +570,17 @@ impl SpecInfo {
     /// in `libs`
     pub fn load(spec: &Path, libs: &[PathBuf]) -> Self {
         let dir = spec.parent().unwrap_or(Path::new("."));
+        let search: Vec<PathBuf> = std::iter::once(dir.to_path_buf())
+            .chain(libs.iter().cloned())
+            .collect();
+        Self::load_with_search(spec, &search)
+    }
+
+    /// Loads `spec` and its extended modules using `search` verbatim so nested instance
+    /// traversals keep the root spec's module lookup order
+    fn load_with_search(spec: &Path, search: &[PathBuf]) -> Self {
         let mut info = Self {
-            search: std::iter::once(dir.to_path_buf())
-                .chain(libs.iter().cloned())
-                .collect(),
+            search: search.to_vec(),
             ..Self::default()
         };
         let mut queue = vec![spec.to_path_buf()];
@@ -591,8 +598,8 @@ impl SpecInfo {
             };
             for e in &module.extends {
                 let file = format!("{}.tla", e.name);
-                if let Some(found) = std::iter::once(dir)
-                    .chain(libs.iter().map(PathBuf::as_path))
+                if let Some(found) = search
+                    .iter()
                     .map(|d| d.join(&file))
                     .find(|p| p.is_file())
                 {
@@ -676,7 +683,7 @@ impl SpecInfo {
                     .iter()
                     .map(|d| d.join(&file))
                     .find(|p| p.is_file())?;
-                Self::load(&path, &self.search).source(rest)
+                Self::load_with_search(&path, &self.search).source(rest)
             }
         }
     }
