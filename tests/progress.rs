@@ -365,8 +365,9 @@ fn a_short_compiled_search_explains_the_restart_before_totals() {
             .env_remove("WARPSPEC_CPU_BACKEND")
             .env("WARPSPEC_TIER0_RACE", "off")
             .env("WARPSPEC_TIER0_MAX_MS", "550")
-            .env("WARPSPEC_TIER0_MAX_STATES", "1000000")
-            .env("WARPSPEC_PROGRESS_INTERVAL", "0.3")
+            // force promotion before all 21,689 states even on fast release builds
+            .env("WARPSPEC_TIER0_MAX_STATES", "16000")
+            .env("WARPSPEC_PROGRESS_INTERVAL", "0.1")
             .spawn()
             .unwrap();
         let status = wait_for_exit(&mut child, Duration::from_secs(30));
