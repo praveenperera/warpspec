@@ -1031,12 +1031,7 @@ fn run(
         }
         let v = match r.verdict {
             warpspec_interp::Verdict::Passed => Verdict::Simulated,
-            other => verdict(
-                other,
-                &warpspec_interp::Stats::default(),
-                opts.generator.ints,
-                opts.no_trace,
-            ),
+            other => verdict(other, &warpspec_interp::Stats::default(), opts.no_trace),
         };
         *after = after_check(
             opts,
@@ -1166,13 +1161,15 @@ fn run(
         | warpspec_interp::Verdict::LivenessError { .. }
         | warpspec_interp::Verdict::SpecError { .. }
         | warpspec_interp::Verdict::Continued(_) => false,
-        // without --tlc-ints the compiled pipeline reports an overflow as another error
         // the compiled runners trace an incomplete successor only up to the state it came
         // from, where TLC and the interpreter trace the successor too
         warpspec_interp::Verdict::NextError {
             cause: warpspec_interp::NextCause::Incomplete,
             ..
         } => false,
+        // without --tlc-ints, hand 32-bit overflows to the compiled pipeline (which reports
+        // them as module errors, exit 255, or an encoding overflow if a narrower layout stops
+        // first)
         warpspec_interp::Verdict::NextError { cause, .. } if cause.constraint() => {
             cause.overflow() && opts.generator.ints != Ints::Tlc
         }
@@ -1203,13 +1200,7 @@ fn run(
             Outcome::Declined,
             "it met an evaluation error, which the compiled pipeline reports".to_string(),
         )?;
-        let exit = verdict(
-            r.verdict.clone(),
-            &r.stats,
-            opts.generator.ints,
-            opts.no_trace,
-        )
-        .exit_code(report.mode);
+        let exit = verdict(r.verdict.clone(), &r.stats, opts.no_trace).exit_code(report.mode);
         let totals = stopped(&r.verdict, &r.stats);
         // When tier 0 drew from an unseeded RandomElement, its error may depend on that draw,
         // whereas the compiled pipeline draws independently and both outcomes are valid TLC runs
@@ -1338,7 +1329,7 @@ fn run(
         }
     }
     report.possible_registers = r.possible;
-    let v = verdict(r.verdict, &r.stats, opts.generator.ints, opts.no_trace);
+    let v = verdict(r.verdict, &r.stats, opts.no_trace);
     // Only pass final numeric registers when BFS completed cleanly with no trace recovery
     // (TLC's trace recovery replays Next and may mutate registers before POSTCONDITION)
     let regs = matches!(v, Verdict::Passed(_)).then_some(r.regs);
@@ -1359,13 +1350,8 @@ fn run(
     Ok(Some(v))
 }
 
-/// The report's verdict for the interpreter's, under the check's `ints`
-fn verdict(
-    v: warpspec_interp::Verdict,
-    s: &warpspec_interp::Stats,
-    ints: Ints,
-    no_trace: bool,
-) -> Verdict {
+/// The report's verdict for the interpreter's
+fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats, no_trace: bool) -> Verdict {
     use warpspec_interp::Verdict as V;
     match v {
         V::Passed => Verdict::Passed(stats(s)),
@@ -1410,9 +1396,6 @@ fn verdict(
             name: invariant,
             replay: InvariantReplay::of_outcome(replay),
         }),
-        // TLC exits 14 for a false Assert computing a successor, 255 for a standard-module
-        // EvalException (e.g. `\div` by 0 in Next or VIEW), and 75 for another error; an
-        // overflow is TLC's 255 only under --tlc-ints, as the compiled pipeline reports it
         // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_NEXT (exit 75)
         V::NextError {
             action,
@@ -1424,6 +1407,10 @@ fn verdict(
             cause: warpspec_interp::NextCause::Composed,
             ..
         } => Verdict::Error(EvalError::Composed { action }),
+        // TLC exits 14 for a false Assert computing a successor, 255 for a standard-module
+        // EvalException (including `\div` by 0 in Next or VIEW and 32-bit integer overflow,
+        // which both TLC and the compiled pipeline emit as a module error regardless of
+        // `--tlc-ints`), and 75 for another error
         V::NextError {
             action,
             cause,
@@ -1433,7 +1420,7 @@ fn verdict(
             action,
             raised: if cause.assert() {
                 Raised::Assert
-            } else if cause.module() && (ints == Ints::Tlc || !cause.overflow()) {
+            } else if cause.module() {
                 Raised::Module
             } else {
                 Raised::Error
@@ -1804,5 +1791,180 @@ mod tests {
         assert!(draft.trace_text.is_none());
         assert!(draft.stopped_bfs.is_none());
         assert!(draft.runner.is_some());
+    }
+
+    #[test]
+    fn next_error_overflow_classifies_as_module_exit_255() {
+        use warpspec_interp::{NextCause, Pruner, Stats as IStats, Verdict as IVerdict};
+
+        let cases = [
+            (NextCause::Overflow, CheckStage::Next),
+            (
+                NextCause::ConstraintOverflow(Pruner::Constraint),
+                CheckStage::Constraint,
+            ),
+            (
+                NextCause::ConstraintOverflow(Pruner::ActionConstraint),
+                CheckStage::ActionConstraint,
+            ),
+        ];
+        for (cause, want_stage) in cases {
+            let v = verdict(
+                IVerdict::NextError {
+                    action: Some("Next".into()),
+                    message: "Overflow when computing 2147483647+1".into(),
+                    cause,
+                    keep_call_stack: KeepCallStack::Kept,
+                },
+                &IStats::default(),
+                false,
+            );
+            assert!(
+                matches!(
+                    v,
+                    Verdict::Error(EvalError::Next {
+                        raised: Raised::Module,
+                        stage,
+                        keep_call_stack: KeepCallStack::Kept,
+                        ..
+                    }) if stage == want_stage
+                ),
+                "cause {cause:?}: got {v:?}"
+            );
+            assert_eq!(v.exit_code(Mode::Exhaustive), 255, "cause {cause:?}");
+        }
+    }
+
+    #[test]
+    fn cold_default_cpu_32bit_overflow_agrees_with_compiled_exit_255() {
+        use clap::Parser;
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let cache = dir.path().join("cache");
+        let cases = [
+            (
+                "NextAddOverflow",
+                "---- MODULE NextAddOverflow ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 2147483647\nNext == x' = x + 1\n====\n",
+                "INIT Init\nNEXT Next\n",
+                CheckStage::Next,
+            ),
+            (
+                "NextMulOverflow",
+                "---- MODULE NextMulOverflow ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 1073741824\nNext == x' = x * 2\n====\n",
+                "INIT Init\nNEXT Next\n",
+                CheckStage::Next,
+            ),
+            (
+                "NextNegOverflow",
+                "---- MODULE NextNegOverflow ----\nEXTENDS Integers\nVARIABLE x\nInit == x = -2147483647 - 1\nNext == x' = -x\n====\n",
+                "INIT Init\nNEXT Next\n",
+                CheckStage::Next,
+            ),
+            (
+                "ConstraintOverflow",
+                "---- MODULE ConstraintOverflow ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == x' = 2147483647\nC == (x + 1) > 0\n====\n",
+                "INIT Init\nNEXT Next\nCONSTRAINT C\n",
+                CheckStage::Constraint,
+            ),
+            (
+                "ActionConstraintOverflow",
+                "---- MODULE ActionConstraintOverflow ----\nEXTENDS Integers\nVARIABLE x\nInit == x = 2147483647\nNext == x' = x\nAC == (x' + 1) > 0\n====\n",
+                "INIT Init\nNEXT Next\nACTION_CONSTRAINT AC\n",
+                CheckStage::ActionConstraint,
+            ),
+        ];
+
+        for (name, tla, cfg, want_stage) in cases {
+            let spec_path = dir.path().join(format!("{name}.tla"));
+            let cfg_path = dir.path().join(format!("{name}.cfg"));
+            std::fs::write(&spec_path, tla).expect("write spec");
+            std::fs::write(&cfg_path, cfg).expect("write cfg");
+
+            let parse_opts = |cpu_backend| {
+                let cli = crate::Cli::try_parse_from([
+                    "warpspec",
+                    "check",
+                    spec_path.to_str().unwrap(),
+                    cfg_path.to_str().unwrap(),
+                    "--cpu",
+                    "--no-cache",
+                    "--cache-dir",
+                    cache.to_str().unwrap(),
+                ])
+                .expect("parse args");
+                let crate::Cmd::Check(args) = cli.cmd else {
+                    panic!("expected check command");
+                };
+                let opts = crate::check_options(*args, cpu_backend);
+                assert_eq!(opts.generator.ints, Ints::Default, "{name}");
+                opts
+            };
+
+            // Direct tier-0 (`interp`) under default ints classifies as Raised::Module (exit 255).
+            let mut check_gen = generator::CheckGenerator::default();
+            let mut draft = Draft::new(Some(&spec_path));
+            let mut after = None;
+            let got = before(
+                &parse_opts(CpuBackendChoice::Interp),
+                false,
+                &mut check_gen,
+                &mut draft,
+                &mut after,
+            )
+            .expect("interp check");
+            assert!(
+                matches!(
+                    got,
+                    Some(Verdict::Error(EvalError::Next {
+                        raised: Raised::Module,
+                        stage,
+                        ..
+                    })) if stage == want_stage
+                ),
+                "{name} interp: got {got:?}"
+            );
+
+            // Cold default (`auto`) hands off with exit 255 and agrees with the compiled
+            // Raised::Module verdict rather than aborting with StopKind::Runner.
+            let mut draft = Draft::new(Some(&spec_path));
+            let mut after = None;
+            let cold = before(
+                &parse_opts(CpuBackendChoice::Auto),
+                false,
+                &mut check_gen,
+                &mut draft,
+                &mut after,
+            )
+            .expect("cold tier-0 check");
+            assert!(cold.is_none(), "{name} cold: expected hand-off, got {cold:?}");
+            let handed = draft
+                .tier0
+                .as_ref()
+                .and_then(|t| t.handed.as_ref())
+                .expect("handed record");
+            assert!(
+                matches!(handed.met, Met::Raised { exit: 255, .. }),
+                "{name} cold handed: {:?}",
+                handed.met
+            );
+            let compiled = Verdict::Error(EvalError::Next {
+                action: Some("Next".into()),
+                raised: Raised::Module,
+                stage: want_stage,
+                keep_call_stack: KeepCallStack::Kept,
+            });
+            let agreed = agree(&mut draft, &mut after, compiled);
+            assert!(
+                matches!(
+                    agreed,
+                    Agreement::Agrees(Verdict::Error(EvalError::Next {
+                        raised: Raised::Module,
+                        stage,
+                        ..
+                    })) if stage == want_stage
+                ),
+                "{name} agree: got {agreed:?}"
+            );
+        }
     }
 }
