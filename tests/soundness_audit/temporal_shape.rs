@@ -8,7 +8,7 @@
 
 use serde_json::json;
 
-use crate::harness::{AUTO_COLD, counts, json, run};
+use crate::harness::{AUTO_COLD, counts, json, run, warpspec};
 use crate::support::{BACKENDS, Tlc, arg, assert_tlc, write_spec};
 
 #[test]
@@ -834,6 +834,196 @@ fn initial_enabled_unassigned_prime_exits_151_and_op_param_action_keeps_tlc_name
             v["violation"]["property"], "def_arg",
             "OpParamBoxAction [{backend}]: {v}"
         );
+    }
+}
+
+fn startup_case(
+    backend: &str,
+    simulate: bool,
+    prop: &str,
+    startup: &str,
+    exit: i32,
+) -> serde_json::Value {
+    let dir = tempfile::tempdir().unwrap();
+    let tla = format!(
+        r#"---- MODULE Model ----
+EXTENDS Naturals, TLC, CSV
+VARIABLE x
+{startup}
+Init == x = 0
+Next == x' = 1
+Spec == Init /\ [][Next]_x
+Prop == {prop}
+====
+"#
+    );
+    write_spec(
+        dir.path(),
+        "Model",
+        &tla,
+        "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+    );
+    let mut cmd = warpspec(&[
+        "check",
+        "Model.tla",
+        "Model.cfg",
+        "--cpu-backend",
+        backend,
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    if simulate {
+        cmd.args([
+            "--simulate",
+            "--num-traces",
+            "1",
+            "--depth",
+            "3",
+            "--seed",
+            "23",
+        ]);
+    }
+    let out = cmd.current_dir(dir.path()).output().unwrap();
+    let v = json(&out);
+    assert_eq!(
+        out.status.code(),
+        Some(exit),
+        "{backend} {prop} {startup} sim={simulate}: {v}"
+    );
+    assert_eq!(v["exit_code"], exit, "{v}");
+    assert!(!dir.path().join("unexpected.csv").exists(), "{v}");
+    v
+}
+
+#[test]
+fn temporal_startup_precedes_assumptions_in_both_modes() {
+    // TLC rejects the label in liveness setup and the empty domain in the config
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for simulate in [false, true] {
+            for (prop, startup, code, kind) in [
+                (
+                    "L :: [][x' = 0]_x",
+                    "ASSUME FALSE",
+                    255,
+                    "temporal_evaluation",
+                ),
+                ("L :: [][x' = 0]_x", "", 255, "temporal_evaluation"),
+                (r"\A i \in {} : x = i", "ASSUME FALSE", 77, "tautology"),
+            ] {
+                let (exit, kind) = if backend == "interp" {
+                    (1, "generation")
+                } else {
+                    (code, kind)
+                };
+                let v = startup_case(backend, simulate, prop, startup, exit);
+                assert_eq!(v["error"]["kind"], kind, "{v}");
+                assert!(v["trace"].is_null() && v["lasso_trace"].is_null(), "{v}");
+            }
+            let v = startup_case(backend, simulate, "<>(x = 1)", "ASSUME FALSE", 10);
+            assert_eq!(v["error"]["kind"], "assumption", "{v}");
+            for prop in ["<>(x = 1)", r"(TRUE \/ <>(x = 1)) /\ <>(x = 1)"] {
+                if simulate && backend == "interp" {
+                    let v = startup_case(backend, simulate, prop, "", 1);
+                    assert_eq!(v["result"], "stopped", "{v}");
+                    assert!(
+                        v["error"]["message"]
+                            .as_str()
+                            .unwrap()
+                            .contains("does not check temporal liveness"),
+                        "{v}"
+                    );
+                    continue;
+                }
+                let v = startup_case(backend, simulate, prop, "", 13);
+                assert_eq!(v["violation"]["property"], "Prop", "{v}");
+                assert_eq!(
+                    v["violation"]["lasso"],
+                    json!({"stem": 0, "cycle": 1}),
+                    "{v}"
+                );
+                assert_eq!(v["lasso_trace"]["cycle"][0]["vars"], json!({"x": 0}), "{v}");
+                assert_eq!(
+                    v["lasso_trace"]["back_to"],
+                    json!({"state": 1, "action": "Stuttering"}),
+                    "{v}"
+                );
+                if simulate {
+                    assert_eq!(v["simulation"]["states_generated"], 4, "{v}");
+                    assert_eq!(v["simulation"]["failing_trace"], 0, "{v}");
+                } else {
+                    assert_eq!(counts(&v), (2, 3, 2), "{v}");
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn temporal_startup_with_no_solutions_keeps_simulation_checks() {
+    // only ModelChecker rejects zero solutions before assumptions. Simulator
+    // still checks assumptions and action properties on the simulated steps
+    let fold = r"TRUE \/ <>(x = 1)";
+    for backend in BACKENDS.into_iter().chain(["interp"]) {
+        for startup in ["ASSUME FALSE", ""] {
+            let (exit, kind) = if backend == "interp" {
+                (1, "generation")
+            } else {
+                (77, "tautology")
+            };
+            let v = startup_case(backend, false, fold, startup, exit);
+            assert_eq!(v["error"]["kind"], kind, "{v}");
+        }
+        let v = startup_case(backend, true, fold, "ASSUME FALSE", 10);
+        assert_eq!(v["error"]["kind"], "assumption", "{v}");
+        let v = startup_case(backend, true, fold, "", 0);
+        assert_eq!(v["simulation"]["traces_completed"], 1, "{v}");
+        assert_eq!(v["simulation"]["states_generated"], 4, "{v}");
+        assert!(v["trace"].is_null() && v["violation"].is_null(), "{v}");
+
+        let mixed = format!(r"({fold}) /\ [][x' = 0]_x");
+        let v = startup_case(backend, true, &mixed, "", 13);
+        assert_eq!(v["violation"]["kind"], "action", "{v}");
+        assert_eq!(v["simulation"]["states_generated"], 2, "{v}");
+        assert_eq!(v["trace"].as_array().unwrap().len(), 2, "{v}");
+        assert_eq!(v["trace"][0]["vars"]["x"], 0, "{v}");
+        assert_eq!(v["trace"][1]["vars"]["x"], 1, "{v}");
+    }
+}
+
+#[test]
+fn temporal_startup_runs_interpreter_effects_once_in_order() {
+    let write = r#"ASSUME CSVWrite("%1$s", <<"late">>, "unexpected.csv") /\ FALSE"#;
+    for simulate in [false, true] {
+        for (prop, reason) in [
+            ("L :: [][x' = 0]_x", "temporal formulas containing actions"),
+            (r"\A i \in {} : x = i", "empty domain"),
+            (r#"PrintT("probe") \/ <>(x = 1)"#, "PrintT"),
+        ] {
+            let v = startup_case("interp", simulate, prop, write, 1);
+            assert_eq!(v["result"], "stopped", "{v}");
+            assert!(
+                v["error"]["message"].as_str().unwrap().contains(reason),
+                "{v}"
+            );
+            assert_eq!(v["prints"], json!([]), "{v}");
+        }
+        let v = startup_case(
+            "interp",
+            simulate,
+            "<>(x = 1)",
+            r#"Start == PrintT("constant")
+ASSUME Start /\ PrintT(TLCGet("diameter")) /\ FALSE"#,
+            10,
+        );
+        assert_eq!(v["error"]["kind"], "assumption", "{v}");
+        let diameter = if simulate { "0" } else { "1" };
+        assert_eq!(v["prints"], json!(["\"constant\"", diameter]), "{v}");
+        assert!(v["trace"].is_null(), "{v}");
+        if simulate {
+            assert_eq!(v["simulation"]["states_generated"], 0, "{v}");
+            assert_eq!(v["simulation"]["traces_completed"], 0, "{v}");
+        }
     }
 }
 
