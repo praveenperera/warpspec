@@ -471,6 +471,10 @@ impl EvalError {
                 stage: CheckStage::Next,
                 ..
             } | Self::Composed { .. }
+                | Self::Int {
+                    at: OverflowAt::Next { .. },
+                    ..
+                }
         )
     }
 
@@ -1016,6 +1020,9 @@ pub enum Failure {
     /// A branch of Init raised TLC's error after the initial states before it, worded as
     /// [`EvalError::Init`]
     Init(String),
+    /// A branch of Init left a variable unassigned after the initial states before it, worded
+    /// as [`EvalError::InitIncomplete`]
+    InitIncomplete(String),
 }
 
 impl Failure {
@@ -1067,6 +1074,7 @@ impl Failure {
             }),
             Self::Deadlock => Verdict::Deadlock,
             Self::Init(m) => Verdict::Error(EvalError::Init(m.clone())),
+            Self::InitIncomplete(m) => Verdict::Error(EvalError::InitIncomplete(m.clone())),
         }
     }
 
@@ -1109,7 +1117,7 @@ impl Failure {
             Self::Composed { .. } => "composed_evaluation",
             Self::Incomplete { .. } => "incomplete_successor",
             Self::Deadlock => "deadlock",
-            Self::Init(_) => "init_evaluation",
+            Self::Init(_) | Self::InitIncomplete(_) => "init_evaluation",
         }
     }
 
@@ -1123,7 +1131,7 @@ impl Failure {
             Self::Next { action, .. } | Self::Composed { action } | Self::Incomplete { action } => {
                 action.as_deref()
             }
-            Self::Deadlock | Self::Init(_) => None,
+            Self::Deadlock | Self::Init(_) | Self::InitIncomplete(_) => None,
         }
     }
 
@@ -1168,7 +1176,8 @@ impl Failure {
             | Self::Next { .. }
             | Self::Composed { .. }
             | Self::Incomplete { .. }
-            | Self::Init(_) => 2,
+            | Self::Init(_)
+            | Self::InitIncomplete(_) => 2,
             Self::Deadlock => 3,
         }
     }
@@ -1230,6 +1239,7 @@ impl Found {
     pub fn stops_in_init(&self) -> bool {
         match self.failure {
             Failure::Init(_)
+            | Failure::InitIncomplete(_)
             | Failure::Evaluation {
                 on: EvaluatedOn::Initial,
                 ..
@@ -2955,7 +2965,8 @@ pub(crate) fn parse_for_model(
     };
     let stopped_dfid = raw.as_ref().and_then(stats_of).filter(|s| s.dfid.is_some());
     let stopped_bfs = raw.as_ref().and_then(StopTotals::of);
-    let then_deadlocked = matches!(&verdict, Verdict::Error(e) if e.raised_before_deadlock())
+    let then_deadlocked = (matches!(&verdict, Verdict::Error(e) if e.raised_before_deadlock())
+        || matches!(&verdict, Verdict::EncodingLimit(OverflowSite::Next { .. })))
         && raw.as_ref().and_then(|v| v.get("then_deadlocked")) == Some(&Value::Bool(true));
     let (verdict, trace_rebuild) = match trace_rebuild_of(raw.as_ref()) {
         Ok(tr) => (verdict, tr),

@@ -328,6 +328,17 @@ impl Draft {
     /// continued search found, once nothing after the search reads them
     pub fn hide_traces(&mut self, verdict: &mut Verdict) {
         self.clear_trace();
+        if let Some(obj) = self.runner.as_mut().and_then(Value::as_object_mut) {
+            obj.remove("trace");
+            if let Some(vs) = obj.get_mut("violations").and_then(Value::as_array_mut) {
+                for v in vs {
+                    if let Some(entry) = v.as_object_mut() {
+                        entry.insert("trace".into(), Value::Null);
+                        entry.insert("text".into(), Value::Null);
+                    }
+                }
+            }
+        }
         if let Some(crate::outcome::StopTotals::Interrupted(stop)) = &mut self.stopped_bfs {
             for f in &mut stop.before {
                 (f.trace, f.trace_text) = (None, None);
@@ -1077,7 +1088,9 @@ fn found_line(f: &Found) -> String {
             with_action(action.as_deref())
         ),
         Failure::Deadlock => "Deadlock reached in".to_string(),
-        Failure::Init(m) => return format!("{m}, after the initial states before it."),
+        Failure::Init(m) | Failure::InitIncomplete(m) => {
+            return format!("{m}, after the initial states before it.");
+        }
     };
     format!(
         "{what} {n} state{}; the shortest trace has {} state{}.",

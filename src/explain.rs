@@ -420,9 +420,13 @@ pub fn apply(
             ));
         }
         let at = match site {
-            Site::Next { action }
-            | Site::Constraint { action }
-            | Site::ActionConstraint { action } => OverflowAt::Next { action },
+            Site::Next { action } => OverflowAt::Next { action },
+            Site::Constraint { action } | Site::ActionConstraint { action } => {
+                // constraints evaluate on a successor Next already generated, so TLC does not
+                // treat the parent state as deadlocked
+                draft.then_deadlocked = false;
+                OverflowAt::Next { action }
+            }
             Site::Invariant { name, pruned } => OverflowAt::Invariant {
                 name,
                 initial,

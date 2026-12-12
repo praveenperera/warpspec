@@ -941,11 +941,13 @@ fn adopt(report: &mut Draft, tried: Draft) {
     report.trace = tried.trace;
     report.lasso_trace = tried.lasso_trace;
     report.trace_text = tried.trace_text;
+    report.then_deadlocked = tried.then_deadlocked;
     report.stopped_bfs = tried.stopped_bfs;
     report.timings.run_s = tried.timings.run_s;
     report.timings.search_s = tried.timings.search_s;
     report.diagnostics = tried.diagnostics;
     report.possible_registers = tried.possible_registers;
+    report.symmetry_liveness = tried.symmetry_liveness;
     report.simulation = tried.simulation;
     report.notes.extend(tried.notes);
     report.tier0 = tried.tier0;
@@ -1918,6 +1920,9 @@ fn verdict(
                         warpspec_interp::ContinueKind::InitError { message } => {
                             crate::outcome::Failure::Init(message)
                         }
+                        warpspec_interp::ContinueKind::InitIncomplete { message } => {
+                            crate::outcome::Failure::InitIncomplete(message)
+                        }
                         warpspec_interp::ContinueKind::NextError { action, cause } => {
                             if cause == warpspec_interp::NextCause::Incomplete {
                                 crate::outcome::Failure::Incomplete { action }
@@ -2155,5 +2160,19 @@ mod tests {
         assert!(draft.trace_text.is_none());
         assert!(draft.stopped_bfs.is_none());
         assert!(draft.runner.is_some());
+    }
+
+    #[test]
+    fn adopt_preserves_then_deadlocked() {
+        let mut report = Draft::new(None);
+        let mut tried = Draft::new(None);
+        tried.then_deadlocked = true;
+        adopt(&mut report, tried);
+        assert!(report.then_deadlocked);
+
+        let mut cleared = Draft::new(None);
+        cleared.then_deadlocked = false;
+        adopt(&mut report, cleared);
+        assert!(!report.then_deadlocked);
     }
 }

@@ -997,9 +997,28 @@ fn settle_dump(stage: &Path, dump: &runner::StateDump, draft: &mut Draft) -> Res
     let fail = |e: std::io::Error| format!("writing {}: {e}", dump.path.display());
     match draft.possible_stop {
         None => {
-            // the scratch space may be on another file system than the dump
-            if stage.exists() {
-                std::fs::copy(stage, &dump.path).map_err(fail)?;
+            // the scratch space may be on another file system than the dump, so rename
+            // directly when possible, else copy into a sibling staging file in the destination
+            // directory and atomically rename it into place
+            if stage.exists() && std::fs::rename(stage, &dump.path).is_err() {
+                use std::sync::atomic::{AtomicU64, Ordering};
+                static NEXT: AtomicU64 = AtomicU64::new(0);
+                let name = dump
+                    .path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "dump".into());
+                let part = dump.path.with_file_name(format!(
+                    ".{name}.warpspec-{}-{}.part",
+                    std::process::id(),
+                    NEXT.fetch_add(1, Ordering::Relaxed)
+                ));
+                let res =
+                    std::fs::copy(stage, &part).and_then(|_| std::fs::rename(&part, &dump.path));
+                if res.is_err() {
+                    let _ = std::fs::remove_file(&part);
+                }
+                res.map_err(fail)?;
             }
             if let Some(s) = &mut d.dump_states {
                 s.path.clone_from(&dump.path);
@@ -3550,5 +3569,30 @@ mod tests {
         assert!(draft.trace.is_none());
         assert!(draft.trace_text.is_none());
         assert!(draft.rebuild.is_none());
+    }
+
+    #[test]
+    fn settle_dump_publishes_atomically_without_leaving_staging_files() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let stage = dir.path().join("stage.dump");
+        let target = dir.path().join("out.dump");
+        std::fs::write(&stage, "State 1:\nx = 0\n").expect("write stage");
+        let dump = runner::StateDump {
+            path: target.clone(),
+            format: runner::DumpFormat::States,
+        };
+        let mut draft = Draft::new(None);
+        settle_dump(&stage, &dump, &mut draft).expect("settle dump");
+        assert!(!stage.exists());
+        assert_eq!(
+            std::fs::read_to_string(&target).expect("read target"),
+            "State 1:\nx = 0\n"
+        );
+        let mut names: Vec<String> = std::fs::read_dir(dir.path())
+            .expect("read dir")
+            .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        assert_eq!(names, ["out.dump"]);
     }
 }

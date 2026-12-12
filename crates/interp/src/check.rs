@@ -2858,7 +2858,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         snap.depth = self.depth();
                         let mut cont = self.cont.take().expect("checked Some");
                         cont.record(
-                            crate::diag::ContinueKind::InitError { message },
+                            crate::diag::ContinueKind::InitIncomplete { message },
                             1,
                             (0, self.stats.generated, 0),
                             Some(snap),

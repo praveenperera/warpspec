@@ -2193,6 +2193,17 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals
     }
     match verdict.stats() {
         Some(s) => {
+            // TLC stops inside Init with no closing totals when an initial state leaves a
+            // variable unassigned, even under -continue after an earlier false initial invariant
+            if matches!(
+                verdict,
+                Verdict::Violations { found, .. }
+                    if found.init_stop().is_some_and(|f| {
+                        matches!(f.failure, outcome::Failure::InitIncomplete(_))
+                    })
+            ) {
+                return None;
+            }
             // TLC's -continue stops inside Init when Init or an initial state's invariant
             // raises an error: it prints no Init-completion line, and the distinct initial
             // states stay on the queue

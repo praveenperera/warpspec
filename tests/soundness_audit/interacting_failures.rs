@@ -1174,7 +1174,8 @@ fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
         }
     }
 
-    // With --no-trace, the POSTCONDITION still gets the full CounterExample and only the report hides it
+    // With --no-trace, the POSTCONDITION still gets the full CounterExample and only the report
+    // hides it, including any raw compiled runner trace fields
     let cfg = "INIT Init\nNEXT Next\nPOSTCONDITION Post\n";
     for (run, code, v) in check_every_run(RAISED_FIRST, cfg, &[], &["--threads", "1", "--no-trace"])
     {
@@ -1183,6 +1184,7 @@ fn an_error_before_any_successor_runs_the_postcondition_tlc_runs() {
         assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
         assert_eq!(totals(&at, &v), [2, 2, 0], "{at}");
         assert_eq!(trace(&v), None, "{at}");
+        assert!(v["runner"]["trace"].is_null(), "{at}");
         assert_eq!(v["postcondition"]["printed"], json!([post]), "{at}");
     }
 
@@ -1375,4 +1377,150 @@ fn the_interpreter_dump_leaves_no_partial_file() {
         .collect();
     names.sort();
     assert_eq!(names, ["M.cfg", "M.tla", "out.dump"], "{v}");
+}
+
+/// Under `--continue`, an incomplete initial state after a false initial invariant exits 255
+/// (TLC's EC 2102), prints the partial initial state, and prints no closing totals (TLC
+/// 2026.11.28, `-workers 1 -continue`)
+#[test]
+fn incomplete_init_after_false_initial_invariant_matches_tlc_under_continue() {
+    let spec = r#"---- MODULE M ----
+VARIABLES x, y
+Init == (x = 0 /\ y = 0) \/ (x = 1)
+Next == UNCHANGED <<x, y>>
+Inv == x # 0
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for (run, code, v) in check_every_run(spec, cfg, &[], &["--continue", "--threads", "1"]) {
+        if matches!(run, Run::JitCompact | Run::JitSpill) {
+            continue;
+        }
+        let at = format!("{run:?}: {v}");
+        if matches!(run, Run::Interp | Run::AutoCold | Run::AutoWarm) {
+            assert_eq!(code, Some(255), "{at}");
+            let vs = v["violations"].as_array().expect("violations array");
+            assert_eq!(vs.len(), 2, "{at}");
+            assert_eq!(vs[0]["kind"], "invariant", "{at}");
+            assert_eq!(vs[0]["name"], "Inv", "{at}");
+            assert_eq!(vs[1]["kind"], "init_evaluation", "{at}");
+        } else {
+            assert_stop(
+                &at,
+                code,
+                &v,
+                "generation",
+                "Init leaves y unassigned",
+                false,
+            );
+        }
+    }
+    let dir = tempfile::tempdir().expect("temp dir");
+    write_spec(dir.path(), "M", spec, cfg);
+    for backend in ["interp", AUTO_COLD] {
+        let (code, text) = tlc(dir.path(), backend, &["-continue", "M"]);
+        let at = format!("{backend}: {text}");
+        assert_eq!(code, Some(255), "{at}");
+        assert!(
+            text.contains("Invariant Inv is violated by the initial state:"),
+            "{at}"
+        );
+        assert!(text.contains("While working on the initial state:"), "{at}");
+        assert!(text.contains("y = null"), "{at}");
+        assert!(!text.contains("states generated"), "{at}");
+        assert!(text.contains("Finished in "), "{at}");
+    }
+}
+
+/// Under `--tlc-ints`, a 32-bit integer overflow in `Next` before generating any successor
+/// (reclassified to `EvalError::Int`) still runs the POSTCONDITION over the 2-state
+/// `CounterExample` with `console |-> FALSE` (TLC 2026.11.28: exit 255, distinct 2). A
+/// `CONSTRAINT` overflow runs after `Next` generated the successor and skips the POSTCONDITION.
+#[test]
+fn integer_overflow_before_any_successor_runs_postcondition_under_tlc_ints() {
+    let next_spec = r#"---- MODULE M ----
+EXTENDS Integers, FiniteSets, TLC, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x' = IF x = 0 THEN 1 ELSE 2147483647 + x
+Post == PrintT(<<"POST", TLCGet("stats").distinct, CounterExample.console,
+                 Cardinality(CounterExample.state)>>)
+====
+"#;
+    let next_cfg = "INIT Init\nNEXT Next\nPOSTCONDITION Post\n";
+    let expected = "<<\"POST\", 2, FALSE, 2>>";
+    for (run, code, v) in
+        check_every_run(next_spec, next_cfg, &[], &["--tlc-ints", "--threads", "1"])
+    {
+        let at = format!("Next overflow on {run:?}: {v}");
+        assert_eq!(code, Some(255), "{at}");
+        assert_eq!(v["postcondition"]["printed"], json!([expected]), "{at}");
+    }
+
+    let constraint_spec = r#"---- MODULE M ----
+EXTENDS Integers, TLC, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x' = IF x = 0 THEN 1 ELSE 2
+C == IF x = 0 THEN TRUE ELSE 2147483647 + x > 0
+Post == PrintT(<<"POST", TLCGet("stats").distinct>>)
+====
+"#;
+    let constraint_cfg = "INIT Init\nNEXT Next\nCONSTRAINT C\nPOSTCONDITION Post\n";
+    for (run, code, v) in check_every_run(
+        constraint_spec,
+        constraint_cfg,
+        &[],
+        &["--tlc-ints", "--threads", "1"],
+    ) {
+        let at = format!("Constraint overflow on {run:?}: {v}");
+        assert_eq!(code, Some(255), "{at}");
+        assert!(v["postcondition"].is_null(), "{at}");
+    }
+}
+
+/// `--no-trace --json` under `--continue` with a POSTCONDITION hides every trace from both
+/// public `violations` and the raw `runner.violations` payload
+#[test]
+fn no_trace_json_with_continue_and_postcondition_hides_runner_traces() {
+    let spec = r#"---- MODULE M ----
+EXTENDS Naturals, TLC, TLCExt
+VARIABLE x
+Init == x = 0
+Next == x < 1 /\ x' = x + 1
+Inv == x = 0
+Post == PrintT(<<"POST", TLCGet("stats").distinct>>)
+====
+"#;
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n";
+    for (run, code, v) in check_every_run(
+        spec,
+        cfg,
+        &[],
+        &["--continue", "--no-trace", "--threads", "1"],
+    ) {
+        if matches!(run, Run::JitCompact | Run::JitSpill) {
+            continue;
+        }
+        let at = format!("{run:?}: {v}");
+        assert_eq!(code, Some(12), "{at}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["<<\"POST\", 2>>"]),
+            "{at}"
+        );
+        assert!(v["trace"].is_null(), "{at}");
+        for entry in v["violations"].as_array().expect("violations") {
+            assert!(entry["trace"].is_null(), "{at}");
+        }
+        if let Some(runner) = v["runner"].as_object() {
+            assert!(runner.get("trace").is_none_or(|t| t.is_null()), "{at}");
+            if let Some(vs) = runner.get("violations").and_then(|v| v.as_array()) {
+                for entry in vs {
+                    assert!(entry["trace"].is_null(), "{at}");
+                    assert!(entry["text"].is_null(), "{at}");
+                }
+            }
+        }
+    }
 }
