@@ -35,6 +35,7 @@ pub(crate) use nested::NestedReps;
 use nested::join_nested;
 pub(crate) use stored::Over;
 mod rec;
+mod rtloop;
 mod set_build;
 mod words;
 use map::holds_map;
@@ -25032,6 +25033,11 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 // a member TLC cannot sort is scanned in the order the spec wrote it
                 let (s, written_orders) = self.eval_set_with_written(cx, env, &b.set)?;
                 let s_orig = std::mem::take(&mut cx.fn_origins);
+                if s_orig.is_empty()
+                    && let Some(v) = self.ev_quant_set_loop(cx, env, *forall, b, body, &s)?
+                {
+                    return Ok(v);
+                }
                 match &s {
                     // constant members range in value order, as `domain_of` lists them
                     V::X(sx)
@@ -25177,93 +25183,29 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         if i128::from(bhi) - i128::from(alo) < LIVE_UNROLL as i128 {
             return Ok(None);
         }
-        *cx = probe;
         let lo_code = int_arg(&lo, IntArg::Cast)?;
         let hi_code = int_arg(&hi, IntArg::Cast)?;
-        let open = self.conds_guard(cx);
-        if open.is_some() {
-            self.mark_guarded();
-        }
-        let id = self.tmp.get();
-        self.tmp.set(id + 1);
-        let it = format!("qi{id}");
-        let end = format!("qe{id}");
+        let (walk, it) = self.range_walk(&lo_code, &hi_code);
         self.ibounds.borrow_mut().insert(it.clone(), (alo, bhi));
-        let mut sub = cx.clone();
-        sub.stmts = Stmts::default();
-        sub.checks = Vec::new();
-        sub.narrowing = Vec::new();
-        sub.check_ix = HashMap::new();
-        sub.check_floor = 0;
-        sub.err_at = Vec::new();
-        sub.logs = Vec::new();
-        sub.conds = Vec::new();
-        sub.guard_tmps = HashMap::new();
-        sub.raised = 0;
-        sub.unlogged = 0;
-        sub.used_prime = false;
-        let env2 = bind(env, &b.names[0], Bind::Val(V::I(it.clone())));
-        let rv = match self
-            .ev(&mut sub, &env2, body)
-            .and_then(|v| self.expect_bool(&mut sub, v))
-        {
-            Ok(v) => Some(v),
-            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                self.check(&mut sub, "false".into(), Self::eval_error_check_kind(&m));
-                None
-            }
-            Err(m) => return Err(m),
+        let fold = if forall {
+            rtloop::RtFold::All
+        } else {
+            rtloop::RtFold::Any
         };
-        if sub.assigns.len() != cx.assigns.len()
-            || sub.family.len() != cx.family.len()
-            || sub.mult.len() != cx.mult.len()
-            || sub.failed.is_some()
-            || sub.dead
-        {
+        let out = self.rt_loop(&mut probe, walk, fold, |g, sub| {
+            let env2 = bind(env, &b.names[0], Bind::Val(V::I(it)));
+            let v = g.ev(sub, &env2, body)?;
+            g.expect_bool(sub, v).map(Some)
+        })?;
+        let Some(out) = out else {
             return Ok(None);
-        }
-        cx.vars_read.extend(sub.vars_read);
-        cx.used_prime |= sub.used_prime;
-        let sub_checks: Vec<(Cond, Kind)> = sub
-            .checks
-            .into_iter()
-            .filter(|(ok, k)| *k != Kind::Constrained && !ok.is_true())
-            .collect();
-        let init_r = if forall { 1u64 } else { 0u64 };
-        let mut loop_body = format!(
-            "let mut {it}: i64 = {lo_code}; let {end}: i64 = {hi_code}; loop {{ if {it} > {end} {{ break; }} "
-        );
-        loop_body.push_str(&Stmt::join_rendered(&sub.stmts));
-        for (k, (ok, _)) in sub_checks.iter().enumerate() {
-            let code = k as u64 + 2;
-            loop_body.push_str(&format!(" if !({ok}) {{ qr = {code}u64; break; }}"));
-        }
-        if let Some(v) = rv {
-            match (forall, v) {
-                (false, V::C(CV::Bool(true))) => loop_body.push_str(" qr = 1u64; break;"),
-                (false, V::C(CV::Bool(false))) => {}
-                (false, V::B(c)) => loop_body.push_str(&format!(" if {c} {{ qr = 1u64; break; }}")),
-                (true, V::C(CV::Bool(false))) => loop_body.push_str(" qr = 0u64; break;"),
-                (true, V::C(CV::Bool(true))) => {}
-                (true, V::B(c)) => {
-                    loop_body.push_str(&format!(" if !({c}) {{ qr = 0u64; break; }}"))
-                }
-                _ => unreachable!("expect_bool checked above"),
-            }
-        }
-        loop_body.push_str(&format!(
-            " if {it} == {end} {{ break; }} {it} = {it}.wrapping_add(1); }}"
-        ));
-        let block = match open {
-            Some(g) => format!("{{ let mut qr: u64 = {init_r}u64; if {g} {{ {loop_body} }} qr }}"),
-            None => format!("{{ let mut qr: u64 = {init_r}u64; {loop_body} qr }}"),
         };
-        let res = self.fresh(cx, "u64", block);
-        for (k, (_, kind)) in sub_checks.into_iter().enumerate() {
-            let code = k as u64 + 2;
-            self.check(cx, format!("{res} != {code}u64"), kind);
-        }
-        Ok(Some(V::B(self.t(cx, "bool", format!("{res} == 1u64")))))
+        *cx = probe;
+        Ok(Some(V::B(self.t(
+            cx,
+            "bool",
+            format!("{} == 1u64", out.res),
+        ))))
     }
 
     /// A bounded CHOOSE
@@ -25426,6 +25368,12 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         let (lazy_base, build, scope) = self.filter_held(env, &b.set, &s);
         let rt_before = self.rt.mark();
         let s = self.wide_elems(cx, &s)?.unwrap_or(s);
+        if s_orig.is_empty()
+            && let Some(v) =
+                self.ev_filter_set_loop(cx, env, b, pred, &s, scope, build, lazy_base)?
+        {
+            return Ok(v);
+        }
         // over a sparse set, each slot's member is kept where it satisfies P
         if matches!(s, V::Sparse(..)) {
             let mut keep = Vec::new();

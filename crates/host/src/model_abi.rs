@@ -103,8 +103,8 @@ pub const MIN_ABI_VERSION: u32 = warpspec_abi::MIN_ABI_VERSION;
 pub const ENTRY_SYMBOL: &str = warpspec_abi::ENTRY_SYMBOL;
 /// The state widths, in words, the drivers are compiled for; `with_dynamic!` has an arm for each
 pub const WIDTHS: &[usize] = warpspec_abi::WIDTHS;
-/// The widest state a model may have: 4 KiB, past which a frontier of a million states alone
-/// takes 4 GiB
+/// The widest state a model may have: 16 KiB, past which a state copied by value strains a
+/// search worker's stack and a frontier of a million states alone takes 16 GiB
 pub const MAX_WORDS: usize = warpspec_abi::MAX_WORDS;
 
 /// `successors` event: a successor Next generated that the CONSTRAINT keeps; `state` points at it
@@ -1983,7 +1983,7 @@ macro_rules! with_dynamic {
 pub(crate) use with_dynamic;
 
 /// The width a `--fp128` run drives the installed model at: the smallest power of two that
-/// holds it, so the 128-bit drivers are compiled for 10 widths rather than every one of
+/// holds it, so the 128-bit drivers are compiled for 12 widths rather than every one of
 /// `WIDTHS`, the words past the model's own zero as at any wider width
 pub fn wide_width() -> usize {
     const { assert!(MAX_WORDS.is_power_of_two(), "the widest model has a --fp128 driver") };
@@ -2005,6 +2005,8 @@ macro_rules! with_wide_dynamic {
             128 => { type $p = $crate::model_abi::DynamicSpec<128>; $crate::model_abi::fp128_support::<128>().map(|()| $body) }
             256 => { type $p = $crate::model_abi::DynamicSpec<256>; $crate::model_abi::fp128_support::<256>().map(|()| $body) }
             512 => { type $p = $crate::model_abi::DynamicSpec<512>; $crate::model_abi::fp128_support::<512>().map(|()| $body) }
+            1024 => { type $p = $crate::model_abi::DynamicSpec<1024>; $crate::model_abi::fp128_support::<1024>().map(|()| $body) }
+            2048 => { type $p = $crate::model_abi::DynamicSpec<2048>; $crate::model_abi::fp128_support::<2048>().map(|()| $body) }
             w => unreachable!("no --fp128 driver for width {w}; a model takes at most MAX_WORDS, a power of two, words"),
         }
     };
@@ -2044,6 +2046,10 @@ macro_rules! with_width {
             256 => { type $p = $crate::model_abi::DynamicSpec<256>; $body }
             384 => { type $p = $crate::model_abi::DynamicSpec<384>; $body }
             512 => { type $p = $crate::model_abi::DynamicSpec<512>; $body }
+            768 => { type $p = $crate::model_abi::DynamicSpec<768>; $body }
+            1024 => { type $p = $crate::model_abi::DynamicSpec<1024>; $body }
+            1536 => { type $p = $crate::model_abi::DynamicSpec<1536>; $body }
+            2048 => { type $p = $crate::model_abi::DynamicSpec<2048>; $body }
             w => unreachable!("no driver for width {w}; WIDTHS and with_width! disagree"),
         }
     };

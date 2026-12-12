@@ -870,6 +870,9 @@ mod tests {
         // Init's states fit whatever the budget
         m.init = vec![0; 512 * 3];
         assert_eq!(m.default_frontier(0), 4);
+        // the widest state, 2048 words: 16 KiB a state
+        m.words = warpspec_abi::MAX_WORDS;
+        assert_eq!(m.default_frontier(budget), 1 << 19);
     }
 
     fn meta() -> ModelMeta {

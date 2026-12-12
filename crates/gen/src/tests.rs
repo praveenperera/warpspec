@@ -10,6 +10,8 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use warpspec_lir::Dialect;
 
+mod rtloop;
+
 /// Code past 16 MB is generated again with loops and interned variables, and refused only
 /// past 64 MB, with its size rounded up so it never reads as the limit itself
 #[test]
