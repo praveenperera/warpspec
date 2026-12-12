@@ -598,11 +598,7 @@ impl SpecInfo {
             };
             for e in &module.extends {
                 let file = format!("{}.tla", e.name);
-                if let Some(found) = search
-                    .iter()
-                    .map(|d| d.join(&file))
-                    .find(|p| p.is_file())
-                {
+                if let Some(found) = search.iter().map(|d| d.join(&file)).find(|p| p.is_file()) {
                     queue.insert(0, found);
                 }
             }

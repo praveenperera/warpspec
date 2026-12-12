@@ -1773,10 +1773,7 @@ Next ==
         "state": [[1, {"x": 0}], [2, {"x": 1}], [3, {"x": 3}]]
     }, "vars": ["x"]});
     fs::write(d.path().join("tlc.json"), tlc.to_string()).unwrap();
-    let mut c = Client::start(
-        d.path(),
-        json!({"spec": "Regs.tla", "trace": "tlc.json"}),
-    );
+    let mut c = Client::start(d.path(), json!({"spec": "Regs.tla", "trace": "tlc.json"}));
     c.step("next");
     assert_eq!(c.eval("x"), "1");
     assert_eq!(c.eval("TLCGet(1)"), "11");
@@ -1810,10 +1807,7 @@ Safe == x < N
                 "Helper.tla",
                 "---- MODULE Helper ----\nJ == INSTANCE Leaf\n====\n",
             ),
-            (
-                "Leaf.tla",
-                "---- MODULE Leaf ----\nCap == 2\n====\n",
-            ),
+            ("Leaf.tla", "---- MODULE Leaf ----\nCap == 2\n====\n"),
             (
                 "QualLocal.cfg",
                 "CONSTANT N <- Limit\nINIT Init\nNEXT Next\nINVARIANT Safe\n",
