@@ -617,15 +617,22 @@ A == [v |-> v, x |-> IF {} \in s THEN TRUE ELSE Assert(FALSE, "unexpected")]"#
     check_all_modes(d, name, &tla, cfg, |at, code, v| {
         assert_eq!(code, Some(12), "{at}: {v}");
         assert_eq!(v["result"], "violation", "{at}: {v}");
-        let why = v["alias"]["error"].as_str().unwrap_or_default();
-        assert!(why.contains("stops on its own limit"), "{at}: {v}");
         let trace = v["trace"].as_array().expect("trace");
         assert_eq!(trace.len(), 2, "{at}: {v}");
-        assert_eq!(
-            trace[1]["tla"],
-            json!({"v": "1", "s": "{{}, {1}, {2}}"}),
-            "{at}: {v}"
-        );
+        if tier0_on(at) {
+            // tier 0 passes no stored_sets record, so the ALIAS reads the printed set listed
+            // and computes TLC's exact aliased state (`x = TRUE`)
+            assert!(v["alias"]["error"].is_null(), "{at}: {v}");
+            assert_eq!(trace[1]["tla"], json!({"v": "1", "x": "TRUE"}), "{at}: {v}");
+        } else {
+            let why = v["alias"]["error"].as_str().unwrap_or_default();
+            assert!(why.contains("stops on its own limit"), "{at}: {v}");
+            assert_eq!(
+                trace[1]["tla"],
+                json!({"v": "1", "s": "{{}, {1}, {2}}"}),
+                "{at}: {v}"
+            );
+        }
     });
 
     let name = "ViewSubset";

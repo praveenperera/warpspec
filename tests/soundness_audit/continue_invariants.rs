@@ -183,7 +183,7 @@ fn an_initial_invariant_error_stops_init_under_continue() {
             constraint: Some("x # 1"),
             invs: "First Bad Last",
             counts: (1, 2, 1),
-            cont_exit: 12,
+            cont_exit: 75,
             stop_exit: 12,
         },
         // x = 1 kept (no CONSTRAINT), fails First then divides by zero in Bad: 2 gen, 2 dist
@@ -192,7 +192,7 @@ fn an_initial_invariant_error_stops_init_under_continue() {
             constraint: None,
             invs: "First Bad Last",
             counts: (2, 2, 1),
-            cont_exit: 12,
+            cont_exit: 75,
             stop_exit: 12,
         },
         // x = 0 pruned, x = 1 kept by CONSTRAINT, fails First then Bad: 2 gen, 1 dist
@@ -201,7 +201,7 @@ fn an_initial_invariant_error_stops_init_under_continue() {
             constraint: Some("x # 0"),
             invs: "First Bad Last",
             counts: (1, 2, 1),
-            cont_exit: 12,
+            cont_exit: 75,
             stop_exit: 12,
         },
         // only Bad configured on pruned x = 1: check --continue also exits 75
@@ -586,7 +586,7 @@ Last == PrintT(<<\"last\", x>>) /\\ x # 1
 ====
 ",
             cfg: "INIT Init\nNEXT Next\nINVARIANT First\nINVARIANT Bad\nINVARIANT Last\nCHECK_DEADLOCK FALSE\n",
-            exit: 12,
+            exit: 75,
             counts: (2, 2, 1),
             want: vec![f("First", 1, 1, &[1]), f("Bad", 1, 1, &[1])],
             prints: &[

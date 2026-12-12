@@ -1634,11 +1634,39 @@ Next == PrintT(IF x = 0 THEN {1} ELSE ({1, 2} \cap {1, "a"}))
         let at = format!("Lazy PrintT before overflow plain {backend}: {text}");
         assert_eq!(code, Some(75), "{at}");
         assert!(!text.contains("Overflow when computing"), "{at}");
+        let mut from = 0;
+        for line in [
+            "Error: The behavior up to this point is:",
+            "State 1: <Initial predicate>",
+            "x = 0",
+            "State 2: <Next",
+            "x = 1",
+            "2 states generated, 2 distinct states found, 0 states left on queue.",
+        ] {
+            let found = text[from..]
+                .find(line)
+                .unwrap_or_else(|| panic!("{line}: {at}"));
+            from += found + line.len();
+        }
         let (code, text) = tlc(lazy_dir.path(), backend, &["-continue", "M"]);
         let at = format!("Lazy PrintT before overflow continue {backend}: {text}");
         assert_eq!(code, Some(11), "{at}");
         assert!(!text.contains("Overflow when computing"), "{at}");
-        assert!(text.contains("Error: Deadlock reached."), "{at}");
+        let mut from = 0;
+        for line in [
+            "Error: Deadlock reached.",
+            "Error: The behavior up to this point is:",
+            "State 1: <Initial predicate>",
+            "x = 0",
+            "State 2: <Next",
+            "x = 1",
+            "2 states generated, 2 distinct states found, 0 states left on queue.",
+        ] {
+            let found = text[from..]
+                .find(line)
+                .unwrap_or_else(|| panic!("{line}: {at}"));
+            from += found + line.len();
+        }
     }
 
     let constraint_spec = r#"---- MODULE M ----
