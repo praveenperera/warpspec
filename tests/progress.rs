@@ -69,7 +69,21 @@ fn progress_counts(text: &str) -> (u64, u64, u64) {
 
 #[test]
 fn tool_reports_progress_in_tlcs_frames_and_order() {
-    let out = tlc(&["-tool", "-workers", "1", "tests/specs/tlc/Grid"]);
+    // let the cold interpreter report before a compiled search starts again at Init
+    let dir = tempfile::tempdir().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["tlc", "-tool", "-workers", "1", "tests/specs/tlc/Grid"])
+        .current_dir(repo())
+        .env("WARPSPEC_CACHE_DIR", dir.path())
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
+        .env_remove("WARPSPEC_TIER0")
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .env("WARPSPEC_TIER0_MAX_MS", "500")
+        .env("WARPSPEC_TIER0_MAX_STATES", "1000000")
+        .env("WARPSPEC_TIER0_RACE", "off")
+        .output()
+        .unwrap();
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
     let f = frames(&text);
@@ -99,16 +113,26 @@ fn tool_reports_progress_in_tlcs_frames_and_order() {
         assert!(r.starts_with("Progress("), "{r}");
         assert!(r.ends_with(" states left on queue."), "{r}");
     }
-    // the counts only grow, and the last report is the search's totals
-    let counts: Vec<(u64, u64, u64)> = reports.iter().map(|r| progress_counts(r)).collect();
+    // TLC opens once. Counts can restart only after an explicit handoff
+    assert_eq!(codes.iter().filter(|c| **c == 2187).count(), 1, "{codes:?}");
+    assert!(f[1].1.contains("interpreter"), "{text}");
     assert!(
-        counts
-            .windows(2)
-            .all(|w| w[0].0 <= w[1].0 && w[0].1 <= w[1].1),
-        "{counts:?}"
+        f.iter().any(|(code, msg)| *code == 1000
+            && msg.starts_with("Search restarted on the Cranelift JIT.")),
+        "{text}"
     );
+    let mut previous = (0, 0, 0);
+    for (code, msg) in &f {
+        if *code == 1000 && msg.starts_with("Search restarted on the ") {
+            previous = (0, 0, 0);
+        } else if *code == 2200 {
+            let counts = progress_counts(msg);
+            assert!(counts.0 >= previous.0 && counts.1 >= previous.1, "{text}");
+            previous = counts;
+        }
+    }
     // the last is the search's totals, which TLC's closing message gives too
-    let (generated, distinct, queue) = *counts.last().expect("a report");
+    let (generated, distinct, queue) = previous;
     assert_eq!(queue, 0);
     assert_eq!(
         f[f.len() - 3].1,
@@ -518,7 +542,56 @@ mod interrupted {
             text.contains("the compiled pipeline refused the spec"),
             "{text}"
         );
+
+        // the live TLC opening owns warnings even if the interpreter uses a fresh draft
+        let source = read_to_string(&spec).unwrap();
+        let stale = r#"(*--algorithm Queue
+variable x = 0;
+begin Step: x := x + 1; end algorithm; *)
+\* BEGIN TRANSLATION (chksum(pcal) \in STRING /\ chksum(tla) = "00000000")
+VARIABLES q, x
+\* END TRANSLATION"#;
+        std::fs::write(&spec, source.replace("VARIABLES q, x", stale)).unwrap();
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args(["tlc", "-tool"])
+            .arg(&spec)
+            .env("WARPSPEC_CACHE_DIR", dir.path().join("cache"))
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_TIER0")
+            .env("WARPSPEC_TIER0_MAX_STATES", "1")
+            .env("WARPSPEC_TIER0_RACE", "off");
+        let text = interrupt(cmd, true, true);
+        assert_eq!(
+            text.matches("The TLA+ translation in module SymQueue has changed")
+                .count(),
+            1,
+            "{text}"
+        );
     }
+}
+
+#[test]
+fn a_race_refusal_does_not_change_a_checked_json_result() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = model("SymQueue", dir.path(), 30_000);
+    let out = harness::tier0(&[
+        "check",
+        spec.to_str().unwrap(),
+        "--cpu",
+        "--no-cache",
+        "--json",
+    ])
+    .env("WARPSPEC_TIER0_MAX_STATES", "1")
+    .env("WARPSPEC_TIER0_RACE", "on")
+    .env("WARPSPEC_PROGRESS_INTERVAL", "0.1")
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    let result = json(&out);
+    assert_eq!(harness::counts(&result), (30_001, 30_001, 30_001));
+    assert_eq!(result["tier0"]["outcome"], "checked");
+    assert!(result["tier0"].get("reason").is_none(), "{result}");
 }
 
 #[test]

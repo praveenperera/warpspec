@@ -1832,8 +1832,10 @@ fn prepare_with_generate(
                     .is_ok_and(|g| !g.generated.effects.any_skipped())
                 {
                     usable.cancel();
-                } else if let (Some(race), Err(failure)) = (racing, &outcome) {
-                    race.generation_failed(failure);
+                } else if let (Some(race), Err(failure)) = (racing, &outcome)
+                    && let Some(reason) = &failure.refusal
+                {
+                    race.refused(reason);
                 }
                 outcome
             })),

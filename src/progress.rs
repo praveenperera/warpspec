@@ -124,6 +124,8 @@ impl Header {
 #[derive(Default)]
 struct Meter {
     output: Output,
+    /// Changes only when counts restart, never when a pause adjusts the clock
+    attempt: u64,
     /// A reporter is running, so the searches should publish
     active: bool,
     header: Option<Header>,
@@ -141,6 +143,7 @@ struct Meter {
 
 static METER: Mutex<Meter> = Mutex::new(Meter {
     output: Output::Check,
+    attempt: 0,
     active: false,
     header: None,
     started: None,
@@ -149,6 +152,24 @@ static METER: Mutex<Meter> = Mutex::new(Meter {
     init_generated: None,
     paused: None,
 });
+
+impl Meter {
+    fn clear_search(&mut self) {
+        *self = Self {
+            active: self.active,
+            output: self.output,
+            attempt: self.attempt,
+            ..Self::default()
+        };
+    }
+
+    fn start(&mut self, header: Header) {
+        self.clear_search();
+        self.attempt = self.attempt.saturating_add(1);
+        self.header = Some(header);
+        self.started = Some(Instant::now());
+    }
+}
 
 fn meter() -> MutexGuard<'static, Meter> {
     METER.lock().unwrap_or_else(PoisonError::into_inner)
@@ -175,14 +196,7 @@ pub struct Interpreter {
 
 impl Interpreter {
     pub fn start(header: Header) -> Self {
-        let mut m = meter();
-        *m = Meter {
-            output: m.output,
-            active: true,
-            header: Some(header),
-            started: Some(Instant::now()),
-            ..Meter::default()
-        };
+        meter().start(header);
         Self { last: None }
     }
 
@@ -226,12 +240,7 @@ impl Drop for Interpreter {
     fn drop(&mut self) {
         #[cfg(unix)]
         interrupt::clear();
-        let mut m = meter();
-        *m = Meter {
-            output: m.output,
-            active: true,
-            ..Meter::default()
-        };
+        meter().clear_search();
     }
 }
 
@@ -247,12 +256,7 @@ pub fn search_starts(draft: &Draft) {
     let header = Header::of(draft);
     let same = m.header.as_ref().is_some_and(|h| h.runs_where(&header));
     if !same {
-        m.header = Some(header);
-        m.started = Some(Instant::now());
-        m.latest = None;
-        m.init = None;
-        m.init_generated = None;
-        m.paused = None;
+        m.start(header);
     }
 }
 
@@ -267,7 +271,7 @@ pub fn not_searching(d: Duration) {
 }
 
 /// Notes that the search stands still while its counterexample is built
-fn pause() {
+pub(crate) fn pause() {
     let mut m = meter();
     if m.active {
         m.paused.get_or_insert_with(Instant::now);
@@ -485,6 +489,7 @@ impl Reporter {
             .spawn(move || {
                 let mut due: Option<Instant> = None;
                 let mut last: Option<(Instant, u64, u64)> = None;
+                let mut reported = None;
                 let mut notified = false;
                 loop {
                     let wait = due.map_or(POLL, |d| {
@@ -499,15 +504,22 @@ impl Reporter {
                         break;
                     }
                     drop(t);
-                    let (header, started, latest, paused) = {
+                    let (attempt, header, started, latest, paused) = {
                         let m = meter();
-                        (m.header.clone(), m.started, m.latest, m.paused.is_some())
+                        (
+                            m.attempt,
+                            m.header.clone(),
+                            m.started,
+                            m.latest,
+                            m.paused.is_some(),
+                        )
                     };
                     let Some(started) = started else {
                         due = None;
                         continue;
                     };
-                    if last.is_some_and(|(at, ..)| at < started) {
+                    let restarted = reported.is_some_and(|previous| previous != attempt);
+                    if restarted {
                         last = None;
                         due = None;
                         notified = false;
@@ -532,13 +544,22 @@ impl Reporter {
                         continue;
                     };
                     let header = header.unwrap_or_else(|| Header::of(&Draft::new(None)));
-                    let notice = header
+                    let mut notice = header
                         .reason
                         .as_ref()
                         .and_then(|r| r.get())
                         .filter(|_| !notified)
                         .map(|why| format!("{why}. Search continues on the interpreter."));
                     notified |= notice.is_some();
+                    if restarted && let Some(cpu) = header.cpu_backend {
+                        let restart =
+                            format!("Search restarted on the {cpu}. Counts start again at Init.");
+                        notice = Some(match notice {
+                            Some(why) => format!("{restart} {why}"),
+                            None => restart,
+                        });
+                    }
+                    reported = Some(attempt);
                     let (since_at, prev_generated, prev_distinct) = last.unwrap_or((started, 0, 0));
                     let distinct = match snap {
                         Snapshot::Bfs { distinct, .. } | Snapshot::Dfid { distinct, .. } => {

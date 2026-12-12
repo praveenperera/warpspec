@@ -21,6 +21,7 @@
 //! interpreter, within the cold check's default state limit, which error TLC raises; the
 //! compiled runners tell a standard module's error apart too, so the two agree on its exit
 
+use std::io::IsTerminal;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -423,12 +424,8 @@ pub(crate) fn before(
     if opts.backend == BackendChoice::Gpu || (!only && opts.cpu_backend != CpuBackendChoice::Auto) {
         return Ok(None);
     }
-    let role = if only {
-        Use::Only
-    } else {
-        Use::SpeculativeCold
-    };
-    if let Some(flag) = unfit(opts, generate, role) {
+    let attempt = if only { Attempt::Only } else { Attempt::Cold };
+    if let Some(flag) = unfit(opts, generate, attempt.role()) {
         return match only {
             true => Err(Stop::new(
                 StopKind::Usage,
@@ -462,9 +459,7 @@ pub(crate) fn before(
             cancel: None,
         },
     };
-    run(
-        opts, generator, report, after, &inputs, role, limits, true, None,
-    )
+    run(opts, generator, report, after, &inputs, attempt, limits)
 }
 
 /// A cold check that passed only its state or time limit, so the interpreter may still check
@@ -491,15 +486,9 @@ impl Race {
         (wanted && past_limits).then(Self::default)
     }
 
-    /// Only a refusal that could stand for the real run can explain the ongoing search
-    pub(crate) fn generation_failed(&self, failure: &generator::Failed) {
-        if !failure.withheld
-            && !failure.effects.any_skipped()
-            && let Some((why, FallbackTrigger::GeneratorRefused)) =
-                handed_on(&failure.verdict, Mode::Exhaustive)
-        {
-            let _ = self.0.set(why);
-        }
+    /// Pass a confirmed refusal only to the interpreter racing this generation
+    pub(crate) fn refused(&self, message: &str) {
+        let _ = self.0.set(refusal(message));
     }
 }
 
@@ -532,10 +521,8 @@ pub(crate) fn race(
         report,
         after,
         &inputs,
-        Use::SpeculativeRace,
+        Attempt::Racing(race),
         limits,
-        false,
-        Some(race.0),
     )
 }
 
@@ -549,13 +536,9 @@ pub(crate) fn race(
 /// which within the cold check's default state limit
 fn handed_on(v: &Verdict, mode: Mode) -> Option<(String, FallbackTrigger)> {
     match v {
-        Verdict::Stopped(s) if s.kind == StopKind::Generation => Some((
-            format!(
-                "the compiled pipeline refused the spec ({})",
-                first_line(&s.message)
-            ),
-            FallbackTrigger::GeneratorRefused,
-        )),
+        Verdict::Stopped(s) if s.kind == StopKind::Generation => {
+            Some((refusal(&s.message), FallbackTrigger::GeneratorRefused))
+        }
         Verdict::EncodingLimit(_) => Some((
             "the compiled model's state encoding overflowed".to_string(),
             FallbackTrigger::EncodingOverflow,
@@ -663,6 +646,7 @@ pub(crate) fn fallback(
         return v;
     };
     let mut tried = Draft::new(Some(&opts.spec));
+    tried.pcal_warnings.clone_from(&report.pcal_warnings);
     // what the generator did outside the spec decides whether tier 0 may do it again
     tried.generator_effects = report.generator_effects.clone();
     let mut tried_after = None;
@@ -683,18 +667,19 @@ pub(crate) fn fallback(
             cancel: None,
         }
     };
-    // Bounded rechecks only verify which error TLC raises; never truncate/overwrite a dump
-    // file the compiled runner already wrote until the answer is ours (`!recheck.bounded()`).
+    // a bounded recheck only verifies which error TLC raises
     let found = run(
         opts,
         generator,
         &mut tried,
         &mut tried_after,
         &inputs,
-        Use::Fallback,
+        if recheck.bounded() {
+            Attempt::Recheck
+        } else {
+            Attempt::Fallback(&why)
+        },
         limits,
-        !recheck.bounded(),
-        Some(Arc::new(OnceLock::from(why.clone()))),
     );
     if recheck.bounded() {
         return match found {
@@ -863,6 +848,13 @@ fn first_line(s: &str) -> &str {
     s.lines().next().unwrap_or(s)
 }
 
+fn refusal(message: &str) -> String {
+    format!(
+        "the compiled pipeline refused the spec ({})",
+        first_line(message)
+    )
+}
+
 /// What a fallback's check found, in place of what the compiled pipeline left
 fn adopt(report: &mut Draft, tried: Draft) {
     report.spec = tried.spec;
@@ -898,21 +890,40 @@ fn print_lines(prints: &[Vec<String>]) -> Vec<String> {
         .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
+/// A recheck may leave the compiled error in place, so it owns neither the dump nor
+/// the live output of the search it replays
+enum Attempt<'a> {
+    Only,
+    Cold,
+    Racing(Race),
+    Fallback(&'a str),
+    Recheck,
+}
+
+impl Attempt<'_> {
+    fn role(&self) -> Use {
+        match self {
+            Self::Only => Use::Only,
+            Self::Cold => Use::SpeculativeCold,
+            Self::Racing(_) => Use::SpeculativeRace,
+            Self::Fallback(_) | Self::Recheck => Use::Fallback,
+        }
+    }
+}
+
 fn run(
     opts: &CheckOptions,
     generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
     inputs: &Inputs,
-    how: Use,
+    attempt: Attempt<'_>,
     limits: warpspec_interp::Limits,
-    allow_dump: bool,
-    reason: Option<Arc<OnceLock<String>>>,
 ) -> Result<Option<Verdict>, Stop> {
     let start = Instant::now();
+    let how = attempt.role();
     let allow_modes = matches!(how, Use::Only | Use::Fallback);
-    let dump_opt = (allow_modes && allow_dump)
+    let dump_opt = matches!(attempt, Attempt::Only | Attempt::Fallback(_))
         .then(|| {
             opts.diagnostics.dump.as_ref().map(|d| {
                 let path = opts
@@ -1069,12 +1080,19 @@ fn run(
         )?;
         return Ok(Some(v));
     }
-    let res = if crate::progress::active() {
+    let res = if matches!(attempt, Attempt::Recheck) {
+        crate::progress::pause();
+        warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits)
+    } else if crate::progress::active() {
         let mut header = crate::progress::Header::of(report);
         header.backend = Some("cpu");
         header.cpu_backend = Some(CpuBackend::Interp);
         header.device = None;
-        header.reason = reason.clone();
+        header.reason = match attempt {
+            Attempt::Racing(race) => Some(race.0),
+            Attempt::Fallback(why) => Some(Arc::new(OnceLock::from(why.to_string()))),
+            _ => None,
+        };
         let request = opts.symmetry_liveness;
         warpspec_interp::check_with_progress(
             &inputs.spec,
@@ -1106,7 +1124,12 @@ fn run(
     };
     let declined = |report: &mut Draft, outcome, why: String| {
         if opts.progress {
-            eprintln!("warpspec: interpreter {outcome}: {why}");
+            let clear = if std::io::stderr().is_terminal() {
+                "\r\x1b[2K"
+            } else {
+                ""
+            };
+            eprintln!("{clear}warpspec: interpreter {outcome}: {why}");
         }
         report.tier0 = Some(tier0(outcome, Some(why)));
         Ok(None)
@@ -1298,7 +1321,7 @@ fn run(
         } else {
             Outcome::Checked
         },
-        reason.and_then(|r| r.get().cloned()),
+        None,
     ));
     // tier 0 keeps every state it found, so its trace needs no search of its own; it stays
     // within --trace-limit as the compiled tier's trace search does, counting those states

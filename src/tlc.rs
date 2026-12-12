@@ -1096,7 +1096,6 @@ pub fn main(args: &[OsString], path: &ModulePath, jvm_properties: &JvmProperties
                     prints: prints.clone(),
                     started,
                     live: Arc::clone(&live),
-                    previous_cpu: None,
                 }),
                 progress::Cadence::from_env(progress::Cadence {
                     first: TLC_FIRST_PROGRESS,
@@ -1314,7 +1313,6 @@ struct Progress {
     prints: Prints,
     started: SystemTime,
     live: Arc<Mutex<Live>>,
-    previous_cpu: Option<cpu_backend::CpuBackend>,
 }
 
 impl progress::Render for Progress {
@@ -1330,10 +1328,7 @@ impl progress::Render for Progress {
             head(&mut out, header, &self.inv, self.started);
             live.head = true;
             live.prints = header.prints.len();
-        } else if self.previous_cpu != header.cpu_backend && tick.notice.is_none() {
-            searching(&mut out, header, &self.inv, true);
         }
-        self.previous_cpu = header.cpu_backend;
         if let Some(notice) = &tick.notice {
             out.push(Msg::new(CODE_GENERAL, Class::Info, notice.clone()));
         }

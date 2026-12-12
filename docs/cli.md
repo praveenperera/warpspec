@@ -137,7 +137,7 @@ The cfg's `POSTCONDITION`s are checked once the search is done. Its `_POSSIBLE` 
 
 ## `warpspec tlc`
 
-`warpspec tlc` takes TLC's own options and prints TLC's messages in TLC's order, framed with TLC's message codes under `-tool`. It prints `Progress(...)` on stdout after 3 seconds and then every minute. `WARPSPEC_PROGRESS_INTERVAL=SECS` sets both delays. Under `-tool`, the interpreter uses message 2200 for progress and 1000 for a generator refusal or partial counts on SIGTERM. Scripts and tools written for `java tlc2.TLC` can run it instead:
+`warpspec tlc` takes TLC's own options and prints TLC's messages in TLC's order, framed with TLC's message codes under `-tool`. It prints `Progress(...)` on stdout after 3 seconds and then every minute. `WARPSPEC_PROGRESS_INTERVAL=SECS` sets both delays. Under `-tool`, the interpreter uses message 2200 for progress and 1000 for a generator refusal, a search restart or partial counts on SIGTERM. Scripts and tools written for `java tlc2.TLC` can run it instead:
 
 ```bash
 warpspec tlc -workers auto -config MC.cfg MySpec.tla
