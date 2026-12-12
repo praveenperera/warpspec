@@ -1,6 +1,5 @@
 //! NVRTC compiles the BFS program, prelude.cuh and bfs.cuh around a small model, to PTX and
-//! to a CUBIN; skipped with a note where no NVRTC is installed. Nothing here calls the CUDA
-//! driver
+//! to a CUBIN; skipped with a note where no NVRTC is installed. Only the explicit collision test needs a GPU
 
 use warpspec_cuda::compile::{CompileError, compile, options};
 use warpspec_cuda::driver::Image;
@@ -44,12 +43,16 @@ template <typename F> WS_FN ws_u32 traced_successors(const State& s, F& f) {
 WS_FN ws_u32 invariants_hold(const State& s) { return s[0] + s[1] <= 6 ? 0u : 1u; }
 
 WS_FN ws_u64 fingerprint(const State& s) {
+#ifdef CONSTANT_LOW_WORD
+    return 7;
+#else
     ws_u64 h = 0x9e3779b97f4a7c15ull;
     for (ws_u32 i = 0; i < WS_W; i++) {
         h = (h ^ s[i]) * 0xff51afd7ed558ccdull;
         h ^= h >> 33;
     }
     return h == 0 ? 1 : h;
+#endif
 }
 "#;
 
@@ -110,6 +113,68 @@ fn toy() -> Model {
         },
         cu: TOY.into(),
     }
+}
+
+fn collision_kernels(nvrtc: &Nvrtc) -> warpspec_cuda::Kernels {
+    let mut model = toy();
+    model.cu = format!("#define CONSTANT_LOW_WORD\n{TOY}");
+    // two distinct seeds and one duplicate all have fingerprint 7
+    model.meta.init = vec![0, 0, 1, 0, 0, 0];
+    model.meta.init_generated = 3;
+    let cache =
+        warpspec_cachefile::CacheDir::under(env!("CARGO_TARGET_TMPDIR"), "collision-kernels");
+    cache.create_dir().unwrap();
+    let cap = nvrtc.supported_archs().unwrap()[0];
+    compile(nvrtc, &model, &format!("compute_{cap}"), Some(&cache)).unwrap()
+}
+
+#[test]
+fn compiles_constant_fingerprint_search() {
+    let Some(nvrtc) = nvrtc() else { return };
+    let kernels = collision_kernels(&nvrtc);
+    assert!(kernels.ptx().is_some_and(|p| !p.is_empty()));
+    assert!(kernels.cached() || kernels.cache_written());
+}
+
+#[test]
+#[ignore = "requires a CUDA device and NVRTC"]
+fn wide_cuda_keeps_all_states_with_one_low_word() {
+    use warpspec_cuda::search::{Options, SpillConfig, Totals};
+    let kernels = collision_kernels(&Nvrtc::load().unwrap());
+    let tmp = tempfile::tempdir().unwrap();
+    let opts = Options {
+        device: 0,
+        slots: 64,
+        max_slots: 64,
+        frontier: 16,
+        max_frontier: 16,
+        batch: 1,
+        deadlock: false,
+        fit_frontier: false,
+        compact: Some(16),
+        spill: Some(SpillConfig {
+            dir: tmp.path().to_owned(),
+            ram: 0,
+        }),
+        threads: 2,
+        levels: false,
+        progress: None,
+        dense: false,
+    };
+    let result = warpspec_cuda::wide::run(&kernels, &opts).unwrap();
+    assert!(result.stop.is_none(), "{result:?}");
+    // every point in the 4 by 4 grid is reachable through 24 edges
+    assert_eq!(
+        result.totals,
+        Totals {
+            init: 2,
+            gen_all: 35,
+            gen_in: 27,
+            distinct: 16,
+            depth: 6,
+            widest: 4
+        }
+    );
 }
 
 fn assert_no_calls(ptx: &str) {

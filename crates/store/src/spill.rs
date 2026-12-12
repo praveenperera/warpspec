@@ -14,12 +14,16 @@ use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use serde_json::{Value, json};
 
 use self::pio::FileExt;
 use crate::cset;
+use crate::executor::{Executor, Threads};
+use crate::fp::FpKey;
 use crate::packed::{self, Packer};
 use eyre::{Report, Result, bail, eyre};
 
@@ -178,6 +182,8 @@ pub fn first_failure(a: u32, b: u32) -> u32 {
 
 /// Errors a search step found: error bits and the lowest failed-invariant code, or 0
 #[derive(Clone, Copy, Debug, Default)]
+#[repr(C)]
+#[derive(PartialEq, Eq)]
 pub struct Faults {
     pub err: u64,
     pub inv: u32,
@@ -243,12 +249,12 @@ pub struct Overflowed {
 
 /// Candidates the hot tier lacks, packed W words a state, with their fingerprints
 #[derive(Default)]
-pub struct Misses {
+pub struct Misses<K: FpKey = u64> {
     pub words: Vec<u64>,
-    pub fps: Vec<u64>,
+    pub fps: Vec<K>,
 }
 
-impl Misses {
+impl<K: FpKey> Misses<K> {
     /// Keeps the first `n` misses of `w` words each
     pub fn truncate(&mut self, n: usize, w: usize) {
         self.words.truncate(n * w);
@@ -256,10 +262,48 @@ impl Misses {
     }
 }
 
+/// A full-key hot tier, with a flush budget expressed in compact-table slots
+pub struct KeyCache<K: FpKey> {
+    /// Capacity used by the spill loop to bound the number of resident entries
+    pub geometry: cset::Geo,
+    keys: std::collections::HashSet<K>,
+}
+
+impl<K: FpKey> KeyCache<K> {
+    /// Creates an empty hot tier
+    pub fn new(buckets: u64) -> Result<Self> {
+        if !(cset::MIN_NB..=1 << 32).contains(&buckets) {
+            bail!("invalid hot tier size")
+        }
+        Ok(Self { geometry: cset::Geo::new(buckets), keys: Default::default() })
+    }
+
+    /// Tests both halves of a wide key
+    pub fn has(&self, k: K) -> bool {
+        self.keys.contains(&k)
+    }
+
+    /// Adds the accepted batch
+    pub fn insert(&mut self, keys: &[K]) -> Result<u64> {
+        self.keys.try_reserve(keys.len())?;
+        self.keys.extend(keys);
+        Ok(0)
+    }
+
+    /// Streams keys out in bounded pieces
+    pub fn flush(&mut self, piece: u64, f: &mut dyn FnMut(Vec<K>) -> Result<()>) -> Result<()> {
+        let mut drain = self.keys.drain();
+        while drain.len() != 0 {
+            f(drain.by_ref().take(piece.max(1) as usize).collect())?;
+        }
+        Ok(())
+    }
+}
+
 /// The device side of the search: the hot tier, the level table and the kernels (or their CPU
 /// twins). States go in and out packed, as many words each as the `Shape` the search runs
 /// with says
-pub trait Engine {
+pub trait Engine<K: FpKey = u64> {
     /// States a frontier chunk holds
     fn chunk(&self) -> usize;
     /// The hot tier's geometry
@@ -267,7 +311,7 @@ pub trait Engine {
     /// Expands the states `words` holds (Init's states, put through the emit site, with
     /// `seed`), removes duplicates within the level and appends to `out` those the hot tier
     /// lacks, with their invariants checked unless the engine leaves that to `check_new`
-    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded>;
+    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses<K>) -> Result<Expanded>;
     /// The faults of the new states `words` holds, misses no run holds, for an engine whose
     /// `expand` left their invariants unchecked. Under a SYMMETRY a miss may share its
     /// fingerprint with a visited state in a run, and break an invariant that state holds; TLC
@@ -285,6 +329,8 @@ pub trait Engine {
     fn grow_level(&mut self) -> Result<bool> {
         Ok(false)
     }
+    /// Capacity bits recorded by the most recent single-state overflow
+    fn overflow_bits(&self) -> Option<u64> { None }
     /// Clears the level table
     fn end_level(&mut self) -> Result<()>;
     /// Starts expanding the level at `depth` (0 for Init's states put through the emit
@@ -294,14 +340,14 @@ pub trait Engine {
     /// the live progress a long run shows
     fn progress(&self, _depth: u64, _generated: u64, _distinct: u64, _queue: u64) {}
     /// Adds states the hot tier lacks, all distinct, to it; the number that found no entry
-    fn insert(&mut self, words: &[u64], fps: &[u64]) -> Result<u64>;
+    fn insert(&mut self, words: &[u64], fps: &[K]) -> Result<u64>;
     /// Calls `f` with every key in the hot tier, in pieces of at most `piece` keys, then
     /// empties it
-    fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()>;
+    fn flush_hot(&mut self, piece: u64, f: &mut dyn FnMut(Vec<K>) -> Result<()>) -> Result<()>;
     /// Moves the hot tier's keys into a bigger hot tier, when the engine has room for one, so
     /// the level loop need not flush them into runs; `f` takes any keys the bigger tier finds
     /// no entry for, which go to a run. False when it cannot grow
-    fn grow_hot(&mut self, _f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<bool> {
+    fn grow_hot(&mut self, _f: &mut dyn FnMut(Vec<K>) -> Result<()>) -> Result<bool> {
         Ok(false)
     }
 }
@@ -319,6 +365,8 @@ pub trait Checkpoints {
 
 /// A saved search being resumed
 pub trait Resume {
+    /// Number of words per visited key
+    fn key_words(&self) -> usize { 1 }
     /// The totals it had reached
     fn totals(&self) -> SpillTotals;
     /// Each segment of its visited set: the keys it holds when they are distinct and in
@@ -332,6 +380,10 @@ pub trait Resume {
 
 /// A checkpoint being written
 pub trait Save {
+    /// Writes two words per key, low word first
+    fn wide(&mut self, _f: &mut dyn FnMut(&mut dyn Put) -> Result<()>) -> Result<()> {
+        bail!("checkpoint writer does not support wide keys")
+    }
     /// Writes a segment of the visited set holding distinct keys in ascending order, as `f`
     /// puts them
     fn sorted(&mut self, f: &mut dyn FnMut(&mut dyn Put) -> Result<()>) -> Result<()>;
@@ -348,32 +400,29 @@ pub trait Put {
 /// Counters a spilling run reports
 #[derive(Default, Debug)]
 struct Stats {
-    flushes: u64,
     merges: u64,
     runs_max: usize,
     file_runs: u64,
     file_chunks: u64,
     bytes_written: u64,
     bytes_read: u64,
-    batches: u64,
     queries: u64,
     found_in_runs: u64,
-    reruns: u64,
     peak_ram: u64,
 }
 
 /// A sorted, duplicate-free array of fingerprints
-struct Run {
+struct Run<K> {
     len: u64,
-    at: Place,
+    at: Place<K>,
 }
 
-enum Place {
-    Ram(Vec<u64>),
+enum Place<K> {
+    Ram(Vec<K>),
     /// An unlinked file and the first key of every `FENCE` keys
     File {
         file: File,
-        fence: Vec<u64>,
+        fence: Vec<K>,
     },
 }
 
@@ -385,18 +434,17 @@ enum Chunk {
 }
 
 /// The spilled runs and frontier chunks, and the host memory they take
-pub struct Store {
+pub struct Store<K: FpKey = u64> {
     /// A directory of this run's own inside `--spill`'s, removed on drop
     dir: PathBuf,
     budget: u64,
     used: u64,
     seq: u64,
-    runs: Vec<Run>,
-    threads: usize,
+    runs: Vec<Run<K>>,
     stats: Stats,
 }
 
-impl Drop for Store {
+impl<K: FpKey> Drop for Store<K> {
     fn drop(&mut self) {
         // every file is unlinked once written, so only the empty directory is left; Windows
         // keeps an unlinked file in the directory until its last handle closes, so the runs'
@@ -419,14 +467,23 @@ pub fn as_bytes_mut(w: &mut [u64]) -> &mut [u8] {
 }
 
 impl Store {
-    /// A store in a new directory of its own under `cfg.dir`, sorting and looking up across
-    /// `threads`
-    pub fn new(cfg: &Config, threads: usize) -> Result<Self> {
+    /// Creates a store for the default 64-bit key
+    pub fn new(cfg: &Config, _threads: usize) -> Result<Self> {
+        Self::for_keys(cfg)
+    }
+}
+
+impl<K: FpKey> Store<K> {
+    /// Creates a private spill directory for runs of keys of this width
+    pub fn for_keys(cfg: &Config) -> Result<Self> {
         std::fs::create_dir_all(&cfg.dir).map_err(|e| eyre!("--spill {}: {e}", cfg.dir.display()))?;
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let dir = cfg.dir.join(format!("warpspec-spill-{}-{nanos}", std::process::id()));
+        // concurrent shards can start in the same clock tick
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let seq = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = cfg.dir.join(format!("warpspec-spill-{}-{nanos}-{seq}", std::process::id()));
         std::fs::create_dir(&dir).map_err(|e| eyre!("--spill {}: {e}", dir.display()))?;
-        Ok(Self { dir, budget: cfg.ram, used: 0, seq: 0, runs: Vec::new(), threads: threads.max(1), stats: Stats::default() })
+        Ok(Self { dir, budget: cfg.ram, used: 0, seq: 0, runs: Vec::new(), stats: Stats::default() })
     }
 
     /// Sets the host memory runs and frontier chunks may take from now on. What is held past
@@ -453,14 +510,19 @@ impl Store {
     fn file(&mut self) -> Result<File> {
         let path = self.dir.join(format!("{}.bin", self.seq));
         self.seq += 1;
-        let file = OpenOptions::new().read(true).write(true).create_new(true).open(&path).map_err(|e| eyre!("{}: {e}", path.display()))?;
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .map_err(|e| eyre!("{}: {e}", path.display()))?;
         std::fs::remove_file(&path)?;
         Ok(file)
     }
 
     /// Keeps a frontier chunk, `states` states packed into `bytes`, in host memory while the
     /// budget allows, else appends it to the frontier's file, opened on first use
-    fn put_chunk(&mut self, mut bytes: Vec<u8>, states: usize, file: &mut Option<(File, u64)>) -> Result<Chunk> {
+    fn put_chunk(&mut self, mut bytes: Vec<u8>, states: usize, file: &mut Option<(Arc<File>, u64)>) -> Result<Chunk> {
         // the budget counts what the chunk holds, so it may keep no spare capacity
         bytes.shrink_to_fit();
         if self.reserve(bytes.len() as u64) {
@@ -468,7 +530,7 @@ impl Store {
         }
 
         if file.is_none() {
-            *file = Some((self.file()?, 0));
+            *file = Some((Arc::new(self.file()?), 0));
         }
 
         let (f, end) = file.as_mut().expect("opened above");
@@ -480,30 +542,9 @@ impl Store {
         Ok(Chunk::File { at, len: bytes.len(), states })
     }
 
-    /// A chunk's packed bytes and its states, its host memory given back
-    fn chunk_bytes(&mut self, c: Chunk, file: &Option<(File, u64)>) -> Result<(Vec<u8>, usize)> {
-        match c {
-            Chunk::Ram { bytes, states } => {
-                self.used -= bytes.len() as u64;
-                Ok((bytes, states))
-            }
-            Chunk::File { at, len, states } => {
-                let bytes = read_chunk(file, at, len)?;
-                self.stats.bytes_read += len as u64;
-                Ok((bytes, states))
-            }
-        }
-    }
-
-    /// A chunk's states, `w` words each, as the engine expands them
-    fn take_chunk(&mut self, c: Chunk, w: usize, file: &Option<(File, u64)>) -> Result<Vec<u64>> {
-        let (bytes, states) = self.chunk_bytes(c, file)?;
-        Ok(unpack(&bytes, states, w))
-    }
-
     /// Adds a sorted, duplicate-free run, then merges the last two runs while the newer is at
     /// least half the size of the older, so there are O(log n) runs
-    pub fn add_run(&mut self, keys: Vec<u64>) -> Result<()> {
+    pub fn add_run(&mut self, keys: Vec<K>) -> Result<()> {
         if keys.is_empty() {
             return Ok(());
         }
@@ -524,7 +565,7 @@ impl Store {
     }
 
     /// Adds a finished run, then merges as `add_run` describes
-    fn push_run(&mut self, run: Run) -> Result<()> {
+    fn push_run(&mut self, run: Run<K>) -> Result<()> {
         self.runs.push(run);
         while let [.., a, b] = self.runs.as_slice()
             && b.len * 2 >= a.len
@@ -540,8 +581,8 @@ impl Store {
     }
 
     /// Where a run of at most `bound` keys goes: host memory while the budget allows
-    fn writer(&mut self, bound: u64) -> Result<Writer> {
-        if self.reserve(bound * 8) {
+    fn writer(&mut self, bound: u64) -> Result<Writer<K>> {
+        if self.reserve(bound * K::BYTES) {
             return Ok(Writer::Ram(Vec::with_capacity(bound as usize), bound));
         }
 
@@ -549,16 +590,16 @@ impl Store {
         let out = BufWriter::with_capacity(1 << 20, file.try_clone()?);
         // the fence index is in host memory while the run is written, beside its inputs'
         let fence = bound.div_ceil(FENCE as u64);
-        self.used += fence * 8;
+        self.used += fence * K::BYTES;
         self.stats.peak_ram = self.stats.peak_ram.max(self.used);
         Ok(Writer::File { file, out, fence: Vec::with_capacity(fence as usize), bound: fence, len: 0 })
     }
 
-    fn finish(&mut self, w: Writer) -> Result<Run> {
+    fn finish(&mut self, w: Writer<K>) -> Result<Run<K>> {
         match w {
             Writer::Ram(mut v, bound) => {
                 // the reservation was for the bound; give back what merging dropped
-                self.used -= (bound - v.len() as u64) * 8;
+                self.used -= (bound - v.len() as u64) * K::BYTES;
                 v.shrink_to_fit();
                 Ok(Run { len: v.len() as u64, at: Place::Ram(v) })
             }
@@ -568,16 +609,16 @@ impl Store {
                 // a file run's fence index stays in host memory, 8 bytes per 512 keys, so the
                 // budget counts it even past its limit; give back what merging dropped
                 fence.shrink_to_fit();
-                self.used -= (bound - fence.len() as u64) * 8;
+                self.used -= (bound - fence.len() as u64) * K::BYTES;
                 self.stats.file_runs += 1;
-                self.stats.bytes_written += len * 8;
+                self.stats.bytes_written += len * K::BYTES;
                 Ok(Run { len, at: Place::File { file, fence } })
             }
         }
     }
 
     /// One run holding the keys of both, each once
-    fn merge(&mut self, a: Run, b: Run) -> Result<Run> {
+    fn merge(&mut self, a: Run<K>, b: Run<K>) -> Result<Run<K>> {
         self.stats.merges += 1;
         let mut w = self.writer(a.len + b.len)?;
         let (mut ra, mut rb) = (Reader::new(&a), Reader::new(&b));
@@ -611,34 +652,35 @@ impl Store {
         self.finish(w)
     }
 
-    fn free(&mut self, r: Run) {
+    fn free(&mut self, r: Run<K>) {
         self.used -= match &r.at {
             Place::Ram(v) => v.len(),
             Place::File { fence, .. } => fence.len(),
         } as u64
-            * 8;
+            * K::BYTES;
     }
 
     /// Which of `queries` (sorted, distinct) some run holds
-    fn lookup(&mut self, queries: &[u64]) -> Result<Vec<bool>> {
+    fn lookup(&mut self, queries: &[K], exec: &impl Executor) -> Result<Vec<bool>> {
         let mut found = vec![false; queries.len()];
         if queries.is_empty() {
             return Ok(found);
         }
 
-        let part = queries.len().div_ceil(workers(queries.len(), self.threads));
+        let part = queries.len().div_ceil(workers(queries.len(), exec.parallelism()));
         let runs = &self.runs;
         // runs in host memory first, then files newest first, the newer being smaller; each
         // run skips the queries an earlier one holds, so a hit costs no further reads
-        let order: Vec<&Run> = runs.iter().filter(|r| matches!(r.at, Place::Ram(_))).chain(runs.iter().rev().filter(|r| matches!(r.at, Place::File { .. }))).collect();
-        let mark = |q: &[u64], f: &mut [bool]| order.iter().try_fold(0, |n, r| Ok::<u64, Report>(n + r.mark(q, f)?));
+        let order: Vec<&Run<K>> = runs
+            .iter()
+            .filter(|r| matches!(r.at, Place::Ram(_)))
+            .chain(runs.iter().rev().filter(|r| matches!(r.at, Place::File { .. })))
+            .collect();
+        let mark = |q: &[K], f: &mut [bool]| order.iter().try_fold(0, |n, r| Ok::<u64, Report>(n + r.mark(q, f)?));
         let read: Vec<Result<u64>> = if part == queries.len() {
             vec![mark(queries, &mut found)]
         } else {
-            std::thread::scope(|sc| {
-                let hs: Vec<_> = queries.chunks(part).zip(found.chunks_mut(part)).map(|(q, f)| sc.spawn(move || mark(q, f))).collect();
-                hs.into_iter().map(|h| h.join().expect("lookup worker panicked")).collect()
-            })
+            exec.par_chunks(queries.chunks(part).zip(found.chunks_mut(part)).collect(), |(q, f)| mark(q, f))
         };
         for r in read {
             self.stats.bytes_read += r?;
@@ -652,22 +694,36 @@ impl Store {
     /// Saves every run as a sorted segment of a checkpoint
     fn save_runs(&self, st: &mut dyn Save) -> Result<()> {
         for r in &self.runs {
-            st.sorted(&mut |out| match &r.at {
-                Place::Ram(keys) => out.put(keys),
+            let mut write = |out: &mut dyn Put| match &r.at {
+                Place::Ram(keys) => {
+                    let mut buf = vec![0; K::WORDS * keys.len().min(1 << 16)];
+                    for part in keys.chunks(1 << 16) {
+                        for (key, dst) in part.iter().zip(buf.chunks_exact_mut(K::WORDS)) {
+                            key.put(dst);
+                        }
+                        out.put(&buf[..part.len() * K::WORDS])?;
+                    }
+                    Ok(())
+                }
                 Place::File { file, .. } => {
                     let mut buf = Vec::new();
                     let mut at = 0;
                     while at < r.len {
                         let n = (r.len - at).min(1 << 20) as usize;
-                        buf.resize(n, 0);
-                        file.read_exact_at(as_bytes_mut(&mut buf), at * 8)?;
+                        buf.resize(n * K::WORDS, 0);
+                        file.read_exact_at(as_bytes_mut(&mut buf), at * K::BYTES)?;
                         out.put(&buf)?;
                         at += n as u64;
                     }
 
                     Ok(())
                 }
-            })?;
+            };
+            if K::WORDS == 1 {
+                st.sorted(&mut write)?;
+            } else {
+                st.wide(&mut write)?;
+            }
         }
 
         Ok(())
@@ -675,12 +731,20 @@ impl Store {
 
     /// Restores a checkpoint's visited set as runs: a sorted segment becomes a run as it is,
     /// and an unsorted one is sorted in pieces of `piece` keys, as a flush sorts the hot tier
-    fn restore_runs(&mut self, l: &dyn Resume, piece: u64) -> Result<()> {
-        let threads = self.threads;
+    fn restore_runs(&mut self, l: &dyn Resume, piece: u64, exec: &impl Executor) -> Result<()> {
+        if l.key_words() != K::WORDS {
+            bail!("checkpoint fingerprint width mismatch")
+        }
+        let threads = exec.parallelism();
         for (i, sorted) in l.segments().into_iter().enumerate() {
             if let Some(keys) = sorted {
                 let mut w = self.writer(keys)?;
-                l.read_keys(i, threads, &mut |keys| keys.iter().try_for_each(|&k| w.push(k)))?;
+                l.read_keys(i, threads, &mut |keys| {
+                    if !keys.len().is_multiple_of(K::WORDS) {
+                        bail!("partial checkpoint key")
+                    }
+                    keys.chunks_exact(K::WORDS).try_for_each(|k| w.push(K::get(k)))
+                })?;
                 let run = self.finish(w)?;
                 self.push_run(run)?;
                 continue;
@@ -688,17 +752,20 @@ impl Store {
 
             let mut buf = Vec::new();
             l.read_keys(i, threads, &mut |keys| {
-                buf.extend_from_slice(keys);
+                if !keys.len().is_multiple_of(K::WORDS) {
+                    bail!("partial checkpoint key")
+                }
+                buf.extend(keys.chunks_exact(K::WORDS).map(K::get));
                 if buf.len() as u64 >= piece {
                     let mut keys = std::mem::take(&mut buf);
-                    par_sort(&mut keys, |&k| k, threads);
+                    par_sort_with(&mut keys, |k| k.leading(), exec);
                     keys.dedup();
                     self.add_run(keys)?;
                 }
 
                 Ok(())
             })?;
-            par_sort(&mut buf, |&k| k, threads);
+            par_sort_with(&mut buf, |k| k.leading(), exec);
             buf.dedup();
             self.add_run(buf)?;
         }
@@ -716,30 +783,30 @@ impl Store {
             }
         }
         json!({
-            "ram_budget": self.budget, "peak_ram": s.peak_ram, "flushes": s.flushes, "merges": s.merges,
+            "ram_budget": self.budget, "peak_ram": s.peak_ram, "merges": s.merges,
             "runs": self.runs.len(), "runs_max": s.runs_max, "run_keys_ram": ram_keys, "run_keys_file": file_keys,
             "file_runs": s.file_runs, "file_chunks": s.file_chunks, "bytes_written": s.bytes_written, "bytes_read": s.bytes_read,
-            "batches": s.batches, "queries": s.queries, "found_in_runs": s.found_in_runs, "reruns": s.reruns,
+            "queries": s.queries, "found_in_runs": s.found_in_runs,
         })
     }
 }
 
 /// A run being written: in memory with the bytes reserved for it, or to a file
-enum Writer {
-    Ram(Vec<u64>, u64),
+enum Writer<K> {
+    Ram(Vec<K>, u64),
     /// `bound` is the fence keys the budget holds for it
     File {
         file: File,
         out: BufWriter<File>,
-        fence: Vec<u64>,
+        fence: Vec<K>,
         bound: u64,
         len: u64,
     },
 }
 
-impl Writer {
+impl<K: FpKey> Writer<K> {
     /// Appends `k`, greater than every key before it
-    fn push(&mut self, k: u64) -> Result<()> {
+    fn push(&mut self, k: K) -> Result<()> {
         match self {
             Writer::Ram(v, _) => v.push(k),
             Writer::File { out, fence, len, .. } => {
@@ -747,7 +814,9 @@ impl Writer {
                     fence.push(k);
                 }
 
-                out.write_all(&k.to_ne_bytes())?;
+                let mut words = [0; 2];
+                k.put(&mut words);
+                out.write_all(as_bytes(&words[..K::WORDS]))?;
                 *len += 1;
             }
         }
@@ -757,13 +826,13 @@ impl Writer {
 }
 
 /// Reads a run's keys in order
-enum Reader<'a> {
-    Ram { keys: &'a [u64], i: usize },
+enum Reader<'a, K> {
+    Ram { keys: &'a [K], i: usize },
     File { file: &'a File, len: u64, at: u64, buf: Vec<u64>, i: usize, read: u64 },
 }
 
-impl<'a> Reader<'a> {
-    fn new(r: &'a Run) -> Self {
+impl<'a, K: FpKey> Reader<'a, K> {
+    fn new(r: &'a Run<K>) -> Self {
         match &r.at {
             Place::Ram(v) => Reader::Ram { keys: v, i: 0 },
             Place::File { file, .. } => Reader::File { file, len: r.len, at: 0, buf: Vec::new(), i: 0, read: 0 },
@@ -778,7 +847,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    fn next(&mut self) -> Result<Option<u64>> {
+    fn next(&mut self) -> Result<Option<K>> {
         match self {
             Reader::Ram { keys, i } => {
                 let k = keys.get(*i).copied();
@@ -792,30 +861,30 @@ impl<'a> Reader<'a> {
                     }
 
                     let n = (*len - *at).min(1 << 17) as usize;
-                    buf.resize(n, 0);
-                    file.read_exact_at(as_bytes_mut(buf), *at * 8)?;
+                    buf.resize(n * K::WORDS, 0);
+                    file.read_exact_at(as_bytes_mut(buf), *at * K::BYTES)?;
                     *at += n as u64;
-                    *read += n as u64 * 8;
+                    *read += n as u64 * K::BYTES;
                     *i = 0;
                 }
 
-                let k = buf[*i];
-                *i += 1;
+                let k = K::get(&buf[*i..]);
+                *i += K::WORDS;
                 Ok(Some(k))
             }
         }
     }
 }
 
-impl Run {
+impl<K: FpKey> Run<K> {
     /// Sets `found[i]` where this run holds `q[i]`, skipping the queries already found; `q` is
     /// sorted and distinct. Returns the bytes read from its file
-    fn mark(&self, q: &[u64], found: &mut [bool]) -> Result<u64> {
+    fn mark(&self, q: &[K], found: &mut [bool]) -> Result<u64> {
         match &self.at {
             Place::Ram(keys) => {
                 let mut at = 0;
                 for (&x, f) in q.iter().zip(found.iter_mut()).filter(|(_, f)| !**f) {
-                    at = gallop(keys, at, x);
+                    at = gallop(keys.len(), at, x, |i| keys[i]);
                     if keys.get(at) == Some(&x) {
                         *f = true;
                     }
@@ -854,17 +923,19 @@ impl Run {
                     }
 
                     let (lo, hi) = ((b * FENCE) as u64, ((end * FENCE) as u64).min(self.len));
-                    buf.resize((hi - lo) as usize, 0);
-                    file.read_exact_at(as_bytes_mut(&mut buf), lo * 8)?;
-                    read += (hi - lo) * 8;
+                    buf.resize((hi - lo) as usize * K::WORDS, 0);
+                    file.read_exact_at(as_bytes_mut(&mut buf), lo * K::BYTES)?;
+                    read += (hi - lo) * K::BYTES;
                     let mut at = 0;
                     for k in i..j {
                         if found[k] {
                             continue;
                         }
 
-                        at = gallop(&buf, at, q[k]);
-                        if buf.get(at) == Some(&q[k]) {
+                        let count = buf.len() / K::WORDS;
+                        let key = |i: usize| K::get(&buf[i * K::WORDS..]);
+                        at = gallop(count, at, q[k], key);
+                        if at < count && key(at) == q[k] {
                             found[k] = true;
                         }
                     }
@@ -880,20 +951,28 @@ impl Run {
 
 /// The first index at or after `from` whose key is at least `x`, found by doubling steps and
 /// then a binary search, so a sorted sweep of queries costs O(q log(n / q))
-fn gallop(keys: &[u64], from: usize, x: u64) -> usize {
+fn gallop<K: Ord + Copy>(len: usize, from: usize, x: K, key: impl Fn(usize) -> K) -> usize {
     let (mut lo, mut hi, mut step) = (from, from, 1);
-    while hi < keys.len() && keys[hi] < x {
+    while hi < len && key(hi) < x {
         lo = hi + 1;
         hi += step;
         step *= 2;
     }
 
-    let hi = hi.min(keys.len());
-    lo + keys[lo..hi].partition_point(|&k| k < x)
+    hi = hi.min(len);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        if key(mid) < x {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
 }
 
 /// A chunk's bytes from the frontier's file
-fn read_chunk(file: &Option<(File, u64)>, at: u64, len: usize) -> Result<Vec<u8>> {
+fn read_chunk(file: &Option<(Arc<File>, u64)>, at: u64, len: usize) -> Result<Vec<u8>> {
     let (f, _) = file.as_ref().expect("a chunk in a file has its frontier's file");
     let mut bytes = vec![0u8; len];
     f.read_exact_at(&mut bytes, at)?;
@@ -914,7 +993,7 @@ fn unpack(bytes: &[u8], states: usize, w: usize) -> Vec<u64> {
 /// which is written and read front to back. A chunk is packed (`crate::packed`) as its states
 /// come in, so the frontier takes a tenth or so of the states' `w` words in memory or on disk;
 /// the engine gets each chunk back as whole states
-struct Frontier {
+pub struct Frontier {
     w: usize,
     chunk: usize,
     /// The chunk being filled, and its states
@@ -922,17 +1001,18 @@ struct Frontier {
     open_states: usize,
     sealed: VecDeque<Chunk>,
     /// The unlinked file chunks past the memory budget go to, and its length in bytes
-    file: Option<(File, u64)>,
+    file: Option<(Arc<File>, u64)>,
     states: u64,
 }
 
 impl Frontier {
-    fn new(w: usize, chunk: usize) -> Self {
+    /// Creates an empty queue with a maximum number of states per chunk
+    pub fn new(w: usize, chunk: usize) -> Self {
         Self { w, chunk, open: Packer::new(w), open_states: 0, sealed: VecDeque::new(), file: None, states: 0 }
     }
 
     /// Appends the states `words` holds
-    fn push(&mut self, st: &mut Store, words: &[u64]) -> Result<()> {
+    fn push<K: FpKey>(&mut self, st: &mut Store<K>, words: &[u64]) -> Result<()> {
         debug_assert!(self.w > 0 && words.len().is_multiple_of(self.w));
         self.states += (words.len() / self.w) as u64;
         for s in words.chunks_exact(self.w) {
@@ -947,7 +1027,7 @@ impl Frontier {
     }
 
     /// Stores the chunk being filled
-    fn seal(&mut self, st: &mut Store) -> Result<()> {
+    fn seal<K: FpKey>(&mut self, st: &mut Store<K>) -> Result<()> {
         if self.open_states > 0 {
             let open = std::mem::replace(&mut self.open, Packer::new(self.w));
             let c = st.put_chunk(open.into_bytes(), self.open_states, &mut self.file)?;
@@ -956,10 +1036,6 @@ impl Frontier {
         }
 
         Ok(())
-    }
-
-    fn pop(&mut self, st: &mut Store) -> Result<Option<Vec<u64>>> {
-        self.sealed.pop_front().map(|c| st.take_chunk(c, self.w, &self.file)).transpose()
     }
 
     /// Saves the level's states, in order, as a checkpoint's frontier
@@ -988,6 +1064,16 @@ impl Frontier {
 /// return the same key on both passes (otherwise the scatter pass panics). Fingerprints are
 /// uniform, so the buckets are even
 pub fn par_sort<T: Copy + Ord + Send + Sync + Default>(v: &mut Vec<T>, top: impl Fn(&T) -> u64 + Sync, threads: usize) {
+    par_sort_with(v, top, &Threads(threads))
+}
+
+/// Radix sort with coarse tasks scheduled by the caller
+pub fn par_sort_with<T: Copy + Ord + Send + Sync + Default>(
+    v: &mut Vec<T>,
+    top: impl Fn(&T) -> u64 + Sync,
+    exec: &impl Executor,
+) {
+    let threads = exec.parallelism().max(1);
     const BITS: u32 = 10;
     const B: usize = 1 << BITS;
     let n = v.len();
@@ -998,67 +1084,30 @@ pub fn par_sort<T: Copy + Ord + Send + Sync + Default>(v: &mut Vec<T>, top: impl
 
     let bucket = |x: &T| (top(x) >> (64 - BITS)) as usize;
     let parts: Vec<&[T]> = v.chunks(n.div_ceil(threads)).collect();
-    let hists: Vec<Vec<usize>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = parts
-            .iter()
-            .map(|p| {
-                sc.spawn(|| {
-                    let mut h = vec![0usize; B];
-                    for x in *p {
-                        h[bucket(x)] += 1;
-                    }
-                    h
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().expect("sort worker panicked")).collect()
+    let hists = exec.par_chunks(parts.clone(), |p| {
+        let mut hist = vec![0usize; B];
+        for x in p {
+            hist[bucket(x)] += 1;
+        }
+        hist
     });
-
-    // each part writes its bucket b items after those of bucket b of the parts before it
-    let mut ranges = vec![vec![(0usize, 0usize); B]; parts.len()];
+    // disjoint slices make scatter safe even for an external scheduler
+    let mut out = vec![T::default(); n];
+    let mut rest = out.as_mut_slice();
+    let mut ranges: Vec<_> = parts.iter().map(|_| Vec::with_capacity(B)).collect();
     let mut sizes = vec![0usize; B];
-    let mut at = 0;
-    for b in 0..B {
-        for (t, h) in hists.iter().enumerate() {
-            let end = at + h[b];
-            ranges[t][b] = (at, end);
-            at = end;
-            sizes[b] += h[b];
+    for (b, size) in sizes.iter_mut().enumerate() {
+        for (range, h) in ranges.iter_mut().zip(&hists) {
+            let (dst, tail) = rest.split_at_mut(h[b]);
+            range.push(dst.iter_mut());
+            rest = tail;
+            *size += h[b];
         }
     }
-    assert_eq!(at, n);
-
-    let mut out = vec![T::default(); n];
-    let dst = SyncPtr(out.as_mut_ptr());
-    std::thread::scope(|sc| {
-        let hs: Vec<_> = parts
-            .iter()
-            .zip(ranges)
-            .map(|(p, mut range)| {
-                let (bucket, dst) = (&bucket, &dst);
-                sc.spawn(move || {
-                    for x in *p {
-                        let b = bucket(x);
-                        let (pos, end) = &mut range[b];
-                        assert!(*pos < *end, "par_sort key changed between passes");
-                        // SAFETY: `ranges` partitions `0..n` into disjoint `[start, end)` slices per
-                        // `(part, bucket)`, and the check above keeps each write inside its slice
-                        unsafe { dst.get().add(*pos).write(*x) };
-                        *pos += 1;
-                    }
-                })
-            })
-            .collect();
-        let mut panicked = None;
-        for h in hs {
-            if let Err(e) = h.join()
-                && panicked.is_none()
-            {
-                panicked = Some(e);
-            }
-        }
-        if let Some(e) = panicked {
-            std::panic::resume_unwind(e);
+    assert!(rest.is_empty());
+    exec.par_chunks(parts.into_iter().zip(ranges).collect(), |(part, mut dst)| {
+        for x in part {
+            *dst[bucket(x)].next().expect("par_sort key changed between passes") = *x;
         }
     });
 
@@ -1070,39 +1119,40 @@ pub fn par_sort<T: Copy + Ord + Send + Sync + Default>(v: &mut Vec<T>, top: impl
         rest = r;
     }
 
-    std::thread::scope(|sc| {
-        for group in slices.chunks_mut(B.div_ceil(threads)) {
-            sc.spawn(move || {
-                for s in group {
-                    s.sort_unstable();
-                }
-            });
+    exec.par_chunks(slices.chunks_mut(B.div_ceil(threads)).collect(), |group| {
+        for s in group {
+            s.sort_unstable();
         }
     });
-
     *v = out;
 }
 
-struct SyncPtr<T>(*mut T);
-
-impl<T> SyncPtr<T> {
-    fn get(&self) -> *mut T {
-        self.0
-    }
-}
-
-// SAFETY: the pointer is only written through at indices no two threads share
-unsafe impl<T: Send> Sync for SyncPtr<T> {}
-
-/// Threads worth giving `n` items, at least `PER_THREAD` each
+/// Threads worth/ giving `n` items, at least `PER_THREAD` each
 pub fn workers(n: usize, threads: usize) -> usize {
     (n / PER_THREAD).clamp(1, threads.max(1))
 }
 
 /// The keys of the hot tier's buckets `j0..j0 + n`, whose words `load` reads, decoded across
 /// `threads`
-pub fn decode(g: &cset::Geo, j0: u64, n: u64, load: impl Fn(u64) -> [u64; cset::WORDS] + Sync, threads: usize) -> Vec<u64> {
-    let part = n.div_ceil(workers((n * g.per as u64) as usize, threads) as u64).max(1);
+pub fn decode(
+    g: &cset::Geo,
+    j0: u64,
+    n: u64,
+    load: impl Fn(u64) -> [u64; cset::WORDS] + Sync,
+    threads: usize,
+) -> Vec<u64> {
+    decode_with(g, j0, n, load, &Threads(threads))
+}
+
+/// Decodes a range of compact buckets through the caller's executor
+pub fn decode_with(
+    g: &cset::Geo,
+    j0: u64,
+    n: u64,
+    load: impl Fn(u64) -> [u64; cset::WORDS] + Sync,
+    exec: &impl Executor,
+) -> Vec<u64> {
+    let part = n.div_ceil(workers((n * g.per as u64) as usize, exec.parallelism()) as u64).max(1);
     let load = &load;
     if part >= n {
         let mut out = Vec::new();
@@ -1113,26 +1163,176 @@ pub fn decode(g: &cset::Geo, j0: u64, n: u64, load: impl Fn(u64) -> [u64; cset::
         return out;
     }
 
-    let pieces: Vec<Vec<u64>> = std::thread::scope(|sc| {
-        let hs: Vec<_> = (0..n)
-            .step_by(part as usize)
-            .map(|a| {
-                sc.spawn(move || {
-                    let mut out = Vec::new();
-                    for j in j0 + a..j0 + (a + part).min(n) {
-                        g.keys(j, &load(j), |k| out.push(k));
-                    }
-                    out
-                })
-            })
-            .collect();
-        hs.into_iter().map(|h| h.join().expect("decode worker panicked")).collect()
-    });
-    pieces.concat()
+    exec.par_chunks((0..n).step_by(part as usize).collect(), |a| {
+        let mut out = Vec::new();
+        for j in j0 + a..j0 + (a + part).min(n) {
+            g.keys(j, &load(j), |k| out.push(k));
+        }
+        out
+    })
+    .concat()
+}
+
+/// Shard-local visited keys, separate from the engine's optional hot cache
+pub trait VisitedStore<K: FpKey> {
+    /// Returns one membership bit per sorted distinct key
+    fn filter_batch(&mut self, sorted: &[K], exec: &impl Executor) -> Result<Vec<bool>>;
+    /// Adds a sorted distinct batch, visible to subsequent filters
+    fn insert_batch(&mut self, sorted: Vec<K>) -> Result<()>;
+    /// Finishes pending writes before a checkpoint
+    fn flush(&mut self) -> Result<()>;
+    /// Streams all keys to a checkpoint
+    fn save(&self, out: &mut dyn Save) -> Result<()>;
+    /// Restores into an empty store
+    fn restore(&mut self, input: &dyn Resume, piece: u64, exec: &impl Executor) -> Result<()>;
+    /// Storage counters for the final report
+    fn report(&self) -> Value {
+        json!({})
+    }
+}
+
+impl<K: FpKey> VisitedStore<K> for Store<K> {
+    fn filter_batch(&mut self, sorted: &[K], exec: &impl Executor) -> Result<Vec<bool>> {
+        self.lookup(sorted, exec)
+    }
+    fn insert_batch(&mut self, sorted: Vec<K>) -> Result<()> {
+        self.add_run(sorted)
+    }
+    fn flush(&mut self) -> Result<()> {
+        Ok(())
+    }
+    fn save(&self, out: &mut dyn Save) -> Result<()> {
+        self.save_runs(out)
+    }
+    fn restore(&mut self, input: &dyn Resume, piece: u64, exec: &impl Executor) -> Result<()> {
+        self.restore_runs(input, piece, exec)
+    }
+    fn report(&self) -> Value {
+        self.report()
+    }
+}
+
+/// Queue of opaque blocks sharing a storage budget with V
+///
+/// The safety driver uses packed words. Adapters may use owned variable-size records
+/// for models that need a serialized state representation
+pub trait FrontierStore<V, State: Send = u64>: Sized {
+    /// Compressed block, file extent or backend handle
+    type Chunk: Send;
+    /// Creates an empty level
+    fn empty(width: usize, chunk: usize) -> Self;
+    /// Number of states appended
+    fn states(&self) -> u64;
+    /// Appends packed words or a batch of self-contained records
+    fn push(&mut self, store: &mut V, words: &[State]) -> Result<()>;
+    /// Finishes the last open block
+    fn seal(&mut self, store: &mut V) -> Result<()>;
+    /// Transfers the next block to a worker without decoding it
+    fn take_chunk(&mut self, store: &mut V) -> Result<Option<Self::Chunk>>;
+    /// Materializes a block on a worker
+    fn decode(chunk: Self::Chunk) -> Result<Vec<State>>;
+    /// Saves the level in expansion order
+    fn save(&self, out: &mut dyn Save) -> Result<()>;
+
+    /// Reads a bounded group of blocks in parallel, preserving queue order
+    fn read_batch(&mut self, store: &mut V, exec: &impl Executor, limit: usize) -> Result<Vec<Vec<State>>> {
+        let mut tasks = Vec::new();
+        for _ in 0..exec.parallelism().min(limit).max(1) {
+            let Some(c) = self.take_chunk(store)? else { break };
+            tasks.push(c);
+        }
+        exec.par_chunks(tasks, Self::decode).into_iter().collect()
+    }
+}
+
+/// A packed block with ownership of its data or a handle to its file
+pub struct PackedChunk {
+    chunk: Chunk,
+    file: Option<(Arc<File>, u64)>,
+    width: usize,
+}
+
+impl PackedChunk {
+    fn decode(self) -> Result<Vec<u64>> {
+        let (bytes, states) = match self.chunk {
+            Chunk::Ram { bytes, states } => (bytes, states),
+            Chunk::File { at, len, states } => (read_chunk(&self.file, at, len)?, states),
+        };
+        Ok(unpack(&bytes, states, self.width))
+    }
+}
+
+impl<K: FpKey> FrontierStore<Store<K>> for Frontier {
+    type Chunk = PackedChunk;
+    fn empty(width: usize, chunk: usize) -> Self {
+        Self::new(width, chunk)
+    }
+    fn states(&self) -> u64 {
+        self.states
+    }
+    fn push(&mut self, store: &mut Store<K>, words: &[u64]) -> Result<()> {
+        self.push(store, words)
+    }
+    fn seal(&mut self, store: &mut Store<K>) -> Result<()> {
+        self.seal(store)
+    }
+    fn take_chunk(&mut self, store: &mut Store<K>) -> Result<Option<PackedChunk>> {
+        let Some(chunk) = self.sealed.pop_front() else { return Ok(None) };
+        let file = match &chunk {
+            Chunk::Ram { bytes, .. } => {
+                store.used -= bytes.len() as u64;
+                None
+            }
+            Chunk::File { len, .. } => {
+                store.stats.bytes_read += *len as u64;
+                let (file, end) = self.file.as_ref().expect("file extent");
+                Some((Arc::clone(file), *end))
+            }
+        };
+        Ok(Some(PackedChunk { chunk, file, width: self.w }))
+    }
+    fn decode(chunk: PackedChunk) -> Result<Vec<u64>> {
+        chunk.decode()
+    }
+    fn save(&self, out: &mut dyn Save) -> Result<()> {
+        self.save(out)
+    }
+}
+
+/// Expansion size shared by the local and partitioned level loops
+pub(crate) struct Span {
+    size: usize,
+    streak: u32,
+}
+
+impl Span {
+    pub(crate) fn new(chunk: usize) -> Self {
+        Self { size: chunk, streak: 0 }
+    }
+
+    pub(crate) fn take(&self, remaining: usize) -> usize {
+        remaining.min(self.size)
+    }
+
+    pub(crate) fn shrink(&mut self, attempted: usize) {
+        self.size = (attempted / 2).max(1);
+        self.streak = 0;
+    }
+
+    pub(crate) fn succeeded(&mut self, chunk: usize) {
+        const GROW_AFTER: u32 = 16;
+        if self.size < chunk {
+            self.streak += 1;
+            if self.streak == GROW_AFTER {
+                self.size = self.size.saturating_mul(2).min(chunk);
+                self.streak = 0;
+            }
+        }
+    }
 }
 
 /// The level loop
-struct Search<'e, E: Engine + ?Sized> {
+struct Search<'e, K: FpKey, E: Engine<K> + ?Sized, V, X> {
     eng: &'e mut E,
     /// Words a state takes
     w: usize,
@@ -1146,7 +1346,8 @@ struct Search<'e, E: Engine + ?Sized> {
     /// Whether the level being searched is Init's and its states were checked before it
     /// (`SeedChecks::Checked`), so `sift` leaves its new states' invariants alone
     seed_checked: bool,
-    store: Store,
+    store: V,
+    key: std::marker::PhantomData<K>,
     /// Keys the hot tier may hold: an upper bound, as an insert that ran out of entries may
     /// have added part of its batch
     held: u64,
@@ -1157,11 +1358,11 @@ struct Search<'e, E: Engine + ?Sized> {
     /// Keys in a flush piece
     piece: u64,
     chunk: usize,
-    /// States one expand call takes: a chunk, halved when the engine overflows and doubled back
-    /// after `GROW_AFTER` calls in a row that did not
-    span: usize,
-    streak: u32,
-    threads: usize,
+    span: Span,
+    exec: X,
+    reruns: u64,
+    batches: u64,
+    flushes: u64,
     levels: Option<Vec<Value>>,
     /// The write that failed while a level whose errors already stop the run kept its new
     /// states in the visited set, after which the level can no longer tell a new state from
@@ -1211,31 +1412,51 @@ impl Put for Filling<'_> {
 /// Runs the search of the model `shape` describes on `eng`, spilling through `cfg`, printing
 /// and reporting each level's time with `levels`, and checkpointing through `ck`; the totals,
 /// the tier's report and whether the run paused at a checkpoint
-pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, threads: usize, levels: bool, mut ck: Option<&mut dyn Checkpoints>) -> Result<(SpillTotals, Value, bool)> {
+pub fn search<K: FpKey, E: Engine<K> + ?Sized>(
+    eng: &mut E,
+    shape: &Shape,
+    cfg: &Config,
+    threads: usize,
+    levels: bool,
+    ck: Option<&mut dyn Checkpoints>,
+) -> Result<(SpillTotals, Value, bool)> {
+    search_with::<K, _, _, Frontier, _>(eng, shape, Store::for_keys(cfg)?, cfg.ram, Threads(threads), levels, ck)
+}
+
+/// Runs the same level loop with caller-provided storage, queue and scheduler
+pub fn search_with<K: FpKey, E: Engine<K> + ?Sized, V: VisitedStore<K>, F: FrontierStore<V>, X: Executor>(
+    eng: &mut E,
+    shape: &Shape,
+    store: V,
+    ram: u64,
+    exec: X,
+    levels: bool,
+    mut ck: Option<&mut dyn Checkpoints>,
+) -> Result<(SpillTotals, Value, bool)> {
     let w = shape.w;
-    let mut s = Search::new(eng, shape, Store::new(cfg, threads)?, cfg.ram, threads);
+    let mut s = Search::new(eng, shape, store, ram, exec);
     s.levels = levels.then(Vec::new);
     let (tot, cur) = match ck.as_deref_mut().and_then(|c| c.take_resume()) {
         Some(l) => {
             // the hot tier starts empty, with every saved key in runs
-            s.store.restore_runs(&*l, s.piece)?;
-            let mut cur = Frontier::new(w, s.chunk);
+            s.store.restore(&*l, s.piece, &s.exec)?;
+            let mut cur = F::empty(w, s.chunk);
             l.read_frontier(w, &mut |words| cur.push(&mut s.store, words))?;
             cur.seal(&mut s.store)?;
             (l.totals(), cur)
         }
         None => {
             let mut tot = SpillTotals::default();
-            let mut cur = Frontier::new(w, s.chunk);
+            let mut cur = F::empty(w, s.chunk);
             cur.push(&mut s.store, shape.init)?;
             cur.seal(&mut s.store)?;
-            let next = Frontier::new(w, s.chunk);
+            let next = F::empty(w, s.chunk);
             let (c, cur) = s.level(cur, next, Misses::default(), Counts::default(), true, 0)?;
             // Init's states the CONSTRAINT rejects still count as generated, as in TLC
             tot.gen_all += shape.init_generated;
             tot.gen_in += c.gen_in;
-            tot.init = cur.states;
-            tot.distinct += cur.states;
+            tot.init = cur.states();
+            tot.distinct += cur.states();
             (tot, cur)
         }
     };
@@ -1248,7 +1469,7 @@ pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, thre
 /// and whether the run paused at a checkpoint. `ram` is the store's host-memory budget
 pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram: u64, threads: usize, h: Handover, ck: Option<&mut dyn Checkpoints>) -> Result<(SpillTotals, Value, bool)> {
     let w = shape.w;
-    let mut s = Search::new(eng, shape, store, ram, threads);
+    let mut s = Search::new(eng, shape, store, ram, Threads(threads));
     s.held = h.held;
     let mut tot = h.tot;
     let mut cur = Frontier::new(w, s.chunk);
@@ -1274,9 +1495,9 @@ pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram:
     s.finish(tot, cur, ck)
 }
 
-impl<'e, E: Engine + ?Sized> Search<'e, E> {
+impl<'e, K: FpKey, E: Engine<K> + ?Sized, V: VisitedStore<K>, X: Executor> Search<'e, K, E, V, X> {
     /// A loop that reports no level times
-    fn new(eng: &'e mut E, shape: &Shape<'e>, store: Store, ram: u64, threads: usize) -> Self {
+    fn new(eng: &'e mut E, shape: &Shape<'e>, store: V, ram: u64, exec: X) -> Self {
         let w = shape.w;
         let g = eng.geo();
         let chunk = eng.chunk().max(1);
@@ -1291,12 +1512,11 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             store,
             held: 0,
             limit: ((g.nb * g.per as u64) as f64 * FLUSH_LOAD).max(1.0) as u64,
-            batch: batch_len(w, chunk, ram),
-            piece: (ram / 4 / 8).max(MIN_PIECE),
+            batch: batch_len(w + K::WORDS - 1, chunk, ram),
+            piece: (ram / 4 / K::BYTES).max(MIN_PIECE),
             chunk,
-            span: chunk,
-            streak: 0,
-            threads: threads.max(1),
+            span: Span::new(chunk),
+            exec, key: std::marker::PhantomData, batches: 0, flushes: 0, reruns: 0,
             levels: None,
             blind: None,
             eng,
@@ -1305,14 +1525,15 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
 
     /// Runs the levels from `cur` on, saving each boundary through `ck`; the totals, the
     /// tier's report and whether the run paused at a checkpoint
-    fn finish(mut self, mut tot: SpillTotals, mut cur: Frontier, mut ck: Option<&mut dyn Checkpoints>) -> Result<(SpillTotals, Value, bool)> {
+    fn finish<F: FrontierStore<V>>(mut self, mut tot: SpillTotals, mut cur: F, mut ck: Option<&mut dyn Checkpoints>) -> Result<(SpillTotals, Value, bool)> {
         let mut paused = false;
-        while cur.states > 0 {
+        while cur.states() > 0 {
             // a checkpoint takes the hot tier's keys as runs, so every saved key is in one
             if let Some(ck) = ck.as_deref_mut()
                 && ck.boundary(&tot, &mut |st| {
                     self.flush()?;
-                    self.store.save_runs(st)?;
+                    self.store.flush()?;
+                    self.store.save(st)?;
                     cur.save(st)
                 })?
             {
@@ -1321,17 +1542,20 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             }
 
             tot.depth += 1;
-            tot.widest = tot.widest.max(cur.states);
-            self.eng.progress(tot.depth, tot.gen_all, tot.distinct, cur.states);
-            let next = Frontier::new(self.w, self.chunk);
+            tot.widest = tot.widest.max(cur.states());
+            self.eng.progress(tot.depth, tot.gen_all, tot.distinct, cur.states());
+            let next = F::empty(self.w, self.chunk);
             let (c, next) = self.level(cur, next, Misses::default(), Counts::default(), false, tot.depth)?;
             tot.gen_all += c.gen_all;
             tot.gen_in += c.gen_in;
-            tot.distinct += next.states;
+            tot.distinct += next.states();
             cur = next;
         }
 
         let mut report = self.store.report();
+        report["batches"] = json!(self.batches);
+        report["reruns"] = json!(self.reruns);
+        report["flushes"] = json!(self.flushes);
         report["hot_limit"] = json!(self.limit);
         report["batch"] = json!(self.batch);
         report["chunk"] = json!(self.chunk);
@@ -1346,10 +1570,10 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     /// some of the level's new states, with `misses` and `acc` what was found before); what the
     /// expansion counted and the next level. A level's errors are reported once all of it has
     /// run, as the plain search reports them
-    fn level(&mut self, mut cur: Frontier, mut next: Frontier, mut misses: Misses, mut acc: Counts, seed: bool, depth: u64) -> Result<(Counts, Frontier)> {
+    fn level<F: FrontierStore<V>>(&mut self, mut cur: F, mut next: F, mut misses: Misses<K>, mut acc: Counts, seed: bool, depth: u64) -> Result<(Counts, F)> {
         self.eng.begin_level(depth);
         let t = Instant::now();
-        let width = cur.states;
+        let width = cur.states();
         if seed {
             // first, so a level that ends the run early weighs them too; a level handed over
             // from the plain search may hold them already, which adding again leaves unchanged
@@ -1357,8 +1581,13 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         }
         self.seed_checked = seed && self.seed_checks == SeedChecks::Checked;
         let mut full = false;
-        while let Some(words) = cur.pop(&mut self.store)? {
-            self.expand(&words, seed, &mut misses, &mut acc, &mut next, &mut full)?;
+        let limit = (64 << 20) / self.chunk.saturating_mul(self.w).saturating_mul(8).max(1);
+        loop {
+            let blocks = cur.read_batch(&mut self.store, &self.exec, limit)?;
+            if blocks.is_empty() { break; }
+            for words in blocks {
+                self.expand(&words, seed, &mut misses, &mut acc, &mut next, &mut full)?;
+            }
         }
 
         // the level's errors together, so a deadlock or a failed invariant outranks an overflow
@@ -1380,8 +1609,8 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         self.eng.end_level()?;
         if let Some(l) = &mut self.levels {
             let ms = t.elapsed().as_secs_f64() * 1e3;
-            eprintln!("level {depth} states {width} new {} ms {ms:.3}", next.states);
-            l.push(json!([depth, width, next.states, ms]));
+            eprintln!("level {depth} states {width} new {} ms {ms:.3}", next.states());
+            l.push(json!([depth, width, next.states(), ms]));
         }
 
         Ok((acc, next))
@@ -1393,13 +1622,12 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     /// after any span, so a chunk's misses never gather past one batch and one span, unless the
     /// level already stops the run, when they are dropped. Sets `full` when a single state's
     /// successors overflow the engine, which stops the run once the level is done
-    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses, acc: &mut Counts, next: &mut Frontier, full: &mut bool) -> Result<()> {
-        const GROW_AFTER: u32 = 16;
+    fn expand<F: FrontierStore<V>>(&mut self, words: &[u64], seed: bool, out: &mut Misses<K>, acc: &mut Counts, next: &mut F, full: &mut bool) -> Result<()> {
         let w = self.w;
         let n = words.len() / w;
         let mut a = 0;
         while a < n {
-            let b = (a + self.span).min(n);
+            let b = a + self.span.take(n - a);
             let kept = out.fps.len();
             match self.eng.expand(&words[a * w..b * w], seed, out)? {
                 // under a SYMMETRY or VIEW a miss past the overflow may be a copy of a
@@ -1415,17 +1643,13 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                     acc.add(c);
                     a = b;
                     self.spanned(out, acc, next, *full)?;
-                    self.streak += 1;
-                    if self.streak >= GROW_AFTER && self.span < self.chunk {
-                        self.span = (self.span * 2).min(self.chunk);
-                        self.streak = 0;
-                    }
+                    self.span.succeeded(self.chunk);
                 }
                 Expanded::Overflow(_) if b - a == 1 && self.eng.grow_level()? => {
                     // the state runs again whole, its successors' faults found again
                     out.truncate(kept, w);
-                    self.store.stats.reruns += 1;
-                    self.streak = 0;
+                    self.reruns += 1;
+                    self.span.shrink(1);
                 }
                 Expanded::Overflow(o) if b - a == 1 && *full && !self.orbits => {
                     self.past_overflow(o, out, kept, acc)?;
@@ -1446,9 +1670,8 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                 }
                 Expanded::Overflow(_) => {
                     out.truncate(kept, w);
-                    self.store.stats.reruns += 1;
-                    self.span = (b - a) / 2;
-                    self.streak = 0;
+                    self.reruns += 1;
+                    self.span.shrink(b - a);
                 }
             }
         }
@@ -1459,7 +1682,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     /// Drains the batch of misses `out` once a span has run and the batch is full, so a
     /// chunk's misses never gather past one batch and one span, or drops them when the
     /// level's errors are already the run's
-    fn spanned(&mut self, out: &mut Misses, acc: &mut Counts, next: &mut Frontier, full: bool) -> Result<()> {
+    fn spanned<F: FrontierStore<V>>(&mut self, out: &mut Misses<K>, acc: &mut Counts, next: &mut F, full: bool) -> Result<()> {
         if self.settled(acc, full) {
             // the level ends the run, so nothing more goes to the store, where a failing write
             // could take the place of the failure
@@ -1476,7 +1699,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     /// and so does every earlier span past it, so the span's failures count, as the level's
     /// `late` one, only where none of theirs failed. Its misses are checked here and dropped,
     /// as no next level needs them
-    fn past_overflow(&mut self, o: Overflowed, out: &mut Misses, kept: usize, acc: &mut Counts) -> Result<()> {
+    fn past_overflow(&mut self, o: Overflowed, out: &mut Misses<K>, kept: usize, acc: &mut Counts) -> Result<()> {
         let mut span = Misses { words: out.words.split_off(kept * self.w), fps: out.fps.split_off(kept) };
         if self.failed(acc.late) {
             return Ok(());
@@ -1539,7 +1762,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     /// rest in `acc`, and appends them to `next` in the order they were found and adds them to
     /// the hot tier, unless the level's errors so far stop the run (`full` as `faults` takes
     /// it), when they go to the hot tier alone
-    fn drain(&mut self, m: &mut Misses, acc: &mut Counts, next: &mut Frontier, full: bool) -> Result<()> {
+    fn drain<F: FrontierStore<V>>(&mut self, m: &mut Misses<K>, acc: &mut Counts, next: &mut F, full: bool) -> Result<()> {
         let fresh = self.sift(m, acc)?;
         if self.stops(acc, full) {
             // no next level needs them, but the visited set does: a later copy of one, under a
@@ -1557,24 +1780,21 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
 
     /// Takes the misses that no run or earlier miss of the batch holds out of
     /// `m`, in the order they were found, and counts their faults in `acc`
-    fn sift(&mut self, m: &mut Misses, acc: &mut Counts) -> Result<Misses> {
+    fn sift(&mut self, m: &mut Misses<K>, acc: &mut Counts) -> Result<Misses<K>> {
         let n = m.fps.len();
         if n == 0 {
             return Ok(Misses::default());
         }
 
-        self.store.stats.batches += 1;
+        self.batches += 1;
         let mut keep = vec![false; n];
         {
-            let mut pairs: Vec<(u64, u64)> = m.fps.iter().enumerate().map(|(i, &f)| (f, i as u64)).collect();
-            par_sort(&mut pairs, |p| p.0, self.threads);
+            let mut pairs: Vec<(K, u64)> = m.fps.iter().enumerate().map(|(i, &f)| (f, i as u64)).collect();
+            par_sort_with(&mut pairs, |p| p.0.leading(), &self.exec);
             pairs.dedup_by_key(|p| p.0);
-            let found = if self.store.runs.is_empty() {
-                vec![false; pairs.len()]
-            } else {
-                let q: Vec<u64> = pairs.iter().map(|p| p.0).collect();
-                self.store.lookup(&q)?
-            };
+            let q: Vec<K> = pairs.iter().map(|p| p.0).collect();
+            let found = self.store.filter_batch(&q, &self.exec)?;
+            if found.len() != q.len() { bail!("visited filter returned a partial batch") }
             for (p, f) in pairs.iter().zip(found) {
                 if !f {
                     keep[p.1 as usize] = true;
@@ -1603,13 +1823,13 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     }
 
     /// Appends new states to `next` and adds them to the hot tier
-    fn commit(&mut self, fresh: Misses, next: &mut Frontier) -> Result<()> {
+    fn commit<F: FrontierStore<V>>(&mut self, fresh: Misses<K>, next: &mut F) -> Result<()> {
         next.push(&mut self.store, &fresh.words)?;
         self.insert(&fresh.words, &fresh.fps)
     }
 
     /// Adds new states to the hot tier, growing or flushing it whenever it would pass `limit`
-    fn insert(&mut self, words: &[u64], fps: &[u64]) -> Result<()> {
+    fn insert(&mut self, words: &[u64], fps: &[K]) -> Result<()> {
         let w = self.w;
         let mut i = 0;
         while i < fps.len() {
@@ -1652,13 +1872,13 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     /// Makes room in the hot tier: grows it when the engine can, else flushes it into runs;
     /// whether it grew
     fn make_room(&mut self) -> Result<bool> {
-        let (store, threads) = (&mut self.store, self.threads);
+        let (store, exec) = (&mut self.store, &self.exec);
         let mut lost = 0u64;
         let grew = self.eng.grow_hot(&mut |mut keys| {
             lost += keys.len() as u64;
-            par_sort(&mut keys, |&k| k, threads);
+            par_sort_with(&mut keys, |k| k.leading(), exec);
             keys.dedup();
-            store.add_run(keys)
+            store.insert_batch(keys)
         })?;
         if grew {
             let g = self.eng.geo();
@@ -1677,12 +1897,12 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             return Ok(());
         }
 
-        self.store.stats.flushes += 1;
-        let (store, threads) = (&mut self.store, self.threads);
+        self.flushes += 1;
+        let (store, exec) = (&mut self.store, &self.exec);
         self.eng.flush_hot(self.piece, &mut |mut keys| {
-            par_sort(&mut keys, |&k| k, threads);
+            par_sort_with(&mut keys, |k| k.leading(), exec);
             keys.dedup();
-            store.add_run(keys)
+            store.insert_batch(keys)
         })?;
         self.held = 0;
         Ok(())
@@ -1694,6 +1914,21 @@ mod tests {
     use std::collections::{BTreeSet, HashSet};
 
     use super::*;
+
+    #[test]
+    fn expansion_recovers_after_a_high_fanout_state() {
+        let mut span = Span::new(3);
+        span.shrink(3);
+        assert_eq!(span.take(3), 1);
+        for _ in 0..16 {
+            span.succeeded(3);
+        }
+        assert_eq!(span.take(3), 2);
+        for _ in 0..16 {
+            span.succeeded(3);
+        }
+        assert_eq!(span.take(4), 3);
+    }
 
     fn rng(mut x: u64) -> impl FnMut() -> u64 {
         move || {
@@ -2011,7 +2246,7 @@ mod tests {
             Ok(())
         };
         let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false, seed_checks: SeedChecks::Check };
-        let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, 1);
+        let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, Threads(1));
         let mut cur = Frontier::new(1, s.chunk);
         cur.push(&mut s.store, &(1..=40).collect::<Vec<u64>>()).unwrap();
         cur.seal(&mut s.store).unwrap();
@@ -2019,7 +2254,7 @@ mod tests {
             panic!("the invariant fails");
         };
         assert_eq!(err.to_string(), "checker error: invariant 2 violated");
-        assert!(s.store.stats.flushes > 0, "the level's states stayed in the hot tier");
+        assert!(s.flushes > 0, "the level's states stayed in the hot tier");
     }
 
     /// An engine over one-word states `s << 32 | i` whose fingerprint leaves `s` out, so states
@@ -2139,7 +2374,7 @@ mod tests {
             let cfg = Config { dir: dir(name), ram: 0 };
             let mut eng = OrbitDrop { hot: HashSet::new(), checked: Vec::new(), lose_on_overflow: lose.then(|| cfg.dir.clone()) };
             let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits, seed_checks: SeedChecks::Check };
-            let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, 1);
+            let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, Threads(1));
             let mut cur = Frontier::new(1, s.chunk);
             cur.push(&mut s.store, &states).unwrap();
             cur.seal(&mut s.store).unwrap();
@@ -2234,13 +2469,13 @@ mod tests {
             q.extend([0, u64::MAX, *all.first().unwrap(), *all.last().unwrap()]);
             q.sort_unstable();
             q.dedup();
-            let found = st.lookup(&q).unwrap();
+            let found = st.lookup(&q, &Threads(threads)).unwrap();
             for (k, f) in q.iter().zip(&found) {
                 assert_eq!(*f, all.contains(k), "key {k} budget {budget}");
             }
 
             let sparse: Vec<u64> = q.iter().copied().step_by(5000).collect();
-            let found = st.lookup(&sparse).unwrap();
+            let found = st.lookup(&sparse, &Threads(threads)).unwrap();
             for (k, f) in sparse.iter().zip(&found) {
                 assert_eq!(*f, all.contains(k));
             }
@@ -2303,8 +2538,8 @@ mod tests {
             assert_eq!(st.stats.file_chunks as usize, in_files, "{name}");
             assert_eq!(st.used, ram.min(sizes.iter().sum()), "{name}: the chunks in memory take their packed bytes");
             let mut back = Vec::new();
-            while let Some(c) = f.pop(&mut st).unwrap() {
-                back.extend(c);
+            while let Some(c) = f.take_chunk(&mut st).unwrap() {
+                back.extend(c.decode().unwrap());
             }
 
             assert_eq!(back, words, "{name}");

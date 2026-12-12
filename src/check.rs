@@ -206,7 +206,7 @@ pub struct CheckOptions {
     pub view_order: ViewOrder,
     pub slots: Option<u64>,
     pub compact: Option<u64>,
-    /// `--fp128`: the visited set keys on 128-bit fingerprints, on the CPU's plain table
+    /// `--fp128`: the visited set keys on 128-bit fingerprints
     pub fp128: bool,
     /// `--no-dense-bitmap`: the plain search keeps its fingerprint table even for a model whose
     /// one packed word is its own key, on the CPU and the GPU
@@ -215,7 +215,7 @@ pub struct CheckOptions {
     pub frontier: Option<u64>,
     /// `--gpu-device`, kept apart from device 0 so that a hint can name the flag it was given
     pub gpu_device: Option<usize>,
-    /// `--spill`, which needs `compact`
+    /// `--spill` for a safety search or liveness graph
     pub spill: Option<runner::Spill>,
     /// `--auto-ram`: the memory budget of a CPU search without `--slots` or `--compact`
     pub auto_ram: Option<u64>,
@@ -1726,6 +1726,13 @@ pub(crate) fn check_options_with_generate(opts: &CheckOptions, generate: bool) -
     }
     diagnostics_conflict(opts)?;
     spill_conflict(opts)?;
+    if opts.fp128 && opts.compact.is_some() && opts.spill.is_none() {
+        return Err(Stop::new(
+            StopKind::Usage,
+            "the argument '--fp128' cannot be used with --compact alone",
+        )
+        .with_hint("add --spill DIR for full-width keys"));
+    }
     let state_dump = opts.diagnostics.dump.as_ref().map(|d| d.path.as_path());
     if let Some(why) = opts.trace_output.collision(state_dump) {
         return Err(Stop::new(StopKind::Usage, why).with_hint("give each dump a file of its own"));
@@ -2932,7 +2939,13 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
 /// either tier runs
 pub(crate) fn spill_conflict(opts: &CheckOptions) -> Result<(), Stop> {
     let usage = |m: &str, hint: &str| Err(Stop::new(StopKind::Usage, m).with_hint(hint));
-    if opts.diagnostics.any() || opts.spill.is_none() || opts.compact.is_some() {
+    if opts.fp128 && opts.spill.is_some() && opts.continue_search {
+        return usage(
+            "--continue cannot spill the visited set",
+            "drop --continue or --spill",
+        );
+    }
+    if opts.diagnostics.any() || opts.spill.is_none() || opts.compact.is_some() || opts.fp128 {
         return Ok(());
     }
     if opts.generator.skip_liveness || opts.continue_search {
@@ -2968,18 +2981,15 @@ fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoi
         return Ok(BackendChoice::Cpu);
     }
     if opts.fp128 {
-        // clap refuses --fp128 with --gpu or --compact; the GPU searches key on 64 bits
-        if opts.backend == BackendChoice::Auto
-            && let Some(why) =
-                capability::support(gpu, CheckMode::Bfs, StorageMode::Fp128, SpecFeature::Plain)
-                    .refused()
-        {
-            note_to(report, opts, format!("checking on the CPU: {why}"));
+        if opts.backend != BackendChoice::Gpu {
+            return Ok(BackendChoice::Cpu);
         }
-        return Ok(BackendChoice::Cpu);
+        if let Some(b) = fp128_blocker(SpecFeature::Plain) {
+            return Err(eligibility::refuse(opts, report, Gpu::of_build(), vec![b]));
+        }
     }
     // --spill without --compact spills the CPU liveness pass's graph
-    if opts.spill.is_some() && opts.compact.is_none() {
+    if opts.spill.is_some() && opts.compact.is_none() && !opts.fp128 {
         spill_conflict(opts)?;
         if capability::support(
             gpu,
@@ -3082,22 +3092,19 @@ pub(crate) fn possible_blockers(configured: &crate::postcondition::Configured) -
         .collect()
 }
 
-/// The blocker `--fp128` raises against every GPU search
-pub(crate) fn fp128_blocker() -> Blocker {
+/// Whether this GPU can keep full keys for the selected search
+pub(crate) fn fp128_blocker(feature: SpecFeature) -> Option<Blocker> {
     let why = capability::support(
         Gpu::of_build().engine(),
         CheckMode::Bfs,
         StorageMode::Fp128,
-        SpecFeature::Plain,
+        feature,
     )
-    .refused()
-    .expect("GPU refuses --fp128");
-    Blocker::new(
-        Kind::Mode,
-        why,
-        "drop --fp128 to search on the GPU with 64-bit fingerprints",
+    .refused()?;
+    Some(
+        Blocker::new(Kind::Mode, why, "run --fp128 on the CPU or omit --fp128")
+            .about(SubjectKind::Flag, "--fp128"),
     )
-    .about(SubjectKind::Flag, "--fp128")
 }
 
 /// What keeps a `--continue` check off the GPU

@@ -21,7 +21,7 @@ fn grid(n: usize) -> u32 {
     n.div_ceil(BLOCK as usize).clamp(1, u32::MAX as usize) as u32
 }
 
-struct CudaTraceDev {
+pub(crate) struct CudaTraceDev {
     dev: Device,
     count: Function,
     emit: Function,
@@ -29,6 +29,22 @@ struct CudaTraceDev {
 }
 
 impl CudaTraceDev {
+    pub(crate) fn load(dev: Device, image: Image) -> R<Self> {
+        let module = dev
+            .load_module(image)
+            .map_err(|e| SearchError::Load(e.to_string()))?;
+        let f = |name: &str| {
+            module
+                .function(name)
+                .map_err(|e| SearchError::Load(e.to_string()))
+        };
+        Ok(Self {
+            dev,
+            count: f("ws_tr_count")?,
+            emit: f("ws_tr_emit")?,
+            eval: f("ws_tr_eval")?,
+        })
+    }
     fn upload(&self, words: &[u64]) -> R<Buffer> {
         let mut b = self.dev.alloc(words.len().max(1)).map_err(drv_err)?;
         if !words.is_empty() {
@@ -201,20 +217,7 @@ impl Tracer {
             (None, None) => return Err(SearchError::Load("no kernels to load".into())),
         }
         .map_err(|e| SearchError::Load(e.to_string()))?;
-        let module = dev
-            .load_module(image)
-            .map_err(|e| SearchError::Load(e.to_string()))?;
-        let f = |name: &str| {
-            module
-                .function(name)
-                .map_err(|e| SearchError::Load(e.to_string()))
-        };
-        let dev = CudaTraceDev {
-            dev,
-            count: f("ws_tr_count")?,
-            emit: f("ws_tr_emit")?,
-            eval: f("ws_tr_eval")?,
-        };
+        let dev = CudaTraceDev::load(dev, image)?;
         Ok(Self {
             inner: SharedTracer::new(dev, &model.meta, max_run),
             setup_s: t.elapsed().as_secs_f64(),

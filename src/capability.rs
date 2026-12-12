@@ -191,7 +191,7 @@ impl Cell {
 }
 
 /// Why `--fp128` keeps a check off a store that keeps 64-bit keys
-const FP128_64_BIT: &str = "--fp128 keys the visited set on 128-bit fingerprints, which the compact set and its spill tier cannot hold: they keep 64-bit keys";
+const FP128_64_BIT: &str = "--fp128 keys the visited set on 128-bit fingerprints, which the compact set alone cannot hold; add --spill to keep full keys";
 
 /// The table's answer for `engine` checking in `mode` with `storage` and `feature`
 pub fn support(
@@ -251,9 +251,10 @@ fn storage_cell(engine: Engine, mode: CheckMode, storage: StorageMode) -> Cell {
         (Engine::Tier0(_), Spill) => Cell::Refused("--spill"),
         (Engine::Tier0(_), DenseBitmap) => Cell::Refused("tier 0 keeps whole states, not a bitmap"),
         (Engine::Tier0(_), Fp128) => Cell::Admitted,
-        (Engine::Metal | Engine::Cuda, Fp128) => Cell::Refused(
-            "--fp128 keys the visited set on 128-bit fingerprints, which the GPU searches do not",
-        ),
+        (Engine::Cuda, Fp128) if mode == Bfs => Cell::Admitted,
+        (Engine::Metal | Engine::Cuda, Fp128) => {
+            Cell::Refused("--fp128 on a GPU requires a CUDA safety search")
+        }
         (Engine::Jit | Engine::Rustc | Engine::Metal | Engine::Cuda, Compact | Spill) => match mode
         {
             Bfs => Cell::Admitted,
@@ -342,6 +343,12 @@ fn feature_cell(
                 Bfs | Continue | Dfid | Generate | Conform => Cell::Refused("--emitted-init"),
             },
         },
+        Engine::Cuda
+            if storage == Fp128
+                && matches!(feature, View | Symmetry | Liveness | ActionProperty) =>
+        {
+            Cell::Refused("--fp128 on CUDA requires safety BFS without VIEW or SYMMETRY")
+        }
         Engine::Jit | Engine::Rustc | Engine::Metal | Engine::Cuda => match feature {
             View => match (mode, storage) {
                 (_, Compact | Spill) => Cell::Refused(ViewMode::Compact.why()),
@@ -411,7 +418,7 @@ fn feature_cell(
 pub fn storage_pair(a: StorageMode, b: StorageMode) -> Cell {
     use StorageMode::{Compact, DenseBitmap, Exact, Fp128, Spill};
     match (a, b) {
-        (Fp128, Compact | Spill) | (Compact | Spill, Fp128) => Cell::Refused(FP128_64_BIT),
+        (Fp128, Compact) | (Compact, Fp128) => Cell::Refused(FP128_64_BIT),
         // a fixed table, a compact set or its spill tier is never a bitmap
         (DenseBitmap, Compact | Spill | Fp128) | (Compact | Spill | Fp128, DenseBitmap) => {
             Cell::Refused("a dense bitmap keeps one bit per possible state, beside no other store")
@@ -419,7 +426,8 @@ pub fn storage_pair(a: StorageMode, b: StorageMode) -> Cell {
         (Exact, _)
         | (_, Exact)
         | (Compact | Spill, Compact | Spill)
-        | (Fp128, Fp128)
+        | (Fp128, Fp128 | Spill)
+        | (Spill, Fp128)
         | (DenseBitmap, DenseBitmap) => Cell::Admitted,
     }
 }
@@ -552,7 +560,9 @@ mod tests {
                         }
                         if engine.gpu() && admitted {
                             assert!(matches!(mode, CheckMode::Bfs | CheckMode::Simulate), "{at}");
-                            assert_ne!(storage, StorageMode::Fp128, "{at}");
+                            if storage == StorageMode::Fp128 {
+                                assert_eq!(engine, Engine::Cuda, "{at}");
+                            }
                             assert_ne!(feature, SpecFeature::AutoRam, "{at}");
                             if storage == StorageMode::Spill {
                                 assert!(

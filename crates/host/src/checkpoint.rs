@@ -18,8 +18,12 @@
 //! the same, and decodes to fingerprints for any other set. Counterexample traces need nothing
 //! saved: as in every run, the trace search explores the model again from Init (`trace.rs`)
 
+pub mod blob;
+pub mod shards;
+
+use blob::{BlobStore, Local, Writer};
 use std::fs::{self, File};
-use std::io::{BufReader, BufWriter, Read, Write};
+use std::io::{BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -376,7 +380,7 @@ impl Entry {
 
 /// A data file being written
 pub(crate) struct Out {
-    file: BufWriter<File>,
+    file: Box<dyn Writer>,
     name: String,
     words: u64,
     sum: Sum,
@@ -387,9 +391,11 @@ pub(crate) struct Out {
 
 impl Out {
     fn create(dir: &Path, name: String) -> Result<Self> {
-        let path = dir.join(&name);
-        let file = File::create(&path).map_err(|e| eyre!("checkpoint {}: {e}", path.display()))?;
-        Ok(Self { file: BufWriter::with_capacity(1 << 20, file), name, words: 0, sum: Sum::new(), trim: None })
+        Self::open(&Local(dir.to_owned()), name)
+    }
+
+    fn open(store: &dyn BlobStore, name: String) -> Result<Self> {
+        Ok(Self { file: store.put(&name)?, name, words: 0, sum: Sum::new(), trim: None })
     }
 
     pub(crate) fn put(&mut self, words: &[u64]) -> Result<()> {
@@ -414,8 +420,7 @@ impl Out {
     }
 
     fn finish(self) -> Result<Entry> {
-        let file = self.file.into_inner().map_err(|e| e.into_error())?;
-        file.sync_all()?;
+        self.file.finish()?;
         Ok(Entry { name: self.name, words: self.words, sum: self.sum.0 })
     }
 }
@@ -539,6 +544,7 @@ pub(crate) struct Loaded {
     data: PathBuf,
     seq: u64,
     pub(crate) tot: Totals,
+    pub(crate) key_words: usize,
     visited: Vec<Segment>,
     frontier: Entry,
     pub(crate) states: u64,
@@ -571,7 +577,7 @@ impl Loaded {
 
     /// Calls `f` with the keys of `seg` in blocks of whole keys, `seg.kind.key_words()` words
     /// each, decoding a compact set's buckets
-    fn read_keys_of(&self, seg: &Segment, threads: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
+    pub(crate) fn read_keys_of(&self, seg: &Segment, threads: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
         let words = seg.kind.key_words();
         let Kind::Buckets(nb) = seg.kind else { return self.read_entry_in(&seg.entry, BLOCK / words * words, f) };
         let g = cset::Geo::new(nb);
@@ -611,7 +617,7 @@ impl Loaded {
 
     fn read_entry_in(&self, e: &Entry, block: usize, mut f: impl FnMut(&[u64]) -> Result<()>) -> Result<()> {
         let path = self.data.join(&e.name);
-        let mut r = BufReader::with_capacity(1 << 20, File::open(&path).map_err(|err| eyre!("--recover {}: {err}", path.display()))?);
+        let mut r = BufReader::with_capacity(1 << 20, Local(self.data.clone()).open(&e.name).map_err(|err| eyre!("--recover {}: {err}", path.display()))?);
         let mut sum = Sum::new();
         let mut left = e.words;
         let mut buf = vec![0u64; block.max(1)];
@@ -776,16 +782,24 @@ fn ours(name: &str) -> bool {
     seq.is_some_and(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
 }
 
+/// Creates `dir` and any missing parents, syncing each new directory's parent so its entry
+/// outlives a crash, and returns the directories it created, outermost first
+fn create_dirs(dir: &Path) -> Result<Vec<PathBuf>> {
+    // each directory this creates is an entry in its parent, which must reach the disk too
+    let mut absent: Vec<PathBuf> =
+        dir.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).map(Path::to_path_buf).collect();
+    absent.reverse();
+    fs::create_dir_all(dir).map_err(|e| eyre!("{}: {e}", dir.display()))?;
+    for a in &absent {
+        let parent = a.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        sync_dir(parent).map_err(|e| eyre!("{}: {e}", parent.display()))?;
+    }
+    Ok(absent)
+}
+
 /// Takes `dir/lock` for this run, creating `dir` and any missing parents durably
 fn lock(dir: &Path, flag: &str) -> Result<File> {
-    let made = |e: std::io::Error| eyre!("{flag} {}: {e}", dir.display());
-    // each directory this creates is an entry in its parent, which must reach the disk too
-    let absent: Vec<&Path> = dir.ancestors().take_while(|a| !a.as_os_str().is_empty() && !a.exists()).collect();
-    fs::create_dir_all(dir).map_err(made)?;
-    for a in absent.iter().rev() {
-        let parent = a.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
-        sync_dir(parent).map_err(|e| eyre!("{flag} {}: {e}", parent.display()))?;
-    }
+    create_dirs(dir).map_err(|e| eyre!("{flag} {e}"))?;
 
     let path = dir.join(LOCK);
     let f = fs::OpenOptions::new().create(true).truncate(false).write(true).open(&path).map_err(|e| eyre!("{flag} {}: {e}", path.display()))?;
@@ -908,7 +922,8 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
 
         let visited = m.get("visited")?.as_array()?.iter().map(Segment::parse).collect::<Option<Vec<_>>>()?;
         // the version says whether the keys are 128-bit, and so does every segment
-        if version != Some(version_of(&visited)) {
+        let bits = fingerprint_bits(id)?;
+        if version != Some(version_of(&visited)) || visited.iter().any(|s| s.kind.key_words() as u64 * 64 != bits) {
             return None;
         }
         let f = m.get("frontier")?;
@@ -919,6 +934,7 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
                 data: dir.join(data),
                 seq: m.get("seq")?.as_u64()?,
                 tot,
+                key_words: match bits { 64 => 1, 128 => 2, _ => return None },
                 visited,
                 frontier: Entry::parse(f)?,
                 states: f.get("states")?.as_u64()?,
@@ -933,7 +949,7 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
         ))
     };
     let (l, init_missing) = parse().ok_or_else(|| bad(&format!("{MANIFEST} is corrupt: a field is missing or malformed")))?;
-    if l.frontier.words != l.states * id["state_words"].as_u64().unwrap_or(0) {
+    if Some(l.frontier.words) != l.states.checked_mul(l.words as u64) {
         return Err(bad(&format!("{MANIFEST} is corrupt: its frontier's length does not match its states")));
     }
 
@@ -942,8 +958,9 @@ fn load(dir: &Path, id: &Value) -> Result<(Loaded, bool)> {
     for e in l.visited.iter().map(|s| &s.entry).chain([&l.frontier]) {
         let path = l.data.join(&e.name);
         let len = fs::metadata(&path).map_err(|err| bad(&format!("{}: {err}", path.display())))?.len();
-        if len != e.words * 8 {
-            return Err(bad(&format!("{} is truncated or corrupt: {len} bytes where the checkpoint saved {}", path.display(), e.words * 8)));
+        let expected = e.words.checked_mul(8).ok_or_else(|| bad("checkpoint length overflow"))?;
+        if len != expected {
+            return Err(bad(&format!("{} is truncated or corrupt: {len} bytes where the checkpoint saved {expected}", path.display())));
         }
     }
 
@@ -1093,9 +1110,9 @@ impl Session {
         let arena = match self.intern {
             Some(h) => {
                 let bytes = (h.export)();
-                let mut f = File::create(tmp.join(ARENA)).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
+                let mut f = Local(tmp.clone()).put(ARENA).map_err(|e| eyre!("--checkpoint {}: {e}", tmp.display()))?;
                 f.write_all(&bytes)?;
-                f.sync_all()?;
+                f.finish()?;
                 Some(json!({"name": ARENA, "bytes": bytes.len(), "fnv": format!("{:016x}", fnv(&bytes))}))
             }
             None => None,
@@ -1121,18 +1138,12 @@ impl Session {
             manifest["intern"] = a;
         }
         manifest["checksum"] = json!(format!("{:016x}", fnv(canonical(&manifest).as_bytes())));
-        let next = self.dir.join(format!("{MANIFEST}.tmp"));
-        {
-            let mut f = File::create(&next)?;
-            f.write_all(serde_json::to_string_pretty(&manifest)?.as_bytes())?;
-            f.sync_all()?;
-        }
-
-        rename(&next, &self.dir.join(MANIFEST), &self.dir)?;
+        let store = Local(self.dir.clone());
+        store.commit_manifest(MANIFEST, &serde_json::to_vec_pretty(&manifest)?)?;
         // the new manifest is on disk, so the data the last one named is stale; nothing else
         // here is removed, as a save knows only the names it wrote
         if let Some(old) = self.committed.replace(name) {
-            let _ = fs::remove_dir_all(self.dir.join(old));
+            let _ = store.delete_prefix(&old);
         }
 
         self.seq += 1;

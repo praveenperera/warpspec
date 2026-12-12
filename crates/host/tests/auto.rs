@@ -54,7 +54,7 @@ const KVS: (u64, u64, u64) = (3_409_605, 56_349_379, 23);
 
 #[test]
 fn a_small_model_grows_its_table_only_as_far_as_its_states_need() {
-    let r = gen_cpu("ewd998big_n2", &[]);
+    let r = gen_cpu("ewd998big_n2", &["--no-dense-bitmap"]);
     assert!(r.ok, "{}", r.stderr);
     assert_eq!(counts(&r.json), EWD);
     let x = &r.json["extra"];
@@ -366,7 +366,7 @@ fn continue_grows_and_spills_its_table_and_keeps_every_failure() {
 #[test]
 fn zero_threads_run_one_and_keep_every_key_through_the_doublings() {
     // the doublings rehash on as many workers as the run has, and none would drop every key
-    let r = host(&["gen-cpu-bfs", "--model", "ewd998big_n2", "--threads", "0", "--skip-liveness", "--auto-start", "16"]);
+    let r = host(&["gen-cpu-bfs", "--model", "ewd998big_n2", "--no-dense-bitmap", "--threads", "0", "--skip-liveness", "--auto-start", "16"]);
     assert!(r.ok, "{}", r.stderr);
     assert_eq!(counts(&r.json), EWD);
     assert!(grows(&r.stderr) >= 10, "{}", r.stderr);

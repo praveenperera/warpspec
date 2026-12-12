@@ -10,11 +10,17 @@ use core::fmt;
 use core::hash::Hash;
 
 /// A state fingerprint as a visited set keys on it. Never all zeros, which marks an empty slot
-pub trait FpKey: Copy + Eq + Ord + Hash + Send + Sync + fmt::Debug + 'static {
+pub trait FpKey: Default + Copy + Eq + Ord + Hash + Send + Sync + fmt::Debug + 'static {
     /// Bits in the key: 64 or 128
     const BITS: u32;
     /// 64-bit words the key takes
     const WORDS: usize;
+    /// Bytes per key in a run
+    const BYTES: u64 = Self::WORDS as u64 * 8;
+    /// Leading word in sort order, used for routing and radix sorting
+    fn leading(self) -> u64 {
+        self.lo()
+    }
     /// The empty slot, a value no fingerprint takes
     const EMPTY: Self;
     /// The 64-bit fingerprint, whose top 32 bits place the key in a table (`slot_of`)
@@ -81,6 +87,26 @@ impl FpKey for Fp128 {
     #[inline(always)]
     fn get(w: &[u64]) -> Self {
         Fp128 { lo: w[0], hi: w[1] }
+    }
+}
+
+impl FpKey for u128 {
+    const BITS: u32 = 128;
+    const WORDS: usize = 2;
+    const EMPTY: Self = 0;
+
+    fn lo(self) -> u64 {
+        self as u64
+    }
+    fn leading(self) -> u64 {
+        (self >> 64) as u64
+    }
+    fn put(self, out: &mut [u64]) {
+        out[0] = self.lo();
+        out[1] = self.leading();
+    }
+    fn get(w: &[u64]) -> Self {
+        u128::from(w[0]) | (u128::from(w[1]) << 64)
     }
 }
 
