@@ -237,7 +237,11 @@ fn literal(v: &Tv) -> Result<String> {
 
 // a cfg name such as `M!Op` resolves through its first part
 fn head(name: &cfg::Name) -> &str {
-    name.as_str().split('!').next().unwrap_or_default()
+    head_str(name.as_str())
+}
+
+fn head_str(name: &str) -> &str {
+    name.split('!').next().unwrap_or_default()
 }
 
 /// The root module's LOCAL declarations that its config reaches, which the replay module
@@ -286,7 +290,9 @@ impl<'a> Hidden<'a> {
             .collect();
         let mut keep = vec![false; declarations.len()];
         for (i, d) in declarations.iter().enumerate().rev() {
-            keep[i] = defines[i].iter().any(|n| needed.contains(n));
+            keep[i] = defines[i]
+                .iter()
+                .any(|n| needed.contains(n) || needed.contains(head_str(n)));
             if keep[i] {
                 needed.extend(d.mentions.iter().copied());
             }
@@ -298,9 +304,13 @@ impl<'a> Hidden<'a> {
                 .collect(),
             copied: (defines.iter().zip(&keep))
                 .filter(|(_, k)| **k)
-                .flat_map(|(names, _)| names.iter().copied())
+                .flat_map(|(names, _)| names.iter().flat_map(|&n| [n, head_str(n)]))
                 .collect(),
-            defined: defines.into_iter().flatten().collect(),
+            defined: defines
+                .into_iter()
+                .flatten()
+                .flat_map(|n| [n, head_str(n)])
+                .collect(),
         })
     }
 }
