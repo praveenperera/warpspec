@@ -402,7 +402,8 @@ fn run<
         if seed && rank == 0 {
             local.record(shape.init_faults);
             local.gen_all = shape.init_generated;
-            if shape.seed_checks == SeedChecks::Check {
+            init_failed = local.stopping(shape);
+            if !init_failed && shape.seed_checks == SeedChecks::Check {
                 init_failed = check_init(eng, shape, &mut local)?;
                 eng.end_level()?;
                 eng.begin_level(totals.depth);
