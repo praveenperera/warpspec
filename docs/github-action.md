@@ -8,7 +8,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
-      - uses: praveenperera/warpspec@v0.4.0
+      - uses: praveenperera/warpspec@v0.4.1
         with:
           args: |
             pcal --check specs/Lock.tla
@@ -19,7 +19,7 @@ jobs:
 To check one spec, name it with `spec`, and optionally its cfg with `config` and more flags with `check-args`. These inputs require v0.4.0 or later. With an older action, use `args` to run the check.
 
 ```yaml
-      - uses: praveenperera/warpspec@v0.4.0
+      - uses: praveenperera/warpspec@v0.4.1
         with:
           spec: specs/Queue.tla
           config: specs/Queue_small.cfg
@@ -32,7 +32,7 @@ Each non-empty line of `args` is one run, split on whitespace (no shell quoting)
 
 ```yaml
       - id: warpspec
-        uses: praveenperera/warpspec@v0.4.0
+        uses: praveenperera/warpspec@v0.4.1
       - run: warpspec check Spec.tla --cpu --json > result.json
       - run: echo "installed ${{ steps.warpspec.outputs.version }}"
 ```
@@ -49,7 +49,7 @@ GitHub-hosted runners have no NVIDIA GPU, and their macOS virtual GPU may not be
 
 | Input | Default | Meaning |
 |---|---|---|
-| `version` | the action's version | The release to install: a tag such as `v0.4.0` (or `0.4.0`), or `latest`. By default it is the version of the commit the action runs from, so `@v0.4.0` installs v0.4.0; a ref whose version is not released yet (GitHub answers 404), such as a commit on master, installs the latest release with a warning, and any other failed lookup fails the step |
+| `version` | the action's version | The release to install: a tag such as `v0.4.1` (or `0.4.1`), or `latest`. By default it is the version of the commit the action runs from, so `@v0.4.1` installs v0.4.1; a ref whose version is not released yet (GitHub answers 404), such as a commit on master, installs the latest release with a warning, and any other failed lookup fails the step |
 | `args` | empty | warpspec arguments, one run per line, such as `check Spec.tla --cpu`. Empty only installs |
 | `spec` | empty | A root module to check after the `args` runs, as `warpspec check <spec> [<config>] <check-args>` |
 | `config` | the `.cfg` beside the spec | The cfg for `spec`; needs `spec` |
@@ -60,5 +60,5 @@ GitHub-hosted runners have no NVIDIA GPU, and their macOS virtual GPU may not be
 
 | Output | Meaning |
 |---|---|
-| `version` | The installed release tag, such as `v0.4.0` |
+| `version` | The installed release tag, such as `v0.4.1` |
 | `path` | Absolute path of the `warpspec` binary (with forward slashes on Windows) |

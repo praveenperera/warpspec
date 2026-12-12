@@ -57,7 +57,7 @@ default-members = [
 exclude = ["crates/host", "crates/kernels"]
 
 [workspace.package]
-version = "0.4.0"
+version = "0.4.1"
 edition = "2024"
 license = "Apache-2.0"
 repository = "https://github.com/praveenperera/warpspec"
@@ -67,26 +67,26 @@ repository = "https://github.com/praveenperera/warpspec"
 # and with the crates that spell out their own version because `warpspec check` builds them
 # outside this workspace (warpspec-abi, warpspec-host, warpspec-intern and warpspec-store)
 [workspace.dependencies]
-warpspec-abi = { path = "crates/abi", version = "=0.4.0" }
-warpspec-cachefile = { path = "crates/cachefile", version = "=0.4.0" }
-warpspec-cranelift = { path = "crates/cranelift", version = "=0.4.0" }
-warpspec-cuda = { path = "crates/cuda", version = "=0.4.0" }
-warpspec-gen = { path = "crates/gen", version = "=0.4.0" }
-warpspec-gpu = { path = "crates/gpu", version = "=0.4.0" }
-warpspec-host = { path = "crates/host", version = "=0.4.0" }
-warpspec-intern = { path = "crates/intern", version = "=0.4.0" }
-warpspec-interp = { path = "crates/interp", version = "=0.4.0" }
-warpspec-lir = { path = "crates/lir", version = "=0.4.0" }
-warpspec-metal = { path = "crates/metal", version = "=0.4.0" }
-warpspec-modules = { path = "crates/modules", version = "=0.4.0" }
-warpspec-pcal = { path = "crates/pcal", version = "=0.4.0" }
-warpspec-ptx = { path = "crates/ptx", version = "=0.4.0" }
-warpspec-sema = { path = "crates/sema", version = "=0.4.0" }
-warpspec-store = { path = "crates/store", version = "=0.4.0" }
-warpspec-syntax = { path = "crates/syntax", version = "=0.4.0" }
-warpspec-tableau = { path = "crates/tableau", version = "=0.4.0" }
-warpspec-trace = { path = "crates/trace", version = "=0.4.0" }
-warpspec-value = { path = "crates/value", version = "=0.4.0" }
+warpspec-abi = { path = "crates/abi", version = "=0.4.1" }
+warpspec-cachefile = { path = "crates/cachefile", version = "=0.4.1" }
+warpspec-cranelift = { path = "crates/cranelift", version = "=0.4.1" }
+warpspec-cuda = { path = "crates/cuda", version = "=0.4.1" }
+warpspec-gen = { path = "crates/gen", version = "=0.4.1" }
+warpspec-gpu = { path = "crates/gpu", version = "=0.4.1" }
+warpspec-host = { path = "crates/host", version = "=0.4.1" }
+warpspec-intern = { path = "crates/intern", version = "=0.4.1" }
+warpspec-interp = { path = "crates/interp", version = "=0.4.1" }
+warpspec-lir = { path = "crates/lir", version = "=0.4.1" }
+warpspec-metal = { path = "crates/metal", version = "=0.4.1" }
+warpspec-modules = { path = "crates/modules", version = "=0.4.1" }
+warpspec-pcal = { path = "crates/pcal", version = "=0.4.1" }
+warpspec-ptx = { path = "crates/ptx", version = "=0.4.1" }
+warpspec-sema = { path = "crates/sema", version = "=0.4.1" }
+warpspec-store = { path = "crates/store", version = "=0.4.1" }
+warpspec-syntax = { path = "crates/syntax", version = "=0.4.1" }
+warpspec-tableau = { path = "crates/tableau", version = "=0.4.1" }
+warpspec-trace = { path = "crates/trace", version = "=0.4.1" }
+warpspec-value = { path = "crates/value", version = "=0.4.1" }
 
 [package]
 name = "warpspec"

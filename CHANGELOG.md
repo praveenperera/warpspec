@@ -1,5 +1,10 @@
 # Changelog
 
+## [0.4.1] - 2026-12-11
+
+- `warpspec check` and `warpspec tlc` now show progress during long interpreter searches, including parallel searches and output redirected to a file. If the generator refuses the model, the progress report explains why the interpreter continues.
+- On Unix, SIGTERM during an interpreter search now reports partial counts when the output is writable. The process still exits on SIGTERM without a verdict. Checkpoint behavior is unchanged.
+
 ## [0.4.0] - 2026-12-11
 
 warpspec is now in beta. This release supports more TLA+ specs, reduces memory use on large searches, and lets you check GPU compatibility on a machine without a GPU.

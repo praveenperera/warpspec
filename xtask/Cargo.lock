@@ -841,11 +841,11 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "warpspec-abi"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "warpspec-lir"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "quote",
  "serde",
@@ -857,14 +857,14 @@ dependencies = [
 
 [[package]]
 name = "warpspec-pcal"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "eyre",
 ]
 
 [[package]]
 name = "warpspec-ptx"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "warpspec-abi",
  "warpspec-lir",
@@ -872,7 +872,7 @@ dependencies = [
 
 [[package]]
 name = "warpspec-syntax"
-version = "0.4.0"
+version = "0.4.1"
 
 [[package]]
 name = "windows-link"
