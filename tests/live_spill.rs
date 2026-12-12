@@ -300,6 +300,55 @@ fn a_spilled_lasso_without_its_trace_and_in_tlcs_output() {
     assert!(all.contains("WARPSPEC_LIVE_SPILL_RAM"), "{all}");
 }
 
+#[derive(Debug, serde::Deserialize)]
+struct ArrayBytes {
+    requested: u64,
+    allocated: u64,
+}
+
+fn assert_array_reuse(spec: &str, mixed: ArrayBytes) {
+    let dir = tempfile::tempdir_in(target()).expect("temporary liveness configurations");
+    let measure = |properties: &str, checks: u64| -> ArrayBytes {
+        let cfg = dir.path().join(format!("{properties}.cfg"));
+        std::fs::write(
+            &cfg,
+            include_str!("specs/ManyChecks.cfg").replace("Back Leads", properties),
+        )
+        .expect("write the property list");
+        let out = check(spec, cfg.to_str().expect("utf-8 path"), &["--threads", "1"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{properties}: {v}");
+        assert_eq!(counts(&v), (64, 193, 10), "{properties}: {v}");
+        let live = &v["runner"]["extra"]["liveness"];
+        assert_eq!(live["checks"], checks, "{properties}: {live}");
+        assert_eq!(live["check_workers"], 1, "{properties}: {live}");
+        assert_eq!(live["spilled"], false, "{properties}: {live}");
+        serde_json::from_value(live["array_bytes"].clone()).expect("array bytes")
+    };
+
+    // six equal-sized checks can use the first check's buffers throughout
+    let back = measure("Back Back", 6);
+    let leads = measure("Leads Leads", 6);
+    for bytes in [&back, &leads] {
+        assert!(
+            bytes.allocated > 0 && bytes.allocated * 4 <= bytes.requested,
+            "{bytes:?}"
+        );
+    }
+
+    // Leads needs larger arrays than Back. The first transition can allocate, but
+    // the groups share buffers and repeating the pair needs no more allocations
+    assert_eq!(mixed.requested * 2, back.requested + leads.requested);
+    assert!(
+        mixed.allocated > 0 && mixed.allocated < back.allocated + leads.allocated,
+        "{mixed:?}"
+    );
+    let twice = measure("Back Leads Back Leads", 12);
+    assert_eq!(twice.requested, mixed.requested * 2);
+    assert_eq!(twice.allocated, mixed.allocated);
+    dir.close().expect("remove the liveness configurations");
+}
+
 #[test]
 fn checks_reuse_their_arrays_and_run_in_parallel_with_the_same_verdict() {
     let spec = "tests/specs/ManyChecks.tla";
@@ -334,30 +383,30 @@ fn checks_reuse_their_arrays_and_run_in_parallel_with_the_same_verdict() {
         let checks = a["runner"]["extra"]["liveness"]["checks"]
             .as_u64()
             .expect("checks");
-        assert!(checks >= 6, "{cfg}: {a}");
+        assert_eq!(counts(&a), (64, 193, 10), "{cfg}: {a}");
+        assert_eq!(checks, if code == 13 { 9 } else { 6 }, "{cfg}: {a}");
         assert_eq!(own_one["check_workers"], 1, "{cfg}");
         assert_eq!(own_four["check_workers"], 4, "{cfg}");
+        assert_eq!(own_one["spilled"], false, "{cfg}");
+        assert_eq!(own_four["spilled"], false, "{cfg}");
         // a spilled pass keeps one check's arrays at a time
         assert_eq!(own_spilled["check_workers"], 1, "{cfg}");
+        assert_eq!(own_spilled["spilled"], true, "{cfg}");
         assert_eq!(left_in(&dir), Vec::<String>::new(), "{cfg}");
         if code == 13 {
             // the first failing check in order: Settles for the first process
             assert_eq!(a["violation"]["property"], "Settles", "{a}");
-            assert!(
-                a["lasso_trace"]["cycle"]
-                    .as_array()
-                    .is_some_and(|c| !c.is_empty()),
+            assert_eq!(
+                a["lasso_trace"]["cycle"].as_array().expect("cycle").len(),
+                12,
                 "{a}"
             );
+            assert_eq!(a["lasso_trace"]["back_to"]["state"], 1, "{a}");
         } else {
-            // one worker takes each check's arrays from the last one's rather than anew, so
-            // what it allocates stays near one check's share of what the checks ask for
-            let bytes = &own_one["array_bytes"];
-            let (asked, made) = (
-                bytes["requested"].as_u64().expect("requested"),
-                bytes["allocated"].as_u64().expect("allocated"),
+            assert_array_reuse(
+                spec,
+                serde_json::from_value(own_one["array_bytes"].clone()).expect("array bytes"),
             );
-            assert!(made > 0 && made * 4 <= asked, "{bytes}");
         }
     }
 }
