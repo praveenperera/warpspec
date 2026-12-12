@@ -53,7 +53,10 @@ fn progress_counts(text: &str) -> (u64, u64, u64) {
             .parse::<u64>()
             .unwrap_or_else(|_| panic!("{s:?} in {text}"))
     };
-    let words: Vec<&str> = rest.split(' ').collect();
+    let words: Vec<&str> = rest
+        .split(' ')
+        .map(|word| word.trim_end_matches(','))
+        .collect();
     assert_eq!(words[1..3], ["states", "generated"], "{text}");
     let distinct = words
         .iter()
@@ -357,12 +360,15 @@ mod interrupted {
             .lines()
             .find(|line| line.starts_with("Interpreter interrupted (partial counts"))
             .expect("partial counts");
-        assert!(generated(partial).unwrap() >= last, "{text}");
+        let (total, distinct, queue) = progress_counts(partial);
         assert!(
-            partial.contains(" distinct states found, ")
-                && partial.ends_with(" states left on queue."),
+            total >= last && total >= distinct && distinct >= queue && queue > 0,
             "{text}"
         );
+        if refused {
+            // SymQueue is a chain with one new state on each step
+            assert_eq!((distinct, queue), (total, 1), "{text}");
+        }
         assert!(
             !text.contains("Model checking completed") && !text.contains("Finished in "),
             "{text}"
@@ -458,6 +464,39 @@ mod interrupted {
                 assert!(text.contains("interpreter promoted"), "{text}");
             }
         }
+    }
+
+    #[test]
+    fn a_speculative_print_and_a_refusal_after_skipping_it_stay_private() {
+        let dir = tempfile::tempdir().unwrap();
+        let spec = model("SymQueue", dir.path(), 1_000_000);
+        let source = read_to_string(&spec).unwrap();
+        std::fs::write(
+            &spec,
+            source.replace(
+                "VARIABLES q, x",
+                "VARIABLES q, x\nASSUME PrintT(\"startup\")",
+            ),
+        )
+        .unwrap();
+        let prints = dir.path().join("prints");
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args(["tlc", "-tool", "-userFile"])
+            .arg(&prints)
+            .arg(&spec)
+            .env("WARPSPEC_CACHE_DIR", dir.path().join("cache"))
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .env_remove("WARPSPEC_TIER0")
+            .env("WARPSPEC_TIER0_MAX_STATES", "1")
+            .env("WARPSPEC_TIER0_RACE", "on");
+        let text = interrupt(cmd, true, false);
+        assert!(
+            frames(&text)
+                .iter()
+                .any(|(code, msg)| *code == 2187 && msg.contains("interpreter")),
+            "{text}"
+        );
+        assert_eq!(read_to_string(prints).unwrap(), "");
     }
 
     #[test]
