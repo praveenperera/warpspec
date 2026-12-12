@@ -166,3 +166,117 @@ pub fn fingerprint(s: &State) -> u64 { s[0] }
     assert_eq!(out.generated_count(), 3);
     assert_eq!(out.words(), &[6, 5, 2]);
 }
+
+/// `name` compiled on `threads` code generation threads and written out under one key
+fn encoded_on(m: &warpspec_lir::ir::Module, threads: usize) -> Vec<u8> {
+    let threads = std::num::NonZeroUsize::new(threads).expect("a thread");
+    let a = Artifact {
+        model: ModelImage::compile_on(m, false, threads).expect("compile"),
+        live: None,
+    };
+    a.encode(b"key").expect("encode")
+}
+
+#[test]
+fn the_file_is_the_same_whatever_threads_generate_the_code() {
+    // models large enough to generate on several threads, one with private callees
+    for name in ["pc_r3", "lm_c6", "ewd998big_n2"] {
+        let m = module(name);
+        let one = encoded_on(&m, 1);
+        for threads in [2, 3, 8, 32] {
+            assert!(
+                encoded_on(&m, threads) == one,
+                "{name} on {threads} threads differs from one thread's"
+            );
+        }
+    }
+    // and it searches as the one-thread image does
+    let m = module("ewd998big_n2");
+    let model = decode(&encoded_on(&m, 8), b"key")
+        .expect("read back")
+        .model
+        .load(None)
+        .expect("load");
+    assert_eq!(
+        bfs::search(&model),
+        Counts {
+            distinct: 16_354,
+            generated: 83_308,
+            depth: 35,
+            stop: None,
+        }
+    );
+}
+
+/// Compile times on one thread and on every CPU, for the largest checked-in models:
+/// `cargo test --release -p warpspec-cranelift --test wscode compile_times -- --ignored --nocapture`
+#[test]
+#[ignore = "a timing report, not a check"]
+fn compile_times() {
+    let all = std::thread::available_parallelism().map_or(1, |n| n.get());
+    for name in [
+        "ewd998big_n4",
+        "pc_r3",
+        "pc_a4",
+        "lm_c10",
+        "lm_n4c5",
+        "trace_hanoi",
+    ] {
+        let m = module(name);
+        let time = |threads: usize| {
+            let threads = std::num::NonZeroUsize::new(threads).expect("a thread");
+            (0..3)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    ModelImage::compile_on(&m, false, threads).expect("compile");
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let (one, many) = (time(1), time(all));
+        println!("{name}: {one:.1} ms on 1 thread, {many:.1} ms on {all}");
+    }
+}
+
+/// Production compile phases for the lowered models in `WARPSPEC_TIME_MODELS` (`dir` holding
+/// `model.lir` and `model.rs`, colon separated)
+#[test]
+#[ignore = "a timing report, not a check"]
+fn production_compile_times() {
+    let Ok(dirs) = std::env::var("WARPSPEC_TIME_MODELS") else {
+        return;
+    };
+    let all = std::thread::available_parallelism().expect("threads");
+    for d in dirs.split(':') {
+        let d = Path::new(d);
+        let lir = std::fs::read_to_string(d.join("model.lir")).expect("lir");
+        let rs = std::fs::read_to_string(d.join("../../model.rs")).expect("rs");
+        let best = |f: &dyn Fn()| {
+            (0..3)
+                .map(|_| {
+                    let t = std::time::Instant::now();
+                    f();
+                    t.elapsed().as_secs_f64() * 1e3
+                })
+                .fold(f64::INFINITY, f64::min)
+        };
+        let parse = best(&|| {
+            warpspec_lir::wire::from_str(&lir, &rs).expect("parse");
+        });
+        let m = warpspec_lir::wire::from_str(&lir, &rs).expect("parse");
+        let one = best(&|| {
+            ModelImage::compile_on(&m, m.meta.runtime, std::num::NonZeroUsize::MIN)
+                .expect("compile");
+        });
+        let many = best(&|| {
+            ModelImage::compile_on(&m, m.meta.runtime, all).expect("compile");
+        });
+        let live = best(&|| {
+            LiveImage::compile(&m).expect("live");
+        });
+        println!(
+            "{}: parse {parse:.1} ms, model {one:.1} ms on 1 thread / {many:.1} ms on {all}, live {live:.1} ms",
+            d.display()
+        );
+    }
+}

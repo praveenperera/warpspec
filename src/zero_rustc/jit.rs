@@ -176,15 +176,74 @@ fn on_big_stack<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     })
 }
 
+/// Owns a lowered `Module` and drops it on a `COMPILE_STACK` thread whenever it is dropped
+/// instead of moved into the installed model, since dropping a deeply nested IR recurses as
+/// deeply as lowering it and can overflow a small main thread stack
+struct BigStackModule(Option<Module>);
+
+impl BigStackModule {
+    fn new(module: Module) -> Self {
+        Self(Some(module))
+    }
+
+    fn into_inner(mut self) -> Module {
+        self.0.take().expect("module already taken")
+    }
+}
+
+impl Drop for BigStackModule {
+    fn drop(&mut self) {
+        if let Some(module) = self.0.take() {
+            // Fall back to dropping in place if spawning the drop thread fails (e.g. tight
+            // address space) rather than panicking inside `Drop`
+            let _ = on_big_stack(move || {
+                drop(module);
+                Ok(())
+            });
+        }
+    }
+}
+
 /// Lowers and compiles the generated model `src`, on a thread with room for a large model:
 /// its IR, and its code with its liveness atoms when the PROPERTIES need them
 ///
 /// A module it refuses is dropped there too, as dropping it recurses as deeply as building it
-fn build(src: &str, lir: Option<&str>, desc: &Description) -> Result<(Module, Artifact)> {
+///
+/// When liveness atoms are lowered, the model's code and its liveness atoms are two images
+/// compiled from the same IR, so they compile side by side when a second large-stack thread can
+/// be started, and serially on the existing large-stack thread otherwise
+fn build(src: &str, lir: Option<&str>, desc: &Description) -> Result<(BigStackModule, Artifact)> {
     on_big_stack(|| {
         let module = module(src, lir)?;
         check_codes(&module)?;
-        let model = ModelImage::compile(&module, module.meta.runtime).map_err(|e| eyre!("{e}"))?;
+        let has_live = matches!(module.live, warpspec_lir::ir::Liveness::Lowered(_))
+            && matches!(desc.meta.liveness, Some(Liveness::Lowered(_)));
+        let (model, live) = if has_live {
+            std::thread::scope(|s| {
+                match std::thread::Builder::new()
+                    .stack_size(COMPILE_STACK)
+                    .spawn_scoped(s, || compile_live(&module, desc.meta.liveness.as_ref()))
+                {
+                    Ok(live) => {
+                        let model = ModelImage::compile(&module, module.meta.runtime)
+                            .map_err(|e| eyre!("{e}"));
+                        let live = live.join().unwrap_or_else(|p| std::panic::resume_unwind(p));
+                        Ok::<_, color_eyre::Report>((model?, live))
+                    }
+                    Err(_) => {
+                        let model = ModelImage::compile(&module, module.meta.runtime)
+                            .map_err(|e| eyre!("{e}"))?;
+                        let live = compile_live(&module, desc.meta.liveness.as_ref());
+                        Ok((model, live))
+                    }
+                }
+            })?
+        } else {
+            let model =
+                ModelImage::compile(&module, module.meta.runtime).map_err(|e| eyre!("{e}"))?;
+            let live = compile_live(&module, desc.meta.liveness.as_ref());
+            (model, live)
+        };
         if model.meta().words as usize != desc.meta.words {
             return Err(eyre!(
                 "the model has {}-word states and its description {}",
@@ -192,8 +251,8 @@ fn build(src: &str, lir: Option<&str>, desc: &Description) -> Result<(Module, Ar
                 desc.meta.words
             ));
         }
-        let live = compile_live(&module, desc.meta.liveness.as_ref())?;
-        Ok((module, Artifact { model, live }))
+        let live = live?;
+        Ok((BigStackModule::new(module), Artifact { model, live }))
     })
 }
 
@@ -321,7 +380,7 @@ fn compile_live(module: &Module, liveness: Option<&Liveness>) -> Result<Option<L
 pub struct Ready {
     artifact: Artifact,
     /// The IR, when this process lowered it
-    module: Option<Module>,
+    module: Option<BigStackModule>,
     src: String,
     lir: Option<String>,
     desc: Description,
@@ -337,22 +396,65 @@ pub struct Ready {
 /// description takes rather than reading it again
 static PREPARED: Mutex<Option<Ready>> = Mutex::new(None);
 
+/// A model compiled from a generation's lowering before the check chose to run it, as the CPU's
+/// generation beside tier 0 compiles it: held in memory only, as reading or filing the code
+/// cache is the chosen run's to do, and taken by [`prepare`] in place of compiling the same
+/// text again
+pub struct Precompiled {
+    src: String,
+    lir: Option<String>,
+    /// The description's text
+    text: String,
+    module: BigStackModule,
+    artifact: Artifact,
+    seconds: f64,
+}
+
+/// Compiles the generated model at `model_rs` with the generator's `description` of its CPU
+/// lowering, touching no cache; `None` where it cannot, which the check's own compile then
+/// reports
+pub fn precompile(model_rs: &Path, description: &Path) -> Option<Precompiled> {
+    let start = Instant::now();
+    warpspec_cranelift::can_run_code().ok()?;
+    let src = std::fs::read_to_string(model_rs).ok()?;
+    let text = std::fs::read_to_string(description).ok()?;
+    let lir = std::fs::read_to_string(super::ModelFiles::lir_of(description)).ok();
+    let desc = Description::parse(&text, description).ok()?;
+    let (module, artifact) = build(&src, lir.as_deref(), &desc).ok()?;
+    Some(Precompiled {
+        src,
+        lir,
+        text,
+        module,
+        artifact,
+        seconds: start.elapsed().as_secs_f64(),
+    })
+}
+
 /// Reads the generated model at `model_rs` and the generator's `description` of its CPU
 /// lowering, and compiles the model, or reads the code an earlier check compiled from `code`,
 /// filing what it compiles there; keeps the result for an install in this process. Whether the
 /// code came from the cache, and the time it took
+///
+/// `precompiled`, compiled from the same text, stands in for compiling it here
 pub fn prepare(
     model_rs: &Path,
     description: &Path,
     code: Option<&CodeCache>,
+    precompiled: Option<Precompiled>,
 ) -> Result<(bool, f64)> {
-    let ready = ready(model_rs, description, code)?;
+    let ready = ready(model_rs, description, code, precompiled)?;
     let out = (ready.cached, ready.seconds);
     *PREPARED.lock().unwrap_or_else(|p| p.into_inner()) = Some(ready);
     Ok(out)
 }
 
-fn ready(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Result<Ready> {
+fn ready(
+    model_rs: &Path,
+    description: &Path,
+    code: Option<&CodeCache>,
+    precompiled: Option<Precompiled>,
+) -> Result<Ready> {
     let start = Instant::now();
     // code this process may not map executable cannot run, however it was compiled, so a check
     // learns it here, where it can still take another backend, rather than once it runs
@@ -386,8 +488,16 @@ fn ready(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Resul
             seconds: start.elapsed().as_secs_f64(),
         });
     }
-    let (module, artifact) =
-        build(&src, lir.as_deref(), &desc).wrap_err("compile the model with Cranelift")?;
+    // compiled ahead from the very text read here, or else compiled now
+    let (module, artifact, seconds) =
+        match precompiled.filter(|p| p.src == src && p.lir == lir && p.text == text) {
+            Some(p) => (p.module, p.artifact, p.seconds),
+            None => {
+                let (module, artifact) = build(&src, lir.as_deref(), &desc)
+                    .wrap_err("compile the model with Cranelift")?;
+                (module, artifact, start.elapsed().as_secs_f64())
+            }
+        };
     if let (Some(code), Some(key)) = (code, &key) {
         // only spares the next check this compile, so failing to file it fails nothing
         let _ = code.put(key, &artifact);
@@ -400,7 +510,7 @@ fn ready(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Resul
         desc,
         description: description.to_path_buf(),
         cached: false,
-        seconds: start.elapsed().as_secs_f64(),
+        seconds,
     })
 }
 
@@ -425,7 +535,7 @@ pub(crate) fn load_for_sim(
     description: &Path,
     code: Option<&CodeCache>,
 ) -> Result<SimLoaded> {
-    let r = ready(model_rs, description, code)?;
+    let r = ready(model_rs, description, code, None)?;
     if r.desc.meta.runtime.as_ref().is_some_and(|rt| rt.one_worker) {
         return Err(eyre!(
             "-simulate file= does not support models that mutate TLC registers (TLCSet) during simulation"
@@ -468,7 +578,7 @@ pub fn install(model_rs: &Path, description: &Path, code: Option<&CodeCache>) ->
         .filter(|r| r.description == description);
     let ready = match held {
         Some(r) => r,
-        None => ready(model_rs, description, code)?,
+        None => ready(model_rs, description, code, None)?,
     };
     install_ready(ready)
 }
@@ -561,7 +671,7 @@ fn install_ready(ready: Ready) -> Result<()> {
         _live: live,
         src,
         lir,
-        module: module.map_or_else(OnceLock::new, |m| OnceLock::from(Some(m))),
+        module: module.map_or_else(OnceLock::new, |m| OnceLock::from(Some(m.into_inner()))),
         traced: OnceLock::new(),
         layout: desc.layout,
         init: desc.meta.init.clone(),
@@ -1333,5 +1443,57 @@ unsafe fn visit(val: &Val, v: &ValueVisitor, user: *mut c_void) {
                 (v.close)(user);
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use warpspec_lir::ir::{Block, Expr, ExprKind, Func, Liveness, Local, Meta, Stmt, Ty, UnOp};
+
+    #[test]
+    fn big_stack_module_drops_deep_ir_from_a_small_stack() {
+        let deep = on_big_stack(|| {
+            let mut expr = Expr {
+                kind: ExprKind::Bool(true),
+                ty: Ty::Bool,
+            };
+            for _ in 0..20_000 {
+                expr = Expr {
+                    kind: ExprKind::Unary(UnOp::Not, Box::new(expr)),
+                    ty: Ty::Bool,
+                };
+            }
+            let module = Module {
+                consts: Vec::new(),
+                funcs: vec![Func {
+                    name: "deep".into(),
+                    params: Vec::new(),
+                    sink: false,
+                    ret: Ty::Unit,
+                    locals: Vec::new(),
+                    labels: 0,
+                    body: Block {
+                        stmts: vec![Stmt::Let {
+                            local: Local(0),
+                            init: expr,
+                        }],
+                    },
+                }],
+                meta: Meta::default(),
+                live: Liveness::Off,
+                pruned_trace: None,
+                intern: None,
+            };
+            Ok(BigStackModule::new(module))
+        })
+        .expect("build deep module");
+
+        std::thread::Builder::new()
+            .stack_size(256 << 10)
+            .spawn(move || drop(deep))
+            .expect("spawn small-stack thread")
+            .join()
+            .expect("drop deep module without overflowing small stack");
     }
 }

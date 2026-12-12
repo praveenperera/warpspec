@@ -638,6 +638,116 @@ const CUP_BY_ARM: &str = "membership in a union of a set TLC lists in some arms 
 /// The most set expressions `Gen::member_rep` follows into
 const MEMBER_REP_DEPTH: u32 = 32;
 
+/// Where `Gen::per_member`'s fold over the members' values stands
+enum Fold {
+    /// No member's value yet
+    Empty,
+    /// The members' values so far, each selected where the value is that member
+    Value(V),
+    /// A run of steps that `Gen::select` would each take through its enum arm
+    Chain(EnumChain),
+}
+
+/// A step's value that `Gen::select` takes through its enum arm against an enum
+enum Arm {
+    C(CV),
+    E(Rc<Univ>, String),
+}
+
+impl Arm {
+    /// The step `v` as an arm, or `v` back when `Gen::select` takes it another way
+    fn of(v: V) -> Result<Self, V> {
+        match v {
+            V::C(x) => Ok(Arm::C(x)),
+            V::E(u, c) => Ok(Arm::E(u, c)),
+            v => Err(v),
+        }
+    }
+
+    fn value(self) -> V {
+        match self {
+            Arm::C(x) => V::C(x),
+            Arm::E(u, c) => V::E(u, c),
+        }
+    }
+}
+
+/// Steps of a fold `IF hit THEN v ELSE rest` whose `rest` is an enum and each `v` an [`Arm`]:
+/// the universe it ends with is the union of every arm's values, gathered once here rather
+/// than rebuilt (cloned, sorted and indexed) at every step, which is quadratic in the members.
+/// The universe and each code are those `Gen::select` gives step by step
+struct EnumChain {
+    /// The enum the run started from
+    base: (Rc<Univ>, String),
+    /// Each step's hit and value, in fold order
+    arms: Vec<(String, Arm)>,
+    /// The members of the universe so far
+    members: BTreeSet<CV>,
+    /// The universe the fold holds so far where it is no new one: the base's, or the latest
+    /// arm's whose members are those so far, as `Gen::select` keeps an arm's universe equal
+    /// to the other's
+    held: Option<Rc<Univ>>,
+}
+
+impl EnumChain {
+    /// A run from the enum of `u` with code `code`, with its first step
+    fn new(u: Rc<Univ>, code: String, hit: String, arm: Arm) -> Self {
+        let mut chain = EnumChain {
+            members: u.list.iter().cloned().collect(),
+            held: Some(u.clone()),
+            base: (u, code),
+            arms: Vec::new(),
+        };
+        chain.push(hit, arm);
+        chain
+    }
+
+    /// `IF hit THEN arm ELSE` the run so far
+    fn push(&mut self, hit: String, arm: Arm) {
+        match &arm {
+            Arm::E(w, _)
+                if w.list.len() == self.members.len()
+                    && w.list.iter().all(|x| self.members.contains(x)) =>
+            {
+                self.held = Some(w.clone());
+            }
+            Arm::E(w, _) => {
+                self.members.extend(w.list.iter().cloned());
+                self.held = None;
+            }
+            Arm::C(x) => {
+                self.members.insert(x.clone());
+                self.held = None;
+            }
+        }
+        self.arms.push((hit, arm));
+    }
+
+    /// The enum the run selects: each arm's index in the universe of all their members
+    fn finish<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a>>>(
+        self,
+        g: &Gen<'a, B, C>,
+        cx: &mut Cx,
+    ) -> R<V> {
+        let u = match self.held {
+            Some(u) => u,
+            None => {
+                let CV::Set(list) = CV::set(self.members.into_iter().collect()) else {
+                    unreachable!()
+                };
+                Rc::new(Univ::new(list))
+            }
+        };
+        let (bu, bc) = self.base;
+        let mut code = g.enum_code(cx, &V::E(bu, bc), &u)?;
+        for (hit, arm) in self.arms {
+            let x = g.enum_code(cx, &arm.value(), &u)?;
+            code = g.t(cx, "u64", format!("if {hit} {{ {x} }} else {{ {code} }}"));
+        }
+        Ok(V::E(u, code))
+    }
+}
+
 /// The most elements ranging over a described runtime set may enumerate
 const MAX_RANGE: usize = 1 << 16;
 
@@ -31058,7 +31168,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
         raise: Raise,
         mut f: impl FnMut(&Self, &mut Cx, CV) -> R<V>,
     ) -> R<V> {
-        let mut acc: Option<V> = None;
+        let mut acc = Fold::Empty;
         for (i, m) in u.list.iter().enumerate().rev() {
             let hit = self.t(cx, "bool", format!("{c} == {i}"));
             cx.conds.push(hit.clone());
@@ -31072,13 +31182,31 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                 }
                 v => v?,
             };
-            acc = Some(match acc {
-                None => v,
-                Some(rest) => self.select(cx, &V::B(hit), v, rest)?,
-            });
+            acc = match acc {
+                Fold::Empty => Fold::Value(v),
+                Fold::Chain(mut chain) => match Arm::of(v) {
+                    Ok(arm) => {
+                        chain.push(hit, arm);
+                        Fold::Chain(chain)
+                    }
+                    Err(v) => {
+                        let rest = chain.finish(self, cx)?;
+                        Fold::Value(self.select(cx, &V::B(hit), v, rest)?)
+                    }
+                },
+                Fold::Value(V::E(u, code)) => match Arm::of(v) {
+                    Ok(arm) => Fold::Chain(EnumChain::new(u, code, hit, arm)),
+                    Err(v) => Fold::Value(self.select(cx, &V::B(hit), v, V::E(u, code))?),
+                },
+                Fold::Value(rest) => Fold::Value(self.select(cx, &V::B(hit), v, rest)?),
+            };
         }
-        // an inferred universe Next has not widened yet holds no value, so neither does f's
-        Ok(acc.unwrap_or_else(|| V::E(Rc::new(Univ::new(vec![])), "0u64".into())))
+        match acc {
+            Fold::Value(v) => Ok(v),
+            Fold::Chain(chain) => chain.finish(self, cx),
+            // an inferred universe Next has not widened yet holds no value, so neither does f's
+            Fold::Empty => Ok(V::E(Rc::new(Univ::new(vec![])), "0u64".into())),
+        }
     }
 
     /// The interval `x..y` of two evaluated bounds

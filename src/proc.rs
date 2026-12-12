@@ -94,6 +94,11 @@ impl Cancel {
         }
     }
 
+    /// Whether [`Cancel::cancel`] was called
+    pub fn cancelled(&self) -> bool {
+        self.lock().cancelled
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, Running> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
