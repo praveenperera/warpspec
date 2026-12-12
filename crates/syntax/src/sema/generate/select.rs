@@ -624,10 +624,11 @@ impl Generator<'_> {
             inst.args.extend(op_def_arg_array.iter().copied());
             let mut temp = Vec::new();
             for pm in node_params {
-                let name = self.name(pm);
                 let arity = self.arity(pm);
-                let range = self.range_of(pm);
-                let new_pm = self.formal_param(name, arity, range, false);
+                // SANY gives the fresh parameter the selected definition's syntax node,
+                // including the source module when the selector crosses an INSTANCE
+                let param = &self.graph[pm];
+                let new_pm = self.graph.add(param.loc.clone(), param.kind.clone());
                 let arg = if arity == 0 {
                     self.appl_checked(new_pm, Vec::new(), sel.range)?
                 } else {

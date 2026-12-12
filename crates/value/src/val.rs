@@ -524,6 +524,8 @@ pub enum Value {
 /// [`Dom::Interval`]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Dom {
+    /// A tuple, whose domain is an interval but whose empty value converts to a record
+    Tuple,
     /// Built on an interval, so `DOMAIN` is that interval
     Interval,
     /// Built on its keys listed, so `DOMAIN` is the set of its keys
@@ -702,12 +704,12 @@ impl Value {
 
     /// The empty sequence
     pub fn empty_seq() -> Value {
-        Value::Seq(no_values(), Dom::Interval)
+        Value::Seq(no_values(), Dom::Tuple)
     }
 
     /// A tuple, whose domain is the interval `1..n`
     pub fn tuple(xs: Items<Value>) -> Value {
-        Value::Seq(xs, Dom::Interval)
+        Value::Seq(xs, Dom::Tuple)
     }
 
     pub fn kind(&self) -> Kind {
@@ -843,6 +845,27 @@ impl Value {
         fun_sorted(kv, dom, budget)
     }
 
+    /// A merged graph must support comparisons in both directions before binary search
+    pub fn merged_function(entries: Vec<(Value, Value)>, budget: Budget<'_>) -> R<Value> {
+        for pair in entries.windows(2) {
+            budget.tick()?;
+            let [(a, _), (b, _)] = pair else {
+                unreachable!()
+            };
+            // TLC can defer normalization. A lazy key may fail to compare to a
+            // model value even when the model value compares to it successfully
+            let check = || {
+                if cmp(a, b, budget)? == Ordering::Less && cmp(b, a, budget)? == Ordering::Greater {
+                    Ok(())
+                } else {
+                    Err(Fault::unsupported("inconsistent function key order"))
+                }
+            };
+            unsorted(check(), "a merged function's keys")?;
+        }
+        fun_sorted(entries, Dom::Listed, budget)
+    }
+
     /// A record from its fields, in any order and distinct
     pub fn rec(mut fs: Vec<(Atom, Value)>, budget: Budget<'_>) -> R<Value> {
         for (_, v) in &mut fs {
@@ -968,7 +991,7 @@ impl Value {
             Value::Seq(xs, Dom::Unbuilt) if xs.is_empty() => Err(Fault::unsupported(
                 "DOMAIN of an empty function built on a set TLC holds unbuilt, which it tests members against",
             )),
-            Value::Seq(xs, Dom::Interval) => {
+            Value::Seq(xs, Dom::Interval | Dom::Tuple) => {
                 Ok(Value::Lazy(Rc::new(Lazy::Interval(1, xs.len() as i64))))
             }
             Value::Seq(xs, Dom::Listed | Dom::Unbuilt) => Ok(Value::set_sorted(
@@ -1754,11 +1777,11 @@ pub fn cmp(a: &Value, b: &Value, budget: Budget<'_>) -> R<Ordering> {
             }
             let a_intv = matches!(
                 a,
-                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
+                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval | Dom::Tuple)
             );
             let b_intv = matches!(
                 b,
-                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
+                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval | Dom::Tuple)
             );
             for ((p, _), (q, _)) in g.iter().zip(&h) {
                 budget.tick()?;
@@ -1795,7 +1818,7 @@ fn mixed(a: &Value, b: &Value) -> R<()> {
     // TLC finds <<>> unequal to, and before, any other function, whatever it is built as
     let empty = |v: &Value| matches!(v, Value::Seq(xs, _) if xs.is_empty());
     // a record tests the other side as a record, which a function built on an interval is
-    // not even when empty, while `<<>>` is the empty record, and the two are held alike
+    // not even when empty, while `<<>>` is the empty record
     if matches!(a, Value::Rec(_)) && matches!(b, Value::Seq(xs, Dom::Interval) if xs.is_empty()) {
         return Err(Fault::unsupported(format!(
             "comparing record {a} with {b}, which TLC fails to compare when it built {b} on an \
@@ -1937,11 +1960,11 @@ pub fn eq(a: &Value, b: &Value, budget: Budget<'_>) -> R<bool> {
             }
             let a_intv = matches!(
                 a,
-                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
+                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval | Dom::Tuple)
             );
             let b_intv = matches!(
                 b,
-                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval)
+                Value::Fun(_, Dom::Interval) | Value::Seq(_, Dom::Interval | Dom::Tuple)
             );
             for ((p, _), (q, _)) in g.iter().zip(&h) {
                 budget.tick()?;
@@ -3896,7 +3919,11 @@ fn materialize_inner(l: &Lazy, budget: Budget<'_>, check_bound: bool) -> R<Value
         // TLC's SetOfFcnsValue.elements() checks isEmpty() on domain then range first
         Lazy::FunSet(d, r) => {
             if is_empty(d) && tlc_is_empty(d, budget)? {
-                return Value::set_unsized(vec![Value::empty_seq()], budget, false);
+                return Value::set_unsized(
+                    vec![fun_sorted(Vec::new(), Dom::of(d), budget)?],
+                    budget,
+                    false,
+                );
             }
             if is_empty(r) && !tlc_is_empty(d, budget)? && tlc_is_empty(r, budget)? {
                 return Ok(Value::empty_set());
@@ -4039,7 +4066,8 @@ pub fn member(x: &Value, s: &Value, budget: Budget<'_>) -> R<bool> {
             let mut hi = xs.len();
             while lo < hi {
                 let mid = (lo + hi) / 2;
-                match cmp(&xs[mid], x, budget)? {
+                // SetEnumValue.member wraps faults from forcing a lazy comparison
+                match cmp(&xs[mid], x, budget).map_err(Fault::wrapped)? {
                     Ordering::Less => lo = mid + 1,
                     Ordering::Greater => hi = mid,
                     Ordering::Equal => return Ok(true),
@@ -4164,10 +4192,9 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value, budget: Budget<'_>) -> R<bool> {
             // TLC asks a function or tuple for its record form, which it has only on strings:
             // the empty tuple and an empty function on a listed set are the empty record, and
             // an empty function on an interval has none, which stops TLC
-            Value::Seq(xs, Dom::Listed | Dom::Unbuilt) if xs.is_empty() => Ok(false),
-            // the interpreter holds `<<>>` and an empty function on an interval alike
+            Value::Seq(xs, Dom::Tuple | Dom::Listed | Dom::Unbuilt) if xs.is_empty() => Ok(false),
             Value::Seq(xs, Dom::Interval) if xs.is_empty() => Err(Fault::unsupported(format!(
-                "testing the empty function {x} against the set of records {s}, which TLC answers by whether it was built on an interval"
+                "testing the empty interval function {x} against the set of records {s}"
             ))),
             _ if x.is_fcn() => Err(Fault::eval(format!(
                 "Attempted to check if non-record\n{x}\nis in the set of records:\n{s}"
@@ -4476,7 +4503,7 @@ fn first_element_of(v: &Value, budget: Budget<'_>) -> R<Option<Value>> {
             Lazy::FunSet(dom, range) => {
                 let ds = dom.members_for_enum(budget)?;
                 if ds.is_empty() {
-                    return Ok(Some(Value::empty_seq()));
+                    return Ok(Some(fun_sorted(Vec::new(), Dom::of(dom), budget)?));
                 }
                 let Some(r0) = first_element_of(range, budget)? else {
                     return Ok(None);
@@ -4747,7 +4774,7 @@ fn unreduced_member(
         Origin::Enum => {
             for m in xs.iter() {
                 budget.tick()?;
-                if eq(m, x, budget)? {
+                if eq(m, x, budget).map_err(Fault::wrapped)? {
                     return Ok(true);
                 }
             }

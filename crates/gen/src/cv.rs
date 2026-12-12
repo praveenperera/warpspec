@@ -146,13 +146,11 @@ pub(crate) fn demote_module_err(m: String) -> String {
 /// `eval_error`, matching TLC's `FcnLambdaValue.toFcnRcd` and `SetPredValue.member` wrapping
 /// inner exceptions in `FingerprintException` / core `EvalException` (exit 75)
 pub(crate) fn demote_all_err(m: String) -> String {
-    if m.starts_with(EVAL_ERROR) {
-        let stripped = unmarked(&m);
-        if crate::stage::is_unassigned_prime_msg(&stripped) || crate::stage::is_int_error(&stripped)
-        {
+    if let Some(stripped) = eval_message(&m) {
+        if crate::stage::is_unassigned_prime_msg(stripped) || crate::stage::is_int_error(stripped) {
             eval_error(format!("evaluating function body: {stripped}"))
         } else {
-            eval_error(stripped)
+            eval_error(stripped.into())
         }
     } else {
         m

@@ -1048,7 +1048,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         let fenv = Some(frame.clone());
                         let mut act =
                             act.enter(warpspec_syntax::lower::strip_hygiene_suffix(&d.name));
-                        if d.substituted_copy {
+                        if d.instance == warpspec_syntax::lower::InstanceRole::SubstitutedCopy {
                             act = act.fix();
                         }
                         self.go(&d.body, &fenv, k, &act)
@@ -1319,7 +1319,9 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         act: &Act,
     ) -> R<bool> {
         let mut act = act.enter(warpspec_syntax::lower::strip_hygiene_suffix(&d.name));
-        if d.substituted_copy || !args.iter().all(|a| self.m.prog.is_constant(a, env)) {
+        if d.instance == warpspec_syntax::lower::InstanceRole::SubstitutedCopy
+            || !args.iter().all(|a| self.m.prog.is_constant(a, env))
+        {
             act = act.fix();
         } else if !act.fixed {
             act.args = self.arg_values(args, env);

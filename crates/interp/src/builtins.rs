@@ -876,7 +876,10 @@ impl<'p> Machine<'p> {
                     self.prog.interner.atom(&v.to_tla_string(self.budget())?),
                 ))
             }
-            Bi::TlcEval => tlc_eval(ev(0)?, self.budget()),
+            // EvaluatingValue.eval wraps every throwable from the Java override
+            Bi::TlcEval => ev(0)
+                .and_then(|v| tlc_eval(v, self.budget()))
+                .map_err(Fault::wrapped),
             // TLC draws anew each time it evaluates the call: once for what it computes at
             // startup, which any draw stands for as TLC seeds at random, and for each state
             // during the search, whose draws would make other states than TLC's
@@ -1189,7 +1192,7 @@ impl<'p> Machine<'p> {
                 let interval_order = entries.len() <= 1
                     || matches!(
                         bag,
-                        Value::Seq(_, Dom::Interval) | Value::Fun(_, Dom::Interval)
+                        Value::Seq(_, Dom::Tuple | Dom::Interval) | Value::Fun(_, Dom::Interval)
                     );
                 if !interval_order
                     && (!entries

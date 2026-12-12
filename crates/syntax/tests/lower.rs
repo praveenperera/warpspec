@@ -106,6 +106,7 @@ fn plain(name: &str, body: Ast) -> Rc<Def> {
         body,
         in_recursive: false,
         origin: None,
+        instance: Default::default(),
     })
 }
 
@@ -568,6 +569,7 @@ Inner == LET H == /\ x > 0
                 body: bin("+", id("b"), id("t")),
                 in_recursive: false,
                 origin: None,
+                instance: Default::default(),
             }),
         ]
     };
@@ -1484,4 +1486,45 @@ PInst == LET I(Len) == INSTANCE SeqM WITH N <- Len
     };
     assert_eq!(pinst.params, ["Len$0"]);
     assert_eq!(pinst.subs, vec![("N".to_string(), id("Len$0"))]);
+}
+
+#[test]
+fn same_named_instance_copies_keep_their_own_substitution_scope() {
+    use lower::InstanceRole;
+    let copies = ["VARIABLE v", ""].map(|decl| {
+        let module = lower_src(&format!("---- MODULE Test ----\n{decl}\nN == TRUE\n====\n"));
+        let instance = Instance {
+            name: "I".into(),
+            params: Vec::new(),
+            module: "Test".into(),
+            subs: Vec::new(),
+            local: true,
+        };
+        lower::expand(&instance, &[module]).unwrap().defs.remove(0)
+    });
+    assert_eq!(copies[0].name, "I!N");
+    assert_eq!(copies[1].name, "I!N");
+    assert_eq!(copies[0].instance, InstanceRole::SubstitutedCopy);
+    assert_eq!(copies[1].instance, InstanceRole::Plain);
+}
+
+#[test]
+fn nested_instance_preserves_substitution_bindings() {
+    use lower::InstanceRole;
+    let inner = lower_src("---- MODULE Test ----\nCONSTANT c\nA == c\n====\n");
+    let mut outer = lower_src("---- MODULE Test ----\nCONSTANT x\n====\n");
+    let inst = |name: &str, param: &str, value| Instance {
+        name: name.into(),
+        params: Vec::new(),
+        module: "Test".into(),
+        subs: vec![(param.into(), value)],
+        local: true,
+    };
+    outer.defs = lower::expand(&inst("J", "c", id("x")), &[inner])
+        .unwrap()
+        .defs;
+    let out = lower::expand(&inst("I", "x", Ast::Num(1)), &[outer]).unwrap();
+    assert_eq!(out.defs[1].name, "I!J!__sub_c");
+    assert_eq!(out.defs[1].instance, InstanceRole::Substitution);
+    assert_eq!(out.defs[2].instance, InstanceRole::SubstitutedCopy);
 }

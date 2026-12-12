@@ -185,6 +185,14 @@ impl Fault {
         }
     }
 
+    /// A runtime exception wrapped by TLC while forcing a value
+    pub fn wrapped(self) -> Self {
+        match self.demote_module() {
+            Fault::Assert(m) | Fault::Sourced(m) => Fault::Eval(m),
+            other => other,
+        }
+    }
+
     /// The message.
     pub fn message(&self) -> &str {
         match self {

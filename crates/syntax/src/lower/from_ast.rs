@@ -472,6 +472,7 @@ impl Lowerer<'_> {
                         body: e.clone(),
                         in_recursive: false,
                         origin: None,
+                        instance: Default::default(),
                     }));
                     self.add_selections(&Target::statement(n, expr), false, out)?;
                 }
@@ -494,6 +495,7 @@ impl Lowerer<'_> {
                         body,
                         in_recursive: false,
                         origin: None,
+                        instance: Default::default(),
                     }));
                     self.add_selections(&Target::statement(n, e), false, out)?;
                 }
@@ -559,6 +561,7 @@ impl Lowerer<'_> {
                 body: self.expr(body)?,
                 in_recursive,
                 origin: None,
+                instance: Default::default(),
             })]),
             DefKind::Fcn { bounds, body } => {
                 let bounds = self.bounds(bounds)?;
@@ -1029,6 +1032,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
                     body: nth(&part(j), i),
                     in_recursive: false,
                     origin: None,
+                    instance: Default::default(),
                 }));
             }
         } else {
@@ -1039,6 +1043,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
                 body: part(j),
                 in_recursive: false,
                 origin: None,
+                instance: Default::default(),
             }));
         }
     }
@@ -1064,6 +1069,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
             body: app_body,
             in_recursive: false,
             origin: None,
+            instance: Default::default(),
         }),
         Rc::new(Def {
             name,
@@ -1072,6 +1078,7 @@ fn function_def(name: String, bounds: Vec<Bound>, body: Ast, in_recursive: bool)
             body: whole,
             in_recursive,
             origin: None,
+            instance: Default::default(),
         }),
     ]
 }

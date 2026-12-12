@@ -18,6 +18,7 @@
 //! Java hash map's order, a value the Java holds as a function where an equal tuple or
 //! record would pass) the operator is refused with the reason
 
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
 
@@ -28,7 +29,7 @@ use crate::eval::{
 use crate::ir::{Bi, Expr, PathEl};
 use crate::level::{self, Level, LevelSemantics, Outer};
 use crate::load::RecordOrder;
-use crate::value::{Atom, Budget, Dom, Lazy, Value, eq};
+use crate::value::{Atom, Budget, Dom, Lazy, Value, cmp, eq, fun_sorted};
 use crate::{cbor, formats};
 
 /// Whether a check may change what lies outside the spec: write files and start processes,
@@ -579,6 +580,17 @@ impl<'p> Machine<'p> {
             Java::CausalOrder => return self.causal_order(args, env, cx),
             Java::AssertError => return self.assert_error(args, env, cx),
             Java::TlcDefer => return Ok(Value::TRUE),
+            // IsABag inspects only the counts. TLC does not normalize a sum's keys
+            // until a caller uses the result as a function
+            Java::IsABag
+                if let [Expr::Builtin(Bi::Java(Java::BagCup), operands)] = args
+                    && let [left, right] = operands.as_slice() =>
+            {
+                let left = self.eval(left, env, cx)?;
+                let right = self.eval(right, env, cx)?;
+                merge_bags(&left, &right, self.budget())?;
+                return Ok(Value::TRUE);
+            }
             Java::TlcCache => return self.tlc_cache(args, env, cx),
             Java::PickSuccessor => return self.pick_successor(args, env, cx),
             Java::ToTrace => return self.to_trace_arg(args, env, cx),
@@ -805,20 +817,8 @@ impl<'p> Machine<'p> {
                 Ok(Value::Int(total))
             }
             (Java::BagCup, [left, right]) => {
-                if !is_a_bag(left, budget)? || !is_a_bag(right, budget)? {
-                    return Err(not_a_bag());
-                }
-                let mut entries = left.graph(budget)?.ok_or_else(not_a_bag)?;
-                'merge: for (key, count) in right.graph(budget)?.ok_or_else(not_a_bag)? {
-                    for (other, current) in &mut entries {
-                        if eq(&key, other, budget)? {
-                            *current = Value::Int(add_counts(current.as_int()?, count.as_int()?)?);
-                            continue 'merge;
-                        }
-                    }
-                    budget.push(&mut entries, (key, count))?;
-                }
-                Value::fun(entries, Dom::Listed, budget)
+                let entries = merge_bags(left, right, budget)?;
+                Value::merged_function(entries, budget)
             }
             (Java::IsInjective, [v]) => is_injective(v, budget).map(Value::Bool),
             (Java::TlcFp, [v]) => {
@@ -2795,7 +2795,7 @@ impl<'p> Machine<'p> {
                 crate::value::Lazy::FunSet(dom, rng) => {
                     let keys = dom.members(budget)?;
                     if keys.is_empty() {
-                        return Ok(Value::empty_seq());
+                        return fun_sorted(Vec::new(), Dom::of(dom), budget);
                     }
                     let mut pairs = Vec::with_capacity(keys.len());
                     for k in keys.iter() {
@@ -3201,6 +3201,43 @@ fn expr_mentions_op_with_env<'p>(
     }
 }
 
+/// The positive entries of a bag sum, before TLC normalizes its domain
+fn merge_bags(left: &Value, right: &Value, budget: Budget<'_>) -> R<Vec<(Value, Value)>> {
+    if !is_a_bag(left, budget)? || !is_a_bag(right, budget)? {
+        return Err(not_a_bag());
+    }
+    // graph keys are distinct and already in TLC order
+    let mut left = left
+        .graph(budget)?
+        .ok_or_else(not_a_bag)?
+        .into_iter()
+        .peekable();
+    let mut right = right
+        .graph(budget)?
+        .ok_or_else(not_a_bag)?
+        .into_iter()
+        .peekable();
+    let mut entries = Vec::new();
+    while let (Some((a, _)), Some((b, _))) = (left.peek(), right.peek()) {
+        // TLC calls equals on the right key. Conversion can fail on
+        // that side alone, for example a lazy key and a model value
+        let entry = match cmp(b, a, budget)? {
+            Ordering::Greater => left.next().unwrap(),
+            Ordering::Less => right.next().unwrap(),
+            Ordering::Equal => {
+                let (key, l) = left.next().unwrap();
+                let (_, r) = right.next().unwrap();
+                (key, Value::Int(add_counts(l.as_int()?, r.as_int()?)?))
+            }
+        };
+        budget.push(&mut entries, entry)?;
+    }
+    for entry in left.chain(right) {
+        budget.push(&mut entries, entry)?;
+    }
+    Ok(entries)
+}
+
 fn not_a_bag() -> Fault {
     Fault::module("expected a bag of positive counts")
 }
@@ -3446,7 +3483,7 @@ fn unrank_value(s: &Value, idx: u128, budget: Budget<'_>) -> R<Value> {
             crate::value::Lazy::FunSet(dom, rng) => {
                 let keys = dom.members(budget)?;
                 if keys.is_empty() {
-                    return Ok(Value::empty_seq());
+                    return fun_sorted(Vec::new(), Dom::of(dom), budget);
                 }
                 let Some(LazyCard::Exact(c_rng)) = lazy_card_u128(rng, budget)? else {
                     return Err(Fault::eval(

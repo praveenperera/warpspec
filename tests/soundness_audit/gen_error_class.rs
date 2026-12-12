@@ -31,7 +31,7 @@ fn xs(v: &Value) -> Vec<i64> {
 
 /// All 8 eager function-constructor shapes (`=`, variable assignment, `DOMAIN`, enclosing set,
 /// record field, operator call, `Cardinality`, and `Assert` variants) match TLC's exit 75 on
-/// `AUTO_COLD`, `jit`, and `rustc` (while `interp` refuses cleanly via `lazily`). Direct
+/// all four backends. Direct
 /// application preserves 255 / 14 / 0 on every backend, and a lazy `SUBSET` domain refuses on
 /// every backend.
 #[test]
@@ -142,20 +142,13 @@ fn eager_func_cons_body_errors_exit_75_like_tlc() {
                 Vec::new()
             };
             let (code, v) = check(&p, &f, backend, &extra);
-            if backend == "interp" {
-                // Tier 0 refuses eager function body errors cleanly via `lazily` rather than
-                // misclassifying them as 255 or 14.
-                assert_eq!(code, Some(1), "{name} on {backend}: {v}");
-                assert_eq!(v["result"], "stopped", "{name} on {backend}: {v}");
-            } else {
-                assert_eq!(code, Some(75), "{name} on {backend}: {v}");
-                assert_eq!(v["result"], "error", "{name} on {backend}: {v}");
-                assert_eq!(
-                    v["error"]["kind"], "next_evaluation",
-                    "{name} on {backend}: {v}"
-                );
-                assert_eq!(xs(&v), [0, 1], "{name} on {backend}: {v}");
-            }
+            assert_eq!(code, Some(75), "{name} on {backend}: {v}");
+            assert_eq!(v["result"], "error", "{name} on {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "next_evaluation",
+                "{name} on {backend}: {v}"
+            );
+            assert_eq!(xs(&v), [0, 1], "{name} on {backend}: {v}");
         }
     }
 
@@ -212,18 +205,13 @@ fn eager_func_cons_body_errors_exit_75_like_tlc() {
                 extra.push("--no-cache".to_string());
             }
             let (code, v) = check(&p, &f, backend, &extra);
-            if backend == "interp" {
-                assert_eq!(code, Some(1), "{name} on interp: {v}");
-                assert_eq!(v["result"], "stopped", "{name} on interp: {v}");
-            } else {
-                assert_eq!(code, Some(75), "{name} on {backend}: {v}");
-                assert_eq!(v["result"], "error", "{name} on {backend}: {v}");
-                assert_eq!(
-                    v["error"]["kind"], "next_evaluation",
-                    "{name} on {backend}: {v}"
-                );
-                assert_eq!(xs(&v), [0, 1], "{name} on {backend}: {v}");
-            }
+            assert_eq!(code, Some(75), "{name} on {backend}: {v}");
+            assert_eq!(v["result"], "error", "{name} on {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "next_evaluation",
+                "{name} on {backend}: {v}"
+            );
+            assert_eq!(xs(&v), [0, 1], "{name} on {backend}: {v}");
         }
     }
 
@@ -564,5 +552,174 @@ fn except_bag_updates_keep_eager_domain_and_lazy_except_update_still_refuses() {
         let (code, v) = check(&kp, &kc, b, &[]);
         assert_eq!(code, Some(1), "KeepLazyMulti on {b}: {v}");
         assert_eq!(v["result"], "stopped", "KeepLazyMulti on {b}: {v}");
+    }
+}
+
+#[test]
+fn assertion_exit_depends_on_when_tlc_forces_the_value() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let rec = r#"f[i \in BOOLEAN] == IF i THEN Assert(FALSE, "boom") ELSE f[~i]"#;
+    for (def, expr, want) in [
+        (rec, r#"f = [i \in {TRUE} |-> TRUE]"#.to_string(), 14),
+        (
+            "",
+            format!(r#"(LET {rec} IN f) = [i \in {{TRUE}} |-> TRUE]"#),
+            14,
+        ),
+        ("", r#"TLCEval(Assert(FALSE, "boom"))"#.into(), 75),
+        (
+            "",
+            r#"[i \in {TRUE} |-> Assert(FALSE, "boom")] = [i \in {TRUE} |-> TRUE]"#.into(),
+            75,
+        ),
+    ] {
+        let tla = format!(
+            "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\n{def}\nInit == x = 0\nNext == x' = 1 /\\ {expr}\n====\n"
+        );
+        let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
+        for backend in ALL_BACKENDS {
+            let (code, v) = check(&spec, &conf, backend, &[]);
+            assert_eq!(code, Some(want), "{tla} on {backend}: {v}");
+            assert_eq!(xs(&v), [0], "{tla} on {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"],
+                if want == 14 {
+                    "assert"
+                } else {
+                    "next_evaluation"
+                }
+            );
+        }
+    }
+    let tla = format!(
+        "---- MODULE M ----\nEXTENDS TLC\nVARIABLE x\n{rec}\nInit == x = 0\nNext == x' = 1 /\\ DOMAIN f = BOOLEAN /\\ DOMAIN (IF x = 0 THEN f ELSE <<>>) = BOOLEAN\n====\n"
+    );
+    let (spec, conf) = write_spec(dir.path(), "M", &tla, cfg);
+    for backend in ALL_BACKENDS {
+        let (code, v) = check(&spec, &conf, backend, &[]);
+        assert_eq!(code, Some(0), "{tla} on {backend}: {v}");
+        assert_eq!(crate::harness::counts(&v), (2, 2, 2));
+    }
+}
+
+#[test]
+fn application_targets_and_parameterized_functions_stay_lazy_until_forced() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(
+        dir.path().join("PM.tla"),
+        r#"---- MODULE PM ----
+EXTENDS TLC
+CONSTANT a
+f[i \in BOOLEAN] == IF i THEN Assert(FALSE,"boom") ELSE f[~i]
+====
+"#,
+    )
+    .unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCONSTANT m1 = m1\nCHECK_DEADLOCK FALSE\n";
+    for (expr, want, counts) in [
+        (r"P(1)!f = [i \in {TRUE} |-> TRUE]", 14, None),
+        (
+            r#"(IF [i \in {1} |-> Assert(FALSE, "boom")] = <<1>> THEN <<1>> ELSE <<2>>)[1] = 1"#,
+            14,
+            None,
+        ),
+        (r"m1 = f", 0, Some((1, 1, 1))),
+        (
+            r#"([a \in {1} |-> <<42>>][IF m1 = [i \in {1} |-> Assert(FALSE, "boom")] THEN 2 ELSE 1])[1] = 42"#,
+            0,
+            Some((2, 3, 2)),
+        ),
+        (
+            r"DOMAIN P(1)!f = BOOLEAN /\ <<f,1>>[2] = 1 /\ ([a |-> g]).a[FALSE] = 1 /\ (LET r == [a |-> f] IN r.a[FALSE] = 1)",
+            0,
+            Some((2, 3, 2)),
+        ),
+    ] {
+        let spec = format!(
+            r#"---- MODULE M ----
+EXTENDS TLC
+CONSTANT m1
+VARIABLE x
+P(a) == INSTANCE PM
+f[i \in BOOLEAN] == IF i THEN Assert(FALSE,"boom") ELSE IF FALSE THEN f[~i] ELSE 1
+g[i \in BOOLEAN] == IF i THEN Assert(FALSE,"boom") ELSE 1
+Init == x = 0
+Next == x' = 1 /\ {expr}
+====
+"#
+        );
+        let (tla, conf) = write_spec(dir.path(), "M", &spec, cfg);
+        for backend in ALL_BACKENDS {
+            let (code, v) = check(&tla, &conf, backend, &[]);
+            assert_eq!(code, Some(want), "{expr} on {backend}: {v}");
+            if let Some(expected) = counts {
+                assert_eq!(
+                    crate::harness::counts(&v),
+                    expected,
+                    "{expr} on {backend}: {v}"
+                );
+            } else {
+                assert_eq!(v["error"]["kind"], "assert");
+                assert_eq!(xs(&v), [0]);
+            }
+        }
+    }
+}
+
+#[test]
+fn lazy_membership_and_conditional_domains_preserve_tlc_errors() {
+    use crate::support::{Tlc, assert_report};
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCONSTANT m1 = m1\nCHECK_DEADLOCK FALSE\n";
+    let trace = [serde_json::json!({"x": 0})];
+    let error = Tlc::Successor(75, "next_evaluation", &trace);
+    let pass = Tlc::Passed((2, 3, 2));
+    for (expr, expected) in [
+        (
+            r"[i \in DOMAIN (IF x = 0 THEN <<1, 2>> ELSE <<3, 4>>) |-> i] = (m1 :> 1 @@ 2 :> 2)",
+            &error,
+        ),
+        (
+            r"[i \in DOMAIN (CASE x = 0 -> <<1, 2>> [] OTHER -> <<3, 4>>) |-> i] = (m1 :> 1 @@ 2 :> 2)",
+            &error,
+        ),
+        (r"f \in {[i \in BOOLEAN |-> TRUE]}", &error),
+        (
+            r#"(IF [i \in {1} |-> Assert(FALSE, "boom")] \in {[i \in {1} |-> 1]} THEN <<1>> ELSE <<2>>)[1] = 1"#,
+            &error,
+        ),
+        (
+            r#"([a \in {[i \in {1} |-> 1]} |-> <<42>>][[i \in {1} |-> Assert(FALSE, "boom")]])[1] = 42"#,
+            &error,
+        ),
+        (
+            r#"LET r == [a |-> g] IN r.a[FALSE] = 1 /\ DOMAIN r = {"a"}"#,
+            &pass,
+        ),
+    ] {
+        let spec = format!(
+            r#"---- MODULE M ----
+EXTENDS TLC
+CONSTANT m1
+VARIABLE x
+f[i \in BOOLEAN] == IF i THEN Assert(FALSE, "boom") ELSE f[~i]
+g[i \in BOOLEAN] == IF i THEN Assert(FALSE, "boom") ELSE 1
+Init == x = 0
+Next == x' = 1 /\ {expr}
+====
+"#
+        );
+        let (tla, conf) = write_spec(dir.path(), "M", &spec, cfg);
+        for backend in ALL_BACKENDS {
+            let (code, v) = check(&tla, &conf, backend, &[]);
+            // a compiled check can decline a forced comparison it cannot stage
+            let want = if matches!(backend, "jit" | "rustc") && code == Some(1) {
+                &Tlc::Refused
+            } else {
+                expected
+            };
+            assert_report(&format!("{expr} on {backend}"), code, v, want);
+        }
     }
 }

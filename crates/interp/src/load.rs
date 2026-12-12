@@ -878,8 +878,6 @@ fn load_inner(
         apart: Apart::new(),
         substitutions: HashSet::new(),
         instance_params: HashMap::new(),
-        let_inst_subs: HashSet::new(),
-        let_substituted_copies: HashSet::new(),
     };
     if !cfg.possible.is_empty() {
         load_module(&mut scope, POSSIBLE_MODULE, &mut out)?;
@@ -889,8 +887,6 @@ fn load_inner(
     let apart = scope.apart;
     let substitutions = scope.substitutions;
     let instance_params = scope.instance_params;
-    let let_inst_subs = scope.let_inst_subs;
-    let let_substituted_copies = scope.let_substituted_copies;
     let scopes = Scopes::new(&sources, &standard_mods, checked.root());
     // Follow TLC's per-declaration scoping for unscoped cfg overrides: an INSTANCE copy's
     // internal reference reads the override exactly when it stands for the root's declaration
@@ -1005,8 +1001,6 @@ fn load_inner(
     loader.proof = checked.sources().iter().any(|f| PROOF.contains(&&*f.name));
     loader.sany_levels = sany_levels(&checked);
     loader.substitutions = substitutions;
-    loader.let_inst_subs = let_inst_subs;
-    loader.let_substituted_copies = let_substituted_copies;
     loader.parsed = parsed_modules(&checked);
     let mut prog = loader.finish(&cfg, opts, &fresh)?;
     if interner_names.is_none()
@@ -1088,11 +1082,6 @@ struct LoadScope<'s> {
     substitutions: HashSet<String>,
     /// Leading parameter count of each parameterized INSTANCE copy, by (module, def name)
     instance_params: HashMap<(String, String), usize>,
-    /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
-    let_inst_subs: HashSet<String>,
-    /// Names of `LET` `INSTANCE` expanded definitions whose instantiated module declares
-    /// constants or variables (which TLC wraps in a `SubstInNode` and does not split as actions)
-    let_substituted_copies: HashSet<String>,
 }
 
 /// Which names of the loaded modules do not mean what they say in the one namespace
@@ -1132,6 +1121,7 @@ fn load_module(scope: &mut LoadScope<'_>, name: &str, out: &mut Vec<Module>) -> 
                     op_arity: vec![],
                     body: d.body.clone(),
                     in_recursive: d.in_recursive,
+                    instance: d.instance,
                     origin: d.origin.clone(),
                 })
             })
@@ -1379,9 +1369,6 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                     return Ast::Let(Vec::new(), Box::new(body));
                 };
                 let has_vars = group.iter().any(|g| !g.variables.is_empty());
-                let substitutes = group
-                    .iter()
-                    .any(|g| !g.constants.is_empty() || !g.variables.is_empty());
                 let expanded = if inst.params.is_empty() {
                     lower::expand(&inst, group)
                 } else if has_vars {
@@ -1395,14 +1382,6 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                             && (has_enabled_or_fairness(&body)
                                 || x.defs.iter().any(|d| has_enabled_or_fairness(&d.body)))) =>
                     {
-                        for d in x.defs.iter().take(inst.subs.len()) {
-                            scope.let_inst_subs.insert(d.name.clone());
-                        }
-                        if substitutes {
-                            for d in x.defs.iter().skip(inst.subs.len()) {
-                                scope.let_substituted_copies.insert(d.name.clone());
-                            }
-                        }
                         Ast::Let(x.defs, Box::new(body))
                     }
                     _ => {
@@ -1458,6 +1437,7 @@ fn expand_let_instances(scope: &mut LoadScope<'_>, m: &mut Module) {
                 op_arity: cleaned.op_arity,
                 in_recursive: cleaned.in_recursive,
                 body: walk(scope, &mut groups, &cleaned.body),
+                instance: cleaned.instance,
                 origin: cleaned.origin,
             })
         })
@@ -1610,6 +1590,7 @@ fn follow_internal_refs(
                         op_arity: d.op_arity.clone(),
                         body,
                         in_recursive: d.in_recursive,
+                        instance: d.instance,
                         origin: d.origin.clone(),
                     });
                 }
@@ -1745,11 +1726,6 @@ struct Loader<'a> {
     proof: bool,
     /// The definitions an INSTANCE expansion makes for its substitutions
     substitutions: HashSet<String>,
-    /// Names of `WITH` substitution `LET` definitions expanded from a `LET` `INSTANCE`
-    let_inst_subs: HashSet<String>,
-    /// Names of `LET` `INSTANCE` expanded definitions whose instantiated module declares
-    /// constants or variables
-    let_substituted_copies: HashSet<String>,
     standard: StandardScope,
     interner: Interner,
     /// SANY's level of each zero-argument definition, by the loaded module it is in scope of
@@ -1820,8 +1796,6 @@ impl<'a> Loader<'a> {
             shared: HashMap::new(),
             proof: false,
             substitutions: HashSet::new(),
-            let_inst_subs: HashSet::new(),
-            let_substituted_copies: HashSet::new(),
             standard,
             interner,
             sany_levels: HashMap::new(),
@@ -2491,6 +2465,7 @@ impl<'a> Loader<'a> {
             op_arity: of.op_arity.clone(),
             body: of.body.clone(),
             in_recursive: of.in_recursive,
+            instance: of.instance,
             origin: of.origin.clone(),
         };
         self.defs.push(Rc::new(d));
@@ -2784,6 +2759,7 @@ impl<'a> Loader<'a> {
                                         op_arity: d.op_arity.clone(),
                                         in_recursive: d.in_recursive,
                                         body: replace_self_whole(&d.body, target, name),
+                                        instance: d.instance,
                                         origin: d.origin.clone(),
                                     })
                                 }
@@ -2912,6 +2888,7 @@ impl<'a> Loader<'a> {
                                 op_arity: app.op_arity.clone(),
                                 in_recursive: app.in_recursive,
                                 body: new_body,
+                                instance: app.instance,
                                 origin: app.origin.clone(),
                             }),
                         )
@@ -2953,8 +2930,6 @@ impl<'a> Loader<'a> {
             skipped: &self.skipped,
             interner: &self.interner,
             fresh: &fresh_scopes,
-            let_inst_subs: &self.let_inst_subs,
-            let_substituted_copies: &self.let_substituted_copies,
         };
         let g = Globals {
             library: &self.standard.library,
@@ -2970,8 +2945,6 @@ impl<'a> Loader<'a> {
             skipped: &self.skipped,
             interner: &self.interner,
             fresh: &fresh_scopes,
-            let_inst_subs: &self.let_inst_subs,
-            let_substituted_copies: &self.let_substituted_copies,
         };
         // each definition, then each copy an instance's ENABLED reads its variables apart in
         let compiled = (0..self.defs.len()).map(|id| (id, None)).chain(
@@ -3060,8 +3033,7 @@ impl<'a> Loader<'a> {
             .iter()
             .enumerate()
             .map(|(i, op)| {
-                if op.params.is_empty()
-                    && matches!(op.body, Expr::FuncCons(..))
+                if matches!(op.body, Expr::FuncCons(..))
                     && let Some(&app_id) =
                         self.index
                             .get(&format!("{}{}", op.name, lower::FUNCTION_APP))
@@ -3092,7 +3064,7 @@ impl<'a> Loader<'a> {
                 && !java_clean_ids.contains(&(i as OpId))
                 && (self.copied[i] || !fresh.contains(&self.origins[i].0));
             op.kept = keepable && !op.rec_fn;
-            op.kept_rec_dom = keepable && op.rec_fn;
+            op.kept_rec_dom = keepable && op.rec_fn && op.params.is_empty();
             // a substitution by a variable, or by a constant, costs less to read than to keep
             op.subst = (!op.constant
                 && op.params.is_empty()
@@ -3127,16 +3099,12 @@ impl<'a> Loader<'a> {
                 ));
             }
         }
-        if !self.let_inst_subs.is_empty() {
-            for op in &mut ops {
-                refuse_effectful_let_inst_subs(&mut op.body, &effectful);
-            }
+        for op in &mut ops {
+            refuse_effectful_let_inst_subs(&mut op.body, &effectful);
         }
         let top = |a: &Ast| {
             let mut e = Compiler::new(&g).top(a);
-            if !self.let_inst_subs.is_empty() {
-                refuse_effectful_let_inst_subs(&mut e, &effectful);
-            }
+            refuse_effectful_let_inst_subs(&mut e, &effectful);
             e
         };
         let level = |e: &Expr| crate::level::bound(&ops, e, &None);
@@ -5438,7 +5406,8 @@ fn refuse_effectful_let_inst_subs(e: &mut Expr, effectful: &[bool]) {
     }
     if let Expr::Let(g, _) = e {
         for d in &mut g.defs {
-            if d.inst_sub && reaches_effect(&d.body, effectful) {
+            if d.instance == lower::InstanceRole::Substitution && reaches_effect(&d.body, effectful)
+            {
                 d.body =
                     Expr::Unsupported("an effectful WITH substitution in a LET INSTANCE".into());
             }

@@ -490,6 +490,22 @@ fn dump_keeps_binding_identity_across_files() {
 }
 
 #[test]
+fn selector_lambda_keeps_the_imported_parameter_location() {
+    let spec = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../specs/regress/Selectors.tla");
+    let checked = check_file(&spec, &Library::new(Vec::new()));
+    let dump = checked.dump().expect("accepted");
+    let lambda = dump
+        .iter()
+        .find(|line| line.contains("originalOperator UserDefinedOpKind:LAMBDA@48:10"))
+        .unwrap();
+    assert!(lambda.contains("(body (SubstInNode"));
+    assert_eq!(
+        lambda.matches("FormalParamNode:b@SelectorsM:11:12").count(),
+        2
+    );
+}
+
+#[test]
 fn local_instance_copies_start_at_local() {
     // SANY gives the definitions a LOCAL INSTANCE copies the location of the whole statement,
     // LOCAL included, as its XMLExporter output for this module shows

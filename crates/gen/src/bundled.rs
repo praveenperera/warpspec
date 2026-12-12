@@ -356,6 +356,7 @@ pub fn refuse_modified_java(m: &mut Module, differs: &[&str]) {
                     vec![Ast::Str(format!("{}!{}", m.name, d.name))],
                 ),
                 in_recursive: d.in_recursive,
+                instance: d.instance,
                 origin: d.origin.clone(),
             });
         }
@@ -711,6 +712,7 @@ pub fn lower_overrides(m: &mut Module) {
             op_arity: d.op_arity.clone(),
             body,
             in_recursive: d.in_recursive,
+            instance: d.instance,
             origin: d.origin.clone(),
         });
     }
@@ -745,6 +747,7 @@ pub(crate) fn refuse_qualified_natives(m: &mut Module, uses: &Uses) {
                     vec![Ast::Str(format!("{om}!{on}"))],
                 ),
                 in_recursive: d.in_recursive,
+                instance: d.instance,
                 origin: d.origin.clone(),
             });
         }
@@ -769,6 +772,7 @@ pub fn refuse_let_nullary_overrides(m: &mut Module) {
                 op_arity: d.op_arity.clone(),
                 body: Ast::Apply(QUALIFIED_NATIVE.into(), vec![Ast::Str(name.clone())]),
                 in_recursive: d.in_recursive,
+                instance: d.instance,
                 origin: d.origin.clone(),
             });
         }

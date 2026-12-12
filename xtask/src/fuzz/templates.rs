@@ -367,7 +367,7 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
         }
     }
     let mut cfg_invs = vec!["TypeOK".to_string()];
-    let bag_case = match rng.below(16) {
+    let extra_check = match rng.below(16) {
         0 => Some((
             "nested_bags",
             "---- MODULE Bags ----\nIsABag(B) == FALSE\n====\nINSTANCE Bags",
@@ -382,11 +382,22 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
         3 => Some((
             "bag_total",
             "INSTANCE Bags",
-            "BagCardinality(<<n>> (+) <<1>>) = n + 1",
+            "BagCardinality(<<n + 1>> (+) <<1>>) = n + 2",
+        )),
+        4 => Some((
+            "bag_subsets",
+            "INSTANCE Bags",
+            r#"Cardinality(SubBag([a \in {"S"} |-> n + 1])) = n + 2"#,
+        )),
+        5 => Some(("evaluated_assert", "", r#"TLCEval(Assert(n < 2, "limit"))"#)),
+        6 => Some((
+            "recursive_assert",
+            r#"F[i \in BOOLEAN] == IF i THEN Assert(n < 2, "limit") ELSE F[~i]"#,
+            r#"F = [i \in BOOLEAN |-> TRUE]"#,
         )),
         _ => None,
     };
-    if let Some((feature, module, predicate)) = bag_case {
+    if let Some((feature, module, predicate)) = extra_check {
         features.insert(feature);
         let _ = writeln!(body, "{module}\nBagCheck == n >= 0 /\\ {predicate}");
         cfg_invs.push("BagCheck".into());
@@ -1634,6 +1645,9 @@ mod tests {
             "bare_bags",
             "bag_lookup",
             "bag_total",
+            "bag_subsets",
+            "evaluated_assert",
+            "recursive_assert",
         ] {
             assert!(o.contains(f), "override never reaches {f}");
         }
