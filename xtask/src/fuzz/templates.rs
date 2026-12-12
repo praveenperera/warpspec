@@ -33,7 +33,8 @@
 //! - `tlcget-key`: `TLCGet` of an argument that is no string or nonnegative integer, constant
 //!   or drawn from the state, in an invariant on a kept or a pruned successor, a CONSTRAINT,
 //!   an ACTION_CONSTRAINT or `Init`, which TLC's `TLCGetEval` fails on, plus a POSTCONDITION
-//!   that reads a register after writing it and a constant that reads the startup default
+//!   that reads a register after writing it, startup register defaults, cached random
+//!   values, named writes and stop requests
 //! - `runtime-class-set`: a filter over a state variable's set, which TLC builds where the set
 //!   it holds is built and keeps lazy where it is not, joined with built and lazy sets under an
 //!   `IF` a cfg constant or the state decides, with pure, failing or printing predicates, then
@@ -1205,6 +1206,43 @@ fn subseq_spec(rng: &mut Rng) -> TextSpec {
 /// on it with its core EvalException before it reads any register
 fn tlcget_key_spec(rng: &mut Rng) -> TextSpec {
     let mut features = BTreeSet::from(["tlcget_key"]);
+    if rng.chance(1, 10) {
+        // the draw partitions six emissions between Init and Next. Only the
+        // split changes, so even different draws give the same total and depth
+        let (op, feature) = *rng.pick(&[("=", "startup_replay"), ("#", "startup_replay_inverse")]);
+        features.insert(feature);
+        let body = format!(
+            r#"VARIABLE x
+Pick == RandomElement(1..5)
+Init == \E i \in 1..Pick : x = 0
+Next == \E j \in (Pick + 1)..6 : UNCHANGED x
+Post == TLCGet("stats").initial {op} Pick
+"#
+        );
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &[], "POSTCONDITION Post\n", false),
+            features,
+        };
+    }
+    if rng.chance(1, 8) {
+        let (feature, setup) = *rng.pick(&[
+            (
+                "startup_named",
+                r#"Dropped == TLCSet("s:k", 3)
+ASSUME Dropped /\ TLCGet("s:k") = 3"#,
+            ),
+            ("assume_exit", r#"ASSUME TLCSet("exit", TRUE)"#),
+            ("guarded_exit", r#"ASSUME TRUE \/ TLCSet("exit", TRUE)"#),
+        ]);
+        features.insert(feature);
+        let body = format!("VARIABLE x\n{setup}\nInit == x = 0\nNext == UNCHANGED x\n");
+        return TextSpec {
+            module: wrap("", &body),
+            cfg: cfg(&[], &[], "", false),
+            features,
+        };
+    }
     if rng.chance(1, 8) {
         features.insert("startup_default");
         let expected = rng.below(2);
@@ -1870,6 +1908,11 @@ mod tests {
                 &[
                     "post_register",
                     "startup_default",
+                    "startup_named",
+                    "startup_replay",
+                    "startup_replay_inverse",
+                    "assume_exit",
+                    "guarded_exit",
                     "key_bool",
                     "key_tuple",
                     "key_negative",
