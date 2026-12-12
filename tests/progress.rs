@@ -9,16 +9,17 @@ use std::time::{Duration, Instant};
 
 use harness::{json, repo, stdout, warpspec};
 
-/// A search of Grid's 1.6 million states runs past many reports this often
+/// The compiled Grid search can finish in under 100 ms with a warm cache
+const WARM_GRID_INTERVAL: &str = "0.005";
 const INTERVAL: &str = "0.05";
 
-fn tlc(args: &[&str]) -> Output {
+fn tlc(args: &[&str], interval: &str) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
         .arg("tlc")
         .args(args)
         .env("WARPSPEC_CACHE_DIR", harness::cache_dir())
         .env("WARPSPEC_NO_GPU", "1")
-        .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
+        .env("WARPSPEC_PROGRESS_INTERVAL", interval)
         .current_dir(repo())
         .output()
         .expect("run warpspec tlc")
@@ -150,14 +151,17 @@ fn tool_reports_progress_in_tlcs_frames_and_order() {
 
 #[test]
 fn tool_reports_dfid_progress_after_the_initial_states() {
-    let out = tlc(&[
-        "-tool",
-        "-workers",
-        "1",
-        "-dfid",
-        "90",
-        "tests/specs/tlc/Grid",
-    ]);
+    let out = tlc(
+        &[
+            "-tool",
+            "-workers",
+            "1",
+            "-dfid",
+            "90",
+            "tests/specs/tlc/Grid",
+        ],
+        INTERVAL,
+    );
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
     let f = frames(&text);
@@ -179,7 +183,10 @@ fn tool_reports_dfid_progress_after_the_initial_states() {
 
 #[test]
 fn plain_tlc_prints_progress_lines_before_the_verdict() {
-    let out = tlc(&["-workers", "1", "tests/specs/tlc/Grid"]);
+    let out = tlc(
+        &["-workers", "1", "tests/specs/tlc/Grid"],
+        WARM_GRID_INTERVAL,
+    );
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
     let lines: Vec<&str> = text.lines().collect();
@@ -211,7 +218,7 @@ fn check_shows_progress_on_stderr_unless_json_or_quiet() {
     ];
     let run = |extra: &[&str]| {
         warpspec(&[&args[..], extra].concat())
-            .env("WARPSPEC_PROGRESS_INTERVAL", INTERVAL)
+            .env("WARPSPEC_PROGRESS_INTERVAL", WARM_GRID_INTERVAL)
             .output()
             .expect("run warpspec check")
     };

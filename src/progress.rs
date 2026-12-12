@@ -483,6 +483,16 @@ impl Cadence {
             _ => default,
         }
     }
+
+    /// A new search or its first counts may arrive before the next scheduled report
+    fn wait(self, remaining: Option<Duration>) -> Duration {
+        let poll = MAX_POLL.min(self.first).min(self.every);
+        // always sleep, even if rendering overran the interval or it rounded to zero
+        remaining
+            .unwrap_or(poll)
+            .min(poll)
+            .max(Duration::from_micros(1))
+    }
 }
 
 /// Runs the background thread that shows progress, until it drops
@@ -500,8 +510,8 @@ struct Thread {
     done: bool,
 }
 
-/// How often the thread looks for a search that has started
-const POLL: Duration = Duration::from_millis(100);
+/// Longest wait to notice a change of search
+const MAX_POLL: Duration = Duration::from_millis(100);
 /// How long dropping a reporter waits for its thread's last write before leaving it behind
 const FINISH_WAIT: Duration = Duration::from_millis(500);
 
@@ -522,9 +532,8 @@ impl Reporter {
                 let mut reported = None;
                 let mut notified = false;
                 loop {
-                    let wait = due.map_or(POLL, |d| {
-                        d.saturating_duration_since(Instant::now()).min(POLL)
-                    });
+                    let wait =
+                        cadence.wait(due.map(|d| d.saturating_duration_since(Instant::now())));
                     let (lock, cv) = &*flag;
                     let t = lock.lock().unwrap_or_else(PoisonError::into_inner);
                     let (t, _) = cv
@@ -556,7 +565,7 @@ impl Reporter {
                     }
                     // the stopped search's counts are not progress while its trace is built
                     if paused {
-                        due = Some(Instant::now() + POLL);
+                        due = None;
                         continue;
                     }
                     let first = started + cadence.first;
@@ -570,7 +579,7 @@ impl Reporter {
                         continue;
                     }
                     let Some(snap) = latest else {
-                        due = Some(now + POLL);
+                        due = None;
                         continue;
                     };
                     let header = header.unwrap_or_else(|| Header::of(&Draft::new(None)));
@@ -869,6 +878,22 @@ mod tests {
         assert_eq!(grouped(999), "999");
         assert_eq!(grouped(1000), "1,000");
         assert_eq!(grouped(11_513_569), "11,513,569");
+    }
+
+    #[test]
+    fn polling_respects_short_intervals_and_earlier_deadlines() {
+        let default = Cadence {
+            first: Duration::from_secs(2),
+            every: Duration::from_secs(10),
+        };
+        assert_eq!(default.wait(None), Duration::from_millis(100));
+        let short = Cadence::with_override(default, Some("0.005"));
+        // no deadline until a search has counts, or a stale deadline from its predecessor
+        assert_eq!(short.wait(None), Duration::from_millis(5));
+        assert_eq!(short.wait(Some(default.every)), Duration::from_millis(5));
+        let sooner = Duration::from_millis(2);
+        assert_eq!(short.wait(Some(sooner)), sooner);
+        assert!(!short.wait(Some(Duration::ZERO)).is_zero());
     }
 
     #[test]
