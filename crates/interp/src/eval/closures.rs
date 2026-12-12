@@ -1,11 +1,10 @@
 //! Trace the values that survive a simulation trace, including cycles through LET memos
 
-use super::{Binding, Cached, CachedEnv, Closure, Env, Frame, Machine, Memo, SnapCtx, SnapSt};
+use super::{Binding, Cached, CachedEnv, Closure, Env, Machine, Memo, SnapCtx, SnapSt};
 use crate::error::{Fault, R};
 use crate::live::ResolvedProps;
-use crate::memory::{BudgetedVec, Gate};
+use crate::memory::{BudgetedTable, BudgetedVec, Gate};
 use crate::value::{Budget, Items, Lazy, LazyFilterId, LazyFunId, Origin, Value};
-use std::collections::HashSet;
 use std::ops::Index;
 use std::rc::Rc;
 
@@ -67,20 +66,49 @@ enum Handle {
     Filter(LazyFilterId),
 }
 
+/// The allocations a walk has met, by address, admitted against the check's memory
+#[derive(Default)]
+struct Visited(BudgetedTable<usize>);
+
+impl Visited {
+    /// Allocations are aligned, so the low bits of an address carry nothing: fold the high
+    /// bits of the product down, where the table picks its bucket
+    fn hash(addr: &usize) -> u64 {
+        let h = (*addr as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^ (h >> 32)
+    }
+
+    /// Whether `ptr`'s allocation is met for the first time
+    fn first<T>(&mut self, ptr: *const T, gate: &Gate) -> R<bool> {
+        let addr = ptr.addr();
+        let h = Self::hash(&addr);
+        if self.0.find(h, |&seen| seen == addr).is_some() {
+            return Ok(false);
+        }
+        self.0.reserve(1, Self::hash, Some(gate), || {
+            "the values live lazy closures reach".into()
+        })?;
+        self.0.insert_unique(h, addr, Self::hash);
+        Ok(true)
+    }
+}
+
 /// The closures reachable from a trace boundary's roots. Values share their entries and lazy
 /// sets, so a value nested `n` deep can reference `2^n` paths to one allocation: each shared
 /// allocation and frame is walked once, and every step counts against the time limit
-struct Reachable<'p, 'b> {
+struct Reachable<'b> {
     functions: Vec<bool>,
     filters: Vec<bool>,
     pending: BudgetedVec<Handle>,
-    frames: HashSet<*const Frame<'p>>,
-    /// The entries and lazy sets already walked, by allocation address
-    shared: HashSet<*const ()>,
+    /// The frames already walked
+    frames: Visited,
+    /// The entries and lazy sets already walked
+    shared: Visited,
     budget: Budget<'b>,
+    gate: &'b Gate,
 }
 
-impl<'p> Reachable<'p, '_> {
+impl Reachable<'_> {
     fn values<'a>(&mut self, values: impl IntoIterator<Item = &'a Value>) -> R<()> {
         for v in values {
             self.value(v)?;
@@ -90,14 +118,14 @@ impl<'p> Reachable<'p, '_> {
 
     /// Whether `ptr`'s allocation is met for the first time in this walk. Every root stays
     /// borrowed and nothing is freed until the walk ends, so no address is reused
-    fn first_visit<T>(&mut self, ptr: *const T) -> bool {
-        self.shared.insert(ptr.cast())
+    fn first_visit<T>(&mut self, ptr: *const T) -> R<bool> {
+        self.shared.first(ptr, self.gate)
     }
 
     /// Whether `xs` holds entries not walked yet. Empty entries are shared by every empty
     /// value and hold nothing to walk
-    fn first_items<T>(&mut self, xs: &Items<T>) -> bool {
-        !xs.is_empty() && self.first_visit(xs.as_ptr())
+    fn first_items<T>(&mut self, xs: &Items<T>) -> R<bool> {
+        Ok(!xs.is_empty() && self.first_visit(xs.as_ptr())?)
     }
 
     fn value(&mut self, v: &Value) -> R<()> {
@@ -109,19 +137,19 @@ impl<'p> Reachable<'p, '_> {
                 Ok(())
             }
             Value::Seq(xs, _) | Value::Set(xs) => {
-                if self.first_items(xs) {
+                if self.first_items(xs)? {
                     self.values(xs.iter())?;
                 }
                 Ok(())
             }
             Value::Rec(fs) => {
-                if self.first_items(fs) {
+                if self.first_items(fs)? {
                     self.values(fs.iter().map(|(_, v)| v))?;
                 }
                 Ok(())
             }
             Value::Fun(kv, _) => {
-                if self.first_items(kv) {
+                if self.first_items(kv)? {
                     for (k, v) in kv.iter() {
                         self.value(k)?;
                         self.value(v)?;
@@ -130,7 +158,7 @@ impl<'p> Reachable<'p, '_> {
                 Ok(())
             }
             Value::Lazy(l) => {
-                if self.first_visit(Rc::as_ptr(l)) {
+                if self.first_visit(Rc::as_ptr(l))? {
                     self.set(l)?;
                 }
                 Ok(())
@@ -152,13 +180,13 @@ impl<'p> Reachable<'p, '_> {
             Lazy::Product(ss) => self.values(ss),
             Lazy::RecSet(fs) => self.values(fs.iter().map(|(_, v)| v)),
             Lazy::Held(xs, base) | Lazy::FailedFilter(base, xs, _) => {
-                if self.first_items(xs) {
+                if self.first_items(xs)? {
                     self.values(xs.iter())?;
                 }
                 self.value(base)
             }
             Lazy::Unreduced(xs, _, origin) => {
-                if self.first_items(xs) {
+                if self.first_items(xs)? {
                     self.values(xs.iter())?;
                 }
                 match origin {
@@ -192,7 +220,7 @@ impl<'p> Reachable<'p, '_> {
         Ok(())
     }
 
-    fn memo(&mut self, memo: &Memo<'p>) -> R<()> {
+    fn memo(&mut self, memo: &Memo<'_>) -> R<()> {
         if let Some(kept) = memo.0.borrow().as_ref() {
             self.values(kept.seen.iter().flatten())?;
             match &kept.value {
@@ -208,10 +236,10 @@ impl<'p> Reachable<'p, '_> {
         Ok(())
     }
 
-    fn env(&mut self, env: &Env<'p>) -> R<()> {
+    fn env(&mut self, env: &Env<'_>) -> R<()> {
         let mut current = env;
         while let Some(frame) = current {
-            if !self.frames.insert(Rc::as_ptr(frame)) {
+            if !self.frames.first(Rc::as_ptr(frame), self.gate)? {
                 break;
             }
             self.budget.tick()?;
@@ -253,9 +281,10 @@ impl<'p> Machine<'p> {
             })?,
             functions: vec![false; funs.len()],
             filters: vec![false; filters.len()],
-            frames: HashSet::new(),
-            shared: HashSet::new(),
+            frames: Visited::default(),
+            shared: Visited::default(),
             budget: self.budget(),
+            gate: &self.memory,
         };
         live.values(initial.iter().flatten())?;
         // property quantifiers and LET bindings are resolved once for all traces
@@ -332,6 +361,7 @@ mod tests {
     use crate::eval::{Ctx, St, stack_for};
     use crate::live::resolve_props;
     use crate::load::{LoadMode, Options, Program, load};
+    use crate::memory::{Gate, MemoryLimit};
     use crate::value::{Cutoff, TICKS_PER_CLOCK};
     use std::cell::Cell;
     use std::path::Path;
@@ -419,5 +449,39 @@ mod tests {
         let err = m.reclaim_closures(&[vec![wide]], &props).unwrap_err();
         assert_eq!(err.message(), "evaluation passed the time limit");
         assert!(m.expired());
+    }
+
+    #[test]
+    fn closure_walk_stops_at_the_memory_cap() {
+        let prog = sim_closures();
+        let mut m = Machine::with_limits(
+            &prog,
+            Default::default(),
+            Default::default(),
+            stack_for(None),
+        );
+        let props = resolve_props(&m).unwrap_or_else(|_| panic!("SimClosures props resolve"));
+        let state = [Value::Int(0)];
+        let inv = &props.invariants[0];
+        let holds = m.eval(inv.expr, &inv.env, &Ctx::succ(None, St::Full(&state)));
+        assert!(matches!(holds, Ok(Value::Bool(true))));
+
+        // thousands of distinct tuples, each an allocation the walk must remember
+        let distinct = (0..4096)
+            .map(|i| Value::tuple(m.budget().items(vec![Value::Int(i)]).unwrap()))
+            .collect();
+        let wide = Value::tuple(m.budget().items(distinct).unwrap());
+        m.memory = Gate::with_byte_cap(MemoryLimit::default(), 16 << 10);
+        let err = m.reclaim_closures(&[vec![wide]], &props).unwrap_err();
+        assert!(
+            err.message()
+                .contains("the values live lazy closures reach"),
+            "{}",
+            err.message()
+        );
+        assert!(m.memory.stopped().is_some());
+        // a walk cut short sweeps nothing
+        assert_eq!(live_slots(&m.lazy_funs.borrow()), 4);
+        assert_eq!(live_slots(&m.lazy_filters.borrow()), 3);
     }
 }
