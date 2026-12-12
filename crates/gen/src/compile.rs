@@ -3942,3 +3942,46 @@ fn unchanged_in_next(g: &Gen, next_ast: &Ast, next_env: &Env) -> HashSet<String>
         .cloned()
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{Args, generate_nullable};
+    use clap::Parser;
+    use std::fs;
+
+    /// A second request on the same thread must read the file the first request left
+    #[test]
+    fn separate_generations_read_the_current_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path();
+        let spec = path.join("Count.tla");
+        let cfg = path.join("Count.cfg");
+        fs::write(
+            &spec,
+            r#"---- MODULE Count ----
+EXTENDS CSV
+VARIABLE x
+ASSUME CSVWrite("%s", <<CSVRecords("out.csv")>>, "out.csv")
+Init == x = 0
+Next == UNCHANGED x
+====
+"#,
+        )
+        .unwrap();
+        fs::write(&cfg, "INIT Init\nNEXT Next\n").unwrap();
+        let args = Args::parse_from([
+            "warpspec-gen",
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "out.rs",
+            "--io-dir",
+            path.to_str().unwrap(),
+        ]);
+        for expected in [vec!["0"], vec!["0", "1"]] {
+            let (_, report, _) = generate_nullable(&args).unwrap();
+            report.io.apply().unwrap();
+            let csv = fs::read_to_string(path.join("out.csv")).unwrap();
+            assert_eq!(csv.lines().collect::<Vec<_>>(), expected);
+        }
+    }
+}
