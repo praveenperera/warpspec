@@ -461,6 +461,9 @@ pub fn plan(map: &PackageMap, changes: &Changes, opts: &HandoffOpts, inputs: &Pl
     }
 
     let mut ids = Cmd::new("python3", &["scripts/check_internal_ids.py", "--files"]);
+    if opts.allow_dirty {
+        ids = ids.arg("--include-untracked");
+    }
     if inputs.has_commits {
         ids = ids
             .arg("--commit-range")
@@ -714,6 +717,16 @@ fn run_streamed(mut cmd: Command) -> Result<(Result<(), String>, String)> {
     Ok((exit, text))
 }
 
+fn run_step_outcome(root: &Path, step: &Step) -> Outcome {
+    match run_step(root, step) {
+        Ok(outcome) => outcome,
+        Err(err) => Outcome::Failed {
+            reason: format!("{err:#}"),
+            counts: None,
+        },
+    }
+}
+
 fn run_step(root: &Path, step: &Step) -> Result<Outcome> {
     Ok(match &step.kind {
         StepKind::Workflows => {
@@ -928,7 +941,7 @@ pub fn run(root: &Path, opts: &HandoffOpts) -> Result<bool> {
             Outcome::Planned
         } else {
             eprintln!("\n== {}: {}", step.label, step.shown());
-            run_step(root, step)?
+            run_step_outcome(root, step)
         };
         results.push(outcome);
     }
@@ -1384,5 +1397,46 @@ test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 431 filtered out; fi
             judge_test(Ok(()), ignored),
             Outcome::Failed { .. }
         ));
+    }
+
+    #[test]
+    fn allow_dirty_scans_untracked_files_for_internal_ids() {
+        let map = map();
+        let changes = map.group(["README.md"]);
+        let clean = plan(&map, &changes, &opts(), &INPUTS);
+        let dirty = plan(
+            &map,
+            &changes,
+            &HandoffOpts {
+                allow_dirty: true,
+                ..opts()
+            },
+            &INPUTS,
+        );
+        let ids = |p: &super::Plan| {
+            p.steps
+                .iter()
+                .find(|s| s.label == "internal ids")
+                .unwrap()
+                .shown()
+        };
+        assert!(!ids(&clean).contains("--include-untracked"));
+        assert!(ids(&dirty).contains("--include-untracked"));
+    }
+
+    #[test]
+    fn missing_binary_records_failed_outcome() {
+        let step = super::Step {
+            label: "missing tool".into(),
+            kind: StepKind::Check(super::Cmd::new(
+                "warpspec-definitely-missing-binary-xyz",
+                &[],
+            )),
+        };
+        let outcome = super::run_step_outcome(Path::new("."), &step);
+        assert!(!outcome.passed());
+        assert!(
+            matches!(outcome, Outcome::Failed { reason, counts: None } if reason.contains("starting"))
+        );
     }
 }

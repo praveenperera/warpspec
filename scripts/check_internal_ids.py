@@ -90,25 +90,29 @@ def should_scan_path(rel_path: str) -> bool:
     return Path(rel_path).suffix in SCAN_EXTENSIONS
 
 
-def scan_tracked_files() -> list[str]:
-    proc = subprocess.run(
-        ["git", "-C", str(ROOT), "ls-files", "-z"],
-        check=True,
-        capture_output=True,
-    )
+def scan_tracked_files(include_untracked: bool = False) -> list[str]:
+    cmds = [["git", "-C", str(ROOT), "ls-files", "-z"]]
+    if include_untracked:
+        cmds.append(
+            ["git", "-C", str(ROOT), "ls-files", "-z", "--others", "--exclude-standard"]
+        )
+    seen: set[str] = set()
     violations: list[str] = []
-    for raw in proc.stdout.split(b"\0"):
-        if not raw:
-            continue
-        rel = raw.decode("utf-8", errors="surrogateescape")
-        if not should_scan_path(rel):
-            continue
-        full = ROOT / rel
-        if full.is_symlink() or not full.is_file():
-            continue
-        text = full.read_text(encoding="utf-8", errors="replace")
-        for lineno, rule, token, line in scan_text(text, FILE_PATTERNS):
-            violations.append(f"{rel}:{lineno}: [{rule}] {token!r} :: {line}")
+    for cmd in cmds:
+        proc = subprocess.run(cmd, check=True, capture_output=True)
+        for raw in proc.stdout.split(b"\0"):
+            if not raw:
+                continue
+            rel = raw.decode("utf-8", errors="surrogateescape")
+            if rel in seen or not should_scan_path(rel):
+                continue
+            seen.add(rel)
+            full = ROOT / rel
+            if full.is_symlink() or not full.is_file():
+                continue
+            text = full.read_text(encoding="utf-8", errors="replace")
+            for lineno, rule, token, line in scan_text(text, FILE_PATTERNS):
+                violations.append(f"{rel}:{lineno}: [{rule}] {token!r} :: {line}")
     return violations
 
 
@@ -217,6 +221,11 @@ def main(argv: list[str]) -> int:
         help="scan tracked text files (default when no other check flag is passed)",
     )
     parser.add_argument(
+        "--include-untracked",
+        action="store_true",
+        help="also scan non-ignored untracked text files when scanning files",
+    )
+    parser.add_argument(
         "--commit-range",
         metavar="RANGE",
         help="scan commit messages in git revision range (e.g. origin/master..HEAD)",
@@ -247,7 +256,7 @@ def main(argv: list[str]) -> int:
     violations: list[str] = []
 
     if args.files or not explicit_mode:
-        violations.extend(scan_tracked_files())
+        violations.extend(scan_tracked_files(include_untracked=args.include_untracked))
 
     if args.commit_range:
         try:
