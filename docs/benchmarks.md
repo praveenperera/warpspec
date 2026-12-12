@@ -246,6 +246,8 @@ cargo xtask gen models --check
 cargo run --release --manifest-path crates/host/Cargo.toml -- gen-cpu-bfs --model pc_r3 --slots 1800000000 --threads 24
 ```
 
+For the Hanoi trace, regeneration copies only `MC.tla`, `MC.cfg`, `Hanoi.tla` and `Bits.tla` from the pinned example into a temporary directory. Running the generator directly in the original directory still fails because it contains the local Java override `Bits.class`.
+
 The tlaplus/Examples sweep, which needs `corpus/examples` and, for new TLC references, `tla2tools.jar` and CommunityModules (the generator has its own copy of CommunityModules):
 
 ```bash
