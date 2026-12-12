@@ -538,6 +538,70 @@ fn every_kind_of_report_matches_the_schema() {
 }
 
 #[test]
+fn runtime_effect_stops_match_the_schema() {
+    let v = validator();
+    let dir = tempfile::tempdir().unwrap();
+    let spec = dir.path().join("Effects.tla");
+    let cfg = spec.with_extension("cfg");
+    std::fs::write(
+        &spec,
+        r#"---- MODULE Effects ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = (x + 1) % 6
+Exit == Next /\ TLCSet("exit", TRUE)
+Early == x # 1
+Quit == x # 2 \/ TLCSet("exit", TRUE)
+Late == x # 4
+====
+"#,
+    )
+    .unwrap();
+    let stopped = |config: &str, flags: &[&str]| {
+        std::fs::write(&cfg, config).unwrap();
+        let mut args = vec![
+            spec.to_str().unwrap(),
+            cfg.to_str().unwrap(),
+            "--cpu",
+            "--cpu-backend",
+            "jit",
+            "--threads",
+            "1",
+        ];
+        args.extend_from_slice(flags);
+        let report = check(&v, &args, 1, "stopped");
+        assert_eq!(report["cpu_backend"], "jit", "{report}");
+        report
+    };
+
+    let continued = "INIT Init\nNEXT Next\nINVARIANT Early Quit Late\n";
+    let ordered = stopped(continued, &["--continue"]);
+    assert_eq!(
+        ordered["invariants_before_stop"],
+        serde_json::json!(["Early"])
+    );
+    assert_eq!(ordered["compiled_bfs"]["generated"], 3);
+    assert_eq!(ordered["compiled_bfs"]["distinct"], 3);
+    assert_eq!(ordered["compiled_bfs"]["depth"], 3);
+    assert!(ordered["stats"].is_null() && ordered["violations"].is_null());
+
+    // without enough replay to order the failures, even an empty list would claim too much
+    let unknown = stopped(continued, &["--continue", "--trace-limit", "1"]);
+    assert!(unknown.get("invariants_before_stop").is_none(), "{unknown}");
+    assert!(unknown["compiled_bfs"].is_null(), "{unknown}");
+
+    for (config, kind) in [
+        ("INIT Init\nNEXT Exit\n", "runtime_effect"),
+        ("INIT Init\nNEXT Next\nINVARIANT Quit\n", "invariant_effect"),
+    ] {
+        let report = stopped(config, &[]);
+        assert_eq!(report["error"]["cause"]["kind"], kind, "{report}");
+        assert!(report.get("invariants_before_stop").is_none(), "{report}");
+    }
+}
+
+#[test]
 fn the_schema_requires_what_every_report_carries() {
     let v = validator();
     // a report with a field the schema does not know fails it, so a new field needs the
