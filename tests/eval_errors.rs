@@ -348,3 +348,235 @@ fn tlc_frames_the_errors_with_tlcs_codes() {
         "{div}"
     );
 }
+
+#[test]
+fn unreachable_i64_min_div_and_mod_neg_one_compile_and_check_cleanly() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let cases = [
+        (
+            "DivConstNegOne",
+            r#"---- MODULE DivConstNegOne ----
+EXTENDS Integers
+VARIABLES x, flag, out
+Init == x = 1073741824 /\ flag = 0 /\ out = 0
+Next ==
+    /\ x' = x
+    /\ flag' = flag
+    /\ out' = IF flag = 1 THEN (((x * x) * (-8)) \div (-1)) ELSE 0
+====
+"#,
+        ),
+        (
+            "ModConstNegOne",
+            r#"---- MODULE ModConstNegOne ----
+EXTENDS Integers
+VARIABLES x, flag, out
+Init == x = 1073741824 /\ flag = 0 /\ out = 0
+Next ==
+    /\ x' = x
+    /\ flag' = flag
+    /\ out' = IF flag = 1 THEN (((x * x) * (-8)) % (-1)) ELSE 0
+====
+"#,
+        ),
+        (
+            "DivVarNegOne",
+            r#"---- MODULE DivVarNegOne ----
+EXTENDS Integers
+VARIABLES x, d, flag, out
+Init == x = 1073741824 /\ d = -1 /\ flag = 0 /\ out = 0
+Next ==
+    /\ x' = x
+    /\ d' = d
+    /\ flag' = flag
+    /\ out' = IF flag = 1 THEN (((x * x) * (-8)) \div d) ELSE 0
+====
+"#,
+        ),
+        (
+            "ModVarNegOne",
+            r#"---- MODULE ModVarNegOne ----
+EXTENDS Integers
+VARIABLES x, d, flag, out
+Init == x = 1073741824 /\ d = -1 /\ flag = 0 /\ out = 0
+Next ==
+    /\ x' = x
+    /\ d' = d
+    /\ flag' = flag
+    /\ out' = IF flag = 1 THEN (((x * x) * (-8)) % d) ELSE 0
+====
+"#,
+        ),
+    ];
+
+    for (name, spec_src) in cases {
+        let spec_path = dir.path().join(format!("{name}.tla"));
+        let cfg_path = dir.path().join(format!("{name}.cfg"));
+        let rs_path = dir.path().join(format!("{name}.rs"));
+        std::fs::write(&spec_path, spec_src).expect("write spec");
+        std::fs::write(&cfg_path, "INIT Init\nNEXT Next\n").expect("write cfg");
+
+        // 1. Codegen to Rust
+        let gen_out = warpspec_gen::run_in_process([
+            "warpspec-gen",
+            spec_path.to_str().expect("spec path"),
+            cfg_path.to_str().expect("cfg path"),
+            rs_path.to_str().expect("rs path"),
+        ]);
+        assert_eq!(
+            gen_out.exit_code, None,
+            "{name}: warpspec-gen failed: {}",
+            gen_out.stderr
+        );
+        let rs = std::fs::read_to_string(&rs_path).expect("read generated Rust");
+
+        // 2. Lower to LIR, CUDA C++, MSL C++, and direct PTX without panicking
+        let lir = warpspec_lir::lower(&rs)
+            .unwrap_or_else(|e| panic!("{name}: warpspec_lir::lower failed: {e}"));
+        let cuda_lowered = warpspec_lir::lower_model(&rs, name, warpspec_lir::Dialect::Cuda)
+            .unwrap_or_else(|e| panic!("{name}: CUDA C++ lowering failed: {e}"));
+        let _ = warpspec_lir::lower_model(&rs, name, warpspec_lir::Dialect::Msl)
+            .unwrap_or_else(|e| panic!("{name}: MSL C++ lowering failed: {e}"));
+        let cuda_model = warpspec_cuda::Model {
+            meta: cuda_lowered.meta,
+            cu: cuda_lowered.code,
+        };
+        let kernels = warpspec_cuda::compile_direct(&cuda_model, &rs, "sm_89", None)
+            .unwrap_or_else(|e| panic!("{name}: direct PTX lowering failed: {e}"));
+        let ptx = kernels.ptx().expect("direct PTX text");
+        assert!(
+            ptx.contains(".entry ws_step"),
+            "{name}: expected ws_step kernel in direct PTX"
+        );
+        let _ = warpspec_cuda::compile_direct_from_module(&cuda_model, &lir, "sm_89", None)
+            .unwrap_or_else(|e| panic!("{name}: direct PTX from LIR failed: {e}"));
+
+        // 3. Compile and run in-process Cranelift JIT BFS without SIGFPE / trap
+        let compiled = warpspec_cranelift::CompiledModel::from_source(&rs)
+            .unwrap_or_else(|e| panic!("{name}: Cranelift JIT compile failed: {e}"));
+        let counts = warpspec_cranelift::bfs::search(&compiled);
+        assert_eq!(
+            counts,
+            warpspec_cranelift::bfs::Counts {
+                distinct: 1,
+                generated: 2,
+                depth: 1,
+                stop: None,
+            },
+            "{name}: unexpected Cranelift JIT BFS counts"
+        );
+
+        // 4. End-to-end CLI check on Cranelift JIT (tier0 off) and rustc (tier0 off)
+        for backend in ["jit", "rustc"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args([
+                    "check",
+                    spec_path.to_str().expect("spec path"),
+                    cfg_path.to_str().expect("cfg path"),
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--no-cache",
+                    "--json",
+                ])
+                .env("WARPSPEC_TIER0", "off")
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .output()
+                .expect("run warpspec");
+            assert_eq!(
+                out.status.code(),
+                Some(0),
+                "{name} ({backend}): status={:?} stderr={}",
+                out.status,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let v = json(&out);
+            assert_eq!(v["result"], "ok", "{name} ({backend}): {v}");
+            assert_eq!(v["stats"]["distinct"], 1, "{name} ({backend}): {v}");
+            assert_eq!(v["stats"]["generated"], 2, "{name} ({backend}): {v}");
+            assert_eq!(v["stats"]["depth"], 1, "{name} ({backend}): {v}");
+        }
+    }
+}
+
+#[test]
+fn div_and_mod_neg_one_reachable_semantics_match_tlc() {
+    let dir = tempfile::tempdir().expect("tempdir");
+
+    // Normal `\div (-1)` negates values cleanly on JIT, rustc, and tier 0
+    let ok_spec = dir.path().join("DivNegOneOk.tla");
+    let ok_cfg = dir.path().join("DivNegOneOk.cfg");
+    std::fs::write(
+        &ok_spec,
+        r#"---- MODULE DivNegOneOk ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x \in {-7, -1, 0, 1, 5} /\ y = 0
+Next == x' = x /\ y' = x \div (-1)
+Inv == y = 0 \/ y = -x
+====
+"#,
+    )
+    .expect("write spec");
+    std::fs::write(&ok_cfg, "INIT Init\nNEXT Next\nINVARIANT Inv\n").expect("write cfg");
+    for (backend, tier0) in [("jit", "off"), ("rustc", "off"), ("auto", "on")] {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args([
+            "check",
+            ok_spec.to_str().expect("spec"),
+            ok_cfg.to_str().expect("cfg"),
+            "--cpu",
+            "--no-cache",
+            "--json",
+        ])
+        .env("WARPSPEC_CACHE_DIR", cache_dir());
+        if backend != "auto" {
+            cmd.args(["--cpu-backend", backend]);
+        }
+        if tier0 == "off" {
+            cmd.env("WARPSPEC_TIER0", "off");
+        }
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(v["result"], "ok", "{backend}: {v}");
+        assert_eq!(v["stats"]["distinct"], 9, "{backend}: {v}");
+        assert_eq!(v["stats"]["generated"], 14, "{backend}: {v}");
+    }
+
+    // Reachable `x % (-1)` still fails with TLC's module error (exit 255), not a trap
+    let mod_err_spec = dir.path().join("ModNegOneErr.tla");
+    let mod_err_cfg = dir.path().join("ModNegOneErr.cfg");
+    std::fs::write(
+        &mod_err_spec,
+        r#"---- MODULE ModNegOneErr ----
+EXTENDS Integers
+VARIABLES x
+Init == x = 5
+Next == x' = x % (-1)
+====
+"#,
+    )
+    .expect("write spec");
+    std::fs::write(&mod_err_cfg, "INIT Init\nNEXT Next\n").expect("write cfg");
+    for backend in ["jit", "rustc"] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                mod_err_spec.to_str().expect("spec"),
+                mod_err_cfg.to_str().expect("cfg"),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--no-cache",
+                "--json",
+            ])
+            .env("WARPSPEC_TIER0", "off")
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(255), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{backend}: {v}");
+    }
+}

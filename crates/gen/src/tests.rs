@@ -4884,3 +4884,75 @@ Next ==
         "dst's inferred sparse Var type must widen `a` to cover 0..300, got: {dst_line}"
     );
 }
+
+
+#[test]
+fn runtime_range_checked_subtraction_handles_extreme_bounds() {
+    use crate::frontend::Uses;
+    use crate::stage::{Cx, V};
+    use crate::{CfgValues, cfg, const_eval, new_gen, stage};
+    use std::collections::HashMap;
+
+    let modules = Vec::new();
+    let mut uses = Uses::default();
+    let cfg = cfg::Base {
+        spec: None,
+        init: None,
+        next: None,
+        constants: Vec::new(),
+        substitutions: Vec::new(),
+        scoped_substitutions: Vec::new(),
+        tables: Vec::new(),
+        invariants: Vec::new(),
+        properties: Vec::new(),
+        constraints: Vec::new(),
+        action_constraints: Vec::new(),
+        symmetry: None,
+        view: None,
+        alias: None,
+        postconditions: Vec::new(),
+        possible: Vec::new(),
+        rl_reward: None,
+        check_deadlock: true,
+    };
+    let g = new_gen(
+        &modules,
+        &mut uses,
+        &cfg,
+        CfgValues {
+            scoped: &[],
+            tables: &[],
+            java_methods: HashMap::new(),
+            skipped_defs: HashMap::new(),
+        },
+        true,
+        stage::TlcOrder::default(),
+        const_eval::EffectBuiltins::default(),
+        stage::DEFAULT_MAX_TEMPS,
+    );
+
+    // Non-interned: overflowing signed spans return Err instead of panicking or unrolling
+    for (alo, bhi) in [(-10, i64::MAX - 7), (i64::MIN, i64::MAX)] {
+        let mut cx = Cx::default();
+        let a = g.ti(&mut cx, "a".into(), Some((alo, alo)));
+        let b = g.ti(&mut cx, "b".into(), Some((bhi, bhi)));
+        let err = g
+            .runtime_range(&mut cx, &a, &b)
+            .expect_err("overflowing runtime_range span must be rejected when non-interned");
+        assert!(
+            err.contains("runtime bounds spanning"),
+            "unexpected error for {alo}..{bhi}: {err}"
+        );
+    }
+
+    // Small alo..bhi with overflowing ahi - alo or bhi - blo must not overflow split check
+    {
+        let mut cx = Cx::default();
+        let a = g.ti(&mut cx, "a".into(), Some((-10, i64::MAX - 7)));
+        let b = g.ti(&mut cx, "b".into(), Some((i64::MIN, 0)));
+        let set = g
+            .runtime_range(&mut cx, &a, &b)
+            .expect("small alo..bhi with wide ahi/blo must succeed without overflow");
+        assert!(matches!(set, V::Set(..)), "expected bitset, got {set:?}");
+    }
+}

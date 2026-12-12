@@ -1843,3 +1843,83 @@ fn symmetry_expand_and_commit_kernels_keep_earliest_orbit_member() {
     assert_eq!(cst2[2], 0, "retry adds 0 duplicate keys: {cst2:?}");
     assert_eq!(cst2[3], 0, "no retry error: {cst2:?}");
 }
+
+
+#[test]
+fn guarded_i64_min_div_and_rem_do_not_trap_in_ptx() {
+    let rows = vec![
+        vec![i128::from(i64::MIN), -1],
+        vec![i128::from(i64::MIN), 0],
+        vec![i128::from(i64::MIN), 1],
+        vec![i128::from(i64::MIN), -2],
+        vec![i128::from(i64::MIN), 3],
+        vec![i128::from(i64::MAX), -1],
+        vec![-7, -1],
+        vec![-7, -3],
+        vec![7, -3],
+        vec![-7, 3],
+        vec![0, -1],
+        vec![0, 0],
+    ];
+    let cases = vec![
+        case::Case {
+            name: "div_const_neg_one".into(),
+            params: vec![Int::I64],
+            ret: case::Ret::Int(Int::I64),
+            src: "fn div_const_neg_one(a: i64) -> i64 {\n    if a == i64::MIN { 0 } else { a.wrapping_neg() }\n}".into(),
+            rows: vec![
+                vec![i128::from(i64::MIN)],
+                vec![i128::from(i64::MAX)],
+                vec![-7],
+                vec![0],
+                vec![5],
+            ],
+        },
+        case::Case {
+            name: "div_var_guarded".into(),
+            params: vec![Int::I64, Int::I64],
+            ret: case::Ret::Int(Int::I64),
+            src: "fn div_var_guarded(a: i64, b: i64) -> i64 {\n    if b == 0 || (a == i64::MIN && b == -1) { 0 } else { a.div_euclid(b) - ((b < 0 && a.rem_euclid(b) != 0) as i64) }\n}".into(),
+            rows: rows.clone(),
+        },
+        case::Case {
+            name: "rem_var_guarded".into(),
+            params: vec![Int::I64, Int::I64],
+            ret: case::Ret::Int(Int::I64),
+            src: "fn rem_var_guarded(a: i64, b: i64) -> i64 {\n    if b <= 0 { 0 } else { a.rem_euclid(b) }\n}".into(),
+            rows,
+        },
+    ];
+    // Verify none of the cases trap in the PTX simulator and every result matches the interpreter.
+    let (ran, _, _) = run_cases(&cases, "guarded_i64_min_div_rem");
+    assert_eq!(ran, 29);
+
+    // Explicitly verify the critical (i64::MIN, -1) inputs return Ok([0]) rather than trapping.
+    let mut src = String::from(case::PRELUDE);
+    for c in &cases {
+        src.push('\n');
+        src.push_str(&c.src);
+        src.push('\n');
+    }
+    let m = warpspec_lir::lower(&src).expect("lower guarded div/rem");
+    let cx = ModuleCx::new(&m).expect("context");
+    let mut data = DataSet::default();
+    let funcs: Vec<_> = cases
+        .iter()
+        .map(|c| case_function(&cx, &mut data, c).expect("ptx func"))
+        .collect();
+    let target = Target::new(89).expect("sm_89");
+    let ptx_mod = Ptx {
+        version: target.ptx_version(),
+        sm: target.sm(),
+        data: data.data,
+        funcs,
+    };
+    let mut mc = Machine::new(&ptx_mod);
+    let min_bits = i64::MIN as u64;
+    let neg1_bits = (-1i64) as u64;
+    assert_eq!(mc.call_n("div_const_neg_one", &[min_bits]), Ok(vec![0]));
+    assert_eq!(mc.call_n("div_const_neg_one", &[(-7i64) as u64]), Ok(vec![7]));
+    assert_eq!(mc.call_n("div_var_guarded", &[min_bits, neg1_bits]), Ok(vec![0]));
+    assert_eq!(mc.call_n("rem_var_guarded", &[min_bits, neg1_bits]), Ok(vec![0]));
+}
