@@ -696,3 +696,49 @@ Post == {set}PrintT(TLCGet(1)) /\ TLCGet(1) = {expected}
         }
     }
 }
+
+/// Java TLC stops after Init for TRUE, before the invariant could fail on
+/// x = 2. Neither the integer 1 nor a string denotes the Boolean singleton
+#[test]
+fn assume_exit_stops_before_a_false_verdict() {
+    let dir = tempfile::tempdir().unwrap();
+    for value in ["TRUE", "FALSE", "1", r#""TRUE""#] {
+        let stop = value == "TRUE";
+        let tla = format!(
+            r#"---- MODULE ExitAssume ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet("exit", {value})
+Init == x = 0
+Next == x' = (x + 1) % 4
+Inv == x < 2
+====
+"#
+        );
+        let cfg = if stop {
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n"
+        } else {
+            "INIT Init\nNEXT Next\n"
+        };
+        for b in BACKENDS.into_iter().chain(["interp"]) {
+            let (code, v) = check(dir.path(), "ExitAssume", &tla, cfg, b, &["--threads", "1"]);
+            let at = format!("{value} {b}: {v}");
+            if stop || b == "interp" {
+                assert_eq!(code, Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert!(
+                    v["stats"].is_null() && v["violation"].is_null() && v["trace"].is_null(),
+                    "{at}"
+                );
+                let why = v["error"]["message"].as_str().unwrap();
+                assert!(why.contains(r#"TLCSet("exit""#), "{at}");
+                if b != "interp" {
+                    assert!(why.contains("stopping the active checker"), "{at}");
+                }
+            } else {
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(crate::harness::counts(&v), (4, 5, 4), "{at}");
+            }
+        }
+    }
+}

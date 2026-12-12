@@ -2361,6 +2361,13 @@ impl Builtins {
                 "a register TLC writes for each worker as it explores",
             ));
         }
+        // TLCGetSet compares with BoolValue.ValTrue by identity. The checker
+        // already exists during ASSUME, so ignoring this could report a later
+        // violation in a state TLC never explores
+        if self.in_assume() && matches!(k, CV::Str(s) if s == "exit") && matches!(v, CV::Bool(true))
+        {
+            return Err("TLCSet(\"exit\", TRUE) requires stopping the active checker".into());
+        }
         // TLC computes each definition without parameters at startup, before a checker exists
         // to hold a named register, so the write goes nowhere and each use reads the TRUE it
         // computed then, unless that computation fails (see `leave`); an integer register's
@@ -2377,7 +2384,6 @@ impl Builtins {
         } else {
             self.uncached += 1;
         }
-        // TLCSet("exit", TRUE) stops a search, and there is none yet
         if matches!(k, CV::Int(_)) || named {
             self.frames
                 .last_mut()
