@@ -4,6 +4,7 @@
 pub mod bundle;
 pub mod compact;
 pub mod conformance;
+pub mod handoff;
 pub mod pcal_parity;
 pub mod sanitizers;
 pub mod sany_parity;
@@ -14,6 +15,7 @@ pub mod sweep;
 pub mod tlc_suite;
 pub mod trace_validate;
 pub mod traces;
+pub mod workflows;
 
 use std::fmt;
 use std::path::Path;
