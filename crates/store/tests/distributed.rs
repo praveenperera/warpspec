@@ -418,6 +418,17 @@ fn scripted_with(
     script: impl Fn() -> Script + Sync,
     broken: Option<u32>,
 ) -> Vec<Result<SpillTotals, String>> {
+    scripted_checked(shards, init, Faults::default(), SeedChecks::Check, script, broken)
+}
+
+fn scripted_checked(
+    shards: usize,
+    init: &[u64],
+    init_faults: Faults,
+    seed_checks: SeedChecks,
+    script: impl Fn() -> Script + Sync,
+    broken: Option<u32>,
+) -> Vec<Result<SpillTotals, String>> {
     let net = Network {
         inbox: (0..shards).map(|_| Mutex::default()).collect(),
         deltas: Mutex::new(vec![LevelDelta::default(); shards]),
@@ -429,10 +440,10 @@ fn scripted_with(
             .map(|i| {
                 let (net, partition, script) = (&net, &partition, &script);
                 scope.spawn(move || {
-                    let shape = &Shape { init, init_generated: init.len() as u64, ..model() };
+                    let shape = Shape { init, init_generated: init.len() as u64, init_faults, seed_checks, ..model() };
                     let mut endpoint = Endpoint { net, rank: i as u32, pause: false };
                     let job = Job {
-                        model: Safety::new(shape, Features::default()).unwrap(),
+                        model: Safety::new(&shape, Features::default()).unwrap(),
                         partition,
                         executor: &Threads(1),
                         small_level: 0,
@@ -541,6 +552,16 @@ fn a_remote_write_error_never_replaces_a_known_init_failure() {
     assert_eq!((partition.owner(key(0)), partition.owner(key(2))), (0, 1));
     let results = scripted_with(2, &[0, 2], || Script { chunk: 2, bad: vec![(2, 1)], ..Script::default() }, Some(1));
     assert_eq!(results, vec![Err("bits 1, invariant 1".to_string()); 2]);
+    // the same holds when the ordered Init walk already ran and delivered a stopping init_faults
+    let results = scripted_checked(
+        2,
+        &[0, 2],
+        Faults { err: 1, inv: 2 },
+        SeedChecks::Checked,
+        || Script { chunk: 2, ..Script::default() },
+        Some(1),
+    );
+    assert_eq!(results, vec![Err("bits 1, invariant 2".to_string()); 2]);
 }
 
 #[test]
