@@ -1356,10 +1356,9 @@ pub struct Cx {
     /// `cx.checks` or outer logs `i < n` is demoted to `Kind::Error(Raise::Core)` (TLC
     /// eager `FcnLambdaValue.toFcnRcd` wrapping body exceptions in `FingerprintException`)
     pub(crate) demote_all_since: Option<usize>,
-    /// Evaluating under TLC's `FastTool` (no `setSource`, used for `-continue`'s own invariant
-    /// error class), where `FcnLambdaValue.toFcnRcd` does not wrap `Assert` in
-    /// `FingerprintException`
-    pub(crate) fast_tool: bool,
+    /// No source-bearing TLC function wraps body errors in `FingerprintException`:
+    /// FastTool leaves the source unset and Java's BagCup builds a record directly
+    pub(crate) no_func_source: bool,
     /// How many `Kind::Truncated` checks were raised, so a guard can tell it read a value an
     /// Append past a CONSTRAINT cap cut short
     pub truncs: usize,
@@ -3156,12 +3155,16 @@ fn bind_with_origins<'a>(env: &Env<'a>, name: &str, b: Bind<'a>, origins: Origin
 }
 
 fn bind_at_val<'a>(env: &Env<'a>, v: V, deep_materialized: bool) -> Env<'a> {
+    bind_val(env, "@", v, deep_materialized)
+}
+
+fn bind_val<'a>(env: &Env<'a>, name: &str, v: V, deep_materialized: bool) -> Env<'a> {
     let id = FRAMES.with(|n| {
         n.set(n.get() + 1);
         n.get()
     });
     Some(Rc::new(Frame {
-        name: "@".to_string(),
+        name: name.to_string(),
         b: Bind::Val(v),
         written: None,
         up: env.clone(),
@@ -6602,7 +6605,7 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
     ) -> R<T> {
         match eagerness {
             DomEagerness::Eager => {
-                if cx.fast_tool {
+                if cx.no_func_source {
                     return f(cx);
                 }
                 let prev = cx.demote_all_since;
@@ -20276,9 +20279,20 @@ impl<'a, B: crate::const_eval::BuiltinsAccess, C: std::borrow::Borrow<GenCore<'a
                             CV::Tup(vec![])
                         }));
                     }
-                    scope = bind(&scope, name, Bind::Val(value));
+                    if bags.len() == 1 {
+                        return self.ev(cx, &bind(&scope, name, Bind::Val(value)), body);
+                    }
+                    // keep the original argument's proof when rebinding its value.
+                    // a staged map alone does not prove TLC forced its domain
+                    let materialized = self.is_deeply_materialized(Some(cx), env, bag, 32);
+                    scope = bind_val(&scope, name, value, materialized);
                 }
-                return self.ev(cx, &scope, body);
+                // only the sum uses a synthetic constructor. Bags.addCounts raises
+                // a module error directly, after evaluating and validating both operands
+                let outer = std::mem::replace(&mut cx.no_func_source, true);
+                let result = self.ev(cx, &scope, body);
+                cx.no_func_source = outer;
+                return result;
             }
             crate::bundled::JAVA_OVERRIDE => {
                 let (op, params) = match args {

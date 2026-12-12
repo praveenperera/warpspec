@@ -451,6 +451,10 @@ Widening never hides a violation TLC reports first. A level's deadlock or failed
 
 ## Staged evaluation
 
+For bag addition (`B1 (+) B2`), TLC evaluates both arguments before checking their counts. The generator keeps the proof that an argument is already materialized when it binds the evaluated value. For example, [SymMapBag](../specs/regress/SymMapBag.tla) adds a singleton bag to a bag from a state TLC has fingerprinted. The generator can prove that both domains are available. It still refuses a possible error in a function body that TLC might leave unevaluated.
+
+TLC checks the 32-bit count sums in both bag addition and `BagCardinality`, even without `--tlc-ints`. A direct overflow in `Next` is a standard module error (exit 255). With `--tlc-ints`, the report also identifies the failing addition. An enclosing eager function constructor wraps the error as a fingerprint error (exit 75). The forced interpreter stops without a verdict when it cannot determine when TLC evaluates the constructor body.
+
 Constants and constant-level definitions are folded at generation time (`gen/src/stage.rs`). What remains of each action becomes branch-light Rust over the state words. An invariant whose evaluation fails while it is staged, with no condition guarding the failure, fails evaluating on every state, so it is generated as an evaluation error on the first state, which TLC reports, rather than refused. Runtime values the generator can't fold are tracked with what they may hold:
 
 - integers carry an interval through arithmetic, IF arms, `Len` and `Cardinality`, so comparisons the interval decides fold away

@@ -4,7 +4,8 @@
 //! names, hostile strings and comments, primeless forks
 //!
 //! - `override`: `@@` and `:>` building functions over integer, string or (rarely) mixed key
-//!   classes, compared with tuples, records and each other, read through `DOMAIN`
+//!   classes, compared with tuples, records and each other, read through `DOMAIN`, plus bag
+//!   count overflow directly in `Next` and inside eager function constructors
 //! - `symmetry`: `SYMMETRY` over model values with asymmetric invariants and an optional
 //!   `CONSTRAINT`, whose names are half the time listed out of their text order, so the orbit
 //!   member TLC keeps depends on TLC's own order of them
@@ -384,6 +385,35 @@ fn override_spec(rng: &mut Rng) -> TextSpec {
             "INSTANCE Bags",
             "BagCardinality(<<n>> (+) <<1>>) = n + 1",
         )),
+        // isolate the exception in Next so a random invariant cannot mask it
+        op @ (4 | 5) => {
+            let (feature, expr) = if op == 4 {
+                (
+                    "bag_sum_overflow",
+                    "DOMAIN (<<2147483647 - n>> (+) <<1>>) = {1}",
+                )
+            } else {
+                (
+                    "bag_total_overflow",
+                    "BagCardinality(<<2147483647 - n, 1>>) = 0",
+                )
+            };
+            let mut features = BTreeSet::from([feature]);
+            let condition = if rng.chance(1, 2) {
+                features.insert("wrapped_bag_overflow");
+                format!(r"DOMAIN [k \in {{1}} |-> {expr}] = {{1}}")
+            } else {
+                expr.into()
+            };
+            let body = format!(
+                "INSTANCE Bags\nVARIABLES n\nInit == n = 0\nNext == n' = n /\\ {condition}\n"
+            );
+            return TextSpec {
+                module: wrap("", &body),
+                cfg: cfg(&[], &[], "", false),
+                features,
+            };
+        }
         _ => None,
     };
     if let Some((feature, module, predicate)) = bag_case {
@@ -1634,6 +1664,9 @@ mod tests {
             "bare_bags",
             "bag_lookup",
             "bag_total",
+            "bag_sum_overflow",
+            "bag_total_overflow",
+            "wrapped_bag_overflow",
         ] {
             assert!(o.contains(f), "override never reaches {f}");
         }

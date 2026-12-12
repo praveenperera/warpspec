@@ -56,6 +56,114 @@ fn bag_counts_follow_tlc() {
 }
 
 #[test]
+fn symmetric_bag_updates_match_tlc() {
+    let dir = tempfile::tempdir().unwrap();
+    let spec = crate::harness::repo().join("specs/regress/SymMapBag.tla");
+    let cfg = spec.with_extension("cfg");
+    let expected = Tlc::Passed((9, 38, 6));
+    for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+        let (code, report) = check(&spec, &cfg, backend, &[]);
+        let report = assert_report(backend, code, report, &expected);
+        assert_eq!(report["stats"]["init_generated"], 3);
+        assert_eq!(report["stats"]["init"], 1);
+    }
+    for flags in modes(dir.path(), "SymMapBag").into_iter().skip(1) {
+        let (code, report) = check(&spec, &cfg, "jit", &flags);
+        assert_report(&format!("jit {flags:?}"), code, report, &expected);
+    }
+}
+
+#[test]
+fn bag_addition_preserves_evaluation_order_and_lazy_refusal() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let trace = [json!({"x": 0})];
+    for (name, condition, expected) in [
+        // TLC evaluates the second argument before checking the first bag's counts
+        (
+            "BagOrder",
+            r#"DOMAIN (<<x>> (+) (IF Assert(x /= 0, "right") THEN <<1>> ELSE EmptyBag)) = {}"#,
+            Tlc::Successor(14, "assert", &trace),
+        ),
+        (
+            "LazyBag",
+            r"DOMAIN ([e \in SUBSET {1} |-> 1 \div x] (+) EmptyBag) = {}",
+            Tlc::Refused,
+        ),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Bags, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = x /\\ {condition}\n====\n"
+        );
+        let (tla, conf) = write_spec(dir.path(), name, &spec, cfg);
+        for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+            let (code, report) = check(&tla, &conf, backend, &["--tlc-ints".into()]);
+            assert_report(&format!("{name} on {backend}"), code, report, &expected);
+        }
+    }
+}
+
+#[test]
+fn bag_count_overflow_matches_tlc_in_both_integer_modes() {
+    let dir = tempfile::tempdir().unwrap();
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let trace = [json!({"x": 0})];
+    let sum = r"[e \in {0} |-> 2147483647 - x] (+) SetToBag({0})";
+    let total = "BagCardinality(<<2147483647 - x, 1>>)";
+    for (name, condition, wrapped) in [
+        ("BagSum", format!("DOMAIN ({sum}) = {{0}}"), false),
+        ("BagTotal", format!("{total} = 0"), false),
+        (
+            "WrappedSum",
+            format!(r"DOMAIN [k \in {{1}} |-> {sum}] = {{1}}"),
+            true,
+        ),
+        (
+            "WrappedTotal",
+            format!(r"DOMAIN [k \in {{1}} |-> {total}] = {{1}}"),
+            true,
+        ),
+    ] {
+        let spec = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Bags\nVARIABLE x\nInit == x = 0\nNext == x' = x /\\ {condition}\n====\n"
+        );
+        let (tla, conf) = write_spec(dir.path(), name, &spec, cfg);
+        for flags in [vec![], vec!["--tlc-ints".into()]] {
+            for backend in ["interp", AUTO_COLD, "jit", "rustc"] {
+                let at = format!("{name} on {backend} {flags:?}");
+                let (code, report) = check(&tla, &conf, backend, &flags);
+                // the interpreter declines errors in possibly lazy function bodies.
+                // the compiler proves the outer constructor eager and TLC wraps its error
+                if wrapped && backend == "interp" {
+                    assert_report(&at, code, report, &Tlc::Refused);
+                    continue;
+                }
+                let expected = if wrapped {
+                    Tlc::Successor(75, "next_evaluation", &trace)
+                } else if flags.is_empty() {
+                    Tlc::Successor(255, "next_evaluation", &trace)
+                } else {
+                    assert_eq!(
+                        report["error"]["computing"], "2147483647+1",
+                        "{at}: {report}"
+                    );
+                    Tlc::Successor(255, "int_overflow", &trace)
+                };
+                let report = assert_report(&at, code, report, &expected);
+                let counts = if report["compiled_bfs"].is_object() {
+                    &report["compiled_bfs"]
+                } else {
+                    &report["stopped_bfs"]
+                };
+                assert_eq!(counts["generated"], 1, "{at}: {report}");
+                assert_eq!(counts["distinct"], 1, "{at}: {report}");
+                assert_eq!(counts["depth"], 1, "{at}: {report}");
+                assert_eq!(counts["queue"], 0, "{at}: {report}");
+            }
+        }
+    }
+}
+
+#[test]
 fn nested_modules_keep_their_definitions() {
     for (module, definition, call) in [
         ("Bags", "IsABag(B) == FALSE", "~IsABag([a |-> 1])"),

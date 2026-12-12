@@ -4,6 +4,8 @@
 
 - `warpspec check` and `warpspec tlc` now show progress during long interpreter searches, including parallel searches and output redirected to a file. If the generator refuses the model, the progress report explains why the interpreter continues.
 - On Unix, SIGTERM during an interpreter search now reports partial counts when the output is writable. The process still exits on SIGTERM without a verdict. Checkpoint behavior is unchanged.
+- Compiled checks can again add bags keyed by symmetric model values when the generator can prove that TLC has materialized the operands. The checks for lazy functions and symmetry still apply.
+- Overflow in bag addition and `BagCardinality` now gives TLC's exit code 255 when called directly in `Next`, with or without `--tlc-ints`.
 
 ## [0.4.0] - 2026-12-11
 

@@ -3212,7 +3212,9 @@ fn add_counts(total: i64, count: i64) -> R<i64> {
         )));
     }
     if count > i64::from(i32::MAX) - total {
-        return Err(Fault::overflow(format!(
+        // Java's Bags.addCounts uses Math.addExact in both integer modes.
+        // its EvalException is a module error even without --tlc-ints
+        return Err(Fault::module(format!(
             "Overflow when computing {total}+{count}"
         )));
     }

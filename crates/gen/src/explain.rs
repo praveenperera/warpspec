@@ -549,7 +549,7 @@ fn invariant_error<'a>(g: &Gen<'a>, body: &'a Ast, state: Over, level: i64) -> F
         // `-continue`'s own invariant error class comes from TLC's FastTool pass, which
         // leaves `source` unset so `FcnLambdaValue.toFcnRcd` does not wrap Assert in
         // FingerprintException
-        fast_tool: true,
+        no_func_source: true,
         ..Default::default()
     };
     // TLC expects a Boolean, and a value that is none is its error
